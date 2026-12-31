@@ -1,0 +1,185 @@
+/// Asks a service that is already running.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Live Unix Socket Client (`pe --socket <sock> <cmd>` & `pe __stay`)
+// ---------------------------------------------------------------------------
+
+/// Sends one framed JSON line over a live Unix-domain socket and returns the framed JSON reply.
+pub fn unix_socket_exchange(sock_path: str, request_json: str) -> Result<str, engine.EngineFault>
+needs { std.sys.Unix, std.sys.Net } {
+    let framed = engine.encode_framed_line(request_json)?
+    let fd = std.sys.Unix.connect(sock_path) catch {
+        std.sys.IoError { .. } => return .Err(engine.EngineFault.new("socket_connect_failed", "could not connect to daemon socket '${sock_path}'"))
+    }
+    if (try std.sys.Net.send(fd, framed.view_of())).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(engine.EngineFault.new("socket_io", "failed writing request to '${sock_path}'"))
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        match engine.decode_framed_line(rx.view_of()) {
+            .Ok(.Some((line, _))) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Ok(line)
+            }
+            .Ok(.None) => {}
+            .Err(f) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(f)
+            }
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65536u64) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(engine.EngineFault.new("socket_io", "failed reading reply from '${sock_path}'"))
+            }
+        }
+        if n == 0u64 {
+            std.sys.Net.close_quiet(move fd)
+            if rx.len() > 0u64 {
+                return .Ok(std.text.from_utf8_lossy(rx.view_of()).trim())
+            }
+            return .Err(engine.EngineFault.new("socket_eof", "daemon closed connection before replying"))
+        }
+    }
+}
+
+/// Hands the service a message that gets no answer. If it does not arrive, the next one that gets an
+/// answer says so.
+priv fn unix_socket_tell(sock_path: str, message: str) needs { std.sys.Unix, std.sys.Net } {
+    let .Ok(framed) = engine.encode_framed_line(message) else { return }
+    let fd = std.sys.Unix.connect(sock_path) catch { _ => return }
+    let _ = try std.sys.Net.send(fd, framed.view_of())
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Forwards a `pe --socket <sock> <cmd>` invocation to a live resident daemon (`ask_over_channel`).
+pub fn forward_cli_over_socket(
+    sock_path: str,
+    actor: str,
+    args: [str],
+    pretty: bool,
+) -> CliOutcome needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, pe.ffi.pipe.PipeRaw } {
+    if args.len() == 0u64 {
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(CLI_HELP), pretty: false }
+    }
+    let op = args[0u64]
+
+    // 1. Live shutdown / status commands
+    if op == "shutdown" || op == engine.DAEMON_SHUTDOWN_OP {
+        let env_json = engine.encode_daemon_request_envelope("cli-shutdown", actor, engine.DAEMON_SHUTDOWN_OP, "{}")
+        return match ask_over_channel(sock_path, env_json) {
+            .Ok(reply) => CliOutcome { exit_code: 0u8, output_json: .Some(reply), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("shutdown")), output_text: .None, pretty }
+        }
+    }
+    if op == "status" || op == engine.DAEMON_STATUS_OP {
+        let env_json = engine.encode_daemon_request_envelope("cli-status", actor, engine.DAEMON_STATUS_OP, "{}")
+        return match ask_over_channel(sock_path, env_json) {
+            .Ok(reply) => CliOutcome { exit_code: 0u8, output_json: .Some(reply), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("status")), output_text: .None, pretty }
+        }
+    }
+
+    // 2. Live MCP stdio-to-Unix-socket bridge (`pe --socket <sock> mcp`)
+    if op == "mcp" && !has_flag(args, "--self-test") {
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        let pending = std.bytes.Bytes.with_capacity(4096u64)
+        loop {
+            buf.clear()
+            let got = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => break }
+            if got == 0u64 { break }
+            pending.push_bytes(buf.view_of())
+            loop {
+                let line_opt = match engine.decode_framed_line(pending.view_of()) {
+                    .Ok(x) => x
+                    .Err(_) => { pending.clear(); break }
+                }
+                let .Some((line, consumed)) = line_opt else { break }
+                let rem = pending.len() - consumed
+                if rem == 0u64 { pending.clear() } else {
+                    let tail = std.bytes.Bytes.with_capacity(rem)
+                    tail.push_bytes(pending.view_of()[consumed..pending.len()])
+                    pending = move tail
+                }
+                let trimmed = line.trim()
+                if trimmed.len() == 0u64 { continue }
+                if !engine.mcp_gets_answer(trimmed) {
+                    tell_over_channel(sock_path, trimmed)
+                    continue
+                }
+                match ask_over_channel(sock_path, trimmed) {
+                    .Ok(reply) => {
+                        let _ = try std.sys.Stdio.write_out("${reply}\n")
+                    }
+                    .Err(f) => {
+                        let err_j = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"${f.message}\"}}\n"
+                        let _ = try std.sys.Stdio.write_out(err_j)
+                    }
+                }
+            }
+        }
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .None, pretty: false }
+    }
+
+    // 3. Direct CLI command forwarding via `daemon.cli`
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"argv\":")
+    jb.push_str_list(args)
+    jb.push_byte(125u8)
+    let env_json = engine.encode_daemon_request_envelope("cli-1", actor, engine.DAEMON_CLI_OP, jb.into_str())
+    let raw_reply = match ask_over_channel(sock_path, env_json) {
+        .Ok(r) => r
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+    }
+    let rv = match engine.parse_json_obj(raw_reply) {
+        .Ok(v) => move v
+        .Err(_) => return CliOutcome { exit_code: 0u8, output_json: .Some(raw_reply), output_text: .None, pretty }
+    }
+    if rv.get_view("result") is .Some(res_obj) {
+        let code = match engine.j_opt_u64(res_obj, "exitCode", 0u64) { .Ok(n) => n.to_u8(), .Err(_) => 0u8 }
+        let txt = engine.j_opt_str(res_obj, "text")
+        let j_out: Option<str> = match res_obj.get_view("json") {
+            .Some(.Null) | .None => Option.None
+            .Some(inner) => Option.Some(std.json.encode<std.json.Value>(inner))
+        }
+        return CliOutcome { exit_code: code, output_json: j_out, output_text: txt, pretty }
+    }
+    CliOutcome { exit_code: 1u8, output_json: .Some(raw_reply), output_text: .None, pretty }
+}
+
+/// Deterministic resident socket address for `pe __stay` (`origin/main` commit `15a492278`).
+pub fn compute_resident_socket_address(home: str) -> str {
+    let key = engine.short_digest(pe_codec.digest_str("pe-resident:${engine.ENGINE_VERSION}:${home}"), 16u64)
+    "/tmp/pe-res-${key}.sock"
+}
+
+/// Implements `pe __stay` (`origin/main` `transport/resident.rs::offer`), reporting the resident
+/// Unix socket address and reusable request envelope template (or `null` when `ENGINE_SOCKET`
+/// is set or `ENGINE_RESIDENT=0`).
+pub fn resident_stay_offer_json(home: str, actor: str, grants: pe_plugin.GrantSet) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ENGINE_SOCKET") is .Some(s) {
+        if s.len() > 0u64 { return "null" }
+    }
+    if std.sys.Env.var("ENGINE_RESIDENT") is .Some(w) {
+        if w == "0" { return "null" }
+    }
+    let addr = compute_resident_socket_address(home)
+    let gnames = engine.grant_set_names(grants)
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"address\":")
+    jb.push_str(addr)
+    jb.push_raw(",\"request\":{\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"id\":\"run\",\"schema\":")
+    jb.push_str(engine.registry_schema_digest())
+    jb.push_raw(",\"actor\":")
+    jb.push_str(actor)
+    jb.push_raw(",\"grants\":")
+    jb.push_str_list(gnames.view_of())
+    jb.push_raw(",\"root\":")
+    jb.push_str(home)
+    jb.push_raw("}}")
+    jb.into_str()
+}

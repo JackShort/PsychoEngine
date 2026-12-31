@@ -1,0 +1,623 @@
+/// Draws frames with the passes of all plugins.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// 9-Plugin GPU Render Host (`FrameGraph` + ALL 9 GPU-Bearing RenderPlugins!)
+// ---------------------------------------------------------------------------
+
+pub struct StockRenderHost {
+    pub ocean_inst: Option<pe_ocean.OceanRenderInst>
+    pub atmo_inst: Option<pe_atmosphere.AtmosphereRenderInst>
+    pub vfx_inst: Option<pe_vfx.VfxRenderInst>
+    pub cloth_inst: Option<pe_cloth.ClothRenderInst>
+    pub fluids_inst: Option<pe_fluids.FluidsRenderInst>
+    pub veg_inst: Option<pe_vegetation.VegetationRenderInst>
+    pub dest_inst: Option<pe_destruction.DestructionRenderInst>
+    pub crowds_inst: Option<pe_crowds.CrowdsRenderInst>
+    pub ui_inst: Option<pe_ui.UiRenderInst>
+}
+
+pub fn StockRenderHost.new() -> StockRenderHost {
+    StockRenderHost {
+        ocean_inst: .None
+        atmo_inst: .None
+        vfx_inst: .None
+        cloth_inst: .None
+        fluids_inst: .None
+        veg_inst: .None
+        dest_inst: .None
+        crowds_inst: .None
+        ui_inst: .None
+    }
+}
+
+/// Registers all 9 GPU-bearing runtime `RenderPlugin`s into `FrameGraph.registry`.
+pub fn register_9_gpu_render_plugins(mut fg: pe_render.FrameGraph) -> Result<u64, str> {
+    let r1 = try fg.register_plugin(pe_plugin.RenderPlugin.id(pe_ocean.OceanRenderPlugin {}).as_str(), pe_plugin.RenderPlugin.stages(pe_ocean.OceanRenderPlugin {}), true)
+    let r2 = try fg.register_plugin(pe_plugin.RenderPlugin.id(pe_atmosphere.AtmosphereRenderPlugin {}).as_str(), pe_plugin.RenderPlugin.stages(pe_atmosphere.AtmosphereRenderPlugin {}), true)
+    let r3 = try fg.register_plugin(pe_plugin.RenderPlugin.id(pe_vfx.VfxRenderPlugin {}).as_str(), pe_plugin.RenderPlugin.stages(pe_vfx.VfxRenderPlugin {}), true)
+    let r4 = try fg.register_plugin(pe_plugin.RenderPlugin.id(pe_cloth.ClothRenderPlugin {}).as_str(), pe_plugin.RenderPlugin.stages(pe_cloth.ClothRenderPlugin {}), true)
+    let r5 = try fg.register_plugin(pe_plugin.RenderPlugin.id(pe_fluids.FluidsRenderPlugin {}).as_str(), pe_plugin.RenderPlugin.stages(pe_fluids.FluidsRenderPlugin {}), true)
+    let r6 = try fg.register_plugin(pe_plugin.RenderPlugin.id(pe_vegetation.VegetationRenderPlugin {}).as_str(), pe_plugin.RenderPlugin.stages(pe_vegetation.VegetationRenderPlugin {}), true)
+    let r7 = try fg.register_plugin(pe_plugin.RenderPlugin.id(pe_destruction.DestructionRenderPlugin {}).as_str(), pe_plugin.RenderPlugin.stages(pe_destruction.DestructionRenderPlugin {}), true)
+    let r8 = try fg.register_plugin(pe_plugin.RenderPlugin.id(pe_crowds.CrowdsRenderPlugin {}).as_str(), pe_plugin.RenderPlugin.stages(pe_crowds.CrowdsRenderPlugin {}), true)
+    let r9 = try fg.register_plugin(pe_plugin.RenderPlugin.id(pe_ui.UiRenderPlugin {}).as_str(), pe_plugin.RenderPlugin.stages(pe_ui.UiRenderPlugin {}), true, pe_plugin.RenderPlugin.draws_overlay(pe_ui.UiRenderPlugin {}))
+    if r1.is_err() || r2.is_err() || r3.is_err() || r4.is_err() || r5.is_err() || r6.is_err() || r7.is_err() || r8.is_err() || r9.is_err() {
+        return .Err("failed to register one of the 9 GPU RenderPlugins")
+    }
+    .Ok(fg.registry.len())
+}
+
+priv fn prep_slot<S, R: std.Storable, P: pe_plugin.RenderPlugin<S, R>>(
+    plugin: P,
+    mut slot: Option<R>,
+    mut device: pe_gpu_abi.GpuDevice,
+    sim: S,
+    fv: pe_plugin.FrameView,
+) fails { pe_plugin.PluginError } {
+    let cur = std.mem.replace(mut slot, Option<R>.None)
+    match cur {
+        .Some(inst_in) => {
+            let inst = move inst_in
+            let res = try pe_plugin.RenderPlugin.prepare(plugin, mut inst, mut device, sim, fv)
+            slot = .Some(move inst)
+            if res is .Err(e) { fail e }
+        }
+        .None => {
+            let inst = pe_plugin.RenderPlugin.create(plugin, mut device)?
+            let res = try pe_plugin.RenderPlugin.prepare(plugin, mut inst, mut device, sim, fv)
+            slot = .Some(move inst)
+            if res is .Err(e) { fail e }
+        }
+    }
+}
+
+priv fn enc_slot_if<S, R: std.Storable, P: pe_plugin.RenderPlugin<S, R>>(
+    plugin: P,
+    mut slot: Option<R>,
+    stage: pe_plugin.RenderStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    ctx: pe_plugin.RenderPassCtx,
+    mut journal: pe_render.PassJournal,
+) fails { pe_plugin.PluginError } {
+    let stages = pe_plugin.RenderPlugin.stages(plugin)
+    let has = for i in 0u64..stages.len() {
+        if stages[i] == stage { break true }
+    } else {
+        false
+    }
+    if !has { return }
+    let cur = std.mem.replace(mut slot, Option<R>.None)
+    if cur is .Some(inst_in) {
+        let inst = move inst_in
+        let res = try pe_plugin.RenderPlugin.encode(plugin, mut inst, stage, mut enc, ctx)
+        slot = .Some(move inst)
+        match res {
+            .Ok(_) => { journal.record_plugin(pe_plugin.RenderPlugin.id(plugin).as_str(), stage) }
+            .Err(e) => { fail e }
+        }
+    }
+}
+
+priv fn encode_all_9_for_stage(
+    mut host: StockRenderHost,
+    stage: pe_plugin.RenderStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    ctx: pe_plugin.RenderPassCtx,
+    mut journal: pe_render.PassJournal,
+) fails { pe_plugin.PluginError } {
+    enc_slot_if(pe_ocean.OceanRenderPlugin {}, mut host.ocean_inst, stage, mut enc, ctx, mut journal)?
+    enc_slot_if(pe_atmosphere.AtmosphereRenderPlugin {}, mut host.atmo_inst, stage, mut enc, ctx, mut journal)?
+    enc_slot_if(pe_vfx.VfxRenderPlugin {}, mut host.vfx_inst, stage, mut enc, ctx, mut journal)?
+    enc_slot_if(pe_cloth.ClothRenderPlugin {}, mut host.cloth_inst, stage, mut enc, ctx, mut journal)?
+    enc_slot_if(pe_fluids.FluidsRenderPlugin {}, mut host.fluids_inst, stage, mut enc, ctx, mut journal)?
+    enc_slot_if(pe_vegetation.VegetationRenderPlugin {}, mut host.veg_inst, stage, mut enc, ctx, mut journal)?
+    enc_slot_if(pe_destruction.DestructionRenderPlugin {}, mut host.dest_inst, stage, mut enc, ctx, mut journal)?
+    enc_slot_if(pe_crowds.CrowdsRenderPlugin {}, mut host.crowds_inst, stage, mut enc, ctx, mut journal)?
+    enc_slot_if(pe_ui.UiRenderPlugin {}, mut host.ui_inst, stage, mut enc, ctx, mut journal)?
+}
+
+/// Executes ONE unified 9-stage `FrameGraph` frame dispatching ALL 9 GPU-bearing runtime
+/// `RenderPlugin`s (`pe-ocean`, `pe-atmosphere`, `pe-vfx`, `pe-cloth`, `pe-fluids`,
+/// `pe-vegetation`, `pe-destruction`, `pe-crowds`, `pe-ui`) onto `pe-gpu-abi`!
+pub fn StockRenderHost.execute_frame(
+    mut host: StockRenderHost,
+    mut fg: pe_render.FrameGraph,
+    mut device: pe_gpu_abi.GpuDevice,
+    mut camera: pe_render.CameraState,
+    sim: StockSimWorld,
+    time_seconds: f32,
+    dt: f32,
+    tick: u32,
+    camera_cut: bool,
+) -> pe_gpu_abi.FrameHeader fails { pe_plugin.PluginError } {
+    device.begin_frame()
+    fg.journal.clear()
+    let w = fg.config.width
+    let h = fg.config.height
+    let next_frame = fg.frames_executed + 1u32
+
+    if fg.targets is .None {
+        if !fg.config.headless_readback {
+            device.configure_surface(w, h, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        }
+        let tgts = pe_render.RenderGraphTargets.create(mut device, w, h, fg.config.headless_readback) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        fg.targets = .Some(move tgts)
+    }
+    if fg.pipelines is .None {
+        let pipes = pe_render.OpaquePipelines.create(mut device) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        fg.pipelines = .Some(move pipes)
+    }
+
+    let fv = camera.build_frame_view(w, h, time_seconds, dt, tick, next_frame, camera_cut)
+    let (frame_u, _lu, _tu) = pe_render.build_gpu_frame_blocks(camera, fv, w, h)
+    let u_bytes = std.pod.to_bytes<pe_render.FrameUniforms>(frame_u)
+
+    let taken_pipes = std.mem.replace(mut fg.pipelines, Option<pe_render.OpaquePipelines>.None)
+    let .Some(pipes) = taken_pipes else { fail pe_plugin.PluginError.ValidationFailed { reason: "opaque pipelines missing" } }
+    let taken_tgts = std.mem.replace(mut fg.targets, Option<pe_render.RenderGraphTargets>.None)
+    let .Some(tgts) = taken_tgts else {
+        fg.pipelines = .Some(move pipes)
+        fail pe_plugin.PluginError.ValidationFailed { reason: "render targets missing" }
+    }
+
+    let q = device.queue()
+    let w_res = try q.write_buffer(mut device, pipes.frame_buf, 0u32, u_bytes.view_of())
+    if w_res is .Err(e) {
+        fg.pipelines = .Some(move pipes)
+        fg.targets = .Some(move tgts)
+        fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    // Prepare all 9 GPU-bearing runtime RenderPlugins
+    let prep_res = try {
+        prep_slot(pe_ocean.OceanRenderPlugin {}, mut host.ocean_inst, mut device, sim.ocean, fv)?
+        prep_slot(pe_atmosphere.AtmosphereRenderPlugin {}, mut host.atmo_inst, mut device, sim.atmosphere, fv)?
+        prep_slot(pe_vfx.VfxRenderPlugin {}, mut host.vfx_inst, mut device, sim.vfx, fv)?
+        prep_slot(pe_cloth.ClothRenderPlugin {}, mut host.cloth_inst, mut device, sim.cloth, fv)?
+        prep_slot(pe_fluids.FluidsRenderPlugin {}, mut host.fluids_inst, mut device, sim.fluids, fv)?
+        prep_slot(pe_vegetation.VegetationRenderPlugin {}, mut host.veg_inst, mut device, sim.vegetation, fv)?
+        prep_slot(pe_destruction.DestructionRenderPlugin {}, mut host.dest_inst, mut device, sim.destruction, fv)?
+        prep_slot(pe_crowds.CrowdsRenderPlugin {}, mut host.crowds_inst, mut device, sim.crowds, fv)?
+        prep_slot(pe_ui.UiRenderPlugin {}, mut host.ui_inst, mut device, sim.ui, fv)?
+    }
+    if prep_res is .Err(e) {
+        fg.pipelines = .Some(move pipes)
+        fg.targets = .Some(move tgts)
+        fail e
+    }
+
+    fg.draws.sort_front_to_back()
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let present_view_id: u32 = match tgts.present_view { .Some(pv) => pv.id, .None => 0u32 }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: tgts.hdr_view.id
+        depth_view_id: tgts.depth_view.id
+        width: w
+        height: h
+        origin: fv.origin
+    }
+    let ov_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: present_view_id
+        depth_view_id: tgts.depth_view.id
+        width: w
+        height: h
+        origin: fv.origin
+    }
+
+    let enc_res = try {
+        // 0. PreCompute + VertexDeform
+        fg.journal.record_stage(pe_render.GraphStage.PreCompute.name())
+        encode_all_9_for_stage(mut host, .PreCompute, mut enc, pass_ctx, mut fg.journal)?
+        encode_all_9_for_stage(mut host, .VertexDeform, mut enc, pass_ctx, mut fg.journal)?
+
+        // 1. Shadow + PreShadow
+        if fg.config.enable_shadow_pass { fg.journal.record_stage(pe_render.GraphStage.Shadow.name()) }
+        encode_all_9_for_stage(mut host, .PreShadow, mut enc, pass_ctx, mut fg.journal)?
+
+        // 2. Reverse-Z Depth Prepass
+        pe_render.encode_depth_prepass(pipes, fg.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, w, h)
+        fg.journal.record_stage(pe_render.GraphStage.Prepass.name())
+
+        // 3. Forward Opaque PBR + Opaque Plugins
+        pe_render.encode_opaque_pass(pipes, fg.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, w, h)
+        fg.journal.record_stage(pe_render.GraphStage.Opaque.name())
+        encode_all_9_for_stage(mut host, .Opaque, mut enc, pass_ctx, mut fg.journal)?
+
+        // 4. Water + SkyAndAtmosphere
+        fg.journal.record_stage(pe_render.GraphStage.Water.name())
+        encode_all_9_for_stage(mut host, .SkyAndAtmosphere, mut enc, pass_ctx, mut fg.journal)?
+        encode_all_9_for_stage(mut host, .Water, mut enc, pass_ctx, mut fg.journal)?
+
+        // 5. Transparent + Translucent
+        if fg.config.enable_transparent_pass { fg.journal.record_stage(pe_render.GraphStage.Transparent.name()) }
+        encode_all_9_for_stage(mut host, .Translucent, mut enc, pass_ctx, mut fg.journal)?
+
+        // 6. PostProcess + PostLinear
+        encode_all_9_for_stage(mut host, .PostLinear, mut enc, pass_ctx, mut fg.journal)?
+        pe_render.encode_post_present_pass(pipes, mut enc, present_view_id, w, h)
+        fg.journal.record_stage(pe_render.GraphStage.PostProcess.name())
+
+        // 7. Overlay
+        encode_all_9_for_stage(mut host, .Overlay, mut enc, ov_ctx, mut fg.journal)?
+        fg.journal.record_stage(pe_render.GraphStage.Overlay.name())
+
+        // 8. Ui
+        if fg.config.enable_ui_pass { fg.journal.record_stage(pe_render.GraphStage.Ui.name()) }
+
+        // Optional headless 256B-aligned readback copy
+        if fg.config.headless_readback {
+            if tgts.present_tex is .Some(pt) && tgts.readback_buf is .Some(rb) && tgts.readback_plan is .Some(plan) {
+                enc.copy_texture_to_buffer(pt, 0u32, rb, 0u32, plan.layout) catch {
+                    e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+                }
+                enc.request_readback(next_frame, rb, 0u32, plan.stripe_bytes.to_u32())
+            }
+        }
+    }
+
+    fg.pipelines = .Some(move pipes)
+    fg.targets = .Some(move tgts)
+    if enc_res is .Err(e) { fail e }
+
+    let fence = q.submit(mut device, enc) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let _ = device.complete_fence(fence)
+    fg.frames_executed = next_frame
+    device.finish_frame()
+}
+
+pub fn digest_cmd_stream_words(words: [u32]) -> str {
+    let bytes = Vec.with_capacity<u8>(words.len() * 4u64)
+    for i in 0u64..words.len() {
+        let w = words[i]
+        bytes.push((w & 255u32).to_u8())
+        bytes.push(((w >> 8u32) & 255u32).to_u8())
+        bytes.push(((w >> 16u32) & 255u32).to_u8())
+        bytes.push(((w >> 24u32) & 255u32).to_u8())
+    }
+    pe_codec.digest(bytes.view_of())
+}
+
+/// Shipping-player Wave 3A 9-stage GPU frame slice (strictly EXCLUDES authoring-only `PathTracerPipelines`
+/// so ZERO path-tracer WGSL kernels ever ship inside `target/native/psychoengine-player`, matching
+/// `targets/player-web/src/stock_runtime.blood` bit-for-bit!).
+pub fn run_wave3_full_pipeline_slice(
+    width: u32,
+    height: u32,
+    ui_quads: [interface.UiDraw],
+    tick: u32,
+) -> Result<pe_render.FullFrameDigest, str> {
+    let tier = pe_render.QualityTier.Standard
+    let budgets = pe_render.resolve_render_budgets(tier, pe_render.BudgetOverrides.none(), 8192u32)
+    let compact = tier.is_compact()
+    let dev = pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+    let cam = pe_render.CameraState.default(width, height)
+    let graph = pe_render.FrameGraph.new(pe_render.FrameGraphConfig {
+        width, height, headless_readback: true
+        enable_shadow_pass: true, enable_transparent_pass: true, enable_ui_pass: true
+    })
+    let clusters = pe_render.LightClusters.new()
+    let probe_field = pe_render.ProbeField.new(compact)
+    let skin_palette = pe_render.SkinPalette.new(64u64)
+    let particle_state = pe_render.ParticleSystemState.new(pe_render.ParticleLook.default())
+    let debug_list = pe_render.DebugDrawList.new(512u64)
+    let shadow_caches: [pe_render.CascadeCache; 5] = [
+        pe_render.CascadeCache.new(), pe_render.CascadeCache.new(), pe_render.CascadeCache.new(),
+        pe_render.CascadeCache.new(), pe_render.CascadeCache.new(),
+    ]
+    let shadow_policy = pe_render.ShadowPolicy {}
+    let grading = pe_render.DisplayGrading.default()
+    let optics = pe_render.OpticsParams.default()
+    let exposure = pe_render.AutoExposureParams.default()
+    let occlusion = pe_render.OcclusionParams.for_tier(tier)
+
+    debug_list.add_box(pe_math.Vec3.zero(), pe_math.Vec3.one(), pe_math.Quat.identity(), 2.0f32, pe_math.Vec4.one(), false)
+    particle_state.particles.push(pe_render.ParticleGpu.new(pe_math.Vec3.unit_y(), pe_math.Vec3.unit_y(), 0.25f32, pe_math.Vec4.one(), 0u32))
+
+    let cands: [pe_render.CullCandidate; 3] = [
+        pe_render.CullCandidate { instance_id: 1u32, mesh_id: 1u32, material_id: 1u32, index_count: 36u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), radius: 1.5f32, fine_threshold_px: 20.0f32, casts_shadow: true },
+        pe_render.CullCandidate { instance_id: 2u32, mesh_id: 1u32, material_id: 1u32, index_count: 36u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(2.0f32, 1.0f32, -2.0f32), radius: 1.5f32, fine_threshold_px: 20.0f32, casts_shadow: true },
+        pe_render.CullCandidate { instance_id: 3u32, mesh_id: 2u32, material_id: 2u32, index_count: 24u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(0.0f32, 1.0f32, 80.0f32), radius: 1.0f32, fine_threshold_px: 20.0f32, casts_shadow: false },
+    ]
+    let lights: [pe_render.FroxelLight; 2] = [
+        pe_render.FroxelLight { x: 0.0f32, y: 2.0f32, z: 0.0f32, radius: 12.0f32, power: 600.0f32 },
+        pe_render.FroxelLight { x: -4.0f32, y: 3.0f32, z: -3.0f32, radius: 10.0f32, power: 400.0f32 },
+    ]
+
+    dev.begin_frame()
+    graph.journal.clear()
+    let next_frame = 1u32
+    dev.configure_surface(width, height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+    let tgts = match try pe_render.RenderGraphTargets.create(mut dev, width, height, true) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("RenderGraphTargets.create failed")
+    }
+    let pipes = match try pe_render.OpaquePipelines.create(mut dev) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("OpaquePipelines.create failed")
+    }
+    let vis = match try pe_render.VisBufferPipelines.create(mut dev, pipes.frame_buf, width, height, 64u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("VisBufferPipelines.create failed")
+    }
+    let refinement = match try pe_render.RefinementPipelines.create(mut dev, pipes.frame_buf) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("RefinementPipelines.create failed")
+    }
+    let scene_order = match try pe_render.SceneOrderStages.create(mut dev, pipes.frame_buf) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("SceneOrderStages.create failed")
+    }
+    let skin = match try pe_render.SkinPass.create(mut dev, pipes.frame_buf, 64u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("SkinPass.create failed")
+    }
+    let shadows = match try pe_render.ShadowPipelines.create(mut dev, pipes.frame_pipe_layout.id, 512u32, 1024u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("ShadowPipelines.create failed")
+    }
+    let probes = match try pe_render.ProbePipelines.create(mut dev, pipes.frame_buf, probe_field.total_probes) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("ProbePipelines.create failed")
+    }
+    let glossy = match try pe_render.GlossyPipelines.create(mut dev, pipes.frame_buf, width, height, .Apart) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("GlossyPipelines.create failed")
+    }
+    let medium = match try pe_render.VolumetricMediumGrid.create(mut dev, pipes.frame_buf, tier) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("VolumetricMediumGrid.create failed")
+    }
+    let particles = match try pe_render.ParticlePipelines.create(mut dev, pipes.frame_buf, 256u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("ParticlePipelines.create failed")
+    }
+    let post = match try pe_render.PostProcessPipelines.create(mut dev, pipes.frame_buf) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("PostProcessPipelines.create failed")
+    }
+    let debug = match try pe_render.DebugDrawPipelines.create(mut dev, 256u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("DebugDrawPipelines.create failed")
+    }
+    let ui_pipes = match try pe_ui.UiOverlayPipelines.create(mut dev, 256u32, 256u32, 1u32, 256u64) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("UiOverlayPipelines.create failed")
+    }
+
+    let dt: f32 = 1.0f32 / 60.0f32
+    let time_seconds = tick.to_f32() * dt
+    let jit = pe_render.halton_jitter_ndc(next_frame, width, height, 1.0f32)
+    cam.jitter_x = jit.x
+    cam.jitter_y = jit.y
+    let fv = cam.build_frame_view(width, height, time_seconds, dt, tick, next_frame, true)
+    let (head_u, light_u, tail_u) = pe_render.build_gpu_frame_blocks(cam, fv, width, height)
+    let focus = cam.target_vec3()
+    let eye = cam.eye_vec3()
+    let focal_px = height.to_f32() / (2.0f32 * std.f32.tan(cam.fov_y_rad * 0.5f32))
+
+    let frustum = pe_render.FrustumPlanes.from_clip(fv.clip)
+    let cull_res = pe_render.cull_and_batch_instances_parallel(cands, frustum, .None, eye, focal_px, compact)
+    let cull_b3 = pe_render.digest_cull_result(cull_res)
+
+    graph.draws.clear()
+    for bi in 0u64..cull_res.batches.len() {
+        let b = cull_res.batches[bi]
+        graph.draws.push(pe_render.OpaqueDrawItem {
+            mesh_id: b.mesh_id, material_id: b.material_id
+            vertex_buf_id: 0u32, index_buf_id: 0u32
+            index_count: b.index_count, instance_count: b.instance_count
+            first_index: b.first_index, base_vertex: b.base_vertex
+            distance_sq: b.min_distance_sq
+        })
+    }
+    graph.draws.sort_front_to_back()
+
+    let cl_layout = pe_render.ClusterLayout.new(compact, true)
+    let y_slices = if compact { 1u64 } else { pe_render.CLUSTER_Y_SLICES }
+    clusters.build(cl_layout, focus, y_slices, lights)
+    let cluster_b3 = clusters.digest_blake3()
+
+    let cascades = pe_render.build_sun_cascade_set(eye, focus, fv.sun_dir, 30.0f32, budgets.sun_shadow, budgets.sun_shadow, 0.02f32)
+    head_u.sun_near = pe_render.Mat4Gpu.from_mat4(cascades.sun_near)
+    head_u.sun_far = pe_render.Mat4Gpu.from_mat4(cascades.sun_far)
+    let shadow_actions: [pe_render.CascadeAction; 5] = [.Full, .Full, .Full, .Skip, .Full]
+    for ci in 0u64..5u64 {
+        let sk = pe_render.StaticKey.new(cascades.frustums[ci].clip, fv.sun_dir, 1u64, 100u64 + ci, cull_res.visible_count)
+        let dk = pe_render.DynamicKey { hash: tick.to_u64(), count: 1u32 }
+        shadow_actions[ci] = shadow_caches[ci].decide(sk, dk, true, true, false)
+    }
+    shadow_policy.record(shadow_actions)
+
+    let scheduled_probes = probe_field.step(focus, next_frame)
+    probe_field.write_frame_uniforms(focus, mut head_u, mut tail_u)
+
+    let empty_air: [pe_render.AirCell; 0] = []
+    let (med_reach, med_on) = medium.setup(eye, empty_air, 0.002f32, 0.001f32, fv.sun_strength, lights.len().to_u32(), compact)
+    head_u.air_counts = pe_render.u32x4(0u32, lights.len().to_u32(), med_reach, if med_on { 1u32 } else { 0u32 })
+
+    let shading_mask = pe_render.default_shading_mask(tier, .Tsr)
+    let full_frame_bytes = pe_render.pack_full_global_frame_bytes(
+        head_u, light_u, tail_u, cascades, clusters, shading_mask,
+        grading.pack_display_5(),
+        optics.optics_vec4(),
+        exposure.to_vec4(),
+        optics.motion_vec4(),
+        occlusion.to_vec4(),
+        pe_render.u32x4_zero(),
+    )
+    let frame_u_b3 = pe_codec.digest(full_frame_bytes.view_of())
+
+    let q = dev.queue()
+    let u_bytes = std.pod.to_bytes<pe_render.FrameUniforms>(head_u)
+    if (try q.write_buffer(mut dev, pipes.frame_buf, 0u32, u_bytes.view_of())).is_err() {
+        return .Err("write_buffer frame uniforms failed")
+    }
+    if !skin_palette.joints.is_empty() {
+        let _ = try skin_palette.upload(mut dev, skin.joint_buf)
+    }
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let present_view_id: u32 = match tgts.present_view { .Some(pv) => pv.id, .None => 0u32 }
+
+    pe_render.encode_refinement_cut(refinement, mut enc, 64u32, 4u32)
+    pe_render.encode_scene_order_compaction(scene_order, mut enc, 32u32)
+    pe_render.encode_visbuffer_compute(vis, mut enc, 8u32)
+    pe_render.encode_probe_update(probes, mut enc, scheduled_probes)
+    pe_render.encode_volumetric_medium(medium, mut enc)
+    graph.journal.record_stage(pe_render.GraphStage.PreCompute.name())
+
+    let _ = pe_render.encode_sun_shadow_passes(shadows, pipes, graph.draws, shadow_actions, mut enc)
+    graph.journal.record_stage(pe_render.GraphStage.Shadow.name())
+
+    pe_render.encode_depth_prepass(pipes, graph.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Prepass.name())
+
+    pe_render.encode_opaque_pass(pipes, graph.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, width, height)
+    pe_render.encode_visbuffer_resolve(vis, mut enc, tgts.hdr_view.id, tgts.depth_view.id)
+    pe_render.encode_glossy_reflections(glossy, mut enc, tgts.hdr_view.id, width, height)
+    pe_render.encode_skin_diffusion_pass(skin, mut enc, tgts.hdr_view.id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Opaque.name())
+
+    graph.journal.record_stage(pe_render.GraphStage.Water.name())
+
+    let p_count = particle_state.particles.len().to_u32()
+    pe_render.encode_particles(particles, mut enc, if p_count > 0u32 { p_count } else { 16u32 }, tgts.hdr_view.id, tgts.depth_view.id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Transparent.name())
+
+    pe_render.encode_post_compute_passes(post, mut enc, width, height, tier.lens_effects())
+    pe_render.encode_post_present_pass(pipes, mut enc, present_view_id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.PostProcess.name())
+
+    let dbg_n = debug_list.marks.len().to_u32()
+    pe_render.encode_debug_draw(debug, mut enc, dbg_n, present_view_id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Overlay.name())
+
+    let ui_view = pe_ui.UiOverlayView.screen_default(width, height, tgts.depth_view.id)
+    let empty_panels: [interface.UiDraw; 0] = []
+    if (try pe_ui.encode_ui_overlay(ui_pipes, mut dev, mut enc, present_view_id, ui_view, ui_quads, empty_panels, false, false)).is_err() {
+        return .Err("encode_ui_overlay failed")
+    }
+    graph.journal.record_stage(pe_render.GraphStage.Ui.name())
+
+    if tgts.present_tex is .Some(pt) && tgts.readback_buf is .Some(rb) && tgts.readback_plan is .Some(plan) {
+        let _ = try enc.copy_texture_to_buffer(pt, 0u32, rb, 0u32, plan.layout)
+        enc.request_readback(next_frame, rb, 0u32, plan.stripe_bytes.to_u32())
+    }
+
+    let fence = match try q.submit(mut dev, enc) {
+        .Ok(f) => f
+        .Err(_) => return .Err("queue submit failed")
+    }
+    let _ = dev.complete_fence(fence)
+    graph.frames_executed = next_frame
+    let hdr = dev.finish_frame()
+    let cmd_b3 = digest_cmd_stream_words(dev.stream.cmds.view_of())
+
+    .Ok(pe_render.FullFrameDigest {
+        frame: next_frame
+        cmd_count: hdr.cmd_count
+        draw_calls: hdr.draw_calls
+        compute_dispatches: hdr.compute_dispatches
+        readback_count: hdr.readback_count
+        frame_uniform_blake3: frame_u_b3
+        cluster_blake3: cluster_b3
+        cull_blake3: cull_b3
+        cmd_stream_blake3: cmd_b3
+        readback_blake3: ""
+        stages_json: graph.describe_json()
+    })
+}
+
+/// Encodes a real hardware-executable multi-pass `pe_gpu_abi` command stream (compute shader
+/// dispatch + offscreen RGBA8 render pass + 256B row-aligned `MapRead`) suitable for direct
+/// submission via `NativeGpuBackend.dispatch_frame` -> `WgpuRaw.execute_stream`.
+pub fn build_gpu_verified_frame(
+    width: u32,
+    height: u32,
+    tick: u32,
+    readback_req_id: u32,
+) -> Result<(pe_gpu_abi.FrameHeader, pe_gpu_abi.GpuDevice, gpu.RowLayout), str> {
+    let dev = pe_gpu_abi.GpuDevice.new(width, height, tick.to_u64() + 1u64)
+    dev.begin_frame()
+    let .Some(row_layout) = gpu.RowLayout.new(width, height, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        return .Err("invalid dimensions for build_gpu_verified_frame")
+    }
+    let aligned_total = row_layout.total_bytes()
+    let cs_wgsl = "struct Params { tick: u32, width: u32, height: u32, pad: u32 };\n@group(0) @binding(0) var<uniform> p: Params;\n@group(0) @binding(1) var<storage, read_write> acc: array<vec4<f32>>;\n@compute @workgroup_size(64) fn cs_step(@builtin(global_invocation_id) gid: vec3<u32>) {\n  let i = gid.x;\n  if (i >= 64u) { return; }\n  let t = f32(p.tick) * 0.15 + f32(i) * 0.05;\n  acc[i] = vec4<f32>(0.5 + 0.45 * sin(t), 0.5 + 0.45 * cos(t * 0.7), 0.25 + 0.5 * sin(t * 1.3), 1.0);\n}\n"
+    let rs_wgsl = "struct Params { tick: u32, width: u32, height: u32, pad: u32 };\n@group(0) @binding(0) var<uniform> p: Params;\n@group(0) @binding(1) var<storage, read> acc: array<vec4<f32>>;\nstruct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n@vertex fn vs_main(@builtin(vertex_index) vi: u32) -> VOut {\n  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n  let q = pts[vi];\n  var o: VOut;\n  o.pos = vec4<f32>(q, 0.0, 1.0);\n  o.uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);\n  return o;\n}\n@fragment fn fs_main(i: VOut) -> @location(0) vec4<f32> {\n  let base_i = min(u32(clamp(i.uv.x, 0.0, 0.999) * 64.0), 63u);\n  let idx = (base_i + (p.tick % 64u)) % 64u;\n  let c = acc[idx];\n  let v = clamp(i.uv.y, 0.0, 1.0);\n  return vec4<f32>(mix(c.r, 0.15 + 0.75 * v, 0.35), mix(c.g, 0.20 + 0.65 * i.uv.x, 0.35), mix(c.b, 0.85 - 0.5 * v, 0.35), 1.0);\n}\n"
+
+    let hdr_res = try {
+        let u_buf = dev.create_buffer("verified_params", gpu.BufferDesc {
+            size: 16u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        })?
+        let s_buf = dev.create_buffer("verified_acc", gpu.BufferDesc {
+            size: 1024u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        })?
+        let tex = dev.create_texture(gpu.TextureDesc {
+            width, height, format: .Rgba8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        }, 1u32)?
+        let tv = dev.create_texture_view(tex, 0u32, 1u32, 0u32)?
+        let rb = dev.create_buffer("verified_rb", gpu.BufferDesc {
+            size: aligned_total
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        })?
+        let cs_mod = dev.create_shader_module("verified_cs", cs_wgsl)?
+        let rs_mod = dev.create_shader_module("verified_rs", rs_wgsl)?
+        let cs_pipe = dev.create_compute_pipeline(0u32, cs_mod, "cs_step", false)?
+        let rs_pipe = dev.create_render_pipeline(0u32, rs_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+            color_format: .Rgba8Unorm, depth_format: .None, vertex_stride: 0u32, cull: .None
+            depth_write: false, depth_compare: .Always, alpha_blend: false, samples: 1u32
+        }, false)?
+        let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: u_buf.id, offset: 0u32, size: 16u32 },
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: s_buf.id, offset: 0u32, size: 1024u32 },
+        ]
+        let cs_bg = dev.create_bind_group(cs_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+        let rs_bg = dev.create_bind_group(rs_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries)?
+
+        let pbytes = Vec.with_capacity<u8>(16u64)
+        push_u32_bytes(mut pbytes, tick)
+        push_u32_bytes(mut pbytes, width)
+        push_u32_bytes(mut pbytes, height)
+        push_u32_bytes(mut pbytes, 0u32)
+        let q = dev.queue()
+        q.write_buffer(mut dev, u_buf, 0u32, pbytes.view_of())?
+
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let no_dyn: [u32; 0] = []
+        enc.begin_compute_pass("verified_cs_pass")
+        enc.set_compute_pipeline(cs_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, cs_bg, no_dyn)
+        enc.dispatch_workgroups(1u32, 1u32, 1u32)
+        enc.end_compute_pass()
+
+        enc.begin_render_pass("verified_rs_pass", pe_gpu_abi.RenderPassDesc {
+            color_view: tv.id, color_load: .Clear
+            clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+            depth_view: 0u32, depth_load: .Clear, depth_clear: 0.0f32
+        })
+        enc.set_render_pipeline(rs_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, rs_bg, no_dyn)
+        enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+        enc.draw(3u32, 1u32, 0u32, 0u32)
+        enc.end_render_pass()
+
+        enc.copy_texture_to_buffer(tex, 0u32, rb, 0u32, row_layout)?
+        enc.request_readback(readback_req_id, rb, 0u32, aligned_total.to_u32())
+        let fence = q.submit(mut dev, enc)?
+        let _ = dev.complete_fence(fence)
+        dev.finish_frame()
+    }
+    match hdr_res {
+        .Ok(hdr) => .Ok((hdr, move dev, row_layout))
+        .Err(_) => .Err("failed encoding build_gpu_verified_frame")
+    }
+}

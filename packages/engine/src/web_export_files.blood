@@ -1,0 +1,439 @@
+/// Requests and reports of a web export, and how its files are written.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Disk-Backed Full Web Export, Incremental Reuse, Copy, DebugDraw & Verify (`pack.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct WebExportRequest {
+    pub project_dir: str
+    pub output_dir: str
+    pub engine_home: Option<str>
+    pub options: ExportOptions
+    pub previous_dir: Option<str>
+    pub reuse_mode: ReuseMode
+    pub debug_draw: bool
+    pub zip_output: Option<str>
+    pub include_frontend: bool
+    /// Plays the finished export once, so that its page can read ahead what the first picture needs
+    pub read_ahead: bool = false
+}
+
+pub fn WebExportRequest.defaults(project_dir: str, output_dir: str) -> WebExportRequest {
+    WebExportRequest {
+        project_dir: project_dir.clone()
+        output_dir: output_dir.clone()
+        engine_home: .None
+        options: ExportOptions.default()
+        previous_dir: .None
+        reuse_mode: .DevImmutable
+        debug_draw: false
+        zip_output: .None
+        include_frontend: true
+    }
+}
+
+pub struct WebExportReport {
+    pub build_id: str
+    pub project_id: str
+    pub output_dir: str
+    pub manifest_sha256: str
+    pub file_count: u64
+    pub initial_gzip_bytes: u64
+    pub deferred_gzip_bytes: u64
+    pub initial_transfer_bytes: u64
+    pub initial_direct_bytes: u64
+    pub compressed_only_files: u64
+    pub cooked_models: u64
+    pub cooked_materials: u64
+    pub cooked_audio: u64
+    pub cooked_scripts: u64
+    pub has_interface: bool
+    pub has_player_wasm: bool
+    pub has_game_wasm: bool = false
+    pub reuse_summary_json: str
+    pub cache_continuity_json: Option<str>
+    pub warnings: Vec<str>
+    pub zip_path: Option<str>
+    pub zip_bytes: u64
+    pub zip_sha256: Option<str>
+}
+
+/// Serializes a list of build/export warnings as a JSON array: entries that are already
+/// formatted JSON warning objects (`{...}`, e.g., `models_not_clustered`, `browser_material_layers`)
+/// are emitted verbatim as JSON objects, while plain text warnings are JSON-quoted strings.
+pub fn format_warnings_json_array(items: [str]) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_byte(91u8)
+    for i in 0u64..items.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let trimmed = items[i].trim()
+        if trimmed.starts_with("{") && trimmed.ends_with("}") {
+            jb.push_raw(trimmed)
+        } else {
+            jb.push_str(items[i])
+        }
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+pub fn WebExportReport.warnings_json(r: WebExportReport) -> str {
+    format_warnings_json_array(r.warnings.view_of())
+}
+
+pub fn WebExportReport.to_json(r: WebExportReport) -> str {
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"build\":"); jb.push_str(r.build_id)
+    jb.push_raw(",\"project\":"); jb.push_str(r.project_id)
+    jb.push_raw(",\"path\":"); jb.push_str(r.output_dir)
+    jb.push_raw(",\"manifestSha256\":"); jb.push_str(r.manifest_sha256)
+    jb.push_raw(",\"entry\":\"index.html\",\"files\":"); jb.push_u64(r.file_count)
+    jb.push_raw(",\"initialGzipBytes\":"); jb.push_u64(r.initial_gzip_bytes)
+    jb.push_raw(",\"deferredGzipBytes\":"); jb.push_u64(r.deferred_gzip_bytes)
+    jb.push_raw(",\"initialTransferBytes\":"); jb.push_u64(r.initial_transfer_bytes)
+    jb.push_raw(",\"initialDirectBytes\":"); jb.push_u64(r.initial_direct_bytes)
+    jb.push_raw(",\"standardTarget\":"); jb.push_bool(r.initial_transfer_bytes <= 8000000u64)
+    jb.push_raw(",\"compactTarget\":"); jb.push_bool(r.initial_transfer_bytes <= 6000000u64)
+    jb.push_raw(",\"compressedOnlyFiles\":"); jb.push_u64(r.compressed_only_files)
+    jb.push_raw(",\"cooked\":{\"models\":"); jb.push_u64(r.cooked_models)
+    jb.push_raw(",\"materials\":"); jb.push_u64(r.cooked_materials)
+    jb.push_raw(",\"audio\":"); jb.push_u64(r.cooked_audio)
+    jb.push_raw(",\"scripts\":"); jb.push_u64(r.cooked_scripts)
+    jb.push_raw(",\"interface\":"); jb.push_bool(r.has_interface)
+    jb.push_raw(",\"playerWasm\":"); jb.push_bool(r.has_player_wasm)
+    if r.has_game_wasm { jb.push_raw(",\"gameWasm\":true") }
+    jb.push_raw("},\"reuse\":"); jb.push_raw(r.reuse_summary_json)
+    if r.cache_continuity_json is .Some(cc) {
+        jb.push_raw(",\"browserCache\":"); jb.push_raw(cc)
+    }
+    if !r.warnings.is_empty() {
+        jb.push_raw(",\"warnings\":"); jb.push_raw(r.warnings_json())
+    }
+    if r.zip_path is .Some(zp) {
+        jb.push_raw(",\"zip\":"); jb.push_str(zp)
+        jb.push_raw(",\"zipBytes\":"); jb.push_u64(r.zip_bytes)
+        if r.zip_sha256 is .Some(zs) {
+            jb.push_raw(",\"zipSha256\":"); jb.push_str(zs)
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub struct WebVerifyReport {
+    pub build_id: str
+    pub verified: u64
+    pub manifest_sha256: str
+    pub hosted: bool
+    pub verified_files: u64
+    pub largest_file_bytes: u64
+    pub omitted_gzip: u64
+    pub compressed_only_files: u64
+    pub max_file_bytes: Option<u64>
+}
+
+pub fn WebVerifyReport.to_json(r: WebVerifyReport) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"build\":"); jb.push_str(r.build_id)
+    jb.push_raw(",\"verified\":"); jb.push_u64(r.verified)
+    jb.push_raw(",\"manifestSha256\":"); jb.push_str(r.manifest_sha256)
+    if r.hosted {
+        jb.push_raw(",\"hosted\":{\"verifiedFiles\":"); jb.push_u64(r.verified_files)
+        jb.push_raw(",\"largestFileBytes\":"); jb.push_u64(r.largest_file_bytes)
+        jb.push_raw(",\"omittedGzip\":"); jb.push_u64(r.omitted_gzip)
+        jb.push_raw(",\"compressedOnlyFiles\":"); jb.push_u64(r.compressed_only_files)
+        jb.push_raw(",\"maxFileBytes\":")
+        match r.max_file_bytes {
+            .Some(lim) => jb.push_u64(lim)
+            .None => jb.push_raw("null")
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn export_disk_path(root: str, rel: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let full = resolve_project_path(root, rel)?
+    if rsplit_once_byte(full, 47u8) is .Some((parent, _)) {
+        std.sys.Fs.make_dir_all(parent) catch {
+            _ => return .Err(EngineFault.new("io_error", "failed to create directory '${parent}'"))
+        }
+    }
+    .Ok(full)
+}
+
+fn write_export_file_disk(root: str, rel: str, data: [u8]) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let full = export_disk_path(root, rel)?
+    std.sys.Fs.write_durable(full, data, .Stable) catch {
+        _ => return .Err(EngineFault.new("io_error", "failed to write '${full}'"))
+    }
+    .Ok(())
+}
+
+// The manifest seals a batch of payloads. On macOS a full drive flush per tile
+// can take minutes. Order each staged file before publishing its name, then let
+// the stable manifest write flush the drive. A failed write leaves the old file
+// untouched, including when exporting over an earlier version.
+priv fn stage_pack_member(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 420u32)?
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move file)
+    errdefer { let _ = try std.sys.Fs.remove_os(tmp) }
+    let mode: std.os.SyncMode = if std.os.target() is .MacOs { .Ordered } else { .Stable }
+    let err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, mode)?
+        .None
+    } catch { e => .Some(e) }
+    if err is .Some(e) {
+        std.sys.close_quiet(move fd)
+        fail e
+    }
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.rename_os(tmp, std.path.OsPath.from_str(path))?
+}
+
+priv fn write_pack_member_disk(root: str, rel: str, data: [u8]) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let full = export_disk_path(root, rel)?
+    stage_pack_member(full, data) catch {
+        _ => return .Err(EngineFault.new("io_error", "failed to write '${full}'"))
+    }
+    .Ok(())
+}
+
+priv fn remove_if_exists_disk(root: str, rel: str) needs { std.sys.Fs } {
+    if resolve_project_path(root, rel) is .Ok(full) {
+        let _ = try std.sys.Fs.remove(full)
+    }
+}
+
+/// Reads a logical build file from `root`, transparently inflating `.br` when `brotli.only == 1`
+/// (`pack.rs::read_logical`).
+pub fn read_logical_export_file(root: str, rel: str, entry_opt: Option<std.json.Value>) -> Result<Vec<u8>, EngineFault>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let .Some(ev) = entry_opt else { return read_stream(root, rel, 0u64, 0u64) }
+    let expected = j_opt_u64(ev, "bytes", 0u64)?
+    if ev.get_view("brotli") is .Some(bv) && j_opt_u64(bv, "only", 0u64)? == 1u64 {
+        let packed = j_opt_u64(bv, "bytes", 0u64)?
+        let stream = read_stream(root, "${rel}.br", packed, piece_in(bv, packed)?)?
+        return brotli_decompress_bytes(stream.view_of(), expected)
+    }
+    read_stream(root, rel, expected, piece_in(ev, expected)?)
+}
+
+priv fn collect_dir_files_recursive(base: str, prefix: str, mut out: pe_codec.SortedMap<Vec<u8>>) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let dir_path = if prefix.is_empty() { base.clone() } else { "${base}/${prefix}" }
+    let entries = std.sys.Fs.list(dir_path) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot list '${dir_path}'"))
+    }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let rel = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        if e.kind is .Dir {
+            collect_dir_files_recursive(base, rel, mut out)?
+        } else if e.kind is .File {
+            let bytes = std.sys.Fs.read("${base}/${rel}") catch {
+                _ => return .Err(EngineFault.new("io_error", "cannot read '${base}/${rel}'"))
+            }
+            let _ = out.insert(rel, move bytes)
+        }
+    }
+    .Ok(())
+}
+
+/// Whether the opt-in threaded browser player is enabled (`PE_WEB_THREADS=1`, ER-113).
+/// Both standard and threaded variants keep the same two sealed file names (`player.js`, `player_bg.wasm`).
+pub fn web_threads_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("PE_WEB_THREADS") {
+        .Some(v) => v == "1"
+        .None => false
+    }
+}
+
+/// Resolves the browser player staging directory (`crates/engine/src/pack.rs::web_client`, ER-113).
+/// Standard builds read `<home>/target/client`. With `PE_WEB_THREADS=1`, reads `PE_WEB_CLIENT`
+/// (which must be an absolute path) or defaults to `<home>/target/client-threaded`.
+pub fn web_client_dir(home: str) -> Result<str, EngineFault> needs { std.sys.Env } {
+    if !web_threads_enabled() {
+        return .Ok("${home}/target/client")
+    }
+    match std.sys.Env.var("PE_WEB_CLIENT") {
+        .None => .Ok("${home}/target/client-threaded")
+        .Some(dir) => {
+            if dir.is_empty() {
+                return .Ok("${home}/target/client-threaded")
+            }
+            if !std.path.is_abs_in(std.path.host_flavor(), dir) {
+                return .Err(EngineFault.new(
+                    "invalid_request",
+                    "PE_WEB_CLIENT must be an absolute path to the custom threaded player",
+                ))
+            }
+            .Ok(dir)
+        }
+    }
+}
+
+/// Rejects an ordinary web player module or glue mixed into a threaded staging directory
+/// (`crates/engine/src/pack.rs::frontend`, ER-113). Accepts both Pure-Venom threaded client
+/// output (`PE_WEB_THREADS=1 scripts/wasm.sh web` / `pe build --custom`) and threaded
+/// wasm-bindgen output.
+pub fn verify_threaded_web_client(
+    client_dir: str,
+    player_js: [u8],
+    player_wasm: [u8],
+) -> Result<(), EngineFault> {
+    let js_text = std.text.from_utf8(player_js.to_vec()) catch {
+        _ => return .Err(EngineFault.new("invalid_player", "expected UTF-8 player.js in ${client_dir}"))
+    }
+    let has_stack_opt = js_text.contains("thread_stack_size")
+    let accepted = false
+    if has_stack_opt && thread_module(player_wasm) is .Some(module) {
+        if js_text.contains("pe-web-threads: 1") || js_text.contains("PE_WEB_THREADS = true") {
+            accepted = module.venom && js_text.contains("const PE_SHARED_MIN = ${module.pages}\n")
+                && js_text.contains("export function pe_thread_stack(")
+                && js_text.contains("export function pe_cpu_run(")
+                && js_text.contains("export function pe_prepare_run(")
+                && js_text.contains("export function pe_page_run(")
+                && js_text.contains("export function pe_discard_run(")
+        } else {
+            accepted = module.bindgen
+        }
+    }
+    if !accepted {
+        return .Err(EngineFault.new(
+            "invalid_player",
+            "expected threaded web player output in ${client_dir}",
+        ))
+    }
+    .Ok(())
+}
+
+/// Returns cross-origin isolation HTTP headers for `pe serve` when `PE_WEB_THREADS=1` (ER-113).
+pub fn web_serve_isolation_headers(isolate: bool) -> str {
+    if isolate {
+        "Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n"
+    } else {
+        ""
+    }
+}
+
+/// Full 1:1 disk-backed Web Export (`origin/main:crates/engine/src/pack.rs::export_incremental_with_options`):
+/// cooks real project models, textures/materials, skies, sounds, compiled `interface.pui`,
+/// pure-Venom scripts, real browser player (`target/client/player_bg.wasm` + `player.js` + `web/*.mjs`
+/// + `keep.mjs` + `platform.html`/`arcade.html` + `THIRD-PARTY-NOTICES.txt`), applies incremental
+/// reuse from `previous_dir`, writes & verifies every file, and optionally seals a PKZIP archive.
+priv fn ensure_export_parent_cached(full: str, mut made_dirs: std.Set<str>) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    if rsplit_once_byte(full, 47u8) is .Some((parent, _)) {
+        if !made_dirs.contains(parent) {
+            std.sys.Fs.make_dir_all(parent) catch {
+                _ => return .Err(EngineFault.new("io_error", "failed to create directory '${parent}'"))
+            }
+            let _ = made_dirs.insert(parent.clone())
+        }
+    }
+    .Ok(())
+}
+
+priv fn write_file_direct_fresh(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    let err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, data)?
+        .None
+    } catch { e => .Some(e) }
+    if err is .Some(e) {
+        std.sys.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove(path)
+        fail e
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+/// Writes a pack member inside `root`. In a fresh empty staging directory (such as a `build.create`
+/// job folder or fresh `export.web` destination), writes directly without per-file temp/fsync so
+/// the final durable `manifest.json` + atomic directory publish seals the whole batch at once
+/// (`pack.rs::sealed_later`). When overwriting an existing non-empty directory, stages atomically.
+priv fn write_pack_member_fast(
+    root: str,
+    rel: str,
+    data: [u8],
+    dest_fresh_empty: bool,
+    mut made_dirs: std.Set<str>,
+) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let full = resolve_project_path(root, rel)?
+    ensure_export_parent_cached(full, mut made_dirs)?
+    if dest_fresh_empty {
+        write_file_direct_fresh(full, data) catch {
+            _ => return .Err(EngineFault.new("io_error", "failed to write '${full}'"))
+        }
+        return .Ok(())
+    }
+    stage_pack_member(full, data) catch {
+        _ => return .Err(EngineFault.new("io_error", "failed to write '${full}'"))
+    }
+    .Ok(())
+}
+
+priv struct InputFileHash {
+    b3_bytes: [u8; 32]
+    b3_hex: str
+    sha256: str
+}
+
+/// One compression of a fresh file. A large file has two, and they run beside each other.
+priv struct FreshSlot {
+    input_idx: u64
+    brotli: bool
+    /// Left out where Brotli failed. Whoever needs the stream then tries again and says why.
+    stream: Option<Vec<u8>> = .None
+    gz_sha: str = ""
+}
+
+priv struct PackSlot {
+    input_idx: u64
+    gzip: Option<(Vec<u8>, str)> = .None
+    brotli: Option<Vec<u8>> = .None
+    made: Option<Result<Packing, EngineFault>> = .None
+}
+
+priv fn move_map_into_if_absent(mut src: pe_codec.SortedMap<Vec<u8>>, mut dst: pe_codec.SortedMap<Vec<u8>>) {
+    let n = src.len()
+    for i in 0u64..n {
+        if src.key_at(i) is .Some(k) {
+            let key = k.to_owned()
+            if dst.contains(key) { continue }
+            let payload = src.with_val_mut(i, |mut v: Vec<u8>| -> Vec<u8> { std.mem.take(mut v) })
+            let _ = dst.insert(move key, move payload)
+        }
+    }
+}
+
+priv fn move_map_into_overwrite(mut src: pe_codec.SortedMap<Vec<u8>>, mut dst: pe_codec.SortedMap<Vec<u8>>) {
+    let n = src.len()
+    for i in 0u64..n {
+        if src.key_at(i) is .Some(k) {
+            let key = k.to_owned()
+            let payload = src.with_val_mut(i, |mut v: Vec<u8>| -> Vec<u8> { std.mem.take(mut v) })
+            let _ = dst.insert(move key, move payload)
+        }
+    }
+}
+
+///
+/// A game with code in packages gets a player of its own, which is built first if none fits.
+pub fn export_web_project(
+    p: Project,
+    req: WebExportRequest,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<WebExportReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    if !req.include_frontend { return export_web_files(p, req, reader, "") }
+    let home = discover_engine_home(req.engine_home)
+    let .Some(linked) = linked_player(.Web, home, req.project_dir, p)? else {
+        return export_web_files(p, req, reader, web_client_dir(home)?)
+    }
+    check_distribution_rights(p)?
+    let client = linked.open(home, p)?
+    if linked.renewed(p)? is .Some(now) { return export_web_files(now, req, reader, client) }
+    export_web_files(p, req, reader, client)
+}

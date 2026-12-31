@@ -1,0 +1,463 @@
+/// Compiles a sound graph into a plan.
+namespace sound
+
+/// Validated, topologically sorted procedural sound graph plan.
+pub struct GraphPlan {
+    pub id: str
+    pub duration: f32
+    pub continuous: bool
+    pub gain: f32
+    pub pan: f32
+    pub fade: f32
+    pub seed: u32
+    pub bus: Bus
+    pub range: f32
+    pub priority: Option<u8>
+    pub spatial: SpatialEmitter
+    pub nodes: Vec<GraphNode>
+    pub order: Vec<u64>
+    pub inputs: Vec<Vec<u64>>
+    pub samples: u32
+    pub live_cost: u64
+    pub delay_frames: u32
+}
+
+pub fn GraphPlan.clone_plan(p: GraphPlan) -> GraphPlan {
+    let nodes = Vec.with_capacity<GraphNode>(p.nodes.len())
+    for i in 0u64..p.nodes.len() { nodes.push(p.nodes[i].clone_node()) }
+    let order = Vec.with_capacity<u64>(p.order.len())
+    for i in 0u64..p.order.len() { order.push(p.order[i]) }
+    let inputs = Vec.with_capacity<Vec<u64>>(p.inputs.len())
+    for i in 0u64..p.inputs.len() {
+        let row = Vec.with_capacity<u64>(p.inputs[i].len())
+        for k in 0u64..p.inputs[i].len() { row.push(p.inputs[i][k]) }
+        inputs.push(move row)
+    }
+    GraphPlan {
+        id: p.id.clone(), duration: p.duration, continuous: p.continuous, gain: p.gain, pan: p.pan
+        fade: p.fade, seed: p.seed, bus: p.bus, range: p.range, priority: p.priority, spatial: p.spatial
+        nodes: move nodes, order: move order, inputs: move inputs, samples: p.samples
+        live_cost: p.live_cost, delay_frames: p.delay_frames
+    }
+}
+
+/// Returns all project recording file IDs referenced by `sample` or convolution `ir.file` nodes.
+pub fn GraphPlan.sample_ids(p: GraphPlan) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..p.nodes.len() {
+        let name = match p.nodes[i].op {
+            .Sample { file, .. } => file.clone()
+            .Reverb { ir_file, .. } => ir_file.clone()
+            .Granular { file, .. } => file.clone()
+            .QuartzGranular { file, .. } => file.clone()
+            _ => ""
+        }
+        if name.is_empty() { continue }
+        let seen = false
+        for k in 0u64..out.len() { if out[k] == name { seen = true } }
+        if !seen { out.push(move name) }
+    }
+    out
+}
+
+priv fn parse_adsr(v: std.json.Value, extent: u32) -> Result<GraphAdsr, str> {
+    let total = extent.to_f32() / GRAPH_HZ
+    let start = (sound_number(v, "start") ?? 0.0f64).to_f32()
+    let dur = match sound_number(v, "duration") { .Some(d) => d.to_f32(), .None => total - start }
+    let attack = match sound_number(v, "attack") { .Some(a) => a.to_f32(), .None => std.f32.min(0.005f32, dur * 0.1f32) }
+    let decay = match sound_number(v, "decay") { .Some(d) => d.to_f32(), .None => std.f32.min(0.10f32, dur * 0.25f32) }
+    let sustain = (sound_number(v, "sustain") ?? 0.7f64).to_f32()
+    let release = match sound_number(v, "release") { .Some(r) => r.to_f32(), .None => std.f32.min(0.16f32, dur * 0.25f32) }
+    if !std.f32.is_finite(start) || !std.f32.is_finite(dur) || !std.f32.is_finite(attack)
+        || !std.f32.is_finite(decay) || !std.f32.is_finite(release) || !std.f32.is_finite(sustain)
+        || start < 0.0f32 || dur <= 0.0f32 || attack < 0.0f32 || decay < 0.0f32 || release < 0.0f32
+        || sustain < 0.0f32 || sustain > 1.0f32
+        || attack + decay + release > dur + 1e-4f32
+    {
+        return .Err("invalid envelope ADSR times")
+    }
+    let s = graph_frames(start)
+    let end = s + graph_frames(dur)
+    let peak = s + graph_frames(attack)
+    let hold = peak + graph_frames(decay)
+    let rel = graph_frames(release)
+    let tail = if end > rel { end - rel } else { hold }
+    let tail_clamped = if tail < hold { hold } else { tail }
+    .Ok(GraphAdsr { start: s, peak, hold, tail: tail_clamped, end, sustain })
+}
+
+priv fn parse_graph_node(v: std.json.Value, continuous: bool, params: [AudioParameter], extent: u32) -> Result<GraphNode, str> {
+    let .Some(id) = sound_text(v, "id") else { return .Err("graph node missing id") }
+    if !is_sound_name(id) { return .Err("invalid graph node id ${id}") }
+    let kind = sound_text(v, "type") ?? (sound_text(v, "kind") ?? "")
+    if kind == "sample" {
+        let .Some(file) = sound_text(v, "file") else { return .Err("${id}: sample node missing file") }
+        if !is_sound_name(file) { return .Err("${id}: invalid sample file ${file}") }
+        let start = (sound_number(v, "start") ?? 0.0f64).to_u32()
+        let end: Option<u32> = match sound_number(v, "end") { .Some(e) => .Some(e.to_u32()), .None => .None }
+        let looping = match sound_part(v, "loop") { .Bool { value } => value, _ => false }
+        let rate = parse_control(sound_part(v, "rate"), 1.0f32, continuous, params, "${id}.rate", 0.125f32, 8.0f32, extent)?
+        return .Ok(GraphNode { id, op: GraphOp.Sample { file, start, end, looping, rate: move rate } })
+    }
+    if kind == "oscillator" || kind == "osc" || kind == "sine" || kind == "triangle" || kind == "saw" || kind == "sawtooth" || kind == "square" {
+        let wave_name = sound_text(v, "wave") ?? (if kind == "oscillator" || kind == "osc" { "sine" } else { kind })
+        let wave = if wave_name == "saw" { Wave.Sawtooth } else { Wave.named(wave_name) }
+        let hz_val = sound_part(v, "hz")
+        let hz_src = if hz_val is .Null { sound_part(v, "freq") } else { move hz_val }
+        let hz = parse_control(hz_src, 440.0f32, continuous, params, "${id}.hz", 0.0f32, 21600.0f32, extent)?
+        let phase = (sound_number(v, "phase") ?? 0.0f64).to_f32()
+        if !std.f32.is_finite(phase) { return .Err("${id}: invalid phase") }
+        let modulator = sound_text(v, "modulator") ?? ""
+        let depth = parse_control(sound_part(v, "depth"), 0.0f32, continuous, params, "${id}.depth", 0.0f32, 20000.0f32, extent)?
+        return .Ok(GraphNode { id, op: GraphOp.Oscillator { wave, hz: move hz, phase, modulator, depth: move depth } })
+    }
+    if kind == "noise" || kind == "white" || kind == "pink" || kind == "brown" {
+        let color_name = sound_text(v, "color") ?? (if kind == "noise" { "white" } else { kind })
+        let seed: Option<u32> = match sound_number(v, "seed") { .Some(s) => .Some(s.to_u32()), .None => .None }
+        return .Ok(GraphNode { id, op: GraphOp.Noise { color: noise_color_named(color_name), seed } })
+    }
+    if kind == "gain" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: gain node missing input") }
+        let gain = parse_control(sound_part(v, "gain"), 1.0f32, continuous, params, "${id}.gain", -8.0f32, 8.0f32, extent)?
+        let pan = parse_control(sound_part(v, "pan"), 0.0f32, continuous, params, "${id}.pan", -1.0f32, 1.0f32, extent)?
+        return .Ok(GraphNode { id, op: GraphOp.Gain { input, gain: move gain, pan: move pan } })
+    }
+    if kind == "multiply" {
+        let .Some(a) = sound_text(v, "a") else { return .Err("${id}: multiply missing a") }
+        let .Some(b) = sound_text(v, "b") else { return .Err("${id}: multiply missing b") }
+        return .Ok(GraphNode { id, op: GraphOp.Multiply { a, b } })
+    }
+    if kind == "mix" {
+        let list = sound_part(v, "inputs")
+        let inputs = Vec.new<str>()
+        if list is .List { items } {
+            for i in 0u64..items.len() {
+                let .Some(name) = items[i].as_str() else { return .Err("${id}: mix inputs must be strings") }
+                inputs.push(name)
+            }
+        }
+        if inputs.is_empty() { return .Err("${id}: mix requires at least 1 input") }
+        return .Ok(GraphNode { id, op: GraphOp.Mix { inputs: move inputs } })
+    }
+    if kind == "envelope" || kind == "env" || kind == "adsr" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: envelope missing input") }
+        let adsr = parse_adsr(v, extent)?
+        return .Ok(GraphNode { id, op: GraphOp.Envelope { input, adsr } })
+    }
+    if kind == "filter" || kind == "lowpass" || kind == "highpass" || kind == "bandpass" || kind == "notch" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: filter missing input") }
+        let mode_name = sound_text(v, "mode") ?? (if kind == "filter" { "lowpass" } else { kind })
+        let hz_v = sound_part(v, "hz")
+        let hz_src = if hz_v is .Null { sound_part(v, "cutoff") } else { move hz_v }
+        let hz = parse_control(hz_src, 1200.0f32, continuous, params, "${id}.hz", 20.0f32, 20000.0f32, extent)?
+        let q = (sound_number(v, "q") ?? FRAC_1_SQRT_2.to_f64()).to_f32()
+        if !std.f32.is_finite(q) || q < 0.15f32 || q > 16.0f32 { return .Err("${id}: filter q must be 0.15..16") }
+        return .Ok(GraphNode { id, op: GraphOp.Filter { input, mode: filter_mode_named(mode_name), hz: move hz, q } })
+    }
+    if kind == "delay" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: delay missing input") }
+        let .Some(sec_f64) = sound_number(v, "seconds") else { return .Err("${id}: delay missing seconds") }
+        let seconds = sec_f64.to_f32()
+        let feedback = (sound_number(v, "feedback") ?? 0.32f64).to_f32()
+        let mix = parse_control(sound_part(v, "mix"), 0.25f32, continuous, params, "${id}.mix", 0.0f32, 1.0f32, extent)?
+        let ping_pong = match sound_part(v, "pingPong") { .Bool { value } => value, _ => false }
+        if !std.f32.is_finite(seconds) || seconds < 1.0f32 / GRAPH_HZ || seconds > 3.0f32 || !std.f32.is_finite(feedback) || std.f32.abs(feedback) > 0.98f32 {
+            return .Err("${id}: invalid delay seconds or feedback")
+        }
+        return .Ok(GraphNode { id, op: GraphOp.Delay { input, seconds, feedback, mix: move mix, ping_pong } })
+    }
+    if kind == "reverb" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: reverb missing input") }
+        let room = (sound_number(v, "room") ?? 0.55f64).to_f32()
+        let damping = (sound_number(v, "damping") ?? 0.45f64).to_f32()
+        let mix = parse_control(sound_part(v, "mix"), 0.25f32, continuous, params, "${id}.mix", 0.0f32, 1.0f32, extent)?
+        if !std.f32.is_finite(room) || room < 0.0f32 || room > 1.0f32 || !std.f32.is_finite(damping) || damping < 0.0f32 || damping > 1.0f32 {
+            return .Err("${id}: invalid reverb room or damping")
+        }
+        let ir_preset = ""
+        let ir_file = ""
+        let ir = sound_part(v, "ir")
+        if ir is .Str { value } {
+            ir_preset = value.clone()
+        } else if ir is .Object { .. } {
+            ir_preset = sound_text(ir, "preset") ?? ""
+            ir_file = sound_text(ir, "file") ?? ""
+        }
+        return .Ok(GraphNode { id, op: GraphOp.Reverb { input, room, damping, mix: move mix, ir_preset, ir_file } })
+    }
+    if kind == "drive" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: drive missing input") }
+        let amount = parse_control(sound_part(v, "amount"), 1.0f32, continuous, params, "${id}.amount", 0.0f32, 32.0f32, extent)?
+        let mix = parse_control(sound_part(v, "mix"), 1.0f32, continuous, params, "${id}.mix", 0.0f32, 1.0f32, extent)?
+        return .Ok(GraphNode { id, op: GraphOp.Drive { input, amount: move amount, mix: move mix } })
+    }
+    if kind == "quartz" || kind == "quartzClock" {
+        let bpm = sound_number(v, "bpm") ?? 120.0f64
+        if !std.f64.is_finite(bpm) || bpm < 20.0f64 || bpm > 600.0f64 {
+            return .Err("${id}: quartz bpm must be 20..600")
+        }
+        let bpb = (sound_number(v, "beatsPerBar") ?? 4.0f64).to_u32()
+        let sub = (sound_number(v, "subdivisionsPerBeat") ?? 4.0f64).to_u32()
+        if bpb < 1u32 || bpb > 16u32 || sub < 1u32 || sub > 16u32 {
+            return .Err("${id}: quartz beatsPerBar and subdivisionsPerBeat must be 1..16")
+        }
+        let triggers = parse_quartz_triggers(sound_part(v, "triggers"), id)?
+        let default_beats = triggers.is_empty()
+        let trigger_on_beats = match sound_part(v, "triggerOnBeats") { .Bool { value } => value, _ => default_beats }
+        let trigger_on_subdivisions = match sound_part(v, "triggerOnSubdivisions") { .Bool { value } => value, _ => false }
+        return .Ok(GraphNode {
+            id,
+            op: GraphOp.Quartz { bpm, beats_per_bar: bpb, subdivisions_per_beat: sub, trigger_on_beats, trigger_on_subdivisions, triggers: move triggers }
+        })
+    }
+    if kind == "granular" || kind == "granularSynth" {
+        let file = sound_text(v, "file") ?? ""
+        if !file.is_empty() && !is_sound_name(file) { return .Err("${id}: invalid granular sample file ${file}") }
+        let trigger = sound_text(v, "trigger") ?? ""
+        let hz = (sound_number(v, "hz") ?? 220.0f64).to_f32()
+        if !std.f32.is_finite(hz) || hz < 20.0f32 || hz > 8000.0f32 { return .Err("${id}: granular hz must be 20..8000") }
+        let grain_duration = parse_control(sound_part(v, "grainDuration"), 0.060f32, continuous, params, "${id}.grainDuration", 0.002f32, 2.0f32, extent)?
+        let density = parse_control(sound_part(v, "density"), 33.333333f32, continuous, params, "${id}.density", 0.0f32, 200.0f32, extent)?
+        let pitch_ratio = parse_control(sound_part(v, "pitchRatio"), 1.0f32, continuous, params, "${id}.pitchRatio", 0.0625f32, 16.0f32, extent)?
+        let time_stretch = parse_control(sound_part(v, "timeStretch"), 1.0f32, continuous, params, "${id}.timeStretch", -4.0f32, 8.0f32, extent)?
+        let pos_jitter = (sound_number(v, "posJitter") ?? 0.0f64).to_f32()
+        let pitch_jitter = (sound_number(v, "pitchJitter") ?? 0.0f64).to_f32()
+        let duration_jitter = (sound_number(v, "durationJitter") ?? 0.0f64).to_f32()
+        let timing_jitter = (sound_number(v, "timingJitter") ?? 0.0f64).to_f32()
+        let pan_spread = (sound_number(v, "panSpread") ?? 0.0f64).to_f32()
+        if !std.f32.is_finite(pos_jitter) || pos_jitter < 0.0f32 || pos_jitter > 5.0f32
+            || !std.f32.is_finite(pitch_jitter) || pitch_jitter < 0.0f32 || pitch_jitter > 24.0f32
+            || !std.f32.is_finite(duration_jitter) || duration_jitter < 0.0f32 || duration_jitter > 1.0f32
+            || !std.f32.is_finite(timing_jitter) || timing_jitter < 0.0f32 || timing_jitter > 1.0f32
+            || !std.f32.is_finite(pan_spread) || pan_spread < 0.0f32 || pan_spread > 1.0f32
+        {
+            return .Err("${id}: granular jitter or panSpread out of bounds")
+        }
+        let gain = parse_control(sound_part(v, "gain"), 1.0f32, continuous, params, "${id}.gain", 0.0f32, 8.0f32, extent)?
+        let looping = match sound_part(v, "loop") { .Bool { value } => value, _ => true }
+        let auto_spawn = match sound_part(v, "autoSpawn") { .Bool { value } => value, _ => trigger.is_empty() }
+        let voices = (sound_number(v, "voices") ?? 32.0f64).to_u32()
+        if voices < 1u32 || voices > 64u32 { return .Err("${id}: granular voices must be 1..64") }
+        let seed: Option<u32> = match sound_number(v, "seed") { .Some(s) => .Some(s.to_u32()), .None => .None }
+        return .Ok(GraphNode {
+            id,
+            op: GraphOp.Granular {
+                file, trigger, hz, grain_duration: move grain_duration, density: move density
+                pitch_ratio: move pitch_ratio, time_stretch: move time_stretch
+                pos_jitter, pitch_jitter, duration_jitter, timing_jitter, pan_spread
+                gain: move gain, looping, auto_spawn, voices, seed
+            }
+        })
+    }
+    if kind == "quartzGranular" {
+        let file = sound_text(v, "file") ?? ""
+        if !file.is_empty() && !is_sound_name(file) { return .Err("${id}: invalid quartzGranular sample file ${file}") }
+        let hz = (sound_number(v, "hz") ?? 220.0f64).to_f32()
+        if !std.f32.is_finite(hz) || hz < 20.0f32 || hz > 8000.0f32 { return .Err("${id}: quartzGranular hz must be 20..8000") }
+        let bpm = sound_number(v, "bpm") ?? 120.0f64
+        if !std.f64.is_finite(bpm) || bpm < 20.0f64 || bpm > 600.0f64 { return .Err("${id}: quartzGranular bpm must be 20..600") }
+        let bpb = (sound_number(v, "beatsPerBar") ?? 4.0f64).to_u32()
+        let sub = (sound_number(v, "subdivisionsPerBeat") ?? 4.0f64).to_u32()
+        if bpb < 1u32 || bpb > 16u32 || sub < 1u32 || sub > 16u32 { return .Err("${id}: quartzGranular beatsPerBar/subdivisionsPerBeat must be 1..16") }
+        let triggers = parse_quartz_triggers(sound_part(v, "triggers"), id)?
+        let default_beats = triggers.is_empty()
+        let trigger_on_beats = match sound_part(v, "triggerOnBeats") { .Bool { value } => value, _ => default_beats }
+        let grain_duration = parse_control(sound_part(v, "grainDuration"), 0.060f32, continuous, params, "${id}.grainDuration", 0.002f32, 2.0f32, extent)?
+        let density = parse_control(sound_part(v, "density"), 33.333333f32, continuous, params, "${id}.density", 0.0f32, 200.0f32, extent)?
+        let pitch_ratio = parse_control(sound_part(v, "pitchRatio"), 1.0f32, continuous, params, "${id}.pitchRatio", 0.0625f32, 16.0f32, extent)?
+        let time_stretch = parse_control(sound_part(v, "timeStretch"), 1.0f32, continuous, params, "${id}.timeStretch", -4.0f32, 8.0f32, extent)?
+        let pos_jitter = (sound_number(v, "posJitter") ?? 0.0f64).to_f32()
+        let pitch_jitter = (sound_number(v, "pitchJitter") ?? 0.0f64).to_f32()
+        let duration_jitter = (sound_number(v, "durationJitter") ?? 0.0f64).to_f32()
+        let timing_jitter = (sound_number(v, "timingJitter") ?? 0.0f64).to_f32()
+        let pan_spread = (sound_number(v, "panSpread") ?? 0.0f64).to_f32()
+        let gain = parse_control(sound_part(v, "gain"), 1.0f32, continuous, params, "${id}.gain", 0.0f32, 8.0f32, extent)?
+        let looping = match sound_part(v, "loop") { .Bool { value } => value, _ => true }
+        let voices = (sound_number(v, "voices") ?? 32.0f64).to_u32()
+        if voices < 1u32 || voices > 64u32 { return .Err("${id}: quartzGranular voices must be 1..64") }
+        let seed: Option<u32> = match sound_number(v, "seed") { .Some(s) => .Some(s.to_u32()), .None => .None }
+        return .Ok(GraphNode {
+            id,
+            op: GraphOp.QuartzGranular {
+                file, hz, bpm, beats_per_bar: bpb, subdivisions_per_beat: sub, trigger_on_beats
+                triggers: move triggers, grain_duration: move grain_duration, density: move density
+                pitch_ratio: move pitch_ratio, time_stretch: move time_stretch
+                pos_jitter, pitch_jitter, duration_jitter, timing_jitter, pan_spread
+                gain: move gain, looping, voices, seed
+            }
+        })
+    }
+    .Err("${id}: unknown graph node type '${kind}'")
+}
+
+priv fn parse_quartz_triggers(v: std.json.Value, id: str) -> Result<Vec<QuartzTriggerSpec>, str> {
+    let out = Vec.new<QuartzTriggerSpec>()
+    if v is .Null { return .Ok(move out) }
+    let .List { items } = v else { return .Err("${id}: triggers must be an array") }
+    for i in 0u64..items.len() {
+        let it = items[i]
+        let beat = sound_number(it, "beat") ?? 0.0f64
+        let gain = (sound_number(it, "gain") ?? 1.0f64).to_f32()
+        let pitch = (sound_number(it, "pitch") ?? 1.0f64).to_f32()
+        let payload = (sound_number(it, "payload") ?? 0.0f64).to_u32()
+        if !std.f64.is_finite(beat) || beat < 0.0f64 || !std.f32.is_finite(gain) || gain < 0.0f32 || gain > 8.0f32
+            || !std.f32.is_finite(pitch) || pitch < 0.0625f32 || pitch > 16.0f32
+        {
+            return .Err("${id}: invalid quartz trigger at index ${i}")
+        }
+        out.push(QuartzTriggerSpec { beat, gain, pitch, payload })
+    }
+    .Ok(move out)
+}
+
+/// Compiles and validates a `play.audio.graphs.<id>` JSON definition into a topologically sorted `GraphPlan`.
+pub fn GraphPlan.compile(id: str, v: std.json.Value, params: [AudioParameter]) -> Result<GraphPlan, str> {
+    if !is_sound_name(id) { return .Err("invalid graph id ${id}") }
+    if !(v is .Object { .. }) { return .Err("graph ${id} must be an object") }
+    let continuous = match sound_part(v, "continuous") { .Bool { value } => value, _ => false }
+    let duration = (sound_number(v, "duration") ?? 0.0f64).to_f32()
+    let gain = (sound_number(v, "gain") ?? 0.35f64).to_f32()
+    let pan = (sound_number(v, "pan") ?? 0.0f64).to_f32()
+    let fade = (sound_number(v, "fade") ?? 0.002f64).to_f32()
+    let seed = (sound_number(v, "seed") ?? 0.0f64).to_u32()
+    let bus = sound_bus(v) ?? Bus.Effects
+    let range = (sound_number(v, "range") ?? 20.0f64).to_f32()
+    let priority: Option<u8> = match sound_number(v, "priority") {
+        .Some(p) => {
+            if p < 0.0f64 || p > 5.0f64 { return .Err("graph ${id}: priority must be 0..5") }
+            .Some(p.to_u8())
+        }
+        .None => .None
+    }
+    let spatial = parse_emitter(sound_part(v, "spatial"))
+
+    if continuous {
+        if duration != 0.0f32 { return .Err("graph ${id}: continuous graph must not set duration") }
+        if !std.f32.is_finite(fade) || fade < 0.0f32 || fade > 1.0f32 { return .Err("graph ${id}: continuous fade must be 0..1") }
+    } else {
+        if !std.f32.is_finite(duration) || duration < 0.005f32 || duration > 3600.0f32 {
+            return .Err("graph ${id}: finite graph requires duration 0.005..3600 seconds")
+        }
+        if !std.f32.is_finite(fade) || fade < 0.0f32 || fade > duration * 0.5f32 {
+            return .Err("graph ${id}: fade exceeds half duration")
+        }
+    }
+    if !std.f32.is_finite(gain) || gain < 0.0f32 || gain > 4.0f32
+        || !std.f32.is_finite(pan) || pan < -1.0f32 || pan > 1.0f32
+        || !std.f32.is_finite(range) || range < 0.1f32 || range > 10000.0f32
+    {
+        return .Err("graph ${id}: invalid gain, pan or range")
+    }
+
+    let nodes_val = sound_part(v, "nodes")
+    if !(nodes_val is .List { .. }) { return .Err("graph ${id}: missing nodes array") }
+    let samples = if continuous { 0u32 } else { graph_frames(duration) }
+    let extent = if continuous { 0xffffffffu32 } else { samples }
+
+    let nodes = Vec.new<GraphNode>()
+    let live_cost = 0u64
+    let delay_frames = 0u32
+    if nodes_val is .List { items } {
+        if items.len() == 0u64 || items.len() > GRAPH_MAX_NODES {
+            return .Err("graph ${id}: expected 1..${GRAPH_MAX_NODES} nodes")
+        }
+        for i in 0u64..items.len() {
+            let node = parse_graph_node(items[i], continuous, params, extent)?
+            for k in 0u64..nodes.len() {
+                if nodes[k].id == node.id { return .Err("graph ${id}: duplicate node ${node.id}") }
+            }
+            live_cost += node.op.cost()
+            match node.op {
+                .Delay { seconds, .. } => { delay_frames += graph_frames(seconds) }
+                .Reverb { ir_preset, ir_file, .. } => {
+                    delay_frames += if !ir_preset.is_empty() || !ir_file.is_empty() { 8192u32 } else { 3816u32 }
+                }
+                _ => {}
+            }
+            nodes.push(move node)
+        }
+    }
+
+    let n = nodes.len()
+    let out_idx = n - 1u64
+    if sound_text(v, "output") is .Some(out_name) {
+        let found = false
+        for i in 0u64..n {
+            if nodes[i].id == out_name { out_idx = i; found = true }
+        }
+        if !found { return .Err("graph ${id}: unknown output node ${out_name}") }
+    }
+
+    // Build dependency indices per node and run Kahn's topological sort rooted at `out_idx`.
+    let deps = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0u64..n {
+        let edge_names = nodes[i].op.edges()
+        let row = Vec.with_capacity<u64>(edge_names.len())
+        for e in 0u64..edge_names.len() {
+            let target = edge_names[e]
+            let idx: Option<u64> = .None
+            for k in 0u64..n { if nodes[k].id == target { idx = .Some(k) } }
+            let .Some(found) = idx else { return .Err("graph ${id}: node ${nodes[i].id} references missing input ${target}") }
+            if found == i { return .Err("graph ${id}: cycle at node ${nodes[i].id}") }
+            row.push(found)
+        }
+        deps.push(move row)
+    }
+
+    // Mark reachable nodes from `out_idx`.
+    let reach = Vec.filled<bool>(n, false)
+    let stack = Vec.new<u64>()
+    stack.push(out_idx)
+    while !stack.is_empty() {
+        let cur = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        if reach[cur] { continue }
+        reach[cur] = true
+        for k in 0u64..deps[cur].len() { stack.push(deps[cur][k]) }
+    }
+
+    // Topological sort (post-order DFS with 3-color cycle detection).
+    let state = Vec.filled<u8>(n, 0u8) // 0=unvisited, 1=visiting, 2=done
+    let order = Vec.with_capacity<u64>(n)
+    let dfs_node = Vec.new<u64>()
+    let dfs_child = Vec.new<u64>()
+    dfs_node.push(out_idx)
+    dfs_child.push(0u64)
+    state[out_idx] = 1u8
+    while !dfs_node.is_empty() {
+        let top = dfs_node.len() - 1u64
+        let u = dfs_node[top]
+        let c = dfs_child[top]
+        if c < deps[u].len() {
+            dfs_child[top] = c + 1u64
+            let w = deps[u][c]
+            if state[w] == 1u8 { return .Err("graph ${id}: cycle detected involving ${nodes[w].id}") }
+            if state[w] == 0u8 {
+                state[w] = 1u8
+                dfs_node.push(w)
+                dfs_child.push(0u64)
+            }
+        } else {
+            state[u] = 2u8
+            order.push(u)
+            dfs_node.truncate(top)
+            dfs_child.truncate(top)
+        }
+    }
+
+    // Map each node index in `nodes` to its slot index in `order`.
+    let slot_of = Vec.filled<u64>(n, 0u64)
+    for s in 0u64..order.len() { slot_of[order[s]] = s }
+    let inputs = Vec.with_capacity<Vec<u64>>(order.len())
+    for s in 0u64..order.len() {
+        let u = order[s]
+        let row = Vec.with_capacity<u64>(deps[u].len())
+        for k in 0u64..deps[u].len() { row.push(slot_of[deps[u][k]]) }
+        inputs.push(move row)
+    }
+
+    .Ok(GraphPlan {
+        id: id.clone(), duration, continuous, gain, pan, fade, seed, bus, range, priority, spatial
+        nodes: move nodes, order: move order, inputs: move inputs, samples, live_cost, delay_frames
+    })
+}

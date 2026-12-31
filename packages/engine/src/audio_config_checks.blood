@@ -1,0 +1,646 @@
+/// Checks the settings and components of sound.
+namespace engine
+
+// ============================================================================
+// 1. Audio Plugin Config & Component Validation (`pe-audio` 1:1)
+// ============================================================================
+
+priv fn pc_check_audio_barrier(v: std.json.Value, label: str) -> Result<(), EngineFault> {
+    pc_deny_unknown(v, ["lossDb", "cutoffHz"], label)?
+    let loss = pc_opt_f64(v, "lossDb", 18.0, label)?
+    let cutoff = pc_opt_f64(v, "cutoffHz", 1250.0, label)?
+    pc_check_range(loss, 0.0, 96.0, "${label}.lossDb")?
+    pc_check_range(cutoff, 80.0, 20000.0, "${label}.cutoffHz")?
+    .Ok(())
+}
+
+priv fn pc_check_audio_music(v: std.json.Value) -> Result<(), EngineFault> {
+    pc_deny_unknown(
+        v,
+        ["bpm", "beatsPerBar", "quantizeBeats", "fadeBeats", "offsetSamples", "initial", "stems", "sections"],
+        "audio.music",
+    )?
+    let bpm = pc_req_f64(v, "bpm", "audio.music")?
+    let milli = std.f64.round(bpm * 1000.0)
+    if milli < 30000.0 || milli > 300000.0 || std.f64.abs(bpm * 1000.0 - milli) >= 1.0e-6 {
+        return .Err(pc_fault("audio.music.bpm must be within 30..=300 with up to 3 decimals"))
+    }
+    let bpb = pc_opt_u64(v, "beatsPerBar", 4u64, "audio.music")?
+    if bpb < 1u64 || bpb > 16u64 { return .Err(pc_fault("audio.music.beatsPerBar must be within 1..=16")) }
+    let qb = pc_opt_u64(v, "quantizeBeats", 1u64, "audio.music")?
+    if qb < 1u64 || qb > 64u64 { return .Err(pc_fault("audio.music.quantizeBeats must be within 1..=64")) }
+    let off = pc_opt_u64(v, "offsetSamples", 0u64, "audio.music")?
+    if off >= 800u64 { return .Err(pc_fault("audio.music.offsetSamples must be within 0..=799")) }
+    let fade_beats = pc_opt_f64(v, "fadeBeats", 1.0, "audio.music")?
+    if fade_beats < 0.0 { return .Err(pc_fault("audio.music.fadeBeats must be finite and >= 0")) }
+    let fade_ms = fade_beats * 60000.0 / bpm
+    pc_check_range(fade_ms, 0.0, 10000.0, "audio.music fade time ms")?
+    let initial = pc_req_str(v, "initial", "audio.music")?
+
+    let .Some(sv) = v.get_view("stems") else { return .Err(pc_fault("audio.music requires stems")) }
+    let .Object { keys: sks, values: svs } = sv else { return .Err(pc_fault("audio.music.stems must be an object")) }
+    if sks.len() == 0u64 || sks.len() > 2048u64 { return .Err(pc_fault("audio.music.stems requires 1..=2048 entries")) }
+    let stem_set = std.Set.new<str>()
+    for i in 0u64..sks.len() {
+        let sid = sks[i]
+        if !pc_valid_audio_ident(sid) { return .Err(pc_fault("audio.music.stems.${sid}: invalid identifier")) }
+        let stem = svs[i]
+        pc_deny_unknown(stem, ["voice", "levelParam", "pan", "bus"], "audio.music.stems.${sid}")?
+        if pc_opt_str_maybe(stem, "voice", "audio.music.stems.${sid}")? is .Some(vo) {
+            if !pe_plugin.valid_id(vo) { return .Err(pc_fault("audio.music.stems.${sid}.voice: invalid id")) }
+        }
+        if pc_opt_str_maybe(stem, "levelParam", "audio.music.stems.${sid}")? is .Some(lp) {
+            if !pe_plugin.valid_id(lp) { return .Err(pc_fault("audio.music.stems.${sid}.levelParam: invalid id")) }
+        }
+        pc_check_range(pc_opt_f64(stem, "pan", 0.0, "audio.music.stems.${sid}")?, -1.0, 1.0, "audio.music.stems.${sid}.pan")?
+        let bus = pc_opt_str(stem, "bus", "music", "audio.music.stems.${sid}")?
+        if !pc_valid_bus(bus) { return .Err(pc_fault("audio.music.stems.${sid}.bus: unknown bus ${bus}")) }
+        let _ = stem_set.insert(sid.clone())
+    }
+
+    let .Some(secv) = v.get_view("sections") else { return .Err(pc_fault("audio.music requires sections")) }
+    let .Object { keys: scks, values: scvs } = secv else { return .Err(pc_fault("audio.music.sections must be an object")) }
+    if scks.len() == 0u64 || scks.len() > 4096u64 { return .Err(pc_fault("audio.music.sections requires 1..=4096 entries")) }
+    let has_initial = false
+    for i in 0u64..scks.len() {
+        let sec_id = scks[i]
+        if !pc_valid_audio_ident(sec_id) { return .Err(pc_fault("audio.music.sections.${sec_id}: invalid identifier")) }
+        if sec_id == initial { has_initial = true }
+        let .Object { keys: gks, values: gvs } = scvs[i] else { return .Err(pc_fault("audio.music.sections entry must be object")) }
+        for j in 0u64..gks.len() {
+            let sid = gks[j]
+            if !stem_set.contains(sid) { return .Err(pc_fault("audio.music.sections.${sec_id}: unknown stem ${sid}")) }
+            let .Some(g) = gvs[j].as_f64() else { return .Err(pc_fault("audio.music.sections gain must be number")) }
+            pc_check_range(g, 0.0, 2.0, "audio.music.sections.${sec_id}.${sid}")?
+        }
+    }
+    if !has_initial { return .Err(pc_fault("audio.music.initial must name a declared section")) }
+    .Ok(())
+}
+
+priv fn pc_check_audio_acoustics(v: std.json.Value) -> Result<(), EngineFault> {
+    pc_deny_unknown(
+        v,
+        ["rooms", "portals", "barriers", "unknown", "emitters", "mask", "terrain", "speedMps", "rays", "everyTicks", "motionMs", "roomMs"],
+        "audio.acoustics",
+    )?
+    let mask = pc_opt_u64(v, "mask", 0xffff_ffffu64, "audio.acoustics")?
+    if mask == 0u64 || mask > 0xffff_ffffu64 { return .Err(pc_fault("audio.acoustics.mask cannot be 0")) }
+    let _ = pc_opt_bool(v, "terrain", true, "audio.acoustics")?
+    pc_check_range(pc_opt_f64(v, "speedMps", 343.0, "audio.acoustics")?, 50.0, 3000.0, "audio.acoustics.speedMps")?
+    let rays = pc_opt_u64(v, "rays", 5u64, "audio.acoustics")?
+    if !(rays == 1u64 || rays == 3u64 || rays == 5u64) { return .Err(pc_fault("audio.acoustics.rays must be 1, 3, or 5")) }
+    let every = pc_opt_u64(v, "everyTicks", 3u64, "audio.acoustics")?
+    if every < 1u64 || every > 60u64 { return .Err(pc_fault("audio.acoustics.everyTicks must be within 1..=60")) }
+    pc_check_range(pc_opt_f64(v, "motionMs", 45.0, "audio.acoustics")?, 0.0, 1000.0, "audio.acoustics.motionMs")?
+    pc_check_range(pc_opt_f64(v, "roomMs", 220.0, "audio.acoustics")?, 0.0, 10000.0, "audio.acoustics.roomMs")?
+    if v.get_view("unknown") is .Some(uv) && !uv.is_null() {
+        pc_check_audio_barrier(uv, "audio.acoustics.unknown")?
+    }
+
+    let room_set = std.Set.new<str>()
+    if v.get_view("rooms") is .Some(rv) && !rv.is_null() {
+        let .Object { keys: rks, values: rvs } = rv else { return .Err(pc_fault("audio.acoustics.rooms must be object")) }
+        if rks.len() > 16384u64 { return .Err(pc_fault("audio.acoustics.rooms supports at most 16384 entries")) }
+        for i in 0u64..rks.len() {
+            let rid = rks[i]
+            if !pc_valid_audio_ident(rid) { return .Err(pc_fault("audio.acoustics.rooms.${rid}: invalid identifier")) }
+            let r = rvs[i]
+            pc_deny_unknown(r, ["size", "send", "ir", "center", "halfExtents", "fade"], "audio.acoustics.rooms.${rid}")?
+            pc_check_range(pc_opt_f64(r, "send", 0.35, "audio.acoustics.rooms.${rid}")?, 0.0, 1.0, "audio.acoustics.rooms.${rid}.send")?
+            let has_size = match r.get_view("size") {
+                .Some(sv) if !sv.is_null() => {
+                    let .Some(sz) = sv.as_f64() else { return .Err(pc_fault("audio.acoustics.rooms.${rid}.size must be number")) }
+                    pc_check_range(sz, 0.0, 1.0, "audio.acoustics.rooms.${rid}.size")?
+                    true
+                }
+                _ => false
+            }
+            let ir_opt = pc_opt_str_maybe(r, "ir", "audio.acoustics.rooms.${rid}")?
+            if ir_opt is .Some(ir) {
+                if !pc_valid_ir(ir) {
+                    return .Err(pc_fault("audio.acoustics.rooms.${rid}.ir must be one of room, chamber, hall, cathedral, plate, vault, cavern"))
+                }
+            } else if !has_size {
+                return .Err(pc_fault("audio.acoustics.rooms.${rid} requires size or ir"))
+            }
+            let has_center = r.get_view("center") is .Some(cv) && !cv.is_null()
+            let has_half = r.get_view("halfExtents") is .Some(hv) && !hv.is_null()
+            if has_center && has_half {
+                let c = pc_parse_vec3(r.get_view("center") ?? std.json.Value.Null, "audio.acoustics.rooms.${rid}.center")?
+                let h = pc_parse_vec3(r.get_view("halfExtents") ?? std.json.Value.Null, "audio.acoustics.rooms.${rid}.halfExtents")?
+                if !pc_valid_point3(c) { return .Err(pc_fault("audio.acoustics.rooms.${rid}.center out of bounds")) }
+                for k in 0u64..3u64 { pc_check_range(h[k], 0.1, 10000.0, "audio.acoustics.rooms.${rid}.halfExtents")? }
+                pc_check_range(pc_opt_f64(r, "fade", 1.0, "audio.acoustics.rooms.${rid}")?, 0.0, 1000.0, "audio.acoustics.rooms.${rid}.fade")?
+            } else if has_center || has_half {
+                return .Err(pc_fault("audio.acoustics.rooms.${rid} requires both center and halfExtents when spatially bounded"))
+            }
+            let _ = room_set.insert(rid.clone())
+        }
+    }
+
+    if v.get_view("portals") is .Some(pv) && !pv.is_null() {
+        let .Object { keys: pks, values: pvs } = pv else { return .Err(pc_fault("audio.acoustics.portals must be object")) }
+        if pks.len() > 32768u64 { return .Err(pc_fault("audio.acoustics.portals supports at most 32768 entries")) }
+        for i in 0u64..pks.len() {
+            let pid = pks[i]
+            if !pc_valid_audio_ident(pid) { return .Err(pc_fault("audio.acoustics.portals.${pid}: invalid identifier")) }
+            let p = pvs[i]
+            pc_deny_unknown(p, ["from", "to", "at", "open", "lossDb", "cutoffHz"], "audio.acoustics.portals.${pid}")?
+            let from_r = pc_req_str(p, "from", "audio.acoustics.portals.${pid}")?
+            let to_r = pc_req_str(p, "to", "audio.acoustics.portals.${pid}")?
+            if from_r == to_r || (!room_set.is_empty() && (!room_set.contains(from_r) || !room_set.contains(to_r))) {
+                return .Err(pc_fault("audio.acoustics.portals.${pid}: must connect two distinct declared rooms"))
+            }
+            let .Some(atv) = p.get_view("at") else { return .Err(pc_fault("audio.acoustics.portals.${pid} requires at")) }
+            let at = pc_parse_vec3(atv, "audio.acoustics.portals.${pid}.at")?
+            if !pc_valid_point3(at) { return .Err(pc_fault("audio.acoustics.portals.${pid}.at out of bounds")) }
+            let _ = pc_opt_bool(p, "open", true, "audio.acoustics.portals.${pid}")?
+            pc_check_range(pc_opt_f64(p, "lossDb", 2.0, "audio.acoustics.portals.${pid}")?, 0.0, 96.0, "audio.acoustics.portals.${pid}.lossDb")?
+            pc_check_range(pc_opt_f64(p, "cutoffHz", 14000.0, "audio.acoustics.portals.${pid}")?, 80.0, 20000.0, "audio.acoustics.portals.${pid}.cutoffHz")?
+        }
+    }
+
+    if v.get_view("barriers") is .Some(bv) && !bv.is_null() {
+        let .Object { keys: bks, values: bvs } = bv else { return .Err(pc_fault("audio.acoustics.barriers must be object")) }
+        if bks.len() > 65536u64 { return .Err(pc_fault("audio.acoustics.barriers supports at most 65536 entries")) }
+        for i in 0u64..bks.len() {
+            let bid = bks[i]
+            if bid != "@terrain" && !pe_plugin.valid_id(bid) {
+                return .Err(pc_fault("audio.acoustics.barriers.${bid}: invalid body ID"))
+            }
+            pc_check_audio_barrier(bvs[i], "audio.acoustics.barriers.${bid}")?
+        }
+    }
+
+    if v.get_view("emitters") is .Some(ev) && !ev.is_null() {
+        let .Object { keys: eks, values: evs } = ev else { return .Err(pc_fault("audio.acoustics.emitters must be object")) }
+        if eks.len() > 65536u64 { return .Err(pc_fault("audio.acoustics.emitters supports at most 65536 entries")) }
+        for i in 0u64..eks.len() {
+            let eid = eks[i]
+            if !pc_valid_audio_ident(eid) { return .Err(pc_fault("audio.acoustics.emitters.${eid}: invalid identifier")) }
+            let em = evs[i]
+            pc_deny_unknown(
+                em,
+                ["voice", "at", "room", "body", "enabled", "pulse", "pulseFrames", "tailMs", "radius", "range", "reference", "gain", "bus", "doppler"],
+                "audio.acoustics.emitters.${eid}",
+            )?
+            if pc_opt_str_maybe(em, "voice", "audio.acoustics.emitters.${eid}")? is .Some(vo) {
+                if !pe_plugin.valid_id(vo) { return .Err(pc_fault("audio.acoustics.emitters.${eid}.voice: invalid id")) }
+            }
+            let .Some(atv) = em.get_view("at") else { return .Err(pc_fault("audio.acoustics.emitters.${eid} requires at")) }
+            let at = pc_parse_vec3(atv, "audio.acoustics.emitters.${eid}.at")?
+            if !pc_valid_point3(at) { return .Err(pc_fault("audio.acoustics.emitters.${eid}.at out of bounds")) }
+            let room = pc_req_str(em, "room", "audio.acoustics.emitters.${eid}")?
+            if !room_set.is_empty() && !room_set.contains(room) {
+                return .Err(pc_fault("audio.acoustics.emitters.${eid}.room: unknown room ${room}"))
+            }
+            if pc_opt_str_maybe(em, "body", "audio.acoustics.emitters.${eid}")? is .Some(bo) {
+                if !pe_plugin.valid_id(bo) { return .Err(pc_fault("audio.acoustics.emitters.${eid}.body: invalid id")) }
+            }
+            let _ = pc_opt_bool(em, "enabled", true, "audio.acoustics.emitters.${eid}")?
+            let pulse = pc_opt_bool(em, "pulse", false, "audio.acoustics.emitters.${eid}")?
+            let _ = pc_opt_u64(em, "pulseFrames", 0u64, "audio.acoustics.emitters.${eid}")?
+            pc_check_range(pc_opt_f64(em, "radius", 0.32, "audio.acoustics.emitters.${eid}")?, 0.0, 50.0, "audio.acoustics.emitters.${eid}.radius")?
+            let range = pc_opt_f64(em, "range", 90.0, "audio.acoustics.emitters.${eid}")?
+            pc_check_range(range, 0.1, 10000.0, "audio.acoustics.emitters.${eid}.range")?
+            pc_check_range(pc_opt_f64(em, "reference", 1.0, "audio.acoustics.emitters.${eid}")?, 0.05, range, "audio.acoustics.emitters.${eid}.reference")?
+            pc_check_range(pc_opt_f64(em, "gain", 1.0, "audio.acoustics.emitters.${eid}")?, 0.0, 2.0, "audio.acoustics.emitters.${eid}.gain")?
+            let bus = pc_opt_str(em, "bus", "effects", "audio.acoustics.emitters.${eid}")?
+            if !pc_valid_bus(bus) { return .Err(pc_fault("audio.acoustics.emitters.${eid}.bus: unknown bus ${bus}")) }
+            let has_doppler = em.get_view("doppler") is .Some(dv) && !dv.is_null()
+            if pulse && has_doppler { return .Err(pc_fault("audio.acoustics.emitters.${eid}: doppler requires a sustained source")) }
+            if em.get_view("tailMs") is .Some(tv) && !tv.is_null() {
+                if !pulse { return .Err(pc_fault("audio.acoustics.emitters.${eid}: tailMs applies to pulse emitters only")) }
+                let .Some(tm) = tv.as_f64() else { return .Err(pc_fault("audio.acoustics.emitters.${eid}.tailMs must be number")) }
+                pc_check_range(tm, 0.0, 10000.0, "audio.acoustics.emitters.${eid}.tailMs")?
+            }
+            if em.get_view("doppler") is .Some(dv) && !dv.is_null() {
+                pc_deny_unknown(dv, ["maxRatio", "smoothMs"], "audio.acoustics.emitters.${eid}.doppler")?
+                pc_check_range(pc_opt_f64(dv, "maxRatio", 1.5, "audio.acoustics.emitters.${eid}.doppler")?, 1.01, 2.0, "audio.acoustics.emitters.${eid}.doppler.maxRatio")?
+                pc_check_range(pc_opt_f64(dv, "smoothMs", 24.0, "audio.acoustics.emitters.${eid}.doppler")?, 0.0, 1000.0, "audio.acoustics.emitters.${eid}.doppler.smoothMs")?
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn pc_check_audio_graphs_params_cues(
+    graphs_opt: Option<std.json.Value>,
+    params_opt: Option<std.json.Value>,
+    cues_opt: Option<std.json.Value>,
+) -> Result<(), EngineFault> {
+    if params_opt is .Some(pv) && !pv.is_null() {
+        let .Object { keys, values } = pv else { return .Err(pc_fault("audio.parameters must be a named object")) }
+        for i in 0u64..keys.len() {
+            let pid = keys[i]
+            if !pe_plugin.valid_id(pid) { return .Err(pc_fault("invalid parameter id ${pid}")) }
+            let p = values[i]
+            pc_deny_unknown(p, ["default", "min", "max", "smoothMs"], "audio.parameters.${pid}")?
+            let def_v = pc_req_f64(p, "default", "audio.parameters.${pid}")?
+            let min_v = pc_req_f64(p, "min", "audio.parameters.${pid}")?
+            let max_v = pc_req_f64(p, "max", "audio.parameters.${pid}")?
+            let sm = pc_opt_f64(p, "smoothMs", 0.0, "audio.parameters.${pid}")?
+            if !std.f64.is_finite(max_v - min_v) || def_v < min_v || def_v > max_v || sm < 0.0 || sm > 10000.0 {
+                return .Err(pc_fault("audio.parameters.${pid}: expected finite min <= default <= max and smoothMs in 0..10000"))
+            }
+        }
+    }
+    let graph_names = std.Set.new<str>()
+    if graphs_opt is .Some(gv) && !gv.is_null() {
+        let .Object { keys: gks, values: gvs } = gv else { return .Err(pc_fault("audio.graphs must be object")) }
+        for gi in 0u64..gks.len() {
+            let gname = gks[gi]
+            let gobj = gvs[gi]
+            if !pe_plugin.valid_id(gname) { return .Err(pc_fault("invalid graph id ${gname}")) }
+            let _ = graph_names.insert(gname.clone())
+            pc_deny_unknown(
+                gobj,
+                ["duration", "continuous", "gain", "pan", "fade", "seed", "bus", "range", "priority", "spatial", "nodes", "output"],
+                "audio.graphs.${gname}",
+            )?
+            let continuous = pc_opt_bool(gobj, "continuous", false, "audio.graphs.${gname}")?
+            let duration = pc_opt_f64(gobj, "duration", 0.0, "audio.graphs.${gname}")?
+            let gain = pc_opt_f64(gobj, "gain", 0.35, "audio.graphs.${gname}")?
+            let pan = pc_opt_f64(gobj, "pan", 0.0, "audio.graphs.${gname}")?
+            let fade = pc_opt_f64(gobj, "fade", 0.002, "audio.graphs.${gname}")?
+            let range = pc_opt_f64(gobj, "range", 28.0, "audio.graphs.${gname}")?
+            let _ = pc_opt_u64(gobj, "seed", 0u64, "audio.graphs.${gname}")?
+            if pc_opt_u64(gobj, "priority", 0u64, "audio.graphs.${gname}")? > 5u64 {
+                return .Err(pc_fault("audio.graphs.${gname}.priority must be 0..5"))
+            }
+            if pc_opt_str_maybe(gobj, "bus", "audio.graphs.${gname}")? is .Some(bs) {
+                if !pc_valid_bus(bs) { return .Err(pc_fault("graph ${gname}: unknown bus ${bs}")) }
+            }
+            let max_fade = if continuous { 1.0 } else { duration * 0.5 }
+            if (continuous && duration != 0.0)
+                || (!continuous && (duration < 0.005 || duration > 3600.0))
+                || gain < 0.0 || gain > 4.0
+                || pan < -1.0 || pan > 1.0
+                || fade < 0.0 || fade > max_fade
+                || range < 0.1 || range > 10000.0
+            {
+                return .Err(pc_fault("audio.graphs.${gname}: invalid duration/continuous/gain/pan/fade/range"))
+            }
+            let .Some(.List { items: nitems }) = gobj.get_view("nodes") else {
+                return .Err(pc_fault("graph ${gname}: missing nodes array"))
+            }
+            if nitems.len() == 0u64 { return .Err(pc_fault("graph ${gname}: requires at least one node")) }
+            let reserved = std.Set.new<str>()
+            for ni in 0u64..nitems.len() {
+                let nid = pc_req_str(nitems[ni], "id", "graph.${gname}.node")?
+                if !pe_plugin.valid_id(nid) || reserved.contains(nid) {
+                    return .Err(pc_fault("audio.graphs.${gname}: duplicate or invalid node id ${nid}"))
+                }
+                let _ = reserved.insert(move nid)
+            }
+            if pc_opt_str_maybe(gobj, "output", "audio.graphs.${gname}")? is .Some(os) {
+                if !reserved.contains(os) { return .Err(pc_fault("audio.graphs.${gname}: unknown output node ${os}")) }
+            }
+            for ni in 0u64..nitems.len() {
+                let node = nitems[ni]
+                let ntype = pc_req_str(node, "type", "graph.${gname}.node")?
+                let nid = pc_req_str(node, "id", "graph.${gname}.node")?
+                if ntype == "plugin" {
+                    pc_deny_unknown(node, ["id", "type", "plugin", "node", "inputs", "controls"], "graph.${gname}.${nid}")?
+                    let plug = pc_req_str(node, "plugin", "graph.${gname}.${nid}")?
+                    if plug != "audio" { return .Err(pc_fault("unknown DSP plugin ${plug}")) }
+                    let pnode = pc_req_str(node, "node", "graph.${gname}.${nid}")?
+                    if !pc_is_audio_dsp_node(pnode) { return .Err(pc_fault("unknown DSP library node ${pnode}")) }
+                    let need_dry = pc_audio_dsp_requires_dry(pnode)
+                    let wired_count = 0u64
+                    if node.get_view("inputs") is .Some(inv) && !inv.is_null() {
+                        let .Object { keys: iks, values: ivs } = inv else { return .Err(pc_fault("graph.${gname}.${nid}.inputs must be object")) }
+                        wired_count = iks.len()
+                        for ii in 0u64..iks.len() {
+                            let .Some(src_w) = ivs[ii].as_str() else { return .Err(pc_fault("graph.${gname}.${nid}.inputs.${iks[ii]} must be string")) }
+                            if !reserved.contains(src_w) { return .Err(pc_fault("graph.${gname}.${nid}: unknown input node ${src_w}")) }
+                            if need_dry && iks[ii] != "dry" { return .Err(pc_fault("graph.${gname}.${nid}: unknown input ${iks[ii]}")) }
+                        }
+                    }
+                    if (need_dry && wired_count != 1u64) || (!need_dry && wired_count != 0u64) {
+                        return .Err(pc_fault("graph.${gname}.${nid}: requires exact declared inputs for ${pnode}"))
+                    }
+                    if node.get_view("controls") is .Some(ncv) && !ncv.is_null() {
+                        let .Object { keys: cks, values: cvs } = ncv else { return .Err(pc_fault("graph.${gname}.${nid}.controls must be object")) }
+                        for ci in 0u64..cks.len() {
+                            let ck = cks[ci]
+                            let .Some((lo, hi)) = pc_audio_dsp_control_range(pnode, ck) else {
+                                return .Err(pc_fault("unknown DSP control ${ck} on ${pnode}"))
+                            }
+                            if cvs[ci].as_f64() is .Some(val) {
+                                pc_check_range(val, lo, hi, "graph.${gname}.${nid}.controls.${ck}")?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cues_opt is .Some(cv) && !cv.is_null() {
+        let .Object { keys: cks, values: cvs } = cv else { return .Err(pc_fault("audio.cues must be object")) }
+        for ci in 0u64..cks.len() {
+            let ckey = cks[ci]
+            let centry = cvs[ci]
+            if !pe_plugin.valid_id(ckey) { return .Err(pc_fault("invalid cue ID ${ckey}")) }
+            pc_deny_unknown(
+                centry,
+                ["graph", "bus", "gain", "pitch", "range", "priority", "duck", "caption", "captionMs", "rise", "spatial"],
+                "audio.cues.${ckey}",
+            )?
+            let gref = pc_req_str(centry, "graph", "audio.cues.${ckey}")?
+            if !graph_names.contains(gref) { return .Err(pc_fault("audio.cues.${ckey}: no graph named ${gref}")) }
+            if graph_names.contains(ckey) && ckey != gref {
+                return .Err(pc_fault("audio.cues.${ckey} cannot shadow a different graph"))
+            }
+            if pc_opt_str_maybe(centry, "bus", "audio.cues.${ckey}")? is .Some(bs) {
+                if !pc_valid_bus(bs) { return .Err(pc_fault("audio.cues.${ckey}: unknown bus ${bs}")) }
+            }
+            pc_check_range(pc_opt_f64(centry, "gain", 1.0, "audio.cues.${ckey}")?, 0.0, 3.0, "audio.cues.${ckey}.gain")?
+            pc_check_range(pc_opt_f64(centry, "pitch", 1.0, "audio.cues.${ckey}")?, 0.22, 4.0, "audio.cues.${ckey}.pitch")?
+            pc_check_range(pc_opt_f64(centry, "range", 28.0, "audio.cues.${ckey}")?, 0.1, 10000.0, "audio.cues.${ckey}.range")?
+            if pc_opt_u64(centry, "priority", 0u64, "audio.cues.${ckey}")? > 5u64 {
+                return .Err(pc_fault("audio.cues.${ckey}.priority must be 0..5"))
+            }
+            if pc_opt_u64(centry, "captionMs", 0u64, "audio.cues.${ckey}")? > 60000u64 {
+                return .Err(pc_fault("audio.cues.${ckey}.captionMs must be 0..60000"))
+            }
+            if centry.get_view("rise") is .Some(rv) && !rv.is_null() {
+                return .Err(pc_fault("audio.cues.${ckey}: rise is only valid on looping beds"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Validates `game.pluginConfigs["audio"]` (`AudioPluginConfig.from_value` + `validate` 1:1).
+pub fn validate_audio_plugin_config(v: std.json.Value) -> Result<AudioConfigSummary, EngineFault> {
+    if v.is_null() {
+        return .Ok(AudioConfigSummary {
+            enabled: true, has_music: false, has_acoustics: false,
+            zones: 0u64, soundscapes: 0u64, graphs: 0u64, presets: 0u64,
+        })
+    }
+    if v is .Bool { value } {
+        if value {
+            return .Ok(AudioConfigSummary {
+                enabled: true, has_music: false, has_acoustics: false,
+                zones: 0u64, soundscapes: 0u64, graphs: 0u64, presets: 0u64,
+            })
+        }
+        return .Err(pc_fault("audio plugin is explicitly disabled"))
+    }
+    pc_deny_unknown(
+        v,
+        ["enabled", "revision", "mix", "music", "acoustics", "zones", "soundscapes", "graphs", "parameters", "cues", "presets", "environment"],
+        "audio plugin config",
+    )?
+    let enabled = pc_opt_bool(v, "enabled", true, "audio")?
+    if pc_opt_str_maybe(v, "revision", "audio")? is .Some(rev) {
+        if !pc_valid_cook_id(rev) {
+            return .Err(pc_fault("audio.revision must be 1..=96 valid identifier characters"))
+        }
+    }
+    if v.get_view("mix") is .Some(mv) && !mv.is_null() {
+        pc_deny_unknown(
+            mv,
+            ["maxVoices", "master", "music", "ambient", "effects", "dialogue", "ui", "duck", "commandBudget"],
+            "audio.mix",
+        )?
+        let mv_count = pc_opt_u64(mv, "maxVoices", 64u64, "audio.mix")?
+        if mv_count < 1u64 || mv_count > 1024u64 {
+            return .Err(pc_fault("audio.mix.maxVoices must be within 1..=1024"))
+        }
+        let cb = pc_opt_u64(mv, "commandBudget", 4096u64, "audio.mix")?
+        if cb < 1u64 || cb > 65536u64 {
+            return .Err(pc_fault("audio.mix.commandBudget must be within 1..=65536"))
+        }
+        for bus_key in ["master", "music", "ambient", "effects", "dialogue", "ui"] {
+            pc_check_range(pc_opt_f64(mv, bus_key, 1.0, "audio.mix")?, 0.0, 4.0, "audio.mix.${bus_key}")?
+        }
+        pc_check_range(pc_opt_f64(mv, "duck", 0.34, "audio.mix")?, 0.0, 1.0, "audio.mix.duck")?
+    }
+    let has_music = false
+    if v.get_view("music") is .Some(mv) && !mv.is_null() {
+        pc_check_audio_music(mv)?
+        has_music = true
+    }
+    let has_acoustics = false
+    if v.get_view("acoustics") is .Some(av) && !av.is_null() {
+        pc_check_audio_acoustics(av)?
+        has_acoustics = true
+    }
+    let zone_count = 0u64
+    if v.get_view("zones") is .Some(zv) && !zv.is_null() {
+        let .List { items } = zv else { return .Err(pc_fault("audio.zones must be array")) }
+        if items.len() > 16384u64 { return .Err(pc_fault("audio.zones supports at most 16384 entries")) }
+        let zone_ids = std.Set.new<str>()
+        for i in 0u64..items.len() {
+            let z = items[i]
+            pc_deny_unknown(
+                z,
+                ["id", "center", "halfExtents", "fade", "send", "room", "damping", "ir", "lowpassHz", "soundscape", "priority"],
+                "audio.zone",
+            )?
+            let zid = pc_req_str(z, "id", "audio.zone")?
+            if !pe_plugin.valid_id(zid) { return .Err(pc_fault("audio.zones.${zid}: invalid id")) }
+            if zone_ids.contains(zid) { return .Err(pc_fault("duplicate audio zone id ${zid}")) }
+            let _ = zone_ids.insert(zid.clone())
+            let .Some(cv) = z.get_view("center") else { return .Err(pc_fault("audio.zone requires center")) }
+            let .Some(hv) = z.get_view("halfExtents") else { return .Err(pc_fault("audio.zone requires halfExtents")) }
+            if !pc_valid_point3(pc_parse_vec3(cv, "audio.zones.${zid}.center")?) {
+                return .Err(pc_fault("audio.zones.${zid}.center out of bounds"))
+            }
+            let h = pc_parse_vec3(hv, "audio.zones.${zid}.halfExtents")?
+            for k in 0u64..3u64 { pc_check_range(h[k], 0.1, 10000.0, "audio.zones.${zid}.halfExtents")? }
+            pc_check_range(pc_opt_f64(z, "fade", 1.0, "audio.zones.${zid}")?, 0.0, 1000.0, "audio.zones.${zid}.fade")?
+            pc_check_range(pc_opt_f64(z, "send", 0.35, "audio.zones.${zid}")?, 0.0, 1.0, "audio.zones.${zid}.send")?
+            if z.get_view("room") is .Some(rv) && !rv.is_null() {
+                pc_check_range(pc_opt_f64(z, "room", 0.5, "audio.zones.${zid}")?, 0.0, 1.0, "audio.zones.${zid}.room")?
+            }
+            if z.get_view("damping") is .Some(dv) && !dv.is_null() {
+                pc_check_range(pc_opt_f64(z, "damping", 0.45, "audio.zones.${zid}")?, 0.0, 1.0, "audio.zones.${zid}.damping")?
+            }
+            if pc_opt_str_maybe(z, "ir", "audio.zones.${zid}")? is .Some(ir) {
+                if !pc_valid_ir(ir) { return .Err(pc_fault("audio.zones.${zid}.ir: unknown IR preset ${ir}")) }
+            }
+            if z.get_view("lowpassHz") is .Some(lv) && !lv.is_null() {
+                pc_check_range(pc_opt_f64(z, "lowpassHz", 20000.0, "audio.zones.${zid}")?, 20.0, 20000.0, "audio.zones.${zid}.lowpassHz")?
+            }
+            if pc_opt_str_maybe(z, "soundscape", "audio.zones.${zid}")? is .Some(sc) {
+                if !pe_plugin.valid_id(sc) { return .Err(pc_fault("audio.zones.${zid}.soundscape: invalid id")) }
+            }
+            let _ = pc_opt_i64(z, "priority", 0i64, "audio.zones.${zid}")?
+        }
+        zone_count = items.len()
+    }
+    let soundscape_count = 0u64
+    if v.get_view("soundscapes") is .Some(sv) && !sv.is_null() {
+        let .List { items } = sv else { return .Err(pc_fault("audio.soundscapes must be array")) }
+        if items.len() > 2048u64 { return .Err(pc_fault("audio.soundscapes supports at most 2048 entries")) }
+        let sc_ids = std.Set.new<str>()
+        for i in 0u64..items.len() {
+            let s = items[i]
+            pc_deny_unknown(
+                s,
+                ["id", "cue", "bus", "baseGain", "windGain", "rainGain", "snowGain", "waterGain", "waterfallGain", "underwaterGain", "zone", "minWindMps", "maxWindMps"],
+                "audio.soundscape",
+            )?
+            let sid = pc_req_str(s, "id", "audio.soundscape")?
+            let cue = pc_req_str(s, "cue", "audio.soundscape")?
+            if !pe_plugin.valid_id(sid) || !pe_plugin.valid_id(cue) {
+                return .Err(pc_fault("audio.soundscapes.${sid}: invalid id or cue"))
+            }
+            if sc_ids.contains(sid) { return .Err(pc_fault("duplicate audio soundscape id ${sid}")) }
+            let _ = sc_ids.insert(sid.clone())
+            let bus = pc_opt_str(s, "bus", "ambient", "audio.soundscapes.${sid}")?
+            if !pc_valid_bus(bus) { return .Err(pc_fault("audio.soundscapes.${sid}.bus: unknown bus ${bus}")) }
+            for gk in ["baseGain", "windGain", "rainGain", "snowGain", "waterGain", "waterfallGain", "underwaterGain"] {
+                pc_check_range(pc_opt_f64(s, gk, 0.0, "audio.soundscapes.${sid}")?, 0.0, 2.0, "audio.soundscapes.${sid}.${gk}")?
+            }
+            let min_w = pc_opt_f64(s, "minWindMps", 0.0, "audio.soundscapes.${sid}")?
+            let max_w = pc_opt_f64(s, "maxWindMps", 25.0, "audio.soundscapes.${sid}")?
+            pc_check_range(min_w, 0.0, 100.0, "audio.soundscapes.${sid}.minWindMps")?
+            pc_check_range(max_w, min_w + 0.1, 150.0, "audio.soundscapes.${sid}.maxWindMps")?
+            if pc_opt_str_maybe(s, "zone", "audio.soundscapes.${sid}")? is .Some(z) {
+                if !pe_plugin.valid_id(z) { return .Err(pc_fault("audio.soundscapes.${sid}.zone: invalid id")) }
+            }
+        }
+        soundscape_count = items.len()
+    }
+    let preset_count = 0u64
+    if v.get_view("presets") is .Some(pv) && !pv.is_null() {
+        let .Object { keys: pks, values: pvs } = pv else { return .Err(pc_fault("audio.presets must be object")) }
+        if pks.len() > 16384u64 { return .Err(pc_fault("audio.presets supports at most 16384 entries")) }
+        for i in 0u64..pks.len() {
+            let pid = pks[i]
+            if !pe_plugin.valid_id(pid) { return .Err(pc_fault("audio.presets.${pid}: invalid preset id")) }
+            let pr = pvs[i]
+            pc_deny_unknown(pr, ["node", "controls", "bus"], "audio.presets.${pid}")?
+            let node = pc_req_str(pr, "node", "audio.presets.${pid}")?
+            if !pc_is_audio_dsp_node(node) {
+                return .Err(pc_fault("audio.presets.${pid}.node: unknown DSP library node ${node}"))
+            }
+            let bus = pc_opt_str(pr, "bus", "effects", "audio.presets.${pid}")?
+            if !pc_valid_bus(bus) { return .Err(pc_fault("audio.presets.${pid}.bus: unknown bus ${bus}")) }
+            if pr.get_view("controls") is .Some(cv) && !cv.is_null() {
+                let .Object { keys: cks, values: cvs } = cv else { return .Err(pc_fault("preset.controls must be object")) }
+                for ci in 0u64..cks.len() {
+                    let ck = cks[ci]
+                    let .Some((lo, hi)) = pc_audio_dsp_control_range(node, ck) else {
+                        return .Err(pc_fault("audio.presets.${pid}.controls.${ck}: unknown control for node ${node}"))
+                    }
+                    let .Some(val) = cvs[ci].as_f64() else { return .Err(pc_fault("preset control must be number")) }
+                    pc_check_range(val, lo, hi, "audio.presets.${pid}.controls.${ck}")?
+                }
+            }
+        }
+        preset_count = pks.len()
+    }
+    if v.get_view("environment") is .Some(ev) && !ev.is_null() {
+        pc_deny_unknown(ev, ["enabled", "underwaterCutoffHz", "underwaterGain", "waterSearchRadius", "windReferenceMps"], "audio.environment")?
+        let _ = pc_opt_bool(ev, "enabled", true, "audio.environment")?
+        pc_check_range(pc_opt_f64(ev, "underwaterCutoffHz", 420.0, "audio.environment")?, 80.0, 20000.0, "audio.environment.underwaterCutoffHz")?
+        pc_check_range(pc_opt_f64(ev, "underwaterGain", 0.55, "audio.environment")?, 0.0, 2.0, "audio.environment.underwaterGain")?
+        pc_check_range(pc_opt_f64(ev, "waterSearchRadius", 24.0, "audio.environment")?, 0.5, 200.0, "audio.environment.waterSearchRadius")?
+        pc_check_range(pc_opt_f64(ev, "windReferenceMps", 20.0, "audio.environment")?, 1.0, 100.0, "audio.environment.windReferenceMps")?
+    }
+    let graphs_opt: Option<std.json.Value> = match v.get_view("graphs") { .Some(x) => .Some(x.to_owned()), .None => .None }
+    let params_opt: Option<std.json.Value> = match v.get_view("parameters") { .Some(x) => .Some(x.to_owned()), .None => .None }
+    let cues_opt: Option<std.json.Value> = match v.get_view("cues") { .Some(x) => .Some(x.to_owned()), .None => .None }
+    let graph_count = match graphs_opt { .Some(.Object { keys, .. }) => keys.len(), _ => 0u64 }
+    if graphs_opt is .Some(_) || params_opt is .Some(_) || cues_opt is .Some(_) {
+        pc_check_audio_graphs_params_cues(graphs_opt, params_opt, cues_opt)?
+    }
+    .Ok(AudioConfigSummary {
+        enabled,
+        has_music,
+        has_acoustics,
+        zones: zone_count,
+        soundscapes: soundscape_count,
+        graphs: graph_count,
+        presets: preset_count,
+    })
+}
+
+priv fn pc_validate_audio_emitter_comp(v: std.json.Value) -> Result<(), EngineFault> {
+    pc_deny_unknown(
+        v,
+        ["cue", "room", "enabled", "pulse", "pulseFrames", "tailMs", "gain", "radius", "range", "reference", "doppler", "dopplerMaxRatio", "dopplerSmoothMs", "bus", "ignoreSelf"],
+        "audio.Emitter",
+    )?
+    let cue = pc_opt_str(v, "cue", "", "audio.Emitter")?
+    if !pe_plugin.valid_id(cue) { return .Err(pc_fault("audio.Emitter.cue must be a valid identifier")) }
+    if pc_opt_str_maybe(v, "room", "audio.Emitter")? is .Some(r) {
+        if !pc_valid_audio_ident(r) { return .Err(pc_fault("audio.Emitter.room must be a valid room identifier")) }
+    }
+    let _ = pc_opt_bool(v, "enabled", true, "audio.Emitter")?
+    let pulse = pc_opt_bool(v, "pulse", false, "audio.Emitter")?
+    let pf = pc_opt_u64(v, "pulseFrames", 0u64, "audio.Emitter")?
+    if pf > 172_800_000u64 { return .Err(pc_fault("audio.Emitter.pulseFrames must be <= 172800000")) }
+    pc_check_range(pc_opt_f64(v, "tailMs", 1200.0, "audio.Emitter")?, 0.0, 10000.0, "audio.Emitter.tailMs")?
+    pc_check_range(pc_opt_f64(v, "gain", 1.0, "audio.Emitter")?, 0.0, 2.0, "audio.Emitter.gain")?
+    pc_check_range(pc_opt_f64(v, "radius", 0.32, "audio.Emitter")?, 0.0, 50.0, "audio.Emitter.radius")?
+    let range = pc_opt_f64(v, "range", 90.0, "audio.Emitter")?
+    pc_check_range(range, 0.1, 10000.0, "audio.Emitter.range")?
+    pc_check_range(pc_opt_f64(v, "reference", 1.0, "audio.Emitter")?, 0.05, range, "audio.Emitter.reference")?
+    let doppler = pc_opt_bool(v, "doppler", false, "audio.Emitter")?
+    if pulse && doppler { return .Err(pc_fault("audio.Emitter: doppler requires a sustained emitter (pulse=false)")) }
+    pc_check_range(pc_opt_f64(v, "dopplerMaxRatio", 1.5, "audio.Emitter")?, 1.01, 2.0, "audio.Emitter.dopplerMaxRatio")?
+    pc_check_range(pc_opt_f64(v, "dopplerSmoothMs", 24.0, "audio.Emitter")?, 0.0, 1000.0, "audio.Emitter.dopplerSmoothMs")?
+    let bus = pc_opt_str(v, "bus", "effects", "audio.Emitter")?
+    if !pc_valid_bus(bus) { return .Err(pc_fault("audio.Emitter.bus: unknown bus ${bus}")) }
+    let _ = pc_opt_bool(v, "ignoreSelf", true, "audio.Emitter")?
+    .Ok(())
+}
+
+priv fn pc_validate_audio_zone_comp(v: std.json.Value) -> Result<(), EngineFault> {
+    pc_deny_unknown(v, ["roomId", "halfExtents", "fade", "send", "size", "damping", "ir", "soundscape", "priority"], "audio.Zone")?
+    if pc_opt_str_maybe(v, "roomId", "audio.Zone")? is .Some(rid) {
+        if !pc_valid_audio_ident(rid) { return .Err(pc_fault("audio.Zone.roomId must be a valid identifier")) }
+    }
+    if v.get_view("halfExtents") is .Some(hv) && !hv.is_null() {
+        let h = pc_parse_vec3(hv, "audio.Zone.halfExtents")?
+        for k in 0u64..3u64 { pc_check_range(h[k], 0.1, 10000.0, "audio.Zone.halfExtents")? }
+    }
+    pc_check_range(pc_opt_f64(v, "fade", 1.0, "audio.Zone")?, 0.0, 1000.0, "audio.Zone.fade")?
+    pc_check_range(pc_opt_f64(v, "send", 0.35, "audio.Zone")?, 0.0, 1.0, "audio.Zone.send")?
+    pc_check_range(pc_opt_f64(v, "size", 0.5, "audio.Zone")?, 0.0, 1.0, "audio.Zone.size")?
+    pc_check_range(pc_opt_f64(v, "damping", 0.45, "audio.Zone")?, 0.0, 1.0, "audio.Zone.damping")?
+    if pc_opt_str_maybe(v, "ir", "audio.Zone")? is .Some(ir) {
+        if !pc_valid_ir(ir) { return .Err(pc_fault("audio.Zone.ir: unknown preset ${ir}")) }
+    }
+    if pc_opt_str_maybe(v, "soundscape", "audio.Zone")? is .Some(sc) {
+        if !pe_plugin.valid_id(sc) { return .Err(pc_fault("audio.Zone.soundscape must be a valid identifier")) }
+    }
+    let prio = pc_opt_i64(v, "priority", 0i64, "audio.Zone")?
+    if prio < -100i64 || prio > 100i64 { return .Err(pc_fault("audio.Zone.priority must be within -100..=100")) }
+    .Ok(())
+}
+
+priv fn pc_validate_audio_portal_comp(v: std.json.Value) -> Result<(), EngineFault> {
+    pc_deny_unknown(v, ["from", "to", "open", "lossDb", "cutoffHz"], "audio.Portal")?
+    let from_r = pc_opt_str(v, "from", "", "audio.Portal")?
+    let to_r = pc_opt_str(v, "to", "", "audio.Portal")?
+    if !pc_valid_audio_ident(from_r) || !pc_valid_audio_ident(to_r) || from_r == to_r {
+        return .Err(pc_fault("audio.Portal requires distinct valid from/to room identifiers"))
+    }
+    let _ = pc_opt_bool(v, "open", true, "audio.Portal")?
+    pc_check_range(pc_opt_f64(v, "lossDb", 2.0, "audio.Portal")?, 0.0, 96.0, "audio.Portal.lossDb")?
+    pc_check_range(pc_opt_f64(v, "cutoffHz", 14000.0, "audio.Portal")?, 80.0, 20000.0, "audio.Portal.cutoffHz")?
+    .Ok(())
+}
+
+priv fn pc_validate_audio_listener_comp(v: std.json.Value) -> Result<(), EngineFault> {
+    pc_deny_unknown(v, ["room", "offset", "ignoreSelf", "active"], "audio.Listener")?
+    if pc_opt_str_maybe(v, "room", "audio.Listener")? is .Some(r) {
+        if !pc_valid_audio_ident(r) { return .Err(pc_fault("audio.Listener.room must be a valid room identifier")) }
+    }
+    if v.get_view("offset") is .Some(ov) && !ov.is_null() {
+        let off = pc_parse_vec3(ov, "audio.Listener.offset")?
+        for k in 0u64..3u64 { pc_check_range(off[k], -100.0, 100.0, "audio.Listener.offset")? }
+    }
+    let _ = pc_opt_bool(v, "ignoreSelf", true, "audio.Listener")?
+    let _ = pc_opt_bool(v, "active", true, "audio.Listener")?
+    .Ok(())
+}

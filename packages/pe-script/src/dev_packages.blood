@@ -1,0 +1,678 @@
+/// Finds the packages and loose scripts of a project folder.
+namespace pe_script
+
+// ---------------------------------------------------------------------------
+// Pure-Venom Package Manifest Parser (Unknown Package Name)
+// ---------------------------------------------------------------------------
+
+priv fn parse_pure_package_manifest_name(manifest_path: str, declaration: str) -> Result<(str, Vec<str>), str> {
+    let toks = manifest_tokens(declaration)
+    let n = toks.len()
+    let pkg_start: Option<u64> = .None
+    for i in 0u64..n {
+        if toks[i].kind == MT_WORD && toks[i].text == "Package"
+            && i + 1u64 < n && toks[i + 1u64].kind == MT_PUNCT && toks[i + 1u64].text == "{"
+        {
+            pkg_start = .Some(i + 2u64)
+            break
+        }
+    }
+    let .Some(start) = pkg_start else {
+        return .Err("${manifest_path} does not declare a Package")
+    }
+    let declared_name = ""
+    let depth = 1u32
+    let i = start
+    while i < n && depth > 0u32 {
+        let t = toks[i]
+        if t.kind == MT_PUNCT && t.text == "{" { depth += 1u32; i += 1u64; continue }
+        if t.kind == MT_PUNCT && t.text == "}" { depth -= 1u32; i += 1u64; continue }
+        if depth == 1u32 && t.kind == MT_WORD && t.text == "name"
+            && i + 2u64 < n && toks[i + 1u64].kind == MT_PUNCT && toks[i + 1u64].text == ":"
+            && toks[i + 2u64].kind == MT_STR
+        {
+            declared_name = toks[i + 2u64].text.clone()
+            break
+        }
+        i += 1u64
+    }
+    if !valid_package_name(declared_name) {
+        return .Err("${manifest_path} has invalid or missing Package name")
+    }
+    let deps = validate_pure_package_manifest(manifest_path, declaration, declared_name)?
+    .Ok((move declared_name, move deps))
+}
+
+// ---------------------------------------------------------------------------
+// Convention `package.blood` Discovery (Bounded Depth <= 3)
+// ---------------------------------------------------------------------------
+
+priv struct DiscoveredLocalPkg {
+    pkg: DevPackage
+    rel_dir: str
+    summary: SourceSummary
+    primary_ns: str
+    menu_ns: str
+    is_gameplay: bool
+    is_menu: bool
+}
+
+priv fn should_skip_scan_dir(name: str) -> bool {
+    name.starts_with(".") || name == "target" || name == "node_modules"
+        || name == "dist" || name == "build" || name == "tests"
+}
+
+priv fn scan_convention_packages_rec(
+    project_root: str,
+    rel_dir: str,
+    depth: u32,
+    mut out: Vec<DiscoveredLocalPkg>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > 3u32 { return .Ok(()) }
+    let dir = if rel_dir.is_empty() { project_root.clone() } else { "${project_root}/${rel_dir}" }
+    let manifest_path = "${dir}/package.blood"
+    let has_manifest = std.sys.Fs.exists(manifest_path) catch { _ => false }
+    let has_src = std.sys.Fs.exists("${dir}/src") catch { _ => false }
+    if depth >= 1u32 && has_manifest && has_src {
+        let decl = std.sys.Fs.read_text(manifest_path) catch {
+            _ => return .Err("Cannot read '${manifest_path}'")
+        }
+        let (pkg_name, deps) = parse_pure_package_manifest_name(manifest_path, decl)?
+        let files = Vec.new<DevFile>()
+        collect_blood_recursive(dir, "src", mut files)?
+        if !files.is_empty() {
+            files.push(DevFile { rel_path: "package.blood", content: move decl })
+            files.sort_by({ a: DevFile, b: DevFile => a.rel_path.cmp(b.rel_path) })
+            let summary = SourceSummary.empty()
+            let primary_ns = ""
+            let menu_ns = ""
+            let first_ns = ""
+            for f in files {
+                if !f.rel_path.starts_with("src/") || !f.rel_path.ends_with(".blood") { continue }
+                let s = inspect_venom_source(f.content)
+                if s.declared_ns is .Some(dns) {
+                    if first_ns.is_empty() { first_ns = dns.clone() }
+                    if (s.has_step || s.has_enter_recorded) && primary_ns.is_empty() {
+                        primary_ns = dns.clone()
+                    }
+                    if (s.has_menu_view || s.has_menu_handle) && menu_ns.is_empty() {
+                        menu_ns = dns.clone()
+                    }
+                }
+                summary.merge(s)
+            }
+            if primary_ns.is_empty() { primary_ns = first_ns.clone() }
+            if menu_ns.is_empty() { menu_ns = first_ns.clone() }
+            let is_gameplay = (summary.has_step || summary.has_enter_recorded) && !primary_ns.is_empty()
+            let is_menu = summary.has_menu_view && summary.has_menu_handle && !menu_ns.is_empty()
+            let resolved_root = std.sys.Fs.resolve(dir) catch { _ => dir.clone() }
+            out.push(DiscoveredLocalPkg {
+                pkg: DevPackage { name: move pkg_name, root: move resolved_root, deps: move deps, files: move files }
+                rel_dir: rel_dir.clone()
+                summary: move summary
+                primary_ns: move primary_ns
+                menu_ns: move menu_ns
+                is_gameplay
+                is_menu
+            })
+        }
+        // Do not descend inside a discovered package's subdirectories.
+        return .Ok(())
+    }
+    if depth == 3u32 { return .Ok(()) }
+    let entries = std.sys.Fs.list(dir) catch { _ => return .Ok(()) }
+    let names = Vec.with_capacity<str>(entries.len())
+    for e in entries { names.push(e.name.clone()) }
+    names.sort_by({ a: str, b: str => a.cmp(b) })
+    for name in names {
+        if should_skip_scan_dir(name) { continue }
+        let child_rel = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+        let full = "${project_root}/${child_rel}"
+        let st = std.sys.Fs.lstat(full) catch { _ => continue }
+        if st.kind is std.sys.FileKind.Dir {
+            scan_convention_packages_rec(project_root, child_rel, depth + 1u32, mut out)?
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Project Metadata Helpers (`game.json`, `ui/config.json`, `// @linked`)
+// ---------------------------------------------------------------------------
+
+priv struct ProjectDiscoveryMeta {
+    game_id: str
+    rules: str
+    play_script: Option<str>
+    play_package: Option<str>
+    sdk_json: str
+    menu_entry_pkg: Option<str>
+}
+
+priv fn read_project_discovery_meta(project_root: str) -> ProjectDiscoveryMeta needs { std.sys.Fs } {
+    let meta = ProjectDiscoveryMeta {
+        game_id: "game"
+        rules: "game"
+        play_script: .None
+        play_package: .None
+        sdk_json: "{}"
+        menu_entry_pkg: .None
+    }
+    let raw = std.sys.Fs.read_text("${project_root}/game.json") catch { _ => "" }
+    if !raw.is_empty() {
+        if (try std.json.Value.parse(raw)) is .Ok(gv) {
+            if gv.get_view("id") is .Some(.Str { value }) && !value.is_empty() {
+                meta.game_id = value.clone()
+            }
+            if gv.get_view("rules") is .Some(.Str { value }) && !value.is_empty() {
+                meta.rules = value.clone()
+            }
+            if gv.get_view("play") is .Some(pv) {
+                if pv.get_view("script") is .Some(.Str { value }) && !value.trim().is_empty() {
+                    meta.play_script = .Some(value.trim().clone())
+                }
+                if pv.get_view("package") is .Some(.Str { value }) && !value.trim().is_empty() {
+                    meta.play_package = .Some(value.trim().clone())
+                }
+                if pv.get_view("sdk") is .Some(sv) && sv.is_object() {
+                    meta.sdk_json = sv.to_owned().encode()
+                }
+            }
+        }
+    }
+    let ui_raw = std.sys.Fs.read_text("${project_root}/ui/config.json") catch { _ => "" }
+    if !ui_raw.is_empty() {
+        if (try std.json.Value.parse(ui_raw)) is .Ok(uv) {
+            if uv.get_view("entry") is .Some(.Str { value }) && value.starts_with("venom:") {
+                let b: [u8] = value
+                let mpkg = std.text.from_utf8_lossy(b[6u64..b.len()])
+                if valid_package_name(mpkg) {
+                    meta.menu_entry_pkg = .Some(move mpkg)
+                }
+            }
+        }
+    }
+    meta
+}
+
+/// A revision has its own names and behaviors, whatever the `game.json` of the folder says today
+fn ProjectDiscoveryMeta.name_as(mut m: ProjectDiscoveryMeta, revision: world.Project) {
+    m.game_id = revision.game.id.clone()
+    m.rules = revision.game.rules.clone()
+    m.sdk_json = project_sdk(revision)
+}
+
+fn extract_linked_pkg_hint(script_text: str) -> Option<str> {
+    for line in std.text.lines(script_text) {
+        let trimmed = line.trim()
+        if trimmed.starts_with("// @linked ") {
+            let b: [u8] = trimmed
+            let rest = std.text.from_utf8_lossy(b[11u64..b.len()]).trim()
+            let parts = rest.split(" ")
+            if !parts.is_empty() && valid_package_name(parts[0u64]) {
+                return .Some(parts[0u64].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Builds a `DevLink` with deterministic digests, directive, and watched paths from assembled pieces.
+fn build_dev_link(
+    origin: DevOrigin,
+    manifest_path: str,
+    project_dir: str,
+    game: str,
+    rules: str,
+    pkg_name: str,
+    ns: str,
+    move menu_opt: Option<DevMenuSpec>,
+    move packages: Vec<DevPackage>,
+    summary: SourceSummary,
+    explicit_state: Option<DevStateMode>,
+    explicit_level: Option<bool>,
+    move behaviors: Vec<DevBehaviorSpec>,
+    extra_watched: [str],
+) -> DevLink {
+    packages.sort_by({ a: DevPackage, b: DevPackage => a.name.cmp(b.name) })
+
+    let link = DevLink {
+        manifest_path: manifest_path.clone()
+        game: game.clone()
+        rules: rules.clone()
+        package: pkg_name.clone()
+        ns: ns.clone()
+        level: false
+        menu: move menu_opt
+        packages: move packages
+        digest: ""
+        game_digest: ""
+        menu_digest: ""
+        directive: ""
+        origin
+        state_mode: .Recorded
+        use_enter_recorded: false
+        enter_recorded_raw: false
+        init_takes_level: false
+        step_takes_level: false
+        report_takes_level: false
+        has_start: true
+        has_report: true
+        has_state_struct: true
+        world_hooks: Vec.new<str>()
+        behaviors: move behaviors
+        watched_paths: Vec.new<str>()
+        project_dir: project_dir.clone()
+    }
+    apply_summary_to_dev_link(mut link, summary, explicit_state, explicit_level)
+
+    // Compute exact `scripts/link_game.py`-compatible whole-manifest SHA-256 digest.
+    let all_idx: Vec<u64> = [i for i in 0u64..link.packages.len()]
+    let whole_head = std.bytes.Bytes.new()
+    whole_head.push_str(python_json_str_list([link.game.clone(), link.rules.clone(), link.package.clone(), link.ns.clone()]))
+    if link.menu is .Some(m) {
+        whole_head.push_str(python_json_str_list([m.package.clone(), m.ns.clone()]))
+    }
+    if link.level {
+        whole_head.push_str("level-v1")
+    }
+    if link.state_mode == .Json {
+        whole_head.push_str("state-json-v1")
+    }
+    link.digest = hash_package_subset(whole_head.into_str_lossy(), link.packages.view_of(), all_idx.view_of())
+
+    // Compute selective game-only digest.
+    let game_idx = dev_package_closure(link.packages.view_of(), link.package)
+    let beh_tag = std.bytes.Bytes.new()
+    for b in link.behaviors {
+        beh_tag.push_str("|b:${b.name}:${b.script}:${b.ns}")
+    }
+    let game_head = "${python_json_str_list([link.game.clone(), link.rules.clone(), link.package.clone(), link.ns.clone()])}${if link.level { "level-v1" } else { "" }}${if link.state_mode == .Json { ":json" } else { ":recorded" }}${beh_tag.into_str_lossy()}"
+    link.game_digest = hash_package_subset(game_head, link.packages.view_of(), game_idx.view_of())
+
+    // Compute selective menu-only digest.
+    link.menu_digest = match link.menu {
+        .Some(m) => {
+            let menu_idx = dev_package_closure(link.packages.view_of(), m.package)
+            hash_package_subset(python_json_str_list([m.package.clone(), m.ns.clone()]), link.packages.view_of(), menu_idx.view_of())
+        }
+        .None => ""
+    }
+
+    link.directive = match link.menu {
+        .Some(m) => "// @linked ${link.package} ${link.digest}\n// @menu venom:${m.package}"
+        .None => "// @linked ${link.package} ${link.digest}"
+    }
+
+    let watched = Vec.new<str>()
+    if !link.manifest_path.is_empty() { watched.push(link.manifest_path.clone()) }
+    for w in extra_watched {
+        if !w.is_empty() && !listed(w, watched) { watched.push(w.clone()) }
+    }
+    for p in link.packages {
+        if p.root.is_empty() { continue }
+        for f in p.files {
+            let full = "${p.root}/${f.rel_path}"
+            if !listed(full, watched) { watched.push(move full) }
+        }
+    }
+    watched.sort_by({ a: str, b: str => a.cmp(b) })
+    link.watched_paths = move watched
+    link
+}
+
+// ---------------------------------------------------------------------------
+// Tier 4: Multi-File & Single-File `scripts/` Auto-Package Discovery
+// ---------------------------------------------------------------------------
+
+priv struct RawScriptFile {
+    /// Relative path inside `scripts/` (e.g. `"game.venom"`, `"combat.blood"`, `"sub/math.venom"`).
+    rel_path: str
+    /// Absolute disk path.
+    abs_path: str
+    /// Script stem id (e.g. `"game"`, `"combat"`, `"sub_math"`).
+    stem: str
+    content: str
+    summary: SourceSummary
+}
+
+priv fn strip_script_ext(rel_path: str) -> str {
+    let b: [u8] = rel_path
+    let base = if rel_path.ends_with(".venom") {
+        std.text.from_utf8_lossy(b[0u64..(b.len() - 6u64)])
+    } else if rel_path.ends_with(".blood") {
+        std.text.from_utf8_lossy(b[0u64..(b.len() - 6u64)])
+    } else {
+        rel_path.clone()
+    }
+    // Flatten subdirectory separators to underscores for clean script IDs.
+    let bb: [u8] = base
+    let out = std.bytes.Bytes.with_capacity(bb.len())
+    for c in bb { out.push_byte(if c == 47u8 || c == 92u8 { 95u8 } else { c }) }
+    out.into_str_lossy()
+}
+
+priv fn collect_scripts_recursive(
+    scripts_root: str,
+    rel_dir: str,
+    depth: u32,
+    mut out: Vec<RawScriptFile>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > 4u32 { return .Ok(()) }
+    let dir = if rel_dir.is_empty() { scripts_root.clone() } else { "${scripts_root}/${rel_dir}" }
+    // Subdirectories declaring `package.blood` belong to Tier 3 (convention packages), not Tier 4.
+    if depth >= 1u32 && (std.sys.Fs.exists("${dir}/package.blood") catch { _ => false }) {
+        return .Ok(())
+    }
+    let entries = std.sys.Fs.list(dir) catch { _ => return .Ok(()) }
+    let names = Vec.with_capacity<str>(entries.len())
+    for e in entries { names.push(e.name.clone()) }
+    names.sort_by({ a: str, b: str => a.cmp(b) })
+    for name in names {
+        if should_skip_scan_dir(name) { continue }
+        let rel = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+        let full = "${scripts_root}/${rel}"
+        let st = std.sys.Fs.lstat(full) catch { _ => continue }
+        if st.kind is std.sys.FileKind.Dir {
+            collect_scripts_recursive(scripts_root, rel, depth + 1u32, mut out)?
+        } else if st.kind is std.sys.FileKind.File {
+            let is_venom = name.ends_with(".venom") && !name.ends_with("_tests.venom")
+            let is_blood = name.ends_with(".blood") && !name.ends_with("_tests.blood") && name != "package.blood"
+            if !is_venom && !is_blood { continue }
+            let text = std.sys.Fs.read_text(full) catch {
+                _ => return .Err("Cannot read script '${full}'")
+            }
+            let summary = inspect_venom_source(text)
+            let abs = std.sys.Fs.resolve(full) catch { _ => full.clone() }
+            out.push(RawScriptFile {
+                rel_path: rel.clone()
+                abs_path: move abs
+                stem: strip_script_ext(rel)
+                content: move text
+                summary: move summary
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// A stored revision holds the `.venom` files of `scripts/` itself. They count, and not those that lie in the
+/// folder now. Whatever else lies there is in no revision, so it comes from the folder.
+priv fn put_stored_scripts(scripts_dir: str, stored: world.Project, mut out: Vec<RawScriptFile>) {
+    out.retain({ f: RawScriptFile => !f.is_stored() })
+    for i in 0u64..stored.scripts.len() {
+        let .Some(id) = stored.scripts.key_at(i) else { continue }
+        let .Some(text) = stored.scripts.val_at_view(i) else { continue }
+        if id.ends_with("_tests") { continue }
+        out.push(RawScriptFile {
+            rel_path: "${id}.venom"
+            abs_path: "${scripts_dir}/${id}.venom"
+            stem: id.to_owned()
+            content: text.to_owned()
+            summary: inspect_venom_source(text.to_owned())
+        })
+    }
+    out.sort_by({ a: RawScriptFile, b: RawScriptFile => a.rel_path.cmp(b.rel_path) })
+}
+
+/// The files below `scripts/` of the project in `root` that no revision holds
+fn loose_script_files(root: str) -> Result<Vec<DevFile>, str> needs { std.sys.Fs } {
+    let scripts = "${root}/scripts"
+    let files = Vec.new<RawScriptFile>()
+    if !root.is_empty() && (std.sys.Fs.exists(scripts) catch { _ => false }) {
+        collect_scripts_recursive(scripts, "", 0u32, mut files)?
+    }
+    .Ok([DevFile { rel_path: "scripts/${f.rel_path}", content: f.content.clone() } for f in files if !f.is_stored()])
+}
+
+/// Whether this file is one that a revision holds
+priv fn RawScriptFile.is_stored(f: RawScriptFile) -> bool { f.rel_path.ends_with(".venom") && !f.rel_path.contains("/") }
+
+priv fn confine_script_files(files: [RawScriptFile]) -> Result<(), str> {
+    for f in files { confine_script_source("scripts/${f.rel_path}", f.content)? }
+    .Ok(())
+}
+
+priv fn resolve_main_script_index(
+    files: [RawScriptFile],
+    rules: str,
+    play_script: Option<str>,
+) -> Option<u64> {
+    // 1. Check `play.script` if explicitly configured in `game.json`.
+    if play_script is .Some(ps) {
+        let clean = normalize_slashes(ps)
+        let trimmed = if clean.starts_with("scripts/") {
+            let b: [u8] = clean
+            std.text.from_utf8_lossy(b[8u64..b.len()])
+        } else {
+            clean.clone()
+        }
+        for i in 0u64..files.len() {
+            if files[i].rel_path == trimmed || files[i].stem == trimmed {
+                return .Some(i)
+            }
+        }
+    }
+    // 2. Match `<rules>.venom` then `<rules>.blood`, then stem `== rules`.
+    let want_venom = "${rules}.venom"
+    for i in 0u64..files.len() {
+        if files[i].rel_path == want_venom { return .Some(i) }
+    }
+    let want_blood = "${rules}.blood"
+    for i in 0u64..files.len() {
+        if files[i].rel_path == want_blood { return .Some(i) }
+    }
+    for i in 0u64..files.len() {
+        if files[i].stem == rules { return .Some(i) }
+    }
+    .None
+}
+
+priv fn discover_scripts_auto_package(
+    project_root: str,
+    meta: ProjectDiscoveryMeta,
+    move menu_opt: Option<DevMenuSpec>,
+    move menu_pkgs: Vec<DevPackage>,
+    move extra_watched: Vec<str>,
+    origin: DevOrigin,
+    stored: Option<view world.Project> = .None,
+) -> Result<Option<DevLink>, str> needs { std.sys.Fs } {
+    let scripts_dir = "${project_root}/scripts"
+    let raw_files = Vec.new<RawScriptFile>()
+    if !project_root.is_empty() && (std.sys.Fs.exists(scripts_dir) catch { _ => false }) {
+        collect_scripts_recursive(scripts_dir, "", 0u32, mut raw_files)?
+    }
+    if stored is .Some(revision) { put_stored_scripts(scripts_dir, revision, mut raw_files) }
+    // Also support `play.script` pointing directly at a project-relative `.venom`/`.blood` file outside `scripts/`.
+    if meta.play_script is .Some(ps) && resolve_main_script_index(raw_files.view_of(), meta.rules, meta.play_script) is .None {
+        let candidate = join_rel(project_root, ps)
+        if std.sys.Fs.exists(candidate) catch { _ => false } {
+            let text = std.sys.Fs.read_text(candidate) catch {
+                _ => return .Err("Cannot read play.script '${candidate}'")
+            }
+            let summary = inspect_venom_source(text)
+            let abs = std.sys.Fs.resolve(candidate) catch { _ => candidate.clone() }
+            let clean = normalize_slashes(ps)
+            raw_files.push(RawScriptFile {
+                rel_path: clean.clone()
+                abs_path: move abs
+                stem: strip_script_ext(clean)
+                content: move text
+                summary: move summary
+            })
+        }
+    }
+    let .Some(main_idx) = resolve_main_script_index(raw_files.view_of(), meta.rules, meta.play_script) else {
+        return .Ok(.None)
+    }
+    let main_text = raw_files[main_idx].content
+    // Never auto-wrap an unmatched `// @linked` stub; keep strict `pe_linked.accepts` enforcement.
+    if main_text.contains("// @linked ") {
+        return .Ok(.None)
+    }
+
+    // Parse optional `play.sdk` behavior bindings.
+    let sdk_cfg = match world.ScriptConfig.parse(meta.sdk_json) {
+        .Ok(c) => move c
+        .Err(_) => world.ScriptConfig.empty()
+    }
+    let behavior_scripts = Vec.new<str>()
+    for m in sdk_cfg.modules {
+        if !listed(m.script, behavior_scripts) { behavior_scripts.push(m.script.clone()) }
+    }
+
+    // Detect legacy JSON-string script (`pub fn step(state: str, input: str) -> Result<str, str>`).
+    let main_sum = raw_files[main_idx].summary
+    let main_has_recorded = main_sum.has_enter_recorded || main_sum.has_level_fn || main_sum.has_report
+        || (main_sum.has_state_struct && !main_sum.state_is_json)
+    if world.has_json_entry(main_text) && !main_has_recorded {
+        let any_typed_behavior = false
+        for bs in behavior_scripts {
+            for rf in raw_files {
+                if rf.stem == bs && is_typed_pe_game_script(rf.content) {
+                    any_typed_behavior = true
+                    break
+                }
+            }
+        }
+        if !any_typed_behavior {
+            return .Ok(.None)
+        }
+    }
+
+    // `compile_game` builds the scripts of a revision when they have a state in JSON and nothing beside them. It
+    // also says what is wrong with them, so this looks no further than whether they are such scripts.
+    let alone = stored is .Some(_) && (for f in raw_files { if !f.is_stored() { break false } } else { true })
+    if !alone { confine_script_files(raw_files.view_of())? }
+
+    // Determine entry namespace and per-file namespaces:
+    // - Explicit `namespace <id>` in a file is preserved.
+    // - Main rules file defaults to `script_namespace(meta.rules)`.
+    // - Registered behavior scripts default to `script_namespace(stem)`.
+    // - Sibling helpers use `script_namespace(stem)` when another script qualifies `<ns>.<pub_sym>`
+    //   or when the helper defines its own `State`/`Params` colliding with main; otherwise they join
+    //   `main_ns` so splitting functions/types out of `scripts/game.venom` needs ZERO call-site edits!
+    let main_ns = match raw_files[main_idx].summary.declared_ns {
+        .Some(dns) => dns.clone()
+        .None => script_namespace(meta.rules)
+    }
+    let file_ns = Vec.with_capacity<str>(raw_files.len())
+    for i in 0u64..raw_files.len() {
+        let rf = raw_files[i]
+        if rf.summary.declared_ns is .Some(dns) {
+            file_ns.push(dns.clone())
+        } else if i == main_idx {
+            file_ns.push(main_ns.clone())
+        } else if listed(rf.stem, behavior_scripts) {
+            file_ns.push(script_namespace(rf.stem))
+        } else {
+            let own_ns = script_namespace(rf.stem)
+            let qualified = false
+            for j in 0u64..raw_files.len() {
+                if j == i { continue }
+                if text_references_qualified(raw_files[j].content, own_ns, rf.summary.pub_symbols.view_of()) {
+                    qualified = true
+                    break
+                }
+            }
+            let collides_state = (rf.summary.has_state_struct && raw_files[main_idx].summary.has_state_struct)
+                || rf.summary.has_params_struct
+            if qualified || collides_state {
+                file_ns.push(move own_ns)
+            } else {
+                file_ns.push(main_ns.clone())
+            }
+        }
+    }
+
+    // Aggregate `SourceSummary` across all files belonging to `main_ns` (handles splitting `State`,
+    // `level()`, `enter_recorded()`, `report()`, or hooks across multiple sibling files seamlessly!).
+    let combined_main = SourceSummary.empty()
+    for i in 0u64..raw_files.len() {
+        if file_ns[i] == main_ns {
+            combined_main.merge(inspect_venom_source(raw_files[i].content))
+        }
+    }
+    if alone {
+        if !combined_main.keeps_private_state() { return .Ok(.None) }
+        confine_script_files(raw_files.view_of())?
+    }
+    if !combined_main.has_step && !combined_main.has_enter_recorded {
+        if world.script_keeps_its_state(main_text) && behavior_scripts.is_empty() {
+            return .Ok(.None)
+        }
+        return .Err("scripts/${raw_files[main_idx].rel_path}: the script of the world needs `pub fn step(...)` or `pub fn enter_recorded(...)`")
+    }
+
+    // Collect behavior specs for JSON-state games with `play.sdk.behaviors`.
+    let behaviors = Vec.new<DevBehaviorSpec>()
+    for m in sdk_cfg.modules {
+        let found_b: Option<u64> = .None
+        for i in 0u64..raw_files.len() {
+            if raw_files[i].stem == m.script { found_b = .Some(i); break }
+        }
+        let .Some(bi) = found_b else {
+            return .Err("behavior ${m.name}: missing script ${m.script}")
+        }
+        if bi == main_idx {
+            return .Err("behavior ${m.name}: ${m.script} is the script of the world")
+        }
+        let bsum = raw_files[bi].summary
+        behaviors.push(DevBehaviorSpec {
+            name: m.name.clone()
+            script: m.script.clone()
+            ns: file_ns[bi].clone()
+            has_state: bsum.has_state_struct
+            has_params: bsum.has_params_struct
+            funcs: bsum.behavior_funcs.clone()
+        })
+    }
+
+    // Stage all discovered files into one synthetic pure-Venom package `"scripts"`.
+    let staged_files = Vec.with_capacity<DevFile>(raw_files.len() + 1u64)
+    let watched = extra_watched
+    for i in 0u64..raw_files.len() {
+        let rf = raw_files[i]
+        watched.push(rf.abs_path.clone())
+        let staged_content = if rf.summary.declared_ns is .Some(_) {
+            rf.content.clone()
+        } else {
+            "namespace ${file_ns[i]}; ${plain_head(rf.content)}\n"
+        }
+        let staged_name = if rf.rel_path.ends_with(".blood") {
+            "src/${rf.rel_path}"
+        } else {
+            "src/${rf.rel_path}.blood"
+        }
+        staged_files.push(DevFile { rel_path: move staged_name, content: move staged_content })
+    }
+    let pkg_decl = "Package { name: \"scripts\", caps: [], deps: [Dep { name: \"pe-play\", caps: [] }, Dep { name: \"pe-kits\", caps: [] }] }\n"
+    staged_files.push(DevFile { rel_path: "package.blood", content: move pkg_decl })
+    staged_files.sort_by({ a: DevFile, b: DevFile => a.rel_path.cmp(b.rel_path) })
+
+    let pkgs = menu_pkgs
+    pkgs.push(DevPackage {
+        name: "scripts"
+        root: ""
+        deps: ["pe-play", "pe-kits"]
+        files: move staged_files
+    })
+
+    let link = build_dev_link(
+        origin,
+        "",
+        project_root,
+        meta.game_id,
+        meta.rules,
+        "scripts",
+        main_ns,
+        move menu_opt,
+        move pkgs,
+        combined_main,
+        .None,
+        .None,
+        move behaviors,
+        watched.view_of(),
+    )
+    .Ok(.Some(move link))
+}

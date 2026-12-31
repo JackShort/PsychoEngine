@@ -1,0 +1,507 @@
+/// Prepares and finishes `view.diagnose`, and the store of its pages.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Content-Addressed Preview Page Cache (`crates/engine/src/preview/pages.rs`, `0bb59db6d`)
+// ---------------------------------------------------------------------------
+
+/// Strips `foundation-` prefix from a page name to obtain its content digest portion.
+pub fn preview_page_contents(name: str) -> str {
+    if name.starts_with(art.FOUNDATION_PREFIX) {
+        let nb: [u8] = name
+        return std.text.from_utf8_lossy(nb[art.FOUNDATION_PREFIX.len()..nb.len()])
+    }
+    name.clone()
+}
+
+/// Returns the cached filename for a content-addressed `.mesh` page (either `{32-hex}.mesh`
+/// or `foundation-{32-hex}.mesh`), or `.None` for fixed-name pages like `foundation.mesh` or `models-32.mesh`.
+pub fn preview_page_cache_name(file: str) -> Option<str> {
+    let leaf = match rsplit_once_byte(file, 47u8) {
+        .Some((_, tail)) => tail
+        .None => file.clone()
+    }
+    if !leaf.ends_with(".mesh") { return .None }
+    let lb: [u8] = leaf
+    let stem = std.text.from_utf8_lossy(lb[0u64..(lb.len() - 5u64)])
+    let digest = preview_page_contents(stem)
+    let db: [u8] = digest
+    if db.len() != 32u64 { return .None }
+    for i in 0u64..32u64 {
+        let c = db[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return .None }
+    }
+    .Some(leaf)
+}
+
+/// Loads `<work>/report.json`, `<work>/presented.png`, and every `<scope>-<key>.raw`
+/// buffer named in `report["readbacks"]` from disk for `diag_ingest_worker_report`.
+priv fn preview_read_diagnose_outputs(
+    work_dir: str,
+    report_file: str,
+    presented_file: str,
+) -> Result<(str, Vec<u8>, pe_codec.SortedMap<Vec<u8>>), EngineFault> needs { std.sys.Fs } {
+    let rep_path = "${work_dir}/${report_file}"
+    let report_json = std.sys.Fs.read_text(rep_path) catch {
+        _ => return .Err(EngineFault.new("preview_failed", "GPU diagnostic worker did not write '${rep_path}'"))
+    }
+    let rep_val = parse_json_obj(report_json)?
+    let pres_path = "${work_dir}/${presented_file}"
+    let presented_png = std.sys.Fs.read(pres_path) catch {
+        _ => return .Err(EngineFault.new("preview_failed", "GPU diagnostic worker did not write '${pres_path}'"))
+    }
+    let raw_files = pe_codec.SortedMap.new<Vec<u8>>()
+    if rep_val.get_view("readbacks") is .Some(.Object { keys: scope_keys, values: scope_vals }) {
+        for si in 0u64..scope_keys.len() {
+            let scope = scope_keys[si]
+            if scope_vals[si] is .Object { keys: fkeys, values: fvals } {
+                for fi in 0u64..fkeys.len() {
+                    let fkey = fkeys[fi]
+                    let fname = j_opt_str(fvals[fi], "file") ?? "${scope}-${fkey}.raw"
+                    let fpath = "${work_dir}/${fname}"
+                    let fbytes = std.sys.Fs.read(fpath) catch {
+                        _ => return .Err(EngineFault.new("preview_failed", "GPU diagnostic worker missing readback '${fpath}'"))
+                    }
+                    let _ = raw_files.insert("${scope}-${fkey}.raw", move fbytes)
+                }
+            }
+        }
+    }
+    .Ok((report_json, move presented_png, move raw_files))
+}
+
+priv fn preview_parse_diag_backend_req(req_backend: str, env_backend: Option<str>) -> Result<PreviewBackendRequest, EngineFault> {
+    let eff = if req_backend != "auto" {
+        req_backend
+    } else if env_backend is .Some(ev) && !ev.trim().is_empty() {
+        ev.trim()
+    } else {
+        "auto"
+    }
+    if eff == "auto" { return .Ok(.Auto) }
+    if eff == "native" { return .Ok(.Native) }
+    if eff == "browser" { return .Ok(.Browser) }
+    .Err(EngineFault.new("invalid_request", "unsupported diagnostic backend ${eff}; choose auto, native or browser"))
+}
+
+priv fn preview_push_run_commands_json<M: world.GameplayModule, P: world.PluginSet>(mut jb: JsonOut, run: world.Run<M, P>) {
+    jb.push_raw(",\"seed\":")
+    jb.push_u64(run.initial.seed.to_u64())
+    jb.push_raw(",\"seat\":")
+    jb.push_raw(world.seat_text(run.initial.player))
+    jb.push_raw(",\"commands\":[")
+    for ci in 0u64..run.inputs.commands.len() {
+        if ci > 0u64 { jb.push_byte(44u8) }
+        let c = run.inputs.commands[ci]
+        jb.push_raw("{\"id\":")
+        jb.push_str(c.id)
+        jb.push_raw(",\"tick\":")
+        jb.push_u64(c.tick.to_u64())
+        jb.push_raw(",\"seat\":")
+        jb.push_raw(world.seat_text(c.seat))
+        jb.push_raw(",\"input\":")
+        let inp = c.input_json.trim()
+        jb.push_raw(if inp.is_empty() { "{}" } else { inp })
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+}
+
+/// Complete real GPU-backed `view.diagnose` entrypoint dispatching `op: "diagnose"` to the
+/// warm native `wgpu` authoring player (`psychoengine-player --preview-worker`) when
+/// `backend: "auto" | "native"`, or Chromium WebGPU (`tools/preview.mjs`) when
+/// `backend: "browser"`, then ingesting lossless GPU readbacks, PNG previews, and evidence
+/// tables into `svc.evidence` + SQLite + `.engine/evidence/`.
+pub fn execute_view_diagnose(
+    mut svc: EngineService,
+    repo_root: str,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    provide { PreviewWorkers.Once } { execute_view_diagnose_with_workers(mut svc, repo_root, args_json) }
+}
+
+/// The same for a host that has workers of its own.
+pub fn execute_view_diagnose_with_workers(
+    mut svc: EngineService,
+    repo_root: str,
+    args_json: str,
+) -> Result<str, EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    execute_view_diagnose_with_hosts(
+        mut svc,
+        discover_native_player_bin(repo_root),
+        discover_browser_preview_runtime(repo_root),
+        std.sys.Env.var("PSYCHOENGINE_PREVIEW_BACKEND"),
+        args_json,
+    )
+}
+
+priv struct ViewDiagnosePlan {
+    args: std.json.Value
+    has_req_key: bool
+    req_key: str
+    rhash: str
+    selected_rev: str
+    run_id_opt: Option<str>
+    req: DiagValidatedRequest
+    planes: Vec<str>
+    proj: Project
+    player_bin: str
+    diag_id: str
+    proj_root: str
+    in_project: bool
+    work_base: str
+    before_n: u64
+}
+
+priv enum ViewDiagnosePrep {
+    Done { json: str }
+    Native { plan: ViewDiagnosePlan }
+}
+
+@inline(never)
+priv fn finish_view_diagnose_common(
+    mut svc: EngineService,
+    selected_rev: str,
+    req: DiagValidatedRequest,
+    args: std.json.Value,
+    proj_root_opt: Option<str>,
+    work_base: str,
+    before_n: u64,
+    report_file: str,
+    presented_file: str,
+    req_key_opt: Option<str>,
+    rhash: str,
+) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let (worker_report_json, presented_png, raw_files) = preview_read_diagnose_outputs(work_base, report_file, presented_file)?
+    let out = diag_ingest_worker_report(mut svc, selected_rev, req, args, worker_report_json, presented_png.view_of(), raw_files)?
+
+    // Mirror newly retained evidence blobs onto `.engine/evidence/<digest>` when a project dir exists.
+    if proj_root_opt is .Some(proj_root) {
+        let ev_dir = "${proj_root}/.engine/evidence"
+        if (try std.sys.Fs.make_dir_all(ev_dir)).is_ok() {
+            for ei in before_n..svc.evidence.order.len() {
+                let id = svc.evidence.order[ei]
+                if svc.evidence.descriptors.get_view(id) is .Some(desc) {
+                    let dig_path = "${ev_dir}/${desc.digest}"
+                    if !(std.sys.Fs.exists(dig_path) catch { _ => false }) {
+                        if svc.evidence.blobs.get_view(desc.digest) is .Some(blob) {
+                            let copy = Vec.with_capacity<u8>(blob.len())
+                            copy.push_bytes(blob.view_of())
+                            let _ = try std.sys.Fs.write(dig_path, copy)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if req_key_opt is .Some(req_key) {
+        out = svc.store.commit_receipt(svc.actor, "view.diagnose", req_key, rhash, out)?
+    }
+    .Ok(out)
+}
+
+@inline(never)
+priv fn prepare_view_diagnose(
+    mut svc: EngineService,
+    local_player_bin: Option<str>,
+    browser_rt_opt: Option<BrowserPreviewRuntime>,
+    env_backend: Option<str>,
+    args_json: str,
+) -> Result<ViewDiagnosePrep, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = parse_json_obj(args_json)?
+    let sid = j_req_str(args, "session")?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    sess.require_grant(.Execute)?
+    svc.hydrate_evidence_from_store()
+
+    let has_req_key = args.get_view("requestKey") is .Some(_) || args.get_view("key") is .Some(_)
+    let req_key = if has_req_key { extract_request_key(args)? } else { "" }
+    let rhash = if has_req_key { request_hash(args_json) } else { "" }
+    if has_req_key {
+        if svc.store.check_receipt(svc.actor, "view.diagnose", req_key, rhash)? is .Some(prev) {
+            return .Ok(.Done { json: move prev })
+        }
+    }
+
+    let head_rev = svc.store.branch_head(sess.branch)?
+    let selected_rev = match j_opt_str(args, "revision") { .Some(r) => r, .None => head_rev.clone() }
+    let run_id_opt = j_opt_str(args, "run")
+    if run_id_opt is .Some(rid) {
+        svc.hydrate_run_from_store(sid, rid)?
+        if svc.runner.runs.index_of(rid) is .Some(ridx) {
+            let mr = svc.runner.runs.val(ridx)
+            selected_rev = mr.revision.clone()
+        } else {
+            return .Err(EngineFault.new("unknown_run", "unknown run '${rid}'"))
+        }
+    }
+
+    let req = validate_view_diagnose_request(svc, sid, args)?
+    let planes = diagnostic_backing_passes(req.passes.view_of())
+    let proj = svc.store.read_revision(selected_rev)?
+    req.profile = preview_profile(proj, req.profile, false)?
+    let bk_req = preview_parse_diag_backend_req(req.backend, env_backend)?
+    let resolved = resolve_preview_backend(bk_req, local_player_bin)?
+
+    let diag_id = svc.store.mint_token("diag")
+    let proj_root = match svc.folder {
+        .Some(f) => f.root.clone()
+        .None => svc.store.root_label.clone()
+    }
+    let in_project = !proj_root.is_empty() && (std.sys.Fs.exists(proj_root) catch { _ => false })
+    let work_base = work_folder(if in_project { .Some(proj_root.clone()) } else { .None }, "diagnose-${diag_id}")
+    let before_n = svc.evidence.order.len()
+
+    if resolved.backend is .Browser {
+        defer { let _ = try std.sys.Fs.remove_tree(work_base) }
+        if (try std.sys.Fs.make_dir_all(work_base)).is_err() {
+            return .Err(EngineFault.new("io_error", "failed creating diagnostic work directory '${work_base}'"))
+        }
+        let .Some(brt) = browser_rt_opt else {
+            if resolved.fallback_reason is .Some(_) {
+                return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+            }
+            return .Err(EngineFault.new("browser_preview_unavailable", BROWSER_PREVIEW_UNAVAILABLE_MSG))
+        }
+        let (bid, bdir, seal) = preview_locate_sealed_build(svc, req.build_id)?
+        let bjb = JsonOut.with_capacity(1024u64)
+        bjb.push_raw("{\"op\":\"diagnose\",\"mode\":\"diagnose\",\"build\":")
+        bjb.push_str(bid)
+        bjb.push_raw(",\"seal\":")
+        bjb.push_str(seal)
+        bjb.push_raw(",\"dir\":")
+        bjb.push_str(bdir)
+        bjb.push_raw(",\"work\":")
+        bjb.push_str(work_base)
+        bjb.push_raw(",\"width\":")
+        bjb.push_u64(req.width.to_u64())
+        bjb.push_raw(",\"height\":")
+        bjb.push_u64(req.height.to_u64())
+        bjb.push_raw(",\"compact\":")
+        bjb.push_bool(is_small_profile(req.profile))
+        bjb.push_raw(",\"tier\":")
+        bjb.push_str(req.profile)
+        bjb.push_raw(",\"profile\":")
+        bjb.push_str(req.profile)
+        bjb.push_raw(",\"tick\":")
+        bjb.push_u64(req.tick.to_u64())
+        bjb.push_raw(",\"warmup\":")
+        bjb.push_u64(req.warmup.to_u64())
+        bjb.push_raw(",\"isolate\":")
+        bjb.push_bool(req.isolate)
+        bjb.push_raw(",\"xray\":")
+        bjb.push_bool(req.xray)
+        if req.entity is .Some(en) { bjb.push_raw(",\"entity\":"); bjb.push_str(en) }
+        if req.part is .Some(pt) { bjb.push_raw(",\"part\":"); bjb.push_str(pt) }
+        if req.shot is .Some(sh) { bjb.push_raw(",\"shot\":"); bjb.push_str(sh) }
+        if req.ground_y is .Some(gy) { bjb.push_raw(",\"groundY\":${pe_codec.fmt_f64_shortest(gy.to_f64())}") }
+        bjb.push_raw(",\"passes\":[")
+        for pi in 0u64..planes.len() { if pi > 0u64 { bjb.push_byte(44u8) }; bjb.push_str(planes[pi]) }
+        bjb.push_raw("],\"overlays\":[")
+        for oi in 0u64..req.overlays.len() { if oi > 0u64 { bjb.push_byte(44u8) }; bjb.push_str(req.overlays[oi]) }
+        bjb.push_byte(93u8)
+        for option in ["navigation", "shadowHighlight", "delayPages"] {
+            if j_field_json(args, option) is .Some(v) {
+                bjb.push_raw(",")
+                bjb.push_str(option)
+                bjb.push_byte(58u8)
+                bjb.push_raw(v)
+            }
+        }
+        if req.camera_opt is .Some(cv) {
+            bjb.push_raw(",\"camera\":")
+            bjb.push_raw(std.json.encode<std.json.Value>(cv))
+        }
+        if j_field_json(args, "recording") is .Some(rec_json) {
+            bjb.push_raw(",\"recording\":")
+            bjb.push_raw(rec_json)
+        } else if run_id_opt is .Some(rid) {
+            if svc.runner.runs.index_of(rid) is .Some(ridx) {
+                preview_push_run_commands_json(mut bjb, svc.runner.runs.val(ridx).run)
+            }
+        }
+        bjb.push_byte(125u8)
+
+        let br = run_browser_preview_worker(brt, work_base, diag_id, bjb.into_str(), PreviewWorkerPatience.once())?
+        let report_file = j_opt_str(br, "reportFile") ?? "report.json"
+        let presented_file = j_opt_str(br, "presentedFile") ?? "presented.png"
+        let out = finish_view_diagnose_common(
+            mut svc, selected_rev, req, args, if in_project { .Some(proj_root) } else { .None }, work_base, before_n,
+            report_file, presented_file, if has_req_key { .Some(req_key) } else { .None }, rhash,
+        )?
+        return .Ok(.Done { json: move out })
+    }
+
+    let player_bin = match resolved.player_bin {
+        .Some(bin) => bin
+        .None => return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+    }
+    .Ok(.Native {
+        plan: ViewDiagnosePlan {
+            args: move args, has_req_key, req_key: move req_key, rhash: move rhash,
+            selected_rev: move selected_rev, run_id_opt: move run_id_opt, req: move req,
+            planes: move planes, proj: move proj, player_bin: move player_bin,
+            diag_id: move diag_id, proj_root: move proj_root, in_project,
+            work_base: move work_base, before_n,
+        }
+    })
+}
+
+@inline(never)
+priv fn stage_native_view_diagnose(
+    mut svc: EngineService,
+    plan: ViewDiagnosePlan,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.make_dir_all(plan.work_base)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating diagnostic work directory '${plan.work_base}'"))
+    }
+    let stage_dir = "${plan.work_base}/project"
+    let _ = write_project_dir(stage_dir, plan.proj)?
+    if plan.in_project {
+        stage_project_blobs_if_present(plan.proj_root, stage_dir)
+        stage_exchange_models(plan.proj_root, stage_dir, plan.proj, svc.plugins.model_reader)?
+    }
+    svc.stage_packages(svc.packages_of(plan.proj)?, stage_dir)?
+    let build_id = plan.req.build_id ?? compute_preview_cook_key(plan.proj, plan.req.width, plan.req.height)
+    let njb = JsonOut.with_capacity(1024u64)
+    njb.push_raw("{\"op\":\"diagnose\",\"id\":")
+    njb.push_str(plan.diag_id)
+    njb.push_raw(",\"project\":")
+    njb.push_str(stage_dir)
+    if preview_stream_root(svc, plan.proj, plan.selected_rev, plan.req.build_id, plan.work_base, stage_dir)? is .Some(stream_root) {
+        njb.push_raw(",\"streamRoot\":")
+        njb.push_str(stream_root)
+    }
+    njb.push_raw(",\"work\":")
+    njb.push_str(plan.work_base)
+    njb.push_raw(",\"build\":")
+    njb.push_str(build_id)
+    njb.push_raw(",\"width\":")
+    njb.push_u64(plan.req.width.to_u64())
+    njb.push_raw(",\"height\":")
+    njb.push_u64(plan.req.height.to_u64())
+    njb.push_raw(",\"profile\":")
+    njb.push_str(plan.req.profile)
+    njb.push_raw(",\"tick\":")
+    njb.push_u64(plan.req.tick.to_u64())
+    njb.push_raw(",\"warmup\":")
+    njb.push_u64(plan.req.warmup.to_u64())
+    njb.push_raw(",\"isolate\":")
+    njb.push_bool(plan.req.isolate)
+    njb.push_raw(",\"xray\":")
+    njb.push_bool(plan.req.xray)
+    if plan.req.entity is .Some(en) { njb.push_raw(",\"entity\":"); njb.push_str(en) }
+    if plan.req.part is .Some(pt) { njb.push_raw(",\"part\":"); njb.push_str(pt) }
+    if plan.req.shot is .Some(sh) { njb.push_raw(",\"shot\":"); njb.push_str(sh) }
+    if plan.req.ground_y is .Some(gy) { njb.push_raw(",\"groundY\":${pe_codec.fmt_f64_shortest(gy.to_f64())}") }
+    njb.push_raw(",\"passes\":[")
+    for pi in 0u64..plan.planes.len() { if pi > 0u64 { njb.push_byte(44u8) }; njb.push_str(plan.planes[pi]) }
+    njb.push_raw("],\"overlays\":[")
+    for oi in 0u64..plan.req.overlays.len() { if oi > 0u64 { njb.push_byte(44u8) }; njb.push_str(plan.req.overlays[oi]) }
+    njb.push_byte(93u8)
+    for option in ["navigation", "shadowHighlight", "delayPages"] {
+        if j_field_json(plan.args, option) is .Some(v) {
+            njb.push_raw(",")
+            njb.push_str(option)
+            njb.push_byte(58u8)
+            njb.push_raw(v)
+        }
+    }
+    if plan.req.camera_opt is .Some(cv) {
+        njb.push_raw(",\"camera\":")
+        njb.push_raw(std.json.encode<std.json.Value>(cv))
+    }
+    if j_field_json(plan.args, "recording") is .Some(rec_json) {
+        njb.push_raw(",\"recording\":")
+        njb.push_raw(rec_json)
+    } else if plan.run_id_opt is .Some(rid) {
+        if svc.runner.runs.index_of(rid) is .Some(ridx) {
+            preview_push_run_commands_json(mut njb, svc.runner.runs.val(ridx).run)
+        }
+    }
+    njb.push_byte(125u8)
+    .Ok(njb.into_str())
+}
+
+@inline(never)
+priv fn finish_native_view_diagnose(
+    mut svc: EngineService,
+    plan: ViewDiagnosePlan,
+    move resp_opt: Option<std.json.Value>,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(rv) = resp_opt else {
+        return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+    }
+    let report_file = j_opt_str(rv, "reportFile") ?? "report.json"
+    let presented_file = j_opt_str(rv, "presentedFile") ?? "presented.png"
+    finish_view_diagnose_common(
+        mut svc, plan.selected_rev, plan.req, plan.args, if plan.in_project { .Some(plan.proj_root.clone()) } else { .None },
+        plan.work_base, plan.before_n, report_file, presented_file,
+        if plan.has_req_key { .Some(plan.req_key.clone()) } else { .None }, plan.rhash,
+    )
+}
+
+/// Testable `view.diagnose` host executor with explicit native player binary & browser runtime.
+pub fn execute_view_diagnose_with_hosts(
+    mut svc: EngineService,
+    local_player_bin: Option<str>,
+    browser_rt_opt: Option<BrowserPreviewRuntime>,
+    env_backend: Option<str>,
+    args_json: str,
+) -> Result<str, EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match prepare_view_diagnose(mut svc, local_player_bin, browser_rt_opt, env_backend, args_json)? {
+        .Done { json } => .Ok(move json)
+        .Native { plan } => {
+            defer { let _ = try std.sys.Fs.remove_tree(plan.work_base) }
+            let njb_json = stage_native_view_diagnose(mut svc, plan)?
+            let (resp_opt, _) = run_authoring_preview_worker(
+                plan.player_bin, plan.work_base, plan.req.width, plan.req.height, .None, njb_json, PreviewWorkerPatience.once(),
+            )?
+            finish_native_view_diagnose(mut svc, plan, move resp_opt)
+        }
+    }
+}
+
+/// Verifies that a cached page's name (`{32-hex}.mesh` or `foundation-{32-hex}.mesh`) matches `data`.
+pub fn verify_preview_page_digest(name: str, data: [u8]) -> bool {
+    let contents = preview_page_contents(name)
+    let dig = pe_codec.digest(data)
+    let db: [u8] = dig
+    if db.len() < 32u64 { return false }
+    let prefix32 = std.text.from_utf8_lossy(db[0u64..32u64])
+    contents.starts_with(prefix32)
+}
+
+test "preview_audio_settings_and_sample_count_parity" {
+    // Exact 48 kHz rounded sample formula matching origin/main:crates/engine/src/preview.rs:1040
+    assert preview_audio_samples(10u32, 30u32) == 16000u64
+    assert preview_audio_samples(15u32, 30u32) == 24000u64
+    assert preview_audio_samples(25u32, 30u32) == 40000u64
+    assert preview_audio_samples(30u32, 30u32) == 48000u64
+    assert preview_audio_samples(40u32, 30u32) == 64000u64
+    assert preview_audio_samples(24u32, 24u32) == 48000u64
+    assert preview_audio_samples(1u32, 24u32) == 2000u64
+
+    // Still frames reject audio=true and explicit format
+    let still_audio = match try std.json.Value.parse("{\"frames\":1,\"audio\":true}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert RenderCaptureSettings.parse("render.capture", still_audio, .None).is_err()
+    let still_fmt = match try std.json.Value.parse("{\"frames\":1,\"format\":\"webm\"}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert RenderCaptureSettings.parse("render.capture", still_fmt, .None).is_err()
+
+    // Clips accept audio=true and compute exact sample count
+    let clip_audio = match try std.json.Value.parse("{\"frames\":10,\"fps\":30,\"audio\":true,\"backend\":\"native\"}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    let parsed = match RenderCaptureSettings.parse("render.capture", clip_audio, .None) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    assert parsed.audio
+    assert parsed.frames == 10u32
+    assert parsed.fps == 30u32
+    assert preview_audio_samples(parsed.frames, parsed.fps) == 16000u64
+
+    // Sweep rejects audio=true
+    assert RenderCaptureSettings.parse("render.sweep", clip_audio, .None).is_err()
+
+    // MP4 format requires even dimensions
+    let odd_mp4 = match try std.json.Value.parse("{\"frames\":4,\"fps\":24,\"format\":\"mp4\",\"resolution\":[161,90]}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert RenderCaptureSettings.parse("render.capture", odd_mp4, .None).is_err()
+}

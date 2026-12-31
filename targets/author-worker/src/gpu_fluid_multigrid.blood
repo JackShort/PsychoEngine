@@ -1,0 +1,301 @@
+/// Solves the pressure in sparse bricks on several levels.
+namespace pe_player_desktop
+
+// ============================================================================
+// 2. `GpuMultigrid`: Sparse-Brick Pressure Multigrid V-Cycle (`multigrid.rs`)
+// ============================================================================
+
+priv struct GpuMgLevel {
+    room: u64
+    count: u32
+    links: FluidBuf
+    list: FluidBuf
+    kinds: FluidBuf
+    pressure: FluidBuf
+    want: FluidBuf
+    rest: FluidBuf
+    children: FluidBuf
+    parents: FluidBuf
+}
+
+priv struct GpuMgFine {
+    links: FluidBuf
+    list: FluidBuf
+    count: u32
+    kinds: FluidBuf
+    pressure: FluidBuf
+    want: FluidBuf
+    rest: FluidBuf
+}
+
+fn GpuMgLevel.new(mut gpu: FluidGpu, room: u64) -> GpuMgLevel needs { pe.ffi.wgpu.WgpuRaw } {
+    let cell_bytes = room * pe_fluid_studio.BRICK_CELLS * 4u64
+    let lv = GpuMgLevel {
+        room
+        count: 0u32
+        links: gpu.buffer("coarse links", room * 27u64 * 4u64)
+        list: gpu.buffer("coarse list", room * 4u64)
+        kinds: gpu.buffer("coarse kinds", cell_bytes)
+        pressure: gpu.buffer("coarse pressure", cell_bytes)
+        want: gpu.buffer("coarse want", cell_bytes)
+        rest: gpu.buffer("coarse rest", cell_bytes)
+        children: gpu.buffer("children", room * 8u64 * 4u64)
+        parents: gpu.buffer("parents", room * 4u64)
+    }
+    // Brick 0 = open air (all 6 faces open = 0xffff_ff00), Brick 1 = ground solid (2)
+    let init = Vec.with_capacity<u32>(pe_fluid_studio.BRICK_CELLS * 2u64)
+    for _ in 0u64..pe_fluid_studio.BRICK_CELLS { init.push(0xffff_ff00u32) }
+    for _ in 0u64..pe_fluid_studio.BRICK_CELLS { init.push(2u32) }
+    let init_bytes = fluid_pack_u32s(init.view_of())
+    gpu.write_buffer(lv.kinds, 0u64, init_bytes.view_of())
+    lv
+}
+
+fn GpuMgLevel.destroy(lv: GpuMgLevel, mut gpu: FluidGpu) {
+    gpu.destroy_buffer(lv.links)
+    gpu.destroy_buffer(lv.list)
+    gpu.destroy_buffer(lv.kinds)
+    gpu.destroy_buffer(lv.pressure)
+    gpu.destroy_buffer(lv.want)
+    gpu.destroy_buffer(lv.rest)
+    gpu.destroy_buffer(lv.children)
+    gpu.destroy_buffer(lv.parents)
+}
+
+priv struct GpuMultigrid {
+    relax: FluidKernel
+    missing: FluidKernel
+    gather: FluidKernel
+    gather_kinds: FluidKernel
+    spread: FluidKernel
+    colors: [[FluidBuf; 2]; 2]
+    levels: Vec<GpuMgLevel>
+    used: u64
+    parents: FluidBuf
+    room: u64
+}
+
+fn GpuMultigrid.new(mut gpu: FluidGpu) -> GpuMultigrid needs { pe.ffi.wgpu.WgpuRaw } {
+    let relax_k = gpu.compile_kernel("relax", pe_fluid_studio.grid_kernel_wgsl("relax"), "relax", "urrrwrw")
+    let missing_k = gpu.compile_kernel("missing", pe_fluid_studio.grid_kernel_wgsl("missing"), "missing", "urrrwrw")
+    let gather_k = gpu.compile_kernel("gather", pe_fluid_studio.grid_kernel_wgsl("gather"), "gather", "urrrrrww")
+    let gather_kinds_k = gpu.compile_kernel("gather kinds", pe_fluid_studio.grid_kernel_wgsl("gather_kinds"), "gather_kinds", "urrrrrw")
+    let spread_k = gpu.compile_kernel("spread", pe_fluid_studio.grid_kernel_wgsl("spread"), "spread", "urrrrrrw")
+
+    let make_col = |mut g: FluidGpu, c: u32, first: u32| -> FluidBuf {
+        let u: [u32; 4] = [c, first, 0u32, 0u32]
+        let ub = fluid_pack_u32s(u)
+        g.uniform_bytes(ub.view_of())
+    }
+    let c00 = make_col(mut gpu, 0u32, 1u32)
+    let c01 = make_col(mut gpu, 1u32, 1u32)
+    let c10 = make_col(mut gpu, 0u32, 0u32)
+    let c11 = make_col(mut gpu, 1u32, 0u32)
+    GpuMultigrid {
+        relax: relax_k
+        missing: missing_k
+        gather: gather_k
+        gather_kinds: gather_kinds_k
+        spread: spread_k
+        colors: [[c00, c01], [c10, c11]]
+        levels: Vec.new<GpuMgLevel>()
+        used: 0u64
+        parents: gpu.buffer("parents", 16u64)
+        room: 0u64
+    }
+}
+
+fn GpuMultigrid.destroy(mut mg: GpuMultigrid, mut gpu: FluidGpu) {
+    gpu.destroy_kernel(mg.relax)
+    gpu.destroy_kernel(mg.missing)
+    gpu.destroy_kernel(mg.gather)
+    gpu.destroy_kernel(mg.gather_kinds)
+    gpu.destroy_kernel(mg.spread)
+    gpu.destroy_buffer(mg.colors[0u64][0u64])
+    gpu.destroy_buffer(mg.colors[0u64][1u64])
+    gpu.destroy_buffer(mg.colors[1u64][0u64])
+    gpu.destroy_buffer(mg.colors[1u64][1u64])
+    for i in 0u64..mg.levels.len() { mg.levels[i].destroy(mut gpu) }
+    mg.levels.clear()
+    gpu.destroy_buffer(mg.parents)
+}
+
+priv fn sort_dedup_ivec3s(move xs: Vec<[i32; 3]>) -> Vec<[i32; 3]> {
+    let n = xs.len()
+    if n <= 1u64 { return xs }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && pe_fluid_studio.cmp_ivec3(xs[j - gap], tmp) is .Greater {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+    let out = Vec.with_capacity<[i32; 3]>(n)
+    for k in 0u64..n {
+        if k == 0u64 || !(pe_fluid_studio.cmp_ivec3(xs[k], xs[k - 1u64]) is .Equal) {
+            out.push(xs[k])
+        }
+    }
+    out
+}
+
+fn GpuMultigrid.rebuild(
+    mut mg: GpuMultigrid,
+    mut gpu: FluidGpu,
+    solved: [pe_fluid_studio.BrickSlot],
+    ground: bool,
+    slots: u64,
+) needs { pe.ffi.wgpu.WgpuRaw } {
+    if mg.room < slots {
+        gpu.destroy_buffer(mg.parents)
+        mg.room = slots
+        mg.parents = gpu.buffer("parents", slots * 4u64)
+    }
+    let below = Vec.with_capacity<pe_fluid_studio.BrickSlot>(solved.len())
+    for i in 0u64..solved.len() { below.push(solved[i]) }
+    mg.used = 0u64
+    if below.is_empty() { return }
+
+    for l in 0u64..pe_fluid_studio.MULTIGRID_MAX_LEVELS {
+        let raw_up = Vec.with_capacity<[i32; 3]>(below.len())
+        for i in 0u64..below.len() {
+            let p = below[i].place
+            raw_up.push([fluid_sar1(p[0u64]), fluid_sar1(p[1u64]), fluid_sar1(p[2u64])])
+        }
+        let up = sort_dedup_ivec3s(move raw_up)
+        let places = Vec.with_capacity<pe_fluid_studio.BrickSlot>(up.len())
+        for i in 0u64..up.len() {
+            places.push(pe_fluid_studio.BrickSlot { place: up[i], slot: (i + pe_fluid_studio.MULTIGRID_BELOW).to_u32() })
+        }
+        let room = places.len() + pe_fluid_studio.MULTIGRID_BELOW
+        let table = pe_fluid_studio.BrickTable.new(places.view_of())
+        let max_below: u64 = 0u64
+        for i in 0u64..below.len() {
+            let s1 = below[i].slot.to_u64() + 1u64
+            if s1 > max_below { max_below = s1 }
+        }
+        let parents = Vec.filled<u32>(max_below, 0u32)
+        let children = Vec.filled<u32>(room * 8u64, 0u32)
+        for k in 8u64..16u64 { children[k] = 1u32 }
+        for i in 0u64..below.len() {
+            let p = below[i].place
+            let sl = below[i].slot
+            let up_slot = table.get([fluid_sar1(p[0u64]), fluid_sar1(p[1u64]), fluid_sar1(p[2u64])]) ?? 0u32
+            let eighth = (p[0u64].to_u32() & 1u32) | ((p[1u64].to_u32() & 1u32) << 1u32) | ((p[2u64].to_u32() & 1u32) << 2u32)
+            parents[sl.to_u64()] = (up_slot << 3u32) | eighth
+            children[(up_slot * 8u32 + eighth).to_u64()] = sl
+        }
+        if ground {
+            for i in 0u64..places.len() {
+                let p = places[i].place
+                let sl = places[i].slot.to_u64()
+                for k in 0u32..8u32 {
+                    if p[1u64] * 2i32 + ((k >> 1u32) & 1u32).to_i32() < 0i32 {
+                        children[sl * 8u64 + k.to_u64()] = 1u32
+                    }
+                }
+            }
+        }
+        let pbytes = fluid_pack_u32s(parents.view_of())
+        let parent_buf = if l == 0u64 { mg.parents } else { mg.levels[l - 1u64].parents }
+        gpu.write_buffer(parent_buf, 0u64, pbytes.view_of())
+
+        if l >= mg.levels.len() {
+            mg.levels.push(GpuMgLevel.new(mut gpu, room * 3u64 / 2u64 + 8u64))
+        } else if mg.levels[l].room < room {
+            mg.levels[l].destroy(mut gpu)
+            mg.levels[l] = GpuMgLevel.new(mut gpu, room * 3u64 / 2u64 + 8u64)
+        }
+        mg.levels[l].count = places.len().to_u32()
+        let l_links = pe_fluid_studio.multigrid_links(places.view_of(), table, ground, room)
+        let l_links_b = fluid_pack_u32s(l_links.view_of())
+        gpu.write_buffer(mg.levels[l].links, 0u64, l_links_b.view_of())
+        let ch_b = fluid_pack_u32s(children.view_of())
+        gpu.write_buffer(mg.levels[l].children, 0u64, ch_b.view_of())
+        let l_list = pe_fluid_studio.multigrid_padded(places.view_of(), mg.levels[l].room)
+        let l_list_b = fluid_pack_u32s(l_list.view_of())
+        gpu.write_buffer(mg.levels[l].list, 0u64, l_list_b.view_of())
+
+        mg.used = l + 1u64
+        if places.len() == 1u64 || (places.len() == below.len() && l > 4u64) {
+            break
+        }
+        below = move places
+    }
+}
+
+fn GpuMultigrid.bytes(mg: GpuMultigrid) -> u64 {
+    let sum: u64 = mg.room * 4u64
+    for i in 0u64..mg.levels.len() { sum += mg.levels[i].room * pe_fluid_studio.COARSE_BRICK_BYTES }
+    sum
+}
+
+priv fn GpuMultigrid.color_buf(mg: GpuMultigrid, level: u64, c: u64) -> FluidBuf {
+    let row = if level == 0u64 { 0u64 } else { 1u64 }
+    mg.colors[row][c]
+}
+
+priv fn GpuMultigrid.at_level(mg: GpuMultigrid, fine: GpuMgFine, l: u64) -> GpuMgFine {
+    if l == 0u64 { return fine.clone() }
+    let v = mg.levels[l - 1u64]
+    GpuMgFine {
+        links: v.links, list: v.list, count: v.count,
+        kinds: v.kinds, pressure: v.pressure, want: v.want, rest: v.rest,
+    }
+}
+
+fn GpuMultigrid.kinds(mg: GpuMultigrid, mut gpu: FluidGpu, fine: GpuMgFine) needs { pe.ffi.wgpu.WgpuRaw } {
+    for l in 0u64..mg.used {
+        let v = mg.levels[l]
+        let below = if l == 0u64 { fine.kinds } else { mg.levels[l - 1u64].kinds }
+        let bufs: [FluidBuf; 7] = [mg.color_buf(l, 0u64), v.links, v.list, below, v.children, below, v.kinds]
+        gpu.dispatch_bricks(mg.gather_kinds, bufs, v.count)
+    }
+}
+
+priv fn GpuMultigrid.sweep(mg: GpuMultigrid, mut gpu: FluidGpu, level: u64, v: GpuMgFine, first: u64)
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let c0 = first
+    let c1 = 1u64 - first
+    let b0: [FluidBuf; 7] = [mg.color_buf(level, c0), v.links, v.list, v.kinds, v.pressure, v.want, v.rest]
+    gpu.dispatch_bricks(mg.relax, b0, v.count)
+    let b1: [FluidBuf; 7] = [mg.color_buf(level, c1), v.links, v.list, v.kinds, v.pressure, v.want, v.rest]
+    gpu.dispatch_bricks(mg.relax, b1, v.count)
+}
+
+fn GpuMultigrid.cycle(mg: GpuMultigrid, mut gpu: FluidGpu, fine: GpuMgFine) needs { pe.ffi.wgpu.WgpuRaw } {
+    for l in 0u64..mg.used {
+        let v = mg.at_level(fine, l)
+        mg.sweep(mut gpu, l, v, 0u64)
+        mg.sweep(mut gpu, l, v, 0u64)
+        let mb: [FluidBuf; 7] = [mg.color_buf(l, 0u64), v.links, v.list, v.kinds, v.pressure, v.want, v.rest]
+        gpu.dispatch_bricks(mg.missing, mb, v.count)
+        let up = mg.levels[l]
+        let gb: [FluidBuf; 8] = [mg.color_buf(l, 0u64), up.links, up.list, up.kinds, up.children, v.rest, up.want, up.pressure]
+        gpu.dispatch_bricks(mg.gather, gb, up.count)
+    }
+    let top = mg.at_level(fine, mg.used)
+    for _ in 0u32..20u32 {
+        mg.sweep(mut gpu, mg.used, top, 0u64)
+    }
+    let rev = mg.used
+    while rev > 0u64 {
+        rev -= 1u64
+        let l = rev
+        let v = mg.at_level(fine, l)
+        let up = mg.levels[l]
+        let parents = if l == 0u64 { mg.parents } else { mg.levels[l - 1u64].parents }
+        let sb: [FluidBuf; 8] = [mg.color_buf(l, 0u64), up.links, v.list, up.kinds, parents, up.pressure, v.kinds, v.pressure]
+        gpu.dispatch_bricks(mg.spread, sb, v.count)
+        mg.sweep(mut gpu, l, v, 1u64)
+        mg.sweep(mut gpu, l, v, 1u64)
+    }
+}

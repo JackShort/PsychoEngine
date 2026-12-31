@@ -1,0 +1,494 @@
+/// Encodes live views, picks and diagnostic pictures.
+namespace pe_player_web
+
+/// Runs REAL GPU `liveView` observation + `WGSL_DIAGNOSTIC_LIVE_PRESENT` composite onto swapchain `view = 0`!
+/// Never mutates `Painter.last`/history, never reads back pixels on the CPU, and frees all temporary
+/// diagnostic targets immediately after GPU-to-GPU copy into `WebLiveGpu`.
+pub fn encode_web_live_view(
+    mut live: WebLiveInspector,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    scenery_indices: [u32],
+    physics: world.Physics,
+    cfg: WebLiveViewConfig,
+    is_srgb_surface: bool,
+    has_surface: bool,
+) -> Result<(), str> {
+    let (mode_code, shaded_name, want_wire, want_cost) = live_mode_spec(cfg.mode)?
+    let (frame_num, drawn_sz, _clip, _inv, exposure) = painter.diag_frame_meta()
+    let w = std.num.max<u32>(drawn_sz[0u64], 1u32)
+    let h = std.num.max<u32>(drawn_sz[1u64], 1u32)
+    live.ensure_gpu(mut k, w, h)?
+    let .Some(lg) = live.gpu.take() else { return .Err("live inspector GPU resources unavailable") }
+    defer { live.gpu = .Some(move lg) }
+
+    // Resolve isolate tag span (exact single-tag or tag-range mask)
+    let (low, high): (u32, u32) = if cfg.isolate && !cfg.selected_tags.is_empty() {
+        let lo = cfg.selected_tags[0u64]
+        let hi = lo
+        for i in 1u64..cfg.selected_tags.len() {
+            if cfg.selected_tags[i] < lo { lo = cfg.selected_tags[i] }
+            if cfg.selected_tags[i] > hi { hi = cfg.selected_tags[i] }
+        }
+        (lo, hi)
+    } else {
+        (0u32, 0u32)
+    }
+
+    let passes = Vec.new<str>()
+    if !shaded_name.is_empty() { passes.push(shaded_name.clone()) }
+    if want_wire { passes.push("wireframe") }
+    if want_cost { passes.push("cost") }
+
+    let (overlay_layers, _pjson, _osummary) = build_web_overlay_layers(cfg.overlays.view_of(), painter, physics, cfg.shadow_highlight)
+
+    let diag_opts = pe_render.GpuDiagnosticOptions {
+        passes: move passes
+        overlays: cfg.overlays.clone()
+        low, high
+        cloth: false
+        isolate: cfg.isolate && low > 0u32
+        xray: cfg.xray
+        ground_y: .None
+    }
+
+    let cmd_start = k.dev.stream.cmds.len()
+    let batch = painter.encode_diagnostic_scope(mut k, diag_opts, scenery_indices, overlay_layers.view_of())?
+    let sources = extract_diag_source_ids(k.dev.stream.cmds.view_of(), cmd_start)
+
+    let sight_src: u32 = 0u32
+    let shaded_src: u32 = 0u32
+    let wire_src: u32 = 0u32
+    let cost_src: u32 = 0u32
+    let ov_srcs = Vec.new<u32>()
+
+    for si in 0u64..batch.slots.len() {
+        let sl: view pe_render.GpuReadbackSlot = batch.slots[si]
+        let (is_img, src_id) = find_extracted_source(sources.view_of(), sl.id)
+        if src_id == 0u32 { continue }
+        if sl.key == "sight" && is_img {
+            sight_src = src_id
+        } else if !shaded_name.is_empty() && sl.key == shaded_name && is_img {
+            shaded_src = src_id
+        } else if sl.key == "wireframe" && is_img {
+            wire_src = src_id
+        } else if sl.key == "cost" && !is_img {
+            cost_src = src_id
+        } else if is_img {
+            ov_srcs.push(src_id)
+        }
+    }
+
+    // Upload `LivePresent` uniform and run GPU-to-GPU copies + fullscreen present onto swapchain `view = 0`!
+    let uniform_bytes = pack_live_present_uniform(
+        mode_code, w, h, is_srgb_surface, cfg.highlight_selected, exposure, cfg.selected_tags.view_of(),
+    )
+    let copy_ok = try {
+        k.dev.queue_write_buffer(lg.cfg_buf, 0u32, uniform_bytes.view_of())?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        if sight_src != 0u32 {
+            e.copy_image(
+                .Image { image: sight_src, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                .Image { image: lg.sight_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                [w, h, 1u32],
+            )
+        }
+        if shaded_src != 0u32 {
+            e.copy_image(
+                .Image { image: shaded_src, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                .Image { image: lg.shaded_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                [w, h, 1u32],
+            )
+        }
+        if wire_src != 0u32 {
+            e.copy_image(
+                .Image { image: wire_src, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                .Image { image: lg.wire_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                [w, h, 1u32],
+            )
+        }
+        if cost_src != 0u32 {
+            e.copy_buffer_to_buffer(
+                pe_gpu_abi.Buffer {
+                    id: cost_src
+                    size: lg.cost_bytes
+                    usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+                    lease: lg.cost_buf.lease
+                },
+                0u32, lg.cost_buf, 0u32, lg.cost_bytes.to_u32(),
+            )
+        }
+        if has_surface {
+            if mode_code == 0u32 {
+                // Mode 0 (`presented`): keep Painter's presented image on swapchain `0`, overlay selection outline if requested
+                if cfg.highlight_selected && !cfg.selected_tags.is_empty() && sight_src != 0u32 {
+                    e.begin_wide_pass("live_outline", [pe_gpu_abi.PassColor { view: 0u32, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
+                    e.set_render_pipeline(lg.outline_pipe)
+                    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, lg.outline_bg, [])
+                    e.draw(3u32, 1u32, 0u32, 0u32)
+                    e.end_render_pass()
+                }
+            } else {
+                // Modes 1..=20: render real GPU diagnostic buffer via `WGSL_DIAGNOSTIC_LIVE_PRESENT::live_present`
+                e.begin_wide_pass("live_present", [pe_gpu_abi.PassColor { view: 0u32, load: pe_gpu_abi.LOAD_CLEAR }], .None, pe_gpu_abi.PassExtra {})
+                e.set_render_pipeline(lg.present_pipe)
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, lg.present_bg, [])
+                e.draw(3u32, 1u32, 0u32, 0u32)
+                e.end_render_pass()
+            }
+            // Alpha-composite every rendered overlay layer (`colliders`, `bounds`, `shadowCasters`, etc.)
+            for oi in 0u64..ov_srcs.len() {
+                e.copy_image(
+                    .Image { image: ov_srcs[oi], mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    .Image { image: lg.overlay_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    [w, h, 1u32],
+                )
+                e.begin_wide_pass("live_overlay", [pe_gpu_abi.PassColor { view: 0u32, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
+                e.set_render_pipeline(lg.overlay_pipe)
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, lg.overlay_bg, [])
+                e.draw(3u32, 1u32, 0u32, 0u32)
+                e.end_render_pass()
+            }
+        }
+        let _ = k.submit(e)?
+        Result<(), str>.Ok(())
+    } catch {
+        err => Result<(), str>.Err("liveView GPU composite failed: ${err}")
+    }
+    batch.release(mut k)
+    copy_ok?
+
+    live.last_sight_valid = sight_src != 0u32
+    live.last_shaded_valid = shaded_src != 0u32
+    live.last_mode = cfg.mode.clone()
+    live.last_frame = frame_num
+    .Ok(())
+}
+
+/// Encodes a REAL 1-pixel (`[1, 1, 1]`, 256-byte aligned) GPU readback from `sight` (`RGBA32UINT`)
+/// and `shaded` (`RGBA16FLOAT`) at normalized UV `(u, v)`.
+/// If `liveView` has not yet populated `live.sight_tex` for the current frame, runs a lightweight
+/// 1-pass `encode_diagnostic_scope(["color"])` on the GPU first without mutating `Painter`.
+pub fn encode_web_live_pick(
+    mut live: WebLiveInspector,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    scenery_indices: [u32],
+    u: f32,
+    v: f32,
+) -> Result<(u32, u32), str> {
+    let (frame_num, drawn_sz, _clip, _inv, _exp) = painter.diag_frame_meta()
+    let w = std.num.max<u32>(drawn_sz[0u64], 1u32)
+    let h = std.num.max<u32>(drawn_sz[1u64], 1u32)
+    live.ensure_gpu(mut k, w, h)?
+    let .Some(lg) = live.gpu.take() else { return .Err("live inspector GPU resources unavailable") }
+    defer { live.gpu = .Some(move lg) }
+
+    let ux = pe_math.f32_clamp(u, 0.0f32, 1.0f32)
+    let vy = pe_math.f32_clamp(v, 0.0f32, 1.0f32)
+    let ix = std.num.min<u32>((ux * w.to_f32()).to_u32(), w - 1u32)
+    let iy = std.num.min<u32>((vy * h.to_f32()).to_u32(), h - 1u32)
+
+    if !live.last_sight_valid || live.last_frame != frame_num {
+        let diag_opts = pe_render.GpuDiagnosticOptions {
+            passes: ["color"]
+            overlays: []
+            low: 0u32, high: 0u32, cloth: false, isolate: false, xray: false, ground_y: .None
+        }
+        let cmd_start = k.dev.stream.cmds.len()
+        let batch = painter.encode_diagnostic_scope(mut k, diag_opts, scenery_indices, [])?
+        let sources = extract_diag_source_ids(k.dev.stream.cmds.view_of(), cmd_start)
+        let sight_src: u32 = 0u32
+        let color_src: u32 = 0u32
+        for si in 0u64..batch.slots.len() {
+            let sl: view pe_render.GpuReadbackSlot = batch.slots[si]
+            let (is_img, src_id) = find_extracted_source(sources.view_of(), sl.id)
+            if !is_img || src_id == 0u32 { continue }
+            if sl.key == "sight" { sight_src = src_id }
+            else if sl.key == "color" { color_src = src_id }
+        }
+        let copied = try {
+            let e = pe_gpu_abi.CommandEncoder.new()
+            if sight_src != 0u32 {
+                e.copy_image(
+                    .Image { image: sight_src, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    .Image { image: lg.sight_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    [w, h, 1u32],
+                )
+            }
+            if color_src != 0u32 {
+                e.copy_image(
+                    .Image { image: color_src, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    .Image { image: lg.shaded_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    [w, h, 1u32],
+                )
+            }
+            let _ = k.submit(e)?
+            Result<(), str>.Ok(())
+        } catch {
+            err => Result<(), str>.Err("livePick GPU capture failed: ${err}")
+        }
+        batch.release(mut k)
+        copied?
+        live.last_sight_valid = sight_src != 0u32
+        live.last_shaded_valid = color_src != 0u32
+        live.last_mode = "color"
+        live.last_frame = frame_num
+    }
+
+    // 1x1 pixel readback from persistent GPU `sight_tex` (16 B/px -> 256 B row) + `shaded_tex` (8 B/px -> 256 B row)
+    let pick_ok = try {
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.copy_image(
+            .Image { image: lg.sight_tex.id, mip: 0u32, origin: [ix, iy, 0u32] },
+            .Texels { buffer: lg.pick_sight_buf.id, offset: 0u32, row_bytes: 256u32, rows: 1u32 },
+            [1u32, 1u32, 1u32],
+        )
+        e.read_later(LIVE_PICK_SIGHT_READBACK_ID, lg.pick_sight_buf, 0u32, 256u32)
+        e.copy_image(
+            .Image { image: lg.shaded_tex.id, mip: 0u32, origin: [ix, iy, 0u32] },
+            .Texels { buffer: lg.pick_val_buf.id, offset: 0u32, row_bytes: 256u32, rows: 1u32 },
+            [1u32, 1u32, 1u32],
+        )
+        e.read_later(LIVE_PICK_VAL_READBACK_ID, lg.pick_val_buf, 0u32, 256u32)
+        let _ = k.submit(e)?
+        Result<(), str>.Ok(())
+    } catch {
+        err => Result<(), str>.Err("livePick 1-pixel readback encode failed: ${err}")
+    }
+    pick_ok?
+    .Ok((ix, iy))
+}
+
+/// Decodes a 1-pixel GPU readback (`sight_bytes`: 16+ bytes `RGBA32UINT`, `val_bytes`: 8+ bytes `RGBA16FLOAT`)
+/// into the exact `origin/main` `livePick` JSON payload.
+pub fn decode_web_live_pick(
+    live: WebLiveInspector,
+    painter: pe_render.Painter,
+    labels: [(u32, str)],
+    materials: [art.MaterialLayer],
+    u: f32,
+    v: f32,
+    sight_bytes: [u8],
+    val_bytes: [u8],
+) -> str {
+    let (frame_num, drawn_sz, _clip, inv_clip, _exp) = painter.diag_frame_meta()
+    let w = std.num.max<u32>(drawn_sz[0u64], 1u32)
+    let h = std.num.max<u32>(drawn_sz[1u64], 1u32)
+    let ux = pe_math.f32_clamp(u, 0.0f32, 1.0f32)
+    let vy = pe_math.f32_clamp(v, 0.0f32, 1.0f32)
+    let ix = std.num.min<u32>((ux * w.to_f32()).to_u32(), w - 1u32)
+    let iy = std.num.min<u32>((vy * h.to_f32()).to_u32(), h - 1u32)
+
+    let tag = read_u32_le_live(sight_bytes, 0u64)
+    let mat_plus_1 = read_u32_le_live(sight_bytes, 4u64)
+    let axial_depth = std.f32.from_bits(read_u32_le_live(sight_bytes, 8u64))
+    let device_depth = std.f32.from_bits(read_u32_le_live(sight_bytes, 12u64))
+
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    if mat_plus_1 == 0u32 {
+        jw.field_bool("hit", false)
+        jw.field_str("reason", "background")
+        jw.key("pixel"); jw.begin_array(); jw.u64(ix.to_u64()); jw.u64(iy.to_u64()); jw.end_array()
+        jw.field_str("mode", live.last_mode)
+        jw.field_u64("frame", frame_num.to_u64())
+        jw.end_object()
+        return jw.finish()
+    }
+
+    let mat_slot = mat_plus_1 - 1u32
+    let entity_name = ""
+    for i in 0u64..labels.len() {
+        if labels[i].0 == tag {
+            entity_name = labels[i].1.clone()
+            break
+        }
+    }
+    let mat_name = ""
+    for i in 0u64..materials.len() {
+        if materials[i].slot == mat_slot {
+            mat_name = materials[i].id.clone()
+            break
+        }
+    }
+    let mat_class = if mat_slot >= 64u32 { "model" } else if mat_slot >= 32u32 { "prop" } else { "scenery" }
+
+    // Unproject `(ndcX, ndcY, deviceDepth)` via exact GPU `inv_clip` matrix!
+    let ndc_x = ((ix.to_f32() + 0.5f32) / w.to_f32()) * 2.0f32 - 1.0f32
+    let ndc_y = 1.0f32 - ((iy.to_f32() + 0.5f32) / h.to_f32()) * 2.0f32
+    let inv_m = pe_math.Mat4.from_cols_array(inv_clip)
+    let clip_p = inv_m.mul_vec4(pe_math.Vec4.new(ndc_x, ndc_y, device_depth, 1.0f32))
+    let inv_w = if std.f32.abs(clip_p.w) > 1.0e-7f32 { 1.0f32 / clip_p.w } else { 1.0f32 }
+    let wx = clip_p.x * inv_w
+    let wy = clip_p.y * inv_w
+    let wz = clip_p.z * inv_w
+
+    let vr = if val_bytes.len() >= 8u64 { f16_bits_to_f32(read_u16_le_live(val_bytes, 0u64)) } else { 0.0f32 }
+    let vg = if val_bytes.len() >= 8u64 { f16_bits_to_f32(read_u16_le_live(val_bytes, 2u64)) } else { 0.0f32 }
+    let vb = if val_bytes.len() >= 8u64 { f16_bits_to_f32(read_u16_le_live(val_bytes, 4u64)) } else { 0.0f32 }
+    let va = if val_bytes.len() >= 8u64 { f16_bits_to_f32(read_u16_le_live(val_bytes, 6u64)) } else { 1.0f32 }
+
+    jw.field_bool("hit", true)
+    jw.field_u64("tag", tag.to_u64())
+    if !entity_name.is_empty() {
+        jw.field_str("entity", entity_name)
+        jw.field_str("name", entity_name)
+    } else {
+        jw.field_null("entity")
+    }
+    jw.field_str("kind", mat_class)
+    jw.field_str("materialClass", mat_class)
+    jw.field_u64("materialSlot", mat_slot.to_u64())
+    if !mat_name.is_empty() { jw.field_str("material", mat_name) } else { jw.field_null("material") }
+    jw.key("worldPos"); jw.begin_array(); jw.f64(wx.to_f64()); jw.f64(wy.to_f64()); jw.f64(wz.to_f64()); jw.end_array()
+    jw.field_f64("axialDepth", axial_depth.to_f64())
+    jw.field_f64("deviceDepth", device_depth.to_f64())
+    jw.key("value"); jw.begin_array(); jw.f64(vr.to_f64()); jw.f64(vg.to_f64()); jw.f64(vb.to_f64()); jw.f64(va.to_f64()); jw.end_array()
+    jw.key("bufferValue"); jw.begin_array(); jw.f64(vr.to_f64()); jw.f64(vg.to_f64()); jw.f64(vb.to_f64()); jw.f64(va.to_f64()); jw.end_array()
+    jw.key("pixel"); jw.begin_array(); jw.u64(ix.to_u64()); jw.u64(iy.to_u64()); jw.end_array()
+    jw.field_str("mode", live.last_mode)
+    jw.field_u64("frame", frame_num.to_u64())
+    jw.end_object()
+    jw.finish()
+}
+
+/// Prepares a REAL GPU `diagnosticFrame(game, optsJson)` pass via `Painter.encode_diagnostic_scope`,
+/// storing the active `GpuDiagBatch` until `release_web_diagnostic_frame` is called after GPU readback.
+pub fn encode_web_diagnostic_frame(
+    mut live: WebLiveInspector,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    scenery_indices: [u32],
+    physics: world.Physics,
+    labels: [(u32, str)],
+    materials: [art.MaterialLayer],
+    opts_json: str,
+) -> Result<str, str> {
+    if std.mem.take(mut live.active_diag_batch) is .Some(prev) {
+        prev.release(mut k)
+    }
+
+    let passes = Vec.new<str>()
+    let overlays = Vec.new<str>()
+    let shadow_highlight = pe_render.ShadowHighlight {}
+    let low: u32 = 0u32
+    let high: u32 = 0u32
+    let isolate = false
+    let xray = false
+    let cloth = false
+    let ground_y: Option<f32> = .None
+
+    if !opts_json.trim().is_empty() {
+        if (try std.json.Value.parse(opts_json)) is .Ok(root) {
+            if root.get_view("shadowHighlight") is .Some(v) { shadow_highlight = pe_render.ShadowHighlight.read(v.to_owned())? }
+            if root.get_view("passes") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    if items[i].as_str() is .Some(s) { passes.push(s.clone()) }
+                }
+            }
+            if root.get_view("overlays") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    if items[i].as_str() is .Some(s) { overlays.push(s.clone()) }
+                }
+            }
+            if root.get_view("mask") is .Some(.List { items }) && items.len() >= 2u64 {
+                low = (items[0u64].as_f64() ?? 0.0).to_u32()
+                high = (items[1u64].as_f64() ?? 0.0).to_u32()
+                if low > 0u32 { isolate = true }
+            }
+            if root.get_view("low") is .Some(v) {
+                if v.as_f64() is .Some(n) && n > 0.0 { low = n.to_u32() }
+            }
+            if root.get_view("high") is .Some(v) {
+                if v.as_f64() is .Some(n) && n > 0.0 { high = n.to_u32() }
+            }
+            if root.get_view("isolate") is .Some(v) { isolate = v.as_bool() ?? isolate }
+            if root.get_view("xray") is .Some(v) { xray = v.as_bool() ?? false }
+            if root.get_view("cloth") is .Some(v) { cloth = v.as_bool() ?? false }
+            if root.get_view("groundY") is .Some(v) {
+                if v.as_f64() is .Some(n) && std.f64.is_finite(n) { ground_y = .Some(n.to_f32()) }
+            }
+            if root.get_view("entity") is .Some(ev) {
+                if ev.as_str() is .Some(en) && !en.is_empty() {
+                    for i in 0u64..labels.len() {
+                        if labels[i].1 == en {
+                            low = labels[i].0
+                            high = labels[i].0
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (overlay_layers, physics_json, overlays_json) = build_web_overlay_layers(overlays.view_of(), painter, physics, shadow_highlight)
+    let diag_opts = pe_render.GpuDiagnosticOptions {
+        passes: move passes
+        overlays: move overlays
+        low, high, cloth
+        isolate: isolate && low > 0u32
+        xray, ground_y
+    }
+
+    let batch = painter.encode_diagnostic_scope(mut k, diag_opts, scenery_indices, overlay_layers.view_of())?
+    let (frame_num, drawn_sz, clip_mat, inv_mat, exposure) = painter.diag_frame_meta()
+
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.field_u64("width", drawn_sz[0u64].to_u64())
+    jw.field_u64("height", drawn_sz[1u64].to_u64())
+    jw.field_u64("frame", frame_num.to_u64())
+    jw.field_f64("exposure", exposure.to_f64())
+    jw.key("matrix"); jw.begin_array(); for i in 0u64..16u64 { jw.f64(clip_mat[i].to_f64()) }; jw.end_array()
+    jw.key("inverse"); jw.begin_array(); for i in 0u64..16u64 { jw.f64(inv_mat[i].to_f64()) }; jw.end_array()
+    jw.key("labels")
+    jw.begin_object()
+    for i in 0u64..labels.len() {
+        jw.field_str("${labels[i].0}", labels[i].1)
+    }
+    jw.end_object()
+    jw.key("materialTable")
+    jw.begin_array()
+    for i in 0u64..materials.len() {
+        jw.begin_object()
+        jw.field_str("id", materials[i].id)
+        jw.field_u64("slot", materials[i].slot.to_u64())
+        jw.field_u64("flags", materials[i].flags.to_u64())
+        jw.end_object()
+    }
+    jw.end_array()
+    jw.field_raw("physics", physics_json) catch { _ => jw.field_null("physics") }
+    jw.field_raw("overlays", overlays_json) catch { _ => jw.field_null("overlays") }
+    if !painter.shadow_samples.is_empty() {
+        jw.key("sunShadowAttribution")
+        painter.shadow_samples[0u64].write(mut jw)
+    }
+    jw.key("slots")
+    jw.begin_array()
+    for i in 0u64..batch.slots.len() {
+        let sl: view pe_render.GpuReadbackSlot = batch.slots[i]
+        jw.begin_object()
+        jw.field_u64("id", sl.id.to_u64())
+        jw.field_str("key", sl.key)
+        jw.field_u64("rowBytes", sl.row_bytes.to_u64())
+        jw.field_u64("tightRow", sl.tight_row.to_u64())
+        jw.field_u64("height", sl.height.to_u64())
+        jw.field_u64("byteLen", sl.byte_len)
+        jw.end_object()
+    }
+    jw.end_array()
+    jw.end_object()
+    let meta_json = jw.finish()
+
+    live.active_diag_batch = .Some(move batch)
+    live.last_diag_meta_json = meta_json.clone()
+    .Ok(move meta_json)
+}
+
+pub fn release_web_diagnostic_frame(mut live: WebLiveInspector, mut k: pe_render.Keeper) {
+    if std.mem.take(mut live.active_diag_batch) is .Some(batch) {
+        batch.release(mut k)
+    }
+}

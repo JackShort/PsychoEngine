@@ -1,0 +1,448 @@
+/// Plays cues, layers and captions.
+namespace sound
+
+/// Gives the voice that was opened last its tones.
+fn Conductor.add_layers(mut c: Conductor, layers: [Layer], time: f64, pitch: f64) {
+    for i in 0u64..layers.len() {
+        let s = Source.of_layer(layers[i], time, pitch, c.rate, c.counts.scheduled)
+        c.orders.add(move s)
+    }
+}
+
+/// Whether this event was here before. If not, it is remembered.
+priv fn Conductor.knows(mut c: Conductor, event: str) -> bool {
+    for i in 0u64..c.seen.len() { if c.seen[i] == event { return true } }
+    let most = if c.plan.voices * 16u64 > 768u64 { c.plan.voices * 16u64 } else { 768u64 }
+    if c.seen.len() < most {
+        c.seen.push(event.clone())
+    } else {
+        c.seen[c.oldest] = event.clone()
+        c.oldest = (c.oldest + 1u64) % most
+    }
+    false
+}
+
+/// Applies a control ask (`parameter`, `stop`, `move`) to the live continuous stream & parameter timeline.
+fn Conductor.handle_control(mut c: Conductor, ask: SoundAsk, when_sec: f64) {
+    if c.route is .Some(_) { c.send_to_preview(ask, .None, when_sec) }
+    c.keep_graph(ask, c.tick.to_i64())
+    let at_sample = frame_at(when_sec, 48000.0f64)
+    if ask.parameter.len() > 0u64 {
+        if ask.param_value is .Some(val) {
+            if find_parameter(c.plan.parameters.view_of(), ask.parameter) is .Some(slot) {
+                let p = c.plan.parameters[slot]
+                if p.accepts(val) {
+                    // Timeline dispatch has already updated the ramp. Enqueuing
+                    // this output as a new input would repeat it on every tick.
+                    c.orders.stream_op(StreamOp.SetParam { name: ask.parameter.clone(), value: val, at_sample })
+                }
+            }
+        }
+    }
+    if ask.stop.len() > 0u64 && !c.plan.graph_plans.is_empty() {
+        c.untrack_spatial_voice(ask.stop)
+        c.orders.stream_op(StreamOp.Stop { instance: ask.stop.clone(), at_sample })
+    }
+    if ask.move_id.len() > 0u64 && !c.plan.graph_plans.is_empty() {
+        if ask.shape.at is .Some(pos) { c.track_spatial_voice(ask.move_id, pos) }
+        c.orders.stream_op(StreamOp.Move {
+            instance: ask.move_id.clone(), at: ask.shape.at
+            velocity: ask.velocity ?? [0.0f32; 3], at_sample
+        })
+    }
+}
+
+/// Plays the cues of a batch of events at their own ticks, plus any delayed future-tick or
+/// `soundEvents` actions coming due on `tick`.
+fn Conductor.happen(mut c: Conductor, tick: i64, news: [SoundNews]) {
+    let now = if c.offline { c.offline_sample.to_f64() / c.rate } else { c.now() }
+    // 1. Drain any previously deferred future-tick SoundNews whose tick has arrived.
+    let due_future = Vec.new<SoundNews>()
+    if !c.future_news.is_empty() {
+        let kept = 0u64
+        for i in 0u64..c.future_news.len() {
+            if c.future_news[i].tick <= tick {
+                due_future.push(SoundNews {
+                    id: c.future_news[i].id.clone()
+                    tick: c.future_news[i].tick
+                    kind: c.future_news[i].kind.clone()
+                    detail: c.future_news[i].detail.clone()
+                    voice: c.future_news[i].voice.clone()
+                })
+            } else {
+                if kept != i { c.future_news.swap(kept, i) }
+                kept += 1u64
+            }
+        }
+        c.future_news.truncate(kept)
+    }
+
+    // 2. Step the SoundTimeline to fire any previously scheduled `soundEvents` layers or future `sample` commands due on `tick`.
+    if c.timeline.pending_count() > 0u64 && tick >= 0i64 {
+        let empty_cmds: [str; 0] = []
+        if c.timeline.step(c.plan.sound_events, tick.to_u32(), c.seed, false, empty_cmds) is .Ok(emitted) {
+            if !emitted.is_empty() { c.dispatch_emitted(tick, now, emitted.view_of()) }
+        }
+    }
+
+    // Merge due deferred items + current tick's incoming `news`.
+    if !c.offline && c.live {
+        let first: Option<i64> = .None
+        for i in 0u64..due_future.len() {
+            let sooner = match first { .Some(t) => due_future[i].tick < t, .None => true }
+            if sooner { first = .Some(due_future[i].tick) }
+        }
+        for i in 0u64..news.len() {
+            if news[i].tick > tick { continue }
+            let sooner = match first { .Some(t) => news[i].tick < t, .None => true }
+            if sooner { first = .Some(news[i].tick) }
+        }
+        let soon = c.soon.to_f64() / c.rate
+        c.ticks.batch(tick, first, soon)
+    }
+
+    let total_items = due_future.len() + news.len()
+    for idx in 0u64..total_items {
+        let is_future = idx < due_future.len()
+        let item = if is_future { due_future[idx] } else { news[idx - due_future.len()] }
+        let kind = item.kind.clone()
+        let when = item.tick
+        let detail = item.detail.clone()
+
+        // Future-tick sound news: queue cleanly for that future tick instead of refusing!
+        if !is_future && when > tick {
+            c.future_news.push(SoundNews { id: item.id.clone(), tick: when, kind: move kind, detail: move detail, voice: item.voice.clone() })
+            continue
+        }
+
+        let mapped = c.plan.event(kind)
+        let is_sound_event_kind = c.plan.sound_events.find_event(kind) is .Some(_)
+        if kind != "audio" && mapped is .None && !is_sound_event_kind { continue }
+        c.counts.events += 1u64
+        let dedup_i = if is_future { idx } else { idx - due_future.len() }
+        let key = if item.id.is_empty() { "${when}/${dedup_i}/${kind}/${detail}" } else { item.id.clone() }
+        if c.knows(key) {
+            c.counts.duplicates += 1u64
+            continue
+        }
+
+        let ask = SoundAsk.new("")
+        if kind == "audio" {
+            let .Some(read) = SoundAsk.read(detail) else {
+                c.counts.dropped += 1u64
+                continue
+            }
+            ask = move read
+        } else if is_sound_event_kind {
+            ask = SoundAsk.new("")
+            ask.event = kind.clone()
+            ask.raw = "{\"event\":${std.json.encode<str>(kind)}}"
+        } else if mapped is .Some(k) {
+            ask = c.plan.events[k].ask.copied()
+        }
+
+        if !item.voice.is_empty() { ask.voice_name = item.voice.clone() }
+        if mapped is .Some(k) && c.plan.events[k].pause is .Some(pause) {
+            if c.heard[k] is .Some(last) && when >= last && (when - last).to_f64() < pause { continue }
+            c.heard[k] = .Some(when)
+        }
+
+        // Route `soundEvents` calls and future-tick `sample` commands through `SoundTimeline`.
+        let base_sample = if tick >= 0i64 { tick.to_u64() * 800u64 } else { 0u64 }
+        let is_future_sample = match ask.sample { .Some(abs_s) => abs_s >= base_sample + 800u64, .None => false }
+        if ask.event.len() > 0u64 || is_future_sample || !ask.parameter.is_empty() {
+            let cmd_text = if ask.raw.len() > 0u64 { ask.raw.clone() } else { detail.clone() }
+            let cmds: [str; 1] = [cmd_text]
+            if tick >= 0i64 {
+                match c.timeline.step(c.plan.sound_events, tick.to_u32(), c.seed, false, cmds) {
+                    .Ok(emitted) => { c.dispatch_emitted(tick, now, emitted.view_of()) }
+                    .Err(_) => { c.counts.dropped += 1u64 }
+                }
+            } else {
+                c.counts.dropped += 1u64
+            }
+            continue
+        }
+
+        // Apply `sample` within current tick as `offsetSamples`.
+        if ask.sample is .Some(abs_s) && abs_s >= base_sample && abs_s < base_sample + 800u64 {
+            ask.shape.offset = .Some(abs_s - base_sample)
+        }
+
+        if ask.shape.control {
+            let behind_c = (when - tick).to_f64() / 60.0f64
+            let ctrl_t = if c.offline {
+                (c.offline_sample + (ask.shape.offset ?? 0u64)).to_f64() / c.rate
+            } else {
+                // A stop and replacement start at the same tick must remain in
+                // submission order even when the device has already advanced.
+                let fallback = now + within(0.026f64 + behind_c, 0.003f64, 0.26f64)
+                let start = c.ticks.time(when, c.soon.to_f64() / c.rate, false) ?? fallback
+                std.f64.max(now + 0.002f64, start + (ask.shape.offset ?? 0u64).to_f64() / 48000.0f64)
+            }
+            c.handle_control(ask, ctrl_t)
+            continue
+        }
+        if !is_sound_name(ask.cue) {
+            c.counts.dropped += 1u64
+            continue
+        }
+        if ask.shape.named {
+            c.caption_of_named(ask)
+            continue
+        }
+        if c.offline {
+            if when < tick {
+                c.counts.late += 1u64
+                let drift = (tick - when).to_u64() * 800u64
+                let prev_d = c.max_drift_samples ?? 0u64
+                c.max_drift_samples = .Some(if drift > prev_d { drift } else { prev_d })
+            } else if c.max_drift_samples is .None {
+                c.max_drift_samples = .Some(0u64)
+            }
+            c.play_at(ask, .Some(when), c.offline_sample.to_f64() / c.rate)
+            continue
+        }
+        let behind = (when - tick).to_f64() / 60.0f64
+        if behind < -0.2f64 {
+            c.counts.late += 1u64
+            continue
+        }
+        c.play_at(ask, .Some(when), now + within(0.026f64 + behind, 0.003f64, 0.26f64))
+    }
+}
+
+/// A named sound has its caption for as long as it speaks.
+priv fn Conductor.caption_of_named(mut c: Conductor, ask: SoundAsk) {
+    if ask.action == "play" {
+        c.caption(ask.cue, ask.instance)
+    } else if ask.action == "stop" && ask.instance.len() > 0u64 && c.captioned == ask.instance {
+        c.captioned = ""
+        c.captions.push(SoundCaption { json: "\"\"", ms: 0.0f64 })
+    }
+}
+
+/// Shows the caption of a cue, if it has one. `instance` is the name of a sound that can be stopped.
+priv fn Conductor.caption(mut c: Conductor, cue: str, instance: str) {
+    let .Some(i) = c.plan.find(cue) else { return }
+    if c.plan.cues[i].caption.len() == 0u64 { return }
+    c.captions.push(SoundCaption { json: c.plan.cues[i].caption.clone(), ms: c.plan.cues[i].shape.caption_ms })
+    c.captioned = instance.clone()
+}
+
+/// Plays a cue by its name now, as an interface does.
+pub fn Conductor.play(mut c: Conductor, cue: str) { c.play_at(SoundAsk.new(cue), .None, 0.0f64) }
+
+/// A user-interface sound can specify the same gain, pitch, bus and place
+/// as an emitted cue. Scheduling starts at the present mixer position.
+pub fn Conductor.play_request(mut c: Conductor, ask: SoundAsk) { c.play_at(ask,.None,0.0f64) }
+
+/// Remembers a sound for those who look.
+fn Conductor.note(mut c: Conductor, move sound: Played) {
+    if sound.graph_index is .Some(_) {
+        c.graph_scheduled += 1u64
+        c.held_graphs += 1u64
+    }
+    if c.history.len() < KEPT {
+        c.history.push(move sound)
+        return
+    }
+    for i in 1u64..KEPT { c.history.swap(i - 1u64, i) }
+    let old = std.mem.replace(mut c.history[KEPT - 1u64], move sound)
+    if old.graph_index is .None { return }
+    c.held_graphs -= 1u64
+    if c.held_graphs >= KEPT_GRAPHS { return }
+    // Move a displaced start instead of cloning strings or building JSON.
+    if c.prior_graphs.len() < KEPT_GRAPHS { c.prior_graphs.push(move old) }
+    else { c.prior_graphs[c.prior_next] = move old }
+    c.prior_next = (c.prior_next + 1u64) % KEPT_GRAPHS
+}
+
+/// How important a sound of a bus is that says nothing about it
+fn usual_priority(bus: Bus) -> f64 { if bus == .Dialogue { 3.0f64 } else if bus == .Ui { 2.0f64 } else { 1.0f64 } }
+
+/// `tick` is the one of the event, and `when` the time that it would have without a clock of the ticks.
+fn Conductor.play_at(mut c: Conductor, ask: SoundAsk, tick: Option<i64>, when: f64) {
+    if c.route is .Some(r) && !ask.cue.is_empty() && r.cue == ask.cue {
+        if !c.resuming { c.caption(ask.cue, "") }
+        c.send_to_preview(ask, tick, when)
+        return
+    }
+    c.keep_graph(ask, tick ?? c.tick.to_i64())
+    if !c.resuming { c.caption(ask.cue, "") }
+    if !c.usable() { return }
+    let a = ask.shape
+    if a.offset is .None {
+        c.counts.dropped += 1u64
+        return
+    }
+
+    // 1. Check compiled procedural sound graphs (both finite baked & endless/continuous!).
+    if c.plan.find_graph_binding(ask.cue) is .Some(bi) {
+        let bind = c.plan.graph_bindings[bi]
+        let .Some(pi) = c.plan.find_graph_plan(bind.graph) else {
+            c.graph_dropped += 1u64; c.counts.dropped += 1u64
+            return
+        }
+        let bus: Bus = a.bus ?? bind.bus
+        let base_gain = within(a.gain * bind.gain.to_f64(), 0.0f64, 3.0f64)
+        let gain = base_gain * c.plan.graph_mix.bus_gain(bus)
+        let pitch = within(a.pitch * bind.pitch.to_f64(), 0.22f64, 4.0f64)
+        let range = within(a.range ?? bind.range.to_f64(), 0.1f64, 1000000.0f64)
+        let priority = within(a.priority ?? bind.priority.to_f64(), 0.0f64, 5.0f64)
+        let wait = (a.offset ?? 0u64).to_f64() / 48000.0f64
+        let t = if c.offline {
+            when + wait
+        } else {
+            let sooner = c.now() + 0.002f64
+            let tt = std.f64.max(sooner, when + wait)
+            if tick is .Some(n) {
+                let soon = c.soon.to_f64() / c.rate
+                if c.ticks.time(n, soon, true) is .Some(start) {
+                    tt = std.f64.round(std.f64.max(sooner, start + wait) * 48000.0f64) / 48000.0f64
+                }
+            }
+            tt
+        }
+        let is_cont = c.plan.graph_plans[pi].continuous
+        let use_spatial_stream = c.plan.graph_mix.spatial && a.at is .Some(_)
+        if is_cont || use_spatial_stream {
+            let placed = !is_cont && use_spatial_stream
+            let inst = if placed {
+                let vn = "v${c.next_placed_voice}"
+                c.next_placed_voice += 1u64
+                move vn
+            } else if ask.instance.len() > 0u64 {
+                ask.instance.clone()
+            } else {
+                ask.cue.clone()
+            }
+            let vname = if !ask.voice_name.is_empty() { ask.voice_name.clone() } else if placed { inst.clone() } else { "" }
+            if a.at is .Some(pos) {
+                let target_id = if !vname.is_empty() { vname.clone() } else { inst.clone() }
+                c.placed_starts.push((target_id.clone(), pos))
+                if is_cont {
+                    c.track_spatial_voice(target_id, pos)
+                }
+            }
+            let spatial_ov: Option<BankEmitter> = match (ask.spatial, bind.cue_spatial) {
+                (.Some(ev_em), .Some(cue_em)) => .Some(ev_em.over(cue_em))
+                (.Some(ev_em), .None) => .Some(ev_em)
+                (.None, .Some(cue_em)) => .Some(cue_em)
+                (.None, .None) => .None
+            }
+            c.orders.stream_op(StreamOp.Start {
+                graph: bind.graph.clone(), instance: inst.clone(), voice_name: move vname
+                bus, gain: base_gain.to_f32(), pitch: pitch.to_f32(), priority: priority.to_u8()
+                range: range.to_f32(), at: a.at, velocity: ask.velocity ?? [0.0f32; 3]
+                start_sample: frame_at(t, 48000.0f64), elapsed: c.resumed_age
+                cue: ask.cue.clone(), spatial: spatial_ov
+            })
+            if bus == .Dialogue || bind.duck {
+                c.duck_to(t, if is_cont { .None } else { .Some(t + c.plan.graph_plans[pi].duration.to_f64() / pitch) }, c.plan.graph_mix.duck)
+            }
+            c.counts.scheduled += 1u64
+            let dur = if placed { c.plan.graph_plans[pi].duration.to_f64() / pitch } else { 0.0f64 }
+            c.note(Played {
+                cue: ask.cue.clone(), bus, time: t, tick: tick ?? c.tick.to_i64(), gain, pitch, priority, recorded: false
+                instance: move inst, placed, continuous: !placed, duration: dur
+                graph_index: .Some(pi), offset_samples: a.offset ?? 0u64
+            })
+            return
+        }
+        // Finite compiled graph: play its baked stereo clip through the mixer.
+        let .Some(r) = c.baked_graphs[pi] else {
+            c.graph_dropped += 1u64; c.counts.dropped += 1u64
+            return
+        }
+        let wanted = Playing.new(bus, gain)
+        wanted.at = a.at
+        wanted.range = range
+        wanted.priority = priority
+        if !c.open(wanted) { c.graph_dropped += 1u64; return }
+        c.set_voice_name(c.next_id - 1u64, ask.cue.clone())
+        if a.at is .None { c.orders.set_gain(c.next_id - 1u64, gain, frame_at(t, c.rate)) }
+        c.add_recording(r, t, pitch, false)
+        if bus == .Dialogue || bind.duck {
+            c.duck_to(t, .Some(t + r.seconds() / pitch), c.plan.graph_mix.duck)
+        }
+        c.counts.scheduled += 1u64
+        c.note(Played {
+            cue: ask.cue.clone(), bus, time: t, tick: tick ?? c.tick.to_i64(), gain, pitch, priority, recorded: false
+            graph_index: .Some(pi), offset_samples: a.offset ?? 0u64, duration: r.seconds() / pitch
+        })
+        return
+    }
+
+    // 2. Uncompiled/empty graph declarations (e.g. `{"graphs":{"bell":{}}}`) drop cleanly.
+    if c.plan.is_graph(ask.cue) {
+        c.graph_dropped += 1u64; c.counts.dropped += 1u64
+        return
+    }
+
+    // 3. Regular project file cues, custom multi-layer cues, and 30 rich built-in presets.
+    let known = c.plan.find(ask.cue)
+    let file: Option<u64> = match known { .Some(i) => c.plan.cues[i].shape.file, .None => .None }
+    let clip = c.recording(file)
+    let layers = if clip is .Some(_) { Vec.new<Layer>() } else { c.plan.tones(ask.cue) }
+    if clip is .None && layers.is_empty() {
+        c.counts.dropped += 1u64
+        return
+    }
+    let own_bus: Option<Bus> = match known { .Some(i) => c.plan.cues[i].shape.bus, .None => .None }
+    let bus: Bus = a.bus ?? (own_bus ?? Bus.Effects)
+    let own_gain = match known { .Some(i) => c.plan.cues[i].shape.gain, .None => 1.0f64 }
+    let own_pitch = match known { .Some(i) => c.plan.cues[i].shape.pitch, .None => 1.0f64 }
+    let own_range = match known { .Some(i) => c.plan.cues[i].shape.range, .None => 20.0f64 }
+    let own_priority: Option<f64> = match known { .Some(i) => c.plan.cues[i].shape.priority, .None => .None }
+    let ducks = match known { .Some(i) => c.plan.cues[i].shape.ducks, .None => false }
+    let gain = within(a.gain * own_gain, 0.0f64, 3.0f64)
+    let pitch = within(a.pitch * own_pitch, 0.22f64, 4.0f64)
+
+    let wait = (a.offset ?? 0u64).to_f64() / 48000.0f64
+    let t = if c.offline {
+        when + wait
+    } else {
+        let sooner = c.now() + 0.002f64
+        let tt = std.f64.max(sooner, when + wait)
+        if tick is .Some(n) {
+            let soon = c.soon.to_f64() / c.rate
+            if c.ticks.time(n, soon, true) is .Some(start) {
+                tt = std.f64.round(std.f64.max(sooner, start + wait) * 48000.0f64) / 48000.0f64
+            }
+        }
+        tt
+    }
+    let wanted = Playing.new(bus, gain)
+    wanted.at = a.at
+    wanted.range = within(a.range ?? own_range, 0.1f64, 1000000.0f64)
+    wanted.priority = within(a.priority ?? (own_priority ?? usual_priority(bus)), 0.0f64, 5.0f64)
+    if !c.open(wanted) { return }
+    c.set_voice_name(c.next_id - 1u64, ask.cue.clone())
+    if clip is .Some(r) { c.add_recording(r, t, pitch, false) } else { c.add_layers(layers.view_of(), t, pitch) }
+    if bus == .Dialogue || ducks {
+        let length = match clip { .Some(r) => r.seconds() / pitch, .None => 0.69f64 }
+        c.duck(t, .Some(t + length))
+    }
+    c.counts.scheduled += 1u64
+    c.note(Played {
+        cue: ask.cue.clone(), bus, time: t, tick: tick ?? c.tick.to_i64(), gain, pitch, priority: wanted.priority, recorded: clip is .Some(_)
+        offset_samples: a.offset ?? 0u64
+    })
+}
+
+test "w12c_7_conductor_parse_and_plan_spatial_mode" {
+    assert parse_audio_spatial_mode("{\"spatialMode\":\"ambisonicsSoa\"}") == .Some(.AmbisonicsSoa)
+    assert parse_audio_spatial_mode("{\"spatialMode\":\"ambisonicsFoa\"}") == .Some(.AmbisonicsFoa)
+    assert parse_audio_spatial_mode("{\"spatialMode\":\"binaural\"}") == .Some(.Binaural)
+    assert parse_audio_spatial_mode("{\"spatialMode\":\"legacy\"}") == .Some(.Legacy)
+    assert parse_audio_spatial_mode("{\"graphMix\":{\"spatial\":{\"spatialMode\":\"ambisonicsSoa\"}}}") == .Some(.AmbisonicsSoa)
+    assert parse_audio_spatial_mode("{\"graphMix\":{\"spatial\":{\"panning\":\"ambisonicsFoa\"}}}") == .Some(.AmbisonicsFoa)
+    assert parse_audio_spatial_mode("{\"reverb\":0.2}") is .None
+
+    let cfg = r##"{"reverb":0.1,"graphMix":{"spatial":{"spatialMode":"ambisonicsSoa"}},"graphs":{"tone":{"duration":0.1,"nodes":[{"id":"o","type":"oscillator","wave":"sine","hz":440}]}}}"##
+    let .Ok(plan) = SoundPlan.read(cfg) else { assert false; return }
+    assert plan_spatial_mode(plan) == .Some(.AmbisonicsSoa)
+    let cond = Conductor.new(move plan, SoundPrefs.new(), 48000.0f64)
+    assert cond.spatial_sync.spatial_mode == .Some(.AmbisonicsSoa)
+}

@@ -1,0 +1,723 @@
+/// Abilities, their hooks and what applying, canceling and starting one does.
+namespace pe_kits
+
+// ---------------------------------------------------------------------------
+// 4. Abilities, Trigger Hooks & `AbilitySystem` with O(1) `std.Cow` Rollback
+// ---------------------------------------------------------------------------
+
+/// Lean declarative ability definition hosted by `AbilitySystem`.
+@derive(Eq, Show, std.Json)
+pub struct AbilityDef {
+    pub id: str
+    pub ability_tags: Vec<str>
+    pub activation_query: TagQuery
+    pub cost_attribute: Option<str>
+    pub cost_amount: f64
+    pub cooldown_ticks: u32
+    pub duration_ticks: u32
+    pub grant_tags_while_active: Vec<str>
+    pub apply_effects: Vec<EffectSpec>
+    pub cancel_abilities_with_tags: Vec<str>
+    pub cancel_effects_with_tags: Vec<str>
+}
+
+@deterministic
+pub fn AbilityDef.new(id: str) -> AbilityDef {
+    AbilityDef {
+        id: id.clone()
+        ability_tags: Vec.new<str>()
+        activation_query: TagQuery.empty()
+        cost_attribute: .None
+        cost_amount: 0.0
+        cooldown_ticks: 0u32
+        duration_ticks: 0u32
+        grant_tags_while_active: Vec.new<str>()
+        apply_effects: Vec.new<EffectSpec>()
+        cancel_abilities_with_tags: Vec.new<str>()
+        cancel_effects_with_tags: Vec.new<str>()
+    }
+}
+
+@deterministic
+pub fn AbilityDef.with_effect(move def: AbilityDef, move eff: GameplayEffect) -> AbilityDef {
+    def.apply_effects.push(eff.into_spec())
+    def
+}
+
+/// Active channeled or timed ability instance tracked by `AbilitySystem`.
+@derive(Eq, Show, std.Json)
+pub struct ActiveAbility {
+    pub instance_id: u64
+    pub ability_id: str
+    pub ability_tags: Vec<str>
+    pub grant_tags: Vec<str>
+    pub remaining_ticks: u32
+    pub started_tick: u32
+}
+
+/// Event-driven trigger conditions evaluated deterministically by `AbilitySystem`.
+@derive(Eq, Show, std.Json)
+pub enum AbilityTriggerKind {
+    OnTagAdded { tag: str }
+    OnTagRemoved { tag: str }
+    OnAttributeChanged { attribute: str }
+    OnAttributeBelow { attribute: str, threshold: f64 }
+    OnAbilityActivated { ability_tag: str }
+    OnEffectApplied { effect_id: str }
+    OnEffectExpired { effect_id: str }
+    OnPeriodicTick { effect_id: str }
+}
+
+/// Declarative action executed when an `AbilityTriggerHook` fires.
+@derive(Eq, Show, std.Json)
+pub enum TriggerResponse {
+    ApplyEffect { spec: EffectSpec }
+    TriggerAbility { ability_id: str }
+    CancelAbilitiesWithTag { tag: str }
+    CancelEffectsWithTag { tag: str }
+    EmitGameplayEvent { event_tag: str }
+}
+
+/// Registered trigger hook with optional tag condition, cooldown, and one-shot guard.
+@derive(Eq, Show, std.Json)
+pub struct AbilityTriggerHook {
+    pub id: u64
+    pub name: str
+    pub trigger: AbilityTriggerKind
+    pub condition: TagQuery
+    pub response: TriggerResponse
+    pub cooldown_ticks: u32
+    pub ready_tick: u32
+    pub once: bool
+    pub fired_count: u32
+}
+
+/// Inspectable event log emitted by `AbilitySystem` commands and `step_tick`.
+@derive(Eq, Show, std.Json)
+pub enum AbilityEvent {
+    TagAdded { tick: u32, tag: str }
+    TagRemoved { tick: u32, tag: str }
+    AttributeChanged { tick: u32, attribute: str, old_value: f64, new_value: f64 }
+    AbilityActivated { tick: u32, ability_id: str }
+    AbilityEnded { tick: u32, ability_id: str }
+    AbilityCancelled { tick: u32, ability_id: str, reason_tag: str }
+    EffectApplied { tick: u32, instance_id: u64, effect_id: str, stacks: u32 }
+    EffectRefreshed { tick: u32, instance_id: u64, effect_id: str, stacks: u32 }
+    EffectExpired { tick: u32, instance_id: u64, effect_id: str }
+    EffectCancelled { tick: u32, instance_id: u64, effect_id: str, reason_tag: str }
+    PeriodicTick { tick: u32, instance_id: u64, effect_id: str, stacks: u32 }
+    TriggerFired { tick: u32, hook_name: str, depth: u32 }
+    TriggerDepthLimitHit { tick: u32, hook_name: str, max_depth: u32 }
+    GameplayEvent { tick: u32, event_tag: str }
+}
+
+/// Lean Pure-Venom Ability & Tag System (`std.Cow`-backed across all tables!).
+/// `let saved = sys.clone()` is O(1) (zero heap allocations regardless of state size),
+/// and deterministic rollback is simply `sys = move saved`!
+@derive(Eq)
+pub struct AbilitySystem {
+    pub tags: TagContainer
+    pub attributes: AttributeSet
+    pub active_effects: std.Cow<Vec<ActiveEffect>>
+    pub cooldowns: std.Cow<pe_codec.SortedMap<u32>>
+    pub hooks: std.Cow<Vec<AbilityTriggerHook>>
+    pub abilities: std.Cow<pe_codec.SortedMap<AbilityDef>>
+    pub active_abilities: std.Cow<Vec<ActiveAbility>>
+    pub next_effect_id: u64
+    pub next_ability_id: u64
+    pub next_hook_id: u64
+    pub current_tick: u32
+}
+
+@deterministic
+pub fn AbilitySystem.new() -> AbilitySystem {
+    AbilitySystem {
+        tags: TagContainer.new()
+        attributes: AttributeSet.new()
+        active_effects: std.Cow.new(Vec.new<ActiveEffect>())
+        cooldowns: std.Cow.new(pe_codec.SortedMap.new<u32>())
+        hooks: std.Cow.new(Vec.new<AbilityTriggerHook>())
+        abilities: std.Cow.new(pe_codec.SortedMap.new<AbilityDef>())
+        active_abilities: std.Cow.new(Vec.new<ActiveAbility>())
+        next_effect_id: 0u64
+        next_ability_id: 0u64
+        next_hook_id: 0u64
+        current_tick: 0u32
+    }
+}
+
+/// Returns `true` if every `std.Cow` table in `a` and `b` currently shares backing storage.
+@inline @deterministic
+pub fn AbilitySystem.shares_all(a: AbilitySystem, b: AbilitySystem) -> bool {
+    a.tags.shares(b.tags)
+        && a.attributes.shares(b.attributes)
+        && a.active_effects.shares(b.active_effects)
+        && a.cooldowns.shares(b.cooldowns)
+        && a.hooks.shares(b.hooks)
+        && a.abilities.shares(b.abilities)
+        && a.active_abilities.shares(b.active_abilities)
+}
+
+// --- Registration & Read-Only Queries (Never call `.edit()`) ---
+
+@deterministic
+pub fn AbilitySystem.define_attribute(
+    mut sys: AbilitySystem,
+    name: str,
+    base: f64,
+    min_bound: Option<f64>,
+    max_bound: Option<f64>,
+    max_attribute: Option<str>,
+) {
+    sys.attributes.define_attribute(name, base, min_bound, max_bound, max_attribute)
+}
+
+@deterministic
+pub fn AbilitySystem.define_simple_attribute(mut sys: AbilitySystem, name: str, base: f64) {
+    sys.attributes.define_simple(name, base)
+}
+
+@deterministic
+pub fn AbilitySystem.define_vital_attribute(mut sys: AbilitySystem, name: str, base: f64, max_attr: str) {
+    sys.attributes.define_vital(name, base, max_attr)
+}
+
+@deterministic
+pub fn AbilitySystem.register_ability(mut sys: AbilitySystem, move def: AbilityDef) {
+    let key = def.id.clone()
+    let own = sys.abilities.edit()
+    let _ = own[0u64].insert(move key, move def)
+}
+
+@deterministic
+pub fn AbilitySystem.register_hook(
+    mut sys: AbilitySystem,
+    name: str,
+    move trigger: AbilityTriggerKind,
+    move response: TriggerResponse,
+) -> u64 {
+    sys.register_hook_full(name, move trigger, TagQuery.empty(), move response, 0u32, false)
+}
+
+@deterministic
+pub fn AbilitySystem.register_hook_full(
+    mut sys: AbilitySystem,
+    name: str,
+    move trigger: AbilityTriggerKind,
+    move condition: TagQuery,
+    move response: TriggerResponse,
+    cooldown_ticks: u32,
+    once: bool,
+) -> u64 {
+    sys.next_hook_id += 1u64
+    let hid = sys.next_hook_id
+    let hook = AbilityTriggerHook {
+        id: hid
+        name: name.clone()
+        trigger: move trigger
+        condition: move condition
+        response: move response
+        cooldown_ticks
+        ready_tick: 0u32
+        once
+        fired_count: 0u32
+    }
+    let own = sys.hooks.edit()
+    own[0u64].push(move hook)
+    hid
+}
+
+@deterministic
+pub fn AbilitySystem.remove_hook(mut sys: AbilitySystem, hook_id: u64) -> bool {
+    let found = false
+    {
+        let hs = sys.hooks.view()
+        for i in 0u64..hs.len() {
+            if hs[i].id == hook_id { found = true; break }
+        }
+    }
+    if !found { return false }
+    let own = sys.hooks.edit()
+    let kept = Vec.with_capacity<AbilityTriggerHook>(own[0u64].len() - 1u64)
+    for i in 0u64..own[0u64].len() {
+        if own[0u64][i].id != hook_id { kept.push(own[0u64][i].clone()) }
+    }
+    own[0u64] = move kept
+    true
+}
+
+@inline @deterministic pub fn AbilitySystem.has_tag(sys: AbilitySystem, prefix: str) -> bool { sys.tags.has_tag(prefix) }
+@inline @deterministic pub fn AbilitySystem.has_tag_exact(sys: AbilitySystem, tag: str) -> bool { sys.tags.has_tag_exact(tag) }
+@inline @deterministic pub fn AbilitySystem.tag_count(sys: AbilitySystem, tag: str) -> u32 { sys.tags.count_exact(tag) }
+@inline @deterministic pub fn AbilitySystem.matches_query(sys: AbilitySystem, q: TagQuery) -> bool { sys.tags.matches_query(q) }
+@inline @deterministic pub fn AbilitySystem.get_base(sys: AbilitySystem, attr: str) -> Option<f64> { sys.attributes.get_base(attr) }
+@inline @deterministic pub fn AbilitySystem.get_current(sys: AbilitySystem, attr: str) -> Option<f64> { sys.attributes.get_current(attr) }
+@inline @deterministic pub fn AbilitySystem.get_base_or(sys: AbilitySystem, attr: str, fallback: f64) -> f64 { sys.attributes.get_base_or(attr, fallback) }
+@inline @deterministic pub fn AbilitySystem.get_current_or(sys: AbilitySystem, attr: str, fallback: f64) -> f64 { sys.attributes.get_current_or(attr, fallback) }
+@inline @deterministic pub fn AbilitySystem.active_effect_count(sys: AbilitySystem) -> u64 { sys.active_effects.view().len() }
+@inline @deterministic pub fn AbilitySystem.active_ability_count(sys: AbilitySystem) -> u64 { sys.active_abilities.view().len() }
+
+@deterministic
+pub fn AbilitySystem.cooldown_remaining(sys: AbilitySystem, ability_id: str, tick: u32) -> u32 {
+    let ready = map_get_u32(sys.cooldowns.view(), ability_id, 0u32)
+    if ready > tick { ready - tick } else { 0u32 }
+}
+
+@inline @deterministic
+pub fn AbilitySystem.is_on_cooldown(sys: AbilitySystem, ability_id: str, tick: u32) -> bool {
+    sys.cooldown_remaining(ability_id, tick) > 0u32
+}
+
+@deterministic
+pub fn AbilitySystem.effect_stacks(sys: AbilitySystem, effect_id: str) -> u32 {
+    let effs = sys.active_effects.view()
+    let total: u32 = 0u32
+    for i in 0u64..effs.len() {
+        if effs[i].spec.id == effect_id { total += effs[i].stacks }
+    }
+    total
+}
+
+@inline @deterministic
+pub fn AbilitySystem.has_active_effect(sys: AbilitySystem, effect_id: str) -> bool {
+    sys.effect_stacks(effect_id) > 0u32
+}
+
+@deterministic
+pub fn AbilitySystem.is_ability_active(sys: AbilitySystem, ability_id: str) -> bool {
+    let xs = sys.active_abilities.view()
+    for i in 0u64..xs.len() {
+        if xs[i].ability_id == ability_id { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn AbilitySystem.can_activate_ability(sys: AbilitySystem, ability_id: str, tick: u32) -> Result<(), KitError> {
+    let .Some(def) = sys.abilities.view().get_view(ability_id) else {
+        return .Err(KitError.new("ability", ability_id))
+    }
+    def.activation_query.check(sys.tags)?
+    if sys.is_on_cooldown(ability_id, tick) {
+        return .Err(KitError.new("cooldown", ability_id))
+    }
+    if def.cost_attribute is .Some(cattr) {
+        if def.cost_amount > 0.0 {
+            let cname = cattr.clone()
+            let .Some(cur) = sys.attributes.get_current(cname) else {
+                return .Err(KitError.new("attribute", cname))
+            }
+            if cur < def.cost_amount {
+                return .Err(KitError.new("cost", cname))
+            }
+        }
+    }
+    .Ok(())
+}
+
+// --- Internal Raw Execution Helpers (Collect Events Without Re-Entering Triggers) ---
+
+@deterministic
+priv fn ab_emit_attr_changes(changes: [(str, f64, f64)], tick: u32, mut out: Vec<AbilityEvent>) {
+    for i in 0u64..changes.len() {
+        let (name, old_v, new_v) = changes[i]
+        out.push(AbilityEvent.AttributeChanged { tick, attribute: name.clone(), old_value: old_v, new_value: new_v })
+    }
+}
+
+@deterministic
+priv fn ab_recalc_emit(mut sys: AbilitySystem, tick: u32, mut out: Vec<AbilityEvent>) {
+    let changes = sys.attributes.recalculate_from_effects(sys.active_effects.view().view_of())
+    ab_emit_attr_changes(changes.view_of(), tick, mut out)
+}
+
+@deterministic
+priv fn ab_grant_tags_raw(mut sys: AbilitySystem, tags: [str], tick: u32, mut out: Vec<AbilityEvent>) {
+    for i in 0u64..tags.len() {
+        if sys.tags.add_tag(tags[i]) {
+            out.push(AbilityEvent.TagAdded { tick, tag: tags[i].clone() })
+        }
+    }
+}
+
+@deterministic
+priv fn ab_revoke_tags_raw(mut sys: AbilitySystem, tags: [str], tick: u32, mut out: Vec<AbilityEvent>) {
+    for i in 0u64..tags.len() {
+        if sys.tags.remove_tag(tags[i]) {
+            out.push(AbilityEvent.TagRemoved { tick, tag: tags[i].clone() })
+        }
+    }
+}
+
+@deterministic
+priv fn ab_apply_base_modifiers_raw(
+    mut sys: AbilitySystem,
+    modifiers: [AttributeModifier],
+    stacks: u32,
+) {
+    let st = if stacks == 0u32 { 1u32 } else { stacks }
+    let sf = st.to_f64()
+    for i in 0u64..modifiers.len() {
+        let md = modifiers[i]
+        if !std.f64.is_finite(md.magnitude) { continue }
+        let .Some(cur_base) = sys.attributes.get_base(md.attribute) else { continue }
+        let target_base = match md.op {
+            .AddFlat | .AddPost => cur_base + (md.magnitude * sf)
+            .MultiplyPct => cur_base * (1.0 + md.magnitude * sf)
+            .MultiplyFactor => {
+                let prod: f64 = 1.0
+                for _ in 0u32..st { prod = prod * md.magnitude }
+                cur_base * prod
+            }
+            .Override => md.magnitude
+        }
+        if sys.attributes.set_base(md.attribute, target_base) is .Ok(_) {
+            if modifiers.len() > 1u64 {
+                let _ = sys.attributes.recalculate_from_effects(sys.active_effects.view().view_of())
+            }
+        }
+    }
+}
+
+/// Applies base-attribute modifiers (instant or periodic pulse) and emits accurate
+/// `AttributeChanged { old_value, new_value }` events reflecting full active-effect recalculation.
+@deterministic
+priv fn ab_apply_instant_modifiers_emit(
+    mut sys: AbilitySystem,
+    modifiers: [AttributeModifier],
+    stacks: u32,
+    tick: u32,
+    mut out: Vec<AbilityEvent>,
+) {
+    if modifiers.is_empty() { return }
+    let n = sys.attributes.entries.view().len()
+    if n == 0u64 { return }
+    let old_currents = Vec.with_capacity<f64>(n)
+    {
+        let m = sys.attributes.entries.view()
+        for i in 0u64..n { old_currents.push(m.val(i).current) }
+    }
+    ab_apply_base_modifiers_raw(mut sys, modifiers, stacks)
+    let _ = sys.attributes.recalculate_from_effects(sys.active_effects.view().view_of())
+    let m2 = sys.attributes.entries.view()
+    let keys = m2.keys_view()
+    for i in 0u64..n {
+        let new_c = m2.val(i).current
+        if new_c != old_currents[i] {
+            out.push(AbilityEvent.AttributeChanged {
+                tick
+                attribute: keys[i].clone()
+                old_value: old_currents[i]
+                new_value: new_c
+            })
+        }
+    }
+}
+
+@deterministic
+priv fn ab_cancel_effects_with_tag_raw(mut sys: AbilitySystem, tag_prefix: str, tick: u32, mut out: Vec<AbilityEvent>) {
+    if tag_prefix.len() == 0u64 || sys.active_effects.view().is_empty() { return }
+    let any_match = false
+    {
+        let effs = sys.active_effects.view()
+        for i in 0u64..effs.len() {
+            if effect_matches_tag(effs[i].spec, tag_prefix) { any_match = true; break }
+        }
+    }
+    if !any_match { return }
+    let removed = Vec.new<ActiveEffect>()
+    {
+        let own = sys.active_effects.edit()
+        let kept = Vec.with_capacity<ActiveEffect>(own[0u64].len())
+        for i in 0u64..own[0u64].len() {
+            if effect_matches_tag(own[0u64][i].spec, tag_prefix) {
+                removed.push(own[0u64][i].clone())
+            } else {
+                kept.push(own[0u64][i].clone())
+            }
+        }
+        own[0u64] = move kept
+    }
+    let need_recalc = false
+    for i in 0u64..removed.len() {
+        let eff = removed[i]
+        ab_revoke_tags_raw(mut sys, eff.spec.grant_tags.view_of(), tick, mut out)
+        out.push(AbilityEvent.EffectCancelled {
+            tick
+            instance_id: eff.instance_id
+            effect_id: eff.spec.id.clone()
+            reason_tag: tag_prefix.clone()
+        })
+        if !eff.spec.modifiers.is_empty() && !(eff.spec.duration is .Periodic { .. }) {
+            need_recalc = true
+        }
+    }
+    if need_recalc { ab_recalc_emit(mut sys, tick, mut out) }
+}
+
+@deterministic
+priv fn ab_cancel_abilities_with_tag_raw(mut sys: AbilitySystem, tag_prefix: str, tick: u32, mut out: Vec<AbilityEvent>) {
+    if tag_prefix.len() == 0u64 || sys.active_abilities.view().is_empty() { return }
+    let matches_ab = |ab: ActiveAbility| -> bool {
+        if tag_matches(ab.ability_id, tag_prefix) { return true }
+        for ti in 0u64..ab.ability_tags.len() {
+            if tag_matches(ab.ability_tags[ti], tag_prefix) { return true }
+        }
+        for ti in 0u64..ab.grant_tags.len() {
+            if tag_matches(ab.grant_tags[ti], tag_prefix) { return true }
+        }
+        false
+    }
+    let any_match = false
+    {
+        let xs = sys.active_abilities.view()
+        for i in 0u64..xs.len() {
+            if matches_ab(xs[i]) { any_match = true; break }
+        }
+    }
+    if !any_match { return }
+    let cancelled = Vec.new<ActiveAbility>()
+    {
+        let own = sys.active_abilities.edit()
+        let kept = Vec.with_capacity<ActiveAbility>(own[0u64].len())
+        for i in 0u64..own[0u64].len() {
+            if matches_ab(own[0u64][i]) {
+                cancelled.push(own[0u64][i].clone())
+            } else {
+                kept.push(own[0u64][i].clone())
+            }
+        }
+        own[0u64] = move kept
+    }
+    for i in 0u64..cancelled.len() {
+        ab_revoke_tags_raw(mut sys, cancelled[i].grant_tags.view_of(), tick, mut out)
+        out.push(AbilityEvent.AbilityCancelled {
+            tick
+            ability_id: cancelled[i].ability_id.clone()
+            reason_tag: tag_prefix.clone()
+        })
+    }
+}
+
+@deterministic
+priv fn ab_apply_effect_raw(
+    mut sys: AbilitySystem,
+    spec: EffectSpec,
+    tick: u32,
+    mut out: Vec<AbilityEvent>,
+) -> Result<EffectApplyResult, KitError> {
+    spec.application_query.check(sys.tags)?
+    for ci in 0u64..spec.cancel_effects_with_tags.len() {
+        ab_cancel_effects_with_tag_raw(mut sys, spec.cancel_effects_with_tags[ci], tick, mut out)
+    }
+    if spec.duration is .Instant {
+        ab_apply_instant_modifiers_emit(mut sys, spec.modifiers.view_of(), 1u32, tick, mut out)
+        out.push(AbilityEvent.EffectApplied {
+            tick, instance_id: 0u64, effect_id: spec.id.clone(), stacks: 1u32,
+        })
+        return .Ok(EffectApplyResult { applied: true, refreshed: false, instance_id: 0u64, stacks: 1u32 })
+    }
+
+    let (init_rem, period_ticks, has_expiry, exec_on_apply) = match spec.duration {
+        .Instant => (0u32, 0u32, false, false)
+        .Duration { ticks } => (ticks, 0u32, true, false)
+        .Periodic { duration_ticks, period_ticks, execute_on_apply } => {
+            let pt = if period_ticks == 0u32 { 1u32 } else { period_ticks }
+            (duration_ticks, pt, duration_ticks > 0u32, execute_on_apply)
+        }
+        .Infinite => (0u32, 0u32, false, false)
+    }
+
+    let existing_idx: Option<u64> = .None
+    {
+        let effs = sys.active_effects.view()
+        for i in 0u64..effs.len() {
+            if effs[i].spec.id == spec.id { existing_idx = .Some(i) }
+        }
+    }
+
+    if existing_idx is .Some(idx) {
+        match spec.stack_policy {
+            .AggregateIndependent => {}
+            .IgnoreIfPresent => {
+                let effs = sys.active_effects.view()
+                return .Ok(EffectApplyResult {
+                    applied: false, refreshed: false, instance_id: effs[idx].instance_id, stacks: effs[idx].stacks,
+                })
+            }
+            .RefreshDuration => {
+                sys.next_effect_id += 1u64
+                let order = sys.next_effect_id
+                let (eid, new_stacks) = {
+                    let own = sys.active_effects.edit()
+                    own[0u64][idx].remaining_ticks = init_rem
+                    own[0u64][idx].has_expiry = has_expiry
+                    own[0u64][idx].applied_tick = tick
+                    own[0u64][idx].applied_order = order
+                    if spec.max_stacks > 1u32 && own[0u64][idx].stacks < spec.max_stacks {
+                        own[0u64][idx].stacks += 1u32
+                    }
+                    (own[0u64][idx].instance_id, own[0u64][idx].stacks)
+                }
+                out.push(AbilityEvent.EffectRefreshed {
+                    tick, instance_id: eid, effect_id: spec.id.clone(), stacks: new_stacks,
+                })
+                if exec_on_apply {
+                    out.push(AbilityEvent.PeriodicTick {
+                        tick, instance_id: eid, effect_id: spec.id.clone(), stacks: new_stacks,
+                    })
+                    ab_apply_instant_modifiers_emit(mut sys, spec.modifiers.view_of(), new_stacks, tick, mut out)
+                } else {
+                    ab_recalc_emit(mut sys, tick, mut out)
+                }
+                return .Ok(EffectApplyResult { applied: true, refreshed: true, instance_id: eid, stacks: new_stacks })
+            }
+            .StackAdd { max_stacks } => {
+                let cap = if max_stacks == 0u32 { 1u32 } else { max_stacks }
+                sys.next_effect_id += 1u64
+                let order = sys.next_effect_id
+                let (eid, new_stacks) = {
+                    let own = sys.active_effects.edit()
+                    if own[0u64][idx].stacks < cap { own[0u64][idx].stacks += 1u32 }
+                    own[0u64][idx].remaining_ticks = init_rem
+                    own[0u64][idx].has_expiry = has_expiry
+                    own[0u64][idx].applied_tick = tick
+                    own[0u64][idx].applied_order = order
+                    (own[0u64][idx].instance_id, own[0u64][idx].stacks)
+                }
+                out.push(AbilityEvent.EffectRefreshed {
+                    tick, instance_id: eid, effect_id: spec.id.clone(), stacks: new_stacks,
+                })
+                if exec_on_apply {
+                    out.push(AbilityEvent.PeriodicTick {
+                        tick, instance_id: eid, effect_id: spec.id.clone(), stacks: new_stacks,
+                    })
+                    ab_apply_instant_modifiers_emit(mut sys, spec.modifiers.view_of(), new_stacks, tick, mut out)
+                } else {
+                    ab_recalc_emit(mut sys, tick, mut out)
+                }
+                return .Ok(EffectApplyResult { applied: true, refreshed: true, instance_id: eid, stacks: new_stacks })
+            }
+            .ReplaceIfStronger => {
+                let (ex_id, ex_stacks, ex_strength, old_tags) = {
+                    let effs = sys.active_effects.view()
+                    let ex: view ActiveEffect = effs[idx]
+                    (ex.instance_id, ex.stacks, effect_spec_strength(ex.spec, ex.stacks), vec_str_clone(ex.spec.grant_tags.view_of()))
+                }
+                let inc_strength = effect_spec_strength(spec, 1u32)
+                if inc_strength <= ex_strength {
+                    return .Ok(EffectApplyResult {
+                        applied: false, refreshed: false, instance_id: ex_id, stacks: ex_stacks,
+                    })
+                }
+                // Grant new tags BEFORE revoking old tags so shared tags never flicker 1->0->1!
+                ab_grant_tags_raw(mut sys, spec.grant_tags.view_of(), tick, mut out)
+                ab_revoke_tags_raw(mut sys, old_tags.view_of(), tick, mut out)
+                sys.next_effect_id += 1u64
+                let order = sys.next_effect_id
+                {
+                    let own = sys.active_effects.edit()
+                    own[0u64][idx].spec = spec.clone()
+                    own[0u64][idx].stacks = 1u32
+                    own[0u64][idx].remaining_ticks = init_rem
+                    own[0u64][idx].ticks_until_period = period_ticks
+                    own[0u64][idx].has_expiry = has_expiry
+                    own[0u64][idx].applied_tick = tick
+                    own[0u64][idx].applied_order = order
+                }
+                out.push(AbilityEvent.EffectApplied {
+                    tick, instance_id: ex_id, effect_id: spec.id.clone(), stacks: 1u32,
+                })
+                if exec_on_apply {
+                    out.push(AbilityEvent.PeriodicTick {
+                        tick, instance_id: ex_id, effect_id: spec.id.clone(), stacks: 1u32,
+                    })
+                    ab_apply_instant_modifiers_emit(mut sys, spec.modifiers.view_of(), 1u32, tick, mut out)
+                } else {
+                    ab_recalc_emit(mut sys, tick, mut out)
+                }
+                return .Ok(EffectApplyResult { applied: true, refreshed: false, instance_id: ex_id, stacks: 1u32 })
+            }
+        }
+    }
+
+    // Fresh active effect instance
+    sys.next_effect_id += 1u64
+    let eid = sys.next_effect_id
+    ab_grant_tags_raw(mut sys, spec.grant_tags.view_of(), tick, mut out)
+    let active = ActiveEffect {
+        instance_id: eid
+        spec: spec.clone()
+        stacks: 1u32
+        remaining_ticks: init_rem
+        ticks_until_period: period_ticks
+        has_expiry
+        applied_tick: tick
+        applied_order: eid
+    }
+    {
+        let own = sys.active_effects.edit()
+        own[0u64].push(move active)
+    }
+    out.push(AbilityEvent.EffectApplied {
+        tick, instance_id: eid, effect_id: spec.id.clone(), stacks: 1u32,
+    })
+    if exec_on_apply {
+        out.push(AbilityEvent.PeriodicTick {
+            tick, instance_id: eid, effect_id: spec.id.clone(), stacks: 1u32,
+        })
+        ab_apply_instant_modifiers_emit(mut sys, spec.modifiers.view_of(), 1u32, tick, mut out)
+    } else if !(spec.duration is .Periodic { .. }) && !spec.modifiers.is_empty() {
+        ab_recalc_emit(mut sys, tick, mut out)
+    }
+    .Ok(EffectApplyResult { applied: true, refreshed: false, instance_id: eid, stacks: 1u32 })
+}
+
+@deterministic
+priv fn ab_activate_ability_raw(
+    mut sys: AbilitySystem,
+    ability_id: str,
+    tick: u32,
+    mut out: Vec<AbilityEvent>,
+) -> Result<(), KitError> {
+    sys.can_activate_ability(ability_id, tick)?
+    let .Some(def) = sys.abilities.view().get_cloned(ability_id) else {
+        return .Err(KitError.new("ability", ability_id))
+    }
+    if def.cost_attribute is .Some(cattr) {
+        if def.cost_amount > 0.0 {
+            let cost_mod = [AttributeModifier.add_flat(cattr, -def.cost_amount)]
+            ab_apply_instant_modifiers_emit(mut sys, cost_mod, 1u32, tick, mut out)
+        }
+    }
+    if def.cooldown_ticks > 0u32 {
+        let cds = sys.cooldowns.edit()
+        let _ = cds[0u64].insert(ability_id.clone(), tick + def.cooldown_ticks)
+    }
+    for ci in 0u64..def.cancel_abilities_with_tags.len() {
+        ab_cancel_abilities_with_tag_raw(mut sys, def.cancel_abilities_with_tags[ci], tick, mut out)
+    }
+    for ci in 0u64..def.cancel_effects_with_tags.len() {
+        ab_cancel_effects_with_tag_raw(mut sys, def.cancel_effects_with_tags[ci], tick, mut out)
+    }
+    if def.duration_ticks > 0u32 {
+        sys.next_ability_id += 1u64
+        let aid = sys.next_ability_id
+        ab_grant_tags_raw(mut sys, def.grant_tags_while_active.view_of(), tick, mut out)
+        let inst = ActiveAbility {
+            instance_id: aid
+            ability_id: def.id.clone()
+            ability_tags: vec_str_clone(def.ability_tags.view_of())
+            grant_tags: vec_str_clone(def.grant_tags_while_active.view_of())
+            remaining_ticks: def.duration_ticks
+            started_tick: tick
+        }
+        let own = sys.active_abilities.edit()
+        own[0u64].push(move inst)
+    }
+    out.push(AbilityEvent.AbilityActivated { tick, ability_id: def.id.clone() })
+    for ei in 0u64..def.apply_effects.len() {
+        let _ = ab_apply_effect_raw(mut sys, def.apply_effects[ei], tick, mut out)
+    }
+    .Ok(())
+}

@@ -1,0 +1,199 @@
+/// Splits a frame into moments and puts them together.
+namespace pe
+
+// Split paths between moments, keeping the film's full-frame sampling sequence.
+// See preview_worker/film.rs::part_of. The same shot and sample always use the
+// same offset, regardless of retries, sparse frame requests or worker changes.
+priv fn cinema_moment_options(
+    req: std.json.Value, sample: std.json.Value, temporal: u32, count: u64,
+) -> Result<Option<str>, engine.EngineFault> {
+    let .Some(spec) = req.get_view("pathTrace") else { return .Ok(.None) }
+    if spec.is_null() { return .Ok(.None) }
+    if temporal == 0u32 || count == 0u64 { return .Err(engine.EngineFault.new("invalid_request", "a traced frame needs shutter samples")) }
+    let options = pe_cinema.jclone(spec)
+    let total = cj_u32(options, "samples", 256u32)
+    let share = (total.to_u64() + temporal.to_u64() - 1u64) / temporal.to_u64()
+    let seed = cj_u32(options, "seed", 0u32) ^ cj_u32(sample, "seed", 0u32)
+    pe_cinema.jset(mut options, "samples", pe_cinema.ju64(share))
+    pe_cinema.jset(mut options, "offset", pe_cinema.ju64(cj_u32(sample, "sample", 0u32).to_u64() * share))
+    pe_cinema.jset(mut options, "seed", pe_cinema.ju32(seed))
+    if spec.get_view("noise") is .Some(v) && v.as_f64() is .Some(noise) {
+        let target = noise * std.f64.sqrt(temporal.to_f64())
+        pe_cinema.jset(mut options, "noise", pe_cinema.jf64(if target < 0.999 { target } else { 0.999 }))
+    }
+    if spec.get_view("timeLimit") is .Some(v) && v.as_f64() is .Some(limit) {
+        pe_cinema.jset(mut options, "timeLimit", pe_cinema.jf64(limit / count.to_f64()))
+    }
+    if sample.get_view("lens") is .Some(.List { items }) && items.len() == 2u64 {
+        if (items[0u64].as_f64() ?? 0.0) > 0.0 {
+            pe_cinema.jset(mut options, "lens", pe_cinema.jvec2_f64([items[0u64].as_f64() ?? 0.0, items[1u64].as_f64() ?? 0.0]))
+        }
+    }
+    .Ok(.Some(options.encode()))
+}
+
+priv fn cinema_integrated(name: str) -> bool {
+    (pe_cinema.pass_info(name) catch { _ => (0u32, false) }).1
+}
+
+priv fn cinema_sum_pixels(mut sum: Vec<[f32; 4]>, linear: [[f32; 4]], weight: f32) {
+    for p in 0u64..linear.len() {
+        sum[p][0u64] += linear[p][0u64] * weight
+        sum[p][1u64] += linear[p][1u64] * weight
+        sum[p][2u64] += linear[p][2u64] * weight
+    }
+}
+
+/// Parses authored MRG `haltonSubframes` sample descriptors from a `cinema.gpu_render` frame item.
+fn cinema_parse_halton_subframes(fitem: std.json.Value, frame_num: u32) -> Vec<pe_cinema.MrgSubframeSample> {
+    let raw_list = cj_val_list(fitem, "haltonSubframes")
+    if raw_list.is_empty() { return Vec.new<pe_cinema.MrgSubframeSample>() }
+    let out = Vec.with_capacity<pe_cinema.MrgSubframeSample>(raw_list.len())
+    let def_w = 1.0 / raw_list.len().to_f64()
+    for si in 0u64..raw_list.len() {
+        let hs = raw_list[si]
+        out.push(pe_cinema.MrgSubframeSample {
+            frame: frame_num
+            temporal_index: cj_u32(hs, "temporalIndex", si.to_u32())
+            spatial_index: cj_u32(hs, "spatialIndex", 0u32)
+            sample_index: cj_u32(hs, "sampleIndex", si.to_u32())
+            subframe_time: cj_f64(hs, "subframeTime", frame_num.to_f64())
+            jitter_x: cj_f64(hs, "jitterX", 0.0)
+            jitter_y: cj_f64(hs, "jitterY", 0.0)
+            weight: cj_f64(hs, "weight", def_w)
+            pupil_u: cj_f64(hs, "pupilU", 0.0)
+            pupil_v: cj_f64(hs, "pupilV", 0.0)
+        })
+    }
+    out
+}
+
+/// Builds the canonical `MrgSubframeSample` metadata for GPU subframe `si`, preferring explicit
+/// `haltonSubframes` entries from the MRG batch request and falling back to deterministic
+/// `Halton(2,3)` jitter + sample weight when no MRG table was supplied.
+fn cinema_build_subframe_sample(
+    frame_num: u32,
+    si: u64,
+    sample_count: u64,
+    s_tick: u32,
+    s_weight: f64,
+    sitem_opt: Option<std.json.Value>,
+    halton_list: [pe_cinema.MrgSubframeSample],
+    seed: u32,
+) -> pe_cinema.MrgSubframeSample {
+    if si < halton_list.len() {
+        let sf = halton_list[si]
+        if sf.weight <= 0.0 && s_weight > 0.0 {
+            sf.weight = s_weight
+        }
+        return sf
+    }
+    let jxy = pe_cinema.mrg_halton_jitter_2_3(si.to_u32(), seed)
+    let jx = jxy[0u64]
+    let jy = jxy[1u64]
+    let pu = 0.0
+    let pv = 0.0
+    let sub_time = if s_tick > 0u32 { s_tick.to_f64() / 60.0 } else { frame_num.to_f64() }
+    let t_idx = si.to_u32()
+    let s_idx = 0u32
+    if sitem_opt is .Some(sitem) {
+        t_idx = cj_u32(sitem, "temporalIndex", t_idx)
+        s_idx = cj_u32(sitem, "spatialIndex", s_idx)
+        sub_time = cj_f64(sitem, "subframeTime", sub_time)
+        if sitem.get_view("jitter") is .Some(.List { items }) && items.len() >= 2u64 {
+            jx = items[0u64].as_f64() ?? jx
+            jy = items[1u64].as_f64() ?? jy
+        } else if sitem.get_view("camera") is .Some(sc) {
+            if sc.get_view("filmShift") is .Some(.List { items }) && items.len() >= 2u64 {
+                jx = items[0u64].as_f64() ?? jx
+                jy = items[1u64].as_f64() ?? jy
+            }
+        }
+        if sitem.get_view("pupil") is .Some(.List { items }) && items.len() >= 2u64 {
+            pu = items[0u64].as_f64() ?? pu
+            pv = items[1u64].as_f64() ?? pv
+        }
+    }
+    let eff_w = if s_weight > 0.0 {
+        s_weight
+    } else if sample_count > 0u64 {
+        1.0 / sample_count.to_f64()
+    } else {
+        1.0
+    }
+    pe_cinema.MrgSubframeSample {
+        frame: frame_num
+        temporal_index: t_idx
+        spatial_index: s_idx
+        sample_index: si.to_u32()
+        subframe_time: sub_time
+        jitter_x: jx
+        jitter_y: jy
+        weight: eff_w
+        pupil_u: pu
+        pupil_v: pv
+    }
+}
+
+// Report the actual samples and omitted features from each shutter view. The
+// worker also returns these for denoised and early-terminated traces.
+priv fn cinema_trace_status(mut traces: Vec<std.json.Value>, reply: std.json.Value) -> Result<(), engine.EngineFault> {
+    let reports = cj_val_list(reply, "pathTrace")
+    if reports.is_empty() {
+        return .Err(engine.EngineFault.new("preview_failed", "missing path trace report from the film worker"))
+    }
+    for i in 0u64..reports.len() {
+        if !reports[i].is_object() {
+            return .Err(engine.EngineFault.new("preview_failed", "invalid path trace report from the film worker"))
+        }
+        traces.push(pe_cinema.jclone(reports[i]))
+    }
+    .Ok(())
+}
+
+priv fn cinema_trace_beauty(mut beauty: std.json.Value, move traces: Vec<std.json.Value>) -> str {
+    if !traces.is_empty() {
+        let merged = pe_cinema.jclone(traces[0u64])
+        let _ = pe_cinema.jremove(mut merged, "seed")
+        pe_cinema.jset(mut merged, "moments", pe_cinema.ju64(traces.len()))
+        let gaps = Vec.new<std.json.Value>()
+        let sum_squares = 0.0
+        let noise_count = 0u64
+        let detail = 0.0
+        for key in ["samples", "wanted", "traceMs", "captureMs", "hierarchyMs", "denoiseMs"] {
+            let sum = 0.0
+            let present = false
+            for i in 0u64..traces.len() {
+                if traces[i].get_view(key) is .Some(n) && n.as_f64() is .Some(value) {
+                    present = true
+                    sum += value
+                }
+            }
+            if present { pe_cinema.jset(mut merged, key, pe_cinema.jf64(sum)) }
+        }
+        for i in 0u64..traces.len() {
+            let limit = cj_f64(traces[i], "detailLimit", 0.0)
+            if limit > detail { detail = limit }
+            if traces[i].get_view("noise") is .Some(n) && n.as_f64() is .Some(value) {
+                noise_count += 1u64
+                sum_squares += value * value
+            }
+            let view_gaps = cj_val_list(traces[i], "notTraced")
+            for j in 0u64..view_gaps.len() {
+                let name = engine.j_opt_str(view_gaps[j], "feature") ?? view_gaps[j].encode()
+                let known = for k in 0u64..gaps.len() {
+                    if (engine.j_opt_str(gaps[k], "feature") ?? gaps[k].encode()) == name { break true }
+                } else { false }
+                if !known { gaps.push(pe_cinema.jclone(view_gaps[j])) }
+            }
+        }
+        pe_cinema.jset(mut merged, "noise", if noise_count == traces.len() {
+            pe_cinema.jf64(std.f64.sqrt(sum_squares) / noise_count.to_f64())
+        } else { std.json.Value.Null })
+        pe_cinema.jset(mut merged, "detailLimit", pe_cinema.jf64(detail))
+        pe_cinema.jset(mut merged, "notTraced", pe_cinema.jlist(move gaps))
+        pe_cinema.jset(mut merged, "views", pe_cinema.jlist(move traces))
+        pe_cinema.jset(mut beauty, "pathTrace", move merged)
+    }
+    std.json.encode<std.json.Value>(beauty)
+}

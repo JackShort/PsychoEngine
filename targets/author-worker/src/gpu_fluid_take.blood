@@ -1,0 +1,438 @@
+/// Steps, frames, volumes and states of the solver, and a take of them.
+namespace pe_player_desktop
+
+priv fn GpuFluidSolver.step(mut s: GpuFluidSolver, mut gpu: FluidGpu, dt: f32) -> Result<(), GpuSimStop>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    s.stand(mut gpu)?
+    let things_v = s.things(dt)
+    s.lay_out(mut gpu, things_v.view_of(), dt)?
+    s.age(dt)
+    let count = s.active.len().to_u32()
+    s.tally.steps += 1u32
+    s.time += dt
+    if count == 0u32 { return .Ok(()) }
+
+    let forces_v = s.forces()
+    let active_forces: u32 = 0u32
+    for i in 0u64..forces_v.len() { if forces_v[i].more[0u64] > 0.0f32 { active_forces += 1u32 } }
+    let set_bytes = s.pack_settings(dt, active_forces)
+    let set_buf = gpu.uniform_bytes(set_bytes.view_of())
+
+    let th_list = if things_v.is_empty() {
+        let z = Vec.with_capacity<GpuThing>(1u64); z.push(GpuThing.zero()); z
+    } else { move things_v }
+    let th_bytes = pack_gpu_things(th_list.view_of())
+    let things_buf = gpu.filled_bytes("things", th_bytes.view_of())
+
+    let fr_bytes = pack_gpu_forces(forces_v.view_of())
+    let forces_buf = gpu.filled_bytes("forces", fr_bytes.view_of())
+
+    let fine = GpuMgFine {
+        links: s.b.links, list: s.b.solved, count: s.solved,
+        kinds: s.b.kinds, pressure: s.b.pressure, want: s.b.want, rest: s.b.rest,
+    }
+
+    // Stage 1: kinds -> coarse kinds -> matter -> whirl -> forces -> push -> before
+    let b_kinds: [FluidBuf; 7] = [set_buf, s.b.links, s.b.places, s.b.active, s.b.kinds, things_buf, s.fields]
+    gpu.dispatch_bricks(s.kernels.kinds, b_kinds, count)
+    s.grid.kinds(mut gpu, fine)
+    let b_matter: [FluidBuf; 11] = [
+        set_buf, s.b.places, s.b.active,
+        s.b.kinds, s.b.gas[0u64], s.b.flow[0u64], s.b.swell, things_buf, s.noise, forces_buf, s.fields,
+    ]
+    gpu.dispatch_bricks(s.kernels.matter, b_matter, count)
+    let b_whirl: [FluidBuf; 6] = [set_buf, s.b.links, s.b.places, s.b.active, s.b.flow[0u64], s.b.spare]
+    gpu.dispatch_bricks(s.kernels.whirl, b_whirl, count)
+    let b_forces: [FluidBuf; 10] = [
+        set_buf, s.b.links, s.b.places, s.b.active,
+        s.b.gas[0u64], s.b.flow[0u64], s.b.spare, s.b.gas[1u64], forces_buf, s.noise,
+    ]
+    gpu.dispatch_bricks(s.kernels.forces, b_forces, count)
+    let b_push: [FluidBuf; 9] = [
+        set_buf, s.b.links, s.b.places, s.b.active,
+        s.b.kinds, s.b.flow[0u64], s.b.gas[1u64], things_buf, s.fields,
+    ]
+    gpu.dispatch_bricks(s.kernels.push, b_push, count)
+    let b_before: [FluidBuf; 9] = [
+        set_buf, s.b.links, s.b.places, s.b.solved,
+        s.b.kinds, s.b.flow[0u64], s.b.swell, s.b.pressure, s.b.want,
+    ]
+    gpu.dispatch_bricks(s.kernels.before, b_before, s.solved)
+    gpu.submit_work()
+
+    // Stage 2: Multigrid pressure V-cycles (each submitted separately to avoid TDR)
+    for _ in 0u32..s.cycles {
+        s.grid.cycle(mut gpu, fine)
+        gpu.submit_work()
+    }
+
+    // Stage 3: Subtract pressure gradient (`after`)
+    let b_after: [FluidBuf; 9] = [
+        set_buf, s.b.links, s.b.places, s.b.active,
+        s.b.kinds, s.b.flow[0u64], s.b.swell, s.b.pressure, s.b.want,
+    ]
+    gpu.dispatch_bricks(s.kernels.after, b_after, count)
+    gpu.submit_work()
+
+    // Stage 4: MacCormack gas & flow advection, detail marks carry, and per-brick reduction (`measure`)
+    let b_gt: [FluidBuf; 9] = [set_buf, s.b.links, s.b.places, s.b.active, s.b.flow[0u64], s.b.gas[0u64], s.b.gas[0u64], s.b.spare, s.b.kinds]
+    gpu.dispatch_bricks(s.kernels.gas_there, b_gt, count)
+    let b_gb: [FluidBuf; 9] = [set_buf, s.b.links, s.b.places, s.b.active, s.b.flow[0u64], s.b.gas[0u64], s.b.spare, s.b.gas[1u64], s.b.kinds]
+    gpu.dispatch_bricks(s.kernels.gas_back, b_gb, count)
+    if s.b.marks.len() == 4u64 {
+        let b_cy: [FluidBuf; 11] = [
+            set_buf, s.b.links, s.b.places, s.b.active,
+            s.b.flow[0u64], s.b.marks[0u64], s.b.marks[1u64], s.b.marks[2u64], s.b.kinds, s.b.marks[3u64], s.b.gas[0u64],
+        ]
+        gpu.dispatch_bricks(s.kernels.carry, b_cy, count)
+    }
+    let b_ft: [FluidBuf; 9] = [set_buf, s.b.links, s.b.places, s.b.active, s.b.flow[0u64], s.b.flow[0u64], s.b.flow[0u64], s.b.spare, s.b.kinds]
+    gpu.dispatch_bricks(s.kernels.flow_there, b_ft, count)
+    let b_fb: [FluidBuf; 9] = [set_buf, s.b.links, s.b.places, s.b.active, s.b.flow[0u64], s.b.flow[0u64], s.b.spare, s.b.flow[1u64], s.b.kinds]
+    gpu.dispatch_bricks(s.kernels.flow_back, b_fb, count)
+    let b_ms: [FluidBuf; 11] = [
+        set_buf, s.b.links, s.b.places, s.b.active,
+        s.b.kinds, s.b.gas[1u64], s.b.gas[0u64], s.b.flow[0u64], s.b.swell, s.b.measures, s.b.want,
+    ]
+    gpu.dispatch_bricks(s.kernels.measure, b_ms, count)
+    gpu.submit_work()
+
+    // Release per-step transient uniform/storage buffers
+    gpu.destroy_buffer(set_buf)
+    gpu.destroy_buffer(things_buf)
+    gpu.destroy_buffer(forces_buf)
+
+    // Ping-pong swap
+    let gtmp = s.b.gas[0u64]; s.b.gas[0u64] = s.b.gas[1u64]; s.b.gas[1u64] = gtmp
+    let ftmp = s.b.flow[0u64]; s.b.flow[0u64] = s.b.flow[1u64]; s.b.flow[1u64] = ftmp
+    if s.b.marks.len() == 4u64 {
+        let m0 = s.b.marks[0u64]; let m1 = s.b.marks[1u64]
+        s.b.marks[0u64] = s.b.marks[2u64]; s.b.marks[1u64] = s.b.marks[3u64]
+        s.b.marks[2u64] = m0; s.b.marks[3u64] = m1
+    }
+
+    s.read_measures(mut gpu, count)
+}
+
+fn GpuFluidSolver.frame(mut s: GpuFluidSolver, mut gpu: FluidGpu) -> Result<(), GpuSimStop>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let t0_ns = std.perf.now_ns()
+    let start = std.f32.round(s.time * s.doc.fps)
+    let left = 1.0f32 / s.doc.fps
+    let taken: u32 = 0u32
+    while left > 1.0e-4f32 / s.doc.fps {
+        let exp_v = pe_math.f32_max(s.expected(), 1.0e-3f32)
+        let most = FLUID_CROSS * s.doc.cell / exp_v
+        let needs = left / most
+        if !std.f32.is_finite(needs) || needs > 100.0f32 * FLUID_MAX_STEPS.to_f32() {
+            return .Err(fluid_wild_stop())
+        }
+        let cnt0 = std.f32.ceil(needs).to_u32()
+        let count = if cnt0 < 1u32 { 1u32 } else { cnt0 }
+        if taken + count > FLUID_MAX_STEPS && taken < FLUID_MAX_STEPS {
+            if taken + 1u32 == FLUID_MAX_STEPS || count > FLUID_MAX_STEPS { s.tally.hurried += 1u32 }
+        }
+        let rem_steps = if FLUID_MAX_STEPS > taken { FLUID_MAX_STEPS - taken } else { 1u32 }
+        let use_cnt = if count < rem_steps { count } else { rem_steps }
+        let dt = left / use_cnt.to_f32()
+        s.step(mut gpu, dt)?
+        left -= dt
+        taken += 1u32
+    }
+    s.time = (start + 1.0f32) / s.doc.fps
+    s.tally.seconds += (std.perf.now_ns() - t0_ns).to_f64() / 1_000_000_000.0
+    .Ok(())
+}
+
+fn GpuFluidSolver.volume(s: GpuFluidSolver, mut gpu: FluidGpu) -> Result<pe_fluid_studio.Volume, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let list = Vec.new<pe_fluid_studio.BrickSlot>()
+    let places = Vec.new<[i32; 3]>()
+    let n_pair = if s.active.len() < s.measures.len() { s.active.len() } else { s.measures.len() }
+    for i in 0u64..n_pair {
+        let m = s.measures[i]
+        if m.most[0u64] > FLUID_NOTHING[0u64] || m.most[1u64] > FLUID_NOTHING[1u64]
+            || m.most[2u64] > FLUID_NOTHING[2u64] || m.most[3u64] > FLUID_NOTHING[3u64]
+        {
+            list.push(s.active[i])
+            places.push(s.active[i].place)
+        }
+    }
+    let out = pe_fluid_studio.Volume.default()
+    out.cell = s.doc.cell
+    out.origin = [s.origin.x, s.origin.y, s.origin.z]
+    out.time = s.time
+    out.places = move places
+    if list.is_empty() { return .Ok(move out) }
+
+    let size = list.len() * pe_fluid_studio.BRICK_CELLS * 16u64
+    let slots_pad = pe_fluid_studio.multigrid_padded(list.view_of(), 0xffff_ffffu64)
+    let slots_b = fluid_pack_u32s(slots_pad.view_of())
+    let slots_buf = gpu.filled_bytes("kept", slots_b.view_of())
+    let packed_buf = gpu.buffer("packed", size)
+    let set_b = s.pack_settings(0.0f32, 0u32)
+    let set_buf = gpu.uniform_bytes(set_b.view_of())
+
+    let bw: [FluidBuf; 6] = [set_buf, s.b.links, s.b.places, s.b.active, s.b.flow[0u64], s.b.spare]
+    gpu.dispatch_bricks(s.kernels.whirl, bw, s.active.len().to_u32())
+    let bp: [FluidBuf; 8] = [set_buf, s.b.links, s.b.places, slots_buf, s.b.gas[0u64], s.b.flow[0u64], s.b.spare, packed_buf]
+    gpu.dispatch_bricks(s.kernels.pack, bp, list.len().to_u32())
+
+    let drifts_sz = list.len() * (pe_fluid_studio.BRICK_CELLS / 8u64) * 16u64
+    let has_marks = s.b.marks.len() >= 2u64
+    let carried_buf = gpu.buffer("carried", if has_marks { drifts_sz } else { 16u64 })
+    if has_marks {
+        let bc: [FluidBuf; 8] = [set_buf, s.b.links, s.b.places, slots_buf, s.b.gas[0u64], s.b.marks[0u64], s.b.marks[1u64], carried_buf]
+        gpu.dispatch_bricks(s.kernels.carried, bc, list.len().to_u32())
+        let sn = std.f32.sin(s.turn * pe_math.PI_F32)
+        let cs = std.f32.cos(s.turn * pe_math.PI_F32)
+        out.turns = [sn * sn, cs * cs]
+    }
+    gpu.submit_work()
+
+    let fetch_req: [(FluidBuf, u64); 2] = [
+        (packed_buf, size),
+        (carried_buf, if has_marks { drifts_sz } else { 0u64 }),
+    ]
+    let raw = gpu.fetch(fetch_req)?
+    gpu.destroy_buffer(slots_buf)
+    gpu.destroy_buffer(packed_buf)
+    gpu.destroy_buffer(carried_buf)
+    gpu.destroy_buffer(set_buf)
+
+    let total_cells = list.len() * pe_fluid_studio.BRICK_CELLS
+    let gas_out = Vec.with_capacity<[pe_math.Half; 4]>(total_cells)
+    let mot_out = Vec.with_capacity<[pe_math.Half; 4]>(total_cells)
+    let pbuf = raw[0u64].view_of()
+    for i in 0u64..total_cells {
+        let off = i * 16u64
+        gas_out.push([
+            pe_math.Half.from_bits(fluid_read_u16_le(pbuf, off)),
+            pe_math.Half.from_bits(fluid_read_u16_le(pbuf, off + 2u64)),
+            pe_math.Half.from_bits(fluid_read_u16_le(pbuf, off + 4u64)),
+            pe_math.Half.from_bits(fluid_read_u16_le(pbuf, off + 6u64)),
+        ])
+        mot_out.push([
+            pe_math.Half.from_bits(fluid_read_u16_le(pbuf, off + 8u64)),
+            pe_math.Half.from_bits(fluid_read_u16_le(pbuf, off + 10u64)),
+            pe_math.Half.from_bits(fluid_read_u16_le(pbuf, off + 12u64)),
+            pe_math.Half.from_bits(fluid_read_u16_le(pbuf, off + 14u64)),
+        ])
+    }
+    out.gas = move gas_out
+    out.motion = move mot_out
+    if has_marks {
+        let dbuf = raw[1u64].view_of()
+        let d_n = dbuf.len() / 16u64
+        let drifts = Vec.with_capacity<[[pe_math.Half; 4]; 2]>(d_n)
+        for i in 0u64..d_n {
+            let off = i * 16u64
+            let d0: [pe_math.Half; 4] = [
+                pe_math.Half.from_bits(fluid_read_u16_le(dbuf, off)),
+                pe_math.Half.from_bits(fluid_read_u16_le(dbuf, off + 2u64)),
+                pe_math.Half.from_bits(fluid_read_u16_le(dbuf, off + 4u64)),
+                pe_math.Half.from_bits(fluid_read_u16_le(dbuf, off + 6u64)),
+            ]
+            let d1: [pe_math.Half; 4] = [
+                pe_math.Half.from_bits(fluid_read_u16_le(dbuf, off + 8u64)),
+                pe_math.Half.from_bits(fluid_read_u16_le(dbuf, off + 10u64)),
+                pe_math.Half.from_bits(fluid_read_u16_le(dbuf, off + 12u64)),
+                pe_math.Half.from_bits(fluid_read_u16_le(dbuf, off + 14u64)),
+            ]
+            drifts.push([d0, d1])
+        }
+        out.drift = move drifts
+    }
+    out.bound()
+    .Ok(move out)
+}
+
+priv fn GpuFluidSolver.state(s: GpuFluidSolver, mut gpu: FluidGpu) -> Result<GpuSimState, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let max_slot: u64 = 0u64
+    for i in 0u64..s.active.len() {
+        let s1 = s.active[i].slot.to_u64() + 1u64
+        if s1 > max_slot { max_slot = s1 }
+    }
+    let size = max_slot * pe_fluid_studio.BRICK_CELLS * 16u64
+    let reqs = Vec.with_capacity<(FluidBuf, u64)>(4u64)
+    reqs.push((s.b.gas[0u64], size))
+    reqs.push((s.b.flow[0u64], size))
+    if s.b.marks.len() >= 2u64 {
+        reqs.push((s.b.marks[0u64], size))
+        reqs.push((s.b.marks[1u64], size))
+    }
+    let raw = gpu.fetch(reqs.view_of())?
+    let take_buf = |bytes: [u8]| -> Vec<[pe_math.Half; 4]> {
+        let out = Vec.with_capacity<[pe_math.Half; 4]>(s.active.len() * pe_fluid_studio.BRICK_CELLS)
+        for ai in 0u64..s.active.len() {
+            let sl = s.active[ai].slot.to_u64()
+            let base = sl * pe_fluid_studio.BRICK_CELLS * 16u64
+            for c in 0u64..pe_fluid_studio.BRICK_CELLS {
+                let off = base + c * 16u64
+                out.push([
+                    pe_math.Half.from_f32(fluid_read_f32_le(bytes, off)),
+                    pe_math.Half.from_f32(fluid_read_f32_le(bytes, off + 4u64)),
+                    pe_math.Half.from_f32(fluid_read_f32_le(bytes, off + 8u64)),
+                    pe_math.Half.from_f32(fluid_read_f32_le(bytes, off + 12u64)),
+                ])
+            }
+        }
+        out
+    }
+    let places = Vec.with_capacity<[i32; 3]>(s.active.len())
+    for i in 0u64..s.active.len() { places.push(s.active[i].place) }
+    let marks = Vec.new<Vec<[pe_math.Half; 4]>>()
+    for ri in 2u64..raw.len() { marks.push(take_buf(raw[ri].view_of())) }
+    .Ok(GpuSimState {
+        places: move places
+        gas: take_buf(raw[0u64].view_of())
+        flow: take_buf(raw[1u64].view_of())
+        marks: move marks
+    })
+}
+
+fn GpuFluidSolver.lead(mut s: GpuFluidSolver, mut gpu: FluidGpu, goal: GpuSimState, share: f32) -> Result<(), GpuSimStop>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let max_slot: u64 = 0u64
+    for i in 0u64..s.active.len() {
+        let s1 = s.active[i].slot.to_u64() + 1u64
+        if s1 > max_slot { max_slot = s1 }
+    }
+    let total = max_slot * pe_fluid_studio.BRICK_CELLS
+    let gas_arr = Vec.filled<[f32; 4]>(total, [0.0f32; 4])
+    let wind4: [f32; 4] = [s.doc.wind[0u64], s.doc.wind[1u64], s.doc.wind[2u64], 0.0f32]
+    let flow_arr = Vec.filled<[f32; 4]>(total, wind4)
+    let mark_arrs = Vec.with_capacity<Vec<[f32; 4]>>(goal.marks.len())
+    for _ in 0u64..goal.marks.len() { mark_arrs.push(Vec.filled<[f32; 4]>(total, [0.0f32; 4])) }
+
+    let slot_tbl = pe_fluid_studio.BrickTable.new(s.slots.view_of())
+    for n in 0u64..goal.places.len() {
+        if slot_tbl.get(goal.places[n]) is .Some(sl) {
+            let to = sl.to_u64() * pe_fluid_studio.BRICK_CELLS
+            let src = n * pe_fluid_studio.BRICK_CELLS
+            for i in 0u64..pe_fluid_studio.BRICK_CELLS {
+                let gg = goal.gas[src + i]
+                gas_arr[to + i] = [gg[0u64].to_f32(), gg[1u64].to_f32(), gg[2u64].to_f32(), gg[3u64].to_f32()]
+                let ff = goal.flow[src + i]
+                flow_arr[to + i] = [ff[0u64].to_f32(), ff[1u64].to_f32(), ff[2u64].to_f32(), ff[3u64].to_f32()]
+                for mi in 0u64..goal.marks.len() {
+                    let mm = goal.marks[mi][src + i]
+                    mark_arrs[mi][to + i] = [mm[0u64].to_f32(), mm[1u64].to_f32(), mm[2u64].to_f32(), mm[3u64].to_f32()]
+                }
+            }
+        }
+    }
+
+    let sh_f: [f32; 4] = [share, 0.0f32, 0.0f32, 0.0f32]
+    let sh_bytes = fluid_pack_f32s(sh_f)
+    let share_buf = gpu.uniform_bytes(sh_bytes.view_of())
+    let set_b = s.pack_settings(0.0f32, 0u32)
+    let set_buf = gpu.uniform_bytes(set_b.view_of())
+    let count = s.active.len().to_u32()
+
+    let run_lead_one = |mut g: FluidGpu, data: [[f32; 4]], target: FluidBuf| {
+        let bytes = fluid_pack_f32x4s(data)
+        let gbuf = g.filled_bytes("goal", bytes.view_of())
+        let lb: [FluidBuf; 7] = [set_buf, s.b.links, s.b.places, s.b.active, share_buf, gbuf, target]
+        g.dispatch_bricks(s.kernels.lead, lb, count)
+        g.submit_work()
+        g.destroy_buffer(gbuf)
+    }
+    run_lead_one(mut gpu, gas_arr.view_of(), s.b.gas[0u64])
+    run_lead_one(mut gpu, flow_arr.view_of(), s.b.flow[0u64])
+    for mi in 0u64..mark_arrs.len() {
+        if mi < s.b.marks.len() {
+            run_lead_one(mut gpu, mark_arrs[mi].view_of(), s.b.marks[mi])
+        }
+    }
+
+    let b_ms: [FluidBuf; 11] = [
+        set_buf, s.b.links, s.b.places, s.b.active,
+        s.b.kinds, s.b.gas[0u64], s.b.gas[0u64], s.b.flow[0u64], s.b.swell, s.b.measures, s.b.want,
+    ]
+    gpu.dispatch_bricks(s.kernels.measure, b_ms, count)
+    gpu.submit_work()
+    gpu.destroy_buffer(share_buf)
+    gpu.destroy_buffer(set_buf)
+
+    let saved_keep = s.keep
+    let saved_tally = pe_fluid_studio.Tally {
+        steps: s.tally.steps, hurried: s.tally.hurried, bricks_most: s.tally.bricks_most,
+        cells_most: s.tally.cells_most, woken: s.tally.woken, freed: s.tally.freed,
+        bytes: s.tally.bytes, swelling: s.tally.swelling, swelling_share: s.tally.swelling_share,
+        swelling_mean: s.tally.swelling_mean, dropped: s.tally.dropped, corrected: s.tally.corrected,
+        warmed: s.tally.warmed, work: s.tally.work, seconds: s.tally.seconds,
+    }
+    s.read_measures(mut gpu, count)?
+    s.keep = saved_keep
+    s.tally = move saved_tally
+    .Ok(())
+}
+
+struct GpuFluidTake {
+    solver: GpuFluidSolver
+    frame: i64
+    earlier: Vec<GpuSimState>
+    blend: i64
+}
+
+fn GpuFluidTake.new(mut gpu: FluidGpu, doc: pe_fluid_studio.Doc) -> Result<GpuFluidTake, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let blend: i64 = match doc.repeat {
+        .Some(r) => {
+            let b0 = std.f32.round(r.blend * doc.fps).to_i64()
+            let hi = doc.frames().to_i64()
+            if b0 < 1i64 { 1i64 } else if b0 > hi { hi } else { b0 }
+        }
+        .None => 0i64
+    }
+    let solver = GpuFluidSolver.new(mut gpu, doc.clone_doc())?
+    .Ok(GpuFluidTake {
+        solver: move solver
+        frame: -(doc.warm_frames().to_i64())
+        earlier: Vec.new<GpuSimState>()
+        blend
+    })
+}
+
+fn GpuFluidTake.destroy(mut t: GpuFluidTake, mut gpu: FluidGpu) {
+    t.solver.destroy(mut gpu)
+}
+
+fn GpuFluidTake.advance(mut t: GpuFluidTake, mut gpu: FluidGpu) -> Result<(), GpuSimStop>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let last = t.solver.doc.frames().to_i64()
+    let turn = t.frame + 1i64 - (last - t.blend)
+    if t.blend > 0i64 && turn > 0i64 && !t.earlier.is_empty() {
+        let known = t.earlier.len().to_i64()
+        let raw_idx = turn - 1i64 - (t.blend - known)
+        let idx = if raw_idx < 0i64 { 0u64 } else if raw_idx >= known { (known - 1i64).to_u64() } else { raw_idx.to_u64() }
+        let goal = t.earlier[idx].clone_st()
+        let gplaces = Vec.with_capacity<[i32; 3]>(goal.places.len())
+        for i in 0u64..goal.places.len() { gplaces.push(goal.places[i]) }
+        t.solver.guests = move gplaces
+        t.solver.frame(mut gpu)?
+        let ease = |k: i64| -> f32 {
+            let u = k.to_f32() / t.blend.to_f32()
+            u * u * (3.0f32 - 2.0f32 * u)
+        }
+        let share: f32 = if turn >= t.blend {
+            1.0f32
+        } else {
+            1.0f32 - (1.0f32 - ease(turn)) / (1.0f32 - ease(turn - 1i64))
+        }
+        t.solver.lead(mut gpu, goal, share)?
+    } else {
+        t.solver.frame(mut gpu)?
+    }
+    t.frame += 1i64
+    if t.blend > 0i64 && t.frame > -t.blend && t.frame <= 0i64 {
+        let st = match t.solver.state(mut gpu) {
+            .Ok(st) => st
+            .Err(reason) => return .Err(.Failed { reason })
+        }
+        t.earlier.push(move st)
+    }
+    .Ok(())
+}

@@ -1,0 +1,631 @@
+/// Runs `render.capture`, `render.sweep`, `render.export` and `render.close`.
+namespace engine
+
+priv fn execute_render_capture_impl(
+    mut svc: EngineService,
+    local_player_bin: Option<str>,
+    move browser_rt_opt: Option<BrowserPreviewRuntime>,
+    env_backend: Option<str>,
+    ffmpeg_env: Option<str>,
+    args_json: str,
+    shipping_hint: bool = false,
+    lazy_browser_repo_root: Option<str> = .None,
+) -> Result<str, EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match prepare_render_capture(mut svc, local_player_bin, move browser_rt_opt, env_backend, ffmpeg_env, args_json, lazy_browser_repo_root)? {
+        .Done { json } => .Ok(move json)
+        .Replay { req, req_json, settings, eff_browser_rt, req_key_opt, rhash } => {
+            let raw = execute_view_diagnose_with_hosts(mut svc, local_player_bin, eff_browser_rt, env_backend, req_json)?
+            finish_replay_render_capture(mut svc, req, settings, raw, req_key_opt, rhash)
+        }
+        .Native { plan } => {
+            defer { let _ = try std.sys.Fs.remove_tree(plan.work_base) }
+            let (req_json, patience) = stage_native_render_capture(mut svc, plan)?
+            let (worker_resp_opt, diags) = run_authoring_preview_worker(
+                plan.player_bin,
+                plan.work_base,
+                plan.settings.width,
+                plan.settings.height,
+                plan.settings.graphics_memory_mib,
+                req_json,
+                patience,
+                shipping_hint,
+            )?
+            finish_native_render_capture(mut svc, plan, move worker_resp_opt, move diags, patience, ffmpeg_env)
+        }
+    }
+}
+
+/// Complete real `render.sweep` entrypoint matching `origin/main` `preview.rs` & `cutscene_pictures.py`.
+pub fn execute_render_sweep(
+    mut svc: EngineService,
+    repo_root: str,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    provide { PreviewWorkers.Once } { execute_render_sweep_with_workers(mut svc, repo_root, args_json) }
+}
+
+/// The same for a host that has workers of its own.
+pub fn execute_render_sweep_with_workers(
+    mut svc: EngineService,
+    repo_root: str,
+    args_json: str,
+) -> Result<str, EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    execute_render_sweep_impl(
+        mut svc,
+        discover_native_player_bin(repo_root),
+        std.sys.Env.var("PSYCHOENGINE_PREVIEW_BACKEND"),
+        args_json,
+        false,
+    )
+}
+
+/// Testable `render.sweep` executor with explicit player binary and env override.
+pub fn execute_render_sweep_with_player(
+    mut svc: EngineService,
+    local_player_bin: Option<str>,
+    env_backend: Option<str>,
+    args_json: str,
+    shipping_hint: bool = true,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    provide { PreviewWorkers.Once } {
+        execute_render_sweep_impl(mut svc, local_player_bin, env_backend, args_json, shipping_hint)
+    }
+}
+
+priv struct RenderSweepPlan {
+    args: std.json.Value
+    req_key_opt: Option<str>
+    rhash: str
+    selected_rev: str
+    proj: Project
+    settings: RenderCaptureSettings
+    player_bin: str
+    sweep_id: str
+    stage_key: str
+    build_id: str
+    columns: u32
+    work_base: str
+    stage_dir: str
+    sweep_dir: str
+    out_png: str
+}
+
+priv enum RenderSweepPrep {
+    Done { json: str }
+    Run { plan: RenderSweepPlan }
+}
+
+@inline(never)
+priv fn prepare_render_sweep(
+    mut svc: EngineService,
+    local_player_bin: Option<str>,
+    env_backend: Option<str>,
+    args_json: str,
+) -> Result<RenderSweepPrep, EngineFault> needs { std.sys.Env, std.sys.Process } {
+    let args = parse_json_obj(args_json)?
+    let sid = j_req_str(args, "session")?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    sess.require_grant(.Execute)?
+
+    let req_key_opt: Option<str> = match extract_request_key(args) {
+        .Ok(k) => .Some(k)
+        .Err(_) => .None
+    }
+    let rhash = request_hash(args_json)
+    if req_key_opt is .Some(key) {
+        if svc.store.check_receipt(svc.actor, "render.sweep", key, rhash)? is .Some(prev) {
+            return .Ok(.Done { json: move prev })
+        }
+    }
+
+    let head_rev = svc.store.branch_head(sess.branch)?
+    let selected_rev = match j_opt_str(args, "revision") { .Some(r) => r, .None => head_rev.clone() }
+    let proj = svc.store.read_revision(selected_rev)?
+    let settings = RenderCaptureSettings.parse("render.sweep", args, env_backend)?
+    if settings.frames != 1u32 || settings.audio || settings.pass_code != 0u32 {
+        return .Err(EngineFault.new("invalid_request", "render.sweep captures still beauty tiles, not clips or audio"))
+    }
+    settings.profile = preview_profile(proj, settings.profile, false)?
+    let resolved = resolve_preview_backend(settings.backend_req, local_player_bin)?
+    let player_bin = match resolved.backend {
+        .Native => match resolved.player_bin {
+            .Some(bin) => bin
+            .None => return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+        }
+        .Browser => {
+            if resolved.fallback_reason is .Some(_) {
+                return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+            }
+            return .Err(EngineFault.new("browser_preview_unavailable", BROWSER_PREVIEW_UNAVAILABLE_MSG))
+        }
+    }
+
+    let sweep_id = svc.store.mint_token("swp")
+    let stage_key = compute_preview_cook_key(proj, settings.width, settings.height)
+    let build_id = j_opt_str(args, "build") ?? stage_key.clone()
+    let columns = (j_opt_u64(args, "columns", 0u64)?).to_u32()
+    let work_base = work_folder(folder_root(svc), "sweep-${sweep_id}")
+    let stage_dir = "${work_base}/project"
+    let sweep_dir = "${work_base}/sweep"
+    let out_png = "${sweep_dir}/sweep.png"
+    .Ok(.Run {
+        plan: RenderSweepPlan {
+            args: move args, req_key_opt: move req_key_opt, rhash: move rhash,
+            selected_rev: move selected_rev, proj: move proj, settings: move settings,
+            player_bin: move player_bin, sweep_id: move sweep_id, stage_key: move stage_key,
+            build_id: move build_id, columns, work_base: move work_base,
+            stage_dir: move stage_dir, sweep_dir: move sweep_dir, out_png: move out_png,
+        }
+    })
+}
+
+@inline(never)
+priv fn stage_render_sweep(
+    mut svc: EngineService,
+    plan: RenderSweepPlan,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.make_dir_all(plan.sweep_dir)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating sweep work directory '${plan.sweep_dir}'"))
+    }
+    let _ = write_project_dir(plan.stage_dir, plan.proj)?
+    if svc.folder is .Some(folder) {
+        stage_project_blobs_if_present(folder.root, plan.stage_dir)
+        stage_exchange_models(folder.root, plan.stage_dir, plan.proj, svc.plugins.model_reader)?
+    }
+    svc.stage_packages(svc.packages_of(plan.proj)?, plan.stage_dir)?
+
+    let req_jb = JsonOut.with_capacity(1024u64)
+    req_jb.push_raw("{\"op\":\"sweep\",\"id\":")
+    req_jb.push_str(plan.sweep_id)
+    req_jb.push_raw(",\"revision\":")
+    req_jb.push_str(plan.selected_rev)
+    req_jb.push_raw(",\"profile\":")
+    req_jb.push_str(plan.settings.profile)
+    req_jb.push_raw(",\"resolution\":[")
+    req_jb.push_u64(plan.settings.width.to_u64())
+    req_jb.push_byte(44u8)
+    req_jb.push_u64(plan.settings.height.to_u64())
+    req_jb.push_raw("],\"warmup\":")
+    req_jb.push_u64(plan.settings.warmup.to_u64())
+    if plan.columns > 0u32 {
+        req_jb.push_raw(",\"columns\":")
+        req_jb.push_u64(plan.columns.to_u64())
+    }
+    if j_field_json(plan.args, "series") is .Some(ser_raw) {
+        req_jb.push_raw(",\"series\":")
+        req_jb.push_raw(ser_raw)
+    }
+    if plan.settings.camera_json != "null" {
+        req_jb.push_raw(",\"camera\":")
+        req_jb.push_raw(plan.settings.camera_json)
+    }
+    req_jb.push_raw(",\"project\":")
+    req_jb.push_str(plan.stage_dir)
+    req_jb.push_raw(",\"outDir\":")
+    req_jb.push_str(plan.sweep_dir)
+    req_jb.push_raw(",\"outputPng\":")
+    req_jb.push_str(plan.out_png)
+    req_jb.push_byte(125u8)
+    .Ok(req_jb.into_str())
+}
+
+@inline(never)
+priv fn build_sweep_manifest_json(
+    plan: RenderSweepPlan,
+    sw: u32,
+    sh: u32,
+    sheet_sha256: str,
+    sheet_ev: EvidenceDescriptor,
+) -> str {
+    let sw_manifest = empty_object()
+    set_member(mut sw_manifest, "operation", text_value("render.capture.bundle"))
+    set_member(mut sw_manifest, "kind", text_value("render.sweep"))
+    set_member(mut sw_manifest, "revision", text_value(plan.selected_rev))
+    set_member(mut sw_manifest, "build", text_value(plan.build_id))
+    set_member(mut sw_manifest, "stageKey", text_value(plan.stage_key))
+    set_member(mut sw_manifest, "width", std.json.Value.from_u64(sw.to_u64()))
+    set_member(mut sw_manifest, "height", std.json.Value.from_u64(sh.to_u64()))
+    let sw_files = empty_object()
+    let sw_pe = build_pass_preview_entry(
+        PassFileRef { file: "sweep.png", sha256: sheet_sha256.clone(), digest: sheet_ev.digest.clone(), id: sheet_ev.id.clone() },
+        sw, sh,
+        build_frame_stamp_val(0u32, plan.proj.fingerprint(), sw, sh),
+    )
+    let sw_row = empty_object()
+    set_member(mut sw_row, "preview", move sw_pe)
+    set_member(mut sw_files, "beauty", move sw_row)
+    set_member(mut sw_manifest, "files", move sw_files)
+    std.json.encode<std.json.Value>(sw_manifest)
+}
+
+@inline(never)
+priv fn build_sweep_response_json(
+    plan: RenderSweepPlan,
+    sw: u32,
+    sh: u32,
+    eff_cols: u64,
+    sheet_ev: EvidenceDescriptor,
+    sheet_preview: Option<str>,
+    manifest_path: str,
+    manifest_ev_id: str,
+    move tiles_out: Vec<std.json.Value>,
+    move series_out: Vec<std.json.Value>,
+    diags: [str],
+) -> str {
+    let count = tiles_out.len()
+    let out_jb = JsonOut.with_capacity(1024u64)
+    out_jb.push_raw("{\"id\":")
+    out_jb.push_str(plan.sweep_id)
+    out_jb.push_raw(",\"ok\":true,\"backend\":\"native\",\"profile\":")
+    out_jb.push_str(plan.settings.profile)
+    out_jb.push_raw(",\"revision\":")
+    out_jb.push_str(plan.selected_rev)
+    out_jb.push_raw(",\"build\":")
+    out_jb.push_str(plan.build_id)
+    out_jb.push_raw(",\"stageKey\":")
+    out_jb.push_str(plan.stage_key)
+    out_jb.push_raw(",\"width\":")
+    out_jb.push_u64(sw.to_u64())
+    out_jb.push_raw(",\"height\":")
+    out_jb.push_u64(sh.to_u64())
+    out_jb.push_raw(",\"tileWidth\":")
+    out_jb.push_u64(plan.settings.width.to_u64())
+    out_jb.push_raw(",\"tileHeight\":")
+    out_jb.push_u64(plan.settings.height.to_u64())
+    out_jb.push_raw(",\"columns\":")
+    out_jb.push_u64(eff_cols)
+    out_jb.push_raw(",\"count\":")
+    out_jb.push_u64(count)
+    out_jb.push_raw(",\"image\":")
+    out_jb.push_raw(sheet_ev.to_json())
+    out_jb.push_raw(",\"thumbnails\":[")
+    out_jb.push_str(sheet_ev.id)
+    out_jb.push_raw("],\"previews\":")
+    out_jb.push_str_list(as_list(sheet_preview).view_of())
+    out_jb.push_raw(",\"manifest\":")
+    out_jb.push_str(manifest_path)
+    out_jb.push_raw(",\"manifestId\":")
+    out_jb.push_str(manifest_ev_id)
+    out_jb.push_raw(",\"tiles\":")
+    out_jb.push_raw(std.json.encode<std.json.Value>(list_value(move tiles_out)))
+    out_jb.push_raw(",\"series\":")
+    out_jb.push_raw(std.json.encode<std.json.Value>(list_value(move series_out)))
+    out_jb.push_raw(",\"diagnostics\":")
+    out_jb.push_str_list(diags)
+    out_jb.push_byte(125u8)
+    out_jb.into_str()
+}
+
+@inline(never)
+priv fn finish_render_sweep(
+    mut svc: EngineService,
+    plan: RenderSweepPlan,
+    move wr_opt: Option<std.json.Value>,
+    move diags: Vec<str>,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(wr) = wr_opt else {
+        return .Err(EngineFault.new(
+            "missing_player",
+            "render.sweep requires the authoring preview worker; build it with ./scripts/native.sh",
+        ))
+    }
+
+    let sheet_path_src = j_opt_str(wr, "image") ?? plan.out_png.clone()
+    let sheet_bytes = std.sys.Fs.read(sheet_path_src) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("preview_failed", "sweep worker did not write '${sheet_path_src}'"))
+    }
+    let .Some((sw, sh)) = read_png_dimensions(sheet_bytes.view_of()) else {
+        return .Err(EngineFault.new("preview_failed", "sweep worker wrote an invalid PNG at '${sheet_path_src}'"))
+    }
+
+    let sheet_meta = "{\"operation\":\"render.sweep\",\"revision\":\"${plan.selected_rev}\",\"build\":\"${plan.build_id}\",\"width\":${sw},\"height\":${sh},\"quality\":\"${plan.settings.profile}\"}"
+    let (sheet_ev, sheet_preview) = keep_evidence(
+        mut svc,
+        plan.selected_rev,
+        "image/png",
+        sheet_bytes.view_of(),
+        sheet_meta,
+        .Some("png"),
+    )?
+
+    let tiles_out = Vec.new<std.json.Value>()
+    let series_out = Vec.new<std.json.Value>()
+    if wr.get_view("tiles") is .Some(.List { items }) {
+        for ti in 0u64..items.len() {
+            let t = items[ti]
+            let tfile = j_opt_str(t, "file") ?? "tile-${ti}.png"
+            let tlabel = j_opt_str(t, "label") ?? "tile ${ti}"
+            let ttick = match j_opt_u64(t, "tick", 0u64) { .Ok(v) => v, .Err(_) => 0u64 }
+            let row = empty_object()
+            set_member(mut row, "index", std.json.Value.from_u64(ti))
+            set_member(mut row, "label", text_value(tlabel))
+            set_member(mut row, "tick", std.json.Value.from_u64(ttick))
+            set_member(mut row, "stageKey", text_value(plan.stage_key))
+            if (try std.sys.Fs.read("${plan.sweep_dir}/${tfile}")) is .Ok(tb) {
+                let tmeta = "{\"operation\":\"render.sweep\",\"tile\":${ti},\"label\":${std.json.encode<str>(tlabel)},\"tick\":${ttick}}"
+                let (tev, tpath) = keep_evidence(
+                    mut svc,
+                    plan.selected_rev,
+                    "image/png",
+                    tb.view_of(),
+                    tmeta,
+                    .Some("png"),
+                )?
+                set_member(mut row, "image", text_value(tev.id))
+                if tpath is .Some(path) { set_member(mut row, "path", text_value(path)) }
+            }
+            if t.get_view("virtualTiles") is .Some(vtv) && !(vtv is .Null) {
+                set_member(mut row, "virtualTiles", vtv.to_owned())
+            }
+            if t.get_view("geometryPages") is .Some(gpv) && !(gpv is .Null) {
+                set_member(mut row, "geometryPages", gpv.to_owned())
+            }
+            if t.get_view("streamedCells") is .Some(scv) && !(scv is .Null) {
+                set_member(mut row, "streamedCells", scv.to_owned())
+            }
+            series_out.push(row.clone())
+            tiles_out.push(move row)
+        }
+    }
+
+    let eff_cols = match j_opt_u64(wr, "columns", if plan.columns > 0u32 { plan.columns.to_u64() } else { 1u64 }) { .Ok(v) => v, .Err(_) => 1u64 }
+    let sw_manifest_json = build_sweep_manifest_json(plan, sw, sh, pe_codec.sha256(sheet_bytes.view_of()), sheet_ev)
+    let (manifest_ev, manifest_path) = keep_manifest(mut svc, plan.selected_rev, sw_manifest_json)?
+    let out_json = build_sweep_response_json(
+        plan, sw, sh, eff_cols, sheet_ev, sheet_preview, manifest_path, manifest_ev.id,
+        move tiles_out, move series_out, diags.view_of(),
+    )
+    if plan.req_key_opt is .Some(key) {
+        out_json = svc.store.commit_receipt(svc.actor, "render.sweep", key, plan.rhash, out_json)?
+    }
+    .Ok(out_json)
+}
+
+priv fn execute_render_sweep_impl(
+    mut svc: EngineService,
+    local_player_bin: Option<str>,
+    env_backend: Option<str>,
+    args_json: str,
+    shipping_hint: bool,
+) -> Result<str, EngineFault> needs { PreviewWorkers, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match prepare_render_sweep(mut svc, local_player_bin, env_backend, args_json)? {
+        .Done { json } => .Ok(move json)
+        .Run { plan } => {
+            defer { let _ = try std.sys.Fs.remove_tree(plan.work_base) }
+            let req_json = stage_render_sweep(mut svc, plan)?
+            let (wr_opt, diags) = run_authoring_preview_worker(
+                plan.player_bin,
+                plan.work_base,
+                plan.settings.width,
+                plan.settings.height,
+                plan.settings.graphics_memory_mib,
+                req_json,
+                PreviewWorkerPatience.once(PREVIEW_LONG_SILENCE_NS),
+                shipping_hint,
+            )?
+            finish_render_sweep(mut svc, plan, move wr_opt, move diags)
+        }
+    }
+}
+
+/// Reads an artifact's raw bytes from `svc.evidence`, `.engine/evidence/<digest>`, or `<source_dir>/<file>`.
+priv fn load_export_file_bytes(
+    svc: EngineService,
+    entry: std.json.Value,
+    source_dir: str,
+    file_name: str,
+) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
+    if j_opt_str(entry, "id") is .Some(ev_id) {
+        if svc.evidence.descriptors.get_view(ev_id) is .Some(d) {
+            if svc.evidence.blobs.get_view(d.digest) is .Some(b) {
+                let copy = Vec.with_capacity<u8>(b.len())
+                copy.push_bytes(b.view_of())
+                return .Ok(move copy)
+            }
+        }
+    }
+    if j_opt_str(entry, "digest") is .Some(dig) && dig.len() > 0u64 {
+        if svc.folder is .Some(folder) {
+            if (try std.sys.Fs.read("${folder.root}/.engine/evidence/${dig}")) is .Ok(raw) {
+                return .Ok(move raw)
+            }
+        }
+        if !source_dir.is_empty() {
+            if (try std.sys.Fs.read("${source_dir}/${dig}")) is .Ok(raw) {
+                return .Ok(move raw)
+            }
+        }
+    }
+    if !source_dir.is_empty() {
+        if (try std.sys.Fs.read("${source_dir}/${file_name}")) is .Ok(raw) {
+            return .Ok(move raw)
+        }
+        // Fallback for canonicalized view names (`objectIds.png` -> `ids.png`, `shadows.png` -> `shadow.png`)
+        if file_name == "objectIds.png" {
+            if (try std.sys.Fs.read("${source_dir}/ids.png")) is .Ok(raw) { return .Ok(move raw) }
+        }
+        if file_name == "shadows.png" {
+            if (try std.sys.Fs.read("${source_dir}/shadow.png")) is .Ok(raw) { return .Ok(move raw) }
+        }
+    }
+    .Err(EngineFault.new("not_found", "missing capture file '${file_name}' for render.export"))
+}
+
+/// Complete real `render.export` entrypoint matching `origin/main` `preview/frame.rs::export`,
+/// `tests/e2e/surface_views.py:94-109`, and `tests/plugins/visual_diagnostics.py:307-315`.
+pub fn execute_render_export(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = parse_json_obj(args_json)?
+    let sid = j_req_str(args, "session")?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    sess.require_grant(.Execute)?
+
+    let req_key_opt: Option<str> = match extract_request_key(args) {
+        .Ok(k) => .Some(k)
+        .Err(_) => .None
+    }
+    let rhash = request_hash(args_json)
+    if req_key_opt is .Some(key) {
+        if svc.store.check_receipt(svc.actor, "render.export", key, rhash)? is .Some(prev) {
+            return .Ok(prev)
+        }
+    }
+
+    let manifest_arg = j_req_str(args, "manifest")?
+    let raw_path = j_req_str(args, "path")?
+    let leaf = validate_export_leaf(raw_path)?
+
+    // Resolve manifest JSON from disk file, directory (`frame.json`), in-memory EvidenceStore,
+    // or `<project_root>/.engine/evidence/<manifest_arg>.json`.
+    let manifest_raw = ""
+    let source_dir = ""
+    if is_regular_file(manifest_arg) {
+        manifest_raw = std.sys.Fs.read_text(manifest_arg) catch {
+            _ => return .Err(EngineFault.new("not_found", "could not read capture manifest '${manifest_arg}'"))
+        }
+        if rsplit_once_byte(manifest_arg, 47u8) is .Some((par, _)) {
+            source_dir = par
+        }
+    } else if is_regular_file("${manifest_arg}/frame.json") {
+        manifest_raw = std.sys.Fs.read_text("${manifest_arg}/frame.json") catch {
+            _ => return .Err(EngineFault.new("not_found", "could not read '${manifest_arg}/frame.json'"))
+        }
+        source_dir = manifest_arg.clone()
+    } else if svc.evidence.descriptors.get_view(manifest_arg) is .Some(desc) {
+        let meta_v: std.json.Value = match parse_json_obj(desc.metadata_json) { .Ok(v) => move v, .Err(_) => empty_object() }
+        if j_opt_str(meta_v, "operation") != .Some("render.capture.bundle") {
+            return .Err(EngineFault.new("invalid_request", "expected a render.capture manifest"))
+        }
+        let .Some(blob) = svc.evidence.blobs.get_view(desc.digest) else {
+            return .Err(EngineFault.new("corrupt_evidence", "missing manifest bytes for '${manifest_arg}'"))
+        }
+        manifest_raw = std.text.from_utf8_lossy(blob.view_of())
+    } else if svc.folder is .Some(folder) && is_regular_file("${folder.root}/.engine/evidence/${manifest_arg}.json") {
+        manifest_raw = std.sys.Fs.read_text("${folder.root}/.engine/evidence/${manifest_arg}.json") catch {
+            _ => return .Err(EngineFault.new("not_found", "expected a render.capture manifest"))
+        }
+    } else {
+        return .Err(EngineFault.new("not_found", "expected a render.capture manifest"))
+    }
+
+    let frame = parse_json_obj(manifest_raw)?
+
+    let captures_root = match svc.folder {
+        .Some(folder) => "${folder.root}/.engine/captures"
+        .None => "${std.sys.temp_dir()}/pe-captures"
+    }
+    let dest = "${captures_root}/${leaf}"
+    if (std.sys.Fs.exists(dest) catch { _ => false }) {
+        return .Err(EngineFault.new("already_exists", "choose a fresh capture directory"))
+    }
+    let scratch = work_folder(folder_root(svc), svc.store.mint_token("frame"))
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+    if (try std.sys.Fs.make_dir_all(scratch)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating export scratch dir '${scratch}'"))
+    }
+
+    let written_files = Vec.new<str>()
+    written_files.push("frame.json")
+    let checksums = pe_codec.SortedMap.new<str>()
+    let out_files_obj = empty_object()
+
+    if frame.get_view("files") is .Some(.Object { keys, values }) {
+        for ki in 0u64..keys.len() {
+            let view = keys[ki].clone()
+            let row_in = values[ki]
+            let row_out = empty_object()
+
+            if row_in.get_view("preview") is .Some(pv) && pv.is_object() {
+                let fname = j_opt_str(pv, "file") ?? "${view}.png"
+                let sha = ""
+                if checksums.get_view(fname) is .Some(s) {
+                    sha = s.to_owned()
+                } else {
+                    let bytes = load_export_file_bytes(svc, pv, source_dir, fname)?
+                    let s = pe_codec.sha256(bytes.view_of())
+                    if (try std.sys.Fs.write("${scratch}/${fname}", bytes)).is_err() {
+                        return .Err(EngineFault.new("io_error", "failed writing exported file '${fname}'"))
+                    }
+                    let _ = checksums.insert(fname.clone(), s.clone())
+                    written_files.push(fname.clone())
+                    sha = s
+                }
+                let pe = empty_object()
+                set_member(mut pe, "file", text_value(fname))
+                set_member(mut pe, "sha256", text_value(sha))
+                let p_meta_val = empty_object()
+                if pv.get_view("metadata") is .Some(m) { p_meta_val = m.to_owned() }
+                set_member(mut pe, "metadata", move p_meta_val)
+                set_member(mut row_out, "preview", move pe)
+            }
+
+            if row_in.get_view("buffers") is .Some(bv) && bv.is_object() {
+                let bname = j_opt_str(bv, "file") ?? "${view}.bin"
+                let sha = ""
+                if checksums.get_view(bname) is .Some(s) {
+                    sha = s.to_owned()
+                } else {
+                    let bytes = load_export_file_bytes(svc, bv, source_dir, bname)?
+                    let s = pe_codec.sha256(bytes.view_of())
+                    if (try std.sys.Fs.write("${scratch}/${bname}", bytes)).is_err() {
+                        return .Err(EngineFault.new("io_error", "failed writing exported file '${bname}'"))
+                    }
+                    let _ = checksums.insert(bname.clone(), s.clone())
+                    written_files.push(bname.clone())
+                    sha = s
+                }
+                let be = empty_object()
+                set_member(mut be, "file", text_value(bname))
+                set_member(mut be, "sha256", text_value(sha))
+                let b_meta_val = empty_object()
+                if bv.get_view("metadata") is .Some(m) { b_meta_val = m.to_owned() }
+                set_member(mut be, "metadata", move b_meta_val)
+                set_member(mut row_out, "buffers", move be)
+            }
+
+            set_member(mut out_files_obj, view, move row_out)
+        }
+    }
+
+    let out_frame = frame.clone()
+    set_member(mut out_frame, "files", move out_files_obj)
+    if (try std.sys.Fs.write("${scratch}/frame.json", std.bytes.of_str(std.json.encode<std.json.Value>(out_frame)))).is_err() {
+        return .Err(EngineFault.new("io_error", "failed writing exported frame.json"))
+    }
+    if (try std.sys.Fs.make_dir_all(captures_root)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating captures root '${captures_root}'"))
+    }
+    if (try std.sys.Fs.rename(scratch, dest)).is_err() {
+        // Fallback copy if rename crosses mount boundary
+        copy_tree_if_present(scratch, dest, 0u32)
+    }
+
+    let out_jb = JsonOut.with_capacity(512u64)
+    out_jb.push_raw("{\"manifest\":")
+    out_jb.push_str(manifest_arg)
+    out_jb.push_raw(",\"path\":")
+    out_jb.push_str(dest)
+    out_jb.push_raw(",\"files\":")
+    out_jb.push_str_list(written_files.view_of())
+    out_jb.push_raw(",\"exported\":true}")
+    let out_json = out_jb.into_str()
+    if req_key_opt is .Some(key) {
+        out_json = svc.store.commit_receipt(svc.actor, "render.export", key, rhash, out_json)?
+    }
+    .Ok(out_json)
+}
+
+/// Cleanly handles `render.close` for a session.
+pub fn execute_render_close(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    let args = parse_json_obj(args_json)?
+    let sid = j_req_str(args, "session")?
+    let _ = svc.store.get_session(svc.actor, sid)?
+    .Ok("{\"closed\":true,\"session\":\"${sid}\"}")
+}

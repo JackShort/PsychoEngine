@@ -1,0 +1,598 @@
+/// Turns a scene into files and back, and the workspace that saves what changed.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Canonical Scene JSON Helpers & Bidirectional Conversion
+// ---------------------------------------------------------------------------
+
+priv struct ParsedSceneParts {
+    scene_name: str
+    scene_schema: u32
+    scene_meta_json: str
+    actors_by_id: pe_codec.SortedMap<std.json.Value>
+    inline_data_layers: Vec<DataLayerDef>
+}
+
+priv fn parse_scene_json_parts(scene_json: str) -> Result<ParsedSceneParts, EngineFault> {
+    let root = std.json.Value.parse(scene_json) catch {
+        std.json.Bad { .. } => return .Err(EngineFault.new("ofpa_invalid_scene", "malformed scene JSON"))
+    }
+    let .Object { keys, values } = root else {
+        return .Err(EngineFault.new("ofpa_invalid_scene", "scene JSON root must be an object"))
+    }
+
+    let scene_name = "main"
+    let scene_schema = ENGINE_API
+    let meta_obj = empty_object()
+    let saw_entities = false
+    let actors_by_id = pe_codec.SortedMap.new<std.json.Value>()
+    let inline_data_layers = Vec.new<DataLayerDef>()
+
+    let order = sorted_unique_key_indices(keys.view_of())
+    for k in 0u64..order.len() {
+        let idx = order[k]
+        let key = keys[idx]
+        if key == "entities" {
+            saw_entities = true
+            let .List { items } = values[idx] else {
+                return .Err(EngineFault.new("ofpa_invalid_scene", "scene 'entities' must be a JSON array"))
+            }
+            for i in 0u64..items.len() {
+                let actor_id = require_actor_id(items[i])?
+                if actors_by_id.contains(actor_id) {
+                    return .Err(EngineFault.new("ofpa_invalid_scene", "duplicate actor ID '${actor_id}' in scene"))
+                }
+                let _ = actors_by_id.insert(move actor_id, items[i].clone())
+            }
+            continue
+        }
+        if key == "scene" {
+            if values[idx] is .Str { value } {
+                if !value.is_empty() && !has_nul_or_control(value) {
+                    scene_name = value.clone()
+                }
+            }
+        } else if key == "schema" {
+            if values[idx] is .Number { value } {
+                let n = std.num.parse_u64(value.text) catch { _ => ENGINE_API.to_u64() }
+                if n <= 4294967295u64 { scene_schema = n.to_u32() }
+            }
+        } else if key == "dataLayers" {
+            if values[idx] is .List { items } {
+                for i in 0u64..items.len() {
+                    if items[i] is .Object { .. } {
+                        if items[i].get_view("name") is .Some(.Str { value: dn }) {
+                            let rs = match items[i].get_view("runtimeState") {
+                                .Some(.Str { value: s }) => match DataLayerRuntimeState.parse(s) {
+                                    .Ok(v) => v
+                                    .Err(_) => DataLayerRuntimeState.Activated
+                                }
+                                _ => DataLayerRuntimeState.Activated
+                            }
+                            let vis = j_opt_bool(items[i], "editorVisible", true)
+                            let par: Option<str> = match items[i].get_view("parentLayer") {
+                                .Some(.Str { value: ps }) => .Some(ps.clone())
+                                _ => .None
+                            }
+                            inline_data_layers.push(DataLayerDef {
+                                name: dn.clone()
+                                runtime_state: rs
+                                editor_visible: vis
+                                parent_layer: move par
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        add_member(mut meta_obj, key, values[idx].clone())
+    }
+    if !saw_entities {
+        return .Err(EngineFault.new("ofpa_invalid_scene", "scene JSON is missing required 'entities' array"))
+    }
+    sort_data_layer_defs(mut inline_data_layers)
+
+    .Ok(ParsedSceneParts {
+        scene_name: move scene_name
+        scene_schema
+        scene_meta_json: encode_value_compact(meta_obj)
+        actors_by_id: move actors_by_id
+        inline_data_layers: move inline_data_layers
+    })
+}
+
+/// Emits canonical scene JSON (sorted object keys recursively, `"entities"` sorted strictly
+/// by actor ID in UTF-8 byte order). Used as the canonical reference for bit-exact roundtrip checks.
+pub fn canonicalize_scene_json(scene_json: str) -> Result<str, EngineFault> {
+    let parts = parse_scene_json_parts(scene_json)?
+    let out_obj = std.json.Value.parse(parts.scene_meta_json) catch {
+        std.json.Bad { .. } => return .Err(EngineFault.new("ofpa_invalid_scene", "internal error parsing sceneMeta"))
+    }
+    let ents = Vec.with_capacity<std.json.Value>(parts.actors_by_id.len())
+    for i in 0u64..parts.actors_by_id.len() {
+        if parts.actors_by_id.val_at_view(i) is .Some(v) {
+            ents.push(v.to_owned())
+        }
+    }
+    add_member(mut out_obj, "entities", list_value(move ents))
+    .Ok(encode_value_compact(out_obj))
+}
+
+priv fn assemble_scene_from_meta_and_actors(
+    scene_meta_json: str,
+    actors_by_id: pe_codec.SortedMap<std.json.Value>,
+) -> Result<str, EngineFault> {
+    let out_obj = std.json.Value.parse(scene_meta_json) catch {
+        std.json.Bad { .. } => return .Err(EngineFault.new("ofpa_malformed_manifest", "malformed sceneMeta JSON"))
+    }
+    if !out_obj.is_object() {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "sceneMeta must be a JSON object"))
+    }
+    let ents = Vec.with_capacity<std.json.Value>(actors_by_id.len())
+    for i in 0u64..actors_by_id.len() {
+        if actors_by_id.val_at_view(i) is .Some(v) {
+            ents.push(v.to_owned())
+        }
+    }
+    add_member(mut out_obj, "entities", list_value(move ents))
+    .Ok(encode_value_compact(out_obj))
+}
+
+/// Explodes a PsychoEngine `scene.json` into a deterministic sharded OFPA directory tree on disk:
+/// - `<ofpa_root>/level.ofpa.json`
+/// - `<ofpa_root>/__external_actors__/<level_slug>/<h0>/<h1>/<actor_id_hash>.actor.json`
+pub fn explode_scene_to_ofpa(
+    ofpa_root: str,
+    level_slug: str,
+    scene_json: str,
+    grid_cell_size: f64,
+    move data_layers: Vec<DataLayerDef>,
+) -> Result<OfpaWorkspace, EngineFault> needs { std.sys.Fs } {
+    validate_ofpa_root(ofpa_root)?
+    validate_level_slug(level_slug)?
+    if !std.f64.is_finite(grid_cell_size) || grid_cell_size <= 0.0 || grid_cell_size > OFPA_MAX_CELL_SIZE {
+        return .Err(EngineFault.new("ofpa_invalid_scene", "grid_cell_size must be finite and in (0, 1000000]"))
+    }
+    let parts = parse_scene_json_parts(scene_json)?
+    let layers = if data_layers.is_empty() && !parts.inline_data_layers.is_empty() {
+        move parts.inline_data_layers
+    } else {
+        move data_layers
+    }
+    sort_data_layer_defs(mut layers)
+    validate_data_layer_defs(layers.view_of())?
+
+    let n = parts.actors_by_id.len()
+    let entries = Vec.with_capacity<ActorSpatialEntry>(n)
+    let actors_map = pe_codec.SortedMap.with_capacity<str>(n)
+    let disk_digests = pe_codec.SortedMap.with_capacity<str>(n)
+    let actor_files = Vec.with_capacity<(str, str)>(n)
+
+    for i in 0u64..n {
+        let .Some(actor_val) = parts.actors_by_id.val_at_view(i) else { continue }
+        let (entry, file_text, actor_canon) = build_actor_file_and_entry(level_slug, grid_cell_size, actor_val)?
+        let _ = actors_map.insert(entry.actor_id.clone(), move actor_canon)
+        let _ = disk_digests.insert(entry.actor_id.clone(), entry.content_digest.clone())
+        actor_files.push((entry.file_rel_path.clone(), move file_text))
+        entries.push(move entry)
+    }
+
+    let manifest = OfpaManifest {
+        format: OFPA_FORMAT_VERSION
+        schema: ENGINE_API
+        level_slug: level_slug.clone()
+        scene_name: parts.scene_name.clone()
+        scene_schema: parts.scene_schema
+        grid_cell_size
+        data_layers: move layers
+        scene_meta_json: parts.scene_meta_json.clone()
+        actors: move entries
+    }
+    let manifest_text = manifest.to_json()?
+    let manifest_digest = pe_codec.digest_str(manifest_text)
+
+    // Write every actor file and manifest safely
+    for i in 0u64..actor_files.len() {
+        write_safe_ofpa_file(ofpa_root, actor_files[i].0, actor_files[i].1)?
+    }
+    write_safe_ofpa_file(ofpa_root, OFPA_MANIFEST_FILE, manifest_text)?
+
+    .Ok(OfpaWorkspace {
+        root: ofpa_root.clone()
+        manifest: move manifest
+        actors: move actors_map
+        disk_digests: move disk_digests
+        disk_manifest_digest: move manifest_digest
+        last_save_written_actors: actor_files.len()
+        last_save_removed_actors: 0u64
+        last_save_skipped_actors: 0u64
+        last_load_files_read: 0u64
+        last_load_actors_skipped: 0u64
+    })
+}
+
+/// Convenience wrapper exploding an in-memory `SceneDoc` to OFPA on disk.
+pub fn explode_scene_doc_to_ofpa(
+    ofpa_root: str,
+    level_slug: str,
+    scene: SceneDoc,
+    grid_cell_size: f64,
+    move data_layers: Vec<DataLayerDef>,
+) -> Result<OfpaWorkspace, EngineFault> needs { std.sys.Fs } {
+    explode_scene_to_ofpa(ofpa_root, level_slug, scene.to_json(), grid_cell_size, move data_layers)
+}
+
+/// Reads and validates `level.ofpa.json` from `ofpa_root` (rejecting symlinks and malformed fields).
+pub fn read_ofpa_manifest(ofpa_root: str) -> Result<OfpaManifest, EngineFault> needs { std.sys.Fs } {
+    let text = read_safe_ofpa_file(ofpa_root, OFPA_MANIFEST_FILE)?
+    OfpaManifest.from_json(text)
+}
+
+/// Reassembles an OFPA directory tree on disk back into a canonically bit-identical `scene.json`
+/// (actors deterministically sorted by `actor_id`, object keys sorted recursively, every file
+/// verified for path safety, non-symlink, `actorId`, and BLAKE3 `content_digest`).
+pub fn reassemble_scene_from_ofpa(ofpa_root: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let manifest = read_ofpa_manifest(ofpa_root)?
+    let actors_by_id = pe_codec.SortedMap.with_capacity<std.json.Value>(manifest.actors.len())
+    for i in 0u64..manifest.actors.len() {
+        let entry = manifest.actors[i]
+        let actor_val = read_verified_actor_from_disk(ofpa_root, manifest.level_slug, entry)?
+        let _ = actors_by_id.insert(entry.actor_id.clone(), move actor_val)
+    }
+    assemble_scene_from_meta_and_actors(manifest.scene_meta_json, actors_by_id)
+}
+
+/// Discovers `.actor.json` files directly from the filesystem tree under
+/// `<ofpa_root>/__external_actors__/<level_slug>` regardless of `readdir` order, validates each
+/// file's hash-sharded path and symlink safety, sorts canonically by `actor_id`, and reassembles
+/// the exact bit-identical `scene.json`.
+pub fn reassemble_scene_from_ofpa_disk_scan(ofpa_root: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let manifest = read_ofpa_manifest(ofpa_root)?
+    let actors_dir_full = "${ofpa_root}/${OFPA_ACTORS_DIR}"
+    let actors_dir_exists = match try std.sys.Fs.lstat(actors_dir_full) {
+        .Ok(ast) => {
+            if ast.kind is .Symlink || !(ast.kind is .Dir) {
+                return .Err(EngineFault.new("ofpa_path_traversal", "OFPA '__external_actors__' directory is a symlink or non-directory"))
+            }
+            true
+        }
+        .Err(_) => false
+    }
+    let base_rel = "${OFPA_ACTORS_DIR}/${manifest.level_slug}"
+    let actors_by_id = pe_codec.SortedMap.new<std.json.Value>()
+    let base_full = "${ofpa_root}/${base_rel}"
+    if actors_dir_exists && (try std.sys.Fs.lstat(base_full)) is .Ok(bst) {
+        if bst.kind is .Symlink || !(bst.kind is .Dir) {
+            return .Err(EngineFault.new("ofpa_path_traversal", "OFPA actors directory is a symlink or non-directory"))
+        }
+        let h0_dirs = std.sys.Fs.list(base_full) catch {
+            _ => return .Err(EngineFault.new("ofpa_io_error", "failed to list OFPA level directory"))
+        }
+        for i in 0u64..h0_dirs.len() {
+            if h0_dirs[i].kind is .Symlink {
+                return .Err(EngineFault.new("ofpa_path_traversal", "symlink forbidden inside OFPA shard directory"))
+            }
+            if !(h0_dirs[i].kind is .Dir) { continue }
+            let h0 = h0_dirs[i].name
+            let h1_dirs = std.sys.Fs.list("${base_full}/${h0}") catch {
+                _ => return .Err(EngineFault.new("ofpa_io_error", "failed to list OFPA h0 shard directory"))
+            }
+            for j in 0u64..h1_dirs.len() {
+                if h1_dirs[j].kind is .Symlink {
+                    return .Err(EngineFault.new("ofpa_path_traversal", "symlink forbidden inside OFPA h1 shard directory"))
+                }
+                if !(h1_dirs[j].kind is .Dir) { continue }
+                let h1 = h1_dirs[j].name
+                let files = std.sys.Fs.list("${base_full}/${h0}/${h1}") catch {
+                    _ => return .Err(EngineFault.new("ofpa_io_error", "failed to list OFPA h1 files"))
+                }
+                for k in 0u64..files.len() {
+                    if files[k].kind is .Symlink {
+                        return .Err(EngineFault.new("ofpa_path_traversal", "symlink forbidden inside OFPA actor leaf"))
+                    }
+                    if !(files[k].kind is .File) || !files[k].name.ends_with(".actor.json") { continue }
+                    let rel = "${base_rel}/${h0}/${h1}/${files[k].name}"
+                    validate_ofpa_rel_path(rel)?
+                    let text = read_safe_ofpa_file(ofpa_root, rel)?
+                    let (aid, aval) = parse_actor_file_text(text, .None, .None)?
+                    let expected_rel = ofpa_actor_rel_path(manifest.level_slug, aid)?
+                    if rel != expected_rel {
+                        return .Err(EngineFault.new("ofpa_path_traversal", "actor '${aid}' stored at mismatched shard path '${rel}'"))
+                    }
+                    if actors_by_id.contains(aid) {
+                        return .Err(EngineFault.new("ofpa_malformed_actor", "duplicate actor '${aid}' discovered on disk"))
+                    }
+                    let _ = actors_by_id.insert(move aid, move aval)
+                }
+            }
+        }
+    }
+    if actors_by_id.len() != manifest.actors.len() {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "disk actor count (${actors_by_id.len()}) does not match manifest (${manifest.actors.len()})"))
+    }
+    assemble_scene_from_meta_and_actors(manifest.scene_meta_json, actors_by_id)
+}
+
+// ---------------------------------------------------------------------------
+// OfpaWorkspace: Open, Incremental Dirty-Actor Save & Selective Cell Load
+// ---------------------------------------------------------------------------
+
+/// Opens an existing OFPA workspace by reading ONLY `level.ofpa.json` (0 actor files read!).
+pub fn OfpaWorkspace.open(ofpa_root: str) -> Result<OfpaWorkspace, EngineFault> needs { std.sys.Fs } {
+    validate_ofpa_root(ofpa_root)?
+    let manifest_text = read_safe_ofpa_file(ofpa_root, OFPA_MANIFEST_FILE)?
+    let manifest_digest = pe_codec.digest_str(manifest_text)
+    let manifest = OfpaManifest.from_json(manifest_text)?
+    let disk_digests = pe_codec.SortedMap.with_capacity<str>(manifest.actors.len())
+    for i in 0u64..manifest.actors.len() {
+        let _ = disk_digests.insert(manifest.actors[i].actor_id.clone(), manifest.actors[i].content_digest.clone())
+    }
+    .Ok(OfpaWorkspace {
+        root: ofpa_root.clone()
+        manifest: move manifest
+        actors: pe_codec.SortedMap.new<str>()
+        disk_digests: move disk_digests
+        disk_manifest_digest: move manifest_digest
+        last_save_written_actors: 0u64
+        last_save_removed_actors: 0u64
+        last_save_skipped_actors: 0u64
+        last_load_files_read: 0u64
+        last_load_actors_skipped: 0u64
+    })
+}
+
+/// Creates an empty in-memory OFPA workspace (0 syscalls, 0 actor entries).
+pub fn OfpaWorkspace.empty(
+    ofpa_root: str,
+    level_slug: str,
+    scene_name: str,
+    grid_cell_size: f64 = OFPA_DEFAULT_CELL_SIZE,
+) -> Result<OfpaWorkspace, EngineFault> {
+    validate_ofpa_root(ofpa_root)?
+    validate_level_slug(level_slug)?
+    if !std.f64.is_finite(grid_cell_size) || grid_cell_size <= 0.0 || grid_cell_size > OFPA_MAX_CELL_SIZE {
+        return .Err(EngineFault.new("ofpa_invalid_scene", "grid_cell_size must be finite and in (0, 1000000]"))
+    }
+    let meta = empty_object()
+    add_member(mut meta, "schema", std.json.Value.Number { value: std.json.Number { text: "${ENGINE_API}" } })
+    add_member(mut meta, "scene", text_value(scene_name))
+    let manifest = OfpaManifest {
+        format: OFPA_FORMAT_VERSION
+        schema: ENGINE_API
+        level_slug: level_slug.clone()
+        scene_name: scene_name.clone()
+        scene_schema: ENGINE_API
+        grid_cell_size
+        data_layers: Vec.new<DataLayerDef>()
+        scene_meta_json: encode_value_compact(meta)
+        actors: Vec.new<ActorSpatialEntry>()
+    }
+    .Ok(OfpaWorkspace {
+        root: ofpa_root.clone()
+        manifest: move manifest
+        actors: pe_codec.SortedMap.new<str>()
+        disk_digests: pe_codec.SortedMap.new<str>()
+        disk_manifest_digest: ""
+        last_save_written_actors: 0u64
+        last_save_removed_actors: 0u64
+        last_save_skipped_actors: 0u64
+        last_load_files_read: 0u64
+        last_load_actors_skipped: 0u64
+    })
+}
+
+/// Inserts or updates a Data Layer definition in the workspace manifest.
+pub fn OfpaWorkspace.upsert_data_layer(mut ws: OfpaWorkspace, move def: DataLayerDef) -> Result<(), EngineFault> {
+    validate_data_layer_name(def.name)?
+    let next = Vec.with_capacity<DataLayerDef>(ws.manifest.data_layers.len() + 1u64)
+    let replaced = false
+    for i in 0u64..ws.manifest.data_layers.len() {
+        if ws.manifest.data_layers[i].name == def.name {
+            next.push(def.clone_def())
+            replaced = true
+        } else {
+            next.push(ws.manifest.data_layers[i].clone_def())
+        }
+    }
+    if !replaced {
+        next.push(move def)
+    }
+    sort_data_layer_defs(mut next)
+    validate_data_layer_defs(next.view_of())?
+    ws.manifest.data_layers = move next
+    .Ok(())
+}
+
+/// Updates the runtime state (`Unloaded` / `Loaded` / `Activated`) of an existing Data Layer.
+pub fn OfpaWorkspace.set_data_layer_state(
+    mut ws: OfpaWorkspace,
+    name: str,
+    state: DataLayerRuntimeState,
+) -> Result<(), EngineFault> {
+    let .Some(idx) = ws.manifest.find_data_layer_index(name) else {
+        return .Err(EngineFault.new("ofpa_malformed_manifest", "unknown data layer '${name}'"))
+    }
+    ws.manifest.data_layers[idx].runtime_state = state
+    .Ok(())
+}
+
+/// Incrementally saves an updated scene JSON into the OFPA workspace on disk:
+/// - Computes canonical `.actor.json` and BLAKE3 digest per actor.
+/// - Writes **ONLY** modified or newly added `.actor.json` files (untouched actors are NEVER opened
+///   or rewritten, preserving identical mtime/inode/bytes on disk!).
+/// - Removes `.actor.json` files for deleted actors.
+/// - Writes `level.ofpa.json` ONLY if its canonical digest changed.
+pub fn OfpaWorkspace.save_dirty_actors(
+    mut ws: OfpaWorkspace,
+    next_scene_json: str,
+) -> Result<OfpaSaveReport, EngineFault> needs { std.sys.Fs } {
+    let parts = parse_scene_json_parts(next_scene_json)?
+    let n = parts.actors_by_id.len()
+
+    let next_entries = Vec.with_capacity<ActorSpatialEntry>(n)
+    let next_actors = pe_codec.SortedMap.with_capacity<str>(n)
+    let next_digests = pe_codec.SortedMap.with_capacity<str>(n)
+    let written_ids = Vec.new<str>()
+    let removed_ids = Vec.new<str>()
+    let unchanged = 0u64
+
+    // 1. Write only new or modified actor files
+    for i in 0u64..n {
+        let .Some(actor_val) = parts.actors_by_id.val_at_view(i) else { continue }
+        let (entry, file_text, actor_canon) = build_actor_file_and_entry(
+            ws.manifest.level_slug,
+            ws.manifest.grid_cell_size,
+            actor_val,
+        )?
+        let is_unchanged = match ws.disk_digests.get_view(entry.actor_id) {
+            .Some(prev_digest) => prev_digest == entry.content_digest
+            .None => false
+        }
+        if is_unchanged {
+            unchanged += 1u64
+        } else {
+            write_safe_ofpa_file(ws.root, entry.file_rel_path, file_text)?
+            written_ids.push(entry.actor_id.clone())
+        }
+        let _ = next_actors.insert(entry.actor_id.clone(), move actor_canon)
+        let _ = next_digests.insert(entry.actor_id.clone(), entry.content_digest.clone())
+        next_entries.push(move entry)
+    }
+
+    // 2. Delete removed actor files
+    for i in 0u64..ws.disk_digests.len() {
+        let .Some(old_id) = ws.disk_digests.key_at(i) else { continue }
+        if next_digests.contains(old_id) { continue }
+        let old_rel = ofpa_actor_rel_path(ws.manifest.level_slug, old_id)?
+        let full = verify_no_symlinks_on_rel(ws.root, old_rel, false)?
+        if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind is .File {
+            std.sys.Fs.remove(full) catch {
+                _ => return .Err(EngineFault.new("ofpa_io_error", "failed to remove deleted OFPA actor '${old_rel}'"))
+            }
+        }
+        removed_ids.push(old_id.to_owned())
+    }
+
+    // 3. Rebuild manifest and write ONLY if digest changed
+    ws.manifest.scene_name = parts.scene_name.clone()
+    ws.manifest.scene_schema = parts.scene_schema
+    ws.manifest.scene_meta_json = parts.scene_meta_json.clone()
+    ws.manifest.actors = move next_entries
+
+    let manifest_text = ws.manifest.to_json()?
+    let manifest_digest = pe_codec.digest_str(manifest_text)
+    let manifest_written = manifest_digest != ws.disk_manifest_digest
+    if manifest_written {
+        write_safe_ofpa_file(ws.root, OFPA_MANIFEST_FILE, manifest_text)?
+        ws.disk_manifest_digest = move manifest_digest
+    }
+
+    ws.actors = move next_actors
+    ws.disk_digests = move next_digests
+    ws.last_save_written_actors = written_ids.len()
+    ws.last_save_removed_actors = removed_ids.len()
+    ws.last_save_skipped_actors = unchanged
+
+    .Ok(OfpaSaveReport {
+        written_actor_ids: move written_ids
+        removed_actor_ids: move removed_ids
+        unchanged_actor_count: unchanged
+        manifest_written
+    })
+}
+
+/// Checks whether an actor's Data Layer assignment is active given `active_data_layers` and the
+/// manifest's `DataLayerDef` hierarchy:
+/// - Actors with empty `data_layers` belong to the persistent base grid (always eligible).
+/// - Actors with one or more `data_layers` are eligible iff at least one assigned layer is present
+///   in `active_data_layers` AND its effective manifest runtime state is NOT `Unloaded`.
+priv fn actor_matches_data_layers(
+    manifest: OfpaManifest,
+    entry: ActorSpatialEntry,
+    active_data_layers: [str],
+) -> bool {
+    if entry.data_layers.is_empty() {
+        return true
+    }
+    if active_data_layers.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..entry.data_layers.len() {
+        let lname = entry.data_layers[i]
+        let requested = for j in 0u64..active_data_layers.len() {
+            if active_data_layers[j] == lname { break true }
+        } else { false }
+        if !requested { continue }
+        match manifest.effective_layer_state(lname) {
+            .Some(.Unloaded) => continue
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Selectively loads ONLY actors overlapping `cell_coords` AND belonging to `active_data_layers`
+/// (with effective manifest state != `Unloaded`).
+///
+/// Guarantees:
+/// - **O(1) zero-alloc dormant fast path:** returns immediately with 0 syscalls & 0 allocations
+///   when `ws.manifest.actors` or `cell_coords` is empty.
+/// - **Zero extraneous disk I/O:** unrequested cells and unloaded/inactive data layers are never
+///   read from disk (`files_read == loaded_actors.len()`).
+pub fn OfpaWorkspace.load_cells(
+    mut ws: OfpaWorkspace,
+    cell_coords: [GridCellCoord],
+    active_data_layers: [str],
+) -> Result<OfpaLoadedSubset, EngineFault> needs { std.sys.Fs } {
+    if ws.manifest.actors.is_empty() || cell_coords.len() == 0u64 {
+        ws.last_load_files_read = 0u64
+        ws.last_load_actors_skipped = ws.manifest.actors.len()
+        return .Ok(OfpaLoadedSubset {
+            actors: Vec.new<OfpaActorRecord>()
+            files_read: 0u64
+            actors_skipped: ws.manifest.actors.len()
+        })
+    }
+
+    let loaded = Vec.new<OfpaActorRecord>()
+    let files_read = 0u64
+    let skipped = 0u64
+    let cell_size = ws.manifest.grid_cell_size
+
+    for i in 0u64..ws.manifest.actors.len() {
+        let entry = ws.manifest.actors[i]
+        let cell_hit = for c in 0u64..cell_coords.len() {
+            if actor_overlaps_cell(entry, cell_coords[c], cell_size) { break true }
+        } else { false }
+        if !cell_hit || !actor_matches_data_layers(ws.manifest, entry, active_data_layers) {
+            skipped += 1u64
+            continue
+        }
+        let actor_val = read_verified_actor_from_disk(ws.root, ws.manifest.level_slug, entry)?
+        let canon = encode_value_compact(actor_val)
+        let _ = ws.actors.insert(entry.actor_id.clone(), canon.clone())
+        loaded.push(OfpaActorRecord {
+            entry: entry.clone_entry()
+            actor_json: move canon
+        })
+        files_read += 1u64
+    }
+
+    ws.last_load_files_read = files_read
+    ws.last_load_actors_skipped = skipped
+    .Ok(OfpaLoadedSubset {
+        actors: move loaded
+        files_read
+        actors_skipped: skipped
+    })
+}
+
+/// Convenience helper loading `cell_coords` using all Data Layers currently marked `Loaded` or
+/// `Activated` (including parent hierarchy checks) in `ws.manifest`.
+pub fn OfpaWorkspace.load_cells_active_layers(
+    mut ws: OfpaWorkspace,
+    cell_coords: [GridCellCoord],
+) -> Result<OfpaLoadedSubset, EngineFault> needs { std.sys.Fs } {
+    let active = ws.manifest.active_layer_names()
+    ws.load_cells(cell_coords, active.view_of())
+}

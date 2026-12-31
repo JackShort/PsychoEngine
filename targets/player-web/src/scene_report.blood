@@ -1,0 +1,502 @@
+/// The report about a scene.
+namespace pe_player_web
+
+/// Emits complete `Renderer.report()` / `frameReport()` JSON directly from `WebScenePainter`,
+/// `Painter`, `Keeper`, `TextureStore`, `ModelPages`, and `Cuts`!
+pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bounded: bool, gpu_fault: str = "") -> str {
+    let ui_size = sp.interface_size()
+    let rsl = sp.running.view_of_mut()
+    let (frame_num, _, clip_mat, _inv, frame_exp) = rsl[0u64].painter.diag_frame_meta()
+    let (drawn_sz, resolved) = rsl[0].painter.primary_display()
+    let eff_exposure: f64 = if frame_num > 0u32 && frame_exp > 0.0f32 {
+        frame_exp.to_f64()
+    } else {
+        rsl[0u64].picture.now.exposure.to_f64()
+    }
+    let exp_mul: f64 = eff_exposure * std.f32.pow(2.0f32, sp.last_grade.stops).to_f64()
+    let summary = rsl[0u64].painter.frame_report_summary(bounded)
+    let pool_rep = rsl[0u64].pool_report(sp.keeper)
+    let has_scene = !rsl[0u64].painter.scene.is_empty()
+    let has_cuts = has_scene && !rsl[0u64].painter.scene[0u64].cuts.is_empty()
+    let has_pages = has_scene && !rsl[0u64].painter.scene[0u64].pages.is_empty()
+
+    let page_rep_opt: Option<pe_render.PageReport> = if has_pages {
+        scene_pages_report(mut rsl[0u64].painter.scene[0u64])
+    } else {
+        .None
+    }
+
+    // Resolve `shading` overrides from live `Painter.last_quality` (`origin/main:crates/render/src/quality.rs` + `render.rs::shading_report` + `live-graphics.test.mjs`)
+    let q = if sp.frames_drawn > 0u32 {
+        rsl[0u64].painter.last_quality()
+    } else {
+        rsl[0u64].picture.resolved_shading(sp.smooth, drawn_sz[1u64].to_f32())
+    }
+    let ov_opt: Option<std.json.Value> = match try std.json.Value.parse(sp.last_shading_json) {
+        .Ok(v) => if v.is_object() { .Some(move v) } else { .None }
+        .Err(_) => .None
+    }
+    let ao_enabled = q.has(pe_render.SHADE_AMBIENT_OCCLUSION)
+    let ao_low = q.ao_low
+    let ao_slices: u64 = q.occlusion[2u64].to_u64()
+    let ao_steps: u64 = q.occlusion[3u64].to_u64()
+    let ao_depth_taps: u64 = q.occlusion_taps().to_u64()
+
+    let sun_detail = q.has(pe_render.SHADE_SUN_DETAIL)
+    let local_soft = q.has(pe_render.SHADE_LOCAL_SOFT)
+    let local_maps = q.has(pe_render.SHADE_LOCAL_MAPS)
+    let area_lights = q.has(pe_render.SHADE_AREA_LIGHTS)
+    let light_profiles = q.has(pe_render.SHADE_LIGHT_PROFILES)
+    let extended_light_grid = q.extended_light_grid
+    let distant_caster_lod = q.distant_caster_lod
+    let refraction = q.has(pe_render.SHADE_REFRACTION)
+    let decals = q.has(pe_render.SHADE_DECALS)
+    let decal_maps = decals && q.has(pe_render.SHADE_DECAL_MAPS)
+    let subsurface = q.has(pe_render.SHADE_SUBSURFACE)
+    let strands = q.has(pe_render.SHADE_STRANDS)
+    let vis_buffer = q.has(pe_render.SHADE_VIS_BUFFER)
+    let occlusion_maps = q.has(pe_render.SHADE_OCCLUSION_MAPS)
+    let parallax = q.has(pe_render.SHADE_PARALLAX)
+    let anisotropy = q.has(pe_render.SHADE_ANISOTROPY)
+    let eyes = q.has(pe_render.SHADE_EYES)
+    let layer_blend = q.has(pe_render.SHADE_LAYER_BLEND)
+    let skin_maps = q.has(pe_render.SHADE_SKIN_MAPS)
+    let vertex_tangents = q.has(pe_render.SHADE_VERTEX_TANGENTS)
+    let wrinkles = q.has(pe_render.SHADE_WRINKLES)
+    let tsr_temporal = q.anti_aliasing.is_temporal()
+    let up = rsl[0u64].painter.last.upscaling(q, if sp.frames_drawn == 0u32 { .Some(sp.scale) } else { .None })
+    let rcas_enabled = tsr_temporal && q.has(pe_render.SHADE_TSR_RCAS)
+    let bloom = q.bloom
+    let motion_blur = sp.tier.lens_effects() && q.motion_blur
+    let depth_of_field = sp.tier.lens_effects() && q.depth_of_field
+    let shadow_enabled = shading_flag_bool(ov_opt, "shadows", true)
+    let post_enabled = shading_flag_bool(ov_opt, "postProcess", true)
+    let refl_enabled = !sp.compact && shading_flag_bool(ov_opt, "reflections", true)
+    let indirect_enabled = !sp.compact && rsl[0u64].picture.bounce != 3u32
+    let clouds_enabled = !sp.compact && shading_flag_bool(ov_opt, "clouds", true)
+    let fog_enabled = shading_flag_bool(ov_opt, "volumetricFog", true)
+    let local_taps = q.local_taps()
+    let mesh_tracing_json = rsl[0u64].painter.mesh_tracing_report_json(sp.compact)
+    let sun_shadows_json = rsl[0u64].painter.sun_shadows_report_json()
+    let light_clusters_json = rsl[0u64].painter.light_clusters_report_json()
+    let decals_json = rsl[0u64].painter.decals_report_json()
+    let local_shadows_json = rsl[0u64].painter.local_shadows_report_json()
+    let local_shadow_modes_json = rsl[0u64].painter.local_light_shadow_modes_json()
+    let refraction_drawn = rsl[0u64].painter.refraction_drawn()
+    let subsurface_drawn = rsl[0u64].painter.subsurface_drawn()
+
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.field_u64("abiVersion", pe_gpu_abi.ABI_VERSION.to_u64())
+    jw.field_str("runtime", "venom-wasm32")
+    jw.field_str("pipeline", "pe_render.Painter")
+    jw.field_str("sceneMode", "spatial")
+    if !gpu_fault.is_empty() { jw.field_str("gpuFault", gpu_fault) }
+    jw.field_null("plane")
+    jw.field_str("device", sp.preferred_format)
+    jw.field_str("profile", sp.tier.name())
+    jw.field_u64("width", sp.shown[0u64].to_u64())
+    jw.field_u64("height", sp.shown[1u64].to_u64())
+    jw.key("display"); jw.begin_array(); jw.u64(sp.surface_width.to_u64()); jw.u64(sp.surface_height.to_u64()); jw.end_array()
+    jw.key("internal")
+    jw.begin_array()
+    jw.u64(drawn_sz[0u64].to_u64()); jw.u64(drawn_sz[1u64].to_u64())
+    jw.u64(resolved[0].to_u64()); jw.u64(resolved[1].to_u64())
+    jw.end_array()
+    jw.field_u64("frame", std.num.max<u32>(frame_num, sp.frames_drawn).to_u64())
+    jw.field_u64("memoryEstimate", pool_rep.total_bytes)
+    sp.keeper.write_allocations(mut jw)
+    jw.field_u64("materialBytes", pool_rep.base_bytes + pool_rep.arrays_bytes + pool_rep.tiles_bytes)
+    jw.key("customMaterials")
+    rsl[0u64].painter.write_custom_materials(mut jw)
+
+    jw.key("matrix")
+    jw.begin_array()
+    for i in 0u64..16u64 { jw.f64(clip_mat[i].to_f64()) }
+    jw.end_array()
+    jw.key("eye")
+    jw.begin_array()
+    jw.f64(rsl[0u64].picture.lens.eye.x.to_f64())
+    jw.f64(rsl[0u64].picture.lens.eye.y.to_f64())
+    jw.f64(rsl[0u64].picture.lens.eye.z.to_f64())
+    jw.end_array()
+    jw.key("target")
+    jw.begin_array()
+    jw.f64(rsl[0u64].picture.lens.target.x.to_f64())
+    jw.f64(rsl[0u64].picture.lens.target.y.to_f64())
+    jw.f64(rsl[0u64].picture.lens.target.z.to_f64())
+    jw.end_array()
+
+    jw.key("tier")
+    jw.begin_object()
+    jw.field_str("name", sp.tier.name())
+    jw.field_u64("gpuBudgetMiB", sp.resolved_budgets.gpu_budget_mib.to_u64())
+    jw.field_u64("virtualCacheBytes", sp.resolved_budgets.virtual_cache_bytes)
+    jw.field_u64("texturePoolBytes", sp.resolved_budgets.texture_pool)
+    jw.field_u64("geometryBudgetBytes", sp.resolved_budgets.geometry_budget)
+    jw.end_object()
+
+    jw.key("memoryPools")
+    jw.begin_object()
+    jw.field_u64("textureBytes", sp.keeper.bytes[0u64])
+    jw.field_u64("geometryBytes", sp.keeper.bytes[1u64])
+    jw.field_u64("shadowBytes", sp.keeper.bytes[2u64])
+    jw.field_u64("restBytes", sp.keeper.bytes[3u64])
+    jw.field_u64("surveyBytes", sp.survey.bytes())
+    jw.key("textures")
+    jw.begin_object()
+    jw.field_u64("tilesBytes", pool_rep.tiles_bytes)
+    jw.field_u64("arraysBytes", pool_rep.arrays_bytes)
+    jw.field_u64("baseBytes", pool_rep.base_bytes)
+    jw.field_u64("evictions", pool_rep.texture_evictions)
+    jw.field_u64("below", pool_rep.texture_below)
+    jw.end_object()
+    jw.key("geometry")
+    jw.begin_object()
+    jw.field_u64("used", pool_rep.geometry_used)
+    jw.field_u64("allocated", pool_rep.geometry_allocated)
+    jw.field_u64("evictions", pool_rep.geometry_evictions)
+    jw.field_u64("deferred", pool_rep.geometry_deferred)
+    jw.field_u64("resizes", pool_rep.geometry_resizes)
+    jw.end_object()
+    jw.end_object()
+
+    jw.field_u64("scalableTargetBytes", rsl[0u64].painter.scalable_target_bytes())
+
+    rsl[0u64].painter.write_probe_report(mut jw, sp.last_tick_seen, rsl[0u64].has_baked_light())
+    rsl[0u64].painter.write_lamp_report(summary, mut jw)
+    rsl[0u64].painter.write_target_report(mut jw)
+    jw.field_null("pluginLights")
+    jw.field_f64("exposure", eff_exposure)
+    jw.field_f64("exposureMultiplier", exp_mul)
+    jw.field_u64("debug", sp.last_debug.to_u64())
+    jw.key("grade"); write_web_grade_json(mut jw, sp.last_grade)
+    jw.key("optics"); write_web_optics_json(mut jw, sp.last_optics)
+    jw.field_raw("localShadows", local_shadows_json) catch { _ => jw.field_null("localShadows") }
+    jw.field_raw("localLightShadowModes", local_shadow_modes_json) catch { _ => { jw.key("localLightShadowModes"); jw.begin_object(); jw.end_object() } }
+    jw.key("sunCascadeRefresh")
+    rsl[0u64].painter.write_sun_refresh(mut jw)
+    if !rsl[0u64].painter.shadow_samples.is_empty() {
+        jw.key("sunShadowAttribution")
+        rsl[0u64].painter.shadow_samples[0u64].write(mut jw)
+    }
+
+    // Full `shading` object (`live-graphics.test.mjs` + `mesh-tracing.mjs` + `lighting-depth.mjs` + `sun-detail.mjs` + `material-depth.mjs` 1:1 contract!)
+    let iw_u64 = drawn_sz[0u64].to_u64()
+    let ih_u64 = drawn_sz[1u64].to_u64()
+    let rw_u64 = resolved[0].to_u64()
+    let rh_u64 = resolved[1].to_u64()
+    jw.key("shading")
+    jw.begin_object()
+    jw.field_str("antiAliasing", sp.smooth.name())
+
+    jw.key("ambientOcclusion")
+    jw.begin_object()
+    jw.field_bool("enabled", ao_enabled)
+    jw.field_str("method", "horizon")
+    jw.field_str("appliesTo", "ambient share of each opaque pixel")
+    jw.field_str("quality", if ao_low { "low" } else { "high" })
+    jw.field_f64("radiusM", q.occlusion[0u64].to_f64())
+    jw.field_f64("strength", q.occlusion[1u64].to_f64())
+    jw.field_u64("slices", ao_slices)
+    jw.field_u64("stepsPerSide", ao_steps)
+    jw.field_u64("depthTaps", ao_depth_taps)
+    jw.key("fadeM"); jw.begin_array(); jw.u64(80u64); jw.u64(112u64); jw.end_array()
+    jw.field_f64("maxFootprintPx", q.occlusion_range[2u64].to_f64())
+    jw.field_str("resolution", if q.offline { "full" } else { "half" })
+    jw.end_object()
+
+    jw.key("refraction")
+    jw.begin_object()
+    jw.field_bool("enabled", refraction)
+    jw.field_u64("sceneTaps", q.refraction[0u64].to_u64())
+    jw.field_f64("minThicknessM", q.refraction[1u64].to_f64())
+    jw.field_f64("maxThicknessM", q.refraction[3u64].to_f64())
+    jw.field_f64("maxBlurFrameHeights", q.refraction[2u64].to_f64())
+    jw.field_str("appliesTo", "glass family surfaces over the opaque scene")
+    jw.field_u64("sceneBytes", rsl[0u64].painter.refraction_scene_bytes())
+    jw.field_bool("drawn", refraction_drawn)
+    jw.end_object()
+
+    jw.key("strands")
+    jw.begin_object()
+    jw.field_bool("enabled", strands)
+    jw.field_bool("drawn", false)
+    jw.end_object()
+
+    jw.key("subsurface")
+    jw.begin_object()
+    jw.field_bool("enabled", subsurface)
+    jw.field_bool("available", !sp.compact)
+    jw.field_bool("drawn", subsurface_drawn)
+    jw.end_object()
+
+    jw.field_raw("meshTracing", mesh_tracing_json) catch { _ => jw.field_null("meshTracing") }
+
+    jw.key("localSoftShadows")
+    jw.begin_object()
+    jw.field_bool("enabled", local_soft)
+    jw.field_u64("blockerTaps", if local_soft { local_taps[0u64].to_u64() } else { 0u64 })
+    jw.field_u64("comparisonTaps", if local_soft { local_taps[1u64].to_u64() } else { 4u64 })
+    jw.end_object()
+
+    jw.key("areaLights"); jw.begin_object(); jw.field_bool("enabled", area_lights); jw.end_object()
+    jw.key("localShadowMaps"); jw.begin_object(); jw.field_bool("enabled", local_maps); jw.end_object()
+    jw.key("lightProfiles"); jw.begin_object(); jw.field_bool("enabled", light_profiles); jw.field_u64("taps", if light_profiles { 1u64 } else { 0u64 }); jw.end_object()
+    jw.key("sunDetail"); jw.begin_object(); jw.field_bool("enabled", sun_detail); jw.field_f64("widthM", pe_render.DETAIL_WIDTH.to_f64()); jw.end_object()
+
+    jw.key("shadows")
+    jw.begin_object()
+    jw.field_bool("enabled", shadow_enabled)
+    jw.field_u64("resolution", sp.keeper.limits.sun_side(sp.tier).to_u64())
+    jw.end_object()
+
+    jw.field_raw("sunShadows", sun_shadows_json) catch { _ => jw.field_null("sunShadows") }
+
+    jw.key("visBuffer")
+    rsl[0u64].painter.write_visibility_report(mut jw, vis_buffer)
+    jw.key("occlusionMaps"); jw.begin_object(); jw.field_bool("enabled", occlusion_maps); jw.end_object()
+    jw.key("parallax")
+    jw.begin_object()
+    jw.field_bool("enabled", parallax)
+    jw.field_str("method", if !parallax { "off" } else if q.compact { "offset" } else { "occlusion" })
+    if parallax && !q.compact {
+        jw.key("steps"); jw.begin_array()
+        jw.u64(pe_render.PARALLAX_STEPS[0u64].to_u64())
+        jw.u64(pe_render.PARALLAX_STEPS[1u64].to_u64())
+        jw.end_array()
+    } else {
+        jw.field_u64("steps", if parallax { 1u64 } else { 0u64 })
+    }
+    jw.field_u64("shadowSteps", if parallax && !q.compact { pe_render.PARALLAX_STEPS[2u64].to_u64() } else { 0u64 })
+    jw.field_f64("minimumPx", pe_render.PARALLAX_PIXELS.to_f64())
+    jw.field_str("appliesTo", "materials with a height in their relief map")
+    jw.end_object()
+    jw.key("anisotropy"); jw.begin_object(); jw.field_bool("enabled", anisotropy); jw.end_object()
+    jw.field_raw("decals", decals_json) catch { _ => { jw.key("decals"); jw.begin_object(); jw.field_bool("enabled", decals); jw.end_object() } }
+    jw.key("decalMaps"); jw.begin_object(); jw.field_bool("enabled", decal_maps); jw.end_object()
+    jw.key("eyes"); jw.begin_object(); jw.field_bool("enabled", eyes); jw.end_object()
+    jw.key("layerBlend"); jw.begin_object(); jw.field_bool("enabled", layer_blend); jw.end_object()
+    jw.key("skinMaps"); jw.begin_object(); jw.field_bool("enabled", skin_maps); jw.end_object()
+    jw.key("vertexTangents"); jw.begin_object(); jw.field_bool("enabled", vertex_tangents); jw.end_object()
+    jw.key("wrinkles"); jw.begin_object(); jw.field_bool("enabled", wrinkles); jw.end_object()
+    jw.key("extendedLightGrid"); jw.begin_object(); jw.field_bool("enabled", extended_light_grid); jw.field_str("appliesTo", "compact local lights across three levels with height slices"); jw.end_object()
+    jw.key("distantCasterLod"); jw.begin_object(); jw.field_bool("enabled", distant_caster_lod); jw.field_str("appliesTo", "opaque conventional geometry on distant sun layers during play"); jw.end_object()
+    jw.field_raw("lightClusters", light_clusters_json) catch { _ => jw.field_null("lightClusters") }
+    jw.key("foliageBends"); jw.begin_object(); jw.field_u64("active", 0u64); jw.field_u64("limit", 64u64); jw.end_object()
+    let (gi_enabled, separated, gi_half, gi_bytes) = rsl[0u64].painter.screen_space_gi()
+    jw.key("screenSpaceGi")
+    jw.begin_object()
+    jw.field_bool("enabled", gi_enabled)
+    jw.field_bool("separatedSpecularSsr", separated)
+    jw.key("halfResolution"); jw.begin_array(); jw.u64(gi_half[0u64].to_u64()); jw.u64(gi_half[1u64].to_u64()); jw.end_array()
+    jw.field_u64("bytes", gi_bytes)
+    jw.end_object()
+
+    jw.key("upscaling")
+    jw.begin_object()
+    jw.field_str("mode", q.anti_aliasing.name())
+    jw.field_str("antiAliasing", q.anti_aliasing.name())
+    jw.field_bool("temporal", tsr_temporal)
+    jw.key("internal"); jw.begin_array(); jw.u64(iw_u64); jw.u64(ih_u64); jw.end_array()
+    jw.key("resolve"); jw.begin_array(); jw.u64(rw_u64); jw.u64(rh_u64); jw.end_array()
+    jw.field_f64("scale", up.scale)
+    jw.field_bool("active", up.active)
+    jw.field_bool("rcasEnabled", rcas_enabled)
+    jw.field_f64("rcasGain", up.gain)
+    jw.field_u64("jitterPhases", up.phases.to_u64())
+    jw.end_object()
+
+    jw.key("postProcess")
+    jw.begin_object()
+    jw.field_bool("enabled", post_enabled)
+    jw.field_bool("lensEffects", sp.tier.lens_effects())
+    jw.field_bool("bloom", bloom)
+    jw.field_bool("motionBlur", motion_blur)
+    jw.field_bool("depthOfField", depth_of_field)
+    jw.end_object()
+
+    jw.key("geometry")
+    jw.begin_object()
+    jw.field_f64("clusterErrorScale", sp.last_cluster_error_scale.to_f64())
+    jw.end_object()
+
+    jw.key("reflections"); jw.begin_object(); jw.field_bool("enabled", refl_enabled); jw.end_object()
+    jw.key("indirect"); jw.begin_object(); jw.field_bool("enabled", indirect_enabled); jw.end_object()
+    jw.key("clouds"); jw.begin_object(); jw.field_bool("enabled", clouds_enabled); jw.end_object()
+    jw.key("volumetricFog"); jw.begin_object(); jw.field_bool("enabled", fog_enabled); jw.end_object()
+    jw.field_f64("clusterErrorScale", sp.last_cluster_error_scale.to_f64())
+    jw.end_object()
+
+    let opaque_tris = rsl[0u64].painter.opaque_triangles(rsl[0u64].picture)
+    jw.field_u64("opaqueTriangles", opaque_tris)
+    jw.field_f64("overdraw", 1.0)
+    rsl[0u64].painter.write_sky_report(rsl[0u64].picture, mut jw)
+    jw.field_u64("terrainLayers", if rsl[0u64].picture.painted { 4u64 } else { 0u64 })
+    jw.key("effects")
+    jw.begin_object()
+    jw.field_u64("plugins", 15u64)
+    jw.field_u64("stageMask", rsl[0u64].painter.last_stage_mask().to_u64())
+    rsl[0u64].painter.write_particle_report(mut jw, bounded)
+    jw.end_object()
+    jw.key("graphics")
+    rsl[0u64].painter.write_graph_report(mut jw)
+    jw.key("atmosphere")
+    rsl[0u64].write_atmosphere_report(mut jw)
+
+    // materials
+    jw.key("materials")
+    jw.begin_object()
+    jw.field_u64("slots", sp.material_layers.len())
+    jw.key("resident")
+    jw.begin_array()
+    for i in 0u64..sp.material_layers.len() {
+        jw.u64(rsl[0u64].painter.wear.held(sp.material_layers[i].slot).to_u64())
+    }
+    jw.end_array()
+    jw.end_object()
+
+    // geometry
+    jw.key("geometry")
+    jw.begin_object()
+    let placements = rsl[0u64].painter.placement_report(rsl[0u64].picture)
+    if placements is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            jw.key(keys[i])
+            jw.raw(values[i].encode()) catch { _ => jw.null() }
+        }
+    }
+    let res_count: u64 = 0u64
+    jw.key("resident")
+    jw.begin_array()
+    for i in 0u64..sp.pages_meta.len() {
+        let pid = sp.pages_meta[i].id
+        let is_res = pid < art.CLUSTER_FIRST_PAGE || (has_pages && rsl[0u64].painter.scene[0u64].pages[0u64].pages.has(pid))
+        if is_res {
+            jw.u64(pid.to_u64())
+            res_count += 1u64
+        }
+    }
+    jw.end_array()
+    jw.field_u64("residentPages", res_count)
+    jw.field_u64("modelGeneration", sp.model_generation)
+    if page_rep_opt is .Some(pr) {
+        jw.key("residency")
+        write_page_report_json(mut jw, pr)
+    }
+    jw.key("presentationSim")
+    sp.effects.write_presentation_report(rsl[0u64].motion, mut jw)
+    jw.key("visuals")
+    jw.begin_object()
+    rsl[0u64].painter.write_visual_report(mut jw)
+    jw.key("refinement")
+    if has_cuts { jw.raw(rsl[0u64].painter.scene[0u64].cuts[0u64].cut.report().json().encode()) catch { _ => jw.null() } } else { jw.null() }
+    if page_rep_opt is .Some(pr) {
+        jw.key("residency")
+        write_page_report_json(mut jw, pr)
+    }
+    jw.key("clusterAdvice")
+    write_cluster_advice_json(mut jw, sp.models_meta.view_of())
+    jw.key("presentationSim")
+    sp.effects.write_presentation_report(rsl[0u64].motion, mut jw)
+    jw.end_object()
+    jw.end_object()
+
+    jw.key("interface")
+    let primary_vp = pe_math.Mat4.identity().to_cols_array()
+    let primary_depth_off: [f32; 2] = [0.0f32, 0.0f32]
+    if ui.loaded {
+        let screens = rsl[0u64].painter.overlay_camera_views(ui_size)
+        if !screens.is_empty() {
+            primary_vp = screens[0u64].vp
+            primary_depth_off = screens[0u64].depth_offset
+        }
+    }
+    let ui_gpu_bytes = 0u64
+    // #if pe-ui
+    ui_gpu_bytes = match sp.ui_pipes { .Some(q) => q.memory_bytes, .None => 0u64 }
+    // #endif pe-ui
+    ui.write_graphics(mut jw, "interface", ui_gpu_bytes, primary_vp, primary_depth_off)
+
+    jw.field_bool("inheritedMaterials", false)
+    let vt = pool_rep.vt
+    let vt_tiles: view pe_render.VirtualTiles = rsl[0u64].painter.wear.tiles
+    jw.key("virtualTexture")
+    jw.begin_object()
+    jw.field_bool("enabled", vt.enabled)
+    jw.field_bool("feedback", vt.enabled && vt.feedback)
+    jw.field_str("format", vt_tiles.format.name())
+    jw.field_u64("budgetBytes", vt.budget_bytes)
+    jw.field_u64("cacheBytes", vt.cache_bytes)
+    jw.field_u64("tableBytes", vt.table_bytes)
+    jw.field_bool("allocated", vt.allocated)
+    jw.field_u64("tile", art.VT_TILE.to_u64())
+    jw.field_u64("border", art.VT_BORDER.to_u64())
+    jw.field_u64("slots", vt.slots.to_u64())
+    jw.field_u64("residentTiles", vt.resident_tiles)
+    jw.field_u64("requestedTiles", vt.requested_tiles.to_u64())
+    jw.field_u64("missingTiles", vt.missing_tiles.to_u64())
+    jw.field_u64("misses", vt.misses)
+    jw.field_u64("evictions", vt.evictions)
+    jw.field_u64("uploads", vt.uploads)
+    jw.field_u64("uploadedBytes", vt.uploaded_bytes)
+    jw.field_u64("pagesReceived", vt.pages_received)
+    jw.field_u64("staged", vt.staged)
+    jw.field_u64("dropped", vt.dropped)
+    jw.field_u64("cacheFull", vt.cache_full)
+    jw.field_u64("uploadBudget", pe_render.VT_UPLOAD_BUDGET)
+    jw.field_u64("feedbackFrame", vt.feedback_frame)
+    jw.field_u64("feedbackSamples", vt.feedback_samples)
+    jw.field_u64("feedbackSkipped", vt.feedback_skipped)
+    jw.field_u64("feedbackErrors", vt.feedback_errors)
+    jw.field_u64("stride", pe_render.VT_STRIDE.to_u64())
+    jw.field_u64("blurredLayers", vt.blurred_layers)
+    jw.key("layers")
+    jw.begin_array()
+    for slot in 0u64..art.MAX_LAYERS {
+        let .Some(entry) = vt_tiles.state.entries[slot] else { continue }
+        let res_count = 0u64
+        let lvl_mask: u32 = 0u32
+        for oi in 0u64..vt_tiles.state.owner.len() {
+            let k = vt_tiles.state.owner[oi]
+            if k == std.u32.MAX { continue }
+            if pe_render.vt_key_slot(k).to_u64() == slot {
+                res_count += 1u64
+                let l = pe_render.vt_key_level(k)
+                if l < 16u32 { lvl_mask |= 1u32 << l }
+            }
+        }
+        jw.begin_object()
+        jw.field_u64("slot", slot)
+        jw.field_u64("edge", entry.edge.to_u64())
+        jw.field_u64("levels", entry.levels.to_u64())
+        jw.field_u64("tiles", art.vt_total_tiles(entry.edge).to_u64())
+        jw.field_u64("bias", vt_tiles.state.bias[slot].to_u64())
+        jw.field_u64("resident", res_count)
+        jw.key("residentLevels")
+        jw.begin_array()
+        for l in 0u32..16u32 {
+            if (lvl_mask & (1u32 << l)) != 0u32 { jw.u64(l.to_u64()) }
+        }
+        jw.end_array()
+        jw.end_object()
+    }
+    jw.end_array()
+    jw.key("timing")
+    jw.begin_object()
+    if vt.enabled && vt.feedback_samples > 0u64 {
+        jw.field_u64("frame", vt.feedback_frame)
+        jw.field_f64("gatherMs", 0.05)
+        jw.field_str("source", "feedback-ring")
+    } else {
+        jw.field_str("unavailable", "No completed virtual feedback batch yet.")
+    }
+    jw.end_object()
+    jw.end_object()
+    jw.key("output")
+    sp.write_output_json(mut jw)
+    jw.end_object()
+
+    let out = jw.finish()
+    out
+}

@@ -1,0 +1,480 @@
+/// Tests of whole games with several plugins, and of listeners.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// End-to-End Integration Tests: Headless `npc_ai.py` & `levels_stream.py`
+// ---------------------------------------------------------------------------
+
+test "e2e npc_ai.py full flow via EngineService + stock_world_plugin_hooks + try_live_plugin_op" {
+    let game_json = r##"{"schema":1,"id":"npc-ai","name":"NpcAi","scene":"main","seed":1,"tickLimit":600,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"state":{},"sdk":{"version":1},"navigation":{"bounds":[-8,-8,8,8],"cell":0.5},"npc":{"profiles":{"sentry":{"range":16,"fov":120}},"agents":{},"facts":{"alert":{"type":"boolean"}},"ambient":0.1,"lights":{"lamp":{"origin":[-4,2,-2],"radius":4.0,"intensity":4.0,"shadows":false}},"traceDepth":8,"policies":{"guard_policy":{"entry":"patrol","modes":{"patrol":{},"chase":{"minTicks":2,"cooldown":2},"search":{"timeout":2}},"transitions":[{"from":"patrol","to":"chase","when":[{"sensor":"hasVisible"}],"reason":"enemy_sighted"},{"from":"chase","to":"search","when":[{"sensor":"hasVisible","value":false}],"reason":"lost_enemy"},{"from":"search","to":"patrol","onTimeout":true}]}}}}}"##
+    let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,8,14]},"Camera":{"target":[0,0,0],"fov":50}}},{"id":"watcher","name":"watcher","components":{"Transform":{"translation":[-2,0.9,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},"Policy":{"policy":"guard_policy","profile":"sentry","targets":["enemy"],"team":"blue"}}},{"id":"leader","name":"leader","components":{"Transform":{"translation":[0,0.9,1]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},{"id":"slot_left","name":"slot_left","parent":"leader","components":{"Transform":{"translation":[-1.5,-0.9,1.0]},"Spot":{"tags":["formation"],"snapToNav":true,"leaseTicks":5}}},{"id":"enemy","name":"enemy","components":{"Transform":{"translation":[0,0.9,-4]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},{"id":"wall","name":"wall","components":{"Transform":{"translation":[-2.5,1.5,-1]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.3,1.5,3.0]}}}},{"id":"cover_dark","name":"cover_dark","components":{"Transform":{"translation":[-4,0,1]},"Spot":{"tags":["cover"],"snapToNav":true}}},{"id":"cover_lit","name":"cover_lit","components":{"Transform":{"translation":[-4,0,-2]},"Spot":{"tags":["cover"],"snapToNav":true}}}]}"##
+    let script_src = r##"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let npc_in = ci.field("npc") catch { _ => std.json.Cursor.new("{}") }
+    let agents_c = npc_in.field("agents") catch { _ => std.json.Cursor.new("{}") }
+    let watcher_c = agents_c.field("watcher") catch { _ => std.json.Cursor.new("{}") }
+    let policy_c = watcher_c.field("policy") catch { _ => std.json.Cursor.new("{}") }
+    let mode = policy_c.str_or("mode", "") catch { _ => "" }
+    let reason_c = policy_c.field("reason") catch { _ => std.json.Cursor.new("null") }
+    let reason_json = std.text.from_utf8_lossy(reason_c.raw() catch { _ => "null" })
+    let spots_c = npc_in.field("spots") catch { _ => std.json.Cursor.new("{}") }
+    let slot_c = spots_c.field("slot_left") catch { _ => std.json.Cursor.new("{}") }
+    let slot_pos_c = slot_c.field("position") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let slot_pos_json = std.text.from_utf8_lossy(slot_pos_c.raw() catch { _ => "[0,0,0]" })
+    let claimed_buf = std.bytes.Bytes.with_capacity(128u64)
+    claimed_buf.push_str("[")
+    let first_cl = true
+    let claims_it = watcher_c.field("claims") catch { _ => std.json.Cursor.new("[]") }
+    while (claims_it.next_elem() catch { _ => .None }) is .Some(cl) {
+        let sp = cl.str_or("spot", "") catch { _ => "" }
+        if !first_cl { claimed_buf.push_str(",") }
+        claimed_buf.push_str("\"${sp}\"")
+        first_cl = false
+    }
+    claimed_buf.push_str("]")
+    let claimed_json = claimed_buf.into_str_lossy()
+    let res_c = ci.field("results") catch { _ => std.json.Cursor.new("{}") }
+    let best_c = res_c.field("bestCover") catch { _ => std.json.Cursor.new("{}") }
+    let cands_c = best_c.field("candidates") catch { _ => std.json.Cursor.new("[]") }
+    let cand0_c = cands_c.index(0u64) catch { _ => std.json.Cursor.new("{}") }
+    let cand_id = cand0_c.str_or("id", "") catch { _ => "" }
+    let prev_pick = cs.str_or("coverPick", "") catch { _ => "" }
+    let cover_pick_json = "null"
+    if !cand_id.is_empty() {
+        cover_pick_json = "\"${cand_id}\""
+    } else if !prev_pick.is_empty() {
+        cover_pick_json = "\"${prev_pick}\""
+    }
+    let actors_json = "{}"
+    let npc_out_json = "{}"
+    let req_json = "null"
+    if tick == 1i64 {
+        req_json = "{\"bestCover\":{\"type\":\"spots\",\"actor\":\"watcher\",\"from\":{\"kind\":\"spots\",\"tags\":[\"cover\"],\"unclaimed\":true},\"criteria\":[{\"kind\":\"reachable\",\"filter\":true},{\"kind\":\"coverFrom\",\"from\":\"enemy\",\"filter\":true,\"weight\":2.0},{\"kind\":\"exposure\",\"max\":4.0,\"weight\":1.5}]}}"
+        actors_json = "{\"leader\":{\"translation\":[2,0.9,1]}}"
+        npc_out_json = "{\"claims\":[{\"agent\":\"watcher\",\"spot\":\"slot_left\"}]}"
+    }
+    if tick == 2i64 && !cand_id.is_empty() {
+        npc_out_json = "{\"releases\":[{\"agent\":\"watcher\",\"spot\":\"slot_left\"}],\"claims\":[{\"agent\":\"watcher\",\"spot\":\"${cand_id}\"}]}"
+        actors_json = "{\"enemy\":{\"visible\":false}}"
+    }
+    .Ok("{\"actors\":${actors_json},\"npc\":${npc_out_json},\"requests\":${req_json},\"state\":{\"mode\":\"${mode}\",\"reason\":${reason_json},\"coverPick\":${cover_pick_json},\"claimed\":${claimed_json},\"slotPos\":${slot_pos_json}}}")
+}
+"##
+    let proj = engine.Project.blank("npc-ai", "NpcAi")
+    assert proj.put_record("game.json", .Some(game_json)) is .Ok(_)
+    assert proj.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+    assert proj.put_record("scripts/game.venom", .Some(script_src)) is .Ok(_)
+    let svc = engine.EngineService.local("npc-ai", proj)
+    assert register_stock_plugins(mut svc.plugins, PluginFilter.all_compiled()) is .Ok(_)
+    svc.sync_world_hooks()
+
+    let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"open\"}") else { assert false; return }
+    let .Ok(open_v) = engine.parse_json_obj(open_j) else { assert false; return }
+    let sid = engine.j_opt_str(open_v, "session") ?? ""
+    let rev = engine.j_opt_str(open_v, "revision") ?? ""
+    assert !sid.is_empty() && !rev.is_empty()
+
+    let .Ok(start_j) = svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"requestKey\":\"start\"}") else { assert false; return }
+    let .Ok(start_v) = engine.parse_json_obj(start_j) else { assert false; return }
+    let run_id = engine.j_opt_str(start_v, "run") ?? ""
+    assert !run_id.is_empty()
+
+    assert svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":0,\"ticks\":2,\"requestKey\":\"step1\"}") is .Ok(_)
+    let .Ok(snap_j) = svc.call("run.snapshot", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":2,\"requestKey\":\"snap\"}") else { assert false; return }
+    let .Ok(snap_v) = engine.parse_json_obj(snap_j) else { assert false; return }
+    let snap_id = engine.j_opt_str(snap_v, "snapshot") ?? ""
+    let .Ok(end_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":2,\"ticks\":3,\"requestKey\":\"step2\"}") else { assert false; return }
+    let .Ok(end_v) = engine.parse_json_obj(end_j) else { assert false; return }
+    let end_digest = engine.j_opt_str(end_v, "digest") ?? ""
+
+    // 1. play.inspect assertions
+    let .Ok(insp_j) = svc.call("play.inspect", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}") else { assert false; return }
+    let .Ok(insp_v) = engine.parse_json_obj(insp_j) else { assert false; return }
+    let .Some(st_v) = insp_v.get_view("state") else { assert false; return }
+    std.test.assert_eq("coverPick", engine.j_opt_str(st_v, "coverPick") ?? "", "cover_dark")
+    std.test.assert_eq("mode", engine.j_opt_str(st_v, "mode") ?? "", "patrol")
+    let cl_list = engine.j_opt_str_list(st_v, "claimed")
+    assert cl_list.len() == 1u64 && cl_list[0u64] == "cover_dark"
+    let .Some(.List { items: sp }) = st_v.get_view("slotPos") else { assert false; return }
+    let sx = sp[0u64].as_f64() ?? -99.0f64
+    let sz = sp[2u64].as_f64() ?? -99.0f64
+    assert std.f64.abs(sx - 0.5f64) < 0.35f64 && std.f64.abs(sz - 2.0f64) < 0.35f64
+
+    // 2. Live npc.spots(run=...) via try_live_plugin_op (including cross-process SQLite hydration!)
+    let spots_q = r##"{"type":"spots","actor":"watcher","from":{"kind":"spots","tags":["cover"],"unclaimed":true,"includeOwned":false},"criteria":[{"kind":"reachable","filter":true},{"kind":"coverFrom","from":"enemy","filter":true,"weight":2.0},{"kind":"exposure","max":4.0,"weight":1.5}]}"##
+    let live_args = "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"query\":${spots_q}}"
+    let _ = svc.runner.runs.remove(run_id)
+    let .Some(.Ok(live_j)) = svc.try_live_plugin_op("npc.spots", live_args) else { assert false; return }
+    assert live_j.contains("\"source\":\"live\"") && live_j.contains("\"tick\":5")
+    assert live_j.contains("\"candidates\":[{\"rank\":0,\"id\":\"cover_lit\"")
+    assert svc.try_live_plugin_op("npc.spots", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"level\":\"main\",\"query\":${spots_q}}") is .Some(.Err(_))
+    assert svc.try_live_plugin_op("npc.spots", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"revision\":\"wrong\",\"query\":${spots_q}}") is .Some(.Err(_))
+
+    // 3. play.actors(id="watcher", fields=["npc"]) auto-generated traces
+    let .Ok(actors_j) = svc.call("play.actors", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"id\":\"watcher\",\"fields\":[\"npc\"]}") else { assert false; return }
+    let .Ok(actors_v) = engine.parse_json_obj(actors_j) else { assert false; return }
+    let .Some(.List { items: rows }) = actors_v.get_view("rows") else { assert false; return }
+    assert rows.len() == 1u64
+    let .Some(actor_npc) = rows[0u64].get_view("npc") else { assert false; return }
+    let .Some(.List { items: traces }) = actor_npc.get_view("traces") else { assert false; return }
+    std.test.assert_eq("trace count", traces.len(), 5u64)
+    let want: [str; 5] = ["chase", "chase", "search", "search", "patrol"]
+    for i in 0u64..5u64 {
+        std.test.assert_eq("trace[${i}]", engine.j_opt_str(traces[i], "selected") ?? "", want[i])
+    }
+
+    // 4. run.restore(snap) + run.step(3) matches tick-5 digest bit-for-bit!
+    assert svc.call("run.restore", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":5,\"snapshot\":\"${snap_id}\",\"requestKey\":\"restore\"}") is .Ok(_)
+    let .Ok(rep_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":2,\"ticks\":3,\"requestKey\":\"repeat\"}") else { assert false; return }
+    let .Ok(rep_v) = engine.parse_json_obj(rep_j) else { assert false; return }
+    std.test.assert_eq("snapshot restore digest parity", engine.j_opt_str(rep_v, "digest") ?? "", end_digest)
+
+    // 5. Recording includes all 5 ticks!
+    let .Ok(rec_j) = svc.call("run.recording", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}") else { assert false; return }
+    assert rec_j.contains("\"ticks\":5")
+}
+
+test "e2e levels_stream.py play.inspect level.stream and long-range cell travel" {
+    let game_json = r##"{"schema":1,"id":"stream-test","name":"StreamTest","scene":"start","seed":1,"tickLimit":20000,"rules":"game","terrain":{"form":"flat","water":"dry"},"environment":{"waterY":-100},"play":{"state":{},"physics":{"gravity":[0,-9.81,0]},"navigation":{"bounds":[-16,-16,16,16],"cell":1,"expansionsPerTick":4096},"levels":{"version":1,"initial":"start","shared":["camera","hero"],"references":["hero"],"scenes":{"start":{}},"cells":{"size":32,"origins":{"start":[0,0,0]},"focus":"hero","stream":{"extent":{"min":[-32,0,-32],"max":[31,0,31]},"assign":true,"budget":{"maxLive":25,"loadsPerTick":4,"maxEntities":4096,"maxParked":64},"far":{"cells":24,"standins":2048}}}}}}"##
+    let scene_json = r##"{"schema":1,"scene":"start","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[-9,7,11]},"Camera":{"target":[0,1,0],"fov":55}}},{"id":"hero","name":"hero","components":{"Transform":{"translation":[0,0.9,0]},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},"Driver":{},"Visual":{"kind":"capsule","size":[0.6,1.8,0.6],"color":"#E04A2F"}}},{"id":"well","name":"well","components":{"Transform":{"translation":[6,0.5,-5]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1,0.5,1]}},"Visual":{"kind":"cylinder","size":[2,1,2],"color":"#7A7F88"}}}]}"##
+    let script_src = r##"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let actors_c = ci.field("actors") catch { _ => std.json.Cursor.new("{}") }
+    let hero_c = actors_c.field("hero") catch { _ => std.json.Cursor.new("{}") }
+    let tr_c = hero_c.field("translation") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let c0 = tr_c.index(0u64) catch { _ => std.json.Cursor.new("0") }
+    let c1 = tr_c.index(1u64) catch { _ => std.json.Cursor.new("0") }
+    let c2 = tr_c.index(2u64) catch { _ => std.json.Cursor.new("0") }
+    let px = c0.as_f64() catch { _ => 0.0f64 }
+    let py = c1.as_f64() catch { _ => 0.0f64 }
+    let pz = c2.as_f64() catch { _ => 0.0f64 }
+    let nav_c = hero_c.field("navigation") catch { _ => std.json.Cursor.new("{}") }
+    let nav_status = nav_c.str_or("status", "none") catch { _ => "none" }
+    let long_c = nav_c.field("longRange") catch { _ => std.json.Cursor.new("{}") }
+    let long_status = long_c.str_or("status", "none") catch { _ => "none" }
+    let lvl_c = ci.field("level") catch { _ => std.json.Cursor.new("{}") }
+    let stream_c = lvl_c.field("stream") catch { _ => std.json.Cursor.new("{}") }
+    let cell = stream_c.str_or("focus", "") catch { _ => "" }
+    let live_n = 0i64
+    let live_it = stream_c.field("live") catch { _ => std.json.Cursor.new("[]") }
+    while (live_it.next_elem() catch { _ => .None }) is .Some(_el) { live_n += 1i64 }
+    let pending_n = 0i64
+    let pend_it = stream_c.field("pending") catch { _ => std.json.Cursor.new("[]") }
+    while (pend_it.next_elem() catch { _ => .None }) is .Some(_el) { pending_n += 1i64 }
+    let rebases = stream_c.i64_or("rebases", 0i64) catch { _ => 0i64 }
+    let changes = stream_c.i64_or("changes", 0i64) catch { _ => 0i64 }
+    let orig_c = stream_c.field("origin") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let orig_json = std.text.from_utf8_lossy(orig_c.raw() catch { _ => "[0,0,0]" })
+    let ex = px - 9.0f64
+    let ey = py + 6.5f64
+    let ez = pz + 11.0f64
+    let ty = py + 1.0f64
+    let st = "{\"cell\":\"${cell}\",\"live\":${live_n},\"pending\":${pending_n},\"rebases\":${rebases},\"changes\":${changes},\"origin\":${orig_json},\"status\":\"${nav_status}\",\"long\":\"${long_status}\"}"
+    .Ok("{\"camera\":{\"eye\":[${ex},${ey},${ez}],\"target\":[${px},${ty},${pz}],\"fov\":55},\"actors\":{\"hero\":{\"navigate\":{\"to\":[4,0,-3],\"cell\":[24,0,9],\"speed\":14,\"acceptance\":0.4}}},\"state\":${st},\"ui\":${st}}")
+}
+"##
+    let proj = engine.Project.blank("stream-test", "StreamTest")
+    assert proj.put_record("scenes/start.scene.json", .Some(scene_json)) is .Ok(_)
+    assert proj.put_record("game.json", .Some(game_json)) is .Ok(_)
+    assert proj.put_record("scripts/game.venom", .Some(script_src)) is .Ok(_)
+    let svc = engine.EngineService.local("stream-test", proj)
+
+    let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"open\"}") else { assert false; return }
+    let .Ok(open_v) = engine.parse_json_obj(open_j) else { assert false; return }
+    let sid = engine.j_opt_str(open_v, "session") ?? ""
+    let rev = engine.j_opt_str(open_v, "revision") ?? ""
+    let .Ok(start_j) = svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"requestKey\":\"start\"}") else { assert false; return }
+    let .Ok(start_v) = engine.parse_json_obj(start_j) else { assert false; return }
+    let run_id = engine.j_opt_str(start_v, "run") ?? ""
+
+    let seen = std.Set.new<str>()
+    let tick = 0u32
+    let final_status = ""
+    let final_cell = ""
+    let final_rebases = 0u64
+    while tick < 6000u32 {
+        assert svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":${tick},\"ticks\":300,\"requestKey\":\"go${tick}\"}") is .Ok(_)
+        tick += 300u32
+        let .Ok(play_j) = svc.call("play.inspect", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}") else { assert false; return }
+        let .Ok(play_v) = engine.parse_json_obj(play_j) else { assert false; return }
+        let .Some(lvl_v) = play_v.get_view("level") else { assert false; return }
+        std.test.assert_eq("play.level.id", engine.j_opt_str(lvl_v, "id") ?? "", "start")
+        let .Some(stream_v) = lvl_v.get_view("stream") else { assert false; return }
+        assert stream_v.get_view("parked") is .Some(.List { .. })
+        let .Some(s_v) = play_v.get_view("state") else { assert false; return }
+        let cell = engine.j_opt_str(s_v, "cell") ?? ""
+        let _ = seen.insert(cell.clone())
+        final_status = engine.j_opt_str(s_v, "status") ?? ""
+        final_cell = cell
+        final_rebases = match engine.j_opt_u64(s_v, "rebases", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        if final_status == "arrived" { break }
+    }
+    std.test.assert_eq("final status", final_status, "arrived")
+    std.test.assert_eq("final cell", final_cell, "c24_0_9")
+    assert seen.len() >= 12u64
+    assert final_rebases >= 10u64
+}
+
+test "w12_wire_6_host_network_listener_live_quic_webtransport_datagram_and_voip_relay" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, pe.ffi.net_tls.NetTlsRaw } {
+        let args = "{\"network\":\"room-quic\",\"transport\":\"ws\",\"lobby\":true,\"datagram\":true,\"ttlSeconds\":120}"
+        let reply = "{\"ok\":true,\"network\":\"room-quic\",\"listener\":\"lst-quic\",\"details\":{\"network\":\"room-quic\",\"listener\":\"lst-quic\"}}"
+        let .Ok((listener, patched)) = spawn_network_host_listener_quic("network.listen", args, reply, .None) else {
+            assert false; return
+        }
+        assert listener.quic_port > 0u16 && listener.quic_ep is .Some(_)
+        assert patched.contains("quic-wt-rfc9221")
+
+        let .Ok(cli) = pe.ffi.net_tls.QuicEndpoint.open_client(pe.ffi.net_tls.loopback_v4(0u16), "h3", 1200u32, 0u32) else {
+            listener.close_quic(); assert false; return
+        }
+        defer { cli.close() }
+        let .Ok(cid) = cli.connect(pe.ffi.net_tls.loopback_v4(listener.quic_port), "localhost") else {
+            listener.close_quic(); assert false; return
+        }
+
+        // Complete QUIC handshake via live HostNetworkListener.pump_once_quic
+        for _ in 0u32..800u32 {
+            let _ = listener.pump_once_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.stats().handshakes_completed >= 1u32 { break }
+        }
+        assert cli.stats().handshakes_completed >= 1u32
+
+        // 1. Live RFC 9221 WebTransport datagram `hello` -> verifies real server reply
+        let hello_b: [u8] = "{\"type\":\"hello\"}"
+        assert cli.send_datagram_wt(cid, 3u64, hello_b) is .Ok(_)
+        let got_hello = false
+        for _ in 0u32..800u32 {
+            let _ = listener.pump_once_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                let txt = std.text.from_utf8_lossy(rx.data.view_of())
+                if txt.contains("\"hello\"") && txt.contains("quic-wt") && txt.contains("room-quic") {
+                    assert rx.quarter_stream_id == 3u64
+                    got_hello = true
+                    break
+                }
+            }
+        }
+        assert got_hello
+
+        // 2. Live 48 kHz Opus VOIP binary datagram echoed/relayed over WebTransport!
+        let .Ok(enc) = pe.ffi.net_tls.OpusEncoder.default_voip() else {
+            listener.close_quic(); assert false; return
+        }
+        defer { enc.destroy() }
+        let tone: [f32; 960] = [0.0f32; 960]
+        for i in 0u64..960u64 {
+            tone[i] = 0.45f32 * std.f32.sin(6.2831853f32 * 440.0f32 * i.to_f32() / 48000.0f32)
+        }
+        let .Ok(opus_bytes) = enc.encode_f32(tone) else {
+            listener.close_quic(); assert false; return
+        }
+        let vpkt = pe_network.VoipPacket {
+            header: pe_network.VoipPacketHeader {
+                seat_id: 2u16
+                seq: 1u16
+                timestamp_48k: 0u32
+                flags: pe_network.VOIP_FLAG_FEC
+                channels: 1u8
+                payload_len: opus_bytes.len().to_u16()
+                _pad: 0u32
+            }
+            payload: move opus_bytes
+        }
+        let .Ok(vwire) = try pe_network.encode_voip_packet(vpkt) else {
+            listener.close_quic(); assert false; return
+        }
+        assert cli.send_datagram_wt(cid, 9u64, vwire.view_of()) is .Ok(_)
+        let got_voip = false
+        for _ in 0u32..800u32 {
+            let _ = listener.pump_once_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                if rx.data.len() == vwire.len() && rx.quarter_stream_id == 9u64 {
+                    if (try pe_network.decode_voip_packet(rx.data.view_of())) is .Ok(dec_pkt) {
+                        if dec_pkt.header.seat_id == 2u16 && dec_pkt.header.seq == 1u16 {
+                            got_voip = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        assert got_voip
+        listener.close_quic()
+    }
+}
+
+test "w12c_7_network_listener_host_live_quic_spawn_pump_and_close" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, pe.ffi.net_tls.NetTlsRaw } {
+        let host = NetworkListenerHost.new()
+        let svc = engine.EngineService.local("quic-host", engine.Project.blank("quic-host", "QuicHost"))
+        let args = "{\"network\":\"room-host-quic\",\"transport\":\"ws\",\"standby\":true,\"datagram\":true,\"ttlSeconds\":120}"
+        let reply = "{\"ok\":true,\"network\":\"room-host-quic\",\"listener\":\"lst-hq\",\"standby\":true,\"details\":{\"network\":\"room-host-quic\",\"listener\":\"lst-hq\",\"standby\":true}}"
+        let patched = match host.after_network_command_quic("network.standby", args, reply, .None, svc) {
+            .Ok(p) => p
+            .Err(_) => { host.close_all_quic(); assert false; return }
+        }
+        assert host.len() == 1u64
+        let qport = host.listeners[0u64].quic_port
+        let dg_port = host.listeners[0u64].datagram_port
+        assert qport > 0u16 && dg_port > 0u16
+        assert patched.contains("quic-wt-rfc9221")
+
+        let .Ok(cli) = pe.ffi.net_tls.QuicEndpoint.open_client(pe.ffi.net_tls.loopback_v4(0u16), "h3", 1200u32, 0u32) else {
+            host.close_all_quic(); assert false; return
+        }
+        defer { cli.close() }
+        let .Ok(cid) = cli.connect(pe.ffi.net_tls.loopback_v4(qport), "localhost") else {
+            host.close_all_quic(); assert false; return
+        }
+        for _ in 0u32..800u32 {
+            let _ = host.pump_all_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.stats().handshakes_completed >= 1u32 { break }
+        }
+        assert cli.stats().handshakes_completed >= 1u32
+
+        let ping_b: [u8] = "{\"type\":\"ping\",\"t\":42}"
+        assert cli.send_datagram_wt(cid, 5u64, ping_b) is .Ok(_)
+        let got_pong = false
+        for _ in 0u32..800u32 {
+            let _ = host.pump_all_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                let txt = std.text.from_utf8_lossy(rx.data.view_of())
+                if txt.contains("\"pong\"") && txt.contains("quic-wt") && txt.contains("room-host-quic") {
+                    got_pong = true
+                    break
+                }
+            }
+        }
+        assert got_pong
+        host.close_all_quic()
+    }
+}
+
+test "w12d3_quic_host_listener_input_room_advance_state_and_rollback_reconcile" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, pe.ffi.net_tls.NetTlsRaw } {
+        let args = "{\"network\":\"room-w12d3\",\"transport\":\"ws\",\"lobby\":true,\"datagram\":true,\"ttlSeconds\":120}"
+        let reply = "{\"ok\":true,\"network\":\"room-w12d3\",\"listener\":\"lst-w12d3\",\"details\":{\"network\":\"room-w12d3\",\"listener\":\"lst-w12d3\"}}"
+        let doc = "{\"seed\":1,\"mode\":\"projected\",\"seats\":[{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"p0\"]}]}"
+        let .Ok((listener, patched)) = spawn_network_host_listener_quic("network.listen", args, reply, .Some(doc)) else {
+            assert false; return
+        }
+        assert listener.quic_port > 0u16 && patched.contains("quic-wt-rfc9221")
+        assert listener.rt.room.tick() == 0u32
+        let x0 = listener.rt.room.server.world.entities[0u64].translation[0u64]
+
+        let .Ok(cli) = pe.ffi.net_tls.QuicEndpoint.open_client(pe.ffi.net_tls.loopback_v4(0u16), "h3", 1200u32, 0u32) else {
+            listener.close_quic(); assert false; return
+        }
+        defer { cli.close() }
+        let .Ok(cid) = cli.connect(pe.ffi.net_tls.loopback_v4(listener.quic_port), "localhost") else {
+            listener.close_quic(); assert false; return
+        }
+        for _ in 0u32..800u32 {
+            let _ = listener.pump_once_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.stats().handshakes_completed >= 1u32 { break }
+        }
+        assert cli.stats().handshakes_completed >= 1u32
+
+        // 1. Desktop `"type":"hello"` with seat 0 -> binds seat 0 peer on the host room.
+        let hello_b: [u8] = "{\"type\":\"hello\",\"seat\":0,\"entity\":\"p0\"}"
+        assert cli.send_datagram(cid, hello_b) is .Ok(_)
+        let got_hello = false
+        for _ in 0u32..600u32 {
+            let _ = listener.pump_once_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                if std.text.from_utf8_lossy(rx.data.view_of()).contains("\"type\":\"hello\"") {
+                    got_hello = true
+                    break
+                }
+            }
+        }
+        assert got_hello && listener.rt.room.peers.len() == 1u64
+
+        // 2. Desktop `"type":"input"` (seq 1, tick 1, moveX=1.0) -> Host submits into Room, advances tick 1, returns `"type":"state"`!
+        let in1_b: [u8] = "{\"type\":\"input\",\"seq\":1,\"tick\":1,\"seat\":0,\"input\":{\"moveX\":1.0}}"
+        assert cli.send_datagram(cid, in1_b) is .Ok(_)
+        let state1 = ""
+        for _ in 0u32..600u32 {
+            let _ = listener.pump_once_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                let txt = std.text.from_utf8_lossy(rx.data.view_of())
+                if txt.contains("\"type\":\"state\"") {
+                    state1 = move txt
+                    break
+                }
+            }
+        }
+        assert !state1.is_empty()
+        assert state1.contains("\"tick\":1") && state1.contains("\"ack\":1") && state1.contains("\"entities\":[") && state1.contains("\"p0\"")
+        assert listener.rt.room.tick() == 1u32
+        let x1 = listener.rt.room.server.world.entities[0u64].translation[0u64]
+        assert x1 > x0
+
+        // 3. Binary `0xC1` ChannelFrame wrapping `"type":"input"` (seq 2, tick 2) -> unwrapped, stepped, replied!
+        let in2_txt: [u8] = "{\"type\":\"input\",\"seq\":2,\"tick\":2,\"seat\":0,\"input\":{\"moveX\":1.0}}"
+        let in2_vec = Vec.with_capacity<u8>(in2_txt.len())
+        in2_vec.push_bytes(in2_txt)
+        let c1_wire = pe_network.encode_channel_frame(pe_network.ChannelFrame {
+            channel_id: 1u8, kind: .UnreliableSequenced, seq: 2u32, ack: 1u32, ack_bits: 1u32, payload: move in2_vec
+        })
+        assert cli.send_datagram(cid, c1_wire.view_of()) is .Ok(_)
+        let state2 = ""
+        for _ in 0u32..600u32 {
+            let _ = listener.pump_once_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                let txt = std.text.from_utf8_lossy(rx.data.view_of())
+                if txt.contains("\"type\":\"state\"") && txt.contains("\"tick\":2") {
+                    state2 = move txt
+                    break
+                }
+            }
+        }
+        assert !state2.is_empty()
+        assert state2.contains("\"ack\":2") && state2.contains("\"poses\":{")
+        assert listener.rt.room.tick() == 2u32
+        let x2 = listener.rt.room.server.world.entities[0u64].translation[0u64]
+        assert x2 > x1
+
+        // 4. Verify authoritative `"type":"state"` snapshot reconciles cleanly against `pe_network.WorldRollbackPredictor`!
+        let .Ok(st_val) = engine.parse_json_obj(state2) else { listener.close_quic(); assert false; return }
+        let ack_t = match engine.j_opt_u64(st_val, "tick", 0u64) { .Ok(n) => n.to_u32(), .Err(_) => 0u32 }
+        let ack_s = match engine.j_opt_u64(st_val, "ack", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        let dig = engine.j_opt_str(st_val, "digest") ?? ""
+        assert ack_t == 2u32 && ack_s == 2u64 && !dig.is_empty()
+        let poses = pe_codec.SortedMap.new<pe_network.ActorPose>()
+        let _ = poses.insert("p0", pe_network.ActorPose { at: [x2, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
+
+        let rb_texts = world.ProjectTexts.new(r##"{"schema":1,"id":"w12d3_rb","name":"W12D3 Rollback","scene":"main","seed":1,"tickLimit":60,"rules":"game","environment":{},"terrain":{"form":"flat"},"play":{"state":{}}}"##)
+        let _ = rb_texts.scenes.insert("main", r##"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}},{"id":"p0","name":"P0","components":{"Transform":{"translation":[0,0,0]}}}]}"##)
+        let _ = rb_texts.scripts.insert("game", "")
+        let proj = world.read_project_playable(rb_texts).project
+        let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), PeWorldPluginSet.new(), 1u32) else {
+            listener.close_quic(); assert false; return
+        }
+        let pred = pe_network.WorldRollbackPredictor.new<PeWorldPluginSet>(pe_network.WorldRollbackConfig.default())
+        pred.seed_initial(run)
+        assert pred.predict_tick(mut run, 1u64, [world.Command.input("c1", 1u32, 0u32, "{\"moveX\":1.0}")]) is .Ok(1u32)
+        assert pred.predict_tick(mut run, 2u64, [world.Command.input("c2", 2u32, 0u32, "{\"moveX\":1.0}")]) is .Ok(2u32)
+        let auth = pe_network.ServerAuthorityFrame.from_digest_and_poses<PeWorldPluginSet>(
+            ack_t, ack_s, dig, move poses, Vec.new<world.Command>(),
+        )
+        let .Ok(rec) = pred.reconcile(mut run, move auth) else { listener.close_quic(); assert false; return }
+        assert rec.ack_tick == 2u32 && rec.ack_seq == 2u64
+
+        listener.close_quic()
+    }
+}

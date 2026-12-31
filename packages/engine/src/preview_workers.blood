@@ -1,0 +1,553 @@
+/// Preview workers that stay open, over a socket or over pipes.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Warm Persistent Unix-Socket Preview Worker Pool (`preview.rs::send` & `follow` 1:1)
+// ---------------------------------------------------------------------------
+
+/// Linearly owned warm worker process entry (`player --preview-worker <channel_dir>`).
+priv struct PreviewWorkerSlot {
+    session_id: str
+    channel_id: str
+    channel_dir: str
+    player_fingerprint: str
+    child: std.sys.IoChild
+    stderr_tail: LogTail
+}
+
+/// Manages one private warm headless preview worker per session over `<channel_dir>/gpu`
+/// Unix-domain sockets, with binary rebuild detection, progress heartbeats, stall/silence
+/// timeouts, crash detection + automatic restart, and clean shutdown (`preview.rs::send` 1:1).
+pub struct PreviewWorkerPool {
+    pub base_dir: str
+    priv seq: u64
+    priv slots: Vec<PreviewWorkerSlot>
+}
+
+pub fn PreviewWorkerPool.new(base_dir: str) -> PreviewWorkerPool {
+    PreviewWorkerPool {
+        base_dir: base_dir.clone()
+        seq: 0u64
+        slots: Vec.new_linear<PreviewWorkerSlot>()
+    }
+}
+
+pub fn PreviewWorkerPool.active_count(pool: PreviewWorkerPool) -> u64 {
+    pool.slots.len()
+}
+
+pub fn PreviewWorkerPool.worker_pid_for(pool: PreviewWorkerPool, session_id: str) -> Option<u32> {
+    for i in 0u64..pool.slots.len() {
+        if pool.slots[i].session_id == session_id {
+            return .Some(pool.slots[i].child.pid())
+        }
+    }
+    .None
+}
+
+priv fn stopped_pipe_note(mut slot: WarmPipeSlot) -> str needs { std.sys.Env } {
+    quote_child(mut slot.child,mut slot.stderr_tail,worker_hidden())
+}
+
+priv fn stopped_socket_note(mut slot: PreviewWorkerSlot) -> str needs { std.sys.Env } {
+    quote_child(mut slot.child,mut slot.stderr_tail,worker_hidden())
+}
+
+priv fn send_worker_close_message(channel_dir: str, channel_id: str) needs { std.sys.Unix, std.sys.Net } {
+    if (try std.sys.Unix.connect("${channel_dir}/gpu")) is .Ok(fd) {
+        let msg = "{\"close\":true,\"detach\":true,\"channel\":\"${channel_id}\"}\n"
+        let _ = try std.sys.Net.send(fd, msg)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn dismiss_worker_slot(move slot: PreviewWorkerSlot) needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    let PreviewWorkerSlot { session_id: _, channel_id, channel_dir, player_fingerprint: _, child, stderr_tail: _ } = move slot
+    send_worker_close_message(channel_dir, channel_id)
+    child.abort()
+    let _ = try std.sys.Fs.remove("${channel_dir}/gpu")
+    let _ = try std.sys.Fs.remove_tree(channel_dir)
+}
+
+priv fn PreviewWorkerPool.find_slot(pool: PreviewWorkerPool, session_id: str) -> Option<u64> {
+    for i in 0u64..pool.slots.len() {
+        if pool.slots[i].session_id == session_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Closes and cleans up the warm worker for `session_id` (if running).
+pub fn PreviewWorkerPool.close_session(mut pool: PreviewWorkerPool, session_id: str) -> bool
+needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    let .Some(idx) = pool.find_slot(session_id) else { return false }
+    let slot = pool.slots.swap_remove(idx) catch { _ => return false }
+    dismiss_worker_slot(move slot)
+    true
+}
+
+/// Consumes the pool, cleanly shutting down every live warm worker and removing its socket dirs.
+pub fn PreviewWorkerPool.close_all(move pool: PreviewWorkerPool)
+needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    let PreviewWorkerPool { base_dir: _, seq: _, slots } = move pool
+    for slot in move slots {
+        dismiss_worker_slot(move slot)
+    }
+}
+
+/// The answer in `line`. The flag says whether the worker can't be used any more.
+priv fn worker_answer(line: str, watch: WorkerWatch) -> (Result<(str, Vec<str>), EngineFault>, bool) {
+    let msg = parse_json_obj(line) catch {
+        _ => return (.Err(EngineFault.new("preview_worker_failed", "Preview host interrupted. Retry the same request.")), true)
+    }
+    if j_opt_str(msg, "error") is .Some(why) {
+        return (.Err(EngineFault.new("preview_failed", "${PREVIEW_FAILED_PREFIX}${why}")), false)
+    }
+    (.Ok((line.clone(), watch.reported())), false)
+}
+
+/// Waits for the answer of a warm worker on its socket. Returns the answer with the places that the
+/// worker has reported, and whether the worker is lost. One that is ended for its silence is.
+priv fn follow_worker_socket(
+    fd: std.os.Fd,
+    patience: PreviewWorkerPatience,
+) -> (Result<(str, Vec<str>), EngineFault>, bool) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let watch = WorkerWatch.start(patience, std.perf.now_ns())
+    loop {
+        let now = std.perf.now_ns()
+        chunk.clear()
+        match try std.sys.Net.recv_upto(fd, mut chunk, 65536u64) {
+            .Ok(n) => {
+                if n == 0u64 { return (.Err(watch.gone()), true) }
+                if watch.hear(chunk.view_of(), std.perf.now_ns()) is .Some(fault) { return (.Err(move fault), true) }
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => std.sys.Clock.sleep(std.time.millis(5i64))
+            .Err(_) => return (.Err(watch.gone()), true)
+        }
+        if watch.next_line(std.perf.now_ns()) is .Some(line) { return worker_answer(line, watch) }
+        if watch.overdue(now) is .Some(fault) { return (.Err(move fault), true) }
+    }
+}
+
+priv fn PreviewWorkerPool.try_connect_existing(
+    mut pool: PreviewWorkerPool,
+    session_id: str,
+    fp: str,
+) -> Result<Option<(i32, str)>, EngineFault>
+needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    let .Some(idx) = pool.find_slot(session_id) else { return .Ok(.None) }
+    let same_bin = pool.slots[idx].player_fingerprint == fp
+    let exited = match try pool.slots[idx].child.try_wait() {
+        .Ok(.Some(_)) => true
+        .Ok(.None) => false
+        .Err(_) => true
+    }
+    if !same_bin || exited {
+        let dead = pool.slots.swap_remove(idx) catch { _ => return .Err(EngineFault.new("preview_worker_failed", "worker table error")) }
+        dismiss_worker_slot(move dead)
+        return .Ok(.None)
+    }
+    let sock_path = "${pool.slots[idx].channel_dir}/gpu"
+    match try std.sys.Unix.connect(sock_path) {
+        .Ok(fd) => .Ok(.Some((std.os.into_raw(move fd), pool.slots[idx].channel_id.clone())))
+        .Err(_) => {
+            let dead = pool.slots.swap_remove(idx) catch { _ => return .Err(EngineFault.new("preview_worker_failed", "worker table error")) }
+            dismiss_worker_slot(move dead)
+            .Ok(.None)
+        }
+    }
+}
+
+priv fn PreviewWorkerPool.spawn_and_connect(
+    mut pool: PreviewWorkerPool,
+    session_id: str,
+    player_bin: str,
+    extra_args: [str],
+    fp: str,
+    patience: PreviewWorkerPatience,
+) -> Result<(i32, str), EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    pool.seq += 1u64
+    let cid = "pw_${std.sys.Process.pid()}_${pool.seq}"
+    let cdir = "${pool.base_dir}/${cid}"
+    if (try std.sys.Fs.make_dir_all(pool.base_dir)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating preview worker base dir '${pool.base_dir}'"))
+    }
+    let _ = try std.sys.Fs.remove_tree(cdir)
+    if (try std.sys.Fs.create_dir_mode(cdir, 448u32)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating private worker dir '${cdir}'"))
+    }
+
+    let cmd = std.sys.command(player_bin)
+    for ai in 0u64..extra_args.len() {
+        std.sys.arg(mut cmd, extra_args[ai])
+    }
+    std.sys.arg(mut cmd, "--preview-worker")
+    std.sys.arg(mut cmd, cdir)
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove_tree(cdir)
+            return .Err(EngineFault.new("preview_worker_spawn", "Could not launch native preview worker. Check ${player_bin}"))
+        }
+    }
+
+    let sock_path = "${cdir}/gpu"
+    let started_ns = std.perf.now_ns()
+    let err_tail = LogTail.new()
+    loop {
+        if (try std.sys.Unix.connect(sock_path)) is .Ok(live_fd) {
+            pool.slots.push(PreviewWorkerSlot {
+                session_id: session_id.clone()
+                channel_id: cid.clone()
+                channel_dir: cdir
+                player_fingerprint: fp.clone()
+                child: move child
+                stderr_tail: move err_tail
+            })
+            return .Ok((std.os.into_raw(move live_fd), cid))
+        }
+        let err_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let eg = child.read_stderr_within(mut err_buf, 0u64) catch { _ => 0u64 }
+        if eg > 0u64 { err_tail.feed(err_buf.view_of()) }
+
+        let exited = child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+        if exited is .Some(_) {
+            let note = quote_child(mut child,mut err_tail,worker_hidden())
+            child.abort()
+            let _ = try std.sys.Fs.remove_tree(cdir)
+            let msg = explain_preview_error("${PREVIEW_UNBORN_MSG}. Check ${player_bin} --preview-worker.${note}", .Native)
+            return .Err(EngineFault.new("preview_worker_unborn", msg))
+        }
+        if std.perf.now_ns() - started_ns >= patience.startup_ns {
+            child.abort()
+            let _ = try std.sys.Fs.remove_tree(cdir)
+            let msg = explain_preview_error("${PREVIEW_LATE_MSG}.${quote_worker(std.text.from_utf8_lossy(err_tail.view()),.None,worker_hidden())}", .Native)
+            return .Err(EngineFault.new("preview_worker_timeout", msg))
+        }
+        std.sys.Clock.sleep(std.time.millis(25i64))
+    }
+}
+
+/// Sends one JSON capture request to `session_id`'s warm `--preview-worker` subprocess (spawning
+/// or restarting it if absent, crashed, or rebuilt), returning `(reply_json, progress_labels)`.
+/// `extra_args` allows passing custom wrapper args before `--preview-worker <dir>` (empty for `psychoengine-player`).
+pub fn PreviewWorkerPool.send_request(
+    mut pool: PreviewWorkerPool,
+    session_id: str,
+    player_bin: str,
+    extra_args: [str],
+    work_json: str,
+    patience: PreviewWorkerPatience,
+) -> Result<(str, Vec<str>), EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if !is_regular_file(player_bin) {
+        return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+    }
+    let fp = match player_program_fingerprint(player_bin) { .Some(f) => f, .None => player_bin.clone() }
+
+    // 1. Reuse already-warm worker if binary fingerprint matches & socket connects, else spawn fresh
+    let (raw_fd, channel_id) = match pool.try_connect_existing(session_id, fp)? {
+        .Some(pair) => pair
+        .None => pool.spawn_and_connect(session_id, player_bin, extra_args, fp, patience)?
+    }
+    let fd = std.os.from_raw(raw_fd)
+
+    // 2. Inject channel id into work payload, write request line, and follow heartbeats to reply
+    let line_to_send = inject_channel_into_work_json(work_json, channel_id)
+    let _ = try std.sys.Net.send(fd, "${line_to_send}\n")
+    let (res, lost) = follow_worker_socket(fd, patience)
+    std.sys.Net.close_quiet(move fd)
+
+    // 3. On worker crash/timeout/loss, capture last stderr words and evict dead slot so next call restarts fresh
+    if lost {
+        let stderr_note = ""
+        if pool.find_slot(session_id) is .Some(idx) {
+            stderr_note = stopped_socket_note(mut pool.slots[idx])
+            let dead = pool.slots.swap_remove(idx) catch { _ => return res }
+            dismiss_worker_slot(move dead)
+        }
+        return match res {
+            .Ok(v) => .Ok(move v)
+            .Err(f) => .Err(EngineFault.new(f.code, explain_preview_error("${f.message}${stderr_note}", .Native)))
+        }
+    }
+    match res {
+        .Ok(v) => .Ok(move v)
+        .Err(f) => .Err(EngineFault.new(f.code, explain_preview_error(f.message, .Native)))
+    }
+}
+
+priv fn inject_channel_into_work_json(work_json: str, channel_id: str) -> str {
+    let trimmed = work_json.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") || trimmed.contains("\"channel\"") {
+        return trimmed.clone()
+    }
+    let tb: [u8] = trimmed
+    let inner = std.text.from_utf8_lossy(tb[1u64..(tb.len() - 1u64)]).trim()
+    let jb = JsonOut.with_capacity(trimmed.len() + channel_id.len() + 24u64)
+    jb.push_raw("{\"channel\":")
+    jb.push_str(channel_id)
+    if inner.len() > 0u64 {
+        jb.push_byte(44u8)
+        jb.push_raw(inner)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Warm Persistent Pipe Preview Worker Pool (Zero `.Net` Capability Required!)
+// ---------------------------------------------------------------------------
+
+/// Linearly owned warm persistent worker using `stdin`/`stdout` JSON-line IPC + `<channel_dir>/preview_request.json`.
+/// Runs directly inside `packages/engine` using only `std.sys.{Fs, Process, Clock}` (no `.Net` required).
+priv struct WarmPipeSlot {
+    session_id: str
+    channel_id: str
+    channel_dir: str
+    player_fingerprint: str
+    child: std.sys.IoChild
+    watch: WorkerWatch
+    stderr_tail: LogTail
+}
+
+/// Manages one private warm persistent preview worker subprocess per session over `stdin`/`stdout`
+/// JSON-lines + `<channel_dir>/preview_request.json` (with binary fingerprint rebuild detection,
+/// progress heartbeats, silence/stall timeouts, crash detection + automatic restart, and clean close).
+pub struct WarmPreviewPipePool {
+    pub base_dir: str
+    priv seq: u64
+    priv slots: Vec<WarmPipeSlot>
+}
+
+pub fn WarmPreviewPipePool.new(base_dir: str) -> WarmPreviewPipePool {
+    WarmPreviewPipePool {
+        base_dir: base_dir.clone()
+        seq: 0u64
+        slots: Vec.new_linear<WarmPipeSlot>()
+    }
+}
+
+pub fn WarmPreviewPipePool.active_count(pool: WarmPreviewPipePool) -> u64 {
+    pool.slots.len()
+}
+
+pub fn WarmPreviewPipePool.worker_pid_for(pool: WarmPreviewPipePool, session_id: str) -> Option<u32> {
+    for i in 0u64..pool.slots.len() {
+        if pool.slots[i].session_id == session_id {
+            return .Some(pool.slots[i].child.pid())
+        }
+    }
+    .None
+}
+
+priv fn WarmPreviewPipePool.find_slot(pool: WarmPreviewPipePool, session_id: str) -> Option<u64> {
+    for i in 0u64..pool.slots.len() {
+        if pool.slots[i].session_id == session_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn drain_pipe_stderr(mut slot: WarmPipeSlot, wait_ns: u64) {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0u64..8u64 {
+        buf.clear()
+        let got = slot.child.read_stderr_within(mut buf, wait_ns) catch { _ => 0u64 }
+        if got == 0u64 { break }
+        slot.stderr_tail.feed(buf.view_of())
+    }
+}
+
+priv fn dismiss_pipe_slot(move slot: WarmPipeSlot) needs { std.sys.Fs, std.sys.Process } {
+    let WarmPipeSlot { session_id: _, channel_id, channel_dir, player_fingerprint: _, child, watch: _, stderr_tail: _ } = move slot
+    let close_msg = "{\"close\":true,\"detach\":true,\"channel\":\"${channel_id}\"}\n"
+    let _ = try child.write_all(std.bytes.of_str(close_msg).view_of())
+    child.close_stdin()
+    child.abort()
+    let _ = try std.sys.Fs.remove_tree(channel_dir)
+}
+
+/// Closes and cleans up the warm pipe worker for `session_id` (if running).
+pub fn WarmPreviewPipePool.close_session(mut pool: WarmPreviewPipePool, session_id: str) -> bool
+needs { std.sys.Fs, std.sys.Process } {
+    let .Some(idx) = pool.find_slot(session_id) else { return false }
+    let slot = pool.slots.swap_remove(idx) catch { _ => return false }
+    dismiss_pipe_slot(move slot)
+    true
+}
+
+/// Consumes the pool, cleanly shutting down every live warm pipe worker and removing its dirs.
+pub fn WarmPreviewPipePool.close_all(move pool: WarmPreviewPipePool) needs { std.sys.Fs, std.sys.Process } {
+    let WarmPreviewPipePool { base_dir: _, seq: _, slots } = move pool
+    for slot in move slots {
+        dismiss_pipe_slot(move slot)
+    }
+}
+
+/// The same over the pipes of a worker.
+priv fn follow_pipe_slot(
+    mut slot: WarmPipeSlot,
+    patience: PreviewWorkerPatience,
+) -> (Result<(str, Vec<str>), EngineFault>, bool) {
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    slot.watch.begin(patience, std.perf.now_ns())
+    if slot.watch.next_line(std.perf.now_ns()) is .Some(line) { return worker_answer(line, slot.watch) }
+    loop {
+        let now = std.perf.now_ns()
+        drain_pipe_stderr(mut slot, 0u64)
+        chunk.clear()
+        match try slot.child.read_stdout_within(mut chunk, 25_000_000u64) {
+            .Ok(n) => {
+                if n == 0u64 { return (.Err(slot.watch.gone()), true) }
+                if slot.watch.hear(chunk.view_of(), std.perf.now_ns()) is .Some(fault) { return (.Err(move fault), true) }
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) | .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                let exited = slot.child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+                if exited is .Some(_) { return (.Err(slot.watch.gone()), true) }
+            }
+            .Err(_) => return (.Err(slot.watch.gone()), true)
+        }
+        if slot.watch.next_line(std.perf.now_ns()) is .Some(line) { return worker_answer(line, slot.watch) }
+        if slot.watch.overdue(now) is .Some(fault) { return (.Err(move fault), true) }
+    }
+}
+
+/// Sends one JSON capture request to `session_id`'s warm pipe preview worker (writing
+/// `<channel_dir>/preview_request.json` and streaming JSON lines over `stdin`/`stdout`), spawning
+/// or restarting the worker cleanly whenever absent, rebuilt, crashed, or stalled.
+pub fn WarmPreviewPipePool.send_request(
+    mut pool: WarmPreviewPipePool,
+    session_id: str,
+    player_bin: str,
+    extra_args: [str],
+    work_json: str,
+    patience: PreviewWorkerPatience,
+) -> Result<(str, Vec<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !is_regular_file(player_bin) {
+        return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+    }
+    let fp = match player_program_fingerprint(player_bin) { .Some(f) => f, .None => player_bin.clone() }
+
+    // 1. Validate or evict existing warm worker
+    if pool.find_slot(session_id) is .Some(idx) {
+        let same_bin = pool.slots[idx].player_fingerprint == fp
+        let exited = match try pool.slots[idx].child.try_wait() {
+            .Ok(.Some(_)) => true
+            .Ok(.None) => false
+            .Err(_) => true
+        }
+        if !same_bin || exited {
+            let dead = pool.slots.swap_remove(idx) catch { _ => return .Err(EngineFault.new("preview_worker_failed", "worker table error")) }
+            dismiss_pipe_slot(move dead)
+        }
+    }
+
+    // 2. Spawn fresh warm worker and wait for `{"ready":true}` line
+    if pool.find_slot(session_id) is .None {
+        pool.seq += 1u64
+        let cid = "pw_${std.sys.Process.pid()}_${pool.seq}"
+        let cdir = "${pool.base_dir}/${cid}"
+        if (try std.sys.Fs.make_dir_all(pool.base_dir)).is_err() {
+            return .Err(EngineFault.new("io_error", "failed creating preview worker base dir '${pool.base_dir}'"))
+        }
+        let _ = try std.sys.Fs.remove_tree(cdir)
+        if (try std.sys.Fs.create_dir_mode(cdir, 448u32)).is_err() {
+            return .Err(EngineFault.new("io_error", "failed creating private worker dir '${cdir}'"))
+        }
+        let cmd = std.sys.command(player_bin)
+        for ai in 0u64..extra_args.len() {
+            std.sys.arg(mut cmd, extra_args[ai])
+        }
+        std.sys.arg(mut cmd, "--preview-worker")
+        std.sys.arg(mut cmd, cdir)
+        let spawn_opts = std.sys.SpawnOptions {
+            stdin: .Pipe
+            stdout: .Capture
+            stderr: .Capture
+            own_group: true
+            reset_sigpipe: true
+        }
+        let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+            _ => {
+                let _ = try std.sys.Fs.remove_tree(cdir)
+                return .Err(EngineFault.new("preview_worker_spawn", "Could not launch native preview worker. Check ${player_bin}"))
+            }
+        }
+
+        let slot = WarmPipeSlot {
+            session_id: session_id.clone()
+            channel_id: cid
+            channel_dir: cdir.clone()
+            player_fingerprint: fp.clone()
+            child: move child
+            watch: WorkerWatch.start(patience, std.perf.now_ns())
+            stderr_tail: LogTail.new()
+        }
+        let start_pat = PreviewWorkerPatience {
+            startup_ns: patience.startup_ns
+            silence_ns: patience.startup_ns
+            stall_ns: patience.startup_ns
+            max_line_bytes: patience.max_line_bytes
+        }
+        let (ready_res, _) = follow_pipe_slot(mut slot, start_pat)
+        match ready_res {
+            .Ok((line, _)) => {
+                if other_player(player_bin, said_player_sources(line)) is .Some(fault) {
+                    dismiss_pipe_slot(move slot)
+                    return .Err(fault)
+                }
+                pool.slots.push(move slot)
+            }
+            .Err(rf) => {
+                let note = stopped_pipe_note(mut slot)
+                dismiss_pipe_slot(move slot)
+                if rf.code == "preview_worker_timeout" || rf.code == "preview_worker_stalled" {
+                    return .Err(EngineFault.new("preview_worker_timeout", explain_preview_error("${PREVIEW_LATE_MSG}.${note}", .Native)))
+                }
+                return .Err(EngineFault.new("preview_worker_unborn", explain_preview_error("${PREVIEW_UNBORN_MSG}. Check ${player_bin} --preview-worker.${note}", .Native)))
+            }
+        }
+    }
+
+    // 3. Write `<channel_dir>/preview_request.json` and send request line over warm stdin
+    let .Some(idx) = pool.find_slot(session_id) else {
+        return .Err(EngineFault.new("preview_worker_failed", "missing active preview worker slot"))
+    }
+    let cid = pool.slots[idx].channel_id.clone()
+    let req_path = "${pool.slots[idx].channel_dir}/preview_request.json"
+    let line_to_send = inject_channel_into_work_json(work_json, cid)
+    if (try std.sys.Fs.write(req_path, std.bytes.of_str(line_to_send))).is_err() {
+        return .Err(EngineFault.new("io_error", "failed writing '${req_path}'"))
+    }
+    let write_res = try pool.slots[idx].child.write_all(std.bytes.of_str("${line_to_send}\n").view_of())
+    if write_res.is_err() {
+        let note = stopped_pipe_note(mut pool.slots[idx])
+        let dead = pool.slots.swap_remove(idx) catch { _ => return .Err(EngineFault.new("preview_worker_stopped", "${PREVIEW_GONE_PREFIX}write). Retry the same request.${note}")) }
+        dismiss_pipe_slot(move dead)
+        return .Err(EngineFault.new("preview_worker_stopped", "${PREVIEW_GONE_PREFIX}write). Retry the same request.${note}"))
+    }
+
+    // 4. Follow progress heartbeats to final reply; evict & capture stderr on loss/crash/stall
+    let (res, lost) = follow_pipe_slot(mut pool.slots[idx], patience)
+    if lost {
+        let note = stopped_pipe_note(mut pool.slots[idx])
+        let dead = pool.slots.swap_remove(idx) catch { _ => return res }
+        dismiss_pipe_slot(move dead)
+        return match res {
+            .Ok(v) => .Ok(move v)
+            .Err(f) => .Err(EngineFault.new(f.code, explain_preview_error("${f.message}${note}", .Native)))
+        }
+    }
+    match res {
+        .Ok(v) => .Ok(move v)
+        .Err(f) => .Err(EngineFault.new(f.code, explain_preview_error(f.message, .Native)))
+    }
+}

@@ -1,0 +1,306 @@
+/// Steps a run many ticks, seeks, forks and replays it.
+namespace engine
+
+pub fn step_project_run_n_with_hooks<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    ticks: u32,
+    hooks: Option<WorldPluginHooks>,
+) -> Result<u32, str> {
+    if !run_has_active_scripts_with_hooks(run, hooks) {
+        return run.step_n(ticks)
+    }
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    step_project_run_n_with_session(mut run, ticks, hooks, mut compiled_vec)
+}
+
+/// Steps `ticks` ticks of `run`, automatically compiling & loading the native `pe_script.GameLibrary`
+/// for typed `pe.Frame` projects and keeping the handle open across all `ticks` iterations.
+pub fn step_project_run_compiled_n<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    ticks: u32,
+    hooks: Option<WorldPluginHooks>,
+    place: pe_script.ProgramPlace,
+) -> Result<u32, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    if run.template() is .Some(proj) && project_uses_compiled_pe_frame(proj) {
+        let sess = EngineCompiledSession.open(proj, run.state.seed, hooks, place)?
+        compiled_vec.push(move sess)
+    }
+    let res = step_project_run_n_with_session(mut run, ticks, hooks, mut compiled_vec)
+    if !compiled_vec.is_empty() {
+        compiled_vec[0u64].close()
+    }
+    res
+}
+
+fn step_project_run_n_with_session<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    ticks: u32,
+    hooks: Option<WorldPluginHooks>,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<u32, str> {
+    if !run_has_active_scripts_with_hooks(run, hooks) {
+        return run.step_n(ticks)
+    }
+    let tmp_handle = 0u64
+    let res = step_project_run_n_live(mut run, ticks, hooks, mut tmp_handle, mut compiled_vec)
+    if tmp_handle != 0u64 {
+        if hooks is .Some(h) { h.call_close_session(tmp_handle) }
+    }
+    res
+}
+
+/// Steps `ticks` ticks preserving a persistent live boxed `PluginSet` handle across every tick.
+pub fn step_project_run_n_live<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    ticks: u32,
+    hooks: Option<WorldPluginHooks>,
+    mut plugin_handle: u64,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<u32, str> {
+    if plugin_handle == 0u64 && !run_has_active_scripts_with_hooks(run, hooks) {
+        return run.step_n(ticks)
+    }
+    for _ in 0u32..ticks {
+        if !(run.state.result is .None) { break }
+        step_project_run_one_impl(mut run, hooks, mut plugin_handle, mut compiled_vec)?
+    }
+    .Ok(run.state.tick)
+}
+
+pub fn seek_project_run_with_hooks<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    target_tick: u32,
+    hooks: Option<WorldPluginHooks>,
+) -> Result<str, str> {
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    seek_project_run_with_session(mut run, target_tick, hooks, mut compiled_vec)
+}
+
+fn seek_project_run_with_session<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    target_tick: u32,
+    hooks: Option<WorldPluginHooks>,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<str, str> {
+    let tmp_handle = 0u64
+    let res = seek_project_run_live(mut run, target_tick, hooks, mut tmp_handle, mut compiled_vec)
+    if tmp_handle != 0u64 {
+        if hooks is .Some(h) { h.call_close_session(tmp_handle) }
+    }
+    res
+}
+
+fn seek_project_run_live<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    target_tick: u32,
+    hooks: Option<WorldPluginHooks>,
+    mut plugin_handle: u64,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<str, str> {
+    if plugin_handle == 0u64 && !run_has_active_scripts_with_hooks(run, hooks) {
+        return run.seek(target_tick)
+    }
+    if target_tick > run.horizon { return .Err("seek_past_horizon") }
+    if target_tick == run.state.tick && (run.paused_error is .None) { return .Ok(run.digest()) }
+    run.paused_error = .None
+
+    let has_live_hooks = plugin_handle != 0u64
+    if run.state.tick > target_tick {
+        if has_live_hooks {
+            // Rewind cleanly to tick 0 and replay with a fresh live `PluginSet` session so
+            // non-serialized tables (e.g. `pe_walk.MeshKeeper`) match tick `target_tick` bit-for-bit.
+            if hooks is .Some(h) { h.call_close_session(plugin_handle) }
+            plugin_handle = 0u64
+            run.state = run.initial.clone()
+            run.module.reset_from(run.initial_module)
+            run.events.clear()
+            run.events.push(world.SimEvent.new(0u32, "match.started", ""))
+            run.receipts.clear()
+            run.rewind_program(.None)
+            run.cross_program()?
+            if hooks is .Some(h) && run.template() is .Some(fp) && h.has_active(fp) {
+                if h.call_open_session(fp, run.state.seed, run.state.play) is .Ok((opened, _)) {
+                    plugin_handle = opened
+                }
+            }
+        } else {
+            let best_idx: Option<u64> = .None
+            let i = run.cache.len()
+            while i > 0u64 {
+                i -= 1u64
+                if run.cache[i].tick() <= target_tick {
+                    best_idx = .Some(i)
+                    break
+                }
+            }
+            match best_idx {
+                .Some(ci) => {
+                    run.rewind_program(.Some(run.cache[ci].tick()))
+                    run.restore_cached(ci)?
+                }
+                .None => {
+                    run.state = run.initial.clone()
+                    run.module.reset_from(run.initial_module)
+                    run.events.clear()
+                    run.events.push(world.SimEvent.new(0u32, "match.started", ""))
+                    run.receipts.clear()
+                    run.rewind_program(.None)
+                    run.cross_program()?
+                }
+            }
+        }
+    } else if !has_live_hooks {
+        let best_idx: Option<u64> = .None
+        let i = run.cache.len()
+        while i > 0u64 {
+            i -= 1u64
+            if run.cache[i].tick() <= target_tick {
+                best_idx = .Some(i)
+                break
+            }
+        }
+        if best_idx is .Some(ci) && run.cache[ci].tick() > run.state.tick {
+            run.rewind_program(.Some(run.cache[ci].tick()))
+            run.restore_cached(ci)?
+        }
+    }
+    while run.state.tick < target_tick && (run.state.result is .None) {
+        step_project_run_one_impl(mut run, hooks, mut plugin_handle, mut compiled_vec)?
+    }
+    run.state.play.poses.jumped()
+    .Ok(run.digest())
+}
+
+pub fn fork_project_run_with_hooks<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    tick: u32,
+    hooks: Option<WorldPluginHooks>,
+) -> Result<world.Run<M, world.NoPlugins>, str> {
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    let (child, child_handle) = fork_project_run_live(mut run, tick, hooks, 0u64, mut compiled_vec)?
+    if child_handle != 0u64 {
+        if hooks is .Some(h) { h.call_close_session(child_handle) }
+    }
+    .Ok(move child)
+}
+
+/// Forks `run` at `tick` together with an independent live boxed `PluginSet` session handle,
+/// without mutating or corrupting the parent's live `plugin_handle`.
+fn fork_project_run_live<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    tick: u32,
+    hooks: Option<WorldPluginHooks>,
+    plugin_handle: u64,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<(world.Run<M, world.NoPlugins>, u64), str> {
+    if plugin_handle == 0u64 && !run_has_active_scripts_with_hooks(run, hooks) {
+        let child = run.fork(tick)?
+        return .Ok((move child, 0u64))
+    }
+    if tick > run.horizon { return .Err("seek_past_horizon") }
+    if tick == run.state.tick && (run.paused_error is .None) {
+        let child = run.fork(tick)?
+        let child_handle = match hooks {
+            .Some(h) => h.call_clone_session(plugin_handle)
+            .None => 0u64
+        }
+        return .Ok((move child, child_handle))
+    }
+    let (child, child_handle) = replay_project_run(run, tick, hooks, mut compiled_vec)?
+    child.program_epochs.truncate(child.applied_programs)
+    child.truncate_interventions()
+    child.state.play.poses.jumped()
+    .Ok((move child, child_handle))
+}
+
+/// A run with the same program and inputs, played from its start to `tick`, and its plugin session
+fn replay_project_run<M: world.GameplayModule + std.Storable>(
+    run: world.Run<M, world.NoPlugins>,
+    tick: u32,
+    hooks: Option<WorldPluginHooks>,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<(world.Run<M, world.NoPlugins>, u64), str> {
+    let child = run.fork_empty()?
+    child.rewind_program(.None)
+    child.cross_program()?
+    let tape = run.inputs.clone_tape()
+    tape.cut(tick)
+    child.inputs = move tape
+    let child_handle = 0u64
+    if hooks is .Some(h) && child.template() is .Some(fp) && h.has_active(fp) {
+        match h.call_open_session(fp, child.state.seed, child.state.play) {
+            .Ok((opened, _)) => { child_handle = opened }
+            .Err(why) => return .Err(move why)
+        }
+    }
+    if tick > 0u32 {
+        if step_project_run_n_live(mut child, tick, hooks, mut child_handle, mut compiled_vec) is .Err(why) {
+            if child_handle != 0u64 {
+                if hooks is .Some(h) { h.call_close_session(child_handle) }
+            }
+            return .Err(move why)
+        }
+    }
+    .Ok((move child, child_handle))
+}
+
+// ---------------------------------------------------------------------------
+// Real Compiled `pe_script.GameLibrary` Execution Test (`EngineService` run.start/step/snapshot/restore)
+// ---------------------------------------------------------------------------
+
+test "runner: compiled pe.Frame GameLibrary executes natively through EngineService with snapshot/restore parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let game_json = r##"{"schema":1,"id":"compiled-runner-test","name":"CompiledRunner","scene":"main","seed":7,"tickLimit":200,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"state":{},"sdk":{"version":1}}}"##
+        let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}},{"id":"hero","name":"hero","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}}]}"##
+        let script_src = r##"@derive(std.Json)
+pub struct State { gold: i64 = 5i64, moves: u32 = 0u32 }
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.gold += f.tick.to_i64() * 2i64
+    s.moves += 1u32
+    let p = f.pose("hero").translation
+    f.set_translation("hero", [p[0u64] + 0.5f32, p[1u64], p[2u64]])
+}
+"##
+        let proj = Project.blank("compiled-runner-test", "CompiledRunner")
+        assert proj.put_record("game.json", .Some(game_json)) is .Ok(_)
+        assert proj.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+        assert proj.put_record("scripts/game.venom", .Some(script_src)) is .Ok(_)
+        let svc = EngineService.local("compiled-runner-test", proj)
+
+        let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"cr-open\"}") else { assert false; return }
+        let .Ok(open_v) = parse_json_obj(open_j) else { assert false; return }
+        let sid = j_opt_str(open_v, "session") ?? ""
+        let rev = j_opt_str(open_v, "revision") ?? ""
+        let .Ok(start_j) = svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"requestKey\":\"cr-start\"}") else { assert false; return }
+        let .Ok(start_v) = parse_json_obj(start_j) else { assert false; return }
+        let run_id = j_opt_str(start_v, "run") ?? ""
+
+        // Compile & attach real native GameLibrary onto the live EngineService run!
+        assert svc.open_compiled_run(sid, run_id) is .Ok(true)
+
+        // Step 2 ticks -> snapshot -> step 3 ticks -> verify compiled State & actor translation!
+        assert svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":0,\"ticks\":2,\"requestKey\":\"cr-s1\"}") is .Ok(_)
+        let .Ok(snap_j) = svc.call("run.snapshot", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":2,\"requestKey\":\"cr-snap\"}") else { assert false; return }
+        let .Ok(snap_v) = parse_json_obj(snap_j) else { assert false; return }
+        let snap_id = j_opt_str(snap_v, "snapshot") ?? ""
+
+        let .Ok(end_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":2,\"ticks\":3,\"requestKey\":\"cr-s2\"}") else { assert false; return }
+        let .Ok(end_v) = parse_json_obj(end_j) else { assert false; return }
+        let digest_5 = j_opt_str(end_v, "digest") ?? ""
+
+        let .Ok(insp_j) = svc.call("play.inspect", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}") else { assert false; return }
+        // gold = 5 + 2*(1+2+3+4+5) = 35, moves = 5
+        assert insp_j.contains("\"gold\":35") && insp_j.contains("\"moves\":5")
+
+        // Restore tick-2 snapshot and replay 3 ticks -> bit-exact digest parity!
+        assert svc.call("run.restore", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":5,\"snapshot\":\"${snap_id}\",\"requestKey\":\"cr-rest\"}") is .Ok(_)
+        let .Ok(rep_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":2,\"ticks\":3,\"requestKey\":\"cr-s3\"}") else { assert false; return }
+        let .Ok(rep_v) = parse_json_obj(rep_j) else { assert false; return }
+        std.test.assert_eq("compiled pe.Frame restore digest parity", j_opt_str(rep_v, "digest") ?? "", digest_5)
+
+        // Cleanly stop run (unloads native GameLibrary handle)
+        assert svc.call("run.stop", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":5,\"requestKey\":\"cr-stop\"}") is .Ok(_)
+    }
+}

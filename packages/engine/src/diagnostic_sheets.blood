@@ -1,0 +1,480 @@
+/// Reads the records of a view and draws its sheet of pictures.
+namespace engine
+
+// ===========================================================================
+// Diagnostic Records Reader (`view.records`, `diagnostics/mod.rs::records` 1:1)
+// ===========================================================================
+
+priv fn diag_val_array(v: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if v is .List { items } {
+        for i in 0u64..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+priv fn diag_val_below(root: std.json.Value, path: [str]) -> std.json.Value {
+    let cur = root.clone()
+    for i in 0u64..path.len() {
+        match cur.get_view(path[i]) {
+            .Some(next) => cur = next.to_owned()
+            .None => return std.json.Value.Null
+        }
+    }
+    cur
+}
+
+/// Complete `view.records` table query matching `origin/main:crates/engine/src/diagnostics/mod.rs::records` 1:1.
+pub fn read_diagnostic_records(es: EvidenceStore, args: std.json.Value) -> Result<str, EngineFault> {
+    let ev_id = j_req_str(args, "evidence")?
+    let table = j_req_str(args, "table")?
+    let .Some(desc) = es.descriptors.get_view(ev_id) else {
+        return .Err(EngineFault.new("not_found", "unknown evidence '${ev_id}'"))
+    }
+    if desc.kind != "application/json" {
+        return .Err(EngineFault.new("invalid_request", "expected evidence report"))
+    }
+    let .Some(blob) = es.blobs.get_view(desc.digest) else {
+        return .Err(EngineFault.new("corrupt_evidence", "missing blob for '${ev_id}'"))
+    }
+    let out = parse_json_obj(std.text.from_utf8_lossy(blob.view_of()))?
+    if j_opt_str(out, "operation") != .Some("view.diagnose") {
+        return .Err(EngineFault.new("invalid_request", "expected a view.diagnose report"))
+    }
+
+    let rows = Vec.new<std.json.Value>()
+    if table == "joints" || table == "bounds" {
+        rows = diag_val_array(diag_val_below(out, ["pose", table.clone()]))
+    } else if table == "colliders" || table == "constraints" {
+        rows = diag_val_array(diag_val_below(out, ["physics", table.clone()]))
+    } else if table == "navigation" {
+        let raw_rows = diag_val_array(diag_val_below(out, ["navigation", "walkableRows"]))
+        for i in 0u64..raw_rows.len() {
+            let r = empty_object()
+            set_member(mut r, "row", std.json.Value.from_u64(i))
+            set_member(mut r, "cells", raw_rows[i].clone())
+            rows.push(move r)
+        }
+    } else if table == "path" {
+        let raw_pts = diag_val_array(diag_val_below(out, ["navigation", "path", "points"]))
+        for i in 0u64..raw_pts.len() {
+            let r = empty_object()
+            set_member(mut r, "index", std.json.Value.from_u64(i))
+            set_member(mut r, "point", raw_pts[i].clone())
+            rows.push(move r)
+        }
+    } else if table == "occluders" || table == "assets" {
+        rows = diag_val_array(diag_val_below(out, [table.clone()]))
+    } else if table == "submissions" {
+        rows = diag_val_array(diag_val_below(out, ["submissions", "rows"]))
+    } else if table == "labels" {
+        if out.get_view("labels") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                let r = empty_object()
+                let parsed = std.num.parse_u64(keys[i]) catch { _ => std.u64.MAX }
+                if parsed != std.u64.MAX {
+                    set_member(mut r, "tag", std.json.Value.from_u64(parsed))
+                } else {
+                    set_member(mut r, "tag", std.json.Value.Null)
+                }
+                set_member(mut r, "entity", values[i].clone())
+                rows.push(move r)
+            }
+        }
+    } else if table == "draws" {
+        if out.get_view("draws") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                let r = if values[i].is_object() { values[i].clone() } else { empty_object() }
+                set_member(mut r, "group", text_value(keys[i]))
+                rows.push(move r)
+            }
+        }
+    } else if table == "actors" {
+        rows = diag_val_array(diag_val_below(out, ["frame", "cast", "actors"]))
+    } else if table == "roster" || table == "contacts" || table == "batches" || table == "regions" {
+        rows = diag_val_array(diag_val_below(out, ["continuity", table.clone()]))
+    } else if table == "clusters" || table == "pages" {
+        rows = diag_val_array(diag_val_below(out, ["refinement", table.clone()]))
+    } else if table == "visuals" {
+        rows = diag_val_array(diag_val_below(out, ["frame", "geometry", "visuals", "audit"]))
+    } else if table == "shadowCascades" {
+        let cas = diag_val_array(diag_val_below(out, ["frame", "sunShadowAttribution", "cascades"]))
+        for i in 0u64..cas.len() {
+            let c = cas[i]
+            let r = empty_object()
+            let ckeys: [str; 13] = ["index", "name", "action", "redrawn", "staticDrawn", "dynamicDrawn", "refreshReasons", "gpuMs", "gpuTimingFrame", "submittedTriangles", "staticTriangles", "dynamicTriangles", "drawCount"]
+            for ki in 0u64..13u64 {
+                set_member(mut r, ckeys[ki], match c.get_view(ckeys[ki]) { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+            }
+            set_member(mut r, "instanceCount", match c.get_view("instanceCount") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+            let rc = match c.get_view("rows") { .Some(.List { items }) => items.len(), _ => 0u64 }
+            set_member(mut r, "rowCount", std.json.Value.from_u64(rc))
+            rows.push(move r)
+        }
+    } else if table == "shadowCasters" {
+        let cas = diag_val_array(diag_val_below(out, ["frame", "sunShadowAttribution", "cascades"]))
+        for i in 0u64..cas.len() {
+            let c = cas[i]
+            let act = match c.get_view("action") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+            let rr = match c.get_view("refreshReasons") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+            let crows = diag_val_array(match c.get_view("rows") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+            for ri in 0u64..crows.len() {
+                let row = crows[ri].clone()
+                if row.is_object() {
+                    set_member(mut row, "cascadeAction", act.clone())
+                    set_member(mut row, "cascadeRefreshReasons", rr.clone())
+                }
+                rows.push(move row)
+            }
+        }
+    } else if table == "coverage" || table == "materials" {
+        let scopes: [str; 2] = ["context", "isolated"]
+        for si in 0u64..2u64 {
+            let sr = diag_val_array(diag_val_below(out, [table.clone(), scopes[si].clone()]))
+            for ri in 0u64..sr.len() { rows.push(sr[ri].clone()) }
+        }
+    } else if table == "conditions" {
+        let c = empty_object()
+        let copy_keys: [str; 10] = ["presentation", "replay", "camera", "sampling", "seal", "module", "adapter", "platform", "browser", "profile"]
+        for ki in 0u64..10u64 {
+            set_member(mut c, copy_keys[ki], match out.get_view(copy_keys[ki]) { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+        }
+        set_member(mut c, "sun", diag_val_below(out, ["frame", "sun"]))
+        set_member(mut c, "exposure", diag_val_below(out, ["frame", "exposure"]))
+        set_member(mut c, "jitter", diag_val_below(out, ["frame", "jitter"]))
+        set_member(mut c, "lighting", diag_val_below(out, ["frame", "lighting"]))
+        set_member(mut c, "materials", diag_val_below(out, ["frame", "materials"]))
+        set_member(mut c, "residentPages", diag_val_below(out, ["frame", "geometry", "resident"]))
+        rows.push(move c)
+    } else {
+        return .Err(EngineFault.new(
+            "invalid_request",
+            "choose joints, bounds, colliders, constraints, navigation, path, labels, draws, submissions, actors, roster, contacts, batches, regions, clusters, pages, visuals, shadowCascades, shadowCasters, coverage, materials, assets, occluders or conditions",
+        ))
+    }
+
+    let available = !rows.is_empty()
+    let query_l = ascii_lower(j_opt_str(args, "query") ?? "")
+    let tag_filter_opt: Option<str> = match args.get_view("tag") {
+        .Some(tv) if !(tv is .Null) => .Some(std.json.encode<std.json.Value>(tv.to_owned()))
+        _ => .None
+    }
+
+    let kept_json = Vec.new<str>()
+    for i in 0u64..rows.len() {
+        let row = rows[i]
+        let tag_ok = match tag_filter_opt {
+            .None => true
+            .Some(want) => {
+                let direct = match row.get_view("tag") {
+                    .Some(tv) => std.json.encode<std.json.Value>(tv.to_owned()) == want
+                    .None => false
+                }
+                let in_list = match row.get_view("tags") {
+                    .Some(.List { items }) => {
+                        let found = false
+                        for ti in 0u64..items.len() {
+                            if std.json.encode<std.json.Value>(items[ti].clone()) == want { found = true; break }
+                        }
+                        found
+                    }
+                    _ => false
+                }
+                direct || in_list
+            }
+        }
+        if !tag_ok { continue }
+        let encoded = std.json.encode<std.json.Value>(row)
+        if !query_l.is_empty() && !ascii_lower(encoded).contains(query_l) {
+            continue
+        }
+        kept_json.push(encoded)
+    }
+
+    let lim = j_opt_u64(args, "limit", 25u64)?
+    let cursor = j_opt_str(args, "cursor")
+    let tag_bind = tag_filter_opt ?? "-"
+    let bind = pe_codec.digest_str("records:${ev_id}:${table}:${tag_bind}:${query_l}")
+    let page = paginate_rows(kept_json.view_of(), bind, cursor, lim)?
+
+    let resp = parse_json_obj(page.to_json())?
+    set_member(mut resp, "evidence", text_value(ev_id))
+    set_member(mut resp, "table", text_value(table))
+    set_member(mut resp, "frameStamp", match out.get_view("frameStamp") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+    if !available {
+        let reason_opt: Option<str> = if table == "joints" {
+            match j_opt_str(diag_val_below(out, ["pose"]), "jointUnavailable") {
+                .Some(s) => .Some(s)
+                .None => j_opt_str(diag_val_below(out, ["pose"]), "reason")
+            }
+        } else if table == "bounds" {
+            j_opt_str(diag_val_below(out, ["pose"]), "reason")
+        } else if table == "navigation" || table == "path" {
+            j_opt_str(diag_val_below(out, ["navigation"]), "reason")
+        } else if table == "occluders" {
+            j_opt_str(diag_val_below(out, ["visibility"]), "reason")
+        } else {
+            .None
+        }
+        let why = reason_opt ?? j_opt_str(out, "reason") ?? "No rows in this observation. Check requested overlays and subject."
+        set_member(mut resp, "reason", text_value(why))
+    }
+    .Ok(std.json.encode<std.json.Value>(resp))
+}
+
+// ===========================================================================
+// Contact Sheet Compositor (`view.sheet`, `diagnostics/sheet.rs` 1:1)
+// ===========================================================================
+
+priv fn diag_glyph_5x7(ch: u8) -> [u8; 7] {
+    let c = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+    if c == 32u8 { return [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+    if c == 45u8 { return [0u8, 0u8, 0u8, 31u8, 0u8, 0u8, 0u8] }
+    if c == 46u8 { return [0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 12u8] }
+    if c == 47u8 { return [1u8, 2u8, 4u8, 8u8, 16u8, 0u8, 0u8] }
+    if c == 58u8 { return [0u8, 4u8, 4u8, 0u8, 4u8, 4u8, 0u8] }
+    if c == 48u8 { return [14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8] }
+    if c == 49u8 { return [4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8] }
+    if c == 50u8 { return [14u8, 17u8, 1u8, 6u8, 8u8, 16u8, 31u8] }
+    if c == 51u8 { return [30u8, 1u8, 1u8, 14u8, 1u8, 1u8, 30u8] }
+    if c == 52u8 { return [2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8] }
+    if c == 53u8 { return [31u8, 16u8, 30u8, 1u8, 1u8, 17u8, 14u8] }
+    if c == 54u8 { return [14u8, 16u8, 30u8, 17u8, 17u8, 17u8, 14u8] }
+    if c == 55u8 { return [31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8] }
+    if c == 56u8 { return [14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8] }
+    if c == 57u8 { return [14u8, 17u8, 17u8, 15u8, 1u8, 2u8, 12u8] }
+    if c == 65u8 { return [14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] }
+    if c == 66u8 { return [30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8] }
+    if c == 67u8 { return [14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8] }
+    if c == 68u8 { return [28u8, 18u8, 17u8, 17u8, 17u8, 18u8, 28u8] }
+    if c == 69u8 { return [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8] }
+    if c == 70u8 { return [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8] }
+    if c == 71u8 { return [14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 14u8] }
+    if c == 72u8 { return [17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] }
+    if c == 73u8 { return [14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8] }
+    if c == 74u8 { return [7u8, 2u8, 2u8, 2u8, 18u8, 18u8, 12u8] }
+    if c == 75u8 { return [17u8, 18u8, 20u8, 24u8, 20u8, 18u8, 17u8] }
+    if c == 76u8 { return [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8] }
+    if c == 77u8 { return [17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8] }
+    if c == 78u8 { return [17u8, 25u8, 21u8, 19u8, 17u8, 17u8, 17u8] }
+    if c == 79u8 { return [14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8] }
+    if c == 80u8 { return [30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8] }
+    if c == 81u8 { return [14u8, 17u8, 17u8, 17u8, 21u8, 18u8, 13u8] }
+    if c == 82u8 { return [30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8] }
+    if c == 83u8 { return [15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8] }
+    if c == 84u8 { return [31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8] }
+    if c == 85u8 { return [17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8] }
+    if c == 86u8 { return [17u8, 17u8, 17u8, 17u8, 17u8, 10u8, 4u8] }
+    if c == 87u8 { return [17u8, 17u8, 17u8, 21u8, 21u8, 27u8, 17u8] }
+    if c == 88u8 { return [17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8] }
+    if c == 89u8 { return [17u8, 17u8, 10u8, 4u8, 4u8, 4u8, 4u8] }
+    if c == 90u8 { return [31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8] }
+    [14u8, 17u8, 1u8, 6u8, 4u8, 0u8, 4u8]
+}
+
+priv fn diag_draw_caption(mut rgba: Vec<u8>, cw: u32, ch: u32, label: str, x0: u32, y0: u32, max_w: u32) -> bool {
+    let bytes: [u8] = label
+    let scale: u32 = 2u32
+    let step: u32 = 6u32 * scale
+    let cursor_x = x0
+    let clipped = false
+    for i in 0u64..bytes.len() {
+        if cursor_x + 5u32 * scale > x0 + max_w {
+            clipped = true
+            break
+        }
+        let rows = diag_glyph_5x7(bytes[i])
+        for ry in 0u32..7u32 {
+            let bits = rows[ry.to_u64()]
+            for rx in 0u32..5u32 {
+                if ((bits >> (4u32 - rx).to_u8()) & 1u8) == 0u8 { continue }
+                for sy in 0u32..scale {
+                    for sx in 0u32..scale {
+                        let px = cursor_x + rx * scale + sx
+                        let py = y0 + ry * scale + sy
+                        if px < cw && py < ch {
+                            let idx = (py.to_u64() * cw.to_u64() + px.to_u64()) * 4u64
+                            rgba[idx] = 211u8
+                            rgba[idx + 1u64] = 238u8
+                            rgba[idx + 2u64] = 235u8
+                            rgba[idx + 3u64] = 255u8
+                        }
+                    }
+                }
+            }
+        }
+        cursor_x += step
+    }
+    !clipped
+}
+
+priv fn diag_decode_tile_rgba(es: EvidenceStore, desc: EvidenceDescriptor) -> Result<RgbaImage, EngineFault> {
+    let .Some(blob) = es.blobs.get_view(desc.digest) else {
+        return .Err(EngineFault.new("corrupt_evidence", "missing blob for '${desc.id}'"))
+    }
+    if desc.kind == "image/png" {
+        let dec = art.png_decode_rgba(blob.view_of()) catch {
+            e => return .Err(art_fault(e))
+        }
+        return .Ok(RgbaImage { width: dec.width, height: dec.height, rgba: move dec.rgba })
+    }
+    if desc.kind == "application/x-pe-rgba" {
+        let meta = object_value(desc.metadata_json)
+        let w = (j_opt_u64(meta, "width", 4u64)?).to_u32()
+        let h = (j_opt_u64(meta, "height", 4u64)?).to_u32()
+        if blob.len() != w.to_u64() * h.to_u64() * 4u64 {
+            return .Err(EngineFault.new("invalid_request", "raw RGBA size mismatch in '${desc.id}'"))
+        }
+        let px = Vec.with_capacity<u8>(blob.len())
+        px.push_bytes(blob.view_of())
+        return .Ok(RgbaImage { width: w, height: h, rgba: move px })
+    }
+    .Err(EngineFault.new("invalid_request", "expected a retained PNG in '${desc.id}'"))
+}
+
+priv fn diag_mix_u8(a: u8, b: u8, alpha: u8) -> u8 {
+    let w = alpha.to_u32()
+    ((a.to_u32() * w + b.to_u32() * (255u32 - w) + 127u32) / 255u32).to_u8()
+}
+
+/// Complete `view.sheet` contact-sheet compositor matching `origin/main:crates/engine/src/diagnostics/sheet.rs` 1:1.
+pub fn assemble_view_sheet(
+    mut svc: EngineService,
+    args: std.json.Value,
+) -> Result<str, EngineFault> {
+    let .Some(.List { items: tiles }) = args.get_view("tiles") else {
+        return .Err(EngineFault.new("invalid_request", "expected tiles"))
+    }
+    let tile_count = tiles.len()
+    let def_cols = if tile_count < 3u64 { if tile_count == 0u64 { 1u64 } else { tile_count } } else { 3u64 }
+    let cols_req = j_opt_u64(args, "columns", def_cols)?
+    let tw = j_opt_u64(args, "tileWidth", 384u64)?
+    if tile_count < 1u64 || tile_count > 256u64 || cols_req < 1u64 || cols_req > 32u64 || tw < 128u64 || tw > 4096u64 {
+        return .Err(EngineFault.new("invalid_request", "choose 1-256 images, 1-32 columns and a tileWidth of 128-4096"))
+    }
+    let columns = (if cols_req < tile_count { cols_req } else { tile_count }).to_u32()
+    let rows = ((tile_count + columns.to_u64() - 1u64) / columns.to_u64()).to_u32()
+    let tw_u32 = tw.to_u32()
+
+    let sheet_rgba = Vec.new<u8>()
+    let sheet_w: u32 = 0u32
+    let sheet_h: u32 = 0u32
+    let th: u32 = 0u32
+    let revision = ""
+    let records = Vec.with_capacity<std.json.Value>(tile_count)
+    let warnings = Vec.new<str>()
+
+    for i in 0u64..tile_count {
+        let tile = tiles[i]
+        let id = j_req_str(tile, "artifact")?
+        let .Some(item) = svc.evidence.descriptors.get_view(id) else {
+            return .Err(EngineFault.new("not_found", "no such project artifact '${id}'"))
+        }
+        let desc = item.clone_desc()
+        let meta = object_value(desc.metadata_json)
+        let label = j_opt_str(tile, "label") ?? j_opt_str(meta, "label") ?? id.clone()
+        let lb: [u8] = label
+        if lb.len() > 128u64 {
+            return .Err(EngineFault.new("invalid_request", "labels use one line of at most 128 characters"))
+        }
+        for ci in 0u64..lb.len() {
+            if lb[ci] < 32u8 || lb[ci] == 127u8 {
+                return .Err(EngineFault.new("invalid_request", "labels use one line of at most 128 characters"))
+            }
+        }
+        let img = diag_decode_tile_rgba(svc.evidence, desc.clone_desc())?
+        if img.width == 0u32 || img.height == 0u32 {
+            return .Err(EngineFault.new("invalid_request", "empty tile image '${id}'"))
+        }
+        if i == 0u64 {
+            revision = desc.revision.clone()
+            let raw_th = (img.height.to_u64() * tw + img.width.to_u64() / 2u64) / img.width.to_u64()
+            let max_th = tw * 3u64 / 2u64
+            th = (if raw_th < 64u64 { 64u64 } else if raw_th > max_th { max_th } else { raw_th }).to_u32()
+            sheet_w = columns * (tw_u32 + 6u32) + 6u32
+            sheet_h = rows * (th + 34u32) + 6u32
+            if sheet_w > 16384u32 || sheet_h > 16384u32 || sheet_w.to_u64() * sheet_h.to_u64() > 67_108_864u64 {
+                return .Err(EngineFault.new("invalid_request", "review sheet too large, reduce tileWidth or split into groups"))
+            }
+            let total_px = sheet_w.to_u64() * sheet_h.to_u64()
+            sheet_rgba = Vec.with_capacity<u8>(total_px * 4u64)
+            for _ in 0u64..total_px {
+                sheet_rgba.push(11u8); sheet_rgba.push(15u8); sheet_rgba.push(23u8); sheet_rgba.push(255u8)
+            }
+        }
+        let tx = (i.to_u32() % columns) * (tw_u32 + 6u32) + 6u32
+        let ty = (i.to_u32() / columns) * (th + 34u32) + 6u32
+        let sx = tw_u32.to_f64() / img.width.to_f64()
+        let sy = th.to_f64() / img.height.to_f64()
+        let sc = if sx < sy { sx } else { sy }
+        let dw_raw = (img.width.to_f64() * sc + 0.5).to_u32()
+        let dh_raw = (img.height.to_f64() * sc + 0.5).to_u32()
+        let dw = if dw_raw < 1u32 { 1u32 } else if dw_raw > tw_u32 { tw_u32 } else { dw_raw }
+        let dh = if dh_raw < 1u32 { 1u32 } else if dh_raw > th { th } else { dh_raw }
+        let u = tx + (tw_u32 - dw) / 2u32
+        let v = ty + (th - dh) / 2u32
+
+        // Nearest/bilinear blit with alpha over [26, 31, 42]
+        let sw = img.width
+        let sh = img.height
+        for dy in 0u32..dh {
+            let src_y = ((dy.to_u64() * sh.to_u64()) / dh.to_u64()).to_u32()
+            let sy_cl = if src_y >= sh { sh - 1u32 } else { src_y }
+            for dx in 0u32..dw {
+                let src_x = ((dx.to_u64() * sw.to_u64()) / dw.to_u64()).to_u32()
+                let sx_cl = if src_x >= sw { sw - 1u32 } else { src_x }
+                let si = (sy_cl.to_u64() * sw.to_u64() + sx_cl.to_u64()) * 4u64
+                let a = img.rgba[si + 3u64]
+                let r = if a == 255u8 { img.rgba[si] } else { diag_mix_u8(img.rgba[si], 26u8, a) }
+                let g = if a == 255u8 { img.rgba[si + 1u64] } else { diag_mix_u8(img.rgba[si + 1u64], 31u8, a) }
+                let b = if a == 255u8 { img.rgba[si + 2u64] } else { diag_mix_u8(img.rgba[si + 2u64], 42u8, a) }
+                let di = ((v + dy).to_u64() * sheet_w.to_u64() + (u + dx).to_u64()) * 4u64
+                sheet_rgba[di] = r; sheet_rgba[di + 1u64] = g; sheet_rgba[di + 2u64] = b; sheet_rgba[di + 3u64] = 255u8
+            }
+        }
+        if !diag_draw_caption(mut sheet_rgba, sheet_w, sheet_h, label, tx + 4u32, ty + th + 8u32, tw_u32 - 8u32) {
+            warnings.push("Tile ${i} caption clipped or contains unsupported glyphs")
+        }
+        let rec = empty_object()
+        set_member(mut rec, "artifact", text_value(id))
+        set_member(mut rec, "sourceDigest", text_value(desc.digest))
+        set_member(mut rec, "revision", text_value(desc.revision))
+        set_member(mut rec, "label", text_value(label))
+        let rlist = Vec.with_capacity<std.json.Value>(4u64)
+        rlist.push(std.json.Value.from_u64(u.to_u64()))
+        rlist.push(std.json.Value.from_u64(v.to_u64()))
+        rlist.push(std.json.Value.from_u64(dw.to_u64()))
+        rlist.push(std.json.Value.from_u64(dh.to_u64()))
+        set_member(mut rec, "rect", list_value(move rlist))
+        set_member(mut rec, "build", match meta.get_view("build") { .Some(bv) => bv.to_owned(), .None => std.json.Value.Null })
+        set_member(mut rec, "tick", match meta.get_view("tick") { .Some(tv) => tv.to_owned(), .None => std.json.Value.Null })
+        set_member(mut rec, "scope", match meta.get_view("scope") { .Some(sv) => sv.to_owned(), .None => std.json.Value.Null })
+        set_member(mut rec, "channel", match meta.get_view("label") { .Some(lv) => lv.to_owned(), .None => std.json.Value.Null })
+        set_member(mut rec, "conditions", match meta.get_view("conditions") { .Some(cv) => cv.to_owned(), .None => std.json.Value.Null })
+        records.push(move rec)
+    }
+
+    let png = art.png_encode_rgba(sheet_rgba.view_of(), sheet_w, sheet_h) catch {
+        e => return .Err(art_fault(e))
+    }
+    let meta_out = empty_object()
+    set_member(mut meta_out, "operation", text_value("view.sheet"))
+    set_member(mut meta_out, "label", text_value("review"))
+    set_member(mut meta_out, "width", std.json.Value.from_u64(sheet_w.to_u64()))
+    set_member(mut meta_out, "height", std.json.Value.from_u64(sheet_h.to_u64()))
+    set_member(mut meta_out, "columns", std.json.Value.from_u64(columns.to_u64()))
+    set_member(mut meta_out, "rows", std.json.Value.from_u64(rows.to_u64()))
+    set_member(mut meta_out, "tiles", list_value(records.clone()))
+    set_member(mut meta_out, "warnings", texts_value(warnings.view_of()))
+    let ev = svc.retain_evidence(revision, "image/png", png.view_of(), std.json.encode<std.json.Value>(meta_out))?
+
+    let out = empty_object()
+    set_member(mut out, "image", text_value(ev.id))
+    set_member(mut out, "width", std.json.Value.from_u64(sheet_w.to_u64()))
+    set_member(mut out, "height", std.json.Value.from_u64(sheet_h.to_u64()))
+    set_member(mut out, "columns", std.json.Value.from_u64(columns.to_u64()))
+    set_member(mut out, "rows", std.json.Value.from_u64(rows.to_u64()))
+    set_member(mut out, "tiles", list_value(move records))
+    set_member(mut out, "warnings", texts_value(warnings.view_of()))
+    .Ok(std.json.encode<std.json.Value>(out))
+}

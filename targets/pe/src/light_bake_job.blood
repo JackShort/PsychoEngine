@@ -1,0 +1,450 @@
+/// Bakes the light of a scene in a worker.
+namespace pe
+
+/// Synchronous REAL Metal/Vulkan/DX12 GPU `scene.bake` (`errands.blood` -> `scene.bake` without `background: true`).
+/// Dispatches EVERY `path_bake`, `path_air`, `path_mirror` ray AND `light-bake-compare` on the real GPU!
+fn execute_gpu_scene_bake_sync(
+    mut svc: engine.EngineService,
+    move sess_opt: Option<engine.Session>,
+    args: std.json.Value,
+    payload: str,
+    at: str,
+    grants: pe_plugin.GrantSet,
+    root: str,
+) -> Result<str, engine.EngineFault>
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t_wall0 = std.perf.now_ns()
+    let before = svc.store.read_revision(at)?
+    let ctx = pe_plugin.AuthorCtx.new(grants, at)
+    ctx.actor = svc.actor.clone()
+    before.bake_inputs(mut ctx)
+
+    // 1. Run `prepare_scene_bake_via_ctx` through AuthorCtx record/stored loop
+    let steps: u64 = 0u64
+    let prep_res: pe_light_baker.SceneBakePrepareResult = loop {
+        if steps >= 256u64 {
+            return .Err(engine.EngineFault.new("plugin_error", "`scene.bake` exceeded maximum host record asks"))
+        }
+        steps += 1u64
+        let res = try pe_light_baker.prepare_scene_bake_via_ctx(mut ctx, args)
+        if res is .Err(.Waiting) {
+            let .Some(ask) = ctx.take_open() else {
+                return .Err(engine.EngineFault.new("plugin_error", "`scene.bake` waits for nothing."))
+            }
+            let answer = if ask is .Record { path } {
+                match before.record(path) {
+                    .Some(text) => pe_plugin.Answer.Text { text }
+                    .None => pe_plugin.Answer.Nothing
+                }
+            } else {
+                engine.Errands.run(root, ask)
+            }
+            ctx.answer(move ask, move answer)
+            continue
+        }
+        match move res {
+            .Ok(pr) => break move pr
+            .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+            .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+        }
+    }
+    let prepared = match move prep_res {
+        .Same { report_json } => return .Ok(report_json)
+        .Ready { prepared: p } => move p
+    }
+    let .Some(sess) = sess_opt else {
+        return .Err(engine.EngineFault.new(
+            "session_required",
+            "Only a session can change the project. Without one, `dryRun` shows what `scene.bake` would do.",
+        ))
+    }
+
+    // 2. Start `SceneBakeSession` and stage exact revision `before` for warm GPU `path_bake.wgsl` worker
+    let pe_light_baker.PreparedSceneBake { meta, max_file_bytes, exposure, scene, around, old_kept } = move prepared
+    let session = match try pe_light_baker.SceneBakeSession.start(
+        move scene, move around, meta.id, meta.level, meta.ask, meta.trace,
+        move old_kept, max_file_bytes, exposure, .None,
+    ) {
+        .Ok(s) => move s
+        .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+        .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+    }
+
+    let home = engine.discover_engine_home(.None)
+    let player_bin = discover_gpu_bake_authoring_player(home, root)?
+    let tag = pe_codec.digest_str("bake:${at}:${std.perf.now_ns()}")[0u64..12u64].clone()
+    let work_dir = if has_disk_project_root(root) {
+        "${root}/.engine/work/gpu-bake-${std.sys.Process.pid()}-${tag}"
+    } else {
+        "/tmp/pe-gpu-bake-${std.sys.Process.pid()}-${tag}"
+    }
+    let stage_dir = "${work_dir}/project"
+    let _ = try std.sys.Fs.remove_tree(work_dir)
+    if (try std.sys.Fs.make_dir_all(work_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot create GPU bake work dir '${work_dir}'"))
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(work_dir) }
+    stage_gpu_bake_project(root, before, stage_dir)?
+
+    let scene_bin_path = "${work_dir}/gpu_scene.bin"
+    let scene_bytes = pe_light_baker.encode_bake_scene_bin(session.scene)
+    if (try std.sys.Fs.write(scene_bin_path, scene_bytes)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot write GPU bake scene '${scene_bin_path}'"))
+    }
+
+    let workers = Vec.new_linear<CinemaWarmNativeWorker>()
+    defer { cinema_drop_workers(move workers) }
+    workers.push(CinemaWarmNativeWorker.spawn(player_bin, "${work_dir}/worker", 64u32, 64u32)?)
+
+    let init_jb = engine.JsonOut.with_capacity(256u64)
+    init_jb.push_raw("{\"op\":\"light-bake-init\",\"project\":")
+    init_jb.push_str(stage_dir)
+    init_jb.push_raw(",\"sceneBin\":")
+    init_jb.push_str(scene_bin_path)
+    init_jb.push_byte(125u8)
+    let _ = cinema_worker_request(mut workers, init_jb.into_str(), GPU_BAKE_RPC_TIMEOUT_NS)?
+
+    // 3. Execute EVERY surface, air-probe, and reflection-volume ray on REAL Metal/Vulkan/DX12 GPU!
+    //    Use `32_768` items/chunk to saturate all GPU cores with minimal IPC round-trips!
+    let chunk_texels = 32_768u64
+    let trace_ms_acc = 0.0
+    loop {
+        let step_res: pe_light_baker.BakeStepResult = match session.next_gpu_work(chunk_texels) {
+            .StepReady { step } => move step
+            .Surface { part_index: _, place: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                let (out_rows, gms) = dispatch_gpu_bake_chunk_io(mut workers, work_dir, "surface", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32)?
+                trace_ms_acc += gms
+                session.absorb_gpu_work(out_rows.view_of())
+            }
+            .Air { is_look: _, samples, bounces, seed, clamp, reach, rows, item_count } => {
+                let (out_rows, gms) = dispatch_gpu_bake_chunk_io(mut workers, work_dir, "air", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, reach)?
+                trace_ms_acc += gms
+                session.absorb_gpu_work(out_rows.view_of())
+            }
+            .Mirror { vol_index: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                let (out_rows, gms) = dispatch_gpu_bake_chunk_io(mut workers, work_dir, "mirror", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32)?
+                trace_ms_acc += gms
+                session.absorb_gpu_work(out_rows.view_of())
+            }
+        }
+        if step_res is .AllDone { break }
+    }
+
+    // 4. Optional REAL GPU worst-view comparison on the SAME warm worker!
+    let gpu_worst: Option<pe_light_baker.WorstCompareResult> = if meta.run_compare {
+        dispatch_gpu_bake_compare_io(mut workers, stage_dir, work_dir, session)?
+    } else {
+        .None
+    }
+    let _ = cinema_worker_request(mut workers, "{\"op\":\"light-bake-close\"}", 10_000_000_000u64)
+    cinema_close_workers(mut workers)
+
+    let wall_s = (std.perf.now_ns() - t_wall0).to_f64() / 1.0e9
+    let trace_s = trace_ms_acc / 1000.0
+    let outcome = match try session.finish_with_gpu(meta.run_compare, .Some(wall_s), .Some(trace_s), move gpu_worst) {
+        .Ok(o) => move o
+        .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+        .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+    }
+
+    // 5. Persist kept blobs + previews and commit revision identically to `execute_plugin_author_loop`!
+    let out = pe_light_baker.finalize_scene_bake_via_ctx(mut ctx, meta, move outcome)
+    for i in 0u64..ctx.kept.len() {
+        engine.Errands.keep(root, ctx.kept[i])?
+        if ctx.kept[i].format == pe_light_baker.BAKED_LIGHT_FORMAT && has_disk_project_root(root) {
+            let _ = engine.place_stored(root, ctx.kept[i].digest, ctx.kept[i].format)
+        }
+    }
+    let _ = materialize_plugin_kept_files(root, pe_light_baker.OP_SCENE_BAKE, out, ctx.changed.view_of(), ctx.kept.view_of())?
+    let out_resolved = if has_disk_project_root(root) {
+        resolve_preview_paths_json(move out, root)
+    } else {
+        out
+    }
+
+    let next = before.clone_project()
+    for c in ctx.changed {
+        let norm_text: Option<str> = match c.text {
+            .Some(t) => .Some(normalize_plugin_asset_record(c.path, t))
+            .None => .None
+        }
+        next.put_record(c.path, norm_text)?
+    }
+    next.validate_since(before)?
+    if !svc.jobs.hold.ours { return .Err(host_held_elsewhere()) }
+    commit_plugin_changes(mut svc, sess, pe_light_baker.OP_SCENE_BAKE, args, payload, at, before, next, out_resolved, ctx.lean)
+}
+
+priv fn work_scene_bake(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let t_wall0 = std.perf.now_ns()
+    let detached = is_detached_job_folder(folder)
+    let project_root = resolve_worker_project_root(folder, input)
+    let request = input_request_obj(input)
+    let job_id = engine.j_opt_str(input, "job") ?? ""
+    let (svc, _bundle, sid, head_rev, project) = worker_service_for(project_root, input)?
+    let real_rev = engine.j_opt_str(input, "revision") ?? head_rev.clone()
+    let key = light_bake_resume_key(project, request)
+    let again = engine.j_opt_bool(request, "again", false)
+    let (ckpt_dir, cached_parts, parts_buf) = open_light_bake_checkpoint(project_root, key, again)?
+    let resumed_parts = cached_parts.places.len()
+
+    tell_light_bake_progress(folder, detached, "room", 0u64, 10_000u64, key, resumed_parts, 0u64, 0u64, 0u64)?
+    if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+        return .Err(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+    }
+
+    // 1. Run `prepare_scene_bake_via_ctx` through the AuthorCtx ask/answer loop (records + stored blobs)
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), real_rev)
+    ctx.actor = svc.actor.clone()
+    project.bake_inputs(mut ctx)
+    let steps: u64 = 0u64
+    let prep_res: pe_light_baker.SceneBakePrepareResult = loop {
+        if steps >= 256u64 {
+            return .Err(engine.EngineFault.new("plugin_error", "`scene.bake` exceeded maximum host record asks"))
+        }
+        steps += 1u64
+        let res = try pe_light_baker.prepare_scene_bake_via_ctx(mut ctx, request)
+        if res is .Err(.Waiting) {
+            let .Some(ask) = ctx.take_open() else {
+                return .Err(engine.EngineFault.new("plugin_error", "`scene.bake` waits for nothing."))
+            }
+            let answer = if ask is .Record { path } {
+                match project.record(path) {
+                    .Some(text) => pe_plugin.Answer.Text { text }
+                    .None => pe_plugin.Answer.Nothing
+                }
+            } else {
+                engine.Errands.run(project_root, ask)
+            }
+            ctx.answer(move ask, move answer)
+            continue
+        }
+        match move res {
+            .Ok(pr) => break move pr
+            .Err(.Refused { code, message, details }) => {
+                return .Err(engine.EngineFault.with_detail(code, message, details))
+            }
+            .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+        }
+    }
+    let prepared = match move prep_res {
+        .Same { report_json } => {
+            let _ = try std.sys.Fs.remove_tree(ckpt_dir)
+            tell_light_bake_progress(folder, detached, "done", 10_000u64, 10_000u64, key, resumed_parts, 0u64, 0u64, 0u64)?
+            return .Ok(report_json)
+        }
+        .Ready { prepared: p } => move p
+    }
+
+    // 2. Start cooperative, resumable `SceneBakeSession` seeded from `.engine/light/<key>/parts.bin`
+    let pe_light_baker.PreparedSceneBake { meta, max_file_bytes, exposure, scene, around, old_kept } = move prepared
+    let cached_opt: Option<pe_light_baker.PartsBinDecoded> = if again { .None } else { .Some(move cached_parts) }
+    let session = match try pe_light_baker.SceneBakeSession.start(
+        move scene, move around, meta.id, meta.level, meta.ask, meta.trace,
+        move old_kept, max_file_bytes, exposure, move cached_opt,
+    ) {
+        .Ok(s) => move s
+        .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+        .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+    }
+    let total_parts = session.scene.parts.len()
+    let eff_resumed = if resumed_parts > session.carried_parts { resumed_parts } else { session.carried_parts }
+
+    // Persist real checkpoint `state.json` (sun, layers, bounds, air, mirror)
+    let ckpt_state = session.folder_state()
+    let _ = try std.sys.Fs.write("${ckpt_dir}/state.json", std.bytes.of_str(ckpt_state.to_json().encode()))
+
+    let init_comp = session.progress_completed(0u64, false)
+    tell_light_bake_progress(folder, detached, "bake", init_comp, 10_000u64, key, eff_resumed, session.persisted_parts, total_parts, 0u64)?
+
+    // Surface chunks use `8192` texels (reports progress & checks cancel every ~0.3-1.2s even at 2048 spp,
+    // while `gpu_bake_host_dispatch_chunk` K-way replicates smaller chunks up to 32,768 GPU threads!);
+    // once all surface parts finish, AirLook / AirLight / Mirror use `32_768` items per chunk for 10x fewer IPC rounds!
+    let surf_chunk_texels = 8_192u64
+    let extra_chunk_texels = 32_768u64
+
+    // 3. Stage exact revision `project` and initialize warm authoring `psychoengine-player --preview-worker`
+    //    for REAL GPU `path_bake.wgsl` + GPU `light-bake-compare` dispatch (ZERO CPU fallback!).
+    let home = resolve_worker_engine_home(input, request)
+    let player_bin = discover_gpu_bake_authoring_player(home, project_root)?
+    let stage_dir = "${ckpt_dir}/gpu_stage"
+    stage_gpu_bake_project(project_root, project, stage_dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    let scene_bin_path = "${ckpt_dir}/gpu_scene.bin"
+    let scene_bytes = pe_light_baker.encode_bake_scene_bin(session.scene)
+    if (try std.sys.Fs.write(scene_bin_path, scene_bytes)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot write GPU bake scene '${scene_bin_path}'"))
+    }
+
+    let workers = Vec.new_linear<CinemaWarmNativeWorker>()
+    defer { cinema_drop_workers(move workers) }
+    workers.push(CinemaWarmNativeWorker.spawn(player_bin, "${ckpt_dir}/gpu_worker", 64u32, 64u32)?)
+
+    let init_jb = engine.JsonOut.with_capacity(256u64)
+    init_jb.push_raw("{\"op\":\"light-bake-init\",\"project\":")
+    init_jb.push_str(stage_dir)
+    init_jb.push_raw(",\"sceneBin\":")
+    init_jb.push_str(scene_bin_path)
+    init_jb.push_byte(125u8)
+    let _ = cinema_worker_request(mut workers, init_jb.into_str(), GPU_BAKE_RPC_TIMEOUT_NS)?
+
+    // 4. Cooperative GPU chunk/part bake loop: dispatch `path_bake`/`path_air`/`path_mirror` on GPU,
+    //    persist each finished part to `parts.bin`, report progress, check cancel!
+    let loop_err: Option<engine.EngineFault> = .None
+    let trace_ms_acc = 0.0
+    loop {
+        if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+            loop_err = .Some(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+            break
+        }
+        let step_chunk = if session.persisted_parts < total_parts { surf_chunk_texels } else { extra_chunk_texels }
+        let step_res: pe_light_baker.BakeStepResult = match session.next_gpu_work(step_chunk) {
+            .StepReady { step } => move step
+            .Surface { part_index: _, place: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                match dispatch_gpu_bake_chunk_io(mut workers, ckpt_dir, "surface", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32) {
+                    .Ok((out_rows, gms)) => { trace_ms_acc += gms; session.absorb_gpu_work(out_rows.view_of()) }
+                    .Err(f) => { loop_err = .Some(f); break }
+                }
+            }
+            .Air { is_look: _, samples, bounces, seed, clamp, reach, rows, item_count } => {
+                match dispatch_gpu_bake_chunk_io(mut workers, ckpt_dir, "air", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, reach) {
+                    .Ok((out_rows, gms)) => { trace_ms_acc += gms; session.absorb_gpu_work(out_rows.view_of()) }
+                    .Err(f) => { loop_err = .Some(f); break }
+                }
+            }
+            .Mirror { vol_index: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                match dispatch_gpu_bake_chunk_io(mut workers, ckpt_dir, "mirror", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32) {
+                    .Ok((out_rows, gms)) => { trace_ms_acc += gms; session.absorb_gpu_work(out_rows.view_of()) }
+                    .Err(f) => { loop_err = .Some(f); break }
+                }
+            }
+        }
+        match move step_res {
+            .ChunkProgress { part_index: _, place: _, completed, total, traced_texels, parts_done, parts_total } => {
+                if tell_light_bake_progress(folder, detached, "bake", completed, total, key, eff_resumed, parts_done, parts_total, traced_texels) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+            }
+            .PartDone { part_index: _, place, size, texels, completed, total, traced_texels, parts_done, parts_total } => {
+                if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+                    loop_err = .Some(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+                    break
+                }
+                pe_light_baker.append_part_bin(mut parts_buf, place, size, texels.view_of())
+                if flush_light_bake_parts_bin(ckpt_dir, job_id, parts_buf.clone()) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+                if tell_light_bake_progress(folder, detached, "bake", completed, total, key, eff_resumed, parts_done, parts_total, traced_texels) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+            }
+            .ProbesDone { air, probes, completed, total, traced_texels, parts_done, parts_total } => {
+                if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+                    loop_err = .Some(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+                    break
+                }
+                pe_light_baker.append_part_bin(mut parts_buf, 0u32, [air.count().to_u32(), 1u32], probes.view_of())
+                if flush_light_bake_parts_bin(ckpt_dir, job_id, parts_buf.clone()) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+                if tell_light_bake_progress(folder, detached, "bake", completed, total, key, eff_resumed, parts_done, parts_total, traced_texels) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+            }
+            .MirrorsDone { mirror, cubes, completed, total, traced_texels, parts_done, parts_total } => {
+                if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+                    loop_err = .Some(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+                    break
+                }
+                let each = mirror.each()
+                for vi in 0u64..mirror.captures.len() {
+                    let from = vi * each
+                    let to = from + each
+                    if to <= cubes.len() {
+                        pe_light_baker.append_part_bin(
+                            mut parts_buf,
+                            1u32 + vi.to_u32(),
+                            [6u32, (each / 6u64).to_u32()],
+                            cubes.view_of()[from..to],
+                        )
+                    }
+                }
+                if flush_light_bake_parts_bin(ckpt_dir, job_id, parts_buf.clone()) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+                if tell_light_bake_progress(folder, detached, "bake", completed, total, key, eff_resumed, parts_done, parts_total, traced_texels) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+            }
+            .AllDone => break
+        }
+    }
+
+    let _ = try std.sys.Fs.remove(scene_bin_path)
+    let _ = try std.sys.Fs.remove("${ckpt_dir}/gpu_chunk_in.bin")
+    let _ = try std.sys.Fs.remove("${ckpt_dir}/gpu_chunk_out.bin")
+    if loop_err is .Some(f) {
+        let _ = cinema_worker_request(mut workers, "{\"op\":\"light-bake-close\"}", 5_000_000_000u64)
+        cinema_close_workers(mut workers)
+        return .Err(f)
+    }
+
+    if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+        let _ = cinema_worker_request(mut workers, "{\"op\":\"light-bake-close\"}", 5_000_000_000u64)
+        cinema_close_workers(mut workers)
+        return .Err(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+    }
+
+    // 4. Pack final PELIGHT1 + PBUV1 + REAL GPU worst-view comparison on the SAME warm worker!
+    let gpu_worst: Option<pe_light_baker.WorstCompareResult> = .None
+    if meta.run_compare {
+        tell_light_bake_progress(folder, detached, "compare", 9_950u64, 10_000u64, key, eff_resumed, session.persisted_parts, total_parts, session.traced_texels)?
+        gpu_worst = dispatch_gpu_bake_compare_io(mut workers, stage_dir, ckpt_dir, session)?
+    }
+    let _ = cinema_worker_request(mut workers, "{\"op\":\"light-bake-close\"}", 10_000_000_000u64)
+    cinema_close_workers(mut workers)
+
+    let wall_s = (std.perf.now_ns() - t_wall0).to_f64() / 1.0e9
+    let trace_s = trace_ms_acc / 1000.0
+    let outcome = match try session.finish_with_gpu(meta.run_compare, .Some(wall_s), .Some(trace_s), move gpu_worst) {
+        .Ok(o) => move o
+        .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+        .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+    }
+
+    if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+        return .Err(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+    }
+
+    // 5. Commit kept blobs (`.engine/blobs/`, `assets/data/`, `.engine/previews/`) and stage `project_next.json`
+    let report_json = pe_light_baker.finalize_scene_bake_via_ctx(mut ctx, meta, move outcome)
+    for i in 0u64..ctx.kept.len() {
+        engine.Errands.keep(project_root, ctx.kept[i])?
+        if ctx.kept[i].format == pe_light_baker.BAKED_LIGHT_FORMAT && !project_root.is_empty() {
+            let _ = engine.place_stored(project_root, ctx.kept[i].digest, ctx.kept[i].format)
+        }
+    }
+    let _ = materialize_plugin_kept_files(project_root, "scene.bake", report_json, ctx.changed.view_of(), ctx.kept.view_of())?
+
+    let out_resolved = if !project_root.is_empty() && project_root != "." {
+        resolve_preview_paths_json(move report_json, project_root)
+    } else {
+        report_json
+    }
+
+    let next_proj = project.clone_project()
+    for i in 0u64..ctx.changed.len() {
+        next_proj.put_record(ctx.changed[i].path, ctx.changed[i].text.clone())?
+    }
+    next_proj.validate_since(project)?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    let _ = svc.store.commit_tree(sess, head_rev.clone(), .None, next_proj, "scene.bake")?
+    let _ = stage_project_if_mutated(folder, svc, head_rev)?
+
+    // 6. Clean up `.engine/light/<key>` now that the bake finished (`Folder::close`)
+    let _ = try std.sys.Fs.remove_tree(ckpt_dir)
+    tell_light_bake_progress(folder, detached, "done", 10_000u64, 10_000u64, key, eff_resumed, total_parts, total_parts, session.traced_texels)?
+    .Ok(out_resolved)
+}

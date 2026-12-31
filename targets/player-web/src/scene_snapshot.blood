@@ -1,0 +1,435 @@
+/// Snapshots of clusters and regions that a page reads back.
+namespace pe_player_web
+
+priv fn write_page_report_json(mut jw: std.json.Writer, pr: pe_render.PageReport) {
+    jw.begin_object()
+    jw.field_u64("residentPages", pr.resident_pages)
+    jw.field_u64("residentBytes", pr.resident_bytes)
+    jw.field_u64("budgetBytes", pr.budget)
+    jw.field_u64("limitBytes", pr.limit)
+    jw.field_u64("poolBytes", pr.pool_bytes)
+    jw.field_u64("evictions", pr.evictions)
+    jw.field_u64("protectedPages", pr.protected_pages)
+    jw.key("evictedPages")
+    jw.begin_array()
+    for i in 0u64..pr.evicted_pages.len() { jw.u64(pr.evicted_pages[i].to_u64()) }
+    jw.end_array()
+    jw.field_u64("returns", pr.returns)
+    jw.field_u64("compactions", pr.compactions)
+    jw.field_u64("movedBytes", pr.moved_bytes)
+    jw.field_u64("deferred", pr.deferred)
+    jw.end_object()
+}
+
+/// Prepares a real GPU readback of `Cuts.{feedback, commands, status, grants}` via
+/// `pe_render.Cuts.encode_snapshot` (`CUT_AUDIT_READBACK = 28`, 1:1 `cluster_audit.rs`).
+/// Returns `(total_bytes, frame_header)` (`total_bytes == 0` if no cuts or no frames drawn yet).
+pub fn WebScenePainter.prepare_cluster_snapshot(mut sp: WebScenePainter) -> Result<(u64, pe_gpu_abi.FrameHeader), str> {
+    sp.begin_stream()
+    if std.mem.take(mut sp.cluster_snap_batch) is .Some(prev) {
+        prev.release(mut sp.keeper)
+    }
+    let rsl = sp.running.view_of_mut()
+    let has_cuts = !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].cuts.is_empty()
+    if !has_cuts || rsl[0u64].painter.scene[0u64].cuts[0u64].cut.frame == 0u64 {
+        return .Ok((0u64, sp.keeper.dev.finish_frame()))
+    }
+    let batch = rsl[0u64].painter.scene[0u64].cuts[0u64].cut.encode_snapshot(mut sp.keeper)?
+    let total = batch.byte_len
+    sp.cluster_snap_batch = .Some(move batch)
+    .Ok((total, sp.keeper.dev.finish_frame()))
+}
+
+/// Releases the active `CutSnapshotBatch` staging buffer inside a proper `begin_stream` / `finish_frame`.
+pub fn WebScenePainter.release_cluster_snapshot(mut sp: WebScenePainter) -> pe_gpu_abi.FrameHeader {
+    sp.begin_stream()
+    if std.mem.take(mut sp.cluster_snap_batch) is .Some(prev) {
+        prev.release(mut sp.keeper)
+    }
+    sp.keeper.dev.finish_frame()
+}
+
+/// Complete `clusterSnapshot(start, limit)` JSON driven directly by REAL GPU readback via
+/// `pe_render.CutSnapshot.decode` + `CutSnapshot.summarize` (`packages/render/src/cut_audit.blood`)
+/// + `ModelPages.report()` + `clusterAdvice` (matching `origin/main:crates/render/src/cluster_audit.rs` 1:1!).
+pub fn WebScenePainter.cluster_snapshot_json(mut sp: WebScenePainter, start: u64, limit: u64) -> str {
+    sp.cluster_snapshot_decode_json(start, limit, [])
+}
+
+pub fn WebScenePainter.cluster_snapshot_decode_json(
+    mut sp: WebScenePainter,
+    start: u64,
+    limit: u64,
+    raw_bytes: [u8],
+) -> str {
+    let lim = if limit > 8192u64 { 8192u64 } else { limit }
+    let rsl = sp.running.view_of_mut()
+    let has_scene = !rsl[0u64].painter.scene.is_empty()
+    let has_cuts = has_scene && !rsl[0u64].painter.scene[0u64].cuts.is_empty()
+    let has_pages = has_scene && !rsl[0u64].painter.scene[0u64].pages.is_empty()
+
+    let cut_rep_opt: Option<pe_render.CutReport> = if has_cuts {
+        .Some(rsl[0u64].painter.scene[0u64].cuts[0u64].cut.report())
+    } else {
+        .None
+    }
+    let page_rep_opt: Option<pe_render.PageReport> = if has_pages {
+        scene_pages_report(mut rsl[0u64].painter.scene[0u64])
+    } else {
+        .None
+    }
+
+    let (frame_num, _drawn_sz, _clip, _inv, _exp) = rsl[0u64].painter.diag_frame_meta()
+    let snap_frame = std.num.max<u32>(frame_num, sp.frames_drawn).to_u64()
+
+    // Decode & audit real GPU cut buffers via `pe_render.CutSnapshot.decode` + `summarize`
+    let audit_opt: Option<pe_render.CutAuditSummary> = .None
+    let snap_err: Option<str> = .None
+    if has_cuts && !raw_bytes.is_empty() {
+        if sp.cluster_snap_batch is .Some(batch) {
+            match pe_render.CutSnapshot.decode(batch, raw_bytes) {
+                .Ok(snap) => {
+                    let recs = rsl[0u64].painter.scene[0u64].cuts[0u64].records()
+                    let sum = snap.summarize(rsl[0u64].painter.scene[0u64].cuts[0u64].cut, recs.view_of(), start, lim)
+                    audit_opt = .Some(move sum)
+                }
+                .Err(msg) => { snap_err = .Some(msg) }
+            }
+        }
+    }
+
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+
+    // 1. domains (`tests/runtime/geometry-residency.mjs:26-44` 1:1 contract!)
+    jw.key("domains")
+    jw.begin_array()
+    if cut_rep_opt is .Some(cr) {
+        let counts_opt: Option<pe_render.CutCounts> = match audit_opt {
+            .Some(au) => match au.counts { .Some(c) => .Some(c), .None => cr.latest }
+            .None => cr.latest
+        }
+        let sel = match counts_opt { .Some(l) => l.selected.to_u64(), .None => cr.drawn }
+        let subs = match counts_opt { .Some(l) => l.substitutions.to_u64(), .None => cr.substitutions }
+        let refined = match counts_opt { .Some(l) => l.refined.to_u64(), .None => 0u64 }
+        let frustum = match counts_opt { .Some(l) => l.frustum.to_u64(), .None => 0u64 }
+        let occluded = match counts_opt { .Some(l) => l.occluded.to_u64(), .None => 0u64 }
+        let nonempty = match counts_opt { .Some(l) => l.nonempty_commands.to_u64(), .None => 0u64 }
+        let indices = match counts_opt { .Some(l) => l.hardware_indices.to_u64() + l.software_indices.to_u64(), .None => 0u64 }
+        let support_indices = match audit_opt {
+            .Some(au) => au.support_indices.to_u64()
+            .None => match counts_opt { .Some(l) => l.software_indices.to_u64(), .None => 0u64 }
+        }
+        let leaf_draws = match counts_opt { .Some(l) => l.leaf_draws.to_u64(), .None => 0u64 }
+        let apex_draws = match counts_opt { .Some(l) => l.apex_draws.to_u64(), .None => 0u64 }
+        let shed_draws = match counts_opt { .Some(l) => l.shed_draws.to_u64(), .None => 0u64 }
+        let demand = match counts_opt { .Some(l) => l.demand.to_u64(), .None => 0u64 }
+        let levels_mask = match counts_opt { .Some(l) => l.levels, .None => 0u32 }
+        let proj_err = match counts_opt { .Some(l) => l.projected_error.to_f64(), .None => cr.peak_error.to_f64() }
+        let miss_err = match counts_opt { .Some(l) => l.missing_error.to_f64(), .None => cr.peak_missing_error.to_f64() }
+        jw.begin_object()
+        jw.field_str("domain", "visual")
+        jw.field_str("name", "visual")
+        jw.field_u64("groups", sp.groups_meta.len())
+        jw.field_u64("placements", cr.placements)
+        jw.field_u64("drawn", cr.drawn)
+        jw.field_u64("nodes", cr.nodes)
+        jw.field_u64("selected", sel)
+        jw.field_u64("nonemptyCommands", nonempty)
+        jw.field_u64("indices", indices)
+        jw.field_u64("supportIndices", support_indices)
+        jw.field_u64("refined", refined)
+        jw.field_u64("substitutions", subs)
+        jw.field_u64("frustum", frustum)
+        jw.field_u64("occluded", occluded)
+        jw.field_u64("leafDraws", leaf_draws)
+        jw.field_u64("apexDraws", apex_draws)
+        jw.field_u64("shedDraws", shed_draws)
+        jw.field_u64("demand", demand)
+        jw.key("levels")
+        jw.begin_array()
+        for b in 0u32..(art.CLUSTER_MAX_DEPTH + 1u32) {
+            if (levels_mask & (1u32 << b)) != 0u32 {
+                jw.u64(b.to_u64())
+            }
+        }
+        jw.end_array()
+        jw.field_u64("pageMisses", cr.page_misses)
+        jw.field_f64("projectedError", proj_err)
+        jw.field_f64("missingError", miss_err)
+        jw.key("gpu")
+        jw.begin_object()
+        jw.field_u64("outputLimit", cr.output_limit)
+        jw.field_f64("errorScale", cr.error_scale.to_f64())
+        jw.field_u64("feedbackFrame", cr.feedback_frame)
+        jw.field_bool("failed", cr.failed > 0u64)
+        jw.field_u64("skipped", cr.skipped)
+        jw.end_object()
+        jw.end_object()
+    }
+    jw.end_array()
+
+    // 2. pages
+    let total_res_bytes: u64 = 0u64
+    let page_misses: u64 = 0u64
+    jw.key("pages")
+    jw.begin_array()
+    for i in 0u64..sp.pages_meta.len() {
+        let p = sp.pages_meta[i]
+        let found_ps: Option<pe_render.CutAuditPageStats> = .None
+        if audit_opt is .Some(au) {
+            for pi in 0u64..au.pages.len() {
+                if au.pages[pi].page == p.id { found_ps = .Some(au.pages[pi]); break }
+            }
+        }
+        let is_res = match found_ps {
+            .Some(ps) => ps.resident
+            .None => p.id == 0u32 || (has_pages && rsl[0u64].painter.scene[0u64].pages[0u64].pages.has(p.id))
+        }
+        if is_res { total_res_bytes += p.bytes }
+        let fb_key = match found_ps { .Some(ps) => ps.key, .None => 0u32 }
+        if fb_key >= 0x8000_0000u32 || (audit_opt is .None && !is_res && p.id > 0u32) { page_misses += 1u64 }
+        let req_str = if !(audit_opt is .None) {
+            if fb_key >= 0x8000_0000u32 { "missing" } else if fb_key != 0u32 { "prefetch" } else { "none" }
+        } else {
+            if is_res { "resident" } else { "missing" }
+        }
+        let p_err = if !(audit_opt is .None) { std.f32.from_bits(fb_key & 0x7fff_ffffu32).to_f64() } else { 0.0 }
+        let n_nodes = match found_ps { .Some(ps) => ps.nodes.to_u64(), .None => p.cluster_count.to_u64() }
+        let n_sel = match found_ps { .Some(ps) => ps.selected.to_u64(), .None => if is_res { p.cluster_count.to_u64() } else { 0u64 } }
+        let n_subs = match found_ps { .Some(ps) => ps.substitutions.to_u64(), .None => 0u64 }
+        jw.begin_object()
+        jw.field_u64("id", p.id.to_u64())
+        jw.field_str("name", p.name)
+        jw.field_u64("bytes", p.bytes)
+        jw.field_str("digest", p.digest)
+        jw.field_bool("resident", is_res)
+        jw.field_u64("nodes", n_nodes)
+        jw.field_u64("selected", n_sel)
+        jw.field_u64("substitutions", n_subs)
+        jw.field_str("request", req_str)
+        jw.field_f64("projectedError", p_err)
+        jw.end_object()
+    }
+    jw.end_array()
+
+    // 3. clusters (exact 1:1 `origin/main:crates/render/src/cluster_audit.rs` via `CutAuditSummary.rows`!)
+    let total_clusters: u64 = 0u64
+    let emitted: u64 = 0u64
+    jw.key("clusters")
+    jw.begin_array()
+    if audit_opt is .Some(au) {
+        total_clusters = au.total_nodes
+        emitted = au.rows.len()
+        for ri in 0u64..au.rows.len() {
+            let r: view pe_render.CutAuditRow = au.rows[ri]
+            jw.begin_object()
+            jw.field_str("domain", "visual")
+            jw.field_u64("node", r.node)
+            match r.parent { .Some(pv) => jw.field_u64("parent", pv.to_u64()), .None => jw.field_null("parent") }
+            jw.field_u64("level", r.level.to_u64())
+            jw.field_u64("command", r.command.to_u64())
+            jw.field_u64("tag", r.tag.to_u64())
+            jw.field_u64("slot", r.slot.to_u64())
+            jw.field_u64("piece", r.piece.to_u64())
+            match r.instance { .Some(iv) => jw.field_u64("instance", iv.to_u64()), .None => jw.field_null("instance") }
+            jw.field_u64("page", r.page.to_u64())
+            jw.field_u64("firstIndex", r.first_index.to_u64())
+            jw.field_u64("indices", r.indices.to_u64())
+            match r.support_first { .Some(sf) => jw.field_u64("supportFirst", sf.to_u64()), .None => jw.field_null("supportFirst") }
+            jw.field_u64("supportIndices", r.support_indices.to_u64())
+            jw.field_u64("drawnIndices", r.drawn_indices.to_u64())
+            match r.floor { .Some(fl) => jw.field_str("floor", fl), .None => jw.field_null("floor") }
+            jw.field_str("raster", if r.software { "software" } else { "hardware" })
+            jw.field_bool("foliageDense", r.foliage_dense)
+            match r.detail { .Some(dv) => jw.field_u64("detail", dv.to_u64()), .None => jw.field_null("detail") }
+            jw.field_bool("resident", r.resident)
+            jw.field_bool("selected", r.selected)
+            match r.destination { .Some(dst) => jw.field_u64("destination", dst.to_u64()), .None => jw.field_null("destination") }
+            jw.field_f64("projectedError", r.projected_error.to_f64())
+            jw.field_f64("error", r.error.to_f64())
+            jw.key("bounds")
+            jw.begin_array()
+            jw.begin_array(); jw.f64(r.bounds_min[0u64].to_f64()); jw.f64(r.bounds_min[1u64].to_f64()); jw.f64(r.bounds_min[2u64].to_f64()); jw.end_array()
+            jw.begin_array(); jw.f64(r.bounds_max[0u64].to_f64()); jw.f64(r.bounds_max[1u64].to_f64()); jw.f64(r.bounds_max[2u64].to_f64()); jw.end_array()
+            jw.end_array()
+            jw.field_str("reason", r.reason)
+            jw.end_object()
+        }
+    } else if has_cuts {
+        let recs = rsl[0u64].painter.scene[0u64].cuts[0u64].records()
+        let cut: view pe_render.Cuts = rsl[0u64].painter.scene[0u64].cuts[0u64].cut
+        for i in 0u64..recs.len() {
+            let node = recs[i]
+            if node.mesh[2u64] == 0u32 { continue }
+            let id = total_clusters
+            total_clusters += 1u64
+            if id < start || emitted >= lim { continue }
+            let cmd = node.tree[1u64].to_u64()
+            if cmd >= cut.elements.len() { continue }
+            let item: view pe_render.CutElement = cut.elements[cmd]
+            let page_id = node.mesh[0u64]
+            let is_res = page_id == 0u32 || (page_id.to_u64() < cut.committed.len() && cut.committed[page_id.to_u64()][1u64] != 0u32)
+            let act = is_res && item.instance.is_some()
+            let level = node.tree[3u64] & 255u32
+            let support = node.tree[3u64] >> 8u32
+            let detail_id = node.mesh[3u64]
+            let drawn = if act { node.mesh[2u64] } else { 0u32 }
+            let why_s = if item.instance.is_none() { "inactive" } else if act { if detail_id == 0u32 { "leaf" } else { "parent" } } else { "descendant" }
+            jw.begin_object()
+            jw.field_str("domain", "visual")
+            jw.field_u64("node", i)
+            if node.tree[0u64] != 0xffff_ffffu32 { jw.field_u64("parent", node.tree[0u64].to_u64()) } else { jw.field_null("parent") }
+            jw.field_u64("level", level.to_u64())
+            jw.field_u64("command", cmd)
+            jw.field_u64("tag", item.tag.to_u64())
+            jw.field_u64("slot", item.slot.to_u64())
+            jw.field_u64("piece", item.piece.to_u64())
+            match item.instance { .Some(iv) => jw.field_u64("instance", iv.to_u64()), .None => jw.field_null("instance") }
+            jw.field_u64("page", page_id.to_u64())
+            jw.field_u64("firstIndex", node.mesh[1u64].to_u64())
+            jw.field_u64("indices", node.mesh[2u64].to_u64())
+            if support > 0u32 { jw.field_u64("supportFirst", node.tree[2u64].to_u64()) } else { jw.field_null("supportFirst") }
+            jw.field_u64("supportIndices", support.to_u64())
+            jw.field_u64("drawnIndices", drawn.to_u64())
+            jw.field_null("floor")
+            jw.field_str("raster", "hardware")
+            jw.field_bool("foliageDense", false)
+            if detail_id != 0u32 { jw.field_u64("detail", detail_id.to_u64()) } else { jw.field_null("detail") }
+            jw.field_bool("resident", is_res)
+            jw.field_bool("selected", act)
+            jw.field_null("destination")
+            jw.field_f64("projectedError", 0.0)
+            jw.field_f64("error", node.lower[3u64].to_f64())
+            jw.key("bounds")
+            jw.begin_array()
+            jw.begin_array(); jw.f64(node.lower[0u64].to_f64()); jw.f64(node.lower[1u64].to_f64()); jw.f64(node.lower[2u64].to_f64()); jw.end_array()
+            jw.begin_array(); jw.f64(node.upper[0u64].to_f64()); jw.f64(node.upper[1u64].to_f64()); jw.f64(node.upper[2u64].to_f64()); jw.end_array()
+            jw.end_array()
+            jw.field_str("reason", why_s)
+            jw.end_object()
+            emitted += 1u64
+        }
+    }
+    jw.end_array()
+
+    let is_valid = match (audit_opt, snap_err) {
+        (.Some(au), .None) => au.valid
+        (_, .Some(_)) => false
+        (.None, .None) => true
+    }
+    jw.field_u64("count", total_clusters)
+    jw.field_u64("offset", start)
+    jw.field_u64("omitted", if total_clusters > emitted { total_clusters - emitted } else { 0u64 })
+    jw.field_u64("frame", snap_frame)
+    jw.field_bool("valid", is_valid)
+    jw.key("errors")
+    jw.begin_array()
+    if snap_err is .Some(msg) { jw.str("visual: ${msg}") }
+    if audit_opt is .Some(au) {
+        if au.error is .Some(emsg) { jw.str("visual: ${emsg}") }
+    }
+    jw.end_array()
+
+    let selected_n = match audit_opt {
+        .Some(au) => au.selected
+        .None => match cut_rep_opt {
+            .Some(cr) => match cr.latest { .Some(l) => l.selected.to_u64(), .None => cr.drawn }
+            .None => 0u64
+        }
+    }
+    let cut_buf_bytes = match cut_rep_opt { .Some(cr) => cr.buffer_bytes, .None => 0u64 }
+    let geo_buf_bytes = std.num.max<u64>(65536u64, sp.keeper.bytes[1u64])
+    jw.field_u64("selected", selected_n)
+    jw.field_u64("pageMisses", if !(audit_opt is .None) { page_misses } else { match cut_rep_opt { .Some(cr) => cr.page_misses, .None => page_misses } })
+    jw.field_u64("residentPageBytes", match page_rep_opt { .Some(pr) => pr.resident_bytes, .None => total_res_bytes })
+    jw.field_u64("geometryBufferBytes", geo_buf_bytes)
+    jw.field_u64("cutBufferBytes", cut_buf_bytes)
+
+    jw.key("proxies")
+    jw.begin_object()
+    jw.field_u64("count", sp.proxies_count)
+    jw.field_str("digest", sp.proxies_digest)
+    jw.end_object()
+
+    jw.key("residency")
+    match page_rep_opt {
+        .Some(pr) => write_page_report_json(mut jw, pr)
+        .None => jw.null()
+    }
+    jw.field_raw("conventional", sp.conventional_json) catch { _ => { jw.key("conventional"); jw.begin_object(); jw.end_object() } }
+    jw.key("advice")
+    write_cluster_advice_json(mut jw, sp.models_meta.view_of())
+
+    jw.end_object()
+    let out = jw.finish()
+    out
+}
+
+priv fn shading_obj_bool(obj: std.json.Value, key: str, default_val: bool) -> bool {
+    let .Some(v) = obj.get_view(key) else { return default_val }
+    if v.as_bool() is .Some(b) { return b }
+    if v.get_view("enabled") is .Some(ev) {
+        if ev.as_bool() is .Some(b) { return b }
+    }
+    default_val
+}
+
+priv fn shading_flag_bool(ov: Option<std.json.Value>, key: str, default_val: bool) -> bool {
+    let .Some(obj) = ov else { return default_val }
+    shading_obj_bool(obj, key, default_val)
+}
+
+/// Encodes a non-advancing linear HDR region readback from `Canvas.history[last_shown_turn]`
+/// (`resolved == true`, for `resolvedPixels`) or `Canvas.color` (`resolved == false`, for `linearPixels`).
+pub fn WebScenePainter.prepare_hdr_region_readback(
+    mut sp: WebScenePainter, resolved: bool, x: u32, y: u32, width: u32, height: u32,
+) -> Result<(u32, pe_gpu_abi.FrameHeader), str> {
+    sp.prepare_view_readback(0u32, resolved, x, y, width, height)
+}
+
+pub fn WebScenePainter.view_layout(sp: WebScenePainter) -> str {
+    sp.running.view_of()[0u64].painter.view_layout([sp.surface_width, sp.surface_height])
+}
+
+pub fn WebScenePainter.prepare_view_readback(
+    mut sp: WebScenePainter,
+    index: u32,
+    resolved: bool,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<(u32, pe_gpu_abi.FrameHeader), str> {
+    sp.begin_stream()
+    let byte_len = {
+        let rsl = sp.running.view_of_mut()
+        rsl[0u64].painter.encode_view_readback(mut sp.keeper, index, resolved, x, y, width, height)?
+    }
+    .Ok((byte_len, sp.keeper.dev.finish_frame()))
+}
+
+/// Releases temporary GPU buffers created by `prepare_hdr_region_readback`.
+pub fn WebScenePainter.release_hdr_region_readback(mut sp: WebScenePainter) -> pe_gpu_abi.FrameHeader {
+    sp.begin_stream()
+    {
+        let rsl = sp.running.view_of_mut()
+        rsl[0u64].painter.release_hdr_region_readback(mut sp.keeper)
+    }
+    sp.keeper.dev.finish_frame()
+}
+
+/// Writes the exact 1:1 `origin/main:crates/render/src/output.rs::Output::status` JSON object.
+pub fn WebScenePainter.write_output_json(sp: WebScenePainter, mut jw: std.json.Writer) {
+    write_web_surface_status(mut jw, sp.surface_width, sp.surface_height, sp.surface_format_pascal,
+        sp.output_requested, sp.output_mode, sp.output_hdr, sp.output_reason,
+        sp.display_range, sp.output_headroom, sp.output_headroom_source)
+}
+
+/// Standalone `Renderer.outputReport()` JSON string.
+pub fn WebScenePainter.output_report_json(mut sp: WebScenePainter) -> str {
+    let jw = std.json.Writer.new()
+    sp.write_output_json(mut jw)
+    let out = jw.finish()
+    out
+}

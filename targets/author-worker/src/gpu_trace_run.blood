@@ -1,0 +1,485 @@
+/// Takes samples of a scene at once, or step by step in a session.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// Pool Limit Helper (Readback & Painter Priming live in `player-desktop/src/native_backend.blood`)
+// ---------------------------------------------------------------------------
+
+/// Ensures generous VRAM pool limits for path-tracer / light-baker accumulation buffers while
+/// staying within the device's physical memory envelope.
+priv fn gpu_pt_pool_limits(base: pe_render.PoolLimits, min_total_bytes: u64) -> pe_render.PoolLimits {
+    let want = std.num.max(min_total_bytes, 256u64 * 1024u64 * 1024u64)
+    if base.sum >= want { return base }
+    pe_render.PoolLimits.shared(want)
+}
+
+// ---------------------------------------------------------------------------
+// Real GPU Path Tracer Execution (`render.capture(..., pathTrace=...)`)
+// ---------------------------------------------------------------------------
+
+pub struct GpuPathTraceOutput {
+    pub frame: PweGpuFrame
+    pub rgba: Vec<u8>
+    pub sums: Vec<[f32; 4]>
+    pub direct: Vec<[f32; 4]>
+    pub indirect: Vec<[f32; 4]>
+    pub emission: Vec<[f32; 4]>
+    pub gpu_views: Vec<(str, Vec<u8>)>
+    pub samples: u32
+    pub done: str
+    pub noise: Option<f64>
+    pub trace_ms: f64
+    pub denoised: bool
+    pub denoise_ms: f64
+    pub triangles: u32
+    pub field_tris: u32
+    pub plugin_tris: u32 = 0u32
+    pub clouds_active: bool = false
+    pub unshown_plugins: Vec<str> = []
+    pub volume_left_out: Vec<[str; 2]> = []
+    pub capture_ms: f64
+    pub hierarchy_ms: f64
+    pub missing_cells: u64
+    pub models: u32
+    pub nodes: u32
+    pub solid_glass: u64
+    pub pane_faces: u64
+    pub broken_tris: u64
+    pub level_materials: Vec<str>
+    pub compute_dispatches: u32
+    pub validation_errors: u32
+}
+
+priv fn gpu_pt_model_clips(v: world.VisualSpec, mut names: pe_codec.SortedMap<bool>) -> bool {
+    if !v.visible { return false }
+    let animated = false
+    if v.kind == "model" {
+        let _ = names.insert((v.asset ?? "").clone(), true)
+        animated = v.clip is .Some(_)
+    }
+    for i in 0u64..v.parts.len() {
+        if gpu_pt_model_clips(v.parts[i], mut names) { animated = true }
+    }
+    animated
+}
+
+/// Pose clips at the actual shutter time, including nested visual groups.
+priv fn gpu_pt_repose_if_animated(
+    mut picture: pe_render.Picture,
+    project_root: str,
+    proj: world.Project,
+    card: NativeGpuBackend,
+    seconds: f32,
+) needs { std.sys.Fs } {
+    if seconds <= 0.0f32 || picture.models.placed.is_empty() { return }
+    let has_clip = false
+    let names = pe_codec.SortedMap.new<bool>()
+    for ei in 0u64..proj.scene.entities.len() {
+        if proj.scene.entities[ei].visual is .Some(v) && gpu_pt_model_clips(v, mut names) { has_clip = true }
+    }
+    if !has_clip { return }
+    let tex = pe_render.Textures.none()
+    tex.format = card.texture_format()
+    let lib = pe_render.Library.none()
+    for i in 0u64..names.len() {
+        let nm = names.key_at(i) ?? ""
+        let .Some(a) = proj.assets.get_view(nm) else { continue }
+        if a.format != "model" && !pe_plugin.model_exchange_format(a.format) { continue }
+        let .Ok(bytes) = asset_bytes(project_root, a) else { continue }
+        let _ = lib.add(nm, bytes.view_of(), mut tex) catch { _ => false }
+    }
+    pe_path_tracer.gpu_pt_pose_picture_models(mut picture, proj, lib, seconds)
+}
+
+fn gpu_pt_is_cancelled(cancel_path: Option<str>) -> bool needs { std.sys.Fs } {
+    if cancel_path is .Some(cp) {
+        if std.sys.Fs.exists(cp) catch { _ => false } {
+            return true
+        }
+    }
+    false
+}
+
+/// Persistent cross-frame Temporal SVGF history carried across `gpu_path_trace_view` calls
+/// (so consecutive frames accumulate history `frame 1 -> 2 -> 3 -> 4` with `force_reset = false`
+/// instead of resetting SVGF every call).
+pub struct GpuSvgfHostHistory {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub scene_epoch: u64 = 0u64
+    pub frame_index: u32 = 0u32
+    pub prev_view_proj: pe_math.Mat4 = pe_math.Mat4.identity()
+    pub prev_eye: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub hist_bytes: Vec<u8> = []
+}
+
+pub fn GpuSvgfHostHistory.empty() -> GpuSvgfHostHistory { GpuSvgfHostHistory {} }
+
+pub fn GpuSvgfHostHistory.reset(mut h: GpuSvgfHostHistory) {
+    h.width = 0u32
+    h.height = 0u32
+    h.scene_epoch = 0u64
+    h.frame_index = 0u32
+    h.hist_bytes.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Taking samples: one loop for a picture at once and for a trace that goes on from request to request
+// ---------------------------------------------------------------------------
+
+/// How far a trace has got: the samples it has, what they took, and why it ended.
+pub struct GpuTraceRun {
+    pace: pe_path_tracer.PathPace
+    pub samples: u32 = 0u32
+    /// `samples`, `noise` or `time`, once it has ended
+    pub done: Option<str> = .None
+    pub noise: Option<f64> = .None
+    /// How many samples there were when the noise was measured
+    noise_at: u32 = 0u32
+    pub trace_ms: f64 = 0.0
+    pub denoised: bool = false
+    pub denoise_ms: f64 = 0.0
+    pub dispatches: u32 = 0u32
+    pub validation_errors: u32 = 0u32
+}
+
+/// Most stretches of a picture that go to the card at once. A small picture reaches it before the time is full.
+priv const TRACE_BANDS: u64 = 64u64
+
+fn GpuTraceRun.new(size: [u32; 2]) -> GpuTraceRun { GpuTraceRun { pace: pe_path_tracer.PathPace.new(size) } }
+
+fn GpuTraceRun.send(mut r: GpuTraceRun, ctx: u64, mut keeper: pe_render.Keeper) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let sent = send_and_wait(ctx, mut keeper)?
+    r.validation_errors += sent.validation_errors
+    r.dispatches += sent.compute_dispatches
+    .Ok(())
+}
+
+/// The noise is looked at after 4 samples and after every eighth.
+priv fn next_look(samples: u32) -> u32 { if samples < 4u32 { 4u32 } else { (samples / 8u32 + 1u32) * 8u32 } }
+
+/// What the card works on, and since when, so that a clock tells what each stretch of the picture costs.
+priv struct TraceAhead { bands: Vec<(u64, u64)> = [], since: u64 = 0u64 }
+
+/// Waits until fewer than `limit` jobs are left on the card, and learns what the one before the last took.
+priv fn GpuTraceRun.settle(mut r: GpuTraceRun, ctx: u64, mut keeper: pe_render.Keeper, mut ahead: TraceAhead, limit: u64) needs { pe.ffi.wgpu.WgpuRaw } {
+    if ahead.bands.is_empty() { return }
+    wait_for_card_room(ctx, mut keeper, limit)
+    let now = std.perf.now_ns()
+    r.pace.learn(ahead.bands.view_of(), pe_math.f64_max((now - ahead.since).to_f64() / 1_000_000.0, 0.05))
+    ahead.bands.clear()
+    ahead.since = now
+}
+
+/// Takes up to `count` more samples, fewer when the count, the noise or the time that was asked for is reached
+/// before. As many stretches of the picture make one job as the card does in `PT_JOB_MS`, of one sample or of
+/// several, and one job more waits behind it, so that the card never stands still. The samples and their order do
+/// not depend on that, nor on how often this is called.
+fn GpuTraceRun.trace(
+    mut r: GpuTraceRun,
+    ctx: u64,
+    mut keeper: pe_render.Keeper,
+    kernels: pe_path_tracer.GpuPathTraceKernels,
+    session: pe_path_tracer.GpuPathTraceSession,
+    core: pe_path_tracer.PathTraceOptions,
+    count: u32,
+    cancel_path: Option<str> = .None,
+    progress: Option<FilmTraceProgress> = .None,
+) -> Result<(), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let until = r.samples + std.num.min(count, std.u32.saturating_sub(core.samples, r.samples))
+    let groups = (session.width + 7u32) / 8u32
+    let before = r.trace_ms
+    let began = std.perf.now_ns()
+    let next_update = began
+    let ahead = TraceAhead {}
+    let late = false
+    let row = 0u32
+    while r.done is .None && r.samples < until {
+        if gpu_pt_is_cancelled(cancel_path) { return .Err("path-traced picture cancelled") }
+        // What is looked at after a sample needs that sample whole, and none after it
+        let stop = if late { r.samples + 1u32 } else if core.noise is .Some(_) { std.num.min(until, next_look(r.samples)) } else { until }
+        let room = pe_path_tracer.PT_JOB_MS
+        let bands: Vec<(u64, u64)> = []
+        let whole = r.samples
+        let sent = std.perf.now_ns()
+        while whole < stop && bands.len() < TRACE_BANDS {
+            let strip = (row / r.pace.rows).to_u64()
+            let (strips, cost) = r.pace.next(strip, room)
+            let left = room - (cost ?? pe_path_tracer.PT_JOB_MS)
+            if left < 0.0 && !bands.is_empty() { break }
+            room = left
+            let end = std.num.min(row + strips.to_u32() * r.pace.rows, session.height)
+            // A stretch that takes long by itself goes piece by piece, and alone
+            let pieces = r.pace.pieces(session.width, strip, cost)
+            let wide = std.num.max((groups + pieces - 1u32) / pieces, 1u32)
+            let gx = 0u32
+            if pieces > 1u32 { r.settle(ctx, mut keeper, mut ahead, 1u64); sent = std.perf.now_ns() }
+            while gx < groups {
+                session.encode_sample_band(mut keeper, kernels, core.offset + whole, row, end - row, gx, std.num.min(wide, groups - gx))?
+                gx += wide
+                if pieces > 1u32 && gx < groups {
+                    r.send(ctx, mut keeper)?
+                    wait_for_card_room(ctx, mut keeper, 1u64)
+                    if gpu_pt_is_cancelled(cancel_path) { return .Err("path-traced picture cancelled") }
+                }
+            }
+            bands.push((strip, strip + strips))
+            row = end
+            if row == session.height { row = 0u32; whole += 1u32 }
+            if room <= 0.0 { break }
+        }
+        r.send(ctx, mut keeper)?
+        if ahead.bands.is_empty() { ahead.since = sent } else { r.settle(ctx, mut keeper, mut ahead, 2u64) }
+        ahead.bands = move bands
+        let sure = r.samples
+        r.samples = whole
+        // Before a look at the noise, or at the end, everything has to be done
+        if row == 0u32 && r.samples == stop { r.settle(ctx, mut keeper, mut ahead, 1u64) }
+        let now = std.perf.now_ns()
+        r.trace_ms = pe_math.f64_max(before + (now - began).to_f64() / 1_000_000.0, 0.05)
+        if progress is .Some(job) && (now >= next_update || r.samples == core.samples) {
+            job.publish(if ahead.bands.is_empty() { r.samples } else { sure }, core.samples)
+            next_update = now + 100_000_000u64
+        }
+        if core.time_limit is .Some(limit) { late = r.trace_ms >= limit * 1000.0 }
+        if row != 0u32 { continue }
+        if late {
+            r.done = .Some("time")
+        } else if core.noise is .Some(target) && r.samples >= 4u32 && (r.samples == 4u32 || r.samples % 8u32 == 0u32 || r.samples == until) {
+            r.settle(ctx, mut keeper, mut ahead, 1u64)
+            r.measure(ctx, mut keeper, kernels, session)?
+            if r.noise is .Some(found) && found <= target { r.done = .Some("noise") }
+        }
+    }
+    if !ahead.bands.is_empty() {
+        r.settle(ctx, mut keeper, mut ahead, 1u64)
+        r.trace_ms = pe_math.f64_max(before + (std.perf.now_ns() - began).to_f64() / 1_000_000.0, 0.05)
+    }
+    if r.done is .None && r.samples >= core.samples { r.done = .Some("samples") }
+    .Ok(())
+}
+
+/// Measures the noise of the samples so far. One sample alone does not tell it.
+fn GpuTraceRun.measure(
+    mut r: GpuTraceRun, ctx: u64, mut keeper: pe_render.Keeper, kernels: pe_path_tracer.GpuPathTraceKernels, session: pe_path_tracer.GpuPathTraceSession,
+) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if r.samples < 2u32 || r.noise_at == r.samples { return .Ok(()) }
+    session.encode_noise(mut keeper, kernels, r.samples)?
+    r.send(ctx, mut keeper)?
+    let raw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_NOISE_READBACK, session.noise_bytes)?
+    let blocks = pe_path_tracer.gpu_pt_bytes_to_vec4f(raw.view_of())
+    r.noise = .Some(pe_path_tracer.compute_path_noise(blocks.view_of()))
+    r.noise_at = r.samples
+    .Ok(())
+}
+
+/// Reads one block of the sums from the card: four floats a pixel, added up over all samples.
+fn GpuTraceRun.read_block(
+    mut r: GpuTraceRun, ctx: u64, mut keeper: pe_render.Keeper, session: pe_path_tracer.GpuPathTraceSession, block: u64,
+) -> Result<Vec<[f32; 4]>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    session.encode_read_block(mut keeper, block, false)?
+    r.send(ctx, mut keeper)?
+    let raw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_SUMS_READBACK, session.block_bytes)?
+    .Ok(pe_path_tracer.gpu_pt_bytes_to_vec4f(raw.view_of()))
+}
+
+/// Takes out the noise that is left, by comparing two halves of the samples (`path_clean.wgsl`).
+fn GpuTraceRun.clean(
+    mut r: GpuTraceRun, ctx: u64, mut keeper: pe_render.Keeper, kernels: pe_path_tracer.GpuPathTraceKernels, session: pe_path_tracer.GpuPathTraceSession,
+) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let began = std.perf.now_ns()
+    session.encode_clean(mut keeper, kernels, r.samples)?
+    r.send(ctx, mut keeper)?
+    r.denoise_ms = pe_math.f64_max((std.perf.now_ns() - began).to_f64() / 1_000_000.0, 0.05)
+    r.denoised = true
+    .Ok(())
+}
+
+/// A path trace that stays on the card from `path.start` until `path.stop` and goes on with each `path.step`.
+/// Its samples are those of a capture with the same settings, however they are shared out among the steps. It
+/// has a device of its own, because every other picture empties the one that it is drawn with.
+pub struct GpuInteractivePathSession {
+    card: NativeGpuBackend
+    keeper: pe_render.Keeper
+    painter: pe_render.Painter
+    kernels: pe_path_tracer.GpuPathTraceKernels
+    session: pe_path_tracer.GpuPathTraceSession
+    pt: pe_path_tracer.GpuPathTracer
+    req: pe_path_tracer.PathTraceRequest
+    gaps: Vec<pe_path_tracer.PathGap>
+    scene_epoch: u64
+    /// The system broke off work of the card on this trace, so samples are missing
+    broken: bool = false
+    pub run: GpuTraceRun
+}
+
+priv const PATH_BROKEN: str = "${BROKEN_OFF_WHY}. Start the path trace again"
+
+pub fn GpuInteractivePathSession.start(
+    picture: pe_render.Picture,
+    proj: world.Project,
+    limits: pe_render.PoolLimits,
+    move air: pe_render.FirstAir,
+    move req: pe_path_tracer.PathTraceRequest,
+) -> Result<GpuInteractivePathSession, str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let losses = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+    let card = NativeGpuBackend.open_headless(picture.lens.width, picture.lens.height, .None)
+    if !card.has_wgpu_native {
+        return .Err("hardware GPU (Metal/Vulkan/DX12) is required for GPU path.start")
+    }
+    match gpu_path_open(card.wgpu_ctx, picture, proj, limits, move air, req) {
+        .Ok(opened) => {
+            let broken = pe.ffi.wgpu.WgpuRaw.broken_off_total() != losses
+            let GpuPathOpened { keeper, painter, kernels, session, gaps, scene_epoch, run } = move opened
+            .Ok(GpuInteractivePathSession {
+                card: move card, keeper: move keeper, painter: move painter, kernels: move kernels, session: move session
+                pt: pe_path_tracer.GpuPathTracer.default_interactive(), req: move req, gaps: move gaps, scene_epoch, broken, run: move run
+            })
+        }
+        .Err(why) => { card.close(); .Err(why) }
+    }
+}
+
+priv struct GpuPathOpened {
+    keeper: pe_render.Keeper
+    painter: pe_render.Painter
+    kernels: pe_path_tracer.GpuPathTraceKernels
+    session: pe_path_tracer.GpuPathTraceSession
+    gaps: Vec<pe_path_tracer.PathGap>
+    scene_epoch: u64
+    run: GpuTraceRun
+}
+
+/// Brings the scene to the card and prepares its first sample. The parts of the light are always kept, because
+/// `path.pass` may ask for them later.
+priv fn gpu_path_open(
+    ctx: u64, picture: pe_render.Picture, proj: world.Project, limits_in: pe_render.PoolLimits, move air: pe_render.FirstAir, req: pe_path_tracer.PathTraceRequest,
+) -> Result<GpuPathOpened, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let (width, height) = (picture.lens.width, picture.lens.height)
+    let ask = pe_path_tracer.PathTraceRequest { core: req.core, has_clamp: req.has_clamp }
+    ask.core.keep_parts = true
+    let block_bytes = width.to_u64() * height.to_u64() * 16u64
+    let limits = gpu_pt_pool_limits(limits_in, block_bytes * (ask.blocks() + 10u64) + 128u64 * 1024u64 * 1024u64)
+    let keeper = pe_render.Keeper.within(width, height, limits)
+    let graph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
+    let run = GpuTraceRun.new([width, height])
+    let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air, .None)?
+    let kernels = pe_path_tracer.GpuPathTraceKernels.create(painter, mut keeper, pe_path_tracer.gpu_pt_clone_screen_graph(graph), .None, [], picture.models, false)?
+    let cap = pe_path_tracer.gpu_pt_encode_capture(painter, mut keeper, kernels, picture, proj, graph, false, [])?
+    run.send(ctx, mut keeper)?
+    let corners = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+    let scene = pe_path_tracer.gpu_pt_finish_capture(painter, mut keeper, cap, corners.view_of(), kernels.params, false)?
+    let session = pe_path_tracer.GpuPathTraceSession.create(painter, mut keeper, kernels, scene, ask, width, height, .None)?
+    let airborne = false
+    for one in proj.scene.entities { if one.has_emitter || one.emitter is .Some(_) { airborne = true; break } }
+    let gaps = pe_path_tracer.path_collect_gaps(pe_path_tracer.PathGapInputs {
+        clouds_active: painter.last.read_word(pe_render.OFF_FRAME_CLOUD_CTRL) != 0u32
+        particles_airborne: airborne
+        level_materials: kernels.level.clone()
+        broken_triangles: scene.broken_tris
+        ..pe_path_tracer.PathGapInputs {}
+    })
+    .Ok(GpuPathOpened {
+        keeper: move keeper, painter: move painter, kernels: move kernels, session: move session, gaps: move gaps
+        scene_epoch: std.num.max(scene.total_tris.to_u64(), 1u64), run: move run
+    })
+}
+
+/// Takes up to `count` more samples. The noise filter runs when it was asked for: `denoise` once all samples are
+/// there, `temporalDenoise` after each step, so that a trace can be looked at while it goes on.
+pub fn GpuInteractivePathSession.step(mut g: GpuInteractivePathSession, count: u32) -> Result<(), str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if g.broken { return .Err(PATH_BROKEN) }
+    if g.run.done is .Some(_) { return .Ok(()) }
+    let losses = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+    let ctx = g.card.wgpu_ctx
+    let core = g.req.core
+    g.run.trace(ctx, mut g.keeper, g.kernels, g.session, core, std.num.max(count, 1u32))?
+    g.run.measure(ctx, mut g.keeper, g.kernels, g.session)?
+    if core.temporal_denoise {
+        g.smooth()?
+    } else if core.denoise && g.run.done is .Some(_) && g.run.samples >= 2u32 {
+        g.run.clean(ctx, mut g.keeper, g.kernels, g.session)?
+    }
+    g.broken = pe.ffi.wgpu.WgpuRaw.broken_off_total() != losses
+    if g.broken { .Err(PATH_BROKEN) } else { .Ok(()) }
+}
+
+/// The view stands still and the sums hold all its samples, so the filter has nothing older to blend them with.
+priv fn GpuInteractivePathSession.smooth(mut g: GpuInteractivePathSession) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let began = std.perf.now_ns()
+    let guides: u32 = if g.req.core.denoise { 3u32 } else { 1u32 }
+    g.pt.encode_svgf_frame(
+        mut g.keeper, g.kernels, g.session.sums_buf, guides, g.run.samples, g.session.width, g.session.height, g.scene_epoch, true, true,
+    )?
+    g.run.send(g.card.wgpu_ctx, mut g.keeper)?
+    if g.pt.svgf is .Some(st) {
+        g.session.clean_out = .Some(st.out_buf)
+        g.session.clean_show_g0 = .Some(st.show_bg)
+    }
+    g.run.denoise_ms = pe_math.f64_max((std.perf.now_ns() - began).to_f64() / 1_000_000.0, 0.05)
+    g.run.denoised = true
+    .Ok(())
+}
+
+pub fn GpuInteractivePathSession.size(g: GpuInteractivePathSession) -> [u32; 2] { [g.session.width, g.session.height] }
+
+pub fn GpuInteractivePathSession.to_rgba8(mut g: GpuInteractivePathSession) -> Result<Vec<u8>, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let ctx = g.card.wgpu_ctx
+    g.session.encode_display_finish(mut g.painter, mut g.keeper, g.kernels, std.num.max(g.run.samples, 1u32), g.run.denoised)?
+    g.run.send(ctx, mut g.keeper)?
+    picture_rows(ctx, g.size())
+}
+
+/// One part of the light as `path.pass` gives it: `color`, `direct`, `indirect` or `emission`.
+pub fn GpuInteractivePathSession.light_pass(mut g: GpuInteractivePathSession, name: str) -> Result<Vec<u8>, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let block = if name == "color" { 0u64 } else {
+        let .Some(part) = pe_path_tracer.path_light_pass_index(name) else { return .Err("the path tracer has no light pass '${name}'") }
+        g.session.first_own_block() + part
+    }
+    let sums = g.run.read_block(g.card.wgpu_ctx, mut g.keeper, g.session, block)?
+    .Ok(pw_light_pass_zlib(sums.view_of(), g.run.samples))
+}
+
+/// What `path.start`, `path.step` and `path.pixels` answer.
+pub fn GpuInteractivePathSession.status_json(mut g: GpuInteractivePathSession) -> Result<str, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let points: Vec<pe_path_tracer.PathPointSample> = []
+    if !g.req.points.is_empty() {
+        let sums = g.run.read_block(g.card.wgpu_ctx, mut g.keeper, g.session, 0u64)?
+        points = pe_path_tracer.sample_path_points(sums.view_of(), g.size(), std.num.max(g.run.samples, 1u32), g.req.points.view_of())
+    }
+    .Ok(pe_path_tracer.format_path_status_json(
+        g.size(), g.run.samples, g.req, g.session.height, g.run.denoised, g.run.noise, g.run.trace_ms, g.run.done, g.gaps.view_of(), points.view_of(),
+        if g.run.denoised { .Some(g.run.denoise_ms) } else { .None },
+    ))
+}
+
+pub fn GpuInteractivePathSession.close(mut g: GpuInteractivePathSession) needs { pe.ffi.wgpu.WgpuRaw } {
+    g.pt.release(mut g.keeper)
+    g.painter.give_back(mut g.keeper)
+    let _ = send_and_wait(g.card.wgpu_ctx, mut g.keeper)
+    g.card.close()
+}
+
+/// Runs the COMPLETE real GPU path tracer (`path_capture.wgsl` -> `path_trace.wgsl` ->
+/// `path_noise` -> `path_clean.wgsl` / Temporal SVGF -> `path_show.wgsl` + `Finish` -> optional `pt_view`)
+/// on `backend.wgpu_ctx` (Metal / Vulkan / DX12) with ZERO CPU fallback!
+pub fn gpu_path_trace_scene(
+    mut backend: NativeGpuBackend,
+    picture: pe_render.Picture,
+    proj: world.Project,
+    materials: Option<world.MaterialLibrary>,
+    limits_in: pe_render.PoolLimits,
+    move air_in: pe_render.FirstAir,
+    req_in: pe_path_tracer.PathTraceRequest,
+    extra_passes: [str],
+    cancel_path: Option<str>,
+) -> Result<GpuPathTraceOutput, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let loaded = TraceStream {}
+    let lead = PweFluidLead {}
+    let hist = GpuSvgfHostHistory.empty()
+    gpu_path_trace_view(mut backend, mut lead, mut hist, picture, proj, materials, limits_in, move air_in, req_in, extra_passes, cancel_path, .None, .None, mut loaded)
+}

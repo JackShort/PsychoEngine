@@ -1090,8 +1090,13 @@ KNOWN_BOX_VAR_NAMES = frozenset({
 })
 
 PLUGIN_HELPER_FILES = frozenset({
+    "packages/pe-stock/src/plugin_services.blood",
     "packages/pe-stock/src/plugins.blood",
+    "targets/player-web/src/stock_plugin_services.blood",
     "targets/player-web/src/web_plugins.blood",
+    "targets/pe/src/world_plugin_hooks.blood",
+    "targets/pe/src/world_plugin_services.blood",
+    "targets/pe/src/world_plugin_sessions.blood",
     "targets/pe/src/world_plugins.blood",
 })
 
@@ -1549,11 +1554,11 @@ def guard_shared_plugin_states(
                 "message": f"`{spec['slots_struct']}` holds no plugin state",
             })
 
-    custom = root / "targets/pe/src/custom_player_text.blood"
+    custom = root / "targets/pe/src/custom_player_linked.blood"
     if not custom.is_file() or "Option<std.Cow<@N.SimState>>" not in cache.read_text(custom):
         violations.append({
             "rule": "custom_player_state_not_shared",
-            "file": "targets/pe/src/custom_player_text.blood",
+            "file": "targets/pe/src/custom_player_linked.blood",
             "message": "the text of a custom player must keep its plugin states as `Option<std.Cow<@N.SimState>>`",
         })
 
@@ -2834,118 +2839,9 @@ def guard_card_turns(
 
 MAX_FILE_LOC = 800
 
-# Frozen per-file LOC ceilings for pre-existing >800-LOC non-test `.blood` files.
-# Every unlisted file (including ALL newly created files and all split monoliths) has a
-# hard ceiling of 800 LOC. Shrinking a legacy file is always allowed and emits
-# a tighten note; growing a legacy file by even 1 line or adding any new >800-LOC
-# file fails immediately.
-LEGACY_MAX_FILE_LOC: dict[str, int] = {
-    "packages/engine/src/clip.blood": 1190,
-    "packages/engine/src/diagnostics.blood": 2906,
-    "packages/engine/src/edit_ops.blood": 2265,
-    "packages/engine/src/export_cook.blood": 4739,
-    "packages/engine/src/export_desktop.blood": 2690,
-    "packages/engine/src/game_checks.blood": 865,
-    "packages/engine/src/jobs.blood": 967,
-    "packages/engine/src/kits.blood": 1004,
-    "packages/engine/src/level_reads.blood": 1178,
-    "packages/engine/src/live.blood": 980,
-    "packages/engine/src/live_draft.blood": 1028,
-    "packages/engine/src/material_rules.blood": 886,
-    "packages/engine/src/materials.blood": 1046,
-    "packages/engine/src/mcp.blood": 822,
-    "packages/engine/src/ofpa.blood": 3562,
-    "packages/engine/src/ops.blood": 1353,
-    "packages/engine/src/pack.blood": 3707,
-    "packages/engine/src/plugin.blood": 1206,
-    "packages/engine/src/plugin_config_checks.blood": 1478,
-    "packages/engine/src/plugin_contracts.blood": 1590,
-    "packages/engine/src/preview.blood": 4801,
-    "packages/engine/src/project.blood": 1761,
-    "packages/engine/src/registry.blood": 1180,
-    "packages/engine/src/run_profile.blood": 859,
-    "packages/engine/src/run_reads.blood": 1047,
-    "packages/engine/src/run_sweep.blood": 1524,
-    "packages/engine/src/runner.blood": 4141,
-    "packages/engine/src/service.blood": 7498,
-    "packages/engine/src/sqlite_store.blood": 1704,
-    "packages/engine/src/store.blood": 1777,
-    "packages/engine/src/world_reads.blood": 1184,
-    "packages/pe-gpu-abi/src/device.blood": 1398,
-    "packages/pe-gpu-abi/src/programs.blood": 1733,
-    "packages/pe-kits/src/actions.blood": 3754,
-    "packages/pe-kits/src/dialogue.blood": 1687,
-    "packages/pe-kits/src/inventory.blood": 1120,
-    "packages/pe-kits/src/kit_registry.blood": 875,
-    "packages/pe-kits/src/quest.blood": 1235,
-    "packages/pe-kits/src/saves.blood": 1237,
-    "packages/pe-math/src/earcut.blood": 810,
-    "packages/pe-menu/src/runtime.blood": 3312,
-    "packages/pe-play/src/wishes.blood": 885,
-    "packages/pe-plugin/src/render_extensions.blood": 1117,
-    "packages/pe-script/src/dev_discover.blood": 1636,
-    "packages/pe-script/src/dev_link.blood": 1573,
-    "packages/pe-script/src/game_scripts.blood": 3395,
-    "packages/pe-script/src/sdk_invoke.blood": 1098,
-    "packages/pe-stage/src/presentation.blood": 871,
-    "packages/pe-stage/src/running.blood": 1009,
-    "packages/pe-stock/src/plugins.blood": 896,
-    "packages/pe-verify/src/mbt_cinema_render_pkg_daemon.blood": 1051,
-    "packages/pe-verify/src/mbt_store.blood": 922,
-    "packages/pe-verify/src/plugin_gauntlet.blood": 1324,
-    "packages/recipe/src/document.blood": 905,
-    "packages/recipe/src/stock.blood": 1042,
-    "packages/sound/src/ambisonics.blood": 1571,
-    "packages/sound/src/bank_acoustics.blood": 1610,
-    "packages/sound/src/bank_codec.blood": 1281,
-    "packages/sound/src/bank_convolve.blood": 987,
-    "packages/sound/src/bank_dsp.blood": 2885,
-    "packages/sound/src/bank_mix.blood": 2668,
-    "packages/sound/src/conductor.blood": 1674,
-    "packages/sound/src/granular.blood": 881,
-    "packages/sound/src/graph_dsp.blood": 1790,
-    "packages/sound/src/mixer.blood": 1019,
-    "packages/sound/src/stream.blood": 1143,
-    "packages/unwrap/src/bend.blood": 1033,
-    "packages/unwrap/src/grow.blood": 1063,
-    "targets/author-worker/src/gpu_diagnose_host.blood": 1319,
-    "targets/author-worker/src/gpu_fluid_host.blood": 4072,
-    "targets/author-worker/src/gpu_path_tracer_host.blood": 1481,
-    "targets/author-worker/src/preview_worker_buffers.blood": 1854,
-    "targets/author-worker/src/preview_worker_session.blood": 885,
-    "targets/pe/src/custom_player.blood": 1927,
-    "targets/pe/src/custom_player_pe.blood": 807,
-    "targets/pe/src/custom_player_text.blood": 876,
-    "targets/pe/src/daemon.blood": 2416,
-    "targets/pe/src/errands.blood": 3662,
-    "targets/pe/src/fork.blood": 814,
-    "targets/pe/src/installation.blood": 1822,
-    "targets/pe/src/job_worker.blood": 1551,
-    "targets/pe/src/network_game.blood": 911,
-    "targets/pe/src/open_projects.blood": 822,
-    "targets/pe/src/plugins.blood": 4313,
-    "targets/pe/src/terrain_fast.blood": 835,
-    "targets/pe/src/world_plugins.blood": 2269,
-    "targets/player-desktop/src/desktop_effects.blood": 1431,
-    "targets/player-desktop/src/desktop_host.blood": 1533,
-    "targets/player-desktop/src/device_input.blood": 1008,
-    "targets/player-desktop/src/frame_time.blood": 841,
-    "targets/player-desktop/src/live_player.blood": 1627,
-    "targets/player-desktop/src/live_stdin.blood": 957,
-    "targets/player-desktop/src/native_backend.blood": 1373,
-    "targets/player-desktop/src/preview_worker.blood": 1198,
-    "targets/player-desktop/src/shown_scene.blood": 1988,
-    "targets/player-desktop/src/sound_output.blood": 808,
-    "targets/player-desktop/src/stock_runtime.blood": 1651,
-    "targets/player-web/src/frame_clock.blood": 1125,
-    "targets/player-web/src/game_session.blood": 2035,
-    "targets/player-web/src/scene_render.blood": 5376,
-    "targets/player-web/src/stock_runtime.blood": 1193,
-    "targets/player-web/src/ui_session.blood": 1050,
-    "targets/player-web/src/web_effects.blood": 1318,
-    "targets/player-web/src/web_live.blood": 933,
-    "targets/player-web/src/web_plugins.blood": 832,
-}
+# Frozen ceilings for files that are still longer than the limit. Every file is split, so the
+# list is empty and stays that way: split a file that grows past the limit, do not list it here.
+LEGACY_MAX_FILE_LOC: dict[str, int] = {}
 
 
 def _is_test_blood_file(rel: str, name: str) -> bool:
@@ -3155,7 +3051,7 @@ priv const WEB_PLAYER_NEEDS: [str; 2] = ["world", "render"]
 namespace pe
 priv const OPTIONAL_RUNTIME_EFFECTS: [str; 3] = ["vfx", "cloth", "cinema"]
 """,
-        "targets/pe/src/custom_player_text.blood": """
+        "targets/pe/src/custom_player_linked.blood": """
 namespace pe
 fn linked_set_for(ns: str) -> str { "    p@I: Option<std.Cow<@N.SimState>>\\n" }
 """,
@@ -3513,7 +3409,7 @@ impl pe_plugin.PluginState for SimState {
         # 4c. Guard 4 catches a custom player that copies its states whole
         g4_cp = tmp_root / "g4_cp"
         files = _clean_synthetic_repo()
-        files["targets/pe/src/custom_player_text.blood"] = files["targets/pe/src/custom_player_text.blood"].replace("std.Cow", "std.Box")
+        files["targets/pe/src/custom_player_linked.blood"] = files["targets/pe/src/custom_player_linked.blood"].replace("std.Cow", "std.Box")
         _write_tree(g4_cp, files)
         r4_cp = guard_shared_plugin_states(g4_cp)
         check("g4_catches_a_custom_player_that_copies", not r4_cp["ok"] and any(v["rule"] == "custom_player_state_not_shared" for v in r4_cp["violations"]), str(r4_cp["violations"]))

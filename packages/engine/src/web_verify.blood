@@ -1,0 +1,586 @@
+/// Checks every file of a web export.
+namespace engine
+
+priv struct VerifyBatchJob {
+    dpath: str
+    expected_bytes: u64
+    expected_sha: str
+    original: Vec<u8>
+    has_gz: bool
+    gz_data: Vec<u8>
+    expected_gz_sha: Option<str>
+    has_br: bool
+    br_data: Vec<u8>
+    br_len: u64
+    br_sha: str
+    want_direct: bool
+    has_direct: bool
+}
+
+priv fn verify_batch_item_part(job: VerifyBatchJob, part: u8) -> Option<str> {
+    if part == 0u8 || part == 1u8 {
+        if job.original.len() != job.expected_bytes || pe_codec.sha256(job.original.view_of()) != job.expected_sha {
+            return .Some("digest mismatch: '${job.dpath}'")
+        }
+    }
+    if (part == 0u8 || part == 2u8) && job.has_gz {
+        if job.expected_gz_sha is .Some(gs) {
+            if pe_codec.sha256(job.gz_data.view_of()) != gs {
+                return .Some("gzip digest mismatch: '${job.dpath}'")
+            }
+        }
+        let extracted = match gzip_decompress_bytes(job.gz_data.view_of(), job.original.len() + 64u64) {
+            .Ok(v) => move v
+            .Err(f) => return .Some(f.message)
+        }
+        if extracted.len() != job.original.len() || !std.slice.eq<u8>(extracted.view_of(), job.original.view_of()) {
+            return .Some("compressed digest mismatch: '${job.dpath}'")
+        }
+    }
+    if (part == 0u8 || part == 3u8) && job.has_br {
+        if job.br_len != job.br_data.len() || pe_codec.sha256(job.br_data.view_of()) != job.br_sha {
+            return .Some("Brotli digest mismatch: '${job.dpath}'")
+        }
+    }
+    .None
+}
+
+priv fn flush_verify_batch(mut batch: Vec<VerifyBatchJob>) -> Result<(), EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    let n = batch.len()
+    if n == 0u64 { return .Ok(()) }
+    if std.sync.SimPool.configured_threads() > 1u64 {
+        let task_job = Vec.with_capacity<u64>(n + 8u64)
+        let task_part = Vec.with_capacity<u8>(n + 8u64)
+        // Schedule large items (>= 512 KiB) first, split across raw / gz / br cores.
+        for idx in 0u64..n {
+            if batch[idx].original.len() >= 524288u64 {
+                if batch[idx].has_gz { task_job.push(idx); task_part.push(2u8) }
+                task_job.push(idx); task_part.push(1u8)
+                if batch[idx].has_br { task_job.push(idx); task_part.push(3u8) }
+            }
+        }
+        for idx in 0u64..n {
+            if batch[idx].original.len() < 524288u64 {
+                task_job.push(idx); task_part.push(0u8)
+            }
+        }
+        let nt = task_job.len()
+        let errs = Vec.with_capacity<Option<str>>(nt)
+        for _ in 0u64..nt { errs.push(.None) }
+        if nt >= 2u64 {
+            std.sync.SimPool.par_chunks_mut<Option<str>>(mut errs.items.slice_mut(0u64, nt), 1u64, |ti: u64, mut slot: [Option<str>]| {
+                slot[0u64] = verify_batch_item_part(batch[task_job[ti]], task_part[ti])
+            })
+        } else if nt == 1u64 {
+            errs[0u64] = verify_batch_item_part(batch[task_job[0u64]], task_part[0u64])
+        }
+        // Check errors in deterministic file order (0..n).
+        let per_job_err = Vec.with_capacity<Option<str>>(n)
+        for _ in 0u64..n { per_job_err.push(.None) }
+        for ti in 0u64..nt {
+            if errs[ti] is .Some(msg) {
+                let ji = task_job[ti]
+                if per_job_err[ji] is .None {
+                    per_job_err[ji] = .Some(msg.clone())
+                }
+            }
+        }
+        for idx in 0u64..n {
+            if per_job_err[idx] is .Some(msg) {
+                return .Err(EngineFault.new("verify_failed", msg))
+            }
+        }
+    } else {
+        for idx in 0u64..n {
+            if verify_batch_item_part(batch[idx], 0u8) is .Some(msg) {
+                return .Err(EngineFault.new("verify_failed", msg))
+            }
+        }
+    }
+    for idx in 0u64..n {
+        if batch[idx].has_br {
+            let decoded = brotli_decompress_bytes(batch[idx].br_data.view_of(), batch[idx].original.len())?
+            if !std.slice.eq<u8>(decoded.view_of(), batch[idx].original.view_of()) {
+                return .Err(EngineFault.new("verify_failed", "Brotli source mismatch: '${batch[idx].dpath}'"))
+            }
+            if batch[idx].want_direct != batch[idx].has_direct {
+                return .Err(EngineFault.new("verify_failed", "invalid direct transfer: '${batch[idx].dpath}'"))
+            }
+        }
+    }
+    batch.clear()
+    .Ok(())
+}
+
+/// Verifies a sealed web export directory on disk (`pack.rs::verify`, `verify_originals`,
+/// `verify_beside`, `verify_hosted` 1:1): checks both manifest copies, every original/gzip/Brotli
+/// payload, `brotli.only` exclusivity & Brotli decompression parity, `scenery.json` foundation parts,
+/// `THIRD-PARTY-NOTICES.txt` link, and optional hosted `maxFileBytes` limits.
+pub fn verify_web_export_dir(
+    dir: str,
+    hosted: Option<ExportOptions>,
+    check_copies: bool,
+    checked_manifest_json: Option<str>,
+) -> Result<WebVerifyReport, EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    verify_web_export_dir_inner(dir, hosted, check_copies, checked_manifest_json, .None)
+}
+
+/// Reads a stream and counts its files. None may be over the limit of the host.
+priv fn check_stream(
+    dir: str, path: str, bytes: u64, piece: u64, limit: Option<u64>, mut files: u64, mut largest: u64,
+) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
+    check_stream_files(dir, path, bytes, piece)?
+    let size = if piece == 0u64 { bytes } else { std.num.min(piece, bytes) }
+    check_file_size_limit(stream_file(path, piece, 0u64), size, limit)?
+    files += stream_files(bytes, piece)
+    if size > largest { largest = size }
+    read_stream(dir, path, bytes, piece)
+}
+
+priv fn verify_web_export_dir_inner(
+    dir: str,
+    hosted: Option<ExportOptions>,
+    check_copies: bool,
+    checked_manifest_json: Option<str>,
+    skip_reused_keys: Option<std.Set<str>>,
+) -> Result<WebVerifyReport, EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let limit: Option<u64> = match hosted {
+        .Some(o) => { o.validate()?; o.max_file_bytes }
+        .None => .None
+    }
+    let allow_missing_gz = hosted is .Some(_)
+
+    let manifest_bytes = std.sys.Fs.read("${dir}/manifest.json") catch {
+        _ => return .Err(EngineFault.new("verify_failed", "missing manifest.json in '${dir}'"))
+    }
+    let manifest_txt = std.text.from_utf8_lossy(manifest_bytes.view_of())
+    let mv = parse_json_obj(manifest_txt)?
+    if j_opt_str(mv, "kind") != .Some("local-webgpu") {
+        return .Err(EngineFault.new("verify_failed", "unrecognized export (kind != local-webgpu)"))
+    }
+    let build = j_req_str(mv, "build")?
+    if !is_valid_build_id(build) {
+        return .Err(EngineFault.new("verify_failed", "bad build ID '${build}'"))
+    }
+    let folder = "app-${build}"
+    let desktop = j_opt_str(mv, "target") == .Some("native")
+    let wire = j_opt_str(mv, "wire") ?? ""
+    let entry_v = match mv.get_view("entry") {
+        .Some(ev) => ev
+        .None => return .Err(EngineFault.new("verify_failed", "missing manifest entry"))
+    }
+    if j_opt_str(entry_v, "path") != .Some("index.html") {
+        return .Err(EngineFault.new("verify_failed", "invalid entry path"))
+    }
+
+    let app_manifest_bytes = std.sys.Fs.read("${dir}/${folder}/manifest.json") catch {
+        _ => return .Err(EngineFault.new("verify_failed", "missing ${folder}/manifest.json"))
+    }
+    if pe_codec.sha256(app_manifest_bytes.view_of()) != pe_codec.sha256(manifest_bytes.view_of()) {
+        return .Err(EngineFault.new("verify_failed", "inconsistent manifests"))
+    }
+
+    let verified_files: u64 = 0u64
+    let largest: u64 = 0u64
+    let omitted_gzip: u64 = 0u64
+    let comp_only_count: u64 = 0u64
+
+    let m_paths: [str; 2] = ["manifest.json", "${folder}/manifest.json"]
+    for mi in 0u64..2u64 {
+        check_file_size_limit(m_paths[mi], manifest_bytes.len(), limit)?
+        verified_files += 1u64
+        if manifest_bytes.len() > largest { largest = manifest_bytes.len() }
+        if check_copies {
+            let _ = verify_gzip_copy_disk(dir, m_paths[mi], manifest_bytes.view_of(), .None, allow_missing_gz, limit, mut verified_files, mut largest, mut omitted_gzip)?
+        }
+    }
+
+    let checked_mv: Option<std.json.Value> = match checked_manifest_json {
+        .Some(cm) => match parse_json_obj(cm) { .Ok(v) => .Some(move v), .Err(_) => .None }
+        .None => .None
+    }
+
+    let present_logical = pe_codec.SortedMap.new<bool>()
+    let startup_map = pe_codec.SortedMap.new<bool>()
+    let files_meta = pe_codec.SortedMap.new<(u64, str)>()
+    let has_notices = false
+    let has_only = false
+    let entry_count: u64 = 0u64
+
+    let files_obj = match mv.get_view("files") {
+        .Some(fv) => fv
+        .None => return .Err(EngineFault.new("verify_failed", "missing asset list"))
+    }
+    match files_obj {
+        .Object { keys, values } => {
+            entry_count = keys.len()
+            for i in 0u64..keys.len() {
+                let lpath = keys[i]
+                let item = values[i]
+                let dpath = j_req_str(item, "path")?
+                let mime = j_req_str(item, "type")?
+                if dpath != "${folder}/${lpath}" || mime != mime_for_path(lpath) {
+                    return .Err(EngineFault.new("verify_failed", "unexpected manifest path or type for '${lpath}'"))
+                }
+                let _ = present_logical.insert(lpath.clone(), true)
+                let _ = startup_map.insert(lpath.clone(), j_opt_bool(item, "startup", false))
+                if lpath.starts_with("stream/") {
+                    let _ = files_meta.insert(lpath.clone(), (j_opt_u64(item, "bytes", 0u64)?, j_req_str(item, "sha256")?))
+                }
+                if lpath == NOTICES_FILENAME { has_notices = true }
+                if item.get_view("brotli") is .Some(bv) {
+                    if bv.get_view("only") is .Some(ov) && ov.as_u64() == .Some(1u64) {
+                        has_only = true
+                    }
+                }
+            }
+
+            if !present_logical.contains("world.json") || !present_logical.contains("scenery.json") || !present_logical.contains("scenery/foundation.mesh") {
+                return .Err(EngineFault.new("verify_failed", "build is missing required world.json or scenery files"))
+            }
+            if !present_logical.contains("orders.venom") {
+                return .Err(EngineFault.new("verify_failed", "build is missing orders.venom"))
+            }
+            if has_only && present_logical.contains("main.mjs") && !present_logical.contains("transfer.mjs") {
+                return .Err(EngineFault.new("verify_failed", "compressed-only export requires transfer.mjs"))
+            }
+
+            // Older adapters are self-contained. The compiled reader needs
+            // a normal, authenticated resource even on compressed-only hosts.
+            let base = "${dir}/${folder}"
+            let transfer_needed = false
+            if files_obj.get_view("runtime.mjs") is .Some(pin) {
+                let runtime = read_logical_export_file(base, "runtime.mjs", .Some(pin.to_owned()))?
+                transfer_needed = needs_transfer(runtime.view_of())
+            }
+            if transfer_needed || present_logical.contains("transfer.wasm") {
+                let .Some(adapter) = files_obj.get_view("transfer.mjs") else {
+                    return .Err(EngineFault.new("verify_failed","missing transfer.mjs"))
+                }
+                let js = read_logical_export_file(base, "transfer.mjs", .Some(adapter.to_owned()))?
+                if !needs_transfer(js.view_of()) { return .Err(EngineFault.new("verify_failed","incompatible transfer.mjs")) }
+                let .Some(pin) = files_obj.get_view("transfer.wasm") else {
+                    return .Err(EngineFault.new("verify_failed","missing transfer.wasm"))
+                }
+                if pin.get_view("brotli") is .Some(br) {
+                    if j_opt_u64(br,"only",0u64)? == 1u64 || j_opt_u64(br,"direct",0u64)? == 1u64 {
+                        return .Err(EngineFault.new("verify_failed","transfer.wasm must bootstrap without a decoder"))
+                    }
+                }
+                let reader = read_transfer_client("${base}/transfer.wasm")?
+                if reader.len() != j_opt_u64(pin,"bytes",0u64)? || pe_codec.sha256(reader.view_of()) != j_req_str(pin,"sha256")? {
+                    return .Err(EngineFault.new("verify_failed","invalid transfer.wasm pin"))
+                }
+            }
+
+            // Verify scenery foundation parts
+            let sc_item: Option<std.json.Value> = match files_obj.get_view("scenery.json") {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+            let sc_bytes = read_logical_export_file("${dir}/${folder}", "scenery.json", sc_item)?
+            let _ = verify_scenery_foundation_parts(std.text.from_utf8_lossy(sc_bytes.view_of()), present_logical)?
+
+            // Verify multi-level catalog (`levels.json`) and every per-level scenery/material or streamed package (`origin/main:levels.rs::verify`)
+            if present_logical.contains("levels.json") {
+                if startup_map.get_cloned("levels.json") != .Some(true) {
+                    return .Err(EngineFault.new("verify_failed", "level builds need startup levels.json"))
+                }
+                if present_logical.contains("main.mjs") && !present_logical.contains("levels.mjs") {
+                    return .Err(EngineFault.new("verify_failed", "level builds need the player level loader levels.mjs"))
+                }
+                let lv_item: Option<std.json.Value> = match files_obj.get_view("levels.json") {
+                    .Some(v) => .Some(v.to_owned())
+                    .None => .None
+                }
+                let lv_bytes = read_logical_export_file("${dir}/${folder}", "levels.json", lv_item)?
+                let lv_text = std.text.from_utf8_lossy(lv_bytes.view_of())
+                let (streamed, scenes) = validate_levels_index_doc(lv_text)?
+                if streamed {
+                    verify_streamed_levels_disk(dir, folder, lv_text, files_obj, present_logical, startup_map, files_meta)?
+                } else {
+                    for si in 0u64..scenes.len() {
+                        let (lname, base) = scenes[si]
+                        let sc_key = "${base}scenery.json"
+                        if !present_logical.contains(sc_key) {
+                            return .Err(EngineFault.new("verify_failed", "level '${lname}' is missing '${sc_key}'"))
+                        }
+                        let lsc_item: Option<std.json.Value> = match files_obj.get_view(sc_key) {
+                            .Some(v) => .Some(v.to_owned())
+                            .None => .None
+                        }
+                        let lsc_bytes = read_logical_export_file("${dir}/${folder}", sc_key, lsc_item)?
+                        verify_level_scenery_entries(lname, base, lsc_bytes.view_of(), present_logical, startup_map)?
+                    }
+                }
+            } else {
+                for pi in 0u64..present_logical.len() {
+                    if present_logical.key_at(pi) is .Some(pk) {
+                        if pk.starts_with("levels/") || pk.starts_with("stream/") {
+                            return .Err(EngineFault.new("verify_failed", "missing level index"))
+                        }
+                    }
+                }
+            }
+
+            // Verify each file entry (using bounded parallel `SimPool` batches for CPU-bound SHA-256 + Gzip inflate)
+            let notice_dpath = "${folder}/${NOTICES_FILENAME}"
+            let batch = Vec.with_capacity<VerifyBatchJob>(64u64)
+            let batch_bytes: u64 = 0u64
+            for i in 0u64..keys.len() {
+                let lpath = keys[i]
+                let item = values[i]
+                let dpath = j_req_str(item, "path")?
+                let expected_sha = j_req_str(item, "sha256")?
+                let expected_bytes = j_opt_u64(item, "bytes", 0u64)?
+                let is_only = match item.get_view("brotli") {
+                    .Some(bv) => bv.get_view("only") is .Some(ov) && ov.as_u64() == .Some(1u64)
+                    .None => false
+                }
+                if is_only {
+                    if dpath == "index.html" || dpath == notice_dpath {
+                        return .Err(EngineFault.new("verify_failed", "unsupported compressed-only file '${dpath}'"))
+                    }
+                    let .Some(br_v) = item.get_view("brotli") else {
+                        return .Err(EngineFault.new("verify_failed", "missing brotli metadata for '${dpath}'"))
+                    }
+                    if br_v.get_view("direct") is .Some(dv) && dv.as_u64() == .Some(1u64) {
+                        // ok
+                    } else {
+                        return .Err(EngineFault.new("verify_failed", "compressed-only file requires direct transfer: '${dpath}'"))
+                    }
+                    if item.get_view("gzipSha256") is .Some(_) {
+                        return .Err(EngineFault.new("verify_failed", "unexpected gzip digest on compressed-only file '${dpath}'"))
+                    }
+                    if !can_go_packed(dpath, expected_bytes) {
+                        return .Err(EngineFault.new("verify_failed", "unsupported compressed-only file '${dpath}'"))
+                    }
+                    for ending in ["", ".gz", ".0"] {
+                        if std.sys.Fs.exists("${dir}/${dpath}${ending}") catch { _ => false } {
+                            return .Err(EngineFault.new("verify_failed", "unexpected uncompressed copy for compressed-only file '${dpath}'"))
+                        }
+                    }
+                    let br_len = j_opt_u64(br_v, "bytes", 0u64)?
+                    let br_sha = j_req_str(br_v, "sha256")?
+                    let br_data = check_stream(dir, "${dpath}.br", br_len, piece_in(br_v, br_len)?, limit, mut verified_files, mut largest)?
+                    comp_only_count += 1u64
+                    let transfer = j_opt_u64(item, "transfer", 0u64)?
+                    if br_len != br_data.len() || pe_codec.sha256(br_data.view_of()) != br_sha || transfer != br_len {
+                        return .Err(EngineFault.new("verify_failed", "Brotli digest mismatch: '${dpath}'"))
+                    }
+                    let decoded = brotli_decompress_bytes(br_data.view_of(), expected_bytes)?
+                    if pe_codec.sha256(decoded.view_of()) != expected_sha {
+                        return .Err(EngineFault.new("verify_failed", "Brotli source mismatch: '${dpath}'"))
+                    }
+                    continue
+                }
+
+                let piece = piece_in(item, expected_bytes)?
+                if piece > 0u64 {
+                    let copies = item.get_view("gzipSha256") is .Some(_) || item.get_view("brotli") is .Some(_)
+                        || (std.sys.Fs.exists("${dir}/${dpath}.gz") catch { _ => false })
+                    if copies || !can_split(lpath) || j_opt_u64(item, "transfer", 0u64)? != expected_bytes {
+                        return .Err(EngineFault.new("verify_failed", "unsupported file in pieces '${dpath}'"))
+                    }
+                    let data = check_stream(dir, dpath, expected_bytes, piece, limit, mut verified_files, mut largest)?
+                    if pe_codec.sha256(data.view_of()) != expected_sha {
+                        return .Err(EngineFault.new("verify_failed", "digest mismatch: '${dpath}'"))
+                    }
+                    continue
+                }
+
+                // Fast path when verifying beside an already-checked manifest (`pack.rs::verify_beside`)
+                // or for immutable payloads just hardlinked from an already-verified sealed build.
+                let skip_via_beside = match checked_mv {
+                    .Some(cmv) => match cmv.get_view("files") {
+                        .Some(cf) => match cf.get_view(lpath) {
+                            .Some(old_it) => j_opt_str(old_it, "sha256") == .Some(expected_sha.clone())
+                                && (match old_it.get_view("bytes") { .Some(bv) => bv.as_u64() == .Some(expected_bytes), .None => false })
+                            .None => false
+                        }
+                        .None => false
+                    }
+                    .None => false
+                }
+                let skip_via_linked = match skip_reused_keys {
+                    .Some(sk) => sk.contains(lpath)
+                    .None => false
+                }
+                if skip_via_beside || skip_via_linked {
+                    let st = std.sys.Fs.lstat("${dir}/${dpath}") catch {
+                        _ => return .Err(EngineFault.new("verify_failed", "cannot read build file '${dpath}'"))
+                    }
+                    if !(st.kind is .File) || st.len != expected_bytes {
+                        return .Err(EngineFault.new("verify_failed", "digest mismatch: '${dpath}'"))
+                    }
+                    check_file_size_limit(dpath, st.len, limit)?
+                    verified_files += 1u64
+                    if st.len > largest { largest = st.len }
+                    if check_copies {
+                        if item.get_view("gzipSha256") is .Some(_) {
+                            let gz_exp = j_opt_u64(item, "transfer", 0u64)?
+                            let gz_st = std.sys.Fs.lstat("${dir}/${dpath}.gz") catch {
+                                _ => return .Err(EngineFault.new("verify_failed", "cannot verify '${dpath}.gz': file missing"))
+                            }
+                            if !(gz_st.kind is .File) || gz_st.len != gz_exp {
+                                return .Err(EngineFault.new("verify_failed", "transfer size mismatch: '${dpath}'"))
+                            }
+                            check_file_size_limit("${dpath}.gz", gz_st.len, limit)?
+                            verified_files += 1u64
+                            if gz_st.len > largest { largest = gz_st.len }
+                        }
+                        if item.get_view("brotli") is .Some(br_v) {
+                            let br_exp = j_opt_u64(br_v, "bytes", 0u64)?
+                            let br_st = std.sys.Fs.lstat("${dir}/${dpath}.br") catch {
+                                _ => return .Err(EngineFault.new("verify_failed", "cannot read build file '${dpath}.br'"))
+                            }
+                            if !(br_st.kind is .File) || br_st.len != br_exp {
+                                return .Err(EngineFault.new("verify_failed", "Brotli digest mismatch: '${dpath}'"))
+                            }
+                            check_file_size_limit("${dpath}.br", br_st.len, limit)?
+                            verified_files += 1u64
+                            if br_st.len > largest { largest = br_st.len }
+                        }
+                    }
+                    continue
+                }
+
+                let original = std.sys.Fs.read("${dir}/${dpath}") catch {
+                    _ => return .Err(EngineFault.new("verify_failed", "cannot read build file '${dpath}'"))
+                }
+                check_file_size_limit(dpath, original.len(), limit)?
+                verified_files += 1u64
+                if original.len() > largest { largest = original.len() }
+                if original.len() != expected_bytes {
+                    return .Err(EngineFault.new("verify_failed", "digest mismatch: '${dpath}'"))
+                }
+                if dpath == notice_dpath {
+                    if j_opt_bool(item, "startup", true) {
+                        return .Err(EngineFault.new("verify_failed", "missing deferred ${NOTICES_FILENAME}"))
+                    }
+                    check_notices_utf8(original.view_of())?
+                }
+
+                let has_gz = false
+                let gz_data = Vec.new<u8>()
+                let gz_sha: Option<str> = .None
+                let has_br = false
+                let br_data = Vec.new<u8>()
+                let br_len: u64 = 0u64
+                let br_sha = ""
+                let want_direct = false
+                let has_direct = false
+
+                if check_copies {
+                    gz_sha = j_opt_str(item, "gzipSha256")
+                    if gz_sha is .None && desktop {
+                        let transfer = j_opt_u64(item, "transfer", 0u64)?
+                        if transfer != expected_bytes || item.get_view("brotli") is .Some(_) {
+                            return .Err(EngineFault.new("verify_failed", "unexpected compressed copy: '${dpath}'"))
+                        }
+                    } else {
+                        if needs_gzip_digest(wire) && gz_sha is .None {
+                            return .Err(EngineFault.new("verify_failed", "missing gzip digest: '${dpath}'"))
+                        }
+                        let transfer = j_opt_u64(item, "transfer", 0u64)?
+                        if transfer == 0u64 {
+                            return .Err(EngineFault.new("verify_failed", "invalid transfer size: '${dpath}'"))
+                        }
+                        let gz_rel = "${dpath}.gz"
+                        let gz_full = resolve_project_path(dir, gz_rel)?
+                        let gz_exists = std.sys.Fs.exists(gz_full) catch { _ => false }
+                        if allow_missing_gz && !gz_exists {
+                            omitted_gzip += 1u64
+                            if gz_sha is .Some(gs) {
+                                if !is_hex_64(gs) {
+                                    return .Err(EngineFault.new("verify_failed", "invalid gzip digest: '${dpath}'"))
+                                }
+                            }
+                        } else {
+                            let zipped = std.sys.Fs.read(gz_full) catch {
+                                _ => return .Err(EngineFault.new("verify_failed", "cannot verify '${gz_rel}': file missing"))
+                            }
+                            check_file_size_limit(gz_rel, zipped.len(), limit)?
+                            if transfer != zipped.len() {
+                                return .Err(EngineFault.new("verify_failed", "transfer size mismatch: '${dpath}'"))
+                            }
+                            verified_files += 1u64
+                            if zipped.len() > largest { largest = zipped.len() }
+                            has_gz = true
+                            gz_data = move zipped
+                        }
+                        if item.get_view("brotli") is .Some(br_v) {
+                            let br_raw = std.sys.Fs.read("${dir}/${dpath}.br") catch {
+                                _ => return .Err(EngineFault.new("verify_failed", "cannot read build file '${dpath}.br'"))
+                            }
+                            check_file_size_limit("${dpath}.br", br_raw.len(), limit)?
+                            verified_files += 1u64
+                            if br_raw.len() > largest { largest = br_raw.len() }
+                            br_len = j_opt_u64(br_v, "bytes", 0u64)?
+                            br_sha = j_req_str(br_v, "sha256")?
+                            want_direct = j_opt_bool(item, "startup", false) && is_direct_brotli_for(wire, dpath, original.len(), transfer, br_raw.len())
+                            has_direct = br_v.get_view("direct") is .Some(dv) && dv.as_u64() == .Some(1u64)
+                            has_br = true
+                            br_data = move br_raw
+                        }
+                    }
+                }
+
+                batch_bytes += original.len() + gz_data.len() + br_data.len()
+                batch.push(VerifyBatchJob {
+                    dpath
+                    expected_bytes
+                    expected_sha
+                    original: move original
+                    has_gz
+                    gz_data: move gz_data
+                    expected_gz_sha: move gz_sha
+                    has_br
+                    br_data: move br_data
+                    br_len
+                    br_sha
+                    want_direct
+                    has_direct
+                })
+                if batch.len() >= 64u64 || batch_bytes >= 33554432u64 {
+                    flush_verify_batch(mut batch)?
+                    batch_bytes = 0u64
+                }
+            }
+            flush_verify_batch(mut batch)?
+        }
+        _ => return .Err(EngineFault.new("verify_failed", "manifest files must be an object"))
+    }
+
+    // Verify entry (`index.html` + optional `.gz`)
+    let idx_bytes = std.sys.Fs.read("${dir}/index.html") catch {
+        _ => return .Err(EngineFault.new("verify_failed", "cannot read build file 'index.html'"))
+    }
+    check_file_size_limit("index.html", idx_bytes.len(), limit)?
+    verified_files += 1u64
+    if idx_bytes.len() > largest { largest = idx_bytes.len() }
+    let exp_idx_sha = j_req_str(entry_v, "sha256")?
+    let exp_idx_len = j_opt_u64(entry_v, "bytes", 0u64)?
+    if idx_bytes.len() != exp_idx_len || pe_codec.sha256(idx_bytes.view_of()) != exp_idx_sha {
+        return .Err(EngineFault.new("verify_failed", "digest mismatch: 'index.html'"))
+    }
+    check_notice_link(std.text.from_utf8_lossy(idx_bytes.view_of()), folder, has_notices)?
+    if check_copies {
+        let idx_gz_sha = j_opt_str(entry_v, "gzipSha256")
+        if idx_gz_sha is .Some(_) || !desktop {
+            let _ = verify_gzip_copy_disk(dir, "index.html", idx_bytes.view_of(), idx_gz_sha, allow_missing_gz, limit, mut verified_files, mut largest, mut omitted_gzip)?
+        }
+    }
+
+    .Ok(WebVerifyReport {
+        build_id: build
+        verified: entry_count + 3u64
+        manifest_sha256: pe_codec.sha256(manifest_bytes.view_of())
+        hosted: allow_missing_gz
+        verified_files
+        largest_file_bytes: largest
+        omitted_gzip
+        compressed_only_files: comp_only_count
+        max_file_bytes: limit
+    })
+}

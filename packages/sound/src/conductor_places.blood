@@ -1,0 +1,535 @@
+/// Scenes, recordings, rooms and the listener of the conductor.
+namespace sound
+
+/// Takes over the gains of the picture.
+priv fn Conductor.take_gains(mut c: Conductor, gains: [f64; 6]) {
+    let changed = false
+    for i in 0u64..6u64 {
+        let gain = within(gains[i], 0.0f64, 4.0f64)
+        if gain != c.gains[i] {
+            c.gains[i] = gain
+            changed = true
+        }
+    }
+    if changed { c.levels() }
+}
+
+pub fn Conductor.set_prefs(mut c: Conductor, prefs: SoundPrefs) {
+    c.prefs = prefs
+    c.levels()
+    if !prefs.on {
+        c.stop(false)
+    } else if c.in_play() && c.live && !c.running {
+        c.start_lasting()
+    }
+}
+
+/// A recording is there now. The music and the ambience begin again if they waited for it.
+pub fn Conductor.file_ready(mut c: Conductor, file: u64, recording: Recording) {
+    if !recording.is_stream && recording.clip + 1u64 > c.next_clip_slot { c.next_clip_slot = recording.clip + 1u64 }
+    if recording.is_stream && recording.clip + 1u64 > c.next_stream_slot { c.next_stream_slot = recording.clip + 1u64 }
+    if file >= c.recordings.len() || recording.frames == 0u64 { return }
+    c.recordings[file] = .Some(recording)
+    let waited = c.plan.music.file == .Some(file)
+    for i in 0u64..c.plan.ambient.len() { if c.plan.ambient[i].file == .Some(file) { waited = true } }
+    if waited && c.running { c.start_lasting() }
+}
+
+fn Conductor.recording(c: Conductor, file: Option<u64>) -> Option<Recording> {
+    let .Some(i) = file else { return .None }
+    c.recordings[i]
+}
+
+fn Conductor.baked_for_cue(c: Conductor, cue: str) -> Option<Recording> {
+    let .Some(bi) = c.plan.find_graph_binding(cue) else { return .None }
+    let .Some(pi) = c.plan.find_graph_plan(c.plan.graph_bindings[bi].graph) else { return .None }
+    c.baked_graphs[pi]
+}
+
+/// The game shows another scene: a menu, a run, a pause.
+pub fn Conductor.scene(mut c: Conductor, phase: SoundPhase, tick: u32) {
+    c.phase = phase
+    c.tick = tick
+    if phase == .Menu || tick == 0u32 {
+        c.forget()
+        c.take_gains([1.0f64; 6])
+    }
+    if phase == .Over {
+        c.sustained.clear()
+        c.settings.clear()
+    }
+    c.stop(phase == .Over)
+    if c.in_play() && c.usable() { c.start_lasting() }
+}
+
+/// Switches `Conductor` into exact sample-accurate offline mode (`GUARD_SAMPLES` lead, zero jitter).
+pub fn Conductor.start_offline(mut c: Conductor, tick: u32, start_sample: u64) {
+    c.offline = true
+    c.offline_sample = start_sample
+    c.max_drift_samples = .None
+    c.phase = .Playing
+    c.tick = tick
+    c.forget()
+    c.orders.push(Order.SetExact { exact: true })
+    c.levels()
+    c.start_lasting()
+}
+
+/// Advances exact offline rendering by one 60 Hz tick at exact sample `sample`.
+pub fn Conductor.tick_offline(
+    mut c: Conductor,
+    tick: u32,
+    sample: u64,
+    scene: SoundScene,
+    news: [SoundNews],
+    cut: bool,
+) {
+    let velocity = listener_velocity(c.ear, scene.ear, c.tick, tick, cut || scene.listener_cut)
+    c.offline = true
+    c.offline_sample = sample
+    c.tick = tick
+    c.ear = scene.ear
+    c.take_gains(scene.gains)
+    if !c.running { c.start_lasting() }
+    if cut { c.last_zone_send = .None }
+    c.follow_offline(tick, sample, scene, velocity, cut || scene.listener_cut)
+    c.named.clear()
+    c.happen(tick.to_i64(), news)
+}
+
+/// The window went away: silence, and the clock stands still.
+pub fn Conductor.suspend(mut c: Conductor) {
+    c.stop(false)
+    c.live = false
+}
+
+/// The player is back. Beds and music go on where the clock of the game is.
+pub fn Conductor.resume(mut c: Conductor) {
+    c.live = true
+    if !c.running && c.in_play() && c.prefs.on { c.start_lasting() }
+}
+
+/// What the game does from here is new, even where it has been before.
+priv fn Conductor.forget(mut c: Conductor) {
+    c.sustained.clear()
+    c.settings.clear()
+    c.seen.clear()
+    c.oldest = 0u64
+    for i in 0u64..c.heard.len() { c.heard[i] = .None }
+    c.future_news.clear()
+    c.timeline = SoundTimeline.new()
+    c.next_placed_voice = 0u64
+    c.placed_starts.clear()
+    c.active_spatial_voices.clear()
+    c.voice_obstructions.clear()
+}
+
+/// Ends what plays. With `keep_tail` only what would go on forever ends, and the rest rings out.
+fn Conductor.stop(mut c: Conductor, keep_tail: bool) {
+    // Its sounds end now, not after what is already mixed.
+    if c.running { c.orders.push(.Cut) }
+    c.running = false
+    c.drop_named()
+    c.ticks.reset()
+    if !c.plan.graph_plans.is_empty() && !keep_tail {
+        c.orders.stream_op(StreamOp.Reset)
+        c.placed_starts.clear()
+        c.active_spatial_voices.clear()
+        c.voice_obstructions.clear()
+    }
+    if !keep_tail {
+        let at = c.frame
+        c.orders.cancel(.Duck, at)
+        c.orders.approach(.Duck, 1.0f64, at, 0.09f32)
+    }
+    for i in 0u64..c.voices.len() {
+        let v = c.voices[i]
+        if v.bus != .Ui && (!keep_tail || v.looping || v.score) { c.release(i) }
+    }
+}
+
+/// Fades out the voice at a place of the list.
+priv fn Conductor.release(mut c: Conductor, i: u64) {
+    if c.voices[i].ending { return }
+    c.voices[i].ending = true
+    let id = c.voices[i].id
+    c.orders.push(Order.End { voice: id, at: 0u64 })
+}
+
+/// Moves a voice to where it is heard now.
+priv fn Conductor.locate(mut c: Conductor, v: Playing, smooth: f32) {
+    let p = heard_from(v.at, c.ear, v.range)
+    let at = if c.offline { c.offline_sample } else { c.frame }
+    c.orders.approach(Knob.Gain { voice: v.id }, v.level * p.gain, at, smooth)
+    if v.at is .Some(_) {
+        c.orders.approach(Knob.Pan { voice: v.id }, p.pan, at, smooth)
+        c.orders.approach(Knob.Cutoff { voice: v.id }, std.f64.min(p.cutoff, c.rate * 0.48f64), at, smooth)
+    }
+}
+
+/// Opens a voice. When too many play, the least important one gives way if it is less important than
+/// this one. Its sources follow with `orders.add`.
+fn Conductor.open(mut c: Conductor, wanted: Playing) -> bool {
+    let limit = c.plan.voices
+    if c.voices.len() >= limit {
+        // Those that fade out may stay a little longer, but not without end.
+        if c.voices.len() >= limit + 8u64 {
+            c.counts.dropped += 1u64
+            return false
+        }
+        let full = 0u64
+        let weakest: Option<u64> = .None
+        for i in 0u64..c.voices.len() {
+            let v = c.voices[i]
+            if v.ending { continue }
+            full += 1u64
+            if v.priority >= wanted.priority { continue }
+            let weaker = match weakest { .Some(k) => v.priority < c.voices[k].priority, .None => true }
+            if weaker { weakest = .Some(i) }
+        }
+        if full >= limit {
+            let .Some(k) = weakest else {
+                c.counts.dropped += 1u64
+                return false
+            }
+            c.release(k)
+            c.counts.stolen += 1u64
+        }
+    }
+    let v = wanted
+    v.id = c.next_id
+    c.next_id += 1u64
+    if v.at is .Some(pos) {
+        let p = heard_from(v.at, c.ear, v.range)
+        let voice = Voice.at_place(v.id, v.bus, p.pan.to_f32(), std.f64.min(p.cutoff, c.rate * 0.48f64).to_f32())
+        if c.ear is .Some(ear) {
+            let dx = (pos[0u64] - ear.eye[0u64]).to_f32()
+            let dy = (pos[1u64] - ear.eye[1u64]).to_f32()
+            let dz = (pos[2u64] - ear.eye[2u64]).to_f32()
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 > 1.0e-8f32 {
+                let inv = 1.0f32 / std.f32.sqrt(d2)
+                voice.world_dir = .Some([dx * inv, dy * inv, dz * inv])
+            }
+        }
+        c.orders.begin(move voice)
+    } else {
+        let voice = Voice.new(v.id, v.bus)
+        c.orders.begin(move voice)
+    }
+    c.voices.push(v)
+    if c.offline {
+        // Apply the authored gain at the exact start, including mid-block cues.
+        let p = heard_from(v.at, c.ear, v.range)
+        c.orders.set_gain(v.id, v.level * p.gain, c.offline_sample)
+    } else {
+        c.locate(v, if v.looping { 0.19f32 } else { 0.001f32 })
+    }
+    true
+}
+
+/// Gives the voice that was opened last a recording. One that lasts joins the clock of the game, any
+/// other starts at its beginning.
+fn Conductor.add_recording(mut c: Conductor, r: Recording, time: f64, pitch: f64, looping: bool) {
+    let start = frame_at(time, c.rate)
+    let s = if r.is_stream && r.clip < c.stream_infos.len() {
+        Source.of_stream(r.clip, c.stream_infos[r.clip], start)
+    } else {
+        Source.new(Origin.Recorded { clip: r.clip }, start)
+    }
+    if looping {
+        let passed = c.tick.to_f64() / 60.0f64 * pitch
+        s.position = std.f64.rem_euclid(passed, r.seconds()) * r.rate
+    }
+    s.pitch = pitch
+    s.looping = looping
+    s.follows = looping
+    c.orders.add(move s)
+}
+
+/// Lets music and ambience step back from `from` to `to`, or until somebody ends it.
+fn Conductor.duck(mut c: Conductor, from: f64, to: Option<f64>) {
+    c.duck_to(from, to, 0.34f64)
+}
+
+fn Conductor.duck_to(mut c: Conductor, from: f64, to: Option<f64>, target: f64) {
+    let at = frame_at(from, c.rate)
+    c.orders.cancel(.Duck, at)
+    c.orders.approach(.Duck, target, at, 0.036f32)
+    if to is .Some(end) { c.orders.approach(.Duck, 1.0f64, frame_at(end, c.rate), 0.285f32) }
+}
+
+/// Starts the ambience and the music, or starts them again.
+fn Conductor.start_lasting(mut c: Conductor) {
+    if !c.running { c.restore_graphs() }
+    for i in 0u64..c.voices.len() { if c.voices[i].looping || c.voices[i].score { c.release(i) } }
+    let t = if c.offline { c.offline_sample.to_f64() / c.rate } else { c.now() + 0.009f64 }
+    let seconds = c.tick.to_f64() / 60.0f64
+    c.running = true
+    c.swells.clear()
+    // Louder or quieter with the next picture, whatever the tension was
+    c.tension = -1.0f64
+    let count = c.plan.ambient.len()
+    for i in 0u64..(count + 1u64) {
+        let music = i == count
+        let file = if music { c.plan.music.file } else { c.plan.ambient[i].file }
+        let clip = c.recording(file)
+        let parts = if music { Vec.new<Bed>() } else { texture(c.plan.ambient[i].preset) }
+        if clip is .None && parts.is_empty() { continue }
+        let level = if music { c.plan.music.gain } else { c.plan.ambient[i].gain }
+        let pitch = if music { c.plan.music.pitch } else { c.plan.ambient[i].pitch }
+        let rise = if music { c.plan.music.rise } else { c.plan.ambient[i].rise }
+        let wanted = Playing.new(if music { .Music } else { .Ambient }, level)
+        wanted.priority = 5.0f64
+        wanted.looping = true
+        if !c.open(wanted) { continue }
+        let vid = c.next_id - 1u64
+        let vname = match file {
+            .Some(fi) if fi < c.plan.files.len() => c.plan.files[fi].clone()
+            _ => if music { c.plan.music.preset.clone() } else { c.plan.ambient[i].preset.clone() }
+        }
+        if !vname.is_empty() { c.set_voice_name(vid, move vname) }
+        if c.offline { c.orders.set_gain(vid, level, frame_at(t, c.rate)) }
+        if clip is .Some(r) {
+            c.add_recording(r, t, pitch, true)
+        } else {
+            for k in 0u64..parts.len() {
+                let s = Source.of_bed(parts[k], k, t, seconds, c.rate)
+                c.orders.add(move s)
+            }
+        }
+        c.swells.push(Swell { voice: vid, level, rise })
+    }
+    // Start looping finite procedural graph beds declared in `ambient` / `music`.
+    for bi in 0u64..c.plan.graph_beds.len() {
+        let bed = c.plan.graph_beds[bi]
+        let .Some(pi) = c.plan.find_graph_plan(bed.binding.graph) else { continue }
+        let .Some(r) = c.baked_graphs[pi] else { continue }
+        let bus = bed.binding.bus
+        let level = std.f64.min(bed.binding.gain.to_f64(), 2.0f64) * c.plan.graph_mix.bus_gain(bus)
+        let pitch = within(bed.binding.pitch.to_f64(), 0.4f64, 2.0f64)
+        let wanted = Playing.new(bus, level)
+        wanted.priority = 5.0f64
+        wanted.looping = true
+        if !c.open(wanted) { continue }
+        let vid = c.next_id - 1u64
+        c.set_voice_name(vid, bed.binding.graph.clone())
+        if c.offline { c.orders.set_gain(vid, level, frame_at(t, c.rate)) }
+        c.add_recording(r, t, pitch, true)
+        c.swells.push(Swell { voice: vid, level, rise: bed.rise.to_f64() })
+    }
+    c.score = ""
+    if c.recording(c.plan.music.file) is .Some(_) { return }
+    let .Some(piece) = score(c.plan.music.preset) else { return }
+    c.score = c.plan.music.preset.clone()
+    c.step = 30.0f64 / within(c.plan.bpm ?? piece.bpm, 10.0f64, 600.0f64)
+    c.beat = std.f64.ceil(seconds / c.step).to_u64()
+    c.next = t + c.beat.to_f64() * c.step - seconds
+}
+
+/// The state of the game at `tick` and what happened since the last one. It reaches the mix as one, so
+/// that no sound meets the listener of an earlier state. With `jumped` the game went there by a load, a
+/// seek or a new run: what happened before is not heard again.
+pub fn Conductor.state(mut c: Conductor, tick: u32, scene: SoundScene, news: [SoundNews], jumped: bool) {
+    c.placed_starts.clear()
+    if jumped {
+        c.orders.push(.Cut)
+        c.forget()
+        c.ticks.reset()
+        if !c.plan.graph_plans.is_empty() { c.orders.stream_op(StreamOp.Reset) }
+        c.tick = tick
+        c.recall_graphs(news)
+        if c.running { c.restore_graphs() }
+    }
+    c.follow(tick, scene, jumped || scene.listener_cut)
+    c.named.clear()
+    if !jumped { c.happen(tick.to_i64(), news) }
+}
+
+/// Relative motion at fixed simulation ticks. A camera cut discards the
+/// previous sample without flushing new voices or resetting the transport.
+fn listener_velocity(last: Option<Ear>, at: Option<Ear>, before: u32, tick: u32, cut: bool) -> [f32;3] {
+    let still = [0.0f32;3]
+    if cut || tick <= before { return still }
+    let .Some(a) = last else { return still }
+    let .Some(b) = at else { return still }
+    let hz = 60.0f64 / (tick - before).to_f64()
+    let d = [0.0f32;3]
+    for i in 0u64..3u64 { d[i] = ((b.eye[i] - a.eye[i]) * hz).to_f32() }
+    d
+}
+
+// A moving room's bounds are relative to its actor. The probe has already
+// transformed the listener and applied the room's visibility and fade.
+fn Conductor.place_room(mut c: Conductor, row: std.json.Value) {
+    if !(row.get_view("rooms") is .Some(.List { .. })) { return }
+    c.measured_zone = .None
+    let room = sound_part(row, "room")
+    let .Some(zone) = sound_text(room, "zone") else { return }
+    let .Some(send) = sound_number(room, "send") else { return }
+    for i in 0u64..c.plan.graph_mix.zones.len() {
+        let z = c.plan.graph_mix.zones[i]
+        if z.id == zone && !z.entity.is_empty() {
+            c.measured_zone = .Some((zone.clone(), within(send, 0.0f64, z.send)))
+            return
+        }
+    }
+}
+
+fn Conductor.place_rooms(mut c: Conductor, rows: std.json.Value) {
+    if c.plan.graph_mix.zones.is_empty() { return }
+    c.measured_zone = .None
+    if rows is .List { items } {
+        for i in 0u64..items.len() { c.place_room(items[i]) }
+    }
+}
+
+fn Conductor.zone_at(c: Conductor, eye: [f64;3]) -> (f64, Option<str>) {
+    let level = 0.0f64
+    let zone: Option<str> = .None
+    if c.measured_zone is .Some((id, send)) {
+        level = send
+        zone = .Some(id.clone())
+    }
+    for i in 0u64..c.plan.graph_mix.zones.len() {
+        let z = c.plan.graph_mix.zones[i]
+        if !z.entity.is_empty() { continue }
+        let send = z.weight(eye) * z.send
+        if send > level {
+            level = send
+            zone = .Some(z.id.clone())
+        }
+    }
+    (level, move zone)
+}
+
+priv fn ear_world_basis(e: Ear) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let f0 = pe_math.Vec3.new(
+        (e.target[0u64] - e.eye[0u64]).to_f32(),
+        (e.target[1u64] - e.eye[1u64]).to_f32(),
+        (e.target[2u64] - e.eye[2u64]).to_f32(),
+    )
+    let fwd = if f0.length_squared() > 1.0e-8f32 { f0.normalize_or_zero() } else { pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32) }
+    let steep = std.f32.abs(fwd.y) > 0.99995f32
+    let pole = match e.up {
+        .Some(u) => pe_math.Vec3.new(u[0u64].to_f32(), u[1u64].to_f32(), u[2u64].to_f32())
+        .None => if steep { pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+    }
+    let r0 = fwd.cross(pole)
+    let r_base = if r0.length_squared() > 1.0e-8f32 { r0.normalize_or_zero() } else { pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+    let u_base = r_base.cross(fwd).normalize_or_zero()
+    let roll = e.roll.to_f32()
+    if std.f32.abs(roll) > 1.0e-6f32 {
+        let (sr, cr) = pe_math.libm_sin_cos_f32(roll)
+        let r = pe_math.Vec3.new(
+            r_base.x * cr + u_base.x * sr,
+            r_base.y * cr + u_base.y * sr,
+            r_base.z * cr + u_base.z * sr,
+        ).normalize_or_zero()
+        let u = r.cross(fwd).normalize_or_zero()
+        return (fwd.to_array(), r.to_array(), u.to_array())
+    }
+    (fwd.to_array(), r_base.to_array(), u_base.to_array())
+}
+
+priv fn Conductor.update_listener_and_zones(mut c: Conductor, at: u64, velocity: [f32;3], cut: bool) {
+    let .Some(ear) = c.ear else { return }
+    let (fwd, rgt, up) = ear_world_basis(ear)
+    c.spatial_sync.listener_pos = .Some([ear.eye[0u64].to_f32(), ear.eye[1u64].to_f32(), ear.eye[2u64].to_f32()])
+    c.spatial_sync.listener_frame = .Some((fwd, rgt, up))
+    if !c.plan.graph_plans.is_empty() {
+        let sample = if c.offline { at } else { frame_at(c.now(), 48000.0f64) + 144u64 }
+        c.orders.stream_op(StreamOp.Listener { ear, velocity, cut, sample })
+    }
+    if !c.plan.graph_mix.zones.is_empty() {
+        let (send, zid) = c.zone_at(ear.eye)
+        if cut {
+            c.orders.push(Order.Adjust { knob: .Zone, at, turn: Turn.Set { level: send.to_f32() } })
+        } else if c.last_zone_send != .Some(send) {
+            if c.offline {
+                // Reach the new send by the exact sample specified by the film.
+                c.orders.push(Order.Adjust { knob: .Zone, at: c.frame, turn: Turn.Line { level: send.to_f32(), end: at } })
+            } else {
+                c.orders.approach(.Zone, send, at, 0.04f32)
+            }
+        }
+        c.last_zone_send = .Some(send)
+        c.active_zone = move zid
+    }
+}
+
+/// Follows the listener and the tension, and plays the next steps of the music.
+priv fn Conductor.follow(mut c: Conductor, tick: u32, scene: SoundScene, cut: bool) {
+    let velocity = listener_velocity(c.ear, scene.ear, c.tick, tick, cut)
+    c.tick = tick
+    c.ear = scene.ear
+    c.take_gains(scene.gains)
+    if !c.running || !c.live { return }
+    c.follow_named()
+    let t = c.now()
+    let tension = within(scene.tension, 0.0f64, 1.0f64)
+    if tension != c.tension {
+        let at = c.frame
+        for i in 0u64..c.swells.len() {
+            let s = c.swells[i]
+            c.orders.approach(Knob.Gain { voice: s.voice }, s.level * (1.0f64 + tension * s.rise), at, 0.31f32)
+        }
+        c.tension = tension
+    }
+    c.update_listener_and_zones(c.frame, velocity, cut)
+    for i in 0u64..c.voices.len() {
+        let v = c.voices[i]
+        if v.at is .Some(_) && !v.ending { c.locate(v, 0.038f32) }
+    }
+    if c.score.len() == 0u64 { return }
+    if c.next < t - 0.11f64 {
+        c.next = t + 0.011f64
+        c.counts.late += 1u64
+    }
+    while c.next < t + 0.16f64 {
+        let layers = score_step(c.score, c.beat, tension, c.plan.transpose)
+        if !layers.is_empty() {
+            let wanted = Playing.new(.Music, c.plan.music.gain)
+            wanted.score = true
+            if c.open(wanted) { c.add_layers(layers.view_of(), std.f64.max(t + 0.003f64, c.next), 1.0f64) }
+        }
+        c.beat += 1u64
+        c.next += c.step
+    }
+}
+
+priv fn Conductor.follow_offline(mut c: Conductor, tick: u32, sample: u64, scene: SoundScene, velocity: [f32;3], cut: bool) {
+    let _ = tick
+    c.follow_named()
+    let t = sample.to_f64() / c.rate
+    let tension = within(scene.tension, 0.0f64, 1.0f64)
+    if tension != c.tension {
+        let first = c.tension < 0.0f64
+        for i in 0u64..c.swells.len() {
+            let s = c.swells[i]
+            let target = s.level * (1.0f64 + tension * s.rise)
+            if first {
+                c.orders.set_gain(s.voice, target, sample)
+            } else {
+                c.orders.approach(Knob.Gain { voice: s.voice }, target, sample, 0.31f32)
+            }
+        }
+        c.tension = tension
+    }
+    c.update_listener_and_zones(sample, velocity, cut)
+    for i in 0u64..c.voices.len() {
+        let v = c.voices[i]
+        if v.at is .Some(_) && !v.ending { c.locate(v, if cut { 0.001f32 } else { 0.038f32 }) }
+    }
+    if c.score.len() == 0u64 { return }
+    while c.next < t + 1.0f64 / 60.0f64 {
+        let layers = score_step(c.score, c.beat, tension, c.plan.transpose)
+        if !layers.is_empty() {
+            let wanted = Playing.new(.Music, c.plan.music.gain)
+            wanted.score = true
+            if c.open(wanted) { c.add_layers(layers.view_of(), std.f64.max(t, c.next), 1.0f64) }
+        }
+        c.beat += 1u64
+        c.next += c.step
+    }
+}

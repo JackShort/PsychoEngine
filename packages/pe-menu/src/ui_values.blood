@@ -1,0 +1,538 @@
+/// Values, scopes and names while a menu is evaluated.
+namespace pe_menu
+
+// ---------------------------------------------------------------------------
+// Evaluator & Runtime Values
+// ---------------------------------------------------------------------------
+
+priv enum UiVal {
+    Undefined
+    Null
+    Bool { v: bool }
+    Num { v: f64 }
+    Str { v: str }
+    Array { items: Vec<UiVal> }
+    Object { keys: Vec<str>, vals: Vec<UiVal> }
+    // These three records stay lazy. Aliases and component arguments keep
+    // the identity of the original record, so property access can be tracked.
+    FrameObj
+    GameObj
+    LiveStateObj
+    StateObj
+    // A handler may enrich the event before passing the original or any
+    // alias of it to another function. Keep one private value per dispatch.
+    EventObj { path: Vec<str> }
+    LocalObj { key: str }
+    MathObj
+    Func { idx: u64 }
+    HostFn { name: str }
+    Closure { params: Vec<str>, body_expr: Option<u64>, body_stmt: Option<u64>, env_keys: Vec<str>, env_vals: Vec<UiVal> }
+    Jsx { piece: interface.Piece }
+    JsxFrag { items: Vec<interface.Piece> }
+}
+
+fn UiVal.clone_val(v: UiVal) -> UiVal {
+    match v {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Bool { v } => .Bool { v }
+        .Num { v } => .Num { v }
+        .Str { v } => .Str { v: v.clone() }
+        .Array { items } => {
+            let out = Vec.with_capacity<UiVal>(items.len())
+            for i in 0u64..items.len() { out.push(items[i].clone_val()) }
+            .Array { items: move out }
+        }
+        .Object { keys, vals } => {
+            let ks = Vec.with_capacity<str>(keys.len())
+            let vs = Vec.with_capacity<UiVal>(vals.len())
+            for i in 0u64..keys.len() {
+                ks.push(keys[i].clone())
+                vs.push(vals[i].clone_val())
+            }
+            .Object { keys: move ks, vals: move vs }
+        }
+        .FrameObj => .FrameObj
+        .GameObj => .GameObj
+        .LiveStateObj => .LiveStateObj
+        .StateObj => .StateObj
+        .EventObj { path } => .EventObj { path:ui_copy_path(path.view_of()) }
+        .LocalObj { key } => .LocalObj { key: key.clone() }
+        .MathObj => .MathObj
+        .Func { idx } => .Func { idx }
+        .HostFn { name } => .HostFn { name: name.clone() }
+        .Closure { params, body_expr, body_stmt, env_keys, env_vals } => {
+            let ps = Vec.with_capacity<str>(params.len())
+            for i in 0u64..params.len() { ps.push(params[i].clone()) }
+            let eks = Vec.with_capacity<str>(env_keys.len())
+            let evs = Vec.with_capacity<UiVal>(env_vals.len())
+            for i in 0u64..env_keys.len() {
+                eks.push(env_keys[i].clone())
+                evs.push(env_vals[i].clone_val())
+            }
+            .Closure { params: move ps, body_expr, body_stmt, env_keys: move eks, env_vals: move evs }
+        }
+        .Jsx { piece } => .Jsx { piece: piece.clone_piece() }
+        .JsxFrag { items } => {
+            let out = Vec.with_capacity<interface.Piece>(items.len())
+            for i in 0u64..items.len() { out.push(items[i].clone_piece()) }
+            .JsxFrag { items: move out }
+        }
+    }
+}
+
+priv fn uival_from_json(v: std.json.Value) -> UiVal {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { v: value }
+        .Number { .. } => .Num { v: v.as_f64() ?? 0.0 }
+        .Str { value } => .Str { v: value.clone() }
+        .List { items } => {
+            let out = Vec.with_capacity<UiVal>(items.len())
+            for i in 0u64..items.len() { out.push(uival_from_json(items[i])) }
+            .Array { items: move out }
+        }
+        .Object { keys, values } => {
+            let ks = Vec.with_capacity<str>(keys.len())
+            let vs = Vec.with_capacity<UiVal>(values.len())
+            for i in 0u64..keys.len() {
+                ks.push(keys[i].clone())
+                vs.push(uival_from_json(values[i]))
+            }
+            .Object { keys: move ks, vals: move vs }
+        }
+    }
+}
+
+priv fn ui_copy_path(path: [str]) -> Vec<str> {
+    let keys = Vec.with_capacity<str>(path.len()+1u64)
+    for key in path { keys.push(key.clone()) }
+    keys
+}
+
+fn UiEvalCtx.event_at(ctx: UiEvalCtx,path:[str]) -> std.json.Value {
+    let part = ctx.event_root.clone()
+    for key in path { part = interface.j_get(part,key) }
+    part
+}
+
+fn UiEvalCtx.json_value(mut ctx: UiEvalCtx, env: EvalEnv, v: UiVal) -> std.json.Value {
+    match v {
+        .FrameObj => {
+            let keys = interface.j_object_keys(env.frame)
+            for key in keys { let _ = ctx.read_ui.insert(key.clone()) }
+            let game = ctx.json_value(env, .GameObj)
+            let with_game = interface.j_set(env.frame,"game",game)
+            let with_state = interface.j_set(with_game,"state",ctx.state)
+            interface.j_set(with_state,"local",ctx.local)
+        }
+        .GameObj => {
+            let keys = interface.j_object_keys(ctx.game_view(env))
+            let owned = ctx.game_view(env).to_owned()
+            for key in keys { let _ = ctx.read_game.insert(key.clone()) }
+            ctx.whole_state = true
+            move owned
+        }
+        .LiveStateObj => {
+            ctx.whole_state = true
+            let g = ctx.game_view(env)
+            interface.j_get(g,"state")
+        }
+        .EventObj { path } => ctx.event_at(path.view_of())
+        .StateObj => ctx.state.clone()
+        .LocalObj { key } => if key.is_empty() { ctx.local.clone() } else { interface.j_get(ctx.local,key) }
+
+        .Undefined | .Null => .Null
+        .Bool { v } => interface.j_bool(v)
+        .Num { v } => {
+            if std.f64.is_finite(v) && std.f64.floor(v) == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
+                interface.j_i64(v.to_i64())
+            } else {
+                interface.j_f64(v)
+            }
+        }
+        .Str { v } => interface.j_str(v)
+        .Array { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(ctx.json_value(env, items[i])) }
+            interface.j_list(out)
+        }
+        .Object { keys, vals } => {
+            let o = std.json.object()
+            let n = keys.len()
+            if n == 1u64 {
+                if !(vals[0u64] is .Undefined) {
+                    o.push(keys[0u64], ctx.json_value(env, vals[0u64]))
+                }
+            } else {
+                for i in 0u64..n {
+                    if vals[i] is .Undefined { continue }
+                    let shadowed = false
+                    for j in (i+1u64)..n {
+                        if keys[j] == keys[i] { shadowed = true; break }
+                    }
+                    if !shadowed { o.push(keys[i], ctx.json_value(env, vals[i])) }
+                }
+            }
+            o.finish()
+        }
+        _ => .Null
+    }
+}
+
+priv fn uival_truthy(v: UiVal) -> bool {
+    match v {
+        .Undefined | .Null => false
+        .Bool { v } => v
+        .Num { v } => v != 0.0 && !std.f64.is_nan(v)
+        .Str { v } => !v.is_empty()
+        _ => true
+    }
+}
+
+priv fn uival_num(v: UiVal) -> f64 {
+    match v {
+        .Num { v } => v
+        .Bool { v } => if v { 1.0 } else { 0.0 }
+        .Null => 0.0
+        .Str { v } => std.num.parse_f64(v) catch { _ => 0.0 }
+        _ => 0.0
+    }
+}
+
+priv fn push_js_num_bytes(mut buf: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) { buf.push_byte(48u8); return }
+    if std.f64.floor(v) == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
+        let iv = v.to_i64()
+        if iv == 0i64 { buf.push_byte(48u8); return }
+        let neg = iv < 0i64
+        let u: u64 = if neg { (-iv).to_u64() } else { iv.to_u64() }
+        if neg { buf.push_byte(45u8) }
+        let digs: [u8; 20] = [0u8; 20]
+        let n = 0u64
+        while u > 0u64 {
+            digs[n] = (48u64 + (u % 10u64)).to_u8()
+            u = u / 10u64
+            n += 1u64
+        }
+        while n > 0u64 {
+            n -= 1u64
+            buf.push_byte(digs[n])
+        }
+        return
+    }
+    let text: [u8; 24] = [0u8; 24]
+    let n = 0u64
+    std.json.put_f64(mut text, mut n, v)
+    buf.push_bytes(text[0u64..n])
+}
+
+priv fn push_uival_str_bytes(mut buf: std.bytes.Bytes, v: UiVal) {
+    match v {
+        .Str { v: s } => buf.push_str(s)
+        .Num { v: n } => push_js_num_bytes(mut buf, n)
+        .Bool { v: b } => buf.push_str(if b { "true" } else { "false" })
+        .Null => buf.push_str("null")
+        .Undefined => buf.push_str("undefined")
+        _ => {}
+    }
+}
+
+priv fn fmt_js_num(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "0" }
+    if std.f64.floor(v) == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
+        return "${v.to_i64()}"
+    }
+    let text: [u8; 24] = [0u8; 24]
+    let n = 0u64
+    std.json.put_f64(mut text, mut n, v)
+    std.text.from_utf8_lossy(text[0u64..n])
+}
+
+priv fn uival_str(v: UiVal) -> str {
+    match v {
+        .Str { v } => v.clone()
+        .Num { v } => fmt_js_num(v)
+        .Bool { v } => if v { "true" } else { "false" }
+        .Null => "null"
+        .Undefined => "undefined"
+        _ => ""
+    }
+}
+
+priv fn uival_strict_eq(a: UiVal, b: UiVal) -> bool {
+    match (a, b) {
+        (.Undefined, .Undefined) => true
+        (.Null, .Null) => true
+        (.Bool { v: x }, .Bool { v: y }) => x == y
+        (.Num { v: x }, .Num { v: y }) => x == y
+        (.Str { v: x }, .Str { v: y }) => x == y
+        _ => false
+    }
+}
+
+priv fn uival_loose_eq(a: UiVal, b: UiVal) -> bool {
+    match (a, b) {
+        (.Null, .Undefined) | (.Undefined, .Null) => true
+        _ => uival_strict_eq(a, b)
+    }
+}
+
+priv struct UiScope {
+    keys: Vec<str>
+    vals: Vec<UiVal>
+}
+
+fn UiScope.new() -> UiScope {
+    UiScope { keys: Vec.new<str>(), vals: Vec.new<UiVal>() }
+}
+
+fn UiScope.with_capacity(cap: u64) -> UiScope {
+    UiScope { keys: Vec.with_capacity<str>(cap), vals: Vec.with_capacity<UiVal>(cap) }
+}
+
+fn UiScope.set(mut sc: UiScope, k: str, move v: UiVal) {
+    let i = sc.keys.len()
+    while i > 0u64 {
+        i -= 1u64
+        if sc.keys[i] == k {
+            sc.vals[i] = move v
+            return
+        }
+    }
+    sc.keys.push(k.clone())
+    sc.vals.push(move v)
+}
+
+priv fn UiScope.get(sc: UiScope, k: str) -> Option<UiVal> {
+    let i = sc.keys.len()
+    while i > 0u64 {
+        i -= 1u64
+        if sc.keys[i] == k {
+            return .Some(sc.vals[i].clone_val())
+        }
+    }
+    .None
+}
+
+fn UiScope.get_view(sc: UiScope, k: str) -> Option<view UiVal> {
+    let i = sc.keys.len()
+    while i > 0u64 {
+        i -= 1u64
+        if sc.keys[i] == k {
+            return sc.vals.get_view(i)
+        }
+    }
+    .None
+}
+
+fn UiScope.index_of(sc: UiScope, k: str) -> Option<u64> {
+    let i = sc.keys.len()
+    while i > 0u64 {
+        i -= 1u64
+        if sc.keys[i] == k {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv struct EvalEnv {
+    script: view UiScript
+    frame: view std.json.Value
+    game: view std.json.Value
+}
+
+priv struct UiEvalCtx {
+    state: std.json.Value
+    game_mut: Option<std.json.Value> = .None
+    read_ui: std.Set<str> = Set.new<str>()
+    read_game: std.Set<str> = Set.new<str>()
+    read_state: std.Set<str> = Set.new<str>()
+    whole_state: bool = false
+    game_dirty: bool = false
+    state_dirty: bool = false
+    local_dirty: bool = false
+    frozen_game: bool = false
+    frozen_state: bool = false
+    commands: Vec<std.json.Value>
+    steps: u64
+    globals: UiScope
+    event_root: std.json.Value = std.json.Value.Null
+    local: std.json.Value
+    windows: std.json.Value
+    depth: u32 = 0u32
+    loop_ctrl: u8 = 0u8
+    error: str = ""
+}
+
+fn UiEvalCtx.game_view(ctx: UiEvalCtx, env: EvalEnv) -> view std.json.Value {
+    match ctx.game_mut {
+        .Some(g) => g
+        .None => env.game
+    }
+}
+
+fn UiEvalCtx.begin(mut ctx: UiEvalCtx, env: EvalEnv) {
+    let globals = UiScope.new()
+    for i in 0u64..env.script.top_stmts.len() {
+        let _ = ctx.eval_stmt(env, env.script.top_stmts[i], mut globals)
+        if !ctx.error.is_empty() { break }
+    }
+    ctx.globals = move globals
+}
+
+fn UiEvalCtx.in_budget(mut ctx: UiEvalCtx) -> bool {
+    if !ctx.error.is_empty() { return false }
+    ctx.steps += 1u64
+    if ctx.steps > 50000u64 || ctx.depth >= 64u32 {
+        ctx.error = "Interface script exceeded the execution budget"
+        return false
+    }
+    true
+}
+
+fn UiEvalCtx.get_prop(mut ctx: UiEvalCtx, env: EvalEnv, obj: UiVal, prop: str) -> UiVal {
+    match obj {
+        .EventObj { path } => {
+            let node = ctx.event_at(path.view_of())
+            let .Some(field) = node.get_view(prop) else { return .Undefined }
+            if field.is_object() {
+                let keys = ui_copy_path(path.view_of())
+                keys.push(prop.clone())
+                return .EventObj { path:move keys }
+            }
+            uival_from_json(field.to_owned())
+        }
+        .FrameObj => {
+            if prop == "game" { return .GameObj }
+            if prop == "state" { return .StateObj }
+            if prop == "local" { return .LocalObj { key: "" } }
+            let _ = ctx.read_ui.insert(prop.clone())
+            match env.frame.get_view(prop) {
+                .Some(v) => uival_from_json(v)
+                .None => .Undefined
+            }
+        }
+        .GameObj => {
+            let _ = ctx.read_game.insert(prop.clone())
+            let g = ctx.game_view(env)
+            match g.get_view(prop) {
+                .Some(v) => if prop == "state" && v.is_object() { .LiveStateObj } else { uival_from_json(v) }
+                .None => .Undefined
+            }
+        }
+        .LiveStateObj => {
+            let _ = ctx.read_state.insert(prop.clone())
+            let g = ctx.game_view(env)
+            if g.get_view("state") is .Some(state) && state.get_view(prop) is .Some(v) {
+                return uival_from_json(v)
+            }
+            .Undefined
+        }
+
+        .Undefined | .Null => .Undefined
+        .LocalObj { key } => {
+            if key.is_empty() && interface.j_has(ctx.local,prop) { return .LocalObj { key: prop.clone() } }
+            let obj = interface.j_get(ctx.local,key)
+            if interface.j_has(obj,prop) { uival_from_json(interface.j_get(obj,prop)) } else { .Undefined }
+        }
+        .StateObj => match ctx.state.get_view(prop) {
+            .Some(v) => uival_from_json(v)
+            .None => .Undefined
+        }
+        .MathObj => .HostFn { name: "Math.${prop}" }
+        .Object { keys, vals } => {
+            let i = keys.len()
+            while i > 0u64 {
+                i -= 1u64
+                if keys[i] == prop { return vals[i].clone_val() }
+            }
+            .Undefined
+        }
+        .Array { items } => {
+            if prop == "length" { return .Num { v: items.len().to_f64() } }
+            let index = std.num.parse_u64(prop) catch { _ => return .Undefined }
+            if index < items.len() { return items[index].clone_val() }
+            .Undefined
+        }
+        .Str { v } => {
+            if prop == "length" { return .Num { v: interface.count_utf16_units(v).to_f64() } }
+            .Undefined
+        }
+        _ => .Undefined
+    }
+}
+
+fn UiEvalCtx.assign_name(mut ctx: UiEvalCtx, mut sc: UiScope, key: str, move value: UiVal) {
+    if !sc.keys.contains(key) && ctx.globals.keys.contains(key) {
+        ctx.globals.set(key,move value)
+    } else { sc.set(key,move value) }
+}
+
+fn UiEvalCtx.lookup(ctx: UiEvalCtx, env: EvalEnv, sc: UiScope, name: str) -> UiVal {
+    if sc.get(name) is .Some(v) { return move v }
+    if ctx.globals.get(name) is .Some(v) { return move v }
+    if name == "Math" { return .MathObj }
+    if name == "Object" || name == "JSON" || name == "structuredClone" { return .HostFn { name:name.clone() } }
+    if name == "Error" || name == "Number" || name == "String" || name == "Array" || name == "local" || name == "virtualize" {
+        return .HostFn { name: name.clone() }
+    }
+    if name == "__jsx" || name == "command" || name == "input" || name == "emit" || name == "send" || name == "t" {
+        return .HostFn { name: name.clone() }
+    }
+    for i in 0u64..env.script.funcs.len() {
+        if env.script.funcs[i].name == name {
+            return .Func { idx: i }
+        }
+    }
+    .Undefined
+}
+
+priv fn str_replace_first(s: str, from: str, to: str) -> str {
+    if from.is_empty() { return s.clone() }
+    let idx = std.text.find(s, from) catch { _ => return s.clone() }
+    let b: [u8] = s
+    let head = std.text.from_utf8_lossy(b[0u64..idx])
+    let tail = std.text.from_utf8_lossy(b[(idx + from.len())..b.len()])
+    "${head}${to}${tail}"
+}
+
+priv fn flatten_jsx_children_owned(move items: Vec<UiVal>, mut kids: Vec<interface.Piece>, mut text: std.bytes.Bytes) {
+    for item in move items {
+        match move item {
+            .Undefined | .Null | .Bool { .. } => {}
+            .Str { v } => text.push_str(v)
+            .Num { v } => push_js_num_bytes(mut text, v)
+            .Jsx { piece } => kids.push(move piece)
+            .JsxFrag { items: frag } => {
+                for p in move frag { kids.push(move p) }
+            }
+            .Array { items: sub } => flatten_jsx_children_owned(move sub, mut kids, mut text)
+            _ => {}
+        }
+    }
+}
+
+priv fn has_inline_jsx(items: [UiVal]) -> bool {
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Jsx { .. } | .JsxFrag { .. } => return true
+            .Array { items: sub } => if has_inline_jsx(sub.view_of()) { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn inline_piece_json(piece: interface.Piece) -> std.json.Value {
+    let desc = std.json.object()
+    desc.push("tag",interface.j_str(piece.tag ?? ""))
+    desc.push("text",interface.j_str(piece.text))
+    desc.push("props",piece.props.clone())
+    if piece.runs is .List { .. } { desc.push("runs",piece.runs.clone()) }
+    let children = Vec.new<std.json.Value>()
+    for c in piece.children { children.push(inline_piece_json(c)) }
+    desc.push("children",interface.j_list(children))
+    desc.finish()
+}

@@ -1,0 +1,358 @@
+/// The process that serves a network game on its own.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Standalone Background `pe __network <dir>` Worker Process Runtime
+// (Placed inside `HostNetworkListener..NetworkListenerHost.close_all` so
+//  custom `pe` builds pruning `pe-network` strip it automatically!)
+// ---------------------------------------------------------------------------
+
+priv const NW_TOK_WS_LISTENER: u64   = 1u64
+priv const NW_TOK_CTRL_LISTENER: u64 = 2u64
+priv const NW_TOK_SIGNAL: u64        = 3u64
+priv const NW_TOK_CONN_BASE: u64     = 100u64
+priv const NW_TICK_INTERVAL_NS: u64  = 16_666_667u64
+
+priv struct NwWsConn {
+    token: u64
+    fd_raw: i32
+    upgraded: bool
+    invitation: str
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    close_after_tx: bool
+    closed: bool
+    parser: pe_network.WsFrameParser
+}
+
+priv struct NwCtrlConn {
+    token: u64
+    fd_raw: i32
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    close_after_tx: bool
+    closed: bool
+}
+
+priv fn nw_sanitize_filename(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8
+        out.push_byte(if ok { c } else { 95u8 })
+    }
+    if out.len() == 0u64 { return "net" }
+    out.into_str_lossy()
+}
+
+priv fn nw_write_atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let tmp = "${path}.tmp"
+    if (try std.sys.Fs.write(tmp, std.bytes.of_str(text))).is_err() { return false }
+    if (try std.sys.Fs.rename(tmp, path)).is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        return false
+    }
+    true
+}
+
+priv fn nw_register_by_net(state_dir: str, net_id: str, listener_id: str, ctrl_port: u16, ws_port: u16, worker_dir: str) -> str
+needs { std.sys.Fs, std.sys.Process } {
+    let reg_dir = "${state_dir}/net-workers"
+    let _ = try std.sys.Fs.make_dir_all(reg_dir)
+    let reg_path = "${reg_dir}/by-net-${nw_sanitize_filename(net_id)}.json"
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"pid\":")
+    jb.push_u64(std.sys.Process.pid().to_u64())
+    jb.push_raw(",\"ctrlPort\":")
+    jb.push_u64(ctrl_port.to_u64())
+    jb.push_raw(",\"port\":")
+    jb.push_u64(ws_port.to_u64())
+    jb.push_raw(",\"network\":")
+    jb.push_str(net_id)
+    jb.push_raw(",\"listener\":")
+    jb.push_str(listener_id)
+    jb.push_raw(",\"workerDir\":")
+    jb.push_str(worker_dir)
+    jb.push_byte(125u8)
+    let _ = nw_write_atomic(reg_path, jb.into_str())
+    reg_path
+}
+
+priv fn nw_try_parse_http(raw: [u8]) -> Result<Option<(pe_network.HttpRequest, u64)>, str> {
+    let .Some(hend) = pe_network.find_crlf_crlf(raw) else {
+        if raw.len() > pe_network.MAX_HTTP_HEADERS { return .Err("HTTP headers too large") }
+        return .Ok(.None)
+    }
+    let head = std.text.from_utf8_lossy(raw[0u64..hend])
+    let lines = head.split("\r\n")
+    if lines.len() == 0u64 { return .Err("empty HTTP request") }
+    let parts = lines[0u64].split(" ")
+    if parts.len() < 3u64 { return .Err("malformed HTTP request line") }
+    let method = parts[0u64].clone()
+    let path = parts[1u64].clone()
+    let headers = Vec.new<pe_network.HttpHeader>()
+    let content_len: u64 = 0u64
+    for li in 1u64..lines.len() {
+        let line = lines[li]
+        if line.is_empty() { continue }
+        if engine.split_once_byte(line, 58u8) is .Some((k, v)) {
+            let kl = engine.ascii_lower(k.trim())
+            let vt = v.trim()
+            if kl == "content-length" {
+                content_len = std.num.parse_u64(vt) catch { _ => return .Err("invalid Content-Length") }
+                if content_len > pe_network.MAX_HTTP_BODY { return .Err("HTTP body too large") }
+            }
+            headers.push(pe_network.HttpHeader { name: kl, value: vt })
+        }
+    }
+    let body_start = hend + 4u64
+    let need = body_start + content_len
+    if raw.len() < need { return .Ok(.None) }
+    let body = Vec.with_capacity<u8>(content_len)
+    if content_len > 0u64 {
+        for i in body_start..need { body.push(raw[i]) }
+    }
+    .Ok(.Some((pe_network.HttpRequest { method, path, headers: move headers, body: move body }, need)))
+}
+
+priv fn nw_consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
+    if n >= buf.len() { buf.clear(); return }
+    let rem = buf.len() - n
+    let tail = std.bytes.Bytes.with_capacity(rem)
+    tail.push_bytes(buf.view_of()[n..buf.len()])
+    buf = move tail
+}
+
+priv fn nw_queue_ws_text(mut tx: std.bytes.Bytes, text: str) {
+    let tb: [u8] = text
+    let frame = pe_network.ws_write_frame(.Text, tb, false, [0u8, 0u8, 0u8, 0u8])
+    tx.push_bytes(frame.view_of())
+}
+
+priv fn nw_queue_ws_binary(mut tx: std.bytes.Bytes, data: [u8]) {
+    let frame = pe_network.ws_write_frame(.Binary, data, false, [0u8, 0u8, 0u8, 0u8])
+    tx.push_bytes(frame.view_of())
+}
+
+priv fn nw_queue_ws_close(mut tx: std.bytes.Bytes, code: u16) {
+    let frame = pe_network.ws_write_close_frame(code, false, [0u8, 0u8, 0u8, 0u8])
+    tx.push_bytes(frame.view_of())
+}
+
+priv fn nw_flush_tx(
+    mut poller: std.sys.Poller,
+    mut fd_raw: i32,
+    token: u64,
+    mut tx: std.bytes.Bytes,
+    mut tx_off: u64,
+    close_after_tx: bool,
+    mut closed: bool,
+) needs { std.sys.Poll, std.sys.Net } {
+    while !closed && tx_off < tx.len() {
+        let fd = std.os.from_raw(fd_raw)
+        let res = try std.sys.Net.send_from(fd, tx, tx_off)
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                tx_off += n
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+            .Err(_) => {
+                let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+                if fd_raw >= 0i32 {
+                    let cfd = std.os.from_raw(fd_raw)
+                    std.sys.Net.close_quiet(move cfd)
+                }
+                fd_raw = -1i32
+                closed = true
+                return
+            }
+        }
+    }
+    if !closed && tx_off >= tx.len() {
+        tx.clear()
+        tx_off = 0u64
+        if close_after_tx {
+            let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+            if fd_raw >= 0i32 {
+                let cfd = std.os.from_raw(fd_raw)
+                std.sys.Net.close_quiet(move cfd)
+            }
+            fd_raw = -1i32
+            closed = true
+        } else if fd_raw >= 0i32 {
+            let _ = try std.sys.Poll.modify(mut poller, fd_raw, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+        }
+    } else if !closed && fd_raw >= 0i32 {
+        let interest = std.sys.Interest.of(.Readable).with(.Writable)
+        let _ = try std.sys.Poll.modify(mut poller, fd_raw, std.sys.Token { raw: token }, interest)
+    }
+}
+
+priv fn nw_close_raw(mut poller: std.sys.Poller, mut fd_raw: i32, mut closed: bool) needs { std.sys.Poll, std.sys.Net } {
+    if !closed && fd_raw >= 0i32 {
+        let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+        let fd = std.os.from_raw(fd_raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+    fd_raw = -1i32
+    closed = true
+}
+
+priv fn nw_bind_tcp_raw(bind_str: str) -> Result<(i32, u16), str> needs { std.sys.Net } {
+    let addr = pe_network.parse_socket_addr(bind_str) catch {
+        e => return .Err(e.message)
+    }
+    let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None }
+    let lfd = std.sys.Net.listen(addr, lopts) catch {
+        _ => return .Err("failed to bind TCP listener on '${bind_str}'")
+    }
+    let port = std.sys.Net.local_port(lfd) catch {
+        _ => { std.sys.Net.close_quiet(move lfd); return .Err("failed reading local port") }
+    }
+    if (try std.sys.Net.set_nonblocking(lfd, true)).is_err() {
+        std.sys.Net.close_quiet(move lfd)
+        return .Err("failed setting TCP listener non-blocking")
+    }
+    .Ok((std.os.into_raw(move lfd), port))
+}
+
+priv fn nw_deliver_pushes(
+    mut poller: std.sys.Poller,
+    mut ws_conns: Vec<NwWsConn>,
+    move pushes: Vec<pe_network.OutboundPeerPush>,
+) needs { std.sys.Poll, std.sys.Net } {
+    for p in move pushes {
+        for ci in 0u64..ws_conns.len() {
+            if ws_conns[ci].closed || !ws_conns[ci].upgraded { continue }
+            if ws_conns[ci].invitation != p.invitation { continue }
+            if p.binary {
+                nw_queue_ws_binary(mut ws_conns[ci].tx, p.payload.view_of())
+            } else {
+                nw_queue_ws_text(mut ws_conns[ci].tx, std.text.from_utf8_lossy(p.payload.view_of()))
+            }
+            nw_flush_tx(
+                mut poller, mut ws_conns[ci].fd_raw, ws_conns[ci].token,
+                mut ws_conns[ci].tx, mut ws_conns[ci].tx_off,
+                ws_conns[ci].close_after_tx, mut ws_conns[ci].closed,
+            )
+        }
+    }
+}
+
+priv fn nw_broadcast_roster(
+    mut poller: std.sys.Poller,
+    mut ws_conns: Vec<NwWsConn>,
+    roster_json: str,
+    exclude_token: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    let msg = "{\"type\":\"push\",\"body\":{\"kind\":\"roster\",\"roster\":${roster_json}}}"
+    for ci in 0u64..ws_conns.len() {
+        if ws_conns[ci].closed || !ws_conns[ci].upgraded { continue }
+        if ws_conns[ci].token == exclude_token || ws_conns[ci].invitation.is_empty() { continue }
+        nw_queue_ws_text(mut ws_conns[ci].tx, msg)
+        nw_flush_tx(
+            mut poller, mut ws_conns[ci].fd_raw, ws_conns[ci].token,
+            mut ws_conns[ci].tx, mut ws_conns[ci].tx_off,
+            ws_conns[ci].close_after_tx, mut ws_conns[ci].closed,
+        )
+    }
+}
+
+priv fn nw_subscribed_keys(ws_conns: [NwWsConn]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..ws_conns.len() {
+        if !ws_conns[i].closed && ws_conns[i].upgraded && !ws_conns[i].invitation.is_empty() {
+            out.push(ws_conns[i].invitation.clone())
+        }
+    }
+    out
+}
+
+/// Runs one standalone detached `pe __network <worker_dir>` multiplayer listener / standby
+/// follower process with real RFC 6455 WebSockets, `0xB1` binary deltas, 60 Hz Pure-Venom
+/// script stepping, live hot-patch broadcast/application, RFC 9221 QUIC/WebTransport + UDP `0xD1`
+/// fallback datagrams, and automatic standby failover.
+pub fn run_network_worker_process(
+    args: [str],
+    stop_sig_fd: Option<std.os.BorrowedFd>,
+    compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
+) -> u8
+needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe_script.ScriptDlRaw } {
+    run_network_worker_core(
+        args,
+        stop_sig_fd,
+        compile,
+        || -> Option<pe.ffi.net_tls.QuicEndpoint> { .None },
+        |_qep: pe.ffi.net_tls.QuicEndpoint, mut _rt: pe_network.RoomHostRuntime, mut _conns: Vec<u64>, _now_sec: u64| -> () {},
+        |mut _qep: pe.ffi.net_tls.QuicEndpoint| -> () {},
+    )
+}
+
+/// Live `pe __network <worker_dir>` worker entrypoint with real RFC 9221 QUIC/WebTransport
+/// (`NetTlsRaw.quic_endpoint_open`, `quic_recv_datagram_ex`, `quic_send_datagram_wt`) + VOIP relay!
+pub fn run_network_worker_process_quic(
+    args: [str],
+    stop_sig_fd: Option<std.os.BorrowedFd>,
+    compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
+) -> u8
+needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw, pe_script.ScriptDlRaw } {
+    run_network_worker_core(
+        args,
+        stop_sig_fd,
+        compile,
+        || -> Option<pe.ffi.net_tls.QuicEndpoint> {
+            match pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
+                pe.ffi.net_tls.loopback_v4(0u16),
+                "localhost",
+                "h3",
+                pe_network.DATAGRAM_MAX_FRAME.to_u32(),
+                0u32,
+            ) {
+                .Ok(qep) => .Some(move qep)
+                .Err(_) => .None
+            }
+        },
+        |qep: pe.ffi.net_tls.QuicEndpoint, mut rt: pe_network.RoomHostRuntime, mut worker_quic_conns: Vec<u64>, now_sec: u64| -> () {
+            let _ = qep.poll(16u32)
+            for _ in 0u64..16u64 {
+                let rx_opt: Option<pe.ffi.net_tls.QuicDatagramRx> = match qep.try_recv_datagram_ex() { .Ok(v) => move v, .Err(_) => .None }
+                let .Some(rx) = move rx_opt else { break }
+                let seen_c = false
+                for ci in 0u64..worker_quic_conns.len() {
+                    if worker_quic_conns[ci] == rx.conn_id { seen_c = true; break }
+                }
+                if !seen_c && rx.conn_id != 0u64 { worker_quic_conns.push(rx.conn_id) }
+                if rx.data.len() >= pe_network.VOIP_HEADER_BYTES
+                    && rx.data[0u64] == pe_network.VOIP_MAGIC_0
+                    && rx.data[1u64] == pe_network.VOIP_MAGIC_1
+                    && rx.data[2u64] == pe_network.VOIP_MAGIC_2
+                    && rx.data[3u64] == pe_network.VOIP_MAGIC_3
+                {
+                    let relayed: u64 = 0u64
+                    for ci in 0u64..worker_quic_conns.len() {
+                        if worker_quic_conns[ci] != rx.conn_id {
+                            let _ = qep.send_datagram_wt(worker_quic_conns[ci], rx.quarter_stream_id, rx.data.view_of())
+                            relayed += 1u64
+                        }
+                    }
+                    if relayed == 0u64 {
+                        let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, rx.data.view_of())
+                    }
+                    continue
+                }
+                if dispatch_host_datagram_payload(mut rt, rt.network_id, "quic-wt", rx.data.view_of(), now_sec) is .Some(rep) {
+                    let rb: [u8] = rep
+                    let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, rb)
+                }
+            }
+        },
+        |mut qep: pe.ffi.net_tls.QuicEndpoint| -> () {
+            qep.close()
+        },
+    )
+}

@@ -1,0 +1,737 @@
+/// Takes in the report of a worker that made a diagnosis.
+namespace engine
+
+priv fn diag_ingest_scope(
+    mut svc: EngineService,
+    selected_rev: str,
+    req: DiagValidatedRequest,
+    args: std.json.Value,
+    report: std.json.Value,
+    labels_obj: std.json.Value,
+    mat_table: std.json.Value,
+    raw_files: pe_codec.SortedMap<Vec<u8>>,
+    mctx: DiagIngestMeta,
+    subject_sel: DiagSelection,
+    exposure: f64,
+    scope: str,
+    bg_opt: Option<[u8]>,
+    mut acc: DiagIngestAcc,
+) -> Result<Vec<u8>, EngineFault> {
+    let w = req.width
+    let h = req.height
+    let pixels = w.to_u64() * h.to_u64()
+    let is_ctx = scope == "context"
+    let sight_key = "${scope}-sight.raw"
+    let .Some(sight_vec) = raw_files.get_view(sight_key) else {
+        return .Err(EngineFault.new("preview_failed", "missing GPU diagnostic readback '${sight_key}'"))
+    }
+    let sight_raw = sight_vec.view_of()
+    acc.readback_bytes += sight_raw.len()
+    if sight_raw.len() != pixels * 16u64 {
+        return .Err(EngineFault.new("preview_failed", "GPU diagnostic '${sight_key}' size mismatch (${sight_raw.len()} vs ${pixels * 16u64})"))
+    }
+    let sight_ev = diag_retain_buffer_zlib(mut svc, mctx, scope, "sight", sight_raw, .None)?
+
+    let sbufs = empty_object()
+    set_member(mut sbufs, "sight", text_value(sight_ev.id))
+
+    // Measure coverage, materials, subject extent, axial depth range from real GPU `sight` buffer
+    let obj_ext = pe_codec.SortedMap.new<DiagExtent>()
+    let mat_ext = pe_codec.SortedMap.new<DiagExtent>()
+    let covered = DiagExtent.new()
+    let selected = DiagExtent.new()
+    for i in 0u64..pixels {
+        let cs = diag_counts_at(sight_raw, i * 16u64)
+        if cs[1u64] == 0u32 { continue }
+        let tag = cs[0u64]
+        let kind_m = cs[1u64] - 1u32
+        let z = std.f32.from_bits(cs[2u64])
+        let x = (i % w.to_u64()).to_u32()
+        let y = (i / w.to_u64()).to_u32()
+        covered.add(x, y, z)
+        if subject_sel.matches(tag, cs[1u64]) { selected.add(x, y, z) }
+
+        let tk = "${tag}"
+        let oe = match obj_ext.get_view(tk) { .Some(ex) => ex.to_owned(), .None => DiagExtent.new() }
+        oe.add(x, y, z)
+        let _ = obj_ext.insert(tk, oe)
+
+        let mk = "${kind_m}"
+        let me = match mat_ext.get_view(mk) { .Some(ex) => ex.to_owned(), .None => DiagExtent.new() }
+        me.add(x, y, z)
+        let _ = mat_ext.insert(mk, me)
+    }
+
+    if is_ctx && (req.depth_range_opt is .None) && covered.count > 0u64 {
+        acc.depth_near = pe_math.f32_max(covered.near * 0.98f32, 0.001f32)
+        acc.depth_far = pe_math.f32_max(covered.far * 1.02f32, acc.depth_near * 1.05f32)
+    }
+
+    // Build `coverage[scope]` sorted descending by pixel count
+    let cov_rows = Vec.new<(u64, std.json.Value)>()
+    for oi in 0u64..obj_ext.len() {
+        let .Some(tk) = obj_ext.key_at(oi) else { continue }
+        let .Some(ex) = obj_ext.val_at_view(oi) else { continue }
+        let tag_u = (std.num.parse_u64(tk) catch { _ => 0u64 }).to_u32()
+        let r = empty_object()
+        set_member(mut r, "tag", std.json.Value.from_u64(tag_u.to_u64()))
+        set_member(mut r, "entity", text_value(diag_label_of(labels_obj, tag_u)))
+        set_member(mut r, "scope", text_value(scope))
+        set_member(mut r, "pixels", std.json.Value.from_u64(ex.count))
+        set_member(mut r, "bounds", ex.rect_json())
+        set_member(mut r, "axialMetres", ex.depths_json())
+        set_member(mut r, "color", diag_rgb_json(pe_render_abi.diag_palette(tag_u)))
+        cov_rows.push((ex.count, move r))
+    }
+    cov_rows.sort_by({ a: (u64, std.json.Value), b: (u64, std.json.Value) => b.0.cmp(a.0) })
+    let cov_list = Vec.with_capacity<std.json.Value>(cov_rows.len())
+    for ci in 0u64..cov_rows.len() { cov_list.push(cov_rows[ci].1.clone()) }
+    set_member(mut acc.coverage, scope, list_value(move cov_list))
+
+    // Build `materials[scope]`
+    let mat_list = Vec.new<std.json.Value>()
+    for mi in 0u64..mat_ext.len() {
+        let .Some(mk) = mat_ext.key_at(mi) else { continue }
+        let .Some(ex) = mat_ext.val_at_view(mi) else { continue }
+        let km = (std.num.parse_u64(mk) catch { _ => 0u64 }).to_u32()
+        let r = empty_object()
+        set_member(mut r, "material", std.json.Value.from_u64(km.to_u64()))
+        set_member(mut r, "scope", text_value(scope))
+        let slot_opt: Option<u32> = if km >= 32u32 && km <= 63u32 { .Some(km - 32u32) } else if km >= 64u32 && km <= 191u32 { .Some(km - 64u32) } else { .None }
+        match slot_opt {
+            .Some(sl) => {
+                set_member(mut r, "slot", std.json.Value.from_u64(sl.to_u64()))
+                let found_layer = std.json.Value.Null
+                if mat_table is .List { items: ml } {
+                    for li in 0u64..ml.len() {
+                        let ml_slot = match j_opt_u64(ml[li], "slot", 99999u64) { .Ok(v) => v, .Err(_) => 99999u64 }
+                        if ml_slot == sl.to_u64() {
+                            found_layer = ml[li].clone()
+                            break
+                        }
+                    }
+                }
+                set_member(mut r, "layer", move found_layer)
+            }
+            .None => {
+                set_member(mut r, "slot", std.json.Value.Null)
+                set_member(mut r, "layer", std.json.Value.Null)
+            }
+        }
+        set_member(mut r, "pixels", std.json.Value.from_u64(ex.count))
+        set_member(mut r, "bounds", ex.rect_json())
+        set_member(mut r, "axialMetres", ex.depths_json())
+        set_member(mut r, "color", diag_rgb_json(pe_render_abi.diag_palette(km)))
+        mat_list.push(move r)
+    }
+    set_member(mut acc.materials, scope, list_value(move mat_list))
+
+    // Build `measurements[scope]`
+    let smeas = empty_object()
+    set_member(mut smeas, "covered", std.json.Value.from_u64(covered.count))
+    set_member(mut smeas, "bounds", covered.rect_json())
+    set_member(mut smeas, "axialMetres", covered.depths_json())
+    set_member(mut smeas, "subjectPixels", std.json.Value.from_u64(selected.count))
+    set_member(mut smeas, "subjectBounds", selected.rect_json())
+    set_member(mut smeas, "subjectAxialMetres", selected.depths_json())
+
+    // Retain all requested passes (and available overlays on `context`), encoding preview PNGs
+    let keys = Vec.new<str>()
+    for pi in 0u64..req.passes.len() { keys.push(req.passes[pi].clone()) }
+    if is_ctx {
+        let ov_rep = diag_val_below(report, ["overlays"])
+        for oi in 0u64..req.overlays.len() {
+            let oname = req.overlays[oi].clone()
+            if j_opt_bool(diag_val_below(ov_rep, [oname.clone()]), "available", false) {
+                keys.push(oname)
+            }
+        }
+    }
+
+    // Render `color` first so overlays/wireframe can composite over it when `bg_opt` is `.None`
+    let ordered = Vec.with_capacity<str>(keys.len())
+    for ki in 0u64..keys.len() { if keys[ki] == "color" { ordered.push("color") } }
+    for ki in 0u64..keys.len() { if keys[ki] != "color" { ordered.push(keys[ki].clone()) } }
+
+    let color_preview: Option<Vec<u8>> = .None
+    let retained_buf_ids = pe_codec.SortedMap.new<str>()
+    let _ = retained_buf_ids.insert("sight", sight_ev.id.clone())
+
+    for ki in 0u64..ordered.len() {
+        let key = ordered[ki]
+        if diag_in_list(key, DIAG_SIGHT_PASSES) {
+            set_member(mut sbufs, key, text_value(sight_ev.id))
+            let rgba = diag_render_preview_rgba(key, sight_raw, .Sight, w, exposure.to_f32(), acc.depth_near, acc.depth_far, .None)
+            let png = art.png_encode_rgba(rgba.view_of(), w, h) catch { e => return .Err(art_fault(e)) }
+            let pm = diag_make_ingest_meta(mctx, scope, key)
+            diag_preview_settings(mut pm, args, key, acc.depth_near, acc.depth_far)
+            set_member(mut pm, "display", text_value(diag_preview_description(key)))
+            set_member(mut pm, "buffer", text_value(sight_ev.id))
+            let pev = svc.retain_evidence(selected_rev, "image/png", png.view_of(), std.json.encode<std.json.Value>(pm))?
+            set_member(mut acc.captures, "${scope}-${key}", text_value(pev.id))
+            continue
+        }
+
+        let from = diag_buffer_of(key)
+        let raw_fname = "${scope}-${from}.raw"
+        let .Some(buf_vec) = raw_files.get_view(raw_fname) else {
+            if diag_in_list(key, DIAG_OVERLAY_NAMES) { continue }
+            return .Err(EngineFault.new("preview_failed", "missing GPU diagnostic readback '${raw_fname}'"))
+        }
+        let buf_raw = buf_vec.view_of()
+        let bk = DiagBufKind.of(from)?
+        acc.readback_bytes += buf_raw.len()
+        if buf_raw.len() != pixels * bk.stride() {
+            return .Err(EngineFault.new("preview_failed", "GPU diagnostic '${raw_fname}' size mismatch (${buf_raw.len()} vs ${pixels * bk.stride()})"))
+        }
+
+        let buf_ev_id = match retained_buf_ids.get_view(from) {
+            .Some(id) => id.to_owned()
+            .None => {
+                let bev = diag_retain_buffer_zlib(mut svc, mctx, scope, from, buf_raw, .Some(sight_ev.id.clone()))?
+                let _ = retained_buf_ids.insert(from.clone(), bev.id.clone())
+                set_member(mut sbufs, from, text_value(bev.id))
+                bev.id
+            }
+        }
+        set_member(mut sbufs, key, text_value(buf_ev_id))
+
+        let stops = match args.get_view("previewStops") {
+            .Some(ps) => j_opt_f64(ps, key, 0.0).to_f32()
+            .None => 0.0f32
+        }
+        let eff_exp = exposure.to_f32() * std.f32.pow(2.0f32, stops)
+        let eff_bg: Option<[u8]> = match bg_opt {
+            .Some(b) => .Some(b)
+            .None => match color_preview {
+                .Some(cp) => .Some(cp.view_of())
+                .None => .None
+            }
+        }
+        let rgba = diag_render_preview_rgba(key, buf_raw, bk, w, eff_exp, acc.depth_near, acc.depth_far, eff_bg)
+        let png = art.png_encode_rgba(rgba.view_of(), w, h) catch { e => return .Err(art_fault(e)) }
+        let pm = diag_make_ingest_meta(mctx, scope, key)
+        diag_preview_settings(mut pm, args, key, acc.depth_near, acc.depth_far)
+        set_member(mut pm, "display", text_value(diag_preview_description(key)))
+        set_member(mut pm, "buffer", text_value(buf_ev_id))
+        let pev = svc.retain_evidence(selected_rev, "image/png", png.view_of(), std.json.encode<std.json.Value>(pm))?
+        set_member(mut acc.captures, "${scope}-${key}", text_value(pev.id))
+
+        if key == "color" {
+            set_member(mut smeas, "tone", diag_surface_tone(subject_sel, rgba.view_of(), sight_raw))
+            color_preview = .Some(move rgba)
+        } else if key == "cost" {
+            let (cost_obj, mismatches) = diag_measure_cost_obj(buf_raw, sight_raw)
+            set_member(mut smeas, "cost", move cost_obj)
+            if mismatches != 0u64 {
+                acc.verdict = "fail"
+                acc.reason_opt = .Some("Diagnostic front counters disagree with the independent surface coverage mask")
+            }
+        }
+    }
+
+    set_member(mut acc.buffers, scope, move sbufs)
+    set_member(mut acc.measurements, scope, move smeas)
+
+    let sight_copy = Vec.with_capacity<u8>(sight_raw.len())
+    sight_copy.push_bytes(sight_raw)
+    .Ok(move sight_copy)
+}
+
+/// Ingests a real GPU worker diagnostic report (`report.json` + `presented.png` + lossless
+/// `<scope>-<key>.raw` buffers from either native `wgpu` or browser WebGPU), computes exact
+/// coverage/materials/cost/visibility/pose measurements, encodes & retains all preview PNGs,
+/// compressed buffers, and the full evidence report in `svc.evidence` + SQLite, and returns
+/// the concise `view.diagnose` JSON summary.
+pub fn diag_ingest_worker_report(
+    mut svc: EngineService,
+    selected_rev: str,
+    req: DiagValidatedRequest,
+    args: std.json.Value,
+    worker_report_json: str,
+    presented_png: [u8],
+    raw_files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<str, EngineFault> {
+    let report = parse_json_obj(worker_report_json)?
+    let w = req.width
+    let h = req.height
+    let pixels = w.to_u64() * h.to_u64()
+
+    // Verify presented PNG dimensions match viewport
+    let pres_img = art.png_decode_rgba(presented_png) catch {
+        e => return .Err(art_fault(e))
+    }
+    if pres_img.width != w || pres_img.height != h {
+        return .Err(EngineFault.new("preview_failed", "presented PNG size mismatch (${pres_img.width}x${pres_img.height} vs ${w}x${h})"))
+    }
+
+    let pres_obj = diag_val_below(report, ["presentation"])
+    let frame_obj = diag_val_below(report, ["frame"])
+    let replay_obj = diag_val_below(report, ["replay"])
+    let subject_obj = diag_val_below(report, ["subject"])
+    let labels_obj = diag_val_below(report, ["labels"])
+    let mat_table = diag_val_below(report, ["materialTable"])
+    let camera_obj = diag_val_below(report, ["camera"])
+    let runner = j_opt_str(report, "runner") ?? (if req.backend == "browser" { "browser" } else { "native" })
+    let build_id = match j_opt_str(report, "build") {
+        .Some(b) => b
+        .None => match req.build_id { .Some(b) => b.clone(), .None => "" }
+    }
+    let browser_str = j_opt_str(report, "browser") ?? "native-wgpu"
+    let adapter_str = j_opt_str(report, "adapter") ?? "gpu"
+    let platform_str = j_opt_str(report, "platform") ?? "native"
+    let tick_u32 = (j_opt_u64(report, "tick", req.tick.to_u64())?).to_u32()
+    let exposure = j_opt_f64(frame_obj, "exposure", 1.0)
+    let replay_digest = j_opt_str(replay_obj, "digest") ?? ""
+    let replay_inputs = j_opt_str(replay_obj, "integrity") ?? ""
+    let frame_num = j_opt_u64(pres_obj, "frame", 1u64)?
+
+    // Frame stamp, pose digest, conditions hash
+    let frame_stamp = empty_object()
+    set_member(mut frame_stamp, "build", text_value(build_id))
+    set_member(mut frame_stamp, "revision", text_value(selected_rev))
+    if req.run_id is .Some(rid) {
+        set_member(mut frame_stamp, "run", text_value(rid))
+    } else {
+        set_member(mut frame_stamp, "run", std.json.Value.Null)
+    }
+    set_member(mut frame_stamp, "digest", text_value(replay_digest))
+    let recording = j_opt_str(args, "recordingDigest") ?? replay_inputs.clone()
+    let origin = diag_fingerprint([text_value(build_id), text_value(recording), diag_val_below(frame_stamp, ["run"])])
+    set_member(mut frame_stamp, "recording", text_value(recording))
+    set_member(mut frame_stamp, "replay", text_value("review_${origin[0u64..24u64]}"))
+    set_member(mut frame_stamp, "alpha", diag_val_below(report, ["sampling", "alpha"]))
+    set_member(mut frame_stamp, "scene", diag_val_below(replay_obj, ["scene"]))
+    set_member(mut frame_stamp, "tick", std.json.Value.from_u64(tick_u32.to_u64()))
+    set_member(mut frame_stamp, "frame", std.json.Value.from_u64(frame_num))
+    set_member(mut frame_stamp, "profile", text_value(req.profile))
+    let vp_obj = empty_object()
+    set_member(mut vp_obj, "width", std.json.Value.from_u64(w.to_u64()))
+    set_member(mut vp_obj, "height", std.json.Value.from_u64(h.to_u64()))
+    set_member(mut frame_stamp, "viewport", move vp_obj)
+
+    let pose_digest = j_opt_str(report, "poseDigest") ?? diag_fingerprint([
+        text_value(replay_digest), diag_val_below(report, ["pose", "joints"]), diag_val_below(report, ["pose", "bounds"]),
+    ])
+    let residency = diag_fingerprint([
+        diag_val_below(frame_obj, ["materials"]), diag_val_below(frame_obj, ["geometry", "resident"]),
+        diag_val_below(pres_obj, ["drawGroups"]),
+    ])
+    let shared = empty_object()
+    for field in ["module", "seal", "harness", "probeModule", "sampling"] {
+        set_member(mut shared, field, diag_val_below(report, [field.clone()]))
+    }
+    set_member(mut shared, "residency", text_value(residency))
+    // Sibling channels on one frame share their sight mask. Include the light
+    // and camera settings even when the view-projection matrix is identical.
+    let conditions = diag_fingerprint([
+        text_value(build_id), text_value(req.profile), text_value(browser_str), text_value(adapter_str),
+        diag_val_below(frame_stamp, ["viewport"]), camera_obj.clone(), diag_val_below(report, ["sampling"]),
+        text_value(replay_inputs), pres_obj.clone(), text_value(pose_digest), text_value(residency),
+    ])
+
+    let mctx = DiagIngestMeta {
+        revision: selected_rev.clone()
+        build: build_id.clone()
+        profile: req.profile.clone()
+        browser: browser_str.clone()
+        adapter: adapter_str.clone()
+        platform: platform_str.clone()
+        tick: tick_u32
+        width: w
+        height: h
+        exposure
+        digest: replay_digest.clone()
+        inputs: replay_inputs.clone()
+        conditions: conditions.clone()
+        pose_digest: pose_digest.clone()
+        shared_fields: move shared
+        navigation: diag_val_below(args, ["navigation"])
+        ground_y: diag_val_below(args, ["groundY"])
+        shadow_highlight: diag_val_below(args, ["shadowHighlight"])
+        frame_stamp: frame_stamp.clone()
+        subject: subject_obj.clone()
+        camera: camera_obj.clone()
+        matrix: diag_val_below(pres_obj, ["matrix"])
+        inverse: diag_val_below(pres_obj, ["inverse"])
+        xray: req.xray
+        runner: runner.clone()
+    }
+
+    // Retain `presented` PNG
+    let pres_meta = diag_make_ingest_meta(mctx, "context", "presented")
+    let pres_ev = svc.retain_evidence(selected_rev, "image/png", presented_png, std.json.encode<std.json.Value>(pres_meta))?
+
+    let init_caps = empty_object()
+    set_member(mut init_caps, "presented", text_value(pres_ev.id))
+    let init_near: f32 = 0.07f32
+    let init_far: f32 = 490.0f32
+    if req.depth_range_opt is .Some(dr) {
+        init_near = dr[0u64]; init_far = dr[1u64]
+    }
+    let acc = DiagIngestAcc {
+        captures: move init_caps
+        buffers: empty_object()
+        coverage: empty_object()
+        materials: empty_object()
+        measurements: empty_object()
+        verdict: j_opt_str(report, "verdict") ?? "pass"
+        reason_opt: j_opt_str(report, "reason")
+        depth_near: init_near
+        depth_far: init_far
+    }
+    let subject_sel = diag_selection_new(subject_obj)
+
+    // 1. Ingest `context` scope
+    let ctx_sight = diag_ingest_scope(
+        mut svc, selected_rev, req, args, report, labels_obj, mat_table, raw_files,
+        mctx, subject_sel, exposure, "context", .Some(pres_img.rgba.view_of()), mut acc,
+    )?
+
+    // 2. Enrich `pose.joints` with front-depth comparison & compute top-level `groundGap`
+    let pose_obj = diag_val_below(report, ["pose"])
+    let joint_cnt = j_opt_u64(pose_obj, "jointCount", 0u64)?
+    let ground_gap_obj = empty_object()
+    if pose_obj.get_view("bounds") is .Some(.List { items: blist }) && blist.len() > 0u64 {
+        let best_gap = std.f64.INFINITY
+        let best_idx: Option<u64> = .None
+        for bi in 0u64..blist.len() {
+            let gg = diag_val_below(blist[bi], ["groundGap"])
+            if gg.get_view("metres") is .Some(mv) {
+                if mv.as_f64() is .Some(m) && std.f64.is_finite(m) && m < best_gap {
+                    best_gap = m
+                    best_idx = .Some(bi)
+                }
+            }
+        }
+        if best_idx is .Some(bi) {
+            ground_gap_obj = diag_val_below(blist[bi], ["groundGap"])
+            set_member(mut ground_gap_obj, "tag", diag_val_below(blist[bi], ["tag"]))
+            set_member(mut ground_gap_obj, "entity", diag_val_below(blist[bi], ["entity"]))
+            set_member(mut ground_gap_obj, "source", diag_val_below(pose_obj, ["source"]))
+        } else {
+            set_member(mut ground_gap_obj, "metres", std.json.Value.Null)
+            set_member(mut ground_gap_obj, "reason", text_value("No ground surface"))
+        }
+    } else {
+        set_member(mut ground_gap_obj, "metres", std.json.Value.Null)
+        set_member(mut ground_gap_obj, "reason", text_value(j_opt_str(pose_obj, "reason") ?? "No ground surface"))
+    }
+
+    // Enrich `pose.joints` with `front` from `ctx_sight`
+    if pose_obj.get_view("joints") is .Some(.List { items: jlist }) && jlist.len() > 0u64 {
+        let enriched = Vec.with_capacity<std.json.Value>(jlist.len())
+        for ji in 0u64..jlist.len() {
+            let jrow = jlist[ji].clone()
+            let proj = diag_val_below(jrow, ["projected"])
+            if j_opt_bool(proj, "inside", false) {
+                if proj.get_view("pixel") is .Some(.List { items: pxy }) && pxy.len() >= 2u64 {
+                    let px = pxy[0u64].as_f64() ?? -1.0
+                    let py = pxy[1u64].as_f64() ?? -1.0
+                    let t_m = j_opt_f64(proj, "axialMetres", 0.0)
+                    if px >= 0.0 && px < w.to_f64() && py >= 0.0 && py < h.to_f64() {
+                        let pidx = px.to_u64() + py.to_u64() * w.to_u64()
+                        if (pidx + 1u64) * 16u64 <= ctx_sight.len() {
+                            let cs = diag_counts_at(ctx_sight.view_of(), pidx * 16u64)
+                            if cs[1u64] != 0u32 {
+                                let fd = std.f32.from_bits(cs[2u64]).to_f64()
+                                let jtag = match j_opt_u64(jrow, "tag", 0u64) { .Ok(v) => v, .Err(_) => 0u64 }
+                                let fr = empty_object()
+                                set_member(mut fr, "tag", std.json.Value.from_u64(cs[0u64].to_u64()))
+                                set_member(mut fr, "entity", text_value(diag_label_of(labels_obj, cs[0u64])))
+                                set_member(mut fr, "material", std.json.Value.from_u64((cs[1u64] - 1u32).to_u64()))
+                                set_member(mut fr, "axialMetres", std.json.Value.from_f64(fd))
+                                set_member(mut fr, "sameObject", std.json.Value.Bool { value: jtag == cs[0u64].to_u64() })
+                                set_member(mut fr, "jointBehindMetres", std.json.Value.from_f64(t_m - fd))
+                                set_member(mut jrow, "front", move fr)
+                            }
+                        }
+                    }
+                }
+            }
+            enriched.push(move jrow)
+        }
+        set_member(mut pose_obj, "joints", list_value(move enriched))
+    }
+
+    // 3. Ingest `isolated` scope & compute paired visibility/occluders (`measure.rs::visibility`)
+    let visibility_obj = std.json.Value.Null
+    let occluders_list = Vec.new<std.json.Value>()
+    if req.isolate {
+        let iso_sight = diag_ingest_scope(
+            mut svc, selected_rev, req, args, report, labels_obj, mat_table, raw_files,
+            mctx, subject_sel, exposure, "isolated", .None, mut acc,
+        )?
+        let projected = DiagExtent.new()
+        let visible: u64 = 0u64
+        let depth_conflicts: u64 = 0u64
+        let first_vis: Option<[u32; 2]> = .None
+        let first_hid: Option<[u32; 2]> = .None
+        let blockers = pe_codec.SortedMap.new<DiagExtent>()
+
+        for i in 0u64..pixels {
+            let own = diag_counts_at(iso_sight.view_of(), i * 16u64)
+            if own[1u64] == 0u32 { continue }
+            if !subject_sel.matches(own[0u64], own[1u64]) {
+                return .Err(EngineFault.new("preview_failed", "isolated pixels outside the requested subject"))
+            }
+            let x = (i % w.to_u64()).to_u32()
+            let y = (i / w.to_u64()).to_u32()
+            let d_own = std.f32.from_bits(own[2u64])
+            projected.add(x, y, d_own)
+
+            let all = diag_counts_at(ctx_sight.view_of(), i * 16u64)
+            if all[1u64] != 0u32 && all[0u64] == own[0u64] && subject_sel.matches(all[0u64], all[1u64]) {
+                visible += 1u64
+                if first_vis is .None { first_vis = .Some([x, y]) }
+            } else {
+                let d_all = std.f32.from_bits(all[2u64])
+                if all[1u64] == 0u32 || d_all > d_own + 0.001f32 {
+                    depth_conflicts += 1u64
+                }
+                let bkey = if all[1u64] == 0u32 { "U" } else { "T:${all[0u64]}" }
+                let be = match blockers.get_view(bkey) { .Some(ex) => ex.to_owned(), .None => DiagExtent.new() }
+                be.add(x, y, d_all)
+                let _ = blockers.insert(bkey, be)
+                if first_hid is .None { first_hid = .Some([x, y]) }
+            }
+        }
+
+        let total_p = projected.count
+        let blk_rows = Vec.new<(u64, std.json.Value)>()
+        for bi in 0u64..blockers.len() {
+            let .Some(bk) = blockers.key_at(bi) else { continue }
+            let .Some(be) = blockers.val_at_view(bi) else { continue }
+            let row = empty_object()
+            if bk == "U" {
+                set_member(mut row, "tag", std.json.Value.Null)
+                set_member(mut row, "id", text_value("uncovered"))
+                set_member(mut row, "axialMetres", std.json.Value.Null)
+            } else {
+                let bkb: [u8] = bk
+                let tag_u = (std.num.parse_u64(std.text.from_utf8_lossy(bkb[2u64..bkb.len()])) catch { _ => 0u64 }).to_u32()
+                set_member(mut row, "tag", std.json.Value.from_u64(tag_u.to_u64()))
+                set_member(mut row, "id", text_value(diag_label_of(labels_obj, tag_u)))
+                set_member(mut row, "axialMetres", be.depths_json())
+            }
+            set_member(mut row, "pixels", std.json.Value.from_u64(be.count))
+            set_member(mut row, "coveredFraction", std.json.Value.from_f64(if total_p > 0u64 { be.count.to_f64() / total_p.to_f64() } else { 0.0 }))
+            set_member(mut row, "bounds", be.rect_json())
+            blk_rows.push((be.count, move row))
+        }
+        blk_rows.sort_by({ a: (u64, std.json.Value), b: (u64, std.json.Value) => b.0.cmp(a.0) })
+        for bi in 0u64..blk_rows.len() { occluders_list.push(blk_rows[bi].1.clone()) }
+
+        let vobj = empty_object()
+        set_member(mut vobj, "source", text_value("paired nearest-surface ID and coverage readbacks"))
+        set_member(mut vobj, "available", std.json.Value.Bool { value: total_p > 0u64 })
+        set_member(mut vobj, "projected", std.json.Value.from_u64(total_p))
+        set_member(mut vobj, "visible", std.json.Value.from_u64(visible))
+        set_member(mut vobj, "occluded", std.json.Value.from_u64(if total_p >= visible { total_p - visible } else { 0u64 }))
+        if total_p > 0u64 {
+            set_member(mut vobj, "visibleFraction", std.json.Value.from_f64(visible.to_f64() / total_p.to_f64()))
+        } else {
+            set_member(mut vobj, "visibleFraction", std.json.Value.Null)
+        }
+        set_member(mut vobj, "bounds", projected.rect_json())
+        match first_vis {
+            .Some(pt) => {
+                let l = Vec.with_capacity<std.json.Value>(2u64)
+                l.push(std.json.Value.from_u64(pt[0u64].to_u64())); l.push(std.json.Value.from_u64(pt[1u64].to_u64()))
+                set_member(mut vobj, "firstVisiblePixel", list_value(move l))
+            }
+            .None => set_member(mut vobj, "firstVisiblePixel", std.json.Value.Null)
+        }
+        match first_hid {
+            .Some(pt) => {
+                let l = Vec.with_capacity<std.json.Value>(2u64)
+                l.push(std.json.Value.from_u64(pt[0u64].to_u64())); l.push(std.json.Value.from_u64(pt[1u64].to_u64()))
+                set_member(mut vobj, "firstHiddenPixel", list_value(move l))
+            }
+            .None => set_member(mut vobj, "firstHiddenPixel", std.json.Value.Null)
+        }
+        set_member(mut vobj, "occluderCount", std.json.Value.from_u64(occluders_list.len()))
+        set_member(mut vobj, "depthConflicts", std.json.Value.from_u64(depth_conflicts))
+        match req.minimum {
+            .Some(m) => set_member(mut vobj, "minimum", std.json.Value.from_f64(m))
+            .None => set_member(mut vobj, "minimum", std.json.Value.Null)
+        }
+        set_member(mut vobj, "subject", subject_obj.clone())
+
+        if total_p == 0u64 {
+            let why = j_opt_str(pose_obj, "reason") ?? "The subject has no covered pixel inside this viewport"
+            set_member(mut vobj, "reason", text_value(why))
+            if acc.verdict == "pass" {
+                acc.verdict = "unavailable"
+                acc.reason_opt = .Some(why)
+            }
+        } else if depth_conflicts != 0u64 {
+            acc.verdict = "fail"
+            acc.reason_opt = .Some("Inconsistent paired depth or coverage")
+        } else if req.minimum is .Some(thr) {
+            if (visible.to_f64() / total_p.to_f64()) < thr {
+                acc.verdict = "fail"
+                acc.reason_opt = .Some("Subject visibility below the requested minimum")
+            }
+        }
+        visibility_obj = move vobj
+    }
+
+    // 4. Verify `unchanged` flags & build concise summary
+    let unchanged_obj = diag_val_below(report, ["unchanged"])
+    let all_unchanged = true
+    if unchanged_obj is .Object { values, .. } {
+        for ui in 0u64..values.len() {
+            if !(values[ui].as_bool() ?? false) { all_unchanged = false }
+        }
+    } else {
+        all_unchanged = false
+    }
+    if !all_unchanged && acc.verdict == "pass" {
+        acc.verdict = "fail"
+        acc.reason_opt = .Some("Observation changed presentation or replay state")
+    }
+
+    let summary_obj = empty_object()
+    set_member(mut summary_obj, "verdict", text_value(acc.verdict))
+    set_member(mut summary_obj, "unchanged", std.json.Value.Bool { value: all_unchanged })
+    set_member(mut summary_obj, "tick", std.json.Value.from_u64(tick_u32.to_u64()))
+    set_member(mut summary_obj, "width", std.json.Value.from_u64(w.to_u64()))
+    set_member(mut summary_obj, "height", std.json.Value.from_u64(h.to_u64()))
+    set_member(mut summary_obj, "runner", text_value(runner))
+    set_member(mut summary_obj, "source", text_value("sealed build, independent WebGPU replay"))
+    set_member(mut summary_obj, "digest", diag_val_below(report, ["replay", "digest"]))
+    set_member(mut summary_obj, "drawSource", text_value("current visible geometry submissions including indirect terrain, before per-fragment isolation"))
+    set_member(mut summary_obj, "submissions", diag_val_below(report, ["submissions", "count"]))
+    set_member(mut summary_obj, "omittedSubmissions", diag_val_below(report, ["submissions", "omitted"]))
+    set_member(mut summary_obj, "geometry", diag_val_below(pose_obj, ["source"]))
+    set_member(mut summary_obj, "poseUnavailable", diag_val_below(pose_obj, ["reason"]))
+    for key in ["jointSource", "jointUnavailable", "jointRowsOmitted"] {
+        set_member(mut summary_obj, key, diag_val_below(pose_obj, [key.clone()]))
+    }
+    set_member(mut summary_obj, "colliders", diag_val_below(report, ["physics", "shapeCount"]))
+    set_member(mut summary_obj, "readbackBytes", std.json.Value.from_u64(acc.readback_bytes))
+    set_member(mut summary_obj, "selectedGeometryBytes", diag_val_below(pose_obj, ["geometryReadBytes"]))
+    let nav_summary = diag_val_below(report, ["navigation"])
+    if nav_summary.is_object() {
+        let _ = drop_member(mut nav_summary, "walkableRows")
+        let _ = drop_member(mut nav_summary, "path")
+    }
+    set_member(mut summary_obj, "navigation", move nav_summary)
+    set_member(mut summary_obj, "convention", text_value("nearest alpha-tested geometry, including transparent surfaces that pass coverage. The presented frame additionally includes the sky, effects and image formation."))
+
+    let depth_range_list = Vec.with_capacity<std.json.Value>(2u64)
+    depth_range_list.push(std.json.Value.from_f64(acc.depth_near.to_f64()))
+    depth_range_list.push(std.json.Value.from_f64(acc.depth_far.to_f64()))
+    let depth_range_val = list_value(move depth_range_list)
+
+    // 5. Merge measured tables into full evidence report & retain it in `svc.evidence`
+    let project = svc.store.read_revision(selected_rev)?
+    let assets = Vec.with_capacity<std.json.Value>(project.assets.len())
+    for i in 0u64..project.assets.len() {
+        let .Some(asset) = project.assets.val_at_view(i) else { continue }
+        let row = empty_object()
+        set_member(mut row, "id", text_value(asset.id.clone()))
+        set_member(mut row, "digest", text_value(asset.digest.clone()))
+        set_member(mut row, "format", text_value(asset.format.clone()))
+        set_member(mut row, "bytes", std.json.Value.from_u64(asset.bytes))
+        assets.push(move row)
+    }
+    set_member(mut report, "assets", list_value(move assets))
+    set_member(mut report, "request", args.clone())
+    set_member(mut report, "revision", text_value(selected_rev))
+    set_member(mut report, "build", text_value(build_id))
+    set_member(mut report, "operation", text_value("view.diagnose"))
+    set_member(mut report, "verdict", text_value(acc.verdict))
+    if acc.reason_opt is .Some(why) { set_member(mut report, "reason", text_value(why)) }
+    set_member(mut report, "frameStamp", frame_stamp.clone())
+    set_member(mut report, "poseDigest", text_value(pose_digest))
+    set_member(mut report, "depthRange", depth_range_val.clone())
+    set_member(mut report, "coverage", move acc.coverage)
+    set_member(mut report, "materials", move acc.materials)
+    set_member(mut report, "measurements", acc.measurements.clone())
+    set_member(mut report, "visibleFraction", diag_val_below(visibility_obj, ["visibleFraction"]))
+    set_member(mut report, "visibility", visibility_obj.clone())
+    set_member(mut report, "occluders", list_value(occluders_list.clone()))
+    set_member(mut report, "pose", move pose_obj)
+    set_member(mut report, "groundGap", ground_gap_obj.clone())
+    set_member(mut report, "jointCount", std.json.Value.from_u64(joint_cnt))
+    set_member(mut report, "buffers", acc.buffers.clone())
+    set_member(mut report, "captures", acc.captures.clone())
+    set_member(mut report, "image", text_value(pres_ev.id))
+    set_member(mut report, "summary", summary_obj.clone())
+    if report.get_view("draws") is .None {
+        let dg = diag_val_below(pres_obj, ["drawGroups"])
+        if dg.is_object() { set_member(mut report, "draws", move dg) }
+    }
+    // Ensure `frame.geometry.visuals.audit` is populated for `view.records(table="visuals")`
+    if diag_val_below(report, ["frame", "geometry", "visuals", "audit"]) is .Null {
+        let fv = diag_val_below(report, ["frame", "visuals"])
+        if fv is .List { .. } {
+            let fr_obj = diag_val_below(report, ["frame"])
+            let geom_obj = diag_val_below(fr_obj, ["geometry"])
+            if !geom_obj.is_object() { geom_obj = empty_object() }
+            let vis_obj = diag_val_below(geom_obj, ["visuals"])
+            if !vis_obj.is_object() { vis_obj = empty_object() }
+            set_member(mut vis_obj, "audit", move fv)
+            set_member(mut geom_obj, "visuals", move vis_obj)
+            set_member(mut fr_obj, "geometry", move geom_obj)
+            set_member(mut report, "frame", move fr_obj)
+        }
+    }
+    // Ensure `physics.colliders` is populated for `view.records(table="colliders")`
+    if diag_val_below(report, ["physics", "colliders"]) is .Null {
+        let pb = diag_val_below(report, ["physics", "bodies"])
+        if pb is .List { .. } {
+            let ph_obj = diag_val_below(report, ["physics"])
+            if ph_obj.is_object() {
+                set_member(mut ph_obj, "colliders", move pb)
+                set_member(mut report, "physics", move ph_obj)
+            }
+        }
+    }
+
+    let report_json = std.json.encode<std.json.Value>(report)
+    let rep_meta = diag_make_ingest_meta(mctx, "context", "report")
+    let report_ev = svc.retain_evidence(selected_rev, "application/json", std.bytes.of_str(report_json), std.json.encode<std.json.Value>(rep_meta))?
+
+    // 6. Build concise `view.diagnose` reply JSON
+    let out = empty_object()
+    set_member(mut out, "operation", text_value("view.diagnose"))
+    set_member(mut out, "verdict", text_value(acc.verdict))
+    if acc.reason_opt is .Some(why) { set_member(mut out, "reason", text_value(why)) }
+    set_member(mut out, "evidence", text_value(report_ev.id))
+    set_member(mut out, "build", text_value(build_id))
+    set_member(mut out, "revision", text_value(selected_rev))
+    set_member(mut out, "tick", std.json.Value.from_u64(tick_u32.to_u64()))
+    set_member(mut out, "backend", text_value(runner))
+    set_member(mut out, "runner", text_value(runner))
+    set_member(mut out, "profile", text_value(req.profile))
+    set_member(mut out, "adapter", text_value(adapter_str))
+    set_member(mut out, "frameStamp", move frame_stamp)
+    set_member(mut out, "poseDigest", text_value(pose_digest))
+    set_member(mut out, "depthRange", move depth_range_val)
+    set_member(mut out, "camera", move camera_obj)
+    set_member(mut out, "subject", move subject_obj)
+    set_member(mut out, "unchanged", move unchanged_obj)
+    set_member(mut out, "summary", move summary_obj)
+    set_member(mut out, "visibleFraction", diag_val_below(visibility_obj, ["visibleFraction"]))
+    set_member(mut out, "draws", diag_val_below(report, ["draws"]))
+    for key in ["errors", "notices"] {
+        if report.get_view(key) is .Some(v) { set_member(mut out, key, v.to_owned()) }
+    }
+    set_member(mut out, "visibility", move visibility_obj)
+    set_member(mut out, "occluders", list_value(move occluders_list))
+    set_member(mut out, "measurements", move acc.measurements)
+    set_member(mut out, "overlays", diag_val_below(report, ["overlays"]))
+    set_member(mut out, "buffers", move acc.buffers)
+    set_member(mut out, "captures", move acc.captures)
+    set_member(mut out, "image", text_value(pres_ev.id))
+    set_member(mut out, "groundGap", move ground_gap_obj)
+    set_member(mut out, "jointCount", std.json.Value.from_u64(joint_cnt))
+    if report.get_view("metalValidationErrors") is .Some(mve) {
+        set_member(mut out, "metalValidationErrors", mve.to_owned())
+    }
+
+    .Ok(std.json.encode<std.json.Value>(out))
+}

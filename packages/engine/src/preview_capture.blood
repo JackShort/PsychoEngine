@@ -1,0 +1,577 @@
+/// Prepares `render.capture`.
+namespace engine
+
+priv struct NativeCapturePlan {
+    sid: str
+    selected_rev: str
+    args: std.json.Value
+    req_key_opt: Option<str>
+    rhash: str
+    settings: RenderCaptureSettings
+    proj: Project
+    audio_samples: u64
+    player_bin: str
+    cap_id: str
+    stage_key: str
+    proj_fp: str
+    build_id: str
+    work_base: str
+    stage_dir: str
+    passes_dir: str
+    frames_dir: str
+    out_png: str
+    audio_out: str
+    explicit_build: Option<str>
+    cacheable_stage: bool
+}
+
+priv enum RenderCapturePrep {
+    Done { json: str }
+    Replay {
+        req: std.json.Value
+        req_json: str
+        settings: RenderCaptureSettings
+        eff_browser_rt: Option<BrowserPreviewRuntime>
+        req_key_opt: Option<str>
+        rhash: str
+    }
+    Native { plan: NativeCapturePlan }
+}
+
+@inline(never)
+priv fn finish_replay_render_capture(
+    mut svc: EngineService,
+    req: std.json.Value,
+    settings: RenderCaptureSettings,
+    raw: str,
+    req_key_opt: Option<str>,
+    rhash: str,
+) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+    let answer = replay_frame_bundle(mut svc, req, settings, raw)?
+    if req_key_opt is .Some(key) {
+        return svc.store.commit_receipt(svc.actor, "render.capture", key, rhash, answer)
+    }
+    .Ok(answer)
+}
+
+@inline(never)
+priv fn build_browser_capture_req_json(
+    bid: str,
+    seal: str,
+    settings: RenderCaptureSettings,
+    bdir: str,
+    work_base: str,
+    audio_samples: u64,
+    args: std.json.Value,
+) -> str {
+    let views_arr_json = if settings.views_json != "[]" {
+        settings.views_json.clone()
+    } else if settings.camera_json != "null" {
+        "[${settings.camera_json}]"
+    } else {
+        "[null]"
+    }
+    let bjb = JsonOut.with_capacity(1024u64)
+    bjb.push_raw("{\"build\":")
+    bjb.push_str(bid)
+    bjb.push_raw(",\"seal\":")
+    bjb.push_str(seal)
+    bjb.push_raw(",\"dir\":")
+    bjb.push_str(bdir)
+    bjb.push_raw(",\"work\":")
+    bjb.push_str(work_base)
+    bjb.push_raw(",\"width\":")
+    bjb.push_u64(settings.width.to_u64())
+    bjb.push_raw(",\"height\":")
+    bjb.push_u64(settings.height.to_u64())
+    bjb.push_raw(",\"compact\":")
+    bjb.push_bool(is_small_profile(settings.profile))
+    bjb.push_raw(",\"tier\":")
+    bjb.push_str(settings.profile)
+    bjb.push_raw(",\"jitter\":")
+    bjb.push_bool(settings.jitter)
+    bjb.push_raw(",\"views\":")
+    bjb.push_raw(views_arr_json)
+    bjb.push_raw(",\"tick\":")
+    bjb.push_u64(settings.tick.to_u64())
+    bjb.push_raw(",\"warmup\":")
+    bjb.push_u64(settings.warmup.to_u64())
+    bjb.push_raw(",\"frames\":")
+    bjb.push_u64(settings.frames.to_u64())
+    bjb.push_raw(",\"fps\":")
+    bjb.push_u64(settings.fps.to_u64())
+    bjb.push_raw(",\"audio\":")
+    bjb.push_bool(settings.audio)
+    bjb.push_raw(",\"audioSamples\":")
+    bjb.push_u64(audio_samples)
+    bjb.push_raw(",\"debug\":")
+    bjb.push_u64(settings.pass_code.to_u64())
+    bjb.push_raw(",\"debugDraw\":")
+    bjb.push_bool(settings.debug_draw)
+    if browser_interface_arg_json(args) is .Some(if_json) {
+        bjb.push_raw(",\"interface\":")
+        bjb.push_raw(if_json)
+    }
+    if j_field_json(args, "recording") is .Some(rec_json) {
+        bjb.push_raw(",\"recording\":")
+        bjb.push_raw(rec_json)
+    }
+    bjb.push_byte(125u8)
+    bjb.into_str()
+}
+
+priv struct BrowserCaptureRespArgs {
+    cap_id: str
+    selected_rev: str
+    bid: str
+    stage_key: str
+    sim_digest: str
+    frame_stamp: std.json.Value
+    ev_desc: EvidenceDescriptor
+    beauty_path: Option<str>
+    br: std.json.Value
+    br_lenses_opt: Option<str>
+    br_streamed_cells_opt: Option<str>
+    br_audio_report_opt: Option<str>
+    br_audio_ev_opt: Option<EvidenceDescriptor>
+    br_audio_path_opt: Option<str>
+    br_video_ev_opt: Option<EvidenceDescriptor>
+    br_video_path_opt: Option<str>
+    br_video_dur: f64
+    iface_layers_json_opt: Option<str>
+}
+
+@inline(never)
+priv fn build_browser_capture_meta_json(
+    selected_rev: str,
+    bid: str,
+    sim_digest: str,
+    settings: RenderCaptureSettings,
+    frame_stamp: std.json.Value,
+) -> str {
+    let meta_val = empty_object()
+    set_member(mut meta_val, "operation", text_value("render.capture"))
+    set_member(mut meta_val, "revision", text_value(selected_rev))
+    set_member(mut meta_val, "build", text_value(bid))
+    set_member(mut meta_val, "backend", text_value("browser"))
+    set_member(mut meta_val, "profile", text_value(settings.profile))
+    set_member(mut meta_val, "width", std.json.Value.from_u64(settings.width.to_u64()))
+    set_member(mut meta_val, "height", std.json.Value.from_u64(settings.height.to_u64()))
+    set_member(mut meta_val, "tick", std.json.Value.from_u64(settings.tick.to_u64()))
+    set_member(mut meta_val, "digest", text_value(sim_digest))
+    set_member(mut meta_val, "frameStamp", frame_stamp.clone())
+    std.json.encode<std.json.Value>(meta_val)
+}
+
+@inline(never)
+priv fn build_browser_capture_response_json(
+    settings: RenderCaptureSettings,
+    move ra: BrowserCaptureRespArgs,
+) -> str {
+    let out_jb = JsonOut.with_capacity(1024u64)
+    out_jb.push_raw("{\"id\":")
+    out_jb.push_str(ra.cap_id)
+    out_jb.push_raw(",\"ok\":true,\"backend\":\"browser\",\"mode\":\"browser-preview\",\"profile\":")
+    out_jb.push_str(settings.profile)
+    out_jb.push_raw(",\"revision\":")
+    out_jb.push_str(ra.selected_rev)
+    out_jb.push_raw(",\"build\":")
+    out_jb.push_str(ra.bid)
+    out_jb.push_raw(",\"stageKey\":")
+    out_jb.push_str(ra.stage_key)
+    out_jb.push_raw(",\"width\":")
+    out_jb.push_u64(settings.width.to_u64())
+    out_jb.push_raw(",\"height\":")
+    out_jb.push_u64(settings.height.to_u64())
+    out_jb.push_raw(",\"resolution\":[")
+    out_jb.push_u64(settings.width.to_u64())
+    out_jb.push_byte(44u8)
+    out_jb.push_u64(settings.height.to_u64())
+    out_jb.push_raw("],\"tick\":")
+    out_jb.push_u64(settings.tick.to_u64())
+    out_jb.push_raw(",\"digest\":")
+    out_jb.push_str(ra.sim_digest)
+    out_jb.push_raw(",\"frames\":")
+    out_jb.push_u64(settings.frames.to_u64())
+    out_jb.push_raw(",\"fps\":")
+    out_jb.push_u64(settings.fps.to_u64())
+    out_jb.push_raw(",\"pass\":")
+    out_jb.push_str(settings.pass_name)
+    if settings.debug_draw { out_jb.push_raw(",\"debugDraw\":true") }
+    out_jb.push_raw(",\"frameStamp\":")
+    out_jb.push_raw(std.json.encode<std.json.Value>(ra.frame_stamp))
+    out_jb.push_raw(",\"image\":")
+    out_jb.push_raw(ra.ev_desc.to_json())
+    out_jb.push_raw(",\"thumbnails\":[")
+    out_jb.push_str(ra.ev_desc.id)
+    out_jb.push_raw("],\"previews\":")
+    out_jb.push_str_list(as_list(ra.beauty_path).view_of())
+    if ra.br_lenses_opt is .Some(l_raw) {
+        out_jb.push_raw(",\"lenses\":")
+        out_jb.push_raw(l_raw)
+        out_jb.push_raw(",\"camera\":")
+        out_jb.push_raw(l_raw)
+    }
+    if ra.br.get_view("virtualTiles") is .Some(.List { items }) && items.len() > 0u64 {
+        out_jb.push_raw(",\"virtualTiles\":")
+        out_jb.push_raw(j_field_json(ra.br, "virtualTiles") ?? "[]")
+    }
+    if ra.br_streamed_cells_opt is .Some(sc_raw) {
+        out_jb.push_raw(",\"streamedCells\":")
+        out_jb.push_raw(sc_raw)
+    }
+    if ra.br_audio_report_opt is .Some(ar_raw) {
+        out_jb.push_raw(",\"audioReport\":")
+        out_jb.push_raw(ar_raw)
+    }
+    push_kept_file(mut out_jb, "audio", ra.br_audio_ev_opt, ra.br_audio_path_opt)
+    if ra.br_video_ev_opt is .Some(_) {
+        push_kept_file(mut out_jb, "video", ra.br_video_ev_opt, ra.br_video_path_opt)
+        out_jb.push_raw(",\"format\":")
+        out_jb.push_str(settings.clip_format)
+        out_jb.push_raw(",\"duration\":")
+        out_jb.push_raw(pe_codec.fmt_f64_shortest(ra.br_video_dur))
+        out_jb.push_raw(",\"hasAudio\":")
+        out_jb.push_bool(settings.audio)
+    }
+    if ra.iface_layers_json_opt is .Some(il_raw) {
+        out_jb.push_raw(",\"interfaceLayers\":")
+        out_jb.push_raw(il_raw)
+    }
+    out_jb.push_byte(125u8)
+    out_jb.into_str()
+}
+
+@inline(never)
+priv fn build_native_capture_req_json(
+    plan: NativeCapturePlan,
+    stream_root_opt: Option<str>,
+    scenery_root_opt: Option<str>,
+) -> str {
+    let req_jb = JsonOut.with_capacity(1024u64)
+    req_jb.push_raw("{\"op\":\"capture\",\"id\":")
+    req_jb.push_str(plan.cap_id)
+    req_jb.push_raw(",\"session\":")
+    req_jb.push_str(plan.sid)
+    req_jb.push_raw(",\"revision\":")
+    req_jb.push_str(plan.selected_rev)
+    req_jb.push_raw(",\"build\":")
+    req_jb.push_str(plan.build_id)
+    req_jb.push_raw(",\"stageKey\":")
+    req_jb.push_str(plan.stage_key)
+    if stream_root_opt is .Some(stream_root) {
+        req_jb.push_raw(",\"streamRoot\":")
+        req_jb.push_str(stream_root)
+    } else if scenery_root_opt is .Some(scenery_root) {
+        req_jb.push_raw(",\"sceneryRoot\":")
+        req_jb.push_str(scenery_root)
+    }
+    req_jb.push_raw(",\"backend\":\"native\",\"profile\":")
+    req_jb.push_str(plan.settings.profile)
+    req_jb.push_raw(",\"resolution\":[")
+    req_jb.push_u64(plan.settings.width.to_u64())
+    req_jb.push_byte(44u8)
+    req_jb.push_u64(plan.settings.height.to_u64())
+    req_jb.push_raw("],\"width\":")
+    req_jb.push_u64(plan.settings.width.to_u64())
+    req_jb.push_raw(",\"height\":")
+    req_jb.push_u64(plan.settings.height.to_u64())
+    req_jb.push_raw(",\"tick\":")
+    req_jb.push_u64(plan.settings.tick.to_u64())
+    req_jb.push_raw(",\"warmup\":")
+    req_jb.push_u64(plan.settings.warmup.to_u64())
+    req_jb.push_raw(",\"frames\":")
+    req_jb.push_u64(plan.settings.frames.to_u64())
+    req_jb.push_raw(",\"fps\":")
+    req_jb.push_u64(plan.settings.fps.to_u64())
+    req_jb.push_raw(",\"audio\":")
+    req_jb.push_bool(plan.settings.audio)
+    req_jb.push_raw(",\"audioSamples\":")
+    req_jb.push_u64(plan.audio_samples)
+    req_jb.push_raw(",\"audioOut\":")
+    req_jb.push_str(plan.audio_out)
+    req_jb.push_raw(",\"jitter\":")
+    req_jb.push_bool(plan.settings.jitter)
+    req_jb.push_raw(",\"pass\":")
+    req_jb.push_str(plan.settings.pass_name)
+    req_jb.push_raw(",\"passCode\":")
+    req_jb.push_u64(plan.settings.pass_code.to_u64())
+    req_jb.push_raw(",\"passes\":")
+    req_jb.push_str_list(plan.settings.passes.view_of())
+    req_jb.push_raw(",\"debugDraw\":")
+    req_jb.push_bool(plan.settings.debug_draw)
+    req_jb.push_raw(",\"camera\":")
+    req_jb.push_raw(plan.settings.camera_json)
+    req_jb.push_raw(",\"views\":")
+    req_jb.push_raw(plan.settings.views_json)
+    if plan.settings.has_path_trace {
+        req_jb.push_raw(",\"pathTrace\":")
+        req_jb.push_raw(plan.settings.path_trace_json)
+    }
+    if plan.settings.debug_json != "null" {
+        req_jb.push_raw(",\"debug\":")
+        req_jb.push_raw(plan.settings.debug_json)
+    }
+    if plan.settings.interface_mode is .Some(im) {
+        req_jb.push_raw(",\"interface\":")
+        req_jb.push_str(im)
+    }
+    if plan.settings.seed is .Some(sd) {
+        req_jb.push_raw(",\"seed\":")
+        req_jb.push_u64(sd.to_u64())
+    }
+    if j_field_json(plan.args, "commands") is .Some(cmds_raw) {
+        req_jb.push_raw(",\"commands\":")
+        req_jb.push_raw(cmds_raw)
+    }
+    if j_field_json(plan.args, "recording") is .Some(rec_raw) {
+        req_jb.push_raw(",\"recording\":")
+        req_jb.push_raw(rec_raw)
+    }
+    req_jb.push_raw(",\"project\":")
+    req_jb.push_str(plan.stage_dir)
+    req_jb.push_raw(",\"projectDir\":")
+    req_jb.push_str(plan.stage_dir)
+    req_jb.push_raw(",\"outDir\":")
+    req_jb.push_str(plan.passes_dir)
+    req_jb.push_raw(",\"framesDir\":")
+    req_jb.push_str(plan.frames_dir)
+    req_jb.push_raw(",\"outputPng\":")
+    req_jb.push_str(plan.out_png)
+    req_jb.push_byte(125u8)
+    req_jb.into_str()
+}
+
+@inline(never)
+priv fn prepare_render_capture(
+    mut svc: EngineService,
+    local_player_bin: Option<str>,
+    move browser_rt_opt: Option<BrowserPreviewRuntime>,
+    env_backend: Option<str>,
+    ffmpeg_env: Option<str>,
+    args_json: str,
+    lazy_browser_repo_root: Option<str>,
+) -> Result<RenderCapturePrep, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = parse_json_obj(args_json)?
+    let sid = j_req_str(args, "session")?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    sess.require_grant(.Execute)?
+
+    let req_key_opt: Option<str> = match extract_request_key(args) {
+        .Ok(k) => .Some(k)
+        .Err(_) => .None
+    }
+    let rhash = request_hash(args_json)
+    if req_key_opt is .Some(key) {
+        if svc.store.check_receipt(svc.actor, "render.capture", key, rhash)? is .Some(prev) {
+            return .Ok(.Done { json: move prev })
+        }
+    }
+
+    let head_rev = svc.store.branch_head(sess.branch)?
+    let explicit_build = j_opt_str(args, "build")
+    let selected_rev = match j_opt_str(args, "revision") {
+        .Some(r) => r
+        .None => match explicit_build {
+            .Some(bid) => preview_resolve_build_revision(svc, bid) ?? head_rev.clone()
+            .None => head_rev.clone()
+        }
+    }
+    let settings = RenderCaptureSettings.parse("render.capture", args, env_backend)?
+    if !settings.has_path_trace && settings.source == "replay" && is_preview_frame_capture("render.capture", args) {
+        let eff_browser_rt: Option<BrowserPreviewRuntime> = match browser_rt_opt {
+            .Some(rt) => .Some(move rt)
+            .None => match lazy_browser_repo_root {
+                .Some(rr) => discover_browser_preview_runtime(rr)
+                .None => .None
+            }
+        }
+        let req = replay_frame_request(args, settings, selected_rev, rhash)?
+        let req_json = std.json.encode<std.json.Value>(req)
+        return .Ok(.Replay {
+            req: move req, req_json: move req_json, settings: move settings,
+            eff_browser_rt: move eff_browser_rt, req_key_opt: move req_key_opt, rhash: move rhash,
+        })
+    }
+    let proj = svc.store.read_revision(selected_rev)?
+    settings.profile = preview_profile(proj, settings.profile, settings.has_path_trace)?
+    let resolved = resolve_preview_backend(settings.backend_req, local_player_bin)?
+    let audio_samples = if settings.audio && settings.frames > 1u32 {
+        preview_audio_samples(settings.frames, settings.fps)
+    } else {
+        0u64
+    }
+
+    if resolved.backend is .Browser {
+        let eff_browser_rt: Option<BrowserPreviewRuntime> = match browser_rt_opt {
+            .Some(rt) => .Some(move rt)
+            .None => match lazy_browser_repo_root {
+                .Some(rr) => discover_browser_preview_runtime(rr)
+                .None => .None
+            }
+        }
+        let .Some(brt) = eff_browser_rt else {
+            if resolved.fallback_reason is .Some(_) {
+                return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+            }
+            return .Err(EngineFault.new("browser_preview_unavailable", BROWSER_PREVIEW_UNAVAILABLE_MSG))
+        }
+        let (bid, bdir, seal) = preview_locate_sealed_build(svc, explicit_build)?
+        let cap_id = svc.store.mint_token("cap")
+        let stage_key = compute_preview_cook_key(proj, settings.width, settings.height)
+        let work_base = work_folder(folder_root(svc), "preview-${cap_id}")
+        defer { let _ = try std.sys.Fs.remove_tree(work_base) }
+        if (try std.sys.Fs.make_dir_all(work_base)).is_err() {
+            return .Err(EngineFault.new("io_error", "failed creating preview work directory '${work_base}'"))
+        }
+
+        let br_req_json = build_browser_capture_req_json(bid, seal, settings, bdir, work_base, audio_samples, args)
+        let br = run_browser_preview_worker(brt, work_base, cap_id, br_req_json, PreviewWorkerPatience.once())?
+        let out_png = "${work_base}/image.png"
+        let png_bytes = std.sys.Fs.read(out_png) catch {
+            _ => return .Err(EngineFault.new("preview_failed", "browser preview did not write '${out_png}'"))
+        }
+        let .Some((pw, ph)) = read_png_dimensions(png_bytes.view_of()) else {
+            return .Err(EngineFault.new("preview_failed", "browser preview wrote an invalid PNG at '${out_png}'"))
+        }
+        if pw != settings.width || ph != settings.height {
+            return .Err(EngineFault.new("preview_failed", "the preview has another size than was asked for (${pw}x${ph} vs ${settings.width}x${settings.height})"))
+        }
+        let sim_digest = j_opt_str(br, "digest") ?? proj.fingerprint()
+        let frame_stamp = build_frame_stamp_val(settings.tick, sim_digest, settings.width, settings.height)
+        let meta_json = build_browser_capture_meta_json(selected_rev, bid, sim_digest, settings, frame_stamp)
+        let (ev_desc, beauty_path) = keep_evidence(
+            mut svc, selected_rev, "image/png", png_bytes.view_of(),
+            meta_json, .Some("png"),
+        )?
+
+        let iface_layers_json_opt: Option<str> = .None
+        if settings.interface_mode == .Some("layer") {
+            let view_n: u64 = match br.get_view("lenses") {
+                .Some(.List { items }) if items.len() > 0u64 => items.len()
+                _ => 1u64
+            }
+            let il_jb = JsonOut.with_capacity(256u64)
+            il_jb.push_byte(91u8)
+            for vi in 0u64..view_n {
+                if vi > 0u64 { il_jb.push_byte(44u8) }
+                let raw_path = "${work_base}/interface-${vi}.rgba"
+                let raw_rgba = std.sys.Fs.read(raw_path) catch {
+                    _ => return .Err(EngineFault.new("preview_failed", "browser preview did not write '${raw_path}'"))
+                }
+                let layer_png = browser_unpremultiply_rgba_to_png(raw_rgba.view_of(), settings.width, settings.height)?
+                let il_meta = "{\"operation\":\"render.capture\",\"backend\":\"browser\",\"interface\":\"layer\",\"tick\":${settings.tick},\"index\":${vi},\"over\":\"${ev_desc.id}\"}"
+                let (il_ev, il_prev) = keep_evidence(
+                    mut svc, selected_rev, "image/png", layer_png.view_of(), il_meta, .Some("png"),
+                )?
+                il_jb.push_raw("{\"image\":")
+                il_jb.push_str(il_ev.id)
+                if il_prev is .Some(path) {
+                    il_jb.push_raw(",\"path\":")
+                    il_jb.push_str(path)
+                }
+                il_jb.push_byte(125u8)
+            }
+            il_jb.push_byte(93u8)
+            iface_layers_json_opt = .Some(il_jb.into_str())
+        }
+
+        let br_audio_report_opt = j_field_json(br, "audioReport")
+        let br_streamed_cells_opt = j_field_json(br, "streamedCells")
+        let br_lenses_opt = j_field_json(br, "lenses")
+
+        let br_audio_ev_opt: Option<EvidenceDescriptor> = .None
+        let br_audio_path_opt: Option<str> = .None
+        let br_video_ev_opt: Option<EvidenceDescriptor> = .None
+        let br_video_path_opt: Option<str> = .None
+        let br_video_dur: f64 = 0.0
+        if settings.frames > 1u32 {
+            let wav_src = "${work_base}/mix.wav"
+            if settings.audio {
+                let wav_bytes = std.sys.Fs.read(wav_src) catch {
+                    std.sys.IoError { .. } => return .Err(EngineFault.new("preview_failed", "preview worker did not produce mix.wav"))
+                }
+                validate_wav_48k_stereo(wav_bytes.view_of(), audio_samples)?
+                let rep_raw = br_audio_report_opt ?? "null"
+                let audio_meta = "{\"operation\":\"render.capture\",\"build\":${json_str_literal(bid)},\"revision\":${json_str_literal(selected_rev)},\"tick\":${settings.tick},\"frames\":${settings.frames},\"fps\":${settings.fps},\"rate\":48000,\"channels\":2,\"samples\":${audio_samples},\"report\":${rep_raw}}"
+                let (aev, apath) = keep_evidence(
+                    mut svc, selected_rev, "audio/wav", wav_bytes.view_of(), audio_meta, .Some("wav"),
+                )?
+                br_audio_ev_opt = .Some(move aev)
+                br_audio_path_opt = apath
+            }
+            let clip_dest = "${work_base}/clip.${settings.clip_format}"
+            let (_, _, _, dur_s) = preview_encode_clip_video(
+                ffmpeg_env,
+                "${work_base}/png",
+                settings.clip_format,
+                settings.width,
+                settings.height,
+                settings.frames,
+                settings.fps,
+                if settings.audio { .Some(wav_src) } else { .None },
+                clip_dest,
+            )?
+            let vid_bytes = std.sys.Fs.read(clip_dest) catch {
+                std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "missing encoded video '${clip_dest}'"))
+            }
+            let vid_mime = if settings.clip_format == "webm" { "video/webm" } else { "video/mp4" }
+            let vid_meta = "{\"operation\":\"render.capture\",\"backend\":\"browser\",\"format\":\"${settings.clip_format}\",\"frames\":${settings.frames},\"fps\":${settings.fps},\"width\":${settings.width},\"height\":${settings.height},\"hasAudio\":${if settings.audio { "true" } else { "false" }}}"
+            let (vev, vpath) = keep_evidence(
+                mut svc, selected_rev, vid_mime, vid_bytes.view_of(), vid_meta, .Some(settings.clip_format.clone()),
+            )?
+            br_video_ev_opt = .Some(move vev)
+            br_video_path_opt = vpath
+            br_video_dur = dur_s
+        }
+
+        let out_json = build_browser_capture_response_json(settings, BrowserCaptureRespArgs {
+            cap_id: move cap_id, selected_rev: move selected_rev, bid: move bid, stage_key: move stage_key,
+            sim_digest: move sim_digest, frame_stamp: move frame_stamp, ev_desc: move ev_desc,
+            beauty_path: move beauty_path, br: move br, br_lenses_opt: move br_lenses_opt,
+            br_streamed_cells_opt: move br_streamed_cells_opt, br_audio_report_opt: move br_audio_report_opt,
+            br_audio_ev_opt: move br_audio_ev_opt, br_audio_path_opt: move br_audio_path_opt,
+            br_video_ev_opt: move br_video_ev_opt, br_video_path_opt: move br_video_path_opt,
+            br_video_dur, iface_layers_json_opt: move iface_layers_json_opt,
+        })
+        if req_key_opt is .Some(key) {
+            out_json = svc.store.commit_receipt(svc.actor, "render.capture", key, rhash, out_json)?
+        }
+        return .Ok(.Done { json: move out_json })
+    }
+
+    let player_bin = match resolved.player_bin {
+        .Some(bin) => bin
+        .None => return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+    }
+
+    let cap_id = svc.store.mint_token("cap")
+    let (stage_key, proj_fp) = compute_preview_cook_key_with_fp(proj, settings.width, settings.height)
+    let build_id = j_opt_str(args, "build") ?? stage_key.clone()
+    let work_base = work_folder(folder_root(svc), "preview-${cap_id}")
+    let packages = svc.packages_of(proj)?
+    let packages_key = match packages { .Some(link) => link.digest[0u64..12u64].clone(), .None => "" }
+    let cacheable_stage = (svc.folder is .Some(_)) && proj.assets.is_empty() && (settings.interface_mode is .None)
+    let stage_dir = match svc.folder {
+        .Some(folder) if cacheable_stage => "${folder.root}/.engine/work/stage-${stage_key}${packages_key}"
+        _ => "${work_base}/project"
+    }
+    let passes_dir = "${work_base}/passes"
+    let frames_dir = "${work_base}/png"
+    let out_png = "${work_base}/image.png"
+    let audio_out = "${work_base}/mix.wav"
+
+    .Ok(.Native {
+        plan: NativeCapturePlan {
+            sid: move sid, selected_rev: move selected_rev, args: move args,
+            req_key_opt: move req_key_opt, rhash: move rhash, settings: move settings,
+            proj: move proj, audio_samples, player_bin: move player_bin,
+            cap_id: move cap_id, stage_key: move stage_key, proj_fp: move proj_fp,
+            build_id: move build_id, work_base: move work_base, stage_dir: move stage_dir,
+            passes_dir: move passes_dir, frames_dir: move frames_dir,
+            out_png: move out_png, audio_out: move audio_out,
+            explicit_build: move explicit_build, cacheable_stage,
+        }
+    })
+}

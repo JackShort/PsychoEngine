@@ -1,0 +1,636 @@
+/// Renders the sound of a run into a file.
+namespace engine
+
+/// `audio.render`: deterministic 48 kHz 16-bit stereo WAV evidence matching
+/// `origin/main:crates/engine/src/audio.rs` and `audio/take.rs` 1:1.
+/// Uses `sound.GraphBank` + `sound.bank_mix_render` for procedural graph projects
+/// (both direct `mix` and read-only `run` replay with floating-origin `frame_shift` and
+/// physics occlusion probing) and `sound.OfflineMixer` for non-graph projects.
+fn EngineService.dispatch_audio_render(
+    mut svc: EngineService,
+    sid: str,
+    rev: str,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    let op = "audio.render"
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+
+    let run_id_opt = j_opt_str(args, "run")
+    let asked_rev = j_opt_str(args, "revision")
+    let has_run = !(run_id_opt is .None)
+    let eff_rev = rev.clone()
+    let run_seed: u32 = 1u32
+    let run_seat = 0u32
+    let run_last_tick: u32 = 0u32
+    let run_digest = ""
+    let run_tape = world.Tape.new()
+    let run_events_ticks = Vec.new<u32>()
+    let run_events_kinds = Vec.new<str>()
+    let run_events_details = Vec.new<str>()
+
+    if run_id_opt is .Some(rid) {
+        svc.sync_world_hooks()
+        svc.hydrate_run_from_store(sid, rid)?
+        let .Some(mr) = svc.runner.run_of(sid, rid) else {
+            return .Err(no_such_run(rid))
+        }
+        if asked_rev is .Some(ar) && !ar.is_empty() && ar != mr.revision {
+            return .Err(EngineFault.new("invalid_request", "run revision mismatch"))
+        }
+        eff_rev = mr.revision.clone()
+        run_seed = mr.run.state.seed
+        run_seat = mr.run.state.player
+        run_last_tick = mr.run.state.tick
+        run_digest = mr.run.digest()
+        run_tape = mr.run.inputs.clone_tape()
+        for ei in 0u64..mr.run.events.len() {
+            run_events_ticks.push(mr.run.events[ei].tick)
+            run_events_kinds.push(mr.run.events[ei].kind.clone())
+            run_events_details.push(mr.run.events[ei].detail.clone())
+        }
+    } else if args.get_view("fromTick") is .Some(ft) && !(ft is .Null) {
+        return .Err(EngineFault.new("invalid_request", "fromTick requires a run"))
+    }
+
+    let p = svc.store.read_revision(eff_rev)?
+    let audio_val = svc_effective_audio(p)?
+    let audio_json = if audio_val.is_object() { std.json.encode<std.json.Value>(audio_val) } else { "{}" }
+    let has_graphs = match value_below(audio_val, ["graphs"]) {
+        .Object { keys, .. } => keys.len() > 0u64
+        _ => false
+    }
+
+    let mix_in = match args.get_view("mix") {
+        .Some(mv) if mv.is_object() => mv.to_owned()
+        .Some(mv) if !(mv is .Null) => return .Err(EngineFault.new("invalid_request", "mix must be an object"))
+        _ => empty_object()
+    }
+
+    // 1. Non-graph fallback (preserves blank-project preset tests via real `sound.OfflineMixer`, zero fake sine waves).
+    if !has_graphs {
+        if has_run {
+            return .Err(EngineFault.new("invalid_request", "set play.audio.graphs before rendering procedural audio"))
+        }
+        let samples = std.num.min(std.num.max(j_opt_u64(mix_in, "samples", 24000u64)?, 1u64), sound.BANK_MAX_SAMPLES.to_u64())
+        let om = match sound.OfflineMixer.new_with_provider(audio_json, 48000.0f64, svc.plugins.dsp_library) {
+            .Ok(m) => move m
+            .Err(e) => return .Err(EngineFault.new("invalid_request", e))
+        }
+        om.start(0u32, sound.GUARD_SAMPLES)
+        let ev_samples = Vec.new<u64>()
+        let ev_details = Vec.new<str>()
+        if mix_in.get_view("events") is .Some(.List { items }) {
+            for ei in 0u64..items.len() {
+                let it = items[ei]
+                let has_s = !(it.get_view("sample") is .None) && !(it.get_view("sample") is .Some(.Null))
+                let has_t = !(it.get_view("tick") is .None) && !(it.get_view("tick") is .Some(.Null))
+                if has_s && has_t {
+                    return .Err(EngineFault.new("invalid_request", "choose either tick or sample"))
+                }
+                let smp = if has_s {
+                    j_opt_u64(it, "sample", 0u64)?
+                } else {
+                    j_opt_u64(it, "tick", 0u64)? * sound.SAMPLES_PER_TICK
+                }
+                let off_s = j_opt_u64(it, "offsetSamples", 0u64)?
+                ev_samples.push(smp + off_s)
+                ev_details.push(std.json.encode<std.json.Value>(it))
+            }
+        }
+        let total_ticks = ((samples + sound.SAMPLES_PER_TICK - 1u64) / sound.SAMPLES_PER_TICK).to_u32()
+        let need = sound.GUARD_SAMPLES + samples
+        let rendered = 0u64
+        let out_pcm = Vec.with_capacity<f32>(samples * 2u64)
+        for tk in 0u32..=total_ticks {
+            let t_lo = tk.to_u64() * sound.SAMPLES_PER_TICK
+            let t_hi = t_lo + sound.SAMPLES_PER_TICK
+            let news = Vec.new<sound.SoundNews>()
+            for ei in 0u64..ev_samples.len() {
+                if ev_samples[ei] >= t_lo && ev_samples[ei] < t_hi {
+                    news.push(sound.SoundNews { tick: tk.to_i64(), kind: "audio", detail: ev_details[ei].clone() })
+                }
+            }
+            let frame_s = sound.GUARD_SAMPLES + t_lo
+            let ear = sound.Ear { eye: [0.0, 0.0, 0.0], target: [0.0, 0.0, -1.0], up: .None, roll: 0.0 }
+            let sc = sound.SoundScene { ear: .Some(ear), gains: [1.0f64; 6], tension: 0.0 }
+            om.tick(tk, frame_s, sc, news.view_of(), Vec.new<sound.NamedSound>(), tk == 0u32)
+            let rem = if need > rendered { need - rendered } else { 0u64 }
+            let step_n = if sound.SAMPLES_PER_TICK < rem { sound.SAMPLES_PER_TICK } else { rem }
+            if step_n > 0u64 {
+                let buf = om.render_frames(step_n)
+                let seg_s = rendered
+                let seg_e = rendered + step_n
+                let lo = if seg_s > sound.GUARD_SAMPLES { seg_s } else { sound.GUARD_SAMPLES }
+                let hi = if seg_e < need { seg_e } else { need }
+                if hi > lo {
+                    for fi in (lo - seg_s)..(hi - seg_s) {
+                        out_pcm.push(buf[fi * 2u64])
+                        out_pcm.push(buf[fi * 2u64 + 1u64])
+                    }
+                }
+                rendered = seg_e
+            }
+        }
+        let enc = match sound.encode_wav_pcm16(out_pcm.view_of()) {
+            .Ok(e) => move e
+            .Err(e) => return .Err(EngineFault.new("internal", e))
+        }
+        let ev_count = ev_samples.len()
+        let info = "{\"revision\":\"${eff_rev}\",\"op\":\"audio.render\",\"rate\":48000,\"channels\":2,\"bits\":16,\"encoding\":\"PCM\",\"frames\":${samples},\"samples\":${samples},\"events\":${ev_count}}"
+        let art_desc = svc.retain_evidence(eff_rev, "audio/wav", enc.wav.view_of(), info)?
+        let out = empty_object()
+        set_member(mut out, "revision", text_value(eff_rev))
+        set_member(mut out, "sampleRate", std.json.Value.from_u64(48000u64))
+        set_member(mut out, "channels", std.json.Value.from_u64(2u64))
+        set_member(mut out, "samples", std.json.Value.from_u64(samples))
+        set_member(mut out, "events", std.json.Value.from_u64(ev_count))
+        set_member(mut out, "peak", metres(enc.peak.to_f32()))
+        set_member(mut out, "rms", metres(enc.rms.to_f32()))
+        let src_v = empty_object()
+        set_member(mut src_v, "events", std.json.Value.from_u64(ev_count))
+        set_member(mut src_v, "listeners", std.json.Value.from_u64(0u64))
+        set_member(mut out, "source", move src_v)
+        set_member(mut out, "artifact", object_value(art_desc.to_json()))
+        let rep_v = empty_object()
+        set_member(mut rep_v, "rate", std.json.Value.from_u64(48000u64))
+        set_member(mut rep_v, "channels", std.json.Value.from_u64(2u64))
+        set_member(mut rep_v, "samples", std.json.Value.from_u64(samples))
+        set_member(mut rep_v, "peak", std.json.Value.from_f64(enc.peak))
+        set_member(mut rep_v, "rms", std.json.Value.from_f64(enc.rms))
+        set_member(mut rep_v, "clipped", std.json.Value.from_u64(enc.clipped))
+        set_member(mut out, "report", move rep_v)
+        set_member(mut out, "scope", text_value("procedural graphs before device output"))
+        set_member(mut out, "physicalOutput", text_value("unmeasured"))
+        let encoded = std.json.encode<std.json.Value>(out)
+        encoded = svc.store.commit_receipt(svc.actor, op, key, rhash, encoded)?
+        return .Ok(encoded)
+    }
+
+    // 2. Full `origin/main` Procedural Graph Path (`sound.GraphBank` + `sound.bank_mix_render`)!
+    let bank = match move sound.GraphBank.compile_with_provider(audio_json, svc.plugins.dsp_library) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(EngineFault.new("invalid_request", e))
+    }
+    // Bind any in-memory audio blobs referenced by the bank's sample/IR IDs.
+    let sids = bank.sample_ids()
+    for si in 0u64..sids.len() {
+        let aid = sids[si]
+        if p.assets.get_view(aid) is .Some(asset) {
+            if svc.evidence.blobs.get_view(asset.digest) is .Some(blob) {
+                let _ = bank.bind_sample(aid, blob.view_of())
+            }
+        }
+    }
+
+    let mix_req_obj = mix_in.clone()
+    let source_obj = empty_object()
+    let eff_events_count: u64 = 0u64
+
+    if run_id_opt is .Some(rid) {
+        // Validate that `mix` does not overlap run-supplied timelines (`take.rs:15-22`).
+        let has_ev = match mix_in.get_view("events") { .Some(.List { items }) => items.len() > 0u64, .Some(v) if !(v is .Null) => true, _ => false }
+        let has_li = match mix_in.get_view("listeners") { .Some(.List { items }) => items.len() > 0u64, .Some(v) if !(v is .Null) => true, _ => false }
+        let has_ac = match mix_in.get_view("acoustics") { .Some(.List { items }) => items.len() > 0u64, .Some(v) if !(v is .Null) => true, _ => false }
+        let has_rm = match mix_in.get_view("rooms") { .Some(.List { items }) => items.len() > 0u64, .Some(v) if !(v is .Null) => true, _ => false }
+        let has_lo = j_opt_u64(mix_in, "loopOrigin", 0u64)? != 0u64
+        if has_ev || has_li || has_ac || has_rm || has_lo {
+            return .Err(EngineFault.new("invalid_request", "run supplies events, listener keys, acoustics, rooms and loopOrigin"))
+        }
+
+        let from_tick = (j_opt_u64(args, "fromTick", 0u64)?).to_u32()
+        if from_tick > run_last_tick {
+            return .Err(EngineFault.new("invalid_request", "fromTick after run cursor"))
+        }
+        let req_offset = j_opt_u64(mix_in, "offset", 0u64)?
+        let req_samples: u64 = if mix_in.get_view("samples") is .Some(sv) && !(sv is .Null) {
+            j_opt_u64(mix_in, "samples", 0u64)?
+        } else {
+            let span_s = (run_last_tick - from_tick + 1u32).to_u64() * sound.SAMPLES_PER_TICK
+            let rem = if span_s > req_offset { span_s - req_offset } else { 0u64 }
+            let cap = if sound.BANK_MAX_SAMPLES.to_u64() > req_offset { sound.BANK_MAX_SAMPLES.to_u64() - req_offset } else { 0u64 }
+            if rem < cap { rem } else { cap }
+        }
+        let stop_samples = req_offset + req_samples
+        if req_samples == 0u64 || stop_samples > sound.BANK_MAX_SAMPLES.to_u64() {
+            return .Err(EngineFault.new("invalid_request", "render 1-${sound.BANK_MAX_SAMPLES} sample frames including the optional offset"))
+        }
+        let until_tick = std.num.min(
+            run_last_tick,
+            from_tick + ((stop_samples + sound.SAMPLES_PER_TICK - 1u64) / sound.SAMPLES_PER_TICK).to_u32(),
+        )
+
+        // Determine if continuous voices require pre-`fromTick` preroll (`stream_history`).
+        let first_tick = from_tick
+        let stream_preroll = 0u64
+        if from_tick > 0u32 && bank.has_streams() {
+            for ei in 0u64..run_events_ticks.len() {
+                let et = run_events_ticks[ei]
+                if et >= from_tick || run_events_kinds[ei] != "audio" { continue }
+                let ev_v = std.json.Value.parse(run_events_details[ei]) catch { _ => continue }
+                let is_ctrl = !(j_opt_str(ev_v, "parameter") is .None)
+                    || !(j_opt_str(ev_v, "stop") is .None)
+                    || !(j_opt_str(ev_v, "move") is .None)
+                    || match j_opt_str(ev_v, "cue") { .Some(c) => bank.is_continuous(c), .None => false }
+                if is_ctrl {
+                    if et < first_tick { first_tick = et }
+                    stream_preroll += 1u64
+                }
+            }
+        }
+        let extra_offset = (from_tick - first_tick).to_u64() * sound.SAMPLES_PER_TICK
+        let eff_offset = req_offset + extra_offset
+        let eff_stop = eff_offset + req_samples
+        let eff_loop_origin = first_tick.to_u64() * sound.SAMPLES_PER_TICK
+
+        // Replay a private read-only copy of the run from tick 0..=until_tick (never mutating live run!).
+        let (replay_run, replay_handle) = svc.start_project_with_handle(eff_rev, .Some(run_seed))?
+        defer {
+            if replay_handle != 0u64 {
+                if svc.plugins.world_hooks is .Some(h) { h.call_close_session(replay_handle) }
+            }
+        }
+        replay_run.state.player = run_seat
+        replay_run.inputs = move run_tape
+        // A typed game sounds only when it is played, so the copy gets a guest of its own.
+        let guests = Vec.new<EngineCompiledSession>()
+        defer { if !guests.is_empty() { guests[0u64].close() } }
+        if svc.runner.compiled.get_view(rid) is .Some(session) && svc.runner.run_of(sid, rid) is .Some(mr) && replay_run.template() is .Some(played) {
+            match session.worker_edition(mr.run.applied_programs, played, run_seed) {
+                .Ok(guest) => guests.push(move guest)
+                .Err(why) => return .Err(EngineFault.new("sim_error", why))
+            }
+            svc_sync_compiled_initial_state(mut replay_run, mut guests[0u64])
+        }
+
+        let is_wide = !(bank.routing.spatial is .None)
+        let occ_cfg = svc_parse_audio_occ_cfg(audio_val)
+        let mapped_events = value_below(audio_val, ["events"])
+        let mapped_last = pe_codec.SortedMap.new<u32>()
+        let non_graph = pe_codec.SortedMap.new<u64>()
+        let active_cursors = Vec.new<SvcCursorRow>()
+        let tracked = Vec.new<SvcTrackedVoice>()
+        let out_events = Vec.new<std.json.Value>()
+        let out_listeners = Vec.new<std.json.Value>()
+        let out_acoustics = Vec.new<std.json.Value>()
+        let occ_probes: u64 = 0u64
+        let ev_cursor: u64 = 0u64
+
+        for t in 0u32..=until_tick {
+            if t > 0u32 {
+                if step_project_run_n_live(mut replay_run, 1u32, svc.plugins.world_hooks, mut replay_handle, mut guests) is .Err(why) {
+                    return .Err(EngineFault.new("sim_error", why))
+                }
+                if replay_run.state.tick != t { break }
+            }
+            let shift = replay_run.state.play.effect_frame()
+            let (eye_loc, tgt_loc, roll, cam_cut) = svc_audio_resolve_camera(p, replay_run)
+            let eye_w: [f64; 3] = [eye_loc[0u64] + shift[0u64], eye_loc[1u64] + shift[1u64], eye_loc[2u64] + shift[2u64]]
+            let tgt_w: [f64; 3] = [tgt_loc[0u64] + shift[0u64], tgt_loc[1u64] + shift[1u64], tgt_loc[2u64] + shift[2u64]]
+            // Match `origin/main:crates/world/src/run/levels.rs:89`: at tick 1 the game's camera takes over from the scene's.
+            let is_cut = (t == 1u32) || cam_cut
+            let tension = svc_audio_ui_tension(replay_run.state.play.ui_json)
+
+            // Collect new simulation events on tick `t`.
+            while ev_cursor < replay_run.events.len() {
+                let ev_idx = ev_cursor
+                let ev = replay_run.events[ev_cursor]
+                ev_cursor += 1u64
+                let ev_tick = ev.tick
+                let ev_kind = ev.kind.clone()
+                let ev_detail = ev.detail.clone()
+
+                // Cursor events before `first_tick` still update active cursors!
+                if ev_kind == "audio" {
+                    let pv_opt: Option<std.json.Value> = match try std.json.Value.parse(ev_detail) {
+                        .Ok(v) => .Some(move v)
+                        .Err(_) => .None
+                    }
+                    if pv_opt is .Some(pv) && pv.is_object() {
+                        if pv.get_view("cursor") is .Some(cv) && cv.is_object() {
+                            if svc_audio_parse_cursor(ev_tick, cv) is .Some(crow) {
+                                // The world already logged this cursor in the opening frame.
+                                let crow_w = move crow
+                                let found_ci: Option<u64> = .None
+                                for ci in 0u64..active_cursors.len() {
+                                    if active_cursors[ci].instance == crow_w.instance { found_ci = .Some(ci); break }
+                                }
+                                if found_ci is .Some(ci) {
+                                    let prev_row = SvcCursorRow {
+                                        tick: active_cursors[ci].tick, instance: active_cursors[ci].instance.clone()
+                                        cue: active_cursors[ci].cue.clone(), playing: active_cursors[ci].playing
+                                        generation: active_cursors[ci].generation, revision: active_cursors[ci].revision
+                                        source_sample: active_cursors[ci].source_sample, source_fraction: active_cursors[ci].source_fraction
+                                        source_rate: active_cursors[ci].source_rate, frames: active_cursors[ci].frames
+                                        rate: active_cursors[ci].rate, looping: active_cursors[ci].looping
+                                        gain: active_cursors[ci].gain, bus: active_cursors[ci].bus.clone(), at: active_cursors[ci].at
+                                    }
+                                    if ev_tick >= first_tick {
+                                        let cur_s = (ev_tick - first_tick).to_u64() * sound.SAMPLES_PER_TICK
+                                        svc_audio_flush_cursor(prev_row, first_tick, cur_s, eff_stop, bank, mut out_events, mut non_graph)
+                                    }
+                                    if crow_w.playing {
+                                        active_cursors[ci] = move crow_w
+                                    } else {
+                                        let _ = try active_cursors.remove(ci)
+                                    }
+                                } else if crow_w.playing {
+                                    active_cursors.push(move crow_w)
+                                }
+                            }
+                            continue
+                        }
+                    }
+                }
+
+                if ev_tick < first_tick { continue }
+                let rel_tick = ev_tick - first_tick
+                if rel_tick.to_u64() * sound.SAMPLES_PER_TICK >= eff_stop { continue }
+
+                let data_opt: Option<std.json.Value> = if ev_kind == "audio" {
+                    match try std.json.Value.parse(ev_detail) {
+                        .Ok(v) if v.is_object() => .Some(move v)
+                        .Ok(_) => return .Err(EngineFault.new("invalid_request", "invalid audio event data"))
+                        .Err(_) => return .Err(EngineFault.new("invalid_request", "invalid audio event data"))
+                    }
+                } else if mapped_events.is_object() {
+                    match mapped_events.get_view(ev_kind) {
+                        .Some(.Str { value: mc }) => {
+                            let ob = empty_object()
+                            set_member(mut ob, "cue", text_value(mc.clone()))
+                            .Some(move ob)
+                        }
+                        .Some(mv) if mv.is_object() => {
+                            let spacing = (j_opt_f64(mv, "minTicks", 0.0)).to_u32()
+                            let skip_cd = false
+                            if spacing > 0u32 {
+                                if mapped_last.get_cloned(ev_kind) is .Some(prev_t) {
+                                    if ev_tick >= prev_t && (ev_tick - prev_t) < spacing { skip_cd = true }
+                                }
+                            }
+                            if skip_cd {
+                                .None
+                            } else {
+                                if spacing > 0u32 { let _ = mapped_last.insert(ev_kind.clone(), ev_tick) }
+                                .Some(mv.to_owned())
+                            }
+                        }
+                        _ => .None
+                    }
+                } else {
+                    .None
+                }
+                let .Some(data) = data_opt else { continue }
+
+                let cue_opt = j_opt_str(data, "cue")
+                let move_opt = j_opt_str(data, "move")
+                let stop_opt = j_opt_str(data, "stop")
+                let param_opt = j_opt_str(data, "parameter")
+                let is_ctrl = !(move_opt is .None) || !(stop_opt is .None) || !(param_opt is .None)
+                if is_ctrl {
+                    if !bank.has_streams() { continue }
+                } else {
+                    let .Some(cname) = cue_opt else { continue }
+                    if ev_tick < from_tick && !bank.is_continuous(cname) { continue }
+                    if bank.find_binding(cname) is .None {
+                        let prev = non_graph.get_cloned(cname) ?? 0u64
+                        let _ = non_graph.insert(cname.clone(), prev + 1u64)
+                        continue
+                    }
+                }
+
+                let off_s = j_opt_u64(data, "offsetSamples", 0u64)?
+                let off_clamped = if off_s < sound.SAMPLES_PER_TICK { off_s } else { sound.SAMPLES_PER_TICK }
+                let ev_sample = rel_tick.to_u64() * sound.SAMPLES_PER_TICK + off_clamped
+                if ev_sample >= eff_stop { continue }
+
+                // Audio positions use the opening frame, including on the tick of a rebase.
+                let clean = empty_object()
+                let ev_id = j_opt_str(data, "id") ?? "event-${ev_idx}"
+                if data is .Object { keys: dk, values: dv } {
+                    for di in 0u64..dk.len() {
+                        let k = dk[di]
+                        if k == "minTicks" || k == "sample" || k == "tick" { continue }
+                        if k == "spatial" && !dv[di].is_object() { continue }
+                        set_member(mut clean, k, dv[di].clone())
+                    }
+                }
+                set_member(mut clean, "id", text_value(ev_id))
+                set_member(mut clean, "tick", std.json.Value.from_u64(rel_tick.to_u64()))
+
+                // Track active positional voices for occlusion probing
+                let at_w_opt = svc_audio_vec3_opt(clean, "at")
+                let vel_arr: [f32; 3] = match svc_audio_vec3_opt(clean, "velocity") {
+                    .Some(vv) => [vv[0u64].to_f32(), vv[1u64].to_f32(), vv[2u64].to_f32()]
+                    .None => [0.0f32, 0.0f32, 0.0f32]
+                }
+                if is_wide && occ_cfg.enabled {
+                    if move_opt is .Some(mid) {
+                        for vi in 0u64..tracked.len() {
+                            if tracked[vi].name == mid && !tracked[vi].replaced {
+                                let dt = (if ev_sample > tracked[vi].epoch { ev_sample - tracked[vi].epoch } else { 0u64 }).to_f32() / 48000.0f32
+                                let cur_p: [f32; 3] = [
+                                    tracked[vi].at[0u64] + tracked[vi].velocity[0u64] * dt,
+                                    tracked[vi].at[1u64] + tracked[vi].velocity[1u64] * dt,
+                                    tracked[vi].at[2u64] + tracked[vi].velocity[2u64] * dt,
+                                ]
+                                tracked[vi].at = match at_w_opt { .Some(a) => [a[0u64].to_f32(), a[1u64].to_f32(), a[2u64].to_f32()], .None => cur_p }
+                                tracked[vi].velocity = vel_arr
+                                tracked[vi].epoch = ev_sample
+                            }
+                        }
+                    } else if stop_opt is .Some(sid_stop) {
+                        for vi in 0u64..tracked.len() {
+                            if tracked[vi].name == sid_stop && !tracked[vi].replaced {
+                                tracked[vi].stopped = true
+                                let rel_end = ev_sample + 48000u64
+                                if rel_end < tracked[vi].end { tracked[vi].end = rel_end }
+                            }
+                        }
+                    } else if cue_opt is .Some(cname) && at_w_opt is .Some(aw) {
+                        let is_c = bank.is_continuous(cname)
+                        let vname = if is_c { j_opt_str(clean, "instance") ?? cname.clone() } else { ev_id.clone() }
+                        if is_c {
+                            for vi in 0u64..tracked.len() {
+                                if tracked[vi].name == vname {
+                                    tracked[vi].replaced = true
+                                    if !tracked[vi].stopped && ev_sample < tracked[vi].end { tracked[vi].end = ev_sample }
+                                }
+                            }
+                        }
+                        let vend: u64 = if is_c {
+                            0x7fff_ffff_ffff_ffffu64
+                        } else {
+                            let dur_s = match bank.find_binding(cname) {
+                                .Some(bi) => match bank.find_plan(bank.bindings[bi].graph) {
+                                    .Some(pi) => bank.plans[pi].samples.to_u64() * 2u64 + 800u64
+                                    .None => 48000u64
+                                }
+                                .None => 48000u64
+                            }
+                            ev_sample + dur_s
+                        }
+                        tracked.push(SvcTrackedVoice {
+                            name: vname.clone(), voice: vname, is_continuous: is_c, replaced: false, stopped: false
+                            start: ev_sample, end: vend, at: [aw[0u64].to_f32(), aw[1u64].to_f32(), aw[2u64].to_f32()]
+                            velocity: vel_arr, epoch: ev_sample
+                        })
+                    }
+                }
+                out_events.push(move clean)
+            }
+
+            if t < first_tick { continue }
+            let rel_t = t - first_tick
+            let tick_sample = rel_t.to_u64() * sound.SAMPLES_PER_TICK
+
+            // Emit listener key for tick `t`
+            let lk = empty_object()
+            set_member(mut lk, "tick", std.json.Value.from_u64(rel_t.to_u64()))
+            set_member(mut lk, "eye", svc_audio_vec3_val(eye_w))
+            set_member(mut lk, "target", svc_audio_vec3_val(tgt_w))
+            set_member(mut lk, "roll", std.json.Value.from_f64(roll))
+            set_member(mut lk, "cut", std.json.Value.Bool { value: is_cut })
+            set_member(mut lk, "tension", std.json.Value.from_f64(tension))
+            out_listeners.push(move lk)
+
+            // Probe occlusion for active tracked positional voices on tick `t`
+            if is_wide && occ_cfg.enabled && !tracked.is_empty() {
+                let next_s = tick_sample + sound.SAMPLES_PER_TICK
+                let eye_loc_v = pe_math.Vec3.new(eye_loc[0u64].to_f32(), eye_loc[1u64].to_f32(), eye_loc[2u64].to_f32())
+                for vi in 0u64..tracked.len() {
+                    let tv = tracked[vi]
+                    let smp = if tick_sample > tv.start { tick_sample } else { tv.start }
+                    if tv.start >= next_s || tv.end <= smp || smp >= eff_stop { continue }
+                    let dt = (if smp > tv.epoch { smp - tv.epoch } else { 0u64 }).to_f32() / 48000.0f32
+                    let src_w = pe_math.Vec3.new(
+                        tv.at[0u64] + tv.velocity[0u64] * dt,
+                        tv.at[1u64] + tv.velocity[1u64] * dt,
+                        tv.at[2u64] + tv.velocity[2u64] * dt,
+                    )
+                    let src_loc = pe_math.Vec3.new(
+                        (src_w.x.to_f64() - shift[0u64]).to_f32(),
+                        (src_w.y.to_f64() - shift[1u64]).to_f32(),
+                        (src_w.z.to_f64() - shift[2u64]).to_f32(),
+                    )
+                    let obs = svc_audio_measure_ray_path(occ_cfg, replay_run.state.play.physics, replay_run.state.play.terrain, eye_loc_v, src_loc)
+                    occ_probes += 1u64
+                    let ar = empty_object()
+                    set_member(mut ar, "voice", text_value(tv.voice))
+                    set_member(mut ar, "sample", std.json.Value.from_u64(smp))
+                    set_member(mut ar, "transmission", std.json.Value.from_f64(obs.transmission.to_f64()))
+                    set_member(mut ar, "lowpass", std.json.Value.from_f64(obs.lowpass.to_f64()))
+                    out_acoustics.push(move ar)
+                }
+                let kept = Vec.with_capacity<SvcTrackedVoice>(tracked.len())
+                for vi in 0u64..tracked.len() {
+                    if tracked[vi].end > tick_sample {
+                        let tv = tracked[vi]
+                        kept.push(SvcTrackedVoice {
+                            name: tv.name.clone(), voice: tv.voice.clone(), is_continuous: tv.is_continuous
+                            replaced: tv.replaced, stopped: tv.stopped, start: tv.start, end: tv.end
+                            at: tv.at, velocity: tv.velocity, epoch: tv.epoch
+                        })
+                    }
+                }
+                tracked = move kept
+            }
+        }
+
+        // Flush any cursors still playing at the end of the replay window.
+        for ci in 0u64..active_cursors.len() {
+            let row = SvcCursorRow {
+                tick: active_cursors[ci].tick, instance: active_cursors[ci].instance.clone()
+                cue: active_cursors[ci].cue.clone(), playing: active_cursors[ci].playing
+                generation: active_cursors[ci].generation, revision: active_cursors[ci].revision
+                source_sample: active_cursors[ci].source_sample, source_fraction: active_cursors[ci].source_fraction
+                source_rate: active_cursors[ci].source_rate, frames: active_cursors[ci].frames
+                rate: active_cursors[ci].rate, looping: active_cursors[ci].looping
+                gain: active_cursors[ci].gain, bus: active_cursors[ci].bus.clone(), at: active_cursors[ci].at
+            }
+            svc_audio_flush_cursor(row, first_tick, eff_stop, eff_stop, bank, mut out_events, mut non_graph)
+        }
+
+        eff_events_count = out_events.len()
+        let listener_count = out_listeners.len()
+        set_member(mut mix_req_obj, "samples", std.json.Value.from_u64(req_samples))
+        set_member(mut mix_req_obj, "offset", std.json.Value.from_u64(eff_offset))
+        set_member(mut mix_req_obj, "loopOrigin", std.json.Value.from_u64(eff_loop_origin))
+        set_member(mut mix_req_obj, "events", list_value(move out_events))
+        set_member(mut mix_req_obj, "listeners", list_value(move out_listeners))
+        if !out_acoustics.is_empty() {
+            set_member(mut mix_req_obj, "acoustics", list_value(move out_acoustics))
+        }
+
+        let ng_obj = empty_object()
+        let ng_keys = non_graph.keys_cloned()
+        for ni in 0u64..ng_keys.len() {
+            let nk = ng_keys[ni]
+            if non_graph.get_cloned(nk) is .Some(nv) {
+                set_member(mut ng_obj, nk.clone(), std.json.Value.from_u64(nv))
+            }
+        }
+        set_member(mut source_obj, "run", text_value(rid))
+        set_member(mut source_obj, "fromTick", std.json.Value.from_u64(from_tick.to_u64()))
+        set_member(mut source_obj, "throughTick", std.json.Value.from_u64(until_tick.to_u64()))
+        set_member(mut source_obj, "cursor", std.json.Value.from_u64(run_last_tick.to_u64()))
+        set_member(mut source_obj, "digest", text_value(run_digest))
+        set_member(mut source_obj, "listeners", std.json.Value.from_u64(listener_count))
+        set_member(mut source_obj, "events", std.json.Value.from_u64(eff_events_count))
+        set_member(mut source_obj, "streamPreroll", std.json.Value.from_u64(stream_preroll))
+        set_member(mut source_obj, "nonGraphCues", move ng_obj)
+        if occ_probes > 0u64 {
+            let ac_rep = empty_object()
+            set_member(mut ac_rep, "probes", std.json.Value.from_u64(occ_probes))
+            set_member(mut source_obj, "acoustics", move ac_rep)
+        }
+    } else {
+        let _ = j_opt_u64(mix_req_obj, "samples", 48000u64)?
+        eff_events_count = match mix_req_obj.get_view("events") { .Some(.List { items }) => items.len(), _ => 0u64 }
+        let li_count = match mix_req_obj.get_view("listeners") { .Some(.List { items }) => items.len(), _ => 0u64 }
+        set_member(mut source_obj, "events", std.json.Value.from_u64(eff_events_count))
+        set_member(mut source_obj, "listeners", std.json.Value.from_u64(li_count))
+    }
+
+    let mix_req_json = std.json.encode<std.json.Value>(mix_req_obj)
+    let mixed = match move sound.bank_mix_render(mut bank, mix_req_json) {
+        .Ok(m) => move m
+        .Err(e) => return .Err(EngineFault.new("invalid_request", e))
+    }
+    let enc = match sound.encode_wav_pcm16(mixed.pcm.view_of()) {
+        .Ok(e) => move e
+        .Err(e) => return .Err(EngineFault.new("internal", e))
+    }
+    let sched_digest = pe_codec.digest_str(mix_req_json)
+    let info_obj = empty_object()
+    set_member(mut info_obj, "revision", text_value(eff_rev))
+    set_member(mut info_obj, "rate", std.json.Value.from_u64(48000u64))
+    set_member(mut info_obj, "channels", std.json.Value.from_u64(2u64))
+    set_member(mut info_obj, "bits", std.json.Value.from_u64(16u64))
+    set_member(mut info_obj, "encoding", text_value("PCM"))
+    set_member(mut info_obj, "frames", std.json.Value.from_u64(mixed.samples.to_u64()))
+    set_member(mut info_obj, "schedule", text_value(sched_digest))
+    set_member(mut info_obj, "source", source_obj.clone())
+    set_member(mut info_obj, "floatDigest", text_value(mixed.digest))
+    let art_desc = svc.retain_evidence(eff_rev, "audio/wav", enc.wav.view_of(), std.json.encode<std.json.Value>(info_obj))?
+
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(eff_rev))
+    set_member(mut out, "source", move source_obj)
+    set_member(mut out, "artifact", object_value(art_desc.to_json()))
+    set_member(mut out, "report", object_value(mixed.report_json))
+    set_member(mut out, "scope", text_value("procedural graphs before device output"))
+    set_member(mut out, "physicalOutput", text_value("unmeasured"))
+    // Backward-compatible top-level summary fields
+    set_member(mut out, "sampleRate", std.json.Value.from_u64(48000u64))
+    set_member(mut out, "channels", std.json.Value.from_u64(2u64))
+    set_member(mut out, "samples", std.json.Value.from_u64(mixed.samples.to_u64()))
+    set_member(mut out, "events", std.json.Value.from_u64(eff_events_count))
+    set_member(mut out, "peak", metres(mixed.peak))
+    set_member(mut out, "rms", metres(mixed.rms))
+    let encoded = std.json.encode<std.json.Value>(out)
+    encoded = svc.store.commit_receipt(svc.actor, op, key, rhash, encoded)?
+    .Ok(encoded)
+}

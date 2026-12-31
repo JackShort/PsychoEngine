@@ -1,0 +1,312 @@
+/// Stock parts: chains, springs, legs, drawers, doors and windows.
+namespace recipe
+
+// end
+
+// entry {"name":"chain","about":"Hanging chain of round links, from y 0 down. One fixed shape.","tags":["link","hang"],"params":{"links":{"max":120,"min":1,"type":"number","value":8,"whole":true},"size":{"about":"length of one link","max":0.6,"min":0.004,"type":"number","value":0.04},"wire":{"about":"thickness of the wire","max":0.12,"min":0.0005,"type":"number","value":0.006},"metal":{"about":"metal","type":"material","value":"steel"}}}
+pub struct StockChain {
+    links: u32 = 8
+    size: f64 = 0.04
+    wire: f64 = 0.006
+    metal: Material = Material {}
+}
+
+pub fn Stock.chain(_stock: Stock, o: StockChain = StockChain {}) -> Shape needs { Recipe } {
+    if !fitting(o.links >= 1 && o.links <= 120, "stock.chain: links must be between 1 and 120.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.size >= 0.004 && o.size <= 0.6, "stock.chain: size must be between 0.004 and 0.6.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.wire >= 0.0005 && o.wire <= 0.12, "stock.chain: wire must be between 0.0005 and 0.12.") { return box(1.0, 1.0, 1.0) }
+    let links = o.links.to_u64()
+    let size = o.size
+    let wire = o.wire
+    let metal = library_material(o.metal, "stock", "steel")
+    let wide = stock_max(size*0.62, wire*3.3)
+    if !fitting(wire*3.0 < size && wide < size, "A wire of $wire is too thick for links of $size. Use at most ${stock_tidy(size*0.29)}.") { return box(1.0, 1.0, 1.0) }
+    let x = (wide-wire)/2.0
+    let y = (size-wire)/2.0
+    let path = line([[-x, -y, 0.0], [x, -y, 0.0], [x, y, 0.0], [-x, y, 0.0]], round: x*0.98, closed: true)
+    let link = sweep(circle(wire/2.0, segments: 12), path, segments: 7).shift([0.0f64, -size/2.0, 0.0])
+    let step = size-wire*1.9
+    let even = link.row(((links+1)/2).to_u32(), [0.0f64, -step*2.0, 0.0])
+    let all = if links > 1 {
+        let odd = link.turn(.Y, 90.0).shift([0.0f64, -step, 0.0]).row((links/2).to_u32(), [0.0f64, -step*2.0, 0.0])
+        union([even, odd])
+    } else { even }
+    all.paint(metal)
+}
+// end
+
+// entry {"name":"spring","about":"Coil spring along the y axis with closed ends","tags":["coil","suspension"],"params":{"radius":{"about":"to the middle of the wire","max":0.5,"min":0.002,"type":"number","value":0.012},"length":{"max":3,"min":0.005,"type":"number","value":0.05},"wire":{"about":"thickness of the wire","max":0.08,"min":0.0003,"type":"number","value":0.002},"turns":{"max":40,"min":3,"type":"number","value":8},"metal":{"about":"metal","type":"material","value":"steel"}}}
+pub struct StockSpring {
+    radius: f64 = 0.012
+    length: f64 = 0.05
+    wire: f64 = 0.002
+    turns: f64 = 8.0
+    metal: Material = Material {}
+}
+
+pub fn Stock.spring(_stock: Stock, o: StockSpring = StockSpring {}) -> Shape needs { Recipe } {
+    if !fitting(o.radius >= 0.002 && o.radius <= 0.5, "stock.spring: radius must be between 0.002 and 0.5.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.length >= 0.005 && o.length <= 3.0, "stock.spring: length must be between 0.005 and 3.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.wire >= 0.0003 && o.wire <= 0.08, "stock.spring: wire must be between 0.0003 and 0.08.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.turns >= 3.0 && o.turns <= 40.0, "stock.spring: turns must be between 3.0 and 40.0.") { return box(1.0, 1.0, 1.0) }
+    let radius = o.radius
+    let length = o.length
+    let wire = o.wire
+    let turns = o.turns
+    let metal = library_material(o.metal, "stock", "steel")
+    if !fitting(wire < radius*0.8, "A wire of $wire is too thick for a coil of radius $radius. Lower wire.") { return box(1.0, 1.0, 1.0) }
+    let most = stock_tidy((length-wire)/(wire*1.15))
+    if !fitting(turns <= most, "$turns turns do not fit in a length of $length. Use at most $most.") { return box(1.0, 1.0, 1.0) }
+    let steps = std.f64.floor(turns*24.0+0.5).to_u64()
+    let tight = wire*1.04
+    let open = (length-wire-tight*2.0)/(turns-2.0)
+    let points = Vec.new<[f64; 3]>()
+    for i in 0..steps+1 {
+        let t = i.to_f64()*turns/steps.to_f64()
+        let a = t*3.141592653589793*2.0
+        let rise = if t < 1.0 { t*tight } else if t > turns-1.0 { length-wire-(turns-t)*tight } else { tight+(t-1.0)*open }
+        points.push([std.f64.cos(a)*radius, rise-(length-wire)/2.0, std.f64.sin(a)*radius])
+    }
+    sweep(circle(wire/2.0, segments: 10), line(points)).paint(metal)
+}
+// end
+
+// entry {"name":"leg","about":"Furniture leg standing on the ground: turned, tapered or a hairpin of bent rod","tags":["table","chair","furniture"],"params":{"height":{"max":1.5,"min":0.05,"type":"number","value":0.42},"radius":{"about":"at its widest","max":0.15,"min":0.006,"type":"number","value":0.022},"style":{"options":["turned","taper","hairpin"],"type":"text","value":"turned"},"wood":{"about":"material","type":"material","value":"oak"}}}
+pub struct StockLeg {
+    height: f64 = 0.42
+    radius: f64 = 0.022
+    style: str = "turned"
+    wood: Material = Material {}
+}
+
+pub fn Stock.leg(_stock: Stock, o: StockLeg = StockLeg {}) -> Shape needs { Recipe } {
+    if !fitting(o.height >= 0.05 && o.height <= 1.5, "stock.leg: height must be between 0.05 and 1.5.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.radius >= 0.006 && o.radius <= 0.15, "stock.leg: radius must be between 0.006 and 0.15.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.style == "turned" || o.style == "taper" || o.style == "hairpin", "stock.leg: style must be one of turned, taper, hairpin.") { return box(1.0, 1.0, 1.0) }
+    let height = o.height
+    let radius = o.radius
+    let style = o.style
+    let wood = library_material(o.wood, "stock", "oak")
+    let h = height
+    let r = radius
+    if style == "taper" {
+        return cylinder(r*0.55, h, top: r, segments: 36).bevel("bottom", r*0.08).on(point([0.0f64, 0.0, 0.0])).paint(wood)
+    }
+    if style == "hairpin" {
+        let rod = stock_max(0.004, r*0.25)
+        let plate = box(r*5.0, r*0.2, r*3.0).bevel("vertical", r*0.4).shift([0.0f64, h-r*0.1, 0.0])
+        let path = line([[-r*2.0, h-r*0.1, 0.0], [-r*0.6, rod, 0.0], [r*0.6, rod, 0.0], [r*2.0, h-r*0.1, 0.0]], round: r*0.55)
+        return union([sweep(circle(rod), path, segments: 8), plate]).paint(wood)
+    }
+    let shape: Vec<[f64; 2]> = [[0.5, 0.0], [0.62, 0.012], [0.62, 0.03], [0.44, 0.05], [0.5, 0.2], [0.72, 0.42],
+        [0.9, 0.58], [0.96, 0.66], [0.8, 0.7], [0.62, 0.715], [0.62, 0.73], [0.85, 0.742], [0.85, 0.765], [0.62, 0.778], [0.7, 0.8]]
+    let profile = Vec.new<[f64; 2]>()
+    for p in shape { profile.push([p[0]*r, p[1]*h]) }
+    let post = box(r*1.9, h*0.21, r*1.9).bevel("vertical", r*0.12).shift([0.0f64, h*0.895, 0.0]).bevel("bottom top", r*0.1)
+    union([stock_turned(profile, 40), post]).paint(wood)
+}
+// end
+
+// entry {"name":"drawer","about":"Drawer that slides out of its place to the front, with a knob or a pull. The base is the runner it rides on, which goes inside the cabinet.","tags":["furniture","box","moving","cabinet"],"params":{"width":{"max":2,"min":0.08,"type":"number","value":0.4},"height":{"max":1,"min":0.04,"type":"number","value":0.14},"depth":{"max":2,"min":0.08,"type":"number","value":0.4},"thickness":{"max":0.05,"min":0.003,"type":"number","value":0.012},"grip":{"options":["knob","handle","none"],"type":"text","value":"knob"},"wood":{"about":"front","type":"material","value":"oak"},"inner":{"about":"box","type":"material","value":"wood"},"metal":{"about":"metal","type":"material","value":"steel"}}}
+pub struct StockDrawer {
+    width: f64 = 0.4
+    height: f64 = 0.14
+    depth: f64 = 0.4
+    thickness: f64 = 0.012
+    grip: str = "knob"
+    wood: Material = Material {}
+    inner: Material = Material {}
+    metal: Material = Material {}
+}
+
+pub fn Stock.drawer(_stock: Stock, o: StockDrawer = StockDrawer {}) -> Shape needs { Recipe } {
+    if !fitting(o.width >= 0.08 && o.width <= 2.0, "stock.drawer: width must be between 0.08 and 2.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.height >= 0.04 && o.height <= 1.0, "stock.drawer: height must be between 0.04 and 1.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.depth >= 0.08 && o.depth <= 2.0, "stock.drawer: depth must be between 0.08 and 2.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.thickness >= 0.003 && o.thickness <= 0.05, "stock.drawer: thickness must be between 0.003 and 0.05.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.grip == "knob" || o.grip == "handle" || o.grip == "none", "stock.drawer: grip must be one of knob, handle, none.") { return box(1.0, 1.0, 1.0) }
+    let width = o.width
+    let height = o.height
+    let depth = o.depth
+    let t = o.thickness
+    let grip = o.grip
+    let wood = library_material(o.wood, "stock", "oak")
+    let inner = library_material(o.inner, "stock", "wood")
+    let metal = library_material(o.metal, "stock", "steel")
+    let w = width
+    let h = height
+    let d = depth
+    if !fitting(t*6.0 < stock_min(w, stock_min(h, d)), "The boards are too thick for this drawer. Lower thickness.") { return box(1.0, 1.0, 1.0) }
+    let rail = stock_min(0.012, h*0.1)
+    let bw = w-rail*3.0
+    let front = box(w, h, t*1.4).bevel("all", t*0.15).shift([0.0f64, h/2.0, -d/2.0+t*0.7])
+    let tub = box(bw, h*0.78, d-t*1.2).shell(t, open: "top").shift([0.0f64, h*0.1+h*0.39, t*0.6])
+    let list: Vec<Shape> = [front.paint(wood), tub.paint(inner)]
+    if grip == "knob" {
+        let k = _stock.knob(radius: stock_max(0.004, stock_min(0.016, h*0.14)), metal: metal)
+        let offsets: Vec<f64> = if w > 0.55 { [-w*0.27, w*0.27] } else { [0.0] }
+        for x in offsets { list.push(k.against(front, "front", gap: -0.0005).shift([x, 0.0, 0.0])) }
+    } else if grip == "handle" {
+        let pull = _stock.handle(width: stock_max(0.03, stock_min(0.16, w*0.4)), thickness: stock_min(0.01, w*0.03), metal: metal)
+        list.push(pull.against(front, "front", gap: -0.0005))
+    }
+    let run = box(rail, rail, d-t*2.0).shift([bw/2.0+rail*0.6, h*0.45, t+rail*0.4]).mirror(.X)
+        .add(box(bw+rail*2.2, rail, rail*0.6).shift([0.0f64, h*0.45, d/2.0+rail*0.4])).paint(metal)
+    let joint = slider_at(FRONT, point([0.0f64, h/2.0, 0.0]), limits: [0.0f64, d*0.8])
+    assembly(run, [piece("box", union(list), touches: ["base"], collider: .Hulls, joint: joint)])
+}
+// end
+
+// entry {"name":"door","about":"Door in its frame, standing on the ground. The leaf swings open to the front and carries a lever on both sides.","tags":["house","room","building","moving"],"params":{"width":{"about":"outside the frame","max":2.4,"min":0.4,"type":"number","value":0.9},"height":{"about":"outside the frame","max":4,"min":1,"type":"number","value":2.1},"depth":{"about":"of the frame","max":0.5,"min":0.05,"type":"number","value":0.12},"style":{"options":["flush","panel","glazed"],"type":"text","value":"panel"},"hinges":{"about":"the model's own side that carries the hinges","options":["left","right"],"type":"text","value":"right"},"opens":{"about":"degrees","max":170,"min":10,"type":"number","value":110},"wood":{"about":"leaf","type":"material","value":"paint"},"frame":{"type":"material","value":"wood"},"metal":{"about":"lever and hinges","type":"material","value":"stainless"}}}
+pub struct StockDoor {
+    width: f64 = 0.9
+    height: f64 = 2.1
+    depth: f64 = 0.12
+    style: str = "panel"
+    hinges: str = "right"
+    opens: f64 = 110.0
+    wood: Material = Material {}
+    frame: Material = Material {}
+    metal: Material = Material {}
+}
+
+pub fn Stock.door(_stock: Stock, o: StockDoor = StockDoor {}) -> Shape needs { Recipe } {
+    if !fitting(o.width >= 0.4 && o.width <= 2.4, "stock.door: width must be between 0.4 and 2.4.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.height >= 1.0 && o.height <= 4.0, "stock.door: height must be between 1.0 and 4.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.depth >= 0.05 && o.depth <= 0.5, "stock.door: depth must be between 0.05 and 0.5.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.style == "flush" || o.style == "panel" || o.style == "glazed", "stock.door: style must be one of flush, panel, glazed.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.hinges == "left" || o.hinges == "right", "stock.door: hinges must be one of left, right.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.opens >= 10.0 && o.opens <= 170.0, "stock.door: opens must be between 10.0 and 170.0.") { return box(1.0, 1.0, 1.0) }
+    let width = o.width
+    let height = o.height
+    let depth = o.depth
+    let style = o.style
+    let hinges = o.hinges
+    let opens = o.opens
+    let wood = library_material(o.wood, "stock", "paint")
+    let frame = library_material(o.frame, "stock", "wood")
+    let metal = library_material(o.metal, "stock", "stainless")
+    let w = width
+    let h = height
+    let d = depth
+    let t = stock_min(0.045, w*0.06)
+    let thick = stock_min(0.044, d*0.6)
+    let gap = 0.003
+    let side = if hinges == "right" { 1.0 } else { -1.0 }
+    let lw = w-t*2.0-gap*2.0
+    let lh = h-t-gap-0.008
+    let z = -d/2.0+thick/2.0
+    let stop = stock_surround(w-t*2.0+0.004, h-t+0.002, 0.012, 0.014, false).shift([0.0f64, 0.0, z+thick/2.0+0.007])
+    let casing = union([stock_surround(w, h, d, t, false).bevel("convex", 0.003), stop]).paint(frame)
+    let y = 0.008+lh/2.0
+    let leaf = box(lw, lh, thick).bevel("all", 0.002).shift([0.0f64, y, z])
+    let rail = stock_min(0.12, lw*0.17)
+    let panels = Vec.new<Shape>()
+    if style != "flush" {
+        let low = lh*0.3
+        let fields: [[f64; 2]; 2] = [[low/2.0+rail*1.4-lh/2.0, low], [lh/2.0-rail-(lh-low-rail*3.4)/2.0, lh-low-rail*3.4]]
+        for i in 0..2 {
+            let at = fields[i][0]
+            let high = fields[i][1]
+            if style == "glazed" && i == 1 {
+                let glass = library_material(Material {}, "stock", "glass")
+                let hole = box(lw-rail*2.0, high, thick*2.0)
+                leaf = leaf.cut(hole.shift([0.0f64, y+at, z]), label: "light")
+                panels.push(box(lw-rail*2.0+0.01, high+0.01, 0.006).shift([0.0f64, y+at, z]).paint(glass))
+            } else {
+                let deep = thick*0.22
+                let cuts = Vec.new<Shape>()
+                for s in [1.0f64, -1.0] {
+                    cuts.push(box(lw-rail*2.0, high, deep*2.0).bevel("all", deep*0.6).shift([0.0f64, y+at, z+s*thick/2.0]))
+                }
+                leaf = leaf.cut(cuts, label: "field$i")
+                panels.push(box(lw-rail*2.0-0.05, high-0.05, thick-deep*0.9).bevel("all", deep*0.6).shift([0.0f64, y+at, z]).paint(wood))
+            }
+        }
+    }
+    let pin = [side*(w/2.0-t-gap*0.5), 0.0, -d/2.0-0.004]
+    let list: Vec<Shape> = [leaf.paint(wood)]
+    for panel in panels { list.push(panel) }
+    for n in [0.12f64, 0.5, 0.88] {
+        list.push(cylinder(0.006, 0.09, segments: 20).bevel("top bottom", 0.001).shift([pin[0], lh*n, pin[2]]).paint(metal))
+    }
+    let length = stock_min(0.12, lw*0.3)
+    let lever = _stock.lever(points: if side > 0.0 { "right" } else { "left" }, length: length, metal: metal)
+    let x = -side*(lw/2.0-stock_min(0.06, rail*0.5))
+    let grip = stock_min(1.02, h*0.49)
+    let inside = _stock.lever(points: if side > 0.0 { "left" } else { "right" }, length: length, metal: metal)
+    let limits: [f64; 2] = if side > 0.0 { [-opens, 0.0] } else { [0.0f64, opens] }
+    let turning = hinge(UP, point(pin), limits: limits)
+    assembly(casing, [
+        piece("leaf", union(list), touches: ["base"], joint: turning),
+        piece("lever", lever.shift([x, grip, z-thick/2.0+0.0005]), parent: "leaf", touches: ["leaf"]),
+        piece("back", inside.turn(.Y, 180.0).shift([x, grip, z+thick/2.0-0.0005]), parent: "leaf", touches: ["leaf"])
+    ])
+}
+// end
+
+// entry {"name":"window","about":"Window with panes in a frame, standing on the ground. Its sashes can swing open to the front.","tags":["house","building","glass","moving"],"params":{"width":{"max":5,"min":0.25,"type":"number","value":1},"height":{"max":4,"min":0.25,"type":"number","value":1.2},"depth":{"max":0.5,"min":0.04,"type":"number","value":0.09},"columns":{"about":"panes across each sash","max":8,"min":1,"type":"number","value":2,"whole":true},"rows":{"about":"panes up each sash","max":8,"min":1,"type":"number","value":3,"whole":true},"opening":{"about":"side that carries the hinges","options":["fixed","left","right","double"],"type":"text","value":"double"},"sill":{"about":"a sill that stands out in front","type":"boolean","value":true},"frame":{"type":"material","value":"paint"}}}
+pub struct StockWindow {
+    width: f64 = 1.0
+    height: f64 = 1.2
+    depth: f64 = 0.09
+    columns: u32 = 2
+    rows: u32 = 3
+    opening: str = "double"
+    sill: bool = true
+    frame: Material = Material {}
+}
+
+pub fn Stock.window(_stock: Stock, o: StockWindow = StockWindow {}) -> Shape needs { Recipe } {
+    if !fitting(o.width >= 0.25 && o.width <= 5.0, "stock.window: width must be between 0.25 and 5.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.height >= 0.25 && o.height <= 4.0, "stock.window: height must be between 0.25 and 4.0.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.depth >= 0.04 && o.depth <= 0.5, "stock.window: depth must be between 0.04 and 0.5.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.columns >= 1 && o.columns <= 8, "stock.window: columns must be between 1 and 8.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.rows >= 1 && o.rows <= 8, "stock.window: rows must be between 1 and 8.") { return box(1.0, 1.0, 1.0) }
+    if !fitting(o.opening == "fixed" || o.opening == "left" || o.opening == "right" || o.opening == "double", "stock.window: opening must be one of fixed, left, right, double.") { return box(1.0, 1.0, 1.0) }
+    let width = o.width
+    let height = o.height
+    let depth = o.depth
+    let columns = o.columns.to_u64()
+    let rows = o.rows.to_u64()
+    let opening = o.opening
+    let sill = o.sill
+    let frame = library_material(o.frame, "stock", "paint")
+    let w = width
+    let h = height
+    let d = depth
+    let glass = library_material(Material {}, "stock", "glass")
+    let t = stock_min(0.045, stock_min(w, h)*0.08)
+    let thick = stock_min(0.04, d*0.5)
+    let gap = 0.002
+    let z = -d/2.0+thick/2.0
+    let lip = stock_surround(w-t*2.0+0.004, h-t*2.0+0.004, 0.012, 0.012, true).shift([0.0f64, t-0.002, z+thick/2.0+0.006])
+    let outer: Vec<Shape> = [stock_surround(w, h, d, t, true).bevel("convex", 0.002), lip]
+    if sill { outer.push(box(w+0.06, 0.025, 0.06).bevel("convex", 0.004).shift([0.0f64, 0.0125, -d/2.0-0.02])) }
+    let halves = if opening == "double" { 2u64 } else { 1u64 }
+    let sw = (w-t*2.0-gap*(halves.to_f64()+1.0))/halves.to_f64()
+    let sh = h-t*2.0-gap*2.0
+    let casing = union(outer).paint(frame)
+    let leaves = Vec.new<Piece>()
+    for n in 0..halves {
+        let side = if (halves == 2 && n == 0) || opening == "right" { 1.0 } else { -1.0 }
+        let x = if halves == 1 { 0.0 } else { side*(sw/2.0+gap/2.0) }
+        let b = stock_min(0.045, sw*0.13)
+        let iw = sw-b*2.0
+        let ih = sh-b*2.0
+        let bar = stock_min(0.016, iw/columns.to_f64()*0.15)
+        let ring = box(sw, sh, thick).cut(box(iw, ih, 1.0), label: "light").bevel("convex", 0.002)
+        let bars: Vec<Shape> = [ring]
+        for i in 1..columns { bars.push(box(bar, ih+0.004, thick*0.6).shift([(i.to_f64()/columns.to_f64()-0.5)*iw, 0.0, 0.0])) }
+        for i in 1..rows { bars.push(box(iw+0.004, bar, thick*0.6).shift([0.0f64, (i.to_f64()/rows.to_f64()-0.5)*ih, 0.0])) }
+        let sash = union([union(bars).paint(frame), box(iw+0.01, ih+0.01, 0.005).paint(glass)]).shift([x, h/2.0, z])
+        if opening == "fixed" { return union([casing, sash]) }
+        let latch = box(0.018, 0.09, 0.014).bevel("all", 0.003).shift([x-side*(sw/2.0-0.022), h/2.0, -d/2.0-0.006]).paint(frame)
+        let limits: [f64; 2] = if side > 0.0 { [-100.0, 0.0] } else { [0.0f64, 100.0] }
+        let joint = hinge(UP, point([x+side*(sw/2.0+gap/2.0), h/2.0, -d/2.0]), limits: limits)
+        let name = if halves == 1 { "sash" } else if side > 0.0 { "right" } else { "left" }
+        leaves.push(piece(name, union([sash, latch]), touches: ["base"], joint: joint))
+    }
+    assembly(casing, leaves)
+}
+// end

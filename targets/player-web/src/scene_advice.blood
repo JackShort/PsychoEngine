@@ -1,0 +1,258 @@
+/// Limits of the pools, and advice about the models of a scene.
+namespace pe_player_web
+
+priv fn web_display_limit(root: std.json.Value) -> u32 {
+    if root.get_view("maxTextureDimension2D") is .Some(v) && v.as_u64() is .Some(n) && n >= 2048u64 && n <= 32768u64 {
+        return n.to_u32()
+    }
+    8192u32
+}
+
+priv fn make_web_pool_limits(
+    tier: pe_render.QualityTier,
+    project: world.Project,
+    options_json: str,
+) -> (pe_render.PoolLimits, pe_render.RenderBudgets) {
+    let own = match project.game.budgets {
+        .Some(b) => pe_render.BudgetOverrides.of(b.rendering)
+        .None => pe_render.BudgetOverrides.none()
+    }
+    let max_tex_2d: u32 = 8192u32
+    let max_layers = art.BROWSER_LAYERS.to_u32()
+    if !options_json.trim().is_empty() {
+        if (try std.json.Value.parse(options_json)) is .Ok(root) {
+            max_tex_2d = web_display_limit(root)
+            if root.get_view("maxTextureArrayLayers") is .Some(v) {
+                if v.as_u64() is .Some(n) && n > 0u64 { max_layers = std.num.min(n, art.MAX_LAYERS).to_u32() }
+            }
+            if root.get_view("texturePoolMiB") is .Some(v) {
+                if v.as_u64() is .Some(n) && n > 0u64 { own.texture_pool_mib = .Some(n.to_u32()) }
+            }
+            if root.get_view("virtualCacheMiB") is .Some(v) {
+                if v.as_u64() is .Some(n) && n > 0u64 { own.virtual_cache_mib = .Some(n.to_u32()) }
+            }
+            if root.get_view("geometryBudgetMiB") is .Some(v) {
+                if v.as_u64() is .Some(n) && n > 0u64 { own.geometry_budget_mib = .Some(n.to_u32()) }
+            }
+            if root.get_view("shadowPoolMiB") is .Some(v) {
+                if v.as_u64() is .Some(n) && n > 0u64 { own.shadow_pool_mib = .Some(n.to_u32()) }
+            }
+            if root.get_view("gpuBudgetMiB") is .Some(v) {
+                if v.as_u64() is .Some(n) && n > 0u64 { own.gpu_budget_mib = .Some(n.to_u32()) }
+            }
+        }
+    }
+    let asked = pe_render.resolve_render_budgets(tier, own, max_tex_2d)
+    let limits = pe_render.PoolLimits.of(asked, .None)
+    limits.max_texture_layers = max_layers
+    limits.max_texture_side = max_tex_2d
+    (limits, asked)
+}
+
+priv fn capture_model_advice_meta(cat: art.Catalogue) -> Vec<WebModelAdviceMeta> {
+    let n = cat.models.len()
+    let out = Vec.with_capacity<WebModelAdviceMeta>(n)
+    for i in 0u64..n {
+        let slot = i.to_u32()
+        let is_clustered = false
+        for gi in 0u64..cat.groups.len() {
+            if cat.groups[gi].slot == slot { is_clustered = true; break }
+        }
+        let reason = ""
+        for ci in 0u64..cat.conventional.len() {
+            if cat.conventional[ci].0 == slot {
+                reason = cat.conventional[ci].1.clone()
+                break
+            }
+        }
+        let copies: u64 = 0u64
+        for si in 0u64..cat.slots.len() {
+            if cat.slots[si] == slot { copies += 1u64 }
+        }
+        let tris: u64 = 0u64
+        if is_clustered {
+            let idx_sum: u64 = 0u64
+            for gi in 0u64..cat.groups.len() {
+                if cat.groups[gi].slot != slot { continue }
+                let g: view art.ClusterGroup = cat.groups[gi]
+                for ni in 0u64..g.nodes.len() {
+                    if g.nodes[ni].children[1u64] == 0u32 {
+                        idx_sum += g.nodes[ni].geometry[2u64].to_u64()
+                    }
+                }
+            }
+            tris = idx_sum / 3u64
+        } else if cat.models[i].detail is .Some(d) {
+            let idx_sum: u64 = 0u64
+            for ri in 0u64..d.ranges.len() {
+                idx_sum += d.ranges[ri][1u64].to_u64()
+            }
+            tris = idx_sum / 3u64
+        } else {
+            let idx_sum: u64 = 0u64
+            for pi in 0u64..cat.models[i].pieces.len() {
+                idx_sum += cat.models[i].pieces[pi].count.to_u64()
+            }
+            tris = idx_sum / 3u64
+        }
+        out.push(WebModelAdviceMeta {
+            slot
+            source: cat.models[i].source.clone()
+            placements: copies
+            source_triangles: tris
+            clustered: is_clustered
+            conventional_reason: move reason
+        })
+    }
+    out
+}
+
+/// Exact 1:1 port of `origin/main:crates/render/src/refinement.rs::advice`.
+priv fn write_cluster_advice_json(mut jw: std.json.Writer, models: [WebModelAdviceMeta]) {
+    let model_min = art.CLUSTER_ADVICE_MODEL
+    let scene_min = art.CLUSTER_ADVICE_SCENE
+    let dense: u64 = 0u64
+    for i in 0u64..models.len() {
+        let m: view WebModelAdviceMeta = models[i]
+        let is_open = m.conventional_reason == "not requested" || m.conventional_reason == "disabled"
+        if (m.clustered || is_open) && m.source_triangles >= model_min {
+            dense += m.source_triangles * m.placements
+        }
+    }
+    jw.begin_object()
+    jw.key("guidance")
+    jw.begin_object()
+    jw.field_u64("modelTriangles", model_min)
+    jw.field_u64("sceneTriangles", scene_min)
+    jw.field_str("measuredOn", "one Mac")
+    jw.field_str("details", "docs/clustered-geometry.md")
+    jw.end_object()
+    jw.field_u64("denseTriangles", dense)
+    jw.key("models")
+    jw.begin_array()
+    for i in 0u64..models.len() {
+        let m: view WebModelAdviceMeta = models[i]
+        if !m.clustered && m.conventional_reason.is_empty() { continue }
+        let is_open = m.conventional_reason == "not requested" || m.conventional_reason == "disabled"
+        let asked = m.clustered || !is_open
+        jw.begin_object()
+        jw.field_u64("slot", m.slot.to_u64())
+        jw.field_str("source", m.source)
+        jw.field_u64("placements", m.placements)
+        jw.field_u64("sourceTriangles", m.source_triangles)
+        jw.field_bool("clustered", m.clustered)
+        jw.field_bool("asked", asked)
+        if m.clustered {
+            jw.field_str("reason", "asked for")
+        } else if is_open {
+            let t = m.source_triangles
+            let (pays, why): (bool, str) = if t < model_min {
+                (false, "${t} source triangles, below about ${model_min}: clusters seldom pay at this size")
+            } else if dense < scene_min {
+                (false, "${dense} source triangles across the placements of the scene's dense models, below about ${scene_min}: a light scene")
+            } else {
+                (true, "${t} source triangles and ${dense} across the placements of the scene's dense models: likely to pay where these copies are seen near the camera")
+            }
+            jw.field_str("reason", m.conventional_reason)
+            jw.field_bool("likelyPays", pays)
+            jw.field_str("advice", why)
+        } else {
+            jw.field_str("reason", m.conventional_reason)
+        }
+        jw.end_object()
+    }
+    jw.end_array()
+    jw.end_object()
+}
+
+priv fn capture_catalogue_meta(cat: art.Catalogue) -> (Vec<(u32, str)>, Vec<art.MaterialLayer>, Vec<art.ScenePage>, Vec<art.ClusterGroup>, Vec<WebModelAdviceMeta>, u64, str, str) {
+    let labels = Vec.with_capacity<(u32, str)>(cat.labels.len())
+    for i in 0u64..cat.labels.len() {
+        labels.push((cat.labels[i].0, cat.labels[i].1.clone()))
+    }
+    let mats = Vec.with_capacity<art.MaterialLayer>(cat.scene.materials.len())
+    for i in 0u64..cat.scene.materials.len() {
+        mats.push(cat.scene.materials[i].clone())
+    }
+    let pages = Vec.with_capacity<art.ScenePage>(cat.scene.pages.len())
+    for i in 0u64..cat.scene.pages.len() {
+        pages.push(cat.scene.pages[i].clone())
+    }
+    let groups = Vec.with_capacity<art.ClusterGroup>(cat.groups.len())
+    for i in 0u64..cat.groups.len() {
+        groups.push(cat.groups[i].copied())
+    }
+    let models_meta = capture_model_advice_meta(cat)
+    let proxies_count = cat.scene.proxies.len()
+    let pw = std.json.Writer.new()
+    pw.begin_array()
+    for i in 0u64..cat.scene.proxies.len() {
+        let p = cat.scene.proxies[i]
+        pw.begin_object()
+        pw.field_u64("tag", p.min[3u64].to_u64())
+        pw.field_f64("glow", p.max[3u64].to_f64())
+        pw.end_object()
+    }
+    pw.end_array()
+    let proxies_digest = pe_codec.digest_str(pw.finish())
+
+    let cw = std.json.Writer.new()
+    cw.begin_object()
+    for i in 0u64..cat.conventional.len() {
+        cw.field_str("${cat.conventional[i].0}", cat.conventional[i].1)
+    }
+    cw.end_object()
+    let conv_json = cw.finish()
+
+    (move labels, move mats, move pages, move groups, move models_meta, proxies_count, proxies_digest, conv_json)
+}
+
+/// Builds `ScenePack` and extracts catalogue metadata in an isolated stack frame so
+/// `scoped_proj` is released before `pe_stage.RunningScene.open` runs.
+@inline(never)
+priv fn prepare_web_scene_pack_meta(
+    game: WebGameSession,
+    scenery_json: [u8],
+    foundation_bytes: [u8],
+    coarse_bytes: [u8],
+    sky_bytes: [u8],
+    format: art.BlockFormat,
+    move given: Vec<u8> = [],
+) -> Result<(
+    std.Box<pe_stage.ScenePack>,
+    u64,
+    u64,
+    Vec<(u32, str)>,
+    Vec<art.MaterialLayer>,
+    Vec<art.ScenePage>,
+    Vec<art.ClusterGroup>,
+    Vec<WebModelAdviceMeta>,
+    u64,
+    str,
+    str,
+), str> {
+    let scoped_proj = scoped_project_for_active_level(game)?
+    let pack = web_scene_geometry(
+        move scoped_proj, game.material_library, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, format, move given,
+    )?
+    let (active_cloth, active_grooms) = pe_stage.placed_sims(pack.project, pack.catalogue)
+    let (labels, material_layers, pages_meta, groups_meta, models_meta, proxies_count, proxies_digest, conventional_json) =
+        capture_catalogue_meta(pack.catalogue)
+    .Ok((
+        std.Box.new(move pack),
+        active_cloth,
+        active_grooms,
+        move labels,
+        move material_layers,
+        move pages_meta,
+        move groups_meta,
+        move models_meta,
+        proxies_count,
+        proxies_digest,
+        conventional_json,
+    ))
+}
+
+fn web_shared_air_cells(plan: world.LevelPlan, base: world.Environment) -> bool {
+    pe_stage.shared_level_air_cells(plan,base)
+}

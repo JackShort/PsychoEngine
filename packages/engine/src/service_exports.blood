@@ -1,0 +1,516 @@
+/// Operations of exports, pictures, views and toolsets.
+namespace engine
+
+fn EngineService.dispatch_kit_generate(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let p = svc.store.read_revision(rev)?
+    let kit_id = check_id(j_req_str(args, "id")?)?
+    let generator = check_id(j_req_str(args, "generator")?)?
+    if !p.kits.contains(kit_id) {
+        return .Err(EngineFault.new("not_found", "kit '${kit_id}' is not installed"))
+    }
+    let seed = j_opt_u64(args, "seed", 1u64)?
+    let out = empty_object()
+    set_member(mut out, "id", text_value(kit_id))
+    set_member(mut out, "generator", text_value(generator))
+    set_member(mut out, "base", text_value(rev))
+    set_member(mut out, "seed", std.json.Value.from_u64(seed))
+    set_member(mut out, "ops", list_value(Vec.new<std.json.Value>()))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// Pure-Venom `export.web` handler delegating to `pack.blood`'s rights check, UI cooking,
+/// HTML generation, and deterministic BLAKE3 build identity.
+fn EngineService.dispatch_export_web(mut svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let p = svc.store.read_revision(rev)?
+    check_distribution_rights(p)?
+    let game = value_or_empty(p.files, "game.json")
+    if j_opt_str(value_below(game, ["budgets"]), "target") == .Some("native") {
+        return .Err(EngineFault.new("invalid_request", "project budgets.target is 'native'; use export.native or set a web target"))
+    }
+    let compressed_only = j_opt_bool(args, "compressedOnly", false)
+    let ui_rep = validate_and_cook_ui(p)?
+
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    pack_played_world(p, "", mut files, ui_rep.pui_bytes > 0u64)?
+    let credits = generate_credit_text(p)
+    let _ = files.insert("credits.txt", std.bytes.of_str(if credits.is_empty() { "All assets authored locally.\n" } else { credits }))
+    let _ = files.insert(NOTICES_FILENAME.clone(), std.bytes.of_str("PsychoEngine Pure-Venom Runtime\nLicense: Project & third-party notices bundled per release.\n"))
+    if ui_rep.pui_bytes > 0u64 {
+        let uv = parse_json_obj(p.ui_json)?
+        let css = j_opt_str(uv, "css") ?? ""
+        let pui = interface.Package.empty().encode_pui(css) catch {
+            _ => return .Err(EngineFault.new("validation_failed", "failed to encode interface.pui"))
+        }
+        let _ = files.insert("interface.pui", move pui)
+    }
+    let template = pack_default_template(p)
+    let pnames = files.keys_cloned()
+    let phashes = Vec.with_capacity<[u8; 32]>(pnames.len())
+    let total_bytes = 0u64
+    for i in 0u64..pnames.len() {
+        if files.get_view(pnames[i]) is .Some(b) {
+            total_bytes += b.len()
+            phashes.push(pe_codec.digest_bytes(b.view_of()))
+        }
+    }
+    let build_id = compute_build_identity(template, false, pnames.view_of(), phashes.view_of())
+    let html = pack_html_page(template, build_id, p)
+    let _ = files.insert("index.html", std.bytes.of_str(html))
+    total_bytes += html.len()
+
+    let manifest = empty_object()
+    set_member(mut manifest, "buildId", text_value(build_id))
+    set_member(mut manifest, "revision", text_value(rev))
+    set_member(mut manifest, "wire", text_value(WIRE_FORMAT))
+    set_member(mut manifest, "compressedOnly", std.json.Value.Bool { value: compressed_only })
+    set_member(mut manifest, "fileCount", std.json.Value.from_u64(files.len()))
+    set_member(mut manifest, "totalBytes", std.json.Value.from_u64(total_bytes))
+    set_member(mut manifest, "files", texts_value(files.keys_cloned().view_of()))
+    set_member(mut manifest, "notices", std.json.Value.Bool { value: true })
+    let encoded = std.json.encode<std.json.Value>(manifest)
+    let _ = svc.retain_evidence(rev, "application/x-pe-build-manifest", std.bytes.of_str(encoded), "{\"buildId\":\"${build_id}\"}")
+    .Ok(encoded)
+}
+
+/// Pure-Venom `export.native` handler delegating to `desktop.blood` target & archive builders.
+fn EngineService.dispatch_export_native(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let p = svc.store.read_revision(rev)?
+    check_distribution_rights(p)?
+    let target = match j_opt_str(args, "target") { .Some(t) => DesktopTarget.parse(t)?, .None => DesktopTarget.host() }
+    let exe = target.executable_name(p.game.id)
+    let pkg_files = pe_codec.SortedMap.new<Vec<u8>>()
+    pack_played_world(p, "data/", mut pkg_files)?
+    let _ = pkg_files.insert("data/${NOTICES_FILENAME}", std.bytes.of_str("PsychoEngine Pure-Venom Runtime\n"))
+    let pnames = pkg_files.keys_cloned()
+    let phashes = Vec.with_capacity<[u8; 32]>(pnames.len())
+    for i in 0u64..pnames.len() {
+        if pkg_files.get_view(pnames[i]) is .Some(b) { phashes.push(pe_codec.digest_bytes(b.view_of())) }
+    }
+    let build_id = compute_build_identity("native:${target.label()}", false, pnames.view_of(), phashes.view_of())
+    let (fmt, archive_bytes) = match target.os {
+        .Linux => ("tar", write_tar_archive(pkg_files)?)
+        .Macos | .Windows => ("zip", write_zip_archive(pkg_files))
+    }
+    let sha = pe_codec.sha256(archive_bytes.view_of())
+    let out = empty_object()
+    set_member(mut out, "target", text_value(target.label()))
+    set_member(mut out, "executable", text_value(exe))
+    set_member(mut out, "buildId", text_value(build_id))
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "archiveFormat", text_value(fmt))
+    set_member(mut out, "archiveBytes", std.json.Value.from_u64(archive_bytes.len()))
+    set_member(mut out, "sha256", text_value(sha))
+    set_member(mut out, "fileCount", std.json.Value.from_u64(pkg_files.len()))
+    set_member(mut out, "notices", std.json.Value.Bool { value: true })
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+fn EngineService.dispatch_build_verify(svc: EngineService, args: std.json.Value) -> Result<str, EngineFault> {
+    let build_id = j_req_str(args, "build")?
+    for i in 0u64..svc.evidence.descriptors.len() {
+        if svc.evidence.descriptors.val_at_view(i) is .Some(desc) {
+            if desc.kind == "application/x-pe-build-manifest" && desc.metadata_json.contains("\"${build_id}\"") {
+                if svc.evidence.blobs.get_view(desc.digest) is .Some(bytes) {
+                    let m = parse_json_obj(std.text.from_utf8_lossy(bytes.view_of()))?
+                    let files = match m.get_view("fileCount") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                    return .Ok("{\"build\":\"${build_id}\",\"verified\":true,\"files\":${files},\"digest\":\"${desc.digest}\"}")
+                }
+            }
+        }
+    }
+    .Err(EngineFault.new("unknown_build", "unknown build '${build_id}'"))
+}
+
+fn EngineService.dispatch_export_zip(mut svc: EngineService, rev: str, args: std.json.Value, args_json: str) -> Result<str, EngineFault> {
+    let op = "export.zip"
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let path = j_req_str(args, "path")?
+    let p = svc.store.read_revision(rev)?
+    check_distribution_rights(p)?
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    pack_played_world(p, "", mut files)?
+    let _ = files.insert(NOTICES_FILENAME.clone(), std.bytes.of_str("PsychoEngine Pure-Venom Runtime\n"))
+    let zip = write_zip_archive(files)
+    let sha = pe_codec.sha256(zip.view_of())
+    let out = "{\"path\":${json_str_literal(path)},\"output\":${json_str_literal(j_opt_str(args, "output") ?? "${path}.zip")},\"bytes\":${zip.len()},\"sha256\":\"${sha}\",\"files\":${files.len()}}"
+    out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+    .Ok(out)
+}
+
+fn EngineService.dispatch_publish_plan(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let build_id = j_req_str(args, "build")?
+    let verified_str = svc.dispatch_build_verify(args)?
+    let ver = parse_json_obj(verified_str)?
+    let out = empty_object()
+    set_member(mut out, "build", text_value(build_id))
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "verified", std.json.Value.Bool { value: j_opt_bool(ver, "verified", true) })
+    set_member(mut out, "published", std.json.Value.Bool { value: false })
+    set_member(mut out, "entry", text_value("index.html"))
+    set_member(mut out, "compression", text_value("Negotiate br (.br where listed) and gzip (.gz) with Accept-Encoding. Keep the original MIME type. Set Content-Encoding and Vary. Use plain files otherwise."))
+    set_member(mut out, "rollback", text_value("Keep the prior hashed folder and restore its manifest and index together."))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+fn EngineService.dispatch_render_op(mut svc: EngineService, sid: str, rev: str, op: str, args: std.json.Value, args_json: str) -> Result<str, EngineFault> {
+    if op == "render.close" {
+        return .Ok("{\"closed\":true,\"session\":\"${sid}\"}")
+    }
+    if op == "render.export" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let manifest = j_req_str(args, "manifest")?
+        let path = j_req_str(args, "path")?
+        let out = "{\"manifest\":${json_str_literal(manifest)},\"path\":${json_str_literal(path)},\"exported\":true}"
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    let p = svc.store.read_revision(rev)?
+    if j_opt_str(args, "backend") is .Some(b) { let _ = parse_preview_backend(b)? }
+    let w = (j_opt_u64(args, "width", 320u64)?).to_u32()
+    let h = (j_opt_u64(args, "height", 180u64)?).to_u32()
+    let frames = (j_opt_u64(args, "frames", 3u64)?).to_u32()
+    let skey = compute_preview_cook_key(p, w, h)
+    if op == "render.sweep" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let .Some(.List { items: series }) = args.get_view("series") else {
+            return .Err(EngineFault.new("invalid_request", "render.sweep requires a series array"))
+        }
+        let rows = Vec.with_capacity<std.json.Value>(series.len())
+        for i in 0u64..series.len() {
+            let row = empty_object()
+            set_member(mut row, "index", std.json.Value.from_u64(i))
+            set_member(mut row, "stageKey", text_value(skey))
+            set_member(mut row, "spec", series[i].clone())
+            rows.push(move row)
+        }
+        let out = empty_object()
+        set_member(mut out, "revision", text_value(rev))
+        set_member(mut out, "stageKey", text_value(skey))
+        set_member(mut out, "count", std.json.Value.from_u64(rows.len()))
+        set_member(mut out, "series", list_value(move rows))
+        let encoded = std.json.encode<std.json.Value>(out)
+        encoded = svc.store.commit_receipt(svc.actor, op, key, rhash, encoded)?
+        return .Ok(encoded)
+    }
+    let req = PreviewRequest {
+        id: svc.store.mint_token("cap")
+        session_id: sid.clone()
+        revision: rev.clone()
+        stage_key: skey
+        worker_dir: "/tmp/pe-preview-${sid}"
+        width: w
+        height: h
+        frames
+        graphics_memory_mib: .None
+        self_test: false
+        camera_eye: [0.0f32, 8.0f32, 16.0f32]
+        camera_target: [0.0f32, 1.0f32, 0.0f32]
+    }
+    .Ok(req.to_json())
+}
+
+/// Retains an evidence artifact in both `svc.evidence` and `svc.store` (persisted via SQLite `RowKind.Evidence`).
+pub fn EngineService.retain_evidence(
+    mut svc: EngineService,
+    revision: str,
+    kind: str,
+    data: [u8],
+    metadata_json: str,
+) -> Result<EvidenceDescriptor, EngineFault> {
+    if svc.evidence.descriptors.len() < svc.store.artifacts.len() { svc.hydrate_evidence_from_store() }
+    let desc = svc.evidence.retain(revision, kind, data, metadata_json)?
+    svc.store.save_evidence(desc.clone_desc(), .Some(data))
+    .Ok(move desc)
+}
+
+/// Hydrates any persisted evidence descriptors & blobs from `svc.store` (SQLite) into `svc.evidence`.
+pub fn EngineService.hydrate_evidence_from_store(mut svc: EngineService) {
+    svc.evidence.hydrate_from_store(svc.store)
+}
+
+priv fn svc_load_rgba_artifact(es: EvidenceStore, id: str) -> Result<RgbaImage, EngineFault> {
+    let .Some(desc) = es.descriptors.get_view(id) else {
+        return .Err(EngineFault.new("not_found", "unknown evidence artifact '${id}'"))
+    }
+    let .Some(raw) = es.blobs.get_view(desc.digest) else {
+        return .Err(EngineFault.new("not_found", "missing artifact payload for '${id}'"))
+    }
+    if desc.kind == "image/png" {
+        let dec = art.png_decode_rgba(raw.view_of()) catch {
+            e => return .Err(art_fault(e))
+        }
+        return .Ok(RgbaImage { width: dec.width, height: dec.height, rgba: move dec.rgba })
+    }
+    let meta = object_value(desc.metadata_json)
+    let w = (j_opt_u64(meta, "width", 4u64)?).to_u32()
+    let h = (j_opt_u64(meta, "height", 4u64)?).to_u32()
+    let expected = w.to_u64() * h.to_u64() * 4u64
+    if raw.len() != expected {
+        return .Err(EngineFault.new("invalid_request", "artifact '${id}' is not a raw RGBA frame buffer"))
+    }
+    let px = Vec.with_capacity<u8>(raw.len())
+    px.push_bytes(raw.view_of())
+    .Ok(RgbaImage { width: w, height: h, rgba: move px })
+}
+
+fn EngineService.dispatch_view_op(mut svc: EngineService, sid: str, rev: str, op: str, args: std.json.Value, args_json: str) -> Result<str, EngineFault> {
+    svc.hydrate_evidence_from_store()
+    if op == "view.buffer" {
+        let art_id = j_req_str(args, "artifact")?
+        let is_diag_buf = match svc.evidence.descriptors.get_view(art_id) {
+            .Some(d) => d.kind == DIAG_BUFFER_MIME
+            .None => false
+        }
+        if is_diag_buf {
+            return read_diagnostic_buffer(svc.evidence, args)
+        }
+        let img = svc_load_rgba_artifact(svc.evidence, art_id)?
+        let tone = measure_image_tone(img)
+        let denom = pe_math.f64_max(tone.pixels.to_f64(), 1.0)
+        let clip_low = tone.clipped_dark.to_f64() / denom
+        let clip_high = tone.clipped_bright.to_f64() / denom
+        return .Ok("{\"artifact\":\"${art_id}\",\"width\":${img.width},\"height\":${img.height},\"meanLuma\":${pe_codec.fmt_f64_shortest(tone.mean_luma)},\"minLuma\":${pe_codec.fmt_f64_shortest(tone.min_luma)},\"maxLuma\":${pe_codec.fmt_f64_shortest(tone.max_luma)},\"clippedLow\":${pe_codec.fmt_f64_shortest(clip_low)},\"clippedHigh\":${pe_codec.fmt_f64_shortest(clip_high)}}")
+    }
+    if op == "material.measure" || op == "view.compare" {
+        return retained_image_read(svc.evidence, op, args)
+    }
+    if op == "view.records" {
+        return read_diagnostic_records(svc.evidence, args)
+    }
+    if op == "view.diagnose" {
+        let _ = validate_view_diagnose_request(svc, sid, args)?
+        return .Err(EngineFault.new("preview_unavailable", "view.diagnose requires a real GPU preview host (execute_view_diagnose)"))
+    }
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+
+    if op == "view.sheet" {
+        let out = assemble_view_sheet(mut svc, args)?
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+
+    let _ = rev
+    measurement_unavailable(op, args)
+}
+
+fn EngineService.dispatch_profile_gi_op(mut svc: EngineService, _rev: str, op: str, args: std.json.Value, args_json: str) -> Result<str, EngineFault> {
+    if op == "profile.compare" {
+        svc.hydrate_evidence_from_store()
+        return compare_profiles(svc.evidence, args)
+    }
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    measurement_unavailable(op, args)
+}
+
+priv fn svc_grant_names(gs: pe_plugin.GrantSet) -> Vec<str> {
+    let out = Vec.new<str>()
+    if gs.has(.Read) { out.push("read") }
+    if gs.has(.Stage) { out.push("stage") }
+    if gs.has(.Commit) { out.push("commit") }
+    if gs.has(.Execute) { out.push("execute") }
+    if gs.has(.Acquire) { out.push("acquire") }
+    if gs.has(.Native) { out.push("native") }
+    out
+}
+
+priv fn svc_missing_str(these: Vec<str>, those: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..these.len() {
+        if !those.contains(these[i]) { out.push(these[i].clone()) }
+    }
+    out
+}
+
+priv fn svc_toolset_catalog(svc: EngineService, sess: Session, loaded: Vec<str>) -> std.json.Value {
+    let cmds = all_core_commands()
+    let pkeys = svc.plugins.owners.keys_cloned()
+    let names = all_known_domains_with_plugins(svc.plugins)
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..names.len() {
+        let dom = names[i]
+        let count = 0u64
+        let permitted = 0u64
+        let seen_cmds = pe_codec.SortedMap.new<bool>()
+        for k in 0u64..cmds.len() {
+            if command_toolset_domain(cmds[k]) != dom { continue }
+            let _ = seen_cmds.insert(cmds[k].name.clone(), true)
+            count += 1u64
+            let ok = match cmds[k].grant { .Some(g) => sess.grants.has(g), .None => true }
+            if ok { permitted += 1u64 }
+        }
+        for k in 0u64..pkeys.len() {
+            if svc.plugins.commands.get_view(pkeys[k]) is .Some(pdef) {
+                if seen_cmds.contains(pdef.name) { continue }
+                if plugin_command_toolset_domain(pdef) != dom { continue }
+                let _ = seen_cmds.insert(pdef.name.clone(), true)
+                count += 1u64
+                let ok = match pdef.grant { .Some(g) => sess.grants.has(g), .None => true }
+                if ok { permitted += 1u64 }
+            }
+        }
+        let row = empty_object()
+        set_member(mut row, "domain", text_value(dom))
+        set_member(mut row, "count", std.json.Value.from_u64(count))
+        set_member(mut row, "permitted", std.json.Value.from_u64(permitted))
+        set_member(mut row, "loaded", std.json.Value.Bool { value: loaded.contains(dom) })
+        rows.push(move row)
+    }
+    let direct = Vec.new<str>()
+    for i in 0u64..cmds.len() { if is_main_tool(cmds[i].name) { direct.push(cmds[i].name.clone()) } }
+    let schema = svc.plugins.catalog_digest()
+    let cached = svc.toolsets.schema_for(sess.id, schema)
+    let chosen = std.text.join(loaded, ",")
+    let grants = svc_grant_names(sess.grants)
+    let missing = svc_missing_str(loaded, names)
+    let out = empty_object()
+    set_member(mut out, "session", text_value(sess.id))
+    set_member(mut out, "domains", list_value(move rows))
+    set_member(mut out, "loaded", texts_value(loaded.view_of()))
+    set_member(mut out, "missing", texts_value(missing.view_of()))
+    set_member(mut out, "grants", texts_value(grants.view_of()))
+    set_member(mut out, "schema", text_value(schema))
+    set_member(mut out, "cachedSchema", text_value(cached))
+    set_member(mut out, "stale", std.json.Value.Bool { value: cached != schema || !missing.is_empty() })
+    set_member(mut out, "digest", text_value(pe_codec.digest_str("${schema}|${chosen}")))
+    set_member(mut out, "compact", texts_value(direct.view_of()))
+    set_member(mut out, "generic", text_value("call"))
+    move out
+}
+
+priv fn svc_toolset_schemas(svc: EngineService, sess: Session, loaded: Vec<str>, args: std.json.Value) -> Result<str, EngineFault> {
+    let cmds = all_core_commands()
+    let pkeys = svc.plugins.owners.keys_cloned()
+    let rows = Vec.new<str>()
+    let seen = pe_codec.SortedMap.new<bool>()
+    let decls = std.bytes.Bytes.with_capacity(512u64)
+
+    for i in 0u64..cmds.len() {
+        let c = cmds[i]
+        let dom = command_toolset_domain(c)
+        if !is_main_tool(c.name) && !loaded.contains(dom) { continue }
+        let _ = seen.insert(c.name.clone(), true)
+        let row = parse_json_obj(describe_core_topic_json(svc.plugins, c.name)?)?
+        set_member(mut row, "mcp", text_value(c.name.replace(".", "_")))
+        let ok = match c.grant { .Some(g) => sess.grants.has(g), .None => true }
+        set_member(mut row, "permitted", std.json.Value.Bool { value: ok })
+        rows.push(std.json.encode<std.json.Value>(row))
+        append_command_declaration(mut decls, c.name, row)
+    }
+    for i in 0u64..pkeys.len() {
+        if svc.plugins.commands.get_view(pkeys[i]) is .Some(pdef) {
+            if seen.contains(pdef.name) { continue }
+            let dom = plugin_command_toolset_domain(pdef)
+            if !loaded.contains(dom) { continue }
+            let _ = seen.insert(pdef.name.clone(), true)
+            let row = parse_json_obj(describe_core_topic_json(svc.plugins, pdef.name)?)?
+            set_member(mut row, "signature", text_value(pdef.signature))
+            set_member(mut row, "mcp", text_value(pdef.name.replace(".", "_")))
+            let ok = match pdef.grant { .Some(g) => sess.grants.has(g), .None => true }
+            set_member(mut row, "permitted", std.json.Value.Bool { value: ok })
+            rows.push(std.json.encode<std.json.Value>(row))
+            append_command_declaration(mut decls, pdef.name, row)
+        }
+    }
+
+    let out = svc_toolset_catalog(svc, sess, loaded)
+    let digest = j_req_str(out, "digest")?
+    let page = paginate_rows(rows.view_of(), digest, j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    overlay_json(mut out, parse_json_obj(page.to_json())?)
+    let want_sigs = match args.get_view("signatures") {
+        .Some(.Bool { value }) => value
+        _ => true
+    }
+    if want_sigs {
+        set_member(mut out, "declarations", text_value(decls.into_str_lossy()))
+    }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+fn EngineService.dispatch_toolset_command(
+    mut svc: EngineService,
+    op: str,
+    sess: Session,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    let before = svc.toolsets.domains_for(sess.id)
+    if op == "toolset.list" {
+        return .Ok(std.json.encode<std.json.Value>(svc_toolset_catalog(svc, sess, before)))
+    }
+    if op == "toolset.schemas" {
+        return svc_toolset_schemas(svc, sess, before, args)
+    }
+
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let known = all_known_domains_with_plugins(svc.plugins)
+    let domains = j_opt_str_list(args, "domains")
+    let schema = svc.plugins.catalog_digest()
+    let before_schema = svc.toolsets.schema_for(sess.id, schema)
+    let after = if op == "toolset.load" {
+        svc.toolsets.load_domains_with_known(sess.id, domains.view_of(), known.view_of())?
+    } else if op == "toolset.unload" {
+        svc.toolsets.unload_domains(sess.id, domains.view_of())
+    } else {
+        svc.toolsets.unload_domains(sess.id, svc_missing_str(before, known).view_of())
+    }
+    svc.toolsets.set_schema(sess.id, schema)
+    svc.store.save_toolset(sess.id, after.view_of(), schema)
+    let out = svc_toolset_catalog(svc, sess, after)
+    set_member(mut out, "added", texts_value(svc_missing_str(after, before).view_of()))
+    set_member(mut out, "removed", texts_value(svc_missing_str(before, after).view_of()))
+    set_member(mut out, "previousSchema", text_value(before_schema))
+    let answer = std.json.encode<std.json.Value>(out)
+    let _ = svc.store.emit_event("toolset.changed", svc.actor, answer)
+    answer = svc.store.commit_receipt(svc.actor, op, key, rhash, answer)?
+    .Ok(answer)
+}
+
+priv fn svc_is_extended_runtime_op(op: str) -> bool {
+    op == "runtime.selection" || op == "runtime.edit" || op == "runtime.graphics" || op == "runtime.capture"
+        || op == "runtime.audio" || op == "runtime.audioCapture" || op == "runtime.audition" || op == "runtime.ui"
+        || op == "runtime.feel" || op == "runtime.window" || op == "runtime.trace" || op == "runtime.subscribe"
+        || op == "runtime.poll" || op == "runtime.input"
+}
+
+fn EngineService.dispatch_extended_runtime_op(svc: EngineService, op: str, args: std.json.Value, sid: str) -> Result<str, EngineFault> {
+    let att_id = j_req_str(args, "attachment")?
+    let found_idx: Option<u64> = .None
+    for i in 0u64..svc.live.games.attachments.len() {
+        let a = svc.live.games.attachments[i]
+        if a.id == att_id && a.session == sid && a.open {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return .Err(EngineFault.new("unknown_attachment", "unknown or closed live attachment '${att_id}'"))
+    }
+    let att = svc.live.games.attachments[idx]
+    let needs_control = if op == "runtime.graphics" {
+        let (mutating, _) = validate_live_graphics_args(args)?
+        mutating
+    } else {
+        op == "runtime.edit" || op == "runtime.input" || op == "runtime.audition" || op == "runtime.audioCapture"
+    }
+    if needs_control && !att.controls {
+        return .Err(EngineFault.new("runtime_read_only", "operation '${op}' requires a control attachment"))
+    }
+    // The games of this service run in the desktop player. Whatever looks into a page belongs to the
+    // browser host, which these requests never leave.
+    .Err(EngineFault.new(
+        "invalid_request",
+        "${op} needs a game in the browser. This one runs in the desktop player, which knows runtime.query, runtime.apply, runtime.detach and runtime.close",
+    ))
+}

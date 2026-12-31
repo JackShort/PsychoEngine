@@ -1,0 +1,576 @@
+/// Checks and measures the sound of a run.
+namespace engine
+
+/// Validates `audio.set` / `audio.remove` edits with `sound.GraphBank.compile` when authored
+/// DSP graphs (`nodes`) are present or when a cue/bed still references a removed graph ID.
+/// Keeps minimal placeholder unit-test graphs (e.g. `{"duration": 1}` without `nodes`) accepted.
+priv fn svc_validate_audio_edit(
+    _old: Project,
+    next: Project,
+    op: str,
+    args: std.json.Value,
+    dsp_library: Option<pe_plugin.DspLibraryProvider>,
+) -> Result<(), EngineFault> {
+    let audio = svc_effective_audio(next)?
+    if !audio.is_object() { return .Ok(()) }
+    if op == "audio.set" {
+        let has_nodes = match args.get_view("value") {
+            .Some(v) => v.get_view("nodes") is .Some(_)
+            .None => false
+        }
+        if !has_nodes { return .Ok(()) }
+        let audio_json = std.json.encode<std.json.Value>(audio)
+        if sound.GraphBank.compile_with_provider(audio_json, dsp_library) is .Err(why) {
+            return .Err(EngineFault.new("validation_failed", why))
+        }
+        return .Ok(())
+    }
+    if op == "audio.remove" {
+        let removed_id = j_opt_str(args, "id") ?? ""
+        if !removed_id.is_empty() {
+            if value_below(audio, ["cues"]) is .Object { keys, values } {
+                for i in 0u64..keys.len() {
+                    if j_opt_str(values[i], "graph") == .Some(removed_id.clone()) {
+                        return .Err(EngineFault.new("validation_failed", "cues.${keys[i]}: no graph named ${removed_id}"))
+                    }
+                }
+            }
+            if j_opt_str(value_below(audio, ["music"]), "graph") == .Some(removed_id.clone()) {
+                return .Err(EngineFault.new("validation_failed", "music: no graph named ${removed_id}"))
+            }
+            let amb = value_below(audio, ["ambient"])
+            if amb.is_object() && j_opt_str(amb, "graph") == .Some(removed_id.clone()) {
+                return .Err(EngineFault.new("validation_failed", "ambient: no graph named ${removed_id}"))
+            } else if amb is .List { items } {
+                for i in 0u64..items.len() {
+                    if j_opt_str(items[i], "graph") == .Some(removed_id.clone()) {
+                        return .Err(EngineFault.new("validation_failed", "ambient[${i}]: no graph named ${removed_id}"))
+                    }
+                }
+            }
+        }
+        let any_real_graph = false
+        if value_below(audio, ["graphs"]) is .Object { keys: _, values } {
+            for i in 0u64..values.len() {
+                if values[i].get_view("nodes") is .Some(_) { any_real_graph = true; break }
+            }
+        }
+        if any_real_graph {
+            let audio_json = std.json.encode<std.json.Value>(audio)
+            if sound.GraphBank.compile_with_provider(audio_json, dsp_library) is .Err(why) {
+                return .Err(EngineFault.new("validation_failed", why))
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn EngineService.dispatch_audio_inspect(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let p = svc.store.read_revision(rev)?
+    let game = file_value(p.files, "game.json")?
+    let has_preview = args.get_view("value") is .Some(v) && !(v is .Null)
+    let config = match args.get_view("value") {
+        .Some(v) if !(v is .Null) => v.to_owned()
+        _ => svc_effective_audio(p)?
+    }
+    let config_json = if config.is_object() { std.json.encode<std.json.Value>(config) } else { "{}" }
+    let bank = match move sound.GraphBank.compile_with_provider(config_json, svc.plugins.dsp_library) {
+        .Ok(b) => move b
+        .Err(why) => return .Err(EngineFault.new("invalid_request", why))
+    }
+    // Bind available sample/IR WAV blobs from in-memory evidence cache (preloaded via Errands on disk projects).
+    let sids = bank.sample_ids()
+    for si in 0u64..sids.len() {
+        let aid = sids[si]
+        if p.assets.get_view(aid) is .Some(asset) {
+            if svc.evidence.blobs.get_view(asset.digest) is .Some(blob) {
+                let _ = bank.bind_sample(aid, blob.view_of())
+            }
+        }
+    }
+    let only_id = j_opt_str(args, "id")
+    let graphs_v = value_below(config, ["graphs"])
+    if only_id is .Some(gid) && graphs_v.get_view(gid) is .None {
+        return .Err(EngineFault.new("not_found", "unknown graph ${gid}"))
+    }
+    if j_opt_bool(args, "bake", false) {
+        if graphs_v is .Object { keys, .. } {
+            for gi in 0u64..keys.len() {
+                let gid = keys[gi]
+                if only_id is .Some(want) && want != gid { continue }
+                if !bank.is_continuous(gid) {
+                    if bank.ensure_clip(gid) is .Err(why) {
+                        return .Err(EngineFault.new("invalid_request", why))
+                    }
+                }
+            }
+        }
+    }
+    let summary = parse_json_obj(bank.inspect_json())?
+    if only_id is .Some(gid) {
+        if summary.get_view("graphs") is .Some(.List { items }) {
+            let kept = Vec.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                if j_opt_str(items[i], "id") == .Some(gid.clone()) {
+                    kept.push(items[i].clone())
+                }
+            }
+            set_member(mut summary, "graphs", list_value(move kept))
+        }
+    }
+    let budgets_val = value_below(game, ["budgets"])
+    let ab = if budgets_val.is_object() {
+        match sound.AudioBudgets.parse_json(std.json.encode<std.json.Value>(budgets_val)) {
+            .Ok(b) => b
+            .Err(_) => sound.AudioBudgets.unlimited()
+        }
+    } else {
+        sound.AudioBudgets.unlimited()
+    }
+    let budget_json = sound.audio_budget_inspect(config, ab, |fid: str| -> Result<sound.AudioFileFormat, str> {
+        let .Some(asset) = p.assets.get_view(fid) else {
+            return .Err("missing audio asset ${fid}")
+        }
+        if svc.evidence.blobs.get_view(asset.digest) is .Some(blob) {
+            return sound.AudioFileFormat.parse(blob.view_of())
+        }
+        .Err("missing stored audio bytes for ${fid}")
+    })
+    let budget_val = parse_json_obj(budget_json)?
+    let verdict = j_opt_str(budget_val, "verdict") ?? "pass"
+    set_member(mut summary, "revision", text_value(rev))
+    set_member(mut summary, "verdict", text_value(verdict))
+    set_member(mut summary, "files", move budget_val)
+    set_member(mut summary, "preview", std.json.Value.Bool { value: has_preview })
+    set_member(mut summary, "cues", texts_value(member_names(value_below(config, ["cues"])).view_of()))
+    if j_opt_bool(args, "source", false) {
+        let src_val = match only_id {
+            .Some(gid) => value_below(config, ["graphs", gid])
+            .None => config.clone()
+        }
+        set_member(mut summary, "source", move src_val)
+    }
+    .Ok(std.json.encode<std.json.Value>(summary))
+}
+
+/// Merges `play.audio` with presentation-only `ui.presentation.audio` matching
+/// `origin/main:crates/engine/src/audio.rs::effective`.
+fn svc_effective_audio(p: Project) -> Result<std.json.Value, EngineFault> {
+    let game = file_value(p.files, "game.json")?
+    let base = value_below(game, ["play", "audio"])
+    let ui = std.json.Value.parse(p.ui_json) catch { _ => empty_object() }
+    let overlay = value_below(ui, ["presentation", "audio"])
+    if !overlay.is_object() { return .Ok(base) }
+    let has_base_graphs = match value_below(base, ["graphs"]) {
+        .Object { keys, .. } => keys.len() > 0u64
+        _ => false
+    }
+    let has_se = !(value_below(base, ["soundEvents"]) is .Null)
+    let has_vl = !(value_below(base, ["voiceLimits"]) is .Null)
+    if !has_se && !has_vl && !has_base_graphs {
+        let out = overlay.clone()
+        if value_below(base, ["cues"]) is .Object { keys, values } {
+            let cur_cues = match out.get_view("cues") {
+                .Some(cv) if cv.is_object() => cv.to_owned()
+                _ => empty_object()
+            }
+            let added = false
+            for i in 0u64..keys.len() {
+                if values[i].get_view("file") is .Some(.Str { .. }) && cur_cues.get_view(keys[i]) is .None {
+                    set_member(mut cur_cues, keys[i], values[i].clone())
+                    added = true
+                }
+            }
+            if added { set_member(mut out, "cues", move cur_cues) }
+        }
+        return .Ok(out)
+    }
+    let out = if base.is_object() { base.clone() } else { empty_object() }
+    if overlay is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if (k == "graphs" || k == "cues") && v.is_object() {
+                if out.get_view(k) is .Some(prev) && prev.is_object() {
+                    let merged = prev.to_owned()
+                    if v is .Object { keys: sk, values: sv } {
+                        for j in 0u64..sk.len() {
+                            set_member(mut merged, sk[j], sv[j].clone())
+                        }
+                    }
+                    set_member(mut out, k, move merged)
+                    continue
+                }
+            }
+            set_member(mut out, k, v.clone())
+        }
+    }
+    .Ok(out)
+}
+
+@derive(Copy)
+priv struct SvcAcousticMat {
+    transmission: f32
+    lowpass: f32
+}
+
+priv struct SvcLayerMat {
+    mask: u32
+    material: str
+}
+
+priv struct SvcAudioOccCfg {
+    enabled: bool
+    default_mat: SvcAcousticMat
+    terrain_mat: SvcAcousticMat
+    materials: pe_codec.SortedMap<SvcAcousticMat>
+    surfaces: pe_codec.SortedMap<str>
+    layers: Vec<SvcLayerMat>
+    ignore: Vec<str>
+    rays: u32
+    radius: f32
+    clearance: f32
+    layer: u32
+    mask: u32
+}
+
+priv struct SvcTrackedVoice {
+    name: str
+    voice: str
+    is_continuous: bool
+    replaced: bool
+    stopped: bool
+    start: u64
+    end: u64
+    at: [f32; 3]
+    velocity: [f32; 3]
+    epoch: u64
+}
+
+priv struct SvcCursorRow {
+    tick: u32
+    instance: str
+    cue: str
+    playing: bool
+    generation: u64
+    revision: u64
+    source_sample: f64
+    source_fraction: f64
+    source_rate: f64
+    frames: f64
+    rate: f64
+    looping: bool
+    gain: f64
+    bus: Option<str>
+    at: Option<[f64; 3]>
+}
+
+priv fn svc_parse_acoustic_mat(v: std.json.Value, def_t: f32, def_lp: f32) -> SvcAcousticMat {
+    let t = pe_math.f32_clamp(j_opt_f64(v, "transmission", def_t.to_f64()).to_f32(), 0.0f32, 1.0f32)
+    let lp = pe_math.f32_clamp(j_opt_f64(v, "lowpass", def_lp.to_f64()).to_f32(), 20.0f32, 20000.0f32)
+    SvcAcousticMat { transmission: t, lowpass: lp }
+}
+
+priv fn svc_parse_audio_occ_cfg(audio_val: std.json.Value) -> SvcAudioOccCfg {
+    let cfg = SvcAudioOccCfg {
+        enabled: false
+        default_mat: SvcAcousticMat { transmission: 0.12f32, lowpass: 900.0f32 }
+        terrain_mat: SvcAcousticMat { transmission: 0.03f32, lowpass: 500.0f32 }
+        materials: pe_codec.SortedMap.new<SvcAcousticMat>()
+        surfaces: pe_codec.SortedMap.new<str>()
+        layers: Vec.new<SvcLayerMat>()
+        ignore: Vec.new<str>()
+        rays: 5u32
+        radius: 0.35f32
+        clearance: 0.5f32
+        layer: 0xffffffffu32
+        mask: 0xffffffffu32
+    }
+    let sp = value_below(audio_val, ["graphMix", "spatial"])
+    if !sp.is_object() { return cfg }
+    cfg.enabled = true
+    let .Some(oc) = sp.get_view("occlusion") else { return cfg }
+    if !oc.is_object() {
+        if oc is .Bool { value } { cfg.enabled = value }
+        return cfg
+    }
+    cfg.enabled = j_opt_bool(oc, "enabled", true)
+    if oc.get_view("default") is .Some(dv) && dv.is_object() {
+        cfg.default_mat = svc_parse_acoustic_mat(dv, 0.12f32, 900.0f32)
+    }
+    if oc.get_view("terrain") is .Some(tv) && tv.is_object() {
+        cfg.terrain_mat = svc_parse_acoustic_mat(tv, 0.03f32, 500.0f32)
+    }
+    if oc.get_view("materials") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i].is_object() {
+                let _ = cfg.materials.insert(keys[i].clone(), svc_parse_acoustic_mat(values[i], 0.12f32, 900.0f32))
+            }
+        }
+    }
+    if oc.get_view("surfaces") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i].as_str() is .Some(mn) { let _ = cfg.surfaces.insert(keys[i].clone(), mn) }
+        }
+    }
+    if oc.get_view("layers") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let lmask = (j_opt_f64(items[i], "mask", 0.0)).to_u32()
+            if j_opt_str(items[i], "material") is .Some(mn) {
+                cfg.layers.push(SvcLayerMat { mask: lmask, material: mn })
+            }
+        }
+    }
+    if oc.get_view("ignore") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(ig) { cfg.ignore.push(ig) }
+        }
+    }
+    let rays = (j_opt_f64(oc, "rays", 5.0)).to_u32()
+    cfg.rays = if rays < 1u32 { 1u32 } else if rays > 64u32 { 64u32 } else { rays }
+    cfg.radius = pe_math.f32_clamp(j_opt_f64(oc, "radius", 0.35).to_f32(), 0.0f32, 10.0f32)
+    cfg.clearance = pe_math.f32_clamp(j_opt_f64(oc, "clearance", 0.5).to_f32(), 0.0f32, 10.0f32)
+    cfg.layer = (j_opt_f64(oc, "layer", 4294967295.0)).to_u32()
+    cfg.mask = (j_opt_f64(oc, "mask", 4294967295.0)).to_u32()
+    cfg
+}
+
+priv fn svc_audio_occ_mat(cfg: SvcAudioOccCfg, id: str, phys: world.Physics) -> SvcAcousticMat {
+    if id == world.GROUND_ID { return cfg.terrain_mat }
+    if cfg.surfaces.get_view(id) is .Some(mn) {
+        if cfg.materials.get_cloned(mn) is .Some(m) { return m }
+    }
+    let (found, bidx) = phys.find_body(id)
+    if found {
+        let blayer = phys.entries[bidx].view().body.view().layer
+        for i in 0u64..cfg.layers.len() {
+            if (cfg.layers[i].mask & blayer) != 0u32 {
+                if cfg.materials.get_cloned(cfg.layers[i].material) is .Some(m) { return m }
+            }
+        }
+    }
+    cfg.default_mat
+}
+
+priv fn svc_audio_disc_offset(j: u32, extra_total: u32) -> [f32; 2] {
+    let disc: [[f32; 2]; 8] = [
+        [1.0f32, 0.0f32], [-1.0f32, 0.0f32], [0.0f32, 1.0f32], [0.0f32, -1.0f32],
+        [0.70710677f32, 0.70710677f32], [-0.70710677f32, -0.70710677f32],
+        [0.70710677f32, -0.70710677f32], [-0.70710677f32, 0.70710677f32],
+    ]
+    if j < 8u32 { return disc[j.to_u64()] }
+    let idx = (j - 8u32).to_f32() + 0.5f32
+    let cnt = if extra_total > 8u32 { (extra_total - 8u32).to_f32() } else { 1.0f32 }
+    let r = pe_math.f32_min(std.f32.sqrt(idx / cnt), 1.0f32)
+    let ang = idx * 2.3999632f32
+    [pe_math.libm_cos_f32(ang) * r, pe_math.libm_sin_f32(ang) * r]
+}
+
+priv fn svc_audio_measure_ray_path(
+    cfg: SvcAudioOccCfg,
+    phys: world.Physics,
+    terr: world.Terrain,
+    listener_local: pe_math.Vec3,
+    source_local: pe_math.Vec3,
+) -> SvcAcousticMat {
+    let line = source_local.sub(listener_local)
+    let dist = line.length()
+    if dist < 0.002f32 { return SvcAcousticMat { transmission: 1.0f32, lowpass: 20000.0f32 } }
+    let dir = line.scale(1.0f32 / dist)
+    let pole = if std.f32.abs(dir.y) > 0.9f32 { pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+    let u0 = dir.cross(pole)
+    let ulen = u0.length()
+    let u = if ulen > 1e-6f32 { u0.scale(1.0f32 / ulen) } else { pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+    let v = dir.cross(u)
+    let near_c = pe_math.f32_min(cfg.clearance, 0.5f32 * dist)
+    let far_c = cfg.clearance
+    let rays = cfg.rays
+    let extra = if rays > 1u32 { rays - 1u32 } else { 0u32 }
+    let pass_sum = 0.0f32
+    let hz_sum = 0.0f32
+    for ri in 0u32..rays {
+        let to = if ri == 0u32 {
+            source_local
+        } else {
+            let off = svc_audio_disc_offset(ri - 1u32, extra)
+            source_local.add(u.scale(off[0u64] * cfg.radius).add(v.scale(off[1u64] * cfg.radius)))
+        }
+        let a_pt = listener_local
+        let b_pt = to
+        if terr.form != .Void {
+            if terr.ground(a_pt.x, a_pt.z) is .Some(ha) {
+                let da = a_pt.y - ha
+                if da < 0.05f32 && da > -0.5f32 { a_pt = pe_math.Vec3.new(a_pt.x, ha + 0.05f32, a_pt.z) }
+            }
+            if terr.ground(b_pt.x, b_pt.z) is .Some(hb) {
+                let db = b_pt.y - hb
+                if db < 0.05f32 && db > -0.5f32 { b_pt = pe_math.Vec3.new(b_pt.x, hb + 0.05f32, b_pt.z) }
+            }
+        }
+        let seg = b_pt.sub(a_pt)
+        let seg_len = seg.length()
+        let one_t = 1.0f32
+        let one_lp = 20000.0f32
+        if seg_len >= 0.002f32 {
+            let sdir = seg.scale(1.0f32 / seg_len)
+            let flt = world.QueryFilter {
+                layer: cfg.layer, mask: cfg.mask, ignore: .None, sensors: false, terrain: true
+                limit: 8u64, hit_regions: false, subtick: .None
+            }
+            let qry = world.PhysicsQuery.Ray {
+                origin: a_pt.to_array()
+                direction: sdir.to_array()
+                distance: seg_len - 0.001f32
+                filter: move flt
+            }
+            if phys.query(terr, qry) is .Ok(hits) {
+                let seen = Vec.new<str>()
+                for hi in 0u64..hits.len() {
+                    let h = hits[hi]
+                    if h.distance < near_c || h.distance > seg_len - far_c { continue }
+                    let ignored = false
+                    for ii in 0u64..cfg.ignore.len() { if cfg.ignore[ii] == h.id { ignored = true; break } }
+                    if ignored { continue }
+                    let dup = false
+                    for si in 0u64..seen.len() { if seen[si] == h.id { dup = true; break } }
+                    if dup { continue }
+                    let m = svc_audio_occ_mat(cfg, h.id, phys)
+                    one_t *= m.transmission
+                    if m.lowpass < one_lp { one_lp = m.lowpass }
+                    seen.push(h.id.clone())
+                }
+            }
+        }
+        pass_sum += one_t
+        hz_sum += one_lp
+    }
+    let rf = rays.to_f32()
+    SvcAcousticMat { transmission: pass_sum / rf, lowpass: hz_sum / rf }
+}
+
+priv fn svc_audio_vec3_opt(v: std.json.Value, key: str) -> Option<[f64; 3]> {
+    match v.get_view(key) {
+        .Some(.List { items }) if items.len() >= 3u64 => {
+            let .Some(x) = items[0u64].as_f64() else { return .None }
+            let .Some(y) = items[1u64].as_f64() else { return .None }
+            let .Some(z) = items[2u64].as_f64() else { return .None }
+            .Some([x, y, z])
+        }
+        _ => .None
+    }
+}
+
+priv fn svc_audio_vec3_val(v: [f64; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(std.json.Value.from_f64(v[0u64]))
+    items.push(std.json.Value.from_f64(v[1u64]))
+    items.push(std.json.Value.from_f64(v[2u64]))
+    list_value(move items)
+}
+
+priv fn svc_audio_resolve_camera(
+    p: Project,
+    run: world.Run<world.StillModule, world.NoPlugins>,
+) -> ([f64; 3], [f64; 3], f64, bool) {
+    let cl = run.state.play.camera
+    if cl.is_valid() {
+        return (
+            [cl.eye[0u64].to_f64(), cl.eye[1u64].to_f64(), cl.eye[2u64].to_f64()],
+            [cl.target[0u64].to_f64(), cl.target[1u64].to_f64(), cl.target[2u64].to_f64()],
+            cl.roll.to_f64(),
+            run.state.play.listener_jumps(run.state.tick),
+        )
+    }
+    for ei in 0u64..p.scene.entities.len() {
+        let ent = p.scene.entities[ei]
+        if ent.components.get_view("Camera") is .Some(cam_json) {
+            let cv = object_value(cam_json)
+            let t = ent.transform.translation
+            let tgt = svc_audio_vec3_opt(cv, "target") ?? [0.0, 1.0, 0.0]
+            return (
+                [t[0u64].to_f64(), t[1u64].to_f64(), t[2u64].to_f64()],
+                tgt,
+                j_opt_f64(cv, "roll", 0.0),
+                false,
+            )
+        }
+    }
+    ([0.0, 3.0, 9.0], [0.0, 1.0, 0.0], 0.0, false)
+}
+
+priv fn svc_audio_ui_tension(ui_json: str) -> f64 {
+    if ui_json.is_empty() || ui_json == "{}" { return 0.0 }
+    let uv = std.json.Value.parse(ui_json) catch { _ => return 0.0 }
+    let raw = j_opt_f64(uv, "tension", 0.0)
+    if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+}
+
+priv fn svc_audio_parse_cursor(tick: u32, cv: std.json.Value) -> Option<SvcCursorRow> {
+    if !cv.is_object() { return .None }
+    let inst = j_opt_str(cv, "instance") ?? ""
+    let cue = j_opt_str(cv, "cue") ?? ""
+    if inst.is_empty() || cue.is_empty() { return .None }
+    .Some(SvcCursorRow {
+        tick
+        instance: move inst
+        cue: move cue
+        playing: j_opt_bool(cv, "playing", false)
+        generation: (j_opt_f64(cv, "generation", 0.0)).to_u64()
+        revision: (j_opt_f64(cv, "revision", 0.0)).to_u64()
+        source_sample: j_opt_f64(cv, "sourceSample", 0.0)
+        source_fraction: j_opt_f64(cv, "sourceFraction", 0.0)
+        source_rate: j_opt_f64(cv, "sourceRate", 48000.0)
+        frames: j_opt_f64(cv, "frames", 0.0)
+        rate: j_opt_f64(cv, "rate", 1.0)
+        looping: j_opt_bool(cv, "loop", false)
+        gain: j_opt_f64(cv, "gain", 1.0)
+        bus: j_opt_str(cv, "bus")
+        at: svc_audio_vec3_opt(cv, "at")
+    })
+}
+
+priv fn svc_audio_flush_cursor(
+    row: SvcCursorRow,
+    first_tick: u32,
+    end_sample: u64,
+    eff_stop: u64,
+    bank: sound.GraphBank,
+    mut out_events: Vec<std.json.Value>,
+    mut non_graph: pe_codec.SortedMap<u64>,
+) {
+    if !row.playing { return }
+    let at_tick = if row.tick > first_tick { row.tick } else { first_tick }
+    let start_sample = (at_tick - first_tick).to_u64() * sound.SAMPLES_PER_TICK
+    let until_sample = if end_sample < eff_stop { end_sample } else { eff_stop }
+    if until_sample <= start_sample || start_sample >= eff_stop { return }
+    let elapsed_ticks = (at_tick - row.tick).to_f64()
+    let rate = if row.rate > 0.0 { row.rate } else { 1.0 }
+    let src_rate = if row.source_rate > 0.0 { row.source_rate } else { 48000.0 }
+    let pos = row.source_sample + row.source_fraction + elapsed_ticks * (src_rate / 60.0) * rate
+    let wrapped = if row.looping && row.frames > 0.0 {
+        let m = pos - std.f64.floor(pos / row.frames) * row.frames
+        if m < 0.0 { m + row.frames } else { m }
+    } else {
+        pos
+    }
+    if !row.looping && row.frames > 0.0 && wrapped >= row.frames { return }
+    if bank.find_binding(row.cue) is .None {
+        let prev = non_graph.get_cloned(row.cue) ?? 0u64
+        let _ = non_graph.insert(row.cue.clone(), prev + 1u64)
+        return
+    }
+    let ev = empty_object()
+    set_member(mut ev, "id", text_value("sound-${row.generation}-${row.revision}"))
+    set_member(mut ev, "cue", text_value(row.cue))
+    set_member(mut ev, "sample", std.json.Value.from_u64(start_sample))
+    if row.at is .Some(ap) { set_member(mut ev, "at", svc_audio_vec3_val(ap)) }
+    if row.bus is .Some(b) { set_member(mut ev, "bus", text_value(b)) }
+    set_member(mut ev, "gain", std.json.Value.from_f64(row.gain))
+    let win = empty_object()
+    set_member(mut win, "sourceSample", std.json.Value.from_f64(wrapped))
+    set_member(mut win, "rate", std.json.Value.from_f64(rate))
+    set_member(mut win, "loop", std.json.Value.Bool { value: row.looping })
+    set_member(mut win, "untilSample", std.json.Value.from_u64(until_sample))
+    set_member(mut ev, "window", move win)
+    out_events.push(move ev)
+}

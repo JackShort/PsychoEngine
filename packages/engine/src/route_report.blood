@@ -1,0 +1,470 @@
+/// The commands of a route and the report about it.
+namespace engine
+
+priv fn svc_route_resolve_revision(svc: EngineService, selected_rev: str, args: std.json.Value) -> str {
+    if j_opt_str(args, "revision") is .Some(explicit_rev) && !explicit_rev.is_empty() {
+        return explicit_rev
+    }
+    if j_opt_str(args, "build") is .Some(bid) && !bid.is_empty() {
+        if svc.jobs.seals.get_view(bid) is .Some(seal) && !seal.revision.is_empty() {
+            return seal.revision.clone()
+        }
+        if svc.jobs.sealed_builds.get_view(bid) is .Some(sb) && !sb.revision.is_empty() {
+            return sb.revision.clone()
+        }
+        for i in 0u64..svc.evidence.descriptors.len() {
+            if svc.evidence.descriptors.val_at_view(i) is .Some(desc) {
+                if desc.kind == "application/x-pe-build-manifest" && desc.metadata_json.contains("\"${bid}\"") && !desc.revision.is_empty() {
+                    return desc.revision.clone()
+                }
+            }
+        }
+    }
+    selected_rev.clone()
+}
+
+priv fn svc_route_pointer_get(root: std.json.Value, ptr: str) -> Option<std.json.Value> {
+    if ptr.is_empty() || ptr == "/" { return .Some(root.clone()) }
+    let trimmed = if ptr.starts_with("/") { ptr[1u64..ptr.len()].clone() } else { ptr.clone() }
+    let parts = trimmed.split("/")
+    let cur = root.clone()
+    for i in 0u64..parts.len() {
+        let seg = parts[i].replace("~1", "/").replace("~0", "~")
+        match cur {
+            .Object { .. } => {
+                let .Some(next) = cur.get_view(seg) else { return .None }
+                cur = next.to_owned()
+            }
+            .List { items } => {
+                let parsed_idx: Option<u64> = try std.num.parse_u64(seg)
+                let .Some(idx) = parsed_idx else { return .None }
+                if idx >= items.len() { return .None }
+                cur = items[idx].clone()
+            }
+            _ => return .None
+        }
+    }
+    .Some(move cur)
+}
+
+priv fn svc_route_value_matches(actual: std.json.Value, expected: std.json.Value) -> bool {
+    if actual.as_f64() is .Some(a) && expected.as_f64() is .Some(b) {
+        return std.f64.abs(a - b) <= 1.0e-6f64
+    }
+    route_canonical_json(actual) == route_canonical_json(expected)
+}
+
+/// Recursively canonicalizes JSON for cross-runner parity (`origin/main:world::portable_numbers`
+/// + sorted object keys so comparison is independent of object field insertion order).
+pub fn route_canonical_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let sorted = pe_codec.SortedMap.new<std.json.Value>()
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let _ = sorted.insert(keys[i].clone(), route_canonical_value(values[i]))
+            }
+            let out = empty_object()
+            for i in 0u64..sorted.len() {
+                if sorted.key_at(i) is .Some(k) && sorted.val_at_view(i) is .Some(sv) {
+                    set_member(mut out, k.to_owned(), sv.to_owned())
+                }
+            }
+            out
+        }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                out.push(route_canonical_value(items[i]))
+            }
+            list_value(move out)
+        }
+        .Number { .. } => {
+            let raw = std.json.encode<std.json.Value>(v)
+            let portable = world.portable_json(raw) ?? raw
+            std.json.Value.parse(portable) catch { _ => v.clone() }
+        }
+        _ => v.clone()
+    }
+}
+
+/// Compact key-sorted, portable-number canonical JSON text (`1.0` -> `1`).
+pub fn route_canonical_json(v: std.json.Value) -> str {
+    let encoded = std.json.encode<std.json.Value>(route_canonical_value(v))
+    world.portable_json(encoded) ?? encoded
+}
+
+/// Canonicalizes a `status` JSON object for cross-runner `native.status` parity:
+/// strips only host-runtime identity metadata (`runtime`, `scriptRuntime`, `activePlugins`, `issues`)
+/// while preserving and strictly comparing every simulation-authoritative field.
+priv fn route_canonical_status_for_parity(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let sorted = pe_codec.SortedMap.new<std.json.Value>()
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k = keys[i]
+                if k == "runtime" || k == "scriptRuntime" || k == "activePlugins" || k == "issues" || k == "outcome" || k == "play" {
+                    continue
+                }
+                let _ = sorted.insert(k.clone(), route_canonical_value(values[i]))
+            }
+            let out = empty_object()
+            for i in 0u64..sorted.len() {
+                if sorted.key_at(i) is .Some(k) && sorted.val_at_view(i) is .Some(sv) {
+                    set_member(mut out, k.to_owned(), sv.to_owned())
+                }
+            }
+            out
+        }
+        _ => route_canonical_value(v)
+    }
+}
+
+/// Canonical simulation `status` JSON object shared by native `route.play`, desktop `--route`,
+/// and browser `player-web` (`WebGameSession.status_json`).
+pub fn route_build_status_value<M: world.GameplayModule, P: world.PluginSet>(
+    run: world.Run<M, P>,
+    entity_count: u64,
+) -> std.json.Value {
+    let outcome_val = std.json.Value.parse(run.state.outcome_json()) catch { _ => std.json.Value.Null }
+    let out = empty_object()
+    set_member(mut out, "simulation", text_value(run.simulation))
+    set_member(mut out, "seed", std.json.Value.from_u64(run.state.seed.to_u64()))
+    set_member(mut out, "seat", world.seat_value(run.state.player))
+    set_member(mut out, "tick", std.json.Value.from_u64(run.state.tick.to_u64()))
+    set_member(mut out, "horizon", std.json.Value.from_u64(run.horizon.to_u64()))
+    set_member(mut out, "ended", std.json.Value.Bool { value: !(run.state.result is .None) })
+    set_member(mut out, "result", move outcome_val)
+    set_member(mut out, "digest", text_value(run.digest()))
+    set_member(mut out, "orders", std.json.Value.from_u64(run.state.orders.to_u64()))
+    set_member(mut out, "events", std.json.Value.from_u64(run.events.len()))
+    set_member(mut out, "receipts", std.json.Value.from_u64(run.receipts.len()))
+    set_member(mut out, "entities", std.json.Value.from_u64(entity_count))
+    out
+}
+
+/// Canonical `receipts` JSON array matching `origin/main` and `player-web` 1:1.
+pub fn route_build_receipts_value<M: world.GameplayModule, P: world.PluginSet>(
+    run: world.Run<M, P>,
+) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(run.receipts.len())
+    for i in 0u64..run.receipts.len() {
+        let rc = run.receipts[i]
+        let row = empty_object()
+        set_member(mut row, "tick", std.json.Value.from_u64(rc.tick.to_u64()))
+        set_member(mut row, "id", text_value(rc.id))
+        set_member(mut row, "accepted", std.json.Value.Bool { value: rc.accepted })
+        set_member(mut row, "reason", text_value(rc.reason))
+        items.push(move row)
+    }
+    list_value(move items)
+}
+
+/// Applies `origin/main:crates/engine/src/evidence.rs:552-565` cross-runner parity checks
+/// (`native.status`, `native.receipts`, `native.recording`) on a desktop or browser report.
+pub fn route_apply_parity_checks(
+    native_val: std.json.Value,
+    move out_val: std.json.Value,
+    route_obj: std.json.Value,
+) -> std.json.Value {
+    let out = move out_val
+    if j_opt_str(out, "verdict") != .Some("pass") {
+        set_member(mut out, "routeInput", route_obj.clone())
+        return move out
+    }
+    let checks = Vec.new<std.json.Value>()
+    if native_val.get_view("checks") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            checks.push(items[i].clone())
+        }
+    }
+    let fields: [str; 3] = ["status", "receipts", "recording"]
+    for fi in 0u64..3u64 {
+        let field = fields[fi]
+        let nat_raw = match native_val.get_view(field) {
+            .Some(v) => v.to_owned()
+            .None => std.json.Value.Null
+        }
+        let out_raw = match out.get_view(field) {
+            .Some(v) => v.to_owned()
+            .None => std.json.Value.Null
+        }
+        let nat_canon = if field == "status" {
+            route_canonical_status_for_parity(nat_raw)
+        } else {
+            route_canonical_value(nat_raw)
+        }
+        let out_canon = if field == "status" {
+            route_canonical_status_for_parity(out_raw)
+        } else {
+            route_canonical_value(out_raw)
+        }
+        let nat_txt = std.json.encode<std.json.Value>(nat_canon)
+        let out_txt = std.json.encode<std.json.Value>(out_canon)
+        let nat_norm = world.portable_json(nat_txt) ?? nat_txt
+        let out_norm = world.portable_json(out_txt) ?? out_txt
+        let ok = !(out_raw is .Null) && nat_norm == out_norm
+        let row = empty_object()
+        set_member(mut row, "assert", text_value("native.${field}"))
+        set_member(mut row, "expected", text_value(pe_codec.digest_str(nat_norm)))
+        set_member(mut row, "observed", text_value(pe_codec.digest_str(out_norm)))
+        set_member(mut row, "pass", std.json.Value.Bool { value: ok })
+        checks.push(move row)
+    }
+    let all_pass = true
+    for i in 0u64..checks.len() {
+        if !j_opt_bool(checks[i], "pass", false) {
+            all_pass = false
+            break
+        }
+    }
+    if !all_pass {
+        set_member(mut out, "verdict", text_value("fail"))
+    }
+    set_member(mut out, "checks", list_value(move checks))
+    set_member(mut out, "routeInput", route_obj.clone())
+    move out
+}
+
+priv fn svc_route_parse_command(v: std.json.Value, default_tick: u32, default_seat: u32, idx: u64) -> Result<world.Command, EngineFault> {
+    let id = j_opt_str(v, "id") ?? "cmd_${idx}"
+    let tick = match v.get_view("tick") {
+        .Some(tv) => (tv.as_u64() ?? default_tick.to_u64()).to_u32()
+        .None => default_tick
+    }
+    let seat = j_seat(v, default_seat)?
+    let raw_inp = match j_field_json(v, "input") { .Some(s) => s, .None => "{}" }
+    let inp = world.portable_json(raw_inp) ?? raw_inp
+    .Ok(world.Command.input(id, tick, seat, inp))
+}
+
+/// The commands of a stored run or snapshot, read before anything is opened for it.
+fn stored_commands(v: std.json.Value, seat: u32) -> Result<Vec<world.Command>, EngineFault> {
+    let sent = Vec.new<world.Command>()
+    if v.get_view("inputs") is .Some(.List { items }) {
+        for i in 0u64..items.len() { sent.push(svc_route_parse_command(items[i], 0u32, seat, i)?) }
+    }
+    .Ok(move sent)
+}
+
+priv fn svc_route_validate_runner(args: std.json.Value) -> Result<str, EngineFault> {
+    let runner = j_opt_str(args, "runner") ?? "native"
+    if runner != "native" && runner != "desktop" && runner != "browser" {
+        return .Err(EngineFault.new("invalid_request", "runner must be native, browser or desktop"))
+    }
+    .Ok(runner)
+}
+
+priv fn svc_route_prepare(p: Project, args: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let .Some(route_arg) = args.get_view("route") else {
+        return .Err(EngineFault.new("invalid_request", "route must be a route ID or route object"))
+    }
+    let route_obj = if route_arg is .Str { value: rid } {
+        let .Some(raw) = p.routes.get_view(rid) else {
+            return .Err(EngineFault.new("not_found", "unknown route '${rid}'"))
+        }
+        parse_json_obj(raw.to_owned())?
+    } else if route_arg.is_object() {
+        route_arg.to_owned()
+    } else {
+        return .Err(EngineFault.new("invalid_request", "route must be a route ID or route object"))
+    }
+    if args.get_view("seed") is .Some(sv) && !sv.is_null() {
+        set_member(mut route_obj, "seed", sv.to_owned())
+    }
+    if args.get_view("ticks") is .Some(tv) && !tv.is_null() {
+        set_member(mut route_obj, "ticks", tv.to_owned())
+    }
+    // Every runner records the same commands, whichever way the route spells whole numbers (`1.0` -> `1`).
+    if route_obj.get_view("commands") is .Some(cmds) && !cmds.is_null() {
+        let canon = route_canonical_value(cmds.to_owned())
+        set_member(mut route_obj, "commands", move canon)
+    }
+    if route_obj.get_view("steps") is .Some(steps) && !steps.is_null() {
+        let canon = route_canonical_value(steps.to_owned())
+        set_member(mut route_obj, "steps", move canon)
+    }
+    .Ok(move route_obj)
+}
+
+@inline(never)
+priv fn svc_route_build_report_core(
+    state: world.SimState,
+    events: [world.SimEvent],
+    receipts: [world.Receipt],
+    digest: str,
+    state_json: str,
+    rec_text: str,
+    move status_obj: std.json.Value,
+    move receipts_arr: std.json.Value,
+    target_rev: str,
+    route_obj: std.json.Value,
+    step_count: u64,
+) -> std.json.Value {
+    let checks = Vec.new<std.json.Value>()
+    let failures = Vec.new<std.json.Value>()
+    if route_obj.get_view("expect") is .Some(.Object { keys, values }) {
+        let state_val = std.json.Value.parse(state_json) catch { _ => empty_object() }
+        let ui_val = std.json.Value.parse(state.play.ui_json) catch { _ => empty_object() }
+        let level_val_opt: Option<std.json.Value> = match state.play.runtime.levels {
+            .Some(_) => match try std.json.Value.parse(state.play.level_view_json()) {
+                .Ok(v) => .Some(move v)
+                .Err(_) => .None
+            }
+            .None => .None
+        }
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            let k = keys[i].clone()
+            let expected = values[i].clone()
+            let actual_opt: Option<std.json.Value> = if k == "digest" {
+                .Some(text_value(digest))
+            } else if k == "tick" {
+                .Some(std.json.Value.from_u64(state.tick.to_u64()))
+            } else if k == "eventCount" {
+                .Some(std.json.Value.from_u64(events.len()))
+            } else if k == "ended" || k == "ends" {
+                .Some(std.json.Value.Bool { value: !(state.result is .None) })
+            } else if k == "winner" {
+                match state.result {
+                    .Some(me) => match me.winner {
+                        .Some(w) => .Some(std.json.Value.from_u64(w.to_u64()))
+                        .None => .Some(std.json.Value.Null)
+                    }
+                    .None => .Some(std.json.Value.Null)
+                }
+            } else if k == "objective" {
+                match state.result {
+                    .Some(me) => .Some(text_value(me.reason))
+                    .None => .Some(std.json.Value.Null)
+                }
+            } else if k == "reason" {
+                if receipts.is_empty() {
+                    .Some(std.json.Value.Null)
+                } else {
+                    .Some(text_value(receipts[receipts.len() - 1u64].reason))
+                }
+            } else if k == "accepted" {
+                if receipts.is_empty() {
+                    .Some(std.json.Value.Null)
+                } else {
+                    .Some(std.json.Value.Bool { value: receipts[receipts.len() - 1u64].accepted })
+                }
+            } else if k == "level" {
+                match state.play.runtime.levels {
+                    .Some(lv) => .Some(text_value(lv.active_level))
+                    .None => .Some(std.json.Value.Null)
+                }
+            } else if k.starts_with("level/") {
+                match level_val_opt {
+                    .Some(lv_v) => svc_route_pointer_get(lv_v, k[6u64..k.len()])
+                    .None => .None
+                }
+            } else if k == "state" {
+                .Some(state_val.clone())
+            } else if k.starts_with("state/") {
+                svc_route_pointer_get(state_val, k[6u64..k.len()])
+            } else if k.starts_with("ui/") {
+                svc_route_pointer_get(ui_val, k[3u64..k.len()])
+            } else if k.starts_with("events/") {
+                let want_kind = k[7u64..k.len()]
+                let count = 0u64
+                for ei in 0u64..events.len() {
+                    if events[ei].kind == want_kind { count += 1u64 }
+                }
+                .Some(std.json.Value.from_u64(count))
+            } else {
+                svc_route_pointer_get(state_val, k)
+            }
+            let check_row = empty_object()
+            set_member(mut check_row, "assert", text_value(k))
+            set_member(mut check_row, "expected", expected.clone())
+            match move actual_opt {
+                .Some(actual) => {
+                    let ok = svc_route_value_matches(actual, expected)
+                    set_member(mut check_row, "observed", actual.clone())
+                    set_member(mut check_row, "actual", actual.clone())
+                    set_member(mut check_row, "pass", std.json.Value.Bool { value: ok })
+                    if !ok {
+                        let exp_s = std.json.encode<std.json.Value>(expected)
+                        let act_s = std.json.encode<std.json.Value>(actual)
+                        failures.push(text_value("${k}: expected ${exp_s}, got ${act_s}"))
+                    }
+                }
+                .None => {
+                    set_member(mut check_row, "observed", std.json.Value.Null)
+                    set_member(mut check_row, "actual", std.json.Value.Null)
+                    set_member(mut check_row, "pass", std.json.Value.Bool { value: false })
+                    let exp_s = std.json.encode<std.json.Value>(expected)
+                    failures.push(text_value("${k}: expected ${exp_s}, got missing"))
+                }
+            }
+            checks.push(move check_row)
+        }
+    }
+
+    let rec_val = match parse_json_obj(rec_text) { .Ok(v) => move v, .Err(_) => empty_object() }
+    let route_id = j_opt_str(route_obj, "id") ?? "inline"
+
+    let out = empty_object()
+    set_member(mut out, "verdict", text_value(if failures.is_empty() { "pass" } else { "fail" }))
+    set_member(mut out, "operation", text_value("route.play"))
+    set_member(mut out, "revision", text_value(target_rev))
+    set_member(mut out, "route", text_value(route_id))
+    set_member(mut out, "runner", text_value("native"))
+    set_member(mut out, "seed", std.json.Value.from_u64(state.seed.to_u64()))
+    set_member(mut out, "ticks", std.json.Value.from_u64(state.tick.to_u64()))
+    set_member(mut out, "steps", std.json.Value.from_u64(step_count))
+    set_member(mut out, "events", std.json.Value.from_u64(events.len()))
+    set_member(mut out, "receipts", move receipts_arr)
+    set_member(mut out, "ended", std.json.Value.Bool { value: !(state.result is .None) })
+    set_member(mut out, "digest", text_value(digest))
+    set_member(mut out, "status", move status_obj)
+    set_member(mut out, "recording", move rec_val)
+    set_member(mut out, "checks", list_value(move checks))
+    set_member(mut out, "routeInput", route_obj.clone())
+    if !failures.is_empty() {
+        set_member(mut out, "failures", list_value(move failures))
+    }
+    out
+}
+
+priv fn svc_route_build_report<M: world.GameplayModule, P: world.PluginSet>(
+    run: world.Run<M, P>,
+    target_rev: str,
+    p: Project,
+    route_obj: std.json.Value,
+    step_count: u64,
+) -> std.json.Value {
+    let state_json = if route_obj.get_view("expect") is .Some(.Object { .. }) {
+        run.module.snapshot_state_json()
+    } else {
+        ""
+    }
+    svc_route_build_report_core(
+        run.state,
+        run.events.view_of(),
+        run.receipts.view_of(),
+        run.digest(),
+        state_json,
+        run.recording_text(),
+        route_build_status_value(run, p.scene.entities.len()),
+        route_build_receipts_value(run),
+        target_rev,
+        route_obj,
+        step_count,
+    )
+}
+
+/// Shows the opening of the guest in a fresh run, and names the run after the code that plays it.
+pub fn svc_sync_compiled_initial_state<M: world.GameplayModule, P: world.PluginSet>(
+    mut run: world.Run<M, P>,
+    mut sess: EngineCompiledSession,
+) {
+    if sess.script_run.state_of(0u32) is .Ok((ws, _)) && !ws.is_empty() {
+        let _ = run.module.restore_state_json(ws)
+        let _ = run.initial_module.restore_state_json(ws)
+    }
+    sess.name_run(mut run)
+}

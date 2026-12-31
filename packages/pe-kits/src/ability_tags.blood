@@ -1,0 +1,444 @@
+/// Tags with dots between their levels, containers of them and questions about them.
+namespace pe_kits
+
+// ===========================================================================
+// Lean Venom Ability & Hierarchical Dot-Tag Kit (W11-5)
+//   - Hierarchical Dot-Tags (`GameplayTag`, `TagContainer`, `TagQuery`)
+//   - Typed `AttributeSet` with Deterministic Fixed-Order Aggregation
+//   - Stacking & Duration Modifiers (`EffectSpec`, `ActiveEffect`, `StackPolicy`, `DurationKind`)
+//   - Event-Driven Trigger Hooks & O(1) `std.Cow` Rollback (`AbilitySystem`)
+// ===========================================================================
+
+pub const MAX_TRIGGER_DEPTH: u32 = 8u32
+pub const MAX_TAG_BYTES: u64 = 128u64
+
+// ---------------------------------------------------------------------------
+// 1. Hierarchical Dot-Tag System (`GameplayTag`, `TagContainer`, `TagQuery`)
+// ---------------------------------------------------------------------------
+
+/// Validates a canonical dot-separated gameplay tag such as `"state.debuff.stunned"`
+/// or a flat tag such as `"grounded"`: non-empty, <= 128 bytes, no leading/trailing
+/// dots, no empty segments (`".."`), segment chars in `[A-Za-z0-9_-]`.
+@deterministic
+pub fn is_valid_gameplay_tag(tag: str) -> bool {
+    let b: [u8] = tag
+    let n = b.len()
+    if n == 0u64 || n > MAX_TAG_BYTES { return false }
+    let seg_len: u64 = 0u64
+    for i in 0u64..n {
+        let c = b[i]
+        if c == 46u8 {
+            if seg_len == 0u64 { return false }
+            seg_len = 0u64
+        } else {
+            let ok = (c >= 48u8 && c <= 57u8)
+                || (c >= 65u8 && c <= 90u8)
+                || (c >= 97u8 && c <= 122u8)
+                || c == 95u8 || c == 45u8
+            if !ok { return false }
+            seg_len += 1u64
+        }
+    }
+    seg_len > 0u64
+}
+
+/// Strict dot-boundary hierarchical prefix match:
+/// returns `true` iff `tag == prefix` OR `tag` begins with `prefix` immediately
+/// followed by `'.'`. Never falsely matches `"state.debuffed"` against `"state.debuff"`.
+@inline @deterministic
+pub fn tag_matches(tag: str, prefix: str) -> bool {
+    let tb: [u8] = tag
+    let pb: [u8] = prefix
+    let tn = tb.len()
+    let pn = pb.len()
+    if pn == 0u64 || tn < pn { return false }
+    for i in 0u64..pn {
+        if tb[i] != pb[i] { return false }
+    }
+    tn == pn || tb[pn] == 46u8
+}
+
+/// Exact tag equality (matches only `"state.debuff"`, not `"state.debuff.stunned"`).
+@inline @deterministic
+pub fn tag_matches_exact(tag: str, exact: str) -> bool {
+    let tb: [u8] = tag
+    let eb: [u8] = exact
+    if eb.len() == 0u64 { return false }
+    std.bytes.cmp(tb, eb) is .Equal
+}
+
+/// Compares `key` lexicographically against the virtual string `prefix ++ "."` with zero allocations.
+@deterministic
+priv fn cmp_key_against_prefix_dot(key: str, prefix: str) -> Ordering {
+    let kb: [u8] = key
+    let pb: [u8] = prefix
+    let kn = kb.len()
+    let pn = pb.len()
+    let common = if kn < pn { kn } else { pn }
+    for i in 0u64..common {
+        if kb[i] < pb[i] { return .Less }
+        if kb[i] > pb[i] { return .Greater }
+    }
+    if kn <= pn { return .Less }
+    let next_b = kb[pn]
+    if next_b < 46u8 { return .Less }
+    if next_b > 46u8 { return .Greater }
+    .Equal
+}
+
+/// Lower bound index in sorted `keys` for the contiguous range of children starting with `prefix ++ "."`.
+@deterministic
+priv fn lower_bound_prefix_dot(keys: [str], prefix: str) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match cmp_key_against_prefix_dot(keys[mid], prefix) {
+            .Less => { lo = mid + 1u64 }
+            .Equal | .Greater => { hi = mid }
+        }
+    }
+    lo
+}
+
+/// Hierarchical tag lookup over a boolean `ActionState.tags` map (`SortedMap<bool>`).
+/// Preserves exact semantics for flat tags (`"grounded"`) while supporting hierarchical dot-tags.
+@deterministic
+pub fn tag_map_has_hierarchical(tags: pe_codec.SortedMap<bool>, prefix: str) -> bool {
+    if prefix.len() == 0u64 { return false }
+    if map_get_bool(tags, prefix, false) { return true }
+    let keys = tags.keys_view()
+    let vals = tags.vals_view()
+    let idx = lower_bound_prefix_dot(keys, prefix)
+    while idx < keys.len() {
+        if !tag_matches(keys[idx], prefix) { break }
+        if vals[idx] { return true }
+        idx += 1u64
+    }
+    false
+}
+
+/// Canonical dot-separated gameplay tag wrapper (e.g. `"state.debuff.stunned"`).
+@derive(Eq, Show, std.Json)
+pub struct GameplayTag {
+    pub path: str
+}
+
+@deterministic
+pub fn GameplayTag.new(path: str) -> GameplayTag {
+    GameplayTag { path: path.clone() }
+}
+
+@deterministic
+pub fn GameplayTag.parse(path: str) -> Result<GameplayTag, KitError> {
+    let trimmed = path.trim()
+    if !is_valid_gameplay_tag(trimmed) {
+        return .Err(KitError.new("invalid_tag", path))
+    }
+    .Ok(GameplayTag { path: move trimmed })
+}
+
+@inline @deterministic
+pub fn GameplayTag.is_valid(t: GameplayTag) -> bool {
+    is_valid_gameplay_tag(t.path)
+}
+
+@inline @deterministic
+pub fn GameplayTag.matches(t: GameplayTag, prefix: GameplayTag) -> bool {
+    tag_matches(t.path, prefix.path)
+}
+
+@inline @deterministic
+pub fn GameplayTag.matches_str(t: GameplayTag, prefix: str) -> bool {
+    tag_matches(t.path, prefix)
+}
+
+@inline @deterministic
+pub fn GameplayTag.matches_exact(t: GameplayTag, other: GameplayTag) -> bool {
+    tag_matches_exact(t.path, other.path)
+}
+
+/// Number of dot-separated segments (`"state.debuff.stunned"` -> `3`, `"grounded"` -> `1`).
+@deterministic
+pub fn GameplayTag.depth(t: GameplayTag) -> u32 {
+    let b: [u8] = t.path
+    if b.len() == 0u64 { return 0u32 }
+    let d: u32 = 1u32
+    for i in 0u64..b.len() {
+        if b[i] == 46u8 { d += 1u32 }
+    }
+    d
+}
+
+/// Parent tag before the final `'.'` (`"state.debuff.stunned"` -> `.Some("state.debuff")`),
+/// or `.None` for a root tag.
+@deterministic
+pub fn GameplayTag.parent(t: GameplayTag) -> Option<GameplayTag> {
+    let b: [u8] = t.path
+    let last_dot: Option<u64> = .None
+    for i in 0u64..b.len() {
+        if b[i] == 46u8 { last_dot = .Some(i) }
+    }
+    let .Some(pos) = last_dot else { return .None }
+    if pos == 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(pos)
+    for i in 0u64..pos { out.push_byte(b[i]) }
+    .Some(GameplayTag { path: out.into_str_lossy() })
+}
+
+/// Declarative hierarchical tag predicate (`require_all`, `require_any`, `forbid_any`).
+@derive(Eq, Show, std.Json)
+pub struct TagQuery {
+    pub require_all: Vec<str>
+    pub require_any: Vec<str>
+    pub forbid_any: Vec<str>
+}
+
+@deterministic
+pub fn TagQuery.empty() -> TagQuery {
+    TagQuery {
+        require_all: Vec.new<str>()
+        require_any: Vec.new<str>()
+        forbid_any: Vec.new<str>()
+    }
+}
+
+@inline @deterministic
+pub fn TagQuery.is_empty(q: TagQuery) -> bool {
+    q.require_all.is_empty() && q.require_any.is_empty() && q.forbid_any.is_empty()
+}
+
+@deterministic
+pub fn TagQuery.require(mut q: TagQuery, tag: str) {
+    q.require_all.push(tag.clone())
+}
+
+@deterministic
+pub fn TagQuery.require_one_of(mut q: TagQuery, tag: str) {
+    q.require_any.push(tag.clone())
+}
+
+@deterministic
+pub fn TagQuery.forbid(mut q: TagQuery, tag: str) {
+    q.forbid_any.push(tag.clone())
+}
+
+/// Ref-counted hierarchical tag set backed by `std.Cow<pe_codec.SortedMap<u32>>`.
+/// Cloning is O(1) (shared until mutated); overlapping grants increment the refcount
+/// and tags are removed only when their count drops back to `0`.
+@derive(Eq)
+pub struct TagContainer {
+    pub counts: std.Cow<pe_codec.SortedMap<u32>>
+}
+
+@deterministic
+pub fn TagContainer.new() -> TagContainer {
+    TagContainer { counts: std.Cow.new(pe_codec.SortedMap.new<u32>()) }
+}
+
+@inline @deterministic
+pub fn TagContainer.len(c: TagContainer) -> u64 {
+    c.counts.view().len()
+}
+
+@inline @deterministic
+pub fn TagContainer.is_empty(c: TagContainer) -> bool {
+    c.counts.view().is_empty()
+}
+
+@inline @deterministic
+pub fn TagContainer.shares(a: TagContainer, b: TagContainer) -> bool {
+    a.counts.shares(b.counts)
+}
+
+@deterministic
+pub fn TagContainer.count_exact(c: TagContainer, tag: str) -> u32 {
+    match c.counts.view().get_view(tag) {
+        .Some(v) => v
+        .None => 0u32
+    }
+}
+
+/// Exact tag lookup: matches only `tag`, not children.
+@inline @deterministic
+pub fn TagContainer.has_tag_exact(c: TagContainer, tag: str) -> bool {
+    c.count_exact(tag) > 0u32
+}
+
+/// Hierarchical dot-prefix lookup (O(log N), zero allocations):
+/// `has_tag("state.debuff")` matches `"state.debuff"` and `"state.debuff.stunned"`,
+/// while never matching `"state.debuffed"`.
+@deterministic
+pub fn TagContainer.has_tag(c: TagContainer, prefix: str) -> bool {
+    if prefix.len() == 0u64 { return false }
+    let m = c.counts.view()
+    if m.get_view(prefix) is .Some(cnt) {
+        if cnt > 0u32 { return true }
+    }
+    let keys = m.keys_view()
+    let vals = m.vals_view()
+    let idx = lower_bound_prefix_dot(keys, prefix)
+    while idx < keys.len() {
+        if !tag_matches(keys[idx], prefix) { break }
+        if vals[idx] > 0u32 { return true }
+        idx += 1u64
+    }
+    false
+}
+
+@deterministic
+pub fn TagContainer.has_all(c: TagContainer, tags: [str]) -> bool {
+    for i in 0u64..tags.len() {
+        if !c.has_tag(tags[i]) { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn TagContainer.has_any(c: TagContainer, tags: [str]) -> bool {
+    for i in 0u64..tags.len() {
+        if c.has_tag(tags[i]) { return true }
+    }
+    false
+}
+
+/// Returns all active tags matching `prefix` hierarchically in canonical sorted order.
+@deterministic
+pub fn TagContainer.matching_tags(c: TagContainer, prefix: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if prefix.len() == 0u64 { return out }
+    let m = c.counts.view()
+    if m.get_view(prefix) is .Some(cnt) {
+        if cnt > 0u32 { out.push(prefix.clone()) }
+    }
+    let keys = m.keys_view()
+    let vals = m.vals_view()
+    let idx = lower_bound_prefix_dot(keys, prefix)
+    while idx < keys.len() {
+        if !tag_matches(keys[idx], prefix) { break }
+        if vals[idx] > 0u32 { out.push(keys[idx].clone()) }
+        idx += 1u64
+    }
+    out
+}
+
+@deterministic
+pub fn TagContainer.all_tags(c: TagContainer) -> Vec<str> {
+    c.counts.view().keys_cloned()
+}
+
+@deterministic
+pub fn TagContainer.total_count(c: TagContainer) -> u64 {
+    let vals = c.counts.view().vals_view()
+    let total: u64 = 0u64
+    for i in 0u64..vals.len() {
+        total += vals[i].to_u64()
+    }
+    total
+}
+
+/// Increments the refcount for `tag`. Returns `true` iff the tag transitioned `0 -> 1`.
+@deterministic
+pub fn TagContainer.add_tag(mut c: TagContainer, tag: str) -> bool {
+    if tag.len() == 0u64 { return false }
+    let cur = c.count_exact(tag)
+    let next = if cur < 4294967295u32 { cur + 1u32 } else { cur }
+    let own = c.counts.edit()
+    let _ = own[0u64].insert(tag.clone(), next)
+    cur == 0u32
+}
+
+/// Decrements the refcount for `tag`, removing it when reaching `0`.
+/// Returns `true` iff the tag transitioned `1 -> 0` (completely removed).
+/// Never copies the underlying `std.Cow` map if `tag` is absent.
+@deterministic
+pub fn TagContainer.remove_tag(mut c: TagContainer, tag: str) -> bool {
+    if tag.len() == 0u64 { return false }
+    let cur = c.count_exact(tag)
+    if cur == 0u32 { return false }
+    let own = c.counts.edit()
+    if cur <= 1u32 {
+        let _ = own[0u64].remove(tag)
+        return true
+    }
+    let _ = own[0u64].insert(tag.clone(), cur - 1u32)
+    false
+}
+
+/// Removes all stacks of exact `tag` immediately. Returns `true` if it was present.
+@deterministic
+pub fn TagContainer.remove_tag_all(mut c: TagContainer, tag: str) -> bool {
+    if c.count_exact(tag) == 0u32 { return false }
+    let own = c.counts.edit()
+    let _ = own[0u64].remove(tag)
+    true
+}
+
+/// Removes all active tags matching `prefix` hierarchically, returning the removed tag names.
+@deterministic
+pub fn TagContainer.remove_tags_matching(mut c: TagContainer, prefix: str) -> Vec<str> {
+    let victims = c.matching_tags(prefix)
+    if victims.is_empty() { return victims }
+    let own = c.counts.edit()
+    for i in 0u64..victims.len() {
+        let _ = own[0u64].remove(victims[i])
+    }
+    victims
+}
+
+@deterministic
+pub fn TagQuery.check(q: TagQuery, tags: TagContainer) -> Result<(), KitError> {
+    for i in 0u64..q.require_all.len() {
+        if !tags.has_tag(q.require_all[i]) {
+            return .Err(KitError.new("tag_required", q.require_all[i]))
+        }
+    }
+    if !q.require_any.is_empty() {
+        let matched = for i in 0u64..q.require_any.len() {
+            if tags.has_tag(q.require_any[i]) { break true }
+        } else { false }
+        if !matched {
+            return .Err(KitError.new("tag_required_any", q.require_any[0u64]))
+        }
+    }
+    for i in 0u64..q.forbid_any.len() {
+        if tags.has_tag(q.forbid_any[i]) {
+            return .Err(KitError.new("tag_forbidden", q.forbid_any[i]))
+        }
+    }
+    .Ok(())
+}
+
+@inline @deterministic
+pub fn TagQuery.matches(q: TagQuery, tags: TagContainer) -> bool {
+    q.check(tags) is .Ok(())
+}
+
+@inline @deterministic
+pub fn TagContainer.matches_query(c: TagContainer, q: TagQuery) -> bool {
+    q.matches(c)
+}
+
+/// Evaluates a `TagQuery` directly against an `ActionState`'s `tags` map.
+@deterministic
+pub fn act_check_tag_query(s: ActionState, q: TagQuery) -> Result<(), KitError> {
+    for i in 0u64..q.require_all.len() {
+        if !tag_map_has_hierarchical(s.tags, q.require_all[i]) {
+            return .Err(KitError.new("tag_required", q.require_all[i]))
+        }
+    }
+    if !q.require_any.is_empty() {
+        let matched = for i in 0u64..q.require_any.len() {
+            if tag_map_has_hierarchical(s.tags, q.require_any[i]) { break true }
+        } else { false }
+        if !matched {
+            return .Err(KitError.new("tag_required_any", q.require_any[0u64]))
+        }
+    }
+    for i in 0u64..q.forbid_any.len() {
+        if tag_map_has_hierarchical(s.tags, q.forbid_any[i]) {
+            return .Err(KitError.new("tag_forbidden", q.forbid_any[i]))
+        }
+    }
+    .Ok(())
+}

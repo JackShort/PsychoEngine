@@ -1,0 +1,322 @@
+/// Keeps the progress of a light bake, and asks the player that has the GPU.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// 4. `scene.bake` — Lightmap Baker with `.engine/light/<key>` Checkpoint Resume
+// ---------------------------------------------------------------------------
+
+priv fn light_bake_resume_key(project: engine.Project, request: std.json.Value) -> str {
+    let level = engine.j_opt_str(request, "level") ?? ""
+    let id = engine.j_opt_str(request, "id") ?? ""
+    let tpm = match request.get_view("texelsPerMeter") { .Some(v) => v.encode(), .None => "" }
+    let samples = match request.get_view("samples") { .Some(v) => v.encode(), .None => "" }
+    let bounces = match request.get_view("bounces") { .Some(v) => v.encode(), .None => "" }
+    let shared = match request.get_view("shared") { .Some(v) => v.encode(), .None => "" }
+    let seed = match request.get_view("seed") { .Some(v) => v.encode(), .None => "" }
+    let raw = "${project.fingerprint()}|${level}|${id}|${tpm}|${samples}|${bounces}|${shared}|${seed}"
+    engine.short_digest(pe_codec.digest_str(raw), 32u64)
+}
+
+/// Emits a `scene.bake` progress update with canonical `"phase"`, `"completed"` (`0..10000`, matching
+/// `origin/main` `preview_worker/bake.rs:111`), `"done"`, `"total"`, `"key"`, and `"resumedParts"`.
+/// In detached standalone CLI mode writes atomically to `<folder>/progress.json`; in daemon mode writes to stdout.
+priv fn tell_light_bake_progress(
+    folder: str,
+    detached: bool,
+    phase: str,
+    completed: u64,
+    total: u64,
+    key: str,
+    resumed_parts: u64,
+    parts_done: u64,
+    parts_total: u64,
+    traced_texels: u64,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs, std.sys.Stdio } {
+    let inner = engine.JsonOut.with_capacity(208u64)
+    inner.push_raw("{\"phase\":")
+    inner.push_str(phase)
+    inner.push_raw(",\"completed\":")
+    inner.push_u64(completed)
+    inner.push_raw(",\"done\":")
+    inner.push_u64(completed)
+    inner.push_raw(",\"total\":")
+    inner.push_u64(total)
+    inner.push_raw(",\"key\":")
+    inner.push_str(key)
+    inner.push_raw(",\"resumedParts\":")
+    inner.push_u64(resumed_parts)
+    inner.push_raw(",\"partsDone\":")
+    inner.push_u64(parts_done)
+    inner.push_raw(",\"partsTotal\":")
+    inner.push_u64(parts_total)
+    inner.push_raw(",\"tracedTexels\":")
+    inner.push_u64(traced_texels)
+    inner.push_byte(125u8)
+    let inner_str = inner.into_str()
+    if detached {
+        write_detached_job_progress(folder, inner_str)
+        return .Ok(())
+    }
+    tell_service("{\"progress\":${inner_str}}")
+}
+
+/// Checks cooperative cancellation via `<folder>/cancel` sentinel (always, instant & lock-free)
+/// and via `<project>/.engine/venom.sqlite` in daemon mode.
+priv fn is_light_bake_cancelled(folder: str, detached: bool, project_root: str, job_id: str) -> bool
+needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    if is_detached_job_cancelled(folder) { return true }
+    if detached { return false }
+    is_light_bake_cancelled_in_sqlite(project_root, job_id)
+}
+
+/// Non-blocking read-only check against `<project>/.engine/venom.sqlite` for cooperative cancellation.
+priv fn is_light_bake_cancelled_in_sqlite(project_root: str, job_id: str) -> bool
+needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    if project_root.is_empty() || job_id.is_empty() { return false }
+    if !engine.has_history(project_root) { return false }
+    let jb: [u8] = job_id
+    for i in 0u64..jb.len() {
+        let c = jb[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 95u8
+            || c == 45u8
+        if !ok { return false }
+    }
+    let db_path = "${project_root}/.engine/venom.sqlite"
+    let handle = match pe.ffi.sqlite.open(db_path, 50u32) {
+        .Ok(h) => h
+        .Err(_) => return false
+    }
+    let res = pe.ffi.sqlite.run(handle, "SELECT state FROM jobs WHERE id='${job_id}' LIMIT 1;")
+    let _ = pe.ffi.sqlite.SqliteRaw.close(handle)
+    match res {
+        .Ok(out) => out.trim() == "cancelled"
+        .Err(_) => false
+    }
+}
+
+/// Atomically flushes the in-memory `parts.bin` buffer to `<ckpt_dir>/parts.bin`.
+priv fn flush_light_bake_parts_bin(ckpt_dir: str, job_id: str, parts_buf: Vec<u8>) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs } {
+    let target = "${ckpt_dir}/parts.bin"
+    let tmp = if job_id.is_empty() { "${ckpt_dir}/parts.bin.part" } else { "${ckpt_dir}/parts.bin.${job_id}.part" }
+    if (try std.sys.Fs.write(tmp, parts_buf)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot write '${tmp}'"))
+    }
+    if (try std.sys.Fs.rename(tmp, target)).is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        return .Err(engine.EngineFault.new("io_error", "cannot replace '${target}'"))
+    }
+    .Ok(())
+}
+
+/// Opens `.engine/light/<key>`, prunes unfinished bake folders beyond `KEEP_UNFINISHED_BAKES = 4`,
+/// removes any orphaned `.part` temp file, and truncates any partially written trailing record in
+/// `parts.bin` (`plugins/light-baker/src/folder.rs`).
+priv fn open_light_bake_checkpoint(
+    project_root: str,
+    key: str,
+    again: bool,
+) -> Result<(str, pe_light_baker.PartsBinDecoded, Vec<u8>), engine.EngineFault>
+needs { std.sys.Fs } {
+    let all_dir = "${project_root}/.engine/light"
+    let own_dir = "${all_dir}/${key}"
+    if (try std.sys.Fs.make_dir_all(all_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot create '${all_dir}'"))
+    }
+    // Prune oldest unfinished bake directories beyond `KEEP_UNFINISHED_BAKES - 1`
+    if (try std.sys.Fs.list(all_dir)) is .Ok(entries) {
+        let others = Vec.new<(i64, str)>()
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if !(e.kind is .Dir) || e.name == key { continue }
+            let full = "${all_dir}/${e.name}"
+            let mtime = match (try std.sys.Fs.stat(full)) { .Ok(st) => st.modified.ns, .Err(_) => 0i64 }
+            others.push((mtime, full))
+        }
+        // Selection sort descending by modified time
+        for i in 0u64..others.len() {
+            let best = i
+            for j in (i + 1u64)..others.len() {
+                if others[j].0 > others[best].0 { best = j }
+            }
+            if best != i { others.swap(i, best) }
+        }
+        let keep_other = if pe_light_baker.KEEP_UNFINISHED_BAKES > 0u64 { pe_light_baker.KEEP_UNFINISHED_BAKES - 1u64 } else { 0u64 }
+        for i in keep_other..others.len() {
+            let _ = try std.sys.Fs.remove_tree(others[i].1)
+        }
+    }
+    if (try std.sys.Fs.make_dir_all(own_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot create '${own_dir}'"))
+    }
+    let parts_path = "${own_dir}/parts.bin"
+    let tmp_path = "${own_dir}/parts.bin.part"
+    let state_path = "${own_dir}/state.json"
+    let _ = try std.sys.Fs.remove(tmp_path)
+    if again {
+        let _ = try std.sys.Fs.remove(parts_path)
+        let _ = try std.sys.Fs.remove(state_path)
+        let empty = pe_light_baker.PartsBinDecoded {
+            places: Vec.new<u32>()
+            parts: Vec.new<pe_light_baker.FolderPart>()
+            whole_bytes: 0u64
+        }
+        return .Ok((own_dir, move empty, Vec.new<u8>()))
+    }
+    let decoded = pe_light_baker.PartsBinDecoded {
+        places: Vec.new<u32>()
+        parts: Vec.new<pe_light_baker.FolderPart>()
+        whole_bytes: 0u64
+    }
+    let whole_buf = Vec.new<u8>()
+    if (try std.sys.Fs.read(parts_path)) is .Ok(raw) {
+        let dec = pe_light_baker.read_parts_bin(raw.view_of())
+        let whole_len = dec.whole_bytes
+        whole_buf = Vec.with_capacity<u8>(whole_len)
+        whole_buf.push_bytes(raw.view_of()[0u64..whole_len])
+        // Drop any truncated trailing record so resume restarts cleanly at the last whole part!
+        if whole_len < raw.len() {
+            let _ = try std.sys.Fs.write(parts_path, whole_buf.clone())
+        }
+        decoded = move dec
+    }
+    .Ok((own_dir, move decoded, move whole_buf))
+}
+
+priv const GPU_BAKE_RPC_TIMEOUT_NS: u64 = 300_000_000_000u64
+
+/// Discovers the authoring `psychoengine-player` binary for real GPU `path_bake.wgsl` + `light-bake-compare`.
+priv fn discover_gpu_bake_authoring_player(home: str, root: str) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs } {
+    let p_opt: Option<str> = match engine.discover_native_player_bin(home) {
+        .Some(p) => .Some(p)
+        .None => match engine.discover_native_player_bin("") {
+            .Some(p) => .Some(p)
+            .None => engine.discover_native_player_bin(root)
+        }
+    }
+    let .Some(player_bin) = p_opt else {
+        return .Err(engine.EngineFault.new(
+            "missing_player",
+            "scene.bake requires authoring psychoengine-player for GPU path_bake.wgsl dispatch (rebuild with ./scripts/native.sh)",
+        ))
+    }
+    // Discovery has already honored the user's exact player path.
+    .Ok(player_bin)
+}
+
+/// Stages an exact revision `engine.Project` + project blobs/assets into `stage_dir` so `scene.patch`
+/// edits in SQLite (e.g. moved entities, imported GLBs) are visible on disk to the warm GPU bake worker!
+priv fn stage_gpu_bake_project(project_root: str, project: engine.Project, stage_dir: str) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(stage_dir)
+    let _ = engine.write_project_dir(stage_dir, project)?
+    if has_disk_project_root(project_root) {
+        cinema_copy_tree_if_present("${project_root}/.engine/blobs", "${stage_dir}/.engine/blobs", 0u32)
+        cinema_copy_tree_if_present("${project_root}/assets", "${stage_dir}/assets", 0u32)
+        cinema_copy_tree_if_present("${project_root}/ui", "${stage_dir}/ui", 0u32)
+    }
+    .Ok(())
+}
+
+/// Dispatches ONE GPU `path_bake.wgsl` chunk (`"surface"`, `"air"`, or `"mirror"`) over `CinemaWarmNativeWorker`
+/// and returns `(accumulated_floats, gpu_ms)`.
+priv fn dispatch_gpu_bake_chunk_io(
+    mut workers: Vec<CinemaWarmNativeWorker>,
+    io_dir: str,
+    kind: str,
+    rows: [f32],
+    item_count: u32,
+    samples: u32,
+    bounces: u32,
+    seed: u32,
+    clamp_v: f32,
+    reach: f32,
+) -> Result<(Vec<f32>, f64), engine.EngineFault> needs { std.sys.Fs } {
+    let in_path = "${io_dir}/gpu_chunk_in.bin"
+    let out_path = "${io_dir}/gpu_chunk_out.bin"
+    let in_bytes = pe_light_baker.encode_gpu_f32_bin(rows)
+    if (try std.sys.Fs.write(in_path, in_bytes)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot write GPU bake chunk input '${in_path}'"))
+    }
+    let jb = engine.JsonOut.with_capacity(320u64)
+    jb.push_raw("{\"op\":\"light-bake-chunk\",\"kind\":")
+    jb.push_str(kind)
+    jb.push_raw(",\"inBin\":")
+    jb.push_str(in_path)
+    jb.push_raw(",\"outBin\":")
+    jb.push_str(out_path)
+    jb.push_raw(",\"count\":")
+    jb.push_u64(item_count.to_u64())
+    jb.push_raw(",\"samples\":")
+    jb.push_u64(samples.to_u64())
+    jb.push_raw(",\"bounces\":")
+    jb.push_u64(bounces.to_u64())
+    jb.push_raw(",\"seed\":")
+    jb.push_u64(seed.to_u64())
+    jb.push_raw(",\"clamp\":${clamp_v},\"reach\":${reach}}")
+    let rv = cinema_worker_request(mut workers, jb.into_str(), GPU_BAKE_RPC_TIMEOUT_NS)?
+    let gpu_ms = match rv.get_view("gpuMs") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    let raw_out = std.sys.Fs.read(out_path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot read GPU bake chunk output '${out_path}'"))
+    }
+    match pe_light_baker.decode_gpu_f32_bin(raw_out.view_of()) {
+        .Ok(floats) => .Ok((move floats, gpu_ms))
+        .Err(e) => .Err(engine.EngineFault.new("gpu_bake_failed", e))
+    }
+}
+
+/// Runs REAL GPU baked-vs-traced worst-view comparison (`"light-bake-compare"`) on the warm GPU worker!
+priv fn dispatch_gpu_bake_compare_io(
+    mut workers: Vec<CinemaWarmNativeWorker>,
+    stage_dir: str,
+    io_dir: str,
+    session: pe_light_baker.SceneBakeSession,
+) -> Result<Option<pe_light_baker.WorstCompareResult>, engine.EngineFault> needs { std.sys.Fs } {
+    let (kept_bytes, _, cams) = match try session.pack_for_compare() {
+        .Ok(r) => move r
+        .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+        .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+    }
+    if cams.is_empty() { return .Ok(.None) }
+    let kept_path = "${io_dir}/compare_kept.bin"
+    let png_path = "${io_dir}/compare_worst.png"
+    if (try std.sys.Fs.write(kept_path, kept_bytes)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot write GPU compare kept '${kept_path}'"))
+    }
+    // Same two passes as the reference baker. The low-sample authoring
+    // setting must not also lower the quality of the reference picture.
+    let jb = engine.JsonOut.with_capacity(512u64 + cams.len() * 128u64)
+    jb.push_raw("{\"op\":\"light-bake-compare\",\"project\":")
+    jb.push_str(stage_dir)
+    jb.push_raw(",\"keptBin\":")
+    jb.push_str(kept_path)
+    jb.push_raw(",\"ask\":")
+    jb.push_raw(session.ask.to_json().encode())
+    jb.push_raw(",\"outPng\":")
+    jb.push_str(png_path)
+    jb.push_raw(",\"smallWidth\":240,\"smallHeight\":136,\"largeWidth\":640,\"largeHeight\":360")
+    jb.push_raw(",\"smallSamples\":64,\"largeSamples\":256,\"bounces\":8")
+    jb.push_raw(",\"cameras\":[")
+    for i in 0u64..cams.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(cams[i].to_json().encode())
+    }
+    jb.push_raw("]}")
+    let rv = cinema_worker_request(mut workers, jb.into_str(), GPU_BAKE_RPC_TIMEOUT_NS)?
+    let .Some(wv) = rv.get_view("worst") else {
+        return .Err(engine.EngineFault.new("gpu_bake_failed", "GPU light-bake-compare omitted worst report"))
+    }
+    let png_bytes = std.sys.Fs.read(png_path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot read GPU compare PNG '${png_path}'"))
+    }
+    let _ = try std.sys.Fs.remove(kept_path)
+    let _ = try std.sys.Fs.remove(png_path)
+    .Ok(.Some(pe_light_baker.WorstCompareResult {
+        worst_json: wv.to_owned()
+        sheet_png: move png_bytes
+    }))
+}

@@ -20,6 +20,8 @@ OUT = ROOT / "targets/pe/src"
 FLUID = ROOT / "plugins/fluid-studio"
 MODELER = ROOT / "plugins/modeler"
 LIBRARY = ROOT / "packages/recipe/src"
+# The files of the stock parts, in the order of their one text.
+STOCK = ("stock.blood", "stock_pipes.blood", "stock_furniture.blood")
 CHAR = re.compile(r"'(\\.|[^\\'])'")
 KEPT = re.compile(r"^(?:priv )?(fn|const) ([A-Za-z_0-9]+)(?=[(<:])", re.M)
 
@@ -69,7 +71,7 @@ def pieces(text):
 
 def library():
     """Every file of the library by its name, with the prefix on what is its own."""
-    texts = {p.name: p.read_text(encoding="utf-8") for p in sorted(LIBRARY.glob("*.blood")) if p.name != "stock.blood" and not p.name.endswith("_tests.blood")}
+    texts = {p.name: p.read_text(encoding="utf-8") for p in sorted(LIBRARY.glob("*.blood")) if not p.name.startswith("stock") and not p.name.endswith("_tests.blood")}
     calls, values = set(), set()
     for text in texts.values():
         for kind, name in KEPT.findall(text):
@@ -106,12 +108,13 @@ def written():
 def stock_source():
     """Build the native sampler and the source pinned into authored models.
 
-    stock.blood lives outside the ordinary sandbox library. A model carries only
-    the methods it uses and can still compile against its own earlier edition.
+    The files of the stock live outside the ordinary sandbox library. A model carries
+    only the methods it uses and can still compile against its own earlier edition.
     """
-    source = (LIBRARY / "stock.blood").read_text(encoding="utf-8").split("namespace recipe\n", 1)[1].strip() + "\n"
+    texts = [(LIBRARY / name).read_text(encoding="utf-8") for name in STOCK]
+    source = "\n".join(text.split("namespace recipe\n", 1)[1].strip() for text in texts) + "\n"
     files = split_shader_files(MODELER / "src", "stock_", "pe_modeler",
-                               [("source", "STOCK_SOURCE", "packages/recipe/src/stock.blood", source)], SCRIPT,
+                               [("source", "STOCK_SOURCE", "packages/recipe/src/stock*.blood", source)], SCRIPT,
                                what="The text of", how="", source="file it names", vis="", marks="##")
 
     def arg(k, param):
@@ -127,7 +130,7 @@ def stock_source():
 
     lines = [
         "/// Makes one part of the library by its name, for a sample of it.",
-        f"/// `{SCRIPT}` writes this file from `packages/recipe/src/stock.blood`. Change that, then run it.",
+        f"/// `{SCRIPT}` writes this file from `packages/recipe/src/stock*.blood`. Change that, then run it.",
         "namespace pe_modeler",
         "",
         "fn stock_sample(name: str, params: Map<str, std.json.Value>) -> recipe.Report {",

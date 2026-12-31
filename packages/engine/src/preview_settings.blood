@@ -1,0 +1,598 @@
+/// Limits, passes and settings of a preview.
+namespace engine
+
+/// Maximum still/clip dimension per axis (16K 2D texture dimension, `preview.rs::MAX_PREVIEW_DIM`).
+pub const MAX_PREVIEW_DIM: u32 = 16384u32
+/// Maximum total clip pixels (`width * height * frames`, `preview.rs::MAX_CLIP_PIXELS`).
+pub const MAX_CLIP_PIXELS: u64 = 300_000_000_000u64
+/// Maximum combined still/contact-sheet pixels (`width * height * views`, `preview.rs::MAX_STILL_PIXELS`).
+pub const MAX_STILL_PIXELS: u64 = 16384u64 * 16384u64
+
+/// Default worker silence, stall, and startup patience durations (`preview.rs::PATIENCE`).
+pub const PREVIEW_PATIENCE_SILENCE_NS: u64 = 60_000_000_000u64
+pub const PREVIEW_PATIENCE_STALL_NS: u64 = 240_000_000_000u64
+pub const PREVIEW_STARTUP_TIMEOUT_NS: u64 = 6_000_000_000u64
+/// The silence of a worker that is started for one picture, or for a clip or a traced one.
+pub const PREVIEW_SUBPROCESS_TIMEOUT_NS: u64 = 120_000_000_000u64
+pub const PREVIEW_LONG_SILENCE_NS: u64 = 300_000_000_000u64
+
+/// Canonical error prefixes matching `crates/engine/src/preview.rs`.
+pub const PREVIEW_FAILED_PREFIX: str = "Preview failed: "
+pub const PREVIEW_GONE_PREFIX: str = "Preview worker stopped ("
+pub const PREVIEW_UNBORN_MSG: str = "Native preview worker failed to start"
+pub const PREVIEW_LATE_MSG: str = "Preview worker startup timeout"
+pub const MISSING_NATIVE_PLAYER_MSG: str = "native preview backend requested, but psychoengine-player was not found; build it with ./scripts/native.sh or set PSYCHOENGINE_PLAYER_BIN"
+pub const BROWSER_PREVIEW_UNAVAILABLE_MSG: str = "Could not launch preview. Check browser verify; or use backend \"native\" after building psychoengine-player with ./scripts/native.sh"
+
+@derive(Copy, Eq, Show)
+pub enum PreviewBackendRequest {
+    Auto
+    Native
+    Browser
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewBackend {
+    Native
+    Browser
+}
+
+pub fn PreviewBackend.as_str(b: PreviewBackend) -> str {
+    match b { .Native => "native", .Browser => "browser" }
+}
+
+pub struct ResolvedPreviewBackend {
+    pub backend: PreviewBackend
+    pub player_bin: Option<str>
+    pub fallback_reason: Option<str>
+}
+
+pub fn parse_preview_backend(raw: str) -> Result<PreviewBackendRequest, EngineFault> {
+    if raw == "auto" { return .Ok(.Auto) }
+    if raw == "native" { return .Ok(.Native) }
+    if raw == "browser" { return .Ok(.Browser) }
+    .Err(EngineFault.new("invalid_request", "unsupported preview backend ${raw}; choose auto, native or browser"))
+}
+
+/// Parses `backend` from request args with `PSYCHOENGINE_PREVIEW_BACKEND` env fallback
+/// (`crates/engine/src/preview.rs::parse_backend` 1:1).
+pub fn parse_preview_backend_from_args(
+    args: std.json.Value,
+    env_override: Option<str>,
+) -> Result<PreviewBackendRequest, EngineFault> {
+    match args.get_view("backend") {
+        .Some(.Null) | .None => {}
+        .Some(.Str { value }) => return parse_preview_backend(value)
+        .Some(_) => return .Err(EngineFault.new("invalid_request", "backend must be auto, native or browser"))
+    }
+    if env_override is .Some(raw) {
+        if raw.len() > 0u64 {
+            return parse_preview_backend(raw)
+        }
+    }
+    .Ok(.Auto)
+}
+
+pub fn resolve_preview_backend(req: PreviewBackendRequest, local_player_bin: Option<str>) -> Result<ResolvedPreviewBackend, EngineFault> {
+    match req {
+        .Auto => match local_player_bin {
+            .Some(bin) => .Ok(ResolvedPreviewBackend { backend: .Native, player_bin: .Some(bin.clone()), fallback_reason: .None })
+            .None => .Ok(ResolvedPreviewBackend { backend: .Browser, player_bin: .None, fallback_reason: .Some("native player binary not found") })
+        }
+        .Native => match local_player_bin {
+            .Some(bin) => .Ok(ResolvedPreviewBackend { backend: .Native, player_bin: .Some(bin.clone()), fallback_reason: .None })
+            .None => .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
+        }
+        .Browser => .Ok(ResolvedPreviewBackend { backend: .Browser, player_bin: .None, fallback_reason: .None })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass Codes, Diagnostic Channels, Routing Matrix & RenderCaptureSettings (`preview.rs` / `frame.rs`)
+// ---------------------------------------------------------------------------
+
+/// Maps a single-frame/clip preview pass name to its canonical name and shader debug code
+/// (`crates/engine/src/preview.rs::pass_code` 1:1).
+pub fn preview_pass_code(name: str) -> Result<(str, u32), EngineFault> {
+    if name == "beauty" { return .Ok(("beauty", 0u32)) }
+    if name == "direct" { return .Ok(("direct", 1u32)) }
+    if name == "indirect" { return .Ok(("indirect", 2u32)) }
+    if name == "specular" { return .Ok(("specular", 3u32)) }
+    if name == "normals" { return .Ok(("normals", 5u32)) }
+    if name == "shadow" || name == "shadows" { return .Ok(("shadows", 6u32)) }
+    if name == "albedo" { return .Ok(("albedo", 7u32)) }
+    if name == "bounce" { return .Ok(("bounce", 8u32)) }
+    if name == "emission" { return .Ok(("emission", 10u32)) }
+    if name == "fog" { return .Ok(("fog", 13u32)) }
+    if name == "material" { return .Ok(("material", 15u32)) }
+    if name == "localRadiance" { return .Ok(("localRadiance", 17u32)) }
+    if name == "airVisibility" { return .Ok(("airVisibility", 18u32)) }
+    if name == "skin" { return .Ok(("skin", 19u32)) }
+    if name == "cloud" { return .Ok(("cloud", 25u32)) }
+    .Err(EngineFault.new(
+        "invalid_request",
+        "unsupported preview pass ${name}. Choose beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance, airVisibility, cloud or skin. Stills also have geomNormals, tangents, bitangents, tangentSign, uv, uvChecker, backfaces, position, roughness, metallic, ao and matcap",
+    ))
+}
+
+priv const DIAGNOSTIC_FRAME_PASSES: [str; 34] = [
+    "color", "ids", "depth", "deviceDepth", "normals", "albedo", "material", "materialIds",
+    "direct", "indirect", "specular", "localRadiance", "shadow", "airVisibility", "cloud",
+    "bounce", "emission", "fog", "velocity", "skin", "geomNormals", "tangents", "bitangents",
+    "tangentSign", "uv", "uvChecker", "backfaces", "position", "roughness", "metallic",
+    "ao", "matcap", "wireframe", "cost",
+]
+
+priv fn is_diagnostic_frame_pass(name: str) -> bool {
+    for i in 0u64..34u64 {
+        if DIAGNOSTIC_FRAME_PASSES[i] == name { return true }
+    }
+    false
+}
+
+priv fn is_mesh_diagnostic_pass(name: str) -> bool {
+    name == "geomNormals" || name == "tangents" || name == "bitangents" || name == "tangentSign"
+        || name == "uv" || name == "uvChecker" || name == "backfaces" || name == "position"
+        || name == "roughness" || name == "metallic" || name == "ao" || name == "matcap"
+}
+
+/// The primary ray supplies surface coordinates and material properties.
+/// The four light outputs come from accumulated radiance. Raster-only
+/// diagnostics such as fragment counts are unavailable in this pipeline.
+priv const TRACED_STILL_PASSES: [str; 21] = [
+    "color", "direct", "indirect", "emission", "normals", "geomNormals", "tangents",
+    "bitangents", "tangentSign", "uv", "uvChecker", "backfaces", "position", "albedo",
+    "roughness", "metallic", "ao", "matcap", "depth", "ids", "materialIds",
+]
+
+priv fn preview_traced_channels(args: std.json.Value) -> Result<Vec<str>, EngineFault> {
+    let own = Vec.new<str>()
+    if args.get_view("pass") is .Some(v) && !(v is .Null) {
+        if args.get_view("passes") is .Some(other) && !(other is .Null) {
+            return .Err(EngineFault.new("invalid_request", "give pass or passes, not both"))
+        }
+        let .Str { value } = v else { return .Err(EngineFault.new("invalid_request", "a pass is a name")) }
+        own.push(value.clone())
+    } else if args.get_view("passes") is .Some(v) && !(v is .Null) {
+        if v is .Str { value } && value == "all" {
+            return .Ok([k.clone() for k in TRACED_STILL_PASSES])
+        }
+        let .List { items } = v else {
+            return .Err(EngineFault.new("invalid_request", "passes is a list of names, or \"all\""))
+        }
+        for i in 0u64..items.len() {
+            let .Str { value } = items[i] else { return .Err(EngineFault.new("invalid_request", "a pass is a name")) }
+            own.push(value.clone())
+        }
+    }
+    let selected = Vec.with_capacity<str>(own.len())
+    let seen = pe_codec.SortedMap.new<bool>()
+    for name in own {
+        let key = if name == "objectIds" { "ids" } else if name == "shadows" { "shadow" } else { name }
+        if seen.contains(key) { return .Err(EngineFault.new("invalid_request", "duplicate pass ${key}")) }
+        let _ = seen.insert(key.clone(), true)
+        if key == "beauty" { continue }
+        let known = for k in TRACED_STILL_PASSES { if key == k { break true } } else { false }
+        if !known {
+            let list = std.bytes.Bytes.with_capacity(240u64)
+            for k in TRACED_STILL_PASSES { list.push_str(", "); list.push_str(k) }
+            let choices = list.into_str() catch { _ => "" }
+            return .Err(EngineFault.new("invalid_request", "the path tracer has no pass ${key}. Choose beauty${choices}"))
+        }
+        selected.push(key.clone())
+    }
+    .Ok(move selected)
+}
+
+/// Validates and expands `pass` / `passes` diagnostic capture channels (`preview/frame.rs::channels` 1:1).
+pub fn preview_diagnostic_channels(args: std.json.Value) -> Result<Vec<str>, EngineFault> {
+    let traced = match args.get_view("pathTrace") {
+        .Some(.Bool { value }) => value
+        .Some(.Object { .. }) => true
+        _ => false
+    }
+    if traced { return preview_traced_channels(args) }
+    if j_opt_str(args, "pass") is .Some(one) {
+        if args.get_view("passes") is .Some(pv) && !(pv is .Null) {
+            return .Err(EngineFault.new("invalid_request", "give pass or passes, not both"))
+        }
+        let out = Vec.new<str>()
+        if is_diagnostic_frame_pass(one) {
+            out.push(one)
+        }
+        return .Ok(move out)
+    }
+    let Some_v = args.get_view("passes")
+    let .Some(v) = Some_v else { return .Ok(Vec.new<str>()) }
+    if v is .Null { return .Ok(Vec.new<str>()) }
+    if v is .Str { value } {
+        if value == "all" {
+            let all = Vec.with_capacity<str>(34u64)
+            for i in 0u64..34u64 { all.push(DIAGNOSTIC_FRAME_PASSES[i].clone()) }
+            return .Ok(move all)
+        }
+        return .Err(EngineFault.new("invalid_request", "passes must be an array or all"))
+    }
+    let std.json.Value.List { items } = v else {
+        return .Err(EngineFault.new("invalid_request", "passes must be an array or all"))
+    }
+    let selected = Vec.with_capacity<str>(items.len())
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..items.len() {
+        let std.json.Value.Str { value } = items[i] else {
+            return .Err(EngineFault.new("invalid_request", "expected a pass name"))
+        }
+        let canonical = if value == "objectIds" {
+            "ids"
+        } else if value == "shadows" {
+            "shadow"
+        } else {
+            value.clone()
+        }
+        if seen.contains(canonical) {
+            return .Err(EngineFault.new("invalid_request", "duplicate pass ${canonical}"))
+        }
+        let _ = seen.insert(canonical.clone(), true)
+        if canonical == "beauty" { continue }
+        if !is_diagnostic_frame_pass(canonical) {
+            return .Err(EngineFault.new("invalid_request", "unsupported pass ${canonical}. Choose beauty, objectIds, shadows or a supported diagnostic pass"))
+        }
+        selected.push(canonical)
+    }
+    .Ok(move selected)
+}
+
+/// Determines whether a `render.capture` request routes to multi-pass/live frame capture
+/// (`crates/engine/src/preview.rs::is_frame_capture` 1:1).
+pub fn is_preview_frame_capture(op: str, args: std.json.Value) -> bool {
+    if op != "render.capture" { return false }
+    let traced = match args.get_view("pathTrace") {
+        .Some(.Null) | .None => false
+        .Some(.Bool { value }) => value
+        .Some(_) => true
+    }
+    if !traced {
+        if j_opt_str(args, "pass") is .Some(p) {
+            if preview_pass_code(p).is_err() && is_mesh_diagnostic_pass(p) {
+                return true
+            }
+        }
+    }
+    let frame_keys: [str; 6] = ["passes", "source", "attachment", "run", "hdrPoints", "previewStops"]
+    for i in 0u64..6u64 {
+        let k = frame_keys[i]
+        if traced && k == "passes" { continue }
+        if args.get_view(k) is .Some(v) && !(v is .Null) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates `frames` vs `duration` clip frame count (`crates/engine/src/preview.rs::clip_frames` 1:1).
+pub fn validate_clip_frames(args: std.json.Value, fps: u32) -> Result<u32, EngineFault> {
+    if args.get_view("duration") is .Some(dv) && !(dv is .Null) {
+        if args.get_view("frames") is .Some(fv) && !(fv is .Null) {
+            return .Err(EngineFault.new("invalid_request", "choose frames or duration"))
+        }
+        let seconds = match dv {
+            .Number { value } => std.num.parse_f64(value.text) catch {
+                _ => return .Err(EngineFault.new("invalid_request", "duration must be a number of seconds in (0, 36000]"))
+            }
+            _ => return .Err(EngineFault.new("invalid_request", "duration must be a number of seconds in (0, 36000]"))
+        }
+        if !std.f64.is_finite(seconds) || seconds <= 0.0 || seconds > 36000.0 {
+            return .Err(EngineFault.new("invalid_request", "duration must be a number of seconds in (0, 36000]"))
+        }
+        let raw_frames = seconds * fps.to_f64() + 0.5
+        let frames = raw_frames.to_u64()
+        if frames < 2u64 || frames > 36000u64 {
+            return .Err(EngineFault.new("invalid_request", "duration must span 2..36000 frames at the chosen fps"))
+        }
+        return .Ok(frames.to_u32())
+    }
+    let frames = j_opt_u64(args, "frames", 1u64)?
+    if frames < 1u64 || frames > 36000u64 {
+        return .Err(EngineFault.new("invalid_request", "frames must be 1..36000"))
+    }
+    .Ok(frames.to_u32())
+}
+
+/// Validated `render.capture` / `render.sweep` settings matching `crates/engine/src/preview.rs::Settings`.
+pub struct RenderCaptureSettings {
+    pub width: u32
+    pub height: u32
+    pub profile: str
+    pub tick: u32
+    pub warmup: u32
+    pub fps: u32
+    pub frames: u32
+    pub audio: bool
+    pub clip_format: str
+    pub pass_name: str
+    pub pass_code: u32
+    pub passes: Vec<str>
+    pub debug_draw: bool
+    pub source: str
+    pub backend_req: PreviewBackendRequest
+    pub views_count: u32
+    pub camera_json: str
+    pub views_json: str
+    pub has_path_trace: bool
+    pub interface_mode: Option<str>
+    pub graphics_memory_mib: Option<u32>
+    pub jitter: bool
+    pub seed: Option<u32>
+    pub path_trace_json: str
+    pub debug_json: str
+}
+
+pub fn RenderCaptureSettings.parse(
+    op: str,
+    args: std.json.Value,
+    env_backend: Option<str>,
+) -> Result<RenderCaptureSettings, EngineFault> {
+    let backend_req = parse_preview_backend_from_args(args, env_backend)?
+    for name in ["width", "height", "tick", "warmup", "fps", "seed", "graphicsMemoryMiB"] {
+        if args.get_view(name) is .Some(n) && !n.is_null() && j_opt_u64(args, name, 0u64)? > 4294967295u64 {
+            return .Err(EngineFault.new("invalid_request", "${name} must fit an unsigned 32-bit integer"))
+        }
+    }
+    let source = match j_opt_str(args, "source") { .Some(s) => s, .None => "replay" }
+    if source != "replay" && source != "live" {
+        return .Err(EngineFault.new("invalid_request", "source must be live or replay"))
+    }
+    if source == "live" && backend_req is .Native {
+        return .Err(EngineFault.new(
+            "invalid_request",
+            "backend \"native\" cannot be used with source \"live\"; live captures read from an existing runtime attachment",
+        ))
+    }
+
+    // Resolution: supports `[w, h]` (`origin/main`) OR explicit `width`/`height` fields.
+    let replay_frame = source == "replay" && is_preview_frame_capture(op, args)
+    let w: u32 = if replay_frame { 960u32 } else { 1280u32 }
+    let h: u32 = if replay_frame { 540u32 } else { 720u32 }
+    if args.get_view("resolution") is .Some(rv) && !(rv is .Null) {
+        let std.json.Value.List { items } = rv else {
+            return .Err(EngineFault.new("invalid_request", "resolution must be [width,height] up to ${MAX_PREVIEW_DIM}x${MAX_PREVIEW_DIM}"))
+        }
+        if items.len() != 2u64 {
+            return .Err(EngineFault.new("invalid_request", "resolution must be [width,height] up to ${MAX_PREVIEW_DIM}x${MAX_PREVIEW_DIM}"))
+        }
+        let w_u64 = match items[0u64] {
+            .Number { value } => std.num.parse_u64(value.text) catch { _ => 0u64 }
+            _ => 0u64
+        }
+        let h_u64 = match items[1u64] {
+            .Number { value } => std.num.parse_u64(value.text) catch { _ => 0u64 }
+            _ => 0u64
+        }
+        w = std.num.min(w_u64, 4294967295u64).to_u32()
+        h = std.num.min(h_u64, 4294967295u64).to_u32()
+    } else if (args.get_view("width") is .Some(_)) || (args.get_view("height") is .Some(_)) {
+        w = (j_opt_u64(args, "width", 320u64)?).to_u32()
+        h = (j_opt_u64(args, "height", 180u64)?).to_u32()
+    }
+    if w < 64u32 || w > MAX_PREVIEW_DIM || h < 64u32 || h > MAX_PREVIEW_DIM {
+        return .Err(EngineFault.new("invalid_request", "resolution must be [width,height] up to ${MAX_PREVIEW_DIM}x${MAX_PREVIEW_DIM}"))
+    }
+
+    let profile = asked_profile(args)?
+    let sweep = op == "render.sweep"
+    let tick = (j_opt_u64(args, "tick", 0u64)?).to_u32()
+    let warmup = (j_opt_u64(args, "warmup", if sweep { 1u64 } else if replay_frame { 8u64 } else { 16u64 })?).to_u32()
+    if replay_frame && warmup == 0u32 {
+        return .Err(EngineFault.new("invalid_request", "warmup must be 1–600 frames"))
+    }
+    let fps = (j_opt_u64(args, "fps", 24u64)?).to_u32()
+    if warmup > 600u32 || fps < 1u32 || fps > 240u32 {
+        return .Err(EngineFault.new("invalid_request", "warmup 0..600, fps 1..240"))
+    }
+    let frames = validate_clip_frames(args, fps)?
+
+    let audio = match args.get_view("audio") {
+        .None => false
+        .Some(.Bool { value }) => value
+        _ => return .Err(EngineFault.new("invalid_request", "audio must be a boolean"))
+    }
+    let has_explicit_format = args.get_view("format") is .Some(_)
+    let clip_format = match args.get_view("format") {
+        .None => "webm"
+        .Some(.Str { value }) => {
+            if value != "mp4" && value != "webm" {
+                return .Err(EngineFault.new("invalid_request", "choose webm or mp4"))
+            }
+            value.clone()
+        }
+        _ => return .Err(EngineFault.new("invalid_request", "format must be webm or mp4"))
+    }
+    if sweep && (frames != 1u32 || audio || has_explicit_format) {
+        return .Err(EngineFault.new("invalid_request", "render.sweep captures still beauty tiles, not clips or audio"))
+    }
+    if audio && frames <= 1u32 {
+        return .Err(EngineFault.new("invalid_request", "audio requires a multi-frame clip (set frames > 1 or duration)"))
+    }
+    if has_explicit_format && frames <= 1u32 {
+        return .Err(EngineFault.new("invalid_request", "video format requires a multi-frame clip (set frames > 1 or duration)"))
+    }
+    if frames > 1u32 && has_explicit_format && clip_format == "mp4" && ((w % 2u32) != 0u32 || (h % 2u32) != 0u32) {
+        return .Err(EngineFault.new("invalid_request", "mp4 clips require even width and height"))
+    }
+    let end_tick = tick.to_u64() + (((frames - 1u32).to_u64() * 60u64 + (fps.to_u64() / 2u64)) / fps.to_u64())
+    if end_tick > MAX_PLAY_TICKS.to_u64() {
+        return .Err(EngineFault.new("invalid_request", "preview tick or clip pixel budget exceeded"))
+    }
+    if args.get_view("recording") is .Some(rec_v) {
+        let rec_ticks = j_opt_u64(rec_v, "ticks", 0u64)?
+        if rec_ticks < end_tick {
+            return .Err(EngineFault.new("invalid_request", "requested clip exceeds recording"))
+        }
+    }
+
+    let has_path_trace = match args.get_view("pathTrace") {
+        .None | .Some(.Null) => false
+        .Some(.Bool { value }) => value
+        .Some(.Object { .. }) => true
+        .Some(_) => return .Err(EngineFault.new("invalid_request", "pathTrace must be a boolean or object"))
+    }
+    if has_path_trace {
+        if args.get_view("pathTrace") is .Some(ptv) && ptv.is_object() {
+            if ptv.get_view("samples") is .Some(sv) && !(sv is .Null) {
+                let s_ok = match sv {
+                    .Number { value } => {
+                        let parsed = std.num.parse_u64(value.text) catch { _ => 0u64 }
+                        parsed >= 1u64 && parsed <= 65536u64
+                    }
+                    _ => false
+                }
+                if !s_ok {
+                    return .Err(EngineFault.new("invalid_request", "pathTrace samples must be between 1 and 65536"))
+                }
+            }
+        }
+    }
+    if has_path_trace && backend_req is .Browser {
+        return .Err(EngineFault.new(
+            "invalid_request",
+            "pathTrace draws with the native player and never in the browser. Leave out backend, or choose native",
+        ))
+    }
+
+    // Validate pass & multi-pass diagnostic channels (`preview/frame.rs` + `preview.rs`)
+    let passes = preview_diagnostic_channels(args)?
+    let has_passes = !passes.is_empty() || (args.get_view("passes") is .Some(pv) && !(pv is .Null))
+    if has_passes && source == "replay" {
+        let clip_keys: [str; 5] = ["frames", "duration", "fps", "audio", "format"]
+        for i in 0u64..5u64 {
+            let ck = clip_keys[i]
+            if args.get_view(ck) is .Some(cv) && !(cv is .Null) && !has_path_trace {
+                return .Err(EngineFault.new(
+                    "invalid_request",
+                    "${ck} cannot be combined with multi-pass diagnostic buffers; use pass (singular) with render.capture for video clips, or omit ${ck} for single-frame diagnostic buffers",
+                ))
+            }
+        }
+    }
+
+    let (pass_name, pass_code) = match j_opt_str(args, "pass") {
+        .Some(pname) => if has_path_trace || is_mesh_diagnostic_pass(pname) {
+            (pname, 0u32)
+        } else {
+            preview_pass_code(pname)?
+        }
+        .None => ("beauty", 0u32)
+    }
+
+    // Validate views vs camera and total pixel budgets
+    let has_views = args.get_view("views") is .Some(_)
+    let has_camera = args.get_view("camera") is .Some(_)
+    let views_count: u32 = 1u32
+    let views_json: str = "[]"
+    let camera_json: str = match j_field_json(args, "camera") { .Some(c) => c, .None => "null" }
+    // Any other word for the eye would go unnoticed, and the picture would show a view nobody asked for.
+    if args.get_view("camera") is .Some(asked) && asked.is_object() {
+        let known = |key: str| -> bool {
+            match asked.get_view(key) {
+                .Some(.List { items }) => items.len() == 3u64
+                _ => false
+            }
+        }
+        if !known("eye") || !known("target") {
+            return .Err(EngineFault.new("invalid_request", "camera needs an eye and a target with three numbers each, like {\"eye\":[0,1.7,4],\"target\":[0,1,0],\"fov\":48}, or the name of a camera in the scene"))
+        }
+    }
+    if has_views {
+        if has_camera {
+            return .Err(EngineFault.new("invalid_request", "choose one camera or 1..8 still views"))
+        }
+        match args.get_view("views") {
+            .Some(.List { items }) => {
+                if items.len() < 1u64 || items.len() > 8u64 || (frames > 1u32 && items.len() != 1u64) {
+                    return .Err(EngineFault.new("invalid_request", "choose one camera or 1..8 still views"))
+                }
+                views_count = items.len().to_u32()
+                views_json = match j_field_json(args, "views") { .Some(vj) => vj, .None => "[]" }
+            }
+            _ => return .Err(EngineFault.new("invalid_request", "views must be an array"))
+        }
+    }
+    if sweep && pass_code != 0u32 {
+        return .Err(EngineFault.new("invalid_request", "render.sweep captures still beauty tiles, not clips or audio"))
+    }
+    if has_path_trace && sweep {
+        return .Err(EngineFault.new("invalid_request", "render.sweep draws no path traces; ask render.capture for one"))
+    }
+    if has_path_trace && has_passes {
+        if frames != 1u32 || views_count != 1u32 { return .Err(EngineFault.new("invalid_request", "traced passes belong to one still. For a clip use film.render with pathTrace and passes, and for several views ask once for each")) }
+        if w > 2048u32 || h > 2048u32 { return .Err(EngineFault.new("invalid_request", "traced passes of a still go up to 2048 pixels a side. film.render writes larger ones as OpenEXR")) }
+    }
+    let still_pixels = w.to_u64() * h.to_u64() * views_count.to_u64()
+    if still_pixels > MAX_STILL_PIXELS {
+        return .Err(EngineFault.new("invalid_request", "contact sheet exceeds ${MAX_PREVIEW_DIM}x${MAX_PREVIEW_DIM} pixels (${MAX_STILL_PIXELS})"))
+    }
+    if frames > 1u32 {
+        let clip_pixels = w.to_u64() * h.to_u64() * frames.to_u64()
+        if clip_pixels > MAX_CLIP_PIXELS {
+            return .Err(EngineFault.new("invalid_request", "clip pixel budget exceeds ${MAX_CLIP_PIXELS}"))
+        }
+    }
+
+    let debug_draw = j_opt_bool(args, "debugDraw", false)
+    if replay_frame && args.get_view("jitter") is .Some(_) {
+        return .Err(EngineFault.new("invalid_request", "jitter is not a replay capture option"))
+    }
+    let jitter = j_opt_bool(args, "jitter", !sweep && !replay_frame)
+    let seed: Option<u32> = match args.get_view("seed") {
+        .Some(v) if !(v is .Null) => .Some((j_opt_u64(args, "seed", 0u64)?).to_u32())
+        _ => .None
+    }
+    let path_trace_json: str = match j_field_json(args, "pathTrace") {
+        .Some(s) => s
+        .None => "null"
+    }
+    let debug_json: str = match j_field_json(args, "debug") {
+        .Some(s) => s
+        .None => "null"
+    }
+    let interface_mode: Option<str> = match args.get_view("interface") {
+        .Some(.Str { value }) => .Some(value.clone())
+        .Some(.Bool { value }) => if value { .Some("composite") } else { .None }
+        _ => .None
+    }
+    if frames != 1u32 && interface_mode is .Some(mode) && mode != "composite" {
+        return .Err(EngineFault.new("invalid_request", "a clip takes interface:composite. Use film.direct for a layer of every frame"))
+    }
+    let graphics_memory_mib: Option<u32> = match args.get_view("graphicsMemoryMiB") {
+        .Some(v) if !(v is .Null) => .Some((j_opt_u64(args, "graphicsMemoryMiB", 0u64)?).to_u32())
+        _ => .None
+    }
+
+    .Ok(RenderCaptureSettings {
+        width: w
+        height: h
+        profile
+        tick
+        warmup
+        fps
+        frames
+        audio
+        clip_format
+        pass_name
+        pass_code
+        passes: move passes
+        debug_draw
+        source
+        backend_req
+        views_count
+        camera_json
+        views_json
+        has_path_trace
+        interface_mode
+        graphics_memory_mib
+        jitter
+        seed
+        path_trace_json
+        debug_json
+    })
+}

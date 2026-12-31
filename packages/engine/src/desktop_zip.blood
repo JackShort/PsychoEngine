@@ -1,0 +1,459 @@
+/// Packs an exported desktop game, and the operations for both.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Deterministic Desktop Distribution ZIP (`desktop/archive.rs` 1:1)
+// ---------------------------------------------------------------------------
+
+priv fn is_os_litter_file(rel: str) -> bool {
+    let base = match rsplit_once_byte(rel, 47u8) { .Some((_, b)) => b, .None => rel.clone() }
+    base == ".DS_Store" || base == "Thumbs.db" || base == "desktop.ini" || base.starts_with("._")
+}
+
+pub struct NativeZipReport {
+    pub path: str
+    pub bytes: u64
+    pub sha256: str
+    pub files: u64
+    pub target: str
+    pub project: str
+    pub version: Option<str>
+    pub signed: Option<bool>
+    pub warnings: Vec<str>
+    pub skipped: Vec<str>
+}
+
+pub fn NativeZipReport.to_json(r: NativeZipReport) -> str {
+    let jb = JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"path\":"); jb.push_str(r.path)
+    jb.push_raw(",\"bytes\":"); jb.push_u64(r.bytes)
+    jb.push_raw(",\"sha256\":"); jb.push_str(r.sha256)
+    jb.push_raw(",\"files\":"); jb.push_u64(r.files)
+    jb.push_raw(",\"target\":"); jb.push_str(r.target)
+    jb.push_raw(",\"project\":"); jb.push_str(r.project)
+    if r.version is .Some(v) {
+        jb.push_raw(",\"version\":"); jb.push_str(v)
+    }
+    if r.signed is .Some(s) {
+        jb.push_raw(",\"signed\":"); jb.push_bool(s)
+    }
+    if !r.warnings.is_empty() {
+        jb.push_raw(",\"warnings\":"); jb.push_str_list(r.warnings.view_of())
+    }
+    if !r.skipped.is_empty() {
+        jb.push_raw(",\"skipped\":"); jb.push_str_list(r.skipped.view_of())
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn walk_desktop_folder(root: str, prefix: str, mut out: pe_codec.SortedMap<Vec<u8>>) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let dir = if prefix.is_empty() { root.clone() } else { "${root}/${prefix}" }
+    let entries = std.sys.Fs.list(dir) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot read '${dir}'"))
+    }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let rel = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        if rel.contains("\\") {
+            return .Err(EngineFault.new("invalid_request", "a zip cannot hold '${rel}', whose name has a backslash"))
+        }
+        if e.kind is .Dir {
+            walk_desktop_folder(root, rel, mut out)?
+        } else if e.kind is .File {
+            let bytes = std.sys.Fs.read("${root}/${rel}") catch {
+                _ => return .Err(EngineFault.new("io_error", "cannot read '${rel}'"))
+            }
+            let _ = out.insert(rel, move bytes)
+        } else {
+            return .Err(EngineFault.new("invalid_request", "'${rel}' is a link. Put the file itself there"))
+        }
+    }
+    .Ok(())
+}
+
+/// Packs an exported desktop folder into a deterministic, verified distribution ZIP prefixed with
+/// `<id>/`, preserving `0o755` executable mode, stripping OS litter, verifying every content file
+/// against `content/manifest.json`, and reading back the finished ZIP (`desktop/archive.rs::write` 1:1).
+pub fn export_native_zip(
+    folder: str,
+    output_zip: Option<str>,
+) -> Result<NativeZipReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let abs_folder = std.sys.Fs.resolve(folder) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot find '${folder}'"))
+    }
+    let st = std.sys.Fs.stat(abs_folder) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot stat '${abs_folder}'"))
+    }
+    if !(st.kind is .Dir) {
+        return .Err(EngineFault.new("invalid_request", "'${abs_folder}' is not a folder"))
+    }
+
+    let raw_files = pe_codec.SortedMap.new<Vec<u8>>()
+    walk_desktop_folder(abs_folder, "", mut raw_files)?
+
+    let skipped = Vec.new<str>()
+    let found = pe_codec.SortedMap.new<Vec<u8>>()
+    for i in 0u64..raw_files.len() {
+        if raw_files.key_at(i) is .Some(k) && raw_files.val_at_view(i) is .Some(v) {
+            let name = k.to_owned()
+            if is_os_litter_file(name) {
+                skipped.push(name)
+            } else {
+                let copy = Vec.with_capacity<u8>(v.len())
+                copy.push_bytes(v.view_of())
+                let _ = found.insert(name, move copy)
+            }
+        }
+    }
+
+    // Locate `content/manifest.json` or `<id>.app/Contents/Resources/content/manifest.json`
+    let manifest_rel: Option<str> = .None
+    for i in 0u64..found.len() {
+        if found.key_at(i) is .Some(k) {
+            let name = k.to_owned()
+            if name == "content/manifest.json" {
+                manifest_rel = .Some(name)
+                break
+            }
+            if name.ends_with(".app/Contents/Resources/content/manifest.json") {
+                let head = name[0u64..(name.len() - ".app/Contents/Resources/content/manifest.json".len())].clone()
+                if !head.contains("/") {
+                    manifest_rel = .Some(name)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(at) = manifest_rel else {
+        return .Err(EngineFault.new("invalid_request", "'${abs_folder}' holds no exported desktop game"))
+    }
+    let content_prefix = at[0u64..(at.len() - "manifest.json".len())].clone()
+    let .Some(mbytes) = found.get_view(at) else {
+        return .Err(EngineFault.new("invalid_manifest", "'${at}' is missing"))
+    }
+    let manifest = parse_json_obj(std.text.from_utf8_lossy(mbytes.view_of()))?
+    if j_opt_str(manifest, "kind") != .Some("local-native") {
+        return .Err(EngineFault.new("invalid_request", "'${abs_folder}' is not an exported desktop game"))
+    }
+    let id = check_id(j_req_str(manifest, "project")?)?
+
+    // Verify every file listed in `content/manifest.json` and forbid unmanifested files under `content/`
+    let listed = pe_codec.SortedMap.new<(u64, str)>()
+    match manifest.get_view("files") {
+        .Some(.Object { keys, values }) => {
+            for i in 0u64..keys.len() {
+                let fname = keys[i]
+                let item = values[i]
+                let is_only = match item.get_view("brotli") {
+                    .Some(bv) => bv.get_view("only") is .Some(ov) && ov.as_u64() == .Some(1u64)
+                    .None => false
+                }
+                let (full_rel, exp_bytes, exp_sha) = if is_only {
+                    let .Some(bv) = item.get_view("brotli") else {
+                        return .Err(EngineFault.new("invalid_manifest", "missing brotli info for '${fname}'"))
+                    }
+                    ("${content_prefix}${fname}.br", j_opt_u64(bv, "bytes", 0u64)?, j_req_str(bv, "sha256")?)
+                } else {
+                    ("${content_prefix}${fname}", j_opt_u64(item, "bytes", 0u64)?, j_req_str(item, "sha256")?)
+                }
+                let .Some(actual_data) = found.get_view(full_rel) else {
+                    return .Err(EngineFault.new("verify_failed", "'${full_rel}' is missing. Export the game again"))
+                }
+                if actual_data.len() != exp_bytes || pe_codec.sha256(actual_data.view_of()) != exp_sha {
+                    return .Err(EngineFault.new("verify_failed", "'${full_rel}' differs from the exported game. Export it again"))
+                }
+                let _ = listed.insert(full_rel, (exp_bytes, exp_sha))
+            }
+        }
+        _ => return .Err(EngineFault.new("invalid_manifest", "the game's manifest lists no files"))
+    }
+    for i in 0u64..found.len() {
+        if found.key_at(i) is .Some(k) {
+            let name = k.to_owned()
+            if name.starts_with(content_prefix) && name != at && !listed.contains(name) {
+                return .Err(EngineFault.new("verify_failed", "'${name}' is not part of the game. Move it out of the folder"))
+            }
+        }
+    }
+
+    // Locate and identify the executable
+    let win_exe = DesktopTarget { os: .Windows, arm64: false }.executable_name(id)
+    let mac_exe: Option<str> = if content_prefix.ends_with("Resources/content/") {
+        let base = content_prefix[0u64..(content_prefix.len() - "Resources/content/".len())].clone()
+        .Some("${base}MacOS/${id}")
+    } else {
+        .None
+    }
+    let prog_name: Option<str> = if found.contains(win_exe) {
+        .Some(win_exe)
+    } else if found.contains(id) {
+        .Some(id.clone())
+    } else if mac_exe is .Some(me) && found.contains(me) {
+        .Some(me)
+    } else {
+        .None
+    }
+    let .Some(program_rel) = prog_name else {
+        return .Err(EngineFault.new("verify_failed", "the program of ${id} is missing. Export the game again"))
+    }
+    let .Some(prog_bytes) = found.get_view(program_rel) else {
+        return .Err(EngineFault.new("verify_failed", "cannot read program '${program_rel}'"))
+    }
+    let .Some((target, is_lib)) = identify_binary(prog_bytes.view_of()) else {
+        return .Err(EngineFault.new("verify_failed", "'${program_rel}' is not a program"))
+    }
+    if is_lib {
+        return .Err(EngineFault.new("verify_failed", "'${program_rel}' is a library, not a program"))
+    }
+    verify_zipped_guest(target,program_rel,found)?
+    if target.os == .Windows {
+        let all_keys = found.keys_cloned()
+        check_windows_export_names(all_keys.view_of())?
+    }
+
+    // Parse release version from `content/world.json` if present
+    let release = match found.get_view("${content_prefix}world.json") {
+        .Some(wb) => {
+            let gobj = read_world_game_header(wb.view_of())?
+            let rel_v: Option<std.json.Value> = match gobj.get_view("release") {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+            parse_and_validate_release(rel_v)?
+        }
+        .None => ReleaseDetails.empty()
+    }
+    let signed_opt: Option<bool> = if target.os == .Windows { .Some(pe_is_signed(prog_bytes.view_of())) } else { .None }
+
+    // Determine destination zip path
+    let dest_zip = match output_zip {
+        .Some(oz) => oz.clone()
+        .None => {
+            let .Some((parent, _)) = rsplit_os_path(abs_folder) else {
+                return .Err(EngineFault.new("invalid_request", "choose a folder below the root of the drive"))
+            }
+            let ver_part = match release.version { .Some(v) => "-${v}", .None => "" }
+            "${parent}/${id}${ver_part}-${target.label()}.zip"
+        }
+    }
+    if !ascii_lower(dest_zip).ends_with(".zip") {
+        return .Err(EngineFault.new("invalid_request", "'${dest_zip}' does not end in .zip"))
+    }
+    let dest_parent = match rsplit_os_path(dest_zip) { .Some((p, _)) => p, .None => "." }
+    std.sys.Fs.make_dir_all(dest_parent) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot create '${dest_parent}'"))
+    }
+    let resolved_parent = (std.sys.Fs.resolve(dest_parent) catch { _ => dest_parent.clone() }).replace("\\", "/")
+    let abs_folder_norm = abs_folder.replace("\\", "/")
+    if resolved_parent == abs_folder_norm || resolved_parent.starts_with("${abs_folder_norm}/") {
+        return .Err(EngineFault.new("invalid_request", "the zip cannot lie in the folder that goes into it"))
+    }
+
+    // Build `<id>/<rel>` archive map + executable mode set
+    let zip_entries = pe_codec.SortedMap.new<Vec<u8>>()
+    let exec_paths = pe_codec.SortedMap.new<bool>()
+    let expected_shas = pe_codec.SortedMap.new<str>()
+    let warnings = Vec.new<str>()
+    let home = discover_engine_home(.None)
+
+    for i in 0u64..found.len() {
+        if found.key_at(i) is .Some(k) && found.val_at_view(i) is .Some(v) {
+            let rel = k.to_owned()
+            let zname = "${id}/${rel}"
+            let copy = Vec.with_capacity<u8>(v.len())
+            copy.push_bytes(v.view_of())
+            let sha = pe_codec.sha256(copy.view_of())
+            if rel == program_rel { let _ = exec_paths.insert(zname.clone(), true) }
+            let low = ascii_lower(rel)
+            if (low == "dxcompiler.dll" || low == "dxil.dll") && !may_distribute_shader_compiler(home, sha) {
+                if warnings.is_empty() { warnings.push(NOT_CLEARED_DXC_WARNING.clone()) }
+            }
+            let _ = expected_shas.insert(zname.clone(), sha)
+            let _ = zip_entries.insert(zname, move copy)
+        }
+    }
+
+    let zip_bytes = write_zip_archive_with_modes(zip_entries, exec_paths)
+
+    // Readback verify every name, Unix permission bit, and SHA-256 before writing!
+    let (readback_files, readback_modes) = read_zip_archive_with_modes(zip_bytes.view_of())?
+    if readback_files.len() != expected_shas.len() {
+        return .Err(EngineFault.new("corrupt_zip", "the new zip holds ${readback_files.len()} files instead of ${expected_shas.len()}"))
+    }
+    for i in 0u64..expected_shas.len() {
+        if expected_shas.key_at(i) is .Some(zk) && expected_shas.val_at_view(i) is .Some(zsha) {
+            let zname = zk.to_owned()
+            let .Some(rb) = readback_files.get_view(zname) else {
+                return .Err(EngineFault.new("corrupt_zip", "the new zip is missing '${zname}'"))
+            }
+            if pe_codec.sha256(rb.view_of()) != zsha.to_owned() {
+                return .Err(EngineFault.new("corrupt_zip", "'${zname}' has other bytes on readback"))
+            }
+            let mode = readback_modes.get_cloned(zname) ?? 0u32
+            let want_exec = exec_paths.contains(zname)
+            let is_exec = (mode & 0o111u32) == 0o111u32
+            if want_exec != is_exec {
+                return .Err(EngineFault.new("corrupt_zip", "'${zname}' has wrong Unix mode on readback"))
+            }
+        }
+    }
+
+    // Atomic stage + rename so an existing zip stays intact on error
+    let tmp_zip = "${dest_zip}.part"
+    std.sys.Fs.write(tmp_zip, zip_bytes) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot write '${tmp_zip}'"))
+    }
+    std.sys.Fs.rename(tmp_zip, dest_zip) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove(tmp_zip)
+            return .Err(EngineFault.new("io_error", "cannot replace '${dest_zip}'"))
+        }
+    }
+
+    .Ok(NativeZipReport {
+        path: dest_zip
+        bytes: zip_bytes.len()
+        sha256: pe_codec.sha256(zip_bytes.view_of())
+        files: expected_shas.len()
+        target: target.label()
+        project: id
+        version: release.version
+        signed: signed_opt
+        warnings: move warnings
+        skipped: move skipped
+    })
+}
+
+/// Ready-to-wire `export.native` operation handler for `service.blood` and `targets/pe/src/cli.blood`.
+pub fn handle_export_native_op(
+    project_root: str,
+    p: Project,
+    args: std.json.Value,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let rel_out = match j_opt_str(args, "path") {
+        .Some(s) => s
+        .None => match j_opt_str(args, "output") {
+            .Some(s) => s
+            .None => "dist/native"
+        }
+    }
+    let clean_out = sanitize_rel_path(rel_out)?
+    if !clean_out.starts_with("dist/") && clean_out != "dist" {
+        return .Err(EngineFault.new("invalid_request", "export.native output path '${clean_out}' must stay inside dist/"))
+    }
+    let target_opt: Option<DesktopTarget> = match j_opt_str(args, "target") {
+        .Some(t) => if t == "native" { .None } else { .Some(DesktopTarget.parse(t)?) }
+        .None => .None
+    }
+    let zip_out: Option<str> = match j_opt_str(args, "zip") {
+        .Some(z) => {
+            let cz = sanitize_rel_path(z)?
+            if !cz.starts_with("dist/") {
+                return .Err(EngineFault.new("invalid_request", "zip output path '${cz}' must stay inside dist/"))
+            }
+            .Some(resolve_project_path(project_root, cz)?)
+        }
+        .None => .None
+    }
+    let dest_dir = resolve_project_path(project_root, clean_out)?
+    let engine_home_opt = j_opt_str(args, "engineHome")
+    let player_override = j_opt_str(args, "playerBin")
+    let icon_rel = j_opt_str(args, "icon")
+    let app_bundle = j_opt_bool(args, "app", false)
+
+    if target_opt is .Some(t) { check_host_can_export_target(t)? }
+    if j_opt_str(args, "build") is .Some(build_id) && !build_id.is_empty() {
+        if !is_valid_build_id(build_id) {
+            return .Err(EngineFault.new("invalid_request", "invalid build id '${build_id}'"))
+        }
+        let web_dir = build_place(project_root, build_id)
+        let _ = verify_web_export_dir(web_dir, .None, true, .None)?
+        let home = discover_engine_home(engine_home_opt)
+        if player_override is .None && linked_desktop_player(home, project_root, p, target_opt)? is .Some((path, _)) { player_override = .Some(path) }
+        let player = find_verified_desktop_player(home.clone(), target_opt, player_override)?
+        if app_bundle && player.target.os != .Macos {
+            return .Err(EngineFault.new("invalid_request", "an application bundle is for macOS. Export ${player.target.label()} without app"))
+        }
+        let rep = export_native_from_web_dir_staged(
+            web_dir,
+            dest_dir,
+            project_root,
+            home,
+            player,
+            icon_rel,
+            app_bundle,
+        )?
+        if zip_out is .Some(zpath) {
+            let zrep = export_native_zip(dest_dir, .Some(zpath.clone()))?
+            rep.zip_report_json = .Some(zrep.to_json())
+        }
+        return .Ok(rep.to_json())
+    }
+
+    let opts = NativeExportOptions {
+        project_dir: project_root.clone()
+        output_dir: dest_dir
+        target: target_opt
+        engine_home: engine_home_opt
+        player_override
+        icon_rel
+        app_bundle
+        zip_output: move zip_out
+    }
+    let rep = export_native_project(p, opts, reader)?
+    .Ok(rep.to_json())
+}
+
+/// Ready-to-wire `export.zip` operation handler for `service.blood` and `targets/pe/src/cli.blood`.
+pub fn handle_export_zip_op(
+    project_root: str,
+    args: std.json.Value,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let rel_in = sanitize_rel_path(j_req_str(args, "path")?)?
+    let in_dir = resolve_project_path(project_root, rel_in)?
+    let out_opt: Option<str> = match j_opt_str(args, "output") {
+        .Some(o) => {
+            let co = sanitize_rel_path(o)?
+            if !co.starts_with("dist/") {
+                return .Err(EngineFault.new("invalid_request", "export.zip output '${co}' must stay inside dist/"))
+            }
+            .Some(resolve_project_path(project_root, co)?)
+        }
+        .None => .None
+    }
+    let rep = export_native_zip(in_dir, out_opt)?
+    .Ok(rep.to_json())
+}
+
+test "Mac player receipts allow all six libraries and reject repeated families" {
+    assert validate_desktop_libraries(["libSDL3.0.dylib", "libcrypto.4.dylib", "libssl.4.dylib",
+        "libbrotlicommon.1.dylib", "libbrotlienc.1.dylib", "libbrotlidec.1.dylib"]) is .Ok(_)
+    assert validate_desktop_libraries(["libssl.4.dylib", "libssl.3.dylib"]) is .Err(_)
+    assert validate_desktop_libraries(["libSDL3.dylib", "libSDL3.dylib"]) is .Err(_)
+    assert validate_desktop_libraries(["libbrotlienc.1.dylib", "libbrotlienc.dylib"]) is .Err(_)
+    assert validate_desktop_libraries(["../libcrypto.4.dylib"]) is .Err(_)
+    assert validate_desktop_libraries(["libSDL3.0.dylib", "libcrypto.4.dylib", "libssl.4.dylib",
+        "libbrotlicommon.1.dylib", "libbrotlienc.1.dylib", "libbrotlidec.1.dylib", "libother.dylib"]) is .Err(_)
+}
+
+test "a Mac player receipt permits the three Brotli libraries and rejects paths and lookalikes" {
+    for name in ["libSDL3.0.dylib", "libssl.3.dylib", "libcrypto.4.dylib",
+                 "libbrotlienc.1.dylib", "libbrotlidec.1.2.0.dylib", "libbrotlicommon.dylib"] {
+        assert desktop_dylib_name(name)
+    }
+    for name in ["../libssl.3.dylib", "libcrypto..dylib", "libbrotlicommon.driver.dylib",
+                 "libbrotlihelper.1.dylib", "libbrotlienc.1.dylib.extra", "/libSDL3.0.dylib"] {
+        assert !desktop_dylib_name(name)
+    }
+}
+
+test "a Mac receipt admits the six player libraries together and disallows a second version" {
+    assert validate_desktop_libraries([
+        "libSDL3.0.dylib", "libssl.3.dylib", "libcrypto.3.dylib",
+        "libbrotlienc.1.dylib", "libbrotlidec.1.dylib", "libbrotlicommon.1.dylib",
+    ]) is .Ok(_)
+    assert validate_desktop_libraries(["libssl.3.dylib", "libssl.4.dylib"]) is .Err(_)
+    assert validate_desktop_libraries(["libSDL3.0.dylib", "../libssl.dylib"]) is .Err(_)
+}

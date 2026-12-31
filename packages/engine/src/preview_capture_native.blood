@@ -1,0 +1,692 @@
+/// Finishes `render.capture` from what the native worker made.
+namespace engine
+
+@inline(never)
+priv fn stage_native_render_capture(
+    mut svc: EngineService,
+    plan: NativeCapturePlan,
+) -> Result<(str, PreviewWorkerPatience), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.make_dir_all(plan.work_base)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating preview work directory '${plan.work_base}'"))
+    }
+    let packages = svc.packages_of(plan.proj)?
+    let stage_ready_path = "${plan.stage_dir}/.stage_ready"
+    if !plan.cacheable_stage || !is_regular_file(stage_ready_path) {
+        let _ = write_project_dir(plan.stage_dir, plan.proj)?
+        if svc.folder is .Some(folder) {
+            stage_project_blobs_if_present(folder.root, plan.stage_dir)
+            stage_exchange_models(folder.root, plan.stage_dir, plan.proj, svc.plugins.model_reader)?
+        }
+    }
+    svc.stage_packages(packages, plan.stage_dir)?
+    if plan.cacheable_stage {
+        let _ = try std.sys.Fs.write(stage_ready_path, std.bytes.of_str("1\n"))
+    }
+
+    let stream_root_opt = preview_stream_root(svc, plan.proj, plan.selected_rev, plan.explicit_build, plan.work_base, plan.stage_dir)?
+    let scenery_root_opt: Option<str> = if stream_root_opt is .None && !plan.settings.has_path_trace {
+        preview_clustered_root(svc, plan.proj, plan.selected_rev, plan.explicit_build, plan.work_base, plan.stage_dir)?
+    } else {
+        .None
+    }
+    let req_json = build_native_capture_req_json(plan, stream_root_opt, scenery_root_opt)
+    let patience = PreviewWorkerPatience.once(if plan.settings.has_path_trace || plan.settings.frames > 1u32 { PREVIEW_LONG_SILENCE_NS } else { PREVIEW_SUBPROCESS_TIMEOUT_NS })
+    .Ok((move req_json, patience))
+}
+
+@inline(never)
+priv fn build_native_capture_meta_json(
+    plan: NativeCapturePlan,
+    sim_digest: str,
+    frame_stamp: std.json.Value,
+) -> str {
+    let settings = plan.settings
+    let meta_val = empty_object()
+    set_member(mut meta_val, "operation", text_value("render.capture"))
+    set_member(mut meta_val, "revision", text_value(plan.selected_rev))
+    set_member(mut meta_val, "build", text_value(plan.build_id))
+    set_member(mut meta_val, "stageKey", text_value(plan.stage_key))
+    set_member(mut meta_val, "backend", text_value("native"))
+    set_member(mut meta_val, "profile", text_value(settings.profile))
+    set_member(mut meta_val, "width", std.json.Value.from_u64(settings.width.to_u64()))
+    set_member(mut meta_val, "height", std.json.Value.from_u64(settings.height.to_u64()))
+    set_member(mut meta_val, "tick", std.json.Value.from_u64(settings.tick.to_u64()))
+    set_member(mut meta_val, "digest", text_value(sim_digest))
+    set_member(mut meta_val, "pass", text_value(settings.pass_name))
+    set_member(mut meta_val, "frameStamp", frame_stamp.clone())
+    if settings.debug_draw {
+        set_member(mut meta_val, "debugDraw", std.json.Value.Bool { value: true })
+    }
+    std.json.encode<std.json.Value>(meta_val)
+}
+
+priv struct PassFileRef {
+    file: str
+    sha256: str
+    digest: str
+    id: str
+}
+
+@inline(never)
+priv fn build_pass_preview_entry(
+    fref: PassFileRef,
+    width: u32,
+    height: u32,
+    frame_stamp: std.json.Value,
+) -> std.json.Value {
+    let pm = empty_object()
+    set_member(mut pm, "width", std.json.Value.from_u64(width.to_u64()))
+    set_member(mut pm, "height", std.json.Value.from_u64(height.to_u64()))
+    set_member(mut pm, "frameStamp", frame_stamp.clone())
+    let p_entry = empty_object()
+    set_member(mut p_entry, "file", text_value(fref.file))
+    set_member(mut p_entry, "sha256", text_value(fref.sha256))
+    set_member(mut p_entry, "digest", text_value(fref.digest))
+    set_member(mut p_entry, "id", text_value(fref.id))
+    set_member(mut p_entry, "metadata", move pm)
+    move p_entry
+}
+
+@inline(never)
+priv fn build_pass_buffer_meta_json(
+    bfile: str,
+    sim_digest: str,
+    sight_mask_opt: Option<str>,
+    fj_val: std.json.Value,
+    width: u32,
+    height: u32,
+    pfmt: str,
+    stride: u64,
+    frame_stamp: std.json.Value,
+) -> str {
+    let bmeta = empty_object()
+    set_member(mut bmeta, "operation", text_value("render.capture"))
+    let label = bfile.replace(".bin", "")
+    set_member(mut bmeta, "label", text_value(label))
+    set_member(mut bmeta, "scope", text_value("context"))
+    set_member(mut bmeta, "conditions", text_value(sim_digest))
+    set_member(mut bmeta, "compression", text_value("zlib"))
+    set_member(mut bmeta, "uncompressedBytes", std.json.Value.from_u64(width.to_u64() * height.to_u64() * stride))
+    if label != "sight" {
+        if sight_mask_opt is .Some(mask) {
+            set_member(mut bmeta, "sight", text_value(mask))
+        }
+    }
+    for key in ["matrix", "inverse", "camera", "exposure", "depthRange"] {
+        if fj_val.get_view(key) is .Some(m) { set_member(mut bmeta, key, m.to_owned()) }
+    }
+    set_member(mut bmeta, "width", std.json.Value.from_u64(width.to_u64()))
+    set_member(mut bmeta, "height", std.json.Value.from_u64(height.to_u64()))
+    set_member(mut bmeta, "pixelFormat", text_value(pfmt))
+    set_member(mut bmeta, "stride", std.json.Value.from_u64(stride))
+    set_member(mut bmeta, "frameStamp", frame_stamp.clone())
+    std.json.encode<std.json.Value>(bmeta)
+}
+
+@inline(never)
+priv fn build_pass_buffer_entry(
+    fref: PassFileRef,
+    width: u32,
+    height: u32,
+    pfmt: str,
+    stride: u64,
+    frame_stamp: std.json.Value,
+) -> std.json.Value {
+    let bm_out = empty_object()
+    set_member(mut bm_out, "width", std.json.Value.from_u64(width.to_u64()))
+    set_member(mut bm_out, "height", std.json.Value.from_u64(height.to_u64()))
+    set_member(mut bm_out, "pixelFormat", text_value(pfmt))
+    set_member(mut bm_out, "stride", std.json.Value.from_u64(stride))
+    set_member(mut bm_out, "frameStamp", frame_stamp.clone())
+    let b_entry = empty_object()
+    set_member(mut b_entry, "file", text_value(fref.file))
+    set_member(mut b_entry, "sha256", text_value(fref.sha256))
+    set_member(mut b_entry, "digest", text_value(fref.digest))
+    set_member(mut b_entry, "id", text_value(fref.id))
+    set_member(mut b_entry, "metadata", move bm_out)
+    move b_entry
+}
+
+@inline(never)
+priv fn build_native_capture_manifest_json(
+    plan: NativeCapturePlan,
+    sim_digest: str,
+    frame_stamp: std.json.Value,
+    captures_obj: std.json.Value,
+    buffers_obj: std.json.Value,
+    move files_obj: std.json.Value,
+) -> str {
+    let settings = plan.settings
+    let manifest_doc = empty_object()
+    set_member(mut manifest_doc, "operation", text_value("render.capture.bundle"))
+    set_member(mut manifest_doc, "id", text_value(plan.cap_id))
+    set_member(mut manifest_doc, "revision", text_value(plan.selected_rev))
+    set_member(mut manifest_doc, "build", text_value(plan.build_id))
+    set_member(mut manifest_doc, "stageKey", text_value(plan.stage_key))
+    set_member(mut manifest_doc, "backend", text_value("native"))
+    set_member(mut manifest_doc, "width", std.json.Value.from_u64(settings.width.to_u64()))
+    set_member(mut manifest_doc, "height", std.json.Value.from_u64(settings.height.to_u64()))
+    set_member(mut manifest_doc, "tick", std.json.Value.from_u64(settings.tick.to_u64()))
+    set_member(mut manifest_doc, "digest", text_value(sim_digest))
+    set_member(mut manifest_doc, "frameStamp", frame_stamp.clone())
+    set_member(mut manifest_doc, "captures", captures_obj.clone())
+    set_member(mut manifest_doc, "buffers", buffers_obj.clone())
+    set_member(mut manifest_doc, "files", move files_obj)
+    std.json.encode<std.json.Value>(manifest_doc)
+}
+
+priv struct NativeCaptureRespArgs {
+    mode_str: str
+    sim_digest: str
+    frame_stamp: std.json.Value
+    manifest_path: str
+    manifest_ev_id: str
+    ev_desc: EvidenceDescriptor
+    previews_list: Vec<str>
+    paths_obj: std.json.Value
+    captures_obj: std.json.Value
+    buffers_obj: std.json.Value
+    path_trace_raw_opt: Option<str>
+    iface_layers_json_opt: Option<str>
+    lenses_raw_opt: Option<str>
+    virtual_tiles_raw_opt: Option<str>
+    geometry_pages_raw_opt: Option<str>
+    streamed_cells_raw_opt: Option<str>
+    notices_raw_opt: Option<str>
+    audio_report_raw_opt: Option<str>
+    audio_ev_opt: Option<EvidenceDescriptor>
+    audio_path_opt: Option<str>
+    video_ev_opt: Option<EvidenceDescriptor>
+    video_path_opt: Option<str>
+    video_dur: f64
+    png_bytes_len: u64
+    png_sha256: str
+    png_blake3: str
+    diags: Vec<str>
+}
+
+@inline(never)
+priv fn build_native_capture_response_json(
+    plan: NativeCapturePlan,
+    move ra: NativeCaptureRespArgs,
+) -> str {
+    let settings = plan.settings
+    let out_jb = JsonOut.with_capacity(1536u64)
+    out_jb.push_raw("{\"id\":")
+    out_jb.push_str(plan.cap_id)
+    out_jb.push_raw(",\"ok\":true,\"backend\":\"native\",\"profile\":")
+    out_jb.push_str(settings.profile)
+    out_jb.push_raw(",\"mode\":")
+    out_jb.push_str(ra.mode_str)
+    out_jb.push_raw(",\"revision\":")
+    out_jb.push_str(plan.selected_rev)
+    out_jb.push_raw(",\"build\":")
+    out_jb.push_str(plan.build_id)
+    out_jb.push_raw(",\"stageKey\":")
+    out_jb.push_str(plan.stage_key)
+    out_jb.push_raw(",\"width\":")
+    out_jb.push_u64(settings.width.to_u64())
+    out_jb.push_raw(",\"height\":")
+    out_jb.push_u64(settings.height.to_u64())
+    out_jb.push_raw(",\"resolution\":[")
+    out_jb.push_u64(settings.width.to_u64())
+    out_jb.push_byte(44u8)
+    out_jb.push_u64(settings.height.to_u64())
+    out_jb.push_raw("],\"tick\":")
+    out_jb.push_u64(settings.tick.to_u64())
+    out_jb.push_raw(",\"digest\":")
+    out_jb.push_str(ra.sim_digest)
+    out_jb.push_raw(",\"frames\":")
+    out_jb.push_u64(settings.frames.to_u64())
+    out_jb.push_raw(",\"fps\":")
+    out_jb.push_u64(settings.fps.to_u64())
+    out_jb.push_raw(",\"pass\":")
+    out_jb.push_str(settings.pass_name)
+    out_jb.push_raw(",\"passes\":")
+    out_jb.push_str_list(settings.passes.view_of())
+    if settings.debug_draw {
+        out_jb.push_raw(",\"debugDraw\":true")
+    }
+    out_jb.push_raw(",\"frameStamp\":")
+    out_jb.push_raw(std.json.encode<std.json.Value>(ra.frame_stamp))
+    out_jb.push_raw(",\"manifest\":")
+    out_jb.push_str(ra.manifest_path)
+    out_jb.push_raw(",\"manifestId\":")
+    out_jb.push_str(ra.manifest_ev_id)
+    out_jb.push_raw(",\"image\":")
+    out_jb.push_raw(ra.ev_desc.to_json())
+    out_jb.push_raw(",\"thumbnails\":[")
+    out_jb.push_str(ra.ev_desc.id)
+    out_jb.push_raw("],\"previews\":")
+    out_jb.push_str_list(ra.previews_list.view_of())
+    out_jb.push_raw(",\"paths\":")
+    out_jb.push_raw(std.json.encode<std.json.Value>(ra.paths_obj))
+    out_jb.push_raw(",\"captures\":")
+    out_jb.push_raw(std.json.encode<std.json.Value>(ra.captures_obj))
+    out_jb.push_raw(",\"buffers\":")
+    out_jb.push_raw(std.json.encode<std.json.Value>(ra.buffers_obj))
+    if ra.path_trace_raw_opt is .Some(pt_raw) {
+        out_jb.push_raw(",\"pathTrace\":")
+        out_jb.push_raw(pt_raw)
+    }
+    if ra.iface_layers_json_opt is .Some(il_raw) {
+        out_jb.push_raw(",\"interfaceLayers\":")
+        out_jb.push_raw(il_raw)
+    }
+    if ra.lenses_raw_opt is .Some(l_raw) {
+        out_jb.push_raw(",\"lenses\":")
+        out_jb.push_raw(l_raw)
+        out_jb.push_raw(",\"camera\":")
+        out_jb.push_raw(l_raw)
+    }
+    if ra.virtual_tiles_raw_opt is .Some(vt_raw) {
+        out_jb.push_raw(",\"virtualTiles\":")
+        out_jb.push_raw(vt_raw)
+    }
+    if ra.geometry_pages_raw_opt is .Some(gp_raw) {
+        out_jb.push_raw(",\"geometryPages\":")
+        out_jb.push_raw(gp_raw)
+    }
+    if ra.streamed_cells_raw_opt is .Some(sc_raw) {
+        out_jb.push_raw(",\"streamedCells\":")
+        out_jb.push_raw(sc_raw)
+    }
+    if ra.notices_raw_opt is .Some(nt_raw) {
+        out_jb.push_raw(",\"notices\":")
+        out_jb.push_raw(nt_raw)
+    }
+    if ra.audio_report_raw_opt is .Some(ar_raw) {
+        out_jb.push_raw(",\"audioReport\":")
+        out_jb.push_raw(ar_raw)
+    }
+    push_kept_file(mut out_jb, "audio", ra.audio_ev_opt, ra.audio_path_opt)
+    if ra.video_ev_opt is .Some(_) {
+        push_kept_file(mut out_jb, "video", ra.video_ev_opt, ra.video_path_opt)
+        out_jb.push_raw(",\"format\":")
+        out_jb.push_str(settings.clip_format)
+        out_jb.push_raw(",\"duration\":")
+        out_jb.push_raw(pe_codec.fmt_f64_shortest(ra.video_dur))
+        out_jb.push_raw(",\"hasAudio\":")
+        out_jb.push_bool(settings.audio)
+    }
+    out_jb.push_raw(",\"pngBytes\":")
+    out_jb.push_u64(ra.png_bytes_len)
+    out_jb.push_raw(",\"pngSha256\":")
+    out_jb.push_str(ra.png_sha256)
+    out_jb.push_raw(",\"pngBlake3\":")
+    out_jb.push_str(ra.png_blake3)
+    out_jb.push_raw(",\"diagnostics\":")
+    out_jb.push_str_list(ra.diags.view_of())
+    out_jb.push_byte(125u8)
+    out_jb.into_str()
+}
+
+@inline(never)
+priv fn finish_native_render_capture(
+    mut svc: EngineService,
+    plan: NativeCapturePlan,
+    move worker_resp_opt: Option<std.json.Value>,
+    move diags: Vec<str>,
+    patience: PreviewWorkerPatience,
+    ffmpeg_env: Option<str>,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let settings = plan.settings
+    let selected_rev = plan.selected_rev
+    let build_id = plan.build_id
+    let stage_key = plan.stage_key
+    let cap_id = plan.cap_id
+    let work_base = plan.work_base
+    let passes_dir = plan.passes_dir
+    let out_png = plan.out_png
+
+    let png_bytes = Vec.new<u8>()
+    let sim_digest = plan.proj_fp.clone()
+    let mode_str = "preview-worker"
+    let frame_json_path_opt: Option<str> = .None
+    let path_trace_raw_opt: Option<str> = .None
+    let iface_layer_path_opt: Option<str> = .None
+    let audio_report_raw_opt: Option<str> = .None
+    let virtual_tiles_raw_opt: Option<str> = .None
+    let geometry_pages_raw_opt: Option<str> = .None
+    let streamed_cells_raw_opt: Option<str> = .None
+    let notices_raw_opt: Option<str> = .None
+    let lenses_raw_opt: Option<str> = .None
+    let actual_frames_dir = plan.frames_dir.clone()
+    let actual_audio_path = plan.audio_out.clone()
+
+    match worker_resp_opt {
+        .Some(wr) => {
+            let img_path = j_opt_str(wr, "image") ?? out_png.clone()
+            let read_png = std.sys.Fs.read(img_path) catch {
+                std.sys.IoError { .. } => {
+                    return .Err(EngineFault.new("preview_failed", "preview worker exited 0 but did not write '${img_path}'"))
+                }
+            }
+            let .Some((pw, ph)) = read_png_dimensions(read_png.view_of()) else {
+                return .Err(EngineFault.new("preview_failed", "preview worker wrote an invalid PNG at '${img_path}'"))
+            }
+            let dims_ok = if settings.views_count > 1u32 {
+                let cols: u32 = 1u32
+                while cols * cols < settings.views_count { cols += 1u32 }
+                let rows: u32 = (settings.views_count + cols - 1u32) / cols
+                (pw == settings.width && ph == settings.height)
+                    || (pw == settings.width * cols && ph == settings.height * rows)
+            } else {
+                pw == settings.width && ph == settings.height
+            }
+            if !dims_ok {
+                return .Err(EngineFault.new(
+                    "preview_failed",
+                    "the preview has another size than was asked for (${pw}x${ph} vs ${settings.width}x${settings.height})",
+                ))
+            }
+            png_bytes = move read_png
+            if j_opt_str(wr, "digest") is .Some(dg) && dg.len() > 0u64 {
+                sim_digest = dg
+            }
+            frame_json_path_opt = j_opt_str(wr, "frameJson")
+            path_trace_raw_opt = j_field_json(wr, "pathTrace")
+            iface_layer_path_opt = j_opt_str(wr, "interfaceLayer")
+            audio_report_raw_opt = j_field_json(wr, "audioReport")
+            if wr.get_view("virtualTiles") is .Some(.List { items }) && items.len() > 0u64 {
+                virtual_tiles_raw_opt = j_field_json(wr, "virtualTiles")
+            }
+            if wr.get_view("geometryPages") is .Some(.List { items }) && items.len() > 0u64 {
+                geometry_pages_raw_opt = j_field_json(wr, "geometryPages")
+            }
+            streamed_cells_raw_opt = j_field_json(wr, "streamedCells")
+            if wr.get_view("notices") is .Some(.List { items }) && items.len() > 0u64 {
+                notices_raw_opt = j_field_json(wr, "notices")
+            }
+            lenses_raw_opt = j_field_json(wr, "lenses")
+            if j_opt_str(wr, "framesDir") is .Some(fd) {
+                actual_frames_dir = fd
+            }
+            if j_opt_str(wr, "audio") is .Some(ap) && !ap.is_empty() {
+                actual_audio_path = ap
+            }
+        }
+        .None => {
+            let needs_authoring = settings.has_path_trace
+                || !settings.passes.is_empty()
+                || settings.frames > 1u32
+                || settings.debug_draw
+                || (settings.interface_mode is .Some(_))
+            if needs_authoring {
+                return .Err(EngineFault.new(
+                    "missing_player",
+                    "this capture requires the authoring preview worker; build it with ./scripts/native.sh",
+                ))
+            }
+            let (fb_png, fb_diags) = capture_project_screenshot(
+                plan.player_bin,
+                plan.stage_dir,
+                out_png,
+                settings.width,
+                settings.height,
+                settings.profile,
+                settings.graphics_memory_mib,
+                patience,
+            )?
+            png_bytes = move fb_png
+            for i in 0u64..fb_diags.len() { diags.push(fb_diags[i].clone()) }
+            mode_str = "project-screenshot"
+        }
+    }
+
+    let png_sha256 = pe_codec.sha256(png_bytes.view_of())
+    let frame_stamp = build_frame_stamp_val(settings.tick, sim_digest, settings.width, settings.height)
+
+    let meta_json = build_native_capture_meta_json(plan, sim_digest, frame_stamp)
+    let (ev_desc, beauty_preview_path) = keep_evidence(
+        mut svc,
+        selected_rev,
+        "image/png",
+        png_bytes.view_of(),
+        meta_json,
+        .Some("png"),
+    )?
+    let png_blake3 = ev_desc.digest.clone()
+
+    let captures_obj = empty_object()
+    let buffers_obj = empty_object()
+    let paths_obj = empty_object()
+    let files_obj = empty_object()
+    let previews_list = Vec.new<str>()
+    set_member(mut captures_obj, "beauty", text_value(ev_desc.id))
+    if beauty_preview_path is .Some(path) {
+        set_member(mut paths_obj, "beauty", text_value(path))
+        previews_list.push(path)
+    }
+
+    let has_exported_passes = false
+    if frame_json_path_opt is .Some(fj_path) {
+        let fj_raw = std.sys.Fs.read_text(fj_path) catch { _ => "" }
+        if !fj_raw.is_empty() {
+            if parse_json_obj(fj_raw) is .Ok(fj_val) {
+                if fj_val.get_view("files") is .Some(.Object { keys, values }) {
+                    has_exported_passes = true
+                    let buf_id_cache = pe_codec.SortedMap.new<str>()
+                    let buf_dig_cache = pe_codec.SortedMap.new<str>()
+                    let buf_sha_cache = pe_codec.SortedMap.new<str>()
+
+                    let first_mask = for k in 0u64..keys.len() {
+                        if diag_buffer_of(keys[k]) == "sight" { break k }
+                    } else { 0u64 }
+                    for order in 0u64..keys.len() {
+                        let ki = if order == 0u64 { first_mask } else if order <= first_mask { order - 1u64 } else { order }
+                        let raw_view = keys[ki].clone()
+                        let view = public_pass_name(raw_view)
+                        let entry = values[ki]
+                        let row_out = empty_object()
+
+                        if entry.get_view("preview") is .Some(pv) && pv.is_object() {
+                            let pfile = j_opt_str(pv, "file") ?? "${raw_view}.png"
+                            let p_ev_id = ev_desc.id.clone()
+                            let p_ev_dig = ev_desc.digest.clone()
+                            let p_sha = png_sha256.clone()
+                            if view != "beauty" {
+                                if (try std.sys.Fs.read("${passes_dir}/${pfile}")) is .Ok(pb) {
+                                    p_sha = pe_codec.sha256(pb.view_of())
+                                    let pmeta = empty_object()
+                                    set_member(mut pmeta, "operation", text_value("render.capture"))
+                                    set_member(mut pmeta, "pass", text_value(view))
+                                    set_member(mut pmeta, "width", std.json.Value.from_u64(settings.width.to_u64()))
+                                    set_member(mut pmeta, "height", std.json.Value.from_u64(settings.height.to_u64()))
+                                    set_member(mut pmeta, "frameStamp", frame_stamp.clone())
+                                    let (pev, ppath) = keep_evidence(
+                                        mut svc,
+                                        selected_rev,
+                                        "image/png",
+                                        pb.view_of(),
+                                        std.json.encode<std.json.Value>(pmeta),
+                                        .Some("png"),
+                                    )?
+                                    p_ev_id = pev.id
+                                    p_ev_dig = pev.digest
+                                    set_member(mut captures_obj, view, text_value(p_ev_id))
+                                    if ppath is .Some(path) {
+                                        set_member(mut paths_obj, view, text_value(path))
+                                        previews_list.push(path)
+                                    }
+                                }
+                            }
+                            let p_entry = build_pass_preview_entry(
+                                PassFileRef { file: if view == "beauty" { "beauty.png" } else { "${view}.png" }, sha256: p_sha, digest: p_ev_dig, id: p_ev_id },
+                                settings.width, settings.height, frame_stamp,
+                            )
+                            set_member(mut row_out, "preview", move p_entry)
+                        }
+
+                        if entry.get_view("buffers") is .Some(bv) && bv.is_object() {
+                            let bfile = j_opt_str(bv, "file") ?? "${raw_view}.bin"
+                            let bmeta_in = empty_object()
+                            if bv.get_view("metadata") is .Some(m) {
+                                bmeta_in = m.to_owned()
+                            }
+                            let pfmt = j_opt_str(bmeta_in, "pixelFormat") ?? "4xf32"
+                            let stride = match j_opt_u64(bmeta_in, "stride", 16u64) { .Ok(v) => v, .Err(_) => 16u64 }
+                            let b_ev_id = ""
+                            let b_ev_dig = ""
+                            let b_sha = ""
+                            if buf_id_cache.get_view(bfile) is .Some(cid) {
+                                b_ev_id = cid.to_owned()
+                                b_ev_dig = match buf_dig_cache.get_view(bfile) { .Some(d) => d.to_owned(), .None => "" }
+                                b_sha = match buf_sha_cache.get_view(bfile) { .Some(s) => s.to_owned(), .None => "" }
+                            } else if (try std.sys.Fs.read("${passes_dir}/${bfile}")) is .Ok(bb) {
+                                b_sha = pe_codec.sha256(bb.view_of())
+                                let sight_mask_opt: Option<str> = match buf_id_cache.get_view("sight.bin") { .Some(m) => .Some(m.to_owned()), .None => .None }
+                                let bmeta_json = build_pass_buffer_meta_json(
+                                    bfile, sim_digest, sight_mask_opt, fj_val, settings.width, settings.height, pfmt, stride, frame_stamp,
+                                )
+                                let (bev, _) = keep_evidence(
+                                    mut svc,
+                                    selected_rev,
+                                    DIAG_BUFFER_MIME,
+                                    bb.view_of(),
+                                    bmeta_json,
+                                    .None,
+                                )?
+                                b_ev_id = bev.id
+                                b_ev_dig = bev.digest
+                                let _ = buf_id_cache.insert(bfile.clone(), b_ev_id.clone())
+                                let _ = buf_dig_cache.insert(bfile.clone(), b_ev_dig.clone())
+                                let _ = buf_sha_cache.insert(bfile.clone(), b_sha.clone())
+                            }
+                            if !b_ev_id.is_empty() {
+                                if bfile == "sight.bin" { set_member(mut buffers_obj, "sight", text_value(b_ev_id)) }
+                                set_member(mut buffers_obj, view, text_value(b_ev_id))
+                                let b_entry = build_pass_buffer_entry(
+                                    PassFileRef { file: bfile.clone(), sha256: b_sha, digest: b_ev_dig, id: b_ev_id },
+                                    settings.width, settings.height, pfmt, stride, frame_stamp,
+                                )
+                                if bfile == "sight.bin" && files_obj.get_view("sight") is .None {
+                                    let mask = empty_object()
+                                    set_member(mut mask, "buffers", b_entry.clone())
+                                    set_member(mut files_obj, "sight", move mask)
+                                }
+                                set_member(mut row_out, "buffers", move b_entry)
+                            }
+                        }
+
+                        set_member(mut files_obj, view, move row_out)
+                    }
+                }
+            }
+        }
+    }
+    if !has_exported_passes {
+        let p_entry = build_pass_preview_entry(
+            PassFileRef { file: "beauty.png", sha256: png_sha256.clone(), digest: ev_desc.digest.clone(), id: ev_desc.id.clone() },
+            settings.width, settings.height, frame_stamp,
+        )
+        let row_out = empty_object()
+        set_member(mut row_out, "preview", move p_entry)
+        set_member(mut files_obj, "beauty", move row_out)
+    }
+
+    let iface_layers_json_opt: Option<str> = .None
+    if settings.interface_mode == .Some("layer") {
+        if iface_layer_path_opt is .Some(il_path) {
+            if (try std.sys.Fs.read(il_path)) is .Ok(il_bytes) {
+                let il_meta = "{\"operation\":\"render.capture\",\"interface\":\"layer\",\"tick\":${settings.tick},\"over\":\"${ev_desc.id}\"}"
+                let (il_ev, il_preview) = keep_evidence(
+                    mut svc,
+                    selected_rev,
+                    "image/png",
+                    il_bytes.view_of(),
+                    il_meta,
+                    .Some("png"),
+                )?
+                let il_jb = JsonOut.with_capacity(256u64)
+                il_jb.push_raw("[{\"image\":")
+                il_jb.push_str(il_ev.id)
+                if il_preview is .Some(path) {
+                    il_jb.push_raw(",\"path\":")
+                    il_jb.push_str(path)
+                }
+                il_jb.push_raw("}]")
+                iface_layers_json_opt = .Some(il_jb.into_str())
+            }
+        }
+    }
+
+    let audio_ev_opt: Option<EvidenceDescriptor> = .None
+    let audio_path_opt: Option<str> = .None
+    let video_ev_opt: Option<EvidenceDescriptor> = .None
+    let video_path_opt: Option<str> = .None
+    let video_dur: f64 = 0.0
+    if settings.frames > 1u32 {
+        if settings.audio {
+            let wav_bytes = std.sys.Fs.read(actual_audio_path) catch {
+                std.sys.IoError { .. } => return .Err(EngineFault.new("preview_failed", "preview worker did not produce mix.wav"))
+            }
+            validate_wav_48k_stereo(wav_bytes.view_of(), plan.audio_samples)?
+            let rep_raw = audio_report_raw_opt ?? "null"
+            let audio_meta = "{\"operation\":\"render.capture\",\"build\":${json_str_literal(build_id)},\"revision\":${json_str_literal(selected_rev)},\"tick\":${settings.tick},\"frames\":${settings.frames},\"fps\":${settings.fps},\"rate\":48000,\"channels\":2,\"samples\":${plan.audio_samples},\"report\":${rep_raw}}"
+            let (aev, apath) = keep_evidence(
+                mut svc,
+                selected_rev,
+                "audio/wav",
+                wav_bytes.view_of(),
+                audio_meta,
+                .Some("wav"),
+            )?
+            audio_ev_opt = .Some(move aev)
+            audio_path_opt = apath
+        }
+        let clip_dest = "${work_base}/clip.${settings.clip_format}"
+        let (_, _, _, dur_s) = preview_encode_clip_video(
+            ffmpeg_env,
+            actual_frames_dir,
+            settings.clip_format,
+            settings.width,
+            settings.height,
+            settings.frames,
+            settings.fps,
+            if settings.audio { .Some(actual_audio_path.clone()) } else { .None },
+            clip_dest,
+        )?
+        let vid_bytes = std.sys.Fs.read(clip_dest) catch {
+            std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "missing encoded video '${clip_dest}'"))
+        }
+        let vid_mime = if settings.clip_format == "webm" { "video/webm" } else { "video/mp4" }
+        let vid_meta = "{\"operation\":\"render.capture\",\"format\":\"${settings.clip_format}\",\"frames\":${settings.frames},\"fps\":${settings.fps},\"width\":${settings.width},\"height\":${settings.height},\"hasAudio\":${if settings.audio { "true" } else { "false" }}}"
+        let (vev, vpath) = keep_evidence(
+            mut svc,
+            selected_rev,
+            vid_mime,
+            vid_bytes.view_of(),
+            vid_meta,
+            .Some(settings.clip_format.clone()),
+        )?
+        video_ev_opt = .Some(move vev)
+        video_path_opt = vpath
+        video_dur = dur_s
+    }
+
+    let manifest_json = build_native_capture_manifest_json(
+        plan, sim_digest,
+        frame_stamp, captures_obj, buffers_obj, move files_obj,
+    )
+    let (manifest_ev, manifest_path) = keep_manifest(mut svc, selected_rev, manifest_json)?
+
+    let png_bytes_len = png_bytes.len()
+    let out_json = build_native_capture_response_json(plan, NativeCaptureRespArgs {
+        mode_str: move mode_str, sim_digest: move sim_digest,
+        frame_stamp: move frame_stamp, manifest_path: move manifest_path, manifest_ev_id: manifest_ev.id,
+        ev_desc: move ev_desc, previews_list: move previews_list, paths_obj: move paths_obj,
+        captures_obj: move captures_obj, buffers_obj: move buffers_obj,
+        path_trace_raw_opt: move path_trace_raw_opt, iface_layers_json_opt: move iface_layers_json_opt,
+        lenses_raw_opt: move lenses_raw_opt, virtual_tiles_raw_opt: move virtual_tiles_raw_opt,
+        geometry_pages_raw_opt: move geometry_pages_raw_opt, streamed_cells_raw_opt: move streamed_cells_raw_opt,
+        notices_raw_opt: move notices_raw_opt, audio_report_raw_opt: move audio_report_raw_opt,
+        audio_ev_opt: move audio_ev_opt, audio_path_opt: move audio_path_opt,
+        video_ev_opt: move video_ev_opt, video_path_opt: move video_path_opt, video_dur,
+        png_bytes_len, png_sha256: move png_sha256, png_blake3: move png_blake3, diags: move diags,
+    })
+    if plan.req_key_opt is .Some(key) {
+        out_json = svc.store.commit_receipt(svc.actor, "render.capture", key, plan.rhash, out_json)?
+    }
+    .Ok(out_json)
+}

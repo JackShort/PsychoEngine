@@ -1,0 +1,81 @@
+/// The program that lays the interface over a picture.
+namespace pe_player_desktop
+
+priv const UI_BLIT_WGSL: str = "@group(0) @binding(0) var ui_layer: texture_2d<f32>;\n@group(0) @binding(1) var ui_samp: sampler;\nstruct Corner { @builtin(position) at: vec4f, @location(0) uv: vec2f }\n@vertex fn corner(@builtin(vertex_index) i: u32) -> Corner {\n    let x = f32((i << 1u) & 2u);\n    let y = f32(i & 2u);\n    return Corner(vec4f(x * 2. - 1., 1. - y * 2., 0., 1.), vec2f(x, y));\n}\n@fragment fn over(c: Corner) -> @location(0) vec4f {\n    return textureSampleLevel(ui_layer, ui_samp, c.uv, 0.);\n}\n"
+
+priv const UI_BLIT_BLEND: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
+    color: pe_gpu_abi.BlendPart {
+        // The transparent UI layer already contains premultiplied RGB.
+        src: pe_gpu_abi.FACTOR_ONE
+        dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA
+        op: pe_gpu_abi.BLEND_ADD
+    }
+    alpha: pe_gpu_abi.BlendPart {
+        src: pe_gpu_abi.FACTOR_ONE
+        dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA
+        op: pe_gpu_abi.BLEND_ADD
+    }
+}
+
+/// Puts the layer of the interface over the picture. It depends on the kind of image it draws into, not
+/// on the size of the window.
+priv struct UiBlitProgram {
+    target_format: u32
+    white: f32
+    shader: pe_gpu_abi.ShaderModule
+    sampler: pe_gpu_abi.Sampler
+    pipeline: pe_gpu_abi.RenderPipeline
+}
+
+fn UiBlitProgram.new(mut d: pe_gpu_abi.GpuDevice, target_format: u32, white: f32) -> UiBlitProgram fails { pe_gpu_abi.AbiError } {
+    let source = if white>0.0f32 {
+        // The authored UI is sRGB. Convert it at the same white level as
+        // the scene when the native surface takes a linear scRGB picture.
+        std.text.replace(UI_BLIT_WGSL,"return textureSampleLevel(ui_layer, ui_samp, c.uv, 0.);",
+            "let v=textureSampleLevel(ui_layer,ui_samp,c.uv,0.); let c0=v.rgb/max(v.a,1.e-6); let rgb=select(c0/12.92,pow((c0+.055)/1.055,vec3f(2.4)),c0>vec3f(.04045)); return vec4f(rgb*v.a*f32(${white}),v.a);")
+    } else { UI_BLIT_WGSL.clone() }
+    let sh = d.create_shader_module("ui_over_scene",source)?
+    let pipeline = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "ui_over_scene", vertex: sh, vertex_entry: "corner", fragment: .Some(sh), fragment_entry: "over"
+        targets: [pe_gpu_abi.Target { format: target_format, blend: .Some(UI_BLIT_BLEND) }]
+    })?
+    let sampler = d.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR })?
+    UiBlitProgram { target_format, white, shader: sh, sampler, pipeline }
+}
+
+fn UiBlitProgram.retire(b: UiBlitProgram, mut d: pe_gpu_abi.GpuDevice) {
+    let _ = d.retire_resource(b.pipeline.lease)
+    let _ = d.retire_resource(b.sampler.lease)
+    let _ = d.retire_resource(b.shader.lease)
+}
+
+/// The layer itself, as large as the picture that is shown.
+priv struct UiBlitPass {
+    size: [u32; 2]
+    pipeline: pe_gpu_abi.RenderPipeline
+    layer: pe_gpu_abi.Image
+    target_view: pe_gpu_abi.ImageView
+    group: pe_gpu_abi.BindGroup
+}
+
+fn UiBlitPass.new(mut d: pe_gpu_abi.GpuDevice, size: [u32; 2], program: UiBlitProgram) -> UiBlitPass fails { pe_gpu_abi.AbiError } {
+    let w = std.num.max<u32>(size[0u64], 1u32)
+    let h = std.num.max<u32>(size[1u64], 1u32)
+    let layer = d.create_image("ui_layer", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_BGRA8UNORM
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+    })?
+    let target_view = d.create_image_view(layer, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: target_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: program.sampler.id, offset: 0u32, size: 0u32 },
+    ]
+    let group = d.create_bind_group(program.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries)?
+    UiBlitPass { size: [w, h], pipeline: program.pipeline, layer, target_view, group }
+}
+
+fn UiBlitPass.retire(b: UiBlitPass, mut d: pe_gpu_abi.GpuDevice) {
+    let _ = d.retire_resource(b.group.lease)
+    let _ = d.retire_resource(b.target_view.lease)
+    let _ = d.retire_resource(b.layer.lease)
+}

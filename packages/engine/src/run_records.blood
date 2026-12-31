@@ -1,0 +1,664 @@
+/// Keeps runs and snapshots in the store, and opens them again.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Cross-Process SQLite `runs` Table Persistence & Hydration (`runner.rs` 1:1)
+// ---------------------------------------------------------------------------
+
+priv fn svc_run_id_num(id: str) -> u64 {
+    if id.starts_with("run_") {
+        return parse_u64_or(id[4u64..id.len()], 0u64)
+    }
+    if id.starts_with("snap_") {
+        return parse_u64_or(id[5u64..id.len()], 0u64)
+    }
+    0u64
+}
+
+fn EngineService.sync_runner_next_id(mut svc: EngineService) {
+    for i in 0u64..svc.store.runs.len() {
+        if svc.store.runs.key_at(i) is .Some(k) {
+            let n = svc_run_id_num(k)
+            if n >= svc.runner.next_id {
+                svc.runner.next_id = n + 1u64
+            }
+        }
+    }
+}
+
+priv fn svc_encode_run_inputs(mut jb: JsonOut, tape: world.Tape) {
+    jb.push_byte(91u8)
+    for i in 0u64..tape.commands.len() {
+        let c = tape.commands[i]
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"id\":"); jb.push_str(c.id)
+        jb.push_raw(",\"tick\":"); jb.push_u64(c.tick.to_u64())
+        jb.push_raw(",\"seat\":"); jb.push_raw(world.seat_text(c.seat))
+        jb.push_raw(",\"input\":"); jb.push_raw(if c.input_json.is_empty() { "{}" } else { c.input_json })
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+}
+
+/// Durable replay data shared by direct runs and parallel sweep workers.
+fn run_record_json(mr: ManagedRun<world.StillModule>) -> str {
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"kind\":\"run\",\"seed\":"); jb.push_u64(mr.run.state.seed.to_u64())
+    jb.push_raw(",\"seat\":"); jb.push_raw(world.seat_text(mr.run.state.player))
+    jb.push_raw(",\"ticks\":"); jb.push_u64(mr.run.state.tick.to_u64())
+    jb.push_raw(",\"horizon\":"); jb.push_u64(mr.run.horizon.to_u64())
+    jb.push_raw(",\"version\":"); jb.push_u64(mr.version.to_u64())
+    jb.push_raw(",\"stream\":"); jb.push_u64(mr.stream.to_u64())
+    jb.push_raw(",\"experiment\":"); jb.push_bool(mr.experiment)
+    jb.push_raw(",\"simulation\":"); jb.push_str(mr.run.simulation)
+    jb.push_raw(",\"origin\":")
+    match mr.origin { .Some(o) => jb.push_str(o), .None => jb.push_raw("null") }
+    jb.push_raw(",\"inputs\":")
+    svc_encode_run_inputs(mut jb, mr.run.inputs)
+    push_program_edits(mut jb, mr.run)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+fn EngineService.persist_run_to_store(mut svc: EngineService, run_id: str) {
+    let payload_opt: Option<(str, str, str)> = match svc.runner.runs.get_view(run_id) {
+        .Some(mr) => {
+            .Some((mr.session_id.clone(), mr.revision.clone(), run_record_json(mr)))
+        }
+        .None => .None
+    }
+    if payload_opt is .Some((sess_id, rev_id, data_json)) {
+        svc.store.save_run_record(run_id, sess_id, rev_id, data_json, false)
+    }
+}
+
+fn EngineService.mark_run_stopped_in_store(mut svc: EngineService, sid: str, run_id: str) {
+    let rev_opt: Option<str> = match svc.store.runs.get_view(run_id) {
+        .Some(rr) => .Some(rr.revision.clone())
+        .None => .None
+    }
+    if rev_opt is .Some(rev) {
+        svc.store.save_run_record(run_id, sid, rev, "{\"kind\":\"run\",\"stopped\":true}", true)
+    }
+}
+
+/// Ends a run that can't be opened any more
+priv fn EngineService.stop_stored_run(
+    mut svc: EngineService, sid: str, run_id: str, args: std.json.Value, args_json: str,
+) -> Result<str, EngineFault> {
+    let op = "run.stop"
+    svc.check_change(op, args)?
+    let _ = svc.session_with(args, .Execute)?
+    let (key, rhash) = (extract_request_key(args)?, request_hash(args_json))
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    svc.mark_run_stopped_in_store(sid, run_id)
+    svc.store.commit_receipt(svc.actor, op, key, rhash, "{\"run\":${json_str_literal(run_id)},\"stopped\":true}")
+}
+
+fn EngineService.persist_snapshot_to_store(mut svc: EngineService, snap_id: str) {
+    let payload_opt: Option<(str, str, str)> = .None
+    for i in 0u64..svc.runner.snapshots.len() {
+        let kr = svc.runner.snapshots[i]
+        if kr.id == snap_id {
+            let jb = JsonOut.with_capacity(512u64)
+            jb.push_raw("{\"kind\":\"snapshot\",\"ofRun\":"); jb.push_str(kr.of_run)
+            jb.push_raw(",\"name\":"); jb.push_str(kr.name)
+            jb.push_raw(",\"seed\":"); jb.push_u64(kr.run.state.seed.to_u64())
+            jb.push_raw(",\"seat\":"); jb.push_raw(world.seat_text(kr.run.state.player))
+            jb.push_raw(",\"ticks\":"); jb.push_u64(kr.run.state.tick.to_u64())
+            jb.push_raw(",\"experiment\":"); jb.push_bool(kr.experiment)
+            jb.push_raw(",\"simulation\":"); jb.push_str(kr.run.simulation)
+            jb.push_raw(",\"inputs\":")
+            svc_encode_run_inputs(mut jb, kr.run.inputs)
+            push_program_edits(mut jb, kr.run)
+            jb.push_byte(125u8)
+            payload_opt = .Some((kr.session_id.clone(), kr.revision.clone(), jb.into_str()))
+            break
+        }
+    }
+    if payload_opt is .Some((sess_id, rev_id, data_json)) {
+        svc.store.save_run_record(snap_id, sess_id, rev_id, data_json, false)
+    }
+}
+
+fn EngineService.hydrate_run_from_store(mut svc: EngineService, sid: str, run_id: str) -> Result<(), EngineFault> {
+    if svc.runner.runs.contains(run_id) { return .Ok(()) }
+    let rec_opt: Option<RunRecord> = match svc.store.runs.get_view(run_id) {
+        .Some(rr) => .Some(rr.clone_run_rec())
+        .None => .None
+    }
+    let .Some(rr) = rec_opt else { return .Ok(()) }
+    if rr.stopped || rr.session != sid { return .Ok(()) }
+    let .Ok(v) = parse_json_obj(rr.data_json) else { return .Ok(()) }
+    if j_opt_str(v, "kind") != .Some("run") { return .Ok(()) }
+    let seed = (j_opt_u64(v, "seed", 1u64)?).to_u32()
+    let seat = j_seat(v, 0u32)?
+    let ticks = (j_opt_u64(v, "ticks", 0u64)?).to_u32()
+    let horizon = (j_opt_u64(v, "horizon", ticks.to_u64())?).to_u32()
+    let version = (j_opt_u64(v, "version", 0u64)?).to_u32()
+    let stream = (j_opt_u64(v, "stream", 0u64)?).to_u32()
+    let experiment = j_opt_bool(v, "experiment", false)
+    let origin = j_opt_str(v, "origin")
+    let edits = stored_program_edits(v)?
+    let opening = if edits.is_empty() { rr.revision.clone() } else { edits[0u64].from.clone() }
+    let sent = stored_commands(v, seat)?
+    let (run, handle) = svc.start_project_with_handle(opening, .Some(seed))?
+    run.state.player = seat
+    run.initial.player = seat
+    if v.get_view("edits") is .Some(rows) {
+        if run.trust_interventions(rows) is .Err(why) {
+            svc.runner.close_plugin_handle(handle)
+            return .Err(EngineFault.new("incompatible_recording", why))
+        }
+    }
+    for command in move sent { run.inputs.push(move command) }
+    if svc.restore_source_edits(mut run, mut handle, ticks, edits.view_of()) is .Err(fault) {
+        svc.runner.close_plugin_handle(handle)
+        return .Err(move fault)
+    }
+    // Replaying to the current cursor must retain the rest of a recording after a seek.
+    if horizon > run.horizon { run.horizon = horizon }
+    let mr = ManagedRun {
+        id: run_id.clone()
+        session_id: sid.clone()
+        revision: run.program_revision(rr.revision)
+        origin: move origin
+        experiment
+        run: move run
+        version
+        stream
+        plugin_handle: handle
+    }
+    let _ = svc.runner.runs.insert(run_id.clone(), move mr)
+    svc.sync_runner_next_id()
+    .Ok(())
+}
+
+fn EngineService.hydrate_snapshot_from_store(mut svc: EngineService, sid: str, snap_id: str) -> Result<(), EngineFault> {
+    for i in 0u64..svc.runner.snapshots.len() {
+        if svc.runner.snapshots[i].id == snap_id { return .Ok(()) }
+    }
+    let rec_opt: Option<RunRecord> = match svc.store.runs.get_view(snap_id) {
+        .Some(rr) => .Some(rr.clone_run_rec())
+        .None => .None
+    }
+    let .Some(rr) = rec_opt else { return .Ok(()) }
+    if rr.stopped || rr.session != sid { return .Ok(()) }
+    let .Ok(v) = parse_json_obj(rr.data_json) else { return .Ok(()) }
+    if j_opt_str(v, "kind") != .Some("snapshot") { return .Ok(()) }
+    let seed = (j_opt_u64(v, "seed", 1u64)?).to_u32()
+    let seat = j_seat(v, 0u32)?
+    let ticks = (j_opt_u64(v, "ticks", 0u64)?).to_u32()
+    let experiment = j_opt_bool(v, "experiment", false)
+    let of_run = j_opt_str(v, "ofRun") ?? ""
+    let name = j_opt_str(v, "name") ?? ""
+    let edits = stored_program_edits(v)?
+    let opening = if edits.is_empty() { rr.revision.clone() } else { edits[0u64].from.clone() }
+    let sent = stored_commands(v, seat)?
+    let (run, handle) = svc.start_project_with_handle(opening, .Some(seed))?
+    run.state.player = seat
+    run.initial.player = seat
+    if v.get_view("edits") is .Some(rows) {
+        if run.trust_interventions(rows) is .Err(why) {
+            svc.runner.close_plugin_handle(handle)
+            return .Err(EngineFault.new("incompatible_recording", why))
+        }
+    }
+    for command in move sent { run.inputs.push(move command) }
+    if svc.restore_source_edits(mut run, mut handle, ticks, edits.view_of()) is .Err(fault) {
+        svc.runner.close_plugin_handle(handle)
+        return .Err(move fault)
+    }
+    svc.runner.snapshots.push(KeptRun {
+        id: snap_id.clone()
+        session_id: sid.clone()
+        of_run
+        revision: run.program_revision(rr.revision)
+        name
+        experiment
+        run: move run
+        plugin_handle: handle
+    })
+    svc.sync_runner_next_id()
+    .Ok(())
+}
+
+fn EngineService.hydrate_all_snapshots_from_store(mut svc: EngineService, sid: str) -> Result<(), EngineFault> {
+    let keys = svc.store.runs.keys_cloned()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k.starts_with("snap_") {
+            svc.hydrate_snapshot_from_store(sid, k)?
+        }
+    }
+    .Ok(())
+}
+
+/// Closes all open compiled native `GameLibrary` sessions and live boxed plugin handles owned by `svc.runner`.
+pub fn EngineService.close_all_compiled_runs(mut svc: EngineService) {
+    let ids = svc.runner.compiled.keys_cloned()
+    for i in 0u64..ids.len() {
+        svc.runner.close_compiled(ids[i])
+    }
+    svc.runner.close_all_plugin_handles()
+}
+
+/// Returns `true` for session-run and route operations that may execute typed `pe.Frame` scripts.
+pub fn is_compiled_run_op(op: str) -> bool {
+    op == "route.play"
+        || op == "run.start"
+        || is_run_read(op)
+        || is_run_change(op)
+        || op == "run.sweep"
+        || op == "run.measure"
+        || op == "run.until"
+        || op == "run.intervene"
+        || op == "run.interventions"
+        || op == "run.reload"
+        || op == "run.subscribe"
+        || op == "run.wait"
+        || op == "run.cancel"
+        || op == "run.profile"
+        || op == "audio.render"
+        || op == "play.bindings"
+        || op == "play.why"
+}
+
+priv fn EngineService.hydrate_compiled_run_from_store(
+    mut svc: EngineService,
+    sid: str,
+    run_id: str,
+) -> Result<(), EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    if svc.runner.runs.contains(run_id) {
+        if !svc.runner.compiled.contains(run_id) {
+            if svc.runner.run_of(sid, run_id) is .Some(mr) {
+                let editions = compiled_editions(mr.run, svc.runner.world_hooks, svc.program_place())?
+                if (try editions.pop()) is .Ok(live) {
+                    let _ = svc.runner.compiled.insert(run_id.clone(), move live)
+                }
+            }
+        }
+        return .Ok(())
+    }
+    let rec_opt: Option<RunRecord> = match svc.store.runs.get_view(run_id) {
+        .Some(rr) => .Some(rr.clone_run_rec())
+        .None => .None
+    }
+    let .Some(rr) = rec_opt else { return .Ok(()) }
+    if rr.stopped || rr.session != sid { return .Ok(()) }
+    let .Ok(v) = parse_json_obj(rr.data_json) else { return .Ok(()) }
+    if j_opt_str(v, "kind") != .Some("run") { return .Ok(()) }
+    let seed = (j_opt_u64(v, "seed", 1u64)?).to_u32()
+    let seat = j_seat(v, 0u32)?
+    let ticks = (j_opt_u64(v, "ticks", 0u64)?).to_u32()
+    let horizon = (j_opt_u64(v, "horizon", ticks.to_u64())?).to_u32()
+    let version = (j_opt_u64(v, "version", 0u64)?).to_u32()
+    let stream = (j_opt_u64(v, "stream", 0u64)?).to_u32()
+    let experiment = j_opt_bool(v, "experiment", false)
+    let origin = j_opt_str(v, "origin")
+    let edits = stored_program_edits(v)?
+    let opening = if edits.is_empty() { rr.revision.clone() } else { edits[0u64].from.clone() }
+    let sent = stored_commands(v, seat)?
+    let (run, handle) = svc.start_project_with_handle(opening, .Some(seed))?
+    run.state.player = seat
+    run.initial.player = seat
+    if v.get_view("edits") is .Some(rows) {
+        if run.trust_interventions(rows) is .Err(why) {
+            svc.runner.close_plugin_handle(handle)
+            return .Err(EngineFault.new("incompatible_recording", why))
+        }
+    }
+    for command in move sent { run.inputs.push(move command) }
+    let compiled_opt: Option<EngineCompiledSession> = .None
+    if run.template() is .Some(proj) && project_uses_compiled_pe_frame(proj) {
+        let sess = match EngineCompiledSession.open(proj, seed, svc.plugins.world_hooks, svc.program_place()) {
+            .Ok(s) => move s
+            .Err(why) => {
+                if handle != 0u64 {
+                    if svc.plugins.world_hooks is .Some(h) { h.call_close_session(handle) }
+                }
+                return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
+            }
+        }
+        if sess.check_simulation(j_opt_str(v, "simulation") ?? run.simulation) is .Err(fault) {
+            sess.close()
+            svc.runner.close_plugin_handle(handle)
+            return .Err(move fault)
+        }
+        svc_sync_compiled_initial_state(mut run, mut sess)
+        let cvec = Vec.new<EngineCompiledSession>()
+        cvec.push(move sess)
+        if svc.restore_compiled_edits(mut run, mut handle, ticks, edits.view_of(), mut cvec) is .Err(fault) {
+            cvec[0u64].close()
+            svc.runner.close_plugin_handle(handle)
+            return .Err(move fault)
+        }
+        if (try cvec.pop()) is .Ok(back_sess) { compiled_opt = .Some(move back_sess) }
+    } else if svc.restore_source_edits(mut run, mut handle, ticks, edits.view_of()) is .Err(fault) {
+        svc.runner.close_plugin_handle(handle)
+        return .Err(move fault)
+    }
+    if horizon > run.horizon { run.horizon = horizon }
+    let mr = ManagedRun {
+        id: run_id.clone()
+        session_id: sid.clone()
+        revision: run.program_revision(rr.revision)
+        origin: move origin
+        experiment
+        run: move run
+        version
+        stream
+        plugin_handle: handle
+    }
+    let _ = svc.runner.runs.insert(run_id.clone(), move mr)
+    if compiled_opt is .Some(cs) {
+        svc.runner.close_compiled(run_id)
+        let _ = svc.runner.compiled.insert(run_id.clone(), move cs)
+    }
+    svc.sync_runner_next_id()
+    .Ok(())
+}
+
+priv fn EngineService.hydrate_compiled_snapshot_from_store(
+    mut svc: EngineService,
+    sid: str,
+    snap_id: str,
+) -> Result<(), EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    for i in 0u64..svc.runner.snapshots.len() {
+        if svc.runner.snapshots[i].id == snap_id { return .Ok(()) }
+    }
+    let rec_opt: Option<RunRecord> = match svc.store.runs.get_view(snap_id) {
+        .Some(rr) => .Some(rr.clone_run_rec())
+        .None => .None
+    }
+    let .Some(rr) = rec_opt else { return .Ok(()) }
+    if rr.stopped || rr.session != sid { return .Ok(()) }
+    let .Ok(v) = parse_json_obj(rr.data_json) else { return .Ok(()) }
+    if j_opt_str(v, "kind") != .Some("snapshot") { return .Ok(()) }
+    let seed = (j_opt_u64(v, "seed", 1u64)?).to_u32()
+    let seat = j_seat(v, 0u32)?
+    let ticks = (j_opt_u64(v, "ticks", 0u64)?).to_u32()
+    let experiment = j_opt_bool(v, "experiment", false)
+    let of_run = j_opt_str(v, "ofRun") ?? ""
+    let name = j_opt_str(v, "name") ?? ""
+    let edits = stored_program_edits(v)?
+    let opening = if edits.is_empty() { rr.revision.clone() } else { edits[0u64].from.clone() }
+    let sent = stored_commands(v, seat)?
+    let (run, handle) = svc.start_project_with_handle(opening, .Some(seed))?
+    run.state.player = seat
+    run.initial.player = seat
+    if v.get_view("edits") is .Some(rows) {
+        if run.trust_interventions(rows) is .Err(why) {
+            svc.runner.close_plugin_handle(handle)
+            return .Err(EngineFault.new("incompatible_recording", why))
+        }
+    }
+    for command in move sent { run.inputs.push(move command) }
+    if run.template() is .Some(proj) && project_uses_compiled_pe_frame(proj) {
+        let sess = match EngineCompiledSession.open(proj, seed, svc.plugins.world_hooks, svc.program_place()) {
+            .Ok(s) => move s
+            .Err(why) => {
+                if handle != 0u64 {
+                    if svc.plugins.world_hooks is .Some(h) { h.call_close_session(handle) }
+                }
+                return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
+            }
+        }
+        if sess.check_simulation(j_opt_str(v, "simulation") ?? run.simulation) is .Err(fault) {
+            sess.close()
+            svc.runner.close_plugin_handle(handle)
+            return .Err(move fault)
+        }
+        svc_sync_compiled_initial_state(mut run, mut sess)
+        let cvec = Vec.new<EngineCompiledSession>()
+        cvec.push(move sess)
+        let stepped = svc.restore_compiled_edits(mut run, mut handle, ticks, edits.view_of(), mut cvec)
+        cvec[0u64].close()
+        if stepped is .Err(fault) {
+            svc.runner.close_plugin_handle(handle)
+            return .Err(move fault)
+        }
+    } else if svc.restore_source_edits(mut run, mut handle, ticks, edits.view_of()) is .Err(fault) {
+        svc.runner.close_plugin_handle(handle)
+        return .Err(move fault)
+    }
+    svc.runner.snapshots.push(KeptRun {
+        id: snap_id.clone()
+        session_id: sid.clone()
+        of_run
+        revision: run.program_revision(rr.revision)
+        name
+        experiment
+        run: move run
+        plugin_handle: handle
+    })
+    svc.sync_runner_next_id()
+    .Ok(())
+}
+
+priv fn EngineService.hydrate_all_compiled_snapshots_from_store(
+    mut svc: EngineService,
+    sid: str,
+) -> Result<(), EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let keys = svc.store.runs.keys_cloned()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k.starts_with("snap_") {
+            svc.hydrate_compiled_snapshot_from_store(sid, k)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn EngineService.start_compiled_run_host(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let op = "run.start"
+    let args = parse_json_obj(args_json)?
+    svc.check_change(op, args)?
+    let sess = svc.session_with(args, .Execute)?
+    let sid = sess.id.clone()
+    let selected_rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let target_rev = svc_route_resolve_revision(svc, selected_rev, args)
+    let played = svc.played_at(target_rev)?
+    if !project_uses_compiled_pe_frame(played.reading.project) {
+        return svc.call(op, args_json)
+    }
+
+    let replay = svc.requested_playback(target_rev, args)?
+    svc.sync_world_hooks()
+    svc.sync_runner_next_id()
+    let (run, handle) = svc.start_project_with_handle(replay.first, replay.seed)?
+    let full_proj = match run.template() {
+        .Some(fp) => move fp
+        .None => {
+            if handle != 0u64 {
+                if svc.plugins.world_hooks is .Some(h) { h.call_close_session(handle) }
+            }
+            return svc.call(op, args_json)
+        }
+    }
+    let csess = match EngineCompiledSession.open(full_proj, run.state.seed, svc.plugins.world_hooks, svc.program_place()) {
+        .Ok(s) => move s
+        .Err(why) => {
+            if handle != 0u64 {
+                if svc.plugins.world_hooks is .Some(h) { h.call_close_session(handle) }
+            }
+            return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
+        }
+    }
+    svc_sync_compiled_initial_state(mut run, mut csess)
+    let cvec = Vec.new<EngineCompiledSession>()
+    cvec.push(move csess)
+    if svc.start_compiled_playback(replay, mut run, mut handle, mut cvec) is .Err(fault) {
+        cvec[0u64].close()
+        svc.runner.close_plugin_handle(handle)
+        return .Err(move fault)
+    }
+    let (rid, info) = svc.runner.add_run_with_handle(sid, target_rev, move run, handle)
+    if (try cvec.pop()) is .Ok(live_sess) {
+        svc.runner.close_compiled(rid)
+        let _ = svc.runner.compiled.insert(rid.clone(), move live_sess)
+    }
+    svc.persist_run_to_store(rid)
+    info = svc.store.commit_receipt(svc.actor, op, key, rhash, info)?
+    .Ok(info)
+}
+
+priv fn EngineService.fork_compiled_run_host(
+    mut svc: EngineService,
+    sid: str,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let op = "run.fork"
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let rid = j_req_str(args, "run")?
+    let .Some(idx) = svc.runner.runs.index_of(rid) else { return .Err(no_such_run(rid)) }
+    {
+        let mr = svc.runner.runs.val(idx)
+        if mr.session_id != sid { return .Err(no_such_run(rid)) }
+        let now = mr.run.state.tick
+        let expected = tick_of(args, "expectedTick", now)?
+        if expected != now {
+            return .Err(EngineFault.with_detail(
+                "tick_conflict",
+                "Read the current run tick before sending another input",
+                "{\"tick\":${now},\"digest\":\"${mr.run.digest()}\"}",
+            ))
+        }
+    }
+    let fork_tick = tick_of(args, "tick", 0u32)?
+    let exp_flag = j_opt_bool(args, "experiment", false)
+    let hooks = svc.runner.world_hooks
+    let sessions = Vec.new<EngineCompiledSession>()
+    if svc.runner.compiled.remove(rid) is .Some(s) { sessions.push(move s) }
+    let handle = svc.runner.runs.val(idx).plugin_handle
+    let forked = fork_project_run_live(mut svc.runner.runs.vals[idx].run, fork_tick, hooks, handle, mut sessions)
+    let parent: view ManagedRun<world.StillModule> = svc.runner.runs.val(idx)
+    let forked_res: Result<ManagedRun<world.StillModule>, EngineFault> = match move forked {
+        .Ok((child_run, child_handle)) => .Ok(ManagedRun {
+            id: ""
+            session_id: parent.session_id.clone()
+            revision: parent.run.revision_at(fork_tick, parent.revision)
+            origin: .Some(parent.id.clone())
+            experiment: parent.experiment || exp_flag
+            run: move child_run
+            version: 0u32
+            stream: 0u32
+            plugin_handle: child_handle
+        })
+        .Err(why) => .Err(EngineFault.new("sim_error", why))
+    }
+    if sessions.try_pop() is .Some(s) { let _ = svc.runner.compiled.insert(rid.clone(), move s) }
+    let new_mr = forked_res?
+    let editions = match compiled_editions(new_mr.run, svc.runner.world_hooks, svc.program_place()) {
+        .Ok(sessions) => move sessions
+        .Err(fault) => {
+            svc.runner.close_plugin_handle(new_mr.plugin_handle)
+            return .Err(move fault)
+        }
+    }
+    let (new_rid, info) = svc.runner.take_in(move new_mr)
+    if (try editions.pop()) is .Ok(live) {
+        let _ = svc.runner.compiled.insert(new_rid.clone(), move live)
+    }
+    svc.persist_run_to_store(new_rid)
+    let out = with_members(info, ",\"parent\":\"${rid}\"")
+    out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+    .Ok(out)
+}
+
+/// Host-enabled dispatcher for `run.*`, `play.*`, and `route.play` supporting real compiled native
+/// `pe.Frame` `GameLibrary` execution across CLI, MCP, and `script.run` invocations (zero `std.Unsafe`
+/// leaked to callers!).
+pub fn EngineService.run_compiled_op_with_host(
+    mut svc: EngineService,
+    engine_home: str,
+    op: str,
+    args_json: str,
+) -> Result<str, EngineFault>
+needs { Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    if !svc.live.data_table_reloader.is_empty() && (op == "run.step" || op == "run.start") {
+        let _ = svc.poll_live_data_tables()
+    }
+    if op == "route.play" {
+        return svc.route_play_compiled_with_host(engine_home, args_json)
+    }
+    if op == "run.start" {
+        let started = svc.start_compiled_run_host(args_json)
+        if started is .Ok(_) && svc.live.data_tables is .Some(_) {
+            svc.sync_live_data_tables_to_runs()
+        }
+        return started
+    }
+    let args = parse_json_obj(args_json)?
+    if j_opt_str(args, "session") is .Some(sid) {
+        svc.sync_world_hooks()
+        svc.sync_runner_next_id()
+        if op == "run.snapshots" {
+            svc.hydrate_all_compiled_snapshots_from_store(sid)?
+        } else if op == "state.diff" {
+            if j_opt_str(args, "left") is .Some(l) { svc.hydrate_compiled_run_from_store(sid, l)? }
+            if j_opt_str(args, "right") is .Some(r) { svc.hydrate_compiled_run_from_store(sid, r)? }
+        } else if op == "run.forget" {
+            if j_opt_str(args, "snapshot") is .Some(sp) { svc.hydrate_compiled_snapshot_from_store(sid, sp)? }
+        } else {
+            if j_opt_str(args, "run") is .Some(rid) {
+                if svc.hydrate_compiled_run_from_store(sid, rid) is .Err(fault) {
+                    if op == "run.stop" && fault.code == "restart_required" { return svc.stop_stored_run(sid, rid, args, args_json) }
+                    return .Err(move fault)
+                }
+            }
+            if op == "run.restore" {
+                if j_opt_str(args, "snapshot") is .Some(sp) { svc.hydrate_compiled_snapshot_from_store(sid, sp)? }
+            }
+        }
+        if op == "run.restore" && j_opt_str(args, "run") is .Some(rid) && j_opt_str(args, "snapshot") is .Some(snap) {
+            // Prepare the complete replacement first. Failed or repeated requests
+            // must leave the current guest and its library handles untouched.
+            svc.check_change(op, args)?
+            let _ = svc.session_with(args, .Execute)?
+            let key = extract_request_key(args)?
+            if svc.store.check_receipt(svc.actor, op, key, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
+            for kept in svc.runner.snapshots {
+                if kept.id != snap || kept.session_id != sid { continue }
+                let editions = compiled_editions(kept.run, svc.runner.world_hooks, svc.program_place())?
+                let result = svc.run(op, args_json)
+                if result is .Ok(_) {
+                    svc.runner.close_compiled(rid)
+                    if (try editions.pop()) is .Ok(live) {
+                        let _ = svc.runner.compiled.insert(rid.clone(), move live)
+                    }
+                } else if !editions.is_empty() { editions[0u64].close() }
+                return move result
+            }
+        }
+        if op == "run.reload" && j_opt_str(args, "run") is .Some(rid) && svc.runner.compiled.contains(rid) {
+            svc.check_change(op, args)?
+            let _ = svc.session_with(args, .Execute)?
+            let answer = svc.dispatch_compiled_reload(sid, args, args_json)?
+            svc.persist_run_to_store(rid)
+            return .Ok(move answer)
+        }
+        if op == "run.fork" {
+            if j_opt_str(args, "run") is .Some(rid) && svc.runner.compiled.contains(rid) {
+                let sess = svc.session_with(args, .Execute)?
+                let _ = sess
+                return svc.fork_compiled_run_host(sid, args, args_json)
+            }
+        }
+    }
+    svc.run(op, args_json)
+}

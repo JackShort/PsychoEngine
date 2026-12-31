@@ -1,0 +1,197 @@
+/// Limits of the fluid worker, and numbers as bytes for the GPU.
+namespace pe_player_desktop
+
+// ============================================================================
+// Constants & Wire Buffer Usage Bits (`ffi/wgpu/commands.blood`)
+// ============================================================================
+
+priv const FLUID_BUF_MAP_READ: u32 = 0x0001u32
+priv const FLUID_BUF_COPY_SRC: u32 = 0x0004u32
+priv const FLUID_BUF_COPY_DST: u32 = 0x0008u32
+priv const FLUID_BUF_UNIFORM: u32  = 0x0040u32
+priv const FLUID_BUF_STORAGE: u32  = 0x0080u32
+
+priv const FLUID_OP_SUBMIT_HEADLESS: u32 = 63u32
+
+/// Groups of cells in one command submission piece before flushing (`device.rs::PIECE`).
+priv const FLUID_PIECE_GROUPS: u64 = 24_000u64
+/// Storage buffers required by `draw.wgsl` + `fine.wgsl` + `model.wgsl` (`device.rs::BUFFERS`).
+priv const FLUID_MIN_STORAGE_BUFFERS: u32 = 10u32
+/// Max workgroups along X per dispatch (`device.rs::ROW`).
+priv const FLUID_ROW: u32 = 32_768u32
+/// Max cells crossed per CFL substep (`solver.rs::CROSS`).
+priv const FLUID_CROSS: f32 = 2.5f32
+/// Max substeps per frame (`solver.rs::STEPS`).
+priv const FLUID_MAX_STEPS: u32 = 48u32
+/// Empty-brick thresholds `[smoke, heat, fuel, flame]` (`solver.rs::NOTHING`).
+priv const FLUID_NOTHING: [f32; 4] = [1.0e-3f32, 1.0f32, 1.0e-3f32, 1.0e-2f32]
+/// Default GPU memory budget in MiB (`solver.rs::MEMORY`).
+pub const FLUID_DEFAULT_MEMORY_MIB: u32 = 4096u32
+/// Bytes per brick across all finest-level solver buffers (`solver.rs::BYTES`).
+priv const FLUID_FINEST_BYTES: u64 = 512u64 * (5u64 * 16u64 + 5u64 * 4u64) + 27u64 * 4u64 + 16u64 + 4u64 + 4u64 + 2u64 * 64u64
+/// Extra bytes per brick when `detail` advection marks are active (`solver.rs::MARKS`).
+priv const FLUID_MARKS_BYTES: u64 = 512u64 * 4u64 * 16u64
+/// Strain integral before advection marks refresh (`solver.rs::LIFE`).
+priv const FLUID_MARK_LIFE: f32 = 4.0f32
+/// Minimum lifetime of advection marks in seconds (`solver.rs::STAY`).
+priv const FLUID_MARK_STAY: f32 = 0.12f32
+/// Raymarch row chunk height (`draw.rs::ROWS`).
+priv const FLUID_PAINT_ROWS: u32 = 128u32
+/// Max dense table cells for painting (`draw.rs::PLACES`).
+priv const FLUID_PAINT_PLACES_LIMIT: i64 = 1i64 << 26i64
+/// Bounce rounds for smoke multiple scattering (`draw.rs::ROUNDS`).
+priv const FLUID_LIGHT_ROUNDS: u32 = 9u32
+
+@inline
+priv fn fluid_per_brick_bytes(marked: bool) -> u64 {
+    FLUID_FINEST_BYTES + pe_fluid_studio.COARSE_BRICK_BYTES / 3u64 + (if marked { FLUID_MARKS_BYTES } else { 0u64 })
+}
+
+@inline
+priv fn fluid_div_ceil_u32(a: u32, b: u32) -> u32 {
+    if a == 0u32 { 0u32 } else { (a + b - 1u32) / b }
+}
+
+@inline
+priv fn fluid_div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 { 0u64 } else { (a + b - 1u64) / b }
+}
+
+@inline
+priv fn fluid_align_up_u64(v: u64, align: u64) -> u64 {
+    let rem = v % align
+    if rem == 0u64 { v } else { v + (align - rem) }
+}
+
+/// Arithmetic right shift by 1 (`x >> 1` in Rust on `i32`, flooring towards -infinity).
+@inline
+priv fn fluid_sar1(x: i32) -> i32 {
+    if x >= 0i32 { x / 2i32 } else { (x - 1i32) / 2i32 }
+}
+
+@inline
+priv fn fluid_u8_tz(b: u32) -> i32 {
+    let v = b & 255u32
+    if v == 0u32 { return 8i32 }
+    let c: i32 = 0i32
+    while ((v >> c.to_u32()) & 1u32) == 0u32 { c += 1i32 }
+    c
+}
+
+@inline
+priv fn fluid_u8_lz(b: u32) -> i32 {
+    let v = b & 255u32
+    if v == 0u32 { return 8i32 }
+    let c: i32 = 0i32
+    while ((v >> (7i32 - c).to_u32()) & 1u32) == 0u32 { c += 1i32 }
+    c
+}
+
+@inline
+priv fn fluid_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+@inline
+priv fn fluid_push_i32_le(mut out: Vec<u8>, v: i32) {
+    fluid_push_u32_le(mut out, v.to_u32())
+}
+
+@inline
+priv fn fluid_push_f32_le(mut out: Vec<u8>, v: f32) {
+    fluid_push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+@inline
+priv fn fluid_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+@inline
+priv fn fluid_read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@inline
+priv fn fluid_read_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(fluid_read_u32_le(b, off))
+}
+
+@inline
+priv fn fluid_read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+@inline
+priv fn fluid_fract_f32(x: f32) -> f32 {
+    // Retain the sign for negative wind and pre-roll time. Shifting the
+    // lattice by a whole tile before conversion changes f32 interpolation.
+    x - std.f32.trunc(x)
+}
+
+@inline
+priv fn fluid_rem_euclid_i64(a: i64, m: i64) -> i64 {
+    let r = a % m
+    if r < 0i64 { r + m } else { r }
+}
+
+priv fn fluid_pack_u32s(xs: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 4u64)
+    for i in 0u64..xs.len() { fluid_push_u32_le(mut out, xs[i]) }
+    out
+}
+
+priv fn fluid_pack_f32s(xs: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 4u64)
+    for i in 0u64..xs.len() { fluid_push_f32_le(mut out, xs[i]) }
+    out
+}
+
+priv fn fluid_pack_u32x4s(xs: [[u32; 4]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 16u64)
+    for i in 0u64..xs.len() {
+        for k in 0u64..4u64 { fluid_push_u32_le(mut out, xs[i][k]) }
+    }
+    out
+}
+
+priv fn fluid_pack_i32x4s(xs: [[i32; 4]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 16u64)
+    for i in 0u64..xs.len() {
+        for k in 0u64..4u64 { fluid_push_i32_le(mut out, xs[i][k]) }
+    }
+    out
+}
+
+priv fn fluid_pack_f32x4s(xs: [[f32; 4]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 16u64)
+    for i in 0u64..xs.len() {
+        for k in 0u64..4u64 { fluid_push_f32_le(mut out, xs[i][k]) }
+    }
+    out
+}
+
+priv fn fluid_pack_half4s(xs: [[pe_math.Half; 4]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 8u64)
+    for i in 0u64..xs.len() {
+        for k in 0u64..4u64 { fluid_push_u16_le(mut out, xs[i][k].to_bits()) }
+    }
+    out
+}
+
+priv fn fluid_pack_drift_pairs(xs: [[[pe_math.Half; 4]; 2]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 16u64)
+    for i in 0u64..xs.len() {
+        for p in 0u64..2u64 {
+            for k in 0u64..4u64 { fluid_push_u16_le(mut out, xs[i][p][k].to_bits()) }
+        }
+    }
+    out
+}

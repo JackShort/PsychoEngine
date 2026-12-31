@@ -1,0 +1,662 @@
+/// Attributes with their modifiers, and effects that last.
+namespace pe_kits
+
+// ---------------------------------------------------------------------------
+// 2. Typed `AttributeSet` with Deterministic Fixed-Order Aggregation
+// ---------------------------------------------------------------------------
+
+/// Typed identifier for a gameplay attribute (e.g. `"health"`, `"max_health"`, `"damage"`).
+@derive(Eq, Show, std.Json)
+pub struct AttributeId {
+    pub name: str
+}
+
+@deterministic
+pub fn AttributeId.new(name: str) -> AttributeId {
+    AttributeId { name: name.clone() }
+}
+
+@inline @deterministic
+pub fn AttributeId.is_valid(id: AttributeId) -> bool {
+    is_valid_gameplay_tag(id.name)
+}
+
+/// Canonical aggregation operation applied during `AttributeSet.recalculate()`:
+/// 1. `Override` (highest-priority / latest active override wins if present)
+/// 2. `AddFlat` (summed onto `base`)
+/// 3. `MultiplyPct` (`(base + sum_flat) * (1.0 + sum_pct)`)
+/// 4. `MultiplyFactor` (product of multiplicative factors)
+/// 5. `AddPost` (post-multiplier flat bonuses)
+/// 6. Clamping to `[min_bound, max_bound / max_attribute]`
+@derive(Copy, Eq, Show, std.Json)
+pub enum ModifierOp {
+    Override
+    AddFlat
+    MultiplyPct
+    MultiplyFactor
+    AddPost
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AttributeModifier {
+    pub attribute: str
+    pub op: ModifierOp
+    pub magnitude: f64
+    pub priority: i32
+}
+
+@deterministic
+pub fn AttributeModifier.new(attribute: str, op: ModifierOp, magnitude: f64) -> AttributeModifier {
+    AttributeModifier { attribute: attribute.clone(), op, magnitude, priority: 0i32 }
+}
+
+@deterministic
+pub fn AttributeModifier.with_priority(attribute: str, op: ModifierOp, magnitude: f64, priority: i32) -> AttributeModifier {
+    AttributeModifier { attribute: attribute.clone(), op, magnitude, priority }
+}
+
+@deterministic
+pub fn AttributeModifier.add_flat(attribute: str, value: f64) -> AttributeModifier {
+    AttributeModifier.new(attribute, .AddFlat, value)
+}
+
+@deterministic
+pub fn AttributeModifier.mul_pct(attribute: str, pct: f64) -> AttributeModifier {
+    AttributeModifier.new(attribute, .MultiplyPct, pct)
+}
+
+@deterministic
+pub fn AttributeModifier.mul_factor(attribute: str, factor: f64) -> AttributeModifier {
+    AttributeModifier.new(attribute, .MultiplyFactor, factor)
+}
+
+@deterministic
+pub fn AttributeModifier.add_post(attribute: str, value: f64) -> AttributeModifier {
+    AttributeModifier.new(attribute, .AddPost, value)
+}
+
+@deterministic
+pub fn AttributeModifier.override_val(attribute: str, value: f64, priority: i32) -> AttributeModifier {
+    AttributeModifier.with_priority(attribute, .Override, value, priority)
+}
+
+/// Stored attribute entry with `base`, computed `current`, static bounds, and optional
+/// dynamic upper-bound attribute (`max_attribute`, e.g. `"health"` clamped by `"max_health"`).
+@derive(Eq, Show, std.Json)
+pub struct AttributeEntry {
+    pub base: f64
+    pub current: f64
+    pub min_bound: Option<f64>
+    pub max_bound: Option<f64>
+    pub max_attribute: Option<str>
+}
+
+@deterministic
+priv fn attr_sanitize_f64(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
+    if v == 0.0 { 0.0 } else { v }
+}
+
+@deterministic
+priv fn attr_clamp_f64(
+    raw: f64,
+    min_bound: Option<f64>,
+    max_bound: Option<f64>,
+    dyn_max: Option<f64>,
+) -> f64 {
+    let v = attr_sanitize_f64(raw)
+    if max_bound is .Some(hi) {
+        let h = attr_sanitize_f64(hi)
+        if v > h { v = h }
+    }
+    if dyn_max is .Some(dhi) {
+        let dh = attr_sanitize_f64(dhi)
+        if v > dh { v = dh }
+    }
+    if min_bound is .Some(lo) {
+        let l = attr_sanitize_f64(lo)
+        if v < l { v = l }
+    }
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// `std.Cow`-backed deterministic attribute table (`SortedMap<AttributeEntry>`).
+@derive(Eq)
+pub struct AttributeSet {
+    pub entries: std.Cow<pe_codec.SortedMap<AttributeEntry>>
+}
+
+@deterministic
+pub fn AttributeSet.new() -> AttributeSet {
+    AttributeSet { entries: std.Cow.new(pe_codec.SortedMap.new<AttributeEntry>()) }
+}
+
+@inline @deterministic
+pub fn AttributeSet.len(a: AttributeSet) -> u64 {
+    a.entries.view().len()
+}
+
+@inline @deterministic
+pub fn AttributeSet.is_empty(a: AttributeSet) -> bool {
+    a.entries.view().is_empty()
+}
+
+@inline @deterministic
+pub fn AttributeSet.contains(a: AttributeSet, name: str) -> bool {
+    a.entries.view().contains(name)
+}
+
+@inline @deterministic
+pub fn AttributeSet.shares(a: AttributeSet, b: AttributeSet) -> bool {
+    a.entries.shares(b.entries)
+}
+
+@deterministic
+pub fn AttributeSet.get_entry(a: AttributeSet, name: str) -> Option<AttributeEntry> {
+    a.entries.view().get_cloned(name)
+}
+
+@deterministic
+pub fn AttributeSet.get_base(a: AttributeSet, name: str) -> Option<f64> {
+    match a.entries.view().get_view(name) {
+        .Some(e) => .Some(e.base)
+        .None => .None
+    }
+}
+
+@deterministic
+pub fn AttributeSet.get_current(a: AttributeSet, name: str) -> Option<f64> {
+    match a.entries.view().get_view(name) {
+        .Some(e) => .Some(e.current)
+        .None => .None
+    }
+}
+
+@inline @deterministic
+pub fn AttributeSet.get_base_or(a: AttributeSet, name: str, fallback: f64) -> f64 {
+    match a.get_base(name) { .Some(v) => v, .None => fallback }
+}
+
+@inline @deterministic
+pub fn AttributeSet.get_current_or(a: AttributeSet, name: str, fallback: f64) -> f64 {
+    match a.get_current(name) { .Some(v) => v, .None => fallback }
+}
+
+@inline @deterministic
+pub fn AttributeSet.get_base_id(a: AttributeSet, id: AttributeId) -> Option<f64> {
+    a.get_base(id.name)
+}
+
+@inline @deterministic
+pub fn AttributeSet.get_current_id(a: AttributeSet, id: AttributeId) -> Option<f64> {
+    a.get_current(id.name)
+}
+
+/// Defines (or replaces) an attribute with static/dynamic bounds.
+@deterministic
+pub fn AttributeSet.define_attribute(
+    mut a: AttributeSet,
+    name: str,
+    base: f64,
+    min_bound: Option<f64>,
+    max_bound: Option<f64>,
+    max_attribute: Option<str>,
+) {
+    let dyn_max: Option<f64> = match max_attribute {
+        .Some(mn) => a.get_current(mn)
+        .None => .None
+    }
+    let clamped = attr_clamp_f64(base, min_bound, max_bound, dyn_max)
+    let entry = AttributeEntry {
+        base: clamped
+        current: clamped
+        min_bound
+        max_bound
+        max_attribute: match max_attribute { .Some(mn) => .Some(mn.clone()), .None => .None }
+    }
+    let own = a.entries.edit()
+    let _ = own[0u64].insert(name.clone(), move entry)
+}
+
+@deterministic
+pub fn AttributeSet.define_simple(mut a: AttributeSet, name: str, base: f64) {
+    a.define_attribute(name, base, .None, .None, .None)
+}
+
+@deterministic
+pub fn AttributeSet.define_clamped(mut a: AttributeSet, name: str, base: f64, min_val: f64, max_val: f64) {
+    a.define_attribute(name, base, .Some(min_val), .Some(max_val), .None)
+}
+
+@deterministic
+pub fn AttributeSet.define_vital(mut a: AttributeSet, name: str, base: f64, max_attr: str) {
+    a.define_attribute(name, base, .Some(0.0), .None, .Some(max_attr.clone()))
+}
+
+/// Sets `base` (clamped to bounds including current `max_attribute`), updating `current`
+/// directly to the clamped value. Returns `(old_base, new_base)`.
+@deterministic
+pub fn AttributeSet.set_base(mut a: AttributeSet, name: str, value: f64) -> Result<(f64, f64), KitError> {
+    let (idx, old_base, min_b, max_b, dyn_max) = {
+        let m = a.entries.view()
+        let .Some(idx) = m.index_of(name) else { return .Err(KitError.new("attribute", name)) }
+        let e = m.val(idx)
+        let dmax: Option<f64> = match e.max_attribute {
+            .Some(mn) => match m.get_view(mn) { .Some(me) => .Some(me.current), .None => .None }
+            .None => .None
+        }
+        (idx, e.base, e.min_bound, e.max_bound, dmax)
+    }
+    let clamped = attr_clamp_f64(value, min_b, max_b, dyn_max)
+    if clamped == old_base {
+        // Still ensure `current` matches if it drifted when no modifiers are used
+        let cur_same = a.entries.view().val(idx).current == clamped
+        if cur_same { return .Ok((old_base, clamped)) }
+    }
+    let own = a.entries.edit()
+    let vals = own[0u64].edit_vals()
+    vals[idx].base = clamped
+    vals[idx].current = clamped
+    .Ok((old_base, clamped))
+}
+
+/// Adds `delta` to `base` (clamped to bounds including current `max_attribute`).
+/// Returns `(old_base, new_base)`.
+@deterministic
+pub fn AttributeSet.modify_base(mut a: AttributeSet, name: str, delta: f64) -> Result<(f64, f64), KitError> {
+    let .Some(cur_base) = a.get_base(name) else { return .Err(KitError.new("attribute", name)) }
+    a.set_base(name, cur_base + attr_sanitize_f64(delta))
+}
+
+/// Deterministic fixed-order aggregation over a flat slice of `AttributeModifier`s:
+/// 1. `Override` (highest priority; ties broken by later slice index)
+/// 2. `AddFlat` (summed onto `base`)
+/// 3. `MultiplyPct` (`(base + sum_flat) * (1.0 + sum_pct)`)
+/// 4. `MultiplyFactor` (product of factors)
+/// 5. `AddPost` (post-multiplier flat bonuses)
+/// 6. Static + dynamic (`max_attribute`) clamping in fixed-point passes
+///
+/// Returns `(attribute_name, old_current, new_current)` for every attribute whose
+/// `current` value changed, in canonical sorted attribute order. Never calls `.edit()`
+/// when no attribute value changes.
+@deterministic
+pub fn AttributeSet.recalculate(mut a: AttributeSet, modifiers: [AttributeModifier]) -> Vec<(str, f64, f64)> {
+    let n = a.entries.view().len()
+    if n == 0u64 { return Vec.new<(str, f64, f64)>() }
+    let new_vals = Vec.with_capacity<f64>(n)
+    {
+        let m = a.entries.view()
+        let keys = m.keys_view()
+        for i in 0u64..n {
+            let name = keys[i]
+            let e = m.val(i)
+            let has_override = false
+            let best_prio: i32 = -2147483648i32
+            let best_val: f64 = 0.0
+            let sum_flat: f64 = 0.0
+            let sum_pct: f64 = 0.0
+            let prod_factor: f64 = 1.0
+            let sum_post: f64 = 0.0
+            for mi in 0u64..modifiers.len() {
+                let md = modifiers[mi]
+                if md.attribute != name { continue }
+                if !std.f64.is_finite(md.magnitude) { continue }
+                match md.op {
+                    .Override => {
+                        if !has_override || md.priority >= best_prio {
+                            has_override = true
+                            best_prio = md.priority
+                            best_val = md.magnitude
+                        }
+                    }
+                    .AddFlat => { sum_flat += md.magnitude }
+                    .MultiplyPct => { sum_pct += md.magnitude }
+                    .MultiplyFactor => { prod_factor = prod_factor * md.magnitude }
+                    .AddPost => { sum_post += md.magnitude }
+                }
+            }
+            let raw = if has_override {
+                best_val
+            } else {
+                ((e.base + sum_flat) * (1.0 + sum_pct) * prod_factor) + sum_post
+            }
+            new_vals.push(attr_clamp_f64(raw, e.min_bound, e.max_bound, .None))
+        }
+        // Dynamic `max_attribute` clamping (fixed-point bounded to 4 passes for chained bounds)
+        for _pass in 0u32..4u32 {
+            let any_clamped = false
+            for i in 0u64..n {
+                let e = m.val(i)
+                if e.max_attribute is .Some(mn) {
+                    if m.index_of(mn) is .Some(mi) {
+                        let c = attr_clamp_f64(new_vals[i], e.min_bound, e.max_bound, .Some(new_vals[mi]))
+                        if c != new_vals[i] {
+                            new_vals[i] = c
+                            any_clamped = true
+                        }
+                    }
+                }
+            }
+            if !any_clamped { break }
+        }
+    }
+    attr_commit_recalculated(mut a, new_vals.view_of())
+}
+
+@deterministic
+priv fn attr_commit_recalculated(mut a: AttributeSet, new_vals: [f64]) -> Vec<(str, f64, f64)> {
+    let changed_idx = Vec.new<u64>()
+    let changes = Vec.new<(str, f64, f64)>()
+    {
+        let m = a.entries.view()
+        let keys = m.keys_view()
+        for i in 0u64..new_vals.len() {
+            let old_c = m.val(i).current
+            let new_c = new_vals[i]
+            if old_c != new_c {
+                changed_idx.push(i)
+                changes.push((keys[i].clone(), old_c, new_c))
+            }
+        }
+    }
+    if changed_idx.is_empty() { return changes }
+    let own = a.entries.edit()
+    let vals = own[0u64].edit_vals()
+    for ci in 0u64..changed_idx.len() {
+        let idx = changed_idx[ci]
+        vals[idx].current = new_vals[idx]
+    }
+    changes
+}
+
+// ---------------------------------------------------------------------------
+// 3. Stacking & Duration Modifiers (`DurationKind`, `StackPolicy`, `EffectSpec`, `ActiveEffect`)
+// ---------------------------------------------------------------------------
+
+/// Lifetime behavior for a gameplay effect.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DurationKind {
+    /// Permanently modifies `base` attribute values immediately upon application.
+    Instant
+    /// Continuous modifiers and granted tags remain active for `ticks` ticks, then expire.
+    Duration { ticks: u32 }
+    /// Executes periodic base-attribute pulses every `period_ticks` over `duration_ticks`
+    /// (`duration_ticks == 0` means infinite periodic until removed/cancelled).
+    Periodic { duration_ticks: u32, period_ticks: u32, execute_on_apply: bool }
+    /// Continuous modifiers and granted tags stay active until explicitly removed/cancelled.
+    Infinite
+}
+
+/// Stacking rule when applying an `EffectSpec` whose `id` is already active.
+@derive(Copy, Eq, Show, std.Json)
+pub enum StackPolicy {
+    /// Separate independent instances (each contributes its own modifiers and tag refs).
+    AggregateIndependent
+    /// Resets remaining duration of the existing instance (and increments up to `spec.max_stacks` if > 1).
+    RefreshDuration
+    /// Increments `stacks` up to `max_stacks` (scaling modifier magnitude) and refreshes duration.
+    StackAdd { max_stacks: u32 }
+    /// Replaces existing instance only if the incoming effect has strictly higher magnitude strength.
+    ReplaceIfStronger
+    /// Ignores the application if an instance with the same `spec.id` is already active.
+    IgnoreIfPresent
+}
+
+/// Declarative gameplay effect specification.
+@derive(Eq, Show, std.Json)
+pub struct EffectSpec {
+    pub id: str
+    pub duration: DurationKind
+    pub stack_policy: StackPolicy
+    pub max_stacks: u32
+    pub modifiers: Vec<AttributeModifier>
+    pub grant_tags: Vec<str>
+    pub effect_tags: Vec<str>
+    pub application_query: TagQuery
+    pub cancel_effects_with_tags: Vec<str>
+}
+
+@deterministic
+pub fn EffectSpec.new(id: str, duration: DurationKind) -> EffectSpec {
+    EffectSpec {
+        id: id.clone()
+        duration
+        stack_policy: .AggregateIndependent
+        max_stacks: 1u32
+        modifiers: Vec.new<AttributeModifier>()
+        grant_tags: Vec.new<str>()
+        effect_tags: Vec.new<str>()
+        application_query: TagQuery.empty()
+        cancel_effects_with_tags: Vec.new<str>()
+    }
+}
+
+@deterministic
+pub fn EffectSpec.instant(id: str) -> EffectSpec {
+    EffectSpec.new(id, .Instant)
+}
+
+@deterministic
+pub fn EffectSpec.timed(id: str, ticks: u32, stack_policy: StackPolicy) -> EffectSpec {
+    let s = EffectSpec.new(id, .Duration { ticks })
+    s.stack_policy = stack_policy
+    s
+}
+
+@deterministic
+pub fn EffectSpec.periodic(id: str, duration_ticks: u32, period_ticks: u32, execute_on_apply: bool) -> EffectSpec {
+    EffectSpec.new(id, .Periodic { duration_ticks, period_ticks, execute_on_apply })
+}
+
+@deterministic
+pub fn EffectSpec.infinite(id: str, stack_policy: StackPolicy) -> EffectSpec {
+    let s = EffectSpec.new(id, .Infinite)
+    s.stack_policy = stack_policy
+    s
+}
+
+/// Runtime instance of a live effect inside `AbilitySystem.active_effects`.
+@derive(Eq, Show, std.Json)
+pub struct ActiveEffect {
+    pub instance_id: u64
+    pub spec: EffectSpec
+    pub stacks: u32
+    pub remaining_ticks: u32
+    pub ticks_until_period: u32
+    pub has_expiry: bool
+    pub applied_tick: u32
+    pub applied_order: u64
+}
+
+/// Summary result returned by `AbilitySystem.apply_effect`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EffectApplyResult {
+    pub applied: bool
+    pub refreshed: bool
+    pub instance_id: u64
+    pub stacks: u32
+}
+
+/// Ergonomic gameplay effect wrapper around `EffectSpec` with fluent builders for scripts.
+@derive(Eq, Show, std.Json)
+pub struct GameplayEffect {
+    pub spec: EffectSpec
+}
+
+@deterministic
+pub fn GameplayEffect.new(id: str, duration: DurationKind) -> GameplayEffect {
+    GameplayEffect { spec: EffectSpec.new(id, duration) }
+}
+
+@deterministic
+pub fn GameplayEffect.from_spec(move spec: EffectSpec) -> GameplayEffect {
+    GameplayEffect { spec: move spec }
+}
+
+@deterministic
+pub fn GameplayEffect.instant(id: str) -> GameplayEffect {
+    GameplayEffect { spec: EffectSpec.instant(id) }
+}
+
+@deterministic
+pub fn GameplayEffect.timed(id: str, ticks: u32, stack_policy: StackPolicy) -> GameplayEffect {
+    GameplayEffect { spec: EffectSpec.timed(id, ticks, stack_policy) }
+}
+
+@deterministic
+pub fn GameplayEffect.periodic(id: str, duration_ticks: u32, period_ticks: u32, execute_on_apply: bool) -> GameplayEffect {
+    GameplayEffect { spec: EffectSpec.periodic(id, duration_ticks, period_ticks, execute_on_apply) }
+}
+
+@deterministic
+pub fn GameplayEffect.infinite(id: str, stack_policy: StackPolicy) -> GameplayEffect {
+    GameplayEffect { spec: EffectSpec.infinite(id, stack_policy) }
+}
+
+@deterministic
+pub fn GameplayEffect.with_modifier(move e: GameplayEffect, move m: AttributeModifier) -> GameplayEffect {
+    e.spec.modifiers.push(move m)
+    e
+}
+
+@deterministic
+pub fn GameplayEffect.with_grant_tag(move e: GameplayEffect, tag: str) -> GameplayEffect {
+    e.spec.grant_tags.push(tag.clone())
+    e
+}
+
+@deterministic
+pub fn GameplayEffect.with_effect_tag(move e: GameplayEffect, tag: str) -> GameplayEffect {
+    e.spec.effect_tags.push(tag.clone())
+    e
+}
+
+@deterministic
+pub fn GameplayEffect.with_cancel_tag(move e: GameplayEffect, tag: str) -> GameplayEffect {
+    e.spec.cancel_effects_with_tags.push(tag.clone())
+    e
+}
+
+@deterministic
+pub fn GameplayEffect.into_spec(move e: GameplayEffect) -> EffectSpec {
+    e.spec
+}
+
+@deterministic
+pub fn GameplayEffect.as_spec(e: GameplayEffect) -> EffectSpec {
+    e.spec.clone()
+}
+
+/// Deterministic scalar strength metric used by `StackPolicy.ReplaceIfStronger`.
+@deterministic
+pub fn effect_spec_strength(spec: EffectSpec, stacks: u32) -> f64 {
+    let st = if stacks == 0u32 { 1u32 } else { stacks }
+    let sf = st.to_f64()
+    let total: f64 = 0.0
+    for i in 0u64..spec.modifiers.len() {
+        let md = spec.modifiers[i]
+        if !std.f64.is_finite(md.magnitude) { continue }
+        match md.op {
+            .Override => { total += std.f64.abs(md.magnitude) }
+            .AddFlat | .MultiplyPct | .AddPost => { total += std.f64.abs(md.magnitude) * sf }
+            .MultiplyFactor => {
+                let prod: f64 = 1.0
+                for _ in 0u32..st { prod = prod * md.magnitude }
+                total += std.f64.abs(prod - 1.0)
+            }
+        }
+    }
+    total
+}
+
+@deterministic
+priv fn effect_matches_tag(spec: EffectSpec, tag_prefix: str) -> bool {
+    if tag_matches(spec.id, tag_prefix) { return true }
+    for i in 0u64..spec.grant_tags.len() {
+        if tag_matches(spec.grant_tags[i], tag_prefix) { return true }
+    }
+    for i in 0u64..spec.effect_tags.len() {
+        if tag_matches(spec.effect_tags[i], tag_prefix) { return true }
+    }
+    false
+}
+
+/// Aggregates all continuous active effects (`Duration` and `Infinite`, scaled by `stacks`)
+/// into `AttributeSet` in canonical deterministic order.
+@deterministic
+pub fn AttributeSet.recalculate_from_effects(mut a: AttributeSet, effects: [ActiveEffect]) -> Vec<(str, f64, f64)> {
+    let n = a.entries.view().len()
+    if n == 0u64 { return Vec.new<(str, f64, f64)>() }
+    let new_vals = Vec.with_capacity<f64>(n)
+    {
+        let m = a.entries.view()
+        let keys = m.keys_view()
+        for i in 0u64..n {
+            let name = keys[i]
+            let e = m.val(i)
+            let has_override = false
+            let best_prio: i32 = -2147483648i32
+            let best_order: u64 = 0u64
+            let best_val: f64 = 0.0
+            let sum_flat: f64 = 0.0
+            let sum_pct: f64 = 0.0
+            let prod_factor: f64 = 1.0
+            let sum_post: f64 = 0.0
+            for ei in 0u64..effects.len() {
+                let eff = effects[ei]
+                if (eff.spec.duration is .Instant) || (eff.spec.duration is .Periodic { .. }) {
+                    continue
+                }
+                let st = if eff.stacks == 0u32 { 1u32 } else { eff.stacks }
+                let sf = st.to_f64()
+                for mi in 0u64..eff.spec.modifiers.len() {
+                    let md = eff.spec.modifiers[mi]
+                    if md.attribute != name { continue }
+                    if !std.f64.is_finite(md.magnitude) { continue }
+                    match md.op {
+                        .Override => {
+                            let wins = !has_override
+                                || md.priority > best_prio
+                                || (md.priority == best_prio && eff.applied_order >= best_order)
+                            if wins {
+                                has_override = true
+                                best_prio = md.priority
+                                best_order = eff.applied_order
+                                best_val = md.magnitude
+                            }
+                        }
+                        .AddFlat => { sum_flat += md.magnitude * sf }
+                        .MultiplyPct => { sum_pct += md.magnitude * sf }
+                        .MultiplyFactor => {
+                            for _ in 0u32..st { prod_factor = prod_factor * md.magnitude }
+                        }
+                        .AddPost => { sum_post += md.magnitude * sf }
+                    }
+                }
+            }
+            let raw = if has_override {
+                best_val
+            } else {
+                ((e.base + sum_flat) * (1.0 + sum_pct) * prod_factor) + sum_post
+            }
+            new_vals.push(attr_clamp_f64(raw, e.min_bound, e.max_bound, .None))
+        }
+        for _pass in 0u32..4u32 {
+            let any_clamped = false
+            for i in 0u64..n {
+                let e = m.val(i)
+                if e.max_attribute is .Some(mn) {
+                    if m.index_of(mn) is .Some(mi) {
+                        let c = attr_clamp_f64(new_vals[i], e.min_bound, e.max_bound, .Some(new_vals[mi]))
+                        if c != new_vals[i] {
+                            new_vals[i] = c
+                            any_clamped = true
+                        }
+                    }
+                }
+            }
+            if !any_clamped { break }
+        }
+    }
+    attr_commit_recalculated(mut a, new_vals.view_of())
+}

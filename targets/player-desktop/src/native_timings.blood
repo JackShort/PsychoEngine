@@ -1,0 +1,169 @@
+/// Reads the times that the GPU measured.
+namespace pe_player_desktop
+
+/// Detailed mode records every named pass. Sparse core timestamps continue
+/// to drive automatic resolution when the extra timing is switched off.
+pub fn NativeGpuBackend.measure_gpu(b: NativeGpuBackend, on: bool) -> bool needs { pe.ffi.wgpu.WgpuRaw } {
+    if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return false }
+    pe.ffi.wgpu.WgpuRaw.context_measure_gpu(b.wgpu_ctx, if on { 1u32 } else { 0u32 }) != 0u32
+}
+
+/// Dawn resolves WebGPU timestamps to nanoseconds. The driver returns opaque
+/// pass tags with the ticks. Use the same overlap accounting as the desktop
+/// frame-time report and the same ten core slots as the other backends.
+priv fn metal_tick(bytes: [u8], at: u64) -> u64 {
+    read_le_u32(bytes, at).to_u64() | (read_le_u32(bytes, at + 4u64).to_u64() << 32u64)
+}
+
+fn metal_timings(bytes: [u8]) -> Vec<DecodedGpuFrame> {
+    let out = Vec.new<DecodedGpuFrame>()
+    let at = 0u64
+    let previous = 0u64
+    while at + 16u64 <= bytes.len() {
+        let frame = read_le_u32(bytes, at)
+        let whole = read_le_u32(bytes, at + 4u64) != 0u32
+        let count = read_le_u32(bytes, at + 8u64).to_u64()
+        let extra = read_le_u32(bytes, at + 12u64)
+        at += 16u64
+        if extra != 0u32 && extra != 16u32 || extra.to_u64() > bytes.len() - at { break }
+        let begin_tick = 0u64
+        let end_tick = 0u64
+        if extra == 16u32 {
+            begin_tick = metal_tick(bytes, at)
+            end_tick = metal_tick(bytes, at + 8u64)
+            at += 16u64
+            if !whole || begin_tick == 0u64 || end_tick <= begin_tick { break }
+        }
+        if count > 144u64 || count * 28u64 > bytes.len() - at { break }
+        let names = Vec.with_capacity<str>(count)
+        let passes = Vec.with_capacity<GpuPassSpan>(count)
+        let core_ms: [f32; 10] = [0.0f32; 10]
+        let end = end_tick
+        for _ in 0u64..count {
+            if bytes.len() - at < 28u64 { return out }
+            let part = read_le_u32(bytes, at).to_u64()
+            let core = (read_le_u32(bytes, at + 4u64) & 1u32) != 0u32
+            let from_tick = metal_tick(bytes, at + 8u64)
+            let to_tick = metal_tick(bytes, at + 16u64)
+            let length = read_le_u32(bytes, at + 24u64).to_u64()
+            at += 28u64
+            if length > 255u64 || length > bytes.len() - at { return out }
+            let label = std.text.from_utf8_lossy(bytes[at..at + length])
+            at += length
+            if from_tick == 0u64 || to_tick <= from_tick || to_tick - from_tick > 10000000000u64 { continue }
+            if part >= GPU_PART_COUNT && part != 255u64 { continue }
+            passes.push(GpuPassSpan { from_tick, to_tick, part, label_index: names.len() })
+            names.push(gpu_label_name(label, part.to_u32()))
+            if core && part < 10u64 {
+                core_ms[part] += (to_tick - from_tick).to_f32() * 1.0e-6f32
+            }
+            if to_tick > end { end = to_tick }
+        }
+        let first = if begin_tick != 0u64 { begin_tick } else { end }
+        for sample in passes {
+            if sample.to_tick <= end && sample.from_tick < first { first = sample.from_tick }
+        }
+        if first >= end || end - first > 10000000000u64 || end <= previous { continue }
+        if previous > first && previous < end { first = previous }
+        if end > previous { previous = end }
+        let row = split_named_parts(frame, first, end, passes.view_of(), 1.0e-6f32, names)
+        row.start_ms = first.to_f64() * 1.0e-6f64
+        row.whole = whole
+        let core_sum = 0.0f64
+        for ms in core_ms { core_sum += ms.to_f64() }
+        row.core_sum = .Some(core_sum)
+        out.push(DecodedGpuFrame { frame, total_ms: row.span_ms, core_ms, parts_row: move row })
+    }
+    out
+}
+
+/// Drains completed hardware GPU pass-timing rows from `pe-wgpu` without stalling.
+pub fn NativeGpuBackend.drain_gpu_timings(b: NativeGpuBackend) -> Vec<DecodedGpuFrame> needs { pe.ffi.wgpu.WgpuRaw } {
+    let out = Vec.new<DecodedGpuFrame>()
+    if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return out }
+    let empty: [u8; 0] = []
+    let need = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, REQ_GPU_TIMINGS, mut empty)
+    if need <= 0i64 { return out }
+    let nbytes = need.to_u64()
+    let buf = Vec.filled<u8>(nbytes, 0u8)
+    let got = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, REQ_GPU_TIMINGS, mut buf.items.slice_mut(0u64, nbytes))
+    if got <= 0i64 { return out }
+    let avail = std.num.min<u64>(got.to_u64(), nbytes)
+    metal_timings(buf.items.slice(0u64, avail))
+}
+
+/// Keep the renderer-independent transport agnostic of game plugin names.
+/// Several draws can represent the same named part, or the same part can
+/// straddle a barrier. Aggregate those only in the report, never in a trace.
+priv fn gpu_label_name(label: str, category: u32) -> str {
+    if label == "screen-space near-field GI" || label == "SSGI bilateral filter" { return "screenBounce" }
+    if label == "soft shadows" { return "softShadow" }
+    if label == "velocity tile max" || label == "velocity neighbor max" || label == "reconstruction motion blur" { return "motionBlur" }
+    if label == "dof prefilter" || label == "dof near dilate" || label == "two-layer bokeh dof" { return "depthOfField" }
+    if label == "luminance histogram" || label == "exposure adaptation" { return "exposure" }
+    if label == "debug_draw" { return "debugLines" }
+    if label.starts_with("pe-ocean.") {
+        if label == "pe-ocean.bounded_water" || label == "pe-ocean.surface_draw" || label == "pe-ocean.water_film" || label == "pe-ocean.spray_draw" { return "plugin.ocean.water" }
+        return "plugin.ocean.preCompute"
+    }
+    if label == "pe-destruction.fragmentPose" { return "plugin.destruction.preCompute" }
+    if label == "pe-destruction.fragmentDraw" || label == "pe-destruction.fragmentShade" { return "plugin.destruction.opaque" }
+    if label == "pe-fluids.coarse.precompute" || label == "pe-fluids.detail.precompute" { return "plugin.fluids.preCompute" }
+    if label.starts_with("pe-fluids.") { return "plugin.fluids.translucent" }
+    if category.to_u64() < GPU_PART_COUNT { return GPU_PART_NAMES[category.to_u64()].clone() }
+    label.clone()
+}
+
+/// Decode complete rows only. A short or invalid tail cannot be interpreted
+/// as the next frame or falsely marked as timing data that arrived late.
+fn decode_gpu_timeline(bytes: [u8]) -> Vec<DecodedGpuFrame> {
+    let out = Vec.new<DecodedGpuFrame>()
+    let base = 0u64
+    while bytes.len() - base >= GPU_TIMELINE_HEADER_BYTES {
+        let frame = read_le_u32(bytes, base)
+        let total_ms = read_le_f32(bytes, base + 4u64)
+        let core_ms: [f32; 10] = [0.0f32; 10]
+        let core_sum = 0.0f64
+        for c in 0u64..10u64 {
+            core_ms[c] = read_le_f32(bytes, base + 8u64 + c * 4u64)
+            if core_ms[c].is_finite() { core_sum += core_ms[c].to_f64() }
+        }
+        let span_ms = read_le_f32(bytes, base + 48u64)
+        let mask = read_le_u32(bytes, base + 56u64)
+        let has_part: [bool; 30] = [false; 30]
+        let parts_ms: [f32; 30] = [0.0f32; 30]
+        for p in 0u64..30u64 {
+            has_part[p] = (mask & (1u32 << p.to_u32())) != 0u32
+            parts_ms[p] = read_le_f32(bytes, base + 60u64 + p * 4u64)
+        }
+        let lo = read_le_u32(bytes, base + 180u64).to_u64()
+        let hi = read_le_u32(bytes, base + 184u64).to_u64()
+        let start_ms = std.f64.from_bits(lo | (hi << 32u64))
+        let ahead_ms = read_le_f32(bytes, base + 188u64)
+        let unnamed_ms = read_le_f32(bytes, base + 192u64)
+        let whole = read_le_u32(bytes, base + 196u64)
+        let count = read_le_u32(bytes, base + 200u64).to_u64()
+        if whole > 1u32 || count > 144u64 || !start_ms.is_finite() || !span_ms.is_finite() || !total_ms.is_finite() || !ahead_ms.is_finite() || !unnamed_ms.is_finite() || span_ms < 0.0f32 || unnamed_ms < 0.0f32 { break }
+        base += GPU_TIMELINE_HEADER_BYTES
+        let ordered = Vec.with_capacity<GpuTimedPart>(count)
+        for i in 0u64..count {
+            if bytes.len() - base < 16u64 { return out }
+            let at_ms = read_le_f32(bytes, base)
+            let ms = read_le_f32(bytes, base + 4u64)
+            let category = read_le_u32(bytes, base + 8u64)
+            let size = read_le_u32(bytes, base + 12u64).to_u64()
+            base += 16u64
+            if size > 255u64 || size > bytes.len() - base || !at_ms.is_finite() || !ms.is_finite() || ms < 0.0f32 { return out }
+            let label = std.text.from_utf8_lossy(bytes[base..base + size])
+            base += size
+            ordered.push(GpuTimedPart { name: gpu_label_name(label, category), at_ms, ms })
+        }
+        out.push(DecodedGpuFrame {
+            frame
+            total_ms
+            core_ms
+            parts_row: GpuPartsRow { frame, span_ms, unnamed_ms, has_part, parts_ms, start_ms, ahead_ms, whole: whole == 1u32, ordered: move ordered, core_sum: .Some(core_sum) }
+        })
+    }
+    out
+}

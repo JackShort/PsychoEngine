@@ -1,0 +1,600 @@
+/// The states that world plugins keep in a run, and the set that calls them.
+namespace engine
+
+priv const WORLD_PLUGIN_STATE_OWNER: str = "__pe_world_plugin__"
+priv const WORLD_PLUGIN_STATES_KEY: str = "states"
+priv const WORLD_PLUGIN_COMPILED_KEY: str = "compiled_save"
+
+/// Reads an internal engine state string (`"states"` or `"compiled_save"`) from `play.plugin_answers`.
+fn get_play_internal_state(play: world.Arcade, key: str) -> str {
+    for i in 0u64..play.plugin_answers.len() {
+        let a = play.plugin_answers[i]
+        if a.owner == WORLD_PLUGIN_STATE_OWNER && a.key == key {
+            if (try std.json.Value.parse(a.value_json)) is .Ok(.Str { value }) {
+                return value
+            }
+        }
+    }
+    ""
+}
+
+/// Pops an internal engine state string from `play.plugin_answers` before building `WorldView`
+/// or calling `run.step()` so internal plugin/script states never leak into script `input.results`.
+priv fn take_play_internal_state(mut play: world.Arcade, key: str) -> str {
+    let found = ""
+    let kept = Vec.with_capacity<world.PluginAnswer>(play.plugin_answers.len())
+    for i in 0u64..play.plugin_answers.len() {
+        let a = play.plugin_answers[i]
+        if a.owner == WORLD_PLUGIN_STATE_OWNER && a.key == key {
+            if (try std.json.Value.parse(a.value_json)) is .Ok(.Str { value }) {
+                found = move value
+            }
+        } else {
+            kept.push(world.PluginAnswer {
+                owner: a.owner.clone()
+                key: a.key.clone()
+                value_json: a.value_json.clone()
+            })
+        }
+    }
+    play.plugin_answers = move kept
+    found
+}
+
+/// Stores an internal engine state string into `play.plugin_answers` (no-op when `val` is empty
+/// so non-plugin / non-compiled golden digests remain 100% bit-exact!).
+priv fn put_play_internal_state(mut play: world.Arcade, key: str, val: str) {
+    if val.is_empty() { return }
+    let jb = JsonOut.with_capacity(val.len() + 8u64)
+    jb.push_str(val)
+    let encoded = jb.into_str()
+    for i in 0u64..play.plugin_answers.len() {
+        if play.plugin_answers[i].owner == WORLD_PLUGIN_STATE_OWNER && play.plugin_answers[i].key == key {
+            play.plugin_answers[i].value_json = encoded
+            return
+        }
+    }
+    play.plugin_answers.push(world.PluginAnswer {
+        owner: WORLD_PLUGIN_STATE_OWNER.clone()
+        key: key.clone()
+        value_json: encoded
+    })
+}
+
+/// Reads the canonical multi-plugin `PluginStateStore` JSON stored on `play.external_native_states_json`
+/// (falling back to legacy `plugin_answers` internal slot if present; empty when 0 plugins are active).
+pub fn get_play_world_plugins_json(play: world.Arcade) -> str {
+    if !play.external_native_states_json.is_empty() {
+        return play.external_native_states_json.clone()
+    }
+    get_play_internal_state(play, WORLD_PLUGIN_STATES_KEY)
+}
+
+fn run_has_active_scripts_with_hooks<M: world.GameplayModule>(
+    run: world.Run<M, world.NoPlugins>,
+    hooks: Option<WorldPluginHooks>,
+) -> bool {
+    let .Some(proj) = run.template else { return false }
+    if hooks is .Some(h) && h.has_active(proj) {
+        return true
+    }
+    if project_uses_compiled_pe_frame(proj) {
+        return true
+    }
+    if run.state.play.runtime.levels is .Some(lv) && lv.stream is .Some(_) {
+        return true
+    }
+    if run.state.play.has_walkers() {
+        return true
+    }
+    for ai in 0u64..run.state.play.sdk.actor_count() {
+        if run.state.play.sdk.actor(ai).active && !run.state.play.sdk.actor(ai).bindings.is_empty() {
+            return true
+        }
+    }
+    if proj.scripts.get_view(proj.game.rules) is .Some(script) {
+        let src = script.to_owned()
+        if !world.script_keeps_its_state(src) && is_lone_script(src) {
+            return true
+        }
+    }
+    false
+}
+
+/// Executes one deterministic 60 Hz tick including ALL 14 active `WorldPlugin`s via `WorldPluginHooks`,
+/// real compiled `pe.Frame` `GameLibrary` scripts (falling back to `VenomScriptModule` ONLY for legacy
+/// `step(state: str, input: str)` scripts), Pure-Venom SDK behaviors, and streamed levels/nav, with
+/// atomic rollback on any failure.
+fn step_project_run_one<M: world.GameplayModule + std.Storable>(mut run: world.Run<M, world.NoPlugins>) -> Result<(), str> {
+    step_project_run_one_with_hooks(mut run, .None)
+}
+
+pub fn step_project_run_one_with_hooks<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    hooks: Option<WorldPluginHooks>,
+) -> Result<(), str> {
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    let tmp_handle = 0u64
+    let res = step_project_run_one_impl(mut run, hooks, mut tmp_handle, mut compiled_vec)
+    if tmp_handle != 0u64 {
+        if hooks is .Some(h) { h.call_close_session(tmp_handle) }
+    }
+    res
+}
+
+/// Steps one tick using and preserving a persistent live boxed `PluginSet` session handle
+/// (`plugin_handle`) so non-serialized runtime plugin state (e.g. `pe_walk.MeshKeeper`) survives
+/// across ticks identically to `world.Run<M, P>`.
+pub fn step_project_run_one_live<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>,
+    hooks: Option<WorldPluginHooks>,
+    mut plugin_handle: u64,
+) -> Result<(), str> {
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    step_project_run_one_impl(mut run, hooks, mut plugin_handle, mut compiled_vec)
+}
+
+/// Merges `extra_json` (e.g. NPC `spots` query results) into `base_hits_json` without clobbering
+/// already-evaluated physics (`ray`, `sweep`, `overlap`, `bone`, `hitRegions`) query entries.
+priv fn merge_hits_json(base_hits_json: str, extra_json: str) -> str {
+    let eb = extra_json.trim()
+    if eb.is_empty() || eb == "{}" || eb == "null" {
+        return if base_hits_json.trim().is_empty() { "{}" } else { base_hits_json.clone() }
+    }
+    let bb = base_hits_json.trim()
+    if bb.is_empty() || bb == "{}" || bb == "null" {
+        return eb.clone()
+    }
+    let .Ok(.Object { keys: bkeys, values: bvals }) = (try std.json.Value.parse(bb)) else {
+        return eb.clone()
+    }
+    let .Ok(.Object { keys: ekeys, values: evals }) = (try std.json.Value.parse(eb)) else {
+        return bb.clone()
+    }
+    let out = pe_codec.SortedMap.new<str>()
+    let nb = if bkeys.len() < bvals.len() { bkeys.len() } else { bvals.len() }
+    for i in 0u64..nb {
+        let _ = out.insert(bkeys[i].clone(), std.json.encode<std.json.Value>(bvals[i]))
+    }
+    let ne = if ekeys.len() < evals.len() { ekeys.len() } else { evals.len() }
+    for i in 0u64..ne {
+        let _ = out.insert(ekeys[i].clone(), std.json.encode<std.json.Value>(evals[i]))
+    }
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_byte(123u8)
+    for i in 0u64..out.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if out.key_at(i) is .Some(k) && out.val_at_view(i) is .Some(v) {
+            jb.push_str(k)
+            jb.push_byte(58u8)
+            jb.push_raw(v)
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Zero-plugin-dep `world.PluginSet` adapter backed by `WorldPluginHooks`, allowing `pe` to execute
+/// `.PrePhysics`, `PluginSet.step_physics` (including ocean water/buoyancy!), `carry_out_plugin_calls`,
+/// `.Animation`, and `.PostPhysics` directly inside `world.SimState.step` in the exact 1:1 order
+/// as `Run<WebGameplayModule, WebPluginSet>` and `Run<M, DesktopPluginSet>`.
+priv struct HookedPluginSet {
+    walk: world.WalkGround = world.WalkGround.none()
+    hooks: Option<WorldPluginHooks>
+    proj: Option<world.Project>
+    states_json: str
+    seed: u32
+    pre_sensed_npc: bool
+    has_internal_dispatch: bool
+    live_handle: u64
+    has_own_water: bool
+}
+
+fn HookedPluginSet.new(
+    hooks: Option<WorldPluginHooks>,
+    proj: Option<world.Project>,
+    states_json: str,
+    seed: u32,
+    pre_sensed_npc: bool,
+    has_internal_dispatch: bool,
+    live_handle: u64,
+    has_own_water: bool,
+) -> HookedPluginSet {
+    HookedPluginSet {
+        hooks
+        proj: match proj { .Some(p) => .Some(p.clone_project()), .None => .None }
+        states_json: states_json.clone()
+        seed
+        pre_sensed_npc
+        has_internal_dispatch
+        live_handle
+        has_own_water
+    }
+}
+
+priv fn make_hook_arcade(
+    terrain: world.Terrain,
+    physics: world.Physics,
+    poses: world.Poses,
+    water_y: f32,
+    weather: world.TickWeather,
+) -> world.Arcade {
+    let a = world.Arcade.bare(physics.clone_physics(), terrain.clone_terrain(), water_y, world.SdkStore.new("main"))
+    a.poses = poses.clone()
+    a.weather = weather
+    a
+}
+
+impl world.PluginServices for HookedPluginSet {}
+
+impl world.PluginSet for HookedPluginSet {
+    // #if pe-vegetation
+    fn plant_fitter(s: HookedPluginSet) -> Option<world.PlantFitter> {
+        if s.hooks is .Some(h) { return h.plant_fitter }
+        .None
+    }
+    // #endif pe-vegetation
+
+    fn require_npc_plan(s: HookedPluginSet) -> bool { s.has_internal_dispatch }
+
+    fn start(like: HookedPluginSet, _project: world.Project, _seed: u32, _terrain: world.Terrain) -> Result<HookedPluginSet, Vec<world.Issue>> {
+        .Ok(world.PluginSet.duplicate(like))
+    }
+
+    fn duplicate(s: HookedPluginSet) -> HookedPluginSet {
+        HookedPluginSet {
+            hooks: s.hooks
+            proj: match s.proj { .Some(p) => .Some(p.clone_project()), .None => .None }
+            states_json: s.states_json.clone()
+            seed: s.seed
+            pre_sensed_npc: s.pre_sensed_npc
+            has_internal_dispatch: s.has_internal_dispatch
+            live_handle: s.live_handle
+            has_own_water: s.has_own_water
+        }
+    }
+
+    fn swap_walk(mut s: HookedPluginSet, mut walk: world.WalkGround) {
+        std.mem.swap(mut s.walk, mut walk)
+    }
+
+    fn follow_navigation(mut s: HookedPluginSet, at: world.PluginTick, mut a: world.Arcade) -> Result<(), str> {
+        if a.needs_walk_tiles() { s.walk.prepare_stream(a)? }
+        if !a.needs_walk_tiles() && s.has_internal_dispatch && s.has_own_water && s.hooks is .Some(h) {
+            let out = if s.live_handle != 0u64 {
+                h.call_session_command(s.live_handle, "__pe_internal__", "navigate", "", at.tick, at.seed, a)?
+            } else if s.proj is .Some(p) {
+                let result = h.call_tell_command(p, s.states_json, "__pe_internal__", "navigate", "", at.tick, at.seed, a)?
+                s.states_json = result.states_json.clone()
+                move result
+            } else { return .Err("navigation state unavailable") }
+            if out.extra_json != "no_mesh" {
+                a.navigation = move out.play.navigation
+                a.wishes = move out.play.wishes
+                return .Ok(())
+            }
+        }
+        a.follow_on(s.walk, at, s)
+    }
+
+    fn methods(s: HookedPluginSet) -> Vec<world.PluginMethods> {
+        match (s.hooks, s.proj) {
+            (.Some(h), .Some(p)) => h.call_plugin_methods(p)
+            _ => Vec.new<world.PluginMethods>()
+        }
+    }
+
+    fn run(
+        mut s: HookedPluginSet,
+        phase: pe_plugin.SimPhase,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> Result<(), str> {
+        let .Some(h) = s.hooks else { return .Ok(()) }
+        let tmp = make_hook_arcade(terrain, physics, poses, at.water_y, at.weather)
+        if s.live_handle != 0u64 {
+            let op = match phase {
+                .PrePhysics => "pre_physics"
+                .Animation => "phase_animation"
+                .PostPhysics => "phase_post_physics"
+            }
+            let arg = match phase {
+                .PostPhysics => if s.pre_sensed_npc { "skip_npc" } else { "" }
+                _ => ""
+            }
+            let out = h.call_session_command(s.live_handle, "__pe_internal__", op, arg, at.tick, at.seed, tmp)?
+            physics = move out.play.physics
+            poses = move out.play.poses
+            return .Ok(())
+        }
+        let .Some(p) = s.proj else { return .Ok(()) }
+        match phase {
+            .PrePhysics => {
+                let out = h.call_pre_physics(p, s.states_json, at.tick, at.seed, tmp)?
+                s.states_json = move out.states_json
+                physics = move out.play.physics
+                poses = move out.play.poses
+            }
+            .Animation => {
+                if !s.has_internal_dispatch { return .Ok(()) }
+                let out = h.call_tell_command(
+                    p, s.states_json, "__pe_internal__", "phase_animation", "", at.tick, at.seed, tmp,
+                )?
+                s.states_json = move out.states_json
+                physics = move out.play.physics
+                poses = move out.play.poses
+            }
+            .PostPhysics => {
+                if !s.has_internal_dispatch { return .Ok(()) }
+                let arg = if s.pre_sensed_npc { "skip_npc" } else { "" }
+                let out = h.call_tell_command(
+                    p, s.states_json, "__pe_internal__", "phase_post_physics", arg, at.tick, at.seed, tmp,
+                )?
+                s.states_json = move out.states_json
+                physics = move out.play.physics
+                poses = move out.play.poses
+            }
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut _s: HookedPluginSet, _terrain: world.Terrain, _physics: world.Physics, _poses: world.Poses) -> Result<(), str> {
+        .Ok(())
+    }
+
+    fn step_physics(
+        s: HookedPluginSet,
+        mut physics: world.Physics,
+        terrain: world.Terrain,
+        water_y: f32,
+        tick: u32,
+    ) -> Result<(), str> {
+        if s.live_handle != 0u64 {
+            if s.has_own_water {
+                if s.hooks is .Some(h) {
+                    let tmp = world.Arcade.bare(physics.clone_physics(), terrain.clone_terrain(), water_y, world.SdkStore.new("main"))
+                    let out = h.call_session_command(s.live_handle, "__pe_internal__", "step_physics", "", tick, s.seed, tmp)?
+                    physics = move out.play.physics
+                    return .Ok(())
+                }
+            }
+            return physics.step_at(terrain, water_y, tick)
+        }
+        if s.has_internal_dispatch {
+            if s.hooks is .Some(h) && s.proj is .Some(p) {
+                let tmp = world.Arcade.bare(physics.clone_physics(), terrain.clone_terrain(), water_y, world.SdkStore.new("main"))
+                let out = h.call_tell_command(
+                    p, s.states_json, "__pe_internal__", "step_physics", "", tick, s.seed, tmp,
+                )?
+                physics = move out.play.physics
+                return .Ok(())
+            }
+        }
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(_s: HookedPluginSet) -> pe_plugin.PluginStateStore {
+        pe_plugin.PluginStateStore.new()
+    }
+
+    fn query(
+        s: HookedPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> Result<str, str> {
+        let .Some(h) = s.hooks else { return .Err("inactive plugin ${id}") }
+        let tmp = make_hook_arcade(terrain, physics, poses, at.water_y, at.weather)
+        if s.live_handle != 0u64 {
+            return h.call_session_query(s.live_handle, id, method, args_json, at.tick, at.seed, tmp)
+        }
+        let .Some(p) = s.proj else { return .Err("inactive plugin ${id}") }
+        h.call_ask_query(p, s.states_json, id, method, args_json, at.tick, at.seed, tmp)
+    }
+
+    fn query_rows(
+        s: HookedPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> Result<world.PluginRows, str> {
+        let .Some(h) = s.hooks else { return .Err("inactive plugin ${id}") }
+        let tmp = make_hook_arcade(terrain, physics, poses, at.water_y, at.weather)
+        if s.live_handle != 0u64 {
+            let query = h.session_query_rows
+            return match query(s.live_handle, id.clone(), method.clone(), args_json.clone(), at.tick, at.seed, tmp) {
+                .Ok(answer) => .Ok(answer.owned_rows())
+                .Err(e) => .Err(e.clone())
+            }
+        }
+        let .Some(p) = s.proj else { return .Err("inactive plugin ${id}") }
+        let (size, data) = h.call_ask_query_rows(p, s.states_json, id, method, args_json, at.tick, at.seed, tmp)?
+        world.PluginRows.from_payload(size, data.view_of())
+    }
+
+    fn command(
+        mut s: HookedPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> Result<str, str> {
+        let .Some(h) = s.hooks else { return .Err("inactive plugin ${id}") }
+        let tmp = make_hook_arcade(terrain, physics, poses, at.water_y, at.weather)
+        if s.live_handle != 0u64 {
+            let out = h.call_session_command(s.live_handle, id, method, args_json, at.tick, at.seed, tmp)?
+            physics = move out.play.physics
+            poses = move out.play.poses
+            return .Ok(move out.extra_json)
+        }
+        let .Some(p) = s.proj else { return .Err("inactive plugin ${id}") }
+        let out = h.call_tell_command(p, s.states_json, id, method, args_json, at.tick, at.seed, tmp)?
+        s.states_json = move out.states_json
+        physics = move out.play.physics
+        poses = move out.play.poses
+        .Ok(move out.extra_json)
+    }
+}
+
+/// Pure-Venom `world.GameplayModule` adapter used by `runner.blood` inside `SimState.step` so
+/// standalone `.venom` scripts, `StillModule` scripts, and SDK behavior projects execute in the
+/// exact same 1:1 `step_pre_scripts_compiled` -> script -> `step_post_scripts(..., run_queries: true)`
+/// pipeline as `WebGameplayModule` in `targets/player-web`.
+priv struct EngineStepModule {
+    proj: world.Project
+    inner: world.VenomScriptModule
+    prev_state_json: str
+    run_behaviors: bool
+    skip_script: bool
+    captured_npc_changes: str
+    captured_queries: str
+}
+
+impl world.GameplayModule for EngineStepModule {
+    fn abi_tag(m: EngineStepModule) -> world.ScriptAbiTag {
+        world.GameplayModule.abi_tag(m.inner)
+    }
+    fn module_id(m: EngineStepModule) -> str {
+        world.GameplayModule.module_id(m.inner)
+    }
+    fn clone_module(m: EngineStepModule) -> EngineStepModule {
+        EngineStepModule {
+            proj: m.proj.clone_project()
+            inner: world.GameplayModule.clone_module(m.inner)
+            prev_state_json: m.prev_state_json.clone()
+            run_behaviors: m.run_behaviors
+            skip_script: m.skip_script
+            captured_npc_changes: m.captured_npc_changes.clone()
+            captured_queries: m.captured_queries.clone()
+        }
+    }
+    fn snapshot_state_json(m: EngineStepModule) -> str {
+        world.GameplayModule.snapshot_state_json(m.inner)
+    }
+    fn restore_state_json(mut m: EngineStepModule, json: str) -> Result<(), world.ScriptError> {
+        world.GameplayModule.restore_state_json(mut m.inner, json)?;
+        m.prev_state_json = m.inner.state_json.clone()
+        .Ok(())
+    }
+    fn reset_from(mut m: EngineStepModule, source: EngineStepModule) {
+        m = world.GameplayModule.clone_module(source)
+    }
+    fn step(mut m: EngineStepModule, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        world.GameplayModule.step(mut m.inner, mut ctx)
+    }
+    fn on_world_timer(mut m: EngineStepModule, mut ctx: world.HookCtx, timer: world.TimerEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_world_timer(mut m.inner, mut ctx, timer)
+    }
+    fn on_world_message(mut m: EngineStepModule, mut ctx: world.HookCtx, msg: world.MessageEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_world_message(mut m.inner, mut ctx, msg)
+    }
+    fn on_behavior_spawn(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_spawn(mut m.inner, mn, mut ctx, mut s, p)
+    }
+    fn on_behavior_tick(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_tick(mut m.inner, mn, mut ctx, mut s, p)
+    }
+    fn on_behavior_trigger(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str, hit: world.TriggerHit) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_trigger(mut m.inner, mn, mut ctx, mut s, p, hit)
+    }
+    fn on_behavior_batch(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_batch(mut m.inner, mn, mut ctx, mut rows)
+    }
+    fn on_behavior_message(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str, msg: world.MessageEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_message(mut m.inner, mn, mut ctx, mut s, p, msg)
+    }
+    fn on_behavior_timer(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str, timer: world.TimerEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_timer(mut m.inner, mn, mut ctx, mut s, p, timer)
+    }
+    fn on_behavior_destroy(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_destroy(mut m.inner, mn, mut ctx, mut s, p)
+    }
+    fn is_compiled_program(m: EngineStepModule) -> bool { !m.inner.has_sdk_hooks() }
+    fn step_compiled_program(
+        mut m: EngineStepModule,
+        mut a: world.Arcade,
+        tick: u32,
+        seat: u32,
+        seed: u32,
+        mut events: Vec<world.SimEvent>,
+        mut finish_out: Option<world.MatchEnd>,
+    ) -> Result<bool, str> {
+        m.prev_state_json = m.inner.state_json.clone()
+        m.captured_npc_changes = ""
+        m.captured_queries = ""
+        if m.skip_script {
+            return .Ok(true)
+        }
+        if m.run_behaviors {
+            step_project_behaviors(m.proj, tick, mut a)?
+        }
+        if m.inner.still {
+            return .Ok(true)
+        }
+        let view = a.make_world_view(tick, seat, seed, .None)
+        let me = world.ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
+        let budget = world.StepBudget.new(world.DEFAULT_GAMEPLAY_MAX_STEPS)
+        let ctx = world.HookCtx.new(move view, "", "", move me, budget)
+        let started = a.metrics.now_ns()
+        if world.GameplayModule.step(mut m.inner, mut ctx) is .Err(e) {
+            m.inner.state_json = m.prev_state_json.clone()
+            return .Err(e.message())
+        }
+        if a.metrics.enabled {
+            let ended = a.metrics.now_ns()
+            let costs = "{\"instructions\":${ctx.budget.used},\"instructionBudget\":${budget.limit},\"commands\":${ctx.intents.len()}}"
+            a.record_module("world",tick,"step",1u64,"world",started,ended,costs)
+        }
+        a.runtime.npc_world_json = ""
+        a.runtime.queries_json = ""
+        a.apply_intents(ctx.intents.view_of(), tick, mut finish_out)?
+        m.captured_npc_changes = a.runtime.npc_world_json.clone()
+        m.captured_queries = a.runtime.queries_json.clone()
+        if a.runtime.npc_frame_json.is_empty() { a.runtime.npc_world_json = "" }
+        a.last_steps_used = ctx.budget.used
+        .Ok(true)
+    }
+    fn commit_compiled_program(mut m: EngineStepModule) {
+        m.prev_state_json = m.inner.state_json.clone()
+    }
+    fn rollback_compiled_program(mut m: EngineStepModule) {
+        m.inner.state_json = m.prev_state_json.clone()
+    }
+}
+
+priv fn rollback_live_step<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    move saved_play: world.Arcade,
+    saved_mod: str,
+    saved_tick: u32,
+    saved_orders: u32,
+    move saved_result: Option<world.MatchEnd>,
+    hooks: Option<WorldPluginHooks>,
+    plugin_handle: u64,
+    why: str,
+) -> Result<(), str> {
+    restore_pre_step(mut run, move saved_play, saved_mod)
+    run.state.tick = saved_tick
+    run.state.orders = saved_orders
+    run.state.result = move saved_result
+    if plugin_handle != 0u64 {
+        if hooks is .Some(h) {
+            let _ = h.call_restore_session(plugin_handle, run.state.play.external_native_states_json, run.state.play)
+        }
+    }
+    run.paused_error = .Some(why.clone())
+    .Err(why.clone())
+}

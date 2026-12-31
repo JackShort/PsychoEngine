@@ -1,0 +1,336 @@
+/// Finds a desktop player that was checked, with its libraries.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Verified Desktop Player Discovery & Receipt Verification (`desktop.rs::find_in`, `open`)
+// ---------------------------------------------------------------------------
+
+pub struct VerifiedDesktopPlayer {
+    pub target: DesktopTarget
+    pub bytes: Vec<u8>
+    pub notices: Vec<u8>
+    pub extras: Vec<(str, Vec<u8>)>
+    pub warnings: Vec<str>
+}
+
+priv fn may_distribute_shader_compiler(engine_home: str, sha256: str) -> bool needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text("${engine_home}/licenses/shader-compiler.json") catch { _ => return false }
+    let Ok(v) = parse_json_obj(txt) else { return false }
+    if v.get_view("files") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "sha256") == .Some(sha256.clone()) && j_opt_bool(items[i], "distribute", false) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A macOS game carries only the SDL, TLS and Brotli libraries named in its
+/// verified player receipt. Neither project files nor a directory listing
+/// can add executable code to this set.
+priv fn desktop_dylib_name(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 2u64 || parts[parts.len() - 1u64] != "dylib" { return false }
+    match parts[0u64] {
+        "libSDL3" | "libssl" | "libcrypto" | "libbrotlidec" | "libbrotlienc" | "libbrotlicommon" => {}
+        _ => return false
+    }
+    for i in 1u64..(parts.len() - 1u64) {
+        let number: [u8] = parts[i]
+        if number.len() == 0u64 || number.len() > 8u64 { return false }
+        for digit in number { if digit < 48u8 || digit > 57u8 { return false } }
+    }
+    true
+}
+
+/// Each approved library may appear once, even if two different filenames
+/// select different ABI releases of the same library.
+priv fn validate_desktop_libraries(names: [str]) -> Result<(), EngineFault> {
+    if names.len() > 6u64 { return .Err(EngineFault.new("invalid_player", "unexpected macOS runtime library count")) }
+    let seen = std.Set.new<str>()
+    for name in names {
+        if !desktop_dylib_name(name) { return .Err(EngineFault.new("invalid_player", "unapproved macOS player library")) }
+        let parts = name.split(".")
+        if !seen.insert(parts[0u64].clone()) {
+            return .Err(EngineFault.new("invalid_player", "duplicate macOS runtime library family"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn rsplit_os_path(path: str) -> Option<(str, str)> {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 47u8 || b[i] == 92u8 {
+            return .Some((path[0u64..i].clone(), path[(i + 1u64)..b.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn open_verified_player(
+    engine_home: str,
+    path: str,
+    move bytes: Vec<u8>,
+    target: DesktopTarget,
+) -> Result<VerifiedDesktopPlayer, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    match identify_binary(bytes.view_of()) {
+        .Some((found, false)) => {
+            if found != target {
+                return .Err(EngineFault.new("target_mismatch", "'${path}' is a ${found.label()} program, not ${target.label()}"))
+            }
+        }
+        _ => return .Err(EngineFault.new("invalid_player", "'${path}' is not a ${target.label()} program"))
+    }
+    let held = scan_authoring_markers(bytes.view_of())
+    if !held.is_clean() {
+        return .Err(EngineFault.new("authoring_leak", "'${path}' is an authoring player, which no game ships with"))
+    }
+
+    let folder = match rsplit_os_path(path) { .Some((dir, _)) => dir, .None => "." }
+    let receipt_path = "${folder}/psychoengine-player.json"
+    let receipt_txt = std.sys.Fs.read_text(receipt_path) catch {
+        _ => return .Err(EngineFault.new("invalid_player", "'${path}' has no build receipt, so its version is unknown"))
+    }
+    let receipt = match parse_json_obj(receipt_txt) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(EngineFault.new("invalid_player", "'${path}' has a damaged build receipt"))
+    }
+    let schema = match receipt.get_view("schema") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let r_target = j_opt_str(receipt, "target") ?? "unknown"
+    if schema != 1u64 || r_target != target.label() {
+        return .Err(EngineFault.new("invalid_player", "the receipt '${receipt_path}' is not for a ${target.label()} player"))
+    }
+    let r_ver = j_opt_str(receipt, "version") ?? "unknown"
+    if r_ver != ENGINE_VERSION {
+        return .Err(EngineFault.new("invalid_player", "'${path}' is from PsychoEngine ${r_ver}, and this is ${ENGINE_VERSION}"))
+    }
+    let r_sha = j_opt_str(receipt, "sha256") ?? ""
+    if r_sha != pe_codec.sha256(bytes.view_of()) {
+        return .Err(EngineFault.new("invalid_player", "'${path}' differs from its build receipt"))
+    }
+    let build = if target == DesktopTarget.host() { NATIVE_BUILD.clone() } else { "${NATIVE_BUILD} --target ${target.label()}" }
+    if j_opt_str(receipt, "linkedGame") is .Some(_) { build = "${build} and the PE_LINK_GAME of this game" }
+    if packed_player(path, bytes.view_of(), build) is .Some(fault) { return .Err(fault) }
+    let notices_path = "${folder}/${NATIVE_NOTICES_FILENAME}"
+    let notices = std.sys.Fs.read(notices_path) catch {
+        _ => return .Err(EngineFault.new("invalid_player", "missing ${NATIVE_NOTICES_FILENAME} beside '${path}'"))
+    }
+    let r_nsha = j_opt_str(receipt, "noticesSha256") ?? ""
+    if r_nsha != pe_codec.sha256(notices.view_of()) {
+        return .Err(EngineFault.new("invalid_player", "${NATIVE_NOTICES_FILENAME} beside '${path}' belongs to another build"))
+    }
+
+    let warnings = Vec.new<str>()
+    let extras = Vec.new<(str, Vec<u8>)>()
+    if target.os == .Macos && receipt.get_view("dylibs") is .Some(deps) {
+        let .Object { keys, values } = deps else {
+            return .Err(EngineFault.new("invalid_player", "invalid macOS runtime library list"))
+        }
+        validate_desktop_libraries(keys.view_of())?
+        for i in 0u64..keys.len() {
+            let name = keys[i]
+            let dep = "${folder}/${name}"
+            let info = std.sys.Fs.lstat(dep) catch {
+                _ => return .Err(EngineFault.new("invalid_player", "missing macOS player library '${name}'"))
+            }
+            if !(info.kind is .File) || info.len == 0u64 || info.len > 64u64 * 1024u64 * 1024u64 {
+                return .Err(EngineFault.new("invalid_player", "invalid macOS player library '${name}'"))
+            }
+            let payload = std.sys.Fs.read(dep) catch {
+                _ => return .Err(EngineFault.new("invalid_player", "cannot read macOS player library '${name}'"))
+            }
+            if payload.len() != info.len || values[i].as_str() != .Some(pe_codec.sha256(payload.view_of())) {
+                return .Err(EngineFault.new("invalid_player", "'${name}' differs from the player build receipt"))
+            }
+            extras.push((name.clone(), move payload))
+        }
+    }
+    if target.os == .Windows {
+        if pe_subsystem(bytes.view_of()) != .Some(WINDOWS_SUBSYSTEM_GUI) {
+            return .Err(EngineFault.new("invalid_player", "'${path}' would open a console window beside the game"))
+        }
+        let dxc_names: [str; 2] = ["dxcompiler.dll", "dxil.dll"]
+        let has_dxc = false
+        let all_cleared = true
+        for i in 0u64..2u64 {
+            let dname = dxc_names[i]
+            let dpath = "${folder}/${dname}"
+            if (try std.sys.Fs.read(dpath)) is .Ok(ddata) {
+                match identify_binary(ddata.view_of()) {
+                    .Some((dt, true)) => {
+                        if dt != target {
+                            return .Err(EngineFault.new("invalid_player", "'${dpath}' is not a ${target.label()} library"))
+                        }
+                    }
+                    _ => return .Err(EngineFault.new("invalid_player", "'${dpath}' is not a ${target.label()} library"))
+                }
+                if dname == "dxcompiler.dll" { has_dxc = true }
+                if !may_distribute_shader_compiler(engine_home, pe_codec.sha256(ddata.view_of())) {
+                    all_cleared = false
+                }
+                extras.push((dname.clone(), move ddata))
+            }
+        }
+        if !has_dxc {
+            warnings.push("dxcompiler.dll is not beside the player, so a 3D game needs a Vulkan driver, which current NVIDIA, AMD and Intel drivers include. See Direct3D 12 in docs/native-player.md")
+        } else if !all_cleared {
+            warnings.push(NOT_CLEARED_DXC_WARNING.clone())
+        }
+        // Stage SDL3.dll beside exported Windows games: prefer the copy staged next to the player
+        // binary, falling back to `ffi/sdl3/vendor/<target>/lib/SDL3.dll` in `engine_home`.
+        let player_imports = pe_imported_dlls(bytes.view_of())?
+        let imports_sdl3 = false
+        let vc_queue = Vec.new<str>()
+        let vc_seen = pe_codec.SortedMap.new<bool>()
+        for i in 0u64..player_imports.len() {
+            let imp = player_imports[i]
+            if imp == "sdl3.dll" { imports_sdl3 = true }
+            if is_approved_vc_runtime_dll(imp) {
+                if !vc_seen.contains(imp) {
+                    let _ = vc_seen.insert(imp.clone(), true)
+                    vc_queue.push(imp.clone())
+                }
+            } else if is_vc_runtime_family(imp) {
+                return .Err(EngineFault.new("invalid_player", "'${path}' imports unsupported Visual C++ runtime library '${imp}'"))
+            }
+        }
+        let receipt_vc_shas = pe_codec.SortedMap.new<str>()
+        if receipt.get_view("runtimeDlls") is .Some(rdeps) {
+            let .Object { keys, values } = rdeps else {
+                return .Err(EngineFault.new("invalid_player", "invalid Windows runtime library list"))
+            }
+            for i in 0u64..keys.len() {
+                let k = ascii_lower(keys[i])
+                if !is_approved_vc_runtime_dll(k) {
+                    return .Err(EngineFault.new("invalid_player", "unapproved Windows runtime library '${keys[i]}'"))
+                }
+                let .Some(s) = values[i].as_str() else {
+                    return .Err(EngineFault.new("invalid_player", "invalid hash for Windows runtime library '${keys[i]}'"))
+                }
+                let _ = receipt_vc_shas.insert(k.clone(), s.clone())
+                if !vc_seen.contains(k) {
+                    let _ = vc_seen.insert(k.clone(), true)
+                    vc_queue.push(k)
+                }
+            }
+        }
+
+        let sdl_name = "SDL3.dll"
+        let sdl_beside = "${folder}/${sdl_name}"
+        let sdl_vendor = "${engine_home}/ffi/sdl3/vendor/${target.label()}/lib/${sdl_name}"
+        let sdl_found: Option<(str, Vec<u8>)> = match try std.sys.Fs.read(sdl_beside) {
+            .Ok(sdata) => .Some((sdl_beside.clone(), move sdata))
+            .Err(_) => match try std.sys.Fs.read(sdl_vendor) {
+                .Ok(sdata) => .Some((sdl_vendor.clone(), move sdata))
+                .Err(_) => .None
+            }
+        }
+        if sdl_found is .Some((spath, sdata)) {
+            match identify_binary(sdata.view_of()) {
+                .Some((dt, true)) => {
+                    if dt != target {
+                        return .Err(EngineFault.new("invalid_player", "'${spath}' is not a ${target.label()} library"))
+                    }
+                }
+                _ => return .Err(EngineFault.new("invalid_player", "'${spath}' is not a ${target.label()} library"))
+            }
+            extras.push((sdl_name.clone(), move sdata))
+        } else if imports_sdl3 {
+            return .Err(EngineFault.new("invalid_player", "'${path}' requires 'SDL3.dll', which is missing beside the player"))
+        }
+
+        // Stage required Microsoft Visual C++ Redistributable runtime DLLs (transitive closure),
+        // validating PE32+ DLL headers and failing loudly if any imported CRT DLL is missing.
+        let staged_vc = pe_codec.SortedMap.new<Vec<u8>>()
+        let qi: u64 = 0u64
+        while qi < vc_queue.len() {
+            let rname = vc_queue[qi].clone()
+            qi += 1u64
+            let rpath = "${folder}/${rname}"
+            let rdata = std.sys.Fs.read(rpath) catch {
+                _ => return .Err(EngineFault.new("invalid_player", "'${path}' requires the Visual C++ runtime library '${rname}', which is missing beside the player. Rebuild with scripts/native.sh"))
+            }
+            match identify_binary(rdata.view_of()) {
+                .Some((dt, true)) => {
+                    if dt != target {
+                        return .Err(EngineFault.new("invalid_player", "'${rpath}' is not a ${target.label()} library"))
+                    }
+                }
+                _ => return .Err(EngineFault.new("invalid_player", "'${rpath}' is not a ${target.label()} library"))
+            }
+            if receipt_vc_shas.get_view(rname) is .Some(expected_sha) {
+                if pe_codec.sha256(rdata.view_of()) != expected_sha.to_owned() {
+                    return .Err(EngineFault.new("invalid_player", "'${rname}' differs from the player build receipt"))
+                }
+            }
+            let r_imports = pe_imported_dlls(rdata.view_of())?
+            for ri in 0u64..r_imports.len() {
+                let rimp = r_imports[ri]
+                if is_approved_vc_runtime_dll(rimp) {
+                    if !vc_seen.contains(rimp) {
+                        let _ = vc_seen.insert(rimp.clone(), true)
+                        vc_queue.push(rimp.clone())
+                    }
+                } else if is_vc_runtime_family(rimp) {
+                    return .Err(EngineFault.new("invalid_player", "'${rname}' imports unsupported Visual C++ runtime library '${rimp}'"))
+                }
+            }
+            let _ = staged_vc.insert(rname.clone(), move rdata)
+        }
+        for vi in 0u64..staged_vc.len() {
+            if staged_vc.key_at(vi) is .Some(vk) && staged_vc.val_at_view(vi) is .Some(vv) {
+                let copy = Vec.with_capacity<u8>(vv.len())
+                copy.push_bytes(vv.view_of())
+                extras.push((vk.to_owned(), move copy))
+            }
+        }
+    }
+
+    .Ok(VerifiedDesktopPlayer {
+        target
+        bytes: move bytes
+        notices: move notices
+        extras: move extras
+        warnings: move warnings
+    })
+}
+
+/// Discovers and verifies the shipping desktop player binary + receipt + notices (`desktop.rs::find_in`).
+pub fn find_verified_desktop_player(
+    engine_home: str,
+    wanted: Option<DesktopTarget>,
+    override_path: Option<str>,
+) -> Result<VerifiedDesktopPlayer, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    let named: Option<str> = match override_path {
+        .Some(p) => if !p.trim().is_empty() { .Some(p.clone()) } else { .None }
+        .None => match std.sys.Env.var("ENGINE_NATIVE_PLAYER") {
+            .Some(v) => if !v.trim().is_empty() { .Some(v) } else { .None }
+            .None => .None
+        }
+    }
+    let other_msg = ""
+    if named is .Some(npath) {
+        let raw = std.sys.Fs.read(npath) catch {
+            _ => return .Err(EngineFault.new("missing_player", "cannot read the player in ENGINE_NATIVE_PLAYER '${npath}'"))
+        }
+        let .Some((detected, _)) = identify_binary(raw.view_of()) else {
+            return .Err(EngineFault.new("invalid_player", "ENGINE_NATIVE_PLAYER is not a desktop program: '${npath}'"))
+        }
+        let matches_wanted = match wanted { .Some(w) => w == detected, .None => true }
+        if matches_wanted {
+            return open_verified_player(engine_home, npath, move raw, detected)
+        }
+        other_msg = " ENGINE_NATIVE_PLAYER is a ${detected.label()} program."
+    }
+    let target = match wanted { .Some(w) => w, .None => DesktopTarget.host() }
+    let folder = target.player_folder(engine_home)
+    let path = "${folder}/${target.player_filename()}"
+    let raw = std.sys.Fs.read(path) catch {
+        _ => return .Err(EngineFault.new("missing_player", "no ${target.label()} player at '${path}'.${other_msg}"))
+    }
+    open_verified_player(engine_home, path, move raw, target)
+}

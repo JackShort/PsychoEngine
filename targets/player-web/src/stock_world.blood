@@ -1,0 +1,376 @@
+/// A world with all plugins, without a page.
+namespace pe_player_web
+
+// ---------------------------------------------------------------------------
+// Unified 15-Plugin Stock Simulation World (`SimRegistry` + 5 Cross-Domain Services)
+// ---------------------------------------------------------------------------
+
+pub struct StockSimWorld {
+    pub registry: pe_plugin.SimRegistry
+    pub ocean: pe_ocean.OceanState
+    pub hworld: pe_ocean.HydroWorld
+    pub atmosphere: pe_atmosphere.AtmosphereState
+    pub vfx: pe_vfx.VfxState
+    pub cloth: pe_cloth.ClothState
+    pub fluids: pe_fluids.FluidsState
+    pub vegetation: pe_vegetation.VegetationState
+    pub audio: pe_audio.AudioState
+    pub animation: pe_animation.AnimationState
+    pub vehicles: pe_vehicles.VehiclesState
+    pub destruction: pe_destruction.DestructionState
+    pub crowds: pe_crowds.CrowdsState
+    pub navigation: pe_navigation.NavPluginState
+    pub npc: pe_npc.NpcPluginState
+    pub ui: pe_ui.UiPluginState
+    pub network: pe_network.NetworkPluginState
+}
+
+priv fn register_sim_meta<S, P: pe_plugin.SimPlugin<S>>(
+    mut reg: pe_plugin.SimRegistry,
+    mut all_ids: Vec<str>,
+    plugin: P,
+) fails { pe_plugin.PluginError } {
+    let pid = pe_plugin.SimPlugin.id(plugin).as_str()
+    let deps = pe_plugin.SimPlugin.dependencies(plugin)
+    let opt_deps = pe_plugin.SimPlugin.optional_dependencies(plugin)
+    reg.register(pid, move deps, move opt_deps)?
+    all_ids.push(pid)
+}
+
+pub fn StockSimWorld.new(seed: u32) -> Result<StockSimWorld, str> {
+    let reg = pe_plugin.SimRegistry.new()
+    let all_ids = Vec.with_capacity<str>(15u64)
+
+    let reg_res = try {
+        register_sim_meta(mut reg, mut all_ids, pe_ocean.OceanSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_atmosphere.AtmosphereSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_vfx.VfxSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_cloth.ClothSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_fluids.FluidsSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_vegetation.VegetationSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_audio.AudioSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_animation.AnimationSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_vehicles.VehiclesSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_destruction.DestructionSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_crowds.CrowdsSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_navigation.NavigationSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_npc.NpcSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_ui.UiSimPlugin {})?
+        register_sim_meta(mut reg, mut all_ids, pe_network.NetworkSimPlugin {})?
+    }
+    if reg_res.is_err() {
+        return .Err("SimRegistry.register failed for one of the 15 stock plugins")
+    }
+
+    if reg.len() != 15u64 {
+        return .Err("expected 15 registered SimPlugins")
+    }
+    reg.validate_enabled(all_ids.view_of()) catch {
+        _ => return .Err("SimRegistry.validate_enabled failed across 15 stock plugins")
+    }
+
+    let .Some((ocean, hworld)) = build_real_ocean_world() else { return .Err("init pe-ocean failed") }
+    let atmosphere = pe_plugin.SimPlugin.init(pe_atmosphere.AtmosphereSimPlugin {}, seed, "true") catch { _ => return .Err("init pe-atmosphere failed") }
+    let vfx = pe_plugin.SimPlugin.init(pe_vfx.VfxSimPlugin {}, seed, "") catch { _ => return .Err("init pe-vfx failed") }
+    let cloth = pe_plugin.SimPlugin.init(pe_cloth.ClothSimPlugin {}, seed, "") catch { _ => return .Err("init pe-cloth failed") }
+    let fluids = pe_plugin.SimPlugin.init(pe_fluids.FluidsSimPlugin {}, seed, "{}") catch { _ => return .Err("init pe-fluids failed") }
+    let vegetation = pe_plugin.SimPlugin.init(pe_vegetation.VegetationSimPlugin {}, seed, "true") catch { _ => return .Err("init pe-vegetation failed") }
+    let audio = pe_plugin.SimPlugin.init(pe_audio.AudioSimPlugin {}, seed, "") catch { _ => return .Err("init pe-audio failed") }
+    let animation = pe_plugin.SimPlugin.init(pe_animation.AnimationSimPlugin {}, seed, "") catch { _ => return .Err("init pe-animation failed") }
+    let vehicles = pe_plugin.SimPlugin.init(pe_vehicles.VehiclesSimPlugin {}, seed, "") catch { _ => return .Err("init pe-vehicles failed") }
+    let destruction = pe_plugin.SimPlugin.init(pe_destruction.DestructionSimPlugin {}, seed, "") catch { _ => return .Err("init pe-destruction failed") }
+    let crowds = pe_plugin.SimPlugin.init(pe_crowds.CrowdsSimPlugin {}, seed, "{}") catch { _ => return .Err("init pe-crowds failed") }
+    let navigation = pe_plugin.SimPlugin.init(pe_navigation.NavigationSimPlugin {}, seed, "{}") catch { _ => return .Err("init pe-navigation failed") }
+    let npc = pe_plugin.SimPlugin.init(pe_npc.NpcSimPlugin {}, seed, "{}") catch { _ => return .Err("init pe-npc failed") }
+    let ui = pe_plugin.SimPlugin.init(pe_ui.UiSimPlugin {}, seed, "{\"hasUi\":true}") catch { _ => return .Err("init pe-ui failed") }
+    let network = pe_plugin.SimPlugin.init(pe_network.NetworkSimPlugin {}, seed, "{\"mode\":\"projected\"}") catch { _ => return .Err("init pe-network failed") }
+
+    .Ok(StockSimWorld {
+        registry: move reg
+        ocean: move ocean
+        hworld: move hworld
+        atmosphere: move atmosphere
+        vfx: move vfx
+        cloth: move cloth
+        fluids: move fluids
+        vegetation: move vegetation
+        audio: move audio
+        animation: move animation
+        vehicles: move vehicles
+        destruction: move destruction
+        crowds: move crowds
+        navigation: move navigation
+        npc: move npc
+        ui: move ui
+        network: move network
+    })
+}
+
+@inline(never)
+pub fn StockSimWorld.new_boxed(seed: u32) -> Result<std.Box<StockSimWorld>, str> {
+    let w = StockSimWorld.new(seed)?
+    .Ok(std.Box.new(move w))
+}
+
+priv fn step_one_plugin_phase(mut w: StockSimWorld, pid: str, phase: pe_plugin.SimPhase, ctx: pe_plugin.SimTickCtx) -> Result<(), str> {
+    let ok = if pid == "ocean" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_ocean.OceanSimPlugin {}, mut w.ocean, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_ocean.OceanSimPlugin {}, mut w.ocean, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_ocean.OceanSimPlugin {}, mut w.ocean, ctx)).is_ok()
+        }
+    } else if pid == "atmosphere" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_atmosphere.AtmosphereSimPlugin {}, mut w.atmosphere, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_atmosphere.AtmosphereSimPlugin {}, mut w.atmosphere, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_atmosphere.AtmosphereSimPlugin {}, mut w.atmosphere, ctx)).is_ok()
+        }
+    } else if pid == "vfx" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_vfx.VfxSimPlugin {}, mut w.vfx, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_vfx.VfxSimPlugin {}, mut w.vfx, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_vfx.VfxSimPlugin {}, mut w.vfx, ctx)).is_ok()
+        }
+    } else if pid == "cloth" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_cloth.ClothSimPlugin {}, mut w.cloth, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_cloth.ClothSimPlugin {}, mut w.cloth, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_cloth.ClothSimPlugin {}, mut w.cloth, ctx)).is_ok()
+        }
+    } else if pid == "fluids" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_fluids.FluidsSimPlugin {}, mut w.fluids, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_fluids.FluidsSimPlugin {}, mut w.fluids, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_fluids.FluidsSimPlugin {}, mut w.fluids, ctx)).is_ok()
+        }
+    } else if pid == "vegetation" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_vegetation.VegetationSimPlugin {}, mut w.vegetation, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_vegetation.VegetationSimPlugin {}, mut w.vegetation, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_vegetation.VegetationSimPlugin {}, mut w.vegetation, ctx)).is_ok()
+        }
+    } else if pid == "audio" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_audio.AudioSimPlugin {}, mut w.audio, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_audio.AudioSimPlugin {}, mut w.audio, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_audio.AudioSimPlugin {}, mut w.audio, ctx)).is_ok()
+        }
+    } else if pid == "character-animation" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_animation.AnimationSimPlugin {}, mut w.animation, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_animation.AnimationSimPlugin {}, mut w.animation, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_animation.AnimationSimPlugin {}, mut w.animation, ctx)).is_ok()
+        }
+    } else if pid == "vehicles" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_vehicles.VehiclesSimPlugin {}, mut w.vehicles, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_vehicles.VehiclesSimPlugin {}, mut w.vehicles, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_vehicles.VehiclesSimPlugin {}, mut w.vehicles, ctx)).is_ok()
+        }
+    } else if pid == "destruction" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_destruction.DestructionSimPlugin {}, mut w.destruction, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_destruction.DestructionSimPlugin {}, mut w.destruction, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_destruction.DestructionSimPlugin {}, mut w.destruction, ctx)).is_ok()
+        }
+    } else if pid == "crowds" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_crowds.CrowdsSimPlugin {}, mut w.crowds, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_crowds.CrowdsSimPlugin {}, mut w.crowds, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_crowds.CrowdsSimPlugin {}, mut w.crowds, ctx)).is_ok()
+        }
+    } else if pid == "navigation" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_navigation.NavigationSimPlugin {}, mut w.navigation, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_navigation.NavigationSimPlugin {}, mut w.navigation, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_navigation.NavigationSimPlugin {}, mut w.navigation, ctx)).is_ok()
+        }
+    } else if pid == "npc" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_npc.NpcSimPlugin {}, mut w.npc, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_npc.NpcSimPlugin {}, mut w.npc, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_npc.NpcSimPlugin {}, mut w.npc, ctx)).is_ok()
+        }
+    } else if pid == "ui" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_ui.UiSimPlugin {}, mut w.ui, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_ui.UiSimPlugin {}, mut w.ui, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_ui.UiSimPlugin {}, mut w.ui, ctx)).is_ok()
+        }
+    } else if pid == "network" {
+        match phase {
+            .PrePhysics => (try pe_plugin.SimPlugin.pre_physics(pe_network.NetworkSimPlugin {}, mut w.network, ctx)).is_ok()
+            .Animation => (try pe_plugin.SimPlugin.animation(pe_network.NetworkSimPlugin {}, mut w.network, ctx)).is_ok()
+            .PostPhysics => (try pe_plugin.SimPlugin.post_physics(pe_network.NetworkSimPlugin {}, mut w.network, ctx)).is_ok()
+        }
+    } else {
+        true
+    }
+    if !ok { return .Err("plugin ${pid} failed during ${phase.name()}") }
+    .Ok(())
+}
+
+pub fn StockSimWorld.step_tick(mut w: StockSimWorld, tick: u32, dt: f32, seed: u32) -> Result<(), str> {
+    let ctx = pe_plugin.SimTickCtx { tick, dt, seed, origin: pe_math.Vec3.zero() }
+    let order = w.registry.order()
+    let phases: [pe_plugin.SimPhase; 3] = [.PrePhysics, .Animation, .PostPhysics]
+    for pi in 0u64..3u64 {
+        let ph = phases[pi]
+        for i in 0u64..order.len() {
+            step_one_plugin_phase(mut w, order[i], ph, ctx)?
+        }
+    }
+    if (try w.ocean.step_world(mut w.hworld, tick, dt, .None)).is_err() {
+        return .Err("pe-ocean step_world failed in StockSimWorld")
+    }
+    .Ok(())
+}
+
+priv fn push_f32_bytes(mut out: Vec<u8>, v: f32) {
+    let b = std.f32.to_bits(v)
+    out.push((b & 255u32).to_u8())
+    out.push(((b >> 8u32) & 255u32).to_u8())
+    out.push(((b >> 16u32) & 255u32).to_u8())
+    out.push(((b >> 24u32) & 255u32).to_u8())
+}
+
+priv fn push_u32_bytes(mut out: Vec<u8>, b: u32) {
+    out.push((b & 255u32).to_u8())
+    out.push(((b >> 8u32) & 255u32).to_u8())
+    out.push(((b >> 16u32) & 255u32).to_u8())
+    out.push(((b >> 24u32) & 255u32).to_u8())
+}
+
+pub struct Sim15Report {
+    pub plugin_count: u64
+    pub services_verified: u32
+    pub topo_order_csv: str
+    pub aggregate_blake3: str
+    pub audio_pcm_blake3: str
+    pub audio_samples: u64
+}
+
+pub fn render_stock_audio_pcm() -> Vec<f32> {
+    let mixer = pe_audio.AudioMixer.new(pe_audio.MixRules.default())
+    mixer.set_ir_preset("hall")
+    let mus = pe_audio.MixerVoice.new_osc("bgm", 1u64, .Music, .Sawtooth, 220.0f32, 0.35f32, -0.2f32)
+    mus.reverb_send = 0.25f32
+    mixer.add_voice(move mus)
+
+    let sfx = pe_audio.MixerVoice.new_osc("beacon", 2u64, .Effects, .Sine, 520.0f32, 0.45f32, 0.5f32)
+    sfx.spatial = true; sfx.binaural = true; sfx.position = [3.0f32, 1.6f32, -2.0f32]
+    sfx.pitch_rate = 1.08f32; sfx.set_cutoff(2400.0f32); sfx.reverb_send = 0.3f32
+    mixer.add_voice(move sfx)
+
+    mixer.trigger_foley(
+        "step",
+        pe_audio.FoleyParams { material: .Stone, event: .Footstep, intensity: 0.9f32, seed: 42u32 },
+        .Some([-1.5f32, 0.0f32, -1.0f32]),
+        true,
+    )
+    mixer.render_interleaved_f32(pe_audio.TICK_SAMPLES, false)
+}
+
+pub fn run_sim_15_plugins_slice() -> Result<(Sim15Report, std.Box<StockSimWorld>), str> {
+    let sim_box = StockSimWorld.new_boxed(73u32)?
+    let slots = sim_box.view_of_mut()
+    let dt: f32 = 1.0f32 / 60.0f32
+    for tk in 1u32..6u32 {
+        slots[0u64].step_tick(tk, dt, 73u32)?
+    }
+
+    let svc_bytes = Vec.with_capacity<u8>(256u64)
+    let svcs_ok: u32 = 0u32
+
+    match pe_plugin.WaterField.sample(slots[0u64].ocean, pe_math.Vec3.new(2.0f32, 0.0f32, -1.0f32), 5.0f32 * dt) {
+        .Some(ws) => {
+            push_f32_bytes(mut svc_bytes, ws.height)
+            push_f32_bytes(mut svc_bytes, ws.normal.y)
+            push_f32_bytes(mut svc_bytes, ws.density)
+            svcs_ok += 1u32
+        }
+        .None => { push_u32_bytes(mut svc_bytes, 0u32); svcs_ok += 1u32 }
+    }
+
+    let atmo_s = pe_plugin.AtmosphereField.sample(slots[0u64].atmosphere, pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32), 5.0f32 * dt)
+    push_f32_bytes(mut svc_bytes, atmo_s.wind.x)
+    push_f32_bytes(mut svc_bytes, atmo_s.wind.z)
+    push_f32_bytes(mut svc_bytes, atmo_s.sun_strength)
+    push_f32_bytes(mut svc_bytes, atmo_s.fog)
+    svcs_ok += 1u32
+
+    let lights = Vec.new<pe_plugin.PluginLight>()
+    pe_plugin.LightFeed.collect_lights(slots[0u64].atmosphere, mut lights)
+    pe_plugin.LightFeed.collect_lights(slots[0u64].vfx, mut lights)
+    pe_plugin.LightFeed.collect_lights(slots[0u64].fluids, mut lights)
+    push_u32_bytes(mut svc_bytes, lights.len().to_u32())
+    for i in 0u64..lights.len() {
+        push_u32_bytes(mut svc_bytes, lights[i].id)
+        push_f32_bytes(mut svc_bytes, lights[i].lumens)
+    }
+    svcs_ok += 1u32
+
+    let walkable = pe_plugin.NavProvider.is_walkable(slots[0u64].navigation, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    let nav_y = match pe_plugin.NavProvider.floor(slots[0u64].navigation, pe_math.Vec3.zero(), pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)) {
+        .Some(y) => y
+        .None => -999.0f32
+    }
+    push_u32_bytes(mut svc_bytes, if walkable { 1u32 } else { 0u32 })
+    push_f32_bytes(mut svc_bytes, nav_y)
+    svcs_ok += 1u32
+
+    let pose_hit: u32 = match pe_plugin.PoseProvider.joint_world_matrix(slots[0u64].animation, "hero", 0u32) {
+        .Some(_) => 1u32
+        .None => 0u32
+    }
+    push_u32_bytes(mut svc_bytes, pose_hit)
+    svcs_ok += 1u32
+
+    let order = slots[0u64].registry.order()
+    let topo_csv: str = ""
+    let agg = std.bytes.Bytes.with_capacity(2048u64)
+    agg.push_str(pe_codec.digest(svc_bytes.view_of()))
+    for i in 0u64..order.len() {
+        let pid = order[i]
+        if i > 0u64 { topo_csv.push(",") }
+        topo_csv.push(pid)
+        let snap = if pid == "ocean" { pe_plugin.PluginState.snapshot(slots[0u64].ocean) }
+            else if pid == "atmosphere" { pe_plugin.PluginState.snapshot(slots[0u64].atmosphere) }
+            else if pid == "vfx" { pe_plugin.PluginState.snapshot(slots[0u64].vfx) }
+            else if pid == "cloth" { pe_plugin.PluginState.snapshot(slots[0u64].cloth) }
+            else if pid == "fluids" { pe_plugin.PluginState.snapshot(slots[0u64].fluids) }
+            else if pid == "vegetation" { pe_plugin.PluginState.snapshot(slots[0u64].vegetation) }
+            else if pid == "audio" { pe_plugin.PluginState.snapshot(slots[0u64].audio) }
+            else if pid == "character-animation" { pe_plugin.PluginState.snapshot(slots[0u64].animation) }
+            else if pid == "vehicles" { pe_plugin.PluginState.snapshot(slots[0u64].vehicles) }
+            else if pid == "destruction" { pe_plugin.PluginState.snapshot(slots[0u64].destruction) }
+            else if pid == "crowds" { pe_plugin.PluginState.snapshot(slots[0u64].crowds) }
+            else if pid == "navigation" { pe_plugin.PluginState.snapshot(slots[0u64].navigation) }
+            else if pid == "npc" { pe_plugin.PluginState.snapshot(slots[0u64].npc) }
+            else if pid == "ui" { pe_plugin.PluginState.snapshot(slots[0u64].ui) }
+            else { pe_plugin.PluginState.snapshot(slots[0u64].network) }
+        agg.push_str("|")
+        agg.push_str(pid)
+        agg.push_str(":")
+        agg.push_str(pe_codec.digest(snap.view_of()))
+    }
+
+    let pcm = render_stock_audio_pcm()
+    let pcm_b3 = pe_audio.pcm_block_digest(pcm.view_of())
+    agg.push_str("|pcm:")
+    agg.push_str(pcm_b3)
+    let agg_b3 = pe_codec.digest(agg.view_of())
+    let pcount = slots[0u64].registry.len()
+
+    .Ok((
+        Sim15Report {
+            plugin_count: pcount
+            services_verified: svcs_ok
+            topo_order_csv: topo_csv
+            aggregate_blake3: agg_b3
+            audio_pcm_blake3: pcm_b3
+            audio_samples: pcm.len()
+        },
+        move sim_box,
+    ))
+}

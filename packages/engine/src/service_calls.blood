@@ -1,0 +1,724 @@
+/// The table of all operations, and those that need the host.
+namespace engine
+
+@inline(never)
+fn EngineService.call_checked_session_pure(
+    mut svc: EngineService,
+    sid: str,
+    sess: Session,
+    op: str,
+    args: std.json.Value,
+    args_json: str,
+    selected_rev: str,
+) -> Result<str, EngineFault> {
+    // Store read operations
+    if op == "branch.list" {
+        return .Ok(svc.store.branches_json())
+    }
+    if op == "revision.list" {
+        let rows = svc.store.history_rows(selected_rev)?
+        let lim = j_opt_u64(args, "limit", 25u64)?
+        let page = paginate_rows(rows.view_of(), selected_rev, j_opt_str(args, "cursor"), lim)?
+        return .Ok(page.to_json())
+    }
+    if op == "events.read" {
+        let after = j_opt_u64(args, "after", 0u64)?
+        let lim = j_opt_u64(args, "limit", 32u64)?
+        return .Ok(svc.store.read_events_json(after, lim))
+    }
+    if op == "project.inspect" {
+        let p = svc.store.read_revision(selected_rev)?
+        return .Ok(p.inspection_json(selected_rev))
+    }
+    if is_dependency_read(op) {
+        // Without a host nobody can look into the builds
+        return read_dependencies(svc.store.read_revision(selected_rev)?, selected_rev, Vec.new<BuildFiles>().view_of(), Vec.new<str>(), op, args)
+    }
+    if op == "revision.diff" {
+        let base_rev = j_req_str(args, "base")?
+        let p_before = svc.store.read_revision(base_rev)?
+        let p_after = svc.store.read_revision(selected_rev)?
+        let rows = diff_projects(p_before, p_after)?
+        let inv = invalidated_subsystems(p_before, p_after, rows.view_of())
+        let row_strs = Vec.with_capacity<str>(rows.len())
+        for i in 0u64..rows.len() { row_strs.push(rows[i].to_json()) }
+        let lim = j_opt_u64(args, "limit", 100u64)?
+        let page = paginate_rows(row_strs.view_of(), "${base_rev}-${selected_rev}", j_opt_str(args, "cursor"), lim)?
+        let out = parse_json_obj(page.to_json())?
+        set_member(mut out, "base", text_value(base_rev))
+        set_member(mut out, "revision", text_value(selected_rev))
+        set_member(mut out, "changes", std.json.Value.from_u64(rows.len()))
+        set_member(mut out, "invalidated", texts_value(inv.view_of()))
+        let diff_vals = Vec.with_capacity<std.json.Value>(page.rows.len())
+        for i in 0u64..page.rows.len() {
+            if parse_json_any(page.rows[i]) is .Ok(dv) { diff_vals.push(move dv) }
+        }
+        set_member(mut out, "diff", list_value(move diff_vals))
+        return .Ok(std.json.encode<std.json.Value>(out))
+    }
+    if op == "scene.query" {
+        let p = svc.store.read_revision(selected_rev)?
+        return query_scene_entities(p, selected_rev, args)
+    }
+    if op == "script.read" {
+        let p = svc.store.read_revision(selected_rev)?
+        let script_id = j_req_str(args, "id")?
+        let .Some(src) = p.scripts.get_view(script_id) else {
+            return .Err(EngineFault.new("not_found", "unknown script '${script_id}'"))
+        }
+        let jb = JsonOut.with_capacity(src.len() + 64u64)
+        jb.push_raw("{\"revision\":")
+        jb.push_str(selected_rev)
+        jb.push_raw(",\"id\":")
+        jb.push_str(script_id)
+        jb.push_raw(",\"source\":")
+        jb.push_str(src.to_owned())
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    if is_part_read(op) { return read_part(svc.store.read_revision(selected_rev)?, selected_rev, op, args) }
+    if op == "material.bake" {
+        let p = svc.store.read_revision(selected_rev)?
+        let slot = requested_surface_slot(args)? ?? 1u32
+        let edge = (j_opt_u64(args, "edge", 16u64)?).to_u32()
+        let mat_name = match j_opt_str(args, "material") {
+            .Some(m) => m
+            .None => match p.materials.key_at(0u64) {
+                .Some(k) => k.to_owned()
+                .None => "stone"
+            }
+        }
+        let baked = bake_project_material_mlb1(p, mat_name, slot, edge, pe_codec.SortedMap.new<BakeSurfaceInput>())?
+        return .Ok("{\"material\":\"${mat_name}\",\"slot\":${baked.slot},\"edge\":${baked.edge},\"bc7Bytes\":${baked.bc7_bytes},\"astcBytes\":${baked.astc_bytes},\"etc2Bytes\":${baked.etc2_bytes},\"bc7Digest\":\"${baked.bc7_digest}\",\"astcDigest\":\"${baked.astc_digest}\",\"etc2Digest\":\"${baked.etc2_digest}\"}")
+    }
+    if op == "grade.inspect" {
+        let p = svc.store.read_revision(selected_rev)?
+        return inspect_grade(p, selected_rev, args)
+    }
+    if op == "level.inspect" {
+        let p = svc.store.read_revision(selected_rev)?
+        return inspect_levels(p, selected_rev, args)
+    }
+    if is_world_read(op) { return read_world(svc.store.read_revision(selected_rev)?, selected_rev, op, args) }
+    if op == "level.members" { return list_members(svc.store.read_revision(selected_rev)?, selected_rev, args) }
+
+    // Mutating branch/revision/scene operations
+    if op == "branch.fork" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let out = svc.store.fork_branch(sess, j_req_str(args, "name")?, j_opt_str(args, "revision"), j_opt_bool(args, "shared", false))?
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    if op == "branch.undo" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let new_head = svc.store.undo(sess)?
+        let out = "{\"branch\":\"${sess.branch}\",\"revision\":\"${new_head}\"}"
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    if op == "branch.redo" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let new_head = svc.store.redo(sess)?
+        let out = "{\"branch\":\"${sess.branch}\",\"revision\":\"${new_head}\"}"
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    // Build / jobs
+    if op == "build.create" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        if !svc.jobs.has_worker && svc.jobs.hold.ours {
+            return .Err(EngineFault.new("needs_service", "Nothing here works on jobs, so a build would never begin. Send build.create to a running pe serve that works on them"))
+        }
+        let job = svc.jobs.enqueue(svc.actor, sid, selected_rev, op, args_json)?
+        let out = job.to_json()
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    if op == "build.list" { return .Ok(svc.jobs.builds_json(j_opt_u64(args, "limit", 20u64)?)) }
+    if op == "job.list" {
+        return .Ok(svc.jobs.list_for_session_json(sid))
+    }
+    if op == "job.status" {
+        return .Ok(svc.jobs.job_of_session(sid, j_req_str(args, "job")?)?.to_json())
+    }
+    if op == "job.wait" {
+        // The state as it is now, which is also the answer when the time is up. Waiting is the work
+        // of the service: it asks again when the job has ended.
+        let _ = j_opt_u64(args, "timeoutMs", 0u64)?
+        return .Ok(svc.jobs.job_of_session(sid, j_req_str(args, "job")?)?.to_json())
+    }
+    if op == "job.cancel" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let j = svc.jobs.cancel_job(sid, j_req_str(args, "job")?)?
+        let out = j.to_json()
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+
+    // Headless simulation runner, QA, triage, preview, evidence, live
+    if op == "run.start" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let target_rev = svc_route_resolve_revision(svc, selected_rev, args)
+        let replay = svc.requested_playback(target_rev, args)?
+        svc.sync_world_hooks()
+        svc.sync_runner_next_id()
+        let (run, handle) = svc.start_project_with_handle(replay.first, replay.seed)?
+        if svc.start_playback(replay, mut run, mut handle) is .Err(fault) {
+            svc.runner.close_plugin_handle(handle)
+            return .Err(move fault)
+        }
+        let (rid, info) = svc.runner.add_run_with_handle(sid, target_rev, move run, handle)
+        svc.persist_run_to_store(rid)
+        info = svc.store.commit_receipt(svc.actor, op, key, rhash, info)?
+        return .Ok(info)
+    }
+    if is_run_read(op) {
+        svc.sync_world_hooks()
+        if op == "run.snapshots" {
+            svc.hydrate_all_snapshots_from_store(sid)?
+        } else if op == "state.diff" {
+            if j_opt_str(args, "left") is .Some(l) { svc.hydrate_run_from_store(sid, l)? }
+            if j_opt_str(args, "right") is .Some(r) { svc.hydrate_run_from_store(sid, r)? }
+        } else if j_opt_str(args, "run") is .Some(rid) {
+            svc.hydrate_run_from_store(sid, rid)?
+        }
+        return svc.runner.read(sid, op, args)
+    }
+    if is_run_change(op) {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        svc.sync_world_hooks()
+        svc.sync_runner_next_id()
+        let rid_opt = j_opt_str(args, "run")
+        let snap_opt = j_opt_str(args, "snapshot")
+        if op == "run.forget" {
+            if snap_opt is .Some(sp) { svc.hydrate_snapshot_from_store(sid, sp)? }
+        } else {
+            if rid_opt is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
+            if op == "run.restore" {
+                if snap_opt is .Some(sp) { svc.hydrate_snapshot_from_store(sid, sp)? }
+            }
+        }
+        let out = svc.runner.change(sid, op, args)?
+        if op == "run.stop" {
+            if rid_opt is .Some(rid) { svc.mark_run_stopped_in_store(sid, rid) }
+        } else if op == "run.forget" {
+            if snap_opt is .Some(sp) { svc.store.remove_run_record(sp) }
+        } else if op == "run.snapshot" {
+            if parse_json_obj(out) is .Ok(ov) {
+                if j_opt_str(ov, "snapshot") is .Some(new_snap) {
+                    svc.persist_snapshot_to_store(new_snap)
+                }
+            }
+        } else if op == "run.fork" {
+            if parse_json_obj(out) is .Ok(ov) {
+                if j_opt_str(ov, "run") is .Some(new_run) {
+                    svc.persist_run_to_store(new_run)
+                }
+            }
+        } else {
+            if rid_opt is .Some(rid) { svc.persist_run_to_store(rid) }
+        }
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    if op == "qa.check" {
+        return svc.check_project(selected_rev, args, HostChecks.none())
+    }
+    if op == "qa.playtest" {
+        return svc.run_qa_playtest(sid, selected_rev, args, args_json)
+    }
+    if op == "run.sweep" {
+        svc.sync_world_hooks()
+        if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
+        return svc.dispatch_run_sweep(sid, args, args_json)
+    }
+    if op == "run.measure" {
+        if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
+        return svc.dispatch_run_measure(sid, args)
+    }
+    if op == "run.until" {
+        if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
+        let out = svc.dispatch_run_until(sid, args, args_json)?
+        if j_opt_str(args, "run") is .Some(rid) { svc.persist_run_to_store(rid) }
+        return .Ok(out)
+    }
+    if op == "run.intervene" {
+        if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
+        let out = svc.dispatch_run_intervene(sid, args, args_json)?
+        if j_opt_str(args, "run") is .Some(rid) { svc.persist_run_to_store(rid) }
+        return .Ok(out)
+    }
+    if op == "run.interventions" {
+        if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
+        return svc.dispatch_run_interventions(sid, args)
+    }
+    if op == "run.reload" {
+        if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
+        let out = svc.dispatch_run_reload(sid, args, args_json)?
+        if j_opt_str(args, "run") is .Some(rid) { svc.persist_run_to_store(rid) }
+        return .Ok(out)
+    }
+    if op == "run.subscribe" || op == "run.wait" || op == "run.cancel" {
+        if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
+        return svc.dispatch_run_subscription(sid, op, args, args_json)
+    }
+    if op == "run.profile" {
+        if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
+        return svc.dispatch_run_profile(sid, args)
+    }
+    if op == "play.bindings" {
+        if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
+        return svc.dispatch_play_bindings(sid, args)
+    }
+    if op == "play.why" {
+        if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
+        return svc.dispatch_play_why(sid, args)
+    }
+
+    if op == "script.run" {
+        return svc.dispatch_script_run(sid, selected_rev, args, args_json)
+    }
+    if op == "script.submit" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        validate_script_submission(args)?
+        let job = svc.jobs.enqueue(svc.actor, sid, selected_rev, op, args_json)?
+        let out = job.to_json()
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    if op == "sdk.libraries" {
+        return svc.dispatch_sdk_libraries(selected_rev)
+    }
+    if op == "reflection.inspect" {
+        return svc.dispatch_reflection_inspect(selected_rev, args)
+    }
+    if op == "sky.inspect" {
+        return svc.dispatch_sky_inspect(selected_rev, args)
+    }
+    if op == "scene.audit" {
+        return svc.dispatch_scene_audit(sid, selected_rev, args)
+    }
+    if op == "audio.inspect" {
+        return svc.dispatch_audio_inspect(selected_rev, args)
+    }
+    if op == "audio.render" {
+        return svc.dispatch_audio_render(sid, selected_rev, args, args_json)
+    }
+    if op == "kit.generate" {
+        return svc.dispatch_kit_generate(selected_rev, args)
+    }
+    if op == "export.web" {
+        return svc.dispatch_export_web(selected_rev, args)
+    }
+    if op == "export.native" {
+        return svc.dispatch_export_native(selected_rev, args)
+    }
+    if op == "build.verify" {
+        return svc.dispatch_build_verify(args)
+    }
+    if op == "export.zip" {
+        return svc.dispatch_export_zip(selected_rev, args, args_json)
+    }
+    if op == "publish.plan" {
+        return svc.dispatch_publish_plan(selected_rev, args)
+    }
+
+    if op == "profile.triage" {
+        let ticks = (j_opt_u64(args, "ticks", 60u64)?).to_u32()
+        return svc.triage_project(selected_rev, ticks)
+    }
+    if op == "render.capture" || op == "render.sweep" || op == "render.export" || op == "render.close" {
+        return svc.dispatch_render_op(sid, selected_rev, op, args, args_json)
+    }
+    if op == "view.capture" || op == "view.diagnose" || op == "view.buffer" || op == "view.records"
+        || op == "view.sheet" || op == "view.visibility" || op == "view.compare" || op == "material.measure"
+    {
+        return svc.dispatch_view_op(sid, selected_rev, op, args, args_json)
+    }
+    if op == "gi.inspect" || op == "gi.cost" || op == "gi.measure"
+        || op == "profile.forward" || op == "geometry.residency" || op == "profile.measure" || op == "profile.compare"
+    {
+        return svc.dispatch_profile_gi_op(selected_rev, op, args, args_json)
+    }
+    if op == "artifact.list" {
+        svc.hydrate_evidence_from_store()
+        let lim = j_opt_u64(args, "limit", 25u64)?
+        return svc.evidence.list_for_revision(j_opt_str(args, "kind"), j_opt_str(args, "revision"), lim, j_opt_str(args, "cursor"))
+    }
+    if op == "artifact.read" {
+        svc.hydrate_evidence_from_store()
+        let off: Option<u64> = match args.get_view("offset") {
+            .Some(_) => .Some(j_opt_u64(args, "offset", 0u64)?)
+            .None => .None
+        }
+        let bcnt: Option<u64> = match args.get_view("bytes") {
+            .Some(_) => .Some(j_opt_u64(args, "bytes", 65536u64)?)
+            .None => .None
+        }
+        return svc.evidence.read_artifact_json(j_req_str(args, "id")?, off, bcnt)
+    }
+    if op == "evidence.pin" {
+        svc.hydrate_evidence_from_store()
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let ev_id = j_req_str(args, "id")?
+        let out = svc.evidence.pin(ev_id, j_opt_bool(args, "pinned", false))?
+        let _ = svc.store.emit_event("evidence.pin", svc.actor, out)
+        if svc.evidence.descriptors.get_view(ev_id) is .Some(d) {
+            svc.store.save_evidence(d.clone_desc(), .None)
+        }
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    if op == "runtime.draft" {
+        let from_build = j_req_str(args, "fromBuild")?
+        let rev = j_req_str(args, "revision")?
+        let outcome = svc.live.drafts.create_draft(svc.store, svc.jobs, from_build, rev, .None)?
+        return .Ok(outcome.to_json())
+    }
+    if svc_is_extended_runtime_op(op) {
+        return svc.dispatch_extended_runtime_op(op, args, sid)
+    }
+    if op.starts_with("runtime.") { return svc.live_command(op, args, args_json, sid, selected_rev) }
+
+    // Folder/host-backed commands called without `EngineService.run`: return accurate host boundary fault
+    if op.starts_with("library.") {
+        return .Err(EngineFault.new("no_library", "This host keeps no library of assets. Call via EngineService.run with Errands."))
+    }
+    if op.starts_with("workspace.") || op == "project.create" || op == "asset.import" || op == "dependencies.compare" {
+        return .Err(EngineFault.new("no_folder", "This service has no project folder attached. Call via EngineService.run with Errands."))
+    }
+
+    .Err(EngineFault.new("unknown_operation", "operation '${op}' has no handler"))
+}
+
+// ---------------------------------------------------------------------------
+// Core Operation Handlers (Zero Stubs, Pure Venom)
+// ---------------------------------------------------------------------------
+
+/// Host-enabled native `.venom` script execution via `pe-script` (`VenomScriptHost`).
+pub fn EngineService.run_script_native(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, "script.run", key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let source = j_req_str(args, "source")?
+    let budget = AuthorBudget.parse(args, false)?
+    let input_json = match j_field_json(args, "input") { .Some(s) => s, .None => "{}" }
+    let head = svc.store.branch_head(sess.branch)?
+    let host = VenomScriptHost.default_v4(pe_script.script_cache_folder())
+    let rep = host.execute_against_store(mut svc.store, "author_${head}", "author.v1", source, "{}", input_json, budget)?
+    let out = empty_object()
+    set_member(mut out, "result", std.json.Value.parse(rep.next_state) catch { _ => text_value(rep.next_state) })
+    set_member(mut out, "cacheKey", text_value(rep.cache_key))
+    set_member(mut out, "cacheHit", std.json.Value.Bool { value: rep.cache_hit })
+    set_member(mut out, "fuelUsed", std.json.Value.from_u64(rep.fuel_used))
+    let encoded = std.json.encode<std.json.Value>(out)
+    encoded = svc.store.commit_receipt(svc.actor, "script.run", key, rhash, encoded)?
+    .Ok(encoded)
+}
+
+fn EngineService.project_root_dir(svc: EngineService) -> str {
+    match svc.folder {
+        .Some(f) => f.root.clone()
+        .None => svc.store.root_label.clone()
+    }
+}
+
+/// Host-enabled `material.bake` delegating directly to `handle_material_bake_op` (`material_tiles.blood`).
+pub fn EngineService.material_bake_with_host(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let args = parse_json_obj(args_json)?
+    let has_out_id = j_opt_str(args, "id") is .Some(_)
+    let dry_run = j_opt_bool(args, "dryRun", false)
+    let sess = svc.session_with(args, if has_out_id && !dry_run { .Commit } else { .Read })?
+    let base = j_opt_str(args, "base") ?? j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let p = svc.store.read_revision(base)?
+    let root = svc.project_root_dir()
+    let root_opt: Option<str> = if root.is_empty() { .None } else { .Some(root) }
+    if has_out_id && !dry_run {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, "material.bake", key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let out = handle_material_bake_op(root_opt, mut p, args)?
+        let rev = svc.store.commit_tree(sess, base, .None, p, "material.bake")?.id.clone()
+        let with_rev = with_members(out, ",\"revision\":\"${rev}\"")
+        with_rev = svc.store.commit_receipt(svc.actor, "material.bake", key, rhash, with_rev)?
+        return .Ok(with_rev)
+    }
+    handle_material_bake_op(root_opt, mut p, args)
+}
+
+/// Host-enabled `export.web` delegating directly to `handle_export_web_op` (`web_export_copy.blood`).
+pub fn EngineService.export_web_with_host(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let p = svc.store.read_revision(rev)?
+    if args.get_view("requestKey") is .Some(_) || args.get_view("key") is .Some(_) {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, "export.web", key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let out = handle_export_web_op(svc.project_root_dir(), p, args, svc.plugins.model_reader)?
+        out = svc.store.commit_receipt(svc.actor, "export.web", key, rhash, out)?
+        return .Ok(out)
+    }
+    handle_export_web_op(svc.project_root_dir(), p, args, svc.plugins.model_reader)
+}
+
+/// Host-enabled `export.native` delegating directly to `handle_export_native_op` (`desktop_zip.blood`).
+pub fn EngineService.export_native_with_host(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let p = svc.store.read_revision(rev)?
+    if args.get_view("requestKey") is .Some(_) || args.get_view("key") is .Some(_) {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, "export.native", key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let out = handle_export_native_op(svc.project_root_dir(), p, args, svc.plugins.model_reader)?
+        out = svc.store.commit_receipt(svc.actor, "export.native", key, rhash, out)?
+        return .Ok(out)
+    }
+    handle_export_native_op(svc.project_root_dir(), p, args, svc.plugins.model_reader)
+}
+
+/// Host-enabled `export.zip` delegating directly to `handle_export_zip_op` (`desktop_zip.blood`).
+pub fn EngineService.export_zip_with_host(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = parse_json_obj(args_json)?
+    let _ = svc.session_with(args, .Execute)?
+    if args.get_view("requestKey") is .Some(_) || args.get_view("key") is .Some(_) {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, "export.zip", key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let out = handle_export_zip_op(svc.project_root_dir(), args)?
+        out = svc.store.commit_receipt(svc.actor, "export.zip", key, rhash, out)?
+        return .Ok(out)
+    }
+    handle_export_zip_op(svc.project_root_dir(), args)
+}
+
+/// Registers a watched RFC-4180 CSV `DataTable` file on `svc.live` for live hot-reload.
+pub fn EngineService.watch_data_table_csv(
+    mut svc: EngineService,
+    name: str,
+    path: str,
+    move schema: world.TableSchema,
+) {
+    svc.live.watch_data_table_csv(name, path, move schema)
+}
+
+/// Registers a watched JSON `DataTable` file on `svc.live` for live hot-reload.
+pub fn EngineService.watch_data_table_json(
+    mut svc: EngineService,
+    name: str,
+    path: str,
+    move schema: Option<world.TableSchema>,
+) {
+    svc.live.watch_data_table_json(name, path, move schema)
+}
+
+/// Registers a watched UE-compatible CSV `CurveTable` file on `svc.live` for live hot-reload.
+pub fn EngineService.watch_curve_table_csv(
+    mut svc: EngineService,
+    name: str,
+    path: str,
+    default_interp: world.CurveInterpMode = .Linear,
+) {
+    svc.live.watch_curve_table_csv(name, path, default_interp)
+}
+
+/// Registers a watched JSON `CurveTable` file on `svc.live` for live hot-reload.
+pub fn EngineService.watch_curve_table_json(
+    mut svc: EngineService,
+    name: str,
+    path: str,
+) {
+    svc.live.watch_curve_table_json(name, path)
+}
+
+/// Stops watching table `name` on `svc.live`.
+pub fn EngineService.unwatch_data_table(mut svc: EngineService, name: str) -> bool {
+    svc.live.unwatch_data_table(name)
+}
+
+/// Propagates `svc.live.data_tables` into every active managed run via O(1) CoW refcount sharing.
+/// Strictly O(1) no-op when `svc.live.data_tables is .None`.
+pub fn EngineService.sync_live_data_tables_to_runs(mut svc: EngineService) {
+    let .Some(reg_cow) = svc.live.data_tables else { return }
+    for i in 0u64..svc.runner.runs.vals.len() {
+        svc.runner.runs.vals[i].run.state.play.data_tables = .Some(reg_cow.clone())
+    }
+}
+
+/// Polls watched `DataTable` & `CurveTable` files and atomically syncs updated CoW handles into
+/// all active managed runs on `svc.runner`.
+/// Strictly O(1) instant return (0 syscalls, 0 heap allocs, 0 run scans) when no tables are watched!
+pub fn EngineService.poll_live_data_tables(mut svc: EngineService) -> Vec<TableReloadEvent> needs { std.sys.Fs } {
+    if svc.live.data_table_reloader.is_empty() {
+        return Vec.new<TableReloadEvent>()
+    }
+    let events = svc.live.poll_data_tables()
+    svc.sync_live_data_tables_to_runs()
+    move events
+}
+
+/// Enforces `EngineService.scope` folder confinement on OFPA root paths when `svc.scope` is non-empty.
+/// Strictly O(1) no-op when `svc.scope` is empty.
+priv fn EngineService.check_ofpa_scope(svc: EngineService, ofpa_root: str) -> Result<(), EngineFault> {
+    if svc.scope.is_empty() { return .Ok(()) }
+    if ofpa_root == svc.scope { return .Ok(()) }
+    let prefix = if svc.scope.ends_with("/") { svc.scope.clone() } else { "${svc.scope}/" }
+    if !ofpa_root.starts_with(prefix) || ofpa_root.contains("/../") || ofpa_root.ends_with("/..") {
+        return .Err(EngineFault.new("ofpa_scope_denied", "OFPA root '${ofpa_root}' is outside EngineService scope '${svc.scope}'"))
+    }
+    .Ok(())
+}
+
+/// Explodes a scene JSON (or the current `main` head scene from `svc.store` when `scene_json` is empty)
+/// into a deterministic sharded OFPA directory tree on disk (`level.ofpa.json` + `__external_actors__`).
+/// Strictly O(1) dormant on `EngineService` when unused (zero extra service state or per-tick cost).
+pub fn EngineService.explode_scene_to_ofpa(
+    svc: EngineService,
+    ofpa_root: str,
+    level_slug: str,
+    scene_json: str = "",
+    grid_cell_size: f64 = OFPA_DEFAULT_CELL_SIZE,
+    move data_layers: Vec<DataLayerDef> = Vec.new<DataLayerDef>(),
+) -> Result<OfpaWorkspace, EngineFault> needs { std.sys.Fs } {
+    svc.check_ofpa_scope(ofpa_root)?
+    let effective_scene = if scene_json.trim().is_empty() {
+        let head = svc.store.branch_head("main")?
+        let proj = svc.store.read_revision(head)?
+        proj.scene.to_json()
+    } else {
+        scene_json.clone()
+    }
+    explode_scene_to_ofpa(ofpa_root, level_slug, effective_scene, grid_cell_size, move data_layers)
+}
+
+/// Reassembles an OFPA directory tree back into a canonically sorted, bit-exact `scene.json`.
+pub fn EngineService.reassemble_scene_from_ofpa(
+    svc: EngineService,
+    ofpa_root: str,
+) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    svc.check_ofpa_scope(ofpa_root)?
+    reassemble_scene_from_ofpa(ofpa_root)
+}
+
+/// Computes a structured semantic diff between two OFPA trees on disk (reading only changed actor files).
+pub fn EngineService.diff_ofpa_trees(
+    svc: EngineService,
+    before_root: str,
+    after_root: str,
+) -> Result<OfpaDiff, EngineFault> needs { std.sys.Fs } {
+    svc.check_ofpa_scope(before_root)?
+    svc.check_ofpa_scope(after_root)?
+    diff_ofpa_trees(before_root, after_root)
+}
+
+/// Performs a 3-way semantic OFPA merge (`base`, `ours`, `theirs`) across actors, components, and Data Layers.
+pub fn EngineService.three_way_merge_ofpa(
+    svc: EngineService,
+    base_root: str,
+    ours_root: str,
+    theirs_root: str,
+) -> Result<OfpaMergeResult, EngineFault> needs { std.sys.Fs } {
+    svc.check_ofpa_scope(base_root)?
+    svc.check_ofpa_scope(ours_root)?
+    svc.check_ofpa_scope(theirs_root)?
+    three_way_merge_ofpa(base_root, ours_root, theirs_root)
+}
+
+/// Opens an existing OFPA workspace on disk reading ONLY `level.ofpa.json` (0 actor files read eagerly).
+pub fn EngineService.open_ofpa_workspace(
+    svc: EngineService,
+    ofpa_root: str,
+) -> Result<OfpaWorkspace, EngineFault> needs { std.sys.Fs } {
+    svc.check_ofpa_scope(ofpa_root)?
+    OfpaWorkspace.open(ofpa_root)
+}
+
+/// Unified host-enabled dispatcher routing `material.bake`, `export.web`, `export.native`,
+/// `export.zip`, and `route.play` to the real filesystem/process/codec handlers and all remaining core ops to `call`.
+pub fn EngineService.call_with_host(
+    mut svc: EngineService,
+    op: str,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    if !svc.live.data_table_reloader.is_empty() && (op == "run.step" || op == "run.start") {
+        let _ = svc.poll_live_data_tables()
+    }
+    if is_browser_measurement(op) { return svc.measure_with_host(op, args_json) }
+    if op == "material.bake" { return svc.material_bake_with_host(args_json) }
+    if op == "export.web" { return svc.export_web_with_host(args_json) }
+    if op == "export.native" { return svc.export_native_with_host(args_json) }
+    if op == "export.zip" { return svc.export_zip_with_host(args_json) }
+    if op == "route.play" { return svc.route_play_with_host(discover_engine_home(.None), args_json) }
+    let res = svc.call(op, args_json)
+    if op == "run.start" && res is .Ok(_) && svc.live.data_tables is .Some(_) {
+        svc.sync_live_data_tables_to_runs()
+    }
+    res
+}
+
+/// Host-enabled codec-compressed web bundle export (`pack_project_bundle`).
+pub fn EngineService.export_web_with_codecs(
+    svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Read)?
+    let rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let p = svc.store.read_revision(rev)?
+    let opts = ExportOptions.from_profile("portable", j_opt_bool(args, "compressedOnly", false), .None)?
+    let bundle = pack_project_bundle(p, pe_codec.SortedMap.new<Vec<u8>>(), opts, svc.plugins.model_reader)?
+    .Ok("{\"buildId\":\"${bundle.build_id}\",\"revision\":\"${rev}\",\"files\":${bundle.files.len()},\"wire\":\"${WIRE_FORMAT}\"}")
+}
+
+/// Host-enabled desktop bundle export (`assemble_desktop_bundle`).
+pub fn EngineService.export_native_with_codecs(
+    svc: EngineService,
+    args_json: str,
+    player_binary: [u8],
+) -> Result<str, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Native)?
+    let rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let p = svc.store.read_revision(rev)?
+    let target = match j_opt_str(args, "target") { .Some(t) => DesktopTarget.parse(t)?, .None => DesktopTarget.host() }
+    let pkg = assemble_desktop_bundle(p, target, player_binary)?
+    .Ok("{\"target\":\"${pkg.target.label()}\",\"executable\":\"${pkg.executable}\",\"buildId\":\"${pkg.build_id}\",\"archiveFormat\":\"${pkg.archive_format}\",\"sha256\":\"${pkg.archive_sha256}\",\"fileCount\":${pkg.file_count}}")
+}

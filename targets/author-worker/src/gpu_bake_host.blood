@@ -1,0 +1,322 @@
+/// Bakes light in chunks on a device that stays open.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// Persistent Warm GPU Light Baker Host (`light-bake-init` & `light-bake-chunk`)
+// ---------------------------------------------------------------------------
+
+/// Warm GPU light-bake session kept alive across `"light-bake-chunk"` dispatches inside
+/// `psychoengine-player --preview-worker`, holding compiled `path_bake.wgsl` (`path_bake`,
+/// `path_air`, `path_mirror`), `@group(0)` `Painter` resources (sky/sun/lamps/textures),
+/// and `@group(1)` SAH BVH + `pt_mesh` directly in Metal/Vulkan/DX12 VRAM!
+pub struct GpuBakeHostSession {
+    pub project_root: str
+    pub ctx: u64
+    pub keeper: pe_render.Keeper
+    pub kernels: pe_path_tracer.GpuPathBakeKernels
+    pub bake: pe_path_tracer.GpuPathBakeSession
+    /// The leaf of each triangle of the baker that texels lie on, by its number there
+    pub leaves: Vec<u32>
+    pub sample_ids_buf: pe_gpu_abi.Buffer
+    pub total_dispatches: u64
+}
+
+/// Allocates a static `COPY_SRC` table `[0u32, 1u32, ..., count - 1]` so multi-sample compute loops
+/// can patch `PathRun.sample.x` (byte offset `16`) via `copy_buffer_to_buffer` INSIDE a single
+/// Metal/Vulkan/DX12 `CommandEncoder` (eliminating per-sample `MTLCommandBuffer` submit overhead!).
+priv fn gpu_pt_alloc_sample_ids_buf(mut keeper: pe_render.Keeper, count: u32) -> Result<pe_gpu_abi.Buffer, str> {
+    let words = Vec.with_capacity<u32>(count.to_u64())
+    for i in 0u32..count { words.push(i) }
+    let bytes = pe_path_tracer.gpu_pt_u32_to_bytes(words.view_of())
+    let buf = keeper.filled(.Rest, "pt sample ids", gpu.BUF_COPY_SRC, bytes.view_of()) catch {
+        _ => return .Err("failed allocating GPU sample-id table")
+    }
+    .Ok(buf)
+}
+
+/// Whether part `wanted` of a look is shown. A hidden part hides what belongs to it. `count` is how many
+/// parts came before, counted as `art.collect_placed_parts` does.
+priv fn part_shows(v: world.VisualSpec, wanted: u32, above: bool, mut count: u32) -> Option<bool> {
+    let shown = above && v.visible
+    if v.kind != "group" {
+        if count == wanted { return .Some(shown) }
+        count += 1u32
+    }
+    for one in v.parts { if part_shows(one, wanted, shown, mut count) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// The leaf for each triangle of the baker, by its number there. Both have the triangles of a piece in the
+/// order of its mesh. Nobody sees the light of a hidden part, so that one gets the first leaf.
+priv fn bake_leaves(p: world.Project, asked: pe_light_baker.GpuBakeScenePacket, stands: [pe_path_tracer.PathStand], leaf_of: [u32], lacks: Vec<str>) -> Result<Vec<u32>, str> {
+    let known = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..stands.len() { let _ = known.insert("${stands[i].tag} ${stands[i].seat[0u64]} ${stands[i].seat[1u64]}", i) }
+    let out = Vec.filled<u32>(asked.triangles.to_u64(), 0u32)
+    let last: Option<(u32, u32)> = .None
+    let stand: Option<pe_path_tracer.PathStand> = .None
+    for f in asked.faces {
+        let part = asked.parts[f.part.to_u64()]
+        if last != .Some((f.part, f.seat[0u64])) {
+            last = .Some((f.part, f.seat[0u64]))
+            let .Some(at) = p.find_entity(part.entity) else { return .Err("the project has no entity '${part.entity}', whose light is to be baked") }
+            stand = match known.get_cloned("${pe_render.FIRST_TAG + at.to_u32()} ${part.part} ${f.seat[0u64]}") { .Some(i) => .Some(stands[i]), .None => .None }
+            if stand is .None && p.scene.entities[at].visual is .Some(v) {
+                let count = 0u32
+                if part_shows(v, part.part, true, mut count) == .Some(true) {
+                    return .Err("part ${part.part} of '${part.entity}' is not in the picture that its light is baked from\n${std.text.join(lacks, "\n")}")
+                }
+            }
+        }
+        let .Some(s) = stand else { continue }
+        if f.seat[1u64] >= s.count { return .Err("part ${part.part} of '${part.entity}' has ${s.count} triangles in the picture that its light is baked from, and the baker asks for number ${f.seat[1u64]}") }
+        out[f.id.to_u64()] = leaf_of[(s.first + f.seat[1u64]).to_u64()]
+    }
+    .Ok(out)
+}
+
+/// Opens a warm GPU light-bake session on `backend.wgpu_ctx`: primes `Painter` for `project_root`
+/// (real sky/sun/lamps/FrameBlock/textures), compiles `path_bake.wgsl` (`path_bake`, `path_air`,
+/// `path_mirror`), and captures the still part of its picture, with every detail of its models. So light
+/// that is baked meets the same maps, materials and scenery as a path trace.
+pub fn gpu_bake_host_init(
+    mut backend: NativeGpuBackend,
+    project_root: str,
+    scene_bin_path: str,
+) -> Result<GpuBakeHostSession, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 {
+        return .Err("hardware GPU (Metal/Vulkan/DX12) is required for light baking")
+    }
+    let scene_bytes = std.sys.Fs.read(scene_bin_path) catch {
+        _ => return .Err("cannot read bake scene binary '${scene_bin_path}'")
+    }
+    let asked = pe_light_baker.decode_bake_scene_bin(scene_bytes.view_of())?
+
+    let read = read_folder(project_root)
+    let proj = move read.project
+    let library: Option<world.MaterialLibrary> = .Some(move read.library)
+    let tier = pe_render.QualityTier.of(world.film_tier(proj.named_tier(), .None)?)
+    let (picture, base_limits, lacks) = opening_picture(project_root, proj, backend, tier, 64u32, 64u32, .None, library, .None, 1.0f32, 0.0f32, pe_render.PieceSamples {}, true)
+    let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+    let graph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
+
+    let ctx = backend.wgpu_ctx
+    let limits = gpu_pt_pool_limits(base_limits, 256u64 * 1024u64 * 1024u64)
+    let keeper = pe_render.Keeper.within(64u32, 64u32, limits)
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+
+    let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air)?
+    let no_plugins: [(str, str); 0] = []
+    let kernels = pe_path_tracer.GpuPathBakeKernels.create(painter, mut keeper, pe_path_tracer.gpu_pt_clone_screen_graph(graph), library, no_plugins, picture.models)?
+
+    let cap = pe_path_tracer.gpu_pt_encode_bake_capture(painter, mut keeper, kernels, picture, proj, graph)?
+    if send_and_wait(ctx, mut keeper)?.validation_errors > 0u32 { return .Err("the capture for baked light failed: ${last_words(ctx)}") }
+    let corners = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+    let gpu_scene = pe_path_tracer.gpu_pt_finish_capture(painter, mut keeper, cap, corners.view_of(), kernels.params, true)?
+    let leaves = bake_leaves(proj, asked, cap.stands.view_of(), gpu_scene.leaf_of.view_of(), lacks)?
+    let bake_sess = pe_path_tracer.GpuPathBakeSession.create(mut keeper, kernels, move gpu_scene, 8u64 * 1024u64 * 1024u64)?
+    let sample_ids_buf = gpu_pt_alloc_sample_ids_buf(mut keeper, 65_536u32)?
+    let _ = send_and_wait(ctx, mut keeper)?
+
+    .Ok(GpuBakeHostSession {
+        project_root: project_root.clone()
+        ctx
+        keeper: move keeper
+        kernels: move kernels
+        bake: move bake_sess
+        leaves: move leaves
+        sample_ids_buf
+        total_dispatches: 0u64
+    })
+}
+
+/// Dispatches ONE real GPU `path_bake.wgsl` chunk (`"surface"` -> `path_bake`, `"air"` -> `path_air`,
+/// `"mirror"` -> `path_mirror`), reading input rows from `in_bin_path`, executing all `0..samples`
+/// on Metal/Vulkan/DX12 with `validation_errors == 0`, and writing accumulated float rows to `out_bin_path`.
+/// Returns `(gpu_ms, validation_errors)`.
+pub fn gpu_bake_host_dispatch_chunk(
+    mut host: GpuBakeHostSession,
+    kind: str,
+    in_bin_path: str,
+    out_bin_path: str,
+    item_count: u32,
+    samples: u32,
+    bounces: u32,
+    seed: u32,
+    clamp_v: f32,
+    reach: f32,
+) -> Result<(f64, u32), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let kind_u = if kind == "surface" { 0u32 } else if kind == "air" { 1u32 } else if kind == "mirror" { 2u32 } else {
+        return .Err("unknown light-bake-chunk kind '${kind}'")
+    }
+    if item_count == 0u32 {
+        let _ = try std.sys.Fs.write(out_bin_path, Vec.new<u8>())
+        return .Ok((0.0, 0u32))
+    }
+    let raw_in = std.sys.Fs.read(in_bin_path) catch {
+        _ => return .Err("cannot read bake chunk input '${in_bin_path}'")
+    }
+    let rows = pe_light_baker.decode_gpu_f32_bin(raw_in.view_of())?
+    let stride = if kind_u == 0u32 { 28u64 } else if kind_u == 1u32 { 36u64 } else { 8u64 }
+    let expected = item_count.to_u64() * stride
+    if rows.len() != expected {
+        return .Err("bake chunk '${kind}' expected ${expected} floats, got ${rows.len()}")
+    }
+
+    // For `path_bake`, remap each spot's original `BakeScene.tris` index -> GPU BVH leaf index in `pt_tris`!
+    if kind_u == 0u32 {
+        let leaf_of = host.leaves.view_of()
+        for i in 0u64..item_count.to_u64() {
+            let base = i * 28u64
+            for q in 0u64..4u64 {
+                let orig = std.f32.to_bits(rows[base + q * 3u64]).to_u64()
+                let leaf = if orig < leaf_of.len() { leaf_of[orig] } else { 0u32 }
+                rows[base + q * 3u64] = std.f32.from_bits(leaf)
+            }
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let val_errs = 0u32
+    let eff_samples = std.num.max(samples, 1u32)
+
+    // K-way sample-parallel replication: small parts (e.g. n=64..4096) otherwise starve 37/38 GPU cores
+    // and pay serial per-sample barrier latency. Since all `path_bake`/`path_air`/`path_mirror` outputs
+    // are pure linear `+=` sums and `pt_seed = pt_hash(i ^ pt_hash(seed))` gives each replica an
+    // independent Owen-scrambled Sobol stream (with >= 16 stratified Sobol samples per replica!),
+    // replicating `item_count` x `rep_k` up to 16,384 threads cuts serial passes by up to 128x!
+    let acc_start: u64 = if kind_u == 0u32 { 12u64 } else if kind_u == 1u32 { 3u64 } else { 4u64 }
+    let rep_k: u64 = 1u64
+    let target_gpu_items: u64 = 16_384u64
+    if item_count.to_u64() < target_gpu_items && eff_samples >= 32u32 {
+        let max_by_items = target_gpu_items / item_count.to_u64()
+        let max_by_samps = eff_samples.to_u64() / 16u64
+        let cap_k = std.num.min(std.num.min(max_by_items, max_by_samps), 128u64)
+        let cand = cap_k
+        while cand > 1u64 {
+            if (eff_samples.to_u64() % cand) == 0u64 {
+                rep_k = cand
+                break
+            }
+            cand -= 1u64
+        }
+    }
+    let disp_items = (item_count.to_u64() * rep_k).to_u32()
+    let disp_samples = (eff_samples.to_u64() / rep_k).to_u32()
+
+    let bytes = if rep_k == 1u64 {
+        host.bake.upload_rows(mut host.keeper, host.kernels, rows.view_of())?
+    } else {
+        let base_n = rows.len()
+        let rep_rows = Vec.with_capacity<f32>(base_n * rep_k)
+        for j in 0u64..base_n { rep_rows.push(rows[j]) }
+        for _ in 1u64..rep_k {
+            for i in 0u64..item_count.to_u64() {
+                let row_off = i * stride
+                for c in 0u64..acc_start { rep_rows.push(rows[row_off + c]) }
+                for _ in acc_start..stride { rep_rows.push(0.0f32) }
+            }
+        }
+        host.bake.upload_rows(mut host.keeper, host.kernels, rep_rows.view_of())?
+    }
+
+    // Dispatch all `0..disp_samples` by batching up to 128 samples into ONE Metal/Vulkan/DX12
+    // `CommandEncoder` using `copy_buffer_to_buffer(sample_ids_buf, s_idx*4, run_buf, 16, 4)`
+    // (patching ONLY `PathRun.sample.x` at offset 16!). Targets ~2M rays per Metal command
+    // buffer: saturates all GPU cores with 100x fewer `MTLCommandBuffer` commits & zero TDR risk!
+    let step_items = std.num.min(disp_items, 262_144u32)
+    let pipe = if kind_u == 0u32 { host.kernels.bake } else if kind_u == 1u32 { host.kernels.air } else { host.kernels.mirror }
+    let g0 = if kind_u == 0u32 { host.bake.bake_g0 } else if kind_u == 1u32 { host.bake.air_g0 } else { host.bake.mirror_g0 }
+    let g1 = if kind_u == 0u32 { host.bake.bake_g1 } else if kind_u == 1u32 { host.bake.air_g1 } else { host.bake.mirror_g1 }
+    let no_dyn: [u32; 0] = []
+
+    let first = 0u32
+    while first < disp_items {
+        let cnt = std.num.min(disp_items - first, step_items)
+        let groups = (cnt + 63u32) / 64u32
+        // Write base `PathRunGpu` uniform ONCE per tile; each sample patches only `sample.x` (offset 16)!
+        let run = host.bake.run_base
+        run.size = std.simd.u32x4.from_array([disp_items, 0u32, first, cnt])
+        run.sample = std.simd.u32x4.from_array([0u32, bounces, seed, host.bake.scene.total_tris])
+        run.places = std.simd.u32x4.from_array([host.bake.scene.flat_words, 0u32, 0u32, 0u32])
+        run.limits = std.simd.f32x4.from_array([clamp_v, 0.0f32, 0.0f32, 0.0f32])
+        run.world = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, reach])
+        host.keeper.dev.queue_write_buffer(host.bake.run_buf, 0u32, std.pod.to_bytes<pe_path_tracer.PathRunGpu>(run).view_of()) catch {
+            err => return .Err("bake run base upload: ${err}")
+        }
+
+        // Choose samples per CommandEncoder targeting ~2M rays (fast ~30-80ms GPU batch, clamped [16, 128]).
+        let raw_batch = 2_000_000u64 / std.num.max(cnt.to_u64(), 1u64)
+        let batch_samps = std.num.min(std.num.max(raw_batch, 16u64), 128u64).to_u32()
+
+        let s_base = 0u32
+        while s_base < disp_samples {
+            let s_end = std.num.min(s_base + batch_samps, disp_samples)
+            if s_end <= 65_536u32 {
+                let e = pe_gpu_abi.CommandEncoder.new()
+                for s_idx in s_base..s_end {
+                    e.copy_buffer_to_buffer(host.sample_ids_buf, s_idx * 4u32, host.bake.run_buf, 16u32, 4u32)
+                    e.begin_compute_pass("path_bake_batch")
+                    e.set_compute_pipeline(pipe)
+                    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g0, no_dyn)
+                    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, g1, no_dyn)
+                    e.dispatch_workgroups(groups, 1u32, 1u32)
+                    e.end_compute_pass()
+                }
+                let _ = host.keeper.submit(e) catch { err => return .Err("bake batch submit: ${err}") }
+                let r_d = send_and_wait(host.ctx, mut host.keeper)?
+                val_errs += r_d.validation_errors
+                host.total_dispatches += r_d.compute_dispatches.to_u64()
+            } else {
+                for s_idx in s_base..s_end {
+                    host.bake.encode_dispatch(
+                        mut host.keeper, host.kernels, kind_u, disp_items, first, cnt,
+                        s_idx, bounces, seed, clamp_v, reach,
+                    )?
+                }
+                let r_d = send_and_wait(host.ctx, mut host.keeper)?
+                val_errs += r_d.validation_errors
+                host.total_dispatches += r_d.compute_dispatches.to_u64()
+            }
+            s_base = s_end
+        }
+        first += cnt
+    }
+
+    host.bake.encode_readback(mut host.keeper, bytes)?
+    let r_rb = send_and_wait(host.ctx, mut host.keeper)?
+    val_errs += r_rb.validation_errors
+    let out_raw = gpu_pt_readback_bytes(host.ctx, pe_path_tracer.GPU_PT_BAKE_READBACK, bytes)?
+    let gpu_ms = pe_math.f64_max((std.perf.now_ns() - t0).to_f64() / 1_000_000.0, 0.05)
+
+    let final_bytes = if rep_k == 1u64 {
+        move out_raw
+    } else {
+        let rep_out = pe_light_baker.decode_gpu_f32_bin(out_raw.view_of())?
+        let base_n = item_count.to_u64() * stride
+        let acc = Vec.with_capacity<f32>(base_n)
+        for j in 0u64..base_n { acc.push(rep_out[j]) }
+        for r in 1u64..rep_k {
+            let r_base = r * base_n
+            for i in 0u64..item_count.to_u64() {
+                let dst = i * stride
+                let src = r_base + dst
+                for c in acc_start..stride {
+                    acc[dst + c] = acc[dst + c] + rep_out[src + c]
+                }
+            }
+        }
+        pe_light_baker.encode_gpu_f32_bin(acc.view_of())
+    }
+
+    if (try std.sys.Fs.write(out_bin_path, final_bytes)).is_err() {
+        return .Err("cannot write bake chunk output '${out_bin_path}'")
+    }
+    .Ok((gpu_ms, val_errs))
+}
+
+/// Closes a warm GPU light-bake session and frees its GPU resources.
+pub fn gpu_bake_host_close(host: GpuBakeHostSession) needs { pe.ffi.wgpu.WgpuRaw } {
+    if host.ctx != 0u64 {
+        pe.ffi.wgpu.WgpuRaw.clear_resources(host.ctx)
+    }
+}

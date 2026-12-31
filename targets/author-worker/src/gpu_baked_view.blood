@@ -1,0 +1,286 @@
+/// Draws a scene with its baked light and compares it with a traced one.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// Real GPU Baked-Light View (`path_baked_view`) & GPU Worst-View Comparison
+// ---------------------------------------------------------------------------
+
+pub struct GpuPathBakedOutput {
+    pub frame: PweGpuFrame
+    pub gpu_views: Vec<(str, Vec<u8>)>
+    pub rgba: Vec<u8>
+    pub matched_tris: u64
+    pub compute_dispatches: u32
+    pub validation_errors: u32
+}
+
+/// Renders a holding `PELIGHT1` + `PBUV1` baked scene on the REAL Metal/Vulkan/DX12 GPU via
+/// `path_capture.wgsl` -> `path_baked_view` -> `path_show.wgsl` + `Painter.finish` -> RGBA8!
+/// ZERO CPU fallback!
+pub fn gpu_path_render_baked_scene(
+    mut backend: NativeGpuBackend,
+    picture: pe_render.Picture,
+    proj: world.Project,
+    materials: Option<world.MaterialLibrary>,
+    limits_in: pe_render.PoolLimits,
+    move air_in: pe_render.FirstAir,
+    kept: art.KeptLight,
+    uv_sidecar_bytes: Option<Vec<u8>>,
+    passes: [str] = [],
+) -> Result<GpuPathBakedOutput, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 {
+        return .Err("hardware GPU (Metal/Vulkan/DX12) is required for baked-light rendering")
+    }
+    let ctx = backend.wgpu_ctx
+    let width = picture.lens.width
+    let height = picture.lens.height
+    if width == 0u32 || height == 0u32 {
+        return .Err("invalid baked-view resolution ${width}x${height}")
+    }
+
+    let graph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
+    let needed_mem = width.to_u64() * height.to_u64() * 64u64 + 192u64 * 1024u64 * 1024u64
+    let limits = gpu_pt_pool_limits(limits_in, needed_mem)
+    let keeper = pe_render.Keeper.within(width, height, limits)
+
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
+
+    let total_val_errs = 0u32
+    let total_dispatches = 0u32
+
+    let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air_in)?
+    let no_plugins: [(str, str); 0] = []
+    let kernels = pe_path_tracer.GpuPathBakedKernels.create(painter, mut keeper, pe_path_tracer.gpu_pt_clone_screen_graph(graph), materials, no_plugins, picture.models)?
+
+    let cap = pe_path_tracer.gpu_pt_encode_capture_with_pipelines(
+        painter, mut keeper, kernels.capture_models, kernels.movers.view_of(), kernels.capture_props, picture, proj, graph, false,
+    )?
+    let r_cap = send_and_wait(ctx, mut keeper)?
+    total_val_errs += r_cap.validation_errors
+    total_dispatches += r_cap.compute_dispatches
+    let pts_raw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+    let total_tris = cap.total_tris
+    let gpu_scene = pe_path_tracer.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), kernels.params, false)?
+
+    let baked_bufs = pe_path_tracer.gpu_pt_upload_baked_buffers(
+        mut keeper, pts_raw.view_of(), total_tris, kept, uv_sidecar_bytes,
+        proj.game.environment.reflection_probes.view_of(),
+    )?
+    let matched_tris = baked_bufs.matched_tris
+    let session = pe_path_tracer.GpuPathBakedSession.create(painter, mut keeper, kernels, gpu_scene, baked_bufs, width, height)?
+    session.encode_render_and_finish(mut painter, mut keeper, kernels)?
+    let r_disp = send_and_wait(ctx, mut keeper)?
+    total_val_errs += r_disp.validation_errors
+    total_dispatches += r_disp.compute_dispatches
+    let rgba = picture_rows(ctx, [width, height])?
+
+    let gpu_views = if passes.is_empty() { Vec.new<(str, Vec<u8>)>() } else {
+        pwe_observe_frame(ctx, mut keeper, painter, picture.scenery.mesh.indices.view_of(), passes)?
+    }
+    .Ok(GpuPathBakedOutput {
+        frame: pwe_frame_camera(painter)
+        gpu_views: move gpu_views
+        rgba: move rgba
+        matched_tris
+        compute_dispatches: total_dispatches
+        validation_errors: total_val_errs
+    })
+}
+
+/// Compare the rasterized level to the denoised path trace. Share geometry
+/// among small views, then render the most divergent camera at full size.
+pub fn gpu_bake_compare_views(
+    mut backend: NativeGpuBackend,
+    project_root: str,
+    kept_bin_path: str,
+    ask: pe_light_baker.Ask,
+    cameras: [pe_light_baker.CompareCamera],
+    small_size: [u32; 2],
+    large_size: [u32; 2],
+    small_samples: u32,
+    large_samples: u32,
+    bounces: u32,
+    out_png_path: str,
+) -> Result<(str, u32), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 {
+        return .Err("hardware GPU (Metal/Vulkan/DX12) is required for light-bake-compare")
+    }
+    if cameras.is_empty() {
+        return .Err("light-bake-compare requires at least one camera")
+    }
+    let games = bake_game_views(mut backend,project_root,kept_bin_path,ask,cameras,small_size)?
+    let read = read_folder(project_root)
+    let proj = move read.project
+    let mat_opt: Option<world.MaterialLibrary> = if read.library.programmed() { .Some(read.library) } else { .None }
+    // The traces need the full renderer. The baked views beside them show the project at its own level.
+    let tier = pe_render.QualityTier.of(world.film_tier(proj.named_tier(), .None)?)
+    let ctx = backend.wgpu_ctx
+    let total_val_errs = 0u32
+
+    // Pass 1: Compile ONCE at `small_size`, capture ONCE, evaluate ALL comparison cameras (baked vs traced)!
+    let sw = small_size[0u64]; let sh = small_size[1u64]
+    let best_i: u64 = 0u64
+    let best_off: f32 = -1.0f32
+    let mean_acc: f32 = 0.0f32
+    {
+        let (pic, base_lim, _lacks) = opening_picture(project_root, proj, backend, tier, sw, sh)
+        pic.lens.eye = pe_math.Vec3.from_array(cameras[0u64].eye)
+        pic.lens.target = pe_math.Vec3.from_array(cameras[0u64].target)
+        pic.lens.fov = cameras[0u64].fov
+        pic.lens.reference_aspect = .None
+        let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+        let graph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
+        let ids = pe_path_tracer.gpu_pt_entity_ids(proj)
+        let lim = gpu_pt_pool_limits(base_lim, 256u64 * 1024u64 * 1024u64)
+        let keeper = pe_render.Keeper.within(sw, sh, lim)
+
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+        let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, pic, move air)?
+        let no_plugins: [(str, str); 0] = []
+        let t_kernels = pe_path_tracer.GpuPathTraceKernels.create(painter, mut keeper, pe_path_tracer.gpu_pt_clone_screen_graph(graph), mat_opt, no_plugins, pic.models)?
+
+        let cap = pe_path_tracer.gpu_pt_encode_capture_with_pipelines(
+            painter, mut keeper, t_kernels.capture_models, t_kernels.movers.view_of(), t_kernels.capture_props, pic, proj, graph, false,
+        )?
+        let r_cap = send_and_wait(ctx, mut keeper)?
+        total_val_errs += r_cap.validation_errors
+        let pts_raw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+        let gpu_scene = pe_path_tracer.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), t_kernels.params, false)?
+        let pt_req = pe_path_tracer.PathTraceRequest.default()
+        pt_req.core.samples = std.num.max(small_samples, 4u32)
+        pt_req.core.bounces = bounces
+        pt_req.core.denoise = true
+        let trace_sess = pe_path_tracer.GpuPathTraceSession.create(painter, mut keeper, t_kernels, gpu_scene, pt_req, sw, sh)?
+        let cmp_sids = gpu_pt_alloc_sample_ids_buf(mut keeper, std.num.max(pt_req.core.samples, 64u32))?
+        let gx_all = (sw + 7u32) / 8u32
+        let gy_all = (sh + 7u32) / 8u32
+        let no_dyn_c: [u32; 0] = []
+
+        for vi in 0u64..cameras.len() {
+            pic.lens.eye = pe_math.Vec3.from_array(cameras[vi].eye)
+            pic.lens.target = pe_math.Vec3.from_array(cameras[vi].target)
+            pic.lens.fov = cameras[vi].fov
+            if painter.next(mut keeper, pic, pe_render.Onset { cut: true, jitter: false }) is .Err(why) {
+                return .Err("compare small view ${vi} next failed: ${why}")
+            }
+            let fb = pe_path_tracer.gpu_pt_make_frame_block(painter, ids.view_of(), graph)
+            keeper.dev.queue_write_buffer(gpu_scene.frame_buf, 0u32, fb.bytes.view_of()) catch {
+                e => return .Err("compare frame write: ${e}")
+            }
+
+            let bk_rgba = std.mem.take(mut games[vi])
+
+            // Traced view (all small_samples inside ONE CommandEncoder + denoiser!)
+            let tr_run = trace_sess.run_base
+            tr_run.size = std.simd.u32x4.from_array([sw, sh, 0u32, sh & 0xffffu32])
+            tr_run.places = std.simd.u32x4.from_array([trace_sess.flat_words, trace_sess.switches, trace_sess.first_sample, 0u32])
+            keeper.dev.queue_write_buffer(trace_sess.run_buf, 0u32, std.pod.to_bytes<pe_path_tracer.PathRunGpu>(tr_run).view_of()) catch {
+                e => return .Err("compare trace run write: ${e}")
+            }
+            let ce = pe_gpu_abi.CommandEncoder.new()
+            for s_i in 0u32..pt_req.core.samples {
+                ce.copy_buffer_to_buffer(cmp_sids, s_i * 4u32, trace_sess.run_buf, 16u32, 4u32)
+                ce.begin_compute_pass("compare_trace_small")
+                ce.set_compute_pipeline(t_kernels.trace)
+                ce.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, trace_sess.trace_g0, no_dyn_c)
+                ce.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, trace_sess.trace_g1, no_dyn_c)
+                ce.dispatch_workgroups(gx_all, gy_all, 1u32)
+                ce.end_compute_pass()
+            }
+            let _ = keeper.submit(ce) catch { e => return .Err("compare trace submit: ${e}") }
+            trace_sess.encode_clean(mut keeper, t_kernels, pt_req.core.samples)?
+            trace_sess.encode_display_finish(mut painter, mut keeper, t_kernels, pt_req.core.samples, true)?
+            let r_td = send_and_wait(ctx, mut keeper)?
+            total_val_errs += r_td.validation_errors
+            let tr_rgba = picture_rows(ctx, [sw, sh])?
+
+            let g_img = pe_light_baker.RgbaImage { width: sw, height: sh, data: move bk_rgba }
+            let t_img = pe_light_baker.RgbaImage { width: sw, height: sh, data: move tr_rgba }
+            let d = pe_light_baker.find_worst_square(g_img, t_img)
+            mean_acc += d.whole
+            if d.off >= best_off {
+                best_off = d.off
+                best_i = vi
+            }
+        }
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    }
+
+    // Pass 2: High-res worst view (`large_size`) for `cameras[best_i]` (baked + denoised traced)!
+    let lw = large_size[0u64]; let lh = large_size[1u64]
+    let best_cam = cameras[best_i]
+    let large = bake_game_views(mut backend,project_root,kept_bin_path,ask,[best_cam],large_size)?
+    let lbk_rgba = std.mem.take(mut large[0u64])
+    let (lpic, lbase_lim, _llacks) = opening_picture(project_root, proj, backend, tier, lw, lh)
+    lpic.lens.eye = pe_math.Vec3.from_array(best_cam.eye)
+    lpic.lens.target = pe_math.Vec3.from_array(best_cam.target)
+    lpic.lens.fov = best_cam.fov
+    lpic.lens.reference_aspect = .None
+    let lair = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+    let lgraph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
+    let llim = gpu_pt_pool_limits(lbase_lim, 256u64 * 1024u64 * 1024u64)
+    let lkeeper = pe_render.Keeper.within(lw, lh, llim)
+
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
+    let lpainter = gpu_pt_open_and_prime_painter(ctx, mut lkeeper, lpic, move lair)?
+    let no_plugins2: [(str, str); 0] = []
+    let lt_kernels = pe_path_tracer.GpuPathTraceKernels.create(lpainter, mut lkeeper, pe_path_tracer.gpu_pt_clone_screen_graph(lgraph), mat_opt, no_plugins2, lpic.models)?
+
+    let lcap = pe_path_tracer.gpu_pt_encode_capture_with_pipelines(
+        lpainter, mut lkeeper, lt_kernels.capture_models, lt_kernels.movers.view_of(), lt_kernels.capture_props, lpic, proj, lgraph, false,
+    )?
+    let r_lcap = send_and_wait(ctx, mut lkeeper)?
+    total_val_errs += r_lcap.validation_errors
+    let lpts_raw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, lcap.points_bytes)?
+    let lgpu_scene = pe_path_tracer.gpu_pt_finish_capture(lpainter, mut lkeeper, lcap, lpts_raw.view_of(), lt_kernels.params, false)?
+    let lpt_req = pe_path_tracer.PathTraceRequest.default()
+    lpt_req.core.samples = std.num.max(large_samples, 8u32)
+    lpt_req.core.bounces = bounces
+    lpt_req.core.denoise = true
+    let ltrace_sess = pe_path_tracer.GpuPathTraceSession.create(lpainter, mut lkeeper, lt_kernels, lgpu_scene, lpt_req, lw, lh)?
+    let lcmp_sids = gpu_pt_alloc_sample_ids_buf(mut lkeeper, std.num.max(lpt_req.core.samples, 64u32))?
+    let lgx_all = (lw + 7u32) / 8u32
+    let lgy_all = (lh + 7u32) / 8u32
+    let no_dyn_l: [u32; 0] = []
+    let ltr_run = ltrace_sess.run_base
+    ltr_run.size = std.simd.u32x4.from_array([lw, lh, 0u32, lh & 0xffffu32])
+    ltr_run.places = std.simd.u32x4.from_array([ltrace_sess.flat_words, ltrace_sess.switches, ltrace_sess.first_sample, 0u32])
+    lkeeper.dev.queue_write_buffer(ltrace_sess.run_buf, 0u32, std.pod.to_bytes<pe_path_tracer.PathRunGpu>(ltr_run).view_of()) catch {
+        e => return .Err("compare large trace run write: ${e}")
+    }
+    let ls_base = 0u32
+    while ls_base < lpt_req.core.samples {
+        let ls_end = std.num.min(ls_base + 16u32, lpt_req.core.samples)
+        let le = pe_gpu_abi.CommandEncoder.new()
+        for s_i in ls_base..ls_end {
+            le.copy_buffer_to_buffer(lcmp_sids, s_i * 4u32, ltrace_sess.run_buf, 16u32, 4u32)
+            le.begin_compute_pass("compare_trace_large")
+            le.set_compute_pipeline(lt_kernels.trace)
+            le.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, ltrace_sess.trace_g0, no_dyn_l)
+            le.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, ltrace_sess.trace_g1, no_dyn_l)
+            le.dispatch_workgroups(lgx_all, lgy_all, 1u32)
+            le.end_compute_pass()
+        }
+        let _ = lkeeper.submit(le) catch { e => return .Err("compare large trace submit: ${e}") }
+        let r_ltr = send_and_wait(ctx, mut lkeeper)?
+        total_val_errs += r_ltr.validation_errors
+        ls_base = ls_end
+    }
+    ltrace_sess.encode_clean(mut lkeeper, lt_kernels, lpt_req.core.samples)?
+    ltrace_sess.encode_display_finish(mut lpainter, mut lkeeper, lt_kernels, lpt_req.core.samples, true)?
+    let r_ltd = send_and_wait(ctx, mut lkeeper)?
+    total_val_errs += r_ltd.validation_errors
+    let ltr_rgba = picture_rows(ctx, [lw, lh])?
+
+    let lg_baked = pe_light_baker.RgbaImage { width: lw, height: lh, data: move lbk_rgba }
+    let lg_traced = pe_light_baker.RgbaImage { width: lw, height: lh, data: move ltr_rgba }
+    let wc = pe_light_baker.build_worst_compare_result(best_cam, cameras.len(), mean_acc / cameras.len().to_f32(), lg_baked, lg_traced)
+    if !out_png_path.is_empty() {
+        if (try std.sys.Fs.write(out_png_path, wc.sheet_png)).is_err() {
+            return .Err("cannot write compare sheet PNG '${out_png_path}'")
+        }
+    }
+    .Ok((wc.worst_json.encode(), total_val_errs))
+}

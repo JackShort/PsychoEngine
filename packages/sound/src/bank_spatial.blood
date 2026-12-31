@@ -1,0 +1,612 @@
+/// Reverb of the rooms, rest of quiet voices and the spatial renderer of a voice.
+namespace sound
+
+// ---------------------------------------------------------------------------
+// Per-Zone Spatial Reverb Returns (`acoustics/portal.rs::Rooms`)
+// ---------------------------------------------------------------------------
+
+priv struct BankRoomLane {
+    room: BankReverbEngine
+    path: BankPath
+    input: [f32; 2]
+    idle: u32
+    max_idle: u32
+    bus_idx: u8
+}
+
+priv struct BankRoomReturn {
+    lane_idx: [u8; 5] // 255u8 = inactive, else index into active_lanes
+    active_lanes: Vec<BankRoomLane>
+    aim: BankAim
+    inside: [f32; 3]
+}
+
+pub struct BankRooms {
+    zones: Vec<BankRoomReturn>
+    left: u32
+    fresh: bool
+}
+
+pub fn BankRooms.new(sc: BankScene) -> Option<BankRooms> {
+    if sc.zones.is_empty() { return .None }
+    let zones = Vec.with_capacity<BankRoomReturn>(sc.zones.len())
+    for _ in 0u64..sc.zones.len() {
+        zones.push(BankRoomReturn {
+            lane_idx: [255u8; 5]
+            active_lanes: Vec.new<BankRoomLane>()
+            aim: BankAim.new(0.0f32, BANK_OPEN_HZ, 0.0f32, .None)
+            inside: [0.0f32; 3]
+        })
+    }
+    .Some(BankRooms { zones: move zones, left: 0u32, fresh: true })
+}
+
+@inline(never)
+priv fn BankRooms.feed_init(mut rm: BankRooms, sc: BankScene, zone: u64, bi: u64, x: f32, irs: [PartitionedIr]) {
+    let room = BankReverbEngine.zone(sc.zones[zone], irs)
+    let tail = room.tail_frames()
+    let max_idle = if PORTAL_IDLE > tail { PORTAL_IDLE } else { tail }
+    let zsl = rm.zones.view_of_mut()
+    let new_idx = zsl[zone].active_lanes.len().to_u8()
+    zsl[zone].lane_idx[bi] = new_idx
+    zsl[zone].active_lanes.push(BankRoomLane {
+        room: move room, path: BankPath.new(zsl[zone].aim), input: [x, x]
+        idle: 0u32, max_idle, bus_idx: bi.to_u8()
+    })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BankRooms.feed(mut rm: BankRooms, sc: BankScene, zone: u64, bus: Bus, x: f32, irs: [PartitionedIr]) {
+    if x == 0.0f32 || zone >= rm.zones.len() { return }
+    let bi = bus.index()
+    let zsl = rm.zones.view_of_mut()
+    let idx = zsl[zone].lane_idx[bi]
+    if idx != 255u8 {
+        let lanes = zsl[zone].active_lanes.view_of_mut()
+        let k = idx.to_u64()
+        lanes[k].input[0u64] += x
+        lanes[k].input[1u64] += x
+        return
+    }
+    rm.feed_init(sc, zone, bi, x, irs)
+}
+
+pub fn BankRooms.retarget(mut rm: BankRooms, sc: BankScene, head: BankHead, frames_in: u32) {
+    let frames = if rm.fresh { 0u32 } else { frames_in }
+    rm.fresh = false
+    rm.left = frames
+    let zsl = rm.zones.view_of_mut()
+    for i in 0u64..sc.zones.len() {
+        let z = sc.zones[i]
+        if sc.places.leaving(i) {
+            zsl[i].inside[1u64] = 0.0f32
+            zsl[i].inside[2u64] = zsl[i].inside[0u64]
+            let a = zsl[i].aim
+            let lanes = zsl[i].active_lanes.view_of_mut()
+            for k in 0u64..lanes.len() { lanes[k].path.aim(a, frames) }
+            continue
+        }
+        let within = if z.send > 0.0f32 { z.amount(sc.places.local(i, head.eye).to_arr()) / z.send } else { 0.0f32 }
+        let aim = if within < 1.0f32 && sc.spill(i, head.eye) is .Some(route) {
+            let offset = route.point.sub(head.eye)
+            let near = offset.length()
+            let dir = if near > 1e-4f32 { offset.div_s(near) } else { head.forward }
+            let d = route.length + near
+            let level = route.radius / (route.radius + std.f32.max(d - route.radius, 0.0f32))
+            let hz = bank_air_series(bank_air_cutoff(d, sc.spatial.air), route.hz)
+            sc.aim(sc.spatial.panning, head, dir, (1.0f32 - within) * route.gain * level, hz)
+        } else {
+            zsl[i].aim.muted()
+        }
+        zsl[i].aim = aim
+        zsl[i].inside[2u64] = within
+        if frames == 0u32 {
+            zsl[i].inside[0u64] = within
+        } else {
+            zsl[i].inside[1u64] = (within - zsl[i].inside[0u64]) / frames.to_f32()
+        }
+        let lanes = zsl[i].active_lanes.view_of_mut()
+        for k in 0u64..lanes.len() { lanes[k].path.aim(aim, frames) }
+    }
+}
+
+@overflow(wrap)
+pub fn BankRooms.frame(
+    mut rm: BankRooms,
+    sc: BankScene,
+    mut buses: [[f32; 2]; 5],
+    irs: [PartitionedIr],
+    sin_tbl: BankSinTable,
+    fft_short: ConvFftPlan,
+    fft_long: ConvFftPlan,
+) {
+    let last = rm.left == 1u32
+    if rm.left > 0u32 { rm.left -= 1u32 }
+    let empty: [f32; 0] = []
+    let panning = sc.spatial.panning
+    let shadow = sc.shadow
+    let zsl = rm.zones.view_of_mut()
+    for zi in 0u64..zsl.len() {
+        let within = zsl[zi].inside[0u64]
+        if last {
+            zsl[zi].inside[0u64] = zsl[zi].inside[2u64]
+        } else if rm.left > 0u32 {
+            zsl[zi].inside[0u64] += zsl[zi].inside[1u64]
+        }
+        let n_active = zsl[zi].active_lanes.len()
+        if n_active == 0u64 { continue }
+        let expired = false
+        let lanes = zsl[zi].active_lanes.view_of_mut()
+        for k in 0u64..n_active {
+            let inp = lanes[k].input
+            lanes[k].input = [0.0f32, 0.0f32]
+            lanes[k].idle = if inp[0u64] == 0.0f32 && inp[1u64] == 0.0f32 { lanes[k].idle + 1u32 } else { 0u32 }
+            if lanes[k].idle > lanes[k].max_idle {
+                expired = true
+                continue
+            }
+            let wet = lanes[k].room.process_params(0u32, inp, empty, irs, fft_short, fft_long)
+            let rad = lanes[k].path.frame(wet, panning, shadow, sin_tbl)
+            let bi = lanes[k].bus_idx.to_u64()
+            buses[bi][0u64] += wet[0u64] * within + rad[0u64]
+            buses[bi][1u64] += wet[1u64] * within + rad[1u64]
+        }
+        if expired {
+            let write = 0u64
+            let total = zsl[zi].active_lanes.len()
+            for k in 0u64..total {
+                if zsl[zi].active_lanes[k].idle > zsl[zi].active_lanes[k].max_idle {
+                    let bi = zsl[zi].active_lanes[k].bus_idx.to_u64()
+                    zsl[zi].lane_idx[bi] = 255u8
+                } else {
+                    if write != k { zsl[zi].active_lanes.swap(write, k) }
+                    let bi = zsl[zi].active_lanes[write].bus_idx.to_u64()
+                    zsl[zi].lane_idx[bi] = write.to_u8()
+                    write += 1u64
+                }
+            }
+            zsl[zi].active_lanes.truncate(write)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quiet Voice Hysteresis (`quiet.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum BankRest {
+    Awake
+    Unplaced
+    Asleep
+}
+
+priv fn rest_rank(r: BankRest) -> u8 {
+    match r { .Awake => 0u8, .Unplaced => 1u8, .Asleep => 2u8 }
+}
+
+@derive(Copy)
+pub struct BankLoudness {
+    pub heard: f32
+    pub sent: f32
+}
+
+@derive(Copy)
+pub struct BankHush {
+    pub rest: BankRest
+    loud0: Option<u64>
+    loud1: Option<u64>
+}
+
+pub fn BankHush.new() -> BankHush {
+    BankHush { rest: .Awake, loud0: .None, loud1: .None }
+}
+
+pub fn quiet_floor(voices: u64) -> f32 {
+    let denom = if voices > 64u64 { voices } else { 64u64 }
+    QUIET_SILENCE * std.f32.sqrt(64.0f32 / denom.to_f32())
+}
+
+pub fn quiet_share(voices: u64) -> u32 {
+    let v = if voices > 64u64 { voices } else { 64u64 }
+    v.to_u32() * (BANK_ACOUSTIC_BLOCK / 2u32)
+}
+
+pub fn BankHush.due(h: BankHush, age: u64) -> bool {
+    let block = BANK_ACOUSTIC_BLOCK.to_u64()
+    (age & (block - 1u64)) == 0u64 && (h.rest != .Awake || (age & (QUIET_PACE * block - 1u64)) == 0u64)
+}
+
+pub fn BankHush.look(mut h: BankHush, age: u64, level: BankLoudness, floor: f32, ring: u32, may_sleep: bool) -> BankRest {
+    let block = age / BANK_ACOUSTIC_BLOCK.to_u64()
+    let heard = level.heard >= floor
+    if heard { h.loud0 = .Some(block) }
+    if heard || level.sent >= floor { h.loud1 = .Some(block) }
+    let ring_blocks = (ring / BANK_ACOUSTIC_BLOCK).to_u64() + QUIET_PACE + 2u64
+    let hold = if QUIET_HOLD > ring_blocks { QUIET_HOLD } else { ring_blocks }
+    let still0 = match h.loud0 { .None => true, .Some(t) => block - t >= hold }
+    let still1 = match h.loud1 { .None => true, .Some(t) => block - t >= hold }
+    let rest = if still1 && may_sleep && ring <= QUIET_CATCH_UP {
+        BankRest.Asleep
+    } else if still0 {
+        BankRest.Unplaced
+    } else {
+        BankRest.Awake
+    }
+    if rest_rank(rest) < rest_rank(h.rest) || h.due(age) {
+        h.rest = rest
+    }
+    h.rest
+}
+
+// ---------------------------------------------------------------------------
+// Per-Voice 3D Spatial Renderer (`acoustics/voice.rs::Renderer`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct BankPlaced {
+    pub panning: BankPanning
+    pub azimuth: f32
+    pub elevation: f32
+    pub distance: f32
+    pub attenuation: f32
+    pub transmission: f32
+    pub routed: f32
+    pub rate: [f32; 2]
+}
+
+@derive(Copy)
+priv struct BankRamp {
+    now: f32
+    step: f32
+    to: f32
+}
+
+fn BankRamp.aim(mut r: BankRamp, to: f32, frames: u32) {
+    r.to = to
+    if frames == 0u32 {
+        r.now = to
+        r.step = 0.0f32
+    } else {
+        r.step = (to - r.now) / frames.to_f32()
+    }
+}
+
+priv fn BankRamp.ahead(r: BankRamp, n: u32, left: u32) -> f32 {
+    if n >= left { r.to } else { r.now + r.step * n.to_f32() }
+}
+
+pub struct BankSpatialRenderer {
+    pub source: BankResolvedSource
+    pub bounds: [f32; 2]
+    direct: BankPath
+    bent: Vec<BankPath> // len 0 or 1, mutated in place
+    rate: BankRamp
+    sends: Vec<BankRamp>
+    left: u32
+    keys: Vec<(u64, [f32; 4])>
+    cursor: u64
+    pub heard: [f32; 4]
+    diff_keys: Vec<(u64, Option<BankDiffractionPath>)>
+    diff_cursor: u64
+    heard_diff: Option<BankDiffractionPath>
+    time: u64
+    fresh: bool
+    pub placed: BankPlaced
+}
+
+pub fn BankSpatialRenderer.new(sc: BankScene, emitter: BankEmitter, range: f32, src_spd: f32, ear_spd: f32) -> BankSpatialRenderer {
+    let resolved = sc.spatial.resolve_source(emitter, range)
+    let flat = BankRamp { now: 0.0f32, step: 0.0f32, to: 0.0f32 }
+    BankSpatialRenderer {
+        bounds: resolved.rates(sc.spatial.speed_of_sound, src_spd, ear_spd)
+        source: resolved
+        direct: BankPath.new(BankAim.new(0.0f32, BANK_OPEN_HZ, 0.0f32, .None))
+        bent: Vec.new<BankPath>()
+        rate: BankRamp { now: 1.0f32, step: 0.0f32, to: 1.0f32 }
+        sends: Vec.filled<BankRamp>(sc.zones.len(), flat)
+        left: 0u32
+        keys: Vec.new<(u64, [f32; 4])>(), cursor: 0u64
+        heard: [1.0f32, BANK_OPEN_HZ, 1.0f32, BANK_OPEN_HZ]
+        diff_keys: Vec.new<(u64, Option<BankDiffractionPath>)>(), diff_cursor: 0u64, heard_diff: .None
+        time: 0u64, fresh: true
+        placed: BankPlaced {
+            panning: resolved.panning, azimuth: 0.0f32, elevation: 0.0f32, distance: 0.0f32
+            attenuation: 0.0f32, transmission: 1.0f32, routed: 0.0f32, rate: [1.0f32, 1.0f32]
+        }
+    }
+}
+
+pub fn BankSpatialRenderer.moving(r: BankSpatialRenderer) -> bool {
+    r.bounds[0u64] != 1.0f32 || r.bounds[1u64] != 1.0f32
+}
+
+pub fn BankSpatialRenderer.rate_now(r: BankSpatialRenderer) -> f32 { r.rate.now }
+
+pub fn BankSpatialRenderer.rate_ahead(r: BankSpatialRenderer, n: u32) -> f32 { r.rate.ahead(n, r.left) }
+
+pub fn BankSpatialRenderer.obstruct(mut r: BankSpatialRenderer, sample: u64, row: [f32; 4]) {
+    if r.cursor > 0u64 {
+        let rem = r.keys.len() - r.cursor
+        for i in 0u64..rem { r.keys[i] = r.keys[i + r.cursor] }
+        r.keys.truncate(rem)
+        r.cursor = 0u64
+    }
+    r.keys.push((sample, row))
+}
+
+pub fn BankSpatialRenderer.diffract(mut r: BankSpatialRenderer, sample: u64, path: Option<BankDiffractionPath>) {
+    if r.diff_cursor > 0u64 {
+        let rem = r.diff_keys.len() - r.diff_cursor
+        for i in 0u64..rem { r.diff_keys[i] = r.diff_keys[i + r.diff_cursor] }
+        r.diff_keys.truncate(rem)
+        r.diff_cursor = 0u64
+    }
+    r.diff_keys.push((sample, path))
+}
+
+priv fn BankSpatialRenderer.keyed(mut r: BankSpatialRenderer, sample: u64) -> [f32; 4] {
+    while r.cursor + 1u64 < r.keys.len() && r.keys[r.cursor + 1u64].0 <= sample { r.cursor += 1u64 }
+    if r.cursor >= r.keys.len() { return [1.0f32, BANK_OPEN_HZ, 1.0f32, BANK_OPEN_HZ] }
+    let (start, a) = r.keys[r.cursor]
+    if r.cursor + 1u64 < r.keys.len() && sample > start {
+        let (end, b) = r.keys[r.cursor + 1u64]
+        let t = (sample - start).to_f32() / (end - start).to_f32()
+        return [a[0u64] + (b[0u64] - a[0u64]) * t, a[1u64] + (b[1u64] - a[1u64]) * t, a[2u64] + (b[2u64] - a[2u64]) * t, a[3u64] + (b[3u64] - a[3u64]) * t]
+    }
+    a
+}
+
+priv fn BankSpatialRenderer.keyed_diff(mut r: BankSpatialRenderer, sample: u64) -> Option<BankDiffractionPath> {
+    while r.diff_cursor + 1u64 < r.diff_keys.len() && r.diff_keys[r.diff_cursor + 1u64].0 <= sample { r.diff_cursor += 1u64 }
+    if r.diff_cursor >= r.diff_keys.len() { return .None }
+    let (start, a) = r.diff_keys[r.diff_cursor]
+    if r.diff_cursor + 1u64 < r.diff_keys.len() && sample > start {
+        let (end, b) = r.diff_keys[r.diff_cursor + 1u64]
+        let t = (sample - start).to_f32() / (end - start).to_f32()
+        return match (a, b) {
+            (.Some(da), .Some(db)) => .Some(da.lerp(db, t))
+            (.Some(da), .None) => .Some(BankDiffractionPath { edge: da.edge, length: da.length, gain: da.gain * (1.0f32 - t), lowpass: da.lowpass })
+            (.None, .Some(db)) => .Some(BankDiffractionPath { edge: db.edge, length: db.length, gain: db.gain * t, lowpass: db.lowpass })
+            (.None, .None) => .None
+        }
+    }
+    a
+}
+
+pub fn BankSpatialRenderer.retarget(mut r: BankSpatialRenderer, sc: BankScene, head: BankHead, at: Bv3, velocity: Bv3, sample: u64, frames_in: u32) {
+    let frames = if r.fresh { 0u32 } else { frames_in }
+    let due = sample + frames.to_u64()
+    let offset = at.sub(head.eye)
+    let d = offset.length()
+    let dir = if d > 1e-4f32 { offset.div_s(d) } else { head.forward }
+
+    let o = r.keyed(due)
+    let (wall, corner) = sc.walls(at, head.eye)
+    o[0u64] *= wall
+    o[1u64] = bank_air_series(o[1u64], corner)
+    let occ_k = r.source.occlusion
+    o[0u64] = 1.0f32 - occ_k * (1.0f32 - o[0u64])
+    o[1u64] += (BANK_OPEN_HZ - o[1u64]) * (1.0f32 - occ_k)
+    o[2u64] = 1.0f32 - occ_k * (1.0f32 - o[2u64])
+    o[3u64] += (BANK_OPEN_HZ - o[3u64]) * (1.0f32 - occ_k)
+
+    let diff_target = r.keyed_diff(due)
+    if r.fresh {
+        r.heard = o
+        r.heard_diff = diff_target
+    } else {
+        let elapsed = (if due > r.time { due - r.time } else { 0u64 }).to_f32()
+        let k = 1.0f32 - bank_exp_f32(-elapsed / std.f32.max(sc.spatial.occlusion.smooth_ms * 48.0f32, 1.0f32))
+        for i in 0u64..4u64 { r.heard[i] += (o[i] - r.heard[i]) * k }
+        r.heard_diff = match (r.heard_diff, diff_target) {
+            (.Some(cur), .Some(next)) => .Some(cur.lerp(next, k))
+            (.Some(cur), .None) => {
+                let g = cur.gain * (1.0f32 - k)
+                if g > 1e-4f32 { .Some(BankDiffractionPath { edge: cur.edge, length: cur.length, gain: g, lowpass: cur.lowpass }) } else { .None }
+            }
+            (.None, .Some(next)) => .Some(BankDiffractionPath { edge: next.edge, length: next.length, gain: next.gain * k, lowpass: next.lowpass })
+            (.None, .None) => .None
+        }
+    }
+    r.time = due
+    let ho = r.heard
+    let level = r.source.distance.gain(d, r.source.range)
+    let panning = r.source.panning
+    let hz = bank_air_series(bank_air_cutoff(d, r.source.air), ho[1u64])
+    r.direct.aim(sc.aim(panning, head, dir, level * ho[0u64], hz), frames)
+
+    let routed = 0.0f32
+    let bent_aim: Option<BankAim> = if ho[0u64] < 1.0f32 && sc.route(at, head.eye) is .Some(route) {
+        let near = route.point.sub(head.eye)
+        let bdir = near.try_norm() ?? head.forward
+        routed = r.source.distance.gain(route.length, r.source.range) * route.gain * ho[2u64] * (1.0f32 - ho[0u64])
+        let bhz = bank_air_series(bank_air_series(bank_air_cutoff(route.length, r.source.air), route.hz), ho[3u64])
+        .Some(sc.aim(panning, head, bdir, routed, bhz))
+    } else if ho[0u64] < 1.0f32 && r.heard_diff is .Some(diff) && diff.gain > 1e-4f32 {
+        let near = bv3_arr(diff.edge).sub(head.eye)
+        let bdir = near.try_norm() ?? head.forward
+        routed = r.source.distance.gain(diff.length, r.source.range) * diff.gain * (1.0f32 - ho[0u64])
+        let bhz = bank_air_series(bank_air_cutoff(diff.length, r.source.air), diff.lowpass)
+        .Some(sc.aim(panning, head, bdir, routed, bhz))
+    } else {
+        .None
+    }
+
+    if bent_aim is .Some(aim) {
+        if !r.bent.is_empty() {
+            let bp = r.bent.view_of_mut()
+            bp[0u64].aim(aim, frames)
+        } else {
+            let path = BankPath.new(aim.muted())
+            path.aim(aim, frames)
+            r.bent.push(move path)
+        }
+    } else if !r.bent.is_empty() {
+        let bp = r.bent.view_of_mut()
+        let muted = bp[0u64].target().muted()
+        bp[0u64].aim(muted, frames)
+    }
+
+    let ratio = bank_doppler_ratio(sc.spatial.speed_of_sound, r.source.doppler, dir.neg(), velocity, head.velocity, r.bounds)
+    r.rate.aim(ratio, frames)
+    if !r.sends.is_empty() {
+        let (weights0, _) = bank_zone_sends(sc.zones.view_of(), at.to_arr())
+        let weights = sc.places.add_sends(sc.zones.view_of(), at, mut weights0)
+        let sends = r.sends.view_of_mut()
+        for z in 0u64..sends.len() { sends[z].aim(weights[z] * r.source.reverb, frames) }
+    }
+    r.left = frames
+
+    if r.fresh {
+        let x = dir.dot(head.right)
+        let y = dir.dot(head.up())
+        let z = dir.dot(head.forward)
+        let rad_to_deg = 180.0f32 / pe_math.PI_F32
+        r.placed.azimuth = bank_to_angle(z, x) * rad_to_deg
+        r.placed.elevation = bank_to_angle(std.f32.sqrt(x * x + z * z), y) * rad_to_deg
+        r.placed.distance = d
+        r.placed.attenuation = level
+        r.placed.rate = [ratio, ratio]
+    }
+    r.placed.transmission = std.f32.min(r.placed.transmission, ho[0u64])
+    r.placed.routed = std.f32.max(r.placed.routed, routed)
+    r.placed.rate = [std.f32.min(r.placed.rate[0u64], ratio), std.f32.max(r.placed.rate[1u64], ratio)]
+    r.fresh = false
+}
+
+pub fn BankSpatialRenderer.loudness(r: BankSpatialRenderer, level: f32) -> BankLoudness {
+    let ears = if r.source.panning == .Binaural || r.source.panning.is_ambisonics() { VOICE_EARS_GAIN } else { VOICE_FOLD_GAIN }
+    let bent_l = if !r.bent.is_empty() { r.bent[0u64].loudest() } else { 0.0f32 }
+    let paths = r.direct.loudest() + bent_l
+    let sends = 0.0f32
+    for z in 0u64..r.sends.len() { sends += std.f32.max(r.sends[z].now, r.sends[z].to) }
+    BankLoudness { heard: level * ears * paths, sent: level * BANK_WET * sends }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BankSpatialRenderer.feed(r: BankSpatialRenderer, sc: BankScene, x: [f32; 2], bus: Bus, mut rooms: [BankRooms], n: u32, irs: [PartitionedIr]) {
+    if rooms.is_empty() { return }
+    let mono = (x[0u64] + x[1u64]) * 0.5f32
+    let sends = r.sends.view_of()
+    for z in 0u64..sends.len() {
+        let send = sends[z].ahead(n, r.left)
+        if send > 0.0f32 { rooms[0u64].feed(sc, z, bus, mono * send, irs) }
+    }
+}
+
+pub fn BankSpatialRenderer.pass(mut r: BankSpatialRenderer, n: u32) {
+    let sends = r.sends.view_of_mut()
+    for z in 0u64..sends.len() { sends[z].now = sends[z].ahead(n, r.left) }
+    r.rate.now = r.rate.ahead(n, r.left)
+    r.left = if r.left > n { r.left - n } else { 0u32 }
+    r.direct.pass(n)
+    if !r.bent.is_empty() {
+        let bp = r.bent.view_of_mut()
+        bp[0u64].pass(n)
+    }
+}
+
+pub fn BankSpatialRenderer.warm(mut r: BankSpatialRenderer, sc: BankScene, past: [[f32; 2]], sin_tbl: BankSinTable) {
+    r.direct.warm(past, r.source.panning, sc.shadow, sin_tbl)
+    if !r.bent.is_empty() {
+        let bp = r.bent.view_of_mut()
+        bp[0u64].warm(past, r.source.panning, sc.shadow, sin_tbl)
+    }
+}
+
+pub fn BankSpatialRenderer.fade_in(mut r: BankSpatialRenderer) {
+    r.direct.fade_in()
+    if !r.bent.is_empty() {
+        let bp = r.bent.view_of_mut()
+        bp[0u64].fade_in()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BankSpatialRenderer.frame(
+    mut r: BankSpatialRenderer,
+    sc: BankScene,
+    x: [f32; 2],
+    bus: Bus,
+    mut rooms: [BankRooms],
+    irs: [PartitionedIr],
+    sin_tbl: BankSinTable,
+) -> [f32; 2] {
+    let out = r.direct.frame(x, r.source.panning, sc.shadow, sin_tbl)
+    if !r.bent.is_empty() {
+        let bp = r.bent.items.slice_mut(0u64, 1u64)
+        let bo = bp[0u64].frame(x, r.source.panning, sc.shadow, sin_tbl)
+        out[0u64] += bo[0u64]
+        out[1u64] += bo[1u64]
+    }
+    if !rooms.is_empty() && !r.sends.is_empty() {
+        let mono = (x[0u64] + x[1u64]) * 0.5f32
+        let sends = r.sends.view_of()
+        for z in 0u64..sends.len() {
+            let sw = sends[z].now
+            if sw > 0.0f32 { rooms[0u64].feed(sc, z, bus, mono * sw, irs) }
+        }
+    }
+    if r.left > 0u32 {
+        r.left -= 1u32
+        if r.left == 0u32 {
+            r.rate.now = r.rate.to
+            let sends = r.sends.view_of_mut()
+            for z in 0u64..sends.len() { sends[z].now = sends[z].to }
+        } else {
+            r.rate.now += r.rate.step
+            let sends = r.sends.view_of_mut()
+            for z in 0u64..sends.len() { sends[z].now += sends[z].step }
+        }
+    }
+    out
+}
+
+/// Evaluates one spatial sample into a shared FOA/SOA `AmbisonicsBus` (direct + bent/routed
+/// paths + zone reverb feeds + Doppler/send ramping, zero heap allocations).
+@inline(always)
+@overflow(wrap)
+pub fn BankSpatialRenderer.frame_ambisonics(
+    mut r: BankSpatialRenderer,
+    sc: BankScene,
+    x: [f32; 2],
+    bus: Bus,
+    mut rooms: [BankRooms],
+    irs: [PartitionedIr],
+    sin_tbl: BankSinTable,
+    mut ambi: AmbisonicsBus,
+) -> [f32; 2] {
+    let src_order = r.source.panning.ambisonic_order() ?? .First
+    let out = r.direct.frame_ambisonics(x, sin_tbl, src_order, mut ambi)
+    if !r.bent.is_empty() {
+        let bp = r.bent.items.slice_mut(0u64, 1u64)
+        let bo = bp[0u64].frame_ambisonics(x, sin_tbl, src_order, mut ambi)
+        out[0u64] += bo[0u64]
+        out[1u64] += bo[1u64]
+    }
+    if !rooms.is_empty() && !r.sends.is_empty() {
+        let mono = (x[0u64] + x[1u64]) * 0.5f32
+        let sends = r.sends.view_of()
+        for z in 0u64..sends.len() {
+            let sw = sends[z].now
+            if sw > 0.0f32 { rooms[0u64].feed(sc, z, bus, mono * sw, irs) }
+        }
+    }
+    if r.left > 0u32 {
+        r.left -= 1u32
+        if r.left == 0u32 {
+            r.rate.now = r.rate.to
+            let sends = r.sends.view_of_mut()
+            for z in 0u64..sends.len() { sends[z].now = sends[z].to }
+        } else {
+            r.rate.now += r.rate.step
+            let sends = r.sends.view_of_mut()
+            for z in 0u64..sends.len() { sends[z].now += sends[z].step }
+        }
+    }
+    out
+}

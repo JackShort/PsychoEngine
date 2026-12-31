@@ -1,0 +1,447 @@
+/// Tests of the scripts of a client.
+namespace engine
+
+test "script_run_push_payload_input_templates_and_plugin_config" {
+    let p = Project.blank("sr-test", "Script Run Test")
+    let cam_scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,3,8],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"fov\":55,\"target\":[0,1,0]}}}]}"
+    assert p.put_record("scenes/main.scene.json", .Some(cam_scene.clone())) is .Ok(_)
+    let svc = EngineService.local("sr-test", p)
+    assert svc.plugins.register_command("vfx", pe_plugin.CommandDef {
+        name: "vfx.configure"
+        domain: "vfx"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base value:object requestKey"
+        result: "revision:string"
+        summary: "Configure VFX plugin"
+    }) is .Ok(_)
+    let opened = match svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}") {
+        .Ok(o) => o
+        .Err(_) => { assert false; "" }
+    }
+    let sid = match parse_json_obj(opened) { .Ok(v) => j_opt_str(v, "session") ?? "", .Err(_) => "" }
+    assert !sid.is_empty()
+
+    let before = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => { assert false; return } }
+    // 1. Chunked `push_payload` with `"base":"rev_0"` (baked-light.venom / path-tracer.venom pattern)
+    let chunked_src = r##"priv fn push_payload(mut out: std.bytes.Bytes) {
+    out.push_str("{\"script\":\"fixture.venom\",\"calls\":[{\"op\":\"scene.query\",\"args\":{\"limit\":16}},{\"op\":\"scene.patch\",\"arg")
+    out.push_str("s\":{\"base\":\"rev_0\",\"ops\":[{\"op\":\"create\",\"id\":\"lamp\",\"at\":[0,2,0]}],\"requestKey\":\"fix/edit\"}}]}")
+}
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let _ = state; let _ = input
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"plan\":")
+    push_payload(mut out)
+    out.push_byte(125u8)
+    .Ok(out.into_str_lossy())
+}
+"##
+    let r1 = match svc.call("script.run", "{\"session\":\"${sid}\",\"source\":${json_str_literal(chunked_src)},\"input\":{\"gameplay\":\"\"},\"requestKey\":\"assemble\"}") {
+        .Ok(o) => o
+        .Err(_) => { assert false; "" }
+    }
+    let .Ok(v1) = parse_json_obj(r1) else { assert false; return }
+    assert r1.contains("\"calls\":2") && r1.contains("\"callsExecuted\":2")
+    let rev1 = j_opt_str(value_below(v1, ["result"]), "revision") ?? ""
+    assert !rev1.is_empty() && rev1 != before && j_opt_str(v1, "revision") == .Some(before.clone())
+    assert j_opt_str(v1, "revisionAfter") == .Some(rev1.clone())
+    assert match svc.call("scene.query", "{\"session\":\"${sid}\",\"id\":\"lamp\"}") {
+        .Ok(q) => q.contains("\"id\":\"lamp\"")
+        .Err(_) => false
+    }
+
+    // 2. `$input.ops` + chained `$revision` -> `audio.inspect` (audio.py pattern)
+    let audio_src = "@deterministic\npub fn run(_state: str, input: str) -> Result<str, str> {\n    let _ = input\n    .Ok(r#\"{\"calls\":[{\"op\":\"scene.patch\",\"args\":{\"base\":\"$$revision\",\"ops\":\"$$input.ops\",\"requestKey\":\"game\"}},{\"op\":\"audio.inspect\",\"args\":{\"revision\":\"$$revision\",\"bake\":true,\"source\":true}}]}\"#)\n}\n"
+    let audio_in = "{\"ops\":[{\"op\":\"create\",\"id\":\"bell_prop\",\"at\":[1,1,0]}]}"
+    let r2 = match svc.call("script.run", "{\"session\":\"${sid}\",\"source\":${json_str_literal(audio_src)},\"input\":${audio_in},\"requestKey\":\"write\"}") {
+        .Ok(o) => o
+        .Err(_) => { assert false; "" }
+    }
+    let .Ok(v2) = parse_json_obj(r2) else { assert false; return }
+    let res2 = value_below(v2, ["result"])
+    let rev2 = j_opt_str(res2, "revision") ?? ""
+    assert !rev2.is_empty() && rev2 != rev1
+    assert res2.get_view("graphs") is .Some(_) && res2.get_view("cues") is .Some(_)
+
+    // 3. Plugin `.configure` + `scene.patch` + explicit `"return"` with `$task` & `$revision` (plugin_packages.py VFX pattern)
+    let vfx_src = "@deterministic\npub fn run(_state: str, _input: str) -> Result<str, str> {\n    .Ok(r#\"{\"calls\":[{\"op\":\"vfx.configure\",\"args\":{\"base\":\"$$revision\",\"value\":{\"preset\":\"campfire\"},\"requestKey\":\"$$task/fire\"}},{\"op\":\"scene.patch\",\"args\":{\"base\":\"$$revision\",\"requestKey\":\"$$task/look\",\"ops\":[{\"op\":\"terrain.configure\",\"value\":{\"form\":\"flat\",\"water\":\"dry\"}}]}}],\"return\":{\"revision\":\"$$revision\",\"tick\":90}}\"#)\n}\n"
+    let r3 = match svc.call("script.run", "{\"session\":\"${sid}\",\"source\":${json_str_literal(vfx_src)},\"requestKey\":\"use\"}") {
+        .Ok(o) => o
+        .Err(_) => { assert false; "" }
+    }
+    let .Ok(v3) = parse_json_obj(r3) else { assert false; return }
+    let res3 = value_below(v3, ["result"])
+    let rev3 = j_opt_str(res3, "revision") ?? ""
+    assert !rev3.is_empty() && rev3 != rev2
+    assert match res3.get_view("tick") { .Some(tv) => tv.as_u64() == .Some(90u64), .None => false }
+    let .Ok(p3) = svc.store.read_revision(rev3) else { assert false; return }
+    assert p3.game.plugin_configs.contains("vfx")
+
+    // 4. `run_script_with` host callback dispatches arbitrary plugin commands
+    let host_src = "@deterministic\npub fn run(_s: str, _i: str) -> Result<str, str> {\n    .Ok(r#\"{\"calls\":[{\"op\":\"vfx.create\",\"args\":{\"preset\":\"campfire\"}}],\"return\":{\"effect\":\"$$last.effect\",\"revision\":\"$$revision\"}}\"#)\n}\n"
+    let r4 = match svc.run_script_with(
+        "{\"session\":\"${sid}\",\"source\":${json_str_literal(host_src)},\"requestKey\":\"host1\"}",
+        |mut s: EngineService, call_op: str, call_args_json: str| -> Result<str, EngineFault> {
+            if call_op == "vfx.create" { return .Ok("{\"effect\":{\"id\":\"campfire\"}}") }
+            s.call(call_op, call_args_json)
+        },
+    ) {
+        .Ok(o) => o
+        .Err(_) => { assert false; "" }
+    }
+    assert r4.contains("\"id\":\"campfire\"") && r4.contains("\"calls\":1")
+
+    // 5. Real fixtures `tests/fixtures/baked-light.venom` and `tests/fixtures/path-tracer.venom`
+    //    assemble all entities and commit a new revision inside `result.revision`
+    provide { std.sys.SystemFs } {
+        let bl_opt: Option<str> = try std.sys.Fs.read_text("tests/fixtures/baked-light.venom")
+        if bl_opt is .Some(bl_src) {
+            let p_bl = Project.blank("baked-light", "Baked light")
+            assert p_bl.put_record("scenes/main.scene.json", .Some(cam_scene.clone())) is .Ok(_)
+            let svc_bl = EngineService.local("baked-light", p_bl)
+            let sid_bl = match svc_bl.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}") {
+                .Ok(o) => match parse_json_obj(o) { .Ok(v) => j_opt_str(v, "session") ?? "", .Err(_) => "" }
+                .Err(_) => ""
+            }
+            let r_bl = match svc_bl.call("script.run", "{\"session\":\"${sid_bl}\",\"source\":${json_str_literal(bl_src)},\"input\":{\"gameplay\":\"\",\"modules\":{},\"data\":{}},\"requestKey\":\"assemble\"}") {
+                .Ok(o) => o
+                .Err(f) => { std.test.assert_eq("baked-light: ${f.code}: ${f.message}", f.message, ""); "" }
+            }
+            let .Ok(v_bl) = parse_json_obj(r_bl) else { assert false; return }
+            let rev_bl = j_opt_str(value_below(v_bl, ["result"]), "revision") ?? ""
+            assert !rev_bl.is_empty() && r_bl.contains("\"calls\":2")
+            let .Ok(proj_bl) = svc_bl.store.read_revision(rev_bl) else { assert false; return }
+            assert proj_bl.scene.entities.len() == 18u64
+        }
+        let pt_opt: Option<str> = try std.sys.Fs.read_text("tests/fixtures/path-tracer.venom")
+        if pt_opt is .Some(pt_src) {
+            let p_pt = Project.blank("path-tracer", "Path tracer")
+            assert p_pt.put_record("scenes/main.scene.json", .Some(cam_scene.clone())) is .Ok(_)
+            let svc_pt = EngineService.local("path-tracer", p_pt)
+            let sid_pt = match svc_pt.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}") {
+                .Ok(o) => match parse_json_obj(o) { .Ok(v) => j_opt_str(v, "session") ?? "", .Err(_) => "" }
+                .Err(_) => ""
+            }
+            let r_pt = match svc_pt.call("script.run", "{\"session\":\"${sid_pt}\",\"source\":${json_str_literal(pt_src)},\"input\":{\"gameplay\":\"\",\"modules\":{},\"data\":{}},\"requestKey\":\"assemble\"}") {
+                .Ok(o) => o
+                .Err(f) => { std.test.assert_eq("path-tracer: ${f.code}: ${f.message}", f.message, ""); "" }
+            }
+            let .Ok(v_pt) = parse_json_obj(r_pt) else { assert false; return }
+            let rev_pt = j_opt_str(value_below(v_pt, ["result"]), "revision") ?? ""
+            assert !rev_pt.is_empty() && r_pt.contains("\"calls\":2")
+            let .Ok(proj_pt) = svc_pt.store.read_revision(rev_pt) else { assert false; return }
+            assert proj_pt.scene.entities.len() == 89u64
+            let game_txt = proj_pt.record("game.json") ?? ""
+            assert game_txt.contains("smoothstep")
+        }
+    }
+}
+
+test "e2e_cli_wiring_script_run_toolsets_revision_diff_and_live_graphics" {
+    let svc = EngineService.local("e2e-wire", Project.blank("e2e-wire", "E2E Wire"))
+    assert svc.plugins.register_command("pcg", pe_plugin.CommandDef {
+        name: "geometry.generate", domain: "geometry", grant: .Some(.Stage), effect: .Edit,
+        signature: "base id recipe", result: "revision", summary: "Generate procedural geometry."
+    }) is .Ok(())
+    assert svc.plugins.register_command("ui", pe_plugin.CommandDef {
+        name: "ui.inspect", domain: "ui", grant: .Some(.Read), effect: .Read,
+        signature: "revision?", result: "ui", summary: "Inspect UI."
+    }) is .Ok(())
+    assert svc.plugins.register_command("importers", pe_plugin.CommandDef {
+        name: "models.mesh", domain: "models", grant: .Some(.Read), effect: .Read,
+        signature: "id table? lod? piece? pin? revision? limit?:integer cursor?", result: "rows:array", summary: "Read mesh tables."
+    }) is .Ok(())
+
+    let ro_sid = match svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\"]}") {
+        .Ok(o) => match parse_json_obj(o) { .Ok(v) => j_opt_str(v, "session") ?? "", .Err(_) => "" }
+        .Err(_) => ""
+    }
+    let rw_sid = match svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}") {
+        .Ok(o) => match parse_json_obj(o) { .Ok(v) => j_opt_str(v, "session") ?? "", .Err(_) => "" }
+        .Err(_) => ""
+    }
+    assert !ro_sid.is_empty() && !rw_sid.is_empty()
+
+    // 1. toolset.list / load / schemas expose geometry, ui, runtime, toolset, grants & declarations
+    let ts_list = match svc.call("toolset.list", "{\"session\":\"${ro_sid}\"}") { .Ok(s) => s, .Err(_) => "" }
+    assert ts_list.contains("\"domain\":\"geometry\"")
+    assert ts_list.contains("\"domain\":\"ui\"")
+    assert ts_list.contains("\"domain\":\"runtime\"")
+    assert ts_list.contains("\"domain\":\"toolset\"")
+    assert ts_list.contains("\"grants\":[\"read\"]")
+    assert ts_list.contains("\"stale\":false")
+
+    let ts_load = match svc.call("toolset.load", "{\"session\":\"${ro_sid}\",\"domains\":[\"geometry\"],\"requestKey\":\"tl1\"}") {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    assert ts_load.contains("\"loaded\":[\"geometry\"]")
+    let ts_schemas = match svc.call("toolset.schemas", "{\"session\":\"${ro_sid}\",\"limit\":128}") { .Ok(s) => s, .Err(_) => "" }
+    assert ts_schemas.contains("call(name: \\\"geometry.generate\\\"")
+    assert !ts_schemas.contains("runtime.query")
+    assert ts_schemas.contains("\"name\":\"geometry.generate\"")
+    assert ts_schemas.contains("\"permitted\":false")
+    assert ts_schemas.contains("\"grants\":[\"read\"]")
+
+    // 2. script.run passes "$input" directly and does NOT inject "base" or "requestKey" into read-only models.mesh
+    let mesh_src = "@deterministic\npub fn run(_s: str, _i: str) -> Result<str, str> {\n    .Ok(r#\"{\"calls\":[{\"op\":\"models.mesh\",\"args\":\"$$input\"},{\"op\":\"models.mesh\",\"args\":{\"id\":\"$$input.id\",\"lod\":\"$$input.lod\",\"limit\":\"$$input.limit\",\"cursor\":\"$$calls.0.cursor\"}}],\"return\":[\"$$calls.0.meshId\",\"$$last.cursor\"]}\"#)\n}\n"
+    let saw_base = false
+    let saw_rkey = false
+    let saw_lod = false
+    let saw_id_first = false
+    let sr = match svc.run_script_with(
+        "{\"session\":\"${rw_sid}\",\"source\":${json_str_literal(mesh_src)},\"input\":{\"id\":\"crown\",\"limit\":3},\"requestKey\":\"mesh1\"}",
+        |mut s: EngineService, cop: str, cargs: str| -> Result<str, EngineFault> {
+            let _ = s
+            if cop == "models.mesh" {
+                let cv = parse_json_obj(cargs)?
+                if cv.get_view("base") is .Some(_) { saw_base = true }
+                if cv.get_view("requestKey") is .Some(_) { saw_rkey = true }
+                if cv.get_view("lod") is .Some(_) { saw_lod = true }
+                if j_opt_str(cv, "id") == .Some("crown") { saw_id_first = true }
+                if cv.get_view("cursor") is .None {
+                    return .Ok("{\"meshId\":\"m123\",\"cursor\":\"c1\"}")
+                }
+                return .Ok("{\"meshId\":\"m123\",\"cursor\":\"c2\"}")
+            }
+            .Err(EngineFault.new("unexpected", cop))
+        },
+    ) {
+        .Ok(o) => o
+        .Err(_) => ""
+    }
+    assert !saw_base && !saw_rkey && !saw_lod && saw_id_first
+    assert sr.contains("\"m123\"") && sr.contains("\"c2\"")
+
+    // 3. revision.diff returns origin/main-parity `rows`, `total`, `changes`, `invalidated`
+    let root_rev = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+    let r1_str = match svc.call("scene.patch", "{\"session\":\"${rw_sid}\",\"base\":\"${root_rev}\",\"message\":\"Add crate\",\"requestKey\":\"d1\",\"ops\":[{\"op\":\"create\",\"id\":\"crate_a\",\"name\":\"Crate A\",\"components\":{\"Transform\":{\"translation\":[0,1,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Prop\":{\"kind\":\"box\",\"tint\":\"#d93829\"}}}]}") {
+        .Ok(o) => o
+        .Err(_) => ""
+    }
+    let rev1 = match parse_json_obj(r1_str) { .Ok(v) => j_opt_str(v, "revision") ?? "", .Err(_) => "" }
+    let r2_str = match svc.call("scene.patch", "{\"session\":\"${rw_sid}\",\"base\":\"${rev1}\",\"message\":\"Paint crate blue\",\"requestKey\":\"d2\",\"ops\":[{\"op\":\"set\",\"entity\":\"crate_a\",\"component\":\"Prop\",\"field\":\"tint\",\"value\":\"#1658ff\"},{\"op\":\"set\",\"entity\":\"crate_a\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[2,1,0]}]}") {
+        .Ok(o) => o
+        .Err(_) => ""
+    }
+    let rev2 = match parse_json_obj(r2_str) { .Ok(v) => j_opt_str(v, "revision") ?? "", .Err(_) => "" }
+    let diff_str = match svc.call("revision.diff", "{\"session\":\"${rw_sid}\",\"base\":\"${rev1}\",\"revision\":\"${rev2}\",\"limit\":64}") {
+        .Ok(o) => o
+        .Err(_) => ""
+    }
+    let .Ok(diff_v) = parse_json_obj(diff_str) else { assert false; return }
+    assert match diff_v.get_view("total") { .Some(tv) => tv.as_u64() == .Some(2u64), .None => false }
+    assert match diff_v.get_view("changes") { .Some(cv) => cv.as_u64() == .Some(2u64), .None => false }
+    assert match diff_v.get_view("rows") { .Some(.List { items }) => items.len() == 2u64, _ => false }
+    assert diff_str.contains("/scene/entities/crate_a/components/Prop/tint")
+    assert diff_str.contains("/scene/entities/crate_a/components/Transform/translation")
+    assert diff_str.contains("\"geometry\"")
+
+    // 4. validate_live_graphics_args & build_live_launch_config_json parity
+    let .Ok((ro_mut, _)) = validate_live_graphics_args(empty_object()) else { assert false; return }
+    assert !ro_mut
+    let .Ok(tune_v) = parse_json_obj("{\"shadows\":\"low\",\"ambientOcclusion\":\"off\",\"bloom\":\"on\",\"antiAliasing\":\"fxaa\",\"resolution\":0.75,\"frameLimit\":60}") else { assert false; return }
+    let .Ok((rw_mut, patch_v)) = validate_live_graphics_args(tune_v) else { assert false; return }
+    assert rw_mut && j_opt_str(patch_v, "shadows") == .Some("low") && j_opt_str(patch_v, "antiAliasing") == .Some("fxaa")
+    let .Ok(bad_v) = parse_json_obj("{\"shadows\":\"ultra-invalid\"}") else { assert false; return }
+    assert validate_live_graphics_args(bad_v) is .Err(_)
+    let cfg = build_live_launch_config_json("/b", "b1", "game_1", rev2, true, true, "/proj", rw_sid, "local", .Some("/pe"), "/tmp/s", "tok", 960u64, 540u64, false, .Some("standard"), 1800000u64)
+    assert cfg.contains("\"editable\":true") && cfg.contains("\"controls\":true") && cfg.contains("\"revisionList\"") && cfg.contains("\"revertRevision\"")
+}
+
+/// Pure reaching test verifying confinement, `push_payload` extraction on real repo fixtures,
+/// `$input.*` / `$revision` / `$run` / `$task` / `$last.*` resolution, placeholder rebasing,
+/// `"return"` shaping, and atomic rollback through `run_script_with` without depending on unrelated ops.
+test "script_run_pure_pipeline_and_real_fixtures" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, pe_script.ScriptDlRaw } {
+        let p = Project.blank("sr-pure", "Script Run Pure")
+        let svc = EngineService.local("sr-pure", p)
+        let (sess, _info) = match svc.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(pair) => move pair
+            .Err(_) => { assert false; return }
+        }
+        let sid = sess.id.clone()
+        let rev0 = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+        assert !rev0.is_empty()
+
+        // 1. Real `tests/fixtures/baked-light.venom` extracts 2 calls, rebases `rev_0` -> `rev0`, commits revision into `result.revision`
+        let bl_opt: Option<str> = try std.sys.Fs.read_text("tests/fixtures/baked-light.venom")
+        let .Some(bl_src) = bl_opt else { assert false; return }
+        let bl_ops = 0u64
+        let bl_res = match svc.run_script_with(
+            "{\"session\":\"${sid}\",\"source\":${json_str_literal(bl_src)},\"input\":{\"gameplay\":\"\",\"modules\":{},\"data\":{}},\"requestKey\":\"bl1\"}",
+            |mut _s: EngineService, call_op: str, call_args_json: str| -> Result<str, EngineFault> {
+                let ca = parse_json_obj(call_args_json)?
+                assert j_opt_str(ca, "session") == .Some(sid.clone())
+                if call_op == "scene.query" {
+                    return .Ok("{\"entities\":[]}")
+                }
+                if call_op == "scene.patch" {
+                    assert j_opt_str(ca, "base") == .Some(rev0.clone())
+                    if ca.get_view("ops") is .Some(.List { items }) { bl_ops = items.len() }
+                    return .Ok("{\"revision\":\"r_bl_committed\",\"changes\":17}")
+                }
+                .Err(EngineFault.new("unexpected", call_op))
+            },
+        ) {
+            .Ok(o) => o
+            .Err(f) => { std.test.assert_eq("bl: ${f.code}: ${f.message}", f.message, ""); "" }
+        }
+        assert bl_ops >= 25u64
+        let .Ok(bl_v) = parse_json_obj(bl_res) else { assert false; return }
+        assert j_opt_str(value_below(bl_v, ["result"]), "revision") == .Some("r_bl_committed")
+        assert j_opt_str(bl_v, "revision") == .Some(rev0.clone())
+        assert j_opt_str(bl_v, "revisionAfter") == .Some("r_bl_committed")
+        assert bl_res.contains("\"calls\":2") && bl_res.contains("\"callsExecuted\":2")
+
+        // 2. Real `tests/fixtures/path-tracer.venom` extracts 2 calls with real WGSL shader (`smoothstep`), commits revision into `result.revision`
+        let pt_opt: Option<str> = try std.sys.Fs.read_text("tests/fixtures/path-tracer.venom")
+        let .Some(pt_src) = pt_opt else { assert false; return }
+        let pt_has_wgsl = false
+        let pt_ops = 0u64
+        let pt_res = match svc.run_script_with(
+            "{\"session\":\"${sid}\",\"source\":${json_str_literal(pt_src)},\"input\":{\"gameplay\":\"\",\"modules\":{},\"data\":{}},\"requestKey\":\"pt1\"}",
+            |mut _s: EngineService, call_op: str, call_args_json: str| -> Result<str, EngineFault> {
+                if call_op == "scene.query" { return .Ok("{\"entities\":[]}") }
+                if call_op == "scene.patch" {
+                    pt_has_wgsl = call_args_json.contains("smoothstep")
+                    let ca = parse_json_obj(call_args_json)?
+                    if ca.get_view("ops") is .Some(.List { items }) { pt_ops = items.len() }
+                    return .Ok("{\"revision\":\"r_pt_committed\",\"changes\":88}")
+                }
+                .Err(EngineFault.new("unexpected", call_op))
+            },
+        ) {
+            .Ok(o) => o
+            .Err(f) => { std.test.assert_eq("pt: ${f.code}: ${f.message}", f.message, ""); "" }
+        }
+        assert pt_has_wgsl && pt_ops >= 95u64
+        let .Ok(pt_v) = parse_json_obj(pt_res) else { assert false; return }
+        assert j_opt_str(value_below(pt_v, ["result"]), "revision") == .Some("r_pt_committed")
+
+        // 3. `audio.py` pattern: `$input.ops` resolves to JSON list + chained `audio.inspect` gets new revision
+        let audio_src = "@deterministic\npub fn run(_state: str, input: str) -> Result<str, str> {\n    let _ = input\n    .Ok(r#\"{\"calls\":[{\"op\":\"scene.patch\",\"args\":{\"base\":\"$$revision\",\"ops\":\"$$input.ops\",\"requestKey\":\"game\"}},{\"op\":\"audio.inspect\",\"args\":{\"revision\":\"$$revision\",\"bake\":true,\"source\":true}}]}\"#)\n}\n"
+        let saw_ops_list = false
+        let saw_audio_rev = ""
+        let au_res = match svc.run_script_with(
+            "{\"session\":\"${sid}\",\"source\":${json_str_literal(audio_src)},\"input\":{\"ops\":[{\"op\":\"create\",\"id\":\"beacon\"}]},\"requestKey\":\"write\"}",
+            |mut _s: EngineService, call_op: str, call_args_json: str| -> Result<str, EngineFault> {
+                let ca = parse_json_obj(call_args_json)?
+                if call_op == "scene.patch" {
+                    if ca.get_view("ops") is .Some(.List { items }) && items.len() == 1u64 { saw_ops_list = true }
+                    return .Ok("{\"revision\":\"r_audio_1\"}")
+                }
+                if call_op == "audio.inspect" {
+                    saw_audio_rev = j_opt_str(ca, "revision") ?? ""
+                    return .Ok("{\"revision\":\"r_audio_1\",\"verdict\":\"pass\",\"graphs\":[1,2,3,4]}")
+                }
+                .Err(EngineFault.new("unexpected", call_op))
+            },
+        ) {
+            .Ok(o) => o
+            .Err(f) => { std.test.assert_eq("au: ${f.code}: ${f.message}", f.message, ""); "" }
+        }
+        assert saw_ops_list && saw_audio_rev == "r_audio_1"
+        let .Ok(au_v) = parse_json_obj(au_res) else { assert false; return }
+        assert j_opt_str(value_below(au_v, ["result"]), "verdict") == .Some("pass")
+        assert j_opt_str(value_below(au_v, ["result"]), "revision") == .Some("r_audio_1")
+
+        // 4. Compile the real fluids authoring program. It embeds its typed gameplay
+        // source through std.json.encode, which requires actual Venom execution.
+        let use_opt: Option<str> = try std.sys.Fs.read_text("plugins/fluids/examples/use.venom")
+        let .Some(use_src) = use_opt else { assert false; return }
+        let saw_rebased_run = ""
+        let use_res = match svc.run_script_hosted(
+            "{\"session\":\"${sid}\",\"source\":${json_str_literal(use_src)},\"requestKey\":\"use\"}",
+            |mut _s: EngineService, call_op: str, call_args_json: str| -> Result<str, EngineFault> {
+                let ca = parse_json_obj(call_args_json)?
+                if call_op == "fluids.configure" { return .Ok("{\"revision\":\"r_fl_1\"}") }
+                if call_op == "scene.patch" { return .Ok("{\"revision\":\"r_fl_2\"}") }
+                if call_op == "run.start" { return .Ok("{\"run\":\"run_99\"}") }
+                if call_op == "run.step" {
+                    saw_rebased_run = j_opt_str(ca, "run") ?? ""
+                    return .Ok("{\"tick\":60}")
+                }
+                if call_op == "play.inspect" {
+                    assert j_opt_str(ca, "run") == .Some("run_99")
+                    return .Ok("{\"tick\":60,\"state\":{\"contained\":10}}")
+                }
+                .Err(EngineFault.new("unexpected", call_op))
+            },
+        ) {
+            .Ok(o) => o
+            .Err(f) => { std.test.assert_eq("use: ${f.code}: ${f.message}", f.message, ""); "" }
+        }
+        assert saw_rebased_run == "run_99"
+        let .Ok(use_v) = parse_json_obj(use_res) else { assert false; return }
+        assert value_below(use_v, ["result", "contained"]).as_u64() == .Some(10u64)
+        assert j_opt_str(value_below(use_v, ["result"]), "revision") == .Some("r_fl_2")
+        assert match value_below(use_v, ["result"]).get_view("tick") { .Some(t) => t.as_u64() == .Some(60u64), .None => false }
+
+        // 5. `plugin_packages.py` VFX `"return"` template + `$task` requestKey scoping + idempotency receipt replay
+        let vfx_src = "@deterministic\npub fn run(_state: str, _input: str) -> Result<str, str> {\n    .Ok(r#\"{\"calls\":[{\"op\":\"vfx.configure\",\"args\":{\"base\":\"$$revision\",\"value\":{\"preset\":\"campfire\"},\"requestKey\":\"$$task/fire\"}},{\"op\":\"scene.patch\",\"args\":{\"base\":\"$$revision\",\"requestKey\":\"$$task/look\",\"ops\":[{\"op\":\"terrain.configure\",\"value\":{\"form\":\"flat\",\"water\":\"dry\"}}]}}],\"return\":{\"revision\":\"$$revision\",\"tick\":90}}\"#)\n}\n"
+        let vfx_calls = 0u64
+        let vfx_req = "{\"session\":\"${sid}\",\"source\":${json_str_literal(vfx_src)},\"requestKey\":\"stage\"}"
+        let vfx_res = match svc.run_script_with(
+            vfx_req,
+            |mut _s: EngineService, call_op: str, call_args_json: str| -> Result<str, EngineFault> {
+                vfx_calls += 1u64
+                let ca = parse_json_obj(call_args_json)?
+                if call_op == "vfx.configure" {
+                    assert j_opt_str(ca, "requestKey") == .Some("stage/fire")
+                    return .Ok("{\"revision\":\"r_vfx_1\"}")
+                }
+                if call_op == "scene.patch" {
+                    assert j_opt_str(ca, "requestKey") == .Some("stage/look")
+                    return .Ok("{\"revision\":\"r_vfx_2\"}")
+                }
+                .Err(EngineFault.new("unexpected", call_op))
+            },
+        ) {
+            .Ok(o) => o
+            .Err(f) => { std.test.assert_eq("vfx: ${f.code}: ${f.message}", f.message, ""); "" }
+        }
+        assert vfx_calls == 2u64
+        let .Ok(vfx_v) = parse_json_obj(vfx_res) else { assert false; return }
+        assert j_opt_str(value_below(vfx_v, ["result"]), "revision") == .Some("r_vfx_2")
+        assert match value_below(vfx_v, ["result"]).get_view("tick") { .Some(t) => t.as_u64() == .Some(90u64), .None => false }
+        // Idempotency receipt replay returns identical output without invoking dispatcher again
+        let vfx_again = match svc.run_script_with(
+            vfx_req,
+            |mut _s: EngineService, _op: str, _a: str| -> Result<str, EngineFault> {
+                vfx_calls += 100u64
+                .Ok("{}")
+            },
+        ) {
+            .Ok(o) => o
+            .Err(_) => ""
+        }
+        assert vfx_again == vfx_res && vfx_calls == 2u64
+
+        // 6. Atomic store rollback when call #2 fails after call #1 mutated the store
+        let digest_before = svc.store.state_digest()
+        let rb_src = "@deterministic\npub fn run(_s: str, _i: str) -> Result<str, str> {\n    .Ok(r#\"{\"calls\":[{\"op\":\"step1\",\"args\":{}},{\"op\":\"step2\",\"args\":{}}]}\"#)\n}\n"
+        let rb_err = svc.run_script_with(
+            "{\"session\":\"${sid}\",\"source\":${json_str_literal(rb_src)},\"requestKey\":\"rb1\"}",
+            |mut s: EngineService, call_op: str, _a: str| -> Result<str, EngineFault> {
+                if call_op == "step1" {
+                    let cur = s.store.read_revision(rev0)?
+                    let _ = s.store.commit_tree(sess, rev0, .None, cur, "mutated")?
+                    return .Ok("{\"revision\":\"r_tmp\"}")
+                }
+                .Err(EngineFault.new("boom", "step2 failed"))
+            },
+        )
+        assert rb_err is .Err(fe) && fe.code == "boom"
+        assert svc.store.state_digest() == digest_before
+
+        // 7. Rejects legacy inline JS snippets with `confinement_denied`
+        let js_err = svc.run_script_with(
+            "{\"session\":\"${sid}\",\"source\":\"const r = await call('scene.patch', {}); return r\",\"requestKey\":\"js1\"}",
+            |mut _s: EngineService, _op: str, _a: str| -> Result<str, EngineFault> { .Ok("{}") },
+        )
+        assert js_err is .Err(fe) && fe.code == "confinement_denied"
+    }
+}

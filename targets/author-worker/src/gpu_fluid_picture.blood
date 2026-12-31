@@ -1,0 +1,487 @@
+/// Draws a picture of a fluid.
+namespace pe_player_desktop
+
+fn GpuFluidPainter.scene(
+    mut p: GpuFluidPainter,
+    mut gpu: FluidGpu,
+    doc: pe_fluid_studio.Doc,
+    v: pe_fluid_studio.Volume,
+    range: pe_fluid_studio.BoundsRange,
+    lamps: pe_fluid_studio.PaintLamps,
+) -> Result<GpuPaintScene, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let (min_b, size_b) = match pe_fluid_studio.brick_bounds(v.places.view_of()) {
+        .Some(bb) => (bb.min, bb.size)
+        .None => ([0i32; 3], [1i32; 3])
+    }
+    let sx = size_b[0u64].to_i64()
+    let sy = size_b[1u64].to_i64()
+    let sz = size_b[2u64].to_i64()
+    if sx * sy * sz > FLUID_PAINT_PLACES_LIMIT {
+        return .Err("the smoke is spread too far to draw in one picture")
+    }
+    let tbl = Vec.filled<u32>((sx * sy * sz).to_u64(), 0u32)
+    let list = Vec.with_capacity<[i32; 4]>(v.places.len())
+    for i in 0u64..v.places.len() {
+        let qx = v.places[i][0u64] - min_b[0u64]
+        let qy = v.places[i][1u64] - min_b[1u64]
+        let qz = v.places[i][2u64] - min_b[2u64]
+        tbl[(qx + size_b[0u64] * (qy + size_b[1u64] * qz)).to_u64()] = i.to_u32() + 1u32
+        list.push([qx, qy, qz, 0i32])
+    }
+    let bricks = if v.places.len() > 0u64 { v.places.len() } else { 1u64 }
+
+    let at = gpu_stage_light(pe_fluid_studio.stage_for_doc(doc))
+    let color = doc.look.smoke
+    if lamps is .Beside { azimuth, right } {
+        let a = azimuth * pe_math.PI_F32 / 180.0f32
+        let (sa, ca) = std.f32.sin_cos(a)
+        let left = pe_math.Vec3.new(ca, 0.0f32, sa)
+        let near = pe_math.Vec3.new(sa, 0.0f32, -ca)
+        at = GpuStageLight {
+            sun: left.scale(if right { -0.8f32 } else { 0.8f32 }).add(near.scale(0.35f32)).add(pe_math.Vec3.new(0.0f32, 0.5f32, 0.0f32))
+            sunlight: pe_math.Vec3.unit_x()
+            zenith: pe_math.Vec3.unit_z()
+            horizon: pe_math.Vec3.unit_z()
+            fire: 0.0f32
+            back: 0.0f32
+        }
+        let avg = (color[0u64] + color[1u64] + color[2u64]) / 3.0f32
+        color = [avg, avg, avg]
+    } else if lamps is .Fire {
+        at.sunlight = pe_math.Vec3.zero()
+        at.zenith = pe_math.Vec3.zero()
+        at.horizon = pe_math.Vec3.zero()
+        at.fire = 1.0f32
+        at.back = 0.0f32
+    }
+
+    let (things_v, fields_v) = paint_collider_things(doc, v)?
+    let edge = v.cell * 8.0f32
+    let low_v = pe_math.Vec3.from_array(v.origin).add(pe_math.Vec3.new(min_b[0u64].to_f32() * edge, min_b[1u64].to_f32() * edge, min_b[2u64].to_f32() * edge))
+    let lo_v = pe_math.Vec3.from_array(range.lo)
+    let hi_v = pe_math.Vec3.from_array(range.hi)
+    let round = pe_math.f32_max(hi_v.sub(lo_v).length() * 0.5f32, v.cell)
+    let is_stage = lamps is .Stage
+    let fires = if at.fire > 0.0f32 && is_stage {
+        pe_fluid_studio.build_fire_lamps(doc, v, at.fire * doc.look.glow, p.bodies.view_of())
+    } else {
+        Vec.new<pe_fluid_studio.LampGpu>()
+    }
+
+    let every_base = std.f32.pow(10.0f32, std.f32.floor(std.f32.log10(pe_math.f32_max(round * 0.5f32, 1.0e-6f32))))
+    let mults: [f32; 4] = [1.0f32, 2.0f32, 5.0f32, 10.0f32]
+    let every = every_base
+    for mi in 0u64..4u64 {
+        if mults[mi] * every_base >= round * 0.25f32 { every = mults[mi] * every_base; break }
+    }
+
+    let has_detail = match doc.detail {
+        .Some(det) => (det.depth > 0.0f32 || det.crisp > 0.0f32) && !v.drift.is_empty()
+        .None => false
+    }
+    let detail_v: [f32; 4] = if has_detail {
+        match doc.detail {
+            .Some(det) => [det.size, det.size * det.depth / v.cell, det.rough, det.crisp]
+            .None => [0.0f32; 4]
+        }
+    } else { [0.0f32; 4] }
+    let flames_v: [f32; 4] = if has_detail {
+        match doc.detail {
+            .Some(det) => [det.licks, det.cracks, 0.0f32, 0.0f32]
+            .None => [0.0f32; 4]
+        }
+    } else { [0.0f32; 4] }
+    let soft_n = gpu_soft_rounds(detail_v[1u64])
+    let sun_n = at.sun.normalize_or_zero()
+
+    let view = GpuPaintView {
+        eye: [0.0f32; 4]
+        right: [0.0f32; 4]
+        up: [0.0f32; 4]
+        ahead: [0.0f32; 4]
+        low: [low_v.x, low_v.y, low_v.z, v.cell]
+        size: [size_b[0u64], size_b[1u64], size_b[2u64], doc.colliders.len().to_i32()]
+        range_low: [lo_v.x, lo_v.y, lo_v.z, match doc.ground { .Some(g) => g, .None => 0.0f32 }]
+        range_high: [hi_v.x, hi_v.y, hi_v.z, if (doc.ground is .Some(_)) && is_stage { 1.0f32 } else { 0.0f32 }]
+        sun: [sun_n.x, sun_n.y, sun_n.z, 0.55f32]
+        sunlight: [at.sunlight.x, at.sunlight.y, at.sunlight.z, 0.0f32]
+        zenith: [at.zenith.x, at.zenith.y, at.zenith.z, 0.0f32]
+        horizon: [at.horizon.x, at.horizon.y, at.horizon.z, 0.0f32]
+        smoke: [
+            pe_fluid_studio.smoke_whiteness(color[0u64]),
+            pe_fluid_studio.smoke_whiteness(color[1u64]),
+            pe_fluid_studio.smoke_whiteness(color[2u64]),
+            doc.look.density,
+        ]
+        fire: [at.fire * doc.look.glow, doc.look.warmer, doc.air, doc.look.exposure]
+        frame: [0u32; 4]
+        lines: [every, 0.0f32, round, fires.len().to_f32()]
+        sky: if is_stage { [1.0f32, 1.0f32, 1.0f32, 0.3f32] } else { [0.0f32, 0.0f32, 1.0f32, 0.25f32] }
+        back: [at.back, at.back, at.back, 0.4f32]
+        detail: detail_v
+        turns: [v.turns[0u64], v.turns[1u64], 0.25f32 * 0.56f32 / std.f32.sqrt(soft_n.to_f32()), 0.0f32]
+        flames: flames_v
+    }
+
+    let top0: f32 = 0.0f32; let top1: f32 = 0.0f32; let top2: f32 = 0.0f32
+    for i in 0u64..v.most.len() {
+        if v.most[i][0u64] > top0 { top0 = v.most[i][0u64] }
+        if v.most[i][1u64] > top1 { top1 = v.most[i][1u64] }
+        if v.most[i][2u64] > top2 { top2 = v.most[i][2u64] }
+    }
+    let fast: f32 = 0.0f32
+    let turning: f32 = 0.0f32
+    for i in 0u64..v.motion.len() {
+        let m = v.motion[i]
+        let mx = m[0u64].to_f32(); let my = m[1u64].to_f32(); let mz = m[2u64].to_f32(); let mw = m[3u64].to_f32()
+        let sp = std.f32.sqrt(mx * mx + my * my + mz * mz)
+        if sp > fast { fast = sp }
+        if mw > turning { turning = mw }
+    }
+
+    let tbl_b = fluid_pack_u32s(tbl.view_of())
+    let most_b = if v.most.is_empty() {
+        let z: [[f32; 4]; 1] = [[0.0f32; 4]]
+        fluid_pack_f32x4s(z)
+    } else { fluid_pack_f32x4s(v.most.view_of()) }
+    let empty_cell = Vec.filled<[pe_math.Half; 4]>(pe_fluid_studio.BRICK_CELLS, [pe_math.HALF_ZERO; 4])
+    let gas_b = if v.gas.is_empty() { fluid_pack_half4s(empty_cell.view_of()) } else { fluid_pack_half4s(v.gas.view_of()) }
+    let mot_b = if v.motion.is_empty() { fluid_pack_half4s(empty_cell.view_of()) } else { fluid_pack_half4s(v.motion.view_of()) }
+    let body_b = fluid_pack_f32x4s(p.bodies.view_of())
+    let need_bumps = has_detail && detail_v[0u64] > 0.0f32
+    if need_bumps && p.bumps_cpu.is_empty() {
+        p.bumps_cpu = pe_fluid_studio.worley_bumps()
+    }
+    let bumps_buf = if need_bumps {
+        let bb = fluid_pack_f32s(p.bumps_cpu.view_of())
+        gpu.filled_bytes("bumps", bb.view_of())
+    } else {
+        gpu.buffer("no bumps", 16u64)
+    }
+    let lamps_b = pack_gpu_lamps(fires.view_of())
+    let things_b = pack_gpu_things(things_v.view_of())
+    let fields_b = fluid_pack_u32x4s(fields_v.view_of())
+
+    // A vec4u header gives four offsets in 16-byte rows. The data retains its
+    // original layout, including pairs of half4 motion samples per row.
+    let things_at = 16u64 + lamps_b.len()
+    let fields_at = things_at + things_b.len()
+    let motion_at = fields_at + fields_b.len()
+    let total = motion_at + mot_b.len()
+    if total > gpu.limits.max_storage_buffer_binding_size { return .Err("The drawing tables exceed the device's storage buffer size") }
+    let offsets = Vec.with_capacity<u8>(16u64)
+    fluid_push_u32_le(mut offsets, 1u32)
+    fluid_push_u32_le(mut offsets, (things_at / 16u64).to_u32())
+    fluid_push_u32_le(mut offsets, (fields_at / 16u64).to_u32())
+    fluid_push_u32_le(mut offsets, (motion_at / 16u64).to_u32())
+    let draw_items = gpu.buffer("lamps, colliders, fields, motion", total)
+    gpu.write_buffer(draw_items, 0u64, offsets.view_of())
+    gpu.write_buffer(draw_items, 16u64, lamps_b.view_of())
+    gpu.write_buffer(draw_items, things_at, things_b.view_of())
+    if !fields_b.is_empty() { gpu.write_buffer(draw_items, fields_at, fields_b.view_of()) }
+    gpu.write_buffer(draw_items, motion_at, mot_b.view_of())
+
+    let sc = GpuPaintScene {
+        table: gpu.filled_bytes("table", tbl_b.view_of())
+        most: gpu.filled_bytes("most", most_b.view_of())
+        gas: gpu.filled_bytes("gas", gas_b.view_of())
+        draw_items
+        shade: gpu.buffer("shade", bricks * pe_fluid_studio.BRICK_CELLS * 4u64)
+        around: gpu.buffer("around", bricks * 64u64 * 16u64)
+        bent: gpu.buffer("bent", if has_detail { bricks * 64u64 * 48u64 } else { 16u64 })
+        body: gpu.filled_bytes("black bodies", body_b.view_of())
+        bumps: bumps_buf
+        view: move view
+        tops: [
+            1.0e-6f32,
+            pe_math.f32_max(top0 * round * 0.5f32, 1.0e-6f32),
+            pe_math.f32_max(top1, 1.0e-6f32),
+            pe_math.f32_max(top2, 1.0e-6f32),
+            pe_math.f32_max(fast, 1.0e-6f32),
+            pe_math.f32_max(turning, 1.0e-6f32),
+            pe_math.f32_max(top0, 1.0e-6f32),
+            1.0e-6f32, 1.0e-6f32, 1.0e-6f32,
+        ]
+        heat: top1
+    }
+    if v.places.is_empty() {
+        gpu.finish()?
+        return .Ok(move sc)
+    }
+
+    let set_b = pack_gpu_paint_view(sc.view)
+    let set_buf = gpu.uniform_bytes(set_b.view_of())
+    let list_b = fluid_pack_i32x4s(list.view_of())
+    let list_buf = gpu.filled_bytes("list", list_b.view_of())
+    let b_u32 = bricks.to_u32()
+    let gx = if b_u32 < FLUID_ROW { b_u32 } else { FLUID_ROW }
+    let gy = fluid_div_ceil_u32(b_u32, FLUID_ROW)
+
+    let lit_buf = sc.gas
+    let lit_owned = false
+    if has_detail {
+        let rounder = gpu.buffer("gas, rounder", bricks * pe_fluid_studio.BRICK_CELLS * 8u64)
+        let be: [FluidBuf; 6] = [set_buf, sc.table, sc.most, sc.gas, list_buf, rounder]
+        gpu.dispatch(p.even, be, gx, gy, 2u32)
+        gpu.submit_work()
+        gpu.destroy_buffer(sc.gas)
+        sc.gas = rounder
+
+        p.run_bend(mut gpu, sc, list_buf, v.drift.view_of(), gx, gy)
+
+        let sharper = gpu.buffer("gas, sharper", bricks * pe_fluid_studio.BRICK_CELLS * 8u64)
+        let bs: [FluidBuf; 7] = [set_buf, sc.table, sc.most, sc.gas, list_buf, sc.bent, sharper]
+        gpu.dispatch(p.sharp, bs, gx, gy, 2u32)
+        gpu.submit_work()
+        lit_buf = sharper
+        lit_owned = true
+    }
+
+    let nothing_buf = gpu.buffer("around, before", bricks * 64u64 * 16u64)
+    let spare_buf = gpu.buffer("around, next", 16u64)
+    let bsd: [FluidBuf; 9] = [set_buf, sc.table, sc.most, lit_buf, list_buf, sc.shade, nothing_buf, spare_buf, sc.body]
+    gpu.dispatch(p.sun_depth, bsd, gx, gy, 2u32)
+    gpu.submit_work()
+
+    for round_i in 0u32..FLUID_LIGHT_ROUNDS {
+        let rv = sc.view.clone()
+        rv.frame[2u64] = round_i
+        let rset_b = pack_gpu_paint_view(rv)
+        let rset_buf = gpu.uniform_bytes(rset_b.view_of())
+        let (from_b, to_b) = if (round_i & 1u32) == 0u32 { (nothing_buf, sc.around) } else { (sc.around, nothing_buf) }
+        let bg: [FluidBuf; 9] = [rset_buf, sc.table, sc.most, lit_buf, list_buf, sc.shade, from_b, to_b, sc.body]
+        gpu.dispatch(p.gather, bg, gx, gy, 1u32)
+        gpu.submit_work()
+        gpu.destroy_buffer(rset_buf)
+        gpu.finish()?
+    }
+
+    gpu.destroy_buffer(set_buf)
+    gpu.destroy_buffer(list_buf)
+    gpu.destroy_buffer(nothing_buf)
+    gpu.destroy_buffer(spare_buf)
+    if lit_owned { gpu.destroy_buffer(lit_buf) }
+
+    if !fires.is_empty() {
+        let drawn = p.scene(mut gpu, doc, v, range, .Fire)?
+        let cal_res = p.as_bright_as_drawn(mut gpu, drawn, at.fire, mut fires)
+        drawn.destroy(mut gpu)
+        cal_res?
+        if doc.ground is .Some(_) {
+            pe_fluid_studio.shade_fire_lamps(doc, v, mut fires, p.bodies.view_of())
+        }
+        let cal_b = pack_gpu_lamps(fires.view_of())
+        if cal_b.len() != lamps_b.len() { return .Err("The number of fire lamps changed during calibration") }
+        gpu.write_buffer(sc.draw_items, 16u64, cal_b.view_of())
+        gpu.finish()?
+    }
+    .Ok(move sc)
+}
+
+priv fn GpuFluidPainter.as_bright_as_drawn(
+    p: GpuFluidPainter,
+    mut gpu: FluidGpu,
+    sc: GpuPaintScene,
+    fire_scale: f32,
+    mut lamps: Vec<pe_fluid_studio.LampGpu>,
+) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let edge: u32 = 96u32
+    let lo = pe_math.Vec3.new(sc.view.low[0u64], sc.view.low[1u64], sc.view.low[2u64])
+    let cell = sc.view.low[3u64]
+    let hi = lo.add(pe_math.Vec3.new(sc.view.size[0u64].to_f32(), sc.view.size[1u64].to_f32(), sc.view.size[2u64].to_f32()).scale(cell * 8.0f32))
+    let wide = hi.sub(lo).length()
+    let mid = lo.add(hi).scale(0.5f32)
+    let azs: [f32; 2] = [0.0f32, 90.0f32]
+    let drawn = pe_math.Vec3.zero()
+    let px_area = (wide / edge.to_f32()) * (wide / edge.to_f32())
+    for ai in 0u64..2u64 {
+        let cam = pe_fluid_studio.Camera {
+            azimuth: azs[ai], elevation: 0.0f32, zoom: 1.0f32,
+            at: .Some([mid.x, mid.y, mid.z]), span: .Some([wide, wide]),
+            hide: false, right: false, width: edge, height: edge,
+        }
+        let pix = p.numbers(mut gpu, sc, cam, .Glow)?
+        let sum = pe_math.Vec3.zero()
+        for i in 0u64..pix.len() {
+            sum.x += pix[i][0u64]; sum.y += pix[i][1u64]; sum.z += pix[i][2u64]
+        }
+        drawn = drawn.add(sum.scale(fire_scale * px_area * 0.5f32))
+    }
+    pe_fluid_studio.scale_lamps_as_bright_as_drawn(mut lamps, drawn)
+    .Ok(())
+}
+
+fn GpuFluidPainter.ground(
+    p: GpuFluidPainter,
+    doc: pe_fluid_studio.Doc,
+    v: pe_fluid_studio.Volume,
+    camera: pe_fluid_studio.Camera,
+) -> Vec<[f32; 4]> {
+    let glow = doc.look.glow
+    let span0 = match camera.span { .Some(sp) => sp[0u64], .None => 1.0f32 }
+    let rings: [f32; 4] = [
+        pe_fluid_studio.GROUND_RINGS[0u64] * span0,
+        pe_fluid_studio.GROUND_RINGS[1u64] * span0,
+        pe_fluid_studio.GROUND_RINGS[2u64] * span0,
+        pe_fluid_studio.GROUND_RINGS[3u64] * span0,
+    ]
+    let at = match camera.at { .Some(a) => pe_math.Vec3.from_array(a), .None => pe_math.Vec3.zero() }
+    let found = pe_fluid_studio.ground_light(doc, v, at, rings, |g| pe_fluid_studio.flame_emission_cell(p.bodies.view_of(), doc, g))
+    let out = Vec.with_capacity<[f32; 4]>(5u64)
+    for i in 0u64..found.rings.len() {
+        let (l, sh) = found.rings[i]
+        out.push([l.x * glow, l.y * glow, l.z * glow, sh])
+    }
+    out.push([found.sides.x * glow, found.sides.y * glow, found.sides.z * glow, 0.0f32])
+    out
+}
+
+fn GpuFluidPainter.numbers(
+    p: GpuFluidPainter,
+    mut gpu: FluidGpu,
+    sc: GpuPaintScene,
+    camera: pe_fluid_studio.Camera,
+    channel: pe_fluid_studio.Channel,
+) -> Result<Vec<[f32; 4]>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let width = camera.width
+    let height = camera.height
+    let view = sc.view.clone()
+    let lo = pe_math.Vec3.new(view.range_low[0u64], view.range_low[1u64], view.range_low[2u64])
+    let hi = pe_math.Vec3.new(view.range_high[0u64], view.range_high[1u64], view.range_high[2u64])
+    let middle = match camera.at { .Some(a) => pe_math.Vec3.from_array(a), .None => lo.add(hi).scale(0.5f32) }
+    let deg = pe_math.PI_F32 / 180.0f32
+    let a = camera.azimuth * deg
+    let e = pe_math.f32_clamp(camera.elevation, -89.9f32, 89.9f32) * deg
+    let (sa, ca) = std.f32.sin_cos(a)
+    let (se, ce) = std.f32.sin_cos(e)
+    let ahead = pe_math.Vec3.new(-(sa * ce), -se, ca * ce)
+    let r_raw = ahead.cross(pe_math.Vec3.unit_y())
+    let rl = r_raw.length()
+    let right = if rl > 1.0e-12f32 { r_raw.scale(1.0f32 / rl) } else { pe_math.Vec3.unit_x() }
+    let up = right.cross(ahead)
+
+    let half: f32 = if camera.span is .Some(_) { 0.5f32 } else { 15.0f32 }
+    let tall = std.f32.tan(half * deg)
+    let aspect = match camera.span { .Some(sp) => sp[0u64] / sp[1u64], .None => width.to_f32() / height.to_f32() }
+    let back: f32 = 0.0f32
+    for k in 0u32..8u32 {
+        let cx = if (k & 1u32) == 0u32 { lo.x } else { hi.x }
+        let cy = if (k & 2u32) == 0u32 { lo.y } else { hi.y }
+        let cz = if (k & 4u32) == 0u32 { lo.z } else { hi.z }
+        let c = pe_math.Vec3.new(cx, cy, cz).sub(middle)
+        let d_up = std.f32.abs(c.dot(up)) / tall
+        let d_rt = std.f32.abs(c.dot(right)) / (tall * aspect)
+        let cand = pe_math.f32_max(d_up, d_rt) - c.dot(ahead)
+        if cand > back { back = cand }
+    }
+    let back_final = match camera.span {
+        .Some(sp) => sp[1u64] * 0.5f32 / tall
+        .None => back * 1.06f32 / camera.zoom
+    }
+    let eye = middle.sub(ahead.scale(back_final))
+    if view.range_high[3u64] > 0.0f32 {
+        eye.y = pe_math.f32_max(eye.y, view.range_low[3u64] + back_final * 0.01f32)
+    }
+
+    let ch_ord = channel.ordinal()
+    view.eye = [eye.x, eye.y, eye.z, tall]
+    view.right = [right.x, right.y, right.z, aspect]
+    view.up = [up.x, up.y, up.z, (ch_ord + (if camera.hide { 32u32 } else { 0u32 })).to_f32()]
+    let most = if ch_ord.to_u64() < 10u64 { sc.tops[ch_ord.to_u64()] } else { 1.0e-6f32 }
+    view.ahead = [ahead.x, ahead.y, ahead.z, most]
+    view.zenith[3u64] = sc.heat
+    view.lines[1u64] = height.to_f32()
+
+    let img_bytes = width.to_u64() * height.to_u64() * 16u64
+    let image_buf = gpu.buffer("image", img_bytes)
+    let samples = if channel.is_film() { pe_fluid_studio.PAINT_FILM_SAMPLES } else { pe_fluid_studio.PAINT_SAMPLES }
+    let gx = fluid_div_ceil_u32(width, 8u32)
+
+    for sample in 0u32..samples {
+        let row: u32 = 0u32
+        while row < height {
+            let rem = height - row
+            let rows_now = if rem < FLUID_PAINT_ROWS { rem } else { FLUID_PAINT_ROWS }
+            view.frame = [width, row, sample, samples]
+            let set_b = pack_gpu_paint_view(view)
+            let set_buf = gpu.uniform_bytes(set_b.view_of())
+            let db: [FluidBuf; 11] = [
+                set_buf, sc.table, sc.most, sc.gas, sc.draw_items, sc.shade, sc.around,
+                sc.body, image_buf, sc.bent, sc.bumps,
+            ]
+            gpu.dispatch(p.draw_k, db, gx, fluid_div_ceil_u32(rows_now, 8u32), 1u32)
+            gpu.submit_work()
+            gpu.destroy_buffer(set_buf)
+            row += FLUID_PAINT_ROWS
+        }
+        gpu.finish()?
+    }
+
+    let req: [(FluidBuf, u64); 1] = [(image_buf, img_bytes)]
+    let raw = gpu.fetch(req)?
+    gpu.destroy_buffer(image_buf)
+
+    let n_px = width.to_u64() * height.to_u64()
+    let out = Vec.with_capacity<[f32; 4]>(n_px)
+    let b = raw[0u64].view_of()
+    for i in 0u64..n_px {
+        let off = i * 16u64
+        out.push([
+            fluid_read_f32_le(b, off),
+            fluid_read_f32_le(b, off + 4u64),
+            fluid_read_f32_le(b, off + 8u64),
+            fluid_read_f32_le(b, off + 12u64),
+        ])
+    }
+    .Ok(move out)
+}
+
+@overflow(wrap)
+priv fn gpu_paint_next_grain(mut seed: u32) -> f32 {
+    seed = seed * 747796405u32 + 2891336453u32
+    (seed >> 16u32).to_f32() / 65536.0f32
+}
+
+priv fn gpu_gas_apart(px: [f32; 4]) -> [f32; 4] {
+    let a = pe_math.f32_max(px[3u64], 1.0e-4f32)
+    let curve = |x: f32| -> f32 {
+        let c = pe_math.f32_clamp(x / a, 0.0f32, 1.0f32)
+        if c <= 0.0031308f32 { c * 12.92f32 } else { 1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32 }
+    }
+    [curve(px[0u64]), px[1u64] / a, curve(px[2u64]), px[3u64]]
+}
+
+fn GpuFluidPainter.draw(
+    p: GpuFluidPainter,
+    mut gpu: FluidGpu,
+    sc: GpuPaintScene,
+    camera: pe_fluid_studio.Camera,
+    channel: pe_fluid_studio.Channel,
+) -> Result<pe_fluid_studio.PaintPicture, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let pixels = p.numbers(mut gpu, sc, camera, channel)?
+    let whole = channel == .Gas
+    let seed: u32 = 1u32
+    let rgba = Vec.with_capacity<u8>(pixels.len() * 4u64)
+    let to_byte = |c: f32, g: f32| -> u8 {
+        let v = pe_math.f32_clamp(c, 0.0f32, 1.0f32) * 255.0f32 + g
+        if v <= 0.0f32 { 0u8 } else if v >= 255.0f32 { 255u8 } else { v.to_u8() }
+    }
+    for i in 0u64..pixels.len() {
+        let px = if whole { gpu_gas_apart(pixels[i]) } else { pixels[i] }
+        let g0 = gpu_paint_next_grain(mut seed)
+        let g1 = gpu_paint_next_grain(mut seed)
+        let g2 = gpu_paint_next_grain(mut seed)
+        rgba.push(to_byte(px[0u64], g0))
+        rgba.push(to_byte(px[1u64], g1))
+        rgba.push(to_byte(px[2u64], g2))
+        if whole {
+            let g3 = gpu_paint_next_grain(mut seed)
+            rgba.push(to_byte(px[3u64], g3))
+        } else {
+            rgba.push(255u8)
+        }
+    }
+    let ch_ord = channel.ordinal().to_u64()
+    let most = if channel == .Beauty || ch_ord >= 10u64 { 0.0f32 } else { sc.tops[ch_ord] }
+    .Ok(pe_fluid_studio.PaintPicture { width: camera.width, height: camera.height, rgba: move rgba, most })
+}

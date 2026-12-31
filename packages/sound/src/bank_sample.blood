@@ -1,0 +1,448 @@
+/// A decoded sample and the head that reads it between its frames.
+namespace sound
+
+// ---------------------------------------------------------------------------
+// Sample Asset (`PcmAsset`) & Fixed-Point 4-Point Cubic Reader (`SampleHead`)
+// ---------------------------------------------------------------------------
+
+pub enum PcmBacking {
+    Pcm16 { data: Vec<u8> }
+    Stream { asset: BankStreamAsset }
+}
+
+pub struct PcmAsset {
+    pub hz: u32
+    pub channels: u16
+    pub frames: u32
+    pub encoded: u64
+    pub peak: f32
+    pub backing: PcmBacking
+}
+
+pub fn PcmAsset.is_stream(p: PcmAsset) -> bool {
+    p.backing is .Stream { .. }
+}
+
+pub fn PcmAsset.codec_name(p: PcmAsset) -> str {
+    match p.backing {
+        .Pcm16 { .. } => "pcm16"
+        .Stream { asset } => asset.info.codec.as_str()
+    }
+}
+
+pub fn PcmAsset.pcm_bytes(p: PcmAsset) -> u64 {
+    match p.backing {
+        .Pcm16 { data } => data.len()
+        .Stream { asset } => {
+            let cap = asset.info.rate * STREAM_WINDOW_SECONDS
+            let win = if asset.info.frames < cap { asset.info.frames } else { cap }
+            win * asset.info.channels * 2u64
+        }
+    }
+}
+
+pub fn PcmAsset.clone_asset(p: PcmAsset) -> PcmAsset {
+    let backing = match p.backing {
+        .Pcm16 { data } => {
+            let copy = Vec.with_capacity<u8>(data.len())
+            for i in 0u64..data.len() { copy.push(data[i]) }
+            PcmBacking.Pcm16 { data: move copy }
+        }
+        .Stream { asset } => PcmBacking.Stream { asset: asset.clone_asset() }
+    }
+    PcmAsset { hz: p.hz, channels: p.channels, frames: p.frames, encoded: p.encoded, peak: p.peak, backing: move backing }
+}
+
+@inline
+priv fn read_pcm16_frame(data: [u8], channels: u16, frame: u32) -> [f32; 2] {
+    let i = 2u64 * frame.to_u64() * channels.to_u64()
+    let l = le_i16(data, i).to_f32() * (1.0f32 / 32768.0f32)
+    let r = if channels == 1u16 { l } else { le_i16(data, i + 2u64).to_f32() * (1.0f32 / 32768.0f32) }
+    [l, r]
+}
+
+pub fn PcmAsset.decode(src: [u8]) -> Result<PcmAsset, str> {
+    if parse_stream_asset(src)? is .Some(asset) {
+        let info = asset.info
+        return .Ok(PcmAsset {
+            hz: info.rate.to_u32()
+            channels: info.channels.to_u16()
+            frames: info.frames.to_u32()
+            encoded: src.len()
+            peak: 1.0f32
+            backing: PcmBacking.Stream { asset: move asset }
+        })
+    }
+    if src.len() < 12u64 || !eq_tag4(src, 0u64, b"RIFF") || !eq_tag4(src, 8u64, b"WAVE") {
+        return .Err("sample needs a PCM16 WAV or cooked stream")
+    }
+    let body = le_u32(src, 4u64).to_u64()
+    if body < 4u64 || body > src.len() - 8u64 { return .Err("invalid RIFF length") }
+    let end = body + 8u64
+    let pos = 12u64
+    let have_fmt = false
+    let channels = 0u16
+    let hz = 0u32
+    let have_data = false
+    let data_start = 0u64
+    let data_len = 0u64
+    while pos + 8u64 <= end {
+        let tag_pos = pos
+        let n = le_u32(src, pos + 4u64).to_u64()
+        pos += 8u64
+        if n > end - pos { return .Err("invalid sample chunk") }
+        if eq_tag4(src, tag_pos, b"fmt ") {
+            if have_fmt || n < 16u64 || le_u16(src, pos) != 1u16 || le_u16(src, pos + 14u64) != 16u16 {
+                return .Err("expected one PCM16 WAV format")
+            }
+            channels = le_u16(src, pos + 2u64)
+            hz = le_u32(src, pos + 4u64)
+            if channels < 1u16 || channels > 2u16 || le_u16(src, pos + 12u64) != 2u16 * channels || hz < 8000u32 || hz > 96000u32 {
+                return .Err("sample requires mono/stereo PCM16 at 8–96 kHz")
+            }
+            have_fmt = true
+        } else if eq_tag4(src, tag_pos, b"data") {
+            if have_data { return .Err("multiple sample data chunks") }
+            have_data = true
+            data_start = pos
+            data_len = n
+        }
+        pos += n + (n & 1u64)
+    }
+    if !have_fmt { return .Err("missing sample format") }
+    if !have_data { return .Err("missing sample data") }
+    let stride = 2u64 * channels.to_u64()
+    if data_len == 0u64 || data_len % stride != 0u64 { return .Err("incomplete PCM frame") }
+    let frames = (data_len / stride).to_u32()
+    let peak_u = 0i32
+    let copy = Vec.with_capacity<u8>(data_len)
+    let k = 0u64
+    while k < data_len {
+        let lo = src[data_start + k]
+        let hi = src[data_start + k + 1u64]
+        copy.push(lo)
+        copy.push(hi)
+        let v = le_i16(src, data_start + k)
+        let av = if v < 0i32 { -v } else { v }
+        if av > peak_u { peak_u = av }
+        k += 2u64
+    }
+    .Ok(PcmAsset {
+        hz, channels, frames, encoded: src.len()
+        peak: peak_u.to_f32() * (1.0f32 / 32768.0f32)
+        backing: PcmBacking.Pcm16 { data: move copy }
+    })
+}
+
+/// Carries an already validated graph-bank sample into the live mixer without
+/// parsing the container a second time or expanding compressed audio to PCM.
+pub fn PcmAsset.mixer_clip(p: PcmAsset) -> Clip {
+    match p.backing {
+        .Stream { asset } => Clip.from_stream(StreamInfo.from_index(asset.clone_asset()))
+        .Pcm16 { data } => {
+            let samples = Vec.with_capacity<f32>(p.frames.to_u64() * p.channels.to_u64())
+            for i in 0u64..(data.len() / 2u64) {
+                samples.push(le_i16(data.view_of(), i * 2u64).to_f32() * (1.0f32 / 32768.0f32))
+            }
+            Clip { rate: p.hz.to_f64(), channels: p.channels.to_u64(), frames: p.frames.to_u64(), data: move samples }
+        }
+    }
+}
+
+pub fn PcmAsset.decode_all(p: PcmAsset, max_frames: u64) -> Result<Vec<[f32; 2]>, str> {
+    let f64_n = p.frames.to_u64()
+    let count = if f64_n < max_frames { f64_n } else { max_frames }
+    let out = Vec.with_capacity<[f32; 2]>(count)
+    match p.backing {
+        .Pcm16 { data } => {
+            for f in 0u64..count { out.push(read_pcm16_frame(data.view_of(), p.channels, f.to_u32())) }
+        }
+        .Stream { asset } => {
+            let n = asset.info.channels
+            let block_buf = Vec.new<i16>()
+            let blocks = (count + asset.info.block_frames - 1u64) / asset.info.block_frames
+            for b in 0u64..blocks {
+                asset.decode_block(b.to_u32(), mut block_buf)?
+                let nf = block_buf.len() / n
+                for fi in 0u64..nf {
+                    if out.len() >= count { break }
+                    let l = block_buf[fi * n].to_f32() * (1.0f32 / 32768.0f32)
+                    let r = if n == 1u64 { l } else { block_buf[fi * n + 1u64].to_f32() * (1.0f32 / 32768.0f32) }
+                    out.push([l, r])
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Checks single-file, aggregate, and duration budgets matching `origin/main:sample.rs::check_budget`.
+pub fn check_sample_budget(
+    limits: AudioBudgets,
+    id: str,
+    pcm: PcmAsset,
+    bound_bytes: [u64],
+    bound_stream: [bool],
+) -> Result<(), str> {
+    let is_st = pcm.is_stream()
+    let single = if is_st { limits.max_file_bytes } else { limits.max_audio_file_bytes }
+    let total = if is_st { limits.max_audio_stream_bytes } else { limits.max_audio_decoded_bytes }
+    let field0 = if is_st { "maxFileBytes" } else { "maxAudioFileBytes" }
+    let field1 = if is_st { "maxAudioStreamBytes" } else { "maxAudioDecodedBytes" }
+    let size = pcm.encoded
+    if size > single {
+        return .Err("sample ${id} is ${size} bytes, limit ${single} (raise game.budgets.assets.${field0})")
+    }
+    let used = 0u64
+    for i in 0u64..bound_bytes.len() {
+        if bound_stream[i] == is_st { used += bound_bytes[i] }
+    }
+    if used + size > total {
+        let kind = if is_st { "streamed" } else { "PCM" }
+        let sum = used + size
+        return .Err("${kind} sample files total ${sum} bytes with ${id}, limit ${total} (raise game.budgets.assets.${field1})")
+    }
+    if !is_st && pcm.frames.to_u64() > pcm.hz.to_u64() * limits.max_audio_seconds {
+        return .Err("sample ${id} exceeds ${limits.max_audio_seconds} seconds (raise game.budgets.assets.maxAudioSeconds)")
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-Point 4-Point Cubic `SampleHead` (`origin/main:sample.rs::Head`)
+// ---------------------------------------------------------------------------
+
+pub struct SampleHead {
+    pub pcm_idx: u64
+    pub hz: u32
+    pub peak: f32
+    pub start: u32
+    pub size: u32
+    pub span: u64
+    pub position: u64
+    pub looping: bool
+    pub wraps: u64
+    blocks: [u32; 4]
+    bufs: Vec<Vec<i16>>
+    work_l: Vec<i32>
+    work_r: Vec<i32>
+    next_slot: u8
+}
+
+pub fn SampleHead.new(pcm_idx: u64, pcm: PcmAsset, start: u32, end: Option<u32>, looping: bool) -> SampleHead {
+    let e = end ?? pcm.frames
+    let size = if e > start { e - start } else { 0u32 }
+    let bufs = Vec.with_capacity<Vec<i16>>(4u64)
+    for _ in 0u64..4u64 { bufs.push(Vec.new<i16>()) }
+    SampleHead {
+        pcm_idx, hz: pcm.hz, peak: pcm.peak, start, size
+        span: size.to_u64() * SAMPLE_HEAD_ONE, position: 0u64, looping, wraps: 0u64
+        blocks: [0xffff_ffffu32; 4], bufs: move bufs
+        work_l: Vec.new<i32>(), work_r: Vec.new<i32>()
+        next_slot: 0u8
+    }
+}
+
+pub fn SampleHead.clone_clock(h: SampleHead) -> SampleHead {
+    let bufs = Vec.with_capacity<Vec<i16>>(4u64)
+    for _ in 0u64..4u64 { bufs.push(Vec.new<i16>()) }
+    SampleHead {
+        pcm_idx: h.pcm_idx, hz: h.hz, peak: h.peak, start: h.start, size: h.size
+        span: h.span, position: h.position, looping: h.looping, wraps: h.wraps
+        blocks: [0xffff_ffffu32; 4], bufs: move bufs
+        work_l: Vec.new<i32>(), work_r: Vec.new<i32>()
+        next_slot: 0u8
+    }
+}
+
+@inline(always)
+priv fn rem_euclid_i64(a: i64, m: i64) -> u64 {
+    let r = a % m
+    if r < 0i64 { (r + m).to_u64() } else { r.to_u64() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn SampleHead.read_at(mut h: SampleHead, pcm: PcmAsset, i: i32) -> [f32; 2] {
+    let n = h.size.to_i32()
+    if n <= 0i32 { return [0.0f32, 0.0f32] }
+    let index = if i >= 0i32 && i < n {
+        i.to_u32()
+    } else if h.looping {
+        rem_euclid_i64(i.to_i64(), n.to_i64()).to_u32()
+    } else if i < 0i32 {
+        0u32
+    } else {
+        (n - 1i32).to_u32()
+    }
+    let frame = h.start + index
+    match pcm.backing {
+        .Pcm16 { data } => read_pcm16_frame(data.view_of(), pcm.channels, frame)
+        .Stream { asset } => {
+            let bf = asset.info.block_frames
+            let block = (frame.to_u64() / bf).to_u32()
+            let within = frame.to_u64() % bf
+            let ch = asset.info.channels
+            let slot = if h.blocks[0u64] == block {
+                0u64
+            } else if h.blocks[1u64] == block {
+                1u64
+            } else if h.blocks[2u64] == block {
+                2u64
+            } else if h.blocks[3u64] == block {
+                3u64
+            } else {
+                let target = h.next_slot.to_u64()
+                h.next_slot = ((h.next_slot + 1u8) & 3u8)
+                if asset.decode_into(block, mut h.bufs[target], mut h.work_l, mut h.work_r) is .Ok(_) {
+                    h.blocks[target] = block
+                } else {
+                    h.blocks[target] = 0xffff_ffffu32
+                    return [0.0f32, 0.0f32]
+                }
+                target
+            }
+            let base = within * ch
+            let b = h.bufs[slot].view_of()
+            if base >= b.len() { return [0.0f32, 0.0f32] }
+            let l = b[base].to_f32() * (1.0f32 / 32768.0f32)
+            let r = if ch == 1u64 { l } else { b[base + 1u64].to_f32() * (1.0f32 / 32768.0f32) }
+            [l, r]
+        }
+    }
+}
+
+pub fn SampleHead.step(h: SampleHead, rate: f32, pitch: f32) -> u64 {
+    std.f64.round(rate.to_f64() * pitch.to_f64() * h.hz.to_f64() * 1048576.0f64).to_u64()
+}
+
+pub fn SampleHead.go_steps(mut h: SampleHead, step_val: u64, n: u32) {
+    if h.span == 0u64 { return }
+    // Handle `n == 1` fast path without overflow.
+    if n == 1u32 {
+        let rem_to_span = h.span - h.position
+        if step_val < rem_to_span {
+            h.position += step_val
+        } else if h.looping {
+            let over = step_val - rem_to_span
+            h.wraps += 1u64 + over / h.span
+            h.position = over % h.span
+        } else {
+            h.position = h.span
+        }
+        return
+    }
+    // General `n`: avoid u64 overflow by reducing step_val mod span if looping, or bounding.
+    if !h.looping {
+        let rem = h.span - h.position
+        if step_val == 0u64 { return }
+        if n.to_u64() >= (rem + step_val - 1u64) / step_val {
+            h.position = h.span
+        } else {
+            h.position += step_val * n.to_u64()
+        }
+        return
+    }
+    // Looping with arbitrary `n`: binary doubling of (step_val, wraps) mod h.span.
+    let q_unit = step_val / h.span
+    let r_unit = step_val % h.span
+    h.wraps += q_unit * n.to_u64()
+    let cur_w = 0u64
+    let cur_r = r_unit
+    let tot_w = 0u64
+    let tot_r = h.position
+    let k = n.to_u64()
+    while k > 0u64 {
+        if (k & 1u64) != 0u64 {
+            tot_w += cur_w
+            let room = h.span - tot_r
+            if cur_r < room {
+                tot_r += cur_r
+            } else {
+                tot_r = cur_r - room
+                tot_w += 1u64
+            }
+        }
+        k >>= 1u64
+        if k > 0u64 {
+            let next_w = cur_w + cur_w
+            let room = h.span - cur_r
+            let next_r = if cur_r < room {
+                cur_r + cur_r
+            } else {
+                next_w += 1u64
+                cur_r - room
+            }
+            cur_w = next_w
+            cur_r = next_r
+        }
+    }
+    h.wraps += tot_w
+    h.position = tot_r
+}
+
+pub fn SampleHead.skip(mut h: SampleHead, n: u32, rate: f32, pitch: f32) {
+    h.go_steps(h.step(rate, pitch), n)
+}
+
+pub fn SampleHead.back(mut h: SampleHead, n: u32, rate: f32, pitch: f32) {
+    if h.position >= h.span || h.span == 0u64 { return }
+    let s = h.step(rate, pitch)
+    if !h.looping {
+        if s == 0u64 { return }
+        if n.to_u64() >= (h.position + s - 1u64) / s {
+            h.position = 0u64
+        } else {
+            h.position -= s * n.to_u64()
+        }
+        return
+    }
+    // Compute `(s * n) % span` via binary doubling and subtract mod span.
+    let cur_r = s % h.span
+    let way_r = 0u64
+    let k = n.to_u64()
+    while k > 0u64 {
+        if (k & 1u64) != 0u64 {
+            let room = h.span - way_r
+            way_r = if cur_r < room { way_r + cur_r } else { cur_r - room }
+        }
+        k >>= 1u64
+        if k > 0u64 {
+            let room = h.span - cur_r
+            cur_r = if cur_r < room { cur_r + cur_r } else { cur_r - room }
+        }
+    }
+    if h.position >= way_r {
+        h.position -= way_r
+    } else {
+        h.position = h.span - (way_r - h.position)
+    }
+}
+
+pub fn SampleHead.loudest(h: SampleHead) -> f32 {
+    if h.position >= h.span { 0.0f32 } else { h.peak }
+}
+
+pub fn SampleHead.next(mut h: SampleHead, pcm: PcmAsset, rate: f32, pitch: f32) -> [f32; 2] {
+    if h.position >= h.span { return [0.0f32, 0.0f32] }
+    let i = (h.position / SAMPLE_HEAD_ONE).to_i32()
+    let part = h.position % SAMPLE_HEAD_ONE
+    let a = h.read_at(pcm, i)
+    let out = if part == 0u64 {
+        a
+    } else {
+        let t = part.to_f32() / (SAMPLE_HEAD_ONE.to_f32())
+        let p = h.read_at(pcm, i - 1i32)
+        let b = h.read_at(pcm, i + 1i32)
+        let c = h.read_at(pcm, i + 2i32)
+        let hx = (b[0u64] - p[0u64]) * 0.5f32
+        let hy = (b[1u64] - p[1u64]) * 0.5f32
+        let kx = (c[0u64] - a[0u64]) * 0.5f32
+        let ky = (c[1u64] - a[1u64]) * 0.5f32
+        let ox = a[0u64] + t * (hx + t * ((b[0u64] - a[0u64]) * 3.0f32 - hx * 2.0f32 - kx + t * ((a[0u64] - b[0u64]) * 2.0f32 + hx + kx)))
+        let oy = a[1u64] + t * (hy + t * ((b[1u64] - a[1u64]) * 3.0f32 - hy * 2.0f32 - ky + t * ((a[1u64] - b[1u64]) * 2.0f32 + hy + ky)))
+        [ox, oy]
+    }
+    h.go_steps(h.step(rate, pitch), 1u32)
+    out
+}

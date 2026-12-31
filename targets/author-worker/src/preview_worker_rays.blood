@@ -1,0 +1,320 @@
+/// The triangles of a scene, and rays through them.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// World-Space Scene Triangle Extraction & SAH BVH (`pe_path_tracer.PathScene`)
+// ---------------------------------------------------------------------------
+
+pub struct PwTriAttr {
+    pub v0: pe_math.Vec3
+    pub v1: pe_math.Vec3
+    pub v2: pe_math.Vec3
+    pub n0: pe_math.Vec3
+    pub n1: pe_math.Vec3
+    pub n2: pe_math.Vec3
+    pub geom_n: pe_math.Vec3
+    pub tan: pe_math.Vec3
+    pub bitan: pe_math.Vec3
+    pub tan_sign: f32
+    pub tan_turn: f32
+    pub uv0: pe_math.Vec2
+    pub uv1: pe_math.Vec2
+    pub uv2: pe_math.Vec2
+    pub albedo: pe_math.Vec3
+    pub emission: pe_math.Vec3
+    pub roughness: f32
+    pub metallic: f32
+    pub ao: f32
+    pub tag: u32
+    pub material_id: u32
+    pub casts_shadow: bool
+}
+
+@derive(Copy)
+pub struct PwLamp {
+    pub pos: pe_math.Vec3
+    pub color: pe_math.Vec3
+    pub intensity: f32
+    pub radius: f32
+}
+
+pub struct PwSceneGeom {
+    pub path_scene: pe_path_tracer.PathScene
+    pub attrs: Vec<PwTriAttr>
+    pub lamps: Vec<PwLamp>
+    pub sky_horizon: pe_math.Vec3
+    pub sky_zenith: pe_math.Vec3
+    pub ambient: pe_math.Vec3
+    pub part_ranges: Vec<(str, u64, u64)>
+}
+
+priv fn pw_i8_norm(n: [i8; 4]) -> pe_math.Vec3 {
+    let v = pe_math.Vec3.new(n[0u64].to_f32() / 127.0f32, n[1u64].to_f32() / 127.0f32, n[2u64].to_f32() / 127.0f32)
+    if v.length_squared() > 1.0e-8f32 { v.normalize() } else { pe_math.Vec3.unit_y() }
+}
+
+priv fn pw_xform_dir(m: pe_math.Mat4, d: pe_math.Vec3) -> pe_math.Vec3 {
+    let r = m.x_axis.truncate().scale(d.x)
+        .add(m.y_axis.truncate().scale(d.y))
+        .add(m.z_axis.truncate().scale(d.z))
+    if r.length_squared() > 1.0e-10f32 { r.normalize() } else { pe_math.Vec3.unit_y() }
+}
+
+priv fn pw_tri_tangent(
+    v0: pe_math.Vec3, v1: pe_math.Vec3, v2: pe_math.Vec3,
+    uv0: pe_math.Vec2, uv1: pe_math.Vec2, uv2: pe_math.Vec2,
+    n: pe_math.Vec3,
+    stored_t: [i8; 4],
+) -> (pe_math.Vec3, pe_math.Vec3, f32, f32) {
+    let du1 = uv1.x - uv0.x
+    let dv1 = uv1.y - uv0.y
+    let du2 = uv2.x - uv0.x
+    let dv2 = uv2.y - uv0.y
+    let det_uv = du1 * dv2 - du2 * dv1
+    let turn = if det_uv < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let s_vec = pe_math.Vec3.new(stored_t[0u64].to_f32() / 127.0f32, stored_t[1u64].to_f32() / 127.0f32, stored_t[2u64].to_f32() / 127.0f32)
+    let sign = if stored_t[3u64] < 0i8 { -1.0f32 } else { 1.0f32 }
+    let t = if s_vec.length_squared() > 0.05f32 {
+        let ortho = s_vec.sub(n.scale(s_vec.dot(n)))
+        if ortho.length_squared() > 1.0e-8f32 { ortho.normalize() } else { pe_math.Vec3.unit_x() }
+    } else if std.f32.abs(det_uv) > 1.0e-8f32 {
+        let e1 = v1.sub(v0)
+        let e2 = v2.sub(v0)
+        let raw = e1.scale(dv2).sub(e2.scale(dv1)).scale(1.0f32 / det_uv)
+        let ortho = raw.sub(n.scale(raw.dot(n)))
+        if ortho.length_squared() > 1.0e-8f32 { ortho.normalize() } else { pe_math.Vec3.unit_x() }
+    } else {
+        let ref_v = if std.f32.abs(n.y) < 0.99f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+        ref_v.cross(n).normalize()
+    }
+    let b = n.cross(t).scale(sign)
+    (t, if b.length_squared() > 1.0e-8f32 { b.normalize() } else { pe_math.Vec3.unit_z() }, sign, turn)
+}
+
+/// Extracts all triangles from a staged `pe_render.Picture` (scenery ground + placed models + lamps)
+/// into a real SAH BVH (`pe_path_tracer.PathScene`) ready for exact diagnostics, depth tests, path tracing, and baking.
+pub fn PwSceneGeom.from_picture(pic: pe_render.Picture) -> PwSceneGeom {
+    let ps = pe_path_tracer.PathScene.new()
+    let attrs = Vec.with_capacity<PwTriAttr>(1024u64)
+    let part_ranges = Vec.new<(str, u64, u64)>()
+
+    // 1. Scenery / terrain mesh (`art.Geometry`)
+    let g_start = attrs.len()
+    let sv = pic.scenery.mesh.verts.view_of()
+    let si = pic.scenery.mesh.indices.view_of()
+    let si_tri = si.len() / 3u64
+    for ti in 0u64..si_tri {
+        let i0 = si[ti * 3u64].to_u64()
+        let i1 = si[ti * 3u64 + 1u64].to_u64()
+        let i2 = si[ti * 3u64 + 2u64].to_u64()
+        if i0 >= sv.len() || i1 >= sv.len() || i2 >= sv.len() { continue }
+        let a = sv[i0]; let b = sv[i1]; let c = sv[i2]
+        let v0 = pe_math.Vec3.from_array(a.pos)
+        let v1 = pe_math.Vec3.from_array(b.pos)
+        let v2 = pe_math.Vec3.from_array(c.pos)
+        let cross_n = v1.sub(v0).cross(v2.sub(v0))
+        if cross_n.length_squared() <= 1.0e-12f32 { continue }
+        let gn = cross_n.normalize()
+        let n0 = pw_i8_norm(a.normal)
+        let n1 = pw_i8_norm(b.normal)
+        let n2 = pw_i8_norm(c.normal)
+        let uv0 = pe_math.Vec2.new(a.uv[0u64].to_f32() / 1024.0f32, a.uv[1u64].to_f32() / 1024.0f32)
+        let uv1 = pe_math.Vec2.new(b.uv[0u64].to_f32() / 1024.0f32, b.uv[1u64].to_f32() / 1024.0f32)
+        let uv2 = pe_math.Vec2.new(c.uv[0u64].to_f32() / 1024.0f32, c.uv[1u64].to_f32() / 1024.0f32)
+        let (tan, bitan, tsign, tturn) = pw_tri_tangent(v0, v1, v2, uv0, uv1, uv2, gn, [127i8, 0i8, 0i8, 127i8])
+        let alb = pe_math.Vec3.new(
+            std.f32.pow(a.color[0u64].to_f32() / 255.0f32, 2.2f32),
+            std.f32.pow(a.color[1u64].to_f32() / 255.0f32, 2.2f32),
+            std.f32.pow(a.color[2u64].to_f32() / 255.0f32, 2.2f32),
+        )
+        let rough = pe_math.f32_clamp(a.finish[0u64].to_f32() / 255.0f32, 0.05f32, 1.0f32)
+        let metal = pe_math.f32_clamp(a.finish[1u64].to_f32() / 255.0f32, 0.0f32, 1.0f32)
+        ps.add_triangle(v0, v1, v2, pe_path_tracer.PT_FLAG_SHADE, 0.0f32)
+        attrs.push(PwTriAttr {
+            v0, v1, v2, n0, n1, n2, geom_n: gn, tan, bitan, tan_sign: tsign, tan_turn: tturn
+            uv0, uv1, uv2, albedo: alb, emission: pe_math.Vec3.zero()
+            roughness: rough, metallic: metal, ao: 1.0f32
+            tag: if a.tag == 0u32 { 1u32 } else { a.tag }
+            material_id: 1u32
+            casts_shadow: true
+        })
+    }
+    if attrs.len() > g_start {
+        part_ranges.push(("ground", g_start, attrs.len()))
+    }
+
+    // 2. Placed models / procedural primitives (`pe_render.Models`)
+    for pi in 0u64..pic.models.placed.len() {
+        let pl = pic.models.placed[pi]
+        let m_idx = pl.mesh.to_u64()
+        if m_idx >= pic.models.meshes.len() { continue }
+        let mesh = pic.models.meshes[m_idx]
+        let (first_i, count_i) = match pl.part {
+            .Some(rng) => (rng[0u64].to_u64(), rng[1u64].to_u64())
+            .None => (0u64, mesh.indices.len())
+        }
+        let end_i = std.num.min(first_i + count_i, mesh.indices.len())
+        let m = pl.place
+        let p_start = attrs.len()
+        let mat_id = (pi.to_u32() + 2u32)
+        let k = first_i
+        while k + 2u64 < end_i {
+            let i0 = mesh.indices[k].to_u64()
+            let i1 = mesh.indices[k + 1u64].to_u64()
+            let i2 = mesh.indices[k + 2u64].to_u64()
+            k += 3u64
+            if i0 >= mesh.vertices.len() || i1 >= mesh.vertices.len() || i2 >= mesh.vertices.len() { continue }
+            let mv0 = mesh.vertices[i0]; let mv1 = mesh.vertices[i1]; let mv2 = mesh.vertices[i2]
+            let v0 = m.transform_point3(pe_math.Vec3.from_array(mv0.pos))
+            let v1 = m.transform_point3(pe_math.Vec3.from_array(mv1.pos))
+            let v2 = m.transform_point3(pe_math.Vec3.from_array(mv2.pos))
+            let cross_n = v1.sub(v0).cross(v2.sub(v0))
+            if cross_n.length_squared() <= 1.0e-12f32 { continue }
+            let gn = cross_n.normalize()
+            let n0 = pw_xform_dir(m, pw_i8_norm(mv0.normal))
+            let n1 = pw_xform_dir(m, pw_i8_norm(mv1.normal))
+            let n2 = pw_xform_dir(m, pw_i8_norm(mv2.normal))
+            let uv0 = pe_math.Vec2.new(mv0.uv[0u64] * pl.look.uv.x + pl.look.uv.z, mv0.uv[1u64] * pl.look.uv.y + pl.look.uv.w)
+            let uv1 = pe_math.Vec2.new(mv1.uv[0u64] * pl.look.uv.x + pl.look.uv.z, mv1.uv[1u64] * pl.look.uv.y + pl.look.uv.w)
+            let uv2 = pe_math.Vec2.new(mv2.uv[0u64] * pl.look.uv.x + pl.look.uv.z, mv2.uv[1u64] * pl.look.uv.y + pl.look.uv.w)
+            let (tan_l, _, tsign, tturn) = pw_tri_tangent(v0, v1, v2, uv0, uv1, uv2, gn, mv0.tangent)
+            let tan = pw_xform_dir(m, tan_l)
+            let bitan = gn.cross(tan).scale(tsign)
+            let bitan_n = if bitan.length_squared() > 1.0e-8f32 { bitan.normalize() } else { pe_math.Vec3.unit_z() }
+            let flags = if pl.casts { pe_path_tracer.PT_FLAG_SHADE } else { 0u32 }
+            ps.add_triangle(v0, v1, v2, flags, 0.0f32)
+            attrs.push(PwTriAttr {
+                v0, v1, v2, n0, n1, n2, geom_n: gn, tan, bitan: bitan_n, tan_sign: tsign, tan_turn: tturn
+                uv0, uv1, uv2
+                albedo: pl.look.color
+                emission: pl.look.glow
+                roughness: pl.look.roughness
+                metallic: pl.look.metallic
+                ao: 1.0f32
+                tag: pl.tag
+                material_id: mat_id
+                casts_shadow: pl.casts
+            })
+        }
+        if attrs.len() > p_start {
+            part_ranges.push(("part_${pi}", p_start, attrs.len()))
+        }
+    }
+
+    let _ = ps.build_bvh()
+
+    let lamps = Vec.with_capacity<PwLamp>(pic.lamps.len())
+    for li in 0u64..pic.lamps.len() {
+        let lp = pic.lamps[li].light
+        let pos = pe_math.Vec3.new(lp.pos_radius[0u64], lp.pos_radius[1u64], lp.pos_radius[2u64])
+        let col = pe_math.Vec3.new(lp.color_watts[0u64], lp.color_watts[1u64], lp.color_watts[2u64])
+        let intensity = pe_math.f32_max(lp.color_watts[3u64], 0.0f32)
+        let radius = pe_math.f32_max(lp.pos_radius[3u64], 0.25f32)
+        lamps.push(PwLamp { pos, color: col, intensity, radius })
+    }
+
+    PwSceneGeom {
+        path_scene: move ps
+        attrs: move attrs
+        lamps: move lamps
+        sky_horizon: pe_math.Vec3.new(0.55f32, 0.68f32, 0.85f32)
+        sky_zenith: pe_math.Vec3.new(0.14f32, 0.32f32, 0.68f32)
+        ambient: pic.sky.ambient
+        part_ranges: move part_ranges
+    }
+}
+
+priv fn pw_eval_sky(g: PwSceneGeom, cam: PwCamera, dir: pe_math.Vec3) -> pe_math.Vec3 {
+    let t = pe_math.f32_clamp(dir.y * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    let base = g.sky_horizon.lerp(g.sky_zenith, std.f32.pow(t, 0.7f32))
+    let sd = pe_math.f32_max(dir.dot(cam.sun_dir), 0.0f32)
+    let glow = pe_math.Vec3.new(1.0f32, 0.88f32, 0.72f32).scale(std.f32.pow(sd, 16.0f32) * 0.35f32 * cam.sun_strength * 0.25f32)
+    base.add(glow)
+}
+
+@derive(Copy)
+pub struct PwHit {
+    pub t: f32
+    pub attr_idx: u64
+    pub u: f32
+    pub v: f32
+    pub front: bool
+    pub pos: pe_math.Vec3
+    pub smooth_n: pe_math.Vec3
+    pub geom_n: pe_math.Vec3
+    pub uv: pe_math.Vec2
+}
+
+pub fn PwSceneGeom.trace_ray(g: PwSceneGeom, o: pe_math.Vec3, d: pe_math.Vec3, t_min: f32, t_max: f32) -> Option<PwHit> {
+    let .Some((t, tri_idx)) = pe_path_tracer.path_scene_nearest(
+        g.path_scene.bvh_nodes.view_of(),
+        g.path_scene.triangles.view_of(),
+        o,
+        d,
+        t_min,
+        t_max,
+    ) else { return .None }
+    let tri = g.path_scene.triangles[tri_idx]
+    let attr_idx = pe_path_tracer.pt_tri_id(tri).to_u64()
+    if attr_idx >= g.attrs.len() { return .None }
+    let a = g.attrs[attr_idx]
+    // Compute exact barycentrics (u, v) on (v0, v1, v2)
+    let e1 = a.v1.sub(a.v0)
+    let e2 = a.v2.sub(a.v0)
+    let h = d.cross(e2)
+    let det = e1.dot(h)
+    let inv_det = if std.f32.abs(det) > 1.0e-10f32 { 1.0f32 / det } else { 0.0f32 }
+    let s = o.sub(a.v0)
+    let u = pe_math.f32_clamp(s.dot(h) * inv_det, 0.0f32, 1.0f32)
+    let q = s.cross(e1)
+    let v = pe_math.f32_clamp(d.dot(q) * inv_det, 0.0f32, 1.0f32 - u)
+    let w = pe_math.f32_max(1.0f32 - u - v, 0.0f32)
+    let sn_raw = a.n0.scale(w).add(a.n1.scale(u)).add(a.n2.scale(v))
+    let sn = if sn_raw.length_squared() > 1.0e-8f32 { sn_raw.normalize() } else { a.geom_n }
+    let uv = pe_math.Vec2.new(
+        a.uv0.x * w + a.uv1.x * u + a.uv2.x * v,
+        a.uv0.y * w + a.uv1.y * u + a.uv2.y * v,
+    )
+    .Some(PwHit {
+        t, attr_idx, u, v
+        front: a.geom_n.dot(d) < 0.0f32
+        pos: o.add(d.scale(t))
+        smooth_n: sn
+        geom_n: a.geom_n
+        uv
+    })
+}
+
+pub fn PwSceneGeom.is_occluded(g: PwSceneGeom, o: pe_math.Vec3, d: pe_math.Vec3, t_max: f32) -> bool {
+    match pe_path_tracer.path_scene_nearest(
+        g.path_scene.bvh_nodes.view_of(),
+        g.path_scene.triangles.view_of(),
+        o,
+        d,
+        1.0e-3f32,
+        t_max,
+    ) {
+        .Some((_, tri_idx)) => {
+            let aid = pe_path_tracer.pt_tri_id(g.path_scene.triangles[tri_idx]).to_u64()
+            if aid < g.attrs.len() { g.attrs[aid].casts_shadow } else { true }
+        }
+        .None => false
+    }
+}
+
+/// Computes exact axial scene depth (in metres along camera `fwd`) for every pixel `(x, y)`
+/// for depth-tested debug-draw occlusion and diagnostic views.
+pub fn compute_scene_axial_depth(g: PwSceneGeom, cam: PwCamera) -> Vec<f32> {
+    let n = cam.width.to_u64() * cam.height.to_u64()
+    let out = Vec.filled<f32>(n, cam.far)
+    for y in 0u32..cam.height {
+        for x in 0u32..cam.width {
+            let rd = cam.ray_dir(x, y, 0.5f32, 0.5f32)
+            if g.trace_ray(cam.eye, rd, cam.near, cam.far) is .Some(hit) {
+                let axial = hit.pos.sub(cam.eye).dot(cam.fwd)
+                out[y.to_u64() * cam.width.to_u64() + x.to_u64()] = axial
+            }
+        }
+    }
+    out
+}

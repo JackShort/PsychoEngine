@@ -1,0 +1,317 @@
+/// Draws a picture with its effects, and tells what is visible.
+namespace pe_player_desktop
+
+fn DesktopEffects.draw_stage(
+    mut e: DesktopEffects, mut stage: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    a: world.Arcade, alpha: f32, camera: world.Lens, chosen: bool, reduced: bool,
+    plugins: Option<view pe_stock.DesktopPluginSet>,
+    project: Option<view world.Project> = .None,
+) -> Result<gpu.Fence, str> {
+    // #if pe-atmosphere
+    let sky_eye = pe_math.Vec3.from_array(camera.eye).sub(pe_render.scene_origin(a).truncate())
+    let sky_sec = stage.resolved_sky_seconds(alpha)
+    e.resolve_sky_for_stage(mut stage, a.weather.current(), a.water_y, sky_eye, sky_sec, true)
+    // #endif pe-atmosphere
+    // #if pe-hair
+    if !e.hair_bridge.is_empty() {
+        let _ = e.hair_bridge.update_from_stage(mut e.hair, mut k.dev, stage, a)
+    }
+    // #endif pe-hair
+    // #if pe-nanite-ext
+    if !e.nanite_disp_bridge.is_empty() {
+        e.nanite_disp_bridge.ensure_active(mut k, mut stage.painter)
+    }
+    // #endif pe-nanite-ext
+    e.prepare(mut k, stage.painter, stage.picture, plugins, alpha, stage.options.binding, project)?
+    // #if pe-atmosphere
+    stage.painter.set_plugin_needs_mapped_lamp_shadows(e.atmosphere.uses_storm())
+    // #endif pe-atmosphere
+    // #if pe-deformer
+    if !stage.motion.deformer_opt_ins.is_empty() {
+        let cut = stage.camera_jump(a, false, camera.cut)
+        let active = prepare_deformers(mut e.deformer, mut e.surface.ml_deformer, mut k, mut stage, cut)?
+        if active != 0u64 { e.active = true }
+    }
+    if !e.surface.softbodies.is_empty() || !e.surface.ml_deformer.is_empty() { e.active = true }
+    // #endif pe-deformer
+    // #if pe-cloth
+    if !e.surface.cloth.is_empty() { e.active = true }
+    // #endif pe-cloth
+    if !e.active {
+        let sent_fast = stage.draw_lens(mut k, a, alpha, .Some(camera), chosen, reduced)?
+        // #if pe-animation
+        e.facial.note_presented()
+        // #endif pe-animation
+        return .Ok(sent_fast)
+    }
+    // #if pe-deformer
+    let def_host = std.mem.replace(mut e.deformer, pe_deformer.DeformerHost.new())
+    let dispatched = def_host.dispatch_count
+    defer {
+        if !def_host.is_dormant() { stage.note_dq_deform_updates(def_host.dispatch_count - dispatched) }
+        e.deformer = move def_host
+    }
+    // #endif pe-deformer
+    let surf = std.mem.replace(mut e.surface, DesktopStageSurface {})
+    defer { e.surface = move surf }
+    let sent = stage.draw_with_stages_presented(mut k, a, alpha, mut surf,
+        { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            e.encode(point, ctx, mut enc, mut d)
+        },
+        { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper =>
+            let ok = true
+            // #if pe-deformer
+            if !def_host.is_dormant() { ok = def_host.enqueue_vertex_jobs(mut liv, mut kp) }
+            // #endif pe-deformer
+            let _ = liv
+            let _ = kp
+            ok
+        }, .Some(camera), chosen, reduced, false)?
+    // #if pe-cloth
+    desktop_sync_cloth_report(surf.cloth, mut stage)
+    // #endif pe-cloth
+    // #if pe-animation
+    e.facial.note_presented()
+    // #endif pe-animation
+    e.check()?
+    .Ok(sent)
+}
+
+fn DesktopEffects.draw_picture(
+    mut e: DesktopEffects, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
+    picture: pe_render.Picture, onset: pe_render.Onset, alpha: f32, plugins: Option<view pe_stock.DesktopPluginSet>,
+    project: Option<view world.Project> = .None,
+) -> Result<gpu.Fence, str> {
+    e.prepare(mut k, painter, picture, plugins, alpha, 134217728u64, project)?
+    // #if pe-vsm
+    e.vsm.prepare_from_painter(mut k.dev, mut painter, picture)
+    if e.vsm.enabled { e.active = true }
+    // #endif pe-vsm
+    // #if pe-ray-tracing
+    e.ray_tracing.prepare_from_painter(mut k.dev, mut painter, picture) catch {
+        _ => return .Err("ray-tracing prepare failed")
+    }
+    if e.ray_tracing.is_any_enabled() { e.active = true }
+    // #endif pe-ray-tracing
+    // #if pe-atmosphere
+    painter.set_plugin_needs_mapped_lamp_shadows(e.atmosphere.uses_storm())
+    // #endif pe-atmosphere
+    if !e.active { return painter.next(mut k, picture, onset) }
+    // #if pe-ray-tracing
+    if e.ray_tracing.is_any_enabled() {
+        // #if pe-vsm
+        if e.vsm.enabled {
+            // #if pe-photoreal
+            if e.photoreal_bloom.enabled || e.photoreal_sss.enabled {
+                let vsm_ext = std.mem.replace(mut e.vsm, pe_vsm.VsmShadowProvider.dormant())
+                let bloom_ext = std.mem.replace(mut e.photoreal_bloom, pe_photoreal.PhotorealBloomExt.dormant())
+                let sss_ext = std.mem.replace(mut e.photoreal_sss, pe_photoreal.PhotorealSubsurfaceExt.dormant())
+                let rt_ext = std.mem.replace(mut e.ray_tracing, pe_ray_tracing.RayTracingLightingExt.dormant())
+                let ext = pe_plugin.RenderExtensionBundle {
+                    upscaler: pe_plugin.NoUpscaler {}
+                    shadow: move vsm_ext
+                    bloom: move bloom_ext
+                    subsurface: move sss_ext
+                    lighting: move rt_ext
+                }
+                let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+                    { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                        e.encode(point, ctx, mut enc, mut d)
+                    },
+                    mut ext,
+                )
+                e.vsm = move ext.shadow
+                e.photoreal_bloom = move ext.bloom
+                e.photoreal_sss = move ext.subsurface
+                e.ray_tracing = move ext.lighting
+                let sent_ext = sent_res?
+                e.check()?
+                return .Ok(sent_ext)
+            }
+            // #endif pe-photoreal
+            let vsm_ext = std.mem.replace(mut e.vsm, pe_vsm.VsmShadowProvider.dormant())
+            let rt_ext = std.mem.replace(mut e.ray_tracing, pe_ray_tracing.RayTracingLightingExt.dormant())
+            let ext = pe_plugin.RenderExtensionBundle {
+                upscaler: pe_plugin.NoUpscaler {}
+                shadow: move vsm_ext
+                bloom: pe_plugin.NoBloomExtension {}
+                subsurface: pe_plugin.NoSubsurfaceExtension {}
+                lighting: move rt_ext
+            }
+            let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+                { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                    e.encode(point, ctx, mut enc, mut d)
+                },
+                mut ext,
+            )
+            e.vsm = move ext.shadow
+            e.ray_tracing = move ext.lighting
+            let sent_ext = sent_res?
+            e.check()?
+            return .Ok(sent_ext)
+        }
+        // #endif pe-vsm
+        // #if pe-photoreal
+        if e.photoreal_bloom.enabled || e.photoreal_sss.enabled {
+            let bloom_ext = std.mem.replace(mut e.photoreal_bloom, pe_photoreal.PhotorealBloomExt.dormant())
+            let sss_ext = std.mem.replace(mut e.photoreal_sss, pe_photoreal.PhotorealSubsurfaceExt.dormant())
+            let rt_ext = std.mem.replace(mut e.ray_tracing, pe_ray_tracing.RayTracingLightingExt.dormant())
+            let ext = pe_plugin.RenderExtensionBundle {
+                upscaler: pe_plugin.NoUpscaler {}
+                shadow: pe_plugin.NoShadowProvider {}
+                bloom: move bloom_ext
+                subsurface: move sss_ext
+                lighting: move rt_ext
+            }
+            let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+                { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                    e.encode(point, ctx, mut enc, mut d)
+                },
+                mut ext,
+            )
+            e.photoreal_bloom = move ext.bloom
+            e.photoreal_sss = move ext.subsurface
+            e.ray_tracing = move ext.lighting
+            let sent_ext = sent_res?
+            e.check()?
+            return .Ok(sent_ext)
+        }
+        // #endif pe-photoreal
+        let rt_ext = std.mem.replace(mut e.ray_tracing, pe_ray_tracing.RayTracingLightingExt.dormant())
+        let ext = pe_ray_tracing.ray_tracing_extensions(move rt_ext)
+        let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                e.encode(point, ctx, mut enc, mut d)
+            },
+            mut ext,
+        )
+        e.ray_tracing = move ext.lighting
+        let sent_ext = sent_res?
+        e.check()?
+        return .Ok(sent_ext)
+    }
+    // #endif pe-ray-tracing
+    // #if pe-vsm
+    if e.vsm.enabled {
+        // #if pe-photoreal
+        if e.photoreal_bloom.enabled || e.photoreal_sss.enabled {
+            let vsm_ext = std.mem.replace(mut e.vsm, pe_vsm.VsmShadowProvider.dormant())
+            let bloom_ext = std.mem.replace(mut e.photoreal_bloom, pe_photoreal.PhotorealBloomExt.dormant())
+            let sss_ext = std.mem.replace(mut e.photoreal_sss, pe_photoreal.PhotorealSubsurfaceExt.dormant())
+            let ext = pe_plugin.RenderExtensionBundle {
+                upscaler: pe_plugin.NoUpscaler {}
+                shadow: move vsm_ext
+                bloom: move bloom_ext
+                subsurface: move sss_ext
+                lighting: pe_plugin.NoLightingExtension {}
+            }
+            let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+                { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                    e.encode(point, ctx, mut enc, mut d)
+                },
+                mut ext,
+            )
+            e.vsm = move ext.shadow
+            e.photoreal_bloom = move ext.bloom
+            e.photoreal_sss = move ext.subsurface
+            let sent_ext = sent_res?
+            e.check()?
+            return .Ok(sent_ext)
+        }
+        // #endif pe-photoreal
+        let vsm_ext = std.mem.replace(mut e.vsm, pe_vsm.VsmShadowProvider.dormant())
+        let ext = pe_vsm.vsm_extensions(move vsm_ext)
+        let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                e.encode(point, ctx, mut enc, mut d)
+            },
+            mut ext,
+        )
+        e.vsm = move ext.shadow
+        let sent_ext = sent_res?
+        e.check()?
+        return .Ok(sent_ext)
+    }
+    // #endif pe-vsm
+    // #if pe-photoreal
+    if e.photoreal_bloom.enabled || e.photoreal_sss.enabled {
+        let bloom_ext = std.mem.replace(mut e.photoreal_bloom, pe_photoreal.PhotorealBloomExt.dormant())
+        let sss_ext = std.mem.replace(mut e.photoreal_sss, pe_photoreal.PhotorealSubsurfaceExt.dormant())
+        let ext = pe_photoreal.photoreal_extensions(move bloom_ext, move sss_ext)
+        let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                e.encode(point, ctx, mut enc, mut d)
+            },
+            mut ext,
+        )
+        e.photoreal_bloom = move ext.bloom
+        e.photoreal_sss = move ext.subsurface
+        let sent_ext = sent_res?
+        e.check()?
+        return .Ok(sent_ext)
+    }
+    // #endif pe-photoreal
+    let sent = painter.next_with_stages(mut k, picture, onset.with_overlay(false),
+        { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            e.encode(point, ctx, mut enc, mut d)
+        })?
+    e.check()?
+    .Ok(sent)
+}
+
+// #if pe-atmosphere
+fn desktop_visible_atmosphere(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_atmosphere.AtmosphereState> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(sim) = world.plugin_view(plugins.slots[0u64].atmosphere) else { return .None }
+    if sim.atmosphere.has_picture() { .Some(sim.atmosphere) } else { .None }
+}
+// #endif pe-atmosphere
+
+// #if pe-ocean
+fn desktop_visible_water(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_ocean.OceanState> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(sim) = world.plugin_view(plugins.slots[0u64].ocean) else { return .None }
+    if sim.ocean.has_picture() { .Some(sim.ocean) } else { .None }
+}
+// #endif pe-ocean
+
+// #if pe-fluids
+fn desktop_visible_fluids(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_fluids.FluidsState> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(sim) = world.plugin_view(plugins.slots[0u64].fluids) else { return .None }
+    if sim.fluids.has_detail_active || sim.fluids.has_coarse_visible || sim.fluids.has_gas3d_volume() {
+        .Some(sim.fluids)
+    } else {
+        .None
+    }
+}
+// #endif pe-fluids
+
+// #if pe-destruction
+fn desktop_visible_debris(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_destruction.DestructionState> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(sim) = world.plugin_view(plugins.slots[0u64].destruction) else { return .None }
+    let pkts: view Vec<pe_destruction.DebrisPacket> = sim.game.debris_packets.view()
+    if !pkts.is_empty() || sim.game.config.effective_gpu_debris_capacity() > 0u32 {
+        .Some(sim.game)
+    } else {
+        .None
+    }
+}
+// #endif pe-destruction
+
+// #if pe-terrain
+fn desktop_visible_terrain(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_terrain.SimState> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(sim) = world.plugin_view(plugins.slots[0u64].terrain) else { return .None }
+    if sim.terrain.active && !sim.terrain.chunks.view().is_empty() { .Some(sim) } else { .None }
+}
+// #endif pe-terrain
+
+// #if pe-vfx
+fn desktop_visible_vfx(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_vfx.VfxState> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(sim) = world.plugin_view(plugins.slots[0u64].vfx) else { return .None }
+    if pe_vfx.vfx_state_has_niagara(sim.vfx) { .Some(sim.vfx) } else { .None }
+}
+// #endif pe-vfx

@@ -1,0 +1,414 @@
+/// Builds the pack of a scene, its geometry and the poses that are held.
+namespace pe_player_web
+
+/// Computes `Mat4` from `(translation, rotation, scale)` matching `scene_actors.blood::placing`.
+priv fn web_place_mat4(t: [f32; 3], q: [f32; 4], s: [f32; 3]) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(s),
+        pe_math.Quat.from_xyzw(q[0u64], q[1u64], q[2u64], q[3u64]).normalize(),
+        pe_math.Vec3.from_array(t),
+    )
+}
+
+/// One transient in-hand pose override (`{ id, translation, rotation, scale }`) from `liveEdit.held`.
+priv struct WebHeldPose {
+    id: str
+    translation: [f32; 3]
+    rotation: [f32; 4]
+    scale: [f32; 3]
+}
+
+priv fn parse_held_poses(v: std.json.Value) -> Vec<WebHeldPose> {
+    let out = Vec.new<WebHeldPose>()
+    let .List { items } = v else { return out }
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let id = match item.get_view("id") {
+            .Some(iv) => iv.as_str() ?? ""
+            .None => ""
+        }
+        if id.is_empty() { continue }
+        let t: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        if item.get_view("translation") is .Some(.List { items: tv }) && tv.len() >= 3u64 {
+            t[0u64] = (tv[0u64].as_f64() ?? 0.0).to_f32()
+            t[1u64] = (tv[1u64].as_f64() ?? 0.0).to_f32()
+            t[2u64] = (tv[2u64].as_f64() ?? 0.0).to_f32()
+        }
+        let r: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        if item.get_view("rotation") is .Some(.List { items: rv }) && rv.len() >= 4u64 {
+            r[0u64] = (rv[0u64].as_f64() ?? 0.0).to_f32()
+            r[1u64] = (rv[1u64].as_f64() ?? 0.0).to_f32()
+            r[2u64] = (rv[2u64].as_f64() ?? 0.0).to_f32()
+            r[3u64] = (rv[3u64].as_f64() ?? 1.0).to_f32()
+        }
+        let s: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+        if item.get_view("scale") is .Some(.List { items: sv }) && sv.len() >= 3u64 {
+            s[0u64] = (sv[0u64].as_f64() ?? 1.0).to_f32()
+            s[1u64] = (sv[1u64].as_f64() ?? 1.0).to_f32()
+            s[2u64] = (sv[2u64].as_f64() ?? 1.0).to_f32()
+        }
+        out.push(WebHeldPose { id, translation: t, rotation: r, scale: s })
+    }
+    out
+}
+
+/// Applies project transforms plus optional transient `liveEdit.held` overrides directly onto
+/// `SceneModels.lists` static actors (`fallback` + `placed` + `forget`), matching `Upward.anchor`
+/// so both `rearrangeScene` and in-hand gizmo dragging immediately update GPU rendering & `livePick`.
+priv fn apply_actor_transforms(
+    mut sp: WebScenePainter,
+    project: world.Project,
+    held: [WebHeldPose],
+) {
+    let rs_slots = sp.running.view_of_mut()
+    if rs_slots[0u64].painter.scene.is_empty() { return }
+    let ents = project.scene.entities.view_of()
+    let n = ents.len()
+    if n == 0u64 { return }
+    let ground = project.game.terrain_or_default()
+    let id_to_idx = std.Map.new<str, u64>()
+    for i in 0u64..n {
+        let _ = id_to_idx.insert(ents[i].id.clone(), i)
+    }
+    let held_map = std.Map.new<str, u64>()
+    for i in 0u64..held.len() {
+        let _ = held_map.insert(held[i].id.clone(), i)
+    }
+    // Map actor tag (2000 + entity_idx) -> world Mat4 for every Visual entity
+    let tag_mats = std.Map.new<u32, pe_math.Mat4>()
+    for i in 0u64..n {
+        if ents[i].visual is .None { continue }
+        let chain = Vec.new<pe_math.Mat4>()
+        let at = i
+        let steps: u64 = 0u64
+        while steps <= n {
+            let e: view world.Entity = ents[at]
+            let (pos, rot, scl) = match held_map.lookup(e.id) {
+                .Some(hi) => (held[hi].translation, held[hi].rotation, held[hi].scale)
+                .None => (e.transform.translation, e.transform.rotation, e.transform.scale)
+            }
+            if e.parent is .None {
+                pos[1u64] += ground.height(pos[0u64], pos[2u64])
+            }
+            chain.push(web_place_mat4(pos, rot, scl))
+            match e.parent {
+                .Some(pid) => {
+                    let .Some(next) = id_to_idx.lookup(pid) else { break }
+                    at = next
+                    steps += 1u64
+                }
+                .None => break
+            }
+        }
+        let world_mat = pe_math.Mat4.identity()
+        let k = chain.len()
+        while k > 0u64 {
+            k -= 1u64
+            world_mat = world_mat.mul_mat4(chain[k])
+        }
+        let _ = tag_mats.insert(2000u32 + i.to_u32(), world_mat)
+    }
+    let groups_len = rs_slots[0u64].painter.scene[0u64].lists.groups.len()
+    let touched = false
+    for g in 0u64..groups_len {
+        let alen = rs_slots[0u64].painter.scene[0u64].lists.groups[g].actors.len()
+        for a in 0u64..alen {
+            let tag = rs_slots[0u64].painter.scene[0u64].lists.groups[g].actors[a].tag
+            if tag_mats.lookup(tag) is .Some(m) {
+                if rs_slots[0u64].painter.scene[0u64].lists.groups[g].actors[a].state is .None {
+                    rs_slots[0u64].painter.scene[0u64].lists.groups[g].actors[a].fallback = m
+                    rs_slots[0u64].painter.scene[0u64].lists.groups[g].actors[a].placed = true
+                    touched = true
+                }
+            }
+        }
+    }
+    if touched {
+        rs_slots[0u64].painter.scene[0u64].lists.forget()
+        sp.live.last_sight_valid = false
+    }
+}
+
+/// Pure-Venom (`caps: []`, zero filesystem) `pe_stage.ScenePack` builder for the browser player.
+/// Uses pre-cooked `scenery.json` + `foundation.mesh` when supplied by an export or live server,
+/// or assembles primitive runtime geometry directly when opening a bare project (0 offline cooker deps).
+pub fn build_web_scene_pack(
+    world_text: str,
+    project: world.Project,
+    scenery_json: str,
+    foundation_bytes: [u8],
+    coarse_bytes: [u8],
+    sky_bytes: [u8],
+    format: art.BlockFormat,
+) -> Result<pe_stage.ScenePack, str> {
+    let reading = read_web_project(world_text)
+    let pack = web_scene_geometry(
+        project.clone_project(), reading.library, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, format,
+    )?
+    pack.library = move reading.library
+    pack.issues = move reading.issues
+    .Ok(move pack)
+}
+
+/// A running game owns its material library and diagnostics. Transfer the scoped
+/// project directly into its scene, leaving the library in the game across levels.
+priv fn web_scene_geometry(
+    move project: world.Project,
+    library: world.MaterialLibrary,
+    scenery_json: [u8],
+    foundation_bytes: [u8],
+    coarse_bytes: [u8],
+    sky_bytes: [u8],
+    format: art.BlockFormat,
+    move given: Vec<u8> = [],
+) -> Result<pe_stage.ScenePack, str> {
+    // Match the cooker's geometry profile for explicit Web, Native and Any targets.
+    // The adapter's storage binding and texture limits still apply to each allocation.
+    let native = project.budgets().target != .Web
+    // A view of the text and not a copy: that of a large scene takes many megabytes.
+    let (from, to) = (std.json.skip_ws(scenery_json, 0u64), scenery_json.len())
+    while to > from && scenery_json[to - 1u64] <= 32u8 { to -= 1u64 }
+    let has_base = !foundation_bytes.is_empty() || !given.is_empty()
+    if to > from || has_base {
+        // An export needs its entire foundation, including split parts. Recooking
+        // without sources here can silently replace a broken model with a triangle.
+        if to == from { return .Err("missing scenery.json for foundation.mesh") }
+        if !has_base { return .Err("missing foundation.mesh for scenery.json") }
+        let catalogue = art.Catalogue.read(scenery_json[from..to]) catch {
+            e => return .Err("failed to read scenery.json: ${e}")
+        }
+        catalogue.scene.check_pages(native) catch {
+            e => return .Err("invalid scenery.json page list: ${e}")
+        }
+        // A foundation that was given goes before its vertices are unpacked. One that the caller
+        // lends stays in memory until the scene is open.
+        let page = catalogue.scene.pages[0u64]
+        let base = {
+            if given.is_empty() { art.Geometry.decode_for(page, foundation_bytes, native)? }
+            else { art.Geometry.decode_for_owned(page, move given, native)? }
+        } catch {
+            e => return .Err("failed to decode foundation.mesh and its parts: ${e}")
+        }
+        catalogue.check_foundation(base, native) catch {
+            e => return .Err("scenery.json does not match foundation.mesh: ${e}")
+        }
+        let textures = build_textures_from_layers(catalogue.scene.materials.view_of(), coarse_bytes, .None, format)
+        let cell_patch = art.scene_cell_patch(project)
+        return .Ok(pe_stage.ScenePack {
+            project: move project
+            issues: []
+            library: world.MaterialLibrary {}
+            catalogue: move catalogue
+            base: move base
+            textures: move textures
+            sky: art.SkyPackage { base: sky_bytes.to_vec(), finer: [] }
+            prefix: ""
+            native
+            baked_light: .None
+            scenery_pages: []
+            cell_patch: move cell_patch
+        })
+    }
+
+    // A bare live project has no cooked pair: assemble primitive runtime meshes, lights,
+    // and labels directly using lean runtime `art` (zero `art-cook` offline cooker dependency!).
+    let catalogue = art.Catalogue.new()
+    let stream = art.VisualStream.new()
+    let known = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if e.visual is .Some(v) {
+            web_bare_add_visual(v, mut catalogue, mut stream, mut known)
+        }
+    }
+    let lights = Vec.new<art.RadianceLight>()
+    let rest_lights = Vec.new<art.RadianceLight>()
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let .Some(light) = e.light else { continue }
+        let lamp = art.RadianceLight.of_light(light, world.entity_world_matrix(project, e))
+        if light.emissive is .Some(_) { lights.push(lamp) } else { rest_lights.push(lamp) }
+    }
+    lights.append_move(move rest_lights)
+    catalogue.scene.version = 1u32
+    catalogue.scene.lights = move lights
+    let bare_labels: [str; 4] = ["terrain", "highlands", "meadow", "forest"]
+    for i in 0u64..bare_labels.len() {
+        catalogue.labels.push((1000u32 + i.to_u32(), bare_labels[i].clone()))
+    }
+    for i in 0u64..project.scene.entities.len() {
+        catalogue.labels.push((art.SCENE_FIRST_ENTITY + i.to_u32(), project.scene.entities[i].id.clone()))
+    }
+    let base = art.Geometry.new()
+    base.visuals = move stream
+    let f_page = art.ScenePage {
+        id: 0u32
+        name: "foundation"
+        digest: ""
+        vertex_count: 0u32
+        index_count: 0u32
+        visual_vertices: base.visuals.vertices.len().to_u32()
+        visual_indices: base.visuals.indices.len().to_u32()
+        visual_blocks: 0u32
+        cluster_count: 0u32
+        bytes: 0u64
+        sphere: [0.0f32; 4]
+        priority: 0u32
+        parts: []
+    }
+    catalogue.scene.pages.push(move f_page)
+
+    let textures = build_textures_from_layers(catalogue.scene.materials.view_of(), coarse_bytes, .None, format)
+    let cell_patch = art.scene_cell_patch(project)
+    .Ok(pe_stage.ScenePack {
+        project: move project
+        issues: []
+        library: world.MaterialLibrary {}
+        catalogue: move catalogue
+        base: move base
+        textures: move textures
+        sky: art.SkyPackage { base: sky_bytes.to_vec(), finer: [] }
+        prefix: ""
+        native
+        baked_light: .None
+        scenery_pages: []
+        cell_patch: move cell_patch
+    })
+}
+
+priv fn web_bare_add_visual(
+    v: world.VisualSpec,
+    mut catalogue: art.Catalogue,
+    mut stream: art.VisualStream,
+    mut known: pe_codec.SortedMap<u32>,
+) {
+    if v.kind != "group" {
+        let key = art.scene_mesh_key(v)
+        let slot = match known.get_cloned(key) {
+            .Some(n) => n
+            .None => {
+                let (source, verts, inds) = web_bare_build_mesh(v)
+                let first_v = stream.vertices.len().to_u32()
+                let first_i = stream.indices.len().to_u32()
+                let vcount = verts.len().to_u32()
+                let icount = inds.len().to_u32()
+                let p0 = verts[inds[0u64].to_u64()].pos
+                let (lo, hi) = (p0, p0)
+                for idx in inds {
+                    let at = verts[idx.to_u64()].pos
+                    for k in 0u64..3u64 {
+                        lo[k] = pe_math.f32_min(lo[k], at[k])
+                        hi[k] = pe_math.f32_max(hi[k], at[k])
+                    }
+                }
+                art.pack_snap(mut verts)
+                stream.vertices.append_copy(verts)
+                for idx in inds { stream.indices.push(first_v + idx) }
+                let m = art.Model.none()
+                m.source = (v.asset ?? source).clone()
+                m.vertex_base = first_v
+                m.vertex_count = vcount
+                m.pieces.push(art.Piece { first: first_i, count: icount, min: lo, max: hi })
+                let next_slot = catalogue.models.len().to_u32()
+                catalogue.models.push(move m)
+                let _ = known.insert(move key, next_slot)
+                next_slot
+            }
+        }
+        catalogue.slots.push(slot)
+    }
+    for i in 0u64..v.parts.len() {
+        web_bare_add_visual(v.parts[i], mut catalogue, mut stream, mut known)
+    }
+}
+
+priv fn web_bare_build_mesh(v: world.VisualSpec) -> (str, Vec<art.ModelVertex>, Vec<u32>) {
+    if v.asset is .None {
+        let spec = art.VisualSpec.new(v.kind, v.size)
+        spec.segments = v.segments
+        spec.tube = v.tube
+        spec.bevel = v.bevel
+        spec.uv_meters = v.uv_meters
+        if v.kind == "mesh" {
+            spec.positions = v.mesh.positions.clone()
+            spec.indices = v.mesh.indices.clone()
+            spec.normals = v.mesh.normals.clone()
+            spec.uv = v.mesh.uv.clone()
+        }
+        if (try art.build_primitive(spec)) is .Ok(pm) {
+            if !pm.indices.is_empty() && pm.indices.len() % 3u64 == 0u64 {
+                return (move pm.source, move pm.vertices, move pm.indices)
+            }
+        }
+    }
+    let pt = art.ModelVertex.new(pe_math.Vec3.zero(), pe_math.Vec3.unit_y(), pe_math.Vec2.zero())
+    ((v.asset ?? v.kind).clone(), [pt, pt, pt], [0u32, 1u32, 2u32])
+}
+
+/// Blit pipelines bringing `Painter.picture_view()` (`FMT_RGBA8UNORM`) and `ui_layer_tex`
+/// (`FMT_BGRA8UNORM`) onto swapchain `view = 0` (`format = 0`, browser `preferredFormat`).
+pub struct WebPresentBlit {
+    pub present_pipe: pe_gpu_abi.RenderPipeline
+    pub present_bg: pe_gpu_abi.BindGroup
+    pub present_src_id: u32
+    pub ui_over_swap_pipe: pe_gpu_abi.RenderPipeline
+    pub ui_over_pic_pipe: pe_gpu_abi.RenderPipeline
+    pub samp: pe_gpu_abi.Sampler
+}
+
+fn WebPresentBlit.new(mut k: pe_render.Keeper, picture_view: pe_gpu_abi.ImageView) -> WebPresentBlit fails { pe_gpu_abi.AbiError } {
+    // Compositing and interface resources belong to the window.
+    let prior_group = k.dev.set_allocation_group(0u32)
+    defer { let _ = k.dev.set_allocation_group(prior_group) }
+    let sh = k.dev.create_shader_module("web_present_blit", PRESENT_BLIT_WGSL)?
+    let present_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "web_present_blit"
+        vertex: sh, vertex_entry: "vs"
+        fragment: .Some(sh), fragment_entry: "fs"
+        targets: [pe_gpu_abi.Target { format: 0u32 }]
+    })?
+    let ui_over_swap_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "web_ui_over_swap"
+        vertex: sh, vertex_entry: "vs"
+        fragment: .Some(sh), fragment_entry: "fs"
+        targets: [pe_gpu_abi.Target { format: 0u32, blend: .Some(UI_PREMUL_BLEND) }]
+    })?
+    let ui_over_pic_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "web_ui_over_picture"
+        vertex: sh, vertex_entry: "vs"
+        fragment: .Some(sh), fragment_entry: "fs"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA8UNORM, blend: .Some(UI_PREMUL_BLEND) }]
+    })?
+    let samp = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR })?
+    let present_bg = k.dev.create_bind_group(
+        present_pipe.id,
+        pe_gpu_abi.BG_LAYOUT_RENDER_AUTO,
+        0u32,
+        [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: picture_view.id, offset: 0u32, size: 0u32 },
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: samp.id, offset: 0u32, size: 0u32 },
+        ],
+    )?
+    k.let_go([sh.lease])
+    WebPresentBlit {
+        present_pipe, present_bg, present_src_id: picture_view.id
+        ui_over_swap_pipe, ui_over_pic_pipe, samp
+    }
+}
+
+fn WebPresentBlit.rebind_picture(mut b: WebPresentBlit, mut k: pe_render.Keeper, picture_view: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
+    if b.present_src_id == picture_view.id { return }
+    let prior_group = k.dev.set_allocation_group(0u32)
+    defer { let _ = k.dev.set_allocation_group(prior_group) }
+    k.let_go([b.present_bg.lease])
+    b.present_bg = k.dev.create_bind_group(
+        b.present_pipe.id,
+        pe_gpu_abi.BG_LAYOUT_RENDER_AUTO,
+        0u32,
+        [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: picture_view.id, offset: 0u32, size: 0u32 },
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: b.samp.id, offset: 0u32, size: 0u32 },
+        ],
+    )?
+    b.present_src_id = picture_view.id
+}

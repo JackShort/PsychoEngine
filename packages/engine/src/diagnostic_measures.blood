@@ -1,0 +1,573 @@
+/// Checks a request for a diagnosis and measures what came back.
+namespace engine
+
+// ===========================================================================
+// Real GPU `view.diagnose` Validation, Preview Transforms, Measurements &
+// Worker Report Ingestion (`origin/main:crates/engine/src/diagnostics/**`)
+// ===========================================================================
+
+/// Validated `view.diagnose` request parameters ready for GPU worker dispatch.
+pub struct DiagValidatedRequest {
+    pub backend: str
+    pub entity: Option<str>
+    pub part: Option<str>
+    pub isolate: bool
+    pub minimum: Option<f64>
+    pub width: u32
+    pub height: u32
+    pub warmup: u32
+    /// Nothing until the project is read, when the command leaves it out
+    pub profile: str
+    pub passes: Vec<str>
+    pub overlays: Vec<str>
+    pub xray: bool
+    pub ground_y: Option<f32>
+    pub has_explicit_tick: bool
+    pub tick: u32
+    pub run_id: Option<str>
+    pub build_id: Option<str>
+    pub shot: Option<str>
+    pub has_recording: bool
+    pub camera_opt: Option<std.json.Value>
+    pub depth_range_opt: Option<[f32; 2]>
+}
+
+priv fn diag_parse_vec3_opt(obj: std.json.Value, key: str) -> Result<Option<pe_math.Vec3>, EngineFault> {
+    let .Some(v) = obj.get_view(key) else { return .Ok(.None) }
+    if v is .Null { return .Ok(.None) }
+    let std.json.Value.List { items } = v else {
+        return .Err(EngineFault.new("invalid_request", "${key} must be a 3-element array"))
+    }
+    if items.len() != 3u64 {
+        return .Err(EngineFault.new("invalid_request", "${key} must have 3 finite numbers"))
+    }
+    let out: [f32; 3] = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let .Some(f) = items[i].as_f64() else {
+            return .Err(EngineFault.new("invalid_request", "${key} must contain finite numbers"))
+        }
+        if !std.f64.is_finite(f) {
+            return .Err(EngineFault.new("invalid_request", "${key} must contain finite numbers"))
+        }
+        out[i] = f.to_f32()
+    }
+    .Ok(.Some(pe_math.Vec3.from_array(out)))
+}
+
+/// Validates a `view.diagnose` request against all `origin/main:crates/engine/src/diagnostics/request.rs`
+/// invariants (backend, subject/part/isolate/minimum, viewport, warmup, profile, passes, overlays,
+/// 1024 MiB readback budget, run vs recording, run horizon, and camera).
+pub fn validate_view_diagnose_request(
+    svc: EngineService,
+    sid: str,
+    args: std.json.Value,
+) -> Result<DiagValidatedRequest, EngineFault> {
+    let backend = j_opt_str(args, "backend") ?? "auto"
+    if backend != "auto" && backend != "native" && backend != "browser" {
+        return .Err(EngineFault.new("invalid_request", "unsupported diagnostic backend ${backend}; choose auto, native or browser"))
+    }
+    let entity_opt = j_opt_str(args, "entity")
+    let has_subject = entity_opt is .Some(_)
+    if entity_opt is .Some(ent_id) && ent_id.len() > 256u64 {
+        return .Err(EngineFault.new("invalid_request", "entity ID exceeds 256 bytes"))
+    }
+    let part_opt = j_opt_str(args, "part")
+    if !has_subject && (part_opt is .Some(_)) {
+        return .Err(EngineFault.new("invalid_request", "part requires an entity"))
+    }
+    let isolate = match args.get_view("isolate") {
+        .Some(.Bool { value }) => value
+        .Some(.Null) | .None => has_subject
+        _ => return .Err(EngineFault.new("invalid_request", "isolate must be a boolean"))
+    }
+    if !has_subject && isolate {
+        return .Err(EngineFault.new("invalid_request", "isolate requires an entity"))
+    }
+    let minimum: Option<f64> = match args.get_view("minimum") {
+        .Some(mv) if !(mv is .Null) => {
+            if !isolate { return .Err(EngineFault.new("invalid_request", "minimum requires a paired isolated capture")) }
+            let .Some(m) = mv.as_f64() else { return .Err(EngineFault.new("invalid_request", "minimum requires a finite number in 0-1")) }
+            if !std.f64.is_finite(m) || m < 0.0 || m > 1.0 {
+                return .Err(EngineFault.new("invalid_request", "minimum requires a finite number in 0-1"))
+            }
+            .Some(m)
+        }
+        _ => .None
+    }
+
+    let w_u64 = j_opt_u64(args, "width", 640u64)?
+    let h_u64 = j_opt_u64(args, "height", 360u64)?
+    if w_u64 < 64u64 || w_u64 > DIAG_MAX_DIM.to_u64() || h_u64 < 64u64 || h_u64 > DIAG_MAX_DIM.to_u64() {
+        return .Err(EngineFault.new("invalid_request", "width and height must be in 64..${DIAG_MAX_DIM}"))
+    }
+    let width = w_u64.to_u32()
+    let height = h_u64.to_u32()
+    let warmup_u64 = j_opt_u64(args, "warmup", 8u64)?
+    if warmup_u64 < 1u64 || warmup_u64 > 600u64 {
+        return .Err(EngineFault.new("invalid_request", "warmup must be 1–600 frames"))
+    }
+    let profile = asked_profile(args)?
+
+    let passes = Vec.new<str>()
+    let seen_pass = pe_codec.SortedMap.new<bool>()
+    let seen_buf = pe_codec.SortedMap.new<bool>()
+    let stride_bytes: u64 = 16u64 // sight
+    let asked_key = if args.get_view("views") is .Some(.List { .. }) { "views" } else { "passes" }
+    if args.get_view(asked_key) is .Some(pv) && !(pv is .Null) {
+        let std.json.Value.List { items } = pv else {
+            return .Err(EngineFault.new("invalid_request", "${asked_key} must be an array"))
+        }
+        for i in 0u64..items.len() {
+            let .Some(pname) = items[i].as_str() else {
+                return .Err(EngineFault.new("invalid_request", "expected diagnostic pass name"))
+            }
+            if seen_pass.contains(pname) {
+                return .Err(EngineFault.new("invalid_request", "duplicate pass ${pname}"))
+            }
+            let _ = seen_pass.insert(pname.clone(), true)
+            let is_known = diag_in_list(pname, DIAG_FLOAT_PASSES)
+                || diag_in_list(pname, DIAG_DERIVED_PASSES)
+                || diag_in_list(pname, DIAG_SIGHT_PASSES)
+                || pname == "wireframe" || pname == "cost"
+            if !is_known {
+                return .Err(EngineFault.new("invalid_request", "unknown diagnostic pass ${pname}"))
+            }
+            passes.push(pname.clone())
+            let buf_name = diag_buffer_of(pname)
+            if buf_name != "sight" && !seen_buf.contains(buf_name) {
+                let _ = seen_buf.insert(buf_name.clone(), true)
+                let bk = DiagBufKind.of(buf_name)?
+                stride_bytes += bk.stride()
+            }
+        }
+    } else {
+        passes.push("color")
+        stride_bytes += 8u64
+    }
+    if isolate { stride_bytes *= 2u64 }
+
+    let overlays = Vec.new<str>()
+    let seen_ov = pe_codec.SortedMap.new<bool>()
+    if args.get_view("overlays") is .Some(ov) && !(ov is .Null) {
+        let std.json.Value.List { items } = ov else {
+            return .Err(EngineFault.new("invalid_request", "overlays must be an array"))
+        }
+        for i in 0u64..items.len() {
+            let .Some(oname) = items[i].as_str() else {
+                return .Err(EngineFault.new("invalid_request", "expected diagnostic overlay name"))
+            }
+            if !diag_in_list(oname, DIAG_OVERLAY_NAMES) {
+                return .Err(EngineFault.new("invalid_request", "choose bounds, colliders, skeleton, joints, navigation or shadowCasters"))
+            }
+            if seen_ov.contains(oname) {
+                return .Err(EngineFault.new("invalid_request", "duplicate overlay ${oname}"))
+            }
+            let _ = seen_ov.insert(oname.clone(), true)
+            if !has_subject && (oname == "bounds" || oname == "skeleton") {
+                return .Err(EngineFault.new("invalid_request", "${oname} needs a selected entity"))
+            }
+            overlays.push(oname)
+            stride_bytes += 4u64
+        }
+    }
+
+    let required_bytes = width.to_u64() * height.to_u64() * stride_bytes
+    if required_bytes > DIAG_BUDGET_BYTES {
+        return .Err(EngineFault.new(
+            "invalid_request",
+            "${required_bytes} readback bytes exceed the 1024 MiB diagnostic budget. Reduce the viewport, request fewer passes or disable isolate",
+        ))
+    }
+
+    let xray = j_opt_bool(args, "xray", false)
+    let ground_y: Option<f32> = match args.get_view("groundY") {
+        .Some(v) if !(v is .Null) => match v.as_f64() {
+            .Some(f) if std.f64.is_finite(f) => .Some(f.to_f32())
+            _ => return .Err(EngineFault.new("invalid_request", "groundY must be a finite number"))
+        }
+        _ => .None
+    }
+    let depth_range_opt: Option<[f32; 2]> = match args.get_view("depthRange") {
+        .Some(.List { items }) if items.len() == 2u64 => {
+            let .Some(a) = items[0u64].as_f64() else { return .Err(EngineFault.new("invalid_request", "depthRange must be [near, far]")) }
+            let .Some(b) = items[1u64].as_f64() else { return .Err(EngineFault.new("invalid_request", "depthRange must be [near, far]")) }
+            if !std.f64.is_finite(a) || !std.f64.is_finite(b) || a <= 0.0 || b <= a {
+                return .Err(EngineFault.new("invalid_request", "depthRange requires 0 < near < far"))
+            }
+            .Some([a.to_f32(), b.to_f32()])
+        }
+        .Some(v) if !(v is .Null) => return .Err(EngineFault.new("invalid_request", "depthRange must be [near, far]"))
+        _ => .None
+    }
+
+    let run_id = j_opt_str(args, "run")
+    let has_recording = match args.get_view("recording") { .Some(v) if !(v is .Null) => true, _ => false }
+    if !(run_id is .None) && has_recording {
+        return .Err(EngineFault.new("invalid_request", "choose either run or recording"))
+    }
+
+    let has_explicit_tick = match args.get_view("tick") { .Some(v) if !(v is .Null) => true, _ => false }
+    let fallback_tick = if j_opt_str(args, "shot") == .Some("clash") { 782u64 } else { 0u64 }
+    let recorded_tick = if args.get_view("recording") is .Some(rec) && !rec.is_null() { j_opt_u64(rec, "ticks", fallback_tick)? } else { fallback_tick }
+    let tick_long = j_opt_u64(args, "tick", recorded_tick)?
+    if tick_long > MAX_PLAY_TICKS.to_u64() || has_recording && tick_long > recorded_tick {
+        return .Err(EngineFault.new("invalid_request", "requested tick exceeds recording horizon"))
+    }
+    let tick = tick_long.to_u32()
+    if run_id is .Some(rid) {
+        if svc.runner.runs.index_of(rid) is .Some(ridx) {
+            let mr_view = svc.runner.runs.val(ridx)
+            if mr_view.session_id != sid {
+                return .Err(EngineFault.new("unknown_run", "unknown run '${rid}'"))
+            }
+            if !has_explicit_tick {
+                tick = mr_view.run.state.tick
+            }
+            if tick > mr_view.run.horizon {
+                return .Err(EngineFault.new("invalid_request", "requested tick exceeds recording horizon"))
+            }
+        }
+    }
+
+    let camera_opt: Option<std.json.Value> = match args.get_view("camera") {
+        .Some(cv) if !(cv is .Null) => {
+            if !cv.is_object() {
+                return .Err(EngineFault.new("invalid_request", "expected a camera object"))
+            }
+            let c_owned = cv.to_owned()
+            let ev_opt = diag_parse_vec3_opt(c_owned, "eye")?
+            let tv_opt = diag_parse_vec3_opt(c_owned, "target")?
+            if diag_parse_vec3_opt(c_owned, "sun")? is .Some(sv) {
+                if sv.length_squared() <= 1.0e-8f32 {
+                    return .Err(EngineFault.new("invalid_request", "choose a nonzero sun direction"))
+                }
+            }
+            if c_owned.get_view("fov") is .Some(fv) && !(fv is .Null) {
+                let .Some(f) = fv.as_f64() else {
+                    return .Err(EngineFault.new("invalid_request", "fov requires a finite number in 5-155"))
+                }
+                if !std.f64.is_finite(f) || f < 5.0 || f > 155.0 {
+                    return .Err(EngineFault.new("invalid_request", "fov requires a finite number in 5-155"))
+                }
+            }
+            if ev_opt is .Some(ev) && tv_opt is .Some(tv) {
+                if ev.distance_squared(tv) < 1.0e-6f32 {
+                    return .Err(EngineFault.new("invalid_request", "camera eye and target must be distinct"))
+                }
+            }
+            .Some(move c_owned)
+        }
+        _ => .None
+    }
+
+    .Ok(DiagValidatedRequest {
+        backend
+        entity: move entity_opt
+        part: move part_opt
+        isolate
+        minimum
+        width
+        height
+        warmup: warmup_u64.to_u32()
+        profile: move profile
+        passes: move passes
+        overlays: move overlays
+        xray
+        ground_y
+        has_explicit_tick
+        tick
+        run_id: move run_id
+        build_id: j_opt_str(args, "build")
+        shot: j_opt_str(args, "shot")
+        has_recording
+        camera_opt: move camera_opt
+        depth_range_opt
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Display Preview Transforms (`diagnostics/preview.rs` + `views.rs` 1:1)
+// ---------------------------------------------------------------------------
+
+pub fn diag_render_preview_rgba(
+    key: str,
+    raw: [u8],
+    kind: DiagBufKind,
+    width: u32,
+    exposure: f32,
+    near_m: f32,
+    far_m: f32,
+    bg_rgba: Option<[u8]>,
+) -> Vec<u8> {
+    pe_render_abi.diag_render_preview_rgba(key, raw, kind.stride(), width, exposure, near_m, far_m, bg_rgba)
+}
+
+// ---------------------------------------------------------------------------
+// Measurements (`diagnostics/measure.rs` 1:1) & Worker Report Ingestion
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct DiagExtent {
+    min_x: u32
+    min_y: u32
+    max_x: u32
+    max_y: u32
+    near: f32
+    far: f32
+    count: u64
+}
+
+fn DiagExtent.new() -> DiagExtent {
+    DiagExtent { min_x: 0u32, min_y: 0u32, max_x: 0u32, max_y: 0u32, near: 0.0f32, far: 0.0f32, count: 0u64 }
+}
+
+fn DiagExtent.add(mut e: DiagExtent, x: u32, y: u32, z: f32) {
+    if e.count == 0u64 {
+        e.min_x = x; e.max_x = x; e.min_y = y; e.max_y = y; e.near = z; e.far = z
+    } else {
+        if x < e.min_x { e.min_x = x }
+        if x > e.max_x { e.max_x = x }
+        if y < e.min_y { e.min_y = y }
+        if y > e.max_y { e.max_y = y }
+        if z < e.near { e.near = z }
+        if z > e.far { e.far = z }
+    }
+    e.count += 1u64
+}
+
+fn DiagExtent.rect_json(e: DiagExtent) -> std.json.Value {
+    if e.count == 0u64 { return std.json.Value.Null }
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(std.json.Value.from_u64(e.min_x.to_u64()))
+    items.push(std.json.Value.from_u64(e.min_y.to_u64()))
+    items.push(std.json.Value.from_u64((e.max_x - e.min_x + 1u32).to_u64()))
+    items.push(std.json.Value.from_u64((e.max_y - e.min_y + 1u32).to_u64()))
+    list_value(move items)
+}
+
+fn DiagExtent.depths_json(e: DiagExtent) -> std.json.Value {
+    if e.count == 0u64 { return std.json.Value.Null }
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(std.json.Value.from_f64(e.near.to_f64()))
+    items.push(std.json.Value.from_f64(e.far.to_f64()))
+    list_value(move items)
+}
+
+priv fn diag_label_of(labels: std.json.Value, tag: u32) -> str {
+    if j_opt_str(labels, "${tag}") is .Some(n) { return n }
+    if tag == 0u32 { "unlabelled geometry" } else { "object_${tag}" }
+}
+
+priv fn diag_rgb_json(rgb: [u8; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    for c in 0u64..3u64 { items.push(std.json.Value.from_u64(rgb[c].to_u64())) }
+    list_value(move items)
+}
+
+/// The nearest display preview and its independent sight mask describe the
+/// same pixels. Use Welford's update to avoid losing low-contrast detail.
+priv fn diag_surface_tone(subject: DiagSelection, rgba: [u8], sight: [u8]) -> std.json.Value {
+    let n = 0u64
+    let sums = [0u64; 3]
+    let mean = 0.0
+    let m2 = 0.0
+    let clipped = 0u64
+    let black = 0u64
+    for i in 0u64..std.num.min(rgba.len() / 4u64, sight.len() / 16u64) {
+        let cs = diag_counts_at(sight, i * 16u64)
+        if cs[1] == 0u32 || (subject.lo != 0u32 && !subject.matches(cs[0], cs[1])) { continue }
+        let at = i * 4u64
+        let (r, g, b) = (rgba[at], rgba[at + 1u64], rgba[at + 2u64])
+        for j in 0u64..3u64 { sums[j] += rgba[at + j].to_u64() }
+        if r >= 254u8 || g >= 254u8 || b >= 254u8 { clipped += 1u64 }
+        if r < 2u8 && g < 2u8 && b < 2u8 { black += 1u64 }
+        let luma = (0.2126 * r.to_f64() + 0.7152 * g.to_f64() + 0.0722 * b.to_f64()) / 255.0
+        n += 1u64
+        let dx = luma - mean
+        mean += dx / n.to_f64()
+        m2 += dx * (luma - mean)
+    }
+    let out = empty_object()
+    set_member(mut out, "pixels", std.json.Value.from_u64(n))
+    if n == 0u64 {
+        set_member(mut out, "reason", text_value("No visible selected surface"))
+        return move out
+    }
+    let rgb = Vec.with_capacity<std.json.Value>(3u64)
+    for v in sums { rgb.push(std.json.Value.from_f64(v.to_f64() / n.to_f64())) }
+    set_member(mut out, "space", text_value("nearest color preview, display sRGB 0–255"))
+    set_member(mut out, "selection", text_value(if subject.lo != 0u32 { "subject" } else { "covered" }))
+    set_member(mut out, "rgb", list_value(move rgb))
+    set_member(mut out, "luma", std.json.Value.from_f64(mean))
+    set_member(mut out, "rmsContrast", std.json.Value.from_f64(std.f64.sqrt(pe_math.f64_max(0.0, m2 / n.to_f64()))))
+    set_member(mut out, "clippedFraction", std.json.Value.from_f64(clipped.to_f64() / n.to_f64()))
+    set_member(mut out, "blackFraction", std.json.Value.from_f64(black.to_f64() / n.to_f64()))
+    move out
+}
+
+priv fn diag_measure_cost_obj(raw: [u8], sight: [u8]) -> (std.json.Value, u64) {
+    let n = std.num.min(raw.len() / 16u64, sight.len() / 16u64)
+    let sums: [u64; 4] = [0u64; 4]
+    let peak: [u64; 4] = [0u64; 4]
+    let hist: [u64; 10] = [0u64; 10]
+    let touched: u64 = 0u64
+    let mismatches: u64 = 0u64
+    for i in 0u64..n {
+        let cp = diag_counts_at(raw, i * 16u64)
+        let sp = diag_counts_at(sight, i * 16u64)
+        for c in 0u64..4u64 {
+            let v = cp[c].to_u64()
+            sums[c] += v
+            if v > peak[c] { peak[c] = v }
+        }
+        if cp[0u64] > 0u32 { touched += 1u64 }
+        if (cp[2u64] > 0u32) != (sp[1u64] != 0u32) { mismatches += 1u64 }
+        let b = if cp[0u64] > 9u32 { 9u64 } else { cp[0u64].to_u64() }
+        hist[b] += 1u64
+    }
+    let mk4 = |arr: [u64; 4]| -> std.json.Value {
+        let o = empty_object()
+        set_member(mut o, "raster", std.json.Value.from_u64(arr[0u64]))
+        set_member(mut o, "covered", std.json.Value.from_u64(arr[1u64]))
+        set_member(mut o, "front", std.json.Value.from_u64(arr[2u64]))
+        set_member(mut o, "mapped", std.json.Value.from_u64(arr[3u64]))
+        o
+    }
+    let hlist = Vec.with_capacity<std.json.Value>(10u64)
+    for k in 0u64..10u64 { hlist.push(std.json.Value.from_u64(hist[k])) }
+    let obj = empty_object()
+    set_member(mut obj, "source", text_value(diag_buffer_source("cost")))
+    set_member(mut obj, "total", mk4(sums))
+    set_member(mut obj, "maxPerPixel", mk4(peak))
+    set_member(mut obj, "rasterPixels", std.json.Value.from_u64(touched))
+    set_member(mut obj, "frontMismatchPixels", std.json.Value.from_u64(mismatches))
+    set_member(mut obj, "rasterHistogram0Through9Plus", list_value(move hlist))
+    if touched > 0u64 {
+        set_member(mut obj, "rasterPerTouchedPixel", std.json.Value.from_f64(sums[0u64].to_f64() / touched.to_f64()))
+    } else {
+        set_member(mut obj, "rasterPerTouchedPixel", std.json.Value.Null)
+    }
+    (move obj, mismatches)
+}
+
+priv struct DiagIngestMeta {
+    revision: str
+    build: str
+    profile: str
+    browser: str
+    adapter: str
+    platform: str
+    tick: u32
+    width: u32
+    height: u32
+    exposure: f64
+    digest: str
+    inputs: str
+    conditions: str
+    pose_digest: str
+    shared_fields: std.json.Value
+    navigation: std.json.Value
+    ground_y: std.json.Value
+    shadow_highlight: std.json.Value
+    frame_stamp: std.json.Value
+    subject: std.json.Value
+    camera: std.json.Value
+    matrix: std.json.Value
+    inverse: std.json.Value
+    xray: bool
+    runner: str
+}
+
+priv fn diag_make_ingest_meta(m: DiagIngestMeta, scope: str, label: str) -> std.json.Value {
+    let obj = m.shared_fields.clone()
+    set_member(mut obj, "operation", text_value("view.diagnose"))
+    set_member(mut obj, "label", text_value(label))
+    set_member(mut obj, "scope", text_value(scope))
+    set_member(mut obj, "frameStamp", m.frame_stamp.clone())
+    set_member(mut obj, "subject", m.subject.clone())
+    set_member(mut obj, "build", text_value(m.build))
+    set_member(mut obj, "revision", text_value(m.revision))
+    set_member(mut obj, "profile", text_value(m.profile))
+    set_member(mut obj, "browser", text_value(m.browser))
+    set_member(mut obj, "adapter", text_value(m.adapter))
+    set_member(mut obj, "platform", text_value(m.platform))
+    set_member(mut obj, "camera", m.camera.clone())
+    set_member(mut obj, "tick", std.json.Value.from_u64(m.tick.to_u64()))
+    set_member(mut obj, "width", std.json.Value.from_u64(m.width.to_u64()))
+    set_member(mut obj, "height", std.json.Value.from_u64(m.height.to_u64()))
+    set_member(mut obj, "debug", std.json.Value.from_u64(0u64))
+    set_member(mut obj, "matrix", m.matrix.clone())
+    set_member(mut obj, "inverse", m.inverse.clone())
+    set_member(mut obj, "exposure", std.json.Value.from_f64(m.exposure))
+    set_member(mut obj, "digest", text_value(m.digest))
+    set_member(mut obj, "inputs", text_value(m.inputs))
+    set_member(mut obj, "poseDigest", text_value(m.pose_digest))
+    set_member(mut obj, "conditions", text_value(m.conditions))
+    if label == "presented" {
+        set_member(mut obj, "measurement", text_value(if m.runner == "native" {
+            "Actual WebGPU presentation captured by the native renderer without UI"
+        } else {
+            "Actual WebGPU presentation captured from the browser canvas without UI"
+        }))
+    } else {
+        set_member(mut obj, "measurement", text_value(diag_buffer_source(label)))
+    }
+    if diag_in_list(label, DIAG_OVERLAY_NAMES) || label == "wireframe" {
+        set_member(mut obj, "xray", std.json.Value.Bool { value: m.xray })
+    }
+    if label == "navigation" { set_member(mut obj, "navigation", m.navigation.clone()) }
+    if label == "bounds" { set_member(mut obj, "groundY", m.ground_y.clone()) }
+    if label == "shadowCasters" && !m.shadow_highlight.is_null() { set_member(mut obj, "shadowHighlight", m.shadow_highlight.clone()) }
+    obj
+}
+
+priv fn diag_preview_settings(mut meta: std.json.Value, args: std.json.Value, key: str, near: f32, far: f32) {
+    if args.get_view("previewStops") is .Some(stops) && stops.get_view(key) is .Some(v) {
+        set_member(mut meta, "previewStops", v.to_owned())
+    }
+    if key == "depth" {
+        set_member(mut meta, "depthRange", list_value([std.json.Value.from_f64(near.to_f64()), std.json.Value.from_f64(far.to_f64())]))
+    }
+}
+
+priv fn diag_fingerprint(move values: Vec<std.json.Value>) -> str {
+    pe_codec.digest_str(route_canonical_json(list_value(move values)))
+}
+
+priv fn diag_retain_buffer_zlib(
+    mut svc: EngineService,
+    m: DiagIngestMeta,
+    scope: str,
+    key: str,
+    raw: [u8],
+    sight_id_opt: Option<str>,
+) -> Result<EvidenceDescriptor, EngineFault> {
+    let kind = DiagBufKind.of(key)?
+    let compressed = std.compress.deflate.deflate_zlib_level(raw, 1u8)
+    let bm = diag_make_ingest_meta(m, scope, key)
+    let cnames = kind.names(key)
+    let clist = Vec.with_capacity<std.json.Value>(4u64)
+    for ci in 0u64..4u64 { clist.push(text_value(cnames[ci])) }
+    set_member(mut bm, "channels", list_value(move clist))
+    set_member(mut bm, "pixelFormat", text_value(kind.format()))
+    set_member(mut bm, "stride", std.json.Value.from_u64(kind.stride()))
+    set_member(mut bm, "compression", text_value("zlib"))
+    set_member(mut bm, "uncompressedBytes", std.json.Value.from_u64(raw.len()))
+    if sight_id_opt is .Some(sid_str) {
+        set_member(mut bm, "sight", text_value(sid_str))
+    }
+    svc.retain_evidence(m.revision, DIAG_BUFFER_MIME, compressed.view_of(), std.json.encode<std.json.Value>(bm))
+}
+
+priv struct DiagIngestAcc {
+    readback_bytes: u64 = 0u64
+    captures: std.json.Value
+    buffers: std.json.Value
+    coverage: std.json.Value
+    materials: std.json.Value
+    measurements: std.json.Value
+    verdict: str
+    reason_opt: Option<str>
+    depth_near: f32
+    depth_far: f32
+}

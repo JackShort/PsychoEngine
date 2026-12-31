@@ -1,0 +1,231 @@
+/// Builds, exports and captures in a worker.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// 1. `build.create` — Full Cooked & Incremental Build via `engine.export_web_project`
+// ---------------------------------------------------------------------------
+
+priv fn build_revision(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let revision = engine.j_req_str(input, "revision")?
+    let project = engine.Project.from_json(engine.j_req_str(input, "project")?)?
+    let request = input_request_obj(input)
+    let project_root = resolve_worker_project_root(folder, input)
+    let home = resolve_worker_engine_home(input, request)
+    let opts = engine.ExportOptions.from_args(request)?
+    let debug_draw = engine.debug_draw_requested(request)?
+    let prev_dir = resolve_previous_build_dir(project_root, input, request)
+    let include_frontend = match request.get_view("includeFrontend") {
+        .Some(.Bool { value }) => value
+        _ => engine.has_linked_rules(project) || worker_has_web_frontend(home)
+    }
+
+    tell_progress_in(folder, "cook", 0u64, 3u64, "")?
+    let reusing = prev_dir is .Some(_)
+    if include_frontend && engine.builds_linked_player(.Web, .Some(home.clone()), project_root, project) {
+        tell_progress_in(folder, "player", 0u64, 3u64, "\"note\":\"builds the player of this game, which takes a few minutes\"")?
+    }
+    tell_progress_in(folder, "pack", 1u64, 3u64, "\"reusingPrevious\":${if reusing { "true" } else { "false" }}")?
+
+    let out = "${folder}/${engine.BUILD_OUT}"
+    let req = engine.WebExportRequest {
+        project_dir: project_root.clone()
+        output_dir: out.clone()
+        engine_home: .Some(home)
+        options: opts
+        previous_dir: move prev_dir
+        reuse_mode: .DevImmutable
+        debug_draw
+        zip_output: .None
+        include_frontend
+    }
+    let rep = engine.export_web_project(project, req, exchange_reader())?
+    tell_progress_in(folder, "write", 3u64, 3u64, "\"build\":\"${rep.build_id}\"")?
+
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"build\":"); jb.push_str(rep.build_id)
+    jb.push_raw(",\"revision\":"); jb.push_str(revision)
+    jb.push_raw(",\"manifestSha256\":"); jb.push_str(rep.manifest_sha256)
+    jb.push_raw(",\"files\":"); jb.push_u64(rep.file_count)
+    jb.push_raw(",\"initialGzipBytes\":"); jb.push_u64(rep.initial_gzip_bytes)
+    jb.push_raw(",\"deferredGzipBytes\":"); jb.push_u64(rep.deferred_gzip_bytes)
+    jb.push_raw(",\"initialTransferBytes\":"); jb.push_u64(rep.initial_transfer_bytes)
+    jb.push_raw(",\"cooked\":{\"models\":"); jb.push_u64(rep.cooked_models)
+    jb.push_raw(",\"materials\":"); jb.push_u64(rep.cooked_materials)
+    jb.push_raw(",\"audio\":"); jb.push_u64(rep.cooked_audio)
+    jb.push_raw(",\"scripts\":"); jb.push_u64(rep.cooked_scripts)
+    jb.push_raw(",\"interface\":"); jb.push_bool(rep.has_interface)
+    jb.push_raw(",\"playerWasm\":"); jb.push_bool(rep.has_player_wasm)
+    jb.push_raw("},\"reuse\":"); jb.push_raw(rep.reuse_summary_json)
+    if rep.cache_continuity_json is .Some(cc) {
+        jb.push_raw(",\"browserCache\":"); jb.push_raw(cc)
+    }
+    if !rep.warnings.is_empty() {
+        jb.push_raw(",\"warnings\":"); jb.push_raw(rep.warnings_json())
+    }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+// ---------------------------------------------------------------------------
+// 2. `export.web`, `export.native`, `export.zip`
+// ---------------------------------------------------------------------------
+
+priv fn work_export_web(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let revision = engine.j_req_str(input, "revision")?
+    let project = engine.Project.from_json(engine.j_req_str(input, "project")?)?
+    let request = input_request_obj(input)
+    let project_root = resolve_worker_project_root(folder, input)
+    let home = resolve_worker_engine_home(input, request)
+    tell_progress_in(folder, "export.web", 0u64, 2u64, "")?
+
+    // Enforce native-target guard matching `origin/main:crates/engine/src/jobs.rs:523`
+    let reading = pe_project.game_project(project.files)
+    if reading.project.budgets().target == .Native {
+        return .Err(engine.EngineFault.new("invalid_request", "project targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\""))
+    }
+
+    // If caller named a sealed build in `.engine/builds/<build>`, copy & transform that sealed build
+    if engine.j_opt_str(request, "build") is .Some(build_id) && !build_id.is_empty() {
+        if !engine.is_valid_build_id(build_id) {
+            return .Err(engine.EngineFault.new("invalid_request", "invalid build id '${build_id}'"))
+        }
+        let src_dir = engine.build_place(project_root, build_id)
+        let _ = engine.verify_web_export_dir(src_dir, .None, true, .None)?
+        let rel_out = engine.sanitize_rel_path(engine.j_opt_str(request, "path") ?? "dist/web")?
+        if !rel_out.starts_with("dist/") && rel_out != "dist" {
+            return .Err(engine.EngineFault.new("invalid_request", "export.web output path '${rel_out}' must stay inside dist/"))
+        }
+        let dest = engine.resolve_project_path(project_root, rel_out)?
+        let opts = engine.ExportOptions.from_args(request)?
+        let debug_draw = engine.debug_draw_requested(request)?
+        let (proof, comp_only) = engine.copy_web_export_dir(src_dir, dest, opts)?
+        let final_proof = if debug_draw {
+            engine.mark_debug_draw_dir(dest, opts.max_file_bytes)?
+        } else {
+            move proof
+        }
+        tell_progress_in(folder, "export.web", 2u64, 2u64, "\"build\":\"${build_id}\"")?
+        let jb = engine.JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"path\":"); jb.push_str(dest)
+        jb.push_raw(",\"build\":"); jb.push_str(build_id)
+        jb.push_raw(",\"revision\":"); jb.push_str(revision)
+        jb.push_raw(",\"manifestSha256\":"); jb.push_str(final_proof.manifest_sha256)
+        jb.push_raw(",\"verified\":"); jb.push_u64(final_proof.verified)
+        if debug_draw { jb.push_raw(",\"debugDraw\":true") }
+        if opts.active() { jb.push_raw(",\"compressedOnlyFiles\":"); jb.push_u64(comp_only) }
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+
+    let include_frontend = match request.get_view("includeFrontend") {
+        .Some(.Bool { value }) => value
+        _ => engine.has_linked_rules(project) || worker_has_web_frontend(home)
+    }
+    let patched = rewrite_request_json(
+        request,
+        [],
+        [("engineHome", home)],
+        [("includeFrontend", include_frontend)],
+    )
+    let req_v = engine.parse_json_obj(patched)?
+    let out = engine.handle_export_web_op(project_root, project, req_v, exchange_reader())?
+    tell_progress_in(folder, "export.web", 2u64, 2u64, "")?
+    .Ok(out)
+}
+
+priv fn work_export_native(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let project = engine.Project.from_json(engine.j_req_str(input, "project")?)?
+    let request = input_request_obj(input)
+    let project_root = resolve_worker_project_root(folder, input)
+    let home = resolve_worker_engine_home(input, request)
+    tell_progress_in(folder, "export.native", 0u64, 2u64, "")?
+    let patched = rewrite_request_json(request, [], [("engineHome", home)], [])
+    let req_v = engine.parse_json_obj(patched)?
+    let out = engine.handle_export_native_op(project_root, project, req_v, exchange_reader())?
+    tell_progress_in(folder, "export.native", 2u64, 2u64, "")?
+    .Ok(out)
+}
+
+priv fn work_export_zip(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let request = input_request_obj(input)
+    let project_root = resolve_worker_project_root(folder, input)
+    tell_progress_in(folder, "export.zip", 0u64, 2u64, "")?
+    let out = engine.handle_export_zip_op(project_root, request)?
+    tell_progress_in(folder, "export.zip", 2u64, 2u64, "")?
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `render.capture` (Still, Multi-Pass, Clip & Path Tracer)
+// ---------------------------------------------------------------------------
+
+priv fn work_render_capture(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if is_detached_job_cancelled(folder) {
+        return .Err(engine.EngineFault.new("cancelled", "render.capture cancelled"))
+    }
+    let project_root = resolve_worker_project_root(folder, input)
+    let request = input_request_obj(input)
+    let home = resolve_worker_engine_home(input, request)
+    let (svc, _, sid, head_rev, _) = worker_service_for(project_root, input)?
+    let traced = match request.get_view("pathTrace") {
+        .Some(.Bool { value }) => value
+        .Some(.Object { .. }) => true
+        _ => false
+    }
+    tell_progress_in(folder, "prepare", 0u64, 2u64, "\"pathTrace\":${if traced { "true" } else { "false" }}")?
+    let cancel_file = "${folder}/cancel"
+    let req_json = if traced {
+        let ob = std.json.object()
+        if request is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "background" || k == "session" || k == "revision" || k == "requestKey" || k == "pathTrace" { continue }
+                ob.push(k, values[i].clone())
+            }
+        }
+        ob.push("session", .Str { value: sid.clone() })
+        ob.push("revision", .Str { value: head_rev.clone() })
+        ob.push("requestKey", .Str { value: "job-${engine.j_opt_str(input, "job") ?? "cap"}" })
+        let pt_ob = std.json.object()
+        if request.get_view("pathTrace") is .Some(.Object { keys: pt_keys, values: pt_vals }) {
+            for i in 0u64..pt_keys.len() {
+                let pk = pt_keys[i]
+                if pk == "cancelFile" { continue }
+                pt_ob.push(pk.clone(), pt_vals[i].clone())
+            }
+        }
+        pt_ob.push("cancelFile", .Str { value: cancel_file.clone() })
+        ob.push("pathTrace", pt_ob.finish())
+        ob.finish().encode()
+    } else {
+        rewrite_request_json(
+            request,
+            ["background"],
+            [("session", sid), ("revision", head_rev), ("requestKey", "job-${engine.j_opt_str(input, "job") ?? "cap"}")],
+            [],
+        )
+    }
+    if is_detached_job_cancelled(folder) {
+        return .Err(engine.EngineFault.new("cancelled", "render.capture cancelled"))
+    }
+    tell_progress_in(folder, if traced { "trace" } else { "capture" }, 1u64, 2u64, "\"pathTrace\":${if traced { "true" } else { "false" }}")?
+    let out = match engine.execute_render_capture(mut svc, home, req_json) {
+        .Ok(r) => move r
+        .Err(f) => {
+            if is_detached_job_cancelled(folder) || f.message.contains("cancelled") {
+                return .Err(engine.EngineFault.new("cancelled", "render.capture cancelled"))
+            }
+            return .Err(f)
+        }
+    }
+    if is_detached_job_cancelled(folder) {
+        return .Err(engine.EngineFault.new("cancelled", "render.capture cancelled"))
+    }
+    tell_progress_in(folder, "done", 2u64, 2u64, "")?
+    .Ok(out)
+}

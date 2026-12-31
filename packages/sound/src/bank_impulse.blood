@@ -1,0 +1,652 @@
+/// Impulse responses: their settings, the Fourier transform and the parts they are cut into.
+namespace sound
+
+pub const CONV_MAX_IR_FRAMES: u64 = 48000u64 * 4u64
+pub const CONV_MIN_IR_SECONDS: f32 = 0.05f32
+pub const CONV_MAX_IR_SECONDS: f32 = 4.0f32
+pub const CONV_DIRECT_LEN: u64 = 64u64
+pub const CONV_SHORT_BLOCK: u64 = 64u64
+pub const CONV_SHORT_FFT: u64 = 128u64
+pub const CONV_SHORT_BINS: u64 = 65u64
+pub const CONV_SHORT_STRIDE: u64 = 72u64
+pub const CONV_SHORT_PARTS: u64 = 7u64
+pub const CONV_LONG_BLOCK: u64 = 512u64
+pub const CONV_LONG_FFT: u64 = 1024u64
+pub const CONV_LONG_BINS: u64 = 513u64
+pub const CONV_LONG_STRIDE: u64 = 520u64
+pub const CONV_LONG_OFFSET: u64 = 512u64
+pub const CONV_MAX_RAW_PEAK: f32 = 16.0f32
+pub const CONV_MAX_RMS_NORM_PEAK: f32 = 4.0f32
+pub const CONV_DELAY_CHARGE: u32 = 8192u32
+
+@derive(Copy, Eq, Show)
+pub enum IrNormalize {
+    Rms
+    Peak
+    None
+}
+
+pub fn IrNormalize.named(s: str) -> Result<IrNormalize, str> {
+    if s == "rms" { return .Ok(.Rms) }
+    if s == "peak" { return .Ok(.Peak) }
+    if s == "none" { return .Ok(.None) }
+    .Err("unknown IR normalize mode ${s}")
+}
+
+pub struct IrSpec {
+    pub preset: str
+    pub file: str
+    pub decay: Option<f32>
+    pub damping: Option<f32>
+    pub predelay: Option<f32>
+    pub density: Option<f32>
+    pub width: Option<f32>
+    pub seed: Option<u32>
+    pub max_seconds: Option<f32>
+    pub normalize: IrNormalize
+    pub gain: f32
+    pub has_proc: bool
+}
+
+pub fn IrSpec.clone_spec(s: IrSpec) -> IrSpec {
+    IrSpec {
+        preset: s.preset.clone(), file: s.file.clone(), decay: s.decay, damping: s.damping
+        predelay: s.predelay, density: s.density, width: s.width, seed: s.seed
+        max_seconds: s.max_seconds, normalize: s.normalize, gain: s.gain, has_proc: s.has_proc
+    }
+}
+
+@derive(Copy)
+priv struct PresetIrParams {
+    decay: f32
+    damping: f32
+    predelay: f32
+    density: f32
+    width: f32
+    seed: u32
+}
+
+priv fn ir_preset_params(name: str) -> Option<PresetIrParams> {
+    if name == "room" { return .Some(PresetIrParams { decay: 0.55f32, damping: 0.55f32, predelay: 0.006f32, density: 0.75f32, width: 0.70f32, seed: 0x0101_0001u32 }) }
+    if name == "chamber" { return .Some(PresetIrParams { decay: 0.95f32, damping: 0.45f32, predelay: 0.012f32, density: 0.85f32, width: 0.85f32, seed: 0x0202_0002u32 }) }
+    if name == "hall" { return .Some(PresetIrParams { decay: 1.85f32, damping: 0.40f32, predelay: 0.022f32, density: 0.90f32, width: 0.95f32, seed: 0x0303_0003u32 }) }
+    if name == "cathedral" { return .Some(PresetIrParams { decay: 3.40f32, damping: 0.30f32, predelay: 0.035f32, density: 0.95f32, width: 1.00f32, seed: 0x0404_0004u32 }) }
+    if name == "plate" { return .Some(PresetIrParams { decay: 1.40f32, damping: 0.25f32, predelay: 0.002f32, density: 1.00f32, width: 0.90f32, seed: 0x0505_0005u32 }) }
+    if name == "vault" { return .Some(PresetIrParams { decay: 2.20f32, damping: 0.65f32, predelay: 0.018f32, density: 0.80f32, width: 0.80f32, seed: 0x0606_0006u32 }) }
+    if name == "cavern" { return .Some(PresetIrParams { decay: 3.00f32, damping: 0.50f32, predelay: 0.040f32, density: 0.70f32, width: 1.00f32, seed: 0x0707_0007u32 }) }
+    .None
+}
+
+pub fn IrSpec.parse(v: std.json.Value) -> Result<Option<IrSpec>, str> {
+    if v is .Null { return .Ok(.None) }
+    if v is .Str { value } {
+        if ir_preset_params(value) is .None {
+            return .Err("unknown convolution IR preset ${value} (use room, chamber, hall, cathedral, plate, vault or cavern)")
+        }
+        return .Ok(.Some(IrSpec {
+            preset: value.clone(), file: "", decay: .None, damping: .None, predelay: .None
+            density: .None, width: .None, seed: .None, max_seconds: .None, normalize: .Rms, gain: 1.0f32, has_proc: true
+        }))
+    }
+    if !(v is .Object { .. }) { return .Err("convolution IR must be a preset name or config object") }
+    let preset = sound_text(v, "preset") ?? ""
+    let file = sound_text(v, "file") ?? ""
+    let decay: Option<f32> = match sound_number(v, "decay") { .Some(x) => .Some(x.to_f32()), .None => .None }
+    let damping: Option<f32> = match sound_number(v, "damping") { .Some(x) => .Some(x.to_f32()), .None => .None }
+    let predelay: Option<f32> = match sound_number(v, "predelay") { .Some(x) => .Some(x.to_f32()), .None => .None }
+    let density: Option<f32> = match sound_number(v, "density") { .Some(x) => .Some(x.to_f32()), .None => .None }
+    let width: Option<f32> = match sound_number(v, "width") { .Some(x) => .Some(x.to_f32()), .None => .None }
+    let seed: Option<u32> = match sound_number(v, "seed") { .Some(x) => .Some(x.to_u32()), .None => .None }
+    let max_seconds: Option<f32> = match sound_number(v, "maxSeconds") { .Some(x) => .Some(x.to_f32()), .None => .None }
+    let normalize = match sound_text(v, "normalize") { .Some(s) => IrNormalize.named(s)?, .None => IrNormalize.Rms }
+    let gain = (sound_number(v, "gain") ?? 1.0f64).to_f32()
+    let has_proc = !preset.is_empty() || !(decay is .None) || !(damping is .None) || !(predelay is .None)
+        || !(density is .None) || !(width is .None) || !(seed is .None)
+    if !file.is_empty() {
+        if !is_sound_name(file) { return .Err("invalid convolution IR file ID ${file}") }
+        if has_proc { return .Err("convolution IR cannot combine file with preset or procedural fields") }
+    }
+    if !preset.is_empty() && ir_preset_params(preset) is .None {
+        return .Err("unknown convolution IR preset ${preset} (use room, chamber, hall, cathedral, plate, vault or cavern)")
+    }
+    let bad_f = |opt: Option<f32>, lo: f32, hi: f32| -> bool {
+        match opt { .Some(x) => !std.f32.is_finite(x) || x < lo || x > hi, .None => false }
+    }
+    if bad_f(decay, CONV_MIN_IR_SECONDS, CONV_MAX_IR_SECONDS)
+        || bad_f(damping, 0.0f32, 1.0f32)
+        || bad_f(predelay, 0.0f32, 0.25f32)
+        || bad_f(density, 0.1f32, 1.0f32)
+        || bad_f(width, 0.0f32, 1.0f32)
+        || bad_f(max_seconds, CONV_MIN_IR_SECONDS, CONV_MAX_IR_SECONDS)
+        || !std.f32.is_finite(gain) || gain < 0.0f32 || gain > 4.0f32
+    {
+        return .Err("invalid convolution IR parameters")
+    }
+    .Ok(.Some(IrSpec { preset, file, decay, damping, predelay, density, width, seed, max_seconds, normalize, gain, has_proc }))
+}
+
+// ---------------------------------------------------------------------------
+// Radix-2 FFT matching `origin/main:convolve.rs::FftPlan`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct ConvComplex {
+    pub re: f32
+    pub im: f32
+}
+
+@inline priv fn cc_zero() -> ConvComplex { ConvComplex { re: 0.0f32, im: 0.0f32 } }
+@inline priv fn cc_conj(c: ConvComplex) -> ConvComplex { ConvComplex { re: c.re, im: -c.im } }
+@inline priv fn cc_add(a: ConvComplex, b: ConvComplex) -> ConvComplex { ConvComplex { re: a.re + b.re, im: a.im + b.im } }
+@inline priv fn cc_sub(a: ConvComplex, b: ConvComplex) -> ConvComplex { ConvComplex { re: a.re - b.re, im: a.im - b.im } }
+@inline priv fn cc_mul(a: ConvComplex, b: ConvComplex) -> ConvComplex {
+    ConvComplex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+
+pub struct ConvFftPlan {
+    n: u64
+    bitrev: Vec<u32>
+    tw_re: Vec<f32>
+    tw_im: Vec<f32>
+    inv_n: f32
+}
+
+@overflow(wrap)
+pub fn ConvFftPlan.new(n: u64) -> ConvFftPlan {
+    let bitrev = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let left = i
+        let rev = 0u64
+        let sz = n
+        while sz > 1u64 {
+            rev = (rev << 1u64) | (left & 1u64)
+            left >>= 1u64
+            sz >>= 1u64
+        }
+        bitrev.push(rev.to_u32())
+    }
+    let tw_re = Vec.filled<f32>(n, 0.0f32)
+    let tw_im = Vec.filled<f32>(n, 0.0f32)
+    let half = 1u64
+    while half < n {
+        let step = -pe_math.PI_F32 / half.to_f32()
+        for j in 0u64..half {
+            let rot = bank_from_angle(step * j.to_f32())
+            tw_re[half + j] = rot[0u64]
+            tw_im[half + j] = rot[1u64]
+        }
+        half <<= 1u64
+    }
+    ConvFftPlan { n, bitrev: move bitrev, tw_re: move tw_re, tw_im: move tw_im, inv_n: 1.0f32 / n.to_f32() }
+}
+
+@overflow(wrap)
+pub fn ConvFftPlan.forward_soa(p: ConvFftPlan, mut re: [f32], mut im: [f32]) {
+    let n = p.n
+    let br = p.bitrev.view_of()
+    let tw_re = p.tw_re.view_of()
+    let tw_im = p.tw_im.view_of()
+    for i in 0u64..n {
+        let j = br[i].to_u64()
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+    if n >= 2u64 {
+        let w1r = tw_re[1u64]
+        let w1i = tw_im[1u64]
+        let base = 0u64
+        while base < n {
+            let b = base + 1u64
+            let ur = re[base]; let ui = im[base]
+            let xr = re[b]; let xi = im[b]
+            let vr = xr * w1r - xi * w1i
+            let vi = xr * w1i + xi * w1r
+            re[base] = ur + vr; im[base] = ui + vi
+            re[b] = ur - vr; im[b] = ui - vi
+            base += 2u64
+        }
+    }
+    if n >= 4u64 {
+        let w0r = tw_re[2u64]; let w0i = tw_im[2u64]
+        let w1r = tw_re[3u64]; let w1i = tw_im[3u64]
+        let base = 0u64
+        while base < n {
+            let a0 = base; let b0 = base + 2u64
+            let ur0 = re[a0]; let ui0 = im[a0]
+            let xr0 = re[b0]; let xi0 = im[b0]
+            let vr0 = xr0 * w0r - xi0 * w0i
+            let vi0 = xr0 * w0i + xi0 * w0r
+            re[a0] = ur0 + vr0; im[a0] = ui0 + vi0
+            re[b0] = ur0 - vr0; im[b0] = ui0 - vi0
+
+            let a1 = base + 1u64; let b1 = base + 3u64
+            let ur1 = re[a1]; let ui1 = im[a1]
+            let xr1 = re[b1]; let xi1 = im[b1]
+            let vr1 = xr1 * w1r - xi1 * w1i
+            let vi1 = xr1 * w1i + xi1 * w1r
+            re[a1] = ur1 + vr1; im[a1] = ui1 + vi1
+            re[b1] = ur1 - vr1; im[b1] = ui1 - vi1
+            base += 4u64
+        }
+    }
+    let half = 4u64
+    while half < n {
+        let step = half << 1u64
+        let base = 0u64
+        while base < n {
+            let j = 0u64
+            while j < half {
+                let a = base + j
+                let b = a + half
+                let tw = half + j
+                let ur = std.simd.f32x4.load_slice(re, a)
+                let ui = std.simd.f32x4.load_slice(im, a)
+                let xr = std.simd.f32x4.load_slice(re, b)
+                let xi = std.simd.f32x4.load_slice(im, b)
+                let wr = std.simd.f32x4.load_slice(tw_re, tw)
+                let wi = std.simd.f32x4.load_slice(tw_im, tw)
+                let vr = std.simd.f32x4.sub(std.simd.f32x4.mul(xr, wr), std.simd.f32x4.mul(xi, wi))
+                let vi = std.simd.f32x4.add(std.simd.f32x4.mul(xr, wi), std.simd.f32x4.mul(xi, wr))
+                std.simd.f32x4.store_slice(std.simd.f32x4.add(ur, vr), mut re, a)
+                std.simd.f32x4.store_slice(std.simd.f32x4.add(ui, vi), mut im, a)
+                std.simd.f32x4.store_slice(std.simd.f32x4.sub(ur, vr), mut re, b)
+                std.simd.f32x4.store_slice(std.simd.f32x4.sub(ui, vi), mut im, b)
+                j += 4u64
+            }
+            base += step
+        }
+        half = step
+    }
+}
+
+@overflow(wrap)
+pub fn ConvFftPlan.inverse_real_soa(p: ConvFftPlan, mut re: [f32], mut im: [f32]) {
+    let n = p.n
+    let half = n >> 1u64
+    im[0u64] = -0.0f32
+    im[half] = -0.0f32
+    for k in 1u64..half {
+        let rk = re[k]
+        let ik = im[k]
+        re[n - k] = rk
+        im[n - k] = ik
+        im[k] = -ik
+    }
+    p.forward_soa(mut re, mut im)
+    let sv = std.simd.f32x4.splat(p.inv_n)
+    let i = 0u64
+    while i < n {
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load_slice(re, i), sv), mut re, i)
+        i += 4u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Partitioned Impulse Response (`PartitionedIr`)
+// ---------------------------------------------------------------------------
+
+pub struct IrSourceMeta {
+    pub frames: u32
+    pub channels: u16
+    pub hz: u32
+    pub encoded: u64
+    pub pcm_bytes: u64
+    pub is_stream: bool
+    pub codec: str
+}
+
+pub fn IrSourceMeta.clone_meta(m: IrSourceMeta) -> IrSourceMeta {
+    IrSourceMeta {
+        frames: m.frames, channels: m.channels, hz: m.hz, encoded: m.encoded
+        pcm_bytes: m.pcm_bytes, is_stream: m.is_stream, codec: m.codec.clone()
+    }
+}
+
+pub struct PartitionedIr {
+    pub len_frames: u32
+    pub direct_len: u64
+    pub direct_l: [f32; 64]
+    pub direct_r: [f32; 64]
+    pub short_parts: u64
+    pub short_l_re: Vec<f32> // short_parts * CONV_SHORT_STRIDE
+    pub short_l_im: Vec<f32>
+    pub short_r_re: Vec<f32>
+    pub short_r_im: Vec<f32>
+    pub long_parts: u64
+    pub long_l_re: Vec<f32> // long_parts * CONV_LONG_STRIDE
+    pub long_l_im: Vec<f32>
+    pub long_r_re: Vec<f32>
+    pub long_r_im: Vec<f32>
+    pub source: Option<IrSourceMeta>
+}
+
+priv fn clone_f32_vec(v: Vec<f32>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(v.len())
+    let s = v.view_of()
+    for i in 0u64..s.len() { out.push(s[i]) }
+    out
+}
+
+pub fn PartitionedIr.clone_ir(ir: PartitionedIr) -> PartitionedIr {
+    let source: Option<IrSourceMeta> = match ir.source { .Some(m) => .Some(m.clone_meta()), .None => .None }
+    PartitionedIr {
+        len_frames: ir.len_frames, direct_len: ir.direct_len, direct_l: ir.direct_l, direct_r: ir.direct_r
+        short_parts: ir.short_parts
+        short_l_re: clone_f32_vec(ir.short_l_re), short_l_im: clone_f32_vec(ir.short_l_im)
+        short_r_re: clone_f32_vec(ir.short_r_re), short_r_im: clone_f32_vec(ir.short_r_im)
+        long_parts: ir.long_parts
+        long_l_re: clone_f32_vec(ir.long_l_re), long_l_im: clone_f32_vec(ir.long_l_im)
+        long_r_re: clone_f32_vec(ir.long_r_re), long_r_im: clone_f32_vec(ir.long_r_im)
+        source: move source
+    }
+}
+
+pub fn PartitionedIr.from_stereo(
+    mut ir: Vec<[f32; 2]>,
+    norm: IrNormalize,
+    gain: f32,
+    fft_short: ConvFftPlan,
+    fft_long: ConvFftPlan,
+) -> Result<PartitionedIr, str> {
+    if ir.is_empty() || ir.len() > CONV_MAX_IR_FRAMES {
+        return .Err("convolution impulse response length must be 1..=192000 frames")
+    }
+    let peak = 0.0f32
+    let energy = 0.0f64
+    for i in 0u64..ir.len() {
+        let sx = ir[i][0u64]
+        let sy = ir[i][1u64]
+        if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) {
+            return .Err("non-finite sample in convolution impulse response")
+        }
+        peak = std.f32.max(std.f32.max(peak, std.f32.abs(sx)), std.f32.abs(sy))
+        energy += 0.5f64 * (sx.to_f64() * sx.to_f64() + sy.to_f64() * sy.to_f64())
+    }
+    if peak <= 1e-12f32 { return .Err("convolution impulse response is silent") }
+    let scale = match norm {
+        .Rms => {
+            let rms_scale = (1.0f64 / std.f64.max(std.f64.sqrt(energy), 1e-12f64)).to_f32()
+            let capped = if peak * rms_scale > CONV_MAX_RMS_NORM_PEAK { CONV_MAX_RMS_NORM_PEAK / peak } else { rms_scale }
+            capped * gain
+        }
+        .Peak => (1.0f32 / peak) * gain
+        .None => {
+            if peak > CONV_MAX_RAW_PEAK { return .Err("unnormalized convolution impulse response peak exceeds 16.0") }
+            gain
+        }
+    }
+    if scale != 1.0f32 {
+        for i in 0u64..ir.len() {
+            ir[i] = [ir[i][0u64] * scale, ir[i][1u64] * scale]
+        }
+    }
+
+    let len = ir.len()
+    let direct_len = if len < CONV_DIRECT_LEN { len } else { CONV_DIRECT_LEN }
+    let direct_l: [f32; 64] = [0.0f32; 64]
+    let direct_r: [f32; 64] = [0.0f32; 64]
+    for i in 0u64..direct_len {
+        direct_l[i] = ir[i][0u64]
+        direct_r[i] = ir[i][1u64]
+    }
+
+    let short_end = if len < CONV_LONG_OFFSET { len } else { CONV_LONG_OFFSET }
+    let short_span = if short_end > CONV_DIRECT_LEN { short_end - CONV_DIRECT_LEN } else { 0u64 }
+    let short_parts = (short_span + CONV_SHORT_BLOCK - 1u64) / CONV_SHORT_BLOCK
+    let short_l_re = Vec.filled<f32>(short_parts * CONV_SHORT_STRIDE, 0.0f32)
+    let short_l_im = Vec.filled<f32>(short_parts * CONV_SHORT_STRIDE, 0.0f32)
+    let short_r_re = Vec.filled<f32>(short_parts * CONV_SHORT_STRIDE, 0.0f32)
+    let short_r_im = Vec.filled<f32>(short_parts * CONV_SHORT_STRIDE, 0.0f32)
+    if short_parts > 0u64 {
+        let lr = Vec.filled<f32>(CONV_SHORT_FFT, 0.0f32)
+        let li = Vec.filled<f32>(CONV_SHORT_FFT, 0.0f32)
+        let rr = Vec.filled<f32>(CONV_SHORT_FFT, 0.0f32)
+        let ri = Vec.filled<f32>(CONV_SHORT_FFT, 0.0f32)
+        for p in 0u64..short_parts {
+            for i in 0u64..CONV_SHORT_FFT { lr[i] = 0.0f32; li[i] = 0.0f32; rr[i] = 0.0f32; ri[i] = 0.0f32 }
+            let base = CONV_DIRECT_LEN + p * CONV_SHORT_BLOCK
+            let rem = short_end - base
+            let cnt = if rem < CONV_SHORT_BLOCK { rem } else { CONV_SHORT_BLOCK }
+            for i in 0u64..cnt {
+                lr[i] = ir[base + i][0u64]
+                rr[i] = ir[base + i][1u64]
+            }
+            fft_short.forward_soa(mut lr.items.slice_mut(0u64, CONV_SHORT_FFT), mut li.items.slice_mut(0u64, CONV_SHORT_FFT))
+            fft_short.forward_soa(mut rr.items.slice_mut(0u64, CONV_SHORT_FFT), mut ri.items.slice_mut(0u64, CONV_SHORT_FFT))
+            let dst = p * CONV_SHORT_STRIDE
+            for b in 0u64..CONV_SHORT_BINS {
+                short_l_re[dst + b] = lr[b]
+                short_l_im[dst + b] = li[b]
+                short_r_re[dst + b] = rr[b]
+                short_r_im[dst + b] = ri[b]
+            }
+        }
+    }
+
+    let long_span = if len > CONV_LONG_OFFSET { len - CONV_LONG_OFFSET } else { 0u64 }
+    let long_parts = (long_span + CONV_LONG_BLOCK - 1u64) / CONV_LONG_BLOCK
+    let long_l_re = Vec.filled<f32>(long_parts * CONV_LONG_STRIDE, 0.0f32)
+    let long_l_im = Vec.filled<f32>(long_parts * CONV_LONG_STRIDE, 0.0f32)
+    let long_r_re = Vec.filled<f32>(long_parts * CONV_LONG_STRIDE, 0.0f32)
+    let long_r_im = Vec.filled<f32>(long_parts * CONV_LONG_STRIDE, 0.0f32)
+    if long_parts > 0u64 {
+        let lr = Vec.filled<f32>(CONV_LONG_FFT, 0.0f32)
+        let li = Vec.filled<f32>(CONV_LONG_FFT, 0.0f32)
+        let rr = Vec.filled<f32>(CONV_LONG_FFT, 0.0f32)
+        let ri = Vec.filled<f32>(CONV_LONG_FFT, 0.0f32)
+        for p in 0u64..long_parts {
+            for i in 0u64..CONV_LONG_FFT { lr[i] = 0.0f32; li[i] = 0.0f32; rr[i] = 0.0f32; ri[i] = 0.0f32 }
+            let base = CONV_LONG_OFFSET + p * CONV_LONG_BLOCK
+            let rem = len - base
+            let cnt = if rem < CONV_LONG_BLOCK { rem } else { CONV_LONG_BLOCK }
+            for i in 0u64..cnt {
+                lr[i] = ir[base + i][0u64]
+                rr[i] = ir[base + i][1u64]
+            }
+            fft_long.forward_soa(mut lr.items.slice_mut(0u64, CONV_LONG_FFT), mut li.items.slice_mut(0u64, CONV_LONG_FFT))
+            fft_long.forward_soa(mut rr.items.slice_mut(0u64, CONV_LONG_FFT), mut ri.items.slice_mut(0u64, CONV_LONG_FFT))
+            let dst = p * CONV_LONG_STRIDE
+            for b in 0u64..CONV_LONG_BINS {
+                long_l_re[dst + b] = lr[b]
+                long_l_im[dst + b] = li[b]
+                long_r_re[dst + b] = rr[b]
+                long_r_im[dst + b] = ri[b]
+            }
+        }
+    }
+
+    .Ok(PartitionedIr {
+        len_frames: len.to_u32(), direct_len, direct_l, direct_r
+        short_parts, short_l_re: move short_l_re, short_l_im: move short_l_im
+        short_r_re: move short_r_re, short_r_im: move short_r_im
+        long_parts, long_l_re: move long_l_re, long_l_im: move long_l_im
+        long_r_re: move long_r_re, long_r_im: move long_r_im, source: .None
+    })
+}
+
+@inline
+@overflow(wrap)
+priv fn ir_next_noise(state: u32) -> (u32, f32) {
+    let n = dsp_scramble(state)
+    (n, (n >> 8u32).to_f32() * (1.0f32 / 8_388_608.0f32) - 1.0f32)
+}
+
+@overflow(wrap)
+priv fn ir_seed_r(seed: u32) -> u32 {
+    let m = audio_mix_u32((seed * 0x9e37_79b9u32) ^ 0x5a5a_7331u32)
+    if m < 1u32 { 1u32 } else { m }
+}
+
+priv fn ir_seed_l(seed: u32) -> u32 {
+    let m = audio_mix_u32(seed ^ 0xa5a5_1337u32)
+    if m < 1u32 { 1u32 } else { m }
+}
+
+pub fn synthesize_partitioned_ir(
+    decay: f32,
+    damping: f32,
+    predelay: f32,
+    density: f32,
+    width: f32,
+    seed: u32,
+    max_seconds: f32,
+    norm: IrNormalize,
+    gain: f32,
+    fft_short: ConvFftPlan,
+    fft_long: ConvFftPlan,
+) -> Result<PartitionedIr, str> {
+    let pre_raw = std.f32.round(predelay * BANK_HZ).to_u64()
+    let pre_cap = BANK_RATE.to_u64() / 4u64
+    let pre = if pre_raw < pre_cap { pre_raw } else { pre_cap }
+    let tot_raw = std.f32.round(std.f32.min(predelay + decay, max_seconds) * BANK_HZ).to_u64()
+    let total = if tot_raw < 64u64 { 64u64 } else if tot_raw > CONV_MAX_IR_FRAMES { CONV_MAX_IR_FRAMES } else { tot_raw }
+    let ir = Vec.filled<[f32; 2]>(total, [0.0f32, 0.0f32])
+    let rng_l = ir_seed_l(seed)
+    let rng_r = ir_seed_r(seed)
+
+    let early_count = std.f32.round(8.0f32 + 16.0f32 * density).to_u64()
+    let early_raw = (0.080f32 * BANK_HZ).to_u64()
+    let rem_pre = if total > pre { total - pre } else { 0u64 }
+    let early_span = if early_raw < rem_pre { early_raw } else { rem_pre }
+    if early_span > 1u64 {
+        for r in 0u64..early_count {
+            let frac = (r.to_f32() + 0.5f32) / early_count.to_f32()
+            let (nl1, v1) = ir_next_noise(rng_l)
+            rng_l = nl1
+            let jitter = 0.5f32 * (v1 + 1.0f32)
+            let off_l = ((frac * frac * 0.75f32 + 0.25f32 * frac) * early_span.to_f32() + jitter * 17.0f32).to_u64()
+            let tap_l = pre + (if off_l < early_span - 1u64 { off_l } else { early_span - 1u64 })
+            let (nr1, v2) = ir_next_noise(rng_r)
+            rng_r = nr1
+            let jitter_r = 0.5f32 * (v2 + 1.0f32)
+            let off_r = ((frac * frac * 0.75f32 + 0.25f32 * frac) * early_span.to_f32() + jitter_r * 19.0f32).to_u64()
+            let tap_r = pre + (if off_r < early_span - 1u64 { off_r } else { early_span - 1u64 })
+            let env = bank_exp_f32(-4.5f32 * frac) * (0.45f32 + 0.25f32 * (1.0f32 - frac))
+            let (nl2, s1) = ir_next_noise(rng_l)
+            rng_l = nl2
+            let sign_l = if s1 >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+            let (nr2, s2) = ir_next_noise(rng_r)
+            rng_r = nr2
+            let sign_r = if s2 >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+            if tap_l < total { ir[tap_l][0u64] += env * sign_l }
+            if tap_r < total { ir[tap_r][1u64] += env * sign_r }
+        }
+    }
+
+    let tau = std.f32.max(decay, 0.05f32) * BANK_HZ / 6.907_755_4f32
+    let att_raw = (0.015f32 * BANK_HZ).to_u64()
+    let attack = if att_raw < 1u64 { 1u64 } else { att_raw }
+    let lp_l = 0.0f32
+    let lp_r = 0.0f32
+    let base_damp = 0.06f32 + 0.86f32 * damping
+    let tail_len = if total > pre { total - pre } else { 0u64 }
+    let tail_denom = if tail_len < 1u64 { 1u64 } else { tail_len }
+    for k in 0u64..tail_len {
+        let i = pre + k
+        let t_norm = k.to_f32() / tail_denom.to_f32()
+        let fade_in = if k < attack { k.to_f32() / attack.to_f32() } else { 1.0f32 }
+        let env = fade_in * bank_exp_f32(-(k.to_f32()) / tau)
+        let (nl1, nl) = ir_next_noise(rng_l)
+        rng_l = nl1
+        let (nr1, nr) = ir_next_noise(rng_r)
+        rng_r = nr1
+        let gate_l = 1.0f32
+        if density < 0.99f32 {
+            let (nl2, gl) = ir_next_noise(rng_l)
+            rng_l = nl2
+            if std.f32.abs(gl) > density { gate_l = 0.35f32 }
+        }
+        let gate_r = 1.0f32
+        if density < 0.99f32 {
+            let (nr2, gr) = ir_next_noise(rng_r)
+            rng_r = nr2
+            if std.f32.abs(gr) > density { gate_r = 0.35f32 }
+        }
+        let d = std.f32.clamp(base_damp * (0.35f32 + 0.65f32 * t_norm), 0.02f32, 0.985f32)
+        lp_l += (nl * gate_l - lp_l) * (1.0f32 - d)
+        lp_r += (nr * gate_r - lp_r) * (1.0f32 - d)
+        let mid = 0.5f32 * (lp_l + lp_r)
+        let side = 0.5f32 * (lp_l - lp_r) * width
+        ir[i][0u64] += (mid + side) * env
+        ir[i][1u64] += (mid - side) * env
+    }
+
+    let fade_len = if total < 64u64 { total } else { 64u64 }
+    let start = total - fade_len
+    for k in 0u64..fade_len {
+        let w = 0.5f32 * (1.0f32 + bank_from_angle(pe_math.PI_F32 * (k.to_f32() + 0.5f32) / fade_len.to_f32())[0u64])
+        ir[start + k] = [ir[start + k][0u64] * w, ir[start + k][1u64] * w]
+    }
+    PartitionedIr.from_stereo(mut ir, norm, gain, fft_short, fft_long)
+}
+
+pub fn IrSpec.compile_procedural(s: IrSpec, fft_short: ConvFftPlan, fft_long: ConvFftPlan) -> Result<Option<PartitionedIr>, str> {
+    if !s.file.is_empty() { return .Ok(.None) }
+    let base = ir_preset_params(s.preset) ?? PresetIrParams {
+        decay: 1.20f32, damping: 0.45f32, predelay: 0.015f32, density: 0.85f32, width: 0.85f32, seed: 1u32
+    }
+    let decay = s.decay ?? base.decay
+    let damping = s.damping ?? base.damping
+    let predelay = s.predelay ?? base.predelay
+    let density = s.density ?? base.density
+    let width = s.width ?? base.width
+    let seed = s.seed ?? base.seed
+    let max_seconds = s.max_seconds ?? std.f32.min(decay, CONV_MAX_IR_SECONDS)
+    let ir = synthesize_partitioned_ir(decay, damping, predelay, density, width, seed, max_seconds, s.normalize, s.gain, fft_short, fft_long)?
+    .Ok(.Some(move ir))
+}
+
+pub fn IrSpec.compile_from_pcm(s: IrSpec, pcm: PcmAsset, fft_short: ConvFftPlan, fft_long: ConvFftPlan) -> Result<PartitionedIr, str> {
+    let max_seconds = s.max_seconds ?? CONV_MAX_IR_SECONDS
+    let mof_raw = std.f32.round(max_seconds * BANK_HZ).to_u64()
+    let max_out_frames = if mof_raw < 1u64 { 1u64 } else if mof_raw > CONV_MAX_IR_FRAMES { CONV_MAX_IR_FRAMES } else { mof_raw }
+    let src_calc = std.f64.ceil(max_out_frames.to_f64() * pcm.hz.to_f64() / BANK_RATE.to_f64()).to_u64() + 4u64
+    let src_needed = if src_calc < pcm.frames.to_u64() { src_calc } else { pcm.frames.to_u64() }
+    let raw = pcm.decode_all(src_needed)?
+    if raw.is_empty() { return .Err("empty convolution impulse response") }
+    let resampled = if pcm.hz == BANK_RATE {
+        let take = if raw.len() < max_out_frames { raw.len() } else { max_out_frames }
+        let out = Vec.with_capacity<[f32; 2]>(take)
+        for i in 0u64..take { out.push(raw[i]) }
+        move out
+    } else {
+        let ratio = pcm.hz.to_f64() / BANK_RATE.to_f64()
+        let olen_raw = std.f64.floor(raw.len().to_f64() / ratio).to_u64()
+        let out_len = if olen_raw < 1u64 { 1u64 } else if olen_raw > max_out_frames { max_out_frames } else { olen_raw }
+        let out = Vec.with_capacity<[f32; 2]>(out_len)
+        let last = (raw.len() - 1u64).to_i64()
+        let at_sample = |idx: i64| -> [f32; 2] {
+            let cl = if idx < 0i64 { 0u64 } else if idx > last { last.to_u64() } else { idx.to_u64() }
+            raw[cl]
+        }
+        for i in 0u64..out_len {
+            let pos = i.to_f64() * ratio
+            let k = std.f64.floor(pos).to_i64()
+            let t = (pos - k.to_f64()).to_f32()
+            let y0 = at_sample(k - 1i64)
+            let y1 = at_sample(k)
+            let y2 = at_sample(k + 1i64)
+            let y3 = at_sample(k + 2i64)
+            let res_x = (((0.5f32 * (y3[0u64] - y0[0u64]) + 1.5f32 * (y1[0u64] - y2[0u64])) * t + (y0[0u64] - 2.5f32 * y1[0u64] + 2.0f32 * y2[0u64] - 0.5f32 * y3[0u64])) * t + 0.5f32 * (y2[0u64] - y0[0u64])) * t + y1[0u64]
+            let res_y = (((0.5f32 * (y3[1u64] - y0[1u64]) + 1.5f32 * (y1[1u64] - y2[1u64])) * t + (y0[1u64] - 2.5f32 * y1[1u64] + 2.0f32 * y2[1u64] - 0.5f32 * y3[1u64])) * t + 0.5f32 * (y2[1u64] - y0[1u64])) * t + y1[1u64]
+            out.push([res_x, res_y])
+        }
+        move out
+    }
+    let truncated = (raw.len().to_f64() / pcm.hz.to_f64()) > (resampled.len().to_f64() / BANK_RATE.to_f64()) + 1e-4f64
+    if truncated && resampled.len() > 64u64 {
+        let start = resampled.len() - 64u64
+        for k in 0u64..64u64 {
+            let fade = 0.5f32 * (1.0f32 + bank_from_angle(pe_math.PI_F32 * (k.to_f32() + 0.5f32) / 64.0f32)[0u64])
+            resampled[start + k] = [resampled[start + k][0u64] * fade, resampled[start + k][1u64] * fade]
+        }
+    }
+    let ir = PartitionedIr.from_stereo(mut resampled, s.normalize, s.gain, fft_short, fft_long)?
+    ir.source = .Some(IrSourceMeta {
+        frames: pcm.frames, channels: pcm.channels, hz: pcm.hz, encoded: pcm.encoded
+        pcm_bytes: pcm.pcm_bytes(), is_stream: pcm.is_stream(), codec: pcm.codec_name()
+    })
+    .Ok(move ir)
+}

@@ -1,0 +1,276 @@
+/// Installs the sky, materials and pages of geometry.
+namespace pe_player_web
+
+// ---------------------------------------------------------------------------
+// Real Streaming, Sky, Materials, Clustered Geometry Pages, Residency & Cuts
+// ---------------------------------------------------------------------------
+
+pub fn WebScenePainter.install_sky(mut sp: WebScenePainter, sky_bytes: [u8]) -> Result<pe_gpu_abi.FrameHeader, str> {
+    if sky_bytes.is_empty() { return .Err("empty sky bytes") }
+    if !sp.running.view_of()[0u64].picture.air.panorama { return .Err("sky was not declared in this world") }
+    sp.begin_stream()
+    {
+        let rsl = sp.running.view_of_mut()
+        rsl[0u64].painter.install_sky_bytes(mut sp.keeper, sky_bytes, sp.compact)?
+    }
+    .Ok(sp.keeper.dev.finish_frame())
+}
+
+pub fn WebScenePainter.install_background_rows(
+    mut sp: WebScenePainter, chunk: [u8], size: u32, offset: u32, limit: u32,
+) -> Result<(u32, pe_gpu_abi.FrameHeader), str> {
+    sp.begin_stream()
+    let next = {
+        let rsl = sp.running.view_of_mut()
+        rsl[0u64].painter.background_rows(mut sp.keeper, chunk, size.to_u64(), offset, limit)?
+    }
+    .Ok((next, sp.keeper.dev.finish_frame()))
+}
+
+fn WebScenePainter.install_materials_inner(mut sp: WebScenePainter, bytes: [u8]) -> Result<(), str> {
+    if bytes.is_empty() { return .Ok(()) }
+    if art.is_prepared_material(bytes) {
+        let head = art.prepared_material_header(bytes, bytes.len()) catch {
+            e => return .Err("invalid prepared material packet: ${e}")
+        }
+        let rsl = sp.running.view_of_mut()
+        if head.edge <= 512u32 {
+            rsl[0u64].painter.wear.install(mut sp.keeper, head.slot, bytes) catch {
+                _ => return .Err("failed to place prepared material slot ${head.slot}")
+            }
+        } else {
+            rsl[0u64].painter.wear.place(mut sp.keeper, head.slot, bytes.to_vec()) catch {
+                _ => return .Err("failed to place prepared material slot ${head.slot}")
+            }
+        }
+        return .Ok(())
+    }
+    let spans = art.parse_material_stream(bytes) catch {
+        e => return .Err("failed to parse material stream: ${e}")
+    }
+    if spans.len() != 1u64 {
+        for span in spans {
+            if span.edge > 512u32 { return .Err("expected an individual high resolution material") }
+        }
+    }
+    let rsl = sp.running.view_of_mut()
+    for i in 0u64..spans.len() {
+        let spn = spans[i]
+        let edge: Option<u32> = .None
+        if spn.edge > 512u32 && spn.slot.to_u64() < rsl[0u64].painter.wear.plan.target.len() {
+            let target = rsl[0u64].painter.wear.plan.target[spn.slot.to_u64()]
+            if target > rsl[0u64].painter.wear.held(spn.slot) && target < spn.edge { edge = .Some(target) }
+        }
+        let prepared = art.prepare_material(bytes[spn.packet_start..spn.packet_end], sp.block_format, edge) catch {
+            _ => return .Err("failed to decode material slot ${spn.slot}")
+        }
+        rsl[0u64].painter.wear.place(mut sp.keeper, spn.slot, move prepared) catch {
+            _ => return .Err("failed to place material slot ${spn.slot}")
+        }
+    }
+    .Ok(())
+}
+
+fn WebScenePainter.ingest_material_albedo(mut sp: WebScenePainter, bytes: [u8]) -> Result<(), str> {
+    if sp.compact { return .Ok(()) }
+    let rsl = sp.running.view_of_mut()
+    rsl[0u64].painter.ingest_material_albedo(mut sp.keeper, bytes) catch {
+        _ => return .Err("failed to upload traced material colours")
+    }
+    .Ok(())
+}
+
+pub fn WebScenePainter.install_materials(mut sp: WebScenePainter, bytes: [u8], film: bool = false) -> Result<pe_gpu_abi.FrameHeader, str> {
+    sp.begin_stream()
+    sp.install_materials_inner(bytes)?
+    if !film { sp.ingest_material_albedo(bytes)? }
+    .Ok(sp.keeper.dev.finish_frame())
+}
+
+pub fn WebScenePainter.install_material_slice(
+    mut sp: WebScenePainter,
+    slot: u32,
+    edge: u32,
+    bytes: [u8],
+    total: u32,
+    offset: u32,
+) -> Result<(u32, pe_gpu_abi.FrameHeader), str> {
+    sp.begin_stream()
+    let rsl = sp.running.view_of_mut()
+    let next = rsl[0u64].painter.wear.material_slice(mut sp.keeper, slot, edge, bytes, total.to_u64(), offset.to_u64())?
+    .Ok((next, sp.keeper.dev.finish_frame()))
+}
+
+priv fn running_stream_models(
+    mut effects: WebEffects,
+    mut rs: pe_stage.RunningScene,
+    mut keeper: pe_render.Keeper,
+    mut files: art.PackFiles,
+    budget: Option<u64>,
+) fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    // #if pe-cloth
+    if !effects.surface.cloth.is_empty() {
+        let cloth = std.mem.replace(mut effects.surface.cloth, pe_cloth.LiveClothHost.new())
+        defer { effects.surface.cloth = move cloth }
+        rs.stream_models_with(mut keeper, mut files, budget, |n: pe_render.ModelNews, model: art.Model| {
+            cloth.on_detail_installed(n, model)
+        })?
+        return
+    }
+    // #endif pe-cloth
+    let _ = effects
+    rs.stream_models(mut keeper, mut files, budget)?
+}
+
+fn WebScenePainter.step_model_pages_before_draw(mut sp: WebScenePainter) {
+    let rsl = sp.running.view_of_mut()
+    if rsl[0u64].painter.scene.is_empty() || rsl[0u64].painter.scene[0u64].pages.is_empty() { return }
+    let empty_files = art.PackFiles.new(art.PackManifest.of_files(pe_codec.SortedMap.new<Vec<u8>>()))
+    let _: Option<()> = try running_stream_models(mut sp.effects, mut rsl[0u64], mut sp.keeper, mut empty_files, sp.pages_budget_opt)
+    art.PackFiles.close(move empty_files)
+}
+
+priv fn scene_pages_report(mut sc: pe_render.SceneModels) -> Option<pe_render.PageReport> {
+    if sc.pages.is_empty() { return .None }
+    if !sc.cuts.is_empty() {
+        return .Some(sc.pages[0u64].pages.report_with(sc.cuts[0u64].cut))
+    }
+    .Some(sc.pages[0u64].pages.report(.None))
+}
+
+priv fn scene_pages_wanted(mut sc: pe_render.SceneModels, mut out: Vec<u32>) {
+    if sc.pages.is_empty() { return }
+    if !sc.cuts.is_empty() {
+        sc.pages[0u64].pages.wanted_with(sc.cuts[0u64].cut, mut out)
+    } else {
+        sc.pages[0u64].pages.wanted(.None, mut out)
+    }
+}
+
+priv fn scene_pages_wish(sc: pe_render.SceneModels, page_id: u32) -> art.PageWish {
+    if !sc.cuts.is_empty() {
+        return sc.pages[0u64].pages.wish_with(sc.pages[0u64].catalogue, sc.cuts[0u64].cut, page_id)
+    }
+    sc.pages[0u64].pages.wish(sc.pages[0u64].catalogue, .None, page_id)
+}
+
+/// A page reader contains only CPU-side data. Decode can run on a separate
+/// worker without retaining the scene, painter, GPU or borrowed input bytes.
+struct WebPagePacket {
+    meta: art.ScenePage
+    wish: Option<art.PageWish>
+    raw: Vec<u8>
+    decoded: Option<Result<Option<art.PageBody>, str>> = .None
+}
+
+fn WebScenePainter.prepare_page_packet(sp: WebScenePainter, page_id: u32, bytes: [u8]) -> Result<WebPagePacket, str> {
+    for i in 0u64..sp.pages_meta.len() {
+        if sp.pages_meta[i].id != page_id { continue }
+        let rsl = sp.running.view_of()
+        let wish: Option<art.PageWish> = .None
+        if !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].pages.is_empty() {
+            wish = .Some(scene_pages_wish(rsl[0u64].painter.scene[0u64], page_id))
+        }
+        let raw = Vec.with_capacity<u8>(bytes.len())
+        raw.push_bytes(bytes)
+        return .Ok(WebPagePacket { meta: sp.pages_meta[i].clone(), wish: move wish, raw: move raw })
+    }
+    .Err("Unknown geometry page ${page_id}")
+}
+
+fn WebPagePacket.decode(mut p: WebPagePacket) -> bool {
+    if p.decoded is .Some(_) { return false }
+    let result = p.read_body()
+    p.decoded = .Some(move result)
+    true
+}
+
+priv fn WebPagePacket.read_body(mut p: WebPagePacket) -> Result<Option<art.PageBody>, str> {
+    let page_id = p.meta.id
+    let size = p.meta.size()
+    if size > 0u64 && p.raw.len() != size {
+        return .Err("Page ${page_id} length mismatch: expected ${size}, got ${p.raw.len()}")
+    }
+    if p.meta.digest.len() == 64u64 && (p.meta.bytes > p.raw.len() || pe_codec.digest(p.raw.view_range(0u64, p.meta.bytes)) != p.meta.digest) {
+        return .Err("Page ${page_id} digest mismatch")
+    }
+    let .Some(wish) = p.wish else { return .Ok(.None) }
+    let body = art.page_body(p.meta, std.mem.take(mut p.raw), wish) catch {
+        e => return .Err("Page ${page_id} decode failed: ${e}")
+    }
+    .Ok(.Some(move body))
+}
+
+/// Compare the current page digest before installing, even if the page id is
+/// identical across two levels. The worker may still belong to the old one.
+fn WebScenePainter.install_packet(
+    mut sp: WebScenePainter, move packet: WebPagePacket,
+) -> Result<pe_gpu_abi.FrameHeader, str> {
+    let page_id = packet.meta.id
+    let current = false
+    for i in 0u64..sp.pages_meta.len() {
+        if sp.pages_meta[i].id == page_id {
+            current = sp.pages_meta[i].digest == packet.meta.digest && sp.pages_meta[i].bytes == packet.meta.bytes && sp.pages_meta[i].parts.len() == packet.meta.parts.len()
+            if current {
+                for k in 0u64..packet.meta.parts.len() {
+                    if sp.pages_meta[i].parts[k].name != packet.meta.parts[k].name { current = false; break }
+                }
+            }
+            break
+        }
+    }
+    if !current { return .Err("Page ${page_id} does not belong to the current scene") }
+    let .Some(outcome) = std.mem.take(mut packet.decoded) else { return .Err("Page ${page_id} has not been read") }
+    let result = match move outcome {
+        .Ok(value) => move value
+        .Err(why) => return .Err(move why)
+    }
+    sp.begin_stream()
+    if result is .Some(body) {
+        let rsl = sp.running.view_of_mut()
+        if rsl[0u64].painter.scene.is_empty() || rsl[0u64].painter.scene[0u64].pages.is_empty() {
+            return .Err("No geometry store for page ${page_id}")
+        }
+        let arrival = art.PageArrival { ticket: make_web_pack_ticket(), page: page_id, body: .Ok(move body) }
+        rsl[0u64].painter.scene[0u64].pages[0u64].pages.take(move arrival)
+        let empty_files = art.PackFiles.new(art.PackManifest.of_files(pe_codec.SortedMap.new<Vec<u8>>()))
+        let stream_res = try {
+            running_stream_models(mut sp.effects, mut rsl[0u64], mut sp.keeper, mut empty_files, sp.pages_budget_opt)?
+            Result<(), str>.Ok(())
+        } catch {
+            _ => Result<(), str>.Err("Page ${page_id} GPU install failed")
+        }
+        art.PackFiles.close(move empty_files)
+        stream_res?
+    }
+    .Ok(sp.keeper.dev.finish_frame())
+}
+
+pub fn WebScenePainter.install_page(
+    mut sp: WebScenePainter,
+    page_id: u32,
+    bytes: [u8],
+) -> Result<pe_gpu_abi.FrameHeader, str> {
+    let packet = sp.prepare_page_packet(page_id, bytes)?
+    let _ = packet.decode()
+    sp.install_packet(move packet)
+}
+
+pub fn WebScenePainter.requests(mut sp: WebScenePainter) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let rsl = sp.running.view_of_mut()
+    if rsl[0u64].painter.scene.is_empty() || rsl[0u64].painter.scene[0u64].pages.is_empty() {
+        return out
+    }
+    scene_pages_wanted(mut rsl[0u64].painter.scene[0u64], mut out)
+    out
+}
+
+/// Notes the pages without which the last picture is coarser than it should be. Answers with whether
+/// the card has told of a picture since the last of them came. See `ModelPages.lacking`.
+pub fn WebScenePainter.lacking(mut sp: WebScenePainter, mut out: Vec<u32>) -> bool {
+    let rsl = sp.running.view_of_mut()
+    if rsl[0u64].painter.scene.is_empty() { return true }
+    let scene = rsl[0u64].painter.scene.view_of_mut()
+    scene[0u64].lacking(mut out)
+}

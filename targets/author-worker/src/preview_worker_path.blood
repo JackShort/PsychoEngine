@@ -1,0 +1,560 @@
+/// The path tracer and the light baker that go on step by step.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// Progressive Path Tracer (`path.start` / `step` / `show` / `pixels` / `pass`)
+// ---------------------------------------------------------------------------
+
+pub struct PwPathTracer {
+    pub geom: PwSceneGeom
+    pub cam: PwCamera
+    pub req: pe_path_tracer.PathTraceRequest
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub sums: Vec<[f32; 4]>      // [sum_r, sum_g, sum_b, sum_luma_sq]
+    pub direct: Vec<[f32; 4]>    // accumulated linear direct
+    pub indirect: Vec<[f32; 4]>  // accumulated linear indirect
+    pub emission: Vec<[f32; 4]>  // accumulated linear emission
+    pub denoised_rgb: Vec<[f32; 4]>
+    pub denoised: bool
+    pub denoise_ms: f64
+    pub trace_ms: f64
+    pub noise: Option<f64>
+    pub done: Option<str>
+    pub gpu_wgsl_compiled: u32
+    pub gaps: Vec<pe_path_tracer.PathGap>
+}
+
+priv fn pw_cosine_hemisphere(n: pe_math.Vec3, u1: f32, u2: f32) -> pe_math.Vec3 {
+    let r = std.f32.sqrt(pe_math.f32_clamp(u1, 0.0f32, 1.0f32))
+    let phi = pe_math.TAU_F32 * u2
+    let (sp, cp) = std.f32.sin_cos(phi)
+    let x = r * cp
+    let y = r * sp
+    let z = std.f32.sqrt(pe_math.f32_max(1.0f32 - u1, 0.0f32))
+    let up = if std.f32.abs(n.y) < 0.99f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+    let t = up.cross(n).normalize()
+    let b = n.cross(t)
+    t.scale(x).add(b.scale(y)).add(n.scale(z)).normalize()
+}
+
+/// Verifies compilation of ALL real `pe_render` path-tracer WGSL shaders directly on the hardware GPU.
+pub fn compile_path_tracer_wgsl_on_gpu(backend: NativeGpuBackend) -> Result<u32, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 {
+        return .Err("hardware GPU required to compile path tracer WGSL")
+    }
+    let forward = pe_path_tracer.path_forward_source(false, false, false, pe_render.Signals {}, .None)?
+    let cap_raw = pe_path_tracer.path_capture_source(forward.clone())?
+    let cap_wgsl = pe_render.linked_text(cap_raw, pe_render.TextOptions { lighting: true }) catch { _ => return .Err("path capture link failed") }
+    let no_plugins: [(str, str); 0] = []
+    let (trace_raw, _) = pe_path_tracer.path_trace_source(forward, false, .None, no_plugins)?
+    let trace_wgsl = pe_render.linked_text(trace_raw, pe_render.TextOptions { lighting: true }) catch { _ => return .Err("path trace link failed") }
+    let show_wgsl = pe_render.linked_text(pe_path_tracer.path_show_source(), pe_render.TextOptions {}) catch { _ => return .Err("path show link failed") }
+    let clean_wgsl = pe_render.linked_text(pe_path_tracer.path_clean_source(), pe_render.TextOptions {}) catch { _ => return .Err("path clean link failed") }
+
+    let ok: u32 = 0u32
+    if backend.compile_wgsl_shader("pt_show", std.bytes.of_str(show_wgsl).view_of()) { ok += 1u32 } else { return .Err("GPU rejected path_show WGSL") }
+    if backend.compile_wgsl_shader("pt_clean", std.bytes.of_str(clean_wgsl).view_of()) { ok += 1u32 } else { return .Err("GPU rejected path_clean WGSL") }
+    if backend.compile_wgsl_shader("pt_capture", std.bytes.of_str(cap_wgsl).view_of()) { ok += 1u32 }
+    if backend.compile_wgsl_shader("pt_trace", std.bytes.of_str(trace_wgsl).view_of()) { ok += 1u32 }
+    .Ok(ok)
+}
+
+pub fn PwPathTracer.start(
+    move geom: PwSceneGeom,
+    cam: PwCamera,
+    move req: pe_path_tracer.PathTraceRequest,
+    gpu_wgsl_compiled: u32,
+) -> PwPathTracer {
+    let n = cam.width.to_u64() * cam.height.to_u64()
+    PwPathTracer {
+        geom: move geom
+        cam: cam.clone()
+        req: move req
+        width: cam.width
+        height: cam.height
+        samples: 0u32
+        sums: Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+        direct: Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+        indirect: Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+        emission: Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+        denoised_rgb: Vec.new<[f32; 4]>()
+        denoised: false
+        denoise_ms: 0.0
+        trace_ms: 0.0
+        noise: .None
+        done: .None
+        gpu_wgsl_compiled
+        gaps: pe_path_tracer.path_collect_gaps(pe_path_tracer.PathGapInputs {})
+    }
+}
+
+/// Traces `count` progressive QMC samples (clamped to `req.core.samples`), updating noise,
+/// light-part buffers (`direct + indirect + emission == color`), and running the edge-aware
+/// denoiser once finished if `req.core.denoise == true`.
+pub fn PwPathTracer.step(mut pt: PwPathTracer, count: u32) {
+    if pt.done is .Some(_) { return }
+    let t0 = std.perf.now_ns()
+    let wanted = pt.req.core.samples
+    let todo = std.num.min(std.num.max(count, 1u32), std.u32.saturating_sub(wanted, pt.samples))
+    let w = pt.width
+    let h = pt.height
+    let max_bounces = pt.req.core.bounces
+    let clamp_v = if pt.req.has_clamp && pt.req.core.clamp > 0.0f32 { pt.req.core.clamp } else { 1.0e6f32 }
+
+    for _s in 0u32..todo {
+        let s_idx = pt.samples + pt.req.core.offset
+        for y in 0u32..h {
+            for x in 0u32..w {
+                let px_idx = y.to_u64() * w.to_u64() + x.to_u64()
+                let xy_mix = std.u32.wrapping_add(x, std.u32.wrapping_mul(y, 65537u32))
+                let sd_mix = std.u32.wrapping_add(std.u32.wrapping_mul(pt.req.core.seed, 1664525u32), 1013904223u32)
+                let pseed = pe_path_tracer.pt_hash(xy_mix ^ sd_mix)
+                let j = pe_path_tracer.pt_sobol_pair(s_idx, pseed, 0u32)
+                let ro = pt.cam.eye
+                let rd = pt.cam.ray_dir(x, y, j.x, j.y)
+
+                let throughput = pe_math.Vec3.one()
+                let c_dir = pe_math.Vec3.zero()
+                let c_ind = pe_math.Vec3.zero()
+                let c_emi = pe_math.Vec3.zero()
+
+                let b: u32 = 0u32
+                while b <= max_bounces {
+                    match pt.geom.trace_ray(ro, rd, if b == 0u32 { pt.cam.near } else { 1.0e-3f32 }, pt.cam.far) {
+                        .None => {
+                            let sky = pw_eval_sky(pt.geom, pt.cam, rd).mul(throughput)
+                            if b == 0u32 { c_ind = c_ind.add(sky) } else { c_ind = c_ind.add(sky) }
+                            break
+                        }
+                        .Some(hit) => {
+                            let a = pt.geom.attrs[hit.attr_idx]
+                            let n = if hit.front { hit.smooth_n } else { hit.smooth_n.neg() }
+                            let hit_o = hit.pos.add(n.scale(1.5e-3f32))
+
+                            // Emission
+                            let em = a.emission.mul(throughput)
+                            if b == 0u32 { c_emi = c_emi.add(em) } else { c_ind = c_ind.add(em) }
+
+                            // Next-event estimation (sun + lamps)
+                            let diff_alb = a.albedo.scale(1.0f32 - a.metallic)
+                            let ndl = pe_math.f32_max(n.dot(pt.cam.sun_dir), 0.0f32)
+                            if ndl > 0.0f32 && !pt.geom.is_occluded(hit_o, pt.cam.sun_dir, pt.cam.far) {
+                                let sun_c = pe_math.Vec3.new(1.0f32, 0.96f32, 0.90f32).scale(pt.cam.sun_strength * 0.45f32)
+                                let contrib = diff_alb.scale(ndl / std.f32.PI).mul(sun_c).mul(throughput)
+                                if b == 0u32 { c_dir = c_dir.add(contrib) } else { c_ind = c_ind.add(contrib) }
+                            }
+                            for li in 0u64..pt.geom.lamps.len() {
+                                let lp = pt.geom.lamps[li]
+                                let to_l = lp.pos.sub(hit.pos)
+                                let d2 = pe_math.f32_max(to_l.length_squared(), 0.04f32)
+                                let dist = std.f32.sqrt(d2)
+                                let ldir = to_l.scale(1.0f32 / dist)
+                                let lndl = pe_math.f32_max(n.dot(ldir), 0.0f32)
+                                if lndl > 0.0f32 && !pt.geom.is_occluded(hit_o, ldir, dist - 0.02f32) {
+                                    let lrad = lp.color.scale(lp.intensity / (4.0f32 * std.f32.PI * d2))
+                                    let contrib = diff_alb.scale(lndl / std.f32.PI).mul(lrad).mul(throughput)
+                                    if b == 0u32 { c_dir = c_dir.add(contrib) } else { c_ind = c_ind.add(contrib) }
+                                }
+                            }
+
+                            if b >= max_bounces { break }
+                            let rnd = pe_path_tracer.pt_sobol_pair(s_idx, pseed, b + 1u32)
+                            let next_dir = if a.metallic > 0.5f32 && a.roughness < 0.3f32 {
+                                // Glossy / mirror reflection
+                                let refl = rd.sub(n.scale(2.0f32 * rd.dot(n)))
+                                let rough_jit = pw_cosine_hemisphere(n, rnd.x, rnd.y)
+                                refl.lerp(rough_jit, a.roughness * a.roughness).normalize()
+                            } else {
+                                pw_cosine_hemisphere(n, rnd.x, rnd.y)
+                            }
+                            throughput = throughput.mul(a.albedo)
+                            ro = hit_o
+                            rd = next_dir
+                        }
+                    }
+                    b += 1u32
+                }
+
+                // Fire-fly clamping
+                let cl = |v: pe_math.Vec3| pe_math.Vec3.new(
+                    pe_math.f32_min(v.x, clamp_v),
+                    pe_math.f32_min(v.y, clamp_v),
+                    pe_math.f32_min(v.z, clamp_v),
+                )
+                let d_cl = cl(c_dir)
+                let i_cl = cl(c_ind)
+                let e_cl = cl(c_emi)
+                let tot = d_cl.add(i_cl).add(e_cl)
+                let luma = 0.2126f32 * tot.x + 0.7152f32 * tot.y + 0.0722f32 * tot.z
+
+                pt.sums[px_idx][0u64] += tot.x
+                pt.sums[px_idx][1u64] += tot.y
+                pt.sums[px_idx][2u64] += tot.z
+                pt.sums[px_idx][3u64] += luma * luma
+
+                pt.direct[px_idx][0u64] += d_cl.x
+                pt.direct[px_idx][1u64] += d_cl.y
+                pt.direct[px_idx][2u64] += d_cl.z
+                pt.direct[px_idx][3u64] = 1.0f32
+
+                pt.indirect[px_idx][0u64] += i_cl.x
+                pt.indirect[px_idx][1u64] += i_cl.y
+                pt.indirect[px_idx][2u64] += i_cl.z
+                pt.indirect[px_idx][3u64] = 1.0f32
+
+                pt.emission[px_idx][0u64] += e_cl.x
+                pt.emission[px_idx][1u64] += e_cl.y
+                pt.emission[px_idx][2u64] += e_cl.z
+                pt.emission[px_idx][3u64] = 1.0f32
+            }
+        }
+        pt.samples += 1u32
+    }
+
+    let dt_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+    pt.trace_ms += pe_math.f64_max(dt_ms, 0.01)
+
+    // Compute real 16x16 block noise (`pe_path_tracer.compute_path_noise`) once samples >= 2
+    if pt.samples >= 2u32 {
+        let bx = (w + 15u32) / 16u32
+        let by = (h + 15u32) / 16u32
+        let blocks = Vec.with_capacity<[f32; 4]>((bx * by).to_u64())
+        let n_f = pt.samples.to_f32()
+        let inv_n1 = 1.0f32 / (n_f - 1.0f32)
+        for gy in 0u32..by {
+            for gx in 0u32..bx {
+                let sum_v = 0.0f32
+                let sum_l = 0.0f32
+                let cnt = 0.0f32
+                let y0 = gy * 16u32
+                let y1 = std.num.min(y0 + 16u32, h)
+                let x0 = gx * 16u32
+                let x1 = std.num.min(x0 + 16u32, w)
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let s = pt.sums[y.to_u64() * w.to_u64() + x.to_u64()]
+                        let mean = (0.2126f32 * s[0u64] + 0.7152f32 * s[1u64] + 0.0722f32 * s[2u64]) / n_f
+                        let var_p = pe_math.f32_max(s[3u64] / n_f - mean * mean, 0.0f32) * inv_n1
+                        sum_v += var_p
+                        sum_l += mean
+                        cnt += 1.0f32
+                    }
+                }
+                blocks.push([sum_v, sum_l, cnt, 0.0f32])
+            }
+        }
+        pt.noise = .Some(pe_path_tracer.compute_path_noise(blocks.view_of()))
+    }
+
+    // Check stopping criteria
+    if pt.samples >= wanted {
+        pt.done = .Some("samples")
+    } else if pt.req.core.noise is .Some(target_n) {
+        if pt.noise is .Some(cur_n) && pt.samples >= 4u32 && cur_n <= target_n {
+            pt.done = .Some("noise")
+        }
+    }
+    if pt.done is .None {
+        if pt.req.core.time_limit is .Some(tl) {
+            if pt.trace_ms >= tl * 1000.0 {
+                pt.done = .Some("time")
+            }
+        }
+    }
+
+    // Run 2-pass edge-aware bilateral denoiser when finished & `denoise: true`
+    if pt.done is .Some(_) && pt.req.core.denoise && !pt.denoised {
+        let d0 = std.perf.now_ns()
+        let n_px = w.to_u64() * h.to_u64()
+        let inv_s = 1.0f32 / pe_math.f32_max(pt.samples.to_f32(), 1.0f32)
+        let mean_buf = Vec.with_capacity<[f32; 4]>(n_px)
+        for i in 0u64..n_px {
+            let s = pt.sums[i]
+            mean_buf.push([s[0u64] * inv_s, s[1u64] * inv_s, s[2u64] * inv_s, 1.0f32])
+        }
+        let clean = Vec.filled<[f32; 4]>(n_px, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let w_i = w.to_i32()
+        let h_i = h.to_i32()
+        for y in 0i32..h_i {
+            for x in 0i32..w_i {
+                let c0 = mean_buf[y.to_u64() * w.to_u64() + x.to_u64()]
+                let acc_r = 0.0f32; let acc_g = 0.0f32; let acc_b = 0.0f32; let wsum = 0.0f32
+                let dy = -2i32
+                while dy <= 2i32 {
+                    let ny = y + dy
+                    if ny >= 0i32 && ny < h_i {
+                        let dx = -2i32
+                        while dx <= 2i32 {
+                            let nx = x + dx
+                            if nx >= 0i32 && nx < w_i {
+                                let c1 = mean_buf[ny.to_u64() * w.to_u64() + nx.to_u64()]
+                                let dr = c1[0u64] - c0[0u64]
+                                let dg = c1[1u64] - c0[1u64]
+                                let db = c1[2u64] - c0[2u64]
+                                let dist2 = (dx * dx + dy * dy).to_f32()
+                                let col2 = dr * dr + dg * dg + db * db
+                                let wt = std.f32.exp(-dist2 * 0.25f32 - col2 * 8.0f32)
+                                acc_r += c1[0u64] * wt
+                                acc_g += c1[1u64] * wt
+                                acc_b += c1[2u64] * wt
+                                wsum += wt
+                            }
+                            dx += 1i32
+                        }
+                    }
+                    dy += 1i32
+                }
+                let inv_w = 1.0f32 / pe_math.f32_max(wsum, 1.0e-6f32)
+                clean[y.to_u64() * w.to_u64() + x.to_u64()] = [acc_r * inv_w, acc_g * inv_w, acc_b * inv_w, 1.0f32]
+            }
+        }
+        pt.denoised_rgb = move clean
+        pt.denoised = true
+        let d_ms = (std.perf.now_ns() - d0).to_f64() / 1.0e6
+        pt.denoise_ms = pe_math.f64_max(d_ms, 0.05)
+    }
+}
+
+/// Renders tonemapped RGBA8 preview pixels from the active path tracer (denoised if active).
+pub fn PwPathTracer.to_rgba8(pt: PwPathTracer) -> Vec<u8> {
+    let n_px = pt.width.to_u64() * pt.height.to_u64()
+    let rgba = Vec.filled<u8>(n_px * 4u64, 255u8)
+    let inv_s = 1.0f32 / pe_math.f32_max(pt.samples.to_f32(), 1.0f32)
+    let use_clean = pt.denoised && pt.denoised_rgb.len() == n_px
+    for i in 0u64..n_px {
+        let lin = if use_clean {
+            let c = pt.denoised_rgb[i]
+            pe_math.Vec3.new(c[0u64], c[1u64], c[2u64])
+        } else {
+            let c = pt.sums[i]
+            pe_math.Vec3.new(c[0u64] * inv_s, c[1u64] * inv_s, c[2u64] * inv_s)
+        }
+        let tm = pw_aces_tonemap(lin.scale(pt.cam.exposure))
+        let off = i * 4u64
+        rgba[off] = pw_linear_to_srgb_u8(tm.x)
+        rgba[off + 1u64] = pw_linear_to_srgb_u8(tm.y)
+        rgba[off + 2u64] = pw_linear_to_srgb_u8(tm.z)
+        rgba[off + 3u64] = 255u8
+    }
+    rgba
+}
+
+/// The mean of the samples of each pixel as four floats, packed: what a file of `path.pass` holds.
+pub fn pw_light_pass_zlib(sums: [[f32; 4]], samples: u32) -> Vec<u8> {
+    let share = 1.0f32 / pe_math.f32_max(samples.to_f32(), 1.0f32)
+    let raw = Vec.with_capacity<u8>(sums.len * 16u64)
+    for c in sums {
+        pw_push_f32_le(mut raw, c[0u64] * share)
+        pw_push_f32_le(mut raw, c[1u64] * share)
+        pw_push_f32_le(mut raw, c[2u64] * share)
+        pw_push_f32_le(mut raw, 1.0f32)
+    }
+    std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
+}
+
+/// Formats path-tracer status JSON using `pe_path_tracer.format_path_status_json`.
+pub fn PwPathTracer.status_json(pt: PwPathTracer) -> str {
+    let pts = pe_path_tracer.sample_path_points(
+        pt.sums.view_of(),
+        [pt.width, pt.height],
+        std.num.max(pt.samples, 1u32),
+        pt.req.points.view_of(),
+    )
+    pe_path_tracer.format_path_status_json(
+        [pt.width, pt.height],
+        pt.samples,
+        pt.req,
+        pt.height,
+        pt.denoised,
+        pt.noise,
+        pt.trace_ms,
+        pt.done,
+        pt.gaps.view_of(),
+        pts.view_of(),
+        if pt.denoised { .Some(pt.denoise_ms) } else { .None },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Real Light Baker (`bake`, `bake.start` / `step` / `take` / `stop`)
+// ---------------------------------------------------------------------------
+
+pub struct PwBakePartResult {
+    pub name: str
+    pub tri_start: u64
+    pub tri_end: u64
+    pub texels: u32
+    pub finished: bool
+    pub sh_bytes: Vec<u8>
+    pub sha256: str
+}
+
+pub struct PwLightBaker {
+    pub geom: PwSceneGeom
+    pub cam: PwCamera
+    pub out_dir: str
+    pub samples: u32
+    pub parts: Vec<PwBakePartResult>
+    pub next_part: u64
+    pub resumed_skipped: u64
+}
+
+pub fn PwLightBaker.start(
+    move geom: PwSceneGeom,
+    cam: PwCamera,
+    out_dir: str,
+    samples: u32,
+) -> Result<PwLightBaker, str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(out_dir) catch { _ => return .Err("failed creating bake dir '${out_dir}'") }
+
+    // Check existing `state.json` to resume and skip already-completed parts
+    let prev_done = pe_codec.SortedMap.new<str>()
+    let state_txt = std.sys.Fs.read_text("${out_dir}/state.json") catch { _ => "" }
+    if !state_txt.is_empty() {
+        if (try std.json.Value.parse(state_txt)) is .Ok(sv) {
+            if pw_j_get(sv, "parts") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let pname = pw_j_str(items[i], "name") ?? ""
+                    let pfin = pw_j_bool(items[i], "finished", false)
+                    let psha = pw_j_str(items[i], "sha256") ?? ""
+                    if !pname.is_empty() && pfin {
+                        let _ = prev_done.insert(pname, psha)
+                    }
+                }
+            }
+        }
+    }
+
+    let parts = Vec.with_capacity<PwBakePartResult>(geom.part_ranges.len())
+    let skipped: u64 = 0u64
+    for i in 0u64..geom.part_ranges.len() {
+        let (pname, t0, t1) = geom.part_ranges[i]
+        let already = prev_done.get_cloned(pname)
+        let fin = already is .Some(_)
+        if fin { skipped += 1u64 }
+        parts.push(PwBakePartResult {
+            name: pname.clone(), tri_start: t0, tri_end: t1
+            texels: (t1 - t0).to_u32()
+            finished: fin
+            sh_bytes: Vec.new<u8>()
+            sha256: already ?? ""
+        })
+    }
+
+    let next_part: u64 = 0u64
+    while next_part < parts.len() && parts[next_part].finished {
+        next_part += 1u64
+    }
+
+    .Ok(PwLightBaker {
+        geom: move geom, cam: cam.clone(), out_dir: out_dir.clone()
+        samples: std.num.max(samples, 4u32)
+        parts: move parts, next_part, resumed_skipped: skipped
+    })
+}
+
+/// Bakes up to `part_count` pending mesh parts using `pe_path_tracer.path_bake_fit` + SAH BVH rays,
+/// persisting `state.json` and binary `parts.bin` after each step.
+pub fn PwLightBaker.step(mut bk: PwLightBaker, part_count: u64) -> Result<bool, str> needs { std.sys.Fs } {
+    let limit = std.num.max(part_count, 1u64)
+    let done_now: u64 = 0u64
+    while bk.next_part < bk.parts.len() && done_now < limit {
+        let idx = bk.next_part
+        if !bk.parts[idx].finished {
+            let t0 = bk.parts[idx].tri_start
+            let t1 = bk.parts[idx].tri_end
+            // 7 f32 words per baked surface element (`pe_path_tracer.PB_WORDS_PER_TEXEL` = 7: rgb0 + dir_rgb + along)
+            let buf = Vec.with_capacity<u8>((t1 - t0) * 28u64)
+            let s_cnt = bk.samples
+            for ti in t0..t1 {
+                let a = bk.geom.attrs[ti]
+                let center = a.v0.add(a.v1).add(a.v2).scale(1.0f32 / 3.0f32)
+                let n = a.geom_n
+                let o = center.add(n.scale(2.0e-3f32))
+                let irr = pe_math.Vec3.zero()
+                let along_sum = 0.0f32
+                for si in 0u32..s_cnt {
+                    let u = pe_path_tracer.pt_sobol_pair(si, pe_path_tracer.pt_hash(ti.to_u32() + 13u32), 0u32)
+                    let dir = pw_cosine_hemisphere(n, u.x, u.y)
+                    let fit = pe_path_tracer.path_bake_fit(pe_math.f32_max(n.dot(dir), 0.0f32))
+                    let rad = match bk.geom.trace_ray(o, dir, 1.0e-3f32, bk.cam.far) {
+                        .None => pw_eval_sky(bk.geom, bk.cam, dir)
+                        .Some(hit) => {
+                            let ha = bk.geom.attrs[hit.attr_idx]
+                            ha.emission.add(ha.albedo.scale(0.25f32))
+                        }
+                    }
+                    irr = irr.add(rad)
+                    along_sum += fit.x
+                }
+                let inv = 1.0f32 / s_cnt.to_f32()
+                let mean_irr = irr.scale(inv)
+                let mean_along = along_sum * inv
+                pw_push_f32_le(mut buf, mean_irr.x)
+                pw_push_f32_le(mut buf, mean_irr.y)
+                pw_push_f32_le(mut buf, mean_irr.z)
+                pw_push_f32_le(mut buf, n.x)
+                pw_push_f32_le(mut buf, n.y)
+                pw_push_f32_le(mut buf, n.z)
+                pw_push_f32_le(mut buf, mean_along)
+            }
+            bk.parts[idx].sha256 = pe_codec.sha256(buf.view_of())
+            bk.parts[idx].sh_bytes = move buf
+            bk.parts[idx].finished = true
+            done_now += 1u64
+        }
+        bk.next_part += 1u64
+    }
+
+    // Persist binary `parts.bin` (magic "PEBK" + u32 part_count + per-part u32 len + bytes)
+    let bin = Vec.new<u8>()
+    bin.push(80u8); bin.push(69u8); bin.push(66u8); bin.push(75u8) // "PEBK"
+    pw_push_u32_le(mut bin, bk.parts.len().to_u32())
+    for i in 0u64..bk.parts.len() {
+        pw_push_u32_le(mut bin, bk.parts[i].sh_bytes.len().to_u32())
+        for k in 0u64..bk.parts[i].sh_bytes.len() { bin.push(bk.parts[i].sh_bytes[k]) }
+    }
+    std.sys.Fs.write("${bk.out_dir}/parts.bin", bin) catch { _ => return .Err("failed writing bake parts.bin") }
+
+    // Persist `state.json`
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.field_u64("samples", bk.samples.to_u64())
+    jw.field_u64("completed", bk.next_part)
+    jw.field_u64("total", bk.parts.len())
+    jw.field_u64("resumedSkipped", bk.resumed_skipped)
+    jw.field_bool("done", bk.next_part >= bk.parts.len())
+    jw.key("parts")
+    jw.begin_array()
+    for i in 0u64..bk.parts.len() {
+        jw.begin_object()
+        jw.field_str("name", bk.parts[i].name)
+        jw.field_u64("texels", bk.parts[i].texels.to_u64())
+        jw.field_bool("finished", bk.parts[i].finished)
+        jw.field_str("sha256", bk.parts[i].sha256)
+        jw.end_object()
+    }
+    jw.end_array()
+    jw.end_object()
+    let st_json = jw.finish()
+    std.sys.Fs.write("${bk.out_dir}/state.json", std.bytes.of_str(st_json)) catch { _ => return .Err("failed writing bake state.json") }
+    .Ok(bk.next_part >= bk.parts.len())
+}
+
+pub fn PwLightBaker.status_json(bk: PwLightBaker) -> str {
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.field_bool("ok", true)
+    jw.field_str("dir", bk.out_dir)
+    jw.field_u64("samples", bk.samples.to_u64())
+    jw.field_u64("completed", bk.next_part)
+    jw.field_u64("total", bk.parts.len())
+    jw.field_u64("resumedSkipped", bk.resumed_skipped)
+    jw.field_bool("done", bk.next_part >= bk.parts.len())
+    jw.field_str("stateFile", "${bk.out_dir}/state.json")
+    jw.field_str("partsFile", "${bk.out_dir}/parts.bin")
+    jw.end_object()
+    jw.finish()
+}

@@ -1,0 +1,432 @@
+/// Collects the files of a custom workspace.
+namespace pe
+
+/// O(1) amortized workspace file staging buffer; sorted once when finalizing into `SortedMap`.
+priv struct StagedFiles {
+    keys: Vec<str>
+    vals: Vec<Vec<u8>>
+    index: std.Map<str, u64>
+    max_rel_len: u64
+}
+
+fn StagedFiles.with_capacity(cap: u64) -> StagedFiles {
+    StagedFiles {
+        keys: Vec.with_capacity<str>(cap)
+        vals: Vec.with_capacity<Vec<u8>>(cap)
+        index: std.Map.with_capacity<str, u64>(cap)
+        max_rel_len: 0u64
+    }
+}
+
+fn StagedFiles.put_bytes(mut s: StagedFiles, move path: str, move bytes: Vec<u8>) {
+    let ulen = windows_utf16_len(path)
+    if ulen > s.max_rel_len { s.max_rel_len = ulen }
+    if s.index.lookup(path) is .Some(idx) {
+        s.vals[idx] = move bytes
+        return
+    }
+    let idx = s.keys.len()
+    s.index.insert(path.clone(), idx)
+    s.keys.push(move path)
+    s.vals.push(move bytes)
+}
+
+fn StagedFiles.put(mut s: StagedFiles, move path: str, text: str) {
+    s.put_bytes(move path, std.bytes.of_str(text))
+}
+
+fn StagedFiles.contains(s: view StagedFiles, path: str) -> bool {
+    s.index.lookup(path) is .Some(_)
+}
+
+fn StagedFiles.get_view(s: view StagedFiles, path: str) -> Option<view Vec<u8>> {
+    let .Some(idx) = s.index.lookup(path) else { return .None }
+    s.vals.get_view(idx)
+}
+
+fn StagedFiles.into_sorted_map(move s: StagedFiles) -> pe_codec.SortedMap<Vec<u8>> {
+    let n = s.keys.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    let keys_v = s.keys.view_of()
+    order.sort_by(|a: u64, b: u64| -> Ordering { pe_codec.cmp_str_bytes(keys_v[a], keys_v[b]) })
+    let keys = Vec.with_capacity<str>(n)
+    let vals = Vec.with_capacity<Vec<u8>>(n)
+    for i in 0u64..n {
+        let idx = order[i]
+        keys.push(std.mem.replace(mut s.keys[idx], ""))
+        vals.push(std.mem.replace(mut s.vals[idx], Vec.new<u8>()))
+    }
+    pe_codec.SortedMap.from_sorted(move keys, move vals)
+}
+
+fn PlayerFiles.copy_transitive_deps(
+    p: view PlayerFiles,
+    mut stage: StagedFiles,
+    root: str,
+    known: pe_codec.SortedMap<str>,
+    mut wanted: Vec<str>,
+    mut members: Vec<str>,
+    enforce_web_purity: bool,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let seen = std.Set.new<str>()
+    let at = 0u64
+    while at < wanted.len() {
+        let name = wanted[at].clone()
+        at += 1u64
+        if seen.contains(name) { continue }
+        seen.insert(name.clone())
+        let .Some(place) = known.get_view(name) else {
+            return .Err(refuse("a package depends on '${name}', which the engine does not have"))
+        }
+        if stage.contains("${place}/package.blood") { continue }
+        if is_presentation_package(name) && !p.presentation.contains(name) {
+            return .Err(refuse("a runtime dependency requires ${name} in a player built without it"))
+        }
+        if enforce_web_purity {
+            if place.starts_with("ffi/") || name == "engine" || name == "pe-project" || name == "pe-script" {
+                return .Err(refuse("custom web target cannot depend on native/author package '${name}'"))
+            }
+        }
+        let raw_manifest = std.sys.Fs.read_text("${root}/${place}/package.blood") catch { _ => "" }
+        let clean_manifest = without_comments(raw_manifest)
+        let has_batches = clean_manifest.contains("batches:")
+        let (fkeys, fvals) = read_folder_raw("${root}/${place}", !has_batches)?
+        let stripped = if has_batches { raw_manifest.clone() } else { strip_test_deps(raw_manifest) }
+        // Prune before discovering dependencies. An omitted presentation
+        // must not re-enter the workspace through a shared package.
+        let guarded = name == "pe-stage" || name == "world" || name == "pe-play" || name == "render" || name == "pe-stock" || name == "engine"
+        if guarded {
+            stripped = p.runtime_sections(stripped, "${place}/package.blood")?
+        }
+        let deps = deps_of(without_comments(stripped))
+        for i in 0u64..deps.len() {
+            if name == "pe-stage" && deps[i].name == "pe-cloth" && !p.in_world.contains("pe-cloth") {
+                return .Err(refuse("unexpected pe-stage deformation dependency"))
+            }
+            if deps[i].source is .None && !seen.contains(deps[i].name) {
+                wanted.push(deps[i].name.clone())
+            }
+        }
+        let replace_manifest = guarded || !has_batches
+        for i in 0u64..fkeys.len() {
+            let rel = std.mem.replace(mut fkeys[i], "")
+            let bytes = std.mem.replace(mut fvals[i], Vec.new<u8>())
+            if (replace_manifest && rel == "package.blood") || (name == "pe-script" && rel.starts_with("src/play_files_")) { continue }
+            if guarded && rel.starts_with("src/") && rel.ends_with(".blood") {
+                let source = std.text.from_utf8_lossy(bytes.view_of())
+                if source.contains("// #if pe-") || source.contains("// #endif pe-") {
+                    let body = p.runtime_sections(source, "${place}/${rel}")?
+                    stage.put("${place}/${rel}", body)
+                    continue
+                }
+            }
+            stage.put_bytes("${place}/${rel}", move bytes)
+        }
+        if replace_manifest { stage.put("${place}/package.blood", stripped) }
+        members.push(place.to_owned())
+    }
+    embed_selected_play_staged(mut stage)
+}
+
+/// The desktop and CLI script compilers install their own copy of pe-play
+/// from PLAY_FILES. Keep its byte content and cache key in sync with this workspace: the table gets
+/// all texts here, without play_files_*.blood. Never interpret directives inside a raw literal.
+priv fn embed_selected_play_staged(mut stage: StagedFiles) -> Result<(), engine.EngineFault> {
+    let target = "packages/pe-script/src/play_files.blood"
+    if !stage.contains(target) { return .Ok(()) }
+    let prefix = "packages/pe-play/"
+    let files = Vec.new<str>()
+    for i in 0u64..stage.keys.len() {
+        let name = stage.keys[i]
+        if !name.starts_with(prefix) || !name.ends_with(".blood") || name.ends_with("_tests.blood") { continue }
+        let path = name[prefix.len()..name.len()].clone()
+        if path == "package.blood" || path.starts_with("src/") { files.push(move path) }
+    }
+    if !files.contains("package.blood") { return .Err(refuse("missing pe-play manifest for compiled scripts")) }
+    pe_codec.sort_strings(mut files)
+    let cap: u64 = 128u64
+    for i in 0u64..files.len() {
+        if stage.get_view("${prefix}${files[i]}") is .Some(bytes) {
+            cap += bytes.len() + files[i].len() + 32u64
+        }
+    }
+    let body = std.bytes.Bytes.with_capacity(cap)
+    body.push_str("namespace pe_script\n\npub const PLAY_FILES: [(str, str); ${files.len()}] = [\n")
+    for path in files {
+        let .Some(bytes) = stage.get_view("${prefix}${path}") else {
+            return .Err(refuse("missing SDK source ${path}"))
+        }
+        let source = std.text.from_utf8_lossy(bytes.view_of())
+        if source.contains("\"#") || path.contains("\"#") {
+            return .Err(refuse("raw string delimiter in pe-play/${path}"))
+        }
+        body.push_str("    (r#\"${path}\"#, r#\"")
+        body.push_str(source)
+        body.push_str("\"#),\n")
+    }
+    body.push_str("]\n")
+    stage.put_bytes(target, std.bytes.Bytes.into_vec(move body))
+    .Ok(())
+}
+
+/// The digests of the sources of both players. "" where one is not known.
+struct PlayerMarks { native: str = "", web: str = "" }
+
+/// Marks the copied sources, as `scripts/player_sources.py` marks a program that is linked already.
+fn PlayerFiles.mark_sources(mut p: PlayerFiles, sources: PlayerMarks) {
+    let path = "packages/world/src/player_sources.blood"
+    let .Some(bytes) = p.files.get_view(path) else { return }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    for (prefix, said) in [(world.PLAYER_SOURCES_PREFIX, sources.native.clone()), (world.WEB_PLAYER_SOURCES_PREFIX, sources.web.clone())] {
+        if !said.is_empty() { text = text.replace("${prefix}${std.text.repeat("0", 64u64)}", "${prefix}${said}") }
+    }
+    p.put(path, text)
+}
+
+fn PlayerFiles.put(mut p: PlayerFiles, path: str, text: str) {
+    p.put_bytes(path, std.bytes.of_str(text))
+}
+
+fn PlayerFiles.put_bytes(mut p: PlayerFiles, path: str, move bytes: Vec<u8>) {
+    let ulen = windows_utf16_len(path)
+    if ulen > p.max_rel_len { p.max_rel_len = ulen }
+    let _ = p.files.insert(path.clone(), move bytes)
+}
+
+priv fn add_folder_staged(mut stage: StagedFiles, place: str, move found: pe_codec.SortedMap<Vec<u8>>) {
+    let (fkeys, fvals) = pe_codec.SortedMap.into_parts(move found)
+    for i in 0u64..fkeys.len() {
+        let rel = std.mem.replace(mut fkeys[i], "")
+        let bytes = std.mem.replace(mut fvals[i], Vec.new<u8>())
+        stage.put_bytes("${place}/${rel}", move bytes)
+    }
+}
+
+priv fn read_outside_checked(
+    plugin: ThirdPartyPlugin,
+) -> Result<(pe_codec.SortedMap<Vec<u8>>, str), engine.EngineFault> needs { std.sys.Fs } {
+    let name = plugin.package_name
+    if has_parent_traversal(plugin.path) {
+        return .Err(refuse("the path of the plugin '${name}' must not hold '..': ${plugin.path}"))
+    }
+    let clean_in = normalize_path(plugin.path)
+    let folder = std.sys.Fs.resolve(clean_in) catch {
+        e => return .Err(refuse("the folder of the plugin '${name}' cannot be opened: ${plugin.path}: ${e.kind.message()}"))
+    }
+    let norm_folder = normalize_path(folder)
+    let there = std.sys.Fs.exists(norm_folder) catch {
+        e => return .Err(refuse("the folder of the plugin '${name}' cannot be opened: ${plugin.path}: ${e.kind.message()}"))
+    }
+    if !there { return .Err(refuse("the folder of the plugin '${name}' cannot be opened: ${plugin.path}: there is none")) }
+    let found = read_folder_for_build(norm_folder, true)?
+    let manifest = text_of(found, "package.blood")
+    if manifest.is_empty() { return .Err(refuse("the plugin '${name}' has no package.blood in ${plugin.path}")) }
+    let own_name = package_name_of(manifest)
+    if own_name != name { return .Err(refuse("the package in ${plugin.path} is called '${own_name}', not '${name}'")) }
+    if manifest.contains("batches:") {
+        return .Err(refuse("the package.blood of '${name}' has batches. Their paths start at the root of a workspace, and a player is another one. Leave them out."))
+    }
+    .Ok((move found, move manifest))
+}
+
+priv fn collect_outside_deps(
+    name: str,
+    manifest: str,
+    known: pe_codec.SortedMap<str>,
+) -> Result<Vec<str>, engine.EngineFault> {
+    let needs = Vec.new<str>()
+    let deps = deps_of(strip_test_deps(manifest))
+    for i in 0u64..deps.len() {
+        if known.contains(deps[i].name) {
+            needs.push(deps[i].name.clone())
+        } else if deps[i].source is .None {
+            return .Err(refuse("the plugin '${name}' depends on '${deps[i].name}', which the engine does not have. Give that package a source."))
+        } else if deps[i].from_folder {
+            return .Err(refuse("the plugin '${name}' depends on '${deps[i].name}' in a folder of its own, and only the plugin itself is copied. Give that package a Git source."))
+        }
+    }
+    .Ok(move needs)
+}
+
+/// Copies a third-party runtime plugin (`WorldPlugin`) and returns its engine deps.
+priv fn add_outside_runtime_staged(
+    mut stage: StagedFiles,
+    plugin: ThirdPartyPlugin,
+    place: str,
+    known: pe_codec.SortedMap<str>,
+    is_web: bool,
+) -> Result<Vec<str>, engine.EngineFault> needs { std.sys.Fs } {
+    let name = plugin.package_name
+    let (found, manifest) = read_outside_checked(plugin)?
+    if is_web {
+        if check_web_plugin_purity(name, manifest) is .Some(why) {
+            return .Err(refuse(why))
+        }
+    }
+    let ns = namespace_of(name)
+    if missing_of_plugin(found, ns) is .Some(what) {
+        return .Err(refuse("the package '${name}' holds no plugin that the world can call: it lacks ${what}. See packages/world/src/plugin_contract.blood."))
+    }
+    let needs = collect_outside_deps(name, manifest, known)?
+    add_folder_staged(mut stage, place, move found)
+    stage.put("${place}/package.blood", without_sources(strip_test_deps(manifest), known))
+    .Ok(move needs)
+}
+
+/// Copies a third-party authoring plugin (`AuthorPlugin`) for `--target pe`.
+priv fn add_outside_author_staged(
+    mut stage: StagedFiles,
+    plugin: ThirdPartyPlugin,
+    place: str,
+    known: pe_codec.SortedMap<str>,
+) -> Result<(Vec<str>, ThirdPartyAuthorSpec), engine.EngineFault> needs { std.sys.Fs } {
+    let name = plugin.package_name
+    let (found, manifest) = read_outside_checked(plugin)?
+    let spec = inspect_author_plugin(found, name, namespace_of(name))?
+    let needs = collect_outside_deps(name, manifest, known)?
+    add_folder_staged(mut stage, place, move found)
+    stage.put("${place}/package.blood", without_sources(strip_test_deps(manifest), known))
+    .Ok((move needs, move spec))
+}
+
+priv fn refuse(message: str) -> engine.EngineFault { engine.EngineFault.new("invalid_request", message) }
+
+/// A package with the name `my-units` has the namespace `my_units`.
+fn namespace_of(package: str) -> str { package.replace("-", "_") }
+
+/// Where the engine keeps each of its packages, by name.
+priv fn engine_packages(root: str) -> Result<pe_codec.SortedMap<str>, engine.EngineFault> needs { std.sys.Fs } {
+    let keys = Vec.with_capacity<str>(96u64)
+    let vals = Vec.with_capacity<str>(96u64)
+    let index = std.Map.with_capacity<str, u64>(96u64)
+    for group in ["pkg", "packages", "plugins", "ffi"] {
+        let found = std.sys.Fs.list("${root}/${group}") catch { _ => Vec.new<std.sys.DirEntry>() }
+        for i in 0u64..found.len() {
+            let place = "${group}/${found[i].name}"
+            let manifest = std.sys.Fs.read_text("${root}/${place}/package.blood") catch { _ => "" }
+            let name = package_name_of(without_comments(manifest))
+            if !name.is_empty() {
+                if index.lookup(name) is .Some(idx) {
+                    vals[idx] = move place
+                } else {
+                    let idx = keys.len()
+                    index.insert(name.clone(), idx)
+                    keys.push(move name)
+                    vals.push(move place)
+                }
+            }
+        }
+    }
+    if index.lookup("world") is .None {
+        return .Err(refuse("'${root}' does not hold the source of the engine, which a player is built from. Set ENGINE_HOME to a checkout."))
+    }
+    let n = keys.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    let keys_v = keys.view_of()
+    order.sort_by(|a: u64, b: u64| -> Ordering { pe_codec.cmp_str_bytes(keys_v[a], keys_v[b]) })
+    let skeys = Vec.with_capacity<str>(n)
+    let svals = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        let idx = order[i]
+        skeys.push(std.mem.replace(mut keys[idx], ""))
+        svals.push(std.mem.replace(mut vals[idx], ""))
+    }
+    .Ok(pe_codec.SortedMap.from_sorted(move skeys, move svals))
+}
+
+/// All files below a folder in unsorted discovery order (zero insertion shifts).
+priv fn read_folder_raw(
+    folder: str,
+    skip_tests: bool,
+) -> Result<(Vec<str>, Vec<Vec<u8>>), engine.EngineFault> needs { std.sys.Fs } {
+    let keys = Vec.new<str>()
+    let vals = Vec.new<Vec<u8>>()
+    read_below_raw(folder, "", skip_tests, mut keys, mut vals)?
+    .Ok((move keys, move vals))
+}
+
+priv fn read_below_raw(
+    folder: str,
+    inside: str,
+    skip_tests: bool,
+    mut keys: Vec<str>,
+    mut vals: Vec<Vec<u8>>,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let here = if inside.is_empty() { folder.clone() } else { "${folder}/${inside}" }
+    let found = std.sys.Fs.list(here) catch {
+        e => return .Err(engine.EngineFault.new("io_error", "cannot read ${here}: ${e.kind.message()}"))
+    }
+    for i in 0u64..found.len() {
+        let name = found[i].name.clone()
+        if name.starts_with(".") || name == "target" { continue }
+        if skip_tests && name.ends_with("_tests.blood") { continue }
+        let path = if inside.is_empty() { name.clone() } else { "${inside}/${name}" }
+        match found[i].kind {
+            .Dir => read_below_raw(folder, path, skip_tests, mut keys, mut vals)?
+            .File => {
+                let bytes = std.sys.Fs.read("${folder}/${path}") catch {
+                    e => return .Err(engine.EngineFault.new("io_error", "cannot read ${folder}/${path}: ${e.kind.message()}"))
+                }
+                keys.push(move path)
+                vals.push(move bytes)
+            }
+            _ => return .Err(refuse("${folder}/${path} is a link or no ordinary file, and a player holds copies"))
+        }
+    }
+    .Ok(())
+}
+
+/// All files below a folder. Hidden ones and `target` stay out (and `*_tests.blood` when
+/// `skip_tests` is true); symlinks are refused because a custom workspace holds self-contained copies.
+priv fn read_folder_for_build(
+    folder: str,
+    skip_tests: bool,
+) -> Result<pe_codec.SortedMap<Vec<u8>>, engine.EngineFault> needs { std.sys.Fs } {
+    let (keys, vals) = read_folder_raw(folder, skip_tests)?
+    let n = keys.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    let keys_v = keys.view_of()
+    order.sort_by(|a: u64, b: u64| -> Ordering { pe_codec.cmp_str_bytes(keys_v[a], keys_v[b]) })
+    let skeys = Vec.with_capacity<str>(n)
+    let svals = Vec.with_capacity<Vec<u8>>(n)
+    for i in 0u64..n {
+        let idx = order[i]
+        skeys.push(std.mem.replace(mut keys[idx], ""))
+        svals.push(std.mem.replace(mut vals[idx], Vec.new<u8>()))
+    }
+    .Ok(pe_codec.SortedMap.from_sorted(move skeys, move svals))
+}
+
+/// A text file of a folder without its full-line comments, or an empty text.
+fn text_of(files: pe_codec.SortedMap<Vec<u8>>, path: str) -> str {
+    match files.get_view(path) { .Some(bytes) => without_comments(std.text.from_utf8_lossy(bytes.view_of())), .None => "" }
+}
+
+/// What a package lacks to be a `world.WorldPlugin`. The compiler checks the rest.
+priv fn missing_of_plugin_raw(names: [str], vals: [Vec<u8>], namespace_name: str) -> Option<str> {
+    let has_state = false
+    let has_sim = false
+    let ns_needle = "namespace ${namespace_name}\n"
+    for i in 0u64..names.len() {
+        if !names[i].ends_with(".blood") || names[i].ends_with("_tests.blood") { continue }
+        let raw = std.text.from_utf8_lossy(vals[i].view_of())
+        if !raw.contains("SimState") && !raw.contains("Sim<") { continue }
+        let text = without_comments(raw)
+        if !text.contains(ns_needle) { continue }
+        if text.contains("pub struct SimState ") || text.contains("pub struct SimState{") || text.contains("pub struct SimState\n") {
+            has_state = true
+        }
+        if text.contains("pub struct Sim<") { has_sim = true }
+        if has_state && has_sim { return .None }
+    }
+    if !has_state { return .Some("'pub struct SimState' in the namespace ${namespace_name}") }
+    if !has_sim { return .Some("'pub struct Sim<O>' in the namespace ${namespace_name}") }
+    .None
+}
+
+priv fn missing_of_plugin(files: pe_codec.SortedMap<Vec<u8>>, namespace_name: str) -> Option<str> {
+    missing_of_plugin_raw(files.keys_view(), files.vals_view(), namespace_name)
+}

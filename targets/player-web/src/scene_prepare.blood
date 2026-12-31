@@ -1,0 +1,650 @@
+/// Prepares a picture.
+namespace pe_player_web
+
+enum WebPreparedView {
+    Finished(pe_gpu_abi.FrameHeader)
+    Ready(WebPictureView)
+}
+
+struct WebPictureView {
+    tick: u32
+    eye: pe_math.Vec3
+    target: pe_math.Vec3
+    fov: f32
+    roll: f32
+    seconds: f32
+    alpha: f32
+    weather: world.Weather
+    standard: bool
+    cut: bool
+    clear_gi: bool
+    jitter: bool
+    offline: bool
+    views: DisplayViews
+    display: [u32; 2]
+    live: WebLiveViewConfig
+}
+
+fn WebScenePainter.prepare_picture(
+    mut sp: WebScenePainter,
+    game: WebGameSession,
+    mut ui: WebUiSession,
+    alpha_in: f32,
+    opts_json: str,
+) -> Result<WebPreparedView, str> {
+    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
+    sp.begin_stream()
+
+    let alpha = pe_math.f32_clamp(alpha_in, 0.0f32, 1.0f32)
+    let has_custom_cam = false
+    let eye_ovr: Option<pe_math.Vec3> = .None
+    let target_ovr: Option<pe_math.Vec3> = .None
+    let fov_ovr: Option<f32> = .None
+    let roll_ovr: Option<f32> = .None
+    let cut_ovr = false
+    let offline = sp.film_shadows > 0u32
+    let requested_scale = sp.scale
+    let film_path: Option<pe_stage.FilmPath> = .None
+    let film_advance = false
+    let film_keep = false
+    let directives = pe_render.SceneDirectives {}
+    let film_camera = if offline { Option<pe_render.FilmCamera>.Some(pe_render.FilmCamera {}) } else { Option<pe_render.FilmCamera>.None }
+    let rays = 0u32
+    let focus = 0.0f32
+    let clear_gi_ovr = false
+    let live_ovr = false
+    let audit_ovr = false
+    let shadow_attribution = false
+    let freeze_shadow_attribution = false
+    let shadow_cache_mib: Option<u32> = .None
+    let gpu_budget_mib: Option<u32> = .None
+    let cluster_error_scale = 1.0f32
+    let settle_ovr = false
+    let hurry_ovr = false
+    let jitter_ovr = true
+    let still = false
+    let cluster_error_ovr: Option<f32> = .None
+    let cluster_depth_ovr = true
+    let sec_ovr: Option<f32> = .None
+    let grade_ovr: Option<world.Grade> = .None
+    let optics_ovr: Option<world.CameraOptics> = .None
+    let exposure_ovr: Option<f32> = .None
+    let fog_ovr: Option<f32> = .None
+    let sun_ovr: Option<[f32; 3]> = .None
+    let strength_ovr: Option<f32> = .None
+    let clouds_ovr: Option<f32> = .None
+    let rain_ovr: Option<f32> = .None
+    let wind_ovr: Option<f32> = .None
+    let gi_ovr: Option<u32> = .None
+    let effects_ovr: Option<bool> = .None
+    let debug_ovr: u32 = 0u32
+    let stereo_ovr = false
+    let look_preview: Option<pe_render.LookPreview> = .None
+    let xr_hands: Option<pe_render.XrHandsPreview> = .None
+    let primary = PrimaryView {}
+    let views = DisplayViews {}
+    let target_overrides = pe_codec.SortedMap.new<world.RenderTargetState>()
+    let probe_override: Option<[f32; 3]> = .None
+    let display = [sp.surface_width, sp.surface_height]
+    let shading_ov = pe_render.ShadingOverrides {}
+    let bloom_on = true
+    let dof_on = true
+    let mb_on = true
+    let live_cfg = WebLiveViewConfig.inactive()
+    let has_live_view = false
+    let held_poses = Vec.new<WebHeldPose>()
+    let trimmed_opts = std.text.trim_view(opts_json)
+
+    if trimmed_opts.is_empty() || trimmed_opts == "{}" {
+        if sp.last_shading_json != "{}" { sp.last_shading_json = "{}" }
+    } else if sp.opts_cache.valid && sp.opts_cache.offline == offline && sp.opts_cache.raw == opts_json {
+        let c: view WebDrawOptsCache = sp.opts_cache
+        if !offline { requested_scale = c.scale_ovr ?? sp.scale }
+        if c.alpha_ovr is .Some(a) { alpha = a }
+        has_custom_cam = c.has_custom_cam
+        eye_ovr = c.eye_ovr
+        target_ovr = c.target_ovr
+        fov_ovr = c.fov_ovr
+        roll_ovr = c.roll_ovr
+        cut_ovr = c.cut_ovr
+        film_path = c.film_path
+        film_advance = c.film_advance
+        film_keep = c.film_keep
+        film_camera = c.film_camera
+        rays = c.rays
+        focus = c.focus
+        clear_gi_ovr = c.clear_gi_ovr
+        live_ovr = c.live_ovr
+        audit_ovr = c.audit_ovr
+        shadow_attribution = c.shadow_attribution
+        freeze_shadow_attribution = c.freeze_shadow_attribution
+        shadow_cache_mib = c.shadow_cache_mib
+        gpu_budget_mib = c.gpu_budget_mib
+        cluster_error_scale = c.cluster_error_scale
+        settle_ovr = c.settle_ovr
+        hurry_ovr = c.hurry_ovr
+        jitter_ovr = c.jitter_ovr
+        still = c.still
+        cluster_error_ovr = c.cluster_error_ovr
+        cluster_depth_ovr = c.cluster_depth_ovr
+        sec_ovr = c.sec_ovr
+        grade_ovr = c.grade_ovr
+        optics_ovr = c.optics_ovr
+        exposure_ovr = c.exposure_ovr
+        fog_ovr = c.fog_ovr
+        sun_ovr = c.sun_ovr
+        strength_ovr = c.strength_ovr
+        clouds_ovr = c.clouds_ovr
+        rain_ovr = c.rain_ovr
+        wind_ovr = c.wind_ovr
+        gi_ovr = c.gi_ovr
+        effects_ovr = c.effects_ovr
+        debug_ovr = c.debug_ovr
+        look_preview = c.look_preview
+        primary = c.primary
+        probe_override = c.probe_override
+        shading_ov = c.shading_ov
+        bloom_on = c.bloom_on
+        dof_on = c.dof_on
+        mb_on = c.mb_on
+        directives.tiles_only = c.tiles_only
+        if sp.last_shading_json != c.shading_json { sp.last_shading_json = c.shading_json.clone() }
+    } else {
+        let shading_json = "{}"
+        let scale_ovr: Option<f32> = .None
+        let alpha_ovr: Option<f32> = .None
+        let has_render_targets = false
+        let has_film_cam = false
+        let has_complex_directives = false
+        let has_primary = false
+        let has_views = false
+        let has_look_preview = false
+        let has_film_run = false
+        let parsed_ok = false
+        if (try std.json.Value.parse(opts_json)) is .Ok(root) {
+            parsed_ok = true
+            if root is .Object { keys, values } {
+                for i in 0u64..keys.len() {
+                    let k = keys[i]
+                    let v: view std.json.Value = values[i]
+                    if k == "scale" {
+                        if !offline && v.as_f64() is .Some(n) && std.f64.is_finite(n) {
+                            let s = n.to_f32()
+                            requested_scale = s
+                            scale_ovr = .Some(s)
+                        }
+                    } else if k == "alpha" {
+                        if v.as_f64() is .Some(n) && std.f64.is_finite(n) {
+                            let a = pe_math.f32_clamp(n.to_f32(), 0.0f32, 1.0f32)
+                            alpha = a
+                            alpha_ovr = .Some(a)
+                        }
+                    } else if k == "seconds" {
+                        if v.as_f64() is .Some(n) && std.f64.is_finite(n) { sec_ovr = .Some(n.to_f32()) }
+                    } else if k == "eye" {
+                        if v is .List { items } && items.len() >= 3u64 {
+                            eye_ovr = .Some(pe_math.Vec3.new(
+                                (items[0u64].as_f64() ?? 0.0).to_f32(),
+                                (items[1u64].as_f64() ?? 0.0).to_f32(),
+                                (items[2u64].as_f64() ?? 0.0).to_f32(),
+                            ))
+                            has_custom_cam = true
+                        }
+                    } else if k == "target" {
+                        if v is .List { items } && items.len() >= 3u64 {
+                            target_ovr = .Some(pe_math.Vec3.new(
+                                (items[0u64].as_f64() ?? 0.0).to_f32(),
+                                (items[1u64].as_f64() ?? 0.0).to_f32(),
+                                (items[2u64].as_f64() ?? 0.0).to_f32(),
+                            ))
+                            has_custom_cam = true
+                        }
+                    } else if k == "fov" {
+                        let .Some(n) = v.as_f64() else { return .Err("fov requires a number") }
+                        fov_ovr = .Some(pe_math.f32_clamp(n.to_f32(), 5.0f32, 155.0f32))
+                    } else if k == "roll" {
+                        if v.as_f64() is .Some(n) && std.f64.is_finite(n) { roll_ovr = .Some(n.to_f32()) }
+                    } else if k == "cut" {
+                        cut_ovr = v.as_bool() ?? false
+                    } else if k == "clearGi" {
+                        clear_gi_ovr = v.as_bool() ?? false
+                    } else if k == "live" {
+                        live_ovr = v.as_bool() ?? false
+                    } else if k == "tilesOnly" {
+                        let .Some(only) = v.as_bool() else { return .Err("tilesOnly must be a boolean") }
+                        directives.tiles_only = only
+                    } else if k == "settle" {
+                        settle_ovr = v.as_bool() ?? false
+                    } else if k == "hurry" {
+                        hurry_ovr = v.as_bool() ?? false
+                    } else if k == "jitter" {
+                        jitter_ovr = v.as_bool() ?? true
+                    } else if k == "still" {
+                        still = v.as_bool() ?? false
+                    } else if k == "clusterError" {
+                        if v.as_f64() is .Some(n) && std.f64.is_finite(n) && n >= 0.0 {
+                            cluster_error_ovr = .Some(pe_math.f32_clamp(n.to_f32(), 0.0f32, 1_000_000.0f32))
+                        }
+                    } else if k == "clusterDepth" {
+                        cluster_depth_ovr = v.as_bool() ?? true
+                    } else if k == "clusterErrorScale" {
+                        if v.as_f64() is .Some(n) {
+                            if !std.f64.is_finite(n) || n < 1.0 || n > 16.0 { return .Err("clusterErrorScale must be in 1..16") }
+                            cluster_error_scale = n.to_f32()
+                        }
+                    } else if k == "shading" {
+                        if v.is_object() {
+                            shading_json = std.json.Value.encode(v)
+                            bloom_on = shading_obj_bool(v, "bloom", true)
+                            dof_on = shading_obj_bool(v, "depthOfField", true)
+                            mb_on = shading_obj_bool(v, "motionBlur", true)
+                            shading_ov = pe_render.ShadingOverrides.from_json(v)?
+                        }
+                    } else if k == "grade" {
+                        if !v.is_null() { grade_ovr = .Some(parse_web_grade_value(v.to_owned())?) }
+                    } else if k == "optics" {
+                        if !v.is_null() { optics_ovr = .Some(parse_web_optics_value(v.to_owned())?) }
+                    } else if k == "exposure" {
+                        if v.as_f64() is .Some(n) && std.f64.is_finite(n) && n > 0.0 { exposure_ovr = .Some(n.to_f32()) }
+                    } else if k == "fog" {
+                        if v.as_f64() is .Some(n) && std.f64.is_finite(n) && n >= 0.0 { fog_ovr = .Some(n.to_f32()) }
+                    } else if k == "sun" {
+                        if v is .List { items } && items.len() >= 3u64 {
+                            let sx = (items[0u64].as_f64() ?? 0.0).to_f32()
+                            let sy = (items[1u64].as_f64() ?? 0.0).to_f32()
+                            let sz = (items[2u64].as_f64() ?? 0.0).to_f32()
+                            if std.f32.is_finite(sx) && std.f32.is_finite(sy) && std.f32.is_finite(sz) {
+                                sun_ovr = .Some([sx, sy, sz])
+                            }
+                        }
+                    } else if k == "strength" {
+                        if v.as_f64() is .Some(n) && std.f64.is_finite(n) && n >= 0.0 { strength_ovr = .Some(n.to_f32()) }
+                    } else if k == "clouds" {
+                        if v.as_f64() is .Some(n) && std.f64.is_finite(n) { clouds_ovr = .Some(n.to_f32()) }
+                    } else if k == "rain" {
+                        if v.as_f64() is .Some(n) && std.f64.is_finite(n) { rain_ovr = .Some(n.to_f32()) }
+                    } else if k == "wind" {
+                        if v.as_f64() is .Some(n) && std.f64.is_finite(n) { wind_ovr = .Some(n.to_f32()) }
+                    } else if k == "gi" {
+                        if v.as_u64() is .Some(n) { gi_ovr = .Some(n.to_u32()) }
+                    } else if k == "effects" {
+                        if v.as_bool() is .Some(b) { effects_ovr = .Some(b) }
+                    } else if k == "debug" {
+                        if v.as_u64() is .Some(n) { debug_ovr = n.to_u32() }
+                    } else if k == "renderTargets" {
+                        has_render_targets = true
+                        target_overrides = world.RenderTargetState.read_overrides(v.encode())?
+                    } else if k == "rays" {
+                        let .Some(n) = v.as_u64() else { return .Err("rays must be an unsigned integer") }
+                        if n > std.u32.MAX.to_u64() { return .Err("rays must be an unsigned integer") }
+                        rays = n.to_u32()
+                    } else if k == "focus" {
+                        let .Some(n) = v.as_f64() else { return .Err("focus requires a finite distance") }
+                        focus = n.to_f32()
+                    } else if k == "lookPreview" {
+                        if !(v is .Null) { has_look_preview = true }
+                    } else if k == "xrHands" {
+                        if !(v is .Null) { xr_hands = .Some(pe_render.XrHandsPreview.read(v)?) }
+                    } else if k == "probeTarget" {
+                        if !(v is .Null) {
+                            let .List { items } = v else { return .Err("camera.probeTarget needs three world coordinates") }
+                            if items.len() != 3u64 { return .Err("camera.probeTarget needs three world coordinates") }
+                            let point = [0.0f32; 3]
+                            for pi in 0u64..3u64 {
+                                let .Some(n) = items[pi].as_f64() else { return .Err("camera.probeTarget needs three world coordinates") }
+                                point[pi] = n.to_f32()
+                            }
+                            probe_override = .Some(point)
+                            world.Lens.validate_probe_target(probe_override)?
+                        }
+                    } else if k == "audit" {
+                        audit_ovr = v.as_bool() ?? false
+                    } else if k == "shadowAttribution" {
+                        let .Some(b) = v.as_bool() else { return .Err("shadowAttribution must be a boolean") }
+                        shadow_attribution = b
+                    } else if k == "freezeShadowAttribution" {
+                        let .Some(b) = v.as_bool() else { return .Err("freezeShadowAttribution must be a boolean") }
+                        freeze_shadow_attribution = b
+                    } else if k == "shadowCacheMiB" || k == "gpuBudgetMiB" {
+                        if !v.is_null() {
+                            let .Some(n) = v.as_u64() else { return .Err("${k} must be a nonnegative integer") }
+                            if n > std.u32.MAX.to_u64() { return .Err("${k} exceeds 32 bits") }
+                            if k == "shadowCacheMiB" { shadow_cache_mib = .Some(n.to_u32()) } else { gpu_budget_mib = .Some(n.to_u32()) }
+                        }
+                    } else if k == "liveView" {
+                        has_live_view = true
+                        live_cfg = parse_live_view_config(v.to_owned())
+                        if v.get_view("shadowHighlight") is .Some(highlight) {
+                            live_cfg.shadow_highlight = pe_render.ShadowHighlight.read(highlight.to_owned())?
+                        }
+                    } else if k == "held" {
+                        held_poses = parse_held_poses(v.to_owned())
+                    } else if k == "filmClip" || k == "filmUp" {
+                        has_film_cam = true
+                    } else if k == "filmRun" {
+                        has_film_run = true
+                    } else if k == "lights" || k == "boxes" || k == "filmLights" || k == "filmActors" {
+                        has_complex_directives = true
+                    } else if k == "mask" || k == "referenceAspect" || k == "nearMeters" || k == "farMeters" || k == "viewmodelFov"
+                        || k == "viewmodelNearMeters" || k == "viewmodel" || k == "up" || k == "clip" {
+                        has_primary = true
+                    } else if k == "views" || k == "stereo" {
+                        has_views = true
+                    }
+                }
+            }
+            if offline || has_film_cam {
+                film_camera = pe_render.FilmCamera.read(root, offline)?
+            }
+            if has_complex_directives {
+                directives = pe_render.SceneDirectives.read(root, offline)?
+            }
+            if offline && has_film_run && root.get_view("filmRun") is .Some(run) {
+                let .List { items } = run else { return .Err("filmRun must be [shot, first tick]") }
+                if items.len() != 2u64 { return .Err("filmRun must be [shot, first tick]") }
+                let shot = items[0u64].as_u64() ?? 4294967295u64
+                let first = items[1u64].as_u64() ?? 4294967295u64
+                if shot > 2147483647u64 || first > 2147483647u64 { return .Err("invalid film path") }
+                film_path = .Some(pe_stage.FilmPath { shot:shot.to_u32(),first:first.to_u32() })
+                if root.get_view("__filmAdvance") is .Some(v) { film_advance = v.as_bool() ?? false }
+                if root.get_view("__filmKeep") is .Some(v) { film_keep = v.as_bool() ?? false }
+            }
+            if has_primary {
+                primary = PrimaryView.read(root, film_camera)?
+            }
+            if has_views {
+                let display_lens = sp.running.view_of()[0u64].picture.lens
+                primary.apply(mut display_lens)
+                display_lens.film = film_camera
+                display_lens.focus = focus
+                display_lens.rays = rays
+                views = DisplayViews.parse(root, display_lens)?
+            }
+            if primary.clip is .Some(_) && (!views.cameras.is_empty() || !views.eyes.is_empty()) {
+                return .Err("clip requires a single live view")
+            }
+            if offline && !views.eyes.is_empty() { return .Err("stereo replaces views and needs a live presentation") }
+            stereo_ovr = !views.eyes.is_empty()
+            if has_look_preview && !offline && !stereo_ovr && views.cameras.is_empty() && root.get_view("lookPreview") is .Some(v) && !(v is .Null) {
+                look_preview = .Some(pe_render.LookPreview.read(v)?)
+            }
+        }
+        if sp.last_shading_json != shading_json {
+            sp.last_shading_json = shading_json.clone()
+        }
+        if parsed_ok && !has_render_targets && !has_views && !has_complex_directives
+            && xr_hands is .None && !has_live_view && held_poses.is_empty() {
+            sp.opts_cache = WebDrawOptsCache {
+                raw: opts_json.clone(), valid: true, offline, scale_ovr, alpha_ovr
+                has_custom_cam, eye_ovr, target_ovr, fov_ovr, roll_ovr, cut_ovr
+                film_path, film_advance, film_keep, film_camera, rays, focus
+                clear_gi_ovr, live_ovr, audit_ovr, shadow_attribution, freeze_shadow_attribution
+                shadow_cache_mib, gpu_budget_mib, cluster_error_scale, settle_ovr, hurry_ovr, jitter_ovr, still
+                cluster_error_ovr, cluster_depth_ovr, sec_ovr, grade_ovr, optics_ovr
+                exposure_ovr, fog_ovr, sun_ovr, strength_ovr, clouds_ovr, rain_ovr, wind_ovr
+                gi_ovr, effects_ovr, debug_ovr, look_preview, primary, probe_override
+                shading_ov, bloom_on, dof_on, mb_on, shading_json: move shading_json
+                tiles_only: directives.tiles_only
+            }
+        } else {
+            sp.opts_cache.valid = false
+        }
+    }
+    // A direct draw can request a new render scale independently of the
+    // worker resize message. Record the resize in this same frame stream.
+    if requested_scale != sp.scale {
+        let (surface, shown) = ([sp.surface_width, sp.surface_height], sp.shown)
+        sp.fit_display(surface, shown, requested_scale)?
+    }
+    if !held_poses.is_empty() {
+        let scoped_now = scoped_project_for_active_level(game)?
+        apply_actor_transforms(mut sp, scoped_now, held_poses.view_of())
+        sp.held_active = true
+    } else if sp.held_active {
+        let scoped_now = scoped_project_for_active_level(game)?
+        apply_actor_transforms(mut sp, scoped_now, [])
+        sp.held_active = false
+    }
+    if has_live_view {
+        sp.last_live_view = WebLiveViewConfig {
+            active: live_cfg.active, mode: live_cfg.mode.clone(), overlays: live_cfg.overlays.clone()
+            xray: live_cfg.xray, isolate: live_cfg.isolate, selected_tags: live_cfg.selected_tags.clone()
+            highlight_selected: live_cfg.highlight_selected, freeze_shadows: live_cfg.freeze_shadows
+            shadow_highlight: live_cfg.shadow_highlight.copied()
+        }
+        sp.last_live_view_default = false
+    } else if !sp.last_live_view_default {
+        sp.last_live_view = WebLiveViewConfig.inactive()
+        sp.last_live_view_default = true
+    }
+
+    if !sp.running.view_of()[0u64].picture.targets.is_empty() {
+        let targets = game.run.state.play.runtime.target_views(alpha)
+        for i in 0u64..target_overrides.len() {
+            let _ = targets.insert(target_overrides.keys_view()[i].clone(), target_overrides.val(i).to_owned())
+        }
+        let stages = sp.running.view_of_mut()
+        stages[0u64].picture.target_states = move targets
+    }
+    // A restored game can reach the same tick with another set of actors.
+    let replaced = sp.last_scene_epoch != game.scene_epoch
+    if game.run.state.tick != sp.last_tick_seen || replaced {
+        let rsl = sp.running.view_of_mut()
+        rsl[0u64].sync_tick(game.run.state.play, game.run.state.tick, replaced)
+        sp.last_tick_seen = game.run.state.tick
+        sp.last_scene_epoch = game.scene_epoch
+    }
+
+    let base_lens = interpolate_lens(game.run.state.play.previous_camera, game.run.state.play.camera, alpha)
+    let cinema_rig_active = false
+    if !has_custom_cam && !offline {
+        if web_cinema_rig_camera(game.run.plugins) is .Some((c_eye, c_target, c_fov, c_roll)) {
+            base_lens.eye = c_eye
+            base_lens.target = c_target
+            base_lens.fov = c_fov
+            base_lens.roll = c_roll
+            cinema_rig_active = true
+        }
+    }
+    if has_custom_cam || offline {
+        fov_ovr = .Some(fov_ovr ?? 49.0f32)
+        roll_ovr = .Some(roll_ovr ?? 0.0f32)
+    }
+    let base_eye = pe_math.Vec3.from_array(base_lens.eye)
+    let base_target = pe_math.Vec3.from_array(base_lens.target)
+    // Renderer.draw has its own clock. A caller may advance the game while
+    // holding the weather, shadows and effects still. The live frame clock
+    // supplies seconds explicitly, including interpolated presentation time.
+    let camera_seconds = sec_ovr ?? 0.0f32
+
+    // 1b. Update streamed cell `ModelWants` and `FarField` ground/stand-ins before `ModelPages` & `Painter`.
+    sp.prepare_streamed_cells(game, eye_ovr ?? base_eye, alpha)?
+    {
+        let stage = sp.running.view_of_mut()
+        // #if pe-sdf
+        sp.effects.sculpts.present(mut stage[0u64].painter, mut sp.keeper, game.run.state.play.poses)?
+        // #endif pe-sdf
+        let jump = game.run.state.play.poses.reordered() || stage[0u64].missed_camera_cut(game.run.state.play)
+        stage[0u64].painter.sample_pieces(game.run.plugins, alpha, jump)
+        // #if pe-animation
+        // #if pe-deformer
+        if !stage[0u64].motion.deformer_opt_ins.is_empty() {
+            let dqs = web_extract_dq_palettes(game.run.plugins, stage[0u64].deformer_opt_ins())
+            stage[0u64].set_dq_palettes(move dqs)
+        }
+        // #endif pe-deformer
+        web_forward_ue6_character_state(game.run.plugins, mut sp.effects, mut stage[0u64])
+        // #endif pe-animation
+    }
+
+    // 2. Step `ModelPages.fit` / `before_cut` before `Painter` draws (for clustered residency & budget changes)
+    sp.step_model_pages_before_draw()
+
+    // Forward per-frame clustered refinement knobs (`clusterError`, `clusterErrorScale`, `clusterDepth`),
+    // TAA `jitter`, display `grade` + HDR `headroom`, thin-lens `optics`, `exposure`, `fog`, and `effects`
+    // directly into `pe_render.Picture` / `Onset` (1:1 `origin/main:crates/render/src/render.rs`).
+    let scene_grade = if !has_custom_cam && base_lens.grade is .Some(_) { base_lens.grade } else { game.run.state.play.runtime.post_grade }
+    let effective_grade = match grade_ovr {
+        .Some(g) => g
+        .None => scene_grade ?? (authored.game.environment.grade ?? world.Grade.default())
+    }
+    let eff_optics: Option<world.CameraOptics> = if stereo_ovr { .None } else if !has_custom_cam && optics_ovr is .None { base_lens.optics } else { optics_ovr }
+    let tier_lens = !offline && sp.tier.lens_effects()
+    let lens_optics: Option<world.CameraOptics> = if tier_lens { eff_optics } else { .None }
+    let dof_lens: Option<world.CameraOptics> = if dof_on { lens_optics } else { .None }
+    // A custom camera owns its framing. Weather and lighting overrides alone
+    // still use the game lens, including for worker-submitted pictures.
+    let reference = if primary.reference_aspect is .Some(_) || has_custom_cam {
+        primary.reference_aspect
+    } else { base_lens.reference_aspect }
+    let fov_deg = pe_math.f32_clamp(fov_ovr ?? base_lens.fov, 5.0f32, 155.0f32)
+    let compiled_optics = match dof_lens {
+        .Some(o) => o.compile(fov_deg, 1.0f32)?
+        .None => pe_math.Vec4.zero()
+    }
+    let headroom = if !offline && sp.output_hdr && !stereo_ovr { sp.output_headroom } else { 0.0f32 }
+    let display_params = effective_grade.compile().with_headroom(headroom).params
+    if offline { display_params[4u64].z = 0.0f32 }
+    if !bloom_on {
+        display_params[3u64] = pe_math.Vec4.new(display_params[3u64].x, display_params[3u64].y, 0.0f32, display_params[3u64].w)
+    }
+    let streaks = if !tier_lens || stereo_ovr || !mb_on {
+        pe_math.Vec4.zero()
+    } else {
+        effective_grade.streaks(lens_optics)
+    }
+    let adapts = effective_grade.adapts()
+    let is_graded = offline || !(grade_ovr is .None) || !(scene_grade is .None) || !(authored.game.environment.grade is .None) || !(exposure_ovr is .None)
+    let want_jitter = !offline && jitter_ovr && sp.smooth.is_temporal() && debug_ovr == 0u32
+    let has_weather_ovr = !(sun_ovr is .None) || !(strength_ovr is .None) || !(clouds_ovr is .None) || !(rain_ovr is .None) || !(wind_ovr is .None) || fog_ovr is .Some(_) || exposure_ovr is .Some(_)
+    let weather = game.run.state.play.weather.current()
+    if sun_ovr is .Some(v) { weather.sun = v }
+    if strength_ovr is .Some(v) { weather.sun_strength = v }
+    if fog_ovr is .Some(v) { weather.fog = v }
+    if clouds_ovr is .Some(v) { weather.clouds = v }
+    if rain_ovr is .Some(v) { weather.rain = v }
+    if wind_ovr is .Some(v) { weather.wind = v }
+    if exposure_ovr is .Some(v) { weather.exposure = v }
+    sp.last_grade = effective_grade
+    sp.last_optics = eff_optics
+    sp.last_debug = debug_ovr
+    {
+        let rsl = sp.running.view_of_mut()
+        rsl[0u64].painter.hurried = hurry_ovr && !offline
+        rsl[0u64].picture.debug = debug_ovr
+        rsl[0u64].picture.shading = shading_ov
+        rsl[0u64].picture.traces = (shading_ov.mesh_tracing ?? true) && !sp.compact && rsl[0u64].options.traces
+        rsl[0u64].picture.outer_sun_cascade = shading_ov.outer_sun_cascade
+        rsl[0u64].picture.distant_caster_lod = shading_ov.distant_caster_lod
+        rsl[0u64].picture.extended_light_grid = shading_ov.extended_light_grid
+        rsl[0u64].picture.light_clusters = shading_ov.light_clusters
+        rsl[0u64].picture.bounce = gi_ovr ?? 0u32
+        sp.custom_weather_active = has_weather_ovr
+        sp.last_cluster_error_scale = if offline { 1.0f32 } else { cluster_error_scale }
+        rsl[0u64].painter.diag_set_audit(audit_ovr)
+        rsl[0u64].picture.live = live_ovr
+        rsl[0u64].picture.inspect_geometry = live_cfg.active
+        let probe = if probe_override is .Some(_) || has_custom_cam { probe_override } else { base_lens.probe_target }
+        rsl[0u64].picture.lens.probe_target = match probe {
+            .Some(point) => .Some(pe_math.Vec3.from_array(point))
+            .None => .None
+        }
+        primary.apply(mut rsl[0u64].picture.lens)
+        rsl[0u64].picture.lens.reference_aspect = reference
+        rsl[0u64].direct(move directives)
+        rsl[0u64].picture.lens.film = film_camera
+        if film_path is .Some(path) && rsl[0u64].simulates() {
+            if film_advance {
+                rsl[0u64].picture.lens.seconds = camera_seconds
+                rsl[0u64].picture.now.weather.x = weather.wind
+                sp.effects.advance_film(mut rsl[0u64], mut sp.keeper, game.run.state.play, path, film_keep)?
+                return .Ok(.Finished(sp.keeper.dev.finish_frame()))
+            }
+            sp.effects.from_lead(mut rsl[0u64], mut sp.keeper, game.run.state.play, path, false)?
+        }
+        rsl[0u64].picture.lens.focus = focus
+        rsl[0u64].picture.lens.rays = rays
+        rsl[0u64].picture.cluster_error = if offline && cluster_error_ovr is .None { .Some(0.0f32) } else { cluster_error_ovr }
+        rsl[0u64].picture.shadow_tick = game.run.state.tick
+        rsl[0u64].picture.shadow_attribution = shadow_attribution || (live_cfg.active && (live_cfg.shadow_highlight.present || live_cfg.overlays.contains("shadowCasters")))
+        rsl[0u64].picture.freeze_shadow_attribution = freeze_shadow_attribution || (live_cfg.active && live_cfg.freeze_shadows)
+        rsl[0u64].picture.shadow_cache_mib = shadow_cache_mib
+        rsl[0u64].picture.gpu_budget_mib = gpu_budget_mib
+        rsl[0u64].picture.cluster_error_scale = sp.last_cluster_error_scale
+        rsl[0u64].picture.cluster_depth = !offline && cluster_depth_ovr
+        rsl[0u64].picture.now.graded = is_graded
+        rsl[0u64].picture.now.display = display_params
+        rsl[0u64].picture.now.adapts = adapts
+        rsl[0u64].picture.now.streaks = streaks
+        rsl[0u64].picture.now.optics = compiled_optics
+        let eff_lens_opt = match effective_grade.lens_optics { .Some(lo) => Option<world.LensOptics>.Some(lo), .None => authored.game.environment.lens_optics }
+        let eff_lut_opt = match effective_grade.color_lut { .Some(cl) => Option<world.ColorLutConfig>.Some(cl), .None => authored.game.environment.color_lut }
+        rsl[0u64].picture.now.lens_optics = pe_render.lens_optics_from_world(eff_lens_opt)
+        rsl[0u64].picture.now.color_lut = eff_lut_opt
+        rsl[0u64].picture.now.authored_optics = dof_lens
+        rsl[0u64].options.jitter = want_jitter
+        rsl[0u64].options.effects = debug_ovr == 0u32 && (effects_ovr ?? true)
+    }
+
+    // 3. Draw REAL `pe_render.Painter` frame (honoring `settle` unseen GI warmup & `clearGi` relight)!
+    let cam_matches_game = !has_custom_cam && !has_weather_ovr || (
+        !has_weather_ovr
+        && (match eye_ovr { .Some(v) => v.distance(base_eye) <= 1.0e-4f32, .None => true })
+        && (match target_ovr { .Some(v) => v.distance(base_target) <= 1.0e-4f32, .None => true })
+        && (match fov_ovr { .Some(v) => std.f32.abs(v - base_lens.fov) <= 1.0e-4f32, .None => true })
+        && (match roll_ovr { .Some(v) => std.f32.abs(v - base_lens.roll) <= 1.0e-4f32, .None => true })
+    )
+
+    if offline || cinema_rig_active || primary.active() || reference != base_lens.reference_aspect || focus != 0.0f32 || (probe_override is .Some(_) && probe_override != base_lens.probe_target) { cam_matches_game = false }
+    sp.effects.prepare(mut sp.keeper, sp.running.view_of()[0u64], game.run.plugins, alpha, .Some(authored))?
+    if settle_ovr {
+        let fresh_scene = sp.scene_frames == 0u32 && !sp.settled_any
+        let can_use_stage_settle = cam_matches_game && (!clear_gi_ovr || fresh_scene) && (!cut_ovr || !sp.settled_any)
+        let rsl = sp.running.view_of_mut()
+        if can_use_stage_settle {
+            rsl[0u64].ticks = game.run.state.tick
+            sp.effects.camera(mut rsl[0u64], mut sp.keeper, game.run.state.play, alpha, true, camera_seconds)?
+            sp.running_fresh = true
+        } else {
+            let is_cut = cut_ovr || fresh_scene
+            running_draw_custom_cam(
+                mut sp.effects, mut rsl[0u64], mut sp.keeper, game.run.state.play, weather,
+                eye_ovr ?? base_eye,
+                target_ovr ?? base_target,
+                fov_ovr ?? base_lens.fov,
+                roll_ovr ?? base_lens.roll,
+                camera_seconds,
+                alpha, is_cut, clear_gi_ovr, want_jitter, true, [], display,
+            )?
+            sp.running_fresh = true
+        }
+        sp.settled_any = true
+        return .Ok(.Finished(sp.keeper.dev.finish_frame()))
+    }
+
+    views.place(sp.running.view_of()[0u64].picture.lens, eye_ovr ?? base_eye, target_ovr ?? base_target)?
+    {
+        let rsl = sp.running.view_of_mut()
+        rsl[0u64].picture.lens.look_preview = look_preview
+        rsl[0u64].picture.lens.still = still
+        ui.rig = .None
+        if !views.eyes.is_empty() {
+            let .Some(rig) = pe_render.StereoRig.from_camera(
+                eye_ovr ?? base_eye, target_ovr ?? base_target, views.eyes[0u64].floor_offset,
+            ) else { return .Err("invalid stereo tracking pose") }
+            ui.rig = .Some(rig)
+            if xr_hands is .Some(hands) {
+                rsl[0u64].xr_actors = hands.resolve(rig, authored, game.run.state.play.controls)?
+            }
+        }
+        rsl[0u64].painter.ui_needs_depth = ui.loaded && ui.spatial()
+    }
+    let can_use_stage_draw = views.cameras.is_empty() && cam_matches_game && !clear_gi_ovr && (!cut_ovr || sp.running_fresh)
+    .Ok(.Ready(WebPictureView {
+        tick: game.run.state.tick, eye: eye_ovr ?? base_eye, target: target_ovr ?? base_target
+        fov: fov_ovr ?? base_lens.fov, roll: roll_ovr ?? base_lens.roll
+        seconds: camera_seconds, alpha, weather, standard: can_use_stage_draw
+        cut: cut_ovr, clear_gi: clear_gi_ovr, jitter: want_jitter, offline
+        views: move views, display, live: move live_cfg
+    }))
+}

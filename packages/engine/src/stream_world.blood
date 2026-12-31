@@ -1,0 +1,632 @@
+/// The cells of a streamed world, with their heights, tints and pages.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Streamed World Catalog (`levels.json`, `stream/pages/*`, `stream/manifests/*`,
+// `stream/cells/*` or `stream/bundles/*`) — 1:1 with `origin/main:crates/engine/src/levels/stream.rs`
+// & `crates/world/src/levels/stream/{far.rs,stamp.rs,world.rs}`
+// ---------------------------------------------------------------------------
+
+/// Above this cell count, cell packages are bundled per catalogue page under
+/// `stream/bundles/{page}.json` and indexed exclusively by per-page manifests
+/// (`stream/manifests/{page}.json`), matching `origin/main:PAGED_MANIFEST_THRESHOLD`.
+pub const STREAM_PAGED_MANIFEST_THRESHOLD: u64 = 4096u64
+/// Cells per catalogue page edge (`origin/main:far::PAGE`).
+pub const STREAM_FAR_PAGE: i32 = 16i32
+/// Far terrain samples per cell edge in a page (`origin/main:far::FAR_SAMPLES`).
+pub const STREAM_FAR_SAMPLES: u32 = 4u32
+/// Stand-in boxes kept per cell in a catalogue page (`origin/main:far::PROXIES`).
+priv const STREAM_FAR_PROXIES: u64 = 6u64
+/// Floats per proxy row: kind, centre, half extents, rotation, rgb24 (`origin/main:far::STRIDE`).
+priv const STREAM_FAR_STRIDE: u64 = 12u64
+
+@inline
+priv fn stream_div_euclid_i32(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r != 0i32 && ((r < 0i32) != (b < 0i32)) { q - 1i32 } else { q }
+}
+
+@inline
+priv fn stream_div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+@inline
+priv fn stream_rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+priv fn stream_cell_key(c: world.CellCoord) -> str { "c${c.x}_${c.y}_${c.z}" }
+
+priv fn stream_page_name(px: i32, y: i32, pz: i32) -> str { "p${px}_${y}_${pz}" }
+
+@inline
+priv fn stream_round_mm(v: f32) -> f32 {
+    let r = std.f32.round(v * 1000.0f32) / 1000.0f32
+    if r == 0.0f32 { 0.0f32 } else { r }
+}
+
+@inline
+priv fn stream_round3(v: [f32; 3]) -> [f32; 3] {
+    [stream_round_mm(v[0u64]), stream_round_mm(v[1u64]), stream_round_mm(v[2u64])]
+}
+
+@inline
+priv fn stream_round4(v: [f32; 4]) -> [f32; 4] {
+    [stream_round_mm(v[0u64]), stream_round_mm(v[1u64]), stream_round_mm(v[2u64]), stream_round_mm(v[3u64])]
+}
+
+priv fn stream_safe_quat(r: [f32; 4]) -> pe_math.Quat {
+    let q = pe_math.Quat.from_array(r)
+    if q.is_finite() && q.length_squared() > 1e-8f32 {
+        q.normalize()
+    } else {
+        pe_math.Quat.identity()
+    }
+}
+
+priv fn stream_rotated_half_extents(rot: pe_math.Quat, half: pe_math.Vec3) -> pe_math.Vec3 {
+    let ax = rot.mul_vec3(pe_math.Vec3.unit_x()).abs()
+    let ay = rot.mul_vec3(pe_math.Vec3.unit_y()).abs()
+    let az = rot.mul_vec3(pe_math.Vec3.unit_z()).abs()
+    pe_math.Vec3.new(
+        ax.x * half.x + ay.x * half.y + az.x * half.z,
+        ax.y * half.x + ay.y * half.y + az.y * half.z,
+        ax.z * half.x + ay.z * half.y + az.z * half.z,
+    )
+}
+
+priv fn stream_proxy_kind(k: str) -> f32 {
+    if k == "sphere" || k == "ellipsoid" {
+        1.0f32
+    } else if k == "cylinder" || k == "capsule" || k == "cone" || k == "tube" || k == "torus" {
+        2.0f32
+    } else {
+        0.0f32
+    }
+}
+
+priv fn stream_hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
+    -1i32
+}
+
+priv fn stream_parse_hex_rgb24(color: str) -> u32 {
+    let raw: [u8] = color
+    let start: u64 = if !raw.is_empty() && raw[0u64] == 35u8 { 1u64 } else { 0u64 }
+    let n = raw.len() - start
+    if n == 6u64 {
+        let out: u32 = 0u32
+        for i in 0u64..6u64 {
+            let d = stream_hex_nibble(raw[start + i])
+            if d < 0i32 { return 0x808080u32 }
+            out = (out << 4u32) | d.to_u32()
+        }
+        return out & 0x00ff_ffffu32
+    }
+    if n == 3u64 {
+        let out: u32 = 0u32
+        for i in 0u64..3u64 {
+            let d = stream_hex_nibble(raw[start + i])
+            if d < 0i32 { return 0x808080u32 }
+            let byte = (d.to_u32() << 4u32) | d.to_u32()
+            out = (out << 8u32) | byte
+        }
+        return out & 0x00ff_ffffu32
+    }
+    0x808080u32
+}
+
+priv struct StreamExportWorld {
+    size: u32
+    tiles: art.CellTilesConfig
+    origins: pe_codec.SortedMap<world.CellCoord>
+    named_by_cell: pe_codec.SortedMap<str>
+    scene_terrains: pe_codec.SortedMap<world.Terrain>
+    base_terrain: world.Terrain
+    has_extent: bool
+    ext_min: world.CellCoord
+    ext_max: world.CellCoord
+    initial_cell: world.CellCoord
+    load_radius: f64
+    release_radius: f64
+    assign: bool
+    far_cells: u32
+    far_standins: u32
+    max_live: u32
+    max_entities: u32
+    focus_count: u64
+    stamps: Vec<world.StreamStampTemplate>
+    authored_by_cell: pe_codec.SortedMap<Vec<Vec<world.Entity>>>
+}
+
+priv fn stream_entity_mobile(e: world.Entity) -> bool {
+    if !(e.driver is .None) { return true }
+    match e.body {
+        .Some(b) => b.kind != .Static
+        .None => false
+    }
+}
+
+priv fn parse_stream_export_world(p: Project, map: LevelMap, world_proj: world.Project) -> Result<StreamExportWorld, EngineFault> {
+    let .Some(cells_v) = map.config.get_view("cells") else {
+        return .Err(EngineFault.new("invalid_request", "streamed world requires cells configuration"))
+    }
+    let size = j_opt_u64(cells_v, "size", 64u64)?.to_u32()
+    if world.valid_cell_size(size) is .Err(why) {
+        return .Err(EngineFault.new("invalid_request", why))
+    }
+
+    // Reject shared `Prop` entities matching `origin/main:crates/engine/src/levels/stream.rs:155-157`.
+    for i in 0u64..world_proj.scene.entities.len() {
+        let e = world_proj.scene.entities[i]
+        if (map.owners.get_cloned(e.id) ?? "") == "" && e.has_prop {
+            return .Err(EngineFault.new(
+                "invalid_request",
+                "${e.id}: every cell shares this Prop, but a Prop is part of the level's fixed mesh and would jump when the frame origin moves. Give the entity a Visual instead",
+            ))
+        }
+    }
+
+    let tiles = art.CellTilesConfig.default()
+    if cells_v.get_view("terrain") is .Some(tv) && tv.is_object() {
+        tiles.segments = j_opt_u64(tv, "segments", tiles.segments.to_u64())?.to_u32()
+        tiles.seed = j_opt_u64(tv, "seed", tiles.seed.to_u64())?.to_u32()
+        tiles.relief = j_opt_f64(tv, "relief", tiles.relief.to_f64()).to_f32()
+        tiles.max_seam = j_opt_f64(tv, "maxSeam", tiles.max_seam.to_f64()).to_f32()
+        tiles.ridges = j_opt_f64(tv, "ridges", tiles.ridges.to_f64()).to_f32()
+    }
+
+    let origins = pe_codec.SortedMap.new<world.CellCoord>()
+    let named_by_cell = pe_codec.SortedMap.new<str>()
+    if cells_v.get_view("origins") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let .Some(coord) = parse_cell_coord_val(values[i]) else {
+                return .Err(EngineFault.new("invalid_request", "cells.origins.${keys[i]} needs [x, y, z] integer cell coordinates"))
+            }
+            let _ = origins.insert(keys[i].clone(), coord)
+            let _ = named_by_cell.insert(stream_cell_key(coord), keys[i].clone())
+        }
+    }
+    if !origins.contains(map.initial) {
+        let z = world.CellCoord.zero()
+        let _ = origins.insert(map.initial.clone(), z)
+        let _ = named_by_cell.insert(stream_cell_key(z), map.initial.clone())
+    }
+    let initial_cell = origins.get_cloned(map.initial) ?? world.CellCoord.zero()
+
+    let stream_v = match cells_v.get_view("stream") {
+        .Some(sv) if sv.is_object() => sv.to_owned()
+        _ => empty_object()
+    }
+    let has_extent = false
+    let ext_min = world.CellCoord.zero()
+    let ext_max = world.CellCoord.zero()
+    if stream_v.get_view("extent") is .Some(ev) && ev.is_object() {
+        let .Some(lo_v) = ev.get_view("min") else { return .Err(EngineFault.new("invalid_request", "cells.stream.extent needs min and max")) }
+        let .Some(hi_v) = ev.get_view("max") else { return .Err(EngineFault.new("invalid_request", "cells.stream.extent needs min and max")) }
+        let .Some(lo) = parse_cell_coord_val(lo_v) else { return .Err(EngineFault.new("invalid_request", "cells.stream.extent.min needs [x, y, z]")) }
+        let .Some(hi) = parse_cell_coord_val(hi_v) else { return .Err(EngineFault.new("invalid_request", "cells.stream.extent.max needs [x, y, z]")) }
+        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+            return .Err(EngineFault.new("invalid_request", "cells.stream.extent.min must not exceed max"))
+        }
+        has_extent = true
+        ext_min = lo
+        ext_max = hi
+    }
+
+    let cfg = world.StreamConfig.default()
+    if stream_v.get_view("load") is .Some(v) && !v.is_null() { cfg.load = .Some(j_opt_f64(stream_v, "load", size.to_f64()).to_f32()) }
+    if stream_v.get_view("release") is .Some(v) && !v.is_null() { cfg.release = .Some(j_opt_f64(stream_v, "release", size.to_f64() * 1.25).to_f32()) }
+    if stream_v.get_view("recenter") is .Some(v) && !v.is_null() { cfg.recenter = .Some(j_opt_u64(stream_v, "recenter", 1u64)?.to_u32()) }
+    cfg.assign = j_opt_bool(stream_v, "assign", false)
+    if stream_v.get_view("budget") is .Some(bv) {
+        cfg.budget = match world.StreamBudget.parse(bv) {
+            .Ok(b) => b
+            .Err(why) => return .Err(EngineFault.new("invalid_request", why))
+        }
+    }
+    if stream_v.get_view("far") is .Some(fv) && fv.is_object() {
+        cfg.far.cells = j_opt_u64(fv, "cells", 24u64)?.to_u32()
+        cfg.far.standins = j_opt_u64(fv, "standins", 2048u64)?.to_u32()
+    }
+    if has_extent {
+        cfg.extent = .Some(world.StreamExtent { min: ext_min, max: ext_max })
+    }
+    if cfg.validate(size) is .Err(why) {
+        return .Err(EngineFault.new("invalid_request", why))
+    }
+
+    let base_terrain = world_proj.game.terrain_or_default()
+    let scene_terrains = pe_codec.SortedMap.new<world.Terrain>()
+    if map.config.get_view("scenes") is .Some(.Object { keys: sk, values: sv }) {
+        for i in 0u64..sk.len() {
+            if sv[i].get_view("terrain") is .Some(tv) && tv.is_object() {
+                if world.Terrain.from_text(std.json.encode<std.json.Value>(tv)) is .Ok(terr) {
+                    let _ = scene_terrains.insert(sk[i].clone(), move terr)
+                }
+            }
+        }
+    }
+
+    // Partition non-shared authored entity trees into their home cells once.
+    let children_of = pe_codec.SortedMap.new<Vec<u64>>()
+    for i in 0u64..world_proj.scene.entities.len() {
+        if world_proj.scene.entities[i].parent is .Some(pid) {
+            if children_of.index_of(pid) is .Some(idx) {
+                children_of.with_val_mut(idx, |mut kids: Vec<u64>| { kids.push(i) })
+            } else {
+                let kids = Vec.new<u64>()
+                kids.push(i)
+                let _ = children_of.insert(pid.clone(), move kids)
+            }
+        }
+    }
+
+    let authored_by_cell = pe_codec.SortedMap.new<Vec<Vec<world.Entity>>>()
+    for i in 0u64..world_proj.scene.entities.len() {
+        let root = world_proj.scene.entities[i]
+        if !(root.parent is .None) { continue }
+        let owner = map.owners.get_cloned(root.id) ?? ""
+        if owner.is_empty() { continue }
+        let base_cell = origins.get_cloned(owner) ?? initial_cell
+        let (cell, local_pos) = if cfg.assign {
+            match world.CellAddress.new(base_cell, root.transform.translation, size) {
+                .Ok(addr) => (addr.cell, addr.local)
+                .Err(_) => (base_cell, root.transform.translation)
+            }
+        } else {
+            (base_cell, root.transform.translation)
+        }
+        // BFS tree order matching `origin/main:crates/world/src/levels/stream/world.rs:106-114`.
+        let tree_indices = Vec.new<u64>()
+        tree_indices.push(i)
+        let k: u64 = 0u64
+        while k < tree_indices.len() {
+            let cur_id = world_proj.scene.entities[tree_indices[k]].id
+            if children_of.get_view(cur_id) is .Some(kids) {
+                for ki in 0u64..kids.len() { tree_indices.push(kids[ki]) }
+            }
+            k += 1u64
+        }
+        let tree = Vec.with_capacity<world.Entity>(tree_indices.len())
+        for ti in 0u64..tree_indices.len() {
+            let ent = world_proj.scene.entities[tree_indices[ti]].clone_entity()
+            if ti == 0u64 { ent.transform.translation = local_pos }
+            tree.push(move ent)
+        }
+        let ck = stream_cell_key(cell)
+        if authored_by_cell.index_of(ck) is .Some(cidx) {
+            authored_by_cell.with_val_mut_arg(cidx, move tree, |mut list: Vec<Vec<world.Entity>>, move t: Vec<world.Entity>| {
+                list.push(move t)
+            })
+        } else {
+            let list = Vec.new<Vec<world.Entity>>()
+            list.push(move tree)
+            let _ = authored_by_cell.insert(ck, move list)
+        }
+    }
+
+    let focus_count: u64 = match stream_v.get_view("focus") {
+        .Some(.List { items }) => items.len()
+        _ => 0u64
+    }
+    let stamps = match world.stream_parse_stamp_templates(world_proj, stream_v, size) {
+        .Ok(t) => move t
+        .Err(why) => return .Err(EngineFault.new("invalid_request", why))
+    }
+    let _ = p
+
+    .Ok(StreamExportWorld {
+        size
+        tiles
+        origins: move origins
+        named_by_cell: move named_by_cell
+        scene_terrains: move scene_terrains
+        base_terrain: move base_terrain
+        has_extent
+        ext_min
+        ext_max
+        initial_cell
+        load_radius: cfg.load_radius(size)
+        release_radius: cfg.release_radius(size)
+        assign: cfg.assign
+        far_cells: cfg.far.cells
+        far_standins: cfg.far.standins
+        max_live: cfg.budget.max_live
+        max_entities: cfg.budget.max_entities
+        focus_count
+        stamps: move stamps
+        authored_by_cell: move authored_by_cell
+    })
+}
+
+priv fn StreamExportWorld.has_cell(sw: StreamExportWorld, c: world.CellCoord) -> bool {
+    if sw.has_extent
+        && c.x >= sw.ext_min.x && c.x <= sw.ext_max.x
+        && c.y >= sw.ext_min.y && c.y <= sw.ext_max.y
+        && c.z >= sw.ext_min.z && c.z <= sw.ext_max.z
+    {
+        return true
+    }
+    sw.named_by_cell.contains(stream_cell_key(c))
+}
+
+fn StreamExportWorld.total_cells(sw: StreamExportWorld) -> u64 {
+    let ext_count: u64 = if sw.has_extent {
+        let dx = (sw.ext_max.x.to_i64() - sw.ext_min.x.to_i64() + 1i64).to_u64()
+        let dy = (sw.ext_max.y.to_i64() - sw.ext_min.y.to_i64() + 1i64).to_u64()
+        let dz = (sw.ext_max.z.to_i64() - sw.ext_min.z.to_i64() + 1i64).to_u64()
+        dx * dy * dz
+    } else {
+        0u64
+    }
+    let seen_outside = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..sw.origins.len() {
+        if sw.origins.val_at_view(i) is .Some(c) {
+            let in_ext = sw.has_extent
+                && c.x >= sw.ext_min.x && c.x <= sw.ext_max.x
+                && c.y >= sw.ext_min.y && c.y <= sw.ext_max.y
+                && c.z >= sw.ext_min.z && c.z <= sw.ext_max.z
+            if !in_ext {
+                let _ = seen_outside.insert(stream_cell_key(c), true)
+            }
+        }
+    }
+    ext_count + seen_outside.len()
+}
+
+fn StreamExportWorld.cell_name(sw: StreamExportWorld, c: world.CellCoord) -> str {
+    let ck = stream_cell_key(c)
+    sw.named_by_cell.get_cloned(ck) ?? ck
+}
+
+/// Unique `([px, pz], y)` catalogue pages in exact `origin/main` `BTreeSet<([i32; 2], i32)>` order.
+fn StreamExportWorld.pages(sw: StreamExportWorld) -> Vec<([i32; 2], i32)> {
+    let out = Vec.new<([i32; 2], i32)>()
+    let seen = pe_codec.SortedMap.new<bool>()
+    if sw.has_extent && sw.ext_min.x <= sw.ext_max.x && sw.ext_min.y <= sw.ext_max.y && sw.ext_min.z <= sw.ext_max.z {
+        let px0 = stream_div_euclid_i32(sw.ext_min.x, STREAM_FAR_PAGE)
+        let px1 = stream_div_euclid_i32(sw.ext_max.x, STREAM_FAR_PAGE)
+        let pz0 = stream_div_euclid_i32(sw.ext_min.z, STREAM_FAR_PAGE)
+        let pz1 = stream_div_euclid_i32(sw.ext_max.z, STREAM_FAR_PAGE)
+        let px = px0
+        while px <= px1 {
+            let pz = pz0
+            while pz <= pz1 {
+                let y = sw.ext_min.y
+                while y <= sw.ext_max.y {
+                    let pname = stream_page_name(px, y, pz)
+                    if !seen.contains(pname) {
+                        let _ = seen.insert(pname, true)
+                        out.push(([px, pz], y))
+                    }
+                    y += 1i32
+                }
+                pz += 1i32
+            }
+            px += 1i32
+        }
+    }
+    for i in 0u64..sw.origins.len() {
+        if sw.origins.val_at_view(i) is .Some(c) {
+            let px = stream_div_euclid_i32(c.x, STREAM_FAR_PAGE)
+            let pz = stream_div_euclid_i32(c.z, STREAM_FAR_PAGE)
+            let pname = stream_page_name(px, c.y, pz)
+            if !seen.contains(pname) {
+                let _ = seen.insert(pname, true)
+                out.push(([px, pz], c.y))
+            }
+        }
+    }
+    // Sort by `(px, pz, y)` ascending (matching Rust `BTreeSet<([i32; 2], i32)>`).
+    for i in 1u64..out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0u64 {
+            let prev = out[j - 1u64]
+            let before = key.0[0u64] < prev.0[0u64]
+                || (key.0[0u64] == prev.0[0u64] && key.0[1u64] < prev.0[1u64])
+                || (key.0[0u64] == prev.0[0u64] && key.0[1u64] == prev.0[1u64] && key.1 < prev.1)
+            if !before { break }
+            out[j] = prev
+            j -= 1u64
+        }
+        out[j] = key
+    }
+    move out
+}
+
+fn StreamExportWorld.page_cells(sw: StreamExportWorld, page: [i32; 2], y: i32) -> Vec<world.CellCoord> {
+    let out = Vec.new<world.CellCoord>()
+    let dz: i32 = 0i32
+    while dz < STREAM_FAR_PAGE {
+        let dx: i32 = 0i32
+        while dx < STREAM_FAR_PAGE {
+            let c = world.CellCoord.new(page[0u64] * STREAM_FAR_PAGE + dx, y, page[1u64] * STREAM_FAR_PAGE + dz)
+            if sw.has_cell(c) {
+                out.push(c)
+            }
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+    move out
+}
+
+priv fn StreamExportWorld.cell_height_at(sw: StreamExportWorld, c: world.CellCoord, lx: f32, lz: f32) -> Option<f32> {
+    if !sw.scene_terrains.is_empty() {
+        if sw.named_by_cell.get_view(stream_cell_key(c)) is .Some(name) {
+            if sw.scene_terrains.get_view(name) is .Some(t) {
+                return .Some(t.height(lx, lz))
+            }
+            return .Some(sw.base_terrain.height(lx, lz))
+        }
+    }
+    if sw.has_cell(c) {
+        return .Some(sw.base_terrain.height(lx, lz))
+    }
+    .None
+}
+
+fn StreamExportWorld.lattice(sw: StreamExportWorld, gx: i64, gz: i64, stratum: i32) -> i16 {
+    let n = sw.tiles.segments.to_i64()
+    if sw.scene_terrains.is_empty() && sw.base_terrain.is_flat_plane() {
+        return art.cell_patch_finish(sw.tiles, sw.base_terrain.elevation, gx, gz)
+    }
+    let step = sw.size.to_f32() / n.to_f32()
+    let hx = gx + n / 2i64
+    let kx = stream_div_euclid_i64(hx, n)
+    let x0 = kx - (if stream_rem_euclid_i64(hx, n) == 0i64 { 1i64 } else { 0i64 })
+    let x1 = kx
+    let hz = gz + n / 2i64
+    let kz = stream_div_euclid_i64(hz, n)
+    let z0 = kz - (if stream_rem_euclid_i64(hz, n) == 0i64 { 1i64 } else { 0i64 })
+    let z1 = kz
+    let sum: f32 = 0.0f32
+    let count: u32 = 0u32
+    let dz = z0
+    while dz <= z1 {
+        let dx = x0
+        while dx <= x1 {
+            if dx >= -2147483648i64 && dx <= 2147483647i64 && dz >= -2147483648i64 && dz <= 2147483647i64 {
+                let c = world.CellCoord.new(dx.to_i32(), stratum, dz.to_i32())
+                if sw.cell_height_at(c, (gx - dx * n).to_f32() * step, (gz - dz * n).to_f32() * step) is .Some(h) {
+                    sum += h
+                    count += 1u32
+                }
+            }
+            dx += 1i64
+        }
+        dz += 1i64
+    }
+    let h = if count == 0u32 { sw.base_terrain.elevation } else { sum / count.to_f32() }
+    art.cell_patch_finish(sw.tiles, h, gx, gz)
+}
+
+fn StreamExportWorld.tint(sw: StreamExportWorld, at_x: i64, at_z: i64, y: i32, stride: i64) -> u32 {
+    let n = sw.tiles.segments.to_i64()
+    let gx = at_x - stream_rem_euclid_i64(at_x + n / 2i64, stride)
+    let gz = at_z - stream_rem_euclid_i64(at_z + n / 2i64, stride)
+    let is_beach = art.cell_patch_noise(gx, gz, 8i64, sw.tiles.seed ^ 151u32) > 0.82f32
+    if !sw.scene_terrains.is_empty() {
+        let cx = stream_div_euclid_i64(gx + n / 2i64, n).to_i32()
+        let cz = stream_div_euclid_i64(gz + n / 2i64, n).to_i32()
+        if sw.named_by_cell.get_view(stream_cell_key(world.CellCoord.new(cx, y, cz))) is .Some(name) {
+            if sw.scene_terrains.get_view(name) is .Some(t) {
+                return if is_beach { t.beach } else { t.turf }
+            }
+        }
+    }
+    if is_beach { sw.base_terrain.beach } else { sw.base_terrain.turf }
+}
+
+priv fn stream_sample_cell_heights(heights: [i16], segments: u32, size: u32, x: f32, z: f32) -> f32 {
+    let side = segments.to_u64() + 1u64
+    if heights.len() < side * side || segments == 0u32 { return 0.0f32 }
+    let spacing = size.to_f64() / segments.to_f64()
+    let half = segments.to_f64() * 0.5
+    let max_q = segments.to_f64()
+    let qx = pe_math.f64_clamp(x.to_f64() / spacing + half, 0.0, max_q)
+    let qz = pe_math.f64_clamp(z.to_f64() / spacing + half, 0.0, max_q)
+    let ix = std.num.min(qx.to_u64(), side - 2u64)
+    let jz = std.num.min(qz.to_u64(), side - 2u64)
+    let u = (qx - ix.to_f64()).to_f32()
+    let v = (qz - jz.to_f64()).to_f32()
+    let a = jz * side + ix
+    let v00 = heights[a].to_f32()
+    let v10 = heights[a + 1u64].to_f32()
+    let v01 = heights[a + side].to_f32()
+    let v11 = heights[a + side + 1u64].to_f32()
+    let cm = if u >= v {
+        v00 * (1.0f32 - u) + v10 * (u - v) + v11 * v
+    } else {
+        v00 * (1.0f32 - v) + v01 * (v - u) + v11 * u
+    }
+    cm * 0.01f32
+}
+
+priv struct StreamVisualRef {
+    mesh: str
+    materials: pe_codec.SortedMap<str>
+    proxy: Option<u64> = .None
+    stand: bool = false
+    shadow_only: bool
+    decals: bool
+    entity: str
+    actor: Option<str>
+    kind: str
+    asset: Option<str>
+    asset_digest: Option<str>
+    material: Option<str>
+    material_digest: Option<str>
+    translation: [f32; 3]
+    rotation: [f32; 4]
+    scale: [f32; 3]
+    bounds_half: [f32; 3]
+    color: str
+    roughness: f32
+    metallic: f32
+    emission: f32
+    opacity: f32
+    casts_shadow: bool
+    section_mask: u32
+    clip: Option<str>
+    static_placement: bool
+    lod_radius: f32
+}
+
+priv fn stream_write_visual(mut jb: JsonOut, v: StreamVisualRef, proxy: Option<u64>) {
+    jb.push_raw("{\"entity\":"); jb.push_str(v.entity)
+    if v.actor is .Some(act) { jb.push_raw(",\"actor\":"); jb.push_str(act) }
+    jb.push_raw(",\"kind\":"); jb.push_str(v.kind)
+    if v.asset is .Some(aid) { jb.push_raw(",\"asset\":"); jb.push_str(aid) }
+    if v.asset_digest is .Some(ad) { jb.push_raw(",\"assetDigest\":"); jb.push_str(ad) }
+    if v.material is .Some(mid) { jb.push_raw(",\"material\":"); jb.push_str(mid) }
+    if v.material_digest is .Some(md) { jb.push_raw(",\"materialDigest\":"); jb.push_str(md) }
+    jb.push_raw(",\"translation\":"); jb.push_f32_3(v.translation)
+    jb.push_raw(",\"rotation\":"); jb.push_f32_4(v.rotation)
+    jb.push_raw(",\"scale\":"); jb.push_f32_3(v.scale)
+    jb.push_raw(",\"boundsHalf\":"); jb.push_f32_3(v.bounds_half)
+    jb.push_raw(",\"color\":"); jb.push_str(v.color)
+    jb.push_raw(",\"roughness\":"); jb.push_f32(v.roughness)
+    jb.push_raw(",\"metallic\":"); jb.push_f32(v.metallic)
+    jb.push_raw(",\"emission\":"); jb.push_f32(v.emission)
+    jb.push_raw(",\"opacity\":"); jb.push_f32(v.opacity)
+    jb.push_raw(",\"castsShadow\":"); jb.push_bool(v.casts_shadow)
+    if v.section_mask != std.u32.MAX {
+        jb.push_raw(",\"sectionMask\":"); jb.push_u64(v.section_mask.to_u64())
+    }
+    if v.clip is .Some(cl) { jb.push_raw(",\"clip\":"); jb.push_str(cl) }
+    jb.push_raw(",\"staticPlacement\":"); jb.push_bool(v.static_placement)
+    jb.push_raw(",\"lodRadius\":"); jb.push_f32(v.lod_radius)
+    jb.push_raw(",\"mesh\":"); jb.push_str(v.mesh)
+    if v.shadow_only { jb.push_raw(",\"shadowOnly\":true") }
+    if !v.decals { jb.push_raw(",\"receivesDecals\":false") }
+    if v.stand { jb.push_raw(",\"stand\":true") }
+    if proxy is .Some(index) { jb.push_raw(",\"proxy\":"); jb.push_u64(index) }
+    if !v.materials.is_empty() {
+        jb.push_raw(",\"materials\":{")
+        for i in 0u64..v.materials.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            if v.materials.key_at(i) is .Some(key) && v.materials.val_at_view(i) is .Some(id) {
+                jb.push_str(key); jb.push_byte(58u8); jb.push_str(id)
+            }
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+}
+
+priv struct StreamAssetRef {
+    role: str
+    format: str
+    digest: str
+    instances: u32
+}

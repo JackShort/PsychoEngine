@@ -1,0 +1,613 @@
+/// Draws the frames of a film in browsers.
+namespace pe
+
+priv fn cinema_browser_unpremultiply_rgba_to_png(raw: [u8], w: u32, h: u32) -> Result<(Vec<u8>, Vec<u8>), engine.EngineFault> {
+    let expected = w.to_u64() * h.to_u64() * 4u64
+    if raw.len() != expected {
+        return .Err(engine.EngineFault.new("preview_failed", "incomplete browser interface layer (${raw.len()} vs ${expected})"))
+    }
+    let px_n = w.to_u64() * h.to_u64()
+    let straight = Vec.with_capacity<u8>(expected)
+    for i in 0u64..px_n {
+        let base = i * 4u64
+        let r = raw[base]; let g = raw[base + 1u64]; let b = raw[base + 2u64]; let a = raw[base + 3u64]
+        if a == 0u8 {
+            straight.push(0u8); straight.push(0u8); straight.push(0u8); straight.push(0u8)
+        } else if a == 255u8 {
+            straight.push(r); straight.push(g); straight.push(b); straight.push(255u8)
+        } else {
+            let au = a.to_u32()
+            let half = au / 2u32
+            let sr = (std.num.min(r, a).to_u32() * 255u32 + half) / au
+            let sg = (std.num.min(g, a).to_u32() * 255u32 + half) / au
+            let sb = (std.num.min(b, a).to_u32() * 255u32 + half) / au
+            straight.push(sr.to_u8()); straight.push(sg.to_u8()); straight.push(sb.to_u8()); straight.push(a)
+        }
+    }
+    let png = pe_cinema.encode_rgba8_png(w, h, straight.view_of()) catch {
+        e => return .Err(engine.EngineFault.new("preview_failed", e.message))
+    }
+    .Ok((move png, move straight))
+}
+
+priv fn cinema_locate_sealed_build(root: str, req_build: str) -> Result<(str, str, str), engine.EngineFault> needs { std.sys.Fs } {
+    if !has_disk_project_root(root) {
+        return .Err(engine.EngineFault.new("invalid_request", "browser film rendering requires a project folder on disk with a sealed build"))
+    }
+    let bid = req_build.clone()
+    if bid.is_empty() || bid == "workspace" {
+        let bdir_root = "${root}/.engine/builds"
+        let entries = std.sys.Fs.list(bdir_root) catch { _ => Vec.new<std.sys.DirEntry>() }
+        let best = ""
+        for i in 0u64..entries.len() {
+            if entries[i].kind is std.sys.FileKind.Dir {
+                let m = "${bdir_root}/${entries[i].name}/manifest.json"
+                if std.sys.Fs.exists(m) catch { _ => false } {
+                    best = entries[i].name.clone()
+                }
+            }
+        }
+        if best.is_empty() {
+            return .Err(engine.EngineFault.new("build_not_found", "browser film rendering requires a sealed build; run build.create first"))
+        }
+        bid = best
+    }
+    let bdir = "${root}/.engine/builds/${bid}"
+    let mbytes = std.sys.Fs.read("${bdir}/manifest.json") catch {
+        _ => return .Err(engine.EngineFault.new("build_not_found", "sealed build '${bid}' not found at '${bdir}/manifest.json'"))
+    }
+    let seal = pe_codec.sha256(mbytes.view_of())
+    .Ok((bid, bdir, seal))
+}
+
+/// The browser and native workers both use one request per line and a private
+/// readback directory. Launch the dedicated film runtime once per batch so
+/// replay verification, coverage, pupil samples and GI never pass through PNG.
+priv fn CinemaWarmNativeWorker.browser(
+    rt: engine.BrowserPreviewRuntime, dir: str, build: str, req: std.json.Value, bid: str,
+) -> Result<CinemaWarmNativeWorker, engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let runtime = rt.preview_mjs.replace("tools/preview.mjs", "tests/runtime/cinema-worker.mjs")
+    let default_client = rt.preview_mjs.replace("tools/preview.mjs", "target/client")
+    let client = std.sys.Env.var("ENGINE_CINEMA_CLIENT") ?? default_client
+    // A film is drawn by this player, whatever its build holds
+    if engine.other_web_client(client, false) is .Some(fault) { return .Err(fault) }
+    let cmd = std.sys.command(rt.node_bin)
+    cmd.env = .Some(rt.child_env.clone())
+    std.sys.arg(mut cmd, runtime)
+    std.sys.arg(mut cmd, build)
+    std.sys.arg(mut cmd, client)
+    std.sys.arg(mut cmd, dir)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    }) catch {
+        _ => return .Err(engine.EngineFault.new("preview_worker_spawn", "could not start the WebGPU film worker"))
+    }
+    let worker = CinemaWarmNativeWorker {
+        channel_dir: dir.clone(), child: move child,
+        watch: engine.WorkerWatch.start(engine.PreviewWorkerPatience.default(), std.perf.now_ns())
+        stderr_buf: engine.LogTail.new(), hidden: engine.worker_hidden()
+    }
+    let hello = pe_cinema.JObj.new()
+    hello.put("op", pe_cinema.jstr("open"))
+    hello.put("build", pe_cinema.jstr(bid))
+    for key in ["width", "height", "shadows", "rays", "tileSize", "tier"] {
+        if req.get_view(key) is .Some(val) { hello.put(key, pe_cinema.jclone(val)) }
+    }
+    let message = std.json.encode<std.json.Value>(hello.build())
+    if (try worker.child.write_all(std.bytes.of_str("${message}\n").view_of())).is_err() {
+        let fault = worker.stopped("WebGPU film worker refused the opening request")
+        worker.close_browser()
+        return .Err(move fault)
+    }
+    .Ok(move worker)
+}
+
+priv fn CinemaWarmNativeWorker.stop_browser(mut w: CinemaWarmNativeWorker) needs { std.sys.Process } {
+    let _ = try w.child.write_all(std.bytes.of_str("{\"op\":\"close\"}\n").view_of())
+    w.child.close_stdin()
+}
+
+priv fn CinemaWarmNativeWorker.wait_browser(move w: CinemaWarmNativeWorker, until: u64) needs { std.sys.Process } {
+    let CinemaWarmNativeWorker { channel_dir: _, child, watch: _, stderr_buf: _, hidden: _ } = move w
+    let now = std.perf.now_ns()
+    let remaining = if now < until { until - now } else { 1u64 }
+    if (try child.wait_within(remaining)) is .Ok(.Some(_)) {
+        let _ = try child.close_exit()
+    } else { child.abort() }
+}
+
+priv fn CinemaWarmNativeWorker.close_browser(move w: CinemaWarmNativeWorker) needs { std.sys.Process } {
+    w.stop_browser()
+    w.wait_browser(std.perf.now_ns() + 3_000_000_000u64)
+}
+
+priv fn CinemaWarmNativeWorker.browser_send(
+    mut w: CinemaWarmNativeWorker, raw: str,
+) -> Result<(), engine.EngineFault> {
+    if (try w.child.write_all(std.bytes.of_str("${raw}\n").view_of())).is_err() {
+        return .Err(w.stopped("WebGPU film worker closed before it accepted the request"))
+    }
+    .Ok(())
+}
+
+priv fn cinema_browser_live(folder: str) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    if !folder.is_empty() && is_detached_job_cancelled(folder) {
+        return .Err(engine.EngineFault.new("cancelled", "film render cancelled"))
+    }
+    .Ok(())
+}
+
+priv fn CinemaWarmNativeWorker.browser_wait(
+    mut w: CinemaWarmNativeWorker, folder: str, expected: [str],
+) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {
+    let verified = 0u64
+    let completed = 0u64
+    let progress = std.perf.now_ns()
+    loop {
+        // Draining the pipes and checking for cancellation are independent
+        // of the (much longer) inactivity deadline for a slow traced frame.
+        cinema_browser_live(folder)?
+        if std.perf.now_ns() - progress >= 1_800_000_000_000u64 {
+            return .Err(engine.EngineFault.new("preview_worker_timeout", "WebGPU film worker made no progress for 1800 seconds"))
+        }
+        let reply = match w.read_json_line(250_000_000u64) {
+            .Err(problem) => {
+                if problem.code == "preview_worker_timeout" || problem.code == "preview_worker_stalled" { continue }
+                return .Err(move problem)
+            }
+            .Ok(v) => move v
+        }
+        if reply.get_view("step") is .Some(value) {
+            let at = value.as_u64() ?? 0u64
+            if !expected.is_empty() || at <= completed || reply.get_view("ok") is .Some(_) {
+                return .Err(engine.EngineFault.new("preview_failed", "invalid browser film progress"))
+            }
+            completed = at
+            progress = std.perf.now_ns()
+            continue
+        }
+        if reply.get_view("verifiedTick") is .Some(value) {
+            let at = value.as_u64() ?? 0u64
+            if at <= verified || at >= expected.len() || reply.get_view("ok") is .Some(_) || engine.j_opt_str(reply, "digest") != .Some(expected[at].clone()) {
+                return .Err(engine.EngineFault.new("preview_failed", "invalid browser replay check at tick ${at}"))
+            }
+            verified = at
+            progress = std.perf.now_ns()
+            continue
+        }
+        if !engine.j_opt_bool(reply, "ok", false) {
+            let detail = engine.j_opt_str(reply, "error") ?? "WebGPU film worker failed"
+            return .Err(engine.EngineFault.new("preview_failed", detail))
+        }
+        let .Some(report) = reply.get_view("report") else {
+            return .Err(engine.EngineFault.new("preview_failed", "WebGPU film worker returned no pass report"))
+        }
+        if !expected.is_empty() && engine.j_opt_str(report, "finalState") != .Some(expected[expected.len() - 1u64].clone()) {
+            return .Err(engine.EngineFault.new("preview_failed", "browser replay did not reach the native final state"))
+        }
+        return .Ok(pe_cinema.jclone(report))
+    }
+}
+
+/// The spare owns no readback data. It receives only open and start, so it can
+/// compile shaders and replay the recording while the active page still draws.
+/// Wait for and compare the full setup report before drawing on a new page.
+priv linear struct FilmBrowser {
+    rt: engine.BrowserPreviewRuntime
+    dir: str
+    build: str
+    bid: str
+    folder: str
+    hello: std.json.Value
+    setup: str
+    expected: Vec<str>
+    active: Vec<CinemaWarmNativeWorker>
+    spare: Vec<CinemaWarmNativeWorker>
+    closing: Vec<std.sys.Thread<()>>
+    budget: u64
+    left: u64
+    batches: u64 = 0u64
+    bytes: u64 = 0u64
+    batch: u64 = 0u64
+    gpu: u64 = 0u64
+    wasm: u64 = 0u64
+    ready: u64 = 0u64
+    opening: u64 = 0u64
+    small: bool = false
+    signature: str = ""
+    adapter: str = ""
+}
+
+fn FilmBrowser.plan(
+    rt: engine.BrowserPreviewRuntime, dir: str, build: str, req: std.json.Value, bid: str,
+    folder: str, budget: u64, total: u64,
+) -> Result<FilmBrowser, engine.EngineFault> {
+    let .Some(recording) = req.get_view("recording") else {
+        return .Err(engine.EngineFault.new("invalid_request", "the browser needs the film's input ledger"))
+    }
+    let expected = cj_str_list(req, "tickHashes")
+    let ticks = cj_u32(recording, "ticks", 0u32)
+    if expected.len() != ticks.to_u64() + 1u64 {
+        return .Err(engine.EngineFault.new("invalid_request", "a browser film needs one native replay digest per tick"))
+    }
+    let start = pe_cinema.JObj.new()
+    start.put("op", pe_cinema.jstr("start"))
+    for key in ["recording", "levels", "tickHashes"] {
+        if req.get_view(key) is .Some(val) { start.put(key, pe_cinema.jclone(val)) }
+    }
+    let hello = pe_cinema.JObj.new()
+    if req.get_view("profile") is .Some(level) { hello.put("tier", pe_cinema.jclone(level)) }
+    for key in ["width", "height", "shadows", "rays", "tileSize"] {
+        if req.get_view(key) is .Some(val) { hello.put(key, pe_cinema.jclone(val)) }
+    }
+    .Ok(FilmBrowser {
+        rt: engine.BrowserPreviewRuntime {
+            node_bin: rt.node_bin.clone(), playwright_entry: rt.playwright_entry.clone(),
+            preview_mjs: rt.preview_mjs.clone(), chromium_bin: rt.chromium_bin.clone(), child_env: rt.child_env.clone()
+        }
+        dir: dir.clone(), build: build.clone(), bid: bid.clone(), folder: folder.clone()
+        hello: hello.build(), setup: start.build().encode(), expected: move expected
+        active: Vec.new_linear<CinemaWarmNativeWorker>(), spare: Vec.new_linear<CinemaWarmNativeWorker>()
+        closing: Vec.new_linear<std.sys.Thread<()>>(), budget, left: total
+    })
+}
+
+fn FilmBrowser.close(move b: FilmBrowser) needs { std.sys.Process } {
+    let FilmBrowser { active, spare, closing, .. } = move b
+    // Both children must see EOF while the caller still owns them.
+    // Waiting on one first can leave a second browser in startup when
+    // the detached job reaches its cancellation deadline.
+    for i in 0u64..active.len() { active[i].stop_browser() }
+    for i in 0u64..spare.len() { spare[i].stop_browser() }
+    let until = std.perf.now_ns() + 3_000_000_000u64
+    for worker in move active { worker.wait_browser(until) }
+    for worker in move spare { worker.wait_browser(until) }
+    for thread in move closing { std.sys.Thread.join(move thread) }
+}
+
+priv fn retire_film_browser(move w: CinemaWarmNativeWorker) needs { std.sys.Process } {
+    w.close_browser()
+}
+
+priv fn FilmBrowser.retire(mut b: FilmBrowser) needs { std.sys.Threads, std.sys.Process } {
+    while !b.closing.is_empty() {
+        if (try b.closing.pop()) is .Ok(thread) { std.sys.Thread.join(move thread) }
+    }
+    if !b.active.is_empty() && (try b.active.pop()) is .Ok(old) {
+        match move std.sys.Thread.spawn(move old, std.sys.Thread.Options { name: .Some("film browser close") }, retire_film_browser) {
+            .Ok(thread) => b.closing.push(move thread)
+            .Err(failed) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move failed
+                arg.close_browser()
+            }
+        }
+    }
+}
+
+priv fn FilmBrowser.launch(b: FilmBrowser) -> Result<CinemaWarmNativeWorker, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let worker = CinemaWarmNativeWorker.browser(b.rt, b.dir, b.build, b.hello, b.bid)?
+    if worker.browser_send(b.setup) is .Err(fault) {
+        worker.close_browser()
+        return .Err(move fault)
+    }
+    .Ok(move worker)
+}
+
+priv fn FilmBrowser.ensure(mut b: FilmBrowser) -> Result<(), engine.EngineFault>
+needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    cinema_browser_live(b.folder)?
+    if !b.active.is_empty() && b.batch < b.budget { return .Ok(()) }
+    let from_spare: Option<std.json.Value> = .None
+    if !b.spare.is_empty() && (try b.spare.pop()) is .Ok(incoming) {
+        b.retire()
+        match incoming.browser_wait(b.folder, b.expected.view_of()) {
+            .Ok(info) => {
+                from_spare = .Some(move info)
+                b.active.push(move incoming)
+            }
+            .Err(_) => {
+                // The optional page may have died beside a busy device.
+                // Fall back to a single fresh worker after checking the job.
+                incoming.close_browser()
+                cinema_browser_live(b.folder)?
+            }
+        }
+    }
+    let report = match from_spare {
+        .Some(info) => move info
+        .None => {
+            if !b.active.is_empty() && (try b.active.pop()) is .Ok(old) { old.close_browser() }
+            let before = std.perf.now_ns()
+            let fresh = b.launch()?
+            b.active.push(move fresh)
+            let info = b.active[0u64].browser_wait(b.folder, b.expected.view_of())?
+            b.opening = std.perf.now_ns() - before
+            move info
+        }
+    }
+    let stamp = pe_cinema.jfingerprint(report)
+    if b.batches == 0u64 {
+        b.signature = move stamp
+        b.adapter = match report.get_view("device") {
+            .Some(.Str { value }) => value.clone()
+            .Some(device) => std.json.encode<std.json.Value>(pe_cinema.jclone(device))
+            .None => ""
+        }
+        b.small = report.get_view("gpuBytes") is .Some(gpu) && (gpu.as_u64() ?? std.u64.MAX) <= (2u64 << 30u64)
+    } else if stamp != b.signature {
+        return .Err(engine.EngineFault.new("preview_failed", "player, replay or GPU changed between film batches"))
+    }
+    b.batches += 1u64
+    b.ready = std.perf.now_ns()
+    b.batch = 0u64
+    .Ok(())
+}
+
+fn FilmBrowser.read(
+    mut b: FilmBrowser, request: std.json.Value, expected: u64,
+) -> Result<(Vec<u8>, std.json.Value), engine.EngineFault> needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    b.ensure()?
+    b.active[0u64].browser_send(request.encode())?
+    let report = b.active[0u64].browser_wait(b.folder, [])?
+    if engine.j_opt_bool(report, "lead", false) {
+        return .Err(engine.EngineFault.new("preview_failed", "the film worker needs camera history for this shot"))
+    }
+    if report.get_view("wasmBytes") is .Some(v) { b.wasm = std.num.max(b.wasm, v.as_u64() ?? 0u64) }
+    if report.get_view("gpuBytes") is .Some(v) { b.gpu = std.num.max(b.gpu, v.as_u64() ?? 0u64) }
+    let body = std.sys.Fs.read("${b.dir}/readback.bin") catch {
+        _ => return .Err(engine.EngineFault.new("preview_failed", "missing browser film readback"))
+    }
+    if body.len() != expected {
+        return .Err(engine.EngineFault.new("preview_failed", "incomplete browser film readback (${body.len()} / ${expected} bytes)"))
+    }
+    b.batch += expected
+    b.bytes += expected
+    b.left -= std.num.min(b.left, expected)
+    if b.spare.is_empty() && b.small && pe_cinema.next_browser_due(
+        b.budget, b.batch, b.left, (std.perf.now_ns() - b.ready).to_f64() * 1.0e-9, b.opening.to_f64() * 1.0e-9,
+    ) {
+        if b.launch() is .Ok(spare) { b.spare.push(move spare) }
+    }
+    .Ok((move body, move report))
+}
+
+
+priv fn cinema_browser_request(frame: std.json.Value, name: str) -> Result<std.json.Value, engine.EngineFault> {
+    if frame.get_view("planes") is .Some(all) && all.get_view(name) is .Some(plane) {
+        let message = pe_cinema.jclone(plane)
+        if frame.get_view("leads") is .Some(rows) {
+            pe_cinema.jset(mut message,"leads",pe_cinema.jclone(rows))
+        }
+        return .Ok(move message)
+    }
+    .Err(engine.EngineFault.new("invalid_request", "no '${name}' command in this film frame"))
+}
+
+priv fn render_cinema_batch_browser(
+    root: str,
+    rt: engine.BrowserPreviewRuntime,
+    req: std.json.Value,
+    job_folder: str, resume: bool,
+    mut transient_blobs: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<str, engine.EngineFault> needs { std.sys.Threads, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t0 = std.perf.now_ns()
+    let width = cj_u32(req, "width", 640u32)
+    let height = cj_u32(req, "height", 360u32)
+    let temporal = cj_u32(req, "temporal", 1u32)
+    let spatial = cj_u32(req, "spatial", 1u32)
+    let iface_mode = engine.j_opt_str(req, "interface") ?? "off"
+    let req_build = engine.j_opt_str(req, "build") ?? ""
+    let (bid, bdir, seal) = cinema_locate_sealed_build(root, req_build)?
+    let fps: [u32; 2] = [24u32, 1u32]
+    if req.get_view("fps") is .Some(.List { items }) && items.len() >= 2u64 {
+        fps[0u64] = (items[0u64].as_u64() ?? 24u64).to_u32()
+        fps[1u64] = (items[1u64].as_u64() ?? 1u64).to_u32()
+    }
+    let outputs = cj_str_list(req, "outputs")
+    let want_png = false
+    let want_exr = false
+    for oi in 0u64..outputs.len() {
+        if outputs[oi] == "png" { want_png = true }
+        if outputs[oi] == "exr" { want_exr = true }
+    }
+    let passes = cj_str_list(req, "passes")
+    let frames_list = cj_val_list(req, "frames")
+    if frames_list.is_empty() && !(req.get_view("frames") is .Some(.List { .. })) {
+        return .Err(engine.EngineFault.new("invalid_request", "cinema.gpu_render missing frames list"))
+    }
+    if std.sys.Env.var("ENGINE_CINEMA_BROWSER_MIB") is .Some(raw) {
+        let mib = std.num.parse_u64(raw.trim()) catch { _ => 0u64 }
+        if mib == 0u64 || mib > (std.u64.MAX >> 20u64) { return .Err(engine.EngineFault.new("invalid_request", "ENGINE_CINEMA_BROWSER_MIB must be at least 1")) }
+    }
+    let budget = cinema_read_budget_bytes(true)
+    let px = width.to_u64() * height.to_u64()
+
+    let tag = pe_codec.digest_str("br:${bid}:${std.perf.now_ns()}")[0u64..12u64].clone()
+    // Keep readbacks under their owning job. If a killed worker cannot
+    // close its page, the next worker can finish without leaving orphans.
+    let base = if job_folder.is_empty() { "${root}/.engine/work" } else { job_folder.clone() }
+    let work_base = "${base}/cinema-br-${std.sys.Process.pid()}-${tag}"
+    let _ = try std.sys.Fs.remove_tree(work_base)
+    if (try std.sys.Fs.make_dir_all(work_base)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed creating browser cinema work dir '${work_base}'"))
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(work_base) }
+
+    let beauty_bytes = px * 16u64 + (if iface_mode != "off" { px * 4u64 } else { 0u64 })
+    let frame_bytes = beauty_bytes + passes.len() * px * 16u64
+    let format = FilmFormat {
+        root: if has_disk_project_root(root) { root.clone() } else { "" }
+        width, height, fps
+        png: want_png, exr: want_exr, traced: false
+    }
+    let writer = FilmWriter.start(format)?
+    defer { writer.close() }
+    let browser = FilmBrowser.plan(rt, work_base, bdir, req, bid, job_folder, budget, frames_list.len() * frame_bytes)?
+    defer { browser.close() }
+    let job = FilmBatch {
+        player: "", folder: job_folder.clone(), channel: "", width, height, timeout: CINEMA_GPU_FRAME_TIMEOUT_NS
+        frames: frames_list.len(), completed: 0u64, frame: 0u32, restarts: 0u64
+    }
+    let checkpoint = !job_folder.is_empty()
+    let plan_id = engine.j_opt_str(req, "plan") ?? "film"
+    let identity = pe_cinema.jclone(req)
+    let _ = pe_cinema.jremove(mut identity, "frames")
+    let _ = pe_cinema.jremove(mut identity, "revision")
+    // Validate the take and pin the running client and GPU before accepting
+    // a receipt from an earlier submission or interrupted worker.
+    if checkpoint && !frames_list.is_empty() { browser.ensure()? }
+    let batch_key = pe_codec.digest_str("${pe_cinema.jfingerprint(identity)}/${seal}/${browser.signature}")
+    for fi in 0u64..frames_list.len() {
+        let fitem = frames_list[fi]
+        let frame_num = cj_u32(fitem, "frame", 0u32)
+        job.frame = frame_num
+        writer.poll(mut job, mut transient_blobs, false)?
+        let frame_key = pe_codec.digest_str("film-web-plane-v1/${batch_key}/${pe_cinema.jfingerprint(fitem)}")
+        let receipt = if checkpoint {
+            safe_join_under(root, ".engine/films/${plan_id}/.checkpoint/${frame_num}.json")?
+        } else { "" }
+        job.progress(job.completed)
+        let frame_sample = match fitem.get_view("sample") {
+            .Some(sv) => pe_cinema.jclone(sv)
+            .None => pe_cinema.jobj_empty()
+        }
+        let frame_burn_in = engine.j_opt_str(fitem, "burnIn") ?? ""
+        let frame_work = FilmFrame {
+            number: frame_num, sample: move frame_sample, checkpoint: move receipt, key: move frame_key,
+            burn_in: move frame_burn_in,
+        }
+        let layer = iface_mode == "both" || iface_mode == "separate"
+        if frame_work.resume(root, resume, format, layer, passes.view_of()) is .Some(saved) {
+            browser.left -= std.num.min(browser.left, frame_bytes)
+            writer.cached(mut job, mut transient_blobs, saved)?
+            continue
+        }
+        let missing = Vec.new<str>()
+        for pass in passes {
+            if !frame_work.has(pass) { missing.push(pass.clone()) }
+        }
+        let recover_beauty = frame_work.has("beauty") && !missing.is_empty()
+        writer.begin(move frame_work)
+        let saved = (passes.len() - missing.len()) * px * 16u64 + (if recover_beauty { beauty_bytes } else { 0u64 })
+        browser.left -= std.num.min(browser.left, saved)
+        if !recover_beauty {
+            let plane = cinema_browser_request(fitem, "beauty")?
+            let (raw, report) = browser.read(plane, px * 16u64)?
+            let linear = pe_cinema.decode_rgba32f_le(raw.view_of(), width, height) catch {
+                e => return .Err(engine.EngineFault.new("preview_failed", e.message))
+            }
+            let samples = cj_u32(report, "samples", temporal * spatial)
+            let brep = pe_cinema.compute_linear_beauty_report(linear.view_of(), width, height, samples)
+            if report is .Object { keys, values } {
+                for i in 0u64..keys.len() { pe_cinema.jset(mut brep, keys[i], pe_cinema.jclone(values[i])) }
+            }
+            let brep_json = std.json.encode<std.json.Value>(brep)
+            let overlay: Option<Vec<u8>> = .None
+            let interface_png: Option<Vec<u8>> = .None
+            if iface_mode != "off" {
+                let layer_msg = cinema_browser_request(fitem, "interface")?
+                let (raw_if, _) = browser.read(layer_msg, px * 4u64)?
+                let (if_png, straight_rgba) = cinema_browser_unpremultiply_rgba_to_png(raw_if.view_of(), width, height)?
+                if layer { interface_png = .Some(move if_png) }
+                if iface_mode == "composite" || iface_mode == "both" { overlay = .Some(move straight_rgba) }
+            }
+            let result = FilmPlane {
+                name: "beauty", pixels: move linear, report: move brep_json
+                interface_png: move interface_png, overlay: move overlay
+            }
+            writer.submit(mut job, mut transient_blobs, move result, missing.is_empty())?
+        }
+        for pi in 0u64..missing.len() {
+            job.live()?
+            let pname = missing[pi]
+            let pass_msg = cinema_browser_request(fitem, pname)?
+            let (pass_raw, _) = browser.read(pass_msg, px * 16u64)?
+            let pixels = pe_cinema.decode_rgba32f_le(pass_raw.view_of(), width, height) catch {
+                e => return .Err(engine.EngineFault.new("preview_failed", e.message))
+            }
+            let result = FilmPlane { name: pname.clone(), pixels: move pixels }
+            writer.submit(mut job, mut transient_blobs, move result, pi + 1u64 == missing.len())?
+        }
+    }
+    let completed_frames = writer.finish(mut job, mut transient_blobs)?
+    let elapsed_s = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+    let frames_str = move completed_frames
+    let out = engine.JsonOut.with_capacity(frames_str.len() + 256u64)
+    out.push_raw("{\"ok\":true,\"backend\":\"browser\",\"tier\":")
+    out.push_str(engine.j_opt_str(req, "profile") ?? "")
+    out.push_raw(",\"gpuBackend\":\"webgpu\",\"adapter\":")
+    out.push_str(browser.adapter)
+    out.push_raw(",\"profile\":{\"readbackBytes\":")
+    out.push_u64(browser.bytes)
+    out.push_raw(",\"browserBatches\":")
+    out.push_u64(browser.batches)
+    out.push_raw(",\"peakWasmBytes\":")
+    out.push_u64(browser.wasm)
+    out.push_raw(",\"peakGpuBytesEstimate\":")
+    out.push_u64(browser.gpu)
+    out.push_raw(",\"seconds\":")
+    out.push_f64(elapsed_s)
+    out.push_raw("},\"frames\":")
+    out.push_raw(frames_str)
+    out.push_byte(125u8)
+    .Ok(out.into_str())
+}
+
+/// Dispatch a verified cinema batch to the selected graphics device.
+priv fn handle_cinema_gpu_render_errand(
+    svc: engine.EngineService,
+    at_rev: str,
+    root: str,
+    _source: str,
+    input: str,
+    job_folder: str,
+    resume: bool,
+    mut transient_blobs: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<str, engine.EngineFault> needs { std.sys.Threads, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let req = engine.parse_json_obj(input)?
+    // Settle the level before any player draws, so that every frame and its receipt have the same one.
+    let filmed = svc.store.read_revision(resolve_cinema_build_revision(svc, at_rev, req))?
+    let level = engine.preview_profile(filmed, engine.j_opt_str(req, "profile") ?? "", true)?
+    pe_cinema.jset(mut req, "profile", pe_cinema.jstr(level))
+    let req_backend = engine.j_opt_str(req, "backend") ?? "auto"
+    let env_backend = std.sys.Env.var("PSYCHOENGINE_PREVIEW_BACKEND") ?? ""
+    let effective_backend = if req_backend != "auto" && !req_backend.is_empty() {
+        req_backend
+    } else if !env_backend.is_empty() {
+        env_backend
+    } else {
+        "native"
+    }
+    let home = engine.discover_engine_home(.None)
+    if effective_backend == "browser" {
+        let rt_opt: Option<engine.BrowserPreviewRuntime> = match engine.discover_browser_preview_runtime(home) {
+            .Some(rt) => .Some(move rt)
+            .None => engine.discover_browser_preview_runtime("")
+        }
+        let .Some(rt) = rt_opt else {
+            return .Err(engine.EngineFault.new(
+                "browser_preview_unavailable",
+                "Browser WebGPU preview runtime (tools/preview.mjs + Chromium) is unavailable.",
+            ))
+        }
+        return render_cinema_batch_browser(root, rt, req, job_folder, resume, mut transient_blobs)
+    }
+
+    let player_opt: Option<str> = match engine.discover_native_player_bin(home) {
+        .Some(p) => .Some(p)
+        .None => match engine.discover_native_player_bin("") {
+            .Some(p) => .Some(p)
+            .None => engine.discover_native_player_bin(root)
+        }
+    }
+    let .Some(player_bin) = player_opt else {
+        return .Err(engine.EngineFault.new(
+            "missing_player",
+            "Native authoring GPU player (target/native/authoring/psychoengine-player) not found; set PSYCHOENGINE_PLAYER_BIN or build the authoring player.",
+        ))
+    }
+    // Discovery already upgrades shipping players. A second search here can
+    // replace an explicit PSYCHOENGINE_PLAYER_BIN with an older checkout build.
+    render_cinema_batch_native(svc, at_rev, root, player_bin, req, job_folder, resume, mut transient_blobs)
+}

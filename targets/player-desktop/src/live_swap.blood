@@ -1,0 +1,531 @@
+/// Loads a build, swaps it into a running game and takes it back.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// Sealed Build / Project Folder Loader & Atomic Live Swap / Rollback / Redo
+// ---------------------------------------------------------------------------
+
+/// Fingerprint of the active live build inside an interactive `PlaySession`.
+pub struct LiveBuildSnapshot {
+    pub path: str
+    pub build: str
+    pub game_id: str
+    pub scene_id: str
+    pub simulation: str
+    pub renderer: str
+    pub graph_sha: str
+    pub plugins_sha: str
+    pub world_sha: str
+    pub scenery_sha: str
+    pub materials_sha: str
+    pub models_sha: str
+    pub virtual_sha: str
+    pub virtual_count: u64
+    pub sealed: bool
+    pub script_sha: str
+    pub ui_sha: str
+}
+
+pub fn LiveBuildSnapshot.clone_snap(s: LiveBuildSnapshot) -> LiveBuildSnapshot {
+    LiveBuildSnapshot {
+        path: s.path.clone()
+        build: s.build.clone()
+        game_id: s.game_id.clone()
+        scene_id: s.scene_id.clone()
+        simulation: s.simulation.clone()
+        renderer: s.renderer.clone()
+        graph_sha: s.graph_sha.clone()
+        plugins_sha: s.plugins_sha.clone()
+        world_sha: s.world_sha.clone()
+        scenery_sha: s.scenery_sha.clone()
+        materials_sha: s.materials_sha.clone()
+        models_sha: s.models_sha.clone()
+        virtual_sha: s.virtual_sha.clone()
+        virtual_count: s.virtual_count
+        sealed: s.sealed
+        script_sha: s.script_sha.clone()
+        ui_sha: s.ui_sha.clone()
+    }
+}
+
+pub struct LoadedLiveTarget {
+    pub snap: LiveBuildSnapshot
+    pub reading: world.Reading
+    pub ui_bytes: Option<Vec<u8>>
+}
+
+priv fn opt_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn manifest_file_path(root: str, mv: std.json.Value, name: str) -> str needs { std.sys.Fs } {
+    if mv.get_view("files") is .Some(fv) {
+        if fv.get_view(name) is .Some(item) {
+            if opt_str_field(item, "path") is .Some(rel) && art.is_plain_name(rel) {
+                let file = "${root}/${rel}"
+                if std.sys.Fs.exists(file) catch { _ => false } { return file }
+                if desktop_transfer(mv, name) is .Some(_) && (std.sys.Fs.exists("${file}.br") catch { _ => false }) {
+                    return file
+                }
+            }
+        }
+    }
+    "${root}/${name}"
+}
+
+priv fn manifest_file_sha(mv: std.json.Value, name: str) -> Option<str> {
+    match mv.get_view("files") {
+        .Some(fv) => match fv.get_view(name) {
+            .Some(item) => opt_str_field(item, "sha256")
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn file_sha_if_exists(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => pe_codec.sha256(bytes.view_of())
+        .Err(_) => ""
+    }
+}
+
+priv fn project_simulation_mode(p: world.Project) -> str {
+    match p.game.play {
+        .Some(_) => "arcade"
+        .None => "still"
+    }
+}
+
+priv fn project_scene_fingerprint(root: str, p: world.Project) -> str needs { std.sys.Fs } {
+    let game = text_or("${root}/game.json","")
+    let scene_text = text_or("${root}/scenes/${p.game.scene}.scene.json", "")
+    if !scene_text.is_empty() {
+        return pe_codec.sha256_str("${game.len()}:${game}${scene_text}")
+    }
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_str(game)
+    jb.push_str(p.scene.scene)
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        jb.push_byte(59u8)
+        jb.push_str(e.id)
+        jb.push_f32_3(e.transform.translation)
+        jb.push_f32_4(e.transform.rotation)
+        jb.push_f32_3(e.transform.scale)
+    }
+    pe_codec.sha256_str(jb.into_str())
+}
+
+priv fn game_json_graph_sha(raw_json: str) -> str {
+    if raw_json.is_empty() { return "" }
+    let parsed = match try std.json.Value.parse(raw_json) {
+        .Ok(v) => move v
+        .Err(_) => return ""
+    }
+    let game_obj = match parsed.get_view("game") {
+        .Some(gv) => gv.to_owned()
+        .None => move parsed
+    }
+    let g_part = match game_obj.get_view("gpu") {
+        .Some(v) => std.json.Value.encode(v.to_owned())
+        .None => ""
+    }
+    let sg_part = match game_obj.get_view("screenGraph") {
+        .Some(v) => std.json.Value.encode(v.to_owned())
+        .None => ""
+    }
+    if g_part.is_empty() && sg_part.is_empty() { "" } else { pe_codec.sha256_str("${g_part}|${sg_part}") }
+}
+
+priv fn project_plugins_sha(p: world.Project) -> str {
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_byte(91u8)
+    for i in 0u64..p.game.plugin_configs.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.game.plugin_configs.key_at(i) is .Some(k) {
+            jb.push_str(k.to_owned())
+        }
+    }
+    jb.push_byte(93u8)
+    pe_codec.sha256_str(jb.into_str())
+}
+
+/// Computes the initial `LiveBuildSnapshot` from a project folder or sealed content directory.
+pub fn snapshot_for_opened_root(
+    root: str,
+    build: str,
+    project: world.Project,
+    _simulation: str,
+    home: Option<str> = .None,
+    dev_game: Option<str> = .None,
+) -> LiveBuildSnapshot needs { std.sys.Fs } {
+    let manifest_text = text_or("${root}/manifest.json", "")
+    let mv_opt: Option<std.json.Value> = if !manifest_text.is_empty() {
+        match try std.json.Value.parse(manifest_text) { .Ok(v) => .Some(move v), .Err(_) => .None }
+    } else { .None }
+
+    let world_sha = match mv_opt {
+        .Some(mv) => manifest_file_sha(mv, "world.json") ?? project_scene_fingerprint(root, project)
+        .None => project_scene_fingerprint(root, project)
+    }
+    let scenery_sha = match mv_opt {
+        .Some(mv) => manifest_file_sha(mv, "scenery.json") ?? file_sha_if_exists("${root}/scenery.json")
+        .None => file_sha_if_exists("${root}/scenery.json")
+    }
+    let seals = match mv_opt {
+        .Some(mv) => desktop_asset_seals(root,mv)
+        .None => desktop_source_asset_seals(root,project)
+    }
+    let is_sealed = mv_opt is .Some(_)
+    let dev_link: Option<pe_script.DevLink> = match desktop_discover_dev_link(root, project, dev_game, is_sealed) {
+        .Ok(found) => move found
+        .Err(_) => .None
+    }
+    let menu_link: Option<pe_script.DevLink> = match dev_link {
+        .Some(l) if !l.menu_digest.is_empty() => .Some(move l)
+        _ => match desktop_discover_dev_menu_link(root, project, dev_game, is_sealed) {
+            .Ok(found) => move found
+            .Err(_) => .None
+        }
+    }
+    let dev_link_again: Option<pe_script.DevLink> = match desktop_discover_dev_link(root, project, dev_game, is_sealed) {
+        .Ok(found) => move found
+        .Err(_) => .None
+    }
+    let script_sha = if mv_opt is .Some(mv) && !project.scripts.contains(project.game.rules) {
+        let loaded = project.clone_project()
+        let _ = load_live_sources(root,mv,mut loaded)
+        project_program_sha_with_dev(loaded, dev_link_again)
+    } else { project_program_sha_with_dev(project, dev_link_again) }
+    let raw_ui_sha = match mv_opt {
+        .Some(mv) => manifest_file_sha(mv, "interface.pui") ?? file_sha_if_exists("${root}/interface.pui")
+        .None => match desktop_local_ui(root,project,home) {
+            .Ok(.Some(bytes)) => pe_codec.sha256(bytes.view_of())
+            _ => pe_codec.sha256_str(project.ui)
+        }
+    }
+    let ui_sha = mix_ui_sha_with_dev(raw_ui_sha, menu_link)
+    let renderer = match mv_opt {
+        .Some(mv) => opt_str_field(mv, "renderer") ?? "spatial"
+        .None => "spatial"
+    }
+    let raw_game_json = match mv_opt {
+        .Some(mv) => desktop_snapshot_text(root, mv, "world.json")
+        .None => text_or("${root}/game.json", "")
+    }
+    let graph_sha = game_json_graph_sha(raw_game_json)
+    let plugins_sha = project_plugins_sha(project)
+    let effective_build = match mv_opt {
+        .Some(mv) => opt_str_field(mv, "build") ?? build.clone()
+        .None => build.clone()
+    }
+    LiveBuildSnapshot {
+        path: root.clone()
+        build: effective_build
+        game_id: if project.game.id.is_empty() { "game" } else { project.game.id.clone() }
+        scene_id: project.game.scene.clone()
+        simulation: project_simulation_mode(project)
+        renderer
+        graph_sha
+        plugins_sha
+        world_sha
+        scenery_sha
+        materials_sha: seals.materials
+        models_sha: seals.models
+        virtual_sha: seals.virtuals
+        virtual_count: seals.pages
+        sealed: mv_opt is .Some(_)
+        script_sha
+        ui_sha
+    }
+}
+
+/// Opens a sealed build folder (native `content/` or web `app-<build>/`) or a project folder
+/// for interactive play or `--live-stdin` swap, verifying file seals and UI package budget.
+pub fn read_live_target(path: str, home: Option<str> = .None, dev_game: Option<str> = .None) -> Result<LoadedLiveTarget, str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err("Live swap requires a non-empty build path")
+    }
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if !exists {
+        return .Err("Build path '${path}' does not exist")
+    }
+    let manifest_raw = text_or("${path}/manifest.json", "")
+    if !manifest_raw.is_empty() {
+        let mv = std.json.Value.parse(manifest_raw) catch {
+            _ => return .Err("Invalid manifest.json in '${path}'")
+        }
+        let build_id = opt_str_field(mv, "build") ?? pe_codec.sha256_str(manifest_raw)[0u64..20u64].clone()
+        let world_bytes = desktop_sealed_bytes(path,mv,"world.json")?
+        let world_sha = pe_codec.sha256(world_bytes.view_of())
+        let world_text = std.text.from_utf8(world_bytes) catch {
+            _ => return .Err("world.json in '${path}' is not valid UTF-8")
+        }
+        let reading = world.read_world(world_text)
+        if !reading.issues.is_empty() {
+            return .Err("Invalid world.json in '${path}': ${reading.issues[0u64].message}")
+        }
+        load_live_sources(path,mv,mut reading.project)?
+        let p = reading.project.clone_project()
+        let renderer = opt_str_field(mv, "renderer") ?? "spatial"
+        let sim = project_simulation_mode(p)
+        let scenery_sha = manifest_file_sha(mv, "scenery.json") ?? file_sha_if_exists(manifest_file_path(path, mv, "scenery.json"))
+        let seals = desktop_asset_seals(path,mv)
+        let dev_link = desktop_discover_dev_link(path, p, dev_game, true)?
+        let script_sha = project_program_sha_with_dev(p, dev_link)
+
+        let ui_bytes: Option<Vec<u8>> = .None
+        let raw_ui_sha = ""
+        let ui_path = manifest_file_path(path, mv, "interface.pui")
+        if (std.sys.Fs.exists(ui_path) catch { _ => false }) || (manifest_file_sha(mv, "interface.pui") is .Some(_)) {
+            let bytes = desktop_sealed_bytes(path,mv,"interface.pui")?
+            if bytes.len() > interface.NATIVE_MAX_PACKAGE_BYTES {
+                return .Err("UI package exceeds ${interface.NATIVE_MAX_PACKAGE_BYTES >> 20u64} MiB")
+            }
+            raw_ui_sha = pe_codec.sha256(bytes.view_of())
+            ui_bytes = .Some(move bytes)
+        }
+        let ui_sha = mix_ui_sha_with_dev(raw_ui_sha, dev_link)
+        let graph_sha = game_json_graph_sha(world_text)
+        let plugins_sha = project_plugins_sha(p)
+        return .Ok(LoadedLiveTarget {
+            snap: LiveBuildSnapshot {
+                path: path.clone()
+                build: build_id
+                game_id: if p.game.id.is_empty() { "game" } else { p.game.id.clone() }
+                scene_id: p.game.scene.clone()
+                simulation: sim
+                renderer
+                graph_sha
+                plugins_sha
+                world_sha
+                scenery_sha
+                materials_sha: seals.materials
+                models_sha: seals.models
+                virtual_sha: seals.virtuals
+                virtual_count: seals.pages
+                sealed: true
+                script_sha
+                ui_sha
+            }
+            reading: move reading
+            ui_bytes: move ui_bytes
+        })
+    }
+
+    // Fallback: unsealed project directory containing `game.json`
+    let reading = read_folder_with_dev(path, dev_game)
+    if !reading.issues.is_empty() {
+        return .Err("Invalid project '${path}' at ${reading.issues[0u64].path}: ${reading.issues[0u64].message}")
+    }
+    if reading.project.scene.entities.is_empty() {
+        return .Err("No sealed build or playable project found in '${path}'")
+    }
+    let p = reading.project.clone_project()
+    let sim = project_simulation_mode(p)
+    let dev_link = desktop_discover_dev_link(path, p, dev_game, false)?
+    let world_sha = project_scene_fingerprint(path, p)
+    let script_sha = project_program_sha_with_dev(p, dev_link)
+    let ui_bytes = desktop_local_ui(path,p,home)?
+    let raw_ui_sha = match ui_bytes {
+        .Some(b) => pe_codec.sha256(b.view_of())
+        .None => pe_codec.sha256_str(p.ui)
+    }
+    let menu_link = if dev_link is .Some(l) && !l.menu_digest.is_empty() {
+        dev_link
+    } else {
+        desktop_discover_dev_menu_link(path, p, dev_game, false)?
+    }
+    let ui_sha = mix_ui_sha_with_dev(raw_ui_sha, menu_link)
+    let scenery_sha = file_sha_if_exists("${path}/scenery.json")
+    let seals = desktop_source_asset_seals(path,p)
+    let graph_sha = game_json_graph_sha(text_or("${path}/game.json", ""))
+    let plugins_sha = project_plugins_sha(p)
+    let build_id = pe_codec.sha256_str("${world_sha}:${scenery_sha}:${seals.models}:${seals.materials}:${seals.virtuals}:${script_sha}:${ui_sha}")[0u64..20u64].clone()
+    .Ok(LoadedLiveTarget {
+        snap: LiveBuildSnapshot {
+            path: path.clone()
+            build: build_id
+            game_id: if p.game.id.is_empty() { "game" } else { p.game.id.clone() }
+            scene_id: p.game.scene.clone()
+            simulation: sim
+            renderer: "spatial"
+            graph_sha
+            plugins_sha
+            world_sha
+            scenery_sha
+            materials_sha: seals.materials
+            models_sha: seals.models
+            virtual_sha: seals.virtuals
+            virtual_count: seals.pages
+            sealed: false
+            script_sha
+            ui_sha
+        }
+        reading: move reading
+        ui_bytes: move ui_bytes
+    })
+}
+
+priv fn live_phase_name(phase: sound.SoundPhase) -> str {
+    match phase {
+        .Menu => "menu"
+        .Playing => "playing"
+        .Replay => "replay"
+        .Paused => "paused"
+        .Over => "over"
+    }
+}
+
+priv fn apply_loaded_live_target(
+    mut session: PlaySession,
+    move target: LoadedLiveTarget,
+    mode: world.PoseMode,
+) -> Result<(Vec<str>, bool, Vec<world.SettledPoseOp>), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let cur = session.live_current
+    let next = target.snap.clone_snap()
+    if next.game_id != cur.game_id {
+        return .Err("Changing game ID requires a restart")
+    }
+    if next.scene_id != cur.scene_id {
+        return .Err("Changing scene ID requires a restart")
+    }
+    if next.simulation != cur.simulation {
+        return .Err("Changing simulation mode requires a restart")
+    }
+    if next.renderer != cur.renderer {
+        return .Err("Changing renderer requires a restart")
+    }
+    if next.graph_sha != cur.graph_sha {
+        return .Err("Changing custom GPU graph requires a restart")
+    }
+    if next.plugins_sha != cur.plugins_sha {
+        return .Err("Replacing a compiled native plugin requires a restart")
+    }
+
+    let applied = Vec.new<str>()
+    let materials_changed = next.materials_sha != cur.materials_sha || next.scenery_sha != cur.scenery_sha || next.virtual_sha != cur.virtual_sha
+    let scene_changed = next.world_sha != cur.world_sha
+    let models_changed = next.models_sha != cur.models_sha
+    let program_changed = next.script_sha != cur.script_sha
+    let ui_changed = next.ui_sha != cur.ui_sha
+
+    if ui_changed && cur.sealed && !cur.ui_sha.is_empty() && next.sealed && target.ui_bytes is .None {
+        return .Err("The new build has no interface.pui")
+    }
+    if scene_changed { applied.push("scene") }
+    else if models_changed { applied.push("models") }
+    else if materials_changed { applied.push("materials") }
+    if program_changed { applied.push("program") }
+    if ui_changed { applied.push("interface") }
+
+    if applied.is_empty() {
+        return .Ok((move applied, true, Vec.new<world.SettledPoseOp>()))
+    }
+
+    let graphics = materials_changed || scene_changed || models_changed
+    // A content slot names the author's default. Start a replaced program
+    // from this run's actual opening before replaying its input tape.
+    // select_opening_level also preserves implicit roots in the old scene.
+    if (scene_changed || program_changed) && session.run is .Some(live) &&
+        live.initial.play.runtime.levels is .Some(opening) && opening.grid is .None &&
+        target.reading.project.game.play is .Some(play) && play.levels is .Some(plan) &&
+        !plan.streamed && plan.initial != opening.active_level {
+        target.reading.project.select_opening_level(opening.active_level)?
+    }
+    let baked = stage_desktop_swap(mut session,target,scene_changed,graphics,program_changed,ui_changed,mode)?
+
+    session.build = next.build.clone()
+    session.root = next.path.clone()
+    session.live_current = move next
+    if graphics {
+        session.live_transfer = session.live_transfer.next_generation()
+        session.scene_reload_needed = true
+    }
+    .Ok((move applied, false, move baked))
+}
+
+/// The editor connection and script automation use the same transaction and
+/// history, including a previous build's parameter values on undo and redo.
+pub fn PlaySession.live_swap(mut session: PlaySession, path: str) -> Result<str, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    session.apply_script_swap(path,.None)?
+    .Ok(std.json.encode<std.json.Value>(session.last_live_swap))
+}
+
+pub fn PlaySession.rollback_live_swap(mut session: PlaySession) -> Result<str, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    session.apply_script_rollback()?
+    .Ok(std.json.encode<std.json.Value>(session.last_live_swap))
+}
+
+pub fn PlaySession.redo_live_swap(mut session: PlaySession) -> Result<str, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    session.apply_script_redo()?
+    .Ok(std.json.encode<std.json.Value>(session.last_live_swap))
+}
+
+/// Handles one parsed/errored `--live-stdin` request against `session` and formats the reply JSON line.
+pub fn handle_live_stdin_request(
+    request: Result<LiveStdinCommand, str>,
+    mut session: PlaySession,
+    times: FrameTimesTracker,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let before = session.tick()
+    let outcome: Result<str, str> = match request {
+        .Err(why) => .Err(why.clone())
+        .Ok(cmd) => match cmd.check(session.build) {
+            .Err(why) => .Err(why)
+            .Ok(_) => match cmd {
+                .Status => {
+                    let err_count: u64 = if session.fault.is_empty() { 0u64 } else { 1u64 } + session.live_errors
+                    let jb = world.JsonBuf.with_capacity(256u64)
+                    jb.push_raw("{\"frames\":")
+                    jb.push_u64(times.seen)
+                    jb.push_raw(",\"frameMs\":")
+                    jb.push_raw(times.frame_ms_summary_json())
+                    jb.push_raw(",\"camera\":")
+                    jb.push_raw(session.camera_json())
+                    jb.push_raw(",\"uiDigest\":")
+                    jb.push_str(session.ui.surface.package.digest)
+                    jb.push_raw(",\"errors\":")
+                    jb.push_u64(err_count)
+                    jb.push_byte(125u8)
+                    .Ok(jb.into_str())
+                }
+                .Swap { path, .. } => session.live_swap(path.clone())
+                .Rollback => session.rollback_live_swap()
+                .Redo => session.redo_live_swap()
+            }
+        }
+    }
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"ok\":")
+    jb.push_bool(outcome is .Ok(_))
+    jb.push_raw(",\"build\":")
+    jb.push_str(session.build)
+    jb.push_raw(",\"phase\":")
+    jb.push_str(live_phase_name(session.phase_now()))
+    jb.push_raw(",\"beforeTick\":")
+    jb.push_u32(before)
+    jb.push_raw(",\"tick\":")
+    jb.push_u32(session.tick())
+    match move outcome {
+        .Ok(res_json) => {
+            jb.push_raw(",\"result\":")
+            jb.push_raw(res_json)
+        }
+        .Err(reason) => {
+            session.live_errors += 1u64
+            jb.push_raw(",\"error\":")
+            jb.push_str(reason)
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}

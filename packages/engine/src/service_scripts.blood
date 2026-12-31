@@ -1,0 +1,426 @@
+/// Runs the script of a client with a budget.
+namespace engine
+
+pub const MAX_AUTHOR_STEPS: u64 = 16u64
+
+/// An authoring script acts only with the caller's existing session and budget.
+pub fn authoring_op_allowed(op: str) -> bool {
+    match op {
+        "script.run" | "script.submit" | "project.create" | "session.open" | "session.list" | "session.close" => false
+        _ => true
+    }
+}
+
+pub fn authoring_needs_session(svc: EngineService, op: str) -> bool {
+    if find_core_command(op) is .Some(c) { return c.needs_session || svc_sig_has_field(c.signature, "session") }
+    svc.plugins.commands.contains(op)
+}
+
+/// Standalone and resident hosts check the same limits before allocating a job.
+pub fn validate_script_submission(args: std.json.Value) -> Result<(), EngineFault> {
+    let source = j_req_str(args, "source")?
+    let _ = AuthorBudget.parse(args, true)?
+    if source.len() > MAX_SCRIPT_SOURCE_BYTES { return .Err(EngineFault.new("invalid_request", "script exceeds 4 MiB")) }
+    if pe_script.validate_confinement(source) is .Err(ce) {
+        return .Err(EngineFault.with_detail("confinement_denied", ce.reason, "{\"forbidden\":\"${ce.forbidden_token}\"}"))
+    }
+    if script_out_of_bounds(source, false) is .Some(why) { return .Err(EngineFault.new("confinement_denied", why)) }
+    .Ok(())
+}
+
+/// Resolve a command against this phase's replies. Scripts cannot choose a
+/// different session, even by passing it inside a dynamically resolved object.
+pub fn prepare_script_command(
+    svc: EngineService, sid: str, step: std.json.Value, call_op: str, input_val: std.json.Value,
+    cur_rev: str, cur_head: str, last_run_id: Option<str>, key: str,
+    last_val: std.json.Value, call_vals: Vec<std.json.Value>, calls_executed: u64, rebase: Option<str>,
+) -> Result<Option<str>, EngineFault> {
+    if !authoring_op_allowed(call_op) {
+        return .Err(EngineFault.new("invalid_script_call", "operation unavailable in authoring code"))
+    }
+    let raw_args = match step.get_view("args") {
+        .Some(av) => av.to_owned()
+        .None => empty_object()
+    }
+    if step.get_view("when") is .Some(wv) {
+        let cond = svc_resolve_script_value(
+            wv.to_owned(),
+            input_val,
+            cur_rev,
+            last_run_id,
+            key,
+            last_val,
+            call_vals,
+        )
+        let truthy = match cond {
+            .Bool { value } => value
+            .Null => false
+            .Str { value } => !value.is_empty()
+            _ => true
+        }
+        if !truthy {
+            return .Ok(.None)
+        }
+    }
+    let resolved_args = svc_resolve_script_value(
+        raw_args,
+        input_val,
+        cur_rev,
+        last_run_id,
+        key,
+        last_val,
+        call_vals,
+    )
+    if !resolved_args.is_object() || resolved_args.get_view("session") is .Some(_) {
+        return .Err(EngineFault.new("invalid_script_call", "the host binds the session"))
+    }
+    let call_args = move resolved_args
+    if authoring_needs_session(svc, call_op) {
+        set_member(mut call_args, "session", text_value(sid))
+    }
+    match call_args.get_view("base") {
+        .None => if svc_op_accepts_field(svc, call_op, "base") {
+            set_member(mut call_args, "base", text_value(cur_head))
+        }
+        .Some(.Str { value: bv }) if svc_is_placeholder_rev(bv) || rebase == .Some(bv.clone()) => set_member(mut call_args, "base", text_value(cur_head))
+        _ => {}
+    }
+    if call_args.get_view("revision") is .Some(.Str { value: rv }) && (svc_is_placeholder_rev(rv) || rebase == .Some(rv.clone())) {
+        set_member(mut call_args, "revision", text_value(cur_rev))
+    }
+    if last_run_id is .Some(actual_run) {
+        if call_args.get_view("run") is .Some(.Str { value: runv }) && svc_is_placeholder_run(runv) && !svc.runner.runs.contains(runv) {
+            set_member(mut call_args, "run", text_value(actual_run))
+        }
+    }
+    if call_args.get_view("requestKey") is .None && call_args.get_view("key") is .None {
+        if svc_op_accepts_field(svc, call_op, "requestKey") {
+            set_member(mut call_args, "requestKey", text_value("${key}_c${calls_executed}"))
+        }
+    }
+    .Ok(.Some(call_args.encode()))
+}
+
+/// Host-extensible `script.run` entry point allowing hosts with compiled plugin bundles
+/// (e.g. `targets/pe`) to supply a plugin-aware sub-call dispatcher alongside built-in ops.
+pub fn EngineService.run_script_with(
+    mut svc: EngineService,
+    args_json: str,
+    dispatch_call: |mut EngineService, str, str| -> Result<str, EngineFault>,
+) -> Result<str, EngineFault> {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let selected_rev = match j_opt_str(args, "revision") {
+        .Some(r) => r
+        .None => svc.store.branch_head(sess.branch)?
+    }
+    svc.dispatch_script_run_impl(sess.id, selected_rev, args, args_json, false, dispatch_call,
+        |source: str, _state: str, _input: str, _budget: AuthorBudget| -> Result<(Option<str>, u64), EngineFault> {
+            .Ok((svc_extract_script_payload(source), 0u64))
+        })
+}
+
+/// Execute the caller's confined program before resolving its operation list. Program
+/// control flow, parameterized edits and errors must survive every transport.
+pub fn EngineService.run_script_hosted(
+    mut svc: EngineService,
+    args_json: str,
+    dispatch_call: |mut EngineService, str, str| -> Result<str, EngineFault>,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    svc.run_script_budgeted(args_json, false, dispatch_call)
+}
+
+/// Both interactive and queued scripts execute compiled Venom, with the
+/// appropriate resource limits selected by their host.
+pub fn EngineService.run_script_budgeted(
+    mut svc: EngineService,
+    args_json: str,
+    background: bool,
+    dispatch_call: |mut EngineService, str, str| -> Result<str, EngineFault>,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let selected_rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    svc.dispatch_script_run_impl(sess.id, selected_rev, args, args_json, background, dispatch_call,
+        |source: str, state: str, input: str, budget: AuthorBudget| -> Result<(Option<str>, u64), EngineFault> {
+            let (compiler_bin, std_store) = pe_script.venom_toolchain()
+            let host = VenomScriptHost {
+                compiler_bin, std_store, cache_dir: pe_script.script_cache_folder(), venom_version: pe_script.VENOM_TOOLCHAIN.clone()
+            }
+            let program = host.execute_program("pe.cli.script", "pe.cli.state.v1", source, state, input, budget)?
+            .Ok((.Some(move program.next_state), program.fuel_used))
+        })
+}
+
+/// `script.run` (metered pure-Venom execution with confinement check, atomic checkpoint/rollback,
+/// `push_payload` / `.Ok(...)` authoring extraction, `input` / `$revision` / `$run` resolution,
+/// and declarative authoring `{"calls":[...]}` host-call dispatch).
+fn EngineService.dispatch_script_run(
+    mut svc: EngineService,
+    sid: str,
+    selected_rev: str,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    svc.dispatch_script_run_impl(
+        sid,
+        selected_rev,
+        args,
+        args_json,
+        false,
+        |mut s: EngineService, call_op: str, call_args_json: str| -> Result<str, EngineFault> {
+            if find_core_command(call_op) is .None && s.plugins.commands.contains(call_op) {
+                let cargs = parse_json_obj(call_args_json)?
+                let csid = j_req_str(cargs, "session")?
+                let csess = s.store.get_session(s.actor, csid)?
+                let chead = s.store.branch_head(csess.branch)?
+                let ckey = j_opt_str(cargs, "requestKey") ?? j_opt_str(cargs, "key") ?? call_op.clone()
+                return s.dispatch_script_plugin_config(csid, call_op, cargs, chead, ckey)
+            }
+            s.call(call_op, call_args_json)
+        },
+        |source: str, _state: str, _input: str, _budget: AuthorBudget| -> Result<(Option<str>, u64), EngineFault> {
+            .Ok((svc_extract_script_payload(source), 0u64))
+        },
+    )
+}
+
+priv fn EngineService.dispatch_script_run_impl(
+    mut svc: EngineService,
+    sid: str,
+    selected_rev: str,
+    args: std.json.Value,
+    args_json: str,
+    background: bool,
+    dispatch_call: |mut EngineService, str, str| -> Result<str, EngineFault>,
+    execute: |str, str, str, AuthorBudget| -> Result<(Option<str>, u64), EngineFault>,
+) -> Result<str, EngineFault> {
+    let op = if background { "script.submit" } else { "script.run" }
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+
+    let source = j_req_str(args, "source")?
+    if source.len() > MAX_SCRIPT_SOURCE_BYTES {
+        return .Err(EngineFault.new("invalid_request", "script exceeds 4 MiB"))
+    }
+    let budget = AuthorBudget.parse(args, background)?
+    if pe_script.validate_confinement(source) is .Err(ce) {
+        return .Err(EngineFault.with_detail(
+            "confinement_denied",
+            ce.reason,
+            "{\"forbidden\":\"${ce.forbidden_token}\"}",
+        ))
+    }
+    if script_out_of_bounds(source, false) is .Some(why) {
+        return .Err(EngineFault.new("confinement_denied", why))
+    }
+
+    let input_json = match j_field_json(args, "input") { .Some(s) => s, .None => "{}" }
+    let input_val = match args.get_view("input") {
+        .Some(v) => v.to_owned()
+        .None => empty_object()
+    }
+    let receipt_key = key.clone()
+    let started = std.perf.now_ns() / 1_000_000u64
+    let calls_executed = 0u64
+    let response_bytes = 0u64
+    let media = AuthorMedia.new()
+    let last_revision = selected_rev.clone()
+    let last_run_id: Option<str> = .None
+
+    // Checkpoint store so any error or fuel exhaustion rolls back atomically
+    svc.store.checkpoint()
+    let was_deferred = svc.defer_workspace
+    svc.defer_workspace = true
+    let mem = std.fuel.MemoryBudget.new(budget.max_heap_bytes)
+    let metered = std.fuel.run_metered<Result<str, EngineFault>>(budget.max_steps, || -> Result<str, EngineFault> {
+        reserve_author_memory(mut mem, source.len())?
+        let cur_input = input_json.clone()
+        let state = "{}"
+        for phase in 0u64..MAX_AUTHOR_STEPS {
+            reserve_author_memory(mut mem, cur_input.len())?
+            let (payload_opt, program_fuel) = execute(source, state, cur_input, budget)?
+            check_author_timeout(started, std.perf.now_ns() / 1_000_000u64, budget)?
+            std.fuel.charge(16u64 + program_fuel)
+            let .Some(payload) = payload_opt else {
+                return .Ok(input_json.clone())
+            }
+            reserve_author_memory(mut mem, payload.len())?
+            let parsed = std.json.Value.parse(payload) catch { _ => return .Ok(json_str_literal(payload)) }
+            media.log_program(parsed)
+            let extra = parsed.get_view("nextInput")
+            let resume = parsed.get_view("continue") is .Some(.Bool { value: true }) || extra is .Some(_)
+            let calls_opt: Option<Vec<std.json.Value>> = match parsed.get_view("calls") {
+                .Some(.List { items }) => {
+                    let cloned = Vec.with_capacity<std.json.Value>(items.len())
+                    for i in 0u64..items.len() { cloned.push(items[i].clone()) }
+                    .Some(move cloned)
+                }
+                _ => match value_below(parsed, ["plan"]).get_view("calls") {
+                    .Some(.List { items }) => {
+                        let cloned = Vec.with_capacity<std.json.Value>(items.len())
+                        for i in 0u64..items.len() { cloned.push(items[i].clone()) }
+                        .Some(move cloned)
+                    }
+                    _ => if resume { .Some(Vec.new<std.json.Value>()) } else { .None }
+                }
+            }
+            if calls_opt is .Some(items) {
+                if items.len() + calls_executed > budget.max_calls {
+                    return .Err(EngineFault.new("invalid_budget", "script exceeded max host calls (${budget.max_calls})"))
+                }
+                let replies = Vec.new<std.json.Value>()
+                let last_out = "{}"
+                let last_val = empty_object()
+                let call_vals = Vec.with_capacity<std.json.Value>(items.len())
+                for ci in 0u64..items.len() {
+                    std.fuel.charge(32u64)
+                    let step = items[ci]
+                    let call_op = j_req_str(step, "op")?
+                    let sess = svc.store.get_session(svc.actor, sid)?
+                    let cur_head = svc.store.branch_head(sess.branch)?
+                    let cur_rev = if last_revision != selected_rev { last_revision.clone() } else { cur_head.clone() }
+                    let .Some(call_json) = prepare_script_command(svc, sid, step, call_op, input_val,
+                        cur_rev, cur_head, last_run_id, key, last_val, call_vals, calls_executed, .None)? else {
+                        call_vals.push(std.json.Value.Null)
+                        continue
+                    }
+                    check_author_timeout(started, std.perf.now_ns() / 1_000_000u64, budget)?
+                    let checked = svc.plugins.prepare_arguments(call_op, call_json)?
+                    let res = dispatch_call(mut svc, call_op, checked)?
+                    check_author_timeout(started, std.perf.now_ns() / 1_000_000u64, budget)?
+                    response_bytes += res.len()
+                    calls_executed += 1u64
+                    reserve_author_memory(mut mem, res.len())?
+                    if resume {
+                        let reply = empty_object()
+                        set_member(mut reply, "index", std.json.Value.from_u64(calls_executed - 1u64))
+                        set_member(mut reply, "step", std.json.Value.from_u64(phase))
+                        set_member(mut reply, "op", text_value(call_op))
+                        set_member(mut reply, "ok", std.json.Value.Bool { value: true })
+                        let value = std.json.Value.parse(res) catch { _ => text_value(res) }
+                        set_member(mut reply, "result", move value)
+                        replies.push(move reply)
+                    }
+                    if parse_json_obj(res) is .Ok(rv) {
+                        media.collect(call_op, rv)
+                        if j_opt_str(rv, "revision") is .Some(nr) { last_revision = nr }
+                        if (call_op == "run.start" || call_op == "run.fork") && j_opt_str(rv, "run") is .Some(rid) {
+                            last_run_id = .Some(rid)
+                        }
+                        last_val = rv.clone()
+                        call_vals.push(move rv)
+                    } else {
+                        call_vals.push(std.json.Value.Null)
+                    }
+                    last_out = res
+                }
+                if resume {
+                    let next = match extra {
+                        .Some(v) if v.is_object() => v.to_owned()
+                        .Some(_) => return .Err(EngineFault.new("invalid_script_call", "nextInput expects an object"))
+                        .None => empty_object()
+                    }
+                    set_member(mut next, "revision", text_value(last_revision))
+                    set_member(mut next, "step", std.json.Value.from_u64(phase + 1u64))
+                    set_member(mut next, "lastResults", list_value(move replies))
+                    cur_input = next.encode()
+                    state = payload.clone()
+                    continue
+                }
+                if parsed.get_view("return") is .Some(ret_tmpl) {
+                    let resolved_ret = svc_resolve_script_value(
+                        ret_tmpl,
+                        input_val,
+                        last_revision,
+                        last_run_id,
+                        key,
+                        last_val,
+                        call_vals,
+                    )
+                    return .Ok(std.json.encode<std.json.Value>(resolved_ret))
+                }
+                let summary = match parse_json_obj(last_out) { .Ok(o) => move o, .Err(_) => empty_object() }
+                if summary.get_view("revision") is .None {
+                    set_member(mut summary, "revision", text_value(last_revision))
+                }
+                return .Ok(std.json.encode<std.json.Value>(summary))
+            }
+            let resolved_top = svc_resolve_script_value(
+                parsed,
+                input_val,
+                last_revision,
+                last_run_id,
+                key,
+                empty_object(),
+                Vec.new<std.json.Value>(),
+            )
+            if resolved_top.get_view("return") is .Some(ret_val) {
+                return .Ok(std.json.encode<std.json.Value>(ret_val.to_owned()))
+            }
+            return .Ok(std.json.encode<std.json.Value>(resolved_top))
+        }
+        .Err(EngineFault.new("invalid_budget", "script exceeded ${MAX_AUTHOR_STEPS} continuation steps"))
+    })
+
+    svc.defer_workspace = was_deferred
+    let val_json = match metered {
+        .Err(fe) => {
+            let _ = svc.store.rollback()
+            return .Err(EngineFault.with_detail(
+                "fuel_exhausted",
+                "Authoring script exhausted deterministic fuel budget (${fe.consumed}/${fe.budget} steps); project state rolled back",
+                "{\"budget\":${fe.budget},\"consumed\":${fe.consumed},\"rolledBack\":true}",
+            ))
+        }
+        .Ok(.Err(f)) => {
+            let _ = svc.store.rollback()
+            return .Err(f)
+        }
+        .Ok(.Ok(v)) => v
+    }
+
+    let consumed = std.fuel.consumed()
+    let jb = JsonOut.with_capacity(val_json.len() + 512u64)
+    jb.push_raw("{\"result\":")
+    jb.push_raw(val_json)
+    jb.push_raw(",\"calls\":")
+    jb.push_u64(calls_executed)
+    jb.push_raw(",\"callsExecuted\":")
+    jb.push_u64(calls_executed)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(selected_rev)
+    jb.push_raw(",\"revisionAfter\":")
+    jb.push_str(last_revision)
+    jb.push_raw(",\"task\":")
+    jb.push_str(key)
+    media.append(mut jb)
+    jb.push_raw(",\"usage\":{\"profile\":")
+    jb.push_str(if background { "background" } else { "interactive" })
+    jb.push_raw(",\"elapsedMs\":")
+    jb.push_u64(std.u64.saturating_sub(std.perf.now_ns() / 1_000_000u64, started))
+    jb.push_raw(",\"maxSteps\":")
+    jb.push_u64(budget.max_steps)
+    jb.push_raw(",\"heapMiB\":")
+    jb.push_u64(budget.max_heap_bytes / 1048576u64)
+    jb.push_raw(",\"timeoutMs\":")
+    jb.push_u64(budget.timeout_ms)
+    jb.push_raw(",\"calls\":")
+    jb.push_u64(calls_executed)
+    jb.push_raw(",\"hostResultBytes\":")
+    jb.push_u64(response_bytes)
+    jb.push_raw(",\"fuelConsumed\":")
+    jb.push_u64(consumed)
+    jb.push_raw(",\"fuelBudget\":")
+    jb.push_u64(budget.max_steps)
+    jb.push_raw(",\"memoryUsedBytes\":")
+    jb.push_u64(mem.used())
+    jb.push_raw(",\"memoryLimitBytes\":")
+    jb.push_u64(mem.limit())
+    jb.push_raw(",\"rolledBack\":false}}")
+    let out = jb.into_str()
+    out = svc.store.commit_receipt(svc.actor, op, receipt_key, rhash, out)?
+    svc.store.saved_checkpoint = .None
+    .Ok(out)
+}

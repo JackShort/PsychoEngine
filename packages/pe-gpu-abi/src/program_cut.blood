@@ -1,0 +1,300 @@
+/// Puts the text of one program together, and what the device asks for.
+namespace pe_gpu_abi
+
+// ---------------------------------------------------------------------------
+// Putting a program together
+// ---------------------------------------------------------------------------
+
+/// Places of the names of a text, and what its constants decide.
+priv fn Programs.lay(mut p: Programs, s: u64, constants: [Constant]) {
+    p.turn += 1u32
+    for i in 0u64..p.sources[s].list.len() {
+        let name = p.pieces[p.sources[s].list[i].to_u64()].name
+        if name != NONE { p.seats[name.to_u64()] = Note { turn: p.turn, v: i.to_u32() } }
+    }
+    if !p.sources[s].settable { return }
+    p.locals.clear()
+    p.base = 0u64
+    let any = false
+    for i in 0u64..p.sources[s].list.len() {
+        let piece = p.sources[s].list[i]
+        if p.pieces[piece.to_u64()].kind != IS_OVERRIDE { continue }
+        let name = p.pieces[piece.to_u64()].name
+        let given = p.constant(name, constants)
+        let fact = p.value(s, piece, given)
+        p.facts[name.to_u64()] = FactNote { turn: p.turn, fact }
+        if fact.kind == F_OPEN { continue }
+        p.decides[name.to_u64()] = Note { turn: p.turn, v: 0u32 }
+        any = true
+    }
+    // A function that only returns a value may hang on them, and others on it.
+    while any {
+        any = false
+        for i in 0u64..p.sources[s].list.len() {
+            let piece = p.sources[s].list[i]
+            if !p.pieces[piece.to_u64()].short || p.decider(p.pieces[piece.to_u64()].name) { continue }
+            let uses = p.learn(piece)
+            for k in uses.at.to_u64()..uses.end.to_u64() {
+                if !p.decider(p.uses[k]) { continue }
+                let name = p.pieces[piece.to_u64()].name
+                p.decides[name.to_u64()] = Note { turn: p.turn, v: 0u32 }
+                any = true
+                break
+            }
+        }
+    }
+}
+
+priv fn Programs.constant(p: Programs, name: u32, constants: [Constant]) -> Option<f64> {
+    let span = p.names[name.to_u64()]
+    for i in 0u64..constants.len() {
+        if says(p.pool.view_of()[span.at.to_u64()..span.end.to_u64()], constants[i].name) { return .Some(constants[i].value) }
+    }
+    .None
+}
+
+/// Marks what the entry points reach. `decide` leaves out what cannot run.
+priv fn Programs.reach(mut p: Programs, s: u64, decide: bool) {
+    p.walk += 1u32
+    while p.got.len() < p.sources[s].list.len() { p.got.push(Note { turn: 0u32, v: 0u32 }) }
+    p.todo.clear()
+    for i in 0u64..p.roots.len() { p.todo.push(p.roots[i]) }
+    for i in 0u64..p.sources[s].list.len() {
+        if p.pieces[p.sources[s].list[i].to_u64()].kind == IS_RULE { p.todo.push(i.to_u32()) }
+    }
+    while p.todo.try_pop() is .Some(at) {
+        if p.got[at.to_u64()].turn == p.walk { continue }
+        let piece = p.sources[s].list[at.to_u64()]
+        let kind = p.pieces[piece.to_u64()].kind
+        let is = if !decide { piece }
+            else if kind == IS_FN || kind == IS_ENTRY { p.decided(s, piece) }
+            else if kind == IS_OVERRIDE { p.settled(piece) }
+            else { piece }
+        p.got[at.to_u64()] = Note { turn: p.walk, v: is }
+        let uses = p.learn(is)
+        for i in uses.at.to_u64()..uses.end.to_u64() {
+            let seat = p.seat(p.uses[i])
+            if seat == NONE || p.got[seat.to_u64()].turn == p.walk { continue }
+            p.todo.push(seat)
+        }
+    }
+}
+
+/// A constant of the pipeline as one of the text.
+priv fn Programs.settled(mut p: Programs, piece: u32) -> u32 {
+    let name = p.pieces[piece.to_u64()].name
+    let fact = p.facts[name.to_u64()].fact
+    if fact.kind == F_OPEN { return piece }
+    let from = p.pool.len()
+    let span = p.names[name.to_u64()]
+    p.out.clear()
+    p.put("const ")
+    p.say(span.at, span.end)
+    p.put(match fact.kind {
+        F_BOOL => if fact.v != 0i64 { ":bool=true;" } else { ":bool=false;" }
+        F_U32 => ":u32=${fact.v}u;"
+        _ => ":i32=${fact.v}i;"
+    })
+    p.pool.push_bytes(p.out.view_of())
+    p.keep(from)
+}
+
+/// The entry point with a mention of each binding that only the undecided program has, so that a layout
+/// taken from the shader stays the same.
+priv fn Programs.hold_bindings(mut p: Programs, s: u64, entry: u32) {
+    let shown = p.got[entry.to_u64()].v
+    let had = Vec.new<bool>()
+    for i in 0u64..p.sources[s].list.len() { had.push(p.got[i].turn == p.walk) }
+    let values = Vec.with_capacity<u32>(had.len())
+    for i in 0u64..had.len() { values.push(p.got[i].v) }
+    p.reach(s, false)
+    let missing = Vec.new<u32>()
+    for i in 0u64..had.len() {
+        let piece = p.sources[s].list[i]
+        if p.got[i].turn == p.walk && !had[i] && p.pieces[piece.to_u64()].kind == IS_BOUND {
+            missing.push(i.to_u32())
+            had[i] = true
+            values[i] = piece
+        }
+    }
+    if !missing.is_empty() {
+        let toks = p.lex(shown)
+        let end = toks.end.to_u64()
+        let open = p.parameters(toks.at.to_u64(), end)
+        let body = p.next(p.close(open, end) + 1u64, end, S_BLOCK)
+        p.out.clear()
+        p.repeat(toks.at.to_u64(), body + 1u64)
+        for at in missing {
+            let piece = p.sources[s].list[at.to_u64()]
+            let span = p.texts[piece.to_u64()]
+            let name = p.names[p.pieces[piece.to_u64()].name.to_u64()]
+            p.put(if in_memory(p.pool.view_of()[span.at.to_u64()..span.end.to_u64()]) { "_=&" } else { "_=" })
+            p.say(name.at, name.end)
+            p.out.push(59u8)
+        }
+        p.repeat(body + 1u64, end)
+        let from = p.pool.len()
+        p.pool.push_bytes(p.out.view_of())
+        values[entry.to_u64()] = p.keep(from)
+    }
+    // What the bindings themselves are made of comes along.
+    p.walk += 1u32
+    for i in 0u64..had.len() { if had[i] { p.got[i] = Note { turn: p.walk, v: values[i] } } }
+    for at in missing { p.todo.push(at) }
+    while p.todo.try_pop() is .Some(at) {
+        let uses = p.learn(p.got[at.to_u64()].v)
+        for i in uses.at.to_u64()..uses.end.to_u64() {
+            let seat = p.seat(p.uses[i])
+            if seat == NONE || p.got[seat.to_u64()].turn == p.walk { continue }
+            let piece = p.sources[s].list[seat.to_u64()]
+            p.got[seat.to_u64()] = Note { turn: p.walk, v: if p.pieces[piece.to_u64()].kind == IS_OVERRIDE { p.settled(piece) } else { piece } }
+            p.todo.push(seat)
+        }
+    }
+}
+
+/// Whether a binding is a buffer: `var<uniform>` or `var<storage>`.
+priv fn in_memory(text: [u8]) -> bool {
+    let i = 0u64
+    while i + 3u64 < text.len() {
+        if text[i] == 64u8 {
+            i = past_space(text, word_end(text, i + 1u64))
+            if text[i] == 40u8 { i = past_space(text, past_brackets(text, i)) }
+            continue
+        }
+        return text[past_space(text, word_end(text, i))] == 60u8
+    }
+    false
+}
+
+/// What a card needs for `entry`, and for `other` where one module has both. `inferred` for a pipeline that takes its layout from the shader.
+priv fn Programs.cut(mut p: Programs, s: u64, entry: str, other: str, constants: [Constant], inferred: bool) -> Cut {
+    p.lay(s, constants)
+    p.roots.clear()
+    let whole = p.sources[s].whole
+    for second in [false, true] {
+        if (if second { other.len } else { entry.len }) == 0u64 { continue }
+        let name = p.find_name(if second { other } else { entry })
+        let seat = if name == NONE { NONE } else { p.seat(name) }
+        if seat == NONE || p.pieces[p.sources[s].list[seat.to_u64()].to_u64()].kind != IS_ENTRY {
+            whole = true
+            break
+        }
+        p.roots.push(seat)
+    }
+    if p.roots.is_empty() { whole = true }
+    let list = Vec.with_capacity<u32>(p.sources[s].list.len())
+    if whole {
+        // The card gets all of it, and says what is wrong.
+        for i in 0u64..p.sources[s].list.len() { list.push(p.sources[s].list[i]) }
+        return Cut { list: move list, constants: copy_constants(constants) }
+    }
+    // Which stage mentions a binding matters for a layout. So two entry points in one module stay as they are.
+    let decide = p.sources[s].settable && !(inferred && p.roots.len() > 1u64)
+    p.reach(s, decide)
+    if decide && inferred { p.hold_bindings(s, p.roots[0u64]) }
+    for i in 0u64..p.sources[s].list.len() { if p.got[i].turn == p.walk { list.push(p.got[i].v) } }
+    // Decided constants are part of the text now, and the card refuses one that no longer stands there.
+    // One that the text never had stays, so that the card finds the mistake.
+    let open = Vec.new<Constant>()
+    for i in 0u64..constants.len() {
+        let name = p.find_name(constants[i].name)
+        let piece = if name == NONE { NONE } else { p.declared(s, name) }
+        if piece != NONE && p.pieces[piece.to_u64()].kind == IS_OVERRIDE {
+            if decide && p.facts[name.to_u64()].fact.kind != F_OPEN { continue }
+            if p.got[p.seat(name).to_u64()].turn != p.walk { continue }
+        }
+        open.push(Constant { name: constants[i].name.clone(), value: constants[i].value })
+    }
+    Cut { list: move list, constants: move open }
+}
+
+priv fn Programs.find_name(p: Programs, text: str) -> u32 {
+    let bytes: [u8] = text
+    p.name_table.find(p.pool.view_of(), p.names.view_of(), hash_of(bytes), bytes)
+}
+
+priv fn copy_constants(all: [Constant]) -> Vec<Constant> {
+    let out = Vec.with_capacity<Constant>(all.len())
+    for i in 0u64..all.len() { out.push(Constant { name: all[i].name.clone(), value: all[i].value }) }
+    out
+}
+
+priv fn Programs.written(p: Programs, list: [u32]) -> Vec<u8> {
+    let size = list.len()
+    for i in 0u64..list.len() {
+        let span = p.texts[list[i].to_u64()]
+        size += (span.end - span.at).to_u64()
+    }
+    let out = Vec.with_capacity<u8>(size)
+    for i in 0u64..list.len() {
+        let span = p.texts[list[i].to_u64()]
+        out.push_bytes(p.pool.view_of()[span.at.to_u64()..span.end.to_u64()])
+        out.push(10u8)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The device
+// ---------------------------------------------------------------------------
+
+priv fn Programs.source(p: Programs, id: u32) -> Option<u64> {
+    for i in 0u64..p.sources.len() { if p.sources[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Takes in the text of a module. A card gets nothing of it before a pipeline asks for an entry point.
+fn GpuDevice.keep_text(mut d: GpuDevice, id: u32, label: str, wgsl: str) {
+    let bytes: [u8] = wgsl
+    d.programs.read(id, label, bytes)
+}
+
+/// Lets go of a text and of the modules made from it.
+fn GpuDevice.drop_text(mut d: GpuDevice, id: u32) {
+    let .Some(s) = d.programs.source(id) else { return }
+    for i in 0u64..d.programs.sources[s].made.len() {
+        let lease = d.programs.sources[s].made[i].module.lease
+        if d.leases.is_live(lease) { let _ = d.leases.retire(lease) }
+    }
+    let _ = d.programs.sources.swap_remove(s) catch { _ => return }
+    if d.programs.sources.is_empty() { d.programs = Programs {} }
+}
+
+/// Emit the module for one auto-layout pipeline stage. A later pipeline
+/// with the same entry, constants and live source reuses this module.
+/// Whole modules have already been sent when the shader was created.
+pub fn GpuDevice.prepare_auto_entry(
+    mut d: GpuDevice, shader: ShaderModule, entry: str, constants: [Constant],
+) fails { AbiError } {
+    let _ = d.program(shader, entry, "", constants, true)?
+}
+
+/// The module with what these entry points need, and the constants that are still open.
+fn GpuDevice.program(
+    mut d: GpuDevice,
+    shader: ShaderModule,
+    entry: str,
+    other: str,
+    constants: [Constant],
+    inferred: bool,
+) -> (u32, Vec<Constant>) fails { AbiError } {
+    let .Some(s) = d.programs.source(shader.id) else { return (shader.id, copy_constants(constants)) }
+    let Cut { list, constants: open } = d.programs.cut(s, entry, other, constants, inferred)
+    let hash = 0u64
+    for i in 0u64..list.len() { hash = std.hash.wymix(hash ^ (list[i].to_u64() + 1u64), 0xe703_7ed1_a0b4_28dbu64) }
+    for i in 0u64..d.programs.sources[s].made.len() {
+        let same = d.programs.sources[s].made[i].hash == hash
+            && std.slice.eq<u32>(d.programs.sources[s].made[i].list.view_of(), list.view_of())
+        if !same { continue }
+        let module = d.programs.sources[s].made[i].module
+        if d.leases.is_live(module.lease) { return (module.id, move open) }
+        let _ = d.programs.sources[s].made.swap_remove(i) catch { _ => break }
+        break
+    }
+    let text = d.programs.written(list.view_of())
+    let label = d.programs.sources[s].label.clone()
+    let module = d.create_whole_module(label, text.view_of())?
+    d.programs.sources[s].made.push(Made { hash, list: move list, module })
+    (module.id, move open)
+}

@@ -1,0 +1,469 @@
+/// Checks of the renderer: cascades, light clusters, shadows, quality and a model of its states.
+namespace pe_verify
+
+// ============================================================================
+// 2. P-PLAYER-1..5 & M-RENDER-1..4 Directly Against REAL `pe_render`!
+// ============================================================================
+
+/// P-PLAYER-1: Verifies REAL `pe_render.cascade_matrix`, `pe_render.cascade_reach`, and
+/// `pe_render.OrthoFrustum.from_clip` AABB and sphere culling have ZERO false negatives!
+pub fn verify_cascade_frustum_zero_fn(sun_raw: Vec3, center_raw: Vec3, box_c_raw: Vec3, box_e_raw: Vec3, frac_raw: Vec3) -> bool {
+    let sun_s = sun_raw.normalize_or_zero()
+    if sun_s.length() < 0.5f32 { return true }
+    let sun = pe_math.Vec3.new(sun_s.x, sun_s.y, sun_s.z)
+    let center = pe_math.Vec3.new(center_raw.x, center_raw.y, center_raw.z)
+    let box_c = pe_math.Vec3.new(box_c_raw.x, box_c_raw.y, box_c_raw.z)
+    let box_e = pe_math.Vec3.new(box_e_raw.x, box_e_raw.y, box_e_raw.z)
+    let width = 32.0f32
+    let clip = pe_render.cascade_matrix(center, sun, width, 1024u32, pe_render.cascade_reach(width))
+    let frustum = pe_render.OrthoFrustum.from_clip(clip)
+    let lo = box_c.sub(box_e)
+    let hi = box_c.add(box_e)
+    let pt = pe_math.Vec3.new(
+        lo.x + (hi.x - lo.x) * frac_raw.x,
+        lo.y + (hi.y - lo.y) * frac_raw.y,
+        lo.z + (hi.z - lo.z) * frac_raw.z,
+    )
+    let cp = clip.transform_point3(pt)
+    let inside_clip = cp.x >= -1.0f32 + 1e-4f32 && cp.x <= 1.0f32 - 1e-4f32
+        && cp.y >= -1.0f32 + 1e-4f32 && cp.y <= 1.0f32 - 1e-4f32
+        && cp.z >= 1e-4f32 && cp.z <= 1.0f32 - 1e-4f32
+    if !inside_clip { return true }
+
+    if !frustum.intersects_aabb(lo, hi, 0.0f32) { return false }
+    let radius = box_e.length()
+    if !frustum.intersects_sphere(box_c, radius) { return false }
+    true
+}
+
+/// P-PLAYER-2 & P-PLAYER-3: Verifies REAL `pe_render.ClusterLayout`, `pe_render.LightClusters.build`,
+/// `LightClusters.lookup` (including exact grid boundaries & `overflow == 0`), AND
+/// `LightClusters.budget_mesh_lamps` mode preservation & downgrade to mode `3`!
+pub fn verify_light_clusters_and_budget(
+    compact: bool,
+    enabled: bool,
+    focus: Vec2,
+    lights_raw: [Vec4], // (x, y, z, radius)
+    q_pt: Vec2,
+    lamp_modes_in: [u8],
+    limit: u64,
+) -> bool {
+    let layout = pe_render.ClusterLayout.new(compact, enabled)
+    let froxels = Vec.with_capacity<pe_render.FroxelLight>(lights_raw.len())
+    let radiances = Vec.with_capacity<art.RadianceLight>(lights_raw.len())
+    for i in 0u64..lights_raw.len() {
+        let l = lights_raw[i]
+        let rad = art.RadianceLight.point(
+            pe_math.Vec3.new(l.x, 0.0f32, l.z),
+            l.w,
+            pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+            630.0f32 + (i.to_f32() * 190.0f32),
+            0.0f32,
+        )
+        froxels.push(pe_render.FroxelLight.of(rad))
+        radiances.push(rad)
+    }
+    let clusters = pe_render.LightClusters.new()
+    clusters.build(layout, pe_math.Vec3.new(focus.x, 0.0f32, focus.y), 1u64, froxels.view_of())
+    if clusters.overflow != 0u32 { return false }
+
+    // Check interior target point + exact outer grid boundaries!
+    let half_ext = layout.extent() * 0.5f32
+    let probes: [Vec2; 5] = [
+        q_pt,
+        Vec2.new(focus.x + half_ext, focus.y),
+        Vec2.new(focus.x - half_ext, focus.y),
+        Vec2.new(focus.x, focus.y + half_ext),
+        Vec2.new(focus.x, focus.y - half_ext),
+    ]
+    for pi in 0u64..5u64 {
+        let pr = probes[pi]
+        let found = clusters.lookup(pe_math.Vec3.new(pr.x, 0.0f32, pr.y))
+        for li in 0u64..lights_raw.len() {
+            let l = lights_raw[li]
+            let dx = pr.x - l.x
+            let dz = pr.y - l.z
+            let rr = if l.w > 1e-3f32 { l.w - 1e-3f32 } else { 0.0f32 }
+            if dx * dx + dz * dz < rr * rr {
+                let hit = for fi in 0u64..found.len() {
+                    if found[fi] == li.to_u32() { break true }
+                } else {
+                    false
+                }
+                if !hit { return false }
+            }
+        }
+    }
+
+    // P-PLAYER-3: Real `pe_render.LightClusters.budget_mesh_lamps`
+    let modes = Vec.with_capacity<u8>(lamp_modes_in.len())
+    for i in 0u64..lamp_modes_in.len() { modes.push(lamp_modes_in[i]) }
+    clusters.budget_mesh_lamps(mut modes, radiances.view_of(), limit)
+    let n = if radiances.len() < modes.len() { radiances.len() } else { modes.len() }
+    for i in 0u64..n {
+        if lamp_modes_in[i] != 0u8 {
+            if modes[i] != lamp_modes_in[i] { return false }
+        } else {
+            if !(modes[i] == 0u8 || modes[i] == 3u8) { return false }
+        }
+    }
+    true
+}
+
+/// P-PLAYER-4: Verifies REAL `pe_render.pack_shadow_tile_word`, `unpack_shadow_tile_uv`, and
+/// `LampViewGpu.from_tile` bit-packing round-trips `(x, y, size)` losslessly across edges `1024..4096`!
+pub fn verify_local_shadow_rect_bitpacking(edge_k: u8, tile_k: u8, gx: u32, gy: u32) -> bool {
+    let edge = 1024u32 << (edge_k % 3u8).to_u32()
+    let raw_sz = 32u32 << (tile_k % 5u8).to_u32()
+    let size = if raw_sz < edge { raw_sz } else { edge }
+    let slots = edge / size
+    let x = (gx % slots) * size
+    let y = (gy % slots) * size
+    let tile = pe_render.ShadowTile { x, y, size }
+    let view = pe_render.LampViewGpu.from_tile(pe_math.Mat4.identity(), tile, edge, 0.05f32, 20.0f32, 0.7f32)
+    let uv = pe_render.unpack_shadow_tile_uv(view.tile)
+    let inv = 1.0f32 / edge.to_f32()
+    approx_f32(uv[0u64], x.to_f32() * inv, 1e-6f32)
+        && approx_f32(uv[1u64], y.to_f32() * inv, 1e-6f32)
+        && approx_f32(uv[2u64], size.to_f32() * inv, 1e-6f32)
+        && approx_f32(uv[3u64], size.to_f32(), 1e-3f32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct QualityProfileQuery {
+    pub compact: bool
+    pub soft_req: bool
+    pub mesh_req: bool
+}
+
+/// P-PLAYER-5: Verifies REAL `pe_render.QualityTier`, `default_shading_mask`, and
+/// `resolve_render_budgets` enforce Compact profile ceilings (zero soft shadows, zero mesh tracing)!
+pub fn verify_quality_profile_ceilings(q: QualityProfileQuery) -> bool {
+    let tier: pe_render.QualityTier = if q.compact { .Compact } else { .Standard }
+    let mask = pe_render.default_shading_mask(tier, .Tsr)
+    let budgets = pe_render.resolve_render_budgets(tier, pe_render.BudgetOverrides.none(), 4096u32)
+    if q.compact {
+        if (mask & pe_render.SHADE_SOFT_SHADOWS) != 0u32 { return false }
+        if (mask & pe_render.SHADE_MESH_TRACING) != 0u32 { return false }
+        if budgets.sun_shadow > 2048u32 { return false }
+    } else {
+        if (mask & pe_render.SHADE_SOFT_SHADOWS) == 0u32 { return false }
+    }
+    budgets.sun_shadow >= 512u32 && budgets.local_shadow_atlas >= 512u32 && budgets.gpu_budget_mib >= 64u32
+}
+
+/// M-RENDER-1..4 Concrete Stateful Trace driving REAL `pe_render`:
+/// - `M-RENDER-1` & `M-RENDER-2`: REAL `[pe_render.CascadeCache; 5]` + `ShadowBudget.new` + `ShadowPolicy`
+///   (dirty never skipped, allocated static layers <= budget slots, `has_static_texture` flag exact!)
+/// - `M-RENDER-3`: REAL `pe_render.PageResidency` (`admit`, `touch`, `RESIDENCY_HOLD` eviction
+///   protection, strict non-overlap of vertex & index pools, exact resident byte sum!)
+/// - `M-RENDER-4`: REAL `pe_render.LampTiles` quadtree buddy allocator (`take`, `give`, `free_texels`,
+///   strict pairwise non-overlap AND exact total atlas texel conservation `live + free == 1024^2`!)
+pub fn run_real_renderer_state_trace(ops: [u8]) -> bool {
+    let mib: u64 = 1_048_576u64
+    // 1. Sun-cascade cache + policy (5 cascades)
+    let caches: [pe_render.CascadeCache; 5] = [pe_render.CascadeCache.new(); 5]
+    let static_alloc: [bool; 5] = [false; 5]
+    let policy = pe_render.ShadowPolicy {}
+    let scene_gen: u64 = 0u64
+    let sun_idx: u32 = 0u32
+    let static_hashes: [u64; 5] = [1u64, 2u64, 3u64, 4u64, 5u64]
+    let dyn_hashes: [u64; 5] = [10u64, 20u64, 30u64, 40u64, 50u64]
+    let last_sk: [Option<pe_render.StaticKey>; 5] = [.None; 5]
+    let last_dk: [Option<pe_render.DynamicKey>; 5] = [.None; 5]
+
+    // 2. Geometry PageResidency (6 pages, pool holds ~half so eviction happens cleanly)
+    let page_v: [u32; 6] = [20u32, 35u32, 15u32, 30u32, 25u32, 18u32]
+    let page_i: [u32; 6] = [60u32, 90u32, 45u32, 80u32, 70u32, 54u32]
+    let cap_v: u32 = 80u32
+    let cap_i: u32 = 220u32
+    let res = pe_render.PageResidency.new(cap_v, cap_i)
+    let frame: u64 = 1u64
+    let installed_frame: [u64; 6] = [0u64; 6]
+    let last_needed: [u64; 6] = [0u64; 6]
+
+    // 3. Local-shadow quadtree buddy atlas (`LampTiles`, edge 1024, largest 256, 4 levels: 256/128/64/32)
+    let atlas_edge: u32 = 1024u32
+    let tiles = pe_render.LampTiles.new(atlas_edge, 256u32, 4u32)
+    let live_tiles = Vec.new<pe_render.LampTile>()
+
+    for oi in 0u64..ops.len() {
+        let op = ops[oi]
+        let kind = op & 7u8
+
+        if kind == 0u8 || kind == 1u8 {
+            // StepShadows
+            let static_mask = if kind == 1u8 { (op >> 3u8) & 7u8 } else { 0u8 }
+            let dyn_mask = 1u8 | ((op >> 3u8) & 31u8)
+            if kind == 1u8 && (op & 64u8) != 0u8 { sun_idx += 1u32 }
+            let ang = sun_idx.to_f32() * 0.25f32
+            let sun = pe_math.Vec3.new(std.f32.cos(ang), 0.75f32, std.f32.sin(ang)).normalize_or_zero()
+            for k in 0u64..5u64 {
+                if ((static_mask >> k.to_u8()) & 1u8) != 0u8 { static_hashes[k] += 1u64 }
+                if ((dyn_mask >> k.to_u8()) & 1u8) != 0u8 { dyn_hashes[k] += 1u64 }
+            }
+            let side: u32 = 2048u32
+            let layer_bytes = side.to_u64() * side.to_u64() * 4u64
+            let base_mib: u64 = 320u64 + ((op >> 4u8) & 3u8).to_u64() * 16u64
+            let exp_cap: Option<u32> = if kind == 1u8 && (op & 128u8) != 0u8 {
+                .Some(((op >> 3u8) & 3u8).to_u32() * 16u32)
+            } else {
+                .None
+            }
+            let budget = pe_render.ShadowBudget.new(exp_cap, .None, false, base_mib * mib, side)
+            let budget_limit = match exp_cap {
+                .Some(m) => m.to_u64() * mib
+                .None => if 384u64 * mib > base_mib * mib { 384u64 * mib - base_mib * mib } else { 0u64 }
+            }
+            let max_slots = std.num.min(budget_limit / layer_bytes, 5u64)
+
+            let want: [bool; 5] = [false; 5]
+            let actions: [pe_render.CascadeAction; 5] = [.Skip; 5]
+            for k in 0u64..5u64 {
+                let clip = pe_render.cascade_matrix(pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), sun, 32.0f32 * (k.to_f32() + 1.0f32), side, 120.0f32)
+                let sk = pe_render.StaticKey.new(clip, sun, scene_gen, static_hashes[k], 4u32)
+                let dk = pe_render.DynamicKey { hash: dyn_hashes[k], count: 2u32 }
+                let act = caches[k].decide(sk, dk, false, true, false)
+                let expected_dirty = last_sk[k] != .Some(sk) || last_dk[k] != .Some(dk)
+                // M-RENDER-1: dirty cascade must NEVER be skipped!
+                if expected_dirty && act == .Skip { return false }
+                if act != .Skip {
+                    last_sk[k] = .Some(sk)
+                    last_dk[k] = .Some(dk)
+                }
+                want[k] = act == .BuildStaticAndCompose || act == .ComposeOverStatic
+                actions[k] = act
+            }
+            let keep = policy.assign(budget, [true; 5], want)
+            for k in 0u64..5u64 {
+                if !keep[k] {
+                    static_alloc[k] = false
+                    caches[k].release_static()
+                    if want[k] { actions[k] = .Full }
+                }
+            }
+            for k in 0u64..5u64 {
+                if actions[k] == .BuildStaticAndCompose { static_alloc[k] = true }
+            }
+            policy.record(actions)
+
+            // M-RENDER-2: allocated layers <= budget slots AND `has_static_texture` exact match!
+            let alloc_n: u64 = 0u64
+            for k in 0u64..5u64 {
+                if static_alloc[k] { alloc_n += 1u64 }
+                if static_alloc[k] != caches[k].has_static_texture { return false }
+            }
+            if alloc_n > max_slots { return false }
+        } else if kind == 2u8 {
+            // InvalidateShadows
+            scene_gen += 1u64
+            for k in 0u64..5u64 {
+                caches[k].invalidate()
+                last_sk[k] = .None
+                last_dk[k] = .None
+            }
+        } else if kind == 3u8 {
+            // M-RENDER-3: AdmitPage on real `pe_render.PageResidency`
+            let pid = ((op >> 3u8).to_u64() % 6u64)
+            if !res.is_resident(pid.to_u32()) {
+                let bytes = page_v[pid].to_u64() * 40u64 + page_i[pid].to_u64() * 4u64
+                if res.admit(pid.to_u32(), page_v[pid], page_i[pid], bytes, frame) is .Some(adm) {
+                    for ei in 0u64..adm.evicted.len() {
+                        let ev = adm.evicted[ei].to_u64()
+                        let recent = if last_needed[ev] > installed_frame[ev] { last_needed[ev] } else { installed_frame[ev] }
+                        // HOLD eviction protection invariant!
+                        if frame < recent + pe_render.RESIDENCY_HOLD { return false }
+                    }
+                    installed_frame[pid] = frame
+                    last_needed[pid] = frame
+                }
+            }
+        } else if kind == 4u8 {
+            // TouchPages + advance frames
+            let adv: u64 = if (op & 8u8) != 0u8 { 10u64 } else { 2u64 }
+            frame += adv
+            let mask = (op >> 4u8) & 15u8
+            for p in 0u64..4u64 {
+                if ((mask >> p.to_u8()) & 1u8) != 0u8 && res.is_resident(p.to_u32()) {
+                    res.touch(p.to_u32(), frame)
+                    last_needed[p] = frame
+                }
+            }
+        } else if kind == 5u8 || kind == 6u8 {
+            // M-RENDER-4: AllocShadowTile on real `pe_render.LampTiles`
+            let lvl = ((op >> 3u8) & 3u8).to_u32()
+            if tiles.take(lvl) is .Some(t) {
+                live_tiles.push(t)
+            }
+        } else {
+            // M-RENDER-4: FreeShadowTile on real `pe_render.LampTiles`
+            if !live_tiles.is_empty() {
+                let idx = (op >> 3u8).to_u64() % live_tiles.len()
+                let t = live_tiles[idx]
+                let last = live_tiles.len() - 1u64
+                live_tiles[idx] = live_tiles[last]
+                live_tiles.truncate(last)
+                tiles.give(t)
+            }
+        }
+
+        // Verify M-RENDER-3 non-overlap & exact used pool accounting after EVERY step
+        let sum_v: u32 = 0u32
+        let sum_i: u32 = 0u32
+        for a_i in 0u64..res.pages.len() {
+            let a = res.pages[a_i]
+            if a.vertex_first + a.vertex_count > cap_v || a.index_first + a.index_count > cap_i { return false }
+            sum_v += a.vertex_count
+            sum_i += a.index_count
+            for b_i in (a_i + 1u64)..res.pages.len() {
+                let b = res.pages[b_i]
+                let ov_v = a.vertex_first < b.vertex_first + b.vertex_count && b.vertex_first < a.vertex_first + a.vertex_count
+                let ov_i = a.index_first < b.index_first + b.index_count && b.index_first < a.index_first + a.index_count
+                if ov_v || ov_i { return false }
+            }
+        }
+        if sum_v != res.vertex_pool.used_total() || sum_i != res.index_pool.used_total() { return false }
+
+        // Verify M-RENDER-4 non-overlap & exact texel conservation on real `LampTiles`!
+        let live_texels: u64 = 0u64
+        for i in 0u64..live_tiles.len() {
+            let a = live_tiles[i]
+            if a.x + a.size > atlas_edge || a.y + a.size > atlas_edge { return false }
+            live_texels += a.size.to_u64() * a.size.to_u64()
+            for j in (i + 1u64)..live_tiles.len() {
+                let b = live_tiles[j]
+                let ox = a.x < b.x + b.size && b.x < a.x + a.size
+                let oy = a.y < b.y + b.size && b.y < a.y + a.size
+                if ox && oy { return false }
+            }
+        }
+        if live_texels + tiles.free_texels() != atlas_edge.to_u64() * atlas_edge.to_u64() { return false }
+    }
+    true
+}
+
+/// Finite-state `verify.Model` for `M-RENDER-1..3` (sun-shadow dirty invalidation, budget cap,
+/// residency `HOLD` eviction protection) + fail-first bug gate (`render-skip-dirty-cascade`)!
+@derive(Copy, Eq, Hash, Show)
+pub struct RenderFsmState {
+    pub static_hash: u8
+    pub dyn_hash: u8
+    pub cached_static: u8
+    pub cached_dyn: u8
+    pub layers_alloc: u8
+    pub budget_cap: u8
+    pub page_held: [bool; 3]
+    pub page_res: [bool; 3]
+    pub stale_skipped: bool
+    pub evicted_held: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RenderFsmAct {
+    StepShadow { static_dirty: bool, dyn_dirty: bool, tight_budget: bool }
+    InvalidateAll
+    AdmitPage { idx: u8 }
+    ReleaseHold { idx: u8 }
+}
+
+@derive(Copy)
+pub struct RenderFsmModel {
+    pub plant_skip_dirty: bool
+}
+
+impl verify.Named<RenderFsmAct> for RenderFsmModel {
+    fn action_name(_m: RenderFsmModel, a: RenderFsmAct) -> str {
+        match a {
+            .StepShadow { .. } => "shadows.step"
+            .InvalidateAll => "shadows.invalidate"
+            .AdmitPage { .. } => "residency.admit"
+            .ReleaseHold { .. } => "residency.release_hold"
+        }
+    }
+}
+
+impl verify.Model<RenderFsmState, RenderFsmAct> for RenderFsmModel {
+    fn init(_m: RenderFsmModel, mut out: Vec<RenderFsmState>) {
+        out.push(RenderFsmState {
+            static_hash: 1u8, dyn_hash: 1u8, cached_static: 0u8, cached_dyn: 0u8,
+            layers_alloc: 0u8, budget_cap: 2u8,
+            page_held: [false, false, false], page_res: [false, false, false],
+            stale_skipped: false, evicted_held: false,
+        })
+    }
+
+    fn actions(_m: RenderFsmModel, _s: RenderFsmState, mut out: Vec<RenderFsmAct>) {
+        out.push(.StepShadow { static_dirty: false, dyn_dirty: false, tight_budget: false })
+        out.push(.StepShadow { static_dirty: false, dyn_dirty: true, tight_budget: false })
+        out.push(.StepShadow { static_dirty: true, dyn_dirty: false, tight_budget: true })
+        out.push(.InvalidateAll)
+        out.push(.AdmitPage { idx: 0u8 })
+        out.push(.AdmitPage { idx: 1u8 })
+        out.push(.AdmitPage { idx: 2u8 })
+        out.push(.ReleaseHold { idx: 0u8 })
+    }
+
+    fn step(m: RenderFsmModel, s: RenderFsmState, a: RenderFsmAct) -> Option<RenderFsmState> {
+        let next = s
+        match a {
+            .StepShadow { static_dirty, dyn_dirty, tight_budget } => {
+                if static_dirty { next.static_hash = (s.static_hash % 3u8) + 1u8 }
+                if dyn_dirty { next.dyn_hash = (s.dyn_hash % 3u8) + 1u8 }
+                next.budget_cap = if tight_budget { 1u8 } else { 2u8 }
+                let dirty = next.static_hash != s.cached_static || next.dyn_hash != s.cached_dyn
+                if dirty {
+                    if m.plant_skip_dirty && dyn_dirty {
+                        next.stale_skipped = true
+                    } else {
+                        next.cached_static = next.static_hash
+                        next.cached_dyn = next.dyn_hash
+                    }
+                }
+                next.layers_alloc = if next.budget_cap < 2u8 { next.budget_cap } else { 2u8 }
+                .Some(next)
+            }
+            .InvalidateAll => {
+                next.cached_static = 0u8
+                next.cached_dyn = 0u8
+                .Some(next)
+            }
+            .AdmitPage { idx } => {
+                let i = idx.to_u64()
+                if s.page_res[i] { return .Some(next) }
+                let count: u8 = (if s.page_res[0u64] { 1u8 } else { 0u8 })
+                    + (if s.page_res[1u64] { 1u8 } else { 0u8 })
+                    + (if s.page_res[2u64] { 1u8 } else { 0u8 })
+                if count >= 2u8 {
+                    let evicted = for k in 0u64..3u64 {
+                        if s.page_res[k] && !s.page_held[k] {
+                            next.page_res[k] = false
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !evicted { return .Some(next) }
+                }
+                next.page_res[i] = true
+                next.page_held[i] = true
+                .Some(next)
+            }
+            .ReleaseHold { idx } => {
+                next.page_held[idx.to_u64()] = false
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: RenderFsmModel, s: RenderFsmState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_skipped {
+            broken.push(verify.FailureId.invariant("shadows.step", .Custom("M-RENDER-1:stale_cascade_skipped")))
+        }
+        if s.layers_alloc > s.budget_cap {
+            broken.push(verify.FailureId.invariant("shadows.step", .Custom("M-RENDER-2:budget_exceeded")))
+        }
+        if s.evicted_held {
+            broken.push(verify.FailureId.invariant("residency.admit", .Custom("M-RENDER-3:hold_page_evicted")))
+        }
+    }
+}

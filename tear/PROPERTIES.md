@@ -41,7 +41,7 @@ tear/run.sh --replay <bt1_...>
 | `M-STORE-5` | `workspace.sync` never leaves a wedged pending-checkout intent behind at quiescence. |
 | `M-STORE-6` | Request-key idempotency: identical replay returns the prior receipt and revision; mutated payload under the same `requestKey` fails with `request_key_mismatch`. |
 
-#### `mbt_daemon_mcp` (`packages/pe-verify/src/mbt_cinema_render_pkg_daemon.blood`, exhaustive BFS + `SimPool` + `std.fuel.run_metered` + `mcp-drop-tool-sync`)
+#### `mbt_daemon_mcp` (`packages/pe-verify/src/mbt_pkg_daemon.blood`, exhaustive BFS + `SimPool` + `std.fuel.run_metered` + `mcp-drop-tool-sync`)
 | ID | Property |
 | --- | --- |
 | `M-DAEMON-1` | Unqualified MCP `tools/list` never wedges after the active session is closed externally; stale active session state clears cleanly. |
@@ -86,7 +86,7 @@ tear/run.sh --replay <bt1_...>
 
 ### 4. Asset Pipeline, Cookers, Importers & Plugin Packages
 
-#### `mbt_packages` (`packages/pe-verify/src/mbt_cinema_render_pkg_daemon.blood`, exhaustive BFS + `SimPool` + `pkg-skip-tamper-check`)
+#### `mbt_packages` (`packages/pe-verify/src/mbt_pkg_daemon.blood`, exhaustive BFS + `SimPool` + `pkg-skip-tamper-check`)
 | ID | Property |
 | --- | --- |
 | `M-PKG-1` | Tampered digests or missing permission consents are always rejected fail-closed (negative control: `pkg-skip-tamper-check`). |
@@ -98,7 +98,7 @@ tear/run.sh --replay <bt1_...>
 
 ### 5. Renderer State, Shadow Caching, Culling, Residency & Adaptive Quality
 
-#### `mbt_render` (`packages/pe-verify/src/mbt_cinema_render_pkg_daemon.blood`, real `pe_render` + exhaustive BFS + `render-skip-dirty-cascade`)
+#### `mbt_render` (`packages/pe-verify/src/mbt_render.blood`, real `pe_render` + exhaustive BFS + `render-skip-dirty-cascade`)
 | ID | Property |
 | --- | --- |
 | `M-RENDER-1` | Real `pe_render.CascadeCache` dirty-state invalidation: static, dynamic, or sun-direction changes are never skipped as clean cache hits (negative control: `render-skip-dirty-cascade`). |
@@ -122,7 +122,7 @@ tear/run.sh --replay <bt1_...>
 
 ### 7. Cinema, Headless Runner, Cross-Plugin Gauntlet & Web Runtime
 
-#### `mbt_cinema_runner` (`packages/pe-verify/src/mbt_cinema_render_pkg_daemon.blood`, real `pe_cinema` + real `world.Run` + `corrupt-seek-digest`)
+#### `mbt_cinema_runner` (`packages/pe-verify/src/mbt_cinema.blood`, real `pe_cinema` + real `world.Run` + `corrupt-seek-digest`)
 | ID | Property |
 | --- | --- |
 | `M-CINEMA-1` | Real `pe_cinema.Sequence` authoring & FOV track patching preserve valid frame counts (`16`) and authored keyframes. |
@@ -211,7 +211,7 @@ tear/run.sh --replay <bt1_...>
 | `P-ASSET-3` | Prefix-seeded fuzzing across KTX2, glTF/GLB, USDA, USDC, OBJ, STL, PLY, and `art` material decoders never panics or hangs. |
 | `P-ASSET-4` | Real `art.mat_cutout_flags`, `mat_threshold`, `mat_cutoff`, and `valid_material_flags` round-trip cleanly across `0..=255` (opaque + alpha-cutout). |
 
-### 5. Player Culling, Light Clustering, Shadows & Quality (`mbt_cinema_render_pkg_daemon.blood`)
+### 5. Player Culling, Light Clustering, Shadows & Quality (`mbt_render.blood`)
 | ID | Property |
 | --- | --- |
 | `P-PLAYER-1` | Real `pe_render.cascade_matrix` + `OrthoFrustum` AABB and sphere culling tests have zero false negatives for contained points. |

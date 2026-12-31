@@ -1,0 +1,638 @@
+/// Reads the tick of a behavior and runs its statements.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Deterministic Pure-Venom `pe.Own<State, Params>` / `pe.Frame` `on_tick` Evaluator (`caps: []`)
+// ---------------------------------------------------------------------------
+
+priv struct BehEnv {
+    own_var: str
+    frame_var: str
+    actor_idx: u64
+    actor_id: str
+    binding_name: str
+    tick: u32
+    state: std.json.Value
+    params: std.json.Value
+    vars: pe_codec.SortedMap<std.json.Value>
+    structs: pe_codec.SortedMap<std.json.Value>
+    beh_subscribe: pe_codec.SortedMap<Vec<str>>
+    returned: bool
+    steps: u64
+}
+
+priv fn beh_merge_objects(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
+    let out = if base is .Object { .. } { base.clone() } else { empty_object() }
+    if overlay is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            set_member(mut out, keys[i], values[i].clone())
+        }
+    }
+    out
+}
+
+priv fn beh_clone_subscribe_map(m: pe_codec.SortedMap<Vec<str>>) -> pe_codec.SortedMap<Vec<str>> {
+    let out = pe_codec.SortedMap.new<Vec<str>>()
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let copy = Vec.with_capacity<str>(v.len())
+            for j in 0u64..v.len() { copy.push(v[j].clone()) }
+            let _ = out.insert(k.to_owned(), move copy)
+        }
+    }
+    out
+}
+
+priv fn step_pe_frame_on_tick(
+    proj: world.Project,
+    _mod_name: str,
+    src: str,
+    tick: u32,
+    ai: u64,
+    bi: u64,
+    beh_subscribe: pe_codec.SortedMap<Vec<str>>,
+    mut play: world.Arcade,
+) -> Result<(), str> {
+    let cleaned = beh_strip_comments(src)
+    let .Some((own_var, frame_var, body)) = beh_extract_on_tick(cleaned) else {
+        return .Ok(())
+    }
+    let structs = beh_parse_structs(cleaned)
+
+    let (raw_params, raw_state, actor_id, binding_name) = {
+        let actor = play.sdk.actor(ai)
+        let rp = std.json.Value.parse(actor.bindings[bi].params_json) catch { _ => empty_object() }
+        let rs = std.json.Value.parse(actor.bindings[bi].state_json) catch { _ => empty_object() }
+        (move rp, move rs, actor.id.clone(), actor.bindings[bi].name.clone())
+    }
+    let params = match structs.get_view("Params") {
+        .Some(def_p) => beh_merge_objects(def_p.to_owned(), raw_params)
+        .None => move raw_params
+    }
+    let state = match structs.get_view("State") {
+        .Some(def_s) => beh_merge_objects(def_s.to_owned(), raw_state)
+        .None => move raw_state
+    }
+
+    let env = BehEnv {
+        own_var
+        frame_var
+        actor_idx: ai
+        actor_id: move actor_id
+        binding_name: move binding_name
+        tick
+        state: move state
+        params: move params
+        vars: pe_codec.SortedMap.new<std.json.Value>()
+        structs: move structs
+        beh_subscribe: beh_clone_subscribe_map(beh_subscribe)
+        returned: false
+        steps: 0u64
+    }
+    beh_exec_block(body, proj, mut env, mut play, 0u32)?
+    let own = play.sdk.edit_actor(ai)
+    own[0u64].bindings[bi].state_json = std.json.encode<std.json.Value>(env.state)
+    .Ok(())
+}
+
+priv fn beh_strip_comments(src: str) -> str {
+    let lines = src.split("\n")
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let b: [u8] = line
+        let in_str = false
+        let esc = false
+        let end = b.len()
+        let j = 0u64
+        while j < b.len() {
+            let c = b[j]
+            if in_str {
+                if esc { esc = false }
+                else if c == 92u8 { esc = true }
+                else if c == 34u8 { in_str = false }
+            } else {
+                if c == 34u8 { in_str = true }
+                else if c == 47u8 && j + 1u64 < b.len() && b[j + 1u64] == 47u8 {
+                    end = j
+                    break
+                }
+            }
+            j += 1u64
+        }
+        out.push_str(std.text.from_utf8_lossy(b[0u64..end]))
+        out.push_byte(10u8)
+    }
+    out.into_str_lossy()
+}
+
+priv fn beh_is_ident_char(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+priv fn beh_find_substr(hay: [u8], needle: str, from: u64) -> Option<u64> {
+    let nb: [u8] = needle
+    let nlen = nb.len()
+    if nlen == 0u64 { return .Some(from) }
+    if hay.len() < nlen || from > hay.len() - nlen { return .None }
+    let limit = hay.len() - nlen + 1u64
+    for i in from..limit {
+        let ok = true
+        for j in 0u64..nlen {
+            if hay[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn beh_match_delim(b: [u8], open_idx: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let depth = 0u64
+    let in_str = false
+    let esc = false
+    let i = open_idx
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == open_ch { depth += 1u64 }
+            else if c == close_ch {
+                if depth == 0u64 { return .None }
+                depth -= 1u64
+                if depth == 0u64 { return .Some(i) }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn beh_match_delim_rev(b: [u8], close_idx: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let depth = 0u64
+    let in_str = false
+    let i = close_idx
+    while true {
+        let c = b[i]
+        if in_str {
+            if c == 34u8 {
+                let bs = 0u64
+                let k = i
+                while k > 0u64 && b[k - 1u64] == 92u8 {
+                    bs += 1u64
+                    k -= 1u64
+                }
+                if bs % 2u64 == 0u64 { in_str = false }
+            }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == close_ch { depth += 1u64 }
+            else if c == open_ch {
+                if depth == 0u64 { return .None }
+                depth -= 1u64
+                if depth == 0u64 { return .Some(i) }
+            }
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn beh_split_top(text: str, sep: u8, also_newline: bool) -> Vec<str> {
+    let b: [u8] = text
+    let out = Vec.new<str>()
+    let start = 0u64
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let angle = 0u64
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if c == 60u8 && i > 0u64 && beh_is_ident_char(b[i - 1u64]) { angle += 1u64 }
+            else if c == 62u8 && angle > 0u64 { angle -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && angle == 0u64 && (c == sep || (also_newline && c == 10u8)) {
+                let piece = std.text.from_utf8_lossy(b[start..i]).trim()
+                if !piece.is_empty() { out.push(piece) }
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    if start < b.len() {
+        let piece = std.text.from_utf8_lossy(b[start..b.len()]).trim()
+        if !piece.is_empty() { out.push(piece) }
+    }
+    out
+}
+
+priv fn beh_parse_structs(cleaned: str) -> pe_codec.SortedMap<std.json.Value> {
+    let out = pe_codec.SortedMap.new<std.json.Value>()
+    let b: [u8] = cleaned
+    let pos = 0u64
+    while pos < b.len() {
+        let .Some(found) = beh_find_substr(b, "struct ", pos) else { break }
+        if found > 0u64 && beh_is_ident_char(b[found - 1u64]) {
+            pos = found + 7u64
+            continue
+        }
+        let name_start = found + 7u64
+        while name_start < b.len() && (b[name_start] == 32u8 || b[name_start] == 9u8) { name_start += 1u64 }
+        let name_end = name_start
+        while name_end < b.len() && beh_is_ident_char(b[name_end]) { name_end += 1u64 }
+        if name_end == name_start {
+            pos = found + 7u64
+            continue
+        }
+        let sname = std.text.from_utf8_lossy(b[name_start..name_end])
+        let brace = name_end
+        while brace < b.len() && b[brace] != 123u8 && b[brace] != 59u8 { brace += 1u64 }
+        if brace >= b.len() || b[brace] != 123u8 {
+            pos = name_end
+            continue
+        }
+        let .Some(close_b) = beh_match_delim(b, brace, 123u8, 125u8) else { break }
+        let body = std.text.from_utf8_lossy(b[(brace + 1u64)..close_b])
+        let fields = beh_split_top(body, 44u8, true)
+        let obj = empty_object()
+        for fi in 0u64..fields.len() {
+            let item = fields[fi].trim()
+            if item.starts_with("pub ") { item = item[4u64..item.len()].trim() }
+            else if item.starts_with("priv ") { item = item[5u64..item.len()].trim() }
+            let ib: [u8] = item
+            let colon = beh_find_top_char(ib, 58u8)
+            if colon is .Some(ci) {
+                let fname = std.text.from_utf8_lossy(ib[0u64..ci]).trim()
+                let rhs = std.text.from_utf8_lossy(ib[(ci + 1u64)..ib.len()]).trim()
+                if fname.is_empty() { continue }
+                let rb: [u8] = rhs
+                let val: std.json.Value = match beh_find_top_assign(rb) {
+                    .Some(eq_i) => {
+                        let def_str = std.text.from_utf8_lossy(rb[(eq_i + 1u64)..rb.len()]).trim()
+                        beh_parse_const_literal(def_str)
+                    }
+                    .None => beh_type_default(rhs)
+                }
+                set_member(mut obj, fname, move val)
+            }
+        }
+        let _ = out.insert(move sname, move obj)
+        pos = close_b + 1u64
+    }
+    out
+}
+
+priv fn beh_type_default(ty_raw: str) -> std.json.Value {
+    let ty = ty_raw.trim()
+    if ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" {
+        return std.json.Value.from_i64(0i64)
+    }
+    if ty == "f32" || ty == "f64" {
+        return std.json.Value.from_f64(0.0)
+    }
+    if ty == "bool" {
+        return std.json.Value.Bool { value: false }
+    }
+    if ty == "str" {
+        return text_value("")
+    }
+    if ty.starts_with("Vec<") || ty.starts_with("[") {
+        return list_value(Vec.new<std.json.Value>())
+    }
+    if ty.starts_with("Option<") {
+        return std.json.Value.Null
+    }
+    empty_object()
+}
+
+priv fn beh_parse_const_literal(s_raw: str) -> std.json.Value {
+    let s = s_raw.trim()
+    if s == "true" { return std.json.Value.Bool { value: true } }
+    if s == "false" { return std.json.Value.Bool { value: false } }
+    if s == ".None" || s == "null" { return std.json.Value.Null }
+    if s == "[]" { return list_value(Vec.new<std.json.Value>()) }
+    if s.starts_with("\"") && s.ends_with("\"") && s.len() >= 2u64 {
+        return text_value(beh_unescape_str(s[1u64..(s.len() - 1u64)]))
+    }
+    if beh_try_parse_number(s) is .Some(nv) { return nv }
+    std.json.Value.Null
+}
+
+priv fn beh_extract_on_tick(cleaned: str) -> Option<(str, str, str)> {
+    let b: [u8] = cleaned
+    let .Some(idx) = beh_find_substr(b, "pub fn on_tick(", 0u64) else { return .None }
+    let open_p = idx + 14u64
+    let .Some(close_p) = beh_match_delim(b, open_p, 40u8, 41u8) else { return .None }
+    let params_str = std.text.from_utf8_lossy(b[(open_p + 1u64)..close_p])
+    let own_var = "me"
+    let frame_var = "f"
+    let parts = beh_split_top(params_str, 44u8, false)
+    for i in 0u64..parts.len() {
+        let pb: [u8] = parts[i]
+        if beh_find_top_char(pb, 58u8) is .Some(ci) {
+            let lhs = std.text.from_utf8_lossy(pb[0u64..ci]).trim()
+            let rhs = std.text.from_utf8_lossy(pb[(ci + 1u64)..pb.len()]).trim()
+            if lhs.starts_with("mut ") { lhs = lhs[4u64..lhs.len()].trim() }
+            if lhs.starts_with("move ") { lhs = lhs[5u64..lhs.len()].trim() }
+            if rhs.contains("Own") { own_var = lhs }
+            else if rhs.contains("Frame") { frame_var = lhs }
+        }
+    }
+    let brace = close_p + 1u64
+    while brace < b.len() && b[brace] != 123u8 { brace += 1u64 }
+    if brace >= b.len() { return .None }
+    let .Some(close_b) = beh_match_delim(b, brace, 123u8, 125u8) else { return .None }
+    let body = std.text.from_utf8_lossy(b[(brace + 1u64)..close_b])
+    .Some((own_var, frame_var, body))
+}
+
+priv fn beh_find_top_char(b: [u8], target: u8) -> Option<u64> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && c == target {
+                return .Some(i)
+            }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+        }
+    }
+    .None
+}
+
+priv fn beh_find_top_assign(b: [u8]) -> Option<u64> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && c == 61u8 {
+                let prev = if i > 0u64 { b[i - 1u64] } else { 0u8 }
+                let next = if i + 1u64 < b.len() { b[i + 1u64] } else { 0u8 }
+                if prev != 61u8 && prev != 33u8 && prev != 60u8 && prev != 62u8 && next != 61u8 && next != 62u8 {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn beh_next_is_else(b: [u8], from: u64) -> bool {
+    let i = from
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) { i += 1u64 }
+    if i + 4u64 > b.len() { return false }
+    if b[i] != 101u8 || b[i + 1u64] != 108u8 || b[i + 2u64] != 115u8 || b[i + 3u64] != 101u8 { return false }
+    if i + 4u64 == b.len() { return true }
+    !beh_is_ident_char(b[i + 4u64])
+}
+
+priv fn beh_split_statements(block: str) -> Vec<str> {
+    let b: [u8] = block
+    let out = Vec.new<str>()
+    let start = 0u64
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && (c == 59u8 || c == 10u8) {
+                if !beh_next_is_else(b, i + 1u64) {
+                    let piece = std.text.from_utf8_lossy(b[start..i]).trim()
+                    if !piece.is_empty() { out.push(piece) }
+                    start = i + 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    if start < b.len() {
+        let piece = std.text.from_utf8_lossy(b[start..b.len()]).trim()
+        if !piece.is_empty() { out.push(piece) }
+    }
+    out
+}
+
+priv fn beh_exec_block(
+    block: str,
+    proj: world.Project,
+    mut env: BehEnv,
+    mut play: world.Arcade,
+    depth: u32,
+) -> Result<(), str> {
+    if depth > 48u32 { return .Err("behavior recursion depth exceeded") }
+    let stmts = beh_split_statements(block)
+    for i in 0u64..stmts.len() {
+        if env.returned { return .Ok(()) }
+        beh_exec_stmt(stmts[i], proj, mut env, mut play, depth + 1u32)?
+    }
+    .Ok(())
+}
+
+priv fn beh_eval_block_expr(
+    block: str,
+    proj: world.Project,
+    mut env: BehEnv,
+    mut play: world.Arcade,
+    depth: u32,
+) -> Result<std.json.Value, str> {
+    if depth > 48u32 { return .Err("behavior recursion depth exceeded") }
+    let stmts = beh_split_statements(block)
+    if stmts.is_empty() { return .Ok(std.json.Value.Null) }
+    for i in 0u64..(stmts.len() - 1u64) {
+        if env.returned { return .Ok(std.json.Value.Null) }
+        beh_exec_stmt(stmts[i], proj, mut env, mut play, depth + 1u32)?
+    }
+    if env.returned { return .Ok(std.json.Value.Null) }
+    beh_eval_expr(stmts[stmts.len() - 1u64], proj, mut env, mut play, depth + 1u32)
+}
+
+priv fn beh_split_if_clause(s: str) -> Option<(str, str, str)> {
+    if !s.starts_with("if ") { return .None }
+    let rest = s[3u64..s.len()]
+    let rb: [u8] = rest
+    let .Some(open_b) = beh_find_top_char(rb, 123u8) else { return .None }
+    let .Some(close_b) = beh_match_delim(rb, open_b, 123u8, 125u8) else { return .None }
+    let cond = std.text.from_utf8_lossy(rb[0u64..open_b]).trim()
+    let then_body = std.text.from_utf8_lossy(rb[(open_b + 1u64)..close_b])
+    let after = std.text.from_utf8_lossy(rb[(close_b + 1u64)..rb.len()]).trim()
+    .Some((cond, then_body, after))
+}
+
+priv fn beh_exec_stmt(
+    stmt_raw: str,
+    proj: world.Project,
+    mut env: BehEnv,
+    mut play: world.Arcade,
+    depth: u32,
+) -> Result<(), str> {
+    if env.returned { return .Ok(()) }
+    env.steps += 1u64
+    if env.steps > 100000u64 { return .Err("behavior step budget exceeded") }
+    let s = stmt_raw.trim()
+    if s.is_empty() { return .Ok(()) }
+
+    if s == "return" || s.starts_with("return ") {
+        env.returned = true
+        return .Ok(())
+    }
+
+    if s.starts_with("let ") {
+        let rest = s[4u64..s.len()].trim()
+        let rb: [u8] = rest
+        let .Some(eq_i) = beh_find_top_assign(rb) else { return .Ok(()) }
+        let lhs_raw = std.text.from_utf8_lossy(rb[0u64..eq_i]).trim()
+        let rhs_raw = std.text.from_utf8_lossy(rb[(eq_i + 1u64)..rb.len()]).trim()
+        if lhs_raw.starts_with("mut ") { lhs_raw = lhs_raw[4u64..lhs_raw.len()].trim() }
+        let lb: [u8] = lhs_raw
+        let vname = match beh_find_top_char(lb, 58u8) {
+            .Some(ci) => std.text.from_utf8_lossy(lb[0u64..ci]).trim()
+            .None => lhs_raw.clone()
+        }
+        let val = beh_eval_expr(rhs_raw, proj, mut env, mut play, depth + 1u32)?
+        if vname != "_" && !vname.is_empty() {
+            let _ = env.vars.insert(move vname, move val)
+        }
+        return .Ok(())
+    }
+
+    if s.starts_with("if ") {
+        if beh_split_if_clause(s) is .Some((cond, then_body, after)) {
+            let cv = beh_eval_expr(cond, proj, mut env, mut play, depth + 1u32)?
+            if beh_is_truthy(cv) {
+                return beh_exec_block(then_body, proj, mut env, mut play, depth + 1u32)
+            }
+            if after.starts_with("else") {
+                let tail = after[4u64..after.len()].trim()
+                if tail.starts_with("if ") {
+                    return beh_exec_stmt(tail, proj, mut env, mut play, depth + 1u32)
+                }
+                let tb: [u8] = tail
+                if tb.len() >= 2u64 && tb[0u64] == 123u8 {
+                    if beh_match_delim(tb, 0u64, 123u8, 125u8) is .Some(end_b) {
+                        let else_body = std.text.from_utf8_lossy(tb[1u64..end_b])
+                        return beh_exec_block(else_body, proj, mut env, mut play, depth + 1u32)
+                    }
+                }
+            }
+            return .Ok(())
+        }
+    }
+
+    if s.starts_with("for ") {
+        let rest = s[4u64..s.len()]
+        let rb: [u8] = rest
+        if beh_find_top_char(rb, 123u8) is .Some(open_b) {
+            if beh_match_delim(rb, open_b, 123u8, 125u8) is .Some(close_b) {
+                let header = std.text.from_utf8_lossy(rb[0u64..open_b]).trim()
+                let loop_body = std.text.from_utf8_lossy(rb[(open_b + 1u64)..close_b])
+                let hb: [u8] = header
+                if beh_find_substr(hb, " in ", 0u64) is .Some(in_i) {
+                    let vname = std.text.from_utf8_lossy(hb[0u64..in_i]).trim()
+                    let range_s = std.text.from_utf8_lossy(hb[(in_i + 4u64)..hb.len()]).trim()
+                    let rnb: [u8] = range_s
+                    if beh_find_substr(rnb, "..", 0u64) is .Some(dots_i) {
+                        let lo_s = std.text.from_utf8_lossy(rnb[0u64..dots_i]).trim()
+                        let hi_s = std.text.from_utf8_lossy(rnb[(dots_i + 2u64)..rnb.len()]).trim()
+                        let lo = beh_as_i64(beh_eval_expr(lo_s, proj, mut env, mut play, depth + 1u32)?)
+                        let hi = beh_as_i64(beh_eval_expr(hi_s, proj, mut env, mut play, depth + 1u32)?)
+                        let cur = lo
+                        while cur < hi {
+                            if env.returned { break }
+                            env.steps += 1u64
+                            if env.steps > 100000u64 { return .Err("behavior step budget exceeded") }
+                            if vname != "_" { let _ = env.vars.insert(vname.clone(), std.json.Value.from_i64(cur)) }
+                            beh_exec_block(loop_body, proj, mut env, mut play, depth + 1u32)?
+                            cur += 1i64
+                        }
+                        return .Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    // Compound assignment (`+=`, `-=`, `*=`, `/=`) or plain assignment (`=`)
+    let sb: [u8] = s
+    if beh_find_top_assign(sb) is .Some(eq_i) {
+        let prev = if eq_i > 0u64 { sb[eq_i - 1u64] } else { 0u8 }
+        let is_compound = prev == 43u8 || prev == 45u8 || prev == 42u8 || prev == 47u8
+        let lhs_end = if is_compound { eq_i - 1u64 } else { eq_i }
+        let lhs = std.text.from_utf8_lossy(sb[0u64..lhs_end]).trim()
+        let rhs = std.text.from_utf8_lossy(sb[(eq_i + 1u64)..sb.len()]).trim()
+        let rval = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        let new_val = if is_compound {
+            let cur = beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?
+            let op_s = if prev == 43u8 { "+" } else if prev == 45u8 { "-" } else if prev == 42u8 { "*" } else { "/" }
+            beh_binary_op(op_s, cur, rval)?
+        } else {
+            move rval
+        }
+        beh_assign_path(lhs, move new_val, mut env)
+        return .Ok(())
+    }
+
+    let _ = beh_eval_expr(s, proj, mut env, mut play, depth + 1u32)?
+    .Ok(())
+}

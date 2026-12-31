@@ -1,0 +1,358 @@
+/// Checks versions, and picks the one that a command runs.
+namespace pe
+
+pub const VERSION_PIN_FILE: str = ".psychoengine-version"
+pub const DISTRIBUTION_MANIFEST: str = "distribution.json"
+pub const DISPATCHER_FILE: str = "DISPATCHER"
+pub const DISPATCHER_PROTOCOL_LINE: str = "psychoengine.dispatch.v1"
+pub const DISPATCHER_HANDOFF: str = "__pe_dispatch_v1"
+pub const DISPATCHER_PROTOCOL: u32 = 1u32
+
+pub fn pe_exe_name() -> str {
+    if std.os.target() is .Windows { "pe.exe" } else { "pe" }
+}
+
+// ---------------------------------------------------------------------------
+// Strict SemVer Validation (`installation.rs::version`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+priv fn parse_strict_numeric_ident(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0u64 { return .None }
+    // SemVer forbids leading zeros on multi-digit numeric identifiers (`01`)
+    if b.len() > 1u64 && b[0u64] == 48u8 { return .None }
+    for i in 0u64..b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return .None }
+    }
+    let val = std.num.parse_u64(s) catch { std.Malformed => return .None, std.Overflow => return .None }
+    .Some(val)
+}
+
+priv fn valid_prerelease(pre: str) -> bool {
+    if pre.len() == 0u64 { return false }
+    let parts = pre.split(".")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        let b: [u8] = p
+        if b.len() == 0u64 { return false }
+        let all_digits = true
+        for j in 0u64..b.len() {
+            let c = b[j]
+            let is_dig = c >= 48u8 && c <= 57u8
+            let is_alnum = is_dig || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8
+            if !is_alnum { return false }
+            if !is_dig { all_digits = false }
+        }
+        if all_digits && b.len() > 1u64 && b[0u64] == 48u8 { return false }
+    }
+    true
+}
+
+/// Validates and normalizes a strict release SemVer (`0.1.0`, `v0.1.0-rc.1`, `0.2.0-venom`).
+/// Rejects build metadata (`+`), path separators, leading zeros (`v01.0.0`), non-ASCII, and
+/// missing patch components (`1.2`), matching `crates/pe/src/installation.rs::strict_versions`.
+pub fn validate_version(raw: str) -> Result<str, engine.EngineFault> {
+    let v = if raw.starts_with("v") {
+        let rb: [u8] = raw
+        std.text.from_utf8_lossy(rb[1u64..rb.len()])
+    } else {
+        raw.clone()
+    }
+    let vb: [u8] = v
+    if vb.len() == 0u64 || vb.len() > 80u64 {
+        return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+    }
+    for i in 0u64..vb.len() {
+        let c = vb[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 46u8 || c == 45u8
+        if !ok {
+            return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+        }
+    }
+
+    let (core, pre_opt): (str, Option<str>) = match engine.split_once_byte(v, 45u8) {
+        .Some((c, p)) => (c, .Some(p))
+        .None => (v.clone(), .None)
+    }
+    let nums = core.split(".")
+    if nums.len() != 3u64 {
+        return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+    }
+    let .Some(maj) = parse_strict_numeric_ident(nums[0u64]) else {
+        return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+    }
+    let .Some(min) = parse_strict_numeric_ident(nums[1u64]) else {
+        return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+    }
+    let .Some(pat) = parse_strict_numeric_ident(nums[2u64]) else {
+        return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+    }
+    match pre_opt {
+        .Some(pre) => {
+            if !valid_prerelease(pre) {
+                return .Err(engine.EngineFault.new("invalid_version", "invalid prerelease tag in '${raw}'"))
+            }
+            .Ok("${maj}.${min}.${pat}-${pre}")
+        }
+        .None => .Ok("${maj}.${min}.${pat}")
+    }
+}
+
+priv fn compare_semver_strs(a: str, b: str) -> i32 {
+    let (ac, ap) = match engine.split_once_byte(a, 45u8) { .Some(p) => (p.0, Option<str>.Some(p.1)), .None => (a.clone(), Option<str>.None) }
+    let (bc, bp) = match engine.split_once_byte(b, 45u8) { .Some(p) => (p.0, Option<str>.Some(p.1)), .None => (b.clone(), Option<str>.None) }
+    let an = ac.split(".")
+    let bn = bc.split(".")
+    if an.len() == 3u64 && bn.len() == 3u64 {
+        for i in 0u64..3u64 {
+            let av = parse_strict_numeric_ident(an[i]) ?? 0u64
+            let bv = parse_strict_numeric_ident(bn[i]) ?? 0u64
+            if av < bv { return -1i32 }
+            if av > bv { return 1i32 }
+        }
+    }
+    match (ap, bp) {
+        (.None, .None) => 0i32
+        (.Some(_), .None) => -1i32
+        (.None, .Some(_)) => 1i32
+        (.Some(x), .Some(y)) => if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File & Hash Helpers (Symlink-Safe Small Files + SHA-256)
+// ---------------------------------------------------------------------------
+
+priv fn is_symlink_path(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st.kind is std.sys.FileKind.Symlink
+        .Err(_) => false
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st.kind is std.sys.FileKind.File
+        .Err(_) => false
+    }
+}
+
+priv fn is_regular_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st.kind is std.sys.FileKind.Dir
+        .Err(_) => false
+    }
+}
+
+pub fn read_small_file(path: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "could not read '${path}'"))
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len > 4096u64 {
+        return .Err(engine.EngineFault.new("invalid_version_file", "invalid version file '${path}'"))
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "could not read '${path}'"))
+    }
+    .Ok(raw)
+}
+
+pub fn file_sha256(path: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "could not read '${path}'"))
+    }
+    .Ok(pe_codec.sha256(data.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level CLI Version Selector (`installation.rs::selectors`)
+// ---------------------------------------------------------------------------
+
+pub struct VersionSelection {
+    pub session: Option<str>
+    pub project: Option<str>
+    pub stdin_payload: Option<str>
+}
+
+pub fn VersionSelection.empty() -> VersionSelection {
+    VersionSelection { session: .None, project: .None, stdin_payload: .None }
+}
+
+/// Scans top-level CLI arguments for `--session`, `--project`, `--args`, inline JSON objects,
+/// or positional project paths (`session.open`, `export`, `cook`, `dev.route`), WITHOUT
+/// inspecting user data payloads (`script.run`, `script.submit`, `--input`).
+pub fn select_version_route(
+    args: [str],
+    read_source: |str, str| -> Result<str, engine.EngineFault>,
+) -> Result<VersionSelection, engine.EngineFault> {
+    let sel = VersionSelection.empty()
+    let op = ""
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let word = args[i]
+        i += 1u64
+        if word == "--json" || word == "--pretty" || word == "--direct" || word == "--no-output-schema" {
+            continue
+        }
+        if word == "--help" || word == "help" || word == "-h" {
+            break
+        }
+        let source_opt: Option<str> = .None
+        let parse_inline = false
+
+        if word.starts_with("--") {
+            let wb: [u8] = word
+            let flag = std.text.from_utf8_lossy(wb[2u64..wb.len()])
+            let (fname, fval) = match engine.split_once_byte(flag, 61u8) {
+                .Some(pair) => pair
+                .None => {
+                    if i < n && args[i].starts_with("--") {
+                        continue
+                    }
+                    if i >= n { break }
+                    let v = args[i]
+                    i += 1u64
+                    (flag, v.clone())
+                }
+            }
+            if fname == "args" {
+                source_opt = .Some(fval)
+            } else if fname == "session" {
+                sel.session = .Some(fval)
+                continue
+            } else if fname == "project" {
+                sel.project = .Some(fval)
+                continue
+            } else {
+                continue
+            }
+        } else if op.len() == 0u64 {
+            op = word.clone()
+            continue
+        } else if word == "-" && op != "script.run" && op != "script.submit" {
+            source_opt = .Some("-")
+        } else if word.starts_with("{") {
+            parse_inline = true
+        } else {
+            if op == "export" || op == "cook" || op == "dev.route" || op == "session.open" {
+                sel.project = .Some(word.clone())
+            }
+            continue
+        }
+
+        let payload = if parse_inline {
+            word.clone()
+        } else if source_opt is .Some(src_path) {
+            let txt = read_source(op, src_path)?
+            if src_path == "-" { sel.stdin_payload = .Some(txt.clone()) }
+            txt
+        } else {
+            continue
+        }
+
+        if engine.parse_json_obj(payload) is .Ok(v) {
+            if engine.j_opt_str(v, "session") is .Some(s) { sel.session = .Some(s) }
+            if engine.j_opt_str(v, "project") is .Some(p) { sel.project = .Some(p) }
+        }
+    }
+    .Ok(move sel)
+}
+
+/// Locates the nearest ancestor project directory containing `game.json` from `explicit` or CWD.
+pub fn find_project_root(explicit: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cwd = std.sys.Fs.resolve(".") catch {
+        _ => match std.sys.Env.var("PWD") { .Some(p) => p, .None => "." }
+    }
+    if explicit is .Some(dir) {
+        let joined = if std.path.is_abs_in(std.path.host_flavor(), dir) {
+            dir.clone()
+        } else {
+            "${cwd}/${dir}"
+        }
+        let target = std.sys.Fs.resolve(joined) catch { _ => joined.clone() }
+        if (std.sys.Fs.exists("${target}/game.json") catch { _ => false }) {
+            return .Some(target)
+        }
+        return .None
+    }
+    let cur = cwd.replace("\\", "/")
+    loop {
+        if (std.sys.Fs.exists("${cur}/game.json") catch { _ => false }) {
+            return .Some(cur)
+        }
+        if cur == "/" || cur.len() <= 1u64 { return .None }
+        let cb: [u8] = cur
+        let end = cb.len()
+        while end > 1u64 && cb[end - 1u64] == 47u8 { end -= 1u64 }
+        let trimmed = std.text.from_utf8_lossy(cb[0u64..end])
+        match engine.rsplit_once_byte(trimmed, 47u8) {
+            .Some((par, _)) => {
+                let next = if par.is_empty() { "/" } else { par }
+                if next == cur { return .None }
+                cur = next
+            }
+            .None => return .None
+        }
+    }
+}
+
+priv fn is_valid_session_selector_id(sid: str) -> bool {
+    if !sid.starts_with("s_") || sid.len() > 128u64 { return false }
+    let b: [u8] = sid
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Resolves the target engine version using `origin/main` precedence:
+/// 1. Session's recorded `engineVersion` in `$state/sessions/<sid>.json`
+/// 2. `PSYCHOENGINE_VERSION` environment variable
+/// 3. Project-local `.psychoengine-version` pin file
+/// 4. Active `current` version
+pub fn select_installed_version(
+    route: VersionSelection,
+    state_dir: str,
+    current: str,
+) -> Result<str, engine.EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    if route.session is .Some(sid) && is_valid_session_selector_id(sid) {
+        let link = "${state_dir}/sessions/${sid}.json"
+        if is_regular_file(link) {
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(link)
+            if raw_opt is .Some(raw) {
+                if engine.parse_json_obj(raw) is .Ok(info) {
+                    if engine.j_opt_str(info, "engineVersion") is .Some(v) {
+                        return validate_version(v)
+                    }
+                }
+            }
+        }
+    }
+    if std.sys.Env.var("PSYCHOENGINE_VERSION") is .Some(env_ver) {
+        if !env_ver.trim().is_empty() {
+            return validate_version(env_ver.trim())
+        }
+    }
+    if find_project_root(route.project) is .Some(proj_dir) {
+        if read_pin_file(proj_dir)? is .Some(pinned) {
+            return .Ok(pinned)
+        }
+    }
+    .Ok(current.clone())
+}

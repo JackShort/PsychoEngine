@@ -1,0 +1,379 @@
+/// Hashes, copies and compares source trees, and judges measured times.
+namespace pe
+
+pub const FORK_SCHEMA: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Deterministic Source Tree Hashing, Snapshots & Diffs (`fork/source.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn sha256_file(path: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot stat '${path}'"))
+    }
+    if !(st.kind is .File) {
+        return .Err(engine.EngineFault.new("invalid_source", "regular file required: '${path}'"))
+    }
+    let data = std.sys.Fs.read(path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "failed to read '${path}'"))
+    }
+    .Ok(pe_codec.sha256(data.view_of()))
+}
+
+priv fn should_skip_fork_source(name: str) -> bool {
+    name.starts_with(".")
+        || name == "__pycache__"
+        || name == "target"
+        || name == "node_modules"
+        || name == "dist"
+        || name.ends_with(".pyc")
+}
+
+priv fn walk_tree(
+    root: str,
+    rel: str,
+    mut out: pe_codec.SortedMap<str>,
+    filter_source: bool,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let full = if rel.len() == 0u64 { root.clone() } else { "${root}/${rel}" }
+    let st = std.sys.Fs.lstat(full) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot stat '${full}'"))
+    }
+    if st.kind is .File {
+        let d = sha256_file(full)?
+        let _ = out.insert(rel.clone(), d)
+        return .Ok(())
+    }
+    if !(st.kind is .Dir) {
+        return .Err(engine.EngineFault.new("invalid_source", "unexpected link or device at '${full}'"))
+    }
+    let entries = std.sys.Fs.list(full) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "failed to list '${full}'"))
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if filter_source && should_skip_fork_source(name) { continue }
+        let child = if rel.len() == 0u64 { name.clone() } else { "${rel}/${name}" }
+        walk_tree(root, child, mut out, filter_source)?
+    }
+    .Ok(())
+}
+
+/// Computes a deterministic `SortedMap<rel_path -> sha256>` over every regular file under `root`.
+pub fn hash_directory_tree(root: str, filter_source: bool) -> Result<pe_codec.SortedMap<str>, engine.EngineFault> needs { std.sys.Fs } {
+    let files = pe_codec.SortedMap.new<str>()
+    walk_tree(root, "", mut files, filter_source)?
+    .Ok(move files)
+}
+
+/// Computes the canonical SHA-256 seal of a `SortedMap<path -> digest>` tree map.
+pub fn seal_file_tree(files: pe_codec.SortedMap<str>) -> str {
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_byte(123u8)
+    for i in 0u64..files.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if files.key_at(i) is .Some(k) && files.val_at_view(i) is .Some(v) {
+            jb.push_str(k.to_owned())
+            jb.push_byte(58u8)
+            jb.push_str(v.to_owned())
+        }
+    }
+    jb.push_byte(125u8)
+    let canon = jb.into_str()
+    let cb: [u8] = canon
+    pe_codec.sha256(cb)
+}
+
+/// Computes a canonical JSON seal (`SHA-256`) of an arbitrary JSON string.
+pub fn seal_canonical_json(raw_json: str) -> Result<str, engine.EngineFault> {
+    let canon = pe_codec.canonicalize_json(raw_json) catch {
+        std.json.Bad { .. } => return .Err(engine.EngineFault.new("invalid_json", "cannot seal invalid JSON"))
+    }
+    let cb: [u8] = canon
+    .Ok(pe_codec.sha256(cb))
+}
+
+/// Copies a verified snapshot of `files` from `src_root` to `dst_root`, re-hashing every file
+/// after copy to detect concurrent mutation.
+pub fn copy_verified_tree(
+    src_root: str,
+    dst_root: str,
+    files: pe_codec.SortedMap<str>,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dst_root)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to create '${dst_root}'"))
+    }
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(k) && files.val_at_view(i) is .Some(expected) {
+            let rel = k.to_owned()
+            let src = "${src_root}/${rel}"
+            let dst = "${dst_root}/${rel}"
+            if engine.rsplit_once_byte(dst, 47u8) is .Some((par, _)) {
+                if (try std.sys.Fs.make_dir_all(par)).is_err() {
+                    return .Err(engine.EngineFault.new("io_error", "failed to create parent dir '${par}'"))
+                }
+            }
+            let data = std.sys.Fs.read(src) catch {
+                _ => return .Err(engine.EngineFault.new("io_error", "failed to read '${src}'"))
+            }
+            if (try std.sys.Fs.write(dst, data)).is_err() {
+                return .Err(engine.EngineFault.new("io_error", "failed to copy '${rel}'"))
+            }
+            let actual = sha256_file(dst)?
+            if actual != expected.to_owned() {
+                return .Err(engine.EngineFault.new("source_mutated", "file changed while taking snapshot: '${rel}'"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub struct TreeDiffEntry {
+    pub file: str
+    pub before: Option<str>
+    pub after: Option<str>
+}
+
+pub fn diff_file_trees(a: pe_codec.SortedMap<str>, b: pe_codec.SortedMap<str>) -> Vec<TreeDiffEntry> {
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..a.len() {
+        if a.key_at(i) is .Some(k) { let _ = seen.insert(k.to_owned(), true) }
+    }
+    for i in 0u64..b.len() {
+        if b.key_at(i) is .Some(k) { let _ = seen.insert(k.to_owned(), true) }
+    }
+    let out = Vec.new<TreeDiffEntry>()
+    let keys = seen.keys_cloned()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let av: Option<str> = match a.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+        let bv: Option<str> = match b.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+        let same = match (av, bv) {
+            (.Some(x), .Some(y)) => x == y
+            (.None, .None) => true
+            _ => false
+        }
+        if !same {
+            out.push(TreeDiffEntry { file: k.clone(), before: av, after: bv })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Path Prefix Remapping & Leak Scanner (`fork/remap.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct RemapRule {
+    pub host_prefix: str
+    pub label: str
+}
+
+/// Computes deterministic path-prefix remap rules (`/user`, `/venom`, `/fork`, `/build`)
+/// sorted by prefix length without ever referencing ephemeral `.stage-*` paths!
+pub fn build_remap_rules(cache_dir: str, home_opt: Option<str>, std_store_opt: Option<str>) -> Result<Vec<RemapRule>, engine.EngineFault> {
+    let rules = Vec.new<RemapRule>()
+    let add_rule = |dir: str, label: str| -> Result<(), engine.EngineFault> {
+        if dir.len() == 0u64 { return .Ok(()) }
+        if dir.contains("=") || dir.contains("\x1f") {
+            return .Err(engine.EngineFault.new("invalid_path", "unsupported delimiter in build path '${dir}'"))
+        }
+        for i in 0u64..rules.len() {
+            if rules[i].host_prefix == dir { return .Ok(()) }
+        }
+        rules.push(RemapRule { host_prefix: dir.clone(), label: label.clone() })
+        .Ok(())
+    }
+    if home_opt is .Some(h) { add_rule(h, "/user")? }
+    if std_store_opt is .Some(s) { add_rule(s, "/venom")? }
+    if engine.rsplit_once_byte(cache_dir, 47u8) is .Some((fork_root, _)) {
+        if fork_root.len() > 0u64 { add_rule(fork_root, "/fork")? }
+    }
+    add_rule(cache_dir, "/build")?
+
+    // Sort shortest prefix first for deterministic flag ordering
+    let n = rules.len()
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if rules[j].host_prefix.len() < rules[i].host_prefix.len() {
+                let tmp_p = rules[i].host_prefix.clone()
+                let tmp_l = rules[i].label.clone()
+                rules[i] = RemapRule { host_prefix: rules[j].host_prefix.clone(), label: rules[j].label.clone() }
+                rules[j] = RemapRule { host_prefix: tmp_p, label: tmp_l }
+            }
+        }
+    }
+    .Ok(move rules)
+}
+
+/// Formats remap flags using `\x1f` unit-separator encoding so paths with spaces are preserved.
+pub fn encode_remap_flags(rules: [RemapRule]) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..rules.len() {
+        if i > 0u64 { b.push_byte(0x1fu8) }
+        b.push_str("--remap-path-prefix=")
+        b.push_str(rules[i].host_prefix)
+        b.push_byte(61u8)
+        b.push_str(rules[i].label)
+    }
+    b.into_str_lossy()
+}
+
+/// Scans compiled binary bytes to prove NO unremapped local host path leaked into a distributable.
+pub fn verify_no_leaked_paths(rules: [RemapRule], artifact_bytes: [u8]) -> Result<(), engine.EngineFault> {
+    for i in 0u64..rules.len() {
+        let needle = "${rules[i].host_prefix}/"
+        let nb: [u8] = needle
+        if nb.len() == 0u64 || nb.len() > artifact_bytes.len() { continue }
+        let limit = artifact_bytes.len() - nb.len() + 1u64
+        for pos in 0u64..limit {
+            let matched = for k in 0u64..nb.len() {
+                if artifact_bytes[pos + k] != nb[k] { break false }
+            } else { true }
+            if matched {
+                return .Err(engine.EngineFault.new(
+                    "leaked_host_path",
+                    "compiler embedded a local path (${rules[i].label}) in a distributable",
+                ))
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Qualification & ABBA Timing Judge (`fork/qualify.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum JudgeTime {
+    Within
+    Over
+    Undecided { reason: str }
+}
+
+pub fn JudgeTime.within_opt(t: JudgeTime) -> Option<bool> {
+    match t {
+        .Within => .Some(true)
+        .Over => .Some(false)
+        .Undecided { .. } => .None
+    }
+}
+
+pub fn parse_max_regression(args: std.json.Value) -> Result<Option<f64>, engine.EngineFault> {
+    match args.get_view("maxRegression") {
+        .None | .Some(.Null) => .Ok(.None)
+        .Some(.Str { value }) => {
+            let parsed = std.num.parse_f64(value) catch {
+                _ => return .Err(engine.EngineFault.new("invalid_request", "expected a maxRegression percentage"))
+            }
+            if !std.f64.is_finite(parsed) || parsed < 0.0 {
+                return .Err(engine.EngineFault.new("invalid_request", "maxRegression must be a nonnegative percentage"))
+            }
+            .Ok(.Some(parsed))
+        }
+        .Some(.Number { value }) => {
+            let parsed = std.num.parse_f64(value.text) catch {
+                _ => return .Err(engine.EngineFault.new("invalid_request", "expected a maxRegression percentage"))
+            }
+            if !std.f64.is_finite(parsed) || parsed < 0.0 {
+                return .Err(engine.EngineFault.new("invalid_request", "maxRegression must be a nonnegative percentage"))
+            }
+            .Ok(.Some(parsed))
+        }
+        _ => .Err(engine.EngineFault.new("invalid_request", "expected a maxRegression percentage"))
+    }
+}
+
+priv fn median_positive_f64(xs: [f64]) -> Option<f64> {
+    let vals = Vec.new<f64>()
+    for i in 0u64..xs.len() {
+        if std.f64.is_finite(xs[i]) && xs[i] > 0.0 {
+            vals.push(xs[i])
+        }
+    }
+    if vals.is_empty() { return .None }
+    // Deterministic insertion sort
+    for i in 1u64..vals.len() {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = key
+    }
+    .Some(vals[(vals.len() - 1u64) / 2u64])
+}
+
+priv fn extract_f64_list(v: std.json.Value, key: str) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Number { value } {
+                if (try std.num.parse_f64(value.text)) is .Ok(f) {
+                    out.push(f)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Judges candidate vs reference GPU median (or frame interval median) under an ABBA 2-trial
+/// repeatability test (`crates/pe/src/fork/qualify.rs::judge`).
+pub fn judge_abba_timing(data: std.json.Value, trials: std.json.Value, limit_opt: Option<f64>) -> JudgeTime {
+    let .Some(limit) = limit_opt else { return .Within }
+    let gpu_delta: Option<f64> = match data.get_view("deltaPct") {
+        .Some(dp) => match dp.get_view("gpuMedian") {
+            .Some(.Number { value }) => match (try std.num.parse_f64(value.text)) { .Ok(x) => .Some(x), .Err(_) => .None }
+            _ => .None
+        }
+        .None => .None
+    }
+    let iv_delta: Option<f64> = match data.get_view("deltaPct") {
+        .Some(dp) => match dp.get_view("intervalMedian") {
+            .Some(.Number { value }) => match (try std.num.parse_f64(value.text)) { .Ok(x) => .Some(x), .Err(_) => .None }
+            _ => .None
+        }
+        .None => .None
+    }
+
+    let (metric_key, metric_name, delta) = match (gpu_delta, iv_delta) {
+        (.Some(d), _) => ("gpu", "GPU time", d)
+        (.None, .Some(d)) => ("times", "frame interval", d)
+        (.None, .None) => return .Undecided { reason: "no time was measured" }
+    }
+
+    let sources: [str; 2] = ["a", "b"]
+    let labels: [str; 2] = ["reference", "candidate"]
+    for si in 0u64..2u64 {
+        let medians = Vec.new<f64>()
+        if trials is .List { items } {
+            for ti in 0u64..items.len() {
+                if engine.j_opt_str(items[ti], "source") == .Some(sources[si].clone()) {
+                    let samples = extract_f64_list(items[ti], metric_key)
+                    if median_positive_f64(samples.view_of()) is .Some(m) {
+                        medians.push(m)
+                    }
+                }
+            }
+        }
+        if medians.len() != 2u64 {
+            return .Undecided {
+                reason: "the ${metric_name} of the ${labels[si]} needs two trials and has ${medians.len()}",
+            }
+        }
+        let first = medians[0u64]
+        let second = medians[1u64]
+        let hi = if first > second { first } else { second }
+        let lo = if first < second { first } else { second }
+        let apart = (hi / lo - 1.0) * 100.0
+        if apart > limit {
+            return .Undecided {
+                reason: "the two trials of the ${labels[si]} were apart by more than the ${limit}% limit",
+            }
+        }
+    }
+    if delta <= limit { .Within } else { .Over }
+}

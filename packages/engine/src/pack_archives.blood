@@ -1,0 +1,413 @@
+/// Writes and reads ZIP and TAR archives.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// 100% Pure-Venom Deterministic PKZIP Writer & Reader (DEFLATE + CRC-32 + Unix Modes)
+// ---------------------------------------------------------------------------
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn read_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+/// Formats that deflate cannot make smaller (`desktop/archive.rs::packed`).
+pub fn is_already_compressed_ext(name: str) -> bool {
+    let ext = match rsplit_once_byte(name, 46u8) { .Some((_, e)) => ascii_lower(e), .None => "" }
+    ext == "br" || ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "ogg" || ext == "opus" || ext == "mp3" || ext == "m4a"
+}
+
+struct ZipCdEntry {
+    name: str
+    method: u16
+    crc32: u32
+    comp_size: u32
+    uncomp_size: u32
+    local_offset: u32
+    ext_attr: u32
+}
+
+/// Writes a deterministic PKZIP archive preserving Unix executable bits (`0o755` for any path
+/// present in `exec_paths`, `0o644` otherwise), stored method for already-compressed extensions,
+/// fixed DOS timestamp 1980-01-01, sorted paths, RFC 1951 DEFLATE, and IEEE CRC-32.
+pub fn write_zip_archive_with_modes(
+    files: pe_codec.SortedMap<Vec<u8>>,
+    exec_paths: pe_codec.SortedMap<bool>,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4096u64)
+    let cd = Vec.with_capacity<ZipCdEntry>(files.len())
+
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(name_v) && files.val_at_view(i) is .Some(data_v) {
+            let name = name_v.to_owned()
+            let nb: [u8] = name
+            let raw = data_v.view_of()
+            let crc = std.hash.crc32_from(0u32, raw)
+            let prepacked = is_already_compressed_ext(name)
+            let deflated = if prepacked { Vec.new<u8>() } else { std.compress.deflate.deflate_level(raw, 6u8) }
+            let use_deflate = !prepacked && deflated.len() < raw.len()
+            let method: u16 = if use_deflate { 8u16 } else { 0u16 }
+            let comp_len = if use_deflate { deflated.len().to_u32() } else { raw.len().to_u32() }
+            let uncomp_len = raw.len().to_u32()
+            let local_offset = out.len().to_u32()
+            let ext_attr: u32 = if exec_paths.contains(name) { 0x81ed0000u32 } else { 0x81a40000u32 }
+
+            // Local file header (PK\x03\x04)
+            push_u32_le(mut out, 0x04034b50u32)
+            push_u16_le(mut out, 20u16)          // version needed: 2.0
+            push_u16_le(mut out, 0x0800u16)      // UTF-8 filename flag
+            push_u16_le(mut out, method)
+            push_u16_le(mut out, 0u16)           // deterministic mod time 00:00:00
+            push_u16_le(mut out, 0x0021u16)      // deterministic mod date 1980-01-01
+            push_u32_le(mut out, crc)
+            push_u32_le(mut out, comp_len)
+            push_u32_le(mut out, uncomp_len)
+            push_u16_le(mut out, nb.len().to_u16())
+            push_u16_le(mut out, 0u16)           // extra len
+            out.push_bytes(nb)
+            if use_deflate {
+                out.push_bytes(deflated.view_of())
+            } else {
+                out.push_bytes(raw)
+            }
+
+            cd.push(ZipCdEntry {
+                name
+                method
+                crc32: crc
+                comp_size: comp_len
+                uncomp_size: uncomp_len
+                local_offset
+                ext_attr
+            })
+        }
+    }
+
+    let cd_offset = out.len().to_u32()
+    for i in 0u64..cd.len() {
+        let e = cd[i]
+        let nb: [u8] = e.name
+        // Central directory file header (PK\x01\x02)
+        push_u32_le(mut out, 0x02014b50u32)
+        push_u16_le(mut out, 0x0314u16)          // version made by: Unix 2.0
+        push_u16_le(mut out, 20u16)              // version needed
+        push_u16_le(mut out, 0x0800u16)          // UTF-8
+        push_u16_le(mut out, e.method)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0x0021u16)
+        push_u32_le(mut out, e.crc32)
+        push_u32_le(mut out, e.comp_size)
+        push_u32_le(mut out, e.uncomp_size)
+        push_u16_le(mut out, nb.len().to_u16())
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u32_le(mut out, e.ext_attr)
+        push_u32_le(mut out, e.local_offset)
+        out.push_bytes(nb)
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+    let count = cd.len().to_u16()
+
+    // End of central directory record (PK\x05\x06)
+    push_u32_le(mut out, 0x06054b50u32)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, count)
+    push_u16_le(mut out, count)
+    push_u32_le(mut out, cd_size)
+    push_u32_le(mut out, cd_offset)
+    push_u16_le(mut out, 0u16)
+    out
+}
+
+/// Writes a deterministic PKZIP archive (`0o644` regular files, fixed DOS timestamp 1980-01-01).
+pub fn write_zip_archive(files: pe_codec.SortedMap<Vec<u8>>) -> Vec<u8> {
+    write_zip_archive_with_modes(files, pe_codec.SortedMap.new<bool>())
+}
+
+/// Reads and verifies every entry (including DEFLATE inflation, IEEE CRC-32, and Unix mode bits)
+/// from a ZIP archive.
+pub fn read_zip_archive_with_modes(archive: [u8]) -> Result<(pe_codec.SortedMap<Vec<u8>>, pe_codec.SortedMap<u32>), EngineFault> {
+    if archive.len() < 22u64 {
+        return .Err(EngineFault.new("corrupt_zip", "ZIP archive truncated"))
+    }
+    let eocd = archive.len() - 22u64
+    if read_u32_le(archive, eocd) != 0x06054b50u32 {
+        return .Err(EngineFault.new("corrupt_zip", "missing ZIP EOCD signature"))
+    }
+    let total_entries = read_u16_le(archive, eocd + 10u64).to_u64()
+    let cd_offset = read_u32_le(archive, eocd + 16u64).to_u64()
+
+    let out = pe_codec.SortedMap.with_capacity<Vec<u8>>(total_entries)
+    let modes = pe_codec.SortedMap.with_capacity<u32>(total_entries)
+    let pos = cd_offset
+    for _ in 0u64..total_entries {
+        if pos + 46u64 > archive.len() || read_u32_le(archive, pos) != 0x02014b50u32 {
+            return .Err(EngineFault.new("corrupt_zip", "invalid ZIP central directory entry"))
+        }
+        let method = read_u16_le(archive, pos + 10u64)
+        let crc = read_u32_le(archive, pos + 16u64)
+        let comp_sz = read_u32_le(archive, pos + 20u64).to_u64()
+        let uncomp_sz = read_u32_le(archive, pos + 24u64).to_u64()
+        let name_len = read_u16_le(archive, pos + 28u64).to_u64()
+        let extra_len = read_u16_le(archive, pos + 30u64).to_u64()
+        let cmt_len = read_u16_le(archive, pos + 32u64).to_u64()
+        let ext_attr = read_u32_le(archive, pos + 38u64)
+        let unix_mode = (ext_attr >> 16u32) & 0o7777u32
+        let local_off = read_u32_le(archive, pos + 42u64).to_u64()
+        let name = std.text.from_utf8_lossy(archive[(pos + 46u64)..(pos + 46u64 + name_len)])
+        pos = pos + 46u64 + name_len + extra_len + cmt_len
+
+        if local_off + 30u64 > archive.len() || read_u32_le(archive, local_off) != 0x04034b50u32 {
+            return .Err(EngineFault.new("corrupt_zip", "invalid ZIP local header for '${name}'"))
+        }
+        let l_name_len = read_u16_le(archive, local_off + 26u64).to_u64()
+        let l_extra_len = read_u16_le(archive, local_off + 28u64).to_u64()
+        let data_start = local_off + 30u64 + l_name_len + l_extra_len
+        if data_start + comp_sz > archive.len() {
+            return .Err(EngineFault.new("corrupt_zip", "ZIP entry '${name}' exceeds archive bounds"))
+        }
+        let comp_slice = archive[data_start..(data_start + comp_sz)]
+        let max_dec = if uncomp_sz + 1024u64 > CHECKPOINT_MAX_DECODED { uncomp_sz + 1024u64 } else { CHECKPOINT_MAX_DECODED }
+        let decoded = if method == 0u16 {
+            let v = Vec.with_capacity<u8>(comp_sz)
+            v.push_bytes(comp_slice)
+            move v
+        } else if method == 8u16 {
+            std.compress.deflate.inflate_raw(comp_slice, max_dec) catch {
+                _ => return .Err(EngineFault.new("corrupt_zip", "DEFLATE decode failed for '${name}'"))
+            }
+        } else {
+            return .Err(EngineFault.new("corrupt_zip", "unsupported ZIP compression method ${method}"))
+        }
+        if decoded.len() != uncomp_sz || std.hash.crc32_from(0u32, decoded.view_of()) != crc {
+            return .Err(EngineFault.new("corrupt_zip", "CRC-32 or length mismatch for '${name}'"))
+        }
+        let _ = modes.insert(name.clone(), unix_mode)
+        let _ = out.insert(name, move decoded)
+    }
+    .Ok((move out, move modes))
+}
+
+/// Reads and verifies every entry (including DEFLATE inflation and IEEE CRC-32) from a ZIP archive.
+pub fn read_zip_archive(archive: [u8]) -> Result<pe_codec.SortedMap<Vec<u8>>, EngineFault> {
+    let (files, _) = read_zip_archive_with_modes(archive)?
+    .Ok(move files)
+}
+
+// ---------------------------------------------------------------------------
+// 100% Pure-Venom Deterministic POSIX USTAR TAR Writer & Reader (with Prefix & Modes)
+// ---------------------------------------------------------------------------
+
+priv fn write_octal(mut hdr: [u8; 512], offset: u64, width: u64, value: u64) {
+    let v = value
+    let digits = width - 1u64
+    let i: u64 = digits
+    while i > 0u64 {
+        i -= 1u64
+        hdr[offset + i] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3u64
+    }
+    hdr[offset + digits] = 0u8
+}
+
+priv fn parse_octal(hdr: [u8], offset: u64, width: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..width {
+        let c = hdr[offset + i]
+        if c == 0u8 || c == 32u8 {
+            if acc > 0u64 { break }
+            continue
+        }
+        if c >= 48u8 && c <= 55u8 {
+            acc = (acc << 3u64) | (c - 48u8).to_u64()
+        }
+    }
+    acc
+}
+
+/// Splits a path into USTAR `(prefix <= 155, name <= 100)`.
+priv fn split_ustar_path(path: str) -> Result<(str, str), EngineFault> {
+    let b: [u8] = path
+    if b.len() <= 100u64 {
+        return .Ok(("", path.clone()))
+    }
+    if b.len() > 256u64 {
+        return .Err(EngineFault.new("invalid_request", "TAR entry path '${path}' exceeds 255-byte USTAR limit"))
+    }
+    // Find a '/' split point where prefix <= 155 and suffix <= 100
+    let best: Option<u64> = .None
+    for i in 1u64..b.len() {
+        if b[i] == 47u8 {
+            let plen = i
+            let slen = b.len() - i - 1u64
+            if plen <= 155u64 && slen > 0u64 && slen <= 100u64 {
+                best = .Some(i)
+            }
+        }
+    }
+    match best {
+        .Some(pos) => .Ok((
+            std.text.from_utf8_lossy(b[0u64..pos]),
+            std.text.from_utf8_lossy(b[(pos + 1u64)..b.len()]),
+        ))
+        .None => .Err(EngineFault.new("invalid_request", "TAR entry path '${path}' cannot be split into USTAR prefix + name"))
+    }
+}
+
+/// Writes a deterministic POSIX USTAR TAR archive preserving Unix executable mode (`0o755` for
+/// entries in `exec_paths`, `0o644` otherwise) and USTAR prefix for long paths (>100 bytes).
+pub fn write_tar_archive_with_modes(
+    files: pe_codec.SortedMap<Vec<u8>>,
+    exec_paths: pe_codec.SortedMap<bool>,
+) -> Result<Vec<u8>, EngineFault> {
+    let out = Vec.with_capacity<u8>(4096u64)
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(name_v) && files.val_at_view(i) is .Some(data_v) {
+            let full_name = name_v.to_owned()
+            let (prefix, short_name) = split_ustar_path(full_name)?
+            let nb: [u8] = short_name
+            let pb: [u8] = prefix
+            let raw = data_v.view_of()
+            let hdr: [u8; 512] = [0u8; 512]
+            for j in 0u64..nb.len() { hdr[j] = nb[j] }
+            let mode: u64 = if exec_paths.contains(full_name) { 0o755u64 } else { 0o644u64 }
+            write_octal(mut hdr, 100u64, 8u64, mode)
+            write_octal(mut hdr, 108u64, 8u64, 0u64)
+            write_octal(mut hdr, 116u64, 8u64, 0u64)
+            write_octal(mut hdr, 124u64, 12u64, raw.len())
+            write_octal(mut hdr, 136u64, 12u64, 0u64) // deterministic mtime = 0
+            for j in 148u64..156u64 { hdr[j] = 32u8 }
+            hdr[156u64] = 48u8 // '0' regular file
+            // USTAR magic "ustar\0" + version "00"
+            hdr[257u64] = 117u8; hdr[258u64] = 115u8; hdr[259u64] = 116u8; hdr[260u64] = 97u8; hdr[261u64] = 114u8; hdr[262u64] = 0u8
+            hdr[263u64] = 48u8; hdr[264u64] = 48u8
+            for j in 0u64..pb.len() { hdr[345u64 + j] = pb[j] }
+
+            let sum: u64 = 0u64
+            for j in 0u64..512u64 { sum += hdr[j].to_u64() }
+            write_octal(mut hdr, 148u64, 7u64, sum)
+            hdr[155u64] = 32u8
+
+            out.push_bytes(hdr)
+            out.push_bytes(raw)
+            let rem = raw.len() % 512u64
+            if rem != 0u64 {
+                let pad = 512u64 - rem
+                for _ in 0u64..pad { out.push(0u8) }
+            }
+        }
+    }
+    for _ in 0u64..1024u64 { out.push(0u8) }
+    .Ok(move out)
+}
+
+/// Writes a deterministic POSIX USTAR TAR archive (512-byte headers + checksums + 1024-byte EOF).
+pub fn write_tar_archive(files: pe_codec.SortedMap<Vec<u8>>) -> Result<Vec<u8>, EngineFault> {
+    write_tar_archive_with_modes(files, pe_codec.SortedMap.new<bool>())
+}
+
+/// Reads and checksum-verifies every regular file (and its Unix mode bits) from a POSIX USTAR TAR archive.
+pub fn read_tar_archive_with_modes(archive: [u8]) -> Result<(pe_codec.SortedMap<Vec<u8>>, pe_codec.SortedMap<u64>), EngineFault> {
+    if (archive.len() % 512u64) != 0u64 {
+        return .Err(EngineFault.new("corrupt_tar", "TAR archive length is not a multiple of 512 bytes"))
+    }
+    let out = pe_codec.SortedMap.new<Vec<u8>>()
+    let modes = pe_codec.SortedMap.new<u64>()
+    let pos: u64 = 0u64
+    while pos + 512u64 <= archive.len() {
+        let hdr = archive[pos..(pos + 512u64)]
+        let all_zero = true
+        for j in 0u64..512u64 { if hdr[j] != 0u8 { all_zero = false; break } }
+        if all_zero { break }
+
+        let stored_sum = parse_octal(hdr, 148u64, 8u64)
+        let calc_sum: u64 = 0u64
+        for j in 0u64..512u64 {
+            let b = if j >= 148u64 && j < 156u64 { 32u64 } else { hdr[j].to_u64() }
+            calc_sum += b
+        }
+        if stored_sum != calc_sum {
+            return .Err(EngineFault.new("corrupt_tar", "TAR header checksum mismatch"))
+        }
+
+        let name_end: u64 = 0u64
+        while name_end < 100u64 && hdr[name_end] != 0u8 { name_end += 1u64 }
+        let short_name = std.text.from_utf8_lossy(hdr[0u64..name_end])
+        let pref_end: u64 = 0u64
+        while pref_end < 155u64 && hdr[345u64 + pref_end] != 0u8 { pref_end += 1u64 }
+        let name = if pref_end > 0u64 {
+            let pref = std.text.from_utf8_lossy(hdr[345u64..(345u64 + pref_end)])
+            "${pref}/${short_name}"
+        } else {
+            short_name
+        }
+        let mode = parse_octal(hdr, 100u64, 8u64)
+        let size = parse_octal(hdr, 124u64, 12u64)
+        pos += 512u64
+        if pos + size > archive.len() {
+            return .Err(EngineFault.new("corrupt_tar", "TAR entry '${name}' exceeds archive bounds"))
+        }
+        let payload = Vec.with_capacity<u8>(size)
+        payload.push_bytes(archive[pos..(pos + size)])
+        let _ = modes.insert(name.clone(), mode)
+        let _ = out.insert(name, move payload)
+        let padded = ((size + 511u64) / 512u64) * 512u64
+        pos += padded
+    }
+    .Ok((move out, move modes))
+}
+
+/// Reads and checksum-verifies every regular file from a POSIX USTAR TAR archive.
+pub fn read_tar_archive(archive: [u8]) -> Result<pe_codec.SortedMap<Vec<u8>>, EngineFault> {
+    let (files, _) = read_tar_archive_with_modes(archive)?
+    .Ok(move files)
+}
+
+test "pack_er113_threaded_web_player_selection_and_validation" {
+    let ordinary_js = b"export function initSync(input) { return input }\n"
+    let ordinary_wasm = b"\x00asm\x01\x00\x00\x00"
+    assert verify_threaded_web_client("/tmp/client", ordinary_js, ordinary_wasm).is_err()
+
+    let venom_threaded_js = b"export function initSync({ module, thread_stack_size }) {}\n// pe-web-threads: 1\nexport const PE_WEB_THREADS = true\n"
+    assert verify_threaded_web_client("/tmp/client-threaded", venom_threaded_js, ordinary_wasm).is_err()
+
+    let bindgen_js = b"export function initSync({ module, memory, thread_stack_size }) {}\n"
+    let bindgen_wasm = b"\x00asm\x01\x00\x00\x00__wbindgen_thread_destroy"
+    assert verify_threaded_web_client("/tmp/client-threaded", bindgen_js, bindgen_wasm).is_err()
+    // A minimal bindgen module with a real shared import, exported function
+    // and executable body. Text in a custom section is insufficient.
+    let worker = Vec.new<u8>()
+    worker.push_bytes(b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00")
+    worker.push_bytes(b"\x02\x10\x01\x03env\x06memory\x02\x03\x01\x02")
+    worker.push_bytes(b"\x03\x02\x01\x00\x07\x1d\x01\x19__wbindgen_thread_destroy\x00\x00")
+    worker.push_bytes(b"\x0a\x04\x01\x02\x00\x0b")
+    assert verify_threaded_web_client("/tmp/client-threaded", bindgen_js, worker.view_of()).is_ok()
+    assert verify_threaded_web_client("/tmp/client-threaded", venom_threaded_js, worker.view_of()).is_err()
+    worker[29u64] = 1u8
+    assert verify_threaded_web_client("/tmp/client-threaded", bindgen_js, worker.view_of()).is_err()
+
+    assert web_serve_isolation_headers(false).is_empty()
+    let iso = web_serve_isolation_headers(true)
+    assert iso.contains("Cross-Origin-Opener-Policy: same-origin")
+    assert iso.contains("Cross-Origin-Embedder-Policy: require-corp")
+}

@@ -1,0 +1,319 @@
+/// The ring of points that `earcut.blood` cuts, and the tests on them.
+namespace pe_math
+
+@derive(Eq, Show)
+pub struct TriangulationError { pub message: str }
+
+priv fn triangulation_err(message: str) -> TriangulationError {
+    TriangulationError { message: message.clone() }
+}
+
+priv const NO_NODE: u32 = 0xffff_ffffu32
+
+@derive(Copy, Eq, Show)
+priv struct EarNode {
+    pub i: u32
+    pub x: f64
+    pub y: f64
+    pub prev: u32
+    pub next: u32
+    pub z: i32
+    pub prev_z: u32
+    pub next_z: u32
+    pub steiner: bool
+}
+
+priv struct EarPool {
+    pub single: bool
+    pub nodes: Vec<EarNode>
+}
+
+fn EarPool.new(cap: u64, single: bool) -> EarPool {
+    EarPool { single, nodes: Vec.with_capacity<EarNode>(cap) }
+}
+
+priv fn EarPool.insert_node(mut pool: EarPool, i: u32, x: f64, y: f64, last: u32) -> u32 {
+    let idx = pool.nodes.len().to_u32()
+    pool.nodes.push(EarNode {
+        i, x, y,
+        prev: idx,
+        next: idx,
+        z: 0i32,
+        prev_z: NO_NODE,
+        next_z: NO_NODE,
+        steiner: false,
+    })
+    if last != NO_NODE {
+        let last_next = pool.nodes[last.to_u64()].next
+        pool.nodes[idx.to_u64()].next = last_next
+        pool.nodes[idx.to_u64()].prev = last
+        pool.nodes[last_next.to_u64()].prev = idx
+        pool.nodes[last.to_u64()].next = idx
+    }
+    idx
+}
+
+fn EarPool.remove_node(mut pool: EarPool, p: u32) {
+    let prev = pool.nodes[p.to_u64()].prev
+    let next = pool.nodes[p.to_u64()].next
+    pool.nodes[prev.to_u64()].next = next
+    pool.nodes[next.to_u64()].prev = prev
+    let pz = pool.nodes[p.to_u64()].prev_z
+    let nz = pool.nodes[p.to_u64()].next_z
+    if pz != NO_NODE { pool.nodes[pz.to_u64()].next_z = nz }
+    if nz != NO_NODE { pool.nodes[nz.to_u64()].prev_z = pz }
+}
+
+@deterministic
+@inline
+priv fn ear_area(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (by - ay) * (cx - bx) - (bx - ax) * (cy - by)
+}
+
+@deterministic
+@inline
+priv fn ear_node_area(pool: EarPool, p: u32, q: u32, r: u32) -> f64 {
+    let a = pool.nodes[p.to_u64()]
+    let b = pool.nodes[q.to_u64()]
+    let c = pool.nodes[r.to_u64()]
+    if pool.single {
+        return ((b.y.to_f32() - a.y.to_f32()) * (c.x.to_f32() - b.x.to_f32())
+            - (b.x.to_f32() - a.x.to_f32()) * (c.y.to_f32() - b.y.to_f32())).to_f64()
+    }
+    ear_area(a.x, a.y, b.x, b.y, c.x, c.y)
+}
+
+@deterministic
+@inline
+priv fn ear_equals(pool: EarPool, p1: u32, p2: u32) -> bool {
+    let a = pool.nodes[p1.to_u64()]
+    let b = pool.nodes[p2.to_u64()]
+    a.x == b.x && a.y == b.y
+}
+
+@deterministic
+@inline
+priv fn ear_point_in_triangle(
+    single: bool,
+    ax: f64, ay: f64,
+    bx: f64, by: f64,
+    cx: f64, cy: f64,
+    px: f64, py: f64,
+) -> bool {
+    if single {
+        let x0 = ax.to_f32() - px.to_f32()
+        let y0 = ay.to_f32() - py.to_f32()
+        let x1 = bx.to_f32() - px.to_f32()
+        let y1 = by.to_f32() - py.to_f32()
+        let x2 = cx.to_f32() - px.to_f32()
+        let y2 = cy.to_f32() - py.to_f32()
+        return x2 * y0 >= x0 * y2 && x0 * y1 >= x1 * y0 && x1 * y2 >= x2 * y1
+    }
+    (cx - px) * (ay - py) >= (ax - px) * (cy - py)
+        && (ax - px) * (by - py) >= (bx - px) * (ay - py)
+        && (bx - px) * (cy - py) >= (cx - px) * (by - py)
+}
+
+@deterministic
+priv fn ear_intersects(pool: EarPool, p1: u32, q1: u32, p2: u32, q2: u32) -> bool {
+    // A coincident edge counts. A single shared endpoint does not suffice.
+    if (ear_equals(pool, p1, p2) && ear_equals(pool, q1, q2)) ||
+       (ear_equals(pool, p1, q2) && ear_equals(pool, q1, p2)) { return true }
+    let left = ear_node_area(pool, p1, q1, p2) > 0.0
+    let right = ear_node_area(pool, p1, q1, q2) > 0.0
+    let above = ear_node_area(pool, p2, q2, p1) > 0.0
+    let below = ear_node_area(pool, p2, q2, q1) > 0.0
+    left != right && above != below
+}
+
+@deterministic
+priv fn ear_locally_inside(pool: EarPool, a: u32, b: u32) -> bool {
+    let ap = pool.nodes[a.to_u64()].prev
+    let an = pool.nodes[a.to_u64()].next
+    if ear_node_area(pool, ap, a, an) < 0.0 {
+        ear_node_area(pool, a, b, an) >= 0.0 && ear_node_area(pool, a, ap, b) >= 0.0
+    } else {
+        ear_node_area(pool, a, b, ap) < 0.0 || ear_node_area(pool, a, an, b) < 0.0
+    }
+}
+
+@deterministic
+priv fn ear_intersects_polygon(pool: EarPool, a: u32, b: u32) -> bool {
+    let p = a
+    let guard: u64 = 0u64
+    let limit = pool.nodes.len() + 2u64
+    while guard < limit {
+        guard += 1u64
+        let pn = pool.nodes[p.to_u64()].next
+        let pi = pool.nodes[p.to_u64()].i
+        let pni = pool.nodes[pn.to_u64()].i
+        let ai = pool.nodes[a.to_u64()].i
+        let bi = pool.nodes[b.to_u64()].i
+        if pi != ai && pni != ai && pi != bi && pni != bi && ear_intersects(pool, p, pn, a, b) {
+            return true
+        }
+        p = pn
+        if p == a { break }
+    }
+    false
+}
+
+@deterministic
+priv fn ear_middle_inside(pool: EarPool, a: u32, b: u32) -> bool {
+    let p = a
+    let inside = false
+    let an = pool.nodes[a.to_u64()]
+    let bn = pool.nodes[b.to_u64()]
+    let px = if pool.single { ((an.x.to_f32()+bn.x.to_f32())*0.5f32).to_f64() } else { (an.x+bn.x)*0.5 }
+    let py = if pool.single { ((an.y.to_f32()+bn.y.to_f32())*0.5f32).to_f64() } else { (an.y+bn.y)*0.5 }
+    let guard: u64 = 0u64
+    let limit = pool.nodes.len() + 2u64
+    while guard < limit {
+        guard += 1u64
+        let pn = pool.nodes[p.to_u64()]
+        let pnext = pool.nodes[pn.next.to_u64()]
+        if (pn.y > py) != (pnext.y > py) && pnext.y != pn.y {
+            let hit = if pool.single {
+                ((pnext.x.to_f32() - pn.x.to_f32()) * (py.to_f32() - pn.y.to_f32())
+                    / (pnext.y.to_f32() - pn.y.to_f32()) + pn.x.to_f32()).to_f64()
+            } else { (pnext.x - pn.x) * (py - pn.y) / (pnext.y - pn.y) + pn.x }
+            if px < hit { inside = !inside }
+        }
+        p = pn.next
+        if p == a { break }
+    }
+    inside
+}
+
+@deterministic
+priv fn ear_is_valid_diagonal(pool: EarPool, a: u32, b: u32) -> bool {
+    let an = pool.nodes[a.to_u64()].next
+    let ap = pool.nodes[a.to_u64()].prev
+    let bi = pool.nodes[b.to_u64()].i
+    if pool.nodes[an.to_u64()].i == bi || pool.nodes[ap.to_u64()].i == bi { return false }
+    if ear_intersects_polygon(pool, a, b) { return false }
+    ear_locally_inside(pool, a, b) && ear_locally_inside(pool, b, a) && ear_middle_inside(pool, a, b)
+}
+
+@deterministic
+priv fn ear_z_order(x_in: f64, y_in: f64, min_x: f64, min_y: f64, inv_size: f64, single: bool) -> i32 {
+    let x = if single { (x_in.to_f32()*inv_size.to_f32()).to_i64().to_u32() }
+        else { ((x_in - min_x) * inv_size).to_i64().to_u32() }
+    let y = if single { (y_in.to_f32()*inv_size.to_f32()).to_i64().to_u32() }
+        else { ((y_in - min_y) * inv_size).to_i64().to_u32() }
+    x = (x | (x << 8u32)) & 0x00ff_00ffu32
+    x = (x | (x << 4u32)) & 0x0f0f_0f0fu32
+    x = (x | (x << 2u32)) & 0x3333_3333u32
+    x = (x | (x << 1u32)) & 0x5555_5555u32
+    y = (y | (y << 8u32)) & 0x00ff_00ffu32
+    y = (y | (y << 4u32)) & 0x0f0f_0f0fu32
+    y = (y | (y << 2u32)) & 0x3333_3333u32
+    y = (y | (y << 1u32)) & 0x5555_5555u32
+    (x | (y << 1u32)).to_i32()
+}
+
+@deterministic
+priv fn ear_signed_area(data: [f64], start: u64, end: u64, single: bool) -> f64 {
+    let sum = 0.0
+    let j = end - 2u64
+    let i = start
+    while i < end {
+        if single {
+            sum = (sum.to_f32() + (data[j].to_f32() - data[i].to_f32())
+                * (data[i + 1u64].to_f32() + data[j + 1u64].to_f32())).to_f64()
+        } else {
+            sum += (data[j] - data[i]) * (data[i + 1u64] + data[j + 1u64])
+        }
+        j = i
+        i += 2u64
+    }
+    sum
+}
+
+@deterministic
+priv fn ear_linked_list(mut pool: EarPool, data: [f64], start: u64, end: u64, clockwise: bool) -> (u32, u32) {
+    let last = NO_NODE
+    // Choose the first minimum in traversal order, before dropping a
+    // repeated endpoint. A tie on a vertical wall affects the cut caps.
+    let left = NO_NODE
+    if clockwise == (ear_signed_area(data, start, end, pool.single) > 0.0) {
+        let i = start
+        while i < end {
+            last = pool.insert_node((i / 2u64).to_u32(), data[i], data[i + 1u64], last)
+            if left == NO_NODE || data[i] < pool.nodes[left.to_u64()].x { left = last }
+            i += 2u64
+        }
+    } else {
+        let i = end
+        while i > start {
+            i -= 2u64
+            last = pool.insert_node((i / 2u64).to_u32(), data[i], data[i + 1u64], last)
+            if left == NO_NODE || data[i] < pool.nodes[left.to_u64()].x { left = last }
+        }
+    }
+    if last != NO_NODE {
+        let ln = pool.nodes[last.to_u64()].next
+        if ear_equals(pool, last, ln) {
+            pool.remove_node(last)
+            last = ln
+        }
+    }
+    (last, left)
+}
+
+@deterministic
+priv fn ear_filter_points(mut pool: EarPool, start: u32, end_in: u32) -> u32 {
+    if start == NO_NODE { return NO_NODE }
+    let end = if end_in == NO_NODE { start } else { end_in }
+    let p = start
+    let guard: u64 = 0u64
+    let limit = pool.nodes.len() * 2u64 + 4u64
+    while guard < limit {
+        guard += 1u64
+        let again = false
+        let pn = pool.nodes[p.to_u64()]
+        if !pn.steiner && (ear_equals(pool, p, pn.next) || ear_node_area(pool, pn.prev, p, pn.next) == 0.0) {
+            pool.remove_node(p)
+            p = pn.prev
+            end = p
+            if p == pool.nodes[p.to_u64()].next { break }
+            again = true
+        } else {
+            p = pn.next
+        }
+        if !again && p == end { break }
+    }
+    end
+}
+
+@deterministic
+priv fn ear_split_polygon(mut pool: EarPool, a: u32, b: u32) -> u32 {
+    let an = pool.nodes[a.to_u64()]
+    let bn = pool.nodes[b.to_u64()]
+    let a2 = pool.nodes.len().to_u32()
+    pool.nodes.push(EarNode {
+        i: an.i, x: an.x, y: an.y,
+        prev: a2, next: a2, z: 0i32, prev_z: NO_NODE, next_z: NO_NODE, steiner: false,
+    })
+    let b2 = pool.nodes.len().to_u32()
+    pool.nodes.push(EarNode {
+        i: bn.i, x: bn.x, y: bn.y,
+        prev: b2, next: b2, z: 0i32, prev_z: NO_NODE, next_z: NO_NODE, steiner: false,
+    })
+    let anext = pool.nodes[a.to_u64()].next
+    let bprev = pool.nodes[b.to_u64()].prev
+
+    pool.nodes[a.to_u64()].next = b
+    pool.nodes[b.to_u64()].prev = a
+
+    pool.nodes[a2.to_u64()].next = anext
+    pool.nodes[anext.to_u64()].prev = a2
+
+    pool.nodes[b2.to_u64()].next = a2
+    pool.nodes[a2.to_u64()].prev = b2
+
+    pool.nodes[bprev.to_u64()].next = b2
+    pool.nodes[b2.to_u64()].prev = bprev
+
+    b2
+}

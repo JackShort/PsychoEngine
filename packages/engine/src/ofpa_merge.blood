@@ -1,0 +1,575 @@
+/// Merges two trees of files with the tree both came from.
+namespace engine
+
+priv fn opt_layer_parent_json(defs: [DataLayerDef], idx_opt: Option<u64>) -> Option<str> {
+    match idx_opt {
+        .Some(idx) => match defs[idx].parent_layer {
+            .Some(p) => .Some(std.json.encode<str>(p))
+            .None => .Some("null")
+        }
+        .None => .None
+    }
+}
+
+priv fn push_data_layer_hierarchy_conflict(
+    lname: str,
+    base: [DataLayerDef],
+    ours: [DataLayerDef],
+    theirs: [DataLayerDef],
+    b_map: pe_codec.SortedMap<u64>,
+    o_map: pe_codec.SortedMap<u64>,
+    t_map: pe_codec.SortedMap<u64>,
+    mut conflicts: Vec<ActorMergeConflict>,
+) {
+    let fpath = "${lname}.parentLayer"
+    for ci in 0u64..conflicts.len() {
+        if conflicts[ci].kind == .DataLayerDefConflict
+            && conflicts[ci].component == "dataLayers"
+            && conflicts[ci].field_path == fpath
+        {
+            return
+        }
+    }
+    conflicts.push(ActorMergeConflict {
+        actor_id: ""
+        component: "dataLayers"
+        field_path: move fpath
+        kind: .DataLayerDefConflict
+        base_json: opt_layer_parent_json(base, b_map.get_cloned(lname))
+        ours_json: opt_layer_parent_json(ours, o_map.get_cloned(lname))
+        theirs_json: opt_layer_parent_json(theirs, t_map.get_cloned(lname))
+    })
+}
+
+priv fn merge_data_layer_defs_3way(
+    base: [DataLayerDef],
+    ours: [DataLayerDef],
+    theirs: [DataLayerDef],
+    mut conflicts: Vec<ActorMergeConflict>,
+) -> Result<Vec<DataLayerDef>, EngineFault> {
+    let b_map = pe_codec.SortedMap.with_capacity<u64>(base.len())
+    let o_map = pe_codec.SortedMap.with_capacity<u64>(ours.len())
+    let t_map = pe_codec.SortedMap.with_capacity<u64>(theirs.len())
+    let all = pe_codec.SortedMap.with_capacity<bool>(base.len() + ours.len() + theirs.len())
+
+    for i in 0u64..base.len() {
+        let _ = b_map.insert(base[i].name.clone(), i)
+        let _ = all.insert(base[i].name.clone(), true)
+    }
+    for i in 0u64..ours.len() {
+        let _ = o_map.insert(ours[i].name.clone(), i)
+        let _ = all.insert(ours[i].name.clone(), true)
+    }
+    for i in 0u64..theirs.len() {
+        let _ = t_map.insert(theirs[i].name.clone(), i)
+        let _ = all.insert(theirs[i].name.clone(), true)
+    }
+
+    let out = Vec.with_capacity<DataLayerDef>(all.len())
+    for i in 0u64..all.len() {
+        let .Some(lname) = all.key_at(i) else { continue }
+        let b_idx = b_map.get_cloned(lname)
+        let o_idx = o_map.get_cloned(lname)
+        let t_idx = t_map.get_cloned(lname)
+        match (b_idx, o_idx, t_idx) {
+            (.Some(bi), .Some(oi), .Some(ti)) => {
+                let bd = base[bi]
+                let od = ours[oi]
+                let td = theirs[ti]
+                let rs = if od.runtime_state == td.runtime_state || bd.runtime_state == td.runtime_state {
+                    od.runtime_state
+                } else if bd.runtime_state == od.runtime_state {
+                    td.runtime_state
+                } else {
+                    conflicts.push(ActorMergeConflict {
+                        actor_id: ""
+                        component: "dataLayers"
+                        field_path: "${lname}.runtimeState"
+                        kind: .DataLayerDefConflict
+                        base_json: .Some(std.json.encode<str>(bd.runtime_state.as_str()))
+                        ours_json: .Some(std.json.encode<str>(od.runtime_state.as_str()))
+                        theirs_json: .Some(std.json.encode<str>(td.runtime_state.as_str()))
+                    })
+                    od.runtime_state
+                }
+                let vis = if od.editor_visible == td.editor_visible || bd.editor_visible == td.editor_visible {
+                    od.editor_visible
+                } else if bd.editor_visible == od.editor_visible {
+                    td.editor_visible
+                } else {
+                    conflicts.push(ActorMergeConflict {
+                        actor_id: ""
+                        component: "dataLayers"
+                        field_path: "${lname}.editorVisible"
+                        kind: .DataLayerDefConflict
+                        base_json: .Some(if bd.editor_visible { "true" } else { "false" })
+                        ours_json: .Some(if od.editor_visible { "true" } else { "false" })
+                        theirs_json: .Some(if td.editor_visible { "true" } else { "false" })
+                    })
+                    od.editor_visible
+                }
+                let par: Option<str> = if od.parent_layer == td.parent_layer || bd.parent_layer == td.parent_layer {
+                    match od.parent_layer { .Some(p) => .Some(p.clone()), .None => .None }
+                } else if bd.parent_layer == od.parent_layer {
+                    match td.parent_layer { .Some(p) => .Some(p.clone()), .None => .None }
+                } else {
+                    conflicts.push(ActorMergeConflict {
+                        actor_id: ""
+                        component: "dataLayers"
+                        field_path: "${lname}.parentLayer"
+                        kind: .DataLayerDefConflict
+                        base_json: match bd.parent_layer { .Some(p) => .Some(std.json.encode<str>(p)), .None => .Some("null") }
+                        ours_json: match od.parent_layer { .Some(p) => .Some(std.json.encode<str>(p)), .None => .Some("null") }
+                        theirs_json: match td.parent_layer { .Some(p) => .Some(std.json.encode<str>(p)), .None => .Some("null") }
+                    })
+                    match od.parent_layer { .Some(p) => .Some(p.clone()), .None => .None }
+                }
+                out.push(DataLayerDef {
+                    name: lname.to_owned()
+                    runtime_state: rs
+                    editor_visible: vis
+                    parent_layer: move par
+                })
+            }
+            (.None, .Some(oi), .Some(ti)) => {
+                if ours[oi] == theirs[ti] {
+                    out.push(ours[oi].clone_def())
+                } else {
+                    conflicts.push(ActorMergeConflict {
+                        actor_id: ""
+                        component: "dataLayers"
+                        field_path: lname.to_owned()
+                        kind: .DataLayerDefConflict
+                        base_json: .None
+                        ours_json: .Some(std.json.encode<str>(ours[oi].runtime_state.as_str()))
+                        theirs_json: .Some(std.json.encode<str>(theirs[ti].runtime_state.as_str()))
+                    })
+                    out.push(ours[oi].clone_def())
+                }
+            }
+            (.None, .Some(oi), .None) => out.push(ours[oi].clone_def())
+            (.None, .None, .Some(ti)) => out.push(theirs[ti].clone_def())
+            (.Some(bi), .Some(oi), .None) => {
+                if base[bi] != ours[oi] {
+                    conflicts.push(ActorMergeConflict {
+                        actor_id: ""
+                        component: "dataLayers"
+                        field_path: lname.to_owned()
+                        kind: .ModifyDeleteConflict
+                        base_json: .Some(std.json.encode<str>(base[bi].runtime_state.as_str()))
+                        ours_json: .Some(std.json.encode<str>(ours[oi].runtime_state.as_str()))
+                        theirs_json: .None
+                    })
+                    out.push(ours[oi].clone_def())
+                }
+            }
+            (.Some(bi), .None, .Some(ti)) => {
+                if base[bi] != theirs[ti] {
+                    conflicts.push(ActorMergeConflict {
+                        actor_id: ""
+                        component: "dataLayers"
+                        field_path: lname.to_owned()
+                        kind: .ModifyDeleteConflict
+                        base_json: .Some(std.json.encode<str>(base[bi].runtime_state.as_str()))
+                        ours_json: .None
+                        theirs_json: .Some(std.json.encode<str>(theirs[ti].runtime_state.as_str()))
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+    sort_data_layer_defs(mut out)
+    // Check cross-branch missing parent & parent cycles, emitting structured DataLayerDefConflict
+    // rather than failing the 3-way merge with a hard Err.
+    let out_names = pe_codec.SortedMap.with_capacity<u64>(out.len())
+    for i in 0u64..out.len() {
+        let _ = out_names.insert(out[i].name.clone(), i)
+    }
+    for i in 0u64..out.len() {
+        if out[i].parent_layer is .Some(p) {
+            if p == out[i].name || !out_names.contains(p) {
+                push_data_layer_hierarchy_conflict(
+                    out[i].name,
+                    base,
+                    ours,
+                    theirs,
+                    b_map,
+                    o_map,
+                    t_map,
+                    mut conflicts,
+                )
+            }
+        }
+    }
+    // 3-color cycle detection (0=unvisited, 1=visiting, 2=done) across functional parent chains
+    let visit = Vec.with_capacity<u8>(out.len())
+    for _ in 0u64..out.len() { visit.push(0u8) }
+    for start_i in 0u64..out.len() {
+        if visit[start_i] != 0u8 { continue }
+        let cur = start_i
+        let hit_cycle = false
+        let cycle_idx = start_i
+        while true {
+            if visit[cur] == 1u8 {
+                hit_cycle = true
+                cycle_idx = cur
+                break
+            }
+            if visit[cur] == 2u8 { break }
+            visit[cur] = 1u8
+            let next_opt: Option<u64> = match out[cur].parent_layer {
+                .Some(pname) => out_names.get_cloned(pname)
+                .None => .None
+            }
+            match next_opt {
+                .Some(nxt) => {
+                    if nxt == cur { break } // self-parent already reported above
+                    cur = nxt
+                }
+                .None => break
+            }
+        }
+        let mark = start_i
+        while visit[mark] == 1u8 {
+            visit[mark] = 2u8
+            let next_opt: Option<u64> = match out[mark].parent_layer {
+                .Some(pname) => out_names.get_cloned(pname)
+                .None => .None
+            }
+            match next_opt {
+                .Some(nxt) => { mark = nxt }
+                .None => break
+            }
+        }
+        if hit_cycle {
+            push_data_layer_hierarchy_conflict(
+                out[cycle_idx].name,
+                base,
+                ours,
+                theirs,
+                b_map,
+                o_map,
+                t_map,
+                mut conflicts,
+            )
+        }
+    }
+    .Ok(move out)
+}
+
+/// Real 3-way semantic OFPA merge (`base`, `ours`, `theirs`):
+/// - Auto-merges disjoint actor additions/edits/deletions cleanly.
+/// - Auto-merges disjoint component edits AND disjoint fields within the same component on the
+///   same actor cleanly (plus 3-way set-merge on actor `dataLayers` and `tags`).
+/// - Recomputes spatial index (`cell_x`, `cell_z`, `bounds_min`, `bounds_max`, `content_digest`)
+///   for every merged actor.
+/// - Emits structured `ActorMergeConflict` ONLY when both branches modify the exact same component
+///   field to different values, or on modify/delete or add/add collisions.
+pub fn three_way_merge_ofpa(
+    base_root: str,
+    ours_root: str,
+    theirs_root: str,
+) -> Result<OfpaMergeResult, EngineFault> needs { std.sys.Fs } {
+    let base_m = read_ofpa_manifest(base_root)?
+    let ours_m = read_ofpa_manifest(ours_root)?
+    let theirs_m = read_ofpa_manifest(theirs_root)?
+
+    if base_m.level_slug != ours_m.level_slug || base_m.level_slug != theirs_m.level_slug {
+        return .Err(EngineFault.new(
+            "ofpa_malformed_manifest",
+            "cannot 3-way merge OFPA trees with different level slugs ('${base_m.level_slug}', '${ours_m.level_slug}', '${theirs_m.level_slug}')",
+        ))
+    }
+    let level_slug = base_m.level_slug.clone()
+    let conflicts = Vec.new<ActorMergeConflict>()
+
+    // 1. Merge grid_cell_size
+    let merged_cell_size = if ours_m.grid_cell_size == theirs_m.grid_cell_size || base_m.grid_cell_size == theirs_m.grid_cell_size {
+        ours_m.grid_cell_size
+    } else if base_m.grid_cell_size == ours_m.grid_cell_size {
+        theirs_m.grid_cell_size
+    } else {
+        conflicts.push(ActorMergeConflict {
+            actor_id: ""
+            component: ""
+            field_path: "gridCellSize"
+            kind: .SceneMetaConflict
+            base_json: .Some(pe_codec.fmt_f64_shortest(base_m.grid_cell_size))
+            ours_json: .Some(pe_codec.fmt_f64_shortest(ours_m.grid_cell_size))
+            theirs_json: .Some(pe_codec.fmt_f64_shortest(theirs_m.grid_cell_size))
+        })
+        ours_m.grid_cell_size
+    }
+
+    // 2. Merge DataLayerDef registry
+    let merged_data_layers = merge_data_layer_defs_3way(
+        base_m.data_layers.view_of(),
+        ours_m.data_layers.view_of(),
+        theirs_m.data_layers.view_of(),
+        mut conflicts,
+    )?
+
+    // 3. Merge non-entity sceneMeta JSON
+    let b_meta = parse_json_any(base_m.scene_meta_json)?
+    let o_meta = parse_json_any(ours_m.scene_meta_json)?
+    let t_meta = parse_json_any(theirs_m.scene_meta_json)?
+    let merged_meta_val = merge_json_value_3way(b_meta, o_meta, t_meta, "", "", "sceneMeta", .SceneMetaConflict, mut conflicts)
+    let merged_scene_name = j_opt_str(merged_meta_val, "scene") ?? ours_m.scene_name.clone()
+    let merged_scene_schema = match merged_meta_val.get_view("schema") {
+        .Some(.Number { value }) => {
+            let n = std.num.parse_u64(value.text) catch { _ => ours_m.scene_schema.to_u64() }
+            if n <= 4294967295u64 { n.to_u32() } else { ours_m.scene_schema }
+        }
+        _ => ours_m.scene_schema
+    }
+    let merged_meta_json = encode_value_compact(merged_meta_val)
+
+    // 4. Collect sorted union of all actor IDs across base, ours, theirs
+    let all_ids = pe_codec.SortedMap.with_capacity<bool>(base_m.actors.len() + ours_m.actors.len() + theirs_m.actors.len())
+    for i in 0u64..base_m.actors.len() { let _ = all_ids.insert(base_m.actors[i].actor_id.clone(), true) }
+    for i in 0u64..ours_m.actors.len() { let _ = all_ids.insert(ours_m.actors[i].actor_id.clone(), true) }
+    for i in 0u64..theirs_m.actors.len() { let _ = all_ids.insert(theirs_m.actors[i].actor_id.clone(), true) }
+
+    let merged_entries = Vec.with_capacity<ActorSpatialEntry>(all_ids.len())
+    let merged_actor_files = pe_codec.SortedMap.with_capacity<str>(all_ids.len())
+    let merged_actors = pe_codec.SortedMap.with_capacity<str>(all_ids.len())
+    let auto_merged = Vec.new<str>()
+    let added_ours = Vec.new<str>()
+    let added_theirs = Vec.new<str>()
+    let removed = Vec.new<str>()
+
+    for i in 0u64..all_ids.len() {
+        let .Some(aid_view) = all_ids.key_at(i) else { continue }
+        let aid = aid_view.to_owned()
+        let bi_opt = base_m.find_actor_index(aid)
+        let oi_opt = ours_m.find_actor_index(aid)
+        let ti_opt = theirs_m.find_actor_index(aid)
+
+        let b_dig: Option<str> = match bi_opt { .Some(bi) => .Some(base_m.actors[bi].content_digest.clone()), .None => .None }
+        let o_dig: Option<str> = match oi_opt { .Some(oi) => .Some(ours_m.actors[oi].content_digest.clone()), .None => .None }
+        let t_dig: Option<str> = match ti_opt { .Some(ti) => .Some(theirs_m.actors[ti].content_digest.clone()), .None => .None }
+
+        let chosen_val: Option<std.json.Value> = .None
+
+        if o_dig == t_dig {
+            // Converged (both unchanged, both identical edit, or both deleted)
+            if oi_opt is .Some(oi) {
+                chosen_val = .Some(read_verified_actor_from_disk(ours_root, level_slug, ours_m.actors[oi])?)
+                if bi_opt is .None {
+                    added_ours.push(aid.clone())
+                }
+            } else if bi_opt is .Some(_) {
+                removed.push(aid.clone())
+            }
+        } else if b_dig == t_dig {
+            // Only `ours` changed (added, edited, or deleted)
+            if oi_opt is .Some(oi) {
+                chosen_val = .Some(read_verified_actor_from_disk(ours_root, level_slug, ours_m.actors[oi])?)
+                if bi_opt is .None {
+                    added_ours.push(aid.clone())
+                }
+            } else if bi_opt is .Some(_) {
+                removed.push(aid.clone())
+            }
+        } else if b_dig == o_dig {
+            // Only `theirs` changed (added, edited, or deleted)
+            if ti_opt is .Some(ti) {
+                chosen_val = .Some(read_verified_actor_from_disk(theirs_root, level_slug, theirs_m.actors[ti])?)
+                if bi_opt is .None {
+                    added_theirs.push(aid.clone())
+                }
+            } else if bi_opt is .Some(_) {
+                removed.push(aid.clone())
+            }
+        } else {
+            // Envelope digests diverged (could be genuine payload edits OR envelope-only changes
+            // such as `cell` recalculation from a `grid_cell_size` change). Always compare exact
+            // actor JSON payloads before emitting conflicts or counting `auto_merged`!
+            match (bi_opt, oi_opt, ti_opt) {
+                (.None, .Some(oi), .Some(ti)) => {
+                    let o_val = read_verified_actor_from_disk(ours_root, level_slug, ours_m.actors[oi])?
+                    let t_val = read_verified_actor_from_disk(theirs_root, level_slug, theirs_m.actors[ti])?
+                    if ofpa_json_eq(o_val, t_val) {
+                        chosen_val = .Some(move o_val)
+                        added_ours.push(aid.clone())
+                    } else {
+                        conflicts.push(ActorMergeConflict {
+                            actor_id: aid.clone()
+                            component: ""
+                            field_path: ""
+                            kind: .AddAddConflict
+                            base_json: .None
+                            ours_json: .Some(encode_value_compact(o_val))
+                            theirs_json: .Some(encode_value_compact(t_val))
+                        })
+                        chosen_val = .Some(move o_val)
+                    }
+                }
+                (.Some(bi), .Some(oi), .None) => {
+                    let b_val = read_verified_actor_from_disk(base_root, level_slug, base_m.actors[bi])?
+                    let o_val = read_verified_actor_from_disk(ours_root, level_slug, ours_m.actors[oi])?
+                    if ofpa_json_eq(b_val, o_val) {
+                        // Only envelope metadata (e.g. `cell` from `grid_cell_size`) differed;
+                        // `ours` left the actor payload untouched while `theirs` deleted it.
+                        removed.push(aid.clone())
+                    } else {
+                        conflicts.push(ActorMergeConflict {
+                            actor_id: aid.clone()
+                            component: ""
+                            field_path: ""
+                            kind: .ModifyDeleteConflict
+                            base_json: .Some(encode_value_compact(b_val))
+                            ours_json: .Some(encode_value_compact(o_val))
+                            theirs_json: .None
+                        })
+                        chosen_val = .Some(move o_val)
+                    }
+                }
+                (.Some(bi), .None, .Some(ti)) => {
+                    let b_val = read_verified_actor_from_disk(base_root, level_slug, base_m.actors[bi])?
+                    let t_val = read_verified_actor_from_disk(theirs_root, level_slug, theirs_m.actors[ti])?
+                    if ofpa_json_eq(b_val, t_val) {
+                        // Only envelope metadata differed; `theirs` left the actor untouched while `ours` deleted it.
+                        removed.push(aid.clone())
+                    } else {
+                        conflicts.push(ActorMergeConflict {
+                            actor_id: aid.clone()
+                            component: ""
+                            field_path: ""
+                            kind: .ModifyDeleteConflict
+                            base_json: .Some(encode_value_compact(b_val))
+                            ours_json: .None
+                            theirs_json: .Some(encode_value_compact(t_val))
+                        })
+                    }
+                }
+                (.Some(bi), .Some(oi), .Some(ti)) => {
+                    let b_val = read_verified_actor_from_disk(base_root, level_slug, base_m.actors[bi])?
+                    let o_val = read_verified_actor_from_disk(ours_root, level_slug, ours_m.actors[oi])?
+                    let t_val = read_verified_actor_from_disk(theirs_root, level_slug, theirs_m.actors[ti])?
+                    if ofpa_json_eq(o_val, t_val) || ofpa_json_eq(b_val, t_val) {
+                        chosen_val = .Some(move o_val)
+                    } else if ofpa_json_eq(b_val, o_val) {
+                        chosen_val = .Some(move t_val)
+                    } else {
+                        let conflicts_before = conflicts.len()
+                        let merged_val = merge_actor_object_3way(aid, b_val, o_val, t_val, mut conflicts)
+                        if conflicts.len() == conflicts_before {
+                            auto_merged.push(aid.clone())
+                        }
+                        chosen_val = .Some(move merged_val)
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if chosen_val is .Some(val) {
+            let (entry, file_text, actor_canon) = build_actor_file_and_entry(level_slug, merged_cell_size, val)?
+            let _ = merged_actor_files.insert(entry.actor_id.clone(), move file_text)
+            let _ = merged_actors.insert(entry.actor_id.clone(), move actor_canon)
+            merged_entries.push(move entry)
+        }
+    }
+
+    let merged_manifest = OfpaManifest {
+        format: OFPA_FORMAT_VERSION
+        schema: ENGINE_API
+        level_slug: move level_slug
+        scene_name: move merged_scene_name
+        scene_schema: merged_scene_schema
+        grid_cell_size: merged_cell_size
+        data_layers: move merged_data_layers
+        scene_meta_json: move merged_meta_json
+        actors: move merged_entries
+    }
+    let clean = conflicts.is_empty()
+
+    .Ok(OfpaMergeResult {
+        clean
+        merged_manifest: move merged_manifest
+        merged_actor_files: move merged_actor_files
+        merged_actors: move merged_actors
+        auto_merged_actors: move auto_merged
+        added_from_ours: move added_ours
+        added_from_theirs: move added_theirs
+        removed_actors: move removed
+        conflicts: move conflicts
+    })
+}
+
+/// Writes a clean `OfpaMergeResult` to `out_root` on disk (using incremental dirty writes if
+/// `out_root` already holds an OFPA manifest). Refuses to write if `res.clean == false`.
+pub fn OfpaMergeResult.write_to_dir(
+    res: OfpaMergeResult,
+    out_root: str,
+) -> Result<OfpaSaveReport, EngineFault> needs { std.sys.Fs } {
+    if !res.clean {
+        return .Err(EngineFault.new(
+            "ofpa_merge_conflict",
+            "cannot write unresolved OFPA merge with ${res.conflicts.len()} conflict(s)",
+        ))
+    }
+    validate_ofpa_root(out_root)?
+    let prev_digests = pe_codec.SortedMap.new<str>()
+    let prev_manifest_digest = ""
+    if (try std.sys.Fs.lstat("${out_root}/${OFPA_MANIFEST_FILE}")) is .Ok(st) && st.kind is .File {
+        let old_text = read_safe_ofpa_file(out_root, OFPA_MANIFEST_FILE)?
+        prev_manifest_digest = pe_codec.digest_str(old_text)
+        let old_m = OfpaManifest.from_json(old_text)?
+        for i in 0u64..old_m.actors.len() {
+            let _ = prev_digests.insert(old_m.actors[i].actor_id.clone(), old_m.actors[i].content_digest.clone())
+        }
+    }
+
+    let written_ids = Vec.new<str>()
+    let removed_ids = Vec.new<str>()
+    let unchanged = 0u64
+    let kept = pe_codec.SortedMap.with_capacity<bool>(res.merged_manifest.actors.len())
+
+    for i in 0u64..res.merged_manifest.actors.len() {
+        let entry = res.merged_manifest.actors[i]
+        let _ = kept.insert(entry.actor_id.clone(), true)
+        let same = match prev_digests.get_view(entry.actor_id) {
+            .Some(d) => d == entry.content_digest
+            .None => false
+        }
+        if same {
+            unchanged += 1u64
+        } else {
+            let .Some(file_text) = res.merged_actor_files.get_view(entry.actor_id) else {
+                return .Err(EngineFault.new("ofpa_malformed_actor", "missing merged file text for '${entry.actor_id}'"))
+            }
+            write_safe_ofpa_file(out_root, entry.file_rel_path, file_text)?
+            written_ids.push(entry.actor_id.clone())
+        }
+    }
+
+    for i in 0u64..prev_digests.len() {
+        let .Some(old_id) = prev_digests.key_at(i) else { continue }
+        if kept.contains(old_id) { continue }
+        let old_rel = ofpa_actor_rel_path(res.merged_manifest.level_slug, old_id)?
+        let full = verify_no_symlinks_on_rel(out_root, old_rel, false)?
+        if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind is .File {
+            std.sys.Fs.remove(full) catch {
+                _ => return .Err(EngineFault.new("ofpa_io_error", "failed to remove obsolete actor '${old_rel}'"))
+            }
+        }
+        removed_ids.push(old_id.to_owned())
+    }
+
+    let manifest_text = res.merged_manifest.to_json()?
+    let manifest_digest = pe_codec.digest_str(manifest_text)
+    let manifest_written = manifest_digest != prev_manifest_digest
+    if manifest_written {
+        write_safe_ofpa_file(out_root, OFPA_MANIFEST_FILE, manifest_text)?
+    }
+
+    .Ok(OfpaSaveReport {
+        written_actor_ids: move written_ids
+        removed_actor_ids: move removed_ids
+        unchanged_actor_count: unchanged
+        manifest_written
+    })
+}

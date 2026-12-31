@@ -1,0 +1,560 @@
+/// Changes, parameters, triggers, seeks and inputs of a live run.
+namespace pe_player_desktop
+
+priv fn LiveSession.drop_future_epochs(mut s: LiveSession, tick: u32) {
+    let kept = Vec.with_capacity<LiveEpoch>(s.epochs.len())
+    for i in 0u64..s.epochs.len() {
+        if s.epochs[i].tick <= tick { kept.push(s.epochs[i].clone_epoch()) }
+    }
+    s.epochs = move kept
+}
+
+/// Applies one scene/look/visibility/parameter/script change onto `run` using O(N) entity maps.
+/// All of it is tried on a copy first, so a change that fails leaves the running game untouched.
+priv fn apply_change_to_run(
+    mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    mut guests: Vec<DesktopCompiledBridge>,
+    next_project: world.Project,
+    mode: world.PoseMode,
+    packages: Option<str>,
+) -> Result<(Vec<str>, Vec<str>, Vec<world.SettledPoseOp>, bool), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let .Some(before) = run.template() else { return .Err("this game knows no project") }
+    let program = !pe_project.same_program(before, next_project)
+    let old_idx = index_entities_by_id(before)
+    let fast_path = can_fast_patch_scene(before, next_project, old_idx) && mode != .BakeSettled
+    let baked = Vec.new<world.SettledPoseOp>()
+    let changed_entities = Vec.new<str>()
+    let staged = stage_desktop_run(run)?
+    if fast_path {
+        // Pure O(N) fast-path: updates look, visibility, light, and moved transforms in place!
+        changed_entities = sync_visual_looks_fast(mut staged, before, next_project, old_idx, mode, true)
+        staged.template = .Some(next_project.clone_project())
+    } else {
+        baked = staged.swap_scene(next_project, mode)?
+        // Immediately sync any new look/visibility on existing entities in O(N) even in Preserve mode.
+        let look_changed = sync_visual_looks_fast(mut staged, before, next_project, old_idx, mode, false)
+        changed_entities = world.changed_entities(before, next_project)
+        for i in 0u64..look_changed.len() {
+            if !changed_entities.contains(look_changed[i]) { changed_entities.push(look_changed[i].clone()) }
+        }
+    }
+    let changed_params = sync_authored_params(before, next_project, mut staged.state.play.params)
+    if program {
+        let source = next_project.scripts.get_cloned(next_project.game.rules) ?? ""
+        let dev_game = pe_script.named_packages(packages)
+        let dev_link = desktop_uses_dev_game("", next_project, dev_game)?
+        let fresh = stage_live_program(run, guests.view_of(), mut staged, next_project, source, dev_link, dev_game)?
+        close_desktop_guests(mut guests)
+        guests = move fresh
+    }
+    adopt_desktop_run(mut run, move staged, program)
+    .Ok((move changed_entities, move changed_params, move baked, fast_path))
+}
+
+fn LiveSession.op_change(mut s: LiveSession, m: std.json.Value) -> Result<str, LiveRefusal>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let from = live_text_in(m, "from")
+    let to_rev = live_text_in(m, "to")
+    if !from.is_empty() && from != s.revision {
+        return .Err(live_refusal(
+            "live_revision_changed",
+            "The game runs '${s.revision}' and not '${from}'. Look at what has changed, and send the change again from there",
+        ))
+    }
+    let .Some(run) = s.run.take() else { return .Err(live_refusal("not_started", "this player has no game yet")) }
+    let stands = !s.fault.is_empty() || (run.state.result is .Some(_))
+    if stands {
+        s.run = .Some(move run)
+        return .Err(live_refusal("live_game_over", "The game has come to its end, so it takes no change any more. Start it again"))
+    }
+    let tick_opt = match live_whole_in(m, "tick") {
+        .Ok(v) => v
+        .Err(e) => {
+            s.run = .Some(move run)
+            return .Err(e)
+        }
+    }
+    if tick_opt is .Some(want_tick) && want_tick != run.state.tick {
+        let cur_t = run.state.tick
+        s.run = .Some(move run)
+        return .Err(live_refusal("live_tick_passed", "The change was meant for tick ${want_tick}, and the game is at ${cur_t}"))
+    }
+    let mode_name = live_text_in(m, "pose")
+    let .Some(mode) = pe_project.pose_mode_named(mode_name) else {
+        s.run = .Some(move run)
+        return .Err(live_refusal("bad_message", "'${mode_name}' is no pose mode. There are preserve, authored and bakeSettled"))
+    }
+    let files = match live_files_in(m) {
+        .Ok(f) => move f
+        .Err(e) => {
+            s.run = .Some(move run)
+            return .Err(e)
+        }
+    }
+    let next_read = pe_project.game_project_playable(files)
+    let .Some(before) = run.template() else {
+        s.run = .Some(move run)
+        return .Err(live_refusal("not_started", "this game knows no project"))
+    }
+    let sc = pe_project.SceneChange.between(before, next_read, mode)
+    if !sc.stops.is_empty() {
+        s.run = .Some(move run)
+        let why = Vec.with_capacity<world.Issue>(sc.stops.len())
+        for i in 0u64..sc.stops.len() { why.push(world.Issue { path: sc.stops[i].path.clone(), message: sc.stops[i].message.clone() }) }
+        return .Err(LiveRefusal {
+            code: "incompatible_live_update"
+            message: "The running game was left as it is"
+            issues: move why
+            needs_restart: sc.needs_restart
+        })
+    }
+    let applied = apply_change_to_run(mut run, mut s.guests, next_read.project, mode, s.packages)
+    match move applied {
+        .Ok((changed_entities, changed_params, baked, fast_path)) => {
+            let at_tick = run.state.tick
+            s.drop_future_epochs(at_tick)
+            // Apply any explicit inline parameter overrides sent alongside `change`
+            if m.get_view("params") is .Some(.Object { keys, values }) {
+                for i in 0u64..keys.len() {
+                    let pname = keys[i]
+                    let hint: Option<world.ParamType> = match run.state.play.params.specs.get_view(pname) { .Some(sp) => .Some(sp.kind), .None => .None }
+                    if json_to_param_value(values[i], hint) is .Some(pv) {
+                        if !run.state.play.params.specs.contains(pname) {
+                            let _ = run.state.play.params.define(pname, world.ParamSpec {
+                                kind: param_type_of_val(pv), default_val: pv, min: .None, max: .None,
+                                unit: "", description: "", slot: .None,
+                            })
+                        } else {
+                            let _ = run.state.play.params.set(pname, pv)
+                        }
+                        if !changed_params.contains(pname) { changed_params.push(pname.clone()) }
+                    }
+                }
+            }
+            let effective_rev = if to_rev.is_empty() { s.revision.clone() } else { to_rev.clone() }
+            s.epochs.push(LiveEpoch {
+                tick: at_tick
+                kind: "change"
+                from_rev: s.revision.clone()
+                to_rev: effective_rev.clone()
+                pose_mode: mode
+                project: .Some(next_read.project.clone_project())
+                param_name: ""
+                param_val: .None
+                trigger_name: ""
+            })
+            let old_rev = s.revision.clone()
+            s.revision = effective_rev.clone()
+            s.live_params = clone_param_store(run.state.play.params)
+            let digest_now = run.digest()
+            s.run = .Some(move run)
+
+            let jb = world.JsonBuf.with_capacity(512u64)
+            jb.push_raw("{\"fromRevision\":")
+            jb.push_str(old_rev)
+            jb.push_raw(",\"revision\":")
+            jb.push_str(effective_rev)
+            jb.push_raw(",\"tick\":")
+            jb.push_u32(at_tick)
+            jb.push_raw(",\"unchanged\":")
+            jb.push_bool(sc.is_empty && !sc.program_changed && changed_entities.is_empty() && changed_params.is_empty())
+            jb.push_raw(",\"steps\":")
+            jb.push_raw(sc.steps_json())
+            jb.push_raw(",\"kept\":")
+            jb.push_raw(pe_project.issues_json(sc.kept))
+            jb.push_raw(",\"fastPath\":")
+            jb.push_bool(fast_path)
+            jb.push_raw(",\"digest\":")
+            jb.push_str(digest_now)
+            jb.push_raw(",\"changedEntities\":[")
+            for i in 0u64..changed_entities.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                jb.push_str(changed_entities[i])
+            }
+            jb.push_raw("],\"changedParams\":[")
+            for i in 0u64..changed_params.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                jb.push_str(changed_params[i])
+            }
+            jb.push_raw("],\"bakedOps\":[")
+            for i in 0u64..baked.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                jb.push_raw(baked[i].to_json())
+            }
+            jb.push_raw("]}")
+            .Ok(jb.into_str())
+        }
+        .Err(why) => {
+            s.run = .Some(move run)
+            .Err(LiveRefusal {
+                code: "incompatible_live_update"
+                message: "The running game was left as it is"
+                issues: [world.Issue { path: "game", message: why }]
+                needs_restart: false
+            })
+        }
+    }
+}
+
+fn LiveSession.op_params(mut s: LiveSession, m: std.json.Value) -> Result<str, LiveRefusal> {
+    let .Some(run) = s.run.take() else { return .Err(live_refusal("not_started", "this player has no game yet")) }
+    let tick = run.state.tick
+    s.drop_future_epochs(tick)
+    let updated = Vec.new<str>()
+
+    // Single `{ "name": "...", "value": ... }`
+    let single = live_text_in(m, "name")
+    if !single.is_empty() {
+        if m.get_view("value") is .Some(v) {
+            if apply_single_param(mut run.state.play.params, single, v) is .Ok(pv) {
+                updated.push(single.clone())
+                s.epochs.push(LiveEpoch {
+                    tick, kind: "param", from_rev: s.revision.clone(), to_rev: s.revision.clone(),
+                    pose_mode: .Preserve, project: .None,
+                    param_name: single.clone(), param_val: .Some(pv), trigger_name: "",
+                })
+            } else {
+                s.run = .Some(move run)
+                return .Err(live_refusal("bad_param", "invalid parameter '${single}'"))
+            }
+        }
+    }
+
+    // Batch `{ "params": { "k": v, ... }, "triggers": ["t", ...] }`
+    if m.get_view("params") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if apply_single_param(mut run.state.play.params, k, values[i]) is .Ok(pv) {
+                updated.push(k.clone())
+                s.epochs.push(LiveEpoch {
+                    tick, kind: "param", from_rev: s.revision.clone(), to_rev: s.revision.clone(),
+                    pose_mode: .Preserve, project: .None,
+                    param_name: k.clone(), param_val: .Some(pv), trigger_name: "",
+                })
+            } else {
+                s.run = .Some(move run)
+                return .Err(live_refusal("bad_param", "invalid parameter '${k}'"))
+            }
+        }
+    }
+    if m.get_view("triggers") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value: trigger } && !trigger.is_empty() {
+                let tname = trigger.clone()
+                if !run.state.play.params.triggers.contains(tname) {
+                    let _ = run.state.play.params.triggers.insert(tname.clone(), world.TriggerSpec { description: "", slot: .None })
+                }
+                let _ = run.state.play.params.fire_trigger(tname, tick)
+                s.epochs.push(LiveEpoch {
+                    tick, kind: "trigger", from_rev: s.revision.clone(), to_rev: s.revision.clone(),
+                    pose_mode: .Preserve, project: .None,
+                    param_name: "", param_val: .None, trigger_name: tname.clone(),
+                })
+            }
+        }
+    }
+
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"tick\":")
+    jb.push_u32(tick)
+    jb.push_raw(",\"updated\":[")
+    for i in 0u64..updated.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(updated[i])
+    }
+    s.live_params = clone_param_store(run.state.play.params)
+    jb.push_raw("],\"params\":")
+    push_params_part_json(mut jb, s.live_params)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(run.digest())
+    jb.push_byte(125u8)
+    s.run = .Some(move run)
+    .Ok(jb.into_str())
+}
+
+priv fn apply_single_param(mut store: world.ParamStore, name: str, v: std.json.Value) -> Result<world.ParamValue, str> {
+    if !world.valid_param_name(name) { return .Err("invalid parameter name") }
+    let hint: Option<world.ParamType> = match store.specs.get_view(name) { .Some(sp) => .Some(sp.kind), .None => .None }
+    let .Some(pv) = json_to_param_value(v, hint) else { return .Err("invalid parameter value") }
+    if !store.specs.contains(name) {
+        store.define(name, world.ParamSpec {
+            kind: param_type_of_val(pv), default_val: pv, min: .None, max: .None,
+            unit: "", description: "", slot: .None,
+        })?
+    } else {
+        store.set(name, pv)?
+    }
+    .Ok(pv)
+}
+
+fn LiveSession.op_trigger(mut s: LiveSession, m: std.json.Value) -> Result<str, LiveRefusal> {
+    let name = live_text_in(m, "name")
+    if name.is_empty() { return .Err(live_refusal("bad_message", "trigger.fire needs a trigger name")) }
+    let .Some(run) = s.run.take() else { return .Err(live_refusal("not_started", "this player has no game yet")) }
+    let tick = run.state.tick
+    s.drop_future_epochs(tick)
+    if !run.state.play.params.triggers.contains(name) {
+        let _ = run.state.play.params.triggers.insert(name.clone(), world.TriggerSpec { description: "", slot: .None })
+    }
+    let _ = run.state.play.params.fire_trigger(name, tick)
+    s.live_params = clone_param_store(run.state.play.params)
+    s.epochs.push(LiveEpoch {
+        tick, kind: "trigger", from_rev: s.revision.clone(), to_rev: s.revision.clone(),
+        pose_mode: .Preserve, project: .None,
+        param_name: "", param_val: .None, trigger_name: name.clone(),
+    })
+    let digest = run.digest()
+    s.run = .Some(move run)
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_raw("{\"trigger\":")
+    jb.push_str(name)
+    jb.push_raw(",\"tick\":")
+    jb.push_u32(tick)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(digest)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// Deterministic time rewind & forward replay over live edits (`seek`).
+/// Rewinding before an edit restores the exact pre-edit world/params/script/revision;
+/// seeking forward across an edit re-applies each recorded `LiveEpoch` at its exact tick!
+fn LiveSession.op_seek(mut s: LiveSession, m: std.json.Value) -> Result<str, LiveRefusal>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let .Some(target) = live_whole_in(m, "tick")? else {
+        return .Err(live_refusal("bad_message", "seek needs a target tick"))
+    }
+    let .Some(run) = s.run.take() else { return .Err(live_refusal("not_started", "this player has no game yet")) }
+    if target > run.horizon {
+        let h = run.horizon
+        s.run = .Some(move run)
+        return .Err(live_refusal("seek_past_horizon", "cannot seek to tick ${target} past horizon ${h}"))
+    }
+    if s.epochs.is_empty() && s.guests.is_empty() {
+        let res = run.seek(target)
+        s.run = .Some(move run)
+        match res {
+            .Ok(_) => return s.op_look(m)
+            .Err(why) => return .Err(live_refusal("seek_failed", why))
+        }
+    }
+
+    // Rebuild deterministically from tick 0 (`base_project`, preserved input tape & horizon)
+    // and replay every recorded `LiveEpoch` at its exact tick up to `target`!
+    let .Some(base_proj) = s.base_project else {
+        s.run = .Some(move run)
+        return .Err(live_refusal("not_started", "missing base project for epoch rewind"))
+    }
+    let saved_tape = run.inputs.clone_tape()
+    let saved_horizon = run.horizon
+    let seed = run.state.seed
+    let (rebuilt, guests) = match start_live_run(base_proj, seed, s.packages) {
+        .Ok(pair) => move pair
+        .Err(issues) => {
+            s.run = .Some(move run)
+            return .Err(LiveRefusal { code: "seek_failed", message: "could not rebuild base world", issues: move issues, needs_restart: false })
+        }
+    }
+    rebuilt.inputs = move saved_tape
+    rebuilt.horizon = saved_horizon
+    let active_rev = s.base_revision.clone()
+    let replay_params = clone_param_store(rebuilt.state.play.params)
+
+    // Apply any epochs recorded at tick 0 before stepping
+    let ep_idx: u64 = 0u64
+    while ep_idx < s.epochs.len() && s.epochs[ep_idx].tick == 0u32 {
+        rebuilt.state.play.params = clone_param_store(replay_params)
+        if apply_epoch_on_run(mut rebuilt, mut guests, s.epochs[ep_idx], s.packages) is .Err(why) {
+            close_desktop_guests(mut guests)
+            s.run = .Some(move run)
+            return .Err(live_refusal("seek_failed", why))
+        }
+        replay_params = clone_param_store(rebuilt.state.play.params)
+        active_rev = s.epochs[ep_idx].to_rev.clone()
+        ep_idx += 1u64
+    }
+    while rebuilt.state.tick < target && (rebuilt.state.result is .None) {
+        if step_desktop_run(mut rebuilt, mut guests) is .Err(why) {
+            close_desktop_guests(mut guests)
+            s.run = .Some(move run)
+            return .Err(live_refusal("seek_failed", why))
+        }
+        rebuilt.state.play.params = clone_param_store(replay_params)
+        let cur_t = rebuilt.state.tick
+        while ep_idx < s.epochs.len() && s.epochs[ep_idx].tick == cur_t {
+            if apply_epoch_on_run(mut rebuilt, mut guests, s.epochs[ep_idx], s.packages) is .Err(why) {
+                close_desktop_guests(mut guests)
+                s.run = .Some(move run)
+                return .Err(live_refusal("seek_failed", why))
+            }
+            replay_params = clone_param_store(rebuilt.state.play.params)
+            active_rev = s.epochs[ep_idx].to_rev.clone()
+            ep_idx += 1u64
+        }
+    }
+    rebuilt.state.play.params = clone_param_store(replay_params)
+    rebuilt.state.play.poses.jumped()
+    s.live_params = move replay_params
+    s.revision = move active_rev
+    s.fault = ""
+    s.run = .Some(move rebuilt)
+    close_desktop_guests(mut s.guests)
+    s.guests = move guests
+    s.op_look(m)
+}
+
+priv fn apply_epoch_on_run(
+    mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    mut guests: Vec<DesktopCompiledBridge>,
+    ep: LiveEpoch,
+    packages: Option<str>,
+) -> Result<(), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    if ep.kind == "change" {
+        if ep.project is .Some(proj) {
+            let _ = apply_change_to_run(mut run, mut guests, proj, ep.pose_mode, packages)?
+        }
+        return .Ok(())
+    }
+    if ep.kind == "param" {
+        if ep.param_val is .Some(pv) {
+            if !run.state.play.params.specs.contains(ep.param_name) {
+                run.state.play.params.define(ep.param_name, world.ParamSpec {
+                    kind: param_type_of_val(pv), default_val: pv, min: .None, max: .None,
+                    unit: "", description: "", slot: .None,
+                })?
+            } else {
+                run.state.play.params.set(ep.param_name, pv)?
+            }
+        }
+        return .Ok(())
+    }
+    if ep.kind == "trigger" {
+        if !run.state.play.params.triggers.contains(ep.trigger_name) {
+            let _ = run.state.play.params.triggers.insert(ep.trigger_name.clone(), world.TriggerSpec { description: "", slot: .None })
+        }
+        let _ = run.state.play.params.fire_trigger(ep.trigger_name, ep.tick)
+        return .Ok(())
+    }
+    .Ok(())
+}
+
+fn LiveSession.op_restore(mut s: LiveSession, m: std.json.Value) -> Result<str, LiveRefusal> {
+    let rec = live_text_in(m, "recording")
+    if rec.is_empty() { return .Err(live_refusal("bad_message", "restore needs a recording JSON string")) }
+    // A recording says nothing about the state of a compiled script.
+    if !s.guests.is_empty() { return .Err(live_refusal("restore_failed", "a game with a compiled script takes no recording here")) }
+    let .Some(run) = s.run.take() else { return .Err(live_refusal("not_started", "this player has no game yet")) }
+    match run.restore_text(rec) {
+        .Ok(_) => {
+            s.epochs.clear()
+            s.fault = ""
+            s.run = .Some(move run)
+            s.op_look(m)
+        }
+        .Err(why) => {
+            s.run = .Some(move run)
+            .Err(live_refusal("restore_failed", why))
+        }
+    }
+}
+
+fn LiveSession.op_input(mut s: LiveSession, m: std.json.Value) -> Result<str, LiveRefusal> {
+    let tick_opt = live_whole_in(m, "tick")?
+    let .Some(run) = s.run.take() else { return .Err(live_refusal("not_started", "this player has no game yet")) }
+    let seat = match world.named_seat(m, run.state.player) {
+        .Ok(own) => own
+        .Err(why) => { s.run = .Some(move run); return .Err(live_refusal("bad_message", why)) }
+    }
+    let at_tick = match tick_opt { .Some(v) => v, .None => 0u32 }
+    let req_id = live_text_in(m, "requestId")
+    if req_id.is_empty() {
+        req_id = "live-${s.next_input_id}"
+        s.next_input_id += 1u64
+    }
+    let input_json = build_injected_input_json(m)
+    let cmd = world.Command.input(req_id, at_tick, seat, input_json)
+    match run.issue(move cmd) {
+        .Ok(scheduled_tick) => {
+            s.drop_future_epochs(run.state.tick)
+            s.run = .Some(move run)
+            let jb = world.JsonBuf.with_capacity(128u64)
+            jb.push_raw("{\"tick\":")
+            jb.push_u32(scheduled_tick)
+            jb.push_raw(",\"requestId\":")
+            jb.push_str(req_id)
+            jb.push_byte(125u8)
+            .Ok(jb.into_str())
+        }
+        .Err(why) => {
+            s.run = .Some(move run)
+            .Err(live_refusal("input_rejected", why))
+        }
+    }
+}
+
+/// Normalizes live input injection payloads into flat `world.read_input` JSON (`{"moveX":0.5,"throw":1}`).
+priv fn build_injected_input_json(m: std.json.Value) -> str {
+    if m.get_view("input") is .Some(v) {
+        if v is .Str { value } { return value.clone() }
+        if v is .Object { .. } { return normalize_control_object(v) }
+    }
+    if m.get_view("controls") is .Some(v) && v is .Object { .. } {
+        return normalize_control_object(v)
+    }
+    if m.get_view("axes") is .Some(v) && v is .Object { .. } {
+        return normalize_control_object(v)
+    }
+    "{}"
+}
+
+priv fn normalize_control_object(obj: std.json.Value) -> str {
+    // Unwrap legacy `{"axes":{...}}` wrapper if supplied.
+    if obj.get_view("axes") is .Some(inner) && inner is .Object { .. } {
+        return normalize_control_object(inner)
+    }
+    let .Object { keys, values } = obj else { return "{}" }
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_byte(123u8)
+    let first = true
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let v = values[i]
+        if k == "params" || k == "triggers" || k == "voters" || k == "progress" || k == "subtick" {
+            if !first { jb.push_byte(44u8) }
+            first = false
+            jb.push_key(k)
+            jb.push_raw(std.json.encode<std.json.Value>(v))
+            continue
+        }
+        let num_opt: Option<f64> = match v {
+            .Bool { value } => .Some(if value { 1.0f64 } else { 0.0f64 })
+            _ => v.as_f64()
+        }
+        if num_opt is .Some(num) {
+            if !first { jb.push_byte(44u8) }
+            first = false
+            jb.push_key(k)
+            jb.push_f64(std.f64.clamp(num, -1.0f64, 1.0f64))
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+fn LiveSession.op_step(mut s: LiveSession, m: std.json.Value) -> Result<str, LiveRefusal> {
+    let ticks = match live_whole_in(m, "ticks")? {
+        .Some(n) => n
+        .None => 1u32
+    }
+    let .Some(run) = s.run.take() else { return .Err(live_refusal("not_started", "this player has no game yet")) }
+    for _ in 0u32..ticks {
+        if !(run.state.result is .None) || !s.fault.is_empty() { break }
+        if step_desktop_run(mut run, mut s.guests) is .Err(why) { s.fault = why.clone() }
+        run.state.play.params = clone_param_store(s.live_params)
+    }
+    s.run = .Some(move run)
+    if !s.fault.is_empty() { return .Err(live_refusal("step_failed", s.fault)) }
+    s.op_look(m)
+}

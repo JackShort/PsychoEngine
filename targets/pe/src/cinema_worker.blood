@@ -1,0 +1,220 @@
+/// Speaks with a player that draws pictures of a film.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Real Warm GPU Film Batch Renderer (`cinema.gpu_render` -> `psychoengine-player --preview-worker` / `tools/preview.mjs`)
+// ---------------------------------------------------------------------------
+
+priv const CINEMA_GPU_STARTUP_TIMEOUT_NS: u64 = 60_000_000_000u64
+priv const CINEMA_GPU_FRAME_TIMEOUT_NS: u64 = 180_000_000_000u64
+priv const CINEMA_GPU_MAX_LINE_BYTES: u64 = 16_777_216u64
+
+fn cinema_copy_tree_if_present(src: str, dst: str, depth: u32) needs { std.sys.Fs } {
+    if depth >= 8u32 { return }
+    let entries = std.sys.Fs.list(src) catch { _ => return }
+    if entries.is_empty() { return }
+    if (try std.sys.Fs.make_dir_all(dst)).is_err() { return }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let s = "${src}/${name}"
+        let d = "${dst}/${name}"
+        if entries[i].kind is std.sys.FileKind.Dir {
+            cinema_copy_tree_if_present(s, d, depth + 1u32)
+            continue
+        }
+        if !(entries[i].kind is std.sys.FileKind.File) { continue }
+        if (std.sys.Fs.exists(d) catch { _ => false }) { continue }
+        if (try std.sys.Fs.read(s)) is .Ok(raw) {
+            let _ = try std.sys.Fs.write(d, raw)
+        }
+    }
+}
+
+struct CinemaWarmNativeWorker {
+    channel_dir: str
+    child: std.sys.IoChild
+    watch: engine.WorkerWatch
+    stderr_buf: engine.LogTail
+    hidden: world.Hidden
+}
+
+priv fn CinemaWarmNativeWorker.drain_stderr(mut w: CinemaWarmNativeWorker, wait_ns: u64) {
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    for _ in 0u64..4u64 {
+        buf.clear()
+        let got = w.child.read_stderr_within(mut buf, wait_ns) catch { _ => 0u64 }
+        if got == 0u64 { break }
+        w.stderr_buf.feed(buf.view_of())
+    }
+}
+
+fn CinemaWarmNativeWorker.stopped(mut w: CinemaWarmNativeWorker, why: str) -> engine.EngineFault {
+    let note = engine.quote_child(mut w.child,mut w.stderr_buf,w.hidden)
+    engine.EngineFault.new("preview_worker_stopped","${why}.${note}")
+}
+
+/// The next message that is not a report on the progress. The worker may take any time as long as it
+/// gets on: `timeout_ns` begins again with each step that it reports.
+fn CinemaWarmNativeWorker.read_json_line(
+    mut w: CinemaWarmNativeWorker,
+    timeout_ns: u64,
+) -> Result<std.json.Value, engine.EngineFault> {
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    w.watch.begin(engine.PreviewWorkerPatience {
+        silence_ns: timeout_ns, stall_ns: timeout_ns, max_line_bytes: CINEMA_GPU_MAX_LINE_BYTES
+        ..engine.PreviewWorkerPatience.default()
+    }, std.perf.now_ns())
+    let now = std.perf.now_ns()
+    loop {
+        while w.watch.next_line(std.perf.now_ns()) is .Some(line) {
+            if !line.starts_with("{") { continue }
+            let .Ok(msg) = engine.parse_json_obj(line) else { continue }
+            return .Ok(move msg)
+        }
+        // What came with the last look is read above, so the time before it counts here
+        if w.watch.overdue(now) is .Some(fault) { return .Err(move fault) }
+        now = std.perf.now_ns()
+        w.drain_stderr(0u64)
+        chunk.clear()
+        let read_res = try w.child.read_stdout_within(mut chunk, 25_000_000u64)
+        match read_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(w.stopped("GPU preview worker closed before replying"))
+                }
+                if w.watch.hear(chunk.view_of(), std.perf.now_ns()) is .Some(fault) { return .Err(move fault) }
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) | .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                let exited = w.child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+                if exited is .Some(_) {
+                    return .Err(w.stopped("GPU preview worker exited unexpectedly"))
+                }
+            }
+            .Err(_) => return .Err(w.stopped("Native GPU preview worker pipe read failed"))
+        }
+    }
+}
+
+fn CinemaWarmNativeWorker.spawn(
+    player_bin: str,
+    channel_dir: str,
+    width: u32,
+    height: u32,
+) -> Result<CinemaWarmNativeWorker, engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    CinemaWarmNativeWorker.open_channel(player_bin, channel_dir, width, height, false)
+}
+
+fn CinemaWarmNativeWorker.open_channel(
+    player_bin: str, channel_dir: str, width: u32, height: u32, film: bool,
+) -> Result<CinemaWarmNativeWorker, engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.remove_tree(channel_dir)
+    if (try std.sys.Fs.make_dir_all(channel_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed creating GPU worker dir '${channel_dir}'"))
+    }
+    let cmd = std.sys.command(player_bin)
+    std.sys.arg(mut cmd, if film { "--film-worker" } else { "--preview-worker" })
+    std.sys.arg(mut cmd, channel_dir)
+    std.sys.arg(mut cmd, "--width")
+    std.sys.arg(mut cmd, "${width}")
+    std.sys.arg(mut cmd, "--height")
+    std.sys.arg(mut cmd, "${height}")
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove_tree(channel_dir)
+            return .Err(engine.EngineFault.new("preview_worker_spawn", "Could not launch native GPU preview worker '${player_bin}'"))
+        }
+    }
+    let w = CinemaWarmNativeWorker {
+        channel_dir: channel_dir.clone()
+        child: move child
+        watch: engine.WorkerWatch.start(engine.PreviewWorkerPatience.default(), std.perf.now_ns())
+        stderr_buf: engine.LogTail.new(), hidden: engine.worker_hidden()
+    }
+    match w.read_json_line(CINEMA_GPU_STARTUP_TIMEOUT_NS) {
+        .Ok(ready_v) => {
+            if !engine.j_opt_bool(ready_v, "ready", false) {
+                w.close()
+                return .Err(engine.EngineFault.new("preview_worker_unborn", "Native GPU preview worker did not send ready handshake"))
+            }
+            if engine.other_player(player_bin, .Some(engine.j_opt_str(ready_v, "sources") ?? "")) is .Some(fault) {
+                w.close()
+                return .Err(fault)
+            }
+            .Ok(move w)
+        }
+        .Err(e) => {
+            w.close()
+            .Err(engine.failed_player(player_bin, .None, e))
+        }
+    }
+}
+
+fn CinemaWarmNativeWorker.request(
+    mut w: CinemaWarmNativeWorker,
+    req_line: str,
+    timeout_ns: u64,
+) -> Result<std.json.Value, engine.EngineFault> {
+    let wres = try w.child.write_all(std.bytes.of_str("${req_line}\n").view_of())
+    if wres.is_err() {
+        return .Err(w.stopped("Failed sending capture request to native GPU preview worker"))
+    }
+    let reply = w.read_json_line(timeout_ns)?
+    if !engine.j_opt_bool(reply, "ok", true) || (engine.j_opt_str(reply, "error") is .Some(_)) {
+        let err_msg = engine.j_opt_str(reply, "error") ?? "native GPU preview worker returned ok:false"
+        return .Err(engine.EngineFault.new("preview_failed", err_msg))
+    }
+    .Ok(move reply)
+}
+
+fn CinemaWarmNativeWorker.close(move w: CinemaWarmNativeWorker) needs { std.sys.Fs, std.sys.Process } {
+    let CinemaWarmNativeWorker { channel_dir, child, watch: _, stderr_buf: _, hidden: _ } = move w
+    let _ = try child.write_all(std.bytes.of_str("{\"close\":true}\n").view_of())
+    child.close_stdin()
+    child.abort()
+    let _ = try std.sys.Fs.remove_tree(channel_dir)
+}
+
+fn cinema_worker_request(
+    mut workers: Vec<CinemaWarmNativeWorker>,
+    req_line: str,
+    timeout_ns: u64,
+) -> Result<std.json.Value, engine.EngineFault> {
+    if workers.is_empty() {
+        return .Err(engine.EngineFault.new("preview_worker_failed", "missing warm native GPU worker"))
+    }
+    workers[0u64].request(req_line, timeout_ns)
+}
+
+fn cinema_close_workers(mut workers: Vec<CinemaWarmNativeWorker>) needs { std.sys.Fs, std.sys.Process } {
+    while !workers.is_empty() {
+        match try workers.pop() {
+            .Ok(w) => w.close()
+            .Err(_) => break
+        }
+    }
+}
+
+fn cinema_drop_workers(move workers: Vec<CinemaWarmNativeWorker>) needs { std.sys.Fs, std.sys.Process } {
+    for w in move workers {
+        w.close()
+    }
+}
+
+priv fn cinema_gpu_error_json(f: engine.EngineFault) -> str {
+    let jb = engine.JsonOut.with_capacity(f.code.len() + f.message.len() + f.detail_json.len() + 64u64)
+    jb.push_raw("{\"ok\":false,\"code\":")
+    jb.push_str(f.code)
+    jb.push_raw(",\"message\":")
+    jb.push_str(f.message)
+    jb.push_raw(",\"details\":")
+    jb.push_str(if f.detail_json.is_empty() { "{}" } else { f.detail_json })
+    jb.push_byte(125u8)
+    jb.into_str()
+}

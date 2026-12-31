@@ -1,0 +1,321 @@
+/// Calls a function of a library.
+namespace engine
+
+priv fn json_str_literal(s: str) -> str {
+    let jb = JsonOut.with_capacity(s.len() + 4u64)
+    jb.push_str(s)
+    jb.into_str()
+}
+
+fn EngineService.dispatch_sdk_libraries(svc: EngineService, rev: str) -> Result<str, EngineFault> {
+    let p = svc.store.read_revision(rev)?
+    let game = value_or_empty(p.files, "game.json")
+    let libs = value_below(game, ["play", "sdk", "libraries"])
+    let rows = Vec.new<std.json.Value>()
+    if libs is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let script_id = values[i].as_str() ?? ""
+            let row = empty_object()
+            set_member(mut row, "id", text_value(keys[i]))
+            set_member(mut row, "script", text_value(script_id))
+            let dig: std.json.Value = match p.scripts.get_view(script_id) {
+                .Some(src) => text_value(pe_codec.digest_str(src.to_owned()))
+                .None => std.json.Value.Null
+            }
+            set_member(mut row, "digest", move dig)
+            rows.push(move row)
+        }
+    }
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "libraries", list_value(move rows))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+priv struct ParsedSdkInvoke {
+    rev: str
+    lib_id: str
+    method: str
+    budget: u64
+    args_json: str
+    digest: str
+    bundle: Vec<pe_script.SdkLibraryFile>
+}
+
+priv fn EngineService.prepare_sdk_invoke(svc: EngineService, rev: str, args: std.json.Value) -> Result<ParsedSdkInvoke, EngineFault> {
+    let p = svc.store.read_revision(rev)?
+    let raw_id = match j_opt_str(args, "id") {
+        .Some(s) => s
+        .None => match j_opt_str(args, "library") {
+            .Some(s) => s
+            .None => return .Err(EngineFault.new("invalid_request", "missing required string field 'id'"))
+        }
+    }
+    let lib_id = check_id(raw_id)?
+    let method = check_id(j_req_str(args, "method")?)?
+    let budget = j_opt_u64(args, "budget", 100_000u64)?
+    if budget < 64u64 || budget > 10_000_000u64 {
+        return .Err(EngineFault.new("invalid_request", "budget must be 64 to 10000000"))
+    }
+    let call_args = match args.get_view("args") {
+        .Some(v) => match v {
+            .List { items } => {
+                if items.len() > 256u64 { return .Err(EngineFault.new("invalid_request", "supply up to 256 JSON arguments")) }
+                v.to_owned()
+            }
+            .Null => list_value(Vec.new<std.json.Value>())
+            _ => return .Err(EngineFault.new("invalid_request", "args must be an array"))
+        }
+        .None => list_value(Vec.new<std.json.Value>())
+    }
+    let args_json = std.json.encode<std.json.Value>(call_args)
+    if args_json.len() > 4u64 * 1024u64 * 1024u64 {
+        return .Err(EngineFault.new("invalid_request", "supply up to 256 JSON arguments within 4 MiB"))
+    }
+    let game = value_or_empty(p.files, "game.json")
+    let libs = value_below(game, ["play", "sdk", "libraries"])
+    let .Some(script_id) = j_opt_str(libs, lib_id) else {
+        return .Err(EngineFault.new("not_found", "unknown gameplay library '${lib_id}'"))
+    }
+    let .Some(src) = p.scripts.get_view(script_id) else {
+        return .Err(EngineFault.new("not_found", "gameplay library '${lib_id}' script '${script_id}' is missing"))
+    }
+    let src_owned = src.to_owned()
+    if pe_script.confine(src_owned) is .Some(refusal) {
+        return .Err(EngineFault.new("confinement_denied", "${script_id}.venom:${refusal.line}: ${refusal.why}"))
+    }
+    if !pe_script.sdk_library_has_method(script_id, src_owned, method) {
+        return .Err(EngineFault.new("not_found", "unknown library method '${method}' on '${lib_id}'"))
+    }
+    let digest = pe_codec.digest_str(src_owned)
+
+    let bundle = Vec.new<pe_script.SdkLibraryFile>()
+    if libs is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let sid = values[i].as_str() ?? ""
+            if sid.is_empty() { continue }
+            let .Some(lsrc) = p.scripts.get_view(sid) else {
+                return .Err(EngineFault.new("not_found", "gameplay library '${keys[i]}' script '${sid}' is missing"))
+            }
+            bundle.push(pe_script.SdkLibraryFile {
+                id: keys[i].clone()
+                script_id: sid
+                source: lsrc.to_owned()
+            })
+        }
+    }
+    .Ok(ParsedSdkInvoke {
+        rev: rev.clone()
+        lib_id
+        method
+        budget
+        args_json
+        digest
+        bundle: move bundle
+    })
+}
+
+priv fn map_sdk_invoke_error(move err: pe_script.SdkInvokeError) -> EngineFault {
+    match move err {
+        .NotFound { message } => EngineFault.new("not_found", message)
+        .InvalidArgs { message } => EngineFault.new("invalid_request", message)
+        .StepExceeded { budget, consumed } => EngineFault.new(
+            "step_exceeded",
+            "StepExceeded: library call exceeded budget of ${budget} steps (consumed ${consumed})",
+        )
+        .Confined { message } => EngineFault.new("confinement_denied", message)
+        .CompileFailed { message } => EngineFault.new("script_refused", message)
+        .RuntimeFailed { message } => EngineFault.new("sim_error", message)
+        .Host { message } => EngineFault.new("script_host_error", message)
+    }
+}
+
+priv fn format_sdk_invoke_response(rev: str, lib_id: str, method: str, digest: str, result_json: str) -> str {
+    let result_val = std.json.Value.parse(result_json) catch { _ => text_value(result_json) }
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "id", text_value(lib_id))
+    set_member(mut out, "method", text_value(method))
+    set_member(mut out, "digest", text_value(digest))
+    set_member(mut out, "result", move result_val)
+    std.json.encode<std.json.Value>(out)
+}
+
+/// Host-enabled native `sdk.invoke` compiling and executing real Pure-Venom gameplay libraries
+/// (`game.play.sdk.libraries`) via `pe-script` under the requested step budget (`caps: []`, zero `std.Unsafe`).
+pub fn EngineService.sdk_invoke_native(
+    svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let prep = svc.prepare_sdk_invoke(rev, args)?
+    let res = match pe_script.invoke_sdk_library(
+        pe_script.script_cache_folder(),
+        prep.bundle,
+        prep.lib_id,
+        prep.method,
+        prep.args_json,
+        prep.budget,
+    ) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(map_sdk_invoke_error(move e))
+    }
+    .Ok(format_sdk_invoke_response(prep.rev, prep.lib_id, prep.method, prep.digest, res.result_json))
+}
+
+/// `Errands`-dispatched `sdk.invoke` forwarding the library bundle through `pe_plugin.Ask.Script`
+/// (`library: "engine.sdk_invoke"`) so `EngineService.run` executes real Venom libraries cleanly.
+pub fn EngineService.sdk_invoke_with_errands(
+    svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let rev = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let prep = svc.prepare_sdk_invoke(rev, args)?
+    let req_obj = empty_object()
+    set_member(mut req_obj, "id", text_value(prep.lib_id))
+    set_member(mut req_obj, "method", text_value(prep.method))
+    set_member(mut req_obj, "budget", std.json.Value.from_u64(prep.budget))
+    set_member(mut req_obj, "args", std.json.Value.parse(prep.args_json) catch { _ => list_value(Vec.new<std.json.Value>()) })
+    let libs_arr = Vec.with_capacity<std.json.Value>(prep.bundle.len())
+    for i in 0u64..prep.bundle.len() {
+        let row = empty_object()
+        set_member(mut row, "id", text_value(prep.bundle[i].id))
+        set_member(mut row, "script", text_value(prep.bundle[i].script_id))
+        set_member(mut row, "source", text_value(prep.bundle[i].source))
+        libs_arr.push(move row)
+    }
+    set_member(mut req_obj, "libraries", list_value(move libs_arr))
+    let ans = Errands.run(svc.project_root_dir(), pe_plugin.Ask.Script {
+        library: "engine.sdk_invoke"
+        source: prep.lib_id.clone()
+        input: std.json.encode<std.json.Value>(req_obj)
+    })
+    let result_json = match ans {
+        .Text { text } => text
+        .Refused { code, message, details } => return .Err(EngineFault.with_detail(code, message, details))
+        _ => return .Err(EngineFault.new("host_required", "this host cannot execute sdk.invoke"))
+    }
+    .Ok(format_sdk_invoke_response(prep.rev, prep.lib_id, prep.method, prep.digest, result_json))
+}
+
+/// Host handler for `Ask.Script { library: "engine.sdk_invoke", .. }` invoked by `Errands.Folder`.
+pub fn execute_sdk_invoke_errand(
+    input_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, pe_script.LibraryScripts } {
+    let req = parse_json_obj(input_json)?
+    let lib_id = j_req_str(req, "id")?
+    let method = j_req_str(req, "method")?
+    let budget = j_opt_u64(req, "budget", 100_000u64)?
+    let args_str = match j_field_json(req, "args") { .Some(s) => s, .None => "[]" }
+    let bundle = Vec.new<pe_script.SdkLibraryFile>()
+    if req.get_view("libraries") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let id = j_opt_str(items[i], "id") ?? ""
+            let script_id = j_opt_str(items[i], "script") ?? ""
+            let source = j_opt_str(items[i], "source") ?? ""
+            if !id.is_empty() && !script_id.is_empty() {
+                bundle.push(pe_script.SdkLibraryFile { id, script_id, source })
+            }
+        }
+    }
+    match pe_script.LibraryScripts.invoke_sdk(pe_script.script_cache_folder(), bundle, lib_id, method, args_str, budget) {
+        .Ok(r) => .Ok(r.result_json)
+        .Err(e) => .Err(map_sdk_invoke_error(move e))
+    }
+}
+
+fn EngineService.dispatch_sdk_invoke(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let _ = svc.prepare_sdk_invoke(rev, args)?
+    .Err(EngineFault.new(
+        "host_required",
+        "sdk.invoke requires a host service with pe-script compiler and ScriptDlRaw capabilities (call sdk_invoke_native or via EngineService.run)",
+    ))
+}
+
+test "sdk_invoke_native executes kits/dialogue/rules.venom::inspect (clean & broken) through EngineService" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw } {
+        let proj = Project.blank("dialogue-sdk-test", "Dialogue SDK Test")
+        let svc = EngineService.local("/tmp/dialogue-sdk-test", proj)
+        let .Ok(open_out) = svc.call("session.open", "{}") else { assert false; return }
+        let .Ok(open_v) = parse_json_obj(open_out) else { assert false; return }
+        let sid = j_opt_str(open_v, "session") ?? ""
+        assert !sid.is_empty()
+
+        let manifests: [str; 4] = [
+            "kits/saves/1.1.0.json",
+            "kits/inventory/1.0.0.json",
+            "kits/quest/1.0.0.json",
+            "kits/dialogue/1.0.0.json",
+        ]
+        for i in 0u64..4u64 {
+            let mtext = std.sys.Fs.read_text(manifests[i]) catch { _ => "" }
+            assert mtext.len() > 100u64
+            let .Ok(att) = svc.call("session.attach", "{\"session\":\"${sid}\"}") else { assert false; return }
+            let .Ok(att_v) = parse_json_obj(att) else { assert false; return }
+            let base = j_opt_str(att_v, "revision") ?? ""
+            let apply_res = svc.call(
+                "kit.apply",
+                "{\"session\":\"${sid}\",\"base\":\"${base}\",\"manifest\":${mtext},\"requestKey\":\"kit_${i}\"}",
+            )
+            assert apply_res is .Ok(_)
+        }
+
+        let .Ok(libs_raw) = svc.call("sdk.libraries", "{\"session\":\"${sid}\"}") else { assert false; return }
+        assert libs_raw.contains("\"dialogue.rules\"") && libs_raw.contains("\"saves.slots\"")
+
+        let items = std.sys.Fs.read_text("kits/inventory/example.json") catch { _ => "" }
+        let tasks = std.sys.Fs.read_text("kits/quest/example.json") catch { _ => "" }
+        let book = std.sys.Fs.read_text("kits/dialogue/example.json") catch { _ => "" }
+        let others = "{\"inventory\":${items},\"quests\":${tasks}}"
+
+        // Clean book -> {"ok":true,"issues":[]}
+        let clean_req = "{\"session\":\"${sid}\",\"id\":\"dialogue.rules\",\"method\":\"inspect\",\"args\":[${book},${others}],\"budget\":250000}"
+        let clean_out = match svc.sdk_invoke_native(clean_req) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("sdk_invoke_native clean failed: ${f.code}: ${f.message}", "err", "ok"); return }
+        }
+        let .Ok(clean_v) = parse_json_obj(clean_out) else { assert false; return }
+        let .Some(clean_res) = clean_v.get_view("result") else { assert false; return }
+        std.test.assert_eq("dialogue inspect result", std.json.encode<std.json.Value>(clean_res.to_owned()), "{\"ok\":true,\"issues\":[]}")
+
+        // Broken book -> catches locale, quest, and no_exit
+        let bad_book = book
+            .replace("\"buy\": \"Comprar una hierba.\",", "")
+            .replace("\"warned\": { \"speaker\": \"keeper\", \"text\": \"keeper.warned\" }", "\"warned\": { \"speaker\": \"keeper\", \"text\": \"keeper.warned\", \"next\": \"warned\" }")
+            .replace("\"effects\": [{ \"start\": { \"quest\": \"gate\" } }]", "\"effects\": [{ \"start\": { \"quest\": \"ghost\" } }]")
+        let bad_req = "{\"session\":\"${sid}\",\"id\":\"dialogue.rules\",\"method\":\"inspect\",\"args\":[${bad_book},${others}],\"budget\":250000}"
+        let bad_out = match svc.sdk_invoke_native(bad_req) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("sdk_invoke_native bad failed: ${f.code}: ${f.message}", "err", "ok"); return }
+        }
+        let .Ok(bad_v) = parse_json_obj(bad_out) else { assert false; return }
+        let .Some(bad_res) = bad_v.get_view("result") else { assert false; return }
+        std.test.assert_eq(
+            "dialogue inspect broken result",
+            std.json.encode<std.json.Value>(bad_res.to_owned()),
+            "{\"ok\":false,\"issues\":[{\"code\":\"locale\",\"path\":\"keeper.shop.buy.es\"},{\"code\":\"quest\",\"path\":\"keeper.thanks.gate.effects.0\"},{\"code\":\"no_exit\",\"path\":\"keeper.warned\"}]}",
+        )
+
+        // StepExceeded on tight budget
+        let tight_req = "{\"session\":\"${sid}\",\"id\":\"dialogue.rules\",\"method\":\"inspect\",\"args\":[${book},${others}],\"budget\":64}"
+        match svc.sdk_invoke_native(tight_req) {
+            .Err(f) => assert f.code == "step_exceeded" && f.message.contains("StepExceeded")
+            .Ok(_) => { assert false }
+        }
+
+        // Verify `run.input` accepts `uiEvents` cleanly on a non-compiled EngineService run
+        let .Ok(start_out) = svc.call("run.start", "{\"session\":\"${sid}\",\"requestKey\":\"rs_ui1\"}") else { assert false; return }
+        let .Ok(start_v) = parse_json_obj(start_out) else { assert false; return }
+        let rid = j_opt_str(start_v, "run") ?? ""
+        assert !rid.is_empty()
+        let ui_in_req = "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":0,\"command\":{\"id\":\"ui1\",\"tick\":1,\"action\":\"input\",\"input\":{\"uiEvents\":[{\"type\":\"dialogue\",\"kind\":\"open\",\"dialogue\":\"keeper\"}]}},\"requestKey\":\"ri_ui1\"}"
+        let ui_in_res = svc.call("run.input", ui_in_req)
+        assert ui_in_res is .Ok(_)
+        let ui_step_res = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":0,\"ticks\":1,\"requestKey\":\"st_ui1\"}")
+        assert ui_step_res is .Ok(_)
+    }
+}

@@ -1,0 +1,488 @@
+/// Steps, commands, resets, seeks and replays a game.
+namespace pe_player_web
+
+@inline(never)
+priv fn open_game_res_boxed(move world_text: str, code_bytes: [u8]) -> std.Box<Result<WebGameSession, str>> {
+    std.Box.new(WebGameSession.open_owned(move world_text, code_bytes))
+}
+
+@inline(never)
+priv fn unwrap_game_box(move res_box: std.Box<Result<WebGameSession, str>>) -> Result<std.Box<WebGameSession>, str> {
+    match move res_box.take() {
+        .Ok(sess) => .Ok(std.Box.new(move sess))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Boxed constructor keeping `WebGameSession` off Wasm export stack frames.
+@inline(never)
+pub fn WebGameSession.open_boxed(world_text: str, code_bytes: [u8]) -> Result<std.Box<WebGameSession>, str> {
+    WebGameSession.open_boxed_owned(world_text.clone(), code_bytes)
+}
+
+@inline(never)
+pub fn WebGameSession.open_boxed_owned(move world_text: str, code_bytes: [u8]) -> Result<std.Box<WebGameSession>, str> {
+    let res_box = open_game_res_boxed(move world_text, code_bytes)
+    unwrap_game_box(move res_box)
+}
+
+/// Lazily materializes the live `WebSoundBank` mixer on first audio render or sample bind,
+/// avoiding ~12 ms of eager DSP/reverb initialization on headless and browser simulation sessions.
+pub fn WebGameSession.ensure_sound_bank(mut g: WebGameSession) {
+    if g.sound_bank is .Some(_) { return }
+    let bank = WebSoundBank.new(g.sound_audio_json)
+    bank.bank.limits = g.sound_limits
+    let named = web_named_sounds(g.run.state.play.named_sounds)
+    let seed_tick = if g.log_told < g.run.events.len() { 0u32 } else { g.run.state.tick }
+    bank.feed_tick(seed_tick, sound_scene_from_lens(g.run.state.play.camera), [], move named, true)
+    g.sound_bank = .Some(move bank)
+    if g.log_told < g.run.events.len() {
+        g.sync_sound_after_step(false)
+    }
+}
+
+/// Bind a sealed audio sample to the same mixer as the game event stream.
+pub fn WebGameSession.bind_audio_sample(mut g: WebGameSession, id: str, data: [u8]) -> Result<(), str> {
+    g.ensure_sound_bank()
+    let .Some(bank) = std.mem.take(mut g.sound_bank) else { return .Err("audio bank unavailable") }
+    let res = bank.bind_sample(id, data)
+    g.sound_bank = .Some(move bank)
+    match move res {
+        .Ok(()) => { g.last_err = ""; .Ok(()) }
+        .Err(e) => { g.last_err = e.clone(); .Err(e) }
+    }
+}
+
+fn WebGameSession.sync_sound_after_step(mut g: WebGameSession, jumped: bool) {
+    let .Some(bank) = std.mem.take(mut g.sound_bank) else { return }
+    let evs = g.run.events
+    let news = Vec.new<sound.SoundNews>()
+    if g.log_told > evs.len() { g.log_told = evs.len() }
+    for i in g.log_told..evs.len() {
+        news.push(sound.SoundNews {
+            tick: evs[i].tick.to_i64()
+            kind: evs[i].kind.clone()
+            detail: evs[i].detail.clone()
+        })
+    }
+    g.log_told = evs.len()
+    let named = web_named_sounds(g.run.state.play.named_sounds)
+    let scene = sound_scene_from_lens(g.run.state.play.camera)
+    bank.feed_tick(g.run.state.tick, scene, news.view_of(), move named, jumped)
+    g.sound_bank = .Some(move bank)
+}
+
+pub fn WebGameSession.advance(mut g: WebGameSession, ticks: u32) -> Result<u32, str> {
+    let stepped: u32 = 0u32
+    for _ in 0u32..ticks {
+        if !(g.run.state.result is .None) { break }
+        // `Run.step()` already runs `prepare_due_level_transition(next_tick)` (supporting both
+        // discrete `plan.scenes` and streamed cell IDs via `grid.find_origin` / `stream_parse_cell`
+        // + `grid.exists`, plus plugin/walk refresh and rollback) and `step_stream_levels_after_tick`,
+        // keeping browser stepping 1:1 bit-exact with native `Run.step()`.
+        let result = if g.linked.is_empty() { g.run.step() } else { g.run.step_recorded(mut g.linked[0]) }
+        if result is .Err(why) {
+            g.last_err = why.clone()
+            return .Err(why)
+        }
+        if !g.run.module.typed { g.sync_program() }
+        if g.run.state.play.runtime.levels is .Some(lv) {
+            let cur_ser = std.num.max<u32>(lv.transitions, lv.loader.transitions)
+            if cur_ser > g.level_serial { g.level_serial = cur_ser }
+        }
+        stepped += 1u32
+    }
+    if stepped > 0u32 {
+        g.sync_sound_after_step(stepped > 30u32)
+    }
+    .Ok(g.run.state.tick)
+}
+
+pub fn WebGameSession.controls(mut g: WebGameSession, controls_json: str) -> Result<u32, str> {
+    let trimmed = controls_json.trim()
+    let payload = if trimmed.is_empty() { "{}" } else { trimmed }
+    match g.run.control(payload) {
+        .Ok(t) => { g.program_changes.truncate(g.run.program_epochs.len()); .Ok(t) }
+        .Err(why) => { g.last_err = why.clone(); .Err(why) }
+    }
+}
+
+pub fn WebGameSession.command(mut g: WebGameSession, cmd_json: str) -> Result<u32, str> {
+    let bytes: [u8] = cmd_json
+    let cur = std.json.Cursor.new(bytes)
+    let seat = g.run.state.player
+    let tick = 0u32
+    let id = ""
+    let input_json = "{}"
+    let has_input = false
+    let parsed_ok = try {
+        while cur.next_field()? is .Some(f) {
+            let name = world.member_name(f)?
+            if name == "seat" {
+                seat = world.seat_at(f.value)?
+            } else if name == "tick" {
+                let n = f.value.as_f64()?
+                tick = if n > 0.0 { n.to_u32() } else { 0u32 }
+            } else if name == "id" {
+                id = f.value.as_str()?
+            } else if name == "input" {
+                let k = f.value.kind()?
+                if k is .Str {
+                    input_json = f.value.as_str()?
+                    has_input = true
+                } else if k is .Null {
+                    input_json = "{}"
+                    has_input = false
+                } else {
+                    input_json = std.text.from_utf8_lossy(f.value.raw()?)
+                    has_input = true
+                }
+            }
+        }
+        true
+    } catch { _ => false }
+    if !parsed_ok {
+        g.last_err = "invalid command JSON"
+        return .Err("invalid command JSON")
+    }
+    let seq = g.next_cmd_seq
+    g.next_cmd_seq += 1u64
+    if id.is_empty() { id = "cmd-${seq}" }
+    let _ = has_input
+    let cmd = world.Command.input(id, tick, seat, input_json)
+    match g.run.enqueue(move cmd) {
+        .Ok(t) => { g.program_changes.truncate(g.run.program_epochs.len()); .Ok(t) }
+        .Err(why) => { g.last_err = why.clone(); .Err(why) }
+    }
+}
+
+/// Whether a new game from `seed` begins with the state that the run opened with. A run that goes
+/// from level to level is built again, because the ground for walking follows the level. So is one
+/// that came from a recording or that a module of the page plays, whose opening is its own.
+fn WebGameSession.begins_as_opened(g: WebGameSession, seed: u32) -> bool {
+    g.opened_as_game(seed) && g.run.state.play.runtime.levels is .None
+}
+
+fn WebGameSession.opened_as_game(g: WebGameSession, seed: u32) -> bool {
+    let .Some(opened) = g.opened_from else { return false }
+    opened == seed && g.started_as_game && !g.wasm_bridge.attached
+        && g.run.program_epochs.is_empty() && g.run.interventions.is_empty()
+}
+
+/// Whether the run is still in the level that it opened with, and on its way to no other.
+fn WebGameSession.in_first_level(g: WebGameSession) -> bool {
+    if g.run.state.play.runtime.levels is .Some(levels) {
+        return g.opens_in(levels.active_level) && levels.entered_tick == 0u32
+            && levels.loader.phase == .Idle && levels.loader.transitions == 0u32 && !levels.pending_rebase
+    }
+    true
+}
+
+/// Whether the run opens at `level`, or no level is asked for.
+fn WebGameSession.opens_at(g: WebGameSession, level: Option<str>) -> bool {
+    let .Some(id) = level else { return true }
+    g.opens_in(id)
+}
+
+priv fn WebGameSession.opens_in(g: WebGameSession, level: str) -> bool {
+    g.run.template is .Some(p) && p.game.play is .Some(play) && play.levels is .Some(plan) && plan.initial == level
+}
+
+/// Whether the run is the new game from `seed` already: it stands at its opening, and nobody has touched it.
+fn WebGameSession.stands_at_opening(g: WebGameSession, seed: u32) -> bool {
+    let still = g.opened_as_game(seed) && g.in_first_level() && g.run.untouched() && g.run.state.seed == seed && g.run.state.player == 0u32
+        && g.param_previews.is_empty() && g.program_changes.is_empty() && g.pending_reload.is_empty()
+    // #if pe-cinema
+    if g.sequence is .Some(_) { return false }
+    // #endif pe-cinema
+    still
+}
+
+priv fn WebGameSession.restart_sound(mut g: WebGameSession) {
+    if std.mem.take(mut g.sound_bank) is .Some(bank) {
+        bank.reset_stream()
+        g.sound_bank = .Some(move bank)
+        g.sync_sound_after_step(true)
+    }
+}
+
+/// Bind the same private project the run just opened. Keeping its template
+/// out of the mutable borrow also avoids another copy of a large scene.
+priv fn link_opening(
+    mut run: world.Run<WebGameplayModule, WebPluginSet>, source: str, started: bool,
+) -> Result<Vec<world.CompiledProgramModule<pe_linked.Program>>, str> {
+    let .Some(authored) = std.mem.take(mut run.template) else { return .Ok([]) }
+    let res = linked_for_play(authored, source, started, mut run)
+    run.template = .Some(move authored)
+    res
+}
+
+/// A new game from the start, at `level` where one is named. A run that stands there already stays as it
+/// is, with its epoch. So the ticks that the player computed ahead behind the menu still belong to it.
+pub fn WebGameSession.reset(
+    mut g: WebGameSession, seed_opt: Option<u32>, seat_opt: Option<u32>, level: Option<str> = .None,
+) -> Result<(), str> {
+    let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
+    let seed = match seed_opt { .Some(s) => s, .None => g.run.state.seed }
+    let seat = match seat_opt { .Some(s) => s, .None => g.run.state.player }
+    if seat != 0u32 && seat != world.PLAYER_NONE { return .Err("invalid seat") }
+    // PLAYER_NONE is accepted at the boundary. As in State::start, every
+    // single-seat game records player zero in the initial and live state.
+    let same = g.opens_at(level)
+    if same && g.stands_at_opening(seed) {
+        g.restart_sound()
+        return .Ok(())
+    }
+    if same && g.begins_as_opened(seed) {
+        // The run kept its opening: collision trees, walk mesh and breakable
+        // models with it. Building all of that again takes a second in a
+        // large level, and room for a second world beside the first.
+        g.relink(authored)?
+        g.run.reset(seed, 0u32)?
+    } else {
+        // A failed request never changes the running level or its template.
+        let (new_run, started) = if level is .Some(id) {
+            let selected = authored.clone_project()
+            selected.select_opening_level(id)?
+            build_run_for_project_owned(move selected, g.script_source, seed)?
+        } else {
+            build_run_for_project(authored, g.script_source, seed)?
+        }
+        let linked = link_opening(mut new_run, g.script_source, started)?
+        g.linked = move linked
+        g.run = move new_run
+        g.started_as_game = started
+        g.opened_from = .Some(seed)
+    }
+    g.param_previews.clear()
+    // #if pe-cinema
+    g.sequence = .None
+    // #endif pe-cinema
+    g.scene_epoch += 1u32
+    g.program_changes.clear()
+    g.pending_reload.clear()
+    g.applied_changes = 0u64
+    if g.wasm_bridge.abi_version == 2u32 && g.wasm_bridge.attached { g.start_typed()? }
+    g.next_cmd_seq = 1u64
+    g.log_told = g.run.events.len()
+    g.restart_sound()
+    .Ok(())
+}
+
+pub fn WebGameSession.seek(mut g: WebGameSession, target_tick: u32) -> Result<u32, str> {
+    g.wasm_bridge.exchange = pe.WireExchange.new()
+    let outcome: Result<u32, str> = if g.linked.is_empty() {
+        g.run.seek_tick(target_tick)
+    } else {
+        match g.seek_linked(target_tick) {
+            .Ok(_) => .Ok(g.run.state.tick)
+            .Err(why) => .Err(move why)
+        }
+    }
+    match move outcome {
+        .Ok(_) => {
+            g.scene_epoch += 1u32
+            g.sync_program()
+            if g.run.module.typed { g.wasm_bridge.state_json = g.run.module.inner.state_json.clone() }
+            g.log_told = g.run.events.len()
+            g.sync_sound_after_step(true)
+            .Ok(g.run.state.tick)
+        }
+        .Err(why) => {
+            g.last_err = why.clone()
+            .Err(why)
+        }
+    }
+}
+
+pub fn WebGameSession.nearest(g: WebGameSession, target_tick: u32) -> u32 {
+    if target_tick == 0u32 { return 0u32 }
+    let best: u32 = 0u32
+    for i in 0u64..g.run.cache.len() {
+        let ct = g.run.cache[i].tick()
+        if ct <= target_tick && ct >= best { best = ct }
+    }
+    best
+}
+
+pub fn WebGameSession.save_json(mut g: WebGameSession) -> str {
+    let out = g.run.recording_text()
+    g.last_out = out.clone()
+    out
+}
+
+/// Chunked replay session wrapper (`world.Replay<WebGameplayModule, WebPluginSet>`) for Wasm handles.
+pub struct WebReplaySession {
+    linked: Vec<world.CompiledProgramModule<pe_linked.Program>> = []
+    pub replay: world.Replay<WebGameplayModule, WebPluginSet>
+    pub exchange: pe.WireExchange = pe.WireExchange.new()
+    pub last_err: str
+}
+
+/// Opens a chunked `world.Replay` from single-file recording JSON text without mutating `g`.
+pub fn WebGameSession.replay_text(mut g: WebGameSession, rec_text: str) -> Result<world.Replay<WebGameplayModule, WebPluginSet>, str> {
+    match g.run.replay_text(rec_text) {
+        .Ok(rp) => .Ok(move rp)
+        .Err(why) => {
+            g.last_err = why.clone()
+            .Err(why)
+        }
+    }
+}
+
+/// Opens a chunked `world.Replay` from multi-part journal recordings (`world.joined_recording`).
+pub fn WebGameSession.replay_parts(mut g: WebGameSession, parts: [world.SavedRecording]) -> Result<world.Replay<WebGameplayModule, WebPluginSet>, str> {
+    let .Some(whole) = world.joined_recording(parts) else {
+        g.last_err = "empty_recording_parts"
+        return .Err("empty_recording_parts")
+    }
+    // A joined multi-part journal drops intermediate per-part state digests (`digest` and `seen`)
+    // and replays all combined inputs through the final tick.
+    if !whole.seen.is_empty() {
+        whole.seen = ""
+        whole.seal()
+    }
+    match g.run.replay(whole) {
+        .Ok(rp) => .Ok(move rp)
+        .Err(why) => {
+            g.last_err = why.clone()
+            .Err(why)
+        }
+    }
+}
+
+/// Parses a JSON array of recording texts or objects and opens a chunked `world.Replay` via `replay_parts`.
+pub fn WebGameSession.replay_parts_json(mut g: WebGameSession, parts_json: str) -> Result<world.Replay<WebGameplayModule, WebPluginSet>, str> {
+    let parsed = std.json.Value.parse(parts_json) catch { _ => {
+        g.last_err = "invalid recording parts JSON"
+        return .Err("invalid recording parts JSON")
+    } }
+    let recs = Vec.new<world.SavedRecording>()
+    if parsed is .List { items } {
+        for i in 0u64..items.len() {
+            let txt = value_to_json_text(items[i])
+            let rec = match world.read_recording(txt) {
+                .Ok(r) => move r
+                .Err(why) => { g.last_err = why.clone(); return .Err(why) }
+            }
+            recs.push(move rec)
+        }
+    } else {
+        g.last_err = "recording parts must be a JSON array"
+        return .Err("recording parts must be a JSON array")
+    }
+    g.replay_parts(recs.view_of())
+}
+
+/// Opens a boxed chunked `WebReplaySession` from single-file recording JSON text without
+/// placing `world.Replay` on Wasm export stack frames.
+@inline(never)
+pub fn WebGameSession.replay_text_boxed(mut g: WebGameSession, rec_text: str) -> Result<std.Box<WebReplaySession>, str> {
+    let rp = g.replay_text(rec_text)?
+    .Ok(std.Box.new(g.replay_session(move rp)?))
+}
+
+/// Opens a boxed chunked `WebReplaySession` from multi-part journal recordings JSON without
+/// placing `world.Replay` on Wasm export stack frames.
+@inline(never)
+pub fn WebGameSession.replay_parts_boxed(mut g: WebGameSession, parts_json: str) -> Result<std.Box<WebReplaySession>, str> {
+    let rp = g.replay_parts_json(parts_json)?
+    .Ok(std.Box.new(g.replay_session(move rp)?))
+}
+
+/// Consumes a boxed `WebReplaySession`, verifies completion, and installs the resulting `Run` into `g`.
+@inline(never)
+pub fn WebGameSession.finish_replay_boxed(mut g: WebGameSession, move rs_box: std.Box<WebReplaySession>) -> Result<(), str> {
+    let WebReplaySession { replay, linked, .. } = rs_box.take()
+    match replay.finish() {
+        .Ok(restored) => {
+            g.linked = move linked
+            g.install_replayed_run(move restored)
+            .Ok(())
+        }
+        .Err(why) => {
+            g.last_err = why.clone()
+            .Err(why)
+        }
+    }
+}
+
+/// Installs a verified finished `world.Run` returned by `world.Replay.finish()` into this session.
+pub fn WebGameSession.install_replayed_run(mut g: WebGameSession, move restored: world.Run<WebGameplayModule, WebPluginSet>) {
+    g.run = move restored
+    g.opened_from = .None
+    g.scene_epoch += 1u32
+    g.sync_program()
+    g.program_changes.truncate(g.run.program_epochs.len())
+    if g.wasm_bridge.abi_version == 2u32 {
+        g.wasm_bridge.state_json = g.run.module.inner.state_json.clone()
+        g.wasm_bridge.exchange = pe.WireExchange.new()
+    }
+    g.param_previews.clear()
+    g.log_told = g.run.events.len()
+    if std.mem.take(mut g.sound_bank) is .Some(bank) {
+        bank.reset_stream()
+        g.sound_bank = .Some(move bank)
+        g.sync_sound_after_step(true)
+    }
+}
+
+pub fn WebGameSession.restore_json(mut g: WebGameSession, rec_text: str) -> Result<(), str> {
+    let rp = g.replay_text(rec_text)?
+    let session = g.replay_session(move rp)?
+    match session.advance(4294967295u32) {
+        .Ok(_) => {}
+        .Err(why) => { g.last_err = why.clone(); return .Err(why) }
+    }
+    let WebReplaySession { replay, linked, .. } = move session
+    let restored = match replay.finish() {
+        .Ok(r) => move r
+        .Err(why) => { g.last_err = why.clone(); return .Err(why) }
+    }
+    g.linked = move linked
+    g.install_replayed_run(move restored)
+    .Ok(())
+}
+
+pub fn WebGameSession.restore_parts_json(mut g: WebGameSession, parts_json: str) -> Result<(), str> {
+    let rp = g.replay_parts_json(parts_json)?
+    let session = g.replay_session(move rp)?
+    match session.advance(4294967295u32) {
+        .Ok(_) => {}
+        .Err(why) => { g.last_err = why.clone(); return .Err(why) }
+    }
+    let WebReplaySession { replay, linked, .. } = move session
+    let restored = match replay.finish() {
+        .Ok(r) => move r
+        .Err(why) => { g.last_err = why.clone(); return .Err(why) }
+    }
+    g.linked = move linked
+    g.install_replayed_run(move restored)
+    .Ok(())
+}
+
+pub fn WebGameSession.digest(mut g: WebGameSession) -> str {
+    let d = g.run.digest()
+    g.last_out = d.clone()
+    d
+}
+
+fn WebGameSession.script_runtime(g: WebGameSession) -> str {
+    if !g.linked.is_empty() { "venom-linked" }
+    else if g.wasm_bridge.attached { "game.wasm" }
+    else { "venom-script" }
+}
+
+fn WebGameSession.script_calls(g: WebGameSession) -> u64 {
+    if !g.linked.is_empty() { return g.linked[0u64].run.invocations }
+    if g.wasm_bridge.attached { return g.wasm_bridge.calls }
+    g.run.module.inner.invocations
+}
+
+fn WebGameSession.script_bytes(g: WebGameSession) -> u64 {
+    if !g.linked.is_empty() { return g.linked[0u64].payload_bytes() }
+    if g.wasm_bridge.attached {
+        return g.wasm_bridge.state_json.len() + g.wasm_bridge.initial_json.len() + g.wasm_bridge.about_json.len()
+    }
+    g.run.module.inner.payload_bytes() + g.run.module.prev_state_json.len()
+}

@@ -1,0 +1,486 @@
+/// Samples of a compiled bank and the report about it.
+namespace sound
+
+pub fn GraphBank.is_continuous(b: GraphBank, cue: str) -> bool {
+    let .Some(bi) = b.find_binding(cue) else { return false }
+    let .Some(pi) = b.find_plan(b.bindings[bi].graph) else { return false }
+    b.plans[pi].continuous
+}
+
+pub fn GraphBank.has_streams(b: GraphBank) -> bool {
+    for i in 0u64..b.plans.len() { if b.plans[i].continuous { return true } }
+    false
+}
+
+/// Sorted unique list of all sample & IR file IDs referenced by graphs and zones.
+pub fn GraphBank.sample_ids(b: GraphBank) -> Vec<str> {
+    let ids = Vec.new<str>()
+    let insert_sorted = |mut out: Vec<str>, s: str| {
+        if s.is_empty() { return }
+        for i in 0u64..out.len() { if out[i] == s { return } }
+        out.push(s.clone())
+        let k = out.len() - 1u64
+        while k > 0u64 && out[k - 1u64] > out[k] {
+            out.swap(k - 1u64, k)
+            k -= 1u64
+        }
+    }
+    for pi in 0u64..b.plans.len() {
+        for ni in 0u64..b.plans[pi].nodes.len() {
+            match b.plans[pi].nodes[ni].op {
+                .Sample { file, .. } => insert_sorted(mut ids, file)
+                .Reverb { ir, .. } => {
+                    if ir is .Some(spec) && !spec.file.is_empty() { insert_sorted(mut ids, spec.file) }
+                }
+                _ => {}
+            }
+        }
+    }
+    for zi in 0u64..b.routing.zones.len() {
+        if b.routing.zones[zi].ir is .Some(spec) && !spec.file.is_empty() {
+            insert_sorted(mut ids, spec.file)
+        }
+    }
+    ids
+}
+
+pub fn GraphBank.limit_samples(mut b: GraphBank, budgets_json: str) -> Result<(), str> {
+    let limits = AudioBudgets.parse_json(budgets_json)?
+    let count = b.sample_ids().len()
+    if count > limits.max_audio_files {
+        return .Err("audio graphs read ${count} sample files, limit ${limits.max_audio_files} (raise game.budgets.assets.maxAudioFiles)")
+    }
+    b.limits = limits
+    .Ok(())
+}
+
+priv fn GraphBank.admit_sample(b: GraphBank, id: str) -> Result<(), str> {
+    // Verify referenced and not already bound.
+    for i in 0u64..b.sample_names.len() {
+        if b.sample_names[i] == id { return .Err("sample ${id} is already bound") }
+    }
+    let referenced = false
+    for pi in 0u64..b.plans.len() {
+        for ni in 0u64..b.plans[pi].nodes.len() {
+            match b.plans[pi].nodes[ni].op {
+                .Sample { file, .. } => { if file == id { referenced = true } }
+                .Reverb { ir, .. } => { if ir is .Some(spec) && spec.file == id { referenced = true } }
+                _ => {}
+            }
+        }
+    }
+    for zi in 0u64..b.routing.zones.len() {
+        if b.routing.zones[zi].ir is .Some(spec) && spec.file == id { referenced = true }
+    }
+    if !referenced { return .Err("unreferenced sample ${id}") }
+    .Ok(())
+}
+
+pub fn GraphBank.bind_sample(mut b: GraphBank, id: str, data: [u8]) -> Result<(), str> {
+    b.admit_sample(id)?
+    let pcm = match move PcmAsset.decode(data) {
+        .Ok(p) => move p
+        .Err(e) => return .Err("sample ${id}: ${e}")
+    }
+    b.install_validated_sample(id, move pcm)
+}
+
+pub fn GraphBank.bind_parsed_sample(mut b: GraphBank, id: str, move pcm: PcmAsset) -> Result<(), str> {
+    b.admit_sample(id)?
+    b.install_validated_sample(id, move pcm)
+}
+
+priv fn GraphBank.install_validated_sample(mut b: GraphBank, id: str, move pcm: PcmAsset) -> Result<(), str> {
+    let bound_bytes = Vec.with_capacity<u64>(b.sample_assets.len())
+    let bound_stream = Vec.with_capacity<bool>(b.sample_assets.len())
+    for i in 0u64..b.sample_assets.len() {
+        bound_bytes.push(b.sample_assets[i].encoded)
+        bound_stream.push(b.sample_assets[i].is_stream())
+    }
+    check_sample_budget(b.limits, id, pcm, bound_bytes.view_of(), bound_stream.view_of())?
+
+    // Validate all referencing sample node intervals before mutating state.
+    for pi in 0u64..b.plans.len() {
+        for ni in 0u64..b.plans[pi].nodes.len() {
+            if b.plans[pi].nodes[ni].op is .Sample { file, start, end, .. } && file == id {
+                let e = end ?? pcm.frames
+                if start >= e || e > pcm.frames {
+                    return .Err("sample ${id} interval [${start}, ${e}) exceeds ${pcm.frames} source frames")
+                }
+            }
+        }
+    }
+
+    // Compile all IR targets before committing so errors leave bank untouched.
+    let node_ir_targets = Vec.new<(u64, u64, PartitionedIr)>()
+    for pi in 0u64..b.plans.len() {
+        for ni in 0u64..b.plans[pi].nodes.len() {
+            if b.plans[pi].nodes[ni].op is .Reverb { ir: .Some(spec), .. } && spec.file == id {
+                let compiled = match move spec.compile_from_pcm(pcm, b.fft_short, b.fft_long) {
+                    .Ok(c) => move c
+                    .Err(e) => return .Err("sample ${id}: ${e}")
+                }
+                node_ir_targets.push((pi, ni, move compiled))
+            }
+        }
+    }
+    let zone_ir_targets = Vec.new<(u64, PartitionedIr)>()
+    for zi in 0u64..b.routing.zones.len() {
+        if b.routing.zones[zi].ir is .Some(spec) && spec.file == id {
+            let compiled = match move spec.compile_from_pcm(pcm, b.fft_short, b.fft_long) {
+                .Ok(c) => move c
+                .Err(e) => return .Err("sample ${id}: ${e}")
+            }
+            zone_ir_targets.push((zi, move compiled))
+        }
+    }
+
+    // Commit sample and compiled IR indices.
+    let sidx = b.sample_assets.len()
+    b.sample_names.push(id.clone())
+    b.sample_assets.push(move pcm)
+    for pi in 0u64..b.plans.len() {
+        for ni in 0u64..b.plans[pi].nodes.len() {
+            let need = b.plans[pi].nodes[ni].op is .Sample { file, .. } && file == id
+            if need {
+                let op = std.mem.replace(mut b.plans[pi].nodes[ni].op, BankGraphOp.Noise { color: .White, seed: .None })
+                match move op {
+                    .Sample { file, start, end, looping, rate, .. } => {
+                        b.plans[pi].nodes[ni].op = BankGraphOp.Sample { file, start, end, looping, rate: move rate, sample_idx: .Some(sidx) }
+                    }
+                    other => { b.plans[pi].nodes[ni].op = move other }
+                }
+            }
+        }
+    }
+    for ti in 0u64..node_ir_targets.len() {
+        let pi = node_ir_targets[ti].0
+        let ni = node_ir_targets[ti].1
+        let ir_idx_new = b.irs.len()
+        b.irs.push(node_ir_targets[ti].2.clone_ir())
+        let op = std.mem.replace(mut b.plans[pi].nodes[ni].op, BankGraphOp.Noise { color: .White, seed: .None })
+        match move op {
+            .Reverb { input, room, damping, mix, ir, .. } => {
+                b.plans[pi].nodes[ni].op = BankGraphOp.Reverb { input, room, damping, mix: move mix, ir: move ir, ir_idx: .Some(ir_idx_new) }
+            }
+            other => { b.plans[pi].nodes[ni].op = move other }
+        }
+    }
+    for ti in 0u64..zone_ir_targets.len() {
+        let zi = zone_ir_targets[ti].0
+        let ir_idx_new = b.irs.len()
+        b.irs.push(zone_ir_targets[ti].1.clone_ir())
+        b.routing.zones[zi].ir_idx = .Some(ir_idx_new)
+    }
+    .Ok(())
+}
+
+pub fn GraphBank.require_plan_samples(b: GraphBank, pi: u64) -> Result<(), str> {
+    let plan = b.plans[pi]
+    for ni in 0u64..plan.nodes.len() {
+        match plan.nodes[ni].op {
+            .Sample { file, sample_idx, .. } => {
+                if sample_idx is .None { return .Err("missing PCM binding for sample ${file}") }
+            }
+            .Reverb { ir: .Some(spec), ir_idx, .. } => {
+                if !spec.file.is_empty() && ir_idx is .None {
+                    return .Err("missing impulse response binding for ${spec.file}")
+                }
+            }
+            _ => {}
+        }
+    }
+    .Ok(())
+}
+
+pub fn GraphBank.require_zone_irs(b: GraphBank) -> Result<(), str> {
+    for zi in 0u64..b.routing.zones.len() {
+        let z = b.routing.zones[zi]
+        if z.ir is .Some(spec) && !spec.file.is_empty() && z.ir_idx is .None {
+            return .Err("missing impulse response binding for zone ${z.id} (${spec.file})")
+        }
+    }
+    .Ok(())
+}
+
+pub fn GraphBank.adopt(mut b: GraphBank, id: str, samples: [f32]) -> Result<(), str> {
+    let .Some(pi) = b.find_plan(id) else { return .Err("unknown graph ${id}") }
+    let plan = b.plans[pi]
+    if plan.continuous || samples.len() != 2u64 * plan.samples.to_u64() {
+        return .Err("graph ${id}: a clip must hold every frame of a finite graph")
+    }
+    let data = Vec.with_capacity<[f32; 2]>(plan.samples.to_u64())
+    let m = BankMeter.new()
+    for i in 0u64..plan.samples.to_u64() {
+        let l = samples[2u64 * i]
+        let r = samples[2u64 * i + 1u64]
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) { return .Err("graph ${id}: non-finite clip sample") }
+        let pair: [f32; 2] = [l, r]
+        m.measure(pair)
+        data.push(pair)
+    }
+    let clip = BankClip.new(id, move data, m.read())
+    for i in 0u64..b.cache.len() {
+        if b.cache[i].id == id { b.cache[i] = move clip; return .Ok(()) }
+    }
+    b.cache.push(move clip)
+    .Ok(())
+}
+
+pub fn GraphBank.ensure_clip(mut b: GraphBank, id: str) -> Result<u64, str> {
+    for i in 0u64..b.cache.len() {
+        if b.cache[i].id == id { return .Ok(i) }
+    }
+    let .Some(pi) = b.find_plan(id) else { return .Err("unknown graph ${id}") }
+    let plan = b.plans[pi]
+    if plan.continuous { return .Err("graph ${id}: a continuous graph needs a sample-clock stream") }
+    b.require_plan_samples(pi)?
+    let dsp = BankVoiceDsp.new(plan, b.sample_assets.view_of(), b.irs.view_of())?
+    let n = plan.samples
+    let data = Vec.with_capacity<[f32; 2]>(n.to_u64())
+    let fade = bank_frames(plan.fade)
+    let meter = BankMeter.new()
+    let empty: [f32; 0] = []
+    for i in 0u32..n {
+        let rev = n - 1u32 - i
+        let edge = if i < rev { i } else { rev }
+        let gate = if edge < fade { edge.to_f32() / fade.to_f32() } else { 1.0f32 }
+        let frame = dsp.frame(plan, i, empty, 1.0f32, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)?
+        meter.measure(frame)
+        data.push(frame)
+    }
+    let idx = b.cache.len()
+    b.cache.push(BankClip.new(id, move data, meter.read()))
+    .Ok(idx)
+}
+
+priv fn push_binding_json(mut j: SoundJson, b: BankBinding) {
+    j.raw("{\"graph\":")
+    j.str_val(b.graph)
+    j.raw(",\"bus\":")
+    j.str_val(bank_bus_str(b.bus))
+    j.raw(",\"pitch\":")
+    j.f32_val(b.pitch)
+    j.raw(",\"gain\":")
+    j.f32_val(b.gain)
+    j.raw(",\"range\":")
+    j.f32_val(b.range)
+    j.raw(",\"priority\":")
+    j.u32_val(b.priority.to_u32())
+    j.raw(",\"duck\":")
+    j.bool_val(b.duck)
+    j.byte(125u8)
+}
+
+pub fn GraphBank.inspect_json(b: GraphBank) -> str {
+    let j = SoundJson.with_capacity(1024u64)
+    j.raw("{\"rate\":48000,\"channels\":2,\"samplesPerTick\":800,\"graphs\":[")
+    let total_plan_bytes = 0u64
+    for i in 0u64..b.plans.len() {
+        if i > 0u64 { j.byte(44u8) }
+        let p = b.plans[i]
+        total_plan_bytes += p.samples.to_u64() * 8u64
+        j.raw("{\"id\":")
+        j.str_val(p.id)
+        j.raw(",\"bus\":")
+        j.str_val(bank_bus_str(p.bus))
+        j.raw(",\"frames\":")
+        j.u32_val(p.samples)
+        j.raw(",\"duration\":")
+        j.f32_val(p.duration)
+        j.raw(",\"continuous\":")
+        j.bool_val(p.continuous)
+        j.raw(",\"unitsPerSample\":")
+        j.u64_val(p.live_cost)
+        j.raw(",\"delayFrames\":")
+        j.u32_val(p.delay_frames)
+        j.raw(",\"nodes\":")
+        j.u64_val(p.nodes.len())
+        j.raw(",\"bytes\":")
+        j.u64_val(p.samples.to_u64() * 8u64)
+        j.raw(",\"processingUnits\":")
+        j.u64_val(p.work)
+        j.raw(",\"order\":[")
+        for k in 0u64..p.order.len() {
+            if k > 0u64 { j.byte(44u8) }
+            j.str_val(p.nodes[p.order[k]].id)
+        }
+        j.raw("],\"clip\":")
+        let cached: Option<u64> = .None
+        for c in 0u64..b.cache.len() { if b.cache[c].id == p.id { cached = .Some(c); break } }
+        if cached is .Some(ci) { j.raw(b.cache[ci].report_json()) } else { j.raw("null") }
+        j.byte(125u8)
+    }
+    j.raw("],\"bindings\":{")
+    for i in 0u64..b.bindings.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.key(b.bindings[i].cue)
+        push_binding_json(mut j, b.bindings[i])
+    }
+    j.raw("},\"loops\":[")
+    for i in 0u64..b.beds.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.raw("{\"name\":")
+        j.str_val(b.beds[i].name)
+        j.raw(",\"binding\":")
+        push_binding_json(mut j, b.beds[i].binding)
+        j.raw(",\"rise\":")
+        j.f32_val(b.beds[i].rise)
+        j.byte(125u8)
+    }
+    j.raw("],\"parameters\":{")
+    for i in 0u64..b.parameters.len() {
+        if i > 0u64 { j.byte(44u8) }
+        let p = b.parameters[i]
+        j.key(p.name)
+        j.raw("{\"default\":")
+        j.f32_val(p.default)
+        j.raw(",\"min\":")
+        j.f32_val(p.min)
+        j.raw(",\"max\":")
+        j.f32_val(p.max)
+        j.raw(",\"smoothMs\":")
+        j.f32_val(p.smooth_ms)
+        j.byte(125u8)
+    }
+    j.raw("},\"graphMix\":{\"voices\":")
+    j.u64_val(b.routing.voices)
+    j.raw(",\"gains\":{\"music\":")
+    j.f32_val(b.routing.gains.music)
+    j.raw(",\"ambient\":")
+    j.f32_val(b.routing.gains.ambient)
+    j.raw(",\"effects\":")
+    j.f32_val(b.routing.gains.effects)
+    j.raw(",\"dialogue\":")
+    j.f32_val(b.routing.gains.dialogue)
+    j.raw(",\"ui\":")
+    j.f32_val(b.routing.gains.ui)
+    j.raw(",\"master\":")
+    j.f32_val(b.routing.gains.master)
+    j.raw("},\"duck\":")
+    j.f32_val(b.routing.duck)
+    j.raw(",\"zones\":[")
+    for i in 0u64..b.routing.zones.len() {
+        if i > 0u64 { j.byte(44u8) }
+        let z = b.routing.zones[i]
+        j.raw("{\"id\":")
+        j.str_val(z.id)
+        if z.entity is .Some(ent) {
+            j.raw(",\"entity\":")
+            j.str_val(ent)
+        }
+        j.raw(",\"center\":[")
+        j.f32_val(z.center[0u64]); j.byte(44u8); j.f32_val(z.center[1u64]); j.byte(44u8); j.f32_val(z.center[2u64])
+        j.raw("],\"halfExtents\":[")
+        j.f32_val(z.half_extents[0u64]); j.byte(44u8); j.f32_val(z.half_extents[1u64]); j.byte(44u8); j.f32_val(z.half_extents[2u64])
+        j.raw("],\"fade\":")
+        j.f32_val(z.fade)
+        j.raw(",\"send\":")
+        j.f32_val(z.send)
+        if z.room is .Some(rm) { j.raw(",\"room\":"); j.f32_val(rm) }
+        if z.damping is .Some(dm) { j.raw(",\"damping\":"); j.f32_val(dm) }
+        if z.wall is .Some(wl) { j.raw(",\"wall\":"); j.f32_val(wl) }
+        if z.wall_lowpass is .Some(wlp) { j.raw(",\"wallLowpass\":"); j.f32_val(wlp) }
+        j.byte(125u8)
+    }
+    j.raw("]")
+    if b.routing.spatial is .Some(sp) {
+        j.raw(",\"spatial\":{\"panning\":")
+        j.str_val(sp.panning.as_str())
+        j.raw(",\"headRadius\":")
+        j.f32_val(sp.head_radius)
+        j.raw(",\"speedOfSound\":")
+        j.f32_val(sp.speed_of_sound)
+        j.raw(",\"air\":")
+        j.f32_val(sp.air)
+        j.raw(",\"doppler\":")
+        j.f32_val(sp.doppler)
+        j.raw(",\"occlusion\":{\"enabled\":")
+        j.bool_val(sp.occlusion.enabled)
+        j.raw(",\"smoothMs\":")
+        j.f32_val(sp.occlusion.smooth_ms)
+        j.raw("}}")
+    }
+    j.raw("},\"bytes\":")
+    j.u64_val(total_plan_bytes)
+    j.raw(",\"impulseBytes\":")
+    j.u64_val(if b.routing.zones.is_empty() { 0u64 } else { BANK_ZONE_IMPULSE_FRAMES * 16u64 })
+    j.raw(",\"limits\":{\"graphs\":")
+    j.u64_val(BUDGET_SAFE_MAX_COUNT)
+    j.raw(",\"voices\":4096,\"nodesPerGraph\":")
+    j.u64_val(BUDGET_SAFE_MAX_COUNT)
+    j.raw(",\"frames\":2147483647,\"maxStreamUnits\":9007199254740991,\"maxStreamBlock\":4096,\"secondsPerGraph\":3600,\"processingUnits\":9007199254740991,\"mixFrames\":2147483647,\"events\":")
+    j.u64_val(BUDGET_SAFE_MAX_COUNT)
+    j.raw("}")
+
+    b.sample_section(mut j)
+    j.byte(125u8)
+    j.into_str()
+}
+
+fn GraphBank.sample_section(b: GraphBank, mut j: SoundJson) {
+    // Optional `samples` section matching `origin/main:sample.rs::sample_summary`.
+    let req_ids = b.sample_ids()
+    if !req_ids.is_empty() {
+        let ready = true
+        let total_bytes = 0u64
+        j.raw(",\"samples\":{\"ready\":")
+        // Compute ready & total_bytes first.
+        for i in 0u64..req_ids.len() {
+            let sid = req_ids[i]
+            let found: Option<u64> = .None
+            for k in 0u64..b.sample_names.len() { if b.sample_names[k] == sid { found = .Some(k); break } }
+            if found is .Some(idx) {
+                total_bytes += b.sample_assets[idx].encoded
+            } else {
+                ready = false
+            }
+        }
+        j.bool_val(ready)
+        j.raw(",\"files\":{")
+        for i in 0u64..req_ids.len() {
+            if i > 0u64 { j.byte(44u8) }
+            let sid = req_ids[i]
+            j.key(sid)
+            let found: Option<u64> = .None
+            for k in 0u64..b.sample_names.len() { if b.sample_names[k] == sid { found = .Some(k); break } }
+            if found is .Some(idx) {
+                let p = b.sample_assets[idx]
+                j.raw("{\"frames\":")
+                j.u32_val(p.frames)
+                j.raw(",\"channels\":")
+                j.u32_val(p.channels.to_u32())
+                j.raw(",\"sourceRate\":")
+                j.u32_val(p.hz)
+                j.raw(",\"bytes\":")
+                j.u64_val(p.encoded)
+                j.raw(",\"pcmBytes\":")
+                j.u64_val(p.pcm_bytes())
+                if p.is_stream() {
+                    j.raw(",\"stream\":true,\"codec\":")
+                    j.str_val(p.codec_name())
+                }
+                j.byte(125u8)
+            } else {
+                j.raw("null")
+            }
+        }
+        j.raw("},\"bytes\":")
+        j.u64_val(total_bytes)
+        j.raw(",\"limits\":{\"bytes\":")
+        j.u64_val(b.limits.max_audio_decoded_bytes)
+        j.raw(",\"fileBytes\":")
+        j.u64_val(b.limits.max_audio_file_bytes)
+        j.raw(",\"streamBytes\":")
+        j.u64_val(b.limits.max_audio_stream_bytes)
+        j.raw(",\"streamFileBytes\":")
+        j.u64_val(b.limits.max_file_bytes)
+        j.raw(",\"files\":")
+        j.u64_val(b.limits.max_audio_files)
+        j.raw(",\"seconds\":")
+        j.u64_val(b.limits.max_audio_seconds)
+        j.raw(",\"streamSeconds\":")
+        j.u64_val(BUDGET_SAFE_MAX_SECONDS)
+        j.raw("}}")
+    }
+}

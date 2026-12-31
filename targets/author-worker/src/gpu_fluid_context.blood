@@ -1,0 +1,563 @@
+/// Buffers, kernels and dispatches of the fluid worker.
+namespace pe_player_desktop
+
+// ============================================================================
+// 1. `FluidGpu`: Direct `wgpu` Compute Context over `pe.ffi.wgpu.WgpuRaw`
+//    (`origin/main:plugins/fluid-studio/src/gpu/device.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct FluidBuf {
+    pub id: u32
+    pub size: u64
+}
+
+@derive(Copy, Eq, Show)
+struct FluidKernel {
+    module_id: u32
+    layout_id: u32
+    pipe_layout_id: u32
+    pipeline_id: u32
+    skip_neighbors: bool
+}
+
+// Matter does not sample adjacent bricks. The common WGSL declares the table
+// at binding 1 for other passes. Omit it from both the layout and the group.
+priv fn fluid_slot(skip_neighbors: bool, index: u64) -> u32 {
+    if skip_neighbors && index > 0u64 { index.to_u32() + 1u32 } else { index.to_u32() }
+}
+
+pub struct FluidGpu {
+    pub ctx: u64
+    pub name: str
+    pub backend: str
+    pub limits: pe.ffi.wgpu.PeWgpuLimits
+    pub stream: pe_gpu_abi.CommandStream
+    next_id: u32
+    free_ids: Vec<u32>
+    // The resource kind and attempt that created each live handle. The driver
+    // can recycle handles, so their integer order does not tell their age.
+    live_ids: Vec<(u64, u32)>
+    attempt: u64
+    ephemeral_bgs: Vec<u32>
+    next_req_id: u32
+    work_groups: u64
+    pub fault: str
+    pub lost_seen: u32
+    pub cut: bool
+    pub total_validation_errors: u32
+    pub total_dispatches: u32
+    pub total_submits: u32
+    pub shaders_compiled: u32
+    pub pipelines_compiled: u32
+}
+
+priv fn fluid_ctx_last_error(ctx: u64) -> str needs { pe.ffi.wgpu.WgpuRaw } {
+    let buf: [u8; 512] = [0u8; 512]
+    let n = pe.ffi.wgpu.WgpuRaw.context_last_error(ctx, mut buf)
+    if n == 0u64 { return "" }
+    let cap = if n < 512u64 { n } else { 512u64 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0u64..cap { out.push_byte(buf[i]) }
+    out.into_str_lossy()
+}
+
+pub fn FluidGpu.open() -> Result<FluidGpu, str>
+needs { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    pe.ffi.wgpu.elevate_pipeline_compiler_thread()
+    if pe.ffi.wgpu.WgpuRaw.has_native_backend() == 0u32 {
+        return .Err("native wgpu backend is not compiled in; cannot run GPU fluid solver")
+    }
+    pe.ffi.wgpu.WgpuRaw.broken_off_listen()
+    let empty_dxc: [u8; 0] = []
+    let ctx = pe.ffi.wgpu.WgpuRaw.context_create(
+        pe.ffi.wgpu.BACKEND_ALL,
+        pe.ffi.wgpu.FLAG_VALIDATION,
+        pe.ffi.wgpu.DX12_DXC,
+        empty_dxc,
+        0u32,
+        0u64,
+        0u64,
+        0u32,
+        0u32,
+        pe.ffi.wgpu.MEMORY_HINT_PERFORMANCE,
+    )
+    if ctx == 0u64 {
+        let why = fluid_ctx_last_error(0u64)
+        return .Err("no hardware graphics card available for fluid simulation: ${why}")
+    }
+
+    let info = pe.ffi.wgpu.PeWgpuAdapterInfo {
+        backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+        features: 0u32, name_len: 0u32, name: [0u8; 96],
+    }
+    let name = "unknown"
+    let backend = "WebGPU"
+    if pe.ffi.wgpu.WgpuRaw.context_adapter_info(ctx, mut info) == 0i32 {
+        name = adapter_name_str(info)
+        if info.backend == pe.ffi.wgpu.BACKEND_METAL {
+            backend = "Metal"
+        } else if info.backend == pe.ffi.wgpu.BACKEND_VULKAN {
+            backend = "Vulkan"
+        } else if info.backend == pe.ffi.wgpu.BACKEND_DX12 {
+            backend = "Dx12"
+        }
+    }
+
+    let limits = pe.ffi.wgpu.PeWgpuLimits {
+        max_buffer_size: 0u64
+        max_storage_buffer_binding_size: 0u64
+        max_uniform_buffer_binding_size: 0u64
+        max_texture_dimension_2d: 0u32
+        max_storage_buffers_per_stage: 0u32
+        max_sampled_textures_per_stage: 0u32
+        max_compute_workgroups_per_dim: 0u32
+        max_tlas_instance_count: 0u32
+        max_texture_array_layers: 0u32
+    }
+    let _ = pe.ffi.wgpu.WgpuRaw.context_limits(ctx, mut limits)
+    if limits.max_storage_buffers_per_stage < FLUID_MIN_STORAGE_BUFFERS {
+        let have = limits.max_storage_buffers_per_stage
+        pe.ffi.wgpu.WgpuRaw.context_destroy(ctx)
+        return .Err("${name} offers ${have} storage buffers to a shader, and the simulator needs ${FLUID_MIN_STORAGE_BUFFERS}")
+    }
+    let lost_seen = pe.ffi.wgpu.WgpuRaw.broken_off_context_count(ctx)
+    .Ok(FluidGpu {
+        ctx
+        name
+        backend
+        limits
+        stream: pe_gpu_abi.CommandStream.new()
+        next_id: 1u32
+        free_ids: Vec.with_capacity<u32>(256u64)
+        live_ids: [(0u64, 0u32)]
+        attempt: 1u64
+        ephemeral_bgs: Vec.with_capacity<u32>(64u64)
+        next_req_id: 1u32
+        work_groups: 0u64
+        fault: ""
+        lost_seen
+        cut: false
+        total_validation_errors: 0u32
+        total_dispatches: 0u32
+        total_submits: 0u32
+        shaders_compiled: 0u32
+        pipelines_compiled: 0u32
+    })
+}
+
+pub fn FluidGpu.close(mut g: FluidGpu) needs { pe.ffi.wgpu.WgpuRaw } {
+    if g.ctx != 0u64 {
+        pe.ffi.wgpu.WgpuRaw.clear_resources(g.ctx)
+        pe.ffi.wgpu.WgpuRaw.context_destroy(g.ctx)
+        g.ctx = 0u64
+    }
+}
+
+priv fn FluidGpu.alloc_id(mut g: FluidGpu, kind: u32) -> u32 {
+    let prior = g.free_ids.pop() catch { _ => 0u32 }
+    if prior != 0u32 {
+        let id = prior
+        g.live_ids[id.to_u64()] = (g.attempt, kind)
+        return id
+    }
+    let id = g.next_id
+    g.next_id += 1u32
+    g.live_ids.push((g.attempt, kind))
+    id
+}
+
+/// Only the interrupted unit is repeated. Surviving resources allocated before
+/// it (solver state or the caller's scene) remain valid when a shot retries.
+fn FluidGpu.begin_attempt(mut g: FluidGpu) -> u64 {
+    g.attempt += 1u64
+    g.cut = false
+    g.attempt
+}
+
+priv fn fluid_loss_exhausted() -> str {
+    "${pe_fluid_studio.BROKEN_OFF_WHY}, ${pe_fluid_studio.BROKEN_OFF_TRIES} times in a row. Try again when less runs beside it, or with larger cells"
+}
+
+fn FluidGpu.interrupted(mut g: FluidGpu, start: u64, trial: u32) -> bool
+needs { pe.ffi.wgpu.WgpuRaw, std.sys.Clock } {
+    if !g.cut { return false }
+    // Clear the signal even on the last attempt. An exhausted draw nested in a
+    // replay is a failure, not permission to repeat all five draws five times.
+    g.cut = false
+    if g.work_groups > 0u64 || !g.stream.cmds.is_empty() { g.submit_work() }
+    let id = g.live_ids.len()
+    while id > 1u64 {
+        id -= 1u64
+        let (born, kind) = g.live_ids[id]
+        if born >= start { g.destroy_resource(kind, id.to_u32()) }
+    }
+    g.flush_stream()
+    let shift = if trial < 4u32 { trial } else { 4u32 }
+    std.sys.Clock.sleep(std.time.millis((250u32 << shift).to_i64()))
+    true
+}
+
+priv fn FluidGpu.release_id(mut g: FluidGpu, id: u32) {
+    if id != 0u32 {
+        g.live_ids[id.to_u64()] = (0u64, 0u32)
+        g.free_ids.push(id)
+    }
+}
+
+priv fn FluidGpu.begin_op(mut g: FluidGpu) -> u64 {
+    let at = g.stream.cmds.len()
+    g.stream.cmds.push(0u32)
+    at
+}
+
+priv fn FluidGpu.end_op(mut g: FluidGpu, at: u64, op: u32) {
+    let words = (g.stream.cmds.len() - at).to_u32()
+    g.stream.cmds[at] = (op & 0xffffu32) | (words << 16u32)
+    g.stream.cmd_count += 1u32
+}
+
+priv fn FluidGpu.push_text(mut g: FluidGpu, text: str) {
+    let (off, len) = g.stream.push_payload_str(text)
+    g.stream.push_word(off)
+    g.stream.push_word(len)
+}
+
+priv fn FluidGpu.flush_stream(mut g: FluidGpu) needs { pe.ffi.wgpu.WgpuRaw } {
+    if g.stream.cmds.is_empty() { return }
+    let rep = pe.ffi.wgpu.PeWgpuExecReport.zero()
+    let rc = pe.ffi.wgpu.execute_stream(g.ctx, g.stream.cmds.view_of(), g.stream.payload.view_of(), mut rep)
+    g.total_validation_errors += rep.validation_errors
+    g.total_dispatches += rep.compute_dispatches
+    g.total_submits += rep.submits
+    g.shaders_compiled += rep.shader_modules_ok
+    g.pipelines_compiled += rep.compute_pipelines_ok
+    g.stream.clear()
+    if (rc != 0i32 || rep.validation_errors > 0u32) && g.fault.is_empty() {
+        let why = fluid_ctx_last_error(g.ctx)
+        if !why.is_empty() {
+            g.fault = why
+        } else {
+            g.fault = "wgpu command stream error (rc=${rc}, validation_errors=${rep.validation_errors})"
+        }
+    }
+}
+
+pub fn FluidGpu.check(mut g: FluidGpu) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    g.flush_stream()
+    if !g.fault.is_empty() {
+        return .Err(g.fault.clone())
+    }
+    if pe.ffi.wgpu.WgpuRaw.context_is_device_lost(g.ctx) != 0u32 {
+        let why = fluid_ctx_last_error(g.ctx)
+        g.fault = if why.is_empty() { "device_lost" } else { "device_lost: ${why}" }
+        return .Err(g.fault.clone())
+    }
+    .Ok(())
+}
+
+priv fn FluidGpu.destroy_resource(mut g: FluidGpu, kind: u32, id: u32) {
+    if id == 0u32 { return }
+    let at = g.begin_op()
+    g.stream.push_word(kind)
+    g.stream.push_word(id)
+    g.end_op(at, pe_gpu_abi.OP_DESTROY_RESOURCE)
+    g.release_id(id)
+}
+
+pub fn FluidGpu.destroy_buffer(mut g: FluidGpu, b: FluidBuf) {
+    if b.id != 0u32 {
+        g.destroy_resource(pe_gpu_abi.RES_BUFFER, b.id)
+    }
+}
+
+fn FluidGpu.destroy_kernel(mut g: FluidGpu, k: FluidKernel) {
+    g.destroy_resource(pe_gpu_abi.RES_COMPUTE_PIPELINE, k.pipeline_id)
+    g.destroy_resource(pe_gpu_abi.RES_PIPELINE_LAYOUT, k.pipe_layout_id)
+    g.destroy_resource(pe_gpu_abi.RES_BIND_GROUP_LAYOUT, k.layout_id)
+    g.destroy_resource(pe_gpu_abi.RES_SHADER_MODULE, k.module_id)
+}
+
+priv fn FluidGpu.destroy_ephemeral_bgs(mut g: FluidGpu) {
+    for i in 0u64..g.ephemeral_bgs.len() {
+        g.destroy_resource(pe_gpu_abi.RES_BIND_GROUP, g.ephemeral_bgs[i])
+    }
+    g.ephemeral_bgs.clear()
+}
+
+pub fn FluidGpu.create_buffer_raw(mut g: FluidGpu, label: str, bytes: u64, usage: u32) -> FluidBuf {
+    let sz = if bytes < 16u64 { 16u64 } else { fluid_align_up_u64(bytes, 4u64) }
+    let id = g.alloc_id(pe_gpu_abi.RES_BUFFER)
+    let at = g.begin_op()
+    g.stream.push_word(id)
+    g.stream.push_word(sz.to_u32())
+    g.stream.push_word(usage)
+    g.push_text(label)
+    g.end_op(at, pe_gpu_abi.OP_CREATE_BUFFER)
+    FluidBuf { id, size: sz }
+}
+
+pub fn FluidGpu.buffer(mut g: FluidGpu, label: str, bytes: u64) -> FluidBuf {
+    g.create_buffer_raw(label, bytes, FLUID_BUF_STORAGE | FLUID_BUF_COPY_SRC | FLUID_BUF_COPY_DST)
+}
+
+pub fn FluidGpu.write_buffer(mut g: FluidGpu, b: FluidBuf, offset: u64, data: [u8]) needs { pe.ffi.wgpu.WgpuRaw } {
+    if data.is_empty() { return }
+    // Ensure 4-byte multiple length for wgpu::Queue::write_buffer
+    let rem = data.len() & 3u64
+    let (off, len) = if rem == 0u64 {
+        g.stream.push_payload_bytes(data)
+    } else {
+        let padded = Vec.with_capacity<u8>(data.len() + (4u64 - rem))
+        padded.push_bytes(data)
+        for _ in 0u64..(4u64 - rem) { padded.push(0u8) }
+        g.stream.push_payload_bytes(padded.view_of())
+    }
+    let at = g.begin_op()
+    g.stream.push_word(b.id)
+    g.stream.push_word(offset.to_u32())
+    g.stream.push_word(off)
+    g.stream.push_word(len)
+    g.end_op(at, pe_gpu_abi.OP_WRITE_BUFFER)
+    // Keep payload buffer bounded for large uploads (e.g. Worley bumps / curl noise)
+    if g.stream.payload.len() > 8_388_608u64 && g.work_groups == 0u64 {
+        g.flush_stream()
+    }
+}
+
+pub fn FluidGpu.filled_bytes(mut g: FluidGpu, label: str, data: [u8]) -> FluidBuf needs { pe.ffi.wgpu.WgpuRaw } {
+    let sz = if data.len() < 16u64 { 16u64 } else { fluid_align_up_u64(data.len(), 16u64) }
+    let b = g.create_buffer_raw(label, sz, FLUID_BUF_STORAGE | FLUID_BUF_COPY_SRC | FLUID_BUF_COPY_DST)
+    if !data.is_empty() {
+        g.write_buffer(b, 0u64, data)
+    }
+    b
+}
+
+pub fn FluidGpu.uniform_bytes(mut g: FluidGpu, data: [u8]) -> FluidBuf needs { pe.ffi.wgpu.WgpuRaw } {
+    let sz = if data.len() < 16u64 { 16u64 } else { fluid_align_up_u64(data.len(), 16u64) }
+    let b = g.create_buffer_raw("settings", sz, FLUID_BUF_UNIFORM | FLUID_BUF_COPY_DST)
+    if !data.is_empty() {
+        g.write_buffer(b, 0u64, data)
+    }
+    b
+}
+
+fn FluidGpu.compile_kernel(mut g: FluidGpu, name: str, wgsl: str, entry: str, uses: str) -> FluidKernel
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let mod_id = g.alloc_id(pe_gpu_abi.RES_SHADER_MODULE)
+    let at_m = g.begin_op()
+    g.stream.push_word(mod_id)
+    g.push_text(wgsl)
+    g.push_text(name)
+    g.end_op(at_m, pe_gpu_abi.OP_CREATE_SHADER_MODULE)
+
+    let bgl_id = g.alloc_id(pe_gpu_abi.RES_BIND_GROUP_LAYOUT)
+    let skip_neighbors = entry == "matter"
+    let ub: [u8] = uses
+    let at_l = g.begin_op()
+    g.stream.push_word(bgl_id)
+    g.stream.push_word(ub.len().to_u32())
+    for i in 0u64..ub.len() {
+        let ch = ub[i]
+        let kind: u32 = if ch == 117u8 { // 'u'
+            pe_gpu_abi.BIND_UNIFORM
+        } else if ch == 114u8 { // 'r'
+            pe_gpu_abi.BIND_READ_STORAGE
+        } else { // 'w'
+            pe_gpu_abi.BIND_STORAGE
+        }
+        g.stream.push_word(fluid_slot(skip_neighbors, i))
+        g.stream.push_word(pe_gpu_abi.STAGE_COMPUTE)
+        g.stream.push_word(kind)
+        g.stream.push_word(0u32)
+        g.stream.push_word(0u32)
+        g.stream.push_word(0u32)
+    }
+    g.end_op(at_l, pe_gpu_abi.OP_WIDE_LAYOUT)
+
+    let pl_id = g.alloc_id(pe_gpu_abi.RES_PIPELINE_LAYOUT)
+    let at_pl = g.begin_op()
+    g.stream.push_word(pl_id)
+    g.stream.push_word(1u32)
+    g.stream.push_word(bgl_id)
+    g.end_op(at_pl, pe_gpu_abi.OP_CREATE_PIPELINE_LAYOUT)
+
+    let pipe_id = g.alloc_id(pe_gpu_abi.RES_COMPUTE_PIPELINE)
+    let at_p = g.begin_op()
+    g.stream.push_word(pipe_id)
+    g.stream.push_word(pl_id)
+    g.stream.push_word(mod_id)
+    g.push_text(entry)
+    g.stream.push_word(0u32) // 0 override constants
+    g.push_text(name)
+    g.end_op(at_p, pe_gpu_abi.OP_WIDE_COMPUTE_PIPELINE)
+
+    // Flush immediately so any WGSL error is tied cleanly to this shader name
+    let prev_err = g.total_validation_errors
+    g.flush_stream()
+    if g.total_validation_errors > prev_err {
+        let why = fluid_ctx_last_error(g.ctx)
+        g.fault = "the shader ${name} does not compile: ${why}"
+    }
+    FluidKernel { module_id: mod_id, layout_id: bgl_id, pipe_layout_id: pl_id, pipeline_id: pipe_id, skip_neighbors }
+}
+
+/// Records a compute dispatch, splitting submissions automatically when `work_groups > FLUID_PIECE_GROUPS`.
+fn FluidGpu.dispatch(mut g: FluidGpu, kernel: FluidKernel, buffers: [FluidBuf], gx: u32, gy: u32, gz: u32)
+needs { pe.ffi.wgpu.WgpuRaw } {
+    if gx == 0u32 || gy == 0u32 || gz == 0u32 { return }
+    let more = gx.to_u64() * gy.to_u64() * gz.to_u64()
+    if g.work_groups > 0u64 && g.work_groups + more > FLUID_PIECE_GROUPS {
+        g.submit_work()
+    }
+    g.work_groups += more
+
+    let bg_id = g.alloc_id(pe_gpu_abi.RES_BIND_GROUP)
+    let at_bg = g.begin_op()
+    g.stream.push_word(bg_id)
+    g.stream.push_word(kernel.layout_id)
+    g.stream.push_word(pe_gpu_abi.BG_LAYOUT_EXPLICIT)
+    g.stream.push_word(0u32)
+    g.stream.push_word(buffers.len().to_u32())
+    for i in 0u64..buffers.len() {
+        g.stream.push_word(fluid_slot(kernel.skip_neighbors, i))
+        g.stream.push_word(pe_gpu_abi.RES_BUFFER)
+        g.stream.push_word(buffers[i].id)
+        g.stream.push_word(0u32)
+        g.stream.push_word(0u32)
+    }
+    g.end_op(at_bg, pe_gpu_abi.OP_CREATE_BIND_GROUP)
+    g.ephemeral_bgs.push(bg_id)
+
+    let at_cp = g.begin_op()
+    g.push_text("")
+    g.end_op(at_cp, pe_gpu_abi.OP_BEGIN_COMPUTE_PASS)
+
+    let at_sp = g.begin_op()
+    g.stream.push_word(pe_gpu_abi.PASS_COMPUTE)
+    g.stream.push_word(kernel.pipeline_id)
+    g.end_op(at_sp, pe_gpu_abi.OP_SET_PIPELINE)
+
+    let at_sb = g.begin_op()
+    g.stream.push_word(pe_gpu_abi.PASS_COMPUTE)
+    g.stream.push_word(0u32)
+    g.stream.push_word(bg_id)
+    g.stream.push_word(0u32) // 0 dynamic offsets
+    g.end_op(at_sb, pe_gpu_abi.OP_SET_BIND_GROUP)
+
+    let at_dw = g.begin_op()
+    g.stream.push_word(gx)
+    g.stream.push_word(gy)
+    g.stream.push_word(gz)
+    g.end_op(at_dw, pe_gpu_abi.OP_DISPATCH_WORKGROUPS)
+
+    let at_ep = g.begin_op()
+    g.stream.push_word(pe_gpu_abi.PASS_COMPUTE)
+    g.end_op(at_ep, pe_gpu_abi.OP_END_PASS)
+}
+
+fn FluidGpu.dispatch_bricks(mut g: FluidGpu, kernel: FluidKernel, buffers: [FluidBuf], count: u32)
+needs { pe.ffi.wgpu.WgpuRaw } {
+    if count == 0u32 { return }
+    let gx = if count < FLUID_ROW { count } else { FLUID_ROW }
+    let gy = fluid_div_ceil_u32(count, FLUID_ROW)
+    g.dispatch(kernel, buffers, gx, gy, 2u32)
+}
+
+fn FluidGpu.copy_buffer(mut g: FluidGpu, src: FluidBuf, dst: FluidBuf, size: u64) {
+    if size == 0u64 { return }
+    let at = g.begin_op()
+    g.stream.push_word(src.id)
+    g.stream.push_word(0u32)
+    g.stream.push_word(dst.id)
+    g.stream.push_word(0u32)
+    g.stream.push_word(size.to_u32())
+    g.end_op(at, pe_gpu_abi.OP_COPY_BUFFER_TO_BUFFER)
+}
+
+fn FluidGpu.submit_work(mut g: FluidGpu) needs { pe.ffi.wgpu.WgpuRaw } {
+    let at = g.begin_op()
+    g.end_op(at, FLUID_OP_SUBMIT_HEADLESS)
+    g.work_groups = 0u64
+    g.destroy_ephemeral_bgs()
+    g.flush_stream()
+}
+
+/// Waits until all submitted GPU work finishes and checks for device errors and OS preemption (`device.rs::finish`).
+pub fn FluidGpu.finish(mut g: FluidGpu) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if g.work_groups > 0u64 || !g.stream.cmds.is_empty() {
+        g.submit_work()
+    }
+    let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(g.ctx, 0u64, 60_000u32)
+    g.check()?
+    let lost = pe.ffi.wgpu.WgpuRaw.broken_off_context_count(g.ctx)
+    if g.lost_seen != lost {
+        g.lost_seen = lost
+        g.cut = true
+    }
+    if g.cut { .Err(pe_fluid_studio.BROKEN_OFF_WHY) } else { .Ok(()) }
+}
+
+/// Copies `from` GPU buffers into staging `MAP_READ` buffers, submits, polls, reads back bytes,
+/// destroys staging buffers, and checks broken-off work loss (`device.rs::fetch`).
+pub fn FluidGpu.fetch(mut g: FluidGpu, from: [(FluidBuf, u64)]) -> Result<Vec<Vec<u8>>, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let staging = Vec.with_capacity<FluidBuf>(from.len())
+    let reqs = Vec.with_capacity<u32>(from.len())
+    for i in 0u64..from.len() {
+        let (buf, sz) = from[i]
+        if sz == 0u64 {
+            staging.push(FluidBuf { id: 0u32, size: 0u64 })
+            reqs.push(0u32)
+            continue
+        }
+        let st = g.create_buffer_raw("back", sz, FLUID_BUF_MAP_READ | FLUID_BUF_COPY_DST)
+        g.copy_buffer(buf, st, sz)
+        let req = g.next_req_id
+        g.next_req_id += 1u32
+        let at_m = g.begin_op()
+        g.stream.push_word(req)
+        g.stream.push_word(st.id)
+        g.stream.push_word(0u32)
+        g.stream.push_word(sz.to_u32())
+        g.end_op(at_m, pe_gpu_abi.OP_MAP_ASYNC)
+        staging.push(st)
+        reqs.push(req)
+    }
+    let at_s = g.begin_op()
+    g.end_op(at_s, FLUID_OP_SUBMIT_HEADLESS)
+    g.work_groups = 0u64
+    g.destroy_ephemeral_bgs()
+    g.flush_stream()
+    g.check()?
+
+    let out = Vec.with_capacity<Vec<u8>>(from.len())
+    let failure: Option<str> = .None
+    for i in 0u64..from.len() {
+        let sz = from[i].1
+        if sz == 0u64 {
+            out.push(Vec.new<u8>())
+            continue
+        }
+        let dst = Vec.filled<u8>(sz, 0u8)
+        let got = pe.ffi.wgpu.WgpuRaw.take_readback(g.ctx, reqs[i], mut dst.items.slice_mut(0u64, sz))
+        g.destroy_buffer(staging[i])
+        if (got < 0i64 || got.to_u64() != sz) && failure is .None {
+            // Drain the rest and check the device loss counter before deciding
+            // whether this is a broken command buffer or an ordinary map error.
+            failure = .Some("GPU buffer readback failed (wanted ${sz} bytes, got ${got})")
+        }
+        out.push(move dst)
+    }
+    g.flush_stream()
+
+    let lost = pe.ffi.wgpu.WgpuRaw.broken_off_context_count(g.ctx)
+    if g.lost_seen != lost {
+        g.lost_seen = lost
+        g.cut = true
+    }
+    if g.cut { return .Err(pe_fluid_studio.BROKEN_OFF_WHY) }
+    if failure is .Some(why) { return .Err(move why) }
+    .Ok(move out)
+}

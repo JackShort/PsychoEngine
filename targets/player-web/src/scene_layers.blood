@@ -1,0 +1,389 @@
+/// Encodes the interface and shows a picture on the surface.
+namespace pe_player_web
+
+/// The size of the interface. A scene may be drawn smaller than the window and stretched, but letters and
+/// edges get every pixel of the window. Split views have their places in the same pixels.
+fn WebScenePainter.interface_size(sp: WebScenePainter) -> [u32; 2] {
+    if sp.has_surface { [sp.surface_width, sp.surface_height] } else { sp.shown }
+}
+
+/// Both paths draw exactly the same per-eye batches. Only explicit layer
+/// capture requests a transparent result when no visible quads survive.
+priv fn WebScenePainter.encode_layer(
+    mut sp: WebScenePainter, mut ui: WebUiSession, mut enc: pe_gpu_abi.CommandEncoder, capture: bool,
+) -> Result<u32, str> {
+    let size = sp.interface_size()
+    let cam_views = sp.running.view_of()[0u64].painter.overlay_camera_views(size)
+    if !cam_views.is_empty() { ui.project(cam_views[0u64].vp)? }
+    let n = 0u32
+    let _ = enc
+    let _ = capture
+    // #if pe-ui
+    let views = pe_ui.interface_views(sp.running.view_of()[0u64].painter, size)
+    let headset = ui.rig is .Some(_)
+    let .Some(surf) = ui.surface else { return .Err("interface surface unavailable") }
+    let .Some(atlas) = ui.atlas.take() else { return .Err("interface atlas unavailable") }
+    defer { ui.atlas = .Some(move atlas) }
+    let video_rects = Vec.new<(str, [f32; 4])>()
+    // #if pe-video
+    if sp.video_registry is .Some(reg) {
+        video_rects = web_resolve_ui_video_rects(reg, surf, size)
+    }
+    // #endif pe-video
+    if !capture && !headset && !surf.tree.has_spatial() && atlas.quads.is_empty() && video_rects.is_empty() { return .Ok(0u32) }
+    sp.ensure_ui_layer(size[0u64], size[1u64])?
+    let .Some(view) = sp.ui_layer_view else { return .Err("interface layer view unavailable") }
+    n = pe_ui.encode_interface_views(
+        mut sp.keeper, mut enc, mut sp.ui_pipes, surf, mut atlas, view.id, size, views.view_of(), headset, capture,
+    )?
+    // #if pe-video
+    if !video_rects.is_empty() {
+        if std.mem.replace(mut sp.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) is .Some(reg_in) {
+            let reg = move reg_in
+            let vc_res = try pe_video.encode_ui_video_panels(
+                mut reg, mut sp.keeper, mut enc, view.id, size[0u64], size[1u64], video_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
+            )
+            sp.video_registry = .Some(move reg)
+            if vc_res is .Ok(vc) { n += vc }
+        }
+    }
+    // #endif pe-video
+    // #endif pe-ui
+    .Ok(n)
+}
+
+priv fn WebScenePainter.encode_ui_composite(mut sp: WebScenePainter, mut ui: WebUiSession, to_swapchain: bool) -> Result<(), str> {
+    sp.ui_composited = false
+    if !ui.loaded || sp.ui_apart { return .Ok(()) }
+    let prior_group = sp.keeper.dev.set_allocation_group(0u32)
+    defer { let _ = sp.keeper.dev.set_allocation_group(prior_group) }
+    let enc = sp.scratch_enc.take() ?? pe_gpu_abi.CommandEncoder.new()
+    defer { enc.reset(); sp.scratch_enc = .Some(move enc) }
+    if sp.encode_layer(mut ui, mut enc, false)? == 0u32 { return .Ok(()) }
+    let .Some(pb) = sp.present else { return .Err("interface composite pipeline unavailable") }
+    let group = if to_swapchain { sp.ui_layer_swap_bg } else { sp.ui_layer_pic_bg }
+    let .Some(bg) = group else { return .Err("interface composite bindings unavailable") }
+    let view = if to_swapchain { 0u32 } else { sp.running.view_of()[0u64].painter.picture_view().id }
+    let label = if to_swapchain { "web_ui_over_swap" } else { "web_ui_over_pic" }
+    enc.begin_wide_pass(label, [pe_gpu_abi.PassColor { view, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
+    enc.set_render_pipeline(if to_swapchain { pb.ui_over_swap_pipe } else { pb.ui_over_pic_pipe })
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, [])
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+    let _ = sp.keeper.submit(enc) catch { e => return .Err("could not submit the interface composite: ${e}") }
+    sp.ui_composited = true
+    .Ok(())
+}
+
+/// Blits `Painter.picture_view()` (`FMT_RGBA8UNORM`) onto swapchain `view = 0`.
+priv fn WebScenePainter.encode_present_blit(mut sp: WebScenePainter) -> Result<(), str> {
+    if !sp.has_surface { return .Ok(()) }
+    let pic_view = sp.running.view_of()[0u64].painter.picture_view()
+    if sp.present is .None {
+        let made = WebPresentBlit.new(mut sp.keeper, pic_view) catch {
+            e => return .Err("failed to create present blit: ${e}")
+        }
+        sp.present = .Some(move made)
+    }
+    let .Some(pb) = sp.present.take() else { return .Ok(()) }
+    defer { sp.present = .Some(move pb) }
+    pb.rebind_picture(mut sp.keeper, pic_view) catch {
+        e => return .Err("failed to rebind present blit: ${e}")
+    }
+    let enc = sp.scratch_enc.take() ?? pe_gpu_abi.CommandEncoder.new()
+    defer { enc.reset(); sp.scratch_enc = .Some(move enc) }
+    enc.begin_wide_pass("web_present_swapchain", [pe_gpu_abi.PassColor { view: 0u32, load: pe_gpu_abi.LOAD_CLEAR }], .None, pe_gpu_abi.PassExtra {})
+    enc.set_render_pipeline(pb.present_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, pb.present_bg, [])
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+    let _ = sp.keeper.submit(enc) catch {
+        e => return .Err("failed to submit present blit: ${e}")
+    }
+    .Ok(())
+}
+
+/// Executes ONE REAL WebGPU frame via `pe_stage.RunningScene` + `pe_render.Painter`,
+/// handling camera interpolation/overrides, `liveView` 20-mode GPU inspection, swapchain present,
+/// and portable `interface` UI compositing!
+pub fn WebScenePainter.draw_frame(
+    mut sp: WebScenePainter,
+    game: WebGameSession,
+    mut ui: WebUiSession,
+    alpha_in: f32,
+    opts_json: str,
+) -> Result<pe_gpu_abi.FrameHeader, str> {
+    match sp.prepare_picture(game, mut ui, alpha_in, opts_json)? {
+        .Finished(header) => .Ok(move header)
+        .Ready(view) => sp.finish_picture(game.run.state.play, mut ui, move view)
+    }
+}
+
+/// All plugin services, camera cuts and scene decisions have already been
+/// sampled. Encoding below consumes only this view and its displayed world.
+fn WebScenePainter.finish_picture(
+    mut sp: WebScenePainter, play: world.Arcade, mut ui: WebUiSession, move view: WebPictureView,
+) -> Result<pe_gpu_abi.FrameHeader, str> {
+    if view.standard {
+        let rsl = sp.running.view_of_mut()
+        rsl[0u64].ticks = view.tick
+        sp.effects.camera(mut rsl[0u64], mut sp.keeper, play, view.alpha, false, view.seconds)?
+        if !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].living.is_empty() {
+            rsl[0u64].painter.diag_apply_animation_morphs(play.poses, view.cut)
+        }
+    } else {
+        let is_cut = view.cut || sp.scene_frames == 0u32
+        let rsl = sp.running.view_of_mut()
+        running_draw_custom_cam(
+            mut sp.effects, mut rsl[0u64], mut sp.keeper, play, view.weather,
+            view.eye,
+            view.target,
+            view.fov,
+            view.roll,
+            view.seconds,
+            view.alpha, is_cut, view.clear_gi, view.jitter, false, view.views.cameras.view_of(), view.display,
+        )?
+    }
+
+    sp.present_picture(mut ui, move view, .Some(play.physics))
+}
+
+/// Live inspectors may require the actual committed physics tree. The
+/// threaded path resolves diagnostics while still attached to the game.
+fn WebScenePainter.present_picture(
+    mut sp: WebScenePainter, mut ui: WebUiSession, move view: WebPictureView,
+    physics: Option<view world.Physics>,
+) -> Result<pe_gpu_abi.FrameHeader, str> {
+    sp.running_fresh = false
+    sp.settled_any = false
+    sp.scene_frames += 1u32
+    sp.frames_drawn += 1u32
+    if view.offline { return .Ok(sp.keeper.dev.finish_frame()) }
+
+    // 4. Present to swapchain `view = 0` OR run REAL 20-mode GPU `liveView` inspector!
+    // When `sp.has_surface` is true, `Painter.use_swapchain_present` already rendered `Finish`'s
+    // `"present"` pass directly onto swapchain `view = 0` (preserving HDR > 1.0 on `Rgba16Float`).
+    if view.live.active {
+        let .Some(bodies) = physics else { return .Err("inspection needs a committed physics view") }
+        let is_presented = view.live.mode.is_empty() || view.live.mode == "presented"
+        if is_presented && !sp.has_surface {
+            sp.encode_present_blit()?
+        }
+        let rsv = sp.running.view_of()
+        encode_web_live_view(
+            mut sp.live, mut sp.keeper, rsv[0u64].painter,
+            rsv[0u64].picture.scenery.mesh.indices.view_of(),
+            bodies,
+            view.live,
+            sp.is_srgb_surface,
+            sp.has_surface,
+        )?
+    } else if !sp.has_surface {
+        sp.encode_present_blit()?
+    }
+
+    // #if pe-video
+    // 4b. Sync in-world video material overrides & fullscreen cutscene videos when registered
+    if sp.video_registry is .Some(_) {
+        let _ = sp.sync_video_surfaces()?
+    }
+    // #endif pe-video
+
+    // 5. Composite portable `interface` UI overlay when loaded and not split apart
+    sp.encode_ui_composite(mut ui, sp.has_surface)?
+
+    .Ok(sp.keeper.dev.finish_frame())
+}
+
+fn apply_live_lens(
+    mut effects: WebEffects, mut rs: pe_stage.RunningScene, arcade: world.Arcade, weather: world.Weather,
+    eye: pe_math.Vec3, target: pe_math.Vec3, fov: f32, roll_rad: f32, seconds: f32,
+) -> Result<(), str> {
+    let sky_eye = eye.sub(pe_render.scene_origin(arcade).truncate())
+    let sky_resolved = false
+    // #if pe-atmosphere
+    if effects.sky_provider is .Some(_) {
+        effects.resolve_sky_for_stage(mut rs, weather, arcade.water_y, sky_eye, seconds, false)
+        sky_resolved = true
+    }
+    // #endif pe-atmosphere
+    let _ = effects
+    if !sky_resolved {
+        rs.resolve_weather(weather, arcade.water_y, sky_eye, seconds)
+    }
+    rs.picture.lens.eye = eye
+    rs.picture.lens.target = target
+    rs.picture.lens.fov = fov
+    rs.picture.lens.roll = roll_rad
+    rs.picture.lens.seconds = seconds
+    if rs.picture.lens.film is .Some(shot) { shot.apply(mut rs.picture.lens)? }
+    .Ok(())
+}
+
+priv fn running_draw_custom_cam(
+    mut effects: WebEffects,
+    mut rs: pe_stage.RunningScene,
+    mut keeper: pe_render.Keeper,
+    arcade: world.Arcade,
+    weather: world.Weather,
+    eye: pe_math.Vec3,
+    target: pe_math.Vec3,
+    fov: f32,
+    roll_rad: f32,
+    seconds: f32,
+    alpha: f32,
+    is_cut: bool,
+    clear_gi: bool,
+    want_jitter: bool,
+    unseen: bool,
+    views: [pe_render.SeatLens],
+    display: [u32; 2],
+) -> Result<(), str> {
+    apply_live_lens(mut effects, mut rs, arcade, weather, eye, target, fov, roll_rad, seconds)?
+    // #if pe-deformer
+    let _ = prepare_deformers(mut effects.deformer, mut effects.surface.ml_deformer, mut keeper, mut rs, is_cut)?
+    let def_host = std.mem.replace(mut effects.deformer, pe_deformer.DeformerHost.new())
+    let dispatched = def_host.dispatch_count
+    defer {
+        if !def_host.is_dormant() { rs.note_dq_deform_updates(def_host.dispatch_count - dispatched) }
+        effects.deformer = move def_host
+    }
+    // #endif pe-deformer
+    let surf = std.mem.replace(mut effects.surface, WebStageSurface {})
+    defer { effects.surface = move surf }
+    let _ = rs.resolve_with_stages_presented(
+        mut keeper, arcade, alpha, is_cut,
+        pe_render.Onset { cut: is_cut, relight: clear_gi, jitter: want_jitter, read: false, unseen },
+        views, display, mut surf,
+        { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            effects.encode(point, ctx, mut e, mut d)
+        },
+        { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper =>
+            let ok = true
+            // #if pe-deformer
+            if !def_host.is_dormant() { ok = def_host.enqueue_vertex_jobs(mut liv, mut kp) }
+            // #endif pe-deformer
+            let _ = liv
+            let _ = kp
+            ok
+        },
+    )?
+    // #if pe-cloth
+    web_sync_cloth_report(surf.cloth, mut rs)
+    // #endif pe-cloth
+    // #if pe-animation
+    effects.facial.note_presented()
+    // #endif pe-animation
+    effects.check()?
+    if !rs.painter.scene.is_empty() && !rs.painter.scene[0u64].living.is_empty() {
+        rs.painter.diag_apply_animation_morphs(arcade.poses, is_cut)
+    }
+    .Ok(())
+}
+
+/// Resizes `WebScenePainter` screen-sized targets in place for `(drawn, shown)` without
+/// rebuilding `Painter` or disturbing DDGI probes, `TracedScene`, or exposure state.
+pub fn WebScenePainter.resize(
+    mut sp: WebScenePainter,
+    width: u32,
+    height: u32,
+    resolve_width: u32,
+    resolve_height: u32,
+    scale_in: f32,
+) -> Result<pe_gpu_abi.FrameHeader, str> {
+    sp.begin_stream()
+    let limit = sp.keeper.limits.max_texture_side
+    let (surface, shown) = pe_render.display_targets([width, height], [resolve_width, resolve_height], limit)
+    let scale = if std.f32.is_finite(scale_in) { scale_in } else { sp.scale }
+    sp.fit_display(surface, shown, scale)?
+    .Ok(sp.keeper.dev.finish_frame())
+}
+
+fn WebScenePainter.fit_display(
+    mut sp: WebScenePainter,
+    surface: [u32; 2],
+    shown: [u32; 2],
+    scale: f32,
+) -> Result<(), str> {
+    let drawn = pe_render.display_drawn(sp.tier, shown, scale, sp.keeper.limits.max_texture_side)
+    sp.scale = scale
+    sp.surface_width = surface[0]
+    sp.surface_height = surface[1]
+    sp.keeper.dev.width = shown[0]
+    sp.keeper.dev.height = shown[1]
+    if drawn == sp.drawn && shown == sp.shown { return .Ok(()) }
+    sp.live.release_gpu(mut sp.keeper)
+    {
+        let rsl = sp.running.view_of_mut()
+        rsl[0].painter.resize(mut sp.keeper, drawn, shown)?
+        rsl[0].options.drawn = drawn
+        rsl[0].options.shown = shown
+        rsl[0].picture.lens.width = drawn[0]
+        rsl[0].picture.lens.height = drawn[1]
+    }
+    sp.drawn = drawn
+    sp.shown = shown
+    if sp.present.take() is .Some(pb) {
+        let _ = try pb.rebind_picture(mut sp.keeper, sp.running.view_of()[0u64].painter.picture_view())
+        sp.present = .Some(move pb)
+    }
+    .Ok(())
+}
+
+fn read_ui_target(
+    mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder,
+    texture: Option<pe_gpu_abi.Image>, copy: Option<pe_render.ReadbackPlan>,
+    mut pending: Option<pe_gpu_abi.Buffer>,
+) -> Result<(),str> {
+    let .Some(layer) = texture else { return .Err("interface layer texture unavailable") }
+    let .Some(plan) = copy else { return .Err("interface copy layout unavailable") }
+    if plan.stripe_count != 1u32 { return .Err("interface capture exceeds the per-buffer limit") }
+    // Gameplay composites the resident texture directly. Allocate the
+    // padded CPU readback buffer only for an explicit capture.
+    if pending is .None {
+        let buffer = k.buffer(.Rest, "web_ui_layer_readback", plan.stripe_bytes, gpu.BUF_MAP_READ) catch {
+            pe_render.KeepError.Full { wanted, left, .. } => return .Err("UI capture needs ${wanted} bytes of graphics memory, ${left} remain")
+            pe_render.KeepError.Format { .. } => return .Err("invalid UI capture format")
+            e => return .Err("could not allocate the interface readback: ${e}")
+        }
+        pending = .Some(buffer)
+    }
+    let .Some(rb) = pending else { return .Err("interface readback unavailable") }
+    enc.copy_image(
+        .Image { image: layer.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+        .Texels { buffer: rb.id, offset: 0u32, row_bytes: plan.aligned_bpr, rows: layer.height },
+        [layer.width, layer.height, 1u32],
+    )
+    enc.read_later(UI_LAYER_READBACK_ID, rb, 0u32, plan.stripe_bytes.to_u32())
+    .Ok(())
+}
+
+/// Renders the portable `interface` overlay onto the dedicated offscreen transparent BGRA8 texture
+/// on `sp.keeper.dev` for `interface_layer` / `interface_pixels`.
+pub fn WebScenePainter.execute_ui_layer(
+    mut sp: WebScenePainter,
+    mut ui: WebUiSession,
+    show: bool,
+    readback: bool,
+) -> Result<pe_gpu_abi.FrameHeader, str> {
+    if !ui.loaded { return .Err("no UI loaded") }
+    sp.begin_stream()
+    if !show {
+        let views = sp.running.view_of()[0u64].painter.overlay_camera_views(sp.interface_size())
+        if !views.is_empty() { ui.project(views[0u64].vp)? }
+        return .Ok(sp.keeper.dev.finish_frame())
+    }
+    let enc = sp.scratch_enc.take() ?? pe_gpu_abi.CommandEncoder.new()
+    let prior_group = sp.keeper.dev.set_allocation_group(0u32)
+    defer { let _ = sp.keeper.dev.set_allocation_group(prior_group) }
+    defer { enc.reset(); sp.scratch_enc = .Some(move enc) }
+    let _ = sp.encode_layer(mut ui, mut enc, true)?
+    if readback {
+        read_ui_target(mut sp.keeper,mut enc,sp.ui_layer_tex,sp.ui_layer_plan,mut sp.ui_layer_readback)?
+    }
+    let _ = sp.keeper.submit(enc) catch {
+        e => return .Err("failed to submit interface layer frame: ${e}")
+    }
+    sp.ui_layer_drawn = true
+    .Ok(sp.keeper.dev.finish_frame())
+}

@@ -1,0 +1,613 @@
+/// Edits of what NPCs decide by, and the check of it.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// NPC Policy Patch Operations (`npc.policy.set` / `npc.policy.remove`, 1:1 `plugins/npc/src/author.rs`)
+// ---------------------------------------------------------------------------
+
+priv const NPC_POLICY_SET_EXAMPLE: str = r##"{"op":"npc.policy.set","id":"sentry","value":{"entry":"patrol","modes":{"patrol":{},"chase":{"minTicks":30,"cooldown":60},"search":{"timeout":180}},"transitions":[{"from":"patrol","to":"chase","when":[{"sensor":"hasVisible"}],"reason":"spotted"},{"from":"chase","to":"search","when":[{"sensor":"hasVisible","value":false}]},{"from":"search","to":"patrol","onTimeout":true}]}}"##
+priv const NPC_POLICY_REMOVE_EXAMPLE: str = r##"{"op":"npc.policy.remove","id":"sentry"}"##
+
+priv const NPC_MAX_MODES: u64 = 1024u64
+priv const NPC_MAX_TRANSITIONS: u64 = 4096u64
+priv const NPC_MAX_CONDITIONS: u64 = 64u64
+priv const NPC_MAX_SCORE_TERMS: u64 = 64u64
+priv const NPC_MAX_TICKS: u64 = 3600000u64
+priv const NPC_MAX_MODE_DATA_BYTES: u64 = 65536u64
+
+priv fn npc_fault(msg: str) -> EngineFault {
+    EngineFault.new("invalid_request", msg)
+}
+
+priv fn npc_is_known_sensor(s: str) -> bool {
+    s == "hasVisible" || s == "visibleCount" || s == "nearestVisibleDistance" || s == "maxVisibleExposure"
+        || s == "hasProximity" || s == "proximityCount" || s == "nearestProximityDistance"
+        || s == "hasHeard" || s == "heardCount" || s == "maxHeardIntensity" || s == "nearestHeardDistance"
+        || s == "hasClaim" || s == "claimCount" || s == "ticksInMode"
+}
+
+priv fn npc_sensor_is_bool(s: str) -> bool {
+    s == "hasVisible" || s == "hasProximity" || s == "hasHeard" || s == "hasClaim"
+}
+
+priv fn npc_sensor_is_heard(s: str) -> bool {
+    s == "hasHeard" || s == "heardCount" || s == "maxHeardIntensity" || s == "nearestHeardDistance"
+}
+
+priv fn npc_sensor_is_sight_or_prox(s: str) -> bool {
+    s == "hasVisible" || s == "visibleCount" || s == "nearestVisibleDistance" || s == "maxVisibleExposure"
+        || s == "hasProximity" || s == "proximityCount" || s == "nearestProximityDistance"
+}
+
+priv fn npc_sensor_is_claim(s: str) -> bool {
+    s == "hasClaim" || s == "claimCount"
+}
+
+priv fn npc_is_compare_op(s: str) -> bool {
+    s == ">" || s == ">=" || s == "<" || s == "<=" || s == "==" || s == "!="
+}
+
+priv fn npc_is_fact_field(s: str) -> bool {
+    s == "value" || s == "exists" || s == "confidence" || s == "age"
+}
+
+priv fn npc_is_curve(s: str) -> bool {
+    s == "linear" || s == "inverse" || s == "smooth" || s == "quadratic" || s == "step"
+}
+
+priv fn npc_valid_label(s: str) -> bool {
+    let b: [u8] = s
+    !s.trim().is_empty() && b.len() <= 128u64
+}
+
+priv fn npc_as_exact_i64(v: std.json.Value, field: str) -> Result<i64, EngineFault> {
+    if v.as_i64() is .Some(n) { return .Ok(n) }
+    if v.as_u64() is .Some(u) && u <= 9223372036854775807u64 { return .Ok(u.to_i64()) }
+    .Err(npc_fault("${field} expects an integer"))
+}
+
+priv fn npc_as_finite_f64(v: std.json.Value, field: str) -> Result<f64, EngineFault> {
+    let .Some(n) = v.as_f64() else { return .Err(npc_fault("${field} expects a number")) }
+    if !std.f64.is_finite(n) { return .Err(npc_fault("${field} expects a finite number")) }
+    .Ok(n)
+}
+
+priv fn npc_check_optional_filters(
+    sensor: Option<str>,
+    fact: Option<str>,
+    category: Option<str>,
+    target: Option<str>,
+    tag: Option<str>,
+) -> Result<(), EngineFault> {
+    let has_s = sensor is .Some(_)
+    let has_f = fact is .Some(_)
+    if has_s == has_f { return .Err(npc_fault("supply exactly one of sensor or fact")) }
+    if fact is .Some(k) { let _ = check_id(k)? }
+    if category is .Some(k) {
+        let _ = check_id(k)?
+        let ok = match sensor { .Some(s) => npc_sensor_is_heard(s), .None => false }
+        if !ok { return .Err(npc_fault("category applies only to heard sensors")) }
+    }
+    if target is .Some(k) {
+        let _ = check_id(k)?
+        let ok = match sensor { .Some(s) => npc_sensor_is_sight_or_prox(s), .None => false }
+        if !ok { return .Err(npc_fault("target applies only to visible or proximity sensors")) }
+    }
+    if tag is .Some(k) {
+        let _ = check_id(k)?
+        let ok = match sensor { .Some(s) => npc_sensor_is_claim(s), .None => false }
+        if !ok { return .Err(npc_fault("tag applies only to claim sensors")) }
+    }
+    .Ok(())
+}
+
+priv fn npc_validate_score_term(v: std.json.Value, mut facts: pe_codec.SortedMap<bool>) -> Result<(), EngineFault> {
+    let .Object { keys, values } = v else { return .Err(npc_fault("score term expects object")) }
+    let sensor: Option<str> = .None
+    let fact: Option<str> = .None
+    let field: Option<str> = .None
+    let category: Option<str> = .None
+    let target: Option<str> = .None
+    let tag: Option<str> = .None
+    let rmin = 0.0f64
+    let rmax = 1.0f64
+    let weight = 1.0f64
+    let missing = 0.0f64
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "name" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("score term name expects string")) }
+                if !npc_valid_label(s) { return .Err(npc_fault("score term name must be 1–128 non-blank bytes")) }
+            }
+        } else if k == "sensor" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("sensor expects string")) }
+                if !npc_is_known_sensor(s) { return .Err(npc_fault("unknown sensor '${s}'")) }
+                sensor = .Some(s)
+            }
+        } else if k == "fact" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("fact expects string")) }
+                fact = .Some(s)
+            }
+        } else if k == "field" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("field expects string")) }
+                if !npc_is_fact_field(s) { return .Err(npc_fault("unknown fact field '${s}'")) }
+                field = .Some(s)
+            }
+        } else if k == "category" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("category expects string")) }
+                category = .Some(s)
+            }
+        } else if k == "target" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("target expects string")) }
+                target = .Some(s)
+            }
+        } else if k == "tag" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("tag expects string")) }
+                tag = .Some(s)
+            }
+        } else if k == "range" {
+            let .List { items } = val else { return .Err(npc_fault("score.range expects [min,max]")) }
+            if items.len() != 2u64 { return .Err(npc_fault("score.range expects 2 elements")) }
+            rmin = npc_as_finite_f64(items[0u64], "range[0]")?
+            rmax = npc_as_finite_f64(items[1u64], "range[1]")?
+        } else if k == "curve" {
+            let .Some(s) = val.as_str() else { return .Err(npc_fault("curve expects string")) }
+            if !npc_is_curve(s) { return .Err(npc_fault("unknown response curve '${s}'")) }
+        } else if k == "weight" {
+            weight = npc_as_finite_f64(val, "weight")?
+        } else if k == "missing" {
+            missing = npc_as_finite_f64(val, "missing")?
+        } else {
+            return .Err(npc_fault("unknown score term field '${k}'"))
+        }
+    }
+    npc_check_optional_filters(sensor, fact, category, target, tag)?
+    if (sensor is .Some(_)) && (field is .Some(_)) {
+        return .Err(npc_fault("field applies only to fact score terms"))
+    }
+    if std.f64.abs(rmin) > 1.0e6 || std.f64.abs(rmax) > 1.0e6 || rmax <= rmin {
+        return .Err(npc_fault("score range requires [min, max] within ±1e6 with min < max"))
+    }
+    if std.f64.abs(weight) > 1000.0 || std.f64.abs(missing) > 1000.0 {
+        return .Err(npc_fault("score weight and missing fallback must be finite within ±1000"))
+    }
+    if fact is .Some(fk) { let _ = facts.insert(fk, true) }
+    .Ok(())
+}
+
+priv fn npc_validate_condition(v: std.json.Value, mut facts: pe_codec.SortedMap<bool>) -> Result<(), EngineFault> {
+    let .Object { keys, values } = v else { return .Err(npc_fault("policy condition expects object")) }
+    let sensor: Option<str> = .None
+    let fact: Option<str> = .None
+    let field: Option<str> = .None
+    let category: Option<str> = .None
+    let target: Option<str> = .None
+    let tag: Option<str> = .None
+    let cmp_op: Option<str> = .None
+    let has_value = false
+    let value_copy = std.json.Value.Null
+    let has_exists = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "name" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("condition name expects string")) }
+                if !npc_valid_label(s) { return .Err(npc_fault("condition name must be 1–128 non-blank bytes")) }
+            }
+        } else if k == "sensor" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("sensor expects string")) }
+                if !npc_is_known_sensor(s) { return .Err(npc_fault("unknown sensor '${s}'")) }
+                sensor = .Some(s)
+            }
+        } else if k == "fact" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("fact expects string")) }
+                fact = .Some(s)
+            }
+        } else if k == "field" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("field expects string")) }
+                if !npc_is_fact_field(s) { return .Err(npc_fault("unknown fact field '${s}'")) }
+                field = .Some(s)
+            }
+        } else if k == "category" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("category expects string")) }
+                category = .Some(s)
+            }
+        } else if k == "target" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("target expects string")) }
+                target = .Some(s)
+            }
+        } else if k == "tag" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("tag expects string")) }
+                tag = .Some(s)
+            }
+        } else if k == "op" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("op expects string")) }
+                if !npc_is_compare_op(s) { return .Err(npc_fault("unknown comparison operator '${s}'")) }
+                cmp_op = .Some(s)
+            }
+        } else if k == "value" {
+            if !val.is_null() {
+                has_value = true
+                value_copy = val.clone()
+            }
+        } else if k == "exists" {
+            if !val.is_null() {
+                if !(val is .Bool { .. }) { return .Err(npc_fault("exists expects boolean")) }
+                has_exists = true
+            }
+        } else {
+            return .Err(npc_fault("unknown policy condition field '${k}'"))
+        }
+    }
+    npc_check_optional_filters(sensor, fact, category, target, tag)?
+    if (sensor is .Some(_)) && ((field is .Some(_)) || has_exists) {
+        return .Err(npc_fault("field and exists apply only to fact conditions"))
+    }
+    if sensor is .Some(s) {
+        if npc_sensor_is_bool(s) {
+            if cmp_op is .Some(co) && co != "==" && co != "!=" {
+                return .Err(npc_fault("boolean sensor only accepts == or !="))
+            }
+            if has_value && !(value_copy is .Bool { .. }) {
+                return .Err(npc_fault("boolean sensor expects a boolean value"))
+            }
+        } else {
+            if cmp_op is .None { return .Err(npc_fault("numeric sensor requires an op (>, >=, <, <=, ==, !=)")) }
+            if !has_value { return .Err(npc_fault("numeric sensor requires a finite numeric value")) }
+            let n = npc_as_finite_f64(value_copy, "value")?
+            if std.f64.abs(n) > 1.0e9 { return .Err(npc_fault("numeric sensor value outside ±1e9")) }
+        }
+    } else {
+        if has_exists {
+            if (cmp_op is .Some(_)) || has_value || (field is .Some(_)) {
+                return .Err(npc_fault("exists shorthand cannot be combined with op, value or field"))
+            }
+        } else {
+            let ff = field ?? "value"
+            if ff == "exists" {
+                if cmp_op is .Some(co) && co != "==" && co != "!=" {
+                    return .Err(npc_fault("fact exists only accepts == or !="))
+                }
+                if has_value && !(value_copy is .Bool { .. }) {
+                    return .Err(npc_fault("fact exists expects a boolean value"))
+                }
+            } else if ff == "confidence" || ff == "age" {
+                if cmp_op is .None { return .Err(npc_fault("fact confidence/age requires an op")) }
+                if !has_value { return .Err(npc_fault("fact confidence/age requires a finite numeric value")) }
+                let n = npc_as_finite_f64(value_copy, "value")?
+                if std.f64.abs(n) > 1.0e9 { return .Err(npc_fault("fact numeric comparison outside ±1e9")) }
+            } else if has_value {
+                match value_copy {
+                    .Number { .. } => {
+                        let n = npc_as_finite_f64(value_copy, "value")?
+                        if std.f64.abs(n) > 1.0e9 { return .Err(npc_fault("fact value outside ±1e9")) }
+                        if cmp_op is .None { return .Err(npc_fault("numeric fact comparison requires an op")) }
+                    }
+                    .Bool { .. } | .Str { .. } => {
+                        if cmp_op is .Some(co) && co != "==" && co != "!=" {
+                            return .Err(npc_fault("boolean/string fact comparison only accepts == or !="))
+                        }
+                    }
+                    _ => return .Err(npc_fault("fact value must be a boolean, finite number or string"))
+                }
+            } else if cmp_op is .Some(_) {
+                return .Err(npc_fault("op requires a value"))
+            }
+        }
+        if fact is .Some(fk) { let _ = facts.insert(fk, true) }
+    }
+    .Ok(())
+}
+
+/// Validates an NPC policy value and returns its canonical `describe()` JSON summary matching
+/// `origin/main:plugins/npc/src/author.rs::{parse_policy, describe}`.
+priv fn validate_and_describe_npc_policy(
+    name: str,
+    policy: std.json.Value,
+    declared_facts: pe_codec.SortedMap<bool>,
+) -> Result<std.json.Value, EngineFault> {
+    let .Object { keys: pkeys, values: pvals } = policy else {
+        return .Err(npc_fault("an NPC policy is an object with entry, modes and optional transitions"))
+    }
+    let entry_opt: Option<str> = .None
+    let modes_opt: Option<std.json.Value> = .None
+    let trans_opt: Option<std.json.Value> = .None
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        if k == "entry" {
+            let .Some(es) = pvals[i].as_str() else { return .Err(npc_fault("policy.entry expects string")) }
+            entry_opt = .Some(es)
+        } else if k == "modes" {
+            if !pvals[i].is_object() { return .Err(npc_fault("policy.modes expects object")) }
+            modes_opt = .Some(pvals[i].clone())
+        } else if k == "transitions" {
+            if !(pvals[i] is .List { .. }) { return .Err(npc_fault("policy.transitions expects array")) }
+            trans_opt = .Some(pvals[i].clone())
+        } else {
+            return .Err(npc_fault("unknown policy field '${k}'"))
+        }
+    }
+    let .Some(entry) = entry_opt else { return .Err(npc_fault("policy missing entry")) }
+    let .Some(modes_v) = modes_opt else { return .Err(npc_fault("policy missing modes")) }
+    let .Object { keys: mkeys, values: mvals } = modes_v else {
+        return .Err(npc_fault("policy.modes expects object"))
+    }
+    if mkeys.len() == 0u64 || mkeys.len() > NPC_MAX_MODES {
+        return .Err(npc_fault("expected 1 to ${NPC_MAX_MODES} modes"))
+    }
+
+    let mode_set = pe_codec.SortedMap.new<bool>()
+    let mode_has_timeout = pe_codec.SortedMap.new<bool>()
+    let mode_map = pe_codec.SortedMap.new<std.json.Value>()
+    let referenced_facts = pe_codec.SortedMap.new<bool>()
+
+    for i in 0u64..mkeys.len() {
+        let mk = check_id(mkeys[i])?
+        let .Object { keys: fkeys, values: fvals } = mvals[i] else {
+            return .Err(npc_fault("modes.${mk}: policy mode expects object"))
+        }
+        let has_to = false
+        for j in 0u64..fkeys.len() {
+            let fk = fkeys[j]
+            let fv = fvals[j]
+            if fk == "minTicks" || fk == "timeout" || fk == "cooldown" {
+                if !fv.is_null() {
+                    let n = npc_as_exact_i64(fv, "modes.${mk}.${fk}")?
+                    if n < 1i64 || n.to_u64() > NPC_MAX_TICKS {
+                        return .Err(npc_fault("modes.${mk}: ${fk} must be 1–${NPC_MAX_TICKS}"))
+                    }
+                    if fk == "timeout" { has_to = true }
+                }
+            } else if fk == "priority" {
+                let n = npc_as_exact_i64(fv, "modes.${mk}.priority")?
+                if n < -1000000i64 || n > 1000000i64 {
+                    return .Err(npc_fault("modes.${mk}: priority outside ±1,000,000"))
+                }
+            } else if fk == "interrupt" || fk == "interruptible" {
+                if !(fv is .Bool { .. }) { return .Err(npc_fault("modes.${mk}.${fk} expects boolean")) }
+            } else if fk == "baseScore" || fk == "stayBonus" {
+                let n = npc_as_finite_f64(fv, "modes.${mk}.${fk}")?
+                if std.f64.abs(n) > 1000.0 { return .Err(npc_fault("modes.${mk}.${fk} outside ±1000")) }
+            } else if fk == "score" {
+                let .List { items } = fv else { return .Err(npc_fault("modes.${mk}.score expects array")) }
+                if items.len() > NPC_MAX_SCORE_TERMS {
+                    return .Err(npc_fault("modes.${mk}: max ${NPC_MAX_SCORE_TERMS} score terms"))
+                }
+                for si in 0u64..items.len() { npc_validate_score_term(items[si], mut referenced_facts)? }
+            } else if fk == "data" {
+                if !fv.is_null() && std.json.encode<std.json.Value>(fv).len() > NPC_MAX_MODE_DATA_BYTES {
+                    return .Err(npc_fault("modes.${mk}: data exceeds ${NPC_MAX_MODE_DATA_BYTES} bytes"))
+                }
+            } else {
+                return .Err(npc_fault("modes.${mk}: unknown policy mode field '${fk}'"))
+            }
+        }
+        let _ = mode_set.insert(mk.clone(), true)
+        let _ = mode_has_timeout.insert(mk.clone(), has_to)
+        let _ = mode_map.insert(mk, mvals[i].clone())
+    }
+    if !mode_set.contains(entry) {
+        return .Err(npc_fault("entry names an unknown mode ${entry}"))
+    }
+
+    let trans_from = Vec.new<str>()
+    let trans_to = Vec.new<str>()
+    if trans_opt is .Some(.List { items: trs }) {
+        if trs.len() > NPC_MAX_TRANSITIONS {
+            return .Err(npc_fault("expected at most ${NPC_MAX_TRANSITIONS} transitions"))
+        }
+        for i in 0u64..trs.len() {
+            let .Object { keys: tkeys, values: tvals } = trs[i] else {
+                return .Err(npc_fault("transitions[${i}]: transition expects object"))
+            }
+            let from_opt: Option<str> = .None
+            let to_opt: Option<str> = .None
+            let when_count = 0u64
+            let on_timeout = false
+            for j in 0u64..tkeys.len() {
+                let tk = tkeys[j]
+                let tv = tvals[j]
+                if tk == "from" {
+                    let .Some(s) = tv.as_str() else { return .Err(npc_fault("transitions[${i}].from expects string")) }
+                    from_opt = .Some(s)
+                } else if tk == "to" {
+                    let .Some(s) = tv.as_str() else { return .Err(npc_fault("transitions[${i}].to expects string")) }
+                    to_opt = .Some(s)
+                } else if tk == "when" {
+                    let .List { items: conds } = tv else { return .Err(npc_fault("transitions[${i}].when expects array")) }
+                    if conds.len() > NPC_MAX_CONDITIONS {
+                        return .Err(npc_fault("transitions[${i}]: at most ${NPC_MAX_CONDITIONS} conditions per transition"))
+                    }
+                    when_count = conds.len()
+                    for ci in 0u64..conds.len() { npc_validate_condition(conds[ci], mut referenced_facts)? }
+                } else if tk == "onTimeout" {
+                    let .Some(b) = tv.as_bool() else { return .Err(npc_fault("transitions[${i}].onTimeout expects boolean")) }
+                    on_timeout = b
+                } else if tk == "interrupt" {
+                    if !(tv is .Bool { .. }) { return .Err(npc_fault("transitions[${i}].interrupt expects boolean")) }
+                } else if tk == "priority" {
+                    let n = npc_as_exact_i64(tv, "transitions[${i}].priority")?
+                    if n < -1000000i64 || n > 1000000i64 {
+                        return .Err(npc_fault("transitions[${i}]: priority outside ±1,000,000"))
+                    }
+                } else if tk == "reason" {
+                    if !tv.is_null() {
+                        let .Some(r) = tv.as_str() else { return .Err(npc_fault("transitions[${i}].reason expects string")) }
+                        let rb: [u8] = r
+                        if r.trim().is_empty() || rb.len() > 2048u64 {
+                            return .Err(npc_fault("transitions[${i}]: reason must be 1–2048 non-blank bytes"))
+                        }
+                    }
+                } else {
+                    return .Err(npc_fault("transitions[${i}]: unknown transition field '${tk}'"))
+                }
+            }
+            let .Some(from_m) = from_opt else { return .Err(npc_fault("transitions[${i}]: transition missing from")) }
+            let .Some(to_m) = to_opt else { return .Err(npc_fault("transitions[${i}]: transition missing to")) }
+            if from_m != "*" && !mode_set.contains(from_m) {
+                return .Err(npc_fault("transitions[${i}]: unknown source mode ${from_m}"))
+            }
+            if !mode_set.contains(to_m) {
+                return .Err(npc_fault("transitions[${i}]: unknown destination mode ${to_m}"))
+            }
+            if from_m == to_m {
+                return .Err(npc_fault("transitions[${i}]: transition cannot target itself"))
+            }
+            if when_count == 0u64 && !on_timeout {
+                return .Err(npc_fault("transitions[${i}]: supply at least one condition in when or set onTimeout:true"))
+            }
+            if on_timeout && from_m != "*" && !(mode_has_timeout.get_view(from_m) ?? false) {
+                return .Err(npc_fault("transitions[${i}]: onTimeout requires modes.${from_m}.timeout"))
+            }
+            trans_from.push(from_m)
+            trans_to.push(to_m)
+        }
+    }
+
+    // Build canonical `describe()` JSON matching `plugins/npc/src/author.rs::describe`.
+    let mode_rows = Vec.with_capacity<std.json.Value>(mode_map.len())
+    for i in 0u64..mode_map.len() {
+        let .Some(mk_v) = mode_map.key_at(i) else { continue }
+        let .Some(mv) = mode_map.val_at_view(i) else { continue }
+        let mk = mk_v.to_owned()
+        let leaving = Vec.new<str>()
+        for ti in 0u64..trans_from.len() {
+            if trans_from[ti] == mk || (trans_from[ti] == "*" && trans_to[ti] != mk) {
+                leaving.push(trans_to[ti].clone())
+            }
+        }
+        let row = empty_object()
+        set_member(mut row, "mode", text_value(mk))
+        set_member(mut row, "entry", std.json.Value.Bool { value: mk == entry })
+        set_member(mut row, "minTicks", match mv.get_view("minTicks") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+        set_member(mut row, "timeout", match mv.get_view("timeout") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+        set_member(mut row, "cooldown", match mv.get_view("cooldown") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+        set_member(mut row, "priority", match mv.get_view("priority") { .Some(v) => v.to_owned(), .None => std.json.Value.from_u64(0u64) })
+        set_member(mut row, "interrupt", std.json.Value.Bool { value: j_opt_bool(mv, "interrupt", false) })
+        set_member(mut row, "interruptible", std.json.Value.Bool { value: j_opt_bool(mv, "interruptible", true) })
+        let score_terms = match mv.get_view("score") { .Some(.List { items }) => items.len(), _ => 0u64 }
+        set_member(mut row, "scoreTerms", std.json.Value.from_u64(score_terms))
+        set_member(mut row, "baseScore", match mv.get_view("baseScore") { .Some(v) => v.to_owned(), .None => std.json.Value.from_f64(0.0) })
+        set_member(mut row, "stayBonus", match mv.get_view("stayBonus") { .Some(v) => v.to_owned(), .None => std.json.Value.from_f64(0.0) })
+        set_member(mut row, "to", texts_value(leaving.view_of()))
+        mode_rows.push(move row)
+    }
+
+    let facts_list = referenced_facts.keys_cloned()
+    let missing_facts = Vec.new<str>()
+    for i in 0u64..facts_list.len() {
+        if !declared_facts.contains(facts_list[i]) {
+            missing_facts.push(facts_list[i].clone())
+        }
+    }
+    let summary = empty_object()
+    set_member(mut summary, "id", text_value(name))
+    set_member(mut summary, "entry", text_value(entry))
+    set_member(mut summary, "modes", list_value(move mode_rows))
+    set_member(mut summary, "transitions", std.json.Value.from_u64(trans_from.len()))
+    set_member(mut summary, "facts", texts_value(facts_list.view_of()))
+    set_member(mut summary, "missingFacts", texts_value(missing_facts.view_of()))
+    set_member(mut summary, "compatible", std.json.Value.Bool { value: missing_facts.is_empty() })
+    set_member(mut summary, "boundAgents", list_value(Vec.new<std.json.Value>()))
+    set_member(mut summary, "digest", text_value(json_digest(policy)))
+    .Ok(move summary)
+}
+
+/// Applies `npc.policy.set` or `npc.policy.remove` to `game.play.npc.policies` inside `scene.patch`
+/// (`origin/main:plugins/npc/src/author.rs::edit`).
+fn Edit.change_npc_policy(mut e: Edit, op: std.json.Value, what: str) -> Result<std.json.Value, EngineFault> {
+    if op is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let allowed = if what == "npc.policy.set" {
+                k == "op" || k == "id" || k == "value"
+            } else {
+                k == "op" || k == "id"
+            }
+            if !allowed {
+                return .Err(npc_fault("${what} does not take ${k}"))
+            }
+        }
+    }
+    let name = check_id(j_req_str(op, "id")?)?
+    match e.game.get_view("play") {
+        .Some(p) if p.is_object() => {}
+        _ => return .Err(npc_fault("set game.play before editing NPC policies"))
+    }
+    let play = take_object(mut e.game, "play") ?? empty_object()
+
+    if what == "npc.policy.set" {
+        let .Some(val_view) = op.get_view("value") else {
+            return .Err(npc_fault("an NPC policy is an object with entry, modes and optional transitions"))
+        }
+        let val = val_view.to_owned()
+        let declared = pe_codec.SortedMap.new<bool>()
+        if play.get_view("npc") is .Some(npc_v) && npc_v.get_view("facts") is .Some(.Object { keys: fkeys, .. }) {
+            for i in 0u64..fkeys.len() { let _ = declared.insert(fkeys[i].clone(), true) }
+        }
+        let summary = validate_and_describe_npc_policy(name, val, declared)?
+        let .Some(npc) = take_object(mut play, "npc") else {
+            return .Err(EngineFault.new("bad_json", "play.npc needs an object"))
+        }
+        let .Some(policies) = take_object(mut npc, "policies") else {
+            return .Err(EngineFault.new("bad_json", "play.npc.policies needs an object"))
+        }
+        let prev_digest = match take_member(mut policies, name) {
+            .Some(prev) if !prev.is_null() => text_value(json_digest(prev))
+            _ => std.json.Value.Null
+        }
+        set_member(mut policies, name, move val)
+        let count = policies.len()
+        set_member(mut npc, "policies", move policies)
+        set_member(mut play, "npc", move npc)
+        set_member(mut e.game, "play", move play)
+
+        let out = answer_with(what, "id", name)
+        set_member(mut out, "policies", std.json.Value.from_u64(count))
+        set_member(mut out, "policy", move summary)
+        set_member(mut out, "previous", move prev_digest)
+        return .Ok(move out)
+    }
+
+    // `npc.policy.remove`
+    match play.get_view("npc") {
+        .Some(nv) if nv.is_object() && match nv.get_view("policies") { .Some(pv) => pv.is_object(), .None => false } => {}
+        _ => return .Err(npc_fault("play.npc has no policies to remove"))
+    }
+    let .Some(npc) = take_object(mut play, "npc") else {
+        return .Err(npc_fault("play.npc has no policies to remove"))
+    }
+    let .Some(policies) = take_object(mut npc, "policies") else {
+        return .Err(npc_fault("play.npc has no policies to remove"))
+    }
+    let .Some(prev) = take_member(mut policies, name) else {
+        return .Err(EngineFault.new("not_found", "missing NPC policy ${name}"))
+    }
+    let _ = drop_member(mut policies, name)
+    let prev_digest = json_digest(prev)
+    let count = policies.len()
+    set_member(mut npc, "policies", move policies)
+    set_member(mut play, "npc", move npc)
+    set_member(mut e.game, "play", move play)
+
+    let out = answer_with(what, "id", name)
+    set_member(mut out, "policies", std.json.Value.from_u64(count))
+    set_member(mut out, "previous", text_value(prev_digest))
+    .Ok(move out)
+}

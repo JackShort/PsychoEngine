@@ -1,0 +1,355 @@
+/// Answers the messages of a client.
+namespace engine
+
+/// Dispatches a single MCP JSON-RPC 2.0 request object against `svc` (optionally routing
+/// unknown tool calls to a registered `AuthorPlugin` when `handle_request_with_plugin` is used).
+pub fn McpServer.handle_single_with_plugin<P: pe_plugin.AuthorPlugin>(
+    mut srv: McpServer,
+    mut svc: EngineService,
+    plugin_opt: Option<P>,
+    req: std.json.Value,
+) -> Option<str> needs { Errands } {
+    srv.handle_one_hosted<P>(mut svc, plugin_opt, req,
+        |mut _s: EngineService, _name: str, _payload: str, _active: Option<str>| -> Option<Result<str,EngineFault>> { .None })
+}
+
+priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
+    mut srv: McpServer, mut svc: EngineService, plugin_opt: Option<P>, req: std.json.Value,
+    host: |mut EngineService, str, str, Option<str>| -> Option<Result<str,EngineFault>>,
+) -> Option<str> needs { Errands } {
+    if !req.is_object() {
+        return .Some(rpc_err("null", JSONRPC_INVALID_REQUEST, "Invalid request"))
+    }
+    let version = match j_opt_str(req, "jsonrpc") { .Some(v) => v, .None => "" }
+    let method_opt = j_opt_str(req, "method")
+    let id_opt = j_field_json(req, "id")
+    let id_json = match id_opt { .Some(s) => s.clone(), .None => "null" }
+
+    if version != "2.0" || (method_opt is .None) {
+        return .Some(rpc_err(id_json, JSONRPC_INVALID_REQUEST, "Invalid request"))
+    }
+    let .Some(method) = method_opt else { return .None }
+
+    // Notifications (no `id` field) produce no response
+    if id_opt is .None {
+        if method == "notifications/cancelled" {
+            if req.get_view("params") is .Some(pv) {
+                if j_field_json(pv, "requestId") is .Some(rid) {
+                    srv.cancelled_ids.push(rid)
+                }
+            }
+        }
+        return .None
+    }
+
+    let params_str = match j_field_json(req, "params") { .Some(s) => s, .None => "{}" }
+    let params = match parse_json_any(params_str) { .Ok(v) => move v, .Err(_) => std.json.Value.Null }
+
+    if method == "initialize" {
+        let requested = match j_opt_str(params, "protocolVersion") { .Some(s) => s, .None => MCP_LATEST_PROTOCOL }
+        let chosen = if requested == "2024-11-05" || requested == "2025-03-26" || requested == "2025-06-18" || requested == MCP_LATEST_PROTOCOL {
+            requested
+        } else {
+            MCP_LATEST_PROTOCOL
+        }
+        srv.protocol = chosen.clone()
+        let res = "{\"protocolVersion\":\"${chosen}\",\"capabilities\":{\"tools\":{\"listChanged\":true},\"resources\":{\"listChanged\":true},\"prompts\":{}},\"serverInfo\":{\"name\":\"psychoengine\",\"version\":\"${ENGINE_VERSION}\",\"title\":\"PsychoEngine\"}}"
+        return .Some(rpc_ok(id_json, res))
+    }
+
+    if method == "ping" {
+        return .Some(rpc_ok(id_json, "{}"))
+    }
+
+    if method == "tools/list" {
+        if params.get_view("_meta") is .Some(mv) {
+            if j_opt_str(mv, "engine/session") is .Some(explicit_sid) && !explicit_sid.is_empty() {
+                srv.active_session = .Some(explicit_sid)
+            }
+        }
+        if srv.active_session is .Some(sid) {
+            if svc.store.sessions.get_view(sid) is .Some(sess) {
+                if !sess.active { srv.active_session = .None }
+            }
+        }
+        svc.plugins.prepare_catalog()
+        srv.tools_listed = true
+        srv.listed_domains = srv.loaded_domains(svc)
+        let tools_json = srv.list_tools_json(svc)
+        let sess_json = match srv.active_session { .Some(s) => "\"${s}\"", .None => "null" }
+        let res = "{\"tools\":${tools_json},\"_meta\":{\"engine/session\":${sess_json},\"engine/schema\":\"${svc.plugins.catalog_digest()}\"}}"
+        return .Some(rpc_ok(id_json, res))
+    }
+
+    if method == "tools/call" {
+        let tool_name = match j_req_str(params, "name") {
+            .Ok(name) => name
+            .Err(f) => return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, f.message))
+        }
+        let args_str = match j_field_json(params, "arguments") { .Some(s) => s, .None => "{}" }
+        let args_val = match parse_json_any(args_str) {
+            .Ok(v) => move v
+            .Err(f) => return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, f.message))
+        }
+
+        // Route `call` generic dotted dispatcher
+        if tool_name == "call" {
+            if j_opt_str(args_val, "name") == .Some("profile.gpu") {
+                let inner_args: str = match args_val.get_view("args") {
+                    .Some(av) if av.is_object() => std.json.encode<std.json.Value>(av)
+                    .None => "{}"
+                    _ => return .Some(rpc_ok(id_json, mcp_tool_result(EngineFault.new("invalid_request", "pass args as an object").to_envelope_json(tool_name), true)))
+                }
+                if parse_profile_gpu_args_json(inner_args) is .Err(f) {
+                    return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+                }
+                let outcome: Result<str, EngineFault> = match host(mut svc, "profile.gpu", inner_args, srv.active_session) {
+                    .Some(handled) => handled
+                    .None => profile_gpu_without_host(inner_args)
+                }
+                return match outcome {
+                    .Ok(val) => .Some(rpc_ok(id_json, mcp_tool_result(val, false)))
+                    .Err(f) => .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+                }
+            }
+            let (op_name, final_args) = match svc.plugins.prepare_mcp_call(args_val) {
+                .Ok(pair) => move pair
+                .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+            }
+            let outcome: Result<str, EngineFault> = if host(mut svc, op_name, final_args, srv.active_session) is .Some(handled) {
+                handled
+            } else if svc.plugins.commands.contains(op_name) {
+                match plugin_opt {
+                    .Some(p) => svc.call_plugin<P>(p, op_name, final_args)
+                    .None => .Err(EngineFault.new("unknown_operation", "plugin handler not bound for '${op_name}'"))
+                }
+            } else {
+                svc.run(op_name, final_args)
+            }
+            match outcome {
+                .Ok(val) => {
+                    let eff_sid: Option<str> = match j_opt_str(args_val, "session") {
+                        .Some(s) if !s.is_empty() => .Some(s)
+                        _ => match parse_json_obj(val) {
+                            .Ok(ov) => j_opt_str(ov, "session")
+                            .Err(_) => .None
+                        }
+                    }
+                    srv.sync_after_call(svc, op_name, eff_sid)
+                    return .Some(rpc_ok(id_json, mcp_tool_result(val, false)))
+                }
+                .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+            }
+        }
+
+        // Check registered AuthorPlugin commands by MCP underscore name
+        let pkeys = svc.plugins.commands_names()
+        for i in 0u64..pkeys.len() {
+            let dotted = pkeys[i]
+            if dotted.replace(".", "_") == tool_name {
+                if svc.plugins.commands.get_view(dotted) is .Some(pdef) && is_direct_plugin_command(srv, svc, pdef) {
+                    let checked = match srv.direct_arguments(mut svc.plugins, dotted, args_val, args_str) {
+                        .Ok(payload) => move payload
+                        .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+                    }
+                    let outcome: Result<str, EngineFault> = if host(mut svc, dotted, checked, srv.active_session) is .Some(handled) {
+                        handled
+                    } else { match plugin_opt {
+                        .Some(p) => svc.call_plugin<P>(p, dotted, checked)
+                        .None => .Err(EngineFault.new("unknown_operation", "plugin handler not bound for '${dotted}'"))
+                    } }
+                    return match outcome {
+                        .Ok(val) => .Some(rpc_ok(id_json, mcp_tool_result(val, false)))
+                        .Err(f) => .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+                    }
+                }
+            }
+        }
+
+        // Check direct built-in commands
+        let builtins = all_mcp_builtin_commands()
+        for i in 0u64..builtins.len() {
+            let c = builtins[i]
+            if c.mcp_name() == tool_name && is_direct_command(srv, svc, c) {
+                let checked = match srv.direct_arguments(mut svc.plugins, c.name, args_val, args_str) {
+                    .Ok(payload) => move payload
+                    .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+                }
+                let outcome = match host(mut svc, c.name, checked, srv.active_session) {
+                    .Some(handled) => handled
+                    .None => if c.name == "profile.gpu" { profile_gpu_without_host(checked) } else { svc.run(c.name, checked) }
+                }
+                match outcome {
+                    .Ok(val) => {
+                        let eff_sid: Option<str> = match j_opt_str(args_val, "session") {
+                            .Some(s) if !s.is_empty() => .Some(s)
+                            _ => match parse_json_obj(val) {
+                                .Ok(ov) => j_opt_str(ov, "session")
+                                .Err(_) => .None
+                            }
+                        }
+                        srv.sync_after_call(svc, c.name, eff_sid)
+                        return .Some(rpc_ok(id_json, mcp_tool_result(val, false)))
+                    }
+                    .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+                }
+            }
+        }
+        return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, "unknown tool"))
+    }
+
+    if method == "resources/list" {
+        srv.resources_listed = true
+        let meta_sid: Option<str> = match params.get_view("_meta") {
+            .Some(mv) => j_opt_str(mv, "engine/session")
+            .None => .None
+        }
+        let sid_opt: Option<str> = match meta_sid {
+            .Some(s) if !s.is_empty() => .Some(s)
+            _ => match srv.active_session { .Some(s) => .Some(s.clone()), .None => .None }
+        }
+        return .Some(rpc_ok(id_json, mcp_list_resources(mut svc, sid_opt)))
+    }
+
+    if method == "resources/templates/list" {
+        let tmpls = "{\"resourceTemplates\":[{\"uriTemplate\":\"psychoengine://guide/{topic}\",\"name\":\"guide\",\"mimeType\":\"text/markdown\"},{\"uriTemplate\":\"psychoengine://session/{session}/project\",\"name\":\"project\",\"mimeType\":\"application/json\"},{\"uriTemplate\":\"psychoengine://session/{session}/script/{id}\",\"name\":\"script\",\"mimeType\":\"text/plain\"}]}"
+        return .Some(rpc_ok(id_json, tmpls))
+    }
+
+    if method == "resources/read" {
+        let .Some(uri) = j_opt_str(params, "uri") else {
+            return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, "expected a string uri"))
+        }
+        return match mcp_read_resource(mut svc, uri) {
+            .Ok(entry) => .Some(rpc_ok(id_json, "{\"contents\":[${entry}]}"))
+            .Err((code, msg, data)) => .Some(rpc_err_with_data(id_json, code, msg, data))
+        }
+    }
+
+    if method == "prompts/list" {
+        let prompts = "{\"prompts\":[{\"name\":\"author-scene\",\"description\":\"Inspect project state and apply a transactional scene.patch.\"},{\"name\":\"run-qa\",\"description\":\"Check the open project with qa.check and report each problem with its place.\"}]}"
+        return .Some(rpc_ok(id_json, prompts))
+    }
+
+    if method == "prompts/get" {
+        let .Some(pname) = j_opt_str(params, "name") else {
+            return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, "expected prompt name"))
+        }
+        let body = "{\"description\":\"PsychoEngine workflow prompt\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Execute PsychoEngine workflow '${pname}' using session tools.\"}}]}"
+        return .Some(rpc_ok(id_json, body))
+    }
+
+    .Some(rpc_err(id_json, JSONRPC_METHOD_NOT_FOUND, "Method not found"))
+}
+
+/// Handles a raw JSON-RPC 2.0 wire payload (single request object OR JSON batch array!)
+/// with an optional registered `pe_plugin.AuthorPlugin`.
+pub fn McpServer.handle_raw_with_plugin<P: pe_plugin.AuthorPlugin>(
+    mut srv: McpServer,
+    mut svc: EngineService,
+    plugin_opt: Option<P>,
+    raw_json: str,
+) -> Option<str> needs { Errands } {
+    srv.handle_raw_hosted<P>(mut svc, plugin_opt, raw_json,
+        |mut _s: EngineService, _name: str, _payload: str, _active: Option<str>| -> Option<Result<str,EngineFault>> { .None })
+}
+
+/// Offer each tool invocation to the native host after protocol validation,
+/// including each entry of a batch, in the order it was received.
+pub fn McpServer.handle_raw_hosted<P: pe_plugin.AuthorPlugin>(
+    mut srv: McpServer, mut svc: EngineService, plugin_opt: Option<P>, raw_json: str,
+    host: |mut EngineService, str, str, Option<str>| -> Option<Result<str,EngineFault>>,
+) -> Option<str> needs { Errands } {
+    let parsed = std.json.Value.parse(raw_json) catch {
+        std.json.Bad { .. } => return .Some(rpc_err("null", JSONRPC_PARSE_ERROR, "Parse error"))
+    }
+    match parsed {
+        .List { items } => {
+            if items.len() == 0u64 {
+                return .Some(rpc_err("null", JSONRPC_INVALID_REQUEST, "Empty batch"))
+            }
+            let replies = Vec.new<str>()
+            for i in 0u64..items.len() {
+                if srv.handle_one_hosted<P>(mut svc, plugin_opt, items[i], host) is .Some(r) {
+                    replies.push(r)
+                }
+            }
+            if replies.is_empty() { return .None }
+            let jb = JsonOut.with_capacity(512u64)
+            jb.push_byte(91u8)
+            for i in 0u64..replies.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                jb.push_raw(replies[i])
+            }
+            jb.push_byte(93u8)
+            .Some(jb.into_str())
+        }
+        _ => srv.handle_one_hosted<P>(mut svc, plugin_opt, parsed, host)
+    }
+}
+
+/// The arguments of `job.wait` if this message is that one call, as the command gets them. Nothing for a
+/// batch, for a notification, and for what the server refuses anyway.
+pub fn McpServer.job_wait_args(srv: McpServer, svc: EngineService, raw: str) -> Option<str> {
+    let .Ok(req) = parse_json_obj(raw) else { return .None }
+    if is_notification(req) || !mcp_text_is(req, "jsonrpc", "2.0") || !mcp_text_is(req, "method", "tools/call") { return .None }
+    let .Some(params_json) = j_field_json(req, "params") else { return .None }
+    let .Ok(params) = parse_json_obj(params_json) else { return .None }
+    let .Some(args_json) = j_field_json(params, "arguments") else { return .None }
+    if mcp_text_is(params, "name", "call") {
+        let .Ok(call) = parse_json_obj(args_json) else { return .None }
+        if !mcp_text_is(call, "name", "job.wait") { return .None }
+        let .Some(inner) = j_field_json(call, "args") else { return .None }
+        let .Some(sid) = j_opt_str(call, "session") else { return .Some(inner) }
+        return match inject_session_arg(inner, sid) { .Ok(a) => .Some(a), .Err(_) => .None }
+    }
+    let commands = builtin_commands()
+    for i in 0u64..commands.len() {
+        if commands[i].name != "job.wait" { continue }
+        if mcp_text_is(params, "name", commands[i].mcp_name()) && is_direct_command(srv, svc, commands[i]) { return .Some(args_json) }
+    }
+    .None
+}
+
+priv fn mcp_text_is(v: std.json.Value, key: str, wanted: str) -> bool {
+    match j_opt_str(v, key) { .Some(s) => s == wanted, .None => false }
+}
+
+/// Whether a message gets an answer. A notification has no `id` and gets none, nor does a batch of only
+/// those, so who sends one must not wait for it.
+pub fn mcp_gets_answer(raw: str) -> bool {
+    let parsed = std.json.Value.parse(raw) catch { _ => return true }
+    match parsed {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if !is_notification(items[i]) { return true }
+            }
+            items.len() == 0u64
+        }
+        _ => !is_notification(parsed)
+    }
+}
+
+/// What is wrong in another way is answered with an error, also without an `id`.
+priv fn is_notification(req: std.json.Value) -> bool {
+    req.is_object() && mcp_text_is(req, "jsonrpc", "2.0") && j_opt_str(req, "method") is .Some(_) && j_field_json(req, "id") is .None
+}
+
+/// Dummy zero-sized placeholder `AuthorPlugin` for invoking `McpServer.handle_raw` without custom plugins.
+@derive(Copy)
+pub struct NoopAuthorPlugin {}
+
+impl pe_plugin.AuthorPlugin for NoopAuthorPlugin {
+    fn id(_p: NoopAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("noop")
+    }
+    fn register_commands(_p: NoopAuthorPlugin, mut _reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {}
+    fn execute_command(_p: NoopAuthorPlugin, mut _ctx: pe_plugin.AuthorCtx, cmd: str, _args: str) -> str fails { pe_plugin.PluginError } {
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "noop", method: cmd.clone() }
+    }
+}
+
+pub fn McpServer.handle_raw(mut srv: McpServer, mut svc: EngineService, raw_json: str) -> Option<str> needs { Errands } {
+    let none_p: Option<NoopAuthorPlugin> = .None
+    srv.handle_raw_with_plugin<NoopAuthorPlugin>(mut svc, none_p, raw_json)
+}

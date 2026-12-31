@@ -173,7 +173,7 @@ The custom player resolves the `pe-mesh-patches` capability in [custom_runtime.b
 
 ### Registered Tier 1 Venom plugins
 
-The following IDs come from the [CLI registry](targets/pe/src/plugins.blood). Count IDs when checking a selection. Some packages under `plugins/` support other features without a separate menu entry, including [voice chat](plugins/voip/) and [offline path tracing](plugins/path-tracer/).
+The following IDs come from the [CLI registry](targets/pe/src/plugin_catalog.blood). Count IDs when checking a selection. Some packages under `plugins/` support other features without a separate menu entry, including [voice chat](plugins/voip/) and [offline path tracing](plugins/path-tracer/).
 
 #### Group A — Simulation, rendering & authoring plugins (12)
 

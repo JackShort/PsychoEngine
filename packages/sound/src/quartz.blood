@@ -1,0 +1,303 @@
+/// The clock that starts sounds on beats and bars.
+namespace sound
+
+pub const QUARTZ_DEFAULT_RATE: f64 = 48000.0
+pub const GRANULAR_DEFAULT_VOICES: u64 = 32u64
+priv const GRANULAR_TAU_F64: f64 = 6.28318530717958647692
+
+// ============================================================================
+// Sample-Accurate Quartz Beat-Grid Scheduler & Metronome
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum QuartzQuantization {
+    Bar
+    HalfNote
+    Beat
+    Eighth
+    Sixteenth
+    TripletEighth
+    ThirtySecond
+    CustomSubdivision { per_beat: u32 }
+}
+
+/// Returns the step duration in beats for `q` under a `beats_per_bar`-beat measure.
+@deterministic
+pub fn QuartzQuantization.step_beats(q: QuartzQuantization, beats_per_bar: u32) -> f64 {
+    let bpb = if beats_per_bar == 0u32 { 4.0 } else { beats_per_bar.to_f64() }
+    match q {
+        .Bar => bpb
+        .HalfNote => 2.0
+        .Beat => 1.0
+        .Eighth => 0.5
+        .Sixteenth => 0.25
+        .TripletEighth => 1.0 / 3.0
+        .ThirtySecond => 0.125
+        .CustomSubdivision { per_beat } => {
+            let p = if per_beat == 0u32 { 1u32 } else { per_beat }
+            1.0 / p.to_f64()
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuartzEventKind {
+    BarDownbeat
+    Beat
+    Subdivision
+    Trigger
+}
+
+/// Sample-accurate scheduled event emitted during a block (64 bytes, `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct QuartzEvent {
+    pub kind: QuartzEventKind
+    pub trigger_id: u32
+    pub payload: u32
+    pub block_offset: u64
+    pub abs_sample: u64
+    pub bar: u32
+    pub beat: u32
+    pub subdivision: u32
+    pub frac_sample: f64
+    pub gain: f32
+    pub pitch: f32
+}
+
+/// Queued quantized trigger request (48 bytes, `< 104 B`).
+@derive(Copy, Eq)
+pub struct QuartzTriggerRequest {
+    pub trigger_id: u32
+    pub quantization: QuartzQuantization
+    pub offset_beats: f64
+    pub payload: u32
+    pub gain: f32
+    pub pitch: f32
+    pub target_beat: f64
+}
+
+/// Deterministic sample-accurate Quartz musical clock (non-Copy).
+pub struct QuartzClock {
+    pub sample_rate: f64
+    pub bpm: f64
+    pub beats_per_bar: u32
+    pub subdivisions_per_beat: u32
+    pub sample_cursor: u64
+    pub beat_cursor: f64
+    next_grid_index: u64
+    pending: Vec<QuartzTriggerRequest>
+}
+
+@deterministic
+pub fn QuartzClock.new(bpm: f64, beats_per_bar: u32, subdivisions_per_beat: u32, sample_rate: f64) -> QuartzClock {
+    let sr = pe_math.f64_clamp(sample_rate, 8000.0, 384000.0)
+    let safe_bpm = pe_math.f64_clamp(bpm, 20.0, 600.0)
+    let bpb = if beats_per_bar == 0u32 { 4u32 } else { beats_per_bar }
+    let sub = if subdivisions_per_beat == 0u32 { 1u32 } else { subdivisions_per_beat }
+    QuartzClock {
+        sample_rate: sr,
+        bpm: safe_bpm,
+        beats_per_bar: bpb,
+        subdivisions_per_beat: sub,
+        sample_cursor: 0u64,
+        beat_cursor: 0.0,
+        next_grid_index: 0u64,
+        pending: Vec.new<QuartzTriggerRequest>(),
+    }
+}
+
+@inline
+pub fn QuartzClock.samples_per_beat(clk: QuartzClock) -> f64 {
+    clk.sample_rate * 60.0 / clk.bpm
+}
+
+@inline
+pub fn QuartzClock.beats_per_sample(clk: QuartzClock) -> f64 {
+    clk.bpm / (60.0 * clk.sample_rate)
+}
+
+pub fn QuartzClock.set_bpm(mut clk: QuartzClock, bpm: f64) {
+    clk.bpm = pe_math.f64_clamp(bpm, 20.0, 600.0)
+}
+
+pub fn QuartzClock.reset(mut clk: QuartzClock) {
+    clk.sample_cursor = 0u64
+    clk.beat_cursor = 0.0
+    clk.next_grid_index = 0u64
+    clk.pending.clear()
+}
+
+/// Schedules a quantized trigger to fire on the next `quantization` boundary >= `beat_cursor`
+/// (plus optional `offset_beats`), returning the exact target beat position.
+@deterministic
+pub fn QuartzClock.schedule_quantized(
+    mut clk: QuartzClock,
+    trigger_id: u32,
+    quantization: QuartzQuantization,
+    offset_beats: f64,
+    payload: u32,
+    gain: f32,
+    pitch: f32,
+) -> f64 {
+    let step = quantization.step_beats(clk.beats_per_bar)
+    let now_b = clk.beat_cursor
+    let eps = 1.0e-9
+    let grid_n = std.f64.ceil((now_b - eps) / step)
+    let target = pe_math.f64_max(0.0, grid_n * step + offset_beats)
+    if target + eps < now_b {
+        target = now_b
+    }
+    clk.pending.push(QuartzTriggerRequest {
+        trigger_id,
+        quantization,
+        offset_beats,
+        payload,
+        gain,
+        pitch,
+        target_beat: target,
+    })
+    target
+}
+
+/// Schedules a trigger at an explicit musical beat position `target_beat`.
+@deterministic
+pub fn QuartzClock.schedule_at_beat(
+    mut clk: QuartzClock,
+    trigger_id: u32,
+    target_beat: f64,
+    payload: u32,
+    gain: f32,
+    pitch: f32,
+) {
+    clk.pending.push(QuartzTriggerRequest {
+        trigger_id,
+        quantization: .Beat,
+        offset_beats: 0.0,
+        payload,
+        gain,
+        pitch,
+        target_beat: pe_math.f64_max(target_beat, clk.beat_cursor),
+    })
+}
+
+priv fn sort_quartz_events(mut evs: Vec<QuartzEvent>) {
+    for i in 1u64..evs.len() {
+        let key = evs[i]
+        let j = i
+        while j > 0u64 {
+            let prev = evs[j - 1u64]
+            let before = key.abs_sample < prev.abs_sample
+                || (key.abs_sample == prev.abs_sample && (key.frac_sample < prev.frac_sample
+                    || (key.frac_sample == prev.frac_sample && key.trigger_id < prev.trigger_id)))
+            if before {
+                evs[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        evs[j] = key
+    }
+}
+
+/// Advances the clock by `block_frames` samples, appending all sample-accurate beat-grid
+/// events and scheduled triggers falling inside `[sample_cursor, sample_cursor + block_frames)`
+/// sorted by exact `(abs_sample, frac_sample, trigger_id)`.
+/// Produces identical `abs_sample` timestamps regardless of `block_frames` (zero block-boundary jitter!).
+@deterministic
+pub fn QuartzClock.advance_block(mut clk: QuartzClock, block_frames: u64, mut out_events: Vec<QuartzEvent>) {
+    if block_frames == 0u64 { return }
+    let start_sample = clk.sample_cursor
+    let start_beat = clk.beat_cursor
+    let bps = clk.beats_per_sample()
+    let spb = clk.samples_per_beat()
+    let end_beat = start_beat + block_frames.to_f64() * bps
+    let eps = 1.0e-11
+    let sub_per_beat = clk.subdivisions_per_beat.to_u64()
+    let sub_step = 1.0 / sub_per_beat.to_f64()
+    let bpb = clk.beats_per_bar.to_u64()
+
+    // 1. Emit exact musical beat/subdivision grid events inside [start_beat, end_beat)
+    while true {
+        let g_idx = clk.next_grid_index
+        let g_beat = g_idx.to_f64() * sub_step
+        if g_beat >= end_beat - eps { break }
+        if g_beat >= start_beat - eps {
+            let exact_rel = (g_beat - start_beat) * spb
+            let rel_clamped = pe_math.f64_clamp(exact_rel, 0.0, (block_frames - 1u64).to_f64() + 0.999999)
+            let off_i = std.f64.floor(rel_clamped + 1.0e-9).to_u64()
+            let off = if off_i >= block_frames { block_frames - 1u64 } else { off_i }
+            let frac = pe_math.f64_clamp(rel_clamped - off.to_f64(), 0.0, 0.999999)
+            let total_beats = g_idx / sub_per_beat
+            let sub_in_beat = (g_idx % sub_per_beat).to_u32()
+            let bar = (total_beats / bpb).to_u32()
+            let beat = (total_beats % bpb).to_u32()
+            let kind = if sub_in_beat == 0u32 && beat == 0u32 {
+                QuartzEventKind.BarDownbeat
+            } else if sub_in_beat == 0u32 {
+                QuartzEventKind.Beat
+            } else {
+                QuartzEventKind.Subdivision
+            }
+            out_events.push(QuartzEvent {
+                kind,
+                trigger_id: 0u32,
+                payload: 0u32,
+                block_offset: off,
+                abs_sample: start_sample + off,
+                bar,
+                beat,
+                subdivision: sub_in_beat,
+                frac_sample: frac,
+                gain: if kind == .BarDownbeat { 1.0f32 } else if kind == .Beat { 0.7f32 } else { 0.4f32 },
+                pitch: if kind == .BarDownbeat { 2.0f32 } else if kind == .Beat { 1.0f32 } else { 0.75f32 },
+            })
+        }
+        clk.next_grid_index += 1u64
+    }
+
+    // 2. Emit scheduled quantized triggers inside [start_beat, end_beat), compacting without `remove(0)`
+    let write_i = 0u64
+    let n_pend = clk.pending.len()
+    for i in 0u64..n_pend {
+        let req = clk.pending[i]
+        if req.target_beat < end_beat - eps {
+            let exact_rel = (req.target_beat - start_beat) * spb
+            let rel_clamped = pe_math.f64_clamp(exact_rel, 0.0, (block_frames - 1u64).to_f64() + 0.999999)
+            let off_i = std.f64.floor(rel_clamped + 1.0e-9).to_u64()
+            let off = if off_i >= block_frames { block_frames - 1u64 } else { off_i }
+            let frac = pe_math.f64_clamp(rel_clamped - off.to_f64(), 0.0, 0.999999)
+            let tb = std.f64.floor(pe_math.f64_max(req.target_beat, 0.0) + 1.0e-9).to_u64()
+            out_events.push(QuartzEvent {
+                kind: .Trigger,
+                trigger_id: req.trigger_id,
+                payload: req.payload,
+                block_offset: off,
+                abs_sample: start_sample + off,
+                bar: (tb / bpb).to_u32(),
+                beat: (tb % bpb).to_u32(),
+                subdivision: 0u32,
+                frac_sample: frac,
+                gain: req.gain,
+                pitch: req.pitch,
+            })
+        } else {
+            if write_i != i { clk.pending[write_i] = req }
+            write_i += 1u64
+        }
+    }
+    clk.pending.truncate(write_i)
+
+    sort_quartz_events(mut out_events)
+    clk.sample_cursor = start_sample + block_frames
+    clk.beat_cursor = end_beat
+}
+
+/// Advances the clock by exactly 1 sample into pre-allocated `out_events` (zero heap allocations).
+/// Returns the number of events firing on this sample.
+@deterministic
+pub fn QuartzClock.advance_sample(mut clk: QuartzClock, mut out_events: Vec<QuartzEvent>) -> u64 {
+    out_events.clear()
+    clk.advance_block(1u64, mut out_events)
+    out_events.len()
+}

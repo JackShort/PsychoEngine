@@ -1,0 +1,653 @@
+/// The endless stream of a bank: its events, voices and when they start.
+namespace sound
+
+// ---------------------------------------------------------------------------
+// Persistent 48 kHz Stream (`origin/main:continuous.rs::Stream`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct StreamParamRamp {
+    initial: f32
+    target: f32
+    start: u64
+    length: u32
+}
+
+fn StreamParamRamp.at(r: StreamParamRamp, at: u64) -> f32 {
+    let n = if at > r.start { at - r.start } else { 0u64 }
+    if n >= r.length.to_u64() { r.target } else { r.initial + (r.target - r.initial) * (n.to_f32() / r.length.to_f32()) }
+}
+
+priv struct StreamStartCmd {
+    binding: BankBinding
+    plan_idx: u64
+    instance: str
+    voice: Option<str>
+    at: Option<[f32; 3]>
+    velocity: Bv3
+    clip_idx: Option<u64>
+    elapsed: u32
+    live_cost: u64
+    delay_frames: u32
+}
+
+fn StreamStartCmd.load(s: StreamStartCmd) -> (u64, u32) {
+    if s.clip_idx is .Some(_) { (STREAM_SHOT_COST, 0u32) } else { (s.live_cost, s.delay_frames) }
+}
+
+@derive(Copy)
+priv struct StreamShot {
+    clip_idx: u64
+    still: SincReader
+    moving: Option<SincReader>
+    travelled: f64
+}
+
+priv fn StreamShot.empty() -> StreamShot {
+    StreamShot {
+        clip_idx: 0u64
+        still: SincReader { bucket: .None, speed: 1.0f64, offset: 0.0f64, looping: false }
+        moving: .None
+        travelled: 0.0f64
+    }
+}
+
+@inline(always)
+fn StreamShot.read(sh: StreamShot, tbl: SincTables, clip: BankClip, at: f64, ratio: f32) -> [f32; 2] {
+    if sh.moving is .Some(mv) && (ratio != 1.0f32 || !sh.still.reads(at)) {
+        mv.read(tbl, clip, at)
+    } else {
+        sh.still.read(tbl, clip, at)
+    }
+}
+
+@inline(always)
+fn StreamShot.step(sh: StreamShot, ratio: f32) -> f64 { sh.still.speed * ratio.to_f64() }
+
+priv enum StreamTarget {
+    Voice { id: str }
+    Instance { id: str }
+}
+
+priv enum StreamCmd {
+    Start { cmd: StreamStartCmd }
+    Stop { instance: str }
+    Set { slot: u64, target: f32, elapsed: u64 }
+    Listener { key: SpatialKey }
+    Move { instance: str, at: Option<Bv3>, velocity: Bv3 }
+    Obstruct { target: StreamTarget, row: [f32; 4], diff: Option<BankDiffractionPath> }
+    Rooms { poses: Vec<BankRoomPose>, cut: bool }
+}
+
+@derive(Copy)
+priv struct StreamGlide {
+    from: BankHead
+    to: BankHead
+    turn: u64
+    span: u64
+}
+
+fn StreamGlide.at(g: StreamGlide, sample: u64) -> BankHead {
+    let elapsed = if sample > g.turn { sample - g.turn } else { 0u64 }
+    if elapsed >= g.span { g.to } else { g.from.lerp(g.to, elapsed.to_f32() / g.span.to_f32()) }
+}
+
+priv struct StreamPlaying {
+    start: StreamStartCmd
+    replaced: bool
+    dsp: Vec<BankVoiceDsp> // len 0 or 1, mutated in place
+    has_shot: bool
+    shot: StreamShot
+    since: u64
+    release: Option<u64>
+    fade: u32
+    filter: BankFilter
+    from: SpatialLocation
+    to: SpatialLocation
+    turn: u64
+    spatial: Vec<BankSpatialRenderer> // len 0 or 1, mutated in place
+    origin: Bv3
+    moved: u64
+    hush: BankHush
+    late: bool
+    peak_amp: f32
+    peak_ring: u32
+    stands: u64
+    recent: Vec<[f32; 2]>
+}
+
+@inline(always)
+fn StreamPlaying.age(v: StreamPlaying, at: u64) -> u32 {
+    let d = if at > v.since { at - v.since } else { 0u64 }
+    if d > 0xffff_fffeu64 { 0xffff_fffeu32 } else { d.to_u32() }
+}
+
+@inline(always)
+fn StreamPlaying.index(v: StreamPlaying, at: u64) -> u32 {
+    let a = v.age(at).to_u64() + v.start.elapsed.to_u64()
+    if a > 0xffff_fffeu64 { 0xffff_fffeu32 } else { a.to_u32() }
+}
+
+@inline(always)
+fn StreamPlaying.gate(v: StreamPlaying, age: u32, at: u64) -> Option<f32> {
+    let rise = if !v.has_shot && age < v.fade { age.to_f32() / v.fade.to_f32() } else { 1.0f32 }
+    if v.release is .Some(stop) && stop <= at {
+        let elapsed = at - stop
+        if elapsed < v.fade.to_u64() {
+            return .Some(rise * (1.0f32 - elapsed.to_f32() / v.fade.to_f32()))
+        }
+        return .None
+    }
+    .Some(rise)
+}
+
+fn StreamPlaying.place(v: StreamPlaying, sample: u64) -> Bv3 {
+    let dt = (if sample > v.moved { sample - v.moved } else { 0u64 }).to_f32() / BANK_HZ
+    v.origin.add(v.start.velocity.mul(dt))
+}
+
+fn StreamPlaying.position(v: StreamPlaying, at: u64) -> SpatialLocation {
+    let dt = (if at > v.turn { at - v.turn } else { 0u64 }).to_f32() / 240.0f32
+    v.from.lerp(v.to, std.f32.min(dt, 1.0f32))
+}
+
+fn StreamPlaying.behind(v: StreamPlaying, at: u64) -> u32 {
+    if v.has_shot || v.hush.rest != .Asleep { return QUIET_EARS }
+    let r = if v.peak_ring < QUIET_CATCH_UP { v.peak_ring } else { QUIET_CATCH_UP }
+    let want = r / 4u32 * 3u32 + QUIET_EARS
+    let a = v.age(at)
+    let idx = v.index(at)
+    let m1 = if want < a { want } else { a }
+    if m1 < idx { m1 } else { idx }
+}
+
+fn StreamPlaying.pass(mut v: StreamPlaying, at: u64, ramps: [StreamParamRamp], mut p_vals: [f32]) {
+    let n = (if at > v.stands { at - v.stands } else { 0u64 }).to_u32()
+    if v.hush.rest == .Awake || n == 0u32 { return }
+    if v.hush.rest == .Asleep && !v.dsp.is_empty() {
+        let from_idx = v.index(v.stands)
+        for r in 0u64..ramps.len() { p_vals[r] = ramps[r].at(v.stands) }
+        let rate0 = if !v.spatial.is_empty() { v.spatial[0u64].rate_ahead(0u32) } else { 1.0f32 }
+        let dsp_sl = v.dsp.view_of_mut()
+        dsp_sl[0u64].pass_const(from_idx, n, p_vals, v.start.binding.pitch * rate0)
+    }
+    if !v.spatial.is_empty() {
+        let sp_sl = v.spatial.view_of_mut()
+        sp_sl[0u64].pass(n)
+    }
+    v.stands = at
+}
+
+pub struct BankStream {
+    pub cursor: u64
+    ramps: Vec<StreamParamRamp>
+    values: Vec<f32>
+    before: Vec<f32>
+    targets: Vec<f32>
+    pass_vals: Vec<f32>
+    remove_scratch: Vec<bool>
+    back_lvl: Vec<f32>
+    back_idx: Vec<u64>
+    back_rest: Vec<BankRest>
+    stirred: bool
+    pub rests: bool
+    spare: u32
+    refill: u64
+    limit: u64
+    pending_at: Vec<u64>
+    pending_cmd: Vec<StreamCmd>
+    voices: Vec<StreamPlaying>
+    gains: BankGains
+    listener: SpatialKey
+    scene: Vec<BankScene> // len 0 or 1, mutated in place
+    rooms: Vec<BankRooms> // len 0 or 1, mutated in place
+    head: StreamGlide
+    heard: Option<u64>
+    shifted: Option<u64>
+    pub starts: u64
+    pub stops: u64
+    pub edits: u64
+    pub stolen: u64
+    pub dropped: u64
+    pub high_water: u64
+    pub last_drop: Option<str>
+    pub peak: f32
+    pub clipped: u64
+    sinc: SincTables
+    pub spatial_mode: SpatialMode = .Legacy
+    ambi_buses: Vec<AmbisonicsBus>
+}
+
+pub fn BankStream.new(b: GraphBank) -> BankStream {
+    let np = b.parameters.len()
+    let ramps = Vec.with_capacity<StreamParamRamp>(np)
+    let values = Vec.with_capacity<f32>(np)
+    let before = Vec.with_capacity<f32>(np)
+    let targets = Vec.with_capacity<f32>(np)
+    for i in 0u64..np {
+        let d = b.parameters[i].default
+        ramps.push(StreamParamRamp { initial: d, target: d, start: 0u64, length: 0u32 })
+        values.push(d); before.push(d); targets.push(d)
+    }
+    let listener = SpatialKey.default_key()
+    let scene = Vec.new<BankScene>()
+    let rooms = Vec.new<BankRooms>()
+    let spatial_mode = SpatialMode.Legacy
+    let ambi_buses = Vec.new<AmbisonicsBus>()
+    if BankScene.new(b.routing) is .Some(sc) {
+        if sc.spatial.panning.is_ambisonics() {
+            spatial_mode = sc.spatial.panning.spatial_mode()
+            let ord = sc.spatial.panning.ambisonic_order() ?? .First
+            for _ in 0u64..5u64 { ambi_buses.push(AmbisonicsBus.new(ord, 128u64)) }
+        }
+        if BankRooms.new(sc) is .Some(rm) { rooms.push(move rm) }
+        scene.push(move sc)
+    }
+    let h0 = listener.still()
+    BankStream {
+        cursor: 0u64, ramps: move ramps, values: move values, before: move before, targets: move targets
+        pass_vals: Vec.filled<f32>(np, 0.0f32)
+        remove_scratch: Vec.with_capacity<bool>(b.routing.voices)
+        back_lvl: Vec.with_capacity<f32>(b.routing.voices)
+        back_idx: Vec.with_capacity<u64>(b.routing.voices)
+        back_rest: Vec.with_capacity<BankRest>(b.routing.voices)
+        stirred: false, rests: true, spare: 0u32, refill: 0u64, limit: b.routing.voices
+        pending_at: Vec.new<u64>(), pending_cmd: Vec.new<StreamCmd>()
+        voices: Vec.with_capacity<StreamPlaying>(b.routing.voices)
+        gains: b.routing.gains, listener, scene: move scene, rooms: move rooms
+        head: StreamGlide { from: h0, to: h0, turn: 0u64, span: 0u64 }
+        heard: .None, shifted: .None
+        starts: 0u64, stops: 0u64, edits: 0u64, stolen: 0u64, dropped: 0u64, high_water: 0u64
+        last_drop: .None, peak: 0.0f32, clipped: 0u64
+        sinc: SincTables.new()
+        spatial_mode, ambi_buses: move ambi_buses
+    }
+}
+
+priv fn BankStream.ensure_ambi_buses(mut s: BankStream, order: AmbisonicOrder) {
+    if s.ambi_buses.is_empty() {
+        for _ in 0u64..5u64 { s.ambi_buses.push(AmbisonicsBus.new(order, 128u64)) }
+        if !s.spatial_mode.is_ambisonics() {
+            s.spatial_mode = if order == .Second { .AmbisonicsSoa } else { .AmbisonicsFoa }
+        }
+    } else if order == .Second && s.ambi_buses[0u64].order == .First {
+        s.ambi_buses.clear()
+        for _ in 0u64..5u64 { s.ambi_buses.push(AmbisonicsBus.new(.Second, 128u64)) }
+        s.spatial_mode = .AmbisonicsSoa
+    }
+}
+
+/// Switches the opt-in spatialization mode on a live `BankStream` (`AmbisonicsFoa` / `AmbisonicsSoa`
+/// or legacy `Stereo` / `Binaural`).
+pub fn BankStream.set_spatial_mode(mut s: BankStream, mode: SpatialMode) {
+    s.spatial_mode = mode
+    if !s.scene.is_empty() && mode != .Legacy {
+        let sc = s.scene.view_of_mut()
+        sc[0u64].spatial.panning = BankPanning.from_spatial_mode(mode)
+    }
+    if mode.ambisonic_order() is .Some(order) {
+        s.ambi_buses.clear()
+        for _ in 0u64..5u64 { s.ambi_buses.push(AmbisonicsBus.new(order, 128u64)) }
+    } else {
+        s.ambi_buses.clear()
+    }
+}
+
+pub fn BankStream.lanes(s: BankStream) -> u64 {
+    if !s.scene.is_empty() { 10u64 } else { 5u64 }
+}
+
+/// Synchronizes compiled file-backed zone IR indices from `b` into this stream's cached scene
+/// so `BankStream.new(b)` followed by `b.bind_sample(...)` sees newly bound zone IRs immediately.
+pub fn BankStream.sync_zones(mut s: BankStream, b: GraphBank) {
+    if !s.scene.is_empty() {
+        let sc = s.scene.view_of_mut()
+        let n = if sc[0u64].zones.len() < b.routing.zones.len() { sc[0u64].zones.len() } else { b.routing.zones.len() }
+        let zs = sc[0u64].zones.view_of_mut()
+        for z in 0u64..n {
+            zs[z].ir_idx = b.routing.zones[z].ir_idx
+        }
+    }
+}
+
+fn BankStream.push_pending(mut s: BankStream, sample: u64, move cmd: StreamCmd) {
+    let n = s.pending_at.len()
+    s.pending_at.push(sample)
+    s.pending_cmd.push(move cmd)
+    // Stable insertion sort from the back so time ties retain submission order!
+    let i = n
+    while i > 0u64 && s.pending_at[i - 1u64] > s.pending_at[i] {
+        s.pending_at.swap(i - 1u64, i)
+        s.pending_cmd.swap(i - 1u64, i)
+        i -= 1u64
+    }
+}
+
+priv fn BankStream.parse_event(s: BankStream, mut b: GraphBank, e: std.json.Value) -> Result<(u64, StreamCmd), str> {
+    let sample = (sound_number(e, "sample") ?? 0.0f64).to_u64()
+    parse_stream_event_at(s.cursor, !s.scene.is_empty(), mut b, e, sample)
+}
+
+fn BankStream.parse_event_at(s: BankStream, mut b: GraphBank, e: std.json.Value, sample: u64) -> Result<(u64, StreamCmd), str> {
+    parse_stream_event_at(s.cursor, !s.scene.is_empty(), mut b, e, sample)
+}
+
+priv fn parse_stream_event_at(cursor: u64, has_scene: bool, mut b: GraphBank, e: std.json.Value, sample: u64) -> Result<(u64, StreamCmd), str> {
+    if sample < cursor { return .Err("stream event at sample ${sample} precedes cursor ${cursor}") }
+
+    let has_cue = sound_text(e, "cue")
+    let has_stop = sound_text(e, "stop")
+    let has_param = sound_text(e, "parameter")
+    let has_val = sound_number(e, "value")
+    let has_move = sound_text(e, "move")
+    let has_inst = sound_text(e, "instance")
+    let has_voice = sound_text(e, "voice")
+    let has_obs = sound_part(e, "obstruction")
+    let has_diff = BankDiffractionPath.parse(sound_part(e, "diffraction"))?
+    let has_rooms = sound_part(e, "rooms")
+    let has_cut = match sound_part(e, "cut") { .Bool { value } => value, _ => false }
+    let has_listener = sound_part(e, "listener")
+
+    if !(has_rooms is .Null) {
+        let poses = Vec.new<BankRoomPose>()
+        if has_rooms is .List { items } {
+            for i in 0u64..items.len() {
+                let r = items[i]
+                let .Some(z) = sound_text(r, "zone") else { return .Err("room missing zone") }
+                let .Some(a64) = vec3_of(r, "at") else { return .Err("room missing at") }
+                let rot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                if sound_part(r, "rotation") is .List { items: rits } && rits.len() == 4u64 {
+                    for k in 0u64..4u64 { rot[k] = (rits[k].as_f64() ?? rot[k].to_f64()).to_f32() }
+                }
+                let v64 = vec3_of(r, "velocity") ?? [0.0f64; 3]
+                let level = (sound_number(r, "level") ?? 1.0f64).to_f32()
+                poses.push(BankRoomPose {
+                    zone: z, at: [a64[0u64].to_f32(), a64[1u64].to_f32(), a64[2u64].to_f32()]
+                    rotation: rot, velocity: [v64[0u64].to_f32(), v64[1u64].to_f32(), v64[2u64].to_f32()], level
+                })
+            }
+        }
+        return .Ok((sample, StreamCmd.Rooms { poses: move poses, cut: has_cut }))
+    }
+
+    if has_move is .Some(mid) {
+        let at: Option<Bv3> = match vec3_of(e, "at") {
+            .Some(p) => .Some(bv3(p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()))
+            .None => .None
+        }
+        let vel = match vec3_of(e, "velocity") {
+            .Some(v) => bv3(v[0u64].to_f32(), v[1u64].to_f32(), v[2u64].to_f32())
+            .None => bv3_zero()
+        }
+        return .Ok((sample, StreamCmd.Move { instance: mid, at, velocity: vel }))
+    }
+
+    if !(has_obs is .Null) {
+        let row: [f32; 4] = [1.0f32, BANK_OPEN_HZ, 1.0f32, BANK_OPEN_HZ]
+        if has_obs is .List { items } && items.len() == 4u64 {
+            for k in 0u64..4u64 {
+                let .Some(nv) = items[k].as_f64() else { return .Err("invalid obstruction value") }
+                row[k] = nv.to_f32()
+            }
+        } else {
+            return .Err("obstruction must be a 4-element array")
+        }
+        let target = if has_voice is .Some(vid) {
+            StreamTarget.Voice { id: vid }
+        } else if has_inst is .Some(iid) {
+            StreamTarget.Instance { id: iid }
+        } else {
+            return .Err("obstruction requires voice or instance")
+        }
+        return .Ok((sample, StreamCmd.Obstruct { target, row, diff: has_diff }))
+    }
+
+    if !(has_listener is .Null) {
+        let no_z: [BankZone; 0] = []
+        let key = SpatialKey.parse(has_listener, no_z)?
+        return .Ok((sample, StreamCmd.Listener { key }))
+    }
+
+    if has_cue is .Some(cue) {
+        let .Some(bi) = b.find_binding(cue) else { return .Err("unknown continuous cue ${cue}") }
+        let base = b.bindings[bi].clone_binding()
+        let .Some(pi) = b.find_plan(base.graph) else { return .Err("unknown graph ${base.graph}") }
+        let is_cont = b.plans[pi].continuous
+        let at_opt: Option<[f32; 3]> = match vec3_of(e, "at") {
+            .Some(p) => .Some([p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()])
+            .None => .None
+        }
+        let is_shot = !is_cont && has_scene && !(at_opt is .None)
+        if !is_cont && !is_shot { return .Err("unknown continuous cue ${cue}") }
+        let clip_idx: Option<u64> = if is_shot {
+            .Some(b.ensure_clip(base.graph)?)
+        } else {
+            b.require_plan_samples(pi)?
+            .None
+        }
+        let inst = match has_inst {
+            .Some(id) => id
+            .None => if is_shot { "" } else { cue.clone() }
+        }
+        let gain = (sound_number(e, "gain") ?? 1.0f64).to_f32()
+        let pitch = (sound_number(e, "pitch") ?? 1.0f64).to_f32()
+        let prio = match sound_number(e, "priority") { .Some(n) => n.to_u8(), .None => base.priority }
+        base.gain = std.f32.min(base.gain * gain, 3.0f32)
+        base.pitch = std.f32.clamp(base.pitch * pitch, 0.22f32, 4.0f32)
+        if sound_bus(e) is .Some(eb) { base.bus = eb }
+        base.priority = prio
+        if sound_number(e, "range") is .Some(r) { base.range = r.to_f32() }
+        let sp_v = sound_part(e, "spatial")
+        if !(sp_v is .Null) {
+            let em = BankEmitter.parse(sp_v)?
+            base.spatial = em.over(base.spatial)
+        }
+        let vel = match vec3_of(e, "velocity") {
+            .Some(v) => bv3(v[0u64].to_f32(), v[1u64].to_f32(), v[2u64].to_f32())
+            .None => bv3_zero()
+        }
+        let el_raw = (sound_number(e, "elapsed") ?? 0.0f64).to_u64()
+        let elapsed = if el_raw > 0xffff_fffeu64 { 0xffff_fffeu32 } else { el_raw.to_u32() }
+        return .Ok((sample, StreamCmd.Start {
+            cmd: StreamStartCmd {
+                binding: move base, plan_idx: pi, instance: inst, voice: has_voice
+                at: at_opt, velocity: vel, clip_idx, elapsed
+                live_cost: b.plans[pi].live_cost, delay_frames: b.plans[pi].delay_frames
+            }
+        }))
+    }
+
+    if has_stop is .Some(sid) {
+        return .Ok((sample, StreamCmd.Stop { instance: sid }))
+    }
+
+    if has_param is .Some(pname) && has_val is .Some(pval) {
+        let .Some(slot) = find_parameter(b.parameters.view_of(), pname) else { return .Err("unknown audio parameter ${pname}") }
+        let vf = pval.to_f32()
+        if !b.parameters[slot].accepts(vf) { return .Err("audio parameter ${pname} outside bounds") }
+        let elapsed = (sound_number(e, "elapsed") ?? 0.0f64).to_u64()
+        return .Ok((sample, StreamCmd.Set { slot, target: vf, elapsed }))
+    }
+
+    .Err("expected a stream cue, a stop, or a parameter and value")
+}
+
+pub fn BankStream.schedule_json(mut s: BankStream, mut b: GraphBank, events_json: str) -> Result<(), str> {
+    s.sync_zones(b)
+    if events_json.trim().is_empty() || events_json == "[]" { return .Ok(()) }
+    let parsed = std.json.Value.parse(events_json) catch { std.json.Bad { .. } => return .Err("invalid stream events JSON") }
+    let .List { items } = move parsed else { return .Err("stream events must be an array") }
+    let samples = Vec.with_capacity<u64>(items.len())
+    let cmds = Vec.with_capacity<StreamCmd>(items.len())
+    for i in 0u64..items.len() {
+        let (smp, cmd) = s.parse_event(mut b, items[i])?
+        samples.push(smp)
+        cmds.push(move cmd)
+    }
+    for i in 0u64..samples.len() {
+        let c = std.mem.replace(mut cmds[i], StreamCmd.Stop { instance: "" })
+        s.push_pending(samples[i], move c)
+    }
+    .Ok(())
+}
+
+pub fn BankStream.listener_key(mut s: BankStream, key: SpatialKey, next: Option<SpatialKey>) {
+    let cut = key.cut || s.shifted == .Some(s.cursor)
+    let k_eff = key
+    k_eff.cut = cut
+    if !s.scene.is_empty() {
+        let now = s.cursor
+        s.head = match next {
+            .Some(nk) => {
+                let (from, to) = k_eff.span(nk)
+                let sp = if nk.sample > k_eff.sample { nk.sample - k_eff.sample } else { 0u64 }
+                StreamGlide { from, to, turn: now, span: sp }
+            }
+            .None => {
+                let from = s.head.at(now)
+                let gap0 = match s.heard { .Some(t) => if now > t { now - t } else { 0u64 }, .None => 0u64 }
+                let cap = (BANK_RATE / 10u32).to_u64()
+                let gap = if gap0 < cap { gap0 } else { cap }
+                let to = k_eff.still()
+                if cut || gap == 0u64 {
+                    StreamGlide { from: to, to, turn: now, span: 0u64 }
+                } else {
+                    if k_eff.velocity is .None {
+                        to.velocity = to.eye.sub(s.head.to.eye).mul(BANK_HZ / gap.to_f32())
+                    }
+                    let span = if gap > 240u64 { gap } else { 240u64 }
+                    StreamGlide { from, to, turn: now, span }
+                }
+            }
+        }
+        s.heard = .Some(now)
+    }
+    let vs = s.voices.view_of_mut()
+    for i in 0u64..vs.len() {
+        if vs[i].start.at is .None || !vs[i].spatial.is_empty() { continue }
+        let target = k_eff.locate(vs[i].start.at, vs[i].start.binding.range)
+        vs[i].from = if cut || vs[i].since == s.cursor { target } else { vs[i].position(s.cursor) }
+        vs[i].to = target
+        vs[i].turn = s.cursor
+    }
+    s.listener = k_eff
+    s.stirred = true
+}
+
+fn BankStream.admit(mut s: BankStream, b: GraphBank, move start: StreamStartCmd) {
+    if start.instance.is_empty() {
+        let n = s.starts + s.dropped
+        start.instance = "shot-${n}"
+    }
+    let count = 1u64
+    let (work, delay) = start.load()
+    s.remove_scratch.clear()
+    for _ in 0u64..s.voices.len() { s.remove_scratch.push(false) }
+    for i in 0u64..s.voices.len() {
+        if s.voices[i].start.instance == start.instance {
+            if s.voices[i].release is .None {
+                s.remove_scratch[i] = true
+                continue
+            }
+            s.voices[i].replaced = true
+        }
+        let (c, m) = s.voices[i].start.load()
+        work += c
+        delay += m
+        count += 1u64
+    }
+    let steals = 0u64
+    while count > s.limit || work > BANK_MAX_WORK || delay > STREAM_DELAY_LIMIT {
+        // Evict replaced releases first.
+        let spent: Option<u64> = .None
+        for i in 0u64..s.voices.len() {
+            if !s.remove_scratch[i] && s.voices[i].replaced {
+                let better = match spent {
+                    .None => true
+                    .Some(si) => (s.voices[i].release ?? 0u64) < (s.voices[si].release ?? 0u64)
+                }
+                if better { spent = .Some(i) }
+            }
+        }
+        if spent is .Some(i) {
+            s.remove_scratch[i] = true
+            let (c, m) = s.voices[i].start.load()
+            work -= c; delay -= m; count -= 1u64
+            continue
+        }
+        let victim: Option<u64> = .None
+        for i in 0u64..s.voices.len() {
+            if !s.remove_scratch[i] && s.voices[i].start.binding.priority < start.binding.priority {
+                let better = match victim {
+                    .None => true
+                    .Some(vi) => s.voices[i].start.binding.priority < s.voices[vi].start.binding.priority
+                        || (s.voices[i].start.binding.priority == s.voices[vi].start.binding.priority && s.voices[i].since < s.voices[vi].since)
+                }
+                if better { victim = .Some(i) }
+            }
+        }
+        let .Some(vi) = victim else {
+            s.dropped += 1u64
+            s.last_drop = .Some(start.instance.clone())
+            return
+        }
+        s.remove_scratch[vi] = true
+        steals += 1u64
+        let (c, m) = s.voices[vi].start.load()
+        work -= c; delay -= m; count -= 1u64
+    }
+    // Compact remaining voices in place preserving order.
+    let write = 0u64
+    for i in 0u64..s.voices.len() {
+        if !s.remove_scratch[i] {
+            if write != i { s.voices.swap(write, i) }
+            write += 1u64
+        }
+    }
+    s.voices.truncate(write)
+
+    let plan = b.plans[start.plan_idx]
+    let fade = bank_frames(plan.fade)
+    let to = s.listener.locate(start.at, start.binding.range)
+    let src_spd = if start.clip_idx is .Some(_) { start.velocity.length() } else { 1000.0f32 }
+    let ear_spd = if start.clip_idx is .Some(_) { STREAM_LISTENER_SPEED } else { 1000.0f32 }
+    let spatial = Vec.new<BankSpatialRenderer>()
+    if !s.scene.is_empty() && start.at is .Some(_) {
+        let sp = BankSpatialRenderer.new(s.scene[0u64], start.binding.spatial, start.binding.range, src_spd, ear_spd)
+        if sp.source.panning.ambisonic_order() is .Some(ord) {
+            s.ensure_ambi_buses(ord)
+        }
+        spatial.push(move sp)
+    }
+    let has_shot = false
+    let shot = StreamShot.empty()
+    if start.clip_idx is .Some(cidx) {
+        let rate = start.binding.pitch.to_f64()
+        let fastest = if !spatial.is_empty() { spatial[0u64].bounds[1u64] } else { 1.0f32 }
+        let still = SincReader.new(mut s.sinc, rate, false, 0.0f64)
+        let moving: Option<SincReader> = if fastest != 1.0f32 { .Some(SincReader.moving(mut s.sinc, rate, rate * fastest.to_f64(), false, 0.0f64)) } else { .None }
+        has_shot = true
+        shot = StreamShot { clip_idx: cidx, still, moving, travelled: 0.0f64 }
+    }
+    let dsp = Vec.new<BankVoiceDsp>()
+    if !has_shot {
+        if BankVoiceDsp.new(plan, b.sample_assets.view_of(), b.irs.view_of()) is .Ok(v) {
+            if start.elapsed > 0u32 {
+                let pvals = Vec.with_capacity<f32>(s.ramps.len())
+                for k in 0u64..s.ramps.len() { pvals.push(s.ramps[k].at(s.cursor)) }
+                v.skip(start.elapsed, pvals.view_of(), start.binding.pitch)
+            }
+            dsp.push(move v)
+        }
+    }
+    let orig = match start.at { .Some(a) => bv3_arr(a), .None => bv3_zero() }
+    s.voices.push(StreamPlaying {
+        start: move start, replaced: false, dsp: move dsp, has_shot, shot, since: s.cursor, release: .None
+        fade, filter: BankFilter.new(.Lowpass, FRAC_1_SQRT_2), from: to, to, turn: s.cursor
+        spatial: move spatial, origin: orig, moved: s.cursor, hush: BankHush.new(), late: false
+        peak_amp: 0.0f32, peak_ring: 0u32, stands: s.cursor, recent: Vec.new<[f32; 2]>()
+    })
+    s.starts += 1u64
+    s.stolen += steals
+    if s.voices.len() > s.high_water { s.high_water = s.voices.len() }
+}

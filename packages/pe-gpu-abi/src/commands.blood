@@ -1,0 +1,436 @@
+/// Handles of resources, their descriptors and the encoder that records commands.
+namespace pe_gpu_abi
+
+/// Optional GPU adapter/device capability bits shared across native Dawn and browser WebGPU.
+pub const FEAT_SUBGROUPS: u32           = 128u32
+pub const FEAT_MULTI_DRAW_INDIRECT: u32 = 256u32
+pub const FEAT_BINDLESS_TEXTURES: u32   = 512u32
+pub const FEAT_UPSCALE_SPATIAL: u32     = 1024u32
+pub const FEAT_UPSCALE_TEMPORAL: u32    = 2048u32
+pub const FEAT_UPSCALE_DLSS: u32        = 4096u32
+pub const FEAT_UPSCALE_FSR3: u32        = 8192u32
+pub const FEAT_UPSCALE_XESS: u32        = 16384u32
+/// Nonzero firstInstance in indexed indirect arguments requires a granted device feature.
+pub const FEAT_INDIRECT_FIRST_INSTANCE: u32 = 32768u32
+
+/// Normal rendering samples the zero-based submission at the start of
+/// each group of five. Detailed captures can opt into every picture.
+@inline
+pub fn core_sample(picture: u32) -> bool { (picture % 5u32) == 0u32 }
+
+@derive(Copy, Eq, Show)
+pub enum AbiError {
+    Gpu { inner: gpu.Error }
+    LeaseCapacity
+    StaleResource
+    InvalidPassState
+    InvalidLayout
+    RingFull
+}
+
+// ---------------------------------------------------------------------------
+// Typed Resource Handles (carrying wire ID + generational `gpu.ResourceId` lease)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Buffer {
+    pub id: u32
+    pub lease: gpu.ResourceId
+    pub size: u64
+    pub usage: gpu.BufferUsage
+}
+
+@derive(Copy, Eq, Show)
+pub struct Texture {
+    pub id: u32
+    pub lease: gpu.ResourceId
+    pub desc: gpu.TextureDesc
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextureView {
+    pub id: u32
+    pub lease: gpu.ResourceId
+    pub texture_id: u32
+    pub format: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sampler {
+    pub id: u32
+    pub lease: gpu.ResourceId
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShaderModule {
+    pub id: u32
+    pub lease: gpu.ResourceId
+}
+
+@derive(Copy, Eq, Show)
+pub struct BindGroupLayout {
+    pub id: u32
+    pub lease: gpu.ResourceId
+}
+
+@derive(Copy, Eq, Show)
+pub struct PipelineLayout {
+    pub id: u32
+    pub lease: gpu.ResourceId
+}
+
+@derive(Copy, Eq, Show)
+pub struct BindGroup {
+    pub id: u32
+    pub lease: gpu.ResourceId
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenderPipeline {
+    pub id: u32
+    pub lease: gpu.ResourceId
+}
+
+@derive(Copy, Eq, Show)
+pub struct ComputePipeline {
+    pub id: u32
+    pub lease: gpu.ResourceId
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuerySet {
+    pub id: u32
+    pub lease: gpu.ResourceId
+    pub count: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct BindGroupLayoutEntry {
+    pub binding: u32
+    pub visibility: u32
+    pub kind: u32
+    pub aux: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct BindGroupEntry {
+    pub binding: u32
+    pub res_kind: u32
+    pub res_id: u32
+    pub offset: u32
+    pub size: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct SamplerDesc {
+    pub address_mode: u32 = 0u32 // 0=clamp, 1=repeat, 2=mirror
+    pub mag_filter: u32 = 1u32   // 0=nearest, 1=linear
+    pub min_filter: u32 = 1u32
+    pub compare_op: u32 = 0xffu32 // 0xff=none
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenderPassDesc {
+    pub color_view: u32 = 0u32 // 0 = swapchain view
+    pub color_load: gpu.LoadOp = .Clear
+    pub clear_color: gpu.ClearColor = gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    pub depth_view: u32 = 0u32 // 0 = no depth attachment
+    pub depth_load: gpu.LoadOp = .Clear
+    pub depth_clear: f32 = 0.0f32 // Reverse-Z default
+}
+
+// ---------------------------------------------------------------------------
+// Recorded Command Encoder (records pass, copy, clear, query, readback commands)
+// ---------------------------------------------------------------------------
+
+pub struct CommandEncoder {
+    pub stream: CommandStream
+    pub used_leases: Vec<gpu.ResourceId>
+    pub active_pass: u32 // 0 = none, 1 = render, 2 = compute
+}
+
+pub const ENCODER_STEADY_LEASE_CAP: u64 = 4096u64
+
+pub fn CommandEncoder.new() -> CommandEncoder {
+    CommandEncoder {
+        stream: CommandStream.new()
+        used_leases: Vec.with_capacity<gpu.ResourceId>(32u64)
+        active_pass: 0u32
+    }
+}
+
+/// Resets an existing `CommandEncoder` in place for reuse across frames without reallocating
+/// its command or payload backing buffers (while still capping oversized startup buffers).
+pub fn CommandEncoder.reset(mut e: CommandEncoder) {
+    e.stream.clear()
+    if e.used_leases.cap() > ENCODER_STEADY_LEASE_CAP {
+        e.used_leases = Vec.with_capacity<gpu.ResourceId>(256u64)
+    } else {
+        e.used_leases.clear()
+    }
+    e.active_pass = 0u32
+}
+
+pub fn CommandEncoder.track_lease(mut e: CommandEncoder, lease: gpu.ResourceId) {
+    e.used_leases.push(lease)
+}
+
+pub fn CommandEncoder.begin_render_pass(mut e: CommandEncoder, label: str, desc: RenderPassDesc) {
+    let (lbl_off, lbl_len) = e.stream.push_payload_str(label)
+    e.stream.push_hdr(OP_BEGIN_RENDER_PASS, 11u32)
+    e.stream.push_word(desc.color_view)
+    e.stream.push_word(match desc.color_load { .Load => 0u32, .Clear => 1u32 })
+    e.stream.push_word(std.f32.to_bits(desc.clear_color.r))
+    e.stream.push_word(std.f32.to_bits(desc.clear_color.g))
+    e.stream.push_word(std.f32.to_bits(desc.clear_color.b))
+    e.stream.push_word(std.f32.to_bits(desc.clear_color.a))
+    e.stream.push_word(desc.depth_view)
+    e.stream.push_word(match desc.depth_load { .Load => 0u32, .Clear => 1u32 })
+    e.stream.push_word(std.f32.to_bits(desc.depth_clear))
+    e.stream.push_word(lbl_off)
+    e.stream.push_word(lbl_len)
+    e.active_pass = 1u32
+}
+
+pub fn CommandEncoder.end_render_pass(mut e: CommandEncoder) {
+    e.stream.push_hdr(OP_END_PASS, 1u32)
+    e.stream.push_word(PASS_RENDER)
+    e.active_pass = 0u32
+}
+
+pub fn CommandEncoder.begin_compute_pass(mut e: CommandEncoder, label: str) {
+    let (lbl_off, lbl_len) = e.stream.push_payload_str(label)
+    e.stream.push_hdr(OP_BEGIN_COMPUTE_PASS, 2u32)
+    e.stream.push_word(lbl_off)
+    e.stream.push_word(lbl_len)
+    e.active_pass = 2u32
+}
+
+pub fn CommandEncoder.end_compute_pass(mut e: CommandEncoder) {
+    e.stream.push_hdr(OP_END_PASS, 1u32)
+    e.stream.push_word(PASS_COMPUTE)
+    e.active_pass = 0u32
+}
+
+pub fn CommandEncoder.set_render_pipeline(mut e: CommandEncoder, pipe: RenderPipeline) {
+    e.used_leases.push(pipe.lease)
+    e.stream.push_hdr(OP_SET_PIPELINE, 2u32)
+    e.stream.push_word(PASS_RENDER)
+    e.stream.push_word(pipe.id)
+}
+
+pub fn CommandEncoder.set_compute_pipeline(mut e: CommandEncoder, pipe: ComputePipeline) {
+    e.used_leases.push(pipe.lease)
+    e.stream.push_hdr(OP_SET_PIPELINE, 2u32)
+    e.stream.push_word(PASS_COMPUTE)
+    e.stream.push_word(pipe.id)
+}
+
+pub fn CommandEncoder.set_bind_group(
+    mut e: CommandEncoder,
+    pass_kind: u32,
+    group_index: u32,
+    group: BindGroup,
+    dynamic_offsets: [u32],
+) {
+    e.used_leases.push(group.lease)
+    let dyn_len: u32 = dynamic_offsets.len().to_u32()
+    e.stream.push_hdr(OP_SET_BIND_GROUP, 4u32 + dyn_len)
+    e.stream.push_word(pass_kind)
+    e.stream.push_word(group_index)
+    e.stream.push_word(group.id)
+    e.stream.push_word(dyn_len)
+    for i in 0u64..dynamic_offsets.len() {
+        e.stream.push_word(dynamic_offsets[i])
+    }
+}
+
+pub fn CommandEncoder.set_vertex_buffer(mut e: CommandEncoder, slot: u32, buf: Buffer, offset: u32, size: u32) {
+    e.used_leases.push(buf.lease)
+    e.stream.push_hdr(OP_SET_VERTEX_BUFFER, 4u32)
+    e.stream.push_word(slot)
+    e.stream.push_word(buf.id)
+    e.stream.push_word(offset)
+    e.stream.push_word(size)
+}
+
+pub fn CommandEncoder.set_index_buffer(mut e: CommandEncoder, buf: Buffer, fmt: gpu.IndexFormat, offset: u32, size: u32) {
+    e.used_leases.push(buf.lease)
+    e.stream.push_hdr(OP_SET_INDEX_BUFFER, 4u32)
+    e.stream.push_word(buf.id)
+    e.stream.push_word(match fmt { .U16 => 0u32, .U32 => 1u32 })
+    e.stream.push_word(offset)
+    e.stream.push_word(size)
+}
+
+pub fn CommandEncoder.set_viewport(mut e: CommandEncoder, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
+    e.stream.push_hdr(OP_SET_VIEWPORT, 6u32)
+    e.stream.push_word(std.f32.to_bits(x))
+    e.stream.push_word(std.f32.to_bits(y))
+    e.stream.push_word(std.f32.to_bits(w))
+    e.stream.push_word(std.f32.to_bits(h))
+    e.stream.push_word(std.f32.to_bits(min_depth))
+    e.stream.push_word(std.f32.to_bits(max_depth))
+}
+
+pub fn CommandEncoder.set_scissor_rect(mut e: CommandEncoder, rect: gpu.DeviceBox) {
+    e.stream.push_hdr(OP_SET_SCISSOR_RECT, 4u32)
+    e.stream.push_word(rect.x0())
+    e.stream.push_word(rect.y0())
+    e.stream.push_word(rect.width())
+    e.stream.push_word(rect.height())
+}
+
+pub fn CommandEncoder.draw(mut e: CommandEncoder, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+    e.stream.push_hdr(OP_DRAW, 4u32)
+    e.stream.push_word(vertices)
+    e.stream.push_word(instances)
+    e.stream.push_word(first_vertex)
+    e.stream.push_word(first_instance)
+    e.stream.draw_calls += 1u32
+}
+
+@inline(always)
+pub fn CommandEncoder.draw_indexed(
+    mut e: CommandEncoder,
+    indices: u32,
+    instances: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+) {
+    e.stream.push_cmd5(OP_DRAW_INDEXED, indices, instances, first_index, base_vertex.to_u32(), first_instance)
+    e.stream.draw_calls += 1u32
+}
+
+pub fn CommandEncoder.draw_indirect(mut e: CommandEncoder, indirect_buf: Buffer, offset: u32) {
+    e.used_leases.push(indirect_buf.lease)
+    e.stream.push_hdr(OP_DRAW_INDIRECT, 3u32)
+    e.stream.push_word(0u32)
+    e.stream.push_word(indirect_buf.id)
+    e.stream.push_word(offset)
+    e.stream.draw_calls += 1u32
+}
+
+pub fn CommandEncoder.draw_indexed_indirect(mut e: CommandEncoder, indirect_buf: Buffer, offset: u32) {
+    e.used_leases.push(indirect_buf.lease)
+    e.stream.push_hdr(OP_DRAW_INDIRECT, 3u32)
+    e.stream.push_word(1u32)
+    e.stream.push_word(indirect_buf.id)
+    e.stream.push_word(offset)
+    e.stream.draw_calls += 1u32
+}
+
+pub fn CommandEncoder.dispatch_workgroups(mut e: CommandEncoder, x: u32, y: u32, z: u32) {
+    e.stream.push_hdr(OP_DISPATCH_WORKGROUPS, 3u32)
+    e.stream.push_word(x)
+    e.stream.push_word(y)
+    e.stream.push_word(z)
+    e.stream.compute_dispatches += 1u32
+}
+
+pub fn CommandEncoder.copy_buffer_to_buffer(mut e: CommandEncoder, src: Buffer, src_off: u32, dst: Buffer, dst_off: u32, size: u32) {
+    e.used_leases.push(src.lease)
+    e.used_leases.push(dst.lease)
+    e.stream.push_hdr(OP_COPY_BUFFER_TO_BUFFER, 5u32)
+    e.stream.push_word(src.id)
+    e.stream.push_word(src_off)
+    e.stream.push_word(dst.id)
+    e.stream.push_word(dst_off)
+    e.stream.push_word(size)
+}
+
+pub fn CommandEncoder.copy_texture_to_buffer(
+    mut e: CommandEncoder,
+    src: Texture,
+    mip: u32,
+    dst: Buffer,
+    dst_off: u32,
+    layout: gpu.RowLayout,
+) fails { AbiError } {
+    let .Some(bpr) = layout.aligned_bpr_u32() else { fail .InvalidLayout }
+    e.used_leases.push(src.lease)
+    e.used_leases.push(dst.lease)
+    e.stream.push_hdr(OP_COPY_TEXTURE_TO_BUFFER, 8u32)
+    e.stream.push_word(src.id)
+    e.stream.push_word(mip)
+    e.stream.push_word(dst.id)
+    e.stream.push_word(dst_off)
+    e.stream.push_word(bpr)
+    e.stream.push_word(layout.height())
+    e.stream.push_word(layout.width())
+    e.stream.push_word(layout.height())
+}
+
+pub fn CommandEncoder.copy_texture_to_texture(
+    mut e: CommandEncoder,
+    src: Texture,
+    src_mip: u32,
+    dst: Texture,
+    dst_mip: u32,
+    src_x: u32,
+    src_y: u32,
+    width: u32,
+    height: u32,
+) {
+    e.used_leases.push(src.lease)
+    e.used_leases.push(dst.lease)
+    e.stream.push_hdr(OP_COPY_TEXTURE_TO_TEXTURE, 8u32)
+    e.stream.push_word(src.id)
+    e.stream.push_word(src_mip)
+    e.stream.push_word(dst.id)
+    e.stream.push_word(dst_mip)
+    e.stream.push_word(src_x)
+    e.stream.push_word(src_y)
+    e.stream.push_word(width)
+    e.stream.push_word(height)
+}
+
+pub fn CommandEncoder.clear_buffer(mut e: CommandEncoder, buf: Buffer, offset: u32, size: u32) {
+    e.used_leases.push(buf.lease)
+    e.stream.push_hdr(OP_CLEAR_BUFFER, 3u32)
+    e.stream.push_word(buf.id)
+    e.stream.push_word(offset)
+    e.stream.push_word(size)
+}
+
+pub fn CommandEncoder.resolve_query_set(
+    mut e: CommandEncoder,
+    qs: QuerySet,
+    first_query: u32,
+    query_count: u32,
+    dst: Buffer,
+    dst_off: u32,
+) {
+    e.used_leases.push(qs.lease)
+    e.used_leases.push(dst.lease)
+    e.stream.push_hdr(OP_RESOLVE_QUERY_SET, 5u32)
+    e.stream.push_word(qs.id)
+    e.stream.push_word(first_query)
+    e.stream.push_word(query_count)
+    e.stream.push_word(dst.id)
+    e.stream.push_word(dst_off)
+}
+
+pub fn CommandEncoder.push_error_scope(mut e: CommandEncoder, filter: u32) {
+    e.stream.push_hdr(OP_ERROR_SCOPE, 2u32)
+    e.stream.push_word(ERR_SCOPE_PUSH)
+    e.stream.push_word(filter)
+    e.stream.error_scope_count += 1u32
+}
+
+pub fn CommandEncoder.pop_error_scope(mut e: CommandEncoder, scope_id: u32) {
+    e.stream.push_hdr(OP_ERROR_SCOPE, 2u32)
+    e.stream.push_word(ERR_SCOPE_POP)
+    e.stream.push_word(scope_id)
+}
+
+pub fn CommandEncoder.request_readback(mut e: CommandEncoder, req_id: u32, buf: Buffer, offset: u32, size: u32) {
+    e.used_leases.push(buf.lease)
+    e.stream.push_hdr(OP_MAP_ASYNC, 4u32)
+    e.stream.push_word(req_id)
+    e.stream.push_word(buf.id)
+    e.stream.push_word(offset)
+    e.stream.push_word(size)
+    e.stream.readback_count += 1u32
+}

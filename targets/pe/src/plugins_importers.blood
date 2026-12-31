@@ -1,0 +1,463 @@
+/// Cooks models and imports assets with the importers.
+namespace pe
+
+priv fn import_error_to_fault(file: str, e: pe_importers.ImportError) -> engine.EngineFault {
+    match e {
+        .LimitExceeded { reason } => engine.EngineFault.new("limit_exceeded", "${file}: ${reason}")
+        .FuelExhausted { consumed, limit } => engine.EngineFault.new(
+            "fuel_exhausted",
+            "${file}: importer fuel exhausted (${consumed}/${limit})",
+        )
+        .Unsupported { reason } => engine.EngineFault.new("unsupported_format", "${file}: ${reason}")
+        .CodecUnavailable { codec } => engine.EngineFault.new("codec_unavailable", "${file}: codec unavailable: ${codec}")
+        _ => engine.EngineFault.new("import_failed", "${file}: ${e.message()}")
+    }
+}
+
+/// Metered raw-bytes -> `VMD1` intermediate cooker wrapping `pe_importers.import_and_cook_metered`
+/// and `pe_importers.encode_vmd1` with `pe_importers.PureFallbackCodecSeam`.
+pub fn cook_model_metered_vmd1(
+    file: str,
+    raw: [u8],
+    settings: pe_importers.CookSettings,
+    limits: pe_importers.ImportLimits,
+) -> Result<(Vec<u8>, pe_importers.MeteredImportOutcome), engine.EngineFault> {
+    let outcome = pe_importers.import_and_cook_metered(
+        file,
+        raw,
+        settings,
+        limits,
+        pe_importers.PureFallbackCodecSeam {},
+    ) catch {
+        e => return .Err(import_error_to_fault(file, e))
+    }
+    let vmd1 = pe_importers.encode_vmd1(outcome.package)
+    .Ok((move vmd1, move outcome))
+}
+
+/// Analyze the decoded rig and bind pose in the importer that produced it.
+pub fn review_live_model_host(
+    id: str, old: art.ModelFile, next: art.ModelFile, colliders: [str],
+) -> Result<(Option<str>, Option<str>, bool, std.json.Value), engine.EngineFault> {
+    let report = pe_importers.review_live_model(id, old, next, colliders) catch {
+        e => return .Err(engine.EngineFault.new("invalid_model", "${id}: ${e}"))
+    }
+    .Ok((report.rest, report.clocks, report.refit, report.bounds))
+}
+
+/// Core pure-Venom metered model cooking helper backing `ImportersAssetCooker` and `import_model_asset_host`.
+pub fn cook_model_via_importers(
+    file: str,
+    raw: [u8],
+    settings_json: str,
+) -> Result<engine.CookedModelAsset, engine.EngineFault> {
+    let limits = pe_importers.ImportLimits.verified_model(raw.len())
+    if raw.len() > limits.max_file_bytes {
+        return .Err(engine.EngineFault.new("limit_exceeded", "${file}: input asset exceeds max_file_bytes"))
+    }
+    let mem = std.fuel.MemoryBudget.new(limits.memory_budget)
+    let est_bytes = raw.len() * 4u64 + 4096u64
+    if mem.try_reserve(est_bytes).is_err() {
+        return .Err(engine.EngineFault.new("limit_exceeded", "${file}: input exceeds deterministic MemoryBudget"))
+    }
+    let err_opt: Option<pe_importers.ImportError> = .None
+    let metered = std.fuel.run_metered<Option<pe_importers.CookedModelOutput>>(limits.fuel_budget, || {
+        match try pe_importers.import_model_asset_with_limits(file, raw, settings_json, limits) {
+            .Ok(out) => .Some(move out)
+            .Err(e) => { err_opt = .Some(move e); .None }
+        }
+    })
+    match metered {
+        .Ok(.Some(out)) => .Ok(engine.CookedModelAsset {
+            vmd1_bytes: move out.vmd1_bytes
+            digest: out.digest
+            report_json: out.report_json
+        })
+        .Ok(.None) => match err_opt {
+            .Some(e) => .Err(import_error_to_fault(file, e))
+            .None => .Err(engine.EngineFault.new("import_failed", "${file}: model import failed"))
+        }
+        .Err(_) => .Err(engine.EngineFault.new(
+            "fuel_exhausted",
+            "${file}: importer fuel exhausted (${std.fuel.consumed()}/${limits.fuel_budget})",
+        ))
+    }
+}
+
+pub fn cook_model_via_importers_parallel(
+    file: str,
+    raw: [u8],
+    settings_json: str,
+) -> Result<engine.CookedModelAsset, engine.EngineFault> {
+    let limits = pe_importers.ImportLimits.verified_model(raw.len())
+    if raw.len() > limits.max_file_bytes {
+        return .Err(engine.EngineFault.new("limit_exceeded", "${file}: input asset exceeds max_file_bytes"))
+    }
+    let mem = std.fuel.MemoryBudget.new(limits.memory_budget)
+    let est_bytes = raw.len() * 4u64 + 4096u64
+    if mem.try_reserve(est_bytes).is_err() {
+        return .Err(engine.EngineFault.new("limit_exceeded", "${file}: input exceeds deterministic MemoryBudget"))
+    }
+    let err_opt: Option<pe_importers.ImportError> = .None
+    let metered = std.fuel.run_metered<Option<pe_importers.CookedModelOutput>>(limits.fuel_budget, || {
+        match try pe_importers.import_model_asset_with_limits_parallel(file, raw, settings_json, limits) {
+            .Ok(out) => .Some(move out)
+            .Err(e) => { err_opt = .Some(move e); .None }
+        }
+    })
+    match metered {
+        .Ok(.Some(out)) => .Ok(engine.CookedModelAsset {
+            vmd1_bytes: move out.vmd1_bytes
+            digest: out.digest
+            report_json: out.report_json
+        })
+        .Ok(.None) => match err_opt {
+            .Some(e) => .Err(import_error_to_fault(file, e))
+            .None => .Err(engine.EngineFault.new("import_failed", "${file}: model import failed"))
+        }
+        .Err(_) => .Err(engine.EngineFault.new(
+            "fuel_exhausted",
+            "${file}: importer fuel exhausted (${std.fuel.consumed()}/${limits.fuel_budget})",
+        ))
+    }
+}
+
+/// Core pure-Venom metered hair groom cooking helper backing `asset.import` for Alembic `.abc`
+/// `ICurves` and OpenUSD `UsdGeomBasisCurves` -> canonical `HGRM` v1 binary assets.
+pub fn cook_hair_via_importers(
+    file: str,
+    raw: [u8],
+    settings_json: str,
+) -> Result<pe_importers.CookedHairGroomOutput, engine.EngineFault> {
+    let limits = pe_importers.ImportLimits.verified_model(raw.len())
+    let out = pe_importers.cook_hair_groom_hgrm(file, raw, settings_json, limits) catch {
+        e => return .Err(import_error_to_fault(file, e))
+    }
+    .Ok(move out)
+}
+
+priv fn plugins_path_basename_ext(path: str) -> (str, str) {
+    let norm = path.replace("\\", "/")
+    let raw: [u8] = norm
+    let slash: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        if raw[i] == 47u8 { slash = .Some(i) }
+    }
+    let name = match slash {
+        .Some(pos) => std.text.from_utf8_lossy(raw[(pos + 1u64)..raw.len()])
+        .None => norm.clone()
+    }
+    let nraw: [u8] = name
+    let dot: Option<u64> = .None
+    for i in 0u64..nraw.len() {
+        if nraw[i] == 46u8 { dot = .Some(i) }
+    }
+    let ext = match dot {
+        .Some(pos) => std.text.ascii_lower_str(std.text.from_utf8_lossy(nraw[(pos + 1u64)..nraw.len()]))
+        .None => ""
+    }
+    (move name, move ext)
+}
+
+priv fn plugins_resolve_asset_rel_path(root_label: str, raw_path: str) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    let norm = raw_path.replace("\\", "/")
+    let home = root_label.replace("\\", "/")
+    let rel = if !home.is_empty() && norm.starts_with(home) {
+        let from = if home.ends_with("/") { home.len() } else { home.len() + 1u64 }
+        if from <= norm.len() { norm[from..norm.len()].clone() } else { norm.clone() }
+    } else {
+        norm.clone()
+    }
+    let clean = match engine.sanitize_rel_path(rel) {
+        .Ok(c) => c
+        .Err(_) => {
+            let full_root = match engine.Errands.whole_path(root_label) {
+                .Ok(fr) => fr.replace("\\", "/")
+                .Err(_) => home.clone()
+            }
+            if !full_root.is_empty() && norm.starts_with(full_root) {
+                let from = if full_root.ends_with("/") { full_root.len() } else { full_root.len() + 1u64 }
+                engine.sanitize_rel_path(norm[from..norm.len()].clone())?
+            } else {
+                return .Err(engine.EngineFault.new("invalid_request", "source must be in this project's assets/ folder"))
+            }
+        }
+    }
+    if !clean.starts_with("assets/") || clean.starts_with("assets/data/") {
+        return .Err(engine.EngineFault.new("invalid_request", "place local sources beneath assets/ outside the immutable data folder"))
+    }
+    .Ok(clean)
+}
+
+priv fn plugins_finish_host_asset_import(
+    mut svc: engine.EngineService,
+    sess: engine.Session,
+    args: std.json.Value,
+    args_json: str,
+    base: str,
+    old: engine.Project,
+    next: engine.Project,
+    kept: pe_plugin.KeptFile,
+    details_json: str,
+) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    next.validate_since(old)?
+    let dry = engine.j_opt_bool(args, "dryRun", false)
+    let staged = engine.j_opt_bool(args, "stage", false)
+    sess.require_grant(.Stage)?
+    if !dry && !staged { sess.require_grant(.Commit)? }
+    let key = if dry { "" } else { engine.extract_request_key(args)? }
+    if !dry {
+        engine.Errands.keep(svc.store.root_label, kept)?
+    }
+    let rows = engine.diff_projects(old, next)?
+    let gone = engine.JsonOut.with_capacity(256u64)
+    let tree_digest = ""
+    if dry {
+        gone.push_raw("\"dryRun\":true")
+        tree_digest = next.fingerprint()
+    } else if staged {
+        let st = svc.store.stage_tree(sess, base, next, .None, false)?
+        tree_digest = st.tree.clone()
+        gone.push_raw("\"stageId\":"); gone.push_str(st.id)
+    } else if rows.is_empty() {
+        tree_digest = next.fingerprint()
+        gone.push_raw("\"revision\":"); gone.push_str(base); gone.push_raw(",\"unchanged\":true")
+    } else {
+        let message = engine.j_opt_str(args, "message") ?? "asset.import"
+        let rev = svc.store.commit_tree(sess, base, .None, next, message, false)?
+        tree_digest = rev.tree.clone()
+        gone.push_raw("\"revision\":"); gone.push_str(rev.id)
+        let _ = svc.flush_workspace_on_commit()?
+    }
+    let jb = engine.JsonOut.with_capacity(details_json.len() + 512u64)
+    jb.push_byte(123u8)
+    jb.push_raw(gone.into_str())
+    jb.push_raw(",\"base\":"); jb.push_str(base)
+    jb.push_raw(",\"tree\":"); jb.push_str(tree_digest)
+    jb.push_raw(",\"changes\":"); jb.push_u64(rows.len())
+    jb.push_raw(",\"invalidated\":"); jb.push_str_list(engine.invalidated_subsystems(old, next, rows.view_of()).view_of())
+    jb.push_raw(",\"details\":"); jb.push_raw(details_json)
+    jb.push_byte(125u8)
+    let out = jb.into_str()
+    if !dry {
+        out = svc.store.commit_receipt(svc.actor, "asset.import", key, engine.request_hash(args_json), out)?
+    }
+    .Ok(out)
+}
+
+/// Intercepts `asset.import` requests for Alembic `.abc` (`ICurves` -> `HGRM` `"format":"hair"`,
+/// `IPolyMesh` -> `VMD1` `"format":"model"`) and OpenUSD `UsdGeomBasisCurves` (`HGRM` `"format":"hair"`).
+/// Returns `.Ok(.None)` immediately (zero overhead!) for all other asset types.
+priv fn try_import_hair_or_alembic_host(
+    mut svc: engine.EngineService,
+    args_json: str,
+) -> Result<Option<str>, engine.EngineFault> needs { engine.Errands } {
+    let args = match engine.parse_json_obj(args_json) {
+        .Ok(v) => move v
+        .Err(_) => return .Ok(.None)
+    }
+    let .Some(raw_path) = engine.j_opt_str(args, "path") else { return .Ok(.None) }
+    let (name, ending) = plugins_path_basename_ext(raw_path)
+    if ending != "abc" && ending != "usd" && ending != "usda" && ending != "usdc" && ending != "usdz" {
+        return .Ok(.None)
+    }
+    let settings = match args.get_view("settings") {
+        .Some(v) => v.to_owned()
+        .None => std.json.object().finish()
+    }
+    if !(settings is .Object { .. }) { return .Ok(.None) }
+    if settings.get_view("stream") is .Some(sv) && !(sv is .Null) { return .Ok(.None) }
+    let kind = engine.j_opt_str(settings, "kind") ?? ""
+    if kind == "surface" || kind == "profile" { return .Ok(.None) }
+
+    // Validate session, grants, idempotency receipt, and read raw source bytes
+    let sid = engine.j_req_str(args, "session")?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    if !sess.active { return .Err(engine.EngineFault.new("session_closed", "Session is already closed")) }
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    sess.require_grant(.Stage)?
+    if !engine.j_opt_bool(args, "dryRun", false) {
+        if svc.store.check_receipt(svc.actor, "asset.import", engine.extract_request_key(args)?, engine.request_hash(args_json))? is .Some(prev) {
+            return .Ok(.Some(prev))
+        }
+    }
+    let id = engine.check_id(engine.j_req_str(args, "id")?)?
+    let license = engine.j_req_str(args, "license")?
+    let author = engine.j_req_str(args, "author")?
+    let base = engine.j_req_str(args, "base")?
+    let old = svc.store.read_revision(base)?
+    let rel_path = plugins_resolve_asset_rel_path(svc.store.root_label, raw_path)?
+    let max_file = engine.source_allowance(old).max_file_bytes
+    let raw_limit = engine.raw_asset_limit(max_file, ending, kind, false)
+    let raw = engine.Errands.bring(svc.store.root_label, rel_path, raw_limit)?
+    let raw_digest = pe_codec.digest(raw.view_of())
+    if engine.j_opt_str(args, "digest") is .Some(pin) && pin != raw_digest {
+        return .Err(engine.EngineFault.with_detail("digest_mismatch", "source digest mismatch", "{\"digest\":\"${raw_digest}\"}"))
+    }
+
+    let limits = pe_importers.ImportLimits.verified_model(raw.len())
+    let settings_str = std.json.encode<std.json.Value>(settings)
+
+    if pe_importers.is_hair_groom_source(name, raw.view_of(), settings, limits) {
+        let cooked = cook_hair_via_importers(name, raw.view_of(), settings_str)?
+        let hgrm_len = cooked.hgrm_bytes.len()
+        if hgrm_len > max_file {
+            return .Err(engine.EngineFault.new("file_too_large", "cooked asset exceeds game.budgets.assets.maxFileBytes (${max_file})"))
+        }
+        let sha256 = pe_codec.sha256(cooked.hgrm_bytes.view_of())
+        let rep_val = match engine.parse_json_obj(cooked.report_json) {
+            .Ok(v) => move v
+            .Err(_) => std.json.object().finish()
+        }
+        let s_out = std.json.object()
+        if settings is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k != "hairGroom" && k != "report" && k != "sourceDigest" && k != "importer" {
+                    s_out.push(k, values[i])
+                }
+            }
+        }
+        s_out.push("sourceDigest", std.json.Value.Str { value: raw_digest })
+        s_out.push("hairGroom", rep_val)
+        s_out.push("report", rep_val)
+        s_out.push("importer", std.json.Value.from_u64(2u64))
+        let final_settings = s_out.finish()
+        let settings_text = std.json.encode<std.json.Value>(final_settings)
+        let distribute = engine.j_opt_bool(args, "distribute", false)
+        let next = old.clone_project()
+        let asset = engine.import_asset_bytes(mut next, id, "hair", cooked.hgrm_bytes.view_of(), author, license, distribute, settings_text)?
+        if !cooked.digest.is_empty() && cooked.digest != asset.digest {
+            return .Err(engine.EngineFault.new("digest_mismatch", "cooked HGRM digest mismatch"))
+        }
+        let asset_val = match engine.parse_json_obj(asset.to_json()) {
+            .Ok(v) => move v
+            .Err(_) => std.json.object().finish()
+        }
+
+        let det = std.json.object()
+        det.push("id", std.json.Value.Str { value: id })
+        det.push("format", std.json.Value.Str { value: "hair" })
+        det.push("codec", std.json.Value.Str { value: "HGRM" })
+        det.push("strandCount", std.json.Value.from_u64(cooked.strand_count.to_u64()))
+        det.push("guideCount", std.json.Value.from_u64(cooked.guide_count.to_u64()))
+        det.push("cvsPerStrand", std.json.Value.from_u64(cooked.cvs_per_strand.to_u64()))
+        det.push("bytes", std.json.Value.from_u64(hgrm_len))
+        det.push("asset", asset_val)
+        det.push("sha256", std.json.Value.Str { value: sha256 })
+        det.push("report", rep_val)
+        det.push("importer", std.json.Value.from_u64(2u64))
+        let det_json = std.json.encode<std.json.Value>(det.finish())
+        let kept = pe_plugin.KeptFile { digest: asset.digest.clone(), format: "hair", bytes: move cooked.hgrm_bytes }
+        return .Ok(.Some(plugins_finish_host_asset_import(mut svc, sess, args, args_json, base, old, next, kept, det_json)?))
+    }
+
+    // Alembic `.abc` containing `IPolyMesh`: cook into canonical `VMD1` `"format": "model"`!
+    if ending == "abc" {
+        let cooked = cook_model_via_importers(name, raw.view_of(), settings_str)?
+        let file = engine.package_cooked_model(raw_digest, move settings, move cooked)?
+        let payload = match move file.cooked {
+            .Some(b) => move b
+            .None => return .Err(engine.EngineFault.new("import_failed", "${name}: missing cooked VMD1 payload"))
+        }
+        if payload.len() > max_file {
+            return .Err(engine.EngineFault.new("file_too_large", "cooked asset exceeds game.budgets.assets.maxFileBytes (${max_file})"))
+        }
+        let stored_digest = pe_codec.digest(payload.view_of())
+        let sha256 = pe_codec.sha256(payload.view_of())
+        let next = old.clone_project()
+        let settings_text = std.json.encode<std.json.Value>(file.settings)
+        let distribute = engine.j_opt_bool(args, "distribute", false)
+        let asset = engine.import_asset_bytes(mut next, id, file.format, payload.view_of(), author, license, distribute, settings_text)?
+        let det = std.json.object()
+        det.push("id", std.json.Value.Str { value: id })
+        det.push("asset", match engine.parse_json_obj(asset.to_json()) { .Ok(v) => move v, .Err(_) => std.json.object().finish() })
+        det.push("sha256", std.json.Value.Str { value: sha256 })
+        det.push("report", file.report)
+        det.push("importer", std.json.Value.from_u64(file.importer))
+        let det_json = std.json.encode<std.json.Value>(det.finish())
+        let kept = pe_plugin.KeptFile { digest: stored_digest, format: asset.format.clone(), bytes: move payload }
+        return .Ok(.Some(plugins_finish_host_asset_import(mut svc, sess, args, args_json, base, old, next, kept, det_json)?))
+    }
+
+    // Regular USD polygonal meshes fall straight through to standard `EngineService.import_asset_with`.
+    .Ok(.None)
+}
+
+/// Host `engine.AssetCooker` layer binding `pe-importers` into `engine`'s zero-plugin-dep
+/// `asset.import` pipeline (`GLB`, `glTF`, `FBX`, `OBJ`, `ABC`, `USD`/`USDA`/`USDC`/`USDZ`, `STL`, `PLY`, `ZIP`).
+///
+/// Enforces `pe_importers.ImportLimits` memory & fuel caps (`std.fuel.MemoryBudget` +
+/// `std.fuel.run_metered`) and cooks roundtrip-verified `art.ModelFile` (`VMD1`) bytes +
+/// BLAKE3 digest + canonical JSON report.
+pub layer ImportersAssetCooker: engine.AssetCooker {
+    fn cook_model(file: str, raw: [u8], settings_json: str) -> Result<engine.CookedModelAsset, engine.EngineFault> {
+        cook_model_via_importers(file, raw, settings_json)
+    }
+}
+
+/// Host `asset.import` entrypoint binding `pe-importers` via `engine.EngineService.import_asset_with`
+/// (3D models + Alembic/USD `HGRM` hair grooms + PNG/SVG/surface/WAV/font/profile; zero `.Ffi` requirement on callers).
+pub fn import_model_asset_host(
+    mut svc: engine.EngineService,
+    args_json: str,
+) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    if try_import_hair_or_alembic_host(mut svc, args_json)? is .Some(reply) {
+        return .Ok(reply)
+    }
+    // One route for direct, resident, SDK and custom authoring calls.
+    // Decoding uses the native codec service only in the child.
+    svc.import_asset_with(args_json, |file: str, raw: [u8], settings_json: str| -> Result<engine.CookedModelAsset, engine.EngineFault> {
+        cook_model_via_importers_parallel(file, raw, settings_json)
+    }, true)
+}
+
+/// Full native host `asset.import` entrypoint requiring both `engine.AssetCooker` (`ImportersAssetCooker`)
+/// and `pe.ffi.codecs.CodecsRaw` (FLAC/MP3/OGG/WAV audio streaming + 3D models).
+fn cook_host_recording(header: std.json.Value, raw: [u8]) -> Result<engine.AssetFile,engine.EngineFault>
+needs { pe.ffi.codecs.CodecsRaw } {
+    let kind = engine.j_req_str(header,"kind")?
+    let name = engine.j_req_str(header,"name")?
+    let id = engine.j_opt_str(header,"id") ?? ""
+    let settings = match header.get_view("settings") {
+        .Some(v) => v.to_owned()
+        .None => std.json.object().finish()
+    }
+    if kind != "memory" && kind != "stream" { return .Err(engine.EngineFault.new("invalid_request","invalid recording request")) }
+    let selected = pe_importers.recording_member(name,raw,settings,kind == "memory") catch {
+        e => return .Err(import_error_to_fault(name,e))
+    }
+    if selected.content is .Some(data) {
+        return cook_selected_recording(id,selected.name,data.view_of(),settings,kind=="memory")
+    }
+    cook_selected_recording(id,selected.name,raw,settings,kind=="memory")
+}
+
+priv fn cook_selected_recording(id:str,name:str,source:[u8],settings:std.json.Value,fab:bool)
+    -> Result<engine.AssetFile,engine.EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    let ending = engine.recording_ending(name)?
+    if ending != "ogg" {
+        let pcm = engine.decode_recording_native(source,ending)?
+        return engine.finish_recording(id,name,source,settings,fab,move pcm)
+    }
+    // Vendored miniaudio has no Vorbis backend.
+    let pcm = pe_importers.decode_audio_pure(source,0u32,0u32) catch {
+        e => return .Err(import_error_to_fault(name,e))
+    }
+    if pcm.channels == 0u32 { return .Err(engine.EngineFault.new("invalid_request","empty recording")) }
+    let decoded = engine.DecodedAudio {
+        channels:pcm.channels.to_u64(),sample_rate:pcm.sample_rate,
+        frames:pcm.samples.len()/pcm.channels.to_u64(),samples:move pcm.samples
+    }
+    engine.finish_recording(id,name,source,settings,fab,move decoded)
+}
+
+pub fn import_asset_host_full(
+    mut svc: engine.EngineService,
+    args_json: str,
+) -> Result<str, engine.EngineFault> needs { engine.Errands, pe.ffi.codecs.CodecsRaw, engine.AssetCooker } {
+    if try_import_hair_or_alembic_host(mut svc, args_json)? is .Some(reply) {
+        return .Ok(reply)
+    }
+    svc.import_asset_with_host(args_json)
+}
