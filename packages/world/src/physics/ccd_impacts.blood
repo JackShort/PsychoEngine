@@ -51,6 +51,7 @@ priv fn solve_local_impact(
     t_elapsed: f64, left: f64, winner: Option<(BodyPair, Feature)>,
     allow_escalate: bool,
     mut local_obs: Vec<ObsRec>,
+    mut local_witnesses: Vec<ContactWitness>,
     mut local_supports: Vec<(u64, u64, f64)>,
 ) -> Result<Option<BodyPair>, str> {
     let terrain_idx = base_bodies.len() - 1u64
@@ -173,6 +174,10 @@ priv fn solve_local_impact(
         ))
     }
 
+    if config.contact_witness_layers != 0u32 {
+        capture_contact_witnesses(config.contact_witness_layers, base_bodies, moving.view_of(), mut contacts, mut local_witnesses)
+    }
+
     let joint_ws = JointWorkspace.new()
     let joint_states = Vec.with_capacity<JointState>(island.links.len())
     for k in 0u64..island.links.len() {
@@ -252,10 +257,10 @@ priv fn solve_local_impact(
         if !cc.any_touched() { continue }
         let ba = moving[cc.pair.a.to_u64()]
         let bb = moving[cc.pair.b.to_u64()]
-        if cc.deepest_touched_detail(ba, bb) is .Some((contact, feature, vn, vt)) {
+        if cc.observed_contact(ba, bb) is .Some((contact, feature, vn, vt, witness)) {
             local_obs.push(ObsRec {
                 pair: BodyPair { a: cc.global_a, b: cc.global_b }
-                contact, feature, sensor: false,
+                contact, feature, sensor: false, witness,
                 impulse: cc.total_event_impulse(), tangent_impulse: cc.total_tangent_impulse(),
                 closing_speed: vn, tangent_speed: vt,
             })
@@ -279,6 +284,7 @@ priv fn finish_island_done(
     local_members: [Rigid],
     member_swept_opt: [Option<Bounds>],
     move local_obs: Vec<ObsRec>,
+    move local_witnesses: Vec<ContactWitness>,
     move local_supports: Vec<(u64, u64, f64)>,
 ) -> IslandDone {
     let nm = local_members.len()
@@ -302,7 +308,7 @@ priv fn finish_island_done(
     }
     IslandDone {
         members: move members, member_swept: move mswept, swept_bounds: total_b,
-        observations: move local_obs, supports: move local_supports,
+        observations: move local_obs, witnesses: move local_witnesses, supports: move local_supports,
     }
 }
 
@@ -334,6 +340,7 @@ priv fn advance_island(
         member_swept.push(.None)
     }
     let local_obs = Vec.new<ObsRec>()
+    let local_witnesses = Vec.new<ContactWitness>()
     let last_solve = 0u64
     let local_supports = Vec.new<(u64, u64, f64)>()
     let t_elapsed = 0.0
@@ -490,7 +497,7 @@ priv fn advance_island(
 
         if local_fraction >= 1.0 {
             return .Ok(.Done {
-                done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs, move local_supports)
+                done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs, move local_witnesses, move local_supports)
             })
         }
 
@@ -499,14 +506,14 @@ priv fn advance_island(
         if solve_local_impact(
             config, entries, terrain, rules, links, excluded, fixed_bounds, base_bodies, body_island,
             mobile_t0_bounds, island_id, island, mut local_members.slice_mut(0u64, nm),
-            t_elapsed, left, winner, allow_escalate, mut local_obs, mut local_supports,
+            t_elapsed, left, winner, allow_escalate, mut local_obs, mut local_witnesses, mut local_supports,
         )? is .Some(esc_pair) {
             return .Ok(.Escalate { pair: esc_pair })
         }
 
         if left < 1.0e-12 {
             return .Ok(.Done {
-                done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs, move local_supports)
+                done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs, move local_witnesses, move local_supports)
             })
         }
     }
@@ -515,6 +522,6 @@ priv fn advance_island(
     // Keep the post-impact velocities, contact events and swept bounds so
     // other islands can finish and the next substep can resume normally.
     .Ok(.Done {
-        done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs, move local_supports)
+        done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs, move local_witnesses, move local_supports)
     })
 }

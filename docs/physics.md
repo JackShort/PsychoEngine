@@ -144,6 +144,14 @@ For precise ordering, supply an `actions` array. The host applies explicit trans
 
 `begin` means newly touched, `stay` means also touched during the preceding tick, and `end` means the first tick with no touch. A fast sensor traversal can therefore begin and end on consecutive ticks. `run.events` records `contact.begin`, `contact.end`, `trigger.begin` and `trigger.end`. Static pairs are skipped. Resting contacts have a 0.25 mm tolerance. The solver suppresses bounce below a closing speed of 0.5 m/s.
 
+### Locate a contact on a moving body
+
+Set `play.physics.contactWitnessLayers` to the bit mask of the layers that need exact contact locations. It defaults to zero. When either body matches, a solved contact can retain both local anchors and the orientations and relative velocity from contact preparation. This is useful for placing an effect on a limb that moved again before the next script frame.
+
+For a pair in the current contact list, send `{"type":"contactWitness","a":"tool","b":"target"}` through the frame's scene query. Read `witness.localA` and `witness.localB` relative to the body origins. `rotationA` and `rotationB` are world-space XYZW quaternions. `relative` is the world velocity at A's contact point minus that at B's, including angular motion. Reversing the names swaps the anchors and orientations and negates the velocity.
+
+The query returns `{"witness":null}` when the pair has no retained sample, including sensors, terrain, ended contacts and inactive layers. Use the ordinary event for aggregate impulse and maximum speeds. Those can come from other instants in the same step.
+
 ### Change a collider while retaining its joints
 
 Send `{"type":"collisionShape","value":{"type":"box","halfExtents":[0.1,0.2,0.3]}}` in `actions`. Use a `compound` of closed convex solids for a concave boundary or an opening. Use unscaled body-local metres. The current `bodyScale` applies to the supplied shape and the original alike. Send `{"type":"collisionShape","value":null}` to restore the original at the current scale. Repeating an unchanged selection leaves the body asleep if it was asleep.
