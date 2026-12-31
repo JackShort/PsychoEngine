@@ -56,6 +56,7 @@ needs {
     defer { MenuPreload.close(move warm) }
     hold.simulated = scripted
     let drawn = true
+    let advancing_hidden = false
     let turns: u32 = 0u32
     let pictures: u32 = 0u32
     let running = true
@@ -68,7 +69,7 @@ needs {
     while running {
         let frame_start_ns = std.perf.now_ns()
         turns += 1u32
-        let wait_ms = if drawn { 0i32 } else if scripted { 8i32 } else { WINDOW_HIDDEN_WAIT_MS }
+        let wait_ms = if drawn || advancing_hidden { 0i32 } else if scripted { 8i32 } else { WINDOW_HIDDEN_WAIT_MS }
         let count = pe.ffi.sdl3.Sdl3Raw.poll_events(mut events, wait_ms)
         let now = std.perf.now_ns()
         clock.mark(CPU_EVENT_WAIT, now)
@@ -245,6 +246,11 @@ needs {
         if !session.ops.is_empty() && tick_worker is .Some(worker) {
             session.settle_ticks(worker, mut speaker)
         }
+        // Hidden scripts can verify a long recording on this thread. Keep the
+        // event pump and normal work budget, but only pace idle turns as frames.
+        let opening_before = if scripted && !session.opening.is_empty() {
+            session.opening[0u64].verifier.progress()[0u64]
+        } else { 0u32 }
         flush_desktop_ops(mut session, project, mut devices, mut speaker, now, false)
         {
             let cur_level_op = match session.run {
@@ -386,6 +392,8 @@ needs {
             } else { let _ = session.pause(mut devices) }
         }
         let win_hidden_eff = match script_opt { .Some(sc) => sc.hidden, .None => window.is_hidden() }
+        advancing_hidden = scripted && win_hidden_eff && !session.opening.is_empty()
+            && session.opening[0u64].verifier.progress()[0u64] > opening_before
         let has_mouse = !cli.script_hidden && session.game_input() && devices.focused && !win_hidden_eff && window.modes.pending() is .None
         if hold.sync(window.id, has_mouse) is .Some(why) { std.sys.Stdio.eprintln("player-desktop: ${why}") }
         hold.point(window.id, session.ui.surface.pointer_shape())
@@ -739,7 +747,9 @@ needs {
 
         if drawn { clock.mark(if scripted { CPU_SCRIPT } else { CPU_AFTER }, std.perf.now_ns()) }
         let active = session.is_playing()
-        let pause_ms = session.settings.video.cadence.wait_ms(frame_start_ns.to_f64() * 0.000001f64, std.perf.now_ns().to_f64() * 0.000001f64, active)
+        let pause_ms = if advancing_hidden { 0i64 } else {
+            session.settings.video.cadence.wait_ms(frame_start_ns.to_f64() * 0.000001f64, std.perf.now_ns().to_f64() * 0.000001f64, active)
+        }
         if pause_ms > 0i64 { std.sys.Clock.sleep(std.time.millis(pause_ms)) }
 
         let returned_ns = std.perf.now_ns()
