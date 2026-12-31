@@ -52,3 +52,23 @@ test "a sweep plays each series with its own state and shows the effect that it 
         std.test.assert_eq("and looks the same twice", seen[1u64], seen[2u64])
     }
 }
+
+test "a picture says that the sheets of the cloth plugin are missing in it" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let work = test_folder.fresh("cloth-pictures")
+        let _ = try std.sys.Fs.make_dir_all("${work}/game/scenes")
+        for (file, text) in [
+            ("game.json", "{\"schema\":1,\"id\":\"sail\",\"name\":\"Sail\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"terrain\":{\"form\":\"flat\",\"water\":\"dry\"},\"pluginConfigs\":{\"cloth\":{}}}"),
+            ("scenes/main.scene.json", "{\"scene\":\"main\",\"entities\":[{\"id\":\"rig\",\"components\":{\"Transform\":{\"translation\":[0,3,0]},\"PluginData\":{\"cloth.Fabric\":{\"kind\":2,\"pins\":49,\"width\":3.15,\"height\":2.5}}}}]}"),
+        ] { assert (try std.sys.Fs.write("${work}/game/${file}", std.bytes.of_str(text))).is_ok() }
+
+        let s = PreviewWorkerSession.open(work, 320u32, 180u32, .None)
+        defer { s.close() }
+        if !s.backend.has_wgpu_native { return }
+        let places = "\"project\":${std.json.encode<str>("${work}/game")},\"resolution\":[320,180],\"width\":320,\"height\":180,\"warmup\":2,\"outDir\":${std.json.encode<str>("${work}/out")},\"outputPng\":${std.json.encode<str>("${work}/out/sheet.png")}"
+        let (text, _) = pwe_dispatch_request(mut s, "{\"op\":\"sweep\",${places},\"series\":[{\"samples\":[{\"tick\":2,\"label\":\"sail\"}]}]}")
+        let told = std.json.Value.parse(text) catch { _ => { assert false; return } }
+        std.test.assert_eq(text, pwe_j_bool(told, "ok", false), true)
+        std.test.assert_eq(text, text.contains("\"kind\":\"cloth_left_out\"") && text.contains("so rig can't be seen"), true)
+    }
+}
