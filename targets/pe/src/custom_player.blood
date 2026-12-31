@@ -291,14 +291,11 @@ pub fn PlayerFiles.gather_pe(
         if rel == "recipe_files.blood" && !has_modeler { continue }
         if rel == "film_writer.blood" && !has_cinema { continue }
         if rel == "network_game.blood" && !has_network { continue }
+        if !has_network && is_cli_network_module(rel) { continue }
         if (rel=="model_preview.blood" || rel=="model_lint.blood" || rel=="model_merge.blood" || rel=="model_cache.blood") && !has_modeler { continue }
         if !rel.ends_with(".blood") { continue }
         let bytes = std.mem.replace(mut pe_vals[i], Vec.new<u8>())
-        if rel == "cli.blood" {
-            let text = std.text.from_utf8_lossy(bytes.view_of())
-            let patched = patch_cli_network_for_custom_pe(text, has_network)
-            stage.put("program/src/cli.blood", patched)
-        } else if rel == "errands.blood" {
+        if rel == "errands.blood" {
             let text = std.text.from_utf8_lossy(bytes.view_of())
             let errands = patch_errands_for_custom_pe(text, has_cinema)
             errands = prune_recipe_libraries(errands, has_modeler, has_fluid_studio)?
@@ -321,6 +318,7 @@ pub fn PlayerFiles.gather_pe(
             stage.put_bytes("program/src/${rel}", move bytes)
         }
     }
+    if !has_network { stage.put("program/src/cli_net_stub.blood", PRUNED_CLI_NETWORK_STUB) }
     if !has_modeler {
         for module_name in ["main","cli","daemon","open_projects","job_waits","job_worker","fluid_jobs","script_run","errands"] {
             let path = "program/src/$module_name.blood"
@@ -498,18 +496,15 @@ fn find_fn_body_end(text: str, fn_start: u64) -> Option<u64> {
     .None
 }
 
-/// Replaces `pe host`/`relay`/`mesh`/`proxy` server implementations in a copied `cli.blood`
-/// when `pe-network` is NOT linked, eliminating all `pe_network.*` references.
-fn patch_cli_network_for_custom_pe(cli_source: str, has_network: bool) -> str {
-    if has_network { return cli_source.clone() }
-    let .Ok(start) = (try std.text.find(cli_source, "pub const HOST_CLI_USAGE: str =")) else { return cli_source.clone() }
-    let .Ok(mesh_fn) = (try std.text.find_from(cli_source, "priv fn run_pe_mesh_cli(", start)) else { return cli_source.clone() }
-    let .Some(end) = find_fn_body_end(cli_source, mesh_fn) else { return cli_source.clone() }
-    let out = std.bytes.Bytes.with_capacity(cli_source.len() + PRUNED_CLI_NETWORK_STUB.len())
-    out.push_str(cli_source[0u64..start])
-    out.push_str(PRUNED_CLI_NETWORK_STUB)
-    out.push_str(cli_source[end..cli_source.len()])
-    out.into_str_lossy()
+/// The servers of `pe host`/`relay`/`mesh`/`proxy`. Without `pe-network` a custom `pe` leaves these files
+/// out and gets `PRUNED_CLI_NETWORK_STUB` in their place, so no `pe_network.*` reference is left.
+priv const CLI_NETWORK_MODULES: [str; 5] = [
+    "cli_net_host.blood", "cli_net_host_run.blood", "cli_net_relay.blood", "cli_net_mesh.blood", "cli_net_proxy.blood",
+]
+
+fn is_cli_network_module(rel: str) -> bool {
+    for name in CLI_NETWORK_MODULES { if rel == name { return true } }
+    false
 }
 
 /// Replaces Cinema FFmpeg delivery handoff AND GPU film batch renderer in a copied
@@ -622,7 +617,10 @@ fn compose_pruned_plugins_blood(
     out.into_str_lossy()
 }
 
-priv const PRUNED_CLI_NETWORK_STUB: str = r#"pub const HOST_CLI_USAGE: str = "Usage: pe host (requires the 'network' plugin, not compiled into this custom pe binary)\n"
+priv const PRUNED_CLI_NETWORK_STUB: str = r#"/// Stands in for `cli_net_*.blood` in a custom `pe` without the network plugin.
+namespace pe
+
+pub const HOST_CLI_USAGE: str = "Usage: pe host (requires the 'network' plugin, not compiled into this custom pe binary)\n"
 pub const RELAY_CLI_USAGE: str = "Usage: pe relay (requires the 'network' plugin, not compiled into this custom pe binary)\n"
 pub const MESH_CLI_USAGE: str = "Usage: pe mesh (requires the 'network' plugin, not compiled into this custom pe binary)\n"
 

@@ -1,0 +1,111 @@
+/// `pe relay`: the WebSocket room relay.
+/// A custom `pe` without the network plugin leaves this file out (`CLI_NETWORK_MODULES`).
+namespace pe
+
+// ---------------------------------------------------------------------------
+// 2. Live `pe relay` Zero-Trust WebSocket Room Relay Server
+// ---------------------------------------------------------------------------
+
+/// `pe relay`: a `pe_network.Relay` with an address to announce, an end and a reason for it.
+pub struct RelayServerCli {
+    pub relay: pe_network.Relay
+    pub port: u16
+    pub bind_display: str
+    pub once: bool
+    pub deadline_ns: Option<u64>
+    pub drain_reason: str
+    pub drain_ticks: u64
+}
+
+pub fn RelayServerCli.start(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>) -> Result<RelayServerCli, engine.EngineFault>
+needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let bind_str = match extract_flag_value(args, "bind") { .Some(b) => b, .None => "0.0.0.0:7777" }
+    let given: Option<str> = match extract_flag_value(args, "token") { .Some(t) => .Some(t), .None => std.sys.Env.var("PSYCHOENGINE_RELAY_TOKEN") }
+    let deadline_ns: Option<u64> = match extract_flag_value(args, "ttl-seconds") {
+        .Some(s) => {
+            let secs = std.num.parse_u64(s) catch { _ => 60u64 }
+            .Some(std.sys.Clock.now() + secs * 1_000_000_000u64)
+        }
+        .None => .None
+    }
+    let relay = pe_network.Relay.open(pe_network.RelayConfig {
+        bind_addr: bind_str.clone()
+        token: match given { .Some(t) => if t.is_empty() { .None } else { .Some(t) }, .None => .None }
+        max_rooms: net_parse_u64_flag(args, "max-rooms", 64u64)
+        max_ttl_secs: net_parse_u64_flag(args, "max-ttl", 3600u64).to_u32()
+        public_url: extract_flag_value(args, "public-url")
+        allow_origins: extract_flag_values(args, "allow-origin")
+    }, stop_sig_fd) catch {
+        e => return .Err(engine.EngineFault.new("net_error", e.message))
+    }
+    let port = relay.port()
+    .Ok(RelayServerCli {
+        relay: move relay, port, bind_display: pe_network.shown_address(bind_str, port)
+        once: has_flag(args, "--once"), deadline_ns, drain_reason: "completed", drain_ticks: 0u64
+    })
+}
+
+pub fn RelayServerCli.ready_json(srv: RelayServerCli) -> str {
+    let r: view pe_network.Relay = srv.relay
+    let jb = engine.JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"ready\":true,\"bind\":")
+    jb.push_str(srv.bind_display)
+    jb.push_raw(",\"url\":")
+    jb.push_str(r.base_http)
+    jb.push_raw(",\"wsUrl\":")
+    jb.push_str("${r.base_ws}/host")
+    jb.push_raw(",\"roomsUrl\":")
+    jb.push_str("${r.base_http}/rooms.json")
+    jb.push_raw(",\"healthzUrl\":")
+    jb.push_str("${r.base_http}/healthz")
+    jb.push_raw(",\"maxRooms\":")
+    jb.push_u64(r.max_rooms)
+    jb.push_raw(",\"maxPeersPerRoom\":")
+    jb.push_u64(pe_network.MAX_ROOM_PEERS)
+    jb.push_raw(",\"maxConnections\":")
+    jb.push_u64(r.max_connections())
+    jb.push_raw(",\"maxTtl\":")
+    jb.push_u64(r.max_ttl_secs.to_u64())
+    jb.push_raw(",\"tokenRequired\":")
+    jb.push_bool(r.wants_token())
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn RelayServerCli.trigger_drain(mut srv: RelayServerCli, reason: str) needs { std.sys.Poll, std.sys.Net } {
+    if srv.relay.draining { return }
+    srv.drain_reason = reason.clone()
+    srv.relay.drain()
+}
+
+/// Does what there is to do, and waits at most `timeout_ms` for it. False once the relay has drained.
+pub fn RelayServerCli.step(mut srv: RelayServerCli, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if srv.deadline_ns is .Some(dl) && std.sys.Clock.now() >= dl { srv.trigger_drain("expired") }
+    if !srv.relay.draining || srv.relay.has_unsent() { srv.relay.step(if srv.relay.draining { 10u64 } else { timeout_ms }) }
+    if srv.relay.stop_asked { srv.trigger_drain("drained") }
+    if srv.once && srv.relay.requests_served > 0u64 { srv.trigger_drain("completed") }
+    if !srv.relay.draining { return true }
+    srv.drain_ticks += 1u64
+    srv.relay.has_unsent() && srv.drain_ticks < 10u64
+}
+
+pub fn RelayServerCli.finish(mut srv: RelayServerCli) -> str needs { std.sys.Poll, std.sys.Net } {
+    srv.relay.close()
+    "{\"ended\":true,\"role\":\"relay\",\"reason\":${encode_str_json(srv.drain_reason)},\"rooms\":${srv.relay.opened},\"forwardedFrames\":${srv.relay.forwarded_frames}}"
+}
+
+priv fn run_pe_relay_cli(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>, pretty: bool) -> CliOutcome
+needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(RELAY_CLI_USAGE), pretty: false }
+    }
+    let srv = match RelayServerCli.start(args, stop_sig_fd) {
+        .Ok(s) => move s
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("relay")), output_text: .None, pretty }
+    }
+    let _ = try std.sys.Stdio.write_out("${srv.ready_json()}\n")
+    while srv.step(50u64) {}
+    let ended = srv.finish()
+    let _ = try std.sys.Stdio.write_out("${ended}\n")
+    CliOutcome { exit_code: 0u8, output_json: .None, output_text: .None, pretty: false }
+}

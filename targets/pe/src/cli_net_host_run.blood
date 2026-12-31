@@ -1,0 +1,554 @@
+/// `pe host` answers, stepping, drain and the command itself.
+/// A custom `pe` without the network plugin leaves this file out (`CLI_NETWORK_MODULES`).
+namespace pe
+
+priv fn host_room_ready_json(srv: HostServer, idx: u64) -> str {
+    let r = srv.rooms[idx]
+    let jb = engine.JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"ready\":true,\"dedicated\":true,\"multiRoom\":")
+    jb.push_bool(srv.multi_room)
+    jb.push_raw(",\"slug\":")
+    jb.push_str(r.slug)
+    jb.push_raw(",\"network\":")
+    jb.push_str(r.network_id)
+    jb.push_raw(",\"url\":")
+    jb.push_str(r.url)
+    jb.push_raw(",\"wsUrl\":")
+    jb.push_str(r.ws_url)
+    jb.push_raw(",\"roomsUrl\":")
+    jb.push_str(srv.rooms_url)
+    jb.push_raw(",\"healthzUrl\":")
+    jb.push_str(srv.healthz_url)
+    jb.push_raw(",\"joinCode\":")
+    jb.push_str(r.join_code)
+    jb.push_raw(",\"mode\":")
+    jb.push_str(r.rt.room.config.mode.as_str())
+    jb.push_raw(",\"build\":")
+    jb.push_str(r.build_id)
+    jb.push_raw(",\"tls\":")
+    jb.push_bool(srv.tls_enabled)
+    jb.push_raw(",\"emptySeconds\":")
+    jb.push_u64(r.empty_seconds.to_u64())
+    jb.push_raw(",\"lingerSeconds\":")
+    jb.push_u64(r.linger_seconds.to_u64())
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn HostServer.ready_summary_json(srv: HostServer) -> str {
+    if !srv.multi_room && srv.rooms.len() == 1u64 {
+        return host_room_ready_json(srv, 0u64)
+    }
+    let jb = engine.JsonOut.with_capacity(512u64 + srv.rooms.len() * 256u64)
+    jb.push_raw("{\"ready\":true,\"dedicated\":true,\"multiRoom\":true,\"url\":")
+    jb.push_str("${srv.base_url}/")
+    jb.push_raw(",\"wsUrl\":")
+    jb.push_str(srv.base_ws)
+    jb.push_raw(",\"roomsUrl\":")
+    jb.push_str(srv.rooms_url)
+    jb.push_raw(",\"healthzUrl\":")
+    jb.push_str(srv.healthz_url)
+    jb.push_raw(",\"tls\":")
+    jb.push_bool(srv.tls_enabled)
+    jb.push_raw(",\"rooms\":[")
+    for i in 0u64..srv.rooms.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(host_room_ready_json(srv, i))
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+pub fn HostServer.ready_lines_text(srv: HostServer) -> str {
+    if !srv.multi_room {
+        return "${srv.ready_summary_json()}\n"
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0u64..srv.rooms.len() {
+        out.push_str(host_room_ready_json(srv, i))
+        out.push_byte(10u8)
+    }
+    out.push_str(srv.ready_summary_json())
+    out.push_byte(10u8)
+    out.into_str_lossy()
+}
+
+priv fn host_rooms_doc_json(srv: HostServer) -> str {
+    let jb = engine.JsonOut.with_capacity(256u64 + srv.rooms.len() * 160u64)
+    jb.push_raw("{\"active\":")
+    jb.push_u64(srv.rooms.len())
+    jb.push_raw(",\"draining\":")
+    jb.push_bool(srv.draining)
+    jb.push_raw(",\"rooms\":[")
+    for i in 0u64..srv.rooms.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let r = srv.rooms[i]
+        jb.push_raw("{\"slug\":")
+        jb.push_str(r.slug)
+        jb.push_raw(",\"network\":")
+        jb.push_str(r.network_id)
+        jb.push_raw(",\"url\":")
+        jb.push_str(r.url)
+        jb.push_raw(",\"wsUrl\":")
+        jb.push_str(r.ws_url)
+        jb.push_raw(",\"mode\":")
+        jb.push_str(r.rt.room.config.mode.as_str())
+        jb.push_raw(",\"lobby\":true,\"spectators\":")
+        jb.push_bool(r.rt.lobby.max_spectators > 0u64)
+        jb.push_raw(",\"seats\":")
+        jb.push_u64(r.rt.room.config.seats.len())
+        jb.push_raw(",\"peers\":")
+        jb.push_u64(r.rt.room.peers.len())
+        jb.push_raw(",\"tick\":")
+        jb.push_u64(r.rt.room.tick().to_u64())
+        jb.push_raw(",\"build\":")
+        jb.push_str(r.build_id)
+        jb.push_raw(",\"started\":")
+        jb.push_bool(r.rt.lobby.auto_started)
+        jb.push_raw(",\"ended\":")
+        jb.push_bool(r.rt.room.server.world.ended)
+        if !r.fault.is_empty() { jb.push_raw(",\"error\":"); jb.push_str(r.fault) }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+priv fn host_dispatch_ws_text(mut srv: HostServer, ci: u64, text: str, now_sec: u64) -> Option<str> needs { std.sys.Fs } {
+    let room_idx = srv.conns[ci].room_idx
+    let .Ok(val) = engine.parse_json_obj(text) else {
+        return .Some("{\"type\":\"error\",\"message\":\"invalid json\"}")
+    }
+    let msg_type = engine.j_opt_str(val, "type") ?? ""
+    if msg_type == "ping" {
+        let t_raw = engine.j_field_json(val, "t") ?? "0"
+        return .Some("{\"type\":\"pong\",\"t\":${t_raw}}")
+    }
+    if msg_type == "media" {
+        let r = srv.rooms[room_idx]
+        let data = r.media.websocket(r.rt, val)
+        let frame = pe_network.ws_write_frame(.Binary, data.view_of(), false, [0u8, 0u8, 0u8, 0u8])
+        srv.conns[ci].tx.push_bytes(frame.view_of())
+        return .None
+    }
+    if msg_type != "req" {
+        return .None
+    }
+    let id_raw = engine.j_field_json(val, "id") ?? "0"
+    let inv = engine.j_opt_str(val, "invitation") ?? ""
+    let msg_json = engine.j_field_json(val, "message") ?? "{}"
+    if engine.parse_json_obj(msg_json) is .Ok(mv) {
+        let op = engine.j_opt_str(mv, "op") ?? ""
+        if (op == "standby" || op == "standby.register" || op == "standby.pull" ||
+            (op == "sync" && srv.rooms[room_idx].rt.room.config.mode == .Lockstep && srv.rooms[room_idx].rt.find_invitation(inv) is .Some(_)))
+            && !srv.rooms[room_idx].games.is_empty() {
+            srv.rooms[room_idx].games[0u64].save(mut srv.rooms[room_idx].rt.room)
+        }
+        if op == "lobby_info" {
+            let code_opt: Option<str> = match engine.j_opt_str(mv, "code") {
+                .Some(c) => .Some(c)
+                .None => engine.j_opt_str(mv, "joinCode")
+            }
+            match try srv.rooms[room_idx].rt.lobby.verify_code(code_opt, now_sec) {
+                .Err(e) => {
+                    let jb = engine.JsonOut.with_capacity(192u64)
+                    jb.push_raw("{\"type\":\"res\",\"id\":")
+                    jb.push_raw(id_raw)
+                    jb.push_raw(",\"status\":403,\"body\":{\"code\":")
+                    jb.push_str(e.code)
+                    jb.push_raw(",\"message\":")
+                    jb.push_str(e.message)
+                    jb.push_raw("}}")
+                    return .Some(jb.into_str())
+                }
+                .Ok(()) => {
+                    let r = srv.rooms[room_idx]
+                    let jb = engine.JsonOut.with_capacity(384u64)
+                    jb.push_raw("{\"type\":\"res\",\"id\":")
+                    jb.push_raw(id_raw)
+                    jb.push_raw(",\"status\":200,\"body\":{\"network\":")
+                    jb.push_str(r.network_id)
+                    jb.push_raw(",\"slug\":")
+                    jb.push_str(r.slug)
+                    jb.push_raw(",\"tick\":")
+                    jb.push_u64(r.rt.room.tick().to_u64())
+                    jb.push_raw(",\"ended\":")
+                    jb.push_bool(r.rt.room.server.world.ended)
+                    jb.push_raw(",\"mode\":")
+                    jb.push_str(r.rt.room.config.mode.as_str())
+                    jb.push_raw(",\"roster\":")
+                    jb.push_raw(r.rt.roster_json())
+                    jb.push_raw(",\"handshake\":")
+                    jb.push_raw(r.rt.room.config.handshake_json())
+                    jb.push_raw("}}")
+                    return .Some(jb.into_str())
+                }
+            }
+        }
+    }
+    let mb: [u8] = msg_json
+    let body_vec = Vec.with_capacity<u8>(mb.len())
+    body_vec.push_bytes(mb)
+    let reply = srv.rooms[room_idx].rt.handle_request(
+        pe_network.HostRequest.Message { invitation: inv.clone(), body: move body_vec },
+        now_sec,
+    )
+    let body_str = std.text.from_utf8_lossy(reply.body.view_of())
+    if reply.status == 200u16 && engine.parse_json_obj(body_str) is .Ok(answer) {
+        if engine.j_opt_bool(answer, "left", false) { srv.conns[ci].invitation = "" }
+        else if engine.j_opt_str(answer, "invitation") is .Some(key) { srv.conns[ci].invitation = key }
+        else if engine.j_opt_str(answer, "subscription") is .Some(token) { srv.conns[ci].invitation = token }
+        else if !inv.is_empty() { srv.conns[ci].invitation = inv.clone() }
+    }
+    .Some("{\"type\":\"res\",\"id\":${id_raw},\"status\":${reply.status},\"body\":${body_str}}")
+}
+
+pub fn HostServer.trigger_drain(mut srv: HostServer, reason: str) needs { std.sys.Poll, std.sys.Net } {
+    if srv.draining { return }
+    srv.draining = true
+    srv.drain_reason = reason.clone()
+    for i in 0u64..srv.conns.len() {
+        if !srv.conns[i].closed && srv.conns[i].upgraded {
+            net_queue_ws_close(mut srv.conns[i].tx, 1001u16)
+            srv.conns[i].close_after_tx = true
+            net_flush_raw_tx(
+                mut srv.poller, mut srv.conns[i].fd_raw, srv.conns[i].token,
+                mut srv.conns[i].tx, mut srv.conns[i].tx_off, true, mut srv.conns[i].closed,
+            )
+        }
+    }
+}
+
+priv fn host_room_connections(srv: HostServer, room: u64) -> u64 {
+    let n = 0u64
+    for i in 0u64..srv.conns.len() { if srv.conns[i].upgraded && !srv.conns[i].closed && srv.conns[i].room_idx == room { n += 1u64 } }
+    n
+}
+
+/// Runs one non-blocking Poll step (`timeout_ms`). Returns `true` while server should keep running.
+pub fn HostServer.step(mut srv: HostServer, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let now_sec = now_ns / 1_000_000_000u64
+    if !srv.draining && now_ns >= srv.deadline_ns {
+        srv.trigger_drain("expired")
+    }
+
+    let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    let wait_ns = if srv.draining { 10_000_000u64 } else { timeout_ms * 1_000_000u64 }
+    if !srv.draining {
+        for i in 0u64..srv.rooms.len() {
+            let room = srv.rooms[i]
+            if room.games.is_empty() || !room.rt.lobby.auto_started || room.rt.room.server.world.ended || !room.fault.is_empty() { continue }
+            let remaining = room.next_tick.saturating_sub(now_ns)
+            if remaining < wait_ns { wait_ns = remaining }
+        }
+    }
+    let nev = std.sys.Poll.wait(mut srv.poller, mut events, .Some(wait_ns)) catch { _ => 0u64 }
+
+    for ei in 0u64..nev {
+        let ev = events[ei]
+        let tok = ev.token.raw
+        if tok == NET_POLL_SIGNAL {
+            srv.trigger_drain("drained")
+            continue
+        }
+        if tok == NET_POLL_LISTENER {
+            loop {
+                let lfd = std.os.from_raw(srv.listener_raw)
+                let acc = try std.sys.Net.accept_nonblocking(lfd)
+                let _ = std.os.into_raw(move lfd)
+                match move acc {
+                    .Ok(cfd) => {
+                        if srv.conns.len() >= pe_network.server_connections(srv.rooms.len()) {
+                            std.sys.Net.close_quiet(move cfd)
+                            continue
+                        }
+                        let c_raw = std.os.into_raw(move cfd)
+                        let c_tok = srv.next_token
+                        srv.next_token += 1u64
+                        if (try std.sys.Poll.register(mut srv.poller, c_raw, std.sys.Token { raw: c_tok }, std.sys.Interest.of(.Readable))).is_ok() {
+                            srv.conns.push(HostConn {
+                                token: c_tok
+                                fd_raw: c_raw
+                                upgraded: false
+                                room_idx: 0u64
+                                rx: std.bytes.Bytes.with_capacity(4096u64)
+                                tx: std.bytes.Bytes.with_capacity(4096u64)
+                                tx_off: 0u64
+                                close_after_tx: true
+                                closed: false
+                                parser: pe_network.WsFrameParser.new(pe_network.MAX_WS_CLIENT_FRAME, true)
+                            })
+                        } else {
+                            raw_fd_close_quiet(c_raw)
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+            continue
+        }
+
+        // Client socket event
+        let idx_opt: Option<u64> = .None
+        for ci in 0u64..srv.conns.len() {
+            if srv.conns[ci].token == tok { idx_opt = .Some(ci); break }
+        }
+        let .Some(ci) = idx_opt else { continue }
+        if srv.conns[ci].closed { continue }
+
+        if ev.writable && srv.conns[ci].tx_off < srv.conns[ci].tx.len() {
+            net_flush_raw_tx(
+                mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token,
+                mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed,
+            )
+            if srv.conns[ci].closed { continue }
+        }
+
+        if ev.readable {
+            let chunk = std.bytes.Bytes.with_capacity(4096u64)
+            let got_eof = false
+            loop {
+                chunk.clear()
+                match raw_fd_recv(srv.conns[ci].fd_raw, mut chunk, 4096u64) {
+                    .Ok(n) => {
+                        if n == 0u64 { got_eof = true; break }
+                        if srv.conns[ci].upgraded {
+                            srv.conns[ci].parser.push(chunk.view_of())
+                        } else {
+                            srv.conns[ci].rx.push_bytes(chunk.view_of())
+                        }
+                    }
+                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+                    .Err(_) => { got_eof = true; break }
+                }
+            }
+
+            if !srv.conns[ci].upgraded {
+                match try_parse_net_http(srv.conns[ci].rx.view_of()) {
+                    .Ok(.Some((req, consumed))) => {
+                        let leftover_start = consumed
+                        let path = req.path_only()
+                        srv.requests_served += 1u64
+                        let hdrs = pe_network.security_headers(.None)
+                        if path == "/healthz" {
+                            let status: u16 = if srv.draining { 503u16 } else { 200u16 }
+                            let st_txt = if srv.draining { "draining" } else { "ok" }
+                            let body = "{\"ok\":${if srv.draining { "false" } else { "true" }},\"status\":\"${st_txt}\",\"active\":${srv.rooms.len()},\"draining\":${if srv.draining { "true" } else { "false" }}}"
+                            let bb: [u8] = body
+                            let wire = pe_network.encode_http_response(status, "application/json", hdrs.view_of(), bb)
+                            srv.conns[ci].tx.push_bytes(wire.view_of())
+                            srv.conns[ci].close_after_tx = true
+                            net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
+                        } else if path == "/rooms.json" {
+                            let body = host_rooms_doc_json(srv)
+                            let bb: [u8] = body
+                            let wire = pe_network.encode_http_response(200u16, "application/json", hdrs.view_of(), bb)
+                            srv.conns[ci].tx.push_bytes(wire.view_of())
+                            srv.conns[ci].close_after_tx = true
+                            net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
+                        } else {
+                            // Route single-room `/ws` or multi-room `/<slug>/ws` & `/<slug>/transport.json`
+                            let target_room: Option<(u64, str)> = if !srv.multi_room && path.starts_with("/") {
+                                .Some((0u64, path.clone()))
+                            } else {
+                                let found_r: Option<(u64, str)> = .None
+                                for ri in 0u64..srv.rooms.len() {
+                                    let pref = "/${srv.rooms[ri].slug}/"
+                                    if path.starts_with(pref) {
+                                        let pb: [u8] = path
+                                        let tail = std.text.from_utf8_lossy(pb[pref.len()..pb.len()])
+                                        found_r = .Some((ri, "/${tail}"))
+                                        break
+                                    }
+                                }
+                                found_r
+                            }
+                            match target_room {
+                                .Some((ri, rel_sub)) => {
+                                    if rel_sub == "/ws" && req.is_websocket_upgrade() && host_room_connections(srv, ri) >= pe_network.MAX_ROOM_PEERS {
+                                        let wire = pe_network.encode_http_response(503u16, "text/plain", hdrs.view_of(), b"room full")
+                                        srv.conns[ci].tx.push_bytes(wire.view_of())
+                                        srv.conns[ci].close_after_tx = true
+                                        net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
+                                    } else if rel_sub == "/ws" && req.is_websocket_upgrade() && !srv.draining {
+                                        let key = req.header("sec-websocket-key") ?? ""
+                                        let upg = pe_network.encode_ws_upgrade_response(key)
+                                        srv.conns[ci].tx.push_bytes(upg.view_of())
+                                        srv.conns[ci].upgraded = true
+                                        srv.conns[ci].room_idx = ri
+                                        srv.conns[ci].close_after_tx = false
+                                        if srv.conns[ci].rx.len() > leftover_start {
+                                            srv.conns[ci].parser.push(srv.conns[ci].rx.view_of()[leftover_start..srv.conns[ci].rx.len()])
+                                        }
+                                        srv.conns[ci].rx.clear()
+                                    } else if rel_sub == "/transport.json" {
+                                        let body = "{\"wsUrl\":${encode_str_json(srv.rooms[ri].ws_url)},\"slug\":${encode_str_json(srv.rooms[ri].slug)},\"mode\":${encode_str_json(srv.rooms[ri].rt.room.config.mode.as_str())}}"
+                                        let bb: [u8] = body
+                                        let wire = pe_network.encode_http_response(200u16, "application/json", hdrs.view_of(), bb)
+                                        srv.conns[ci].tx.push_bytes(wire.view_of())
+                                        srv.conns[ci].close_after_tx = true
+                                        net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
+                                    } else {
+                                        let target = srv.rooms[ri]
+                                        let answer = target.media.http(target.rt, req, rel_sub)
+                                        let wire = pe_network.encode_http_response(answer.status, answer.content_type, hdrs.view_of(), answer.body.view_of())
+                                        srv.conns[ci].tx.push_bytes(wire.view_of())
+                                        srv.conns[ci].close_after_tx = true
+                                        net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
+                                    }
+                                }
+                                .None => {
+                                    let wire = pe_network.encode_http_response(404u16, "application/json", hdrs.view_of(), b"{\"message\":\"unknown room\"}")
+                                    srv.conns[ci].tx.push_bytes(wire.view_of())
+                                    srv.conns[ci].close_after_tx = true
+                                    net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
+                                }
+                            }
+                        }
+                    }
+                    .Ok(.None) => {}
+                    .Err(_) => {
+                        let wire = pe_network.encode_http_response(400u16, "application/json", [], b"{\"message\":\"bad request\"}")
+                        srv.conns[ci].tx.push_bytes(wire.view_of())
+                        srv.conns[ci].close_after_tx = true
+                    }
+                }
+            }
+
+            if srv.conns[ci].upgraded {
+                loop {
+                    match try srv.conns[ci].parser.next_frame() {
+                        .Ok(.Some(fr)) => {
+                            if fr.opcode == .Ping {
+                                let pong = pe_network.ws_write_frame(.Pong, fr.payload.view_of(), false, [0u8, 0u8, 0u8, 0u8])
+                                srv.conns[ci].tx.push_bytes(pong.view_of())
+                            } else if fr.opcode == .Close {
+                                net_queue_ws_close(mut srv.conns[ci].tx, 1000u16)
+                                srv.conns[ci].close_after_tx = true
+                                break
+                            } else if fr.opcode == .Text {
+                                let txt = std.text.from_utf8_lossy(fr.payload.view_of())
+                                if host_dispatch_ws_text(mut srv, ci, txt, now_sec) is .Some(reply) {
+                                    net_queue_ws_text(mut srv.conns[ci].tx, reply)
+                                }
+                            }
+                        }
+                        .Ok(.None) => break
+                        .Err(_) => {
+                            net_queue_ws_close(mut srv.conns[ci].tx, 1002u16)
+                            srv.conns[ci].close_after_tx = true
+                            break
+                        }
+                    }
+                }
+            }
+
+            net_flush_raw_tx(
+                mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token,
+                mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed,
+            )
+            if got_eof && !srv.conns[ci].closed && srv.conns[ci].tx_off >= srv.conns[ci].tx.len() {
+                let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[ci].fd_raw)
+                raw_fd_close_quiet(srv.conns[ci].fd_raw)
+                srv.conns[ci].fd_raw = -1i32
+                srv.conns[ci].closed = true
+            }
+        }
+    }
+
+    srv.conns.retain(|c| !c.closed)
+    if !srv.draining { srv.tick_games() }
+    if srv.once && srv.requests_served > 0u64 && !srv.draining {
+        srv.trigger_drain("completed")
+    }
+    if srv.draining {
+        let any_tx = false
+        for i in 0u64..srv.conns.len() {
+            if !srv.conns[i].closed && srv.conns[i].tx_off < srv.conns[i].tx.len() {
+                any_tx = true
+                break
+            }
+        }
+        srv.drain_ticks += 1u64
+        if !any_tx || srv.drain_ticks >= 10u64 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn HostServer.finish(mut srv: HostServer) -> str needs { std.sys.Poll, std.sys.Net } {
+    for i in 0u64..srv.rooms.len() {
+        for j in 0u64..srv.rooms[i].games.len() { srv.rooms[i].games[j].close() }
+        srv.rooms[i].games.clear()
+    }
+    for i in 0u64..srv.conns.len() {
+        if !srv.conns[i].closed && srv.conns[i].fd_raw >= 0i32 {
+            let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[i].fd_raw)
+            raw_fd_close_quiet(srv.conns[i].fd_raw)
+            srv.conns[i].fd_raw = -1i32
+            srv.conns[i].closed = true
+        }
+    }
+    if srv.listener_raw >= 0i32 {
+        let _ = try std.sys.Poll.deregister(mut srv.poller, srv.listener_raw)
+        raw_fd_close_quiet(srv.listener_raw)
+        srv.listener_raw = -1i32
+    }
+    let _ = try std.sys.Poll.close(mut srv.poller)
+
+    if !srv.multi_room && srv.rooms.len() == 1u64 {
+        let r = srv.rooms[0u64]
+        let jb = engine.JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"ended\":true,\"dedicated\":true,\"multiRoom\":false,\"slug\":")
+        jb.push_str(r.slug)
+        jb.push_raw(",\"reason\":")
+        jb.push_str(srv.drain_reason)
+        jb.push_raw(",\"network\":")
+        jb.push_str(r.network_id)
+        jb.push_raw(",\"tick\":")
+        jb.push_u64(r.rt.room.tick().to_u64())
+        jb.push_byte(125u8)
+        return jb.into_str()
+    }
+    let jb = engine.JsonOut.with_capacity(256u64 + srv.rooms.len() * 160u64)
+    jb.push_raw("{\"ended\":true,\"multiRoom\":true,\"reason\":")
+    jb.push_str(srv.drain_reason)
+    jb.push_raw(",\"rooms\":[")
+    for i in 0u64..srv.rooms.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let r = srv.rooms[i]
+        jb.push_raw("{\"ended\":true,\"multiRoom\":true,\"slug\":")
+        jb.push_str(r.slug)
+        jb.push_raw(",\"reason\":")
+        jb.push_str(srv.drain_reason)
+        jb.push_raw(",\"network\":")
+        jb.push_str(r.network_id)
+        jb.push_raw(",\"tick\":")
+        jb.push_u64(r.rt.room.tick().to_u64())
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+priv fn run_pe_host_cli(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>, pretty: bool) -> CliOutcome
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, pe.ffi.net_tls.NetTlsRaw, pe_script.ScriptDlRaw } {
+    if args.len() > 0u64 && args[0u64] == "__network" {
+        let code = run_network_worker_process_quic(args[1u64..args.len()], stop_sig_fd, network_source_only)
+        return CliOutcome { exit_code: code, output_json: .None, output_text: .None, pretty: false }
+    }
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(HOST_CLI_USAGE), pretty: false }
+    }
+    let srv = match HostServer.start(args, stop_sig_fd) {
+        .Ok(s) => move s
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("host")), output_text: .None, pretty }
+    }
+    let _ = try std.sys.Stdio.write_out(srv.ready_lines_text())
+    while srv.step(50u64) {}
+    let ended = srv.finish()
+    let _ = try std.sys.Stdio.write_out("${ended}\n")
+    CliOutcome { exit_code: 0u8, output_json: .None, output_text: .None, pretty: false }
+}

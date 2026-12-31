@@ -665,6 +665,8 @@ test "custom pe tool compiles and plugins list reports ONLY chosen plugins" {
         assert runtime.contains("pe_ocean.SimState") && runtime.contains("pe_navigation.SimState")
         assert !runtime.contains("pe_npc.") && !runtime.contains("pe_vfx.")
         assert player_text(out, "program/src/network_game.blood").is_empty()
+        for name in CLI_NETWORK_MODULES { assert player_text(out, "program/src/${name}").is_empty() }
+        assert player_text(out, "program/src/cli_net_stub.blood").contains("run_pe_mesh_cli(")
         assert player_text(out, "program/src/film_writer.blood").is_empty()
         assert player_text(out, "program/src/model_preview.blood").is_empty()
         assert player_text(out, "program/src/model_lint.blood").is_empty()
@@ -692,6 +694,13 @@ test "custom pe tool compiles and plugins list reports ONLY chosen plugins" {
         // 3. Pruned plugin command is absent and fails cleanly
         let .Some(vfx) = run_exe(pe_bin, ["vfx.describe"]) else { assert false; return }
         assert !(vfx.status is std.sys.Exit.Code { code: 0u8 })
+
+        // 4. The network servers answer that their plugin is not in this program
+        for name in ["host", "relay", "mesh"] {
+            let .Some(net) = run_exe(pe_bin, [name.clone(), "--once"]) else { assert false; return }
+            assert net.status is std.sys.Exit.Code { code: 1u8 }
+            assert net.stdout.contains("plugin_pending")
+        }
     }
 }
 
@@ -714,6 +723,15 @@ let tail = 1u64
     // 2. Patchers and `compose_pruned_plugins_blood` strip/preserve every plugin host hook across all subsets
     provide { std.sys.SystemFs } {
         let cli_raw = std.sys.Fs.read_text("targets/pe/src/cli.blood") catch { _ => { assert false; return } }
+        // The network servers are whole files, so that a build without the plugin can leave them out.
+        assert !cli_raw.contains("pe_network.")
+        let cli_net_raw = ""
+        for name in CLI_NETWORK_MODULES {
+            assert is_cli_network_module(name)
+            let text = std.sys.Fs.read_text("targets/pe/src/${name}") catch { _ => { assert false; return } }
+            cli_net_raw = "${cli_net_raw}${text}"
+        }
+        assert !is_cli_network_module("cli.blood") && !is_cli_network_module("cli_net_worker.blood")
         let err_raw = std.sys.Fs.read_text("targets/pe/src/errands.blood") catch { _ => { assert false; return } }
         let wrk_raw = std.sys.Fs.read_text("targets/pe/src/job_worker.blood") catch { _ => { assert false; return } }
         let plg_raw = std.sys.Fs.read_text("targets/pe/src/plugins.blood") catch { _ => { assert false; return } }
@@ -762,7 +780,7 @@ let tail = 1u64
             assert filter.has(IDX_LIGHT_BAKER) == has_lb
             assert filter.has(IDX_MODELER) == has_mod
 
-            let cli_out = patch_cli_network_for_custom_pe(cli_raw, has_net)
+            let cli_out = if has_net { cli_net_raw.clone() } else { PRUNED_CLI_NETWORK_STUB.clone() }
             let err_out = patch_errands_for_custom_pe(err_raw, has_cin)
             let wrk_out = patch_job_worker_for_custom_pe(wrk_raw, has_lb)
             let plg_out = compose_pruned_plugins_blood(

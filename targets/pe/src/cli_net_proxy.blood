@@ -1,0 +1,347 @@
+/// `pe mesh proxy`, `pe proxy` and the `pe mesh` command.
+/// A custom `pe` without the network plugin leaves this file out (`CLI_NETWORK_MODULES`).
+namespace pe
+
+pub struct MeshProxyServerCli {
+    pub poller: std.sys.Poller
+    pub listener_raw: i32
+    pub port: u16
+    pub bind_display: str
+    pub proxy_id: str
+    pub url: str
+    pub ws_url: str
+    pub rooms_url: str
+    pub healthz_url: str
+    pub tls_enabled: bool
+    pub s2s_tls: bool
+    pub once: bool
+    pub deadline_ns: Option<u64>
+    pub draining: bool
+    pub drain_reason: str
+    pub drain_ticks: u64
+    pub requests_served: u64
+    pub proxy: pe_network.MeshProxy
+    priv conns: Vec<HostConn>
+    priv next_token: u64
+}
+
+pub fn MeshProxyServerCli.start(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>) -> Result<MeshProxyServerCli, engine.EngineFault>
+needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bind_str = match extract_flag_value(args, "bind") { .Some(b) => b, .None => "127.0.0.1:0" }
+    let proxy_id = match extract_flag_value(args, "proxy-id") { .Some(p) => p, .None => "proxy-1" }
+    let token = mesh_resolve_token(args)
+    let tls_enabled = extract_flag_value(args, "tls-cert") is .Some(_)
+    let s2s_tls = extract_flag_value(args, "s2s-tls-cert") is .Some(_)
+    let once = has_flag(args, "--once")
+    let deadline_ns: Option<u64> = match extract_flag_value(args, "ttl-seconds") {
+        .Some(s) => .Some(std.sys.Clock.now() + (std.num.parse_u64(s) catch { _ => 60u64 }) * 1_000_000_000u64)
+        .None => .None
+    }
+
+    // Optional coordinator handshake check
+    if extract_flag_value(args, "coordinator") is .Some(coord_addr) {
+        match try pe_network.MeshTcpConnection.connect(coord_addr, proxy_id, .None, token, 3000u64) {
+            .Ok((conn, _welcome)) => conn.close()
+            .Err(e) => return .Err(engine.EngineFault.new("mesh_connect_failed", e.message))
+        }
+    }
+
+    let (listener_raw, actual_port) = net_bind_listener(bind_str)?
+    let poller = match net_open_poller(listener_raw, stop_sig_fd) {
+        .Ok(p) => move p
+        .Err(f) => { raw_fd_close_quiet(listener_raw); return .Err(f) }
+    }
+    let bind_display = pe_network.shown_address(bind_str, actual_port)
+    let scheme_http = if tls_enabled { "https" } else { "http" }
+    let base_url = "${scheme_http}://${bind_display}"
+    let base_ws = net_http_to_ws_url(base_url)
+
+    .Ok(MeshProxyServerCli {
+        poller: move poller
+        listener_raw
+        port: actual_port
+        bind_display
+        proxy_id
+        url: base_url.clone()
+        ws_url: "${base_ws}/ws"
+        rooms_url: "${base_url}/rooms.json"
+        healthz_url: "${base_url}/healthz"
+        tls_enabled
+        s2s_tls
+        once
+        deadline_ns
+        draining: false
+        drain_reason: "completed"
+        drain_ticks: 0u64
+        requests_served: 0u64
+        proxy: pe_network.MeshProxy.new()
+        conns: Vec.new<HostConn>()
+        next_token: NET_POLL_CLIENT_BASE
+    })
+}
+
+pub fn MeshProxyServerCli.ready_json(srv: MeshProxyServerCli) -> str {
+    let jb = engine.JsonOut.with_capacity(320u64)
+    jb.push_raw("{\"ready\":true,\"role\":\"proxy\",\"proxyId\":")
+    jb.push_str(srv.proxy_id)
+    jb.push_raw(",\"bind\":")
+    jb.push_str(srv.bind_display)
+    jb.push_raw(",\"url\":")
+    jb.push_str(srv.url)
+    jb.push_raw(",\"wsUrl\":")
+    jb.push_str(srv.ws_url)
+    jb.push_raw(",\"roomsUrl\":")
+    jb.push_str(srv.rooms_url)
+    jb.push_raw(",\"healthzUrl\":")
+    jb.push_str(srv.healthz_url)
+    jb.push_raw(",\"tls\":")
+    jb.push_bool(srv.tls_enabled)
+    jb.push_raw(",\"s2sTls\":")
+    jb.push_bool(srv.s2s_tls)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn MeshProxyServerCli.step(mut srv: MeshProxyServerCli, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    if !srv.draining {
+        if srv.deadline_ns is .Some(dl) && now_ns >= dl { srv.draining = true; srv.drain_reason = "expired" }
+    }
+    if srv.draining {
+        let any_tx = false
+        for i in 0u64..srv.conns.len() {
+            if !srv.conns[i].closed && srv.conns[i].tx_off < srv.conns[i].tx.len() { any_tx = true; break }
+        }
+        if !any_tx || srv.drain_ticks >= 5u64 { return false }
+        srv.drain_ticks += 1u64
+    }
+    let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    let wait_ns = if srv.draining { 10_000_000u64 } else { timeout_ms * 1_000_000u64 }
+    let nev = std.sys.Poll.wait(mut srv.poller, mut events, .Some(wait_ns)) catch { _ => 0u64 }
+    for ei in 0u64..nev {
+        let ev = events[ei]
+        let tok = ev.token.raw
+        if tok == NET_POLL_SIGNAL { srv.draining = true; srv.drain_reason = "drained"; continue }
+        if tok == NET_POLL_LISTENER {
+            loop {
+                let lfd = std.os.from_raw(srv.listener_raw)
+                let acc = try std.sys.Net.accept_nonblocking(lfd)
+                let _ = std.os.into_raw(move lfd)
+                match move acc {
+                    .Ok(cfd) => {
+                        let c_raw = std.os.into_raw(move cfd)
+                        let c_tok = srv.next_token
+                        srv.next_token += 1u64
+                        if (try std.sys.Poll.register(mut srv.poller, c_raw, std.sys.Token { raw: c_tok }, std.sys.Interest.of(.Readable))).is_ok() {
+                            srv.conns.push(HostConn {
+                                token: c_tok, fd_raw: c_raw, upgraded: false, room_idx: 0u64,
+                                rx: std.bytes.Bytes.with_capacity(4096u64),
+                                tx: std.bytes.Bytes.with_capacity(4096u64),
+                                tx_off: 0u64, close_after_tx: true, closed: false,
+                                parser: pe_network.WsFrameParser.new(pe_network.MAX_WS_CLIENT_FRAME, true),
+                            })
+                        } else { raw_fd_close_quiet(c_raw) }
+                    }
+                    .Err(_) => break
+                }
+            }
+            continue
+        }
+        let idx_opt: Option<u64> = .None
+        for ci in 0u64..srv.conns.len() { if srv.conns[ci].token == tok { idx_opt = .Some(ci); break } }
+        let .Some(ci) = idx_opt else { continue }
+        if srv.conns[ci].closed { continue }
+        if ev.writable && srv.conns[ci].tx_off < srv.conns[ci].tx.len() {
+            net_flush_raw_tx(mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
+            if srv.conns[ci].closed { continue }
+        }
+        if ev.readable {
+            let chunk = std.bytes.Bytes.with_capacity(4096u64)
+            let got_eof = false
+            loop {
+                chunk.clear()
+                match raw_fd_recv(srv.conns[ci].fd_raw, mut chunk, 4096u64) {
+                    .Ok(n) => {
+                        if n == 0u64 { got_eof = true; break }
+                        if srv.conns[ci].upgraded { srv.conns[ci].parser.push(chunk.view_of()) }
+                        else { srv.conns[ci].rx.push_bytes(chunk.view_of()) }
+                    }
+                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+                    .Err(_) => { got_eof = true; break }
+                }
+            }
+            if !srv.conns[ci].upgraded {
+                match try_parse_net_http(srv.conns[ci].rx.view_of()) {
+                    .Ok(.Some((req, consumed))) => {
+                        let path = req.path_only()
+                        srv.requests_served += 1u64
+                        let hdrs = pe_network.security_headers(.None)
+                        if path == "/healthz" {
+                            let st: u16 = if srv.draining { 503u16 } else { 200u16 }
+                            let body = "{\"ok\":${if srv.draining { "false" } else { "true" }},\"role\":\"proxy\",\"proxyId\":${encode_str_json(srv.proxy_id)},\"mergedEntities\":${srv.proxy.merged_count()},\"draining\":${if srv.draining { "true" } else { "false" }}}"
+                            let bb: [u8] = body
+                            let wire = pe_network.encode_http_response(st, "application/json", hdrs.view_of(), bb)
+                            srv.conns[ci].tx.push_bytes(wire.view_of())
+                            srv.conns[ci].close_after_tx = true
+                            net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
+                        } else if path == "/rooms.json" {
+                            let body = "{\"active\":1,\"proxyId\":${encode_str_json(srv.proxy_id)},\"mergedEntities\":${srv.proxy.merged_count()},\"digest\":${encode_str_json(srv.proxy.merged_digest())}}"
+                            let bb: [u8] = body
+                            let wire = pe_network.encode_http_response(200u16, "application/json", hdrs.view_of(), bb)
+                            srv.conns[ci].tx.push_bytes(wire.view_of())
+                            srv.conns[ci].close_after_tx = true
+                            net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
+                        } else if path == "/ws" && req.is_websocket_upgrade() && !srv.draining {
+                            let key = req.header("sec-websocket-key") ?? ""
+                            let upg = pe_network.encode_ws_upgrade_response(key)
+                            srv.conns[ci].tx.push_bytes(upg.view_of())
+                            srv.conns[ci].upgraded = true
+                            srv.conns[ci].close_after_tx = false
+                            if srv.conns[ci].rx.len() > consumed {
+                                srv.conns[ci].parser.push(srv.conns[ci].rx.view_of()[consumed..srv.conns[ci].rx.len()])
+                            }
+                            srv.conns[ci].rx.clear()
+                        } else {
+                            let wire = pe_network.encode_http_response(404u16, "application/json", hdrs.view_of(), b"{\"message\":\"not found\"}")
+                            srv.conns[ci].tx.push_bytes(wire.view_of())
+                            srv.conns[ci].close_after_tx = true
+                            net_bytes_consume_prefix(mut srv.conns[ci].rx, consumed)
+                        }
+                    }
+                    .Ok(.None) => {}
+                    .Err(_) => {
+                        let wire = pe_network.encode_http_response(400u16, "application/json", [], b"{\"message\":\"bad request\"}")
+                        srv.conns[ci].tx.push_bytes(wire.view_of())
+                        srv.conns[ci].close_after_tx = true
+                    }
+                }
+            }
+            if srv.conns[ci].upgraded {
+                loop {
+                    match try srv.conns[ci].parser.next_frame() {
+                        .Ok(.Some(fr)) => {
+                            if fr.opcode == .Ping {
+                                let pong = pe_network.ws_write_frame(.Pong, fr.payload.view_of(), false, [0u8, 0u8, 0u8, 0u8])
+                                srv.conns[ci].tx.push_bytes(pong.view_of())
+                            } else if fr.opcode == .Close {
+                                net_queue_ws_close(mut srv.conns[ci].tx, 1000u16)
+                                srv.conns[ci].close_after_tx = true
+                                break
+                            } else if fr.opcode == .Text {
+                                let txt = std.text.from_utf8_lossy(fr.payload.view_of())
+                                if engine.parse_json_obj(txt) is .Ok(v) {
+                                    let mt = engine.j_opt_str(v, "type") ?? ""
+                                    if mt == "slabFrame" {
+                                        if (try pe_network.parse_mesh_slab_frame(v)) is .Ok(frame) {
+                                            srv.proxy.ingest_slab(frame)
+                                        }
+                                        net_queue_ws_text(mut srv.conns[ci].tx, "{\"type\":\"slabAck\",\"mergedEntities\":${srv.proxy.merged_count()},\"digest\":${encode_str_json(srv.proxy.merged_digest())}}")
+                                    } else if mt == "ping" {
+                                        net_queue_ws_text(mut srv.conns[ci].tx, "{\"type\":\"pong\"}")
+                                    } else {
+                                        net_queue_ws_text(mut srv.conns[ci].tx, "{\"type\":\"sync\",\"proxyId\":${encode_str_json(srv.proxy_id)},\"mergedEntities\":${srv.proxy.merged_count()},\"digest\":${encode_str_json(srv.proxy.merged_digest())}}")
+                                    }
+                                }
+                            }
+                        }
+                        .Ok(.None) => break
+                        .Err(_) => {
+                            net_queue_ws_close(mut srv.conns[ci].tx, 1002u16)
+                            srv.conns[ci].close_after_tx = true
+                            break
+                        }
+                    }
+                }
+            }
+            net_flush_raw_tx(mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
+            if got_eof && !srv.conns[ci].closed && srv.conns[ci].tx_off >= srv.conns[ci].tx.len() {
+                let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[ci].fd_raw)
+                raw_fd_close_quiet(srv.conns[ci].fd_raw)
+                srv.conns[ci].fd_raw = -1i32
+                srv.conns[ci].closed = true
+            }
+        }
+    }
+    if srv.once && srv.requests_served > 0u64 && !srv.draining {
+        srv.draining = true
+        srv.drain_reason = "completed"
+    }
+    true
+}
+
+pub fn MeshProxyServerCli.finish(mut srv: MeshProxyServerCli) -> str needs { std.sys.Poll, std.sys.Net } {
+    for i in 0u64..srv.conns.len() {
+        if !srv.conns[i].closed && srv.conns[i].fd_raw >= 0i32 {
+            let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[i].fd_raw)
+            raw_fd_close_quiet(srv.conns[i].fd_raw)
+            srv.conns[i].fd_raw = -1i32
+            srv.conns[i].closed = true
+        }
+    }
+    if srv.listener_raw >= 0i32 {
+        let _ = try std.sys.Poll.deregister(mut srv.poller, srv.listener_raw)
+        raw_fd_close_quiet(srv.listener_raw)
+        srv.listener_raw = -1i32
+    }
+    let _ = try std.sys.Poll.close(mut srv.poller)
+    "{\"ended\":true,\"role\":\"proxy\",\"proxyId\":${encode_str_json(srv.proxy_id)},\"reason\":${encode_str_json(srv.drain_reason)},\"mergedEntities\":${srv.proxy.merged_count()}}"
+}
+
+priv fn run_pe_mesh_cli(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>, pretty: bool) -> CliOutcome
+needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sub = if args[0u64] == "proxy" {
+        "proxy"
+    } else if args.len() > 1u64 {
+        args[1u64].clone()
+    } else {
+        "--help"
+    }
+    if sub == "--help" || sub == "-h" || sub == "help" || has_flag(args, "--help") || has_flag(args, "-h") {
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(MESH_CLI_USAGE), pretty: false }
+    }
+    let sub_args = if args[0u64] == "proxy" {
+        let v = Vec.with_capacity<str>(args.len())
+        for i in 0u64..args.len() { v.push(args[i].clone()) }
+        move v
+    } else {
+        let v = Vec.with_capacity<str>(args.len() - 1u64)
+        for i in 1u64..args.len() { v.push(args[i].clone()) }
+        move v
+    }
+
+    if sub == "coordinator" {
+        let srv = match MeshCoordServerCli.start(sub_args.view_of(), stop_sig_fd) {
+            .Ok(s) => move s
+            .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("mesh.coordinator")), output_text: .None, pretty }
+        }
+        let _ = try std.sys.Stdio.write_out("${srv.ready_json()}\n")
+        while srv.step(50u64) {}
+        let ended = srv.finish()
+        let _ = try std.sys.Stdio.write_out("${ended}\n")
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .None, pretty: false }
+    }
+    if sub == "shard" {
+        let srv = match MeshShardServerCli.start(sub_args.view_of(), stop_sig_fd) {
+            .Ok(s) => move s
+            .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("mesh.shard")), output_text: .None, pretty }
+        }
+        let _ = try std.sys.Stdio.write_out("${srv.ready_json()}\n")
+        while srv.step(50u64) {}
+        let ended = srv.finish()
+        let _ = try std.sys.Stdio.write_out("${ended}\n")
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .None, pretty: false }
+    }
+    if sub == "proxy" {
+        let srv = match MeshProxyServerCli.start(sub_args.view_of(), stop_sig_fd) {
+            .Ok(s) => move s
+            .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("mesh.proxy")), output_text: .None, pretty }
+        }
+        let _ = try std.sys.Stdio.write_out("${srv.ready_json()}\n")
+        while srv.step(50u64) {}
+        let ended = srv.finish()
+        let _ = try std.sys.Stdio.write_out("${ended}\n")
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .None, pretty: false }
+    }
+    let f = engine.EngineFault.new("invalid_request", "choose pe mesh coordinator, shard, or proxy")
+    CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("mesh")), output_text: .None, pretty }
+}

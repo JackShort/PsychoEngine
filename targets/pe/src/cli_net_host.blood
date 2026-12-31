@@ -1,0 +1,489 @@
+/// `pe host` rooms, start-up and the flags and socket helpers that every network command shares.
+/// A custom `pe` without the network plugin leaves this file out (`CLI_NETWORK_MODULES`).
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Live Network Runtime CLI Subcommands (`pe host`, `pe relay`, `pe mesh`, `pe proxy`)
+// Built directly on `pe_network` (`RoomHostRuntime`, `Room`, `Lobby`, `MeshCoordinator`,
+// `MeshShardNode`, `MeshProxy`, `WsFrameParser`, `"PM\x01"`) + `pe.ffi.net_tls` + `std.sys.Poll`.
+// ---------------------------------------------------------------------------
+
+pub const HOST_CLI_USAGE: str = "Usage: pe host [--project DIR] [--rooms N] [--build ID] [--bind 0.0.0.0:7777] [--public-url URL] [--tls-cert FILE --tls-key FILE] [--mode lockstep|projected] [--diagnostics off|sampled|all] [--join-code CODE] [--seats N] [--spectators N] [--min-ready N] [--datagram] [--standby] [--no-page] [--ttl-seconds 3600] [--empty-seconds 60] [--linger-seconds 30] [--interval-ticks 3600] [--drain-seconds 15] [--once]\n"
+pub const RELAY_CLI_USAGE: str = "Usage: pe relay [--bind 0.0.0.0:7777] [--public-url URL] [--token SECRET] [--max-rooms 64] [--max-ttl 3600] [--ttl-seconds N] [--allow-origin ORIGIN] [--once]\n"
+pub const MESH_CLI_USAGE: str = "Usage: pe mesh <coordinator|shard|proxy> [OPTIONS]\n  pe mesh coordinator --bind ADDR [--token SECRET] [--cell-size 64] [--split-seats 200] [--merge-seats 40] [--cooldown-ticks 600] [--s2s-tls-cert F --s2s-tls-key F --s2s-tls-ca F]\n  pe mesh shard --shard ID [--bounds MINX,MINY,MINZ:MAXX,MAXY,MAXZ | --standby] --bind ADDR [--project DIR] [--coordinator ADDR] [--token SECRET] [--cell-size 64] [--s2s-tls-cert F --s2s-tls-key F --s2s-tls-ca F]\n  pe mesh proxy --bind ADDR [--coordinator ADDR] [--token SECRET] [--proxy-id ID] [--radius 128] [--byte-budget 4096] [--max-clients 512] [--tls-cert F --tls-key F] [--s2s-tls-cert F --s2s-tls-key F --s2s-tls-ca F]\n"
+
+/// Checks `--tls-cert/--tls-key` and `--s2s-tls-cert/--s2s-tls-key/--s2s-tls-ca` flags for network subcommands
+/// using real OpenSSL `pe.ffi.net_tls.NetTlsRaw` context creation.
+priv fn validate_cli_net_tls_flags(args: [str]) -> Result<(), engine.EngineFault> needs { std.sys.Fs, pe.ffi.net_tls.NetTlsRaw } {
+    if args.len() == 0u64 { return .Ok(()) }
+    let op = args[0u64]
+    if op != "host" && op != "relay" && op != "mesh" && op != "proxy" {
+        return .Ok(())
+    }
+    if has_flag(args, "--help") || has_flag(args, "-h") { return .Ok(()) }
+    let tls_cert = extract_flag_value(args, "tls-cert")
+    let tls_key = extract_flag_value(args, "tls-key")
+    match (tls_cert, tls_key) {
+        (.Some(c), .Some(k)) => {
+            let _ = verify_net_tls_pem_files(c, k, .None, false)?
+        }
+        (.Some(_), .None) | (.None, .Some(_)) => {
+            return .Err(engine.EngineFault.new("invalid_request", "--tls-cert and --tls-key must be supplied together"))
+        }
+        (.None, .None) => {}
+    }
+    let s2s_cert = extract_flag_value(args, "s2s-tls-cert")
+    let s2s_key = extract_flag_value(args, "s2s-tls-key")
+    let s2s_ca = extract_flag_value(args, "s2s-tls-ca")
+    let any_s2s = (s2s_cert is .Some(_)) || (s2s_key is .Some(_)) || (s2s_ca is .Some(_))
+    if any_s2s {
+        match (s2s_cert, s2s_key, s2s_ca) {
+            (.Some(c), .Some(k), .Some(ca)) => {
+                let _ = verify_net_tls_pem_files(c, k, .Some(ca), true)?
+            }
+            _ => return .Err(engine.EngineFault.new("invalid_request", "--s2s-tls-cert, --s2s-tls-key, and --s2s-tls-ca must all be supplied for mTLS"))
+        }
+    }
+    .Ok(())
+}
+
+/// The first request in what a connection has sent so far, `.Ok(.None)` while it is not complete.
+priv fn try_parse_net_http(raw: [u8]) -> Result<Option<(pe_network.HttpRequest, u64)>, str> {
+    match try pe_network.parse_http_request(raw) { .Ok(got) => .Ok(move got), .Err(e) => .Err(e.message) }
+}
+
+priv fn net_queue_ws_text(mut tx: std.bytes.Bytes, text: str) {
+    let tb: [u8] = text
+    let frame = pe_network.ws_write_frame(.Text, tb, false, [0u8, 0u8, 0u8, 0u8])
+    tx.push_bytes(frame.view_of())
+}
+
+priv fn net_queue_ws_binary(mut tx: std.bytes.Bytes, data: [u8]) {
+    let frame = pe_network.ws_write_frame(.Binary, data, false, [0u8, 0u8, 0u8, 0u8])
+    tx.push_bytes(frame.view_of())
+}
+
+priv fn net_queue_ws_close(mut tx: std.bytes.Bytes, code: u16) {
+    let frame = pe_network.ws_write_close_frame(code, false, [0u8, 0u8, 0u8, 0u8])
+    tx.push_bytes(frame.view_of())
+}
+
+priv fn net_bind_listener(bind_str: str) -> Result<(i32, u16), engine.EngineFault> needs { std.sys.Net } {
+    let addr = match try pe_network.parse_socket_addr(bind_str) {
+        .Ok(a) => a
+        .Err(e) => return .Err(engine.EngineFault.new("invalid_bind", e.message))
+    }
+    let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None }
+    let lfd = std.sys.Net.listen(addr, lopts) catch {
+        _ => return .Err(engine.EngineFault.new("net_error", "failed to bind '${bind_str}'"))
+    }
+    let port = std.sys.Net.local_port(lfd) catch {
+        _ => { std.sys.Net.close_quiet(move lfd); return .Err(engine.EngineFault.new("net_error", "local_port failed")) }
+    }
+    if (try std.sys.Net.set_nonblocking(lfd, true)).is_err() {
+        std.sys.Net.close_quiet(move lfd)
+        return .Err(engine.EngineFault.new("net_error", "set_nonblocking failed"))
+    }
+    .Ok((std.os.into_raw(move lfd), port))
+}
+
+pub struct HostRoomSlot {
+    pub slug: str
+    pub network_id: str
+    pub join_code: str
+    pub url: str
+    pub ws_url: str
+    pub build_id: str
+    pub empty_seconds: u32
+    pub linger_seconds: u32
+    pub rt: pe_network.RoomHostRuntime
+    priv media: NetworkMedia = NetworkMedia {}
+    priv games: Vec<NetworkGame> = []
+    priv next_tick: u64 = 0u64
+    priv interval_ticks: u32 = 3600u32
+    priv fault: str = ""
+    priv idle_since: u64 = 0u64
+    priv ended_since: u64 = 0u64
+}
+
+priv struct HostConn {
+    invitation: str = ""
+    token: u64
+    fd_raw: i32
+    upgraded: bool
+    room_idx: u64
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    close_after_tx: bool
+    closed: bool
+    parser: pe_network.WsFrameParser
+}
+
+/// Live single- or multi-room dedicated `pe host` runtime driven by `std.sys.Poll`.
+/// Supports step-wise driving (`HostServer.step`) for deterministic loopback tests as well as
+/// continuous execution in `run_pe_host_cli`.
+pub struct HostServer {
+    pub poller: std.sys.Poller
+    pub listener_raw: i32
+    pub port: u16
+    pub bind_display: str
+    pub base_url: str
+    pub base_ws: str
+    pub rooms_url: str
+    pub healthz_url: str
+    pub multi_room: bool
+    pub tls_enabled: bool
+    pub once: bool
+    pub deadline_ns: u64
+    pub draining: bool
+    pub drain_reason: str
+    pub drain_ticks: u64
+    pub requests_served: u64
+    pub rooms: Vec<HostRoomSlot>
+    priv conns: Vec<HostConn>
+    priv next_token: u64
+}
+
+fn HostRoomSlot.install(
+    mut slot: HostRoomSlot, game: HostBuild, args: [str], base: std.json.Value, spec: std.json.Value,
+) -> Result<(), engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let input = match spec.get_view("room") {
+        .None => base.clone()
+        .Some(v) => if v.is_null() { base.clone() } else if v.as_str() is .Some(path) { dedicated_data(path, 65536u64)? } else { v.to_owned() }
+    }
+    if !input.is_object() { return .Err(engine.EngineFault.new("invalid_request", "the room file holds one JSON object")) }
+    for name in ["session", "build", "network", "requestKey"] {
+        if input.get_view(name) is .Some(_) { return .Err(engine.EngineFault.new("invalid_request", "the room file cannot set ${name}")) }
+    }
+    let mode = engine.j_opt_str(spec, "mode") ?? (extract_flag_value(args, "mode") ?? "lockstep")
+    let diagnostics = engine.j_opt_str(spec, "diagnostics") ?? (extract_flag_value(args, "diagnostics") ?? "off")
+    let diag = match diagnostics {
+        "off" => pe_network.DiagnosticsMode.Off
+        "sampled" => pe_network.DiagnosticsMode.Sampled
+        "all" => pe_network.DiagnosticsMode.All
+        _ => return .Err(engine.EngineFault.new("invalid_request", "diagnostics must be off, sampled or all"))
+    }
+    let declared = engine.parse_json_obj(game.project.record("game.json") ?? "{}")?
+    let seed = engine.j_opt_u64(declared, "seed", 1u64)?.to_u32()
+    let cfg = pe_network.RoomConfig.open_args(input, game.id, seed, mode, .Some(diag)) catch {
+        err => return .Err(engine.plugin_error_to_fault(err))
+    }
+    cfg.revision = game.revision.clone()
+    cfg.seal = game.seal.clone()
+    slot.rt.room.config = move cfg
+    network_initial_room(mut slot.rt.room, game.project, input, game.controls, input.get_view("seats") is .Some(_))?
+    let max_spec = host_bounded(spec, "spectators", net_parse_u64_flag(args, "spectators", 0u64), 0u64, pe_network.MAX_SPECTATORS_CAP)?
+    let ready = host_bounded(spec, "minReady", net_parse_u64_flag(args, "min-ready", 1u64), 1u64, world.MAX_SEATS)?
+    slot.empty_seconds = host_bounded(spec, "emptySeconds", net_parse_u64_flag(args, "empty-seconds", 60u64), 5u64, 3600u64)?.to_u32()
+    slot.linger_seconds = host_bounded(spec, "lingerSeconds", net_parse_u64_flag(args, "linger-seconds", 30u64), 0u64, 600u64)?.to_u32()
+    slot.interval_ticks = host_bounded(spec, "intervalTicks", net_parse_u64_flag(args, "interval-ticks", 3600u64), 1u64, 3600u64)?.to_u32()
+    if engine.j_opt_str(spec, "joinCode") is .Some(code) {
+        slot.join_code = pe_network.validate_join_code(code) catch { err => return .Err(engine.EngineFault.new("invalid_request", err.message)) }
+    }
+    slot.build_id = game.id.clone()
+    let viewer = engine.j_opt_bool(spec, "presentation", has_flag(args, "--presentation"))
+    slot.media = NetworkMedia.open(game.root, slot.rt.room.config, game.package_path, game.package_seal, viewer)?
+    slot.rt.game_module = slot.media.files.get_view("scripts/game.wasm") is .Some(_)
+    slot.rt.lobby = pe_network.Lobby.new(true, .Some(slot.join_code.clone()), max_spec, ready)
+    let program = match NetworkGame.open(game.project, mut slot.rt.room,
+        |p: world.Project, seed: u32, plugins: PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str> {
+            engine.EngineCompiledSession.open_with_methods(p, seed, world.plugin_script_methods(plugins), pe_script.ProgramPlace { named: pe_script.named_packages(), stored: true })
+        }) {
+        .Ok(value) => move value
+        .Err(why) => return .Err(engine.EngineFault.new("game_failed", why))
+    }
+    slot.rt.room.config.simulation = program.authority.run.simulation.clone()
+    program.save(mut slot.rt.room)
+    slot.games.push(move program)
+    .Ok(())
+}
+
+priv fn HostServer.install_games(
+    mut srv: HostServer, args: [str], specs: [std.json.Value],
+) -> Result<(), engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.GameDlRaw, std.Unsafe } {
+    let base = match extract_flag_value(args, "room") {
+        .Some(file) => dedicated_data(file, 65536u64)?
+        .None => cli_empty_obj()
+    }
+    let games = Vec.new<HostBuild>()
+    let keys = pe_codec.SortedMap.new<u64>()
+    let slugs = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..srv.rooms.len() {
+        let spec = if specs.is_empty() { cli_empty_obj() } else { specs[i].clone() }
+        let slug = if specs.is_empty() { srv.rooms[i].slug.clone() } else { engine.j_req_str(spec, "slug")? }
+        host_check_slug(slug)?
+        if slugs.contains(slug) { return .Err(engine.EngineFault.new("invalid_request", "duplicate room slug '${slug}'")) }
+        let _ = slugs.insert(slug.clone(), true)
+        let root = engine.j_opt_str(spec, "project") ?? (extract_flag_value(args, "project") ?? "")
+        let build: Option<str> = match engine.j_opt_str(spec, "build") {
+            .Some(chosen) => .Some(chosen)
+            .None => extract_flag_value(args, "build")
+        }
+        let package_path = engine.j_opt_str(spec, "package") ?? (extract_flag_value(args, "package") ?? "")
+        let key = "${root.len()}:${root}/${build ?? ""}/${package_path}"
+        if !keys.contains(key) {
+            let _ = keys.insert(key.clone(), games.len())
+            games.push(host_read_build(root, build, package_path)?)
+        }
+        let .Some(at) = keys.get_cloned(key) else { return .Err(engine.EngineFault.new("internal", "room build missing")) }
+        srv.rooms[i].slug = slug.clone()
+        srv.rooms[i].network_id = "net_${slug}"
+        srv.rooms[i].rt.network_id = srv.rooms[i].network_id.clone()
+        if srv.multi_room {
+            srv.rooms[i].url = "${srv.base_url}/${slug}/"
+            srv.rooms[i].ws_url = "${srv.base_ws}/${slug}/ws"
+        }
+        srv.rooms[i].install(games[at], args, base, spec)?
+    }
+    .Ok(())
+}
+
+priv fn project_host(
+    args: [str], stop_sig_fd: Option<std.os.BorrowedFd>,
+) -> Result<HostServer, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.GameDlRaw, std.Unsafe } {
+    let full = Vec.with_capacity<str>(args.len() + 2u64)
+    for arg in args { full.push(arg.clone()) }
+    let specs = Vec.new<std.json.Value>()
+    if extract_flag_value(args, "rooms-file") is .Some(path) {
+        if extract_flag_value(args, "rooms") is .Some(_) { return .Err(engine.EngineFault.new("invalid_request", "choose either --rooms or --rooms-file")) }
+        let value = dedicated_data(path, 262144u64)?
+        let .List { items } = move value else { return .Err(engine.EngineFault.new("invalid_request", "the rooms file must hold an array of room objects")) }
+        if items.len() == 0u64 || items.len() > 32u64 { return .Err(engine.EngineFault.new("invalid_request", "the rooms file must list 1 to 32 rooms")) }
+        for i in 0u64..items.len() { specs.push(items[i].clone()) }
+        full.push("--rooms")
+        full.push("${specs.len()}")
+    }
+    if net_parse_u64_flag(full.view_of(), "rooms", 1u64) > 1u64 && extract_flag_value(args, "join-code") is .Some(_) {
+        return .Err(engine.EngineFault.new("invalid_request", "--join-code applies to a single room"))
+    }
+    let srv = HostServer.start(full.view_of(), stop_sig_fd)?
+    if srv.install_games(args, specs.view_of()) is .Err(f) {
+        let _ = srv.finish()
+        return .Err(f)
+    }
+    .Ok(move srv)
+}
+
+fn HostServer.tick_games(mut srv: HostServer) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let now = std.sys.Clock.now()
+    let final_rooms = 0u64
+    for i in 0u64..srv.rooms.len() {
+        if srv.rooms[i].games.is_empty() || !srv.rooms[i].rt.lobby.auto_started { continue }
+        let keys = Vec.new<str>()
+        for j in 0u64..srv.conns.len() {
+            let connection = srv.conns[j]
+            if connection.room_idx == i && !connection.closed && connection.upgraded && !connection.invitation.is_empty() {
+                keys.push(connection.invitation.clone())
+            }
+        }
+        if keys.is_empty() {
+            if srv.rooms[i].idle_since == 0u64 { srv.rooms[i].idle_since = now }
+            if now.saturating_sub(srv.rooms[i].idle_since) >= srv.rooms[i].empty_seconds.to_u64() * 1_000_000_000u64 {
+                srv.rooms[i].rt.room.server.world.ended = true
+            }
+        } else { srv.rooms[i].idle_since = 0u64 }
+        if srv.rooms[i].next_tick == 0u64 { srv.rooms[i].next_tick = now }
+        let steps = 0u32
+        while steps < 4u32 && now >= srv.rooms[i].next_tick && !srv.rooms[i].rt.room.server.world.ended && srv.rooms[i].fault.is_empty() {
+            let pushes = match try srv.rooms[i].rt.step_game_and_collect(mut srv.rooms[i].games[0u64], keys.view_of()) {
+                .Ok(batch) => move batch
+                .Err(why) => { srv.rooms[i].fault = why.message; break }
+            }
+            for push in move pushes {
+                for ci in 0u64..srv.conns.len() {
+                    if srv.conns[ci].room_idx != i || srv.conns[ci].closed || !srv.conns[ci].upgraded || srv.conns[ci].invitation != push.invitation { continue }
+                    if push.binary { net_queue_ws_binary(mut srv.conns[ci].tx, push.payload.view_of()) }
+                    else { net_queue_ws_text(mut srv.conns[ci].tx, std.text.from_utf8_lossy(push.payload.view_of())) }
+                    net_flush_raw_tx(mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token,
+                        mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
+                }
+            }
+            if srv.rooms[i].rt.room.tick() % srv.rooms[i].interval_ticks == 0u32 {
+                srv.rooms[i].games[0u64].save(mut srv.rooms[i].rt.room)
+            }
+            srv.rooms[i].next_tick += 16_666_667u64
+            if srv.rooms[i].next_tick + 100_000_000u64 < now { srv.rooms[i].next_tick = now + 16_666_667u64 }
+            steps += 1u32
+        }
+        if srv.rooms[i].rt.room.server.world.ended || !srv.rooms[i].fault.is_empty() {
+            if srv.rooms[i].ended_since == 0u64 { srv.rooms[i].ended_since = now }
+            if now.saturating_sub(srv.rooms[i].ended_since) >= srv.rooms[i].linger_seconds.to_u64() * 1_000_000_000u64 { final_rooms += 1u64 }
+        }
+    }
+    if final_rooms == srv.rooms.len() { srv.trigger_drain("completed") }
+}
+
+priv fn run_project_host_live(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>, pretty: bool) -> CliOutcome
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.GameDlRaw, std.Unsafe } {
+    let srv = match project_host(args, stop_sig_fd) {
+        .Ok(value) => move value
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("host")), output_text: .None, pretty }
+    }
+    let _ = try std.sys.Stdio.write_out(srv.ready_lines_text())
+    while srv.step(50u64) {}
+    let final = srv.finish()
+    let _ = try std.sys.Stdio.write_out("${final}\n")
+    CliOutcome { exit_code: 0u8, output_json: .None, output_text: .None, pretty: false }
+}
+
+
+pub fn HostServer.start(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>) -> Result<HostServer, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let bind_str = match extract_flag_value(args, "bind") { .Some(b) => b, .None => "0.0.0.0:7777" }
+    let build_id = match extract_flag_value(args, "build") { .Some(b) => b, .None => "build-local" }
+    let rooms_flag = extract_flag_value(args, "rooms")
+    let room_count: u64 = match rooms_flag {
+        .Some(rs) => {
+            let n = std.num.parse_u64(rs) catch { _ => return .Err(engine.EngineFault.new("invalid_request", "--rooms must be 1 to 32")) }
+            if n < 1u64 || n > 32u64 {
+                return .Err(engine.EngineFault.new("invalid_request", "--rooms must be 1 to 32"))
+            }
+            n
+        }
+        .None => 1u64
+    }
+    let multi_room = (rooms_flag is .Some(_)) || room_count > 1u64
+    let mode_str = match extract_flag_value(args, "mode") { .Some(m) => engine.ascii_lower(m), .None => "projected" }
+    let mode: pe_network.ReplicationMode = if mode_str == "lockstep" {
+        .Lockstep
+    } else if mode_str == "projected" {
+        .Projected
+    } else {
+        return .Err(engine.EngineFault.new("invalid_request", "--mode must be lockstep or projected"))
+    }
+    let diag_str = match extract_flag_value(args, "diagnostics") {
+        .Some(d) => engine.ascii_lower(d)
+        .None => if mode == .Projected { "off" } else { "all" }
+    }
+    let diag: pe_network.DiagnosticsMode = if diag_str == "off" { .Off } else if diag_str == "sampled" { .Sampled } else { .All }
+    let seat_count = net_parse_u64_flag(args, "seats", 4u64)
+    let seats_n = if seat_count < 1u64 { 1u64 } else if seat_count > world.MAX_SEATS { world.MAX_SEATS } else { seat_count }
+    let max_spec = net_parse_u64_flag(args, "spectators", 0u64)
+    let min_ready = net_parse_u64_flag(args, "min-ready", 1u64)
+    let ttl_secs = net_parse_u64_flag(args, "ttl-seconds", 3600u64)
+    let empty_secs = net_parse_u64_flag(args, "empty-seconds", 60u64).to_u32()
+    let linger_secs = net_parse_u64_flag(args, "linger-seconds", 30u64).to_u32()
+    let explicit_code = extract_flag_value(args, "join-code")
+    let tls_enabled = extract_flag_value(args, "tls-cert") is .Some(_)
+    let once = has_flag(args, "--once")
+
+    let (listener_raw, actual_port) = net_bind_listener(bind_str)?
+    let poller = match net_open_poller(listener_raw, stop_sig_fd) {
+        .Ok(p) => move p
+        .Err(f) => { raw_fd_close_quiet(listener_raw); return .Err(f) }
+    }
+
+    let bind_display = pe_network.shown_address(bind_str, actual_port)
+    let scheme_http = if tls_enabled { "https" } else { "http" }
+    let base_url = match extract_flag_value(args, "public-url") {
+        .Some(pu) => net_trim_trailing_slash(pu)
+        .None => "${scheme_http}://${bind_display}"
+    }
+    let base_ws = net_http_to_ws_url(base_url)
+    let rooms_url = "${base_url}/rooms.json"
+    let healthz_url = "${base_url}/healthz"
+
+    // Derive random base seed for per-room join codes
+    let seed_base: u32 = match (try std.sys.Random.bytes(4u64)) {
+        .Ok(rb) => if rb.len() >= 4u64 {
+            ((rb[0u64].to_u32()) << 24u32) | ((rb[1u64].to_u32()) << 16u32) | ((rb[2u64].to_u32()) << 8u32) | rb[3u64].to_u32()
+        } else { 0x51a7_1337u32 }
+        .Err(_) => (std.sys.Clock.now() & 0xFFFF_FFFFu64).to_u32()
+    }
+
+    let rooms = Vec.with_capacity<HostRoomSlot>(room_count)
+    for ri in 0u64..room_count {
+        let slug = "room-${ri + 1u64}"
+        let net_id = "net_${slug}"
+        let listener_key = match new_random_hex() {
+            .Ok(key) => key
+            .Err(e) => {
+                let _ = try std.sys.Poll.close(mut poller)
+                raw_fd_close_quiet(listener_raw)
+                return .Err(move e)
+            }
+        }
+        let jcode = if ri == 0u64 && explicit_code is .Some(ec) {
+            match try pe_network.validate_join_code(ec) {
+                .Ok(c) => c
+                .Err(e) => {
+                    let _ = try std.sys.Poll.close(mut poller)
+                    raw_fd_close_quiet(listener_raw)
+                    return .Err(engine.EngineFault.new("invalid_request", e.message))
+                }
+            }
+        } else {
+            pe_network.new_listener_code(listener_key) catch {
+                e => {
+                    let _ = try std.sys.Poll.close(mut poller)
+                    raw_fd_close_quiet(listener_raw)
+                    return .Err(engine.EngineFault.new("no_random", e.message))
+                }
+            }
+        }
+        let seats = Vec.with_capacity<pe_network.SeatConfig>(seats_n)
+        for si in 0u64..seats_n {
+            let sc = pe_network.SeatConfig.default()
+            sc.axes.push("moveX")
+            sc.axes.push("moveY")
+            sc.entities.push("p${si}")
+            seats.push(move sc)
+        }
+        let room_seed = ((seed_base.to_u64() + ri) & 0xFFFF_FFFFu64).to_u32()
+        let cfg = pe_network.RoomConfig.default_with_seats(move seats, room_seed)
+        cfg.build = build_id.clone()
+        cfg.mode = mode
+        cfg.diagnostics = diag
+        let world = pe_network.SimWorld.new(cfg.seed, 3600u32)
+        for si in 0u64..seats_n {
+            world.add_entity(pe_network.SimEntity.new("p${si}", [si.to_f32(), 0.0f32, 0.0f32], .Some(si.to_u32())))
+        }
+        let room = pe_network.Room.new(move cfg, pe_network.NetworkRules.new(), move world)
+        let lobby = pe_network.Lobby.new(true, .Some(jcode.clone()), max_spec, min_ready)
+        let rt = pe_network.RoomHostRuntime.new(net_id, move room, move lobby, .None, listener_key)
+        let r_url = if multi_room { "${base_url}/${slug}/" } else { "${base_url}/" }
+        let r_ws = if multi_room { "${base_ws}/${slug}/ws" } else { "${base_ws}/ws" }
+        rooms.push(HostRoomSlot {
+            slug
+            network_id: net_id
+            join_code: jcode
+            url: r_url
+            ws_url: r_ws
+            build_id: build_id.clone()
+            empty_seconds: empty_secs
+            linger_seconds: linger_secs
+            rt: move rt
+        })
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let deadline_ns = now_ns + ttl_secs * 1_000_000_000u64
+
+    .Ok(HostServer {
+        poller: move poller
+        listener_raw
+        port: actual_port
+        bind_display
+        base_url
+        base_ws
+        rooms_url
+        healthz_url
+        multi_room
+        tls_enabled
+        once
+        deadline_ns
+        draining: false
+        drain_reason: "completed"
+        drain_ticks: 0u64
+        requests_served: 0u64
+        rooms: move rooms
+        conns: Vec.new<HostConn>()
+        next_token: NET_POLL_CLIENT_BASE
+    })
+}

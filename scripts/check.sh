@@ -51,6 +51,25 @@ run_venom_slot() {
   fi
 }
 
+# Brings the test store up to date without checking twice. Venom refuses that when files changed since the last
+# load, and then a full load does it.
+load_workspace() {
+  said=$(mktemp "$ROOT/target/load-XXXXXX")
+  if run_venom_slot test load --stage-only . >"$said" 2>&1; then
+    cat "$said"
+    rm -f "$said"
+    return 0
+  fi
+  if grep -q 'unchecked changes' "$said"; then
+    rm -f "$said"
+    run_venom_slot test load .
+    return $?
+  fi
+  cat "$said" >&2
+  rm -f "$said"
+  return 1
+}
+
 # Fails on every lint error, and on a warning in targets/, pe-verify, pe-examples and pe-kits, from the JSON report $1
 # of `venom lint`. With a second argument it names the warnings elsewhere, which older code still has.
 strict_lint() {
@@ -132,7 +151,7 @@ run_dev() {
   python3 -B "$ROOT/scripts/native_libraries.py"
   "$ROOT/scripts/wgpu.sh"
   echo "==> [dev] venom load --stage-only + check --all-errors (--slot test)"
-  run_venom_slot test load --stage-only .
+  load_workspace
   run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
   if [ "$use_vm" -eq 1 ]; then
     export BLOOD_TEST_VM=1
@@ -286,7 +305,7 @@ run_changed() {
     python3 -B "$ROOT/scripts/native_libraries.py"
   "$ROOT/scripts/wgpu.sh"
     echo "==> [changed] venom load --stage-only + check --all-errors (packages, plugins, ffi, targets)"
-    run_venom_slot test load --stage-only .
+    load_workspace
     run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
 
     if [ "$lint_count" -gt 0 ]; then
@@ -335,8 +354,10 @@ run_changed() {
       if [ "$list_rc" -eq 0 ]; then
         picked=$(sed -n 's/.*picked=\([0-9][0-9]*\).*/\1/p' "$list_out" | tail -n 1)
         echo "==> [changed] venom test --$test_mode --all-reaching (${picked:-?} reaching test(s))"
-        run_venom_slot test test "--$test_mode" --all-reaching --timeout=300 \
-          --timeout="pe.every recipe gives the document that it always gave=400" "$@"
+        # A time for a test that is not among them is refused.
+        slow="pe.every recipe gives the document that it always gave"
+        if grep -qF "$slow" "$list_out"; then set -- --timeout="$slow=400" "$@"; fi
+        run_venom_slot test test "--$test_mode" --all-reaching --timeout=300 "$@"
       elif [ "$list_rc" -eq 2 ] && grep -q '^refused .*: no matching tests$' "$list_out" && ! grep -q 'unknown test target' "$list_out"; then
         if grep -q '^refused --skip-tag ' "$list_out"; then
           echo "==> [changed] 0 non-soak/gpu-bench Venom tests reached (only tagged soak/gpu-bench tests matched; re-run with --all-tags to include them)"
@@ -378,7 +399,7 @@ run_fast() {
   python3 -B "$ROOT/scripts/native_libraries.py"
   "$ROOT/scripts/wgpu.sh"
   echo "==> [fast] venom load --stage-only + check --all-errors (packages, plugins, ffi, targets)"
-  run_venom_slot test load --stage-only .
+  load_workspace
   run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
 
   echo "==> [fast] venom lint correctness & static perf/structural guards (single read-only workspace lint pass)"
@@ -481,7 +502,7 @@ run_verify() {
 run_strict_lint() {
   require_venom
   echo "==> [strict-lint] venom load --stage-only + lint across all {packages,plugins,ffi,targets}"
-  run_venom_slot test load --stage-only .
+  load_workspace
   run_venom_lint_ro test packages/ plugins/ ffi/ targets/
 }
 
@@ -498,7 +519,7 @@ run_perf_guards() {
   if [ "$need_json" -eq 1 ]; then
     lint_json=$(mktemp "$ROOT/target/perf-lint-XXXXXX")
     trap 'rm -f "$lint_json"' EXIT INT TERM
-    run_venom_slot test load --stage-only .
+    load_workspace
     run_venom_lint_ro test --format=json packages/ plugins/ ffi/ targets/ > "$lint_json" || true
     python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --lint-json "$lint_json" "$@"
     rm -f "$lint_json"
