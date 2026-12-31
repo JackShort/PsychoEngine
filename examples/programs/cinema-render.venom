@@ -1,57 +1,64 @@
-// Pure-Venom offline master render planner (`examples/programs/cinema-render.venom`, `caps: []`, `@deterministic`).
-// Plans a 576-frame 24 fps offline master render (`film-v1`, PNG/EXR/WAV, direct+indirect passes, 4x2 contact sheet)
-// from `input.source`, verifies master invariants, and only submits `film.render` when `input.queue === true`.
+// Plans the delivery of a film: every frame at 24 fps as PNG and OpenEXR with a WAV mix, and a contact sheet with
+// both sides of each cut. The plan is checked and nothing is drawn. With "queue":true it goes to film.render, and with
+// "preview":true the frames of the contact sheet are drawn. Both need the authoring player.
+// Run cinema-arch.venom first, or name your own film: {"sequence":"arch","take":"stroll","width":1920,"height":1080}.
 
-@deterministic
-pub fn verify_master_plan(ready: bool, frames: u64, fps_num: u64, fps_den: u64, mode: str) -> Result<bool, str> {
-    if !ready || frames != 576u64 || fps_num != 24u64 || fps_den != 1u64 || mode != "offline" {
-        return .Err("Expected an offline 24-second master at 24 fps")
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
     }
-    .Ok(true)
+    here
 }
 
+// A field of the input as JSON, or what the stage of cinema-arch.venom needs.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
+
+// Which film to look at. `build` pins a finished build. Without it the project is taken as it is now.
+priv fn source(req: std.json.Value) -> str {
+    let build = match req.get_view("build") { .Some(v) => ",\"build\":${v.encode()}", .None => "" }
+    "\"take\":${pick(req, "take", "\"stroll\"")}${build}"
+}
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let task = match req.get_view("task") { .Some(v) => v.as_str() ?? "cinema-render", .None => "cinema-render" }
-    let queue = match req.get_view("queue") { .Some(v) => v.as_bool() ?? false, .None => false }
-
-    if req.get_view("plan") is .Some(pv) {
-        let ready = match pv.get_view("ready") { .Some(v) => v.as_bool() ?? false, .None => false }
-        let frames = match pv.get_view("frames") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-        let fps: Vec<u64> = match pv.get_view("fps") {
-            .Some(v) => (try std.json.decode<Vec<u64>>(std.json.encode(v.to_owned()))).ok() ?? []
-            .None => []
-        }
-        let fn_ = if fps.len() >= 1u64 { fps[0u64] } else { 0u64 }
-        let fd_ = if fps.len() >= 2u64 { fps[1u64] } else { 0u64 }
-        let mode = match pv.get_view("mode") { .Some(v) => v.as_str() ?? "", .None => "" }
-        let _ = verify_master_plan(ready, frames, fn_, fd_, mode)?
-        let pid = match pv.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
-        if !queue {
-            return .Ok("{\"ready\":true,\"queued\":false,\"plan\":${std.json.encode(pid)}}")
-        }
-        return .Ok("{\"ready\":true,\"queued\":true,\"calls\":[{\"op\":\"film.render\",\"args\":{\"plan\":${std.json.encode(pid)},\"requestKey\":${std.json.encode("${task}/render")}}}]}")
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let step = at(req, "step").as_u64() ?? 0u64
+    let film = "\"sequence\":${pick(req, "sequence", "\"arch\"")},${source(req)}"
+    if step == 0u64 {
+        return .Ok("{\"nextInput\":${input},\"calls\":[{\"op\":\"sequence.validate\",\"args\":{${film}}}]}")
     }
-
-    let src_fields = std.bytes.Bytes.with_capacity(256u64)
-    if req.get_view("source") is .Some(sv) {
-        match sv.to_owned() {
-            .Object { keys, values } => {
-                for i in 0u64..keys.len() {
-                    src_fields.push_str("${std.json.encode(keys[i])}:${std.json.encode(values[i])},")
-                }
-            }
-            _ => {}
+    if step == 2u64 {
+        let plan = at(req, "lastResults.0.result")
+        if !(at(plan, "ready").as_bool() ?? false) { return .Err("The plan is not ready: ${plan.encode()}") }
+        return .Ok("{\"plan\":${at(plan, "id").encode()},\"frames\":${at(plan, "frames").encode()},\"seconds\":${at(plan, "estimate.seconds").encode()},\"bytes\":${at(plan, "estimate.estimatedBytes").encode()},\"job\":${at(req, "lastResults.1.result.job").encode()}}")
+    }
+    let checked = at(req, "lastResults.0.result")
+    let frames = at(checked, "frames").as_u64() ?? 0u64
+    if !(at(checked, "valid").as_bool() ?? false) || frames == 0u64 { return .Err("The sequence is not valid: ${checked.encode()}") }
+    let sides: Vec<str> = []
+    if at(checked, "cuts") is .List { items } {
+        for i in 0u64..items.len() {
+            let cut = items[i].as_u64() ?? 0u64
+            if cut > 0u64 { sides.push("${cut - 1u64}") }
+            sides.push("${cut}")
         }
     }
-    let frames = "[143,144,335,336,364,479,480,575]"
-    let plan_call = "{\"op\":\"film.plan\",\"args\":{${src_fields.into_str_lossy()}\"range\":[0,576],\"preset\":\"master\",\"graph\":\"film-v1\",\"outputs\":[\"png\",\"exr\",\"wav\"],\"passes\":[\"direct\",\"indirect\"],\"contactSheet\":{\"columns\":4,\"width\":480,\"frames\":${frames},\"labels\":[\"shot\",\"frame\",\"timecode\"]},\"requestKey\":${std.json.encode("${task}/plan")}}}"
-    let calls = if queue {
-        "[${plan_call},{\"op\":\"film.render\",\"args\":{\"plan\":\"$$plan.id\",\"requestKey\":${std.json.encode("${task}/render")}}}]"
-    } else {
-        "[${plan_call}]"
+    sides.push("${frames - 1u64}")
+    let sheet = "\"contactSheet\":{\"columns\":4,\"width\":320,\"labels\":[\"shot\",\"frame\",\"timecode\"],\"frames\":[${std.text.join(sides, ",")}]}"
+    let more = ""
+    if at(req, "queue").as_bool() ?? false {
+        more = "${more},{\"op\":\"film.render\",\"args\":{\"plan\":\"$$last.id\",\"requestKey\":\"$$task/render\"}}"
     }
-    .Ok("{\"script\":\"examples/programs/cinema-render.venom\",\"queue\":${queue},\"frames\":576,\"fps\":[24,1],\"calls\":${calls}}")
+    if at(req, "preview").as_bool() ?? false {
+        more = "${more},{\"op\":\"film.preview\",\"args\":{${film},\"frames\":[${std.text.join(sides, ",")}],\"width\":640,\"height\":360,${sheet},\"requestKey\":\"$$task/sheet\"}}"
+    }
+    .Ok("{\"continue\":true,\"calls\":[{\"op\":\"film.plan\",\"args\":{${film},\"preset\":\"master\",\"fps\":[24,1],\"width\":${pick(req, "width", "1920")},\"height\":${pick(req, "height", "1080")},
+        \"outputs\":[\"png\",\"exr\",\"wav\"],\"passes\":[\"direct\",\"indirect\"],${sheet},\"requestKey\":\"$$task/plan\"}}${more}]}")
 }

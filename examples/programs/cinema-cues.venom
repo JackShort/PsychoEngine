@@ -1,64 +1,47 @@
-// Pure-Venom cinema cue-onset & PCM sample verification (`examples/programs/cinema-cues.venom`, `caps: []`, `@deterministic`).
-// Queries `film.audio` cue ledger with optional shot/range/stem/cue filters, verifies onset sample alignment
-// against the PCM frame window, and optionally captures the matching PNG frame via `film.inspect`.
+// Finds a cue in the finished sound of a film and checks that it starts in the frame and at the sample that the
+// ledger names. The film must be rendered: {"plan":"film_...","cue":"stone"}, with the id from cinema-render.venom.
+// `shot`, `range`, `stem` and `cue` choose which cue, `offset` skips the first ones. "images":true adds its picture.
 
-@deterministic
-pub fn verify_onset_window(
-    start_sample: u64,
-    end_sample: u64,
-    file_sample_row: u64,
-    in_frame: u64,
-    onset_sample: u64,
-    onset_file_sample: u64,
-    rate: f64,
-) -> Result<f64, str> {
-    if start_sample + in_frame != onset_sample
-        || file_sample_row + in_frame != onset_file_sample
-        || onset_sample >= end_sample
-    {
-        return .Err("Cue and PCM window disagree")
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
     }
-    if !(rate > 0.0) { return .Err("Invalid audio sample rate") }
-    .Ok(onset_file_sample.to_f64() / rate)
+    here
 }
-
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let plan = match req.get_view("plan") { .Some(v) => v.as_str() ?? "", .None => "" }
-    if plan.len() == 0u64 { return .Err("Supply a film plan ID") }
-    let offset = match req.get_view("offset") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-    let want_images = match req.get_view("images") { .Some(v) => v.as_bool() ?? false, .None => false }
-
-    // If caller provides onset + PCM row, verify sample alignment directly.
-    if req.get_view("onset") is .Some(ov) {
-        if req.get_view("row") is .Some(rv) {
-            let start_s = match rv.get_view("startSample") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-            let end_s = match rv.get_view("endSample") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-            let file_r = match rv.get_view("fileSample") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-            let in_f = match ov.get_view("inFrame") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-            let on_s = match ov.get_view("sample") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-            let on_fs = match ov.get_view("fileSample") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-            let rate = match req.get_view("rate") { .Some(v) => v.as_f64() ?? 48000.0, .None => 48000.0 }
-            let secs = verify_onset_window(start_s, end_s, file_r, in_f, on_s, on_fs, rate)?
-            return .Ok("{\"plan\":${std.json.encode(plan)},\"aligned\":true,\"seconds\":${secs}}")
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let step = at(req, "step").as_u64() ?? 0u64
+    let plan = at(req, "plan")
+    if step < 2u64 && (plan.as_str() ?? "").is_empty() { return .Err("Give the id of a rendered film as plan") }
+    if step == 0u64 {
+        let filter = ""
+        for key in ["shot", "range", "stem", "cue", "offset"] {
+            if req.get_view(key) is .Some(v) { filter = "${filter},\"${key}\":${v.encode()}" }
         }
+        return .Ok("{\"nextInput\":${input},\"calls\":[{\"op\":\"film.audio\",\"args\":{\"plan\":${plan.encode()},\"view\":\"cues\",\"limit\":1${filter}}}]}")
     }
-
-    let opts = std.bytes.Bytes.with_capacity(256u64)
-    opts.push_str("{\"plan\":${std.json.encode(plan)},\"view\":\"cues\",\"offset\":${offset},\"limit\":1")
-    for k in ["shot", "range", "stem", "cue"] {
-        if req.get_view(k) is .Some(kv) {
-            if !kv.is_null() { opts.push_str(",${std.json.encode(k)}:${std.json.encode(kv.to_owned())}") }
-        }
+    if step == 1u64 {
+        let cues = at(req, "lastResults.0.result")
+        let onset = at(cues, "rows.0")
+        if onset.is_null() { return .Err("No cue matches") }
+        let frame = "\"plan\":${plan.encode()},\"frame\":${at(onset, "frame").encode()}"
+        let picture = if at(req, "images").as_bool() ?? false { ",{\"op\":\"film.inspect\",\"args\":{${frame},\"channels\":[\"png\"]}}" } else { "" }
+        return .Ok("{\"continue\":true,\"onset\":${onset.encode()},\"rate\":${at(cues, "rate").encode()},\"calls\":[{\"op\":\"film.audio\",\"args\":{${frame},\"stem\":${at(cues, "stem").encode()}}}${picture}]}")
     }
-    opts.push_byte(125u8)
-    let calls = std.bytes.Bytes.with_capacity(512u64)
-    calls.push_str("[{\"op\":\"film.audio\",\"args\":${opts.into_str_lossy()}},{\"op\":\"film.audio\",\"args\":{\"plan\":${std.json.encode(plan)},\"frame\":\"$$onset.frame\",\"stem\":\"$$events.stem\"}}")
-    if want_images {
-        calls.push_str(",{\"op\":\"film.inspect\",\"args\":{\"plan\":${std.json.encode(plan)},\"frame\":\"$$onset.frame\",\"channels\":[\"png\"]}}")
-    }
-    calls.push_byte(93u8)
-    .Ok("{\"script\":\"examples/programs/cinema-cues.venom\",\"plan\":${std.json.encode(plan)},\"images\":${want_images},\"calls\":${calls.into_str_lossy()}}")
+    let kept = std.json.Value.parse(state) catch { _ => return .Err("Expected the state of the last step") }
+    let onset = at(kept, "onset")
+    let row = at(req, "lastResults.0.result.rows.0")
+    let into = at(onset, "inFrame").as_u64() ?? 0u64
+    let start = at(onset, "sample").as_u64() ?? 0u64
+    let from = at(row, "startSample").as_u64() ?? 0u64
+    if from + into != start || start >= (at(row, "endSample").as_u64() ?? 0u64) { return .Err("The cue and its frame disagree: ${onset.encode()} and ${row.encode()}") }
+    let rate = at(kept, "rate").as_f64() ?? 48000.0f64
+    .Ok("{\"cue\":${onset.encode()},\"levels\":${row.encode()},\"fileSeconds\":${(at(onset, "fileSample").as_f64() ?? 0.0f64) / rate},\"picture\":${at(req, "lastResults.1.result.path").encode()}}")
 }
