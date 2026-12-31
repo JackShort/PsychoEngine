@@ -1,0 +1,342 @@
+/// Readies models whose heights move their surface while a game runs, see `art.Displacement`.
+///
+/// The renderer cuts the triangles that it draws into finer ones, as many as the picture needs, and
+/// moves their corners by the heights. The cook helps it in three ways. It breaks triangles longer
+/// than a metre, so that a wall of two triangles becomes clusters too and only what stands close by
+/// is cut finely. It keeps a cluster from standing in for others where its triangles would be very
+/// long on the screen. And it marks the edges along which the surface would tear, where the texture
+/// or the normal jumps from one side to the other. See `displaced_marks`.
+namespace art_cook
+
+/// A piece gets at least about so many triangles, so that clusters can be made of it, and by its
+/// long edges no more than about the second number.
+priv const DISPLACED_LEAST: f32 = 768.0f32
+priv const DISPLACED_MOST: f32 = 65536.0f32
+/// The longest edge in metres of the file
+priv const DISPLACED_EDGE: f32 = 1.0f32
+/// The area of a triangle with sides of about one, where long edges are halved
+priv const DISPLACED_SHARE: f32 = 0.3f32
+/// How many times the error that it stands for a cluster's longest edge may be. With an error of a
+/// pixel or so, no edge gets longer on the screen than some hundred pixels.
+priv const DISPLACED_SPAN: f32 = 300.0f32
+/// From so many pixels on the finer mesh shows if no clusters could be made
+priv const DISPLACED_THRESHOLD: f32 = 160.0f32
+
+/// Whether a piece of it has heights that move it.
+fn displaced_model(m: art.Model) -> bool {
+    for i in 0u64..m.pieces.len() { if m.pieces[i].material.displacement is .Some(_) { return true } }
+    false
+}
+
+/// Whether the renderer can move this piece: it is solid, and nothing else bends it.
+priv fn displaced_piece_fits(p: art.Piece) -> bool {
+    let m = p.material
+    if m.displacement is .None || m.relief_map is .None { return false }
+    if m.shading is .Some(s) { if s.family == .Skin || s.family == .Hair { return false } }
+    p.skin is .None && p.morph is .None && p.detail_morph is .None && m.wind is .None && m.material_ref is .None
+}
+
+/// Takes the displacement off a model that cannot have it. It keeps its parallax.
+fn displaced_forget(mut m: art.Model) {
+    for i in 0u64..m.pieces.len() { m.pieces[i].material.displacement = .None }
+}
+
+/// Puts the finer mesh of a displaced model in order, before clusters are made of it.
+fn displaced_prepare(mut m: SceneModel) {
+    if !displaced_model(m.model) { return }
+    for i in 0u64..m.model.pieces.len() {
+        if !displaced_piece_fits(m.model.pieces[i]) { m.model.pieces[i].material.displacement = .None }
+    }
+    if cluster_obstacle(m.model, ClusterUse {}) is .Some(_) { displaced_forget(mut m.model) }
+    if !displaced_model(m.model) { return }
+    let fine = m.model.detail is .Some(_)
+    let from = if fine { m.detail.vertices.view_of() } else { m.stream.vertices.view_of() }
+    let indices = if fine { m.detail.indices.view_of() } else { m.stream.indices.view_of() }
+    let rest = m.model.rig.at_rest()
+    let most = pe_math.f32_max(art.pack_reach(m.stream.vertices.view_of()), art.pack_reach(from))
+    let borders = displaced_borders(m.model, fine, from, indices)
+    let out = art.VisualStream.new()
+    let ranges = Vec.with_capacity<[u32; 2]>(m.model.pieces.len())
+    for i in 0u64..m.model.pieces.len() {
+        let range = m.model.range(if fine { .Fine { step: 0u64 } } else { .Base }, i)
+        // Each piece gets corners of its own, since they hold its marks.
+        let own = DisplacedMesh {}
+        own.take(from, indices[range[0u64].to_u64()..(range[0u64] + range[1u64]).to_u64()], borders.view_of())
+        if m.model.pieces[i].material.displacement is .Some(asked) {
+            let d = asked
+            let scale = match m.model.pieces[i].node { .Some(n) => displaced_scale(rest[n]), .None => 1.0f32 }
+            let area = own.area()
+            if !(scale > 0.0f32) || !(area[0u64] > 0.0f32) || !(area[1u64] > 0.0f32) {
+                m.model.pieces[i].material.displacement = .None
+            } else {
+                d.unit = 1.0f32 / scale
+                d.spread = std.f32.sqrt(area[1u64] / area[0u64])
+                m.model.pieces[i].material.displacement = .Some(d)
+                own.break_long(displaced_longest(own.triangles.len() / 3u64, area[0u64] * scale * scale) / scale)
+            }
+        } else {
+            for v in 0u64..own.corners.len() { own.corners[v].normal[3u64] = own.kept[v] }
+        }
+        let first = out.vertices.len().to_u32()
+        ranges.push([out.indices.len().to_u32(), own.triangles.len().to_u32()])
+        for v in own.corners { out.vertices.push(v) }
+        for t in own.triangles { out.indices.push(first + t) }
+    }
+    art.pack_snap_to(mut out.vertices, most)
+    art.pack_snap_uv(mut out.vertices)
+    m.model.detail = .Some(art.ModelDetail {
+        page: 0u32, threshold: match m.model.detail { .Some(d) => d.threshold, .None => DISPLACED_THRESHOLD }, ranges: move ranges
+    })
+    m.model.steps.clear()
+    for i in 0u64..m.model.pieces.len() { m.model.pieces[i].level_materials.clear() }
+    m.detail = move out
+    m.settings = displaced_settings(m.settings)
+}
+
+/// How much a placement at rest makes of a length.
+priv fn displaced_scale(m: pe_math.Mat4) -> f32 {
+    let volume = m.x_axis.truncate().dot(m.y_axis.truncate().cross(m.z_axis.truncate()))
+    std.f32.cbrt(std.f32.abs(volume))
+}
+
+/// The longest edge for a piece of so many triangles and square metres, in metres.
+priv fn displaced_longest(count: u64, area: f32) -> f32 {
+    let longest = DISPLACED_EDGE
+    if count.to_f32() < DISPLACED_LEAST { longest = pe_math.f32_min(longest, std.f32.sqrt(area / (DISPLACED_SHARE * DISPLACED_LEAST))) }
+    pe_math.f32_max(longest, std.f32.sqrt(area / (DISPLACED_SHARE * DISPLACED_MOST)))
+}
+
+/// Clusters are what a displaced model is drawn from, so it asks for them unless its author said how.
+priv fn displaced_settings(text: str) -> str {
+    let settings = parse_settings_json(text)
+    let (keys, values): (Vec<str>, Vec<std.json.Value>) = ([], [])
+    if settings is .Object { keys: names, values: held } {
+        for i in 0u64..names.len() {
+            if names[i] == "clustered" {
+                match held[i] {
+                    .Bool { .. } | .Object { .. } => return text.clone()
+                    .Null | .Number { .. } | .Str { .. } | .List { .. } => continue
+                }
+            }
+            keys.push(names[i].clone())
+            values.push(held[i].clone())
+        }
+    }
+    keys.push("clustered")
+    values.push(.Bool { value: true })
+    std.json.encode<std.json.Value>(.Object { keys: move keys.items, values: move values.items })
+}
+
+/// Where a corner is, and which piece it belongs to.
+@derive(Copy)
+priv struct DisplacedCorner { at: [u32; 3], node: u64, piece: u64, vertex: u32 }
+
+priv fn displaced_order(a: DisplacedCorner, b: DisplacedCorner) -> std.Ordering {
+    for k in 0u64..3u64 { if a.at[k] != b.at[k] { return a.at[k].cmp(b.at[k]) } }
+    if a.node != b.node { return a.node.cmp(b.node) }
+    a.piece.cmp(b.piece)
+}
+
+/// The corners where another piece begins. Their surface stays where it is, since the other piece
+/// does not move with it.
+priv fn displaced_borders(m: art.Model, fine: bool, vertices: [art.ModelVertex], indices: [u32]) -> Vec<bool> {
+    let marked = Vec.filled<bool>(vertices.len(), false)
+    if m.pieces.len() < 2u64 { return marked }
+    let all: Vec<DisplacedCorner> = []
+    let seen = Vec.filled<u64>(vertices.len(), std.u64.MAX)
+    for i in 0u64..m.pieces.len() {
+        let range = m.range(if fine { .Fine { step: 0u64 } } else { .Base }, i)
+        for k in range[0u64].to_u64()..(range[0u64] + range[1u64]).to_u64() {
+            let v = indices[k]
+            if seen[v.to_u64()] == i { continue }
+            seen[v.to_u64()] = i
+            all.push(DisplacedCorner { at: place_bits(vertices[v.to_u64()].pos), node: m.pieces[i].node ?? std.u64.MAX, piece: i, vertex: v })
+        }
+    }
+    all.sort_unstable_by({ a: DisplacedCorner, b: DisplacedCorner => displaced_order(a, b) })
+    let first = 0u64
+    while first < all.len() {
+        let end = first + 1u64
+        while end < all.len() && all[end].at == all[first].at && all[end].node == all[first].node { end += 1u64 }
+        if all[first].piece != all[end - 1u64].piece { for i in first..end { marked[all[i].vertex.to_u64()] = true } }
+        first = end
+    }
+    marked
+}
+
+/// The bits of a place, with one zero.
+fn place_bits(p: [f32; 3]) -> [u32; 3] {
+    [std.f32.to_bits(p[0u64] + 0.0f32), std.f32.to_bits(p[1u64] + 0.0f32), std.f32.to_bits(p[2u64] + 0.0f32)]
+}
+
+/// The mesh of one piece while its long edges break.
+struct DisplacedMesh {
+    corners: Vec<art.ModelVertex> = []
+    triangles: Vec<u32> = []
+    /// What the fourth byte of each normal held. While the piece breaks, it says whether another
+    /// piece begins there.
+    kept: Vec<i8> = []
+}
+
+fn DisplacedMesh.take(mut m: DisplacedMesh, vertices: [art.ModelVertex], indices: [u32], borders: [bool]) {
+    let of = std.Map.new<u32, u32>()
+    for i in indices {
+        let at = match of.get_cloned(i) {
+            .Some(n) => n
+            .None => {
+                let n = m.corners.len().to_u32()
+                let v = vertices[i.to_u64()]
+                m.kept.push(v.normal[3u64])
+                v.normal[3u64] = if borders[i.to_u64()] { 1i8 } else { 0i8 }
+                m.corners.push(v)
+                of.insert(i, n)
+                n
+            }
+        }
+        m.triangles.push(at)
+    }
+}
+
+/// The area of all triangles, and that of their texture.
+fn DisplacedMesh.area(m: DisplacedMesh) -> [f32; 2] {
+    let (surface, texture) = (0.0f64, 0.0f64)
+    for t in 0u64..m.triangles.len() / 3u64 {
+        let (a, b, c) = (m.corners[m.triangles[t * 3u64].to_u64()], m.corners[m.triangles[t * 3u64 + 1u64].to_u64()], m.corners[m.triangles[t * 3u64 + 2u64].to_u64()])
+        let (p, q, r) = (pe_math.Vec3.from_array(a.pos), pe_math.Vec3.from_array(b.pos), pe_math.Vec3.from_array(c.pos))
+        surface += q.sub(p).cross(r.sub(p)).length().to_f64() * 0.5
+        let (du, dv) = (b.uv[0u64] - a.uv[0u64], b.uv[1u64] - a.uv[1u64])
+        let (eu, ev) = (c.uv[0u64] - a.uv[0u64], c.uv[1u64] - a.uv[1u64])
+        texture += std.f32.abs(du * ev - dv * eu).to_f64() * 0.5
+    }
+    [surface.to_f32(), texture.to_f32()]
+}
+
+/// Halves edges until none is longer than `longest`. Two triangles with the same edge halve it at
+/// the same point, so no gap opens.
+fn DisplacedMesh.break_long(mut m: DisplacedMesh, longest: f32) {
+    if !(longest > 0.0f32) { return }
+    let limit = longest * longest
+    for _ in 0u32..24u32 {
+        let middle = std.Map.new<u64, u32>()
+        let next = Vec.with_capacity<u32>(m.triangles.len())
+        let broke = false
+        for t in 0u64..m.triangles.len() / 3u64 {
+            let v = [m.triangles[t * 3u64], m.triangles[t * 3u64 + 1u64], m.triangles[t * 3u64 + 2u64]]
+            let (length, half) = ([0.0f32; 3], [0u32; 3])
+            let count = 0u32
+            for k in 0u64..3u64 {
+                let (a, b) = (v[k], v[(k + 1u64) % 3u64])
+                length[k] = pe_math.Vec3.from_array(m.corners[a.to_u64()].pos).distance_squared(pe_math.Vec3.from_array(m.corners[b.to_u64()].pos))
+                if length[k] > limit { half[k] = m.middle_of(mut middle, a, b); count += 1u32 }
+            }
+            if count == 0u32 { for k in 0u64..3u64 { next.push(v[k]) }; continue }
+            broke = true
+            if count == 3u32 {
+                for one in [[v[0u64], half[0u64], half[2u64]], [half[0u64], v[1u64], half[1u64]], [half[2u64], half[1u64], v[2u64]], half] {
+                    for k in 0u64..3u64 { next.push(one[k]) }
+                }
+                continue
+            }
+            // Turned so that the first edge breaks, and the last one stays.
+            let at = if count == 1u32 {
+                if length[0u64] > limit { 0u64 } else if length[1u64] > limit { 1u64 } else { 2u64 }
+            } else {
+                if !(length[0u64] > limit) { 1u64 } else if !(length[1u64] > limit) { 2u64 } else { 0u64 }
+            }
+            let (a, b, c) = (v[at], v[(at + 1u64) % 3u64], v[(at + 2u64) % 3u64])
+            let (ab, bc) = (half[at], half[(at + 1u64) % 3u64])
+            if count == 1u32 {
+                for i in [a, ab, c, ab, b, c] { next.push(i) }
+            } else {
+                for i in [ab, b, bc, a, ab, bc, a, bc, c] { next.push(i) }
+            }
+        }
+        m.triangles = move next
+        if !broke || m.triangles.len().to_f32() > DISPLACED_MOST * 12.0f32 { break }
+    }
+}
+
+/// The corner in the middle of an edge.
+priv fn DisplacedMesh.middle_of(mut m: DisplacedMesh, mut made: std.Map<u64, u32>, a: u32, b: u32) -> u32 {
+    let key = (std.num.min(a, b).to_u64() << 32u64) | std.num.max(a, b).to_u64()
+    if made.get_cloned(key) is .Some(n) { return n }
+    let (p, q) = (m.corners[std.num.min(a, b).to_u64()], m.corners[std.num.max(a, b).to_u64()])
+    let v = p
+    for k in 0u64..3u64 { v.pos[k] = (p.pos[k] + q.pos[k]) * 0.5f32 }
+    for k in 0u64..2u64 { v.uv[k] = (p.uv[k] + q.uv[k]) * 0.5f32 }
+    for k in 0u64..4u64 { v.color[k] = ((p.color[k].to_u32() + q.color[k].to_u32() + 1u32) / 2u32).to_u8() }
+    let own = middle_way(p.normal, q.normal)
+    for k in 0u64..3u64 { v.normal[k] = own[k] }
+    v.normal[3u64] = if p.normal[3u64] != 0i8 && q.normal[3u64] != 0i8 { 1i8 } else { 0i8 }
+    if p.tangent[3u64] != 0i8 && p.tangent[3u64] == q.tangent[3u64] {
+        let along = middle_way(p.tangent, q.tangent)
+        for k in 0u64..3u64 { v.tangent[k] = along[k] }
+    }
+    let n = m.corners.len().to_u32()
+    m.corners.push(v)
+    m.kept.push(0i8)
+    made.insert(key, n)
+    n
+}
+
+/// The direction between two.
+priv fn middle_way(a: [i8; 4], b: [i8; 4]) -> [i8; 3] {
+    let sum = pe_math.Vec3.new(a[0u64].to_f32() + b[0u64].to_f32(), a[1u64].to_f32() + b[1u64].to_f32(), a[2u64].to_f32() + b[2u64].to_f32())
+    let length = sum.length()
+    if !(length > 0.5f32) { return [a[0u64], a[1u64], a[2u64]] }
+    let n = sum.scale(127.0f32 / length)
+    [std.f32.round(n.x).to_i8(), std.f32.round(n.y).to_i8(), std.f32.round(n.z).to_i8()]
+}
+
+/// Fits the clusters of a displaced piece to their surface: their boxes hold how far the heights
+/// move it, a cluster with long triangles gives way to finer ones sooner, and no face counts as one
+/// whose back never shows. Then it marks the seams in `vertices`.
+fn displaced_draft(mut d: ClusterDraft, mut vertices: Vec<art.ModelVertex>, source: [u32], how: art.Displacement) {
+    let reach = how.reach()
+    let far = pe_math.f32_max(reach[0u64], reach[1u64]) * how.unit
+    for i in 0u64..d.group.nodes.len() {
+        let node = d.group.nodes[i]
+        for k in 0u64..3u64 { node.min[k] -= far; node.max[k] += far }
+        let (first, end) = node.child_range()
+        if first != end { node.error = pe_math.f32_max(node.error, longest_edge(vertices.view_of(), d.indices[i].view_of()) / DISPLACED_SPAN) }
+        d.group.nodes[i] = node
+    }
+    for i in 0u64..d.apex.len() {
+        d.apex[i].1 = pe_math.f32_max(d.apex[i].1, longest_edge(vertices.view_of(), d.apex[i].0.view_of()) / DISPLACED_SPAN)
+        d.closed[i] = 0u32
+    }
+    displaced_rise(mut d)
+    let _ = displaced_marks(mut vertices, source, mut d, displaced_limit(how))
+    displaced_rise(mut d)
+}
+
+/// No cluster is more exact than one that it is made of.
+priv fn displaced_rise(mut d: ClusterDraft) {
+    let n = d.group.nodes.len()
+    for back in 0u64..n {
+        let i = n - 1u64 - back
+        let (first, end) = d.group.nodes[i].child_range()
+        for c in first..end { d.group.nodes[i].error = pe_math.f32_max(d.group.nodes[i].error, d.group.nodes[c].error) }
+    }
+    let least = 0.0f32
+    for i in 0u64..d.group.roots.to_u64() { least = pe_math.f32_max(least, d.group.nodes[i].error) }
+    for i in 0u64..d.apex.len() { least = pe_math.f32_max(least, d.apex[i].1); d.apex[i].1 = least }
+}
+
+/// Clusters further off the source than this never show the heights. The renderer draws a cluster where
+/// its error is about a pixel, and lets heights go that come to less than half of that.
+fn displaced_limit(how: art.Displacement) -> f32 {
+    2.0f32 * pe_math.f32_max(how.reach()[0u64], how.reach()[1u64]) * how.unit
+}
+
+priv fn longest_edge(vertices: [art.ModelVertex], indices: [u32]) -> f32 {
+    let most = 0.0f32
+    for t in 0u64..indices.len() / 3u64 {
+        for k in 0u64..3u64 {
+            let a = pe_math.Vec3.from_array(vertices[indices[t * 3u64 + k].to_u64()].pos)
+            let b = pe_math.Vec3.from_array(vertices[indices[t * 3u64 + (k + 1u64) % 3u64].to_u64()].pos)
+            most = pe_math.f32_max(most, a.distance_squared(b))
+        }
+    }
+    std.f32.sqrt(most)
+}

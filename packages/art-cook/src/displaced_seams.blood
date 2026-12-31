@@ -1,0 +1,390 @@
+/// Finds the edges of a displaced mesh where its surface would tear, and marks them in its corners.
+///
+/// Two triangles move an edge between them alike if both its ends have the same normal and the same
+/// place in the texture on either side. Where they do not, at the rim of a texture's patch or along a
+/// hard edge, the renderer lets the heights fade out toward the edge. It has to tell such a seam from
+/// an edge that only runs from one seam to another, and to tell it at every level of the clusters,
+/// whose edges skip corners of the finest one. So the seams are named as chains rather than edge by
+/// edge: a corner says which chain leaves it and which one arrives at it, in the order of its
+/// triangles, four bits each. An edge is a seam if the chain that leaves its first end arrives at the
+/// second. The names are few, but chains that an edge joins get different ones.
+///
+/// Where a coarser level skips the corner at which one chain ends and the next begins, both become one.
+/// That is not always possible: a level can lose a side of the piece, and the simplifier may take the
+/// corners of another side along a fold. Such a level counts as so far off the source that it only shows
+/// where the heights are gone.
+///
+/// A corner's marks take the fourth byte of its normal, which only plants, skin and hair use. Zero
+/// says that no seam touches it.
+namespace art_cook
+
+priv const NONE: u32 = std.u32.MAX
+/// Names that fit into four bits, beside none
+priv const SEAM_NAMES: u32 = 15u32
+/// The cosine of the turn at which a chain ends and another begins
+priv const SEAM_TURN: f32 = 0.87f32
+
+/// Sets of numbers that grow together.
+struct Joined { up: Vec<u32> }
+
+fn Joined.new(n: u64) -> Joined { Joined { up: [i.to_u32() for i in 0u64..n] } }
+
+fn Joined.root(mut j: Joined, i: u32) -> u32 {
+    let at = i
+    while j.up[at.to_u64()] != at {
+        j.up[at.to_u64()] = j.up[j.up[at.to_u64()].to_u64()]
+        at = j.up[at.to_u64()]
+    }
+    at
+}
+
+/// The smaller of the two roots stays.
+fn Joined.join(mut j: Joined, a: u32, b: u32) {
+    let (p, q) = (j.root(a), j.root(b))
+    if p != q { j.up[std.num.max(p, q).to_u64()] = std.num.min(p, q) }
+}
+
+/// One side of an edge: a triangle that runs along it. The key is the pair of places it joins, the
+/// smaller one first.
+@derive(Copy)
+priv struct SeamSide { key: u64, half: u32, ahead: bool }
+
+/// An edge of some level, between two sorts of corners.
+@derive(Copy)
+priv struct SeamEdge { key: u64, low: u32, high: u32, ahead: bool }
+
+priv fn seam_edge_order(a: SeamEdge, b: SeamEdge) -> std.Ordering {
+    if a.key != b.key { return a.key.cmp(b.key) }
+    if a.low != b.low { return a.low.cmp(b.low) }
+    if a.high != b.high { return a.high.cmp(b.high) }
+    if a.ahead == b.ahead { .Equal } else if b.ahead { .Less } else { .Greater }
+}
+
+priv fn seam_sorted(move all: Vec<SeamEdge>) -> Vec<SeamEdge> {
+    all.sort_unstable_by({ a: SeamEdge, b: SeamEdge => seam_edge_order(a, b) })
+    let out: Vec<SeamEdge> = []
+    for i in 0u64..all.len() { if i == 0u64 || seam_edge_order(all[i - 1u64], all[i]) != .Equal { out.push(all[i]) } }
+    out
+}
+
+/// What lies on the other side of an edge.
+@derive(Copy, Eq)
+priv enum SeamAcross { Same, Other, Nothing }
+
+/// Looks for the other side of an edge among sorted ones.
+priv fn seam_across(edges: [SeamEdge], e: SeamEdge) -> SeamAcross {
+    let (lo, hi) = (0u64, edges.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if edges[mid].key < e.key { lo = mid + 1u64 } else { hi = mid }
+    }
+    let found = SeamAcross.Nothing
+    while lo < edges.len() && edges[lo].key == e.key {
+        let o = edges[lo]
+        if o.ahead != e.ahead {
+            if o.low == e.low && o.high == e.high { return .Same }
+            found = .Other
+        }
+        lo += 1u64
+    }
+    found
+}
+
+/// Numbers for the places of all corners: equal ones get the same.
+priv fn seam_places(vertices: [art.ModelVertex], used: [u32]) -> std.Map<u32, u32> {
+    let order: Vec<u32> = []
+    for v in used { order.push(v) }
+    let less = |a: u32, b: u32| -> std.Ordering {
+        let (p, q) = (place_bits(vertices[a.to_u64()].pos), place_bits(vertices[b.to_u64()].pos))
+        for k in 0u64..3u64 { if p[k] != q[k] { return p[k].cmp(q[k]) } }
+        a.cmp(b)
+    }
+    order.sort_unstable_by({ a: u32, b: u32 => less(a, b) })
+    let out = std.Map.new<u32, u32>()
+    let place = 0u32
+    for i in 0u64..order.len() {
+        if i > 0u64 && place_bits(vertices[order[i].to_u64()].pos) != place_bits(vertices[order[i - 1u64].to_u64()].pos) { place += 1u32 }
+        out.insert(order[i], place)
+    }
+    out
+}
+
+/// Whether two corners at one place move alike, and by how many whole repeats their textures differ.
+priv fn seam_shift(a: art.ModelVertex, b: art.ModelVertex) -> Option<[f32; 2]> {
+    if a.normal[0u64] != b.normal[0u64] || a.normal[1u64] != b.normal[1u64] || a.normal[2u64] != b.normal[2u64] { return .None }
+    let by = [b.uv[0u64] - a.uv[0u64], b.uv[1u64] - a.uv[1u64]]
+    if std.f32.round(by[0u64]) != by[0u64] || std.f32.round(by[1u64]) != by[1u64] { return .None }
+    .Some(by)
+}
+
+/// The pair of two places, the smaller one first, and whether `a` is that one.
+@inline
+priv fn seam_key(a: u32, b: u32) -> (u64, bool) {
+    (std.num.min(a, b).to_u64() << 32u64 | std.num.max(a, b).to_u64(), a < b)
+}
+
+/// What is known of the seams while they are followed.
+struct Seams {
+    /// Sorts of corners: those that share an edge which stays whole, or that are the same corner
+    sorts: Joined
+    /// Chains, first one for each side of an edge
+    chains: Joined
+    /// For each sort by its root, a side of a seam that leaves it and one that arrives, or `NONE`
+    leaves: Vec<u32>
+    arrives: Vec<u32>
+    /// A corner of a triangle for each vertex of the mesh
+    corner_of: std.Map<u32, u32>
+    places: std.Map<u32, u32>
+    /// For a chain by its root, those that an edge which stays whole joins it to
+    apart: std.Map<u32, Vec<u32>>
+}
+
+/// Marks the corners of one piece in `vertices`. `source` is its finest mesh and `draft` holds the
+/// triangles of all its clusters and levels. A corner whose fourth byte is set in `vertices` lies where
+/// another piece begins. Gives how many edges of the finest mesh are seams.
+///
+/// Clusters that are further than `limit` off the source show from so far away that the heights are gone.
+/// Those whose seams have no marks are put beyond it.
+@deterministic
+fn displaced_marks(mut vertices: Vec<art.ModelVertex>, source: [u32], mut draft: ClusterDraft, limit: f32) -> u64 {
+    let s = Seams {
+        sorts: Joined.new(source.len()), chains: Joined.new(source.len()), leaves: [], arrives: []
+        corner_of: std.Map.new<u32, u32>(), places: std.Map.new<u32, u32>(), apart: std.Map.new<u32, Vec<u32>>()
+    }
+    let used: Vec<u32> = []
+    for i in 0u64..source.len() {
+        if s.corner_of.get_cloned(source[i]) is .Some(first) { s.sorts.join(first, i.to_u32()) } else {
+            s.corner_of.insert(source[i], i.to_u32())
+            used.push(source[i])
+        }
+    }
+    s.places = seam_places(vertices.view_of(), used.view_of())
+    s.join_twins(vertices.view_of(), used.view_of())
+    let seams = s.find(vertices.view_of(), source)
+    let count = 0u64
+    for one in seams { if one { count += 1u64 } }
+    if count > 0u64 {
+        s.chain(vertices.view_of(), source, seams.view_of())
+        s.follow(vertices.view_of(), mut draft, limit)
+        let names = s.name()
+        for v in used {
+            let sort = s.sorts.root(s.corner_of.get_cloned(v) ?? 0u32).to_u64()
+            let mark = s.named(names.view_of(), s.leaves[sort]) | s.named(names.view_of(), s.arrives[sort]) << 4u32
+            vertices[v.to_u64()].normal[3u64] = mark.to_u8().to_i8()
+        }
+    } else {
+        for v in used { vertices[v.to_u64()].normal[3u64] = 0i8 }
+    }
+    count
+}
+
+fn Seams.named(mut s: Seams, names: [u32], side: u32) -> u32 {
+    if side == NONE { 0u32 } else { names[s.chains.root(side).to_u64()] }
+}
+
+/// Corners that are told apart only by what does not move them are the same.
+fn Seams.join_twins(mut s: Seams, vertices: [art.ModelVertex], used: [u32]) {
+    let first_at = std.Map.new<u64, u32>()
+    for v in used {
+        let own = vertices[v.to_u64()]
+        let h = fnv_mix_u32(0xcbf29ce484222325u64, s.places.get_cloned(v) ?? 0u32)
+        for k in 0u64..3u64 { h = fnv_mix_u32(h, (own.normal[k].to_i32() + 128i32).to_u32()) }
+        for k in 0u64..2u64 { h = fnv_mix_u32(h, std.f32.to_bits(own.uv[k] + 0.0f32)) }
+        match first_at.get_cloned(h) {
+            .Some(other) => {
+                let twin = vertices[other.to_u64()]
+                if s.places.get_cloned(v) == s.places.get_cloned(other) && seam_shift(twin, own) == .Some([0.0f32, 0.0f32]) {
+                    s.sorts.join(s.corner_of.get_cloned(v) ?? 0u32, s.corner_of.get_cloned(other) ?? 0u32)
+                }
+            }
+            .None => { first_at.insert(h, v) }
+        }
+    }
+}
+
+/// Which sides of the finest mesh lie on a seam. The corners along all other edges become one sort.
+fn Seams.find(mut s: Seams, vertices: [art.ModelVertex], source: [u32]) -> Vec<bool> {
+    let seams = Vec.filled<bool>(source.len(), false)
+    let sides: Vec<SeamSide> = []
+    for h in 0u64..source.len() {
+        let next = if h % 3u64 == 2u64 { h - 2u64 } else { h + 1u64 }
+        let (a, b) = (s.places.get_cloned(source[h]) ?? 0u32, s.places.get_cloned(source[next]) ?? 0u32)
+        if a == b { continue }
+        let (key, ahead) = seam_key(a, b)
+        sides.push(SeamSide { key, half: h.to_u32(), ahead })
+    }
+    sides.sort_unstable_by({ a: SeamSide, b: SeamSide => if a.key != b.key { a.key.cmp(b.key) } else { a.half.cmp(b.half) } })
+    let ends = |h: u32| -> (u32, u32) {
+        let i = h.to_u64()
+        (h, (if i % 3u64 == 2u64 { i - 2u64 } else { i + 1u64 }).to_u32())
+    }
+    let first = 0u64
+    while first < sides.len() {
+        let end = first + 1u64
+        while end < sides.len() && sides[end].key == sides[first].key { end += 1u64 }
+        let torn = true
+        let (a, b) = ends(sides[first].half)
+        if end - first == 1u64 {
+            // The rim of the mesh is free to move, unless another piece begins there.
+            torn = vertices[source[a.to_u64()].to_u64()].normal[3u64] != 0i8 && vertices[source[b.to_u64()].to_u64()].normal[3u64] != 0i8
+        } else if end - first == 2u64 && sides[first].ahead != sides[first + 1u64].ahead {
+            let (c, d) = ends(sides[first + 1u64].half)
+            let here = seam_shift(vertices[source[a.to_u64()].to_u64()], vertices[source[d.to_u64()].to_u64()])
+            if here is .Some(_) && here == seam_shift(vertices[source[b.to_u64()].to_u64()], vertices[source[c.to_u64()].to_u64()]) {
+                torn = false
+                s.sorts.join(a, d)
+                s.sorts.join(b, c)
+            }
+        }
+        if torn { for i in first..end { seams[sides[i].half.to_u64()] = true } }
+        first = end
+    }
+    seams
+}
+
+/// Joins the sides of seams into chains, which end where the seam turns sharply.
+fn Seams.chain(mut s: Seams, vertices: [art.ModelVertex], source: [u32], seams: [bool]) {
+    s.leaves = Vec.filled<u32>(source.len(), NONE)
+    s.arrives = Vec.filled<u32>(source.len(), NONE)
+    for h in 0u64..source.len() {
+        if !seams[h] { continue }
+        let next = if h % 3u64 == 2u64 { h - 2u64 } else { h + 1u64 }
+        let (from, to) = (s.sorts.root(h.to_u32()), s.sorts.root(next.to_u32()))
+        s.leave(from, h.to_u32())
+        s.arrive(to, h.to_u32())
+    }
+    let along = |h: u32| -> pe_math.Vec3 {
+        let i = h.to_u64()
+        let next = if i % 3u64 == 2u64 { i - 2u64 } else { i + 1u64 }
+        pe_math.Vec3.from_array(vertices[source[next].to_u64()].pos).sub(pe_math.Vec3.from_array(vertices[source[i].to_u64()].pos))
+    }
+    for i in 0u64..source.len() {
+        if s.sorts.up[i] != i.to_u32() || s.leaves[i] == NONE || s.arrives[i] == NONE { continue }
+        let (p, q) = (along(s.arrives[i]), along(s.leaves[i]))
+        if p.dot(q) >= SEAM_TURN * p.length() * q.length() { s.chains.join(s.arrives[i], s.leaves[i]) }
+    }
+}
+
+fn Seams.leave(mut s: Seams, sort: u32, side: u32) {
+    let at = sort.to_u64()
+    if s.leaves[at] == NONE { s.leaves[at] = side } else { s.chains.join(s.leaves[at], side) }
+}
+
+fn Seams.arrive(mut s: Seams, sort: u32, side: u32) {
+    let at = sort.to_u64()
+    if s.arrives[at] == NONE { s.arrives[at] = side } else { s.chains.join(s.arrives[at], side) }
+}
+
+fn Seams.touched(s: Seams, sort: u32) -> bool { s.leaves[sort.to_u64()] != NONE || s.arrives[sort.to_u64()] != NONE }
+
+/// The edges of one level with a corner that a seam touches, sorted, each once.
+fn Seams.edges(mut s: Seams, level: Vec<u32>) -> Vec<SeamEdge> {
+    let all: Vec<SeamEdge> = []
+    for h in 0u64..level.len() {
+        let next = if h % 3u64 == 2u64 { h - 2u64 } else { h + 1u64 }
+        let (.Some(p), .Some(q)) = (s.places.get_cloned(level[h]), s.places.get_cloned(level[next])) else { continue }
+        if p == q { continue }
+        let (a, b) = (s.sorts.root(s.corner_of.get_cloned(level[h]) ?? 0u32), s.sorts.root(s.corner_of.get_cloned(level[next]) ?? 0u32))
+        if !s.touched(a) && !s.touched(b) { continue }
+        let (key, ahead) = seam_key(p, q)
+        all.push(if ahead { SeamEdge { key, low: a, high: b, ahead } } else { SeamEdge { key, low: b, high: a, ahead } })
+    }
+    seam_sorted(move all)
+}
+
+/// Whether some edge that stays whole joins two chains.
+fn Seams.are_apart(mut s: Seams, x: u32, y: u32) -> bool {
+    let others = s.apart.get_cloned(x) ?? []
+    for o in others { if s.chains.root(o) == y { return true } }
+    false
+}
+
+/// Notes that the chains at the two ends of an edge must not get one name.
+fn Seams.keep_apart(mut s: Seams, e: SeamEdge) {
+    let (a, b) = (e.low.to_u64(), e.high.to_u64())
+    for (p, q) in [(s.leaves[a], s.arrives[b]), (s.leaves[b], s.arrives[a])] {
+        if p == NONE || q == NONE { continue }
+        let (x, y) = (s.chains.root(p), s.chains.root(q))
+        if x == y || s.are_apart(x, y) { continue }
+        for (from, to) in [(x, y), (y, x)] {
+            let others = s.apart.get_cloned(from) ?? []
+            others.push(to)
+            s.apart.insert(from, move others)
+        }
+    }
+}
+
+/// Follows the seams through the coarser levels, the more exact ones first. Chains become one where a
+/// level needs it. A level that would need it of two that are apart gets an error beyond `limit`.
+fn Seams.follow(mut s: Seams, vertices: [art.ModelVertex], mut draft: ClusterDraft, limit: f32) {
+    let own = draft.indices.len()
+    let levels: Vec<Vec<SeamEdge>> = []
+    let all: Vec<SeamEdge> = []
+    for l in 0u64..own + draft.apex.len() {
+        let edges = if l < own { s.edges(draft.indices[l]) } else { s.edges(draft.apex[l - own].0) }
+        for e in edges { all.push(e) }
+        levels.push(move edges)
+    }
+    let everywhere = seam_sorted(move all)
+    let border = Vec.filled<bool>(s.sorts.up.len(), false)
+    let corners = s.corner_of.entries()
+    for (v, corner) in corners { if vertices[v.to_u64()].normal[3u64] != 0i8 { border[s.sorts.root(corner).to_u64()] = true } }
+    let order: Vec<u64> = []
+    for l in 0u64..levels.len() {
+        let leaf = if l < own { let (first, end) = draft.group.nodes[l].child_range(); first == end } else { false }
+        if !leaf { order.push(l); continue }
+        for e in levels[l] { if seam_across(everywhere.view_of(), e) == .Same { s.keep_apart(e) } }
+    }
+    let errors: Vec<f32> = [if l < own { draft.group.nodes[l].error } else { draft.apex[l - own].1 } for l in 0u64..levels.len()]
+    order.sort_by({ a: u64, b: u64 => f32_total_cmp(errors[a], errors[b]) })
+    for l in order {
+        if errors[l] > limit { continue }
+        let fits = true
+        for e in levels[l] {
+            // The other side can be in another cluster.
+            let across = seam_across(levels[l].view_of(), e)
+            if across == .Nothing { across = seam_across(everywhere.view_of(), e) }
+            if across == .Same || across == .Nothing && !(border[e.low.to_u64()] && border[e.high.to_u64()]) { continue }
+            let (from, to) = if e.ahead { (e.low.to_u64(), e.high.to_u64()) } else { (e.high.to_u64(), e.low.to_u64()) }
+            if s.leaves[from] == NONE || s.arrives[to] == NONE { fits = false; continue }
+            let (x, y) = (s.chains.root(s.leaves[from]), s.chains.root(s.arrives[to]))
+            if x == y { continue }
+            if s.are_apart(x, y) { fits = false; continue }
+            s.chains.join(x, y)
+            let others = s.apart.get_cloned(std.num.min(x, y)) ?? []
+            for o in s.apart.get_cloned(std.num.max(x, y)) ?? [] { others.push(o) }
+            s.apart.insert(std.num.min(x, y), move others)
+        }
+        if fits {
+            for e in levels[l] { if seam_across(everywhere.view_of(), e) == .Same { s.keep_apart(e) } }
+            continue
+        }
+        if l < own { draft.group.nodes[l].error = limit * 1.01f32 } else { draft.apex[l - own].1 = limit * 1.01f32 }
+    }
+}
+
+/// Names for the chains, by their roots. Those that are apart get different ones, as far as fifteen go.
+fn Seams.name(mut s: Seams) -> Vec<u32> {
+    let names = Vec.filled<u32>(s.chains.up.len(), 0u32)
+    for i in 0u64..names.len() {
+        if s.chains.up[i] != i.to_u32() { continue }
+        let taken = 0u32
+        for o in s.apart.get_cloned(i.to_u32()) ?? [] {
+            let other = names[s.chains.root(o).to_u64()]
+            if other != 0u32 { taken |= 1u32 << other }
+        }
+        let own = 1u32
+        while own < SEAM_NAMES && taken >> own & 1u32 != 0u32 { own += 1u32 }
+        names[i] = own
+    }
+    names
+}
+
+/// Whether the renderer takes the edge between two marked corners for a seam. `a` comes before `b` in
+/// their triangle, but the answer is the same the other way round. The shader does the same.
+@inline
+pub fn seam_between(a: i8, b: i8) -> bool {
+    let (p, q) = (a.to_u8().to_u32(), b.to_u8().to_u32())
+    let (leaves, arrives) = ([p & 15u32, q & 15u32], [p >> 4u32, q >> 4u32])
+    leaves[0u64] != 0u32 && leaves[0u64] == arrives[1u64] || leaves[1u64] != 0u32 && leaves[1u64] == arrives[0u64]
+}

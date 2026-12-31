@@ -509,6 +509,10 @@ pub fn cook_model_clusters<O: art.MeshoptSeam>(
     let src_verts = if has_detail { data.detail.vertices.view_of() } else { data.stream.vertices.view_of() }
     let src_inds = if has_detail { data.detail.indices.view_of() } else { data.stream.indices.view_of() }
 
+    // The corners of displaced pieces get marks once their clusters are known.
+    let marked: Vec<art.ModelVertex> = if displaced_model(data.model) { src_verts.to_vec() } else { [] }
+    let still: Vec<u64> = []
+
     let foundation = PackedModelBuf.new()
     let ranges = Vec.with_capacity<[u32; 2]>(data.model.pieces.len())
     let staged = Vec.new<PackedModelBuf>()
@@ -545,8 +549,13 @@ pub fn cook_model_clusters<O: art.MeshoptSeam>(
         }
         let .Some(draft) = draft_opt else {
             ranges.push(foundation.append(src_verts, piece_inds))
+            still.push(pi)
             continue
         }
+        if piece.material.displacement is .Some(how) {
+            displaced_draft(mut draft, mut marked, piece_inds, how)
+        }
+        let worn_verts = if marked.is_empty() { src_verts } else { marked.view_of() }
         draft.group.slot = slot
         if !next_budget.reserve(draft.group, placements) { return .Ok("placed buffer budget") }
         let start = foundation.indices.len().to_u32()
@@ -564,7 +573,7 @@ pub fn cook_model_clusters<O: art.MeshoptSeam>(
             if is_streamed {
                 if !fits_stage(mut staged, alone_bytes) { return .Ok("page budget") }
                 let li = staged.len() - 1u64
-                let span = staged[li].append(src_verts, a_ids.view_of())
+                let span = staged[li].append(worn_verts, a_ids.view_of())
                 draft.group.apex.push(art.ClusterApex { page: page_start + li.to_u32(), first: span[0u64], count: span[1u64], error: a_err, closed: a_cl })
             } else {
                 kept_levels.push((move a_ids, a_err, a_cl))
@@ -576,16 +585,16 @@ pub fn cook_model_clusters<O: art.MeshoptSeam>(
                 let need = if j == 0u64 { alone_bytes } else { draft.indices[j].len() * (4u64 + art.MODEL_VERTEX_BYTES) }
                 if !fits_stage(mut staged, need) { return .Ok("page budget") }
                 let li = staged.len() - 1u64
-                staged[li].set_node(src_verts, draft.indices[j].view_of(), mut draft.group.nodes[j], page_start + li.to_u32(), 0u32)
+                staged[li].set_node(worn_verts, draft.indices[j].view_of(), mut draft.group.nodes[j], page_start + li.to_u32(), 0u32)
             }
         } else {
             for j in 0u64..roots_n {
-                foundation.set_node(src_verts, draft.indices[j].view_of(), mut draft.group.nodes[j], 0u32, base_first)
+                foundation.set_node(worn_verts, draft.indices[j].view_of(), mut draft.group.nodes[j], 0u32, base_first)
             }
             ranges.push([start, foundation.indices.len().to_u32() - start])
         }
         for ki in 0u64..kept_levels.len() {
-            let span = foundation.append(src_verts, kept_levels[ki].0.view_of())
+            let span = foundation.append(worn_verts, kept_levels[ki].0.view_of())
             draft.group.apex.push(art.ClusterApex {
                 page: 0u32, first: base_first + span[0u64], count: span[1u64]
                 error: kept_levels[ki].1, closed: kept_levels[ki].2
@@ -600,7 +609,7 @@ pub fn cook_model_clusters<O: art.MeshoptSeam>(
             let li = staged.len() - 1u64
             let pg_id = page_start + li.to_u32()
             for j in c0..c1 {
-                staged[li].set_node(src_verts, draft.indices[j].view_of(), mut draft.group.nodes[j], pg_id, 0u32)
+                staged[li].set_node(worn_verts, draft.indices[j].view_of(), mut draft.group.nodes[j], pg_id, 0u32)
             }
         }
         built.push(move draft.group)
@@ -622,6 +631,7 @@ pub fn cook_model_clusters<O: art.MeshoptSeam>(
         data.model.pieces[pi].first = ranges[pi][0u64]
         data.model.pieces[pi].count = ranges[pi][1u64]
     }
+    for pi in still { data.model.pieces[pi].material.displacement = .None }
     data.model.detail = .None
     data.model.steps.clear()
     data.detail = art.VisualStream.new()

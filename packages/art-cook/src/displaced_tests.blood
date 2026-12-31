@@ -1,0 +1,220 @@
+/// Tests of the cook of models whose heights move their surface.
+namespace art_cook
+
+priv fn displaced_model_of(kind: str, size: [f32; 3], move how: Option<art.Displacement>) -> SceneModel {
+    let spec = art.VisualSpec.new(kind, size)
+    let art.PrimitiveMesh { source, vertices, indices } = art.build_primitive(spec) catch { _ => { assert false; return scene_nothing("none") } }
+    // The shape measures one, so its corners take the size here.
+    for i in 0u64..vertices.len() { for k in 0u64..3u64 { vertices[i].pos[k] *= size[k] } }
+    let m = scene_one_piece(source, move vertices, move indices, false)
+    m.model.pieces[0u64].material.texture = .Some(0u32)
+    m.model.pieces[0u64].material.relief_map = .Some(1u32)
+    m.model.pieces[0u64].material.height = 0.02f32
+    m.model.pieces[0u64].material.displacement = how
+    m.settings = "{\"clustered\":\"auto\"}"
+    m
+}
+
+/// How often each edge between two places has a triangle on its one side and on its other.
+priv fn edge_sides(vertices: [art.ModelVertex], indices: [u32]) -> Vec<[u32; 2]> {
+    let used: Vec<u32> = []
+    let seen = Vec.filled<bool>(vertices.len(), false)
+    for i in indices { if !seen[i.to_u64()] { seen[i.to_u64()] = true; used.push(i) } }
+    let places = seam_places(vertices, used.view_of())
+    let at = std.Map.new<u64, u64>()
+    let out: Vec<[u32; 2]> = []
+    for h in 0u64..indices.len() {
+        let next = if h % 3u64 == 2u64 { h - 2u64 } else { h + 1u64 }
+        let (key, ahead) = seam_key(places.get_cloned(indices[h]) ?? 0u32, places.get_cloned(indices[next]) ?? 0u32)
+        let n = match at.get_cloned(key) { .Some(n) => n, .None => { out.push([0u32; 2]); at.insert(key, out.len() - 1u64); out.len() - 1u64 } }
+        if ahead { out[n][0u64] += 1u32 } else { out[n][1u64] += 1u32 }
+    }
+    out
+}
+
+priv fn displaced_cook(move m: SceneModel, mut groups: Vec<art.ClusterGroup>, mut pages: std.Map<u32, art.VisualStream>) -> (art.Model, art.VisualStream) needs { std.test.Asserts } {
+    let settings = parse_settings_json(m.settings)
+    let SceneModel { model, stream, detail, .. } = move m
+    let file = art.ModelFile { model: move model, stream: move stream, detail: move detail, maps: [] }
+    let budget = ClusterBudget.with_limits(art.CLUSTER_NATIVE)
+    let why = cook_model_clusters(
+        art.PureQemMeshopt {}, settings, 0u32, 1u64, 0u32, art.CLUSTER_FIRST_PAGE, 2_400_000u64, 7_200_000u64, mut budget, mut file, mut groups, mut pages,
+    ) catch { _ => "failed" }
+    std.test.assert_eq("a displaced model becomes clusters", why, "clustered")
+    let art.ModelFile { model: out, stream: base, .. } = move file
+    (move out, move base)
+}
+
+test "a displaced box breaks into short edges without a gap" {
+    let m = displaced_model_of("box", [6.0f32, 3.0f32, 0.4f32], .Some(art.Displacement { height: 0.05f32 }))
+    let before = m.stream.indices.len()
+    displaced_prepare(mut m)
+    let .Some(d) = m.model.detail else { assert false; return }
+    std.test.assert_eq("the base mesh stays", m.stream.indices.len(), before)
+    assert d.ranges.len() == 1u64 && d.ranges[0u64][1u64].to_u64() == m.detail.indices.len()
+    assert m.detail.indices.len() / 3u64 >= 700u64
+    for one in edge_sides(m.detail.vertices.view_of(), m.detail.indices.view_of()) { assert one == [1u32, 1u32] }
+    assert longest_edge(m.detail.vertices.view_of(), m.detail.indices.view_of()) <= 1.0f32
+    let .Some(how) = m.model.pieces[0u64].material.displacement else { assert false; return }
+    assert how.unit == 1.0f32 && how.spread > 0.0f32
+    assert parse_settings_json(m.settings).get_view("clustered") is .Some(.Bool { value: true })
+    // The area is that of the box.
+    let (whole, broken) = (DisplacedMesh {}, DisplacedMesh {})
+    whole.take(m.stream.vertices.view_of(), m.stream.indices.view_of(), Vec.filled<bool>(m.stream.vertices.len(), false).view_of())
+    broken.take(m.detail.vertices.view_of(), m.detail.indices.view_of(), Vec.filled<bool>(m.detail.vertices.len(), false).view_of())
+    assert std.f32.abs(whole.area()[0u64] - broken.area()[0u64]) < 1.0e-3f32
+}
+
+test "a model that bends or lets light through keeps its surface" {
+    let m = displaced_model_of("box", [1.0f32, 1.0f32, 1.0f32], .Some(art.Displacement { height: 0.05f32 }))
+    m.model.pieces[0u64].material.wind = .Some(art.VisualWind.default())
+    displaced_prepare(mut m)
+    assert m.model.pieces[0u64].material.displacement is .None && m.model.detail is .None
+    let glass = displaced_model_of("box", [1.0f32, 1.0f32, 1.0f32], .Some(art.Displacement { height: 0.05f32 }))
+    glass.model.pieces[0u64].material.blend = true
+    displaced_prepare(mut glass)
+    assert glass.model.pieces[0u64].material.displacement is .None && glass.model.detail is .None
+}
+
+/// Checks the marks of every cluster and level: an edge of the box is a seam from both sides, and an edge
+/// across one of its faces is none.
+priv fn check_box_marks(s: art.VisualStream, first: u32, count: u32, half: [f32; 3], note: str, mut seams: u64, mut across: u64) needs { std.test.Asserts } {
+    for h in first.to_u64()..(first + count).to_u64() {
+        let next = if h % 3u64 == 2u64 { h - 2u64 } else { h + 1u64 }
+        let (a, b) = (s.vertices[s.indices[h].to_u64()], s.vertices[s.indices[next].to_u64()])
+        let sides = 0u32
+        for k in 0u64..3u64 {
+            if std.f32.abs(std.f32.abs(a.pos[k]) - half[k]) < 1.0e-4f32 && std.f32.abs(a.pos[k] - b.pos[k]) < 1.0e-4f32 { sides += 1u32 }
+        }
+        assert sides >= 1u32
+        let torn = seam_between(a.normal[3u64], b.normal[3u64])
+        assert torn == seam_between(b.normal[3u64], a.normal[3u64])
+        std.test.assert_eq("an edge of the box is a seam, one across a face is not (${note})", torn, sides >= 2u32)
+        if torn { seams += 1u64 } else if a.normal[3u64] != 0i8 && b.normal[3u64] != 0i8 { across += 1u64 }
+    }
+}
+
+test "the marks of a displaced box name its edges at every level" {
+    for size in [[6.0f32, 3.0f32, 0.4f32], [1.0f32, 1.0f32, 1.0f32], [0.02f32, 8.0f32, 0.3f32]] {
+        let m = displaced_model_of("box", size, .Some(art.Displacement { height: 0.05f32, centre: 0.25f32 }))
+        displaced_prepare(mut m)
+        let groups: Vec<art.ClusterGroup> = []
+        let pages = std.Map.new<u32, art.VisualStream>()
+        let (model, base) = displaced_cook(move m, mut groups, mut pages)
+        let .Some(how) = model.pieces[0u64].material.displacement else { assert false; return }
+        std.test.assert_eq("groups", groups.len(), 1u64)
+        let half = [size[0u64] * 0.5f32, size[1u64] * 0.5f32, size[2u64] * 0.5f32]
+        // Shapes stand on their foot.
+        let lift = model.pieces[0u64].min[1u64] + half[1u64]
+        let move_down = |mut s: art.VisualStream| { for i in 0u64..s.vertices.len() { s.vertices[i].pos[1u64] -= lift } }
+        move_down(mut base)
+        let (seams, across, spans, far) = (0u64, 0u64, 0u64, 0u64)
+        let g: view art.ClusterGroup = groups[0u64]
+        for i in 0u64..g.spans() {
+            let span = g.span(i)
+            let (page, first, count) = (span[0u64], span[1u64], span[2u64])
+            spans += 1u64
+            if (if i < g.nodes.len() { g.nodes[i].error } else { g.apex[i - g.nodes.len()].error }) > displaced_limit(how) { far += 1u64; continue }
+            let note = "span ${i} of ${g.nodes.len()} nodes error ${if i < g.nodes.len() { g.nodes[i].error } else { g.apex[i - g.nodes.len()].error }}"
+            if page == 0u32 { check_box_marks(base, first, count, half, note, mut seams, mut across); continue }
+            let .Some(p) = pages.get_cloned(page) else { assert false; return }
+            move_down(mut p)
+            check_box_marks(p, first, count, half, note, mut seams, mut across)
+        }
+        assert spans > 4u64 && far < spans && seams > 24u64 && across > 0u64
+        // The boxes hold the heights, and a parent is never more exact than its children.
+        for i in 0u64..g.nodes.len() {
+            let (from, to) = g.nodes[i].child_range()
+            for c in from..to { assert g.nodes[c].error <= g.nodes[i].error }
+            for k in 0u64..3u64 { assert g.nodes[i].min[k] <= g.nodes[i].max[k] - 2.0f32 * 0.0375f32 + 1.0e-5f32 }
+        }
+    }
+}
+
+test "a texture that closes around a tube leaves no seam, and one that does not leaves one" {
+    for (turns, torn) in [(2.0f32, false), (2.5f32, true)] {
+        let (n, rows) = (32u32, 24u32)
+        let vertices: Vec<art.ModelVertex> = []
+        let indices: Vec<u32> = []
+        for y in 0u32..rows + 1u32 {
+            for x in 0u32..n + 1u32 {
+                let turn = (x % n).to_f32() / n.to_f32() * pe_math.TAU_F32
+                let out = pe_math.Vec3.new(std.f32.cos(turn), 0.0f32, std.f32.sin(turn))
+                let v = art.ModelVertex.new(out.add(pe_math.Vec3.new(0.0f32, y.to_f32() * 0.125f32, 0.0f32)), out, pe_math.Vec2.new(turns * x.to_f32() / n.to_f32(), y.to_f32() / rows.to_f32()))
+                vertices.push(v)
+            }
+        }
+        for y in 0u32..rows {
+            for x in 0u32..n {
+                let a = y * (n + 1u32) + x
+                for i in [a, a + n + 1u32, a + 1u32, a + 1u32, a + n + 1u32, a + n + 2u32] { indices.push(i) }
+            }
+        }
+        let m = scene_one_piece("tube", move vertices, move indices, false)
+        m.model.pieces[0u64].material.relief_map = .Some(1u32)
+        m.model.pieces[0u64].material.displacement = .Some(art.Displacement { height: 0.02f32 })
+        displaced_prepare(mut m)
+        let source = m.detail.indices.clone()
+        let .Some(draft) = build_cluster_draft(m.detail.vertices.view_of(), source.view_of(), 32u64, ClusterSettings {}, 0u32, 0u32) else { assert false; return }
+        let count = displaced_marks(mut m.detail.vertices, source.view_of(), mut draft, 1.0f32)
+        assert (count > 0u64) == torn
+        // Both sides of the seam have as many edges.
+        if torn { assert count % 2u64 == 0u64 && count >= 2u64 * rows.to_u64() }
+        for v in m.detail.vertices {
+            let at_seam = std.f32.abs(v.pos[2u64]) < 1.0e-5f32 && v.pos[0u64] > 0.0f32
+            assert (v.normal[3u64] != 0i8) == (torn && at_seam)
+        }
+    }
+}
+
+test "a border with another piece stays where it is" {
+    let sheet = |x0: f32, mut m: SceneModel, first: u32| {
+        for (x, z) in [(x0, 0.0f32), (x0 + 2.0f32, 0.0f32), (x0 + 2.0f32, 2.0f32), (x0, 2.0f32)] {
+            m.stream.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(x, 0.0f32, z), pe_math.Vec3.unit_y(), pe_math.Vec2.new(x, z)))
+        }
+        for i in [0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { m.stream.indices.push(first + i) }
+    }
+    let m = scene_nothing("two")
+    m.stream.vertices.clear()
+    m.stream.indices.clear()
+    sheet(0.0f32, mut m, 0u32)
+    sheet(2.0f32, mut m, 4u32)
+    m.model.pieces[0u64] = art.Piece { first: 0u32, count: 6u32, min: [0.0f32, 0.0f32, 0.0f32], max: [2.0f32, 0.0f32, 2.0f32] }
+    m.model.pieces.push(art.Piece { first: 6u32, count: 6u32, min: [2.0f32, 0.0f32, 0.0f32], max: [4.0f32, 0.0f32, 2.0f32] })
+    m.model.pieces[0u64].material.relief_map = .Some(1u32)
+    m.model.pieces[0u64].material.displacement = .Some(art.Displacement { height: 0.05f32 })
+    displaced_prepare(mut m)
+    let .Some(d) = m.model.detail else { assert false; return }
+    let range = d.ranges[0u64]
+    let source: Vec<u32> = []
+    for i in range[0u64].to_u64()..(range[0u64] + range[1u64]).to_u64() { source.push(m.detail.indices[i]) }
+    // The other piece is as it was, with corners of its own.
+    std.test.assert_eq("triangles of the still piece", d.ranges[1u64][1u64], 6u32)
+    let .Some(draft) = build_cluster_draft(m.detail.vertices.view_of(), source.view_of(), 16u64, ClusterSettings {}, 0u32, 0u32) else { assert false; return }
+    assert displaced_marks(mut m.detail.vertices, source.view_of(), mut draft, 1.0f32) > 0u64
+    for i in source {
+        let v = m.detail.vertices[i.to_u64()]
+        assert (v.normal[3u64] != 0i8) == (std.f32.abs(v.pos[0u64] - 2.0f32) < 1.0e-5f32)
+    }
+}
+
+test "a displacement survives the file of a model" {
+    let f = art.Finish { texture: .Some(0u32), relief_map: .Some(1u32), height: 0.03f32, displacement: .Some(art.Displacement { height: 0.25f32, centre: 0.5f32, shade: true, unit: 100.0f32, spread: 0.75f32 }) }
+    assert art.finish_fault(f) is .None
+    let m = art.Model.none()
+    m.source = "wall"
+    m.pieces.push(art.Piece { first: 0u32, count: 3u32, min: [0.0f32; 3], max: [1.0f32; 3], material: move f })
+    let stream = art.VisualStream.new()
+    for i in 0u32..3u32 {
+        stream.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(i.to_f32() * 0.5f32, 0.0f32, (i % 2u32).to_f32()), pe_math.Vec3.unit_y(), pe_math.Vec2.zero()))
+        stream.indices.push(i)
+    }
+    let none: Vec<u8> = []
+    let bytes = art.ModelFile { model: move m, stream: move stream, detail: art.VisualStream.new(), maps: [none.clone(), move none] }.write()
+    let back = art.ModelFile.read(bytes.view_of()) catch { why => { std.test.assert_eq("the file reads back", "${why}", ""); return } }
+    assert back.model.pieces[0u64].material.displacement == .Some(art.Displacement { height: 0.25f32, centre: 0.5f32, shade: true, unit: 100.0f32, spread: 0.75f32 })
+    let loose = art.Finish { displacement: .Some(art.Displacement { height: 0.1f32 }) }
+    assert art.finish_fault(loose) is .Some(_)
+    let deep = art.Finish { relief_map: .Some(1u32), displacement: .Some(art.Displacement { height: 3.0f32 }) }
+    assert art.finish_fault(deep) is .Some(_)
+}

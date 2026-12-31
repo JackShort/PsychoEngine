@@ -8,6 +8,34 @@ namespace art
 pub const NATIVE_MAX_PARTS: u64 = 262144u64
 /// From the lowest to the highest point of a relief map, in metres
 pub const MAX_RELIEF_M: f32 = 0.06375f32
+/// The same for a surface that its heights really move, see `Displacement`
+pub const MAX_DISPLACEMENT_M: f32 = 1.0f32
+
+/// Heights that move the surface itself while a game runs, where the texture trick of `Finish.height`
+/// only moves what is painted on it. They are those of `Finish.relief_map`.
+@derive(Copy, Eq, Show)
+pub struct Displacement {
+    /// From the lowest to the highest point, in metres
+    pub height: f32
+    /// The height from 0 to 1 that stays where the model has its surface. What is lower goes inward.
+    pub centre: f32 = 0.0f32
+    /// Whether light goes by the slopes of the heights, for a material without a normal map
+    pub shade: bool = false
+    /// Of the cook: how long a metre is in the coordinates of the piece, and how often the texture
+    /// repeats over a length of one there. A `spread` of zero tells that nothing moves this surface.
+    pub unit: f32 = 1.0f32
+    pub spread: f32 = 0.0f32
+}
+
+@inline
+pub fn Displacement.valid(d: Displacement) -> bool {
+    d.height > 0.0f32 && d.height <= MAX_DISPLACEMENT_M && d.centre >= 0.0f32 && d.centre <= 1.0f32
+        && d.unit > 0.0f32 && std.f32.is_finite(d.unit) && d.spread >= 0.0f32 && std.f32.is_finite(d.spread)
+}
+
+/// How far the surface may go outward and inward, in metres.
+@inline
+pub fn Displacement.reach(d: Displacement) -> [f32; 2] { [d.height * (1.0f32 - d.centre), d.height * d.centre] }
 
 /// What a piece wears. All colours are linear. The maps are numbers of the model's textures.
 pub struct Finish {
@@ -22,6 +50,8 @@ pub struct Finish {
     pub relief_map: Option<u32> = .None
     /// From the lowest to the highest point of that relief, in metres
     pub height: f32 = 0.0f32
+    /// Whether the heights of that relief move the surface itself
+    pub displacement: Option<Displacement> = .None
     /// A second layer over `texture`, where the mask in the relief map lets it
     pub layer_map: Option<u32> = .None
     /// How far hollows fill with it first, and how sharp its edge is
@@ -347,6 +377,7 @@ priv fn Finish.fault(f: Finish) -> Option<str> {
     if f.shading is .Some(s) { if !s.valid() { return .Some("its shading is wrong") } }
     if f.wind is .Some(w) { if !w.valid() { return .Some("its wind is wrong") } }
     if !std.f32.is_finite(f.repeat) || !(f.height >= 0.0f32 && f.height <= MAX_RELIEF_M) || f.height > 0.0f32 && f.relief_map is .None { return .Some("its relief is wrong") }
+    if f.displacement is .Some(d) { if !d.valid() || f.relief_map is .None { return .Some("its displacement is wrong") } }
     let bare = f.relief_map is .None || f.texture is .None
     if bare && !(f.layer_map is .None && f.stretched_map is .None && f.compressed_map is .None) { return .Some("a second layer needs a texture and a relief map") }
     for slot in [f.texture, f.emissive_map, f.relief_map, f.layer_map, f.stretched_map, f.compressed_map] {
@@ -428,6 +459,13 @@ fn Finish.of_fields(move f: world.Fields, mut issues: Vec<world.Issue>) -> Finis
     m.emissive_map = maybe_u32(mut f, "emissiveMap")
     m.relief_map = maybe_u32(mut f, "reliefMap")
     m.height = f.number("height", m.height)
+    if f.object("displacement") is .Some(g) {
+        m.displacement = .Some(Displacement {
+            height: g.number("height", 0.0f32), centre: g.number("centre", 0.0f32), shade: g.flag("shade", false)
+            unit: g.number("unit", 1.0f32), spread: g.number("spread", 0.0f32)
+        })
+        g.end([], mut issues)
+    }
     m.layer_map = maybe_u32(mut f, "layerMap")
     m.layer_edge = f.pair("layerEdge", m.layer_edge)
     m.stretched_map = maybe_u32(mut f, "stretchedMap")
@@ -564,6 +602,15 @@ fn Finish.to_json(f: Finish) -> str {
     map(mut o, "emissiveMap", f.emissive_map, true)
     map(mut o, "reliefMap", f.relief_map, false)
     if f.height != 0.0f32 { o.number("height", f.height) }
+    if f.displacement is .Some(d) {
+        let p = world.Written.new()
+        p.number("height", d.height)
+        if d.centre != 0.0f32 { p.number("centre", d.centre) }
+        if d.shade { p.raw("shade", "true") }
+        if d.unit != 1.0f32 { p.number("unit", d.unit) }
+        if d.spread != 0.0f32 { p.number("spread", d.spread) }
+        o.raw("displacement", p.done())
+    }
     map(mut o, "layerMap", f.layer_map, false)
     if f.layer_edge != [0.0f32; 2] { o.numbers("layerEdge", f.layer_edge) }
     map(mut o, "stretchedMap", f.stretched_map, false)

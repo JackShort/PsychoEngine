@@ -12,6 +12,43 @@ pub struct CookedMaterialEntry {
     pub relief_report: Option<(str, std.json.Value)>
 }
 
+/// What the heights of a material do to its surface: nothing, or move it by as much as `displacement`
+/// says, or else by as much as the parallax of `relief_mm` would show. `true` asks for the latter.
+priv fn mo_displacement(settings: std.json.Value, name: str, carried: Option<str>, relief_mm: f32) -> Option<art.Displacement> fails { ImportError } {
+    let own = mo_has_explicit_mat_option(settings, name, "displacement")
+    let asked: Option<std.json.Value> = if own {
+        mo_mat_option(settings, name, "displacement")
+    } else if carried is .Some(text) {
+        match try std.json.Value.parse(text) { .Ok(v) => .Some(move v), .Err(_) => .None }
+    } else {
+        match settings.get_view("displacement") { .Some(v) => .Some(v.to_owned()), .None => .None }
+    }
+    let .Some(v) = asked else { return .None }
+    if v is .Null { return .None }
+    if v.as_bool() is .Some(on) {
+        if !on || !(relief_mm > 0.0f32) { return .None }
+        return .Some(art.Displacement { height: relief_mm * 0.001f32 })
+    }
+    let max_mm = art.MAX_DISPLACEMENT_M.to_f64() * 1000.0
+    let .Object { keys, values } = v else { fail .ValidationFailed { reason: "displacement must be true, false or an object with heightMm and centre" } }
+    let out = art.Displacement { height: relief_mm * 0.001f32 }
+    for i in 0u64..keys.len() {
+        let number = mo_json_f64_opt(values[i])
+        if keys[i] == "heightMm" {
+            let .Some(mm) = number else { fail .ValidationFailed { reason: "displacement.heightMm must be in 0..${max_mm}" } }
+            if mm < 0.0 || mm > max_mm { fail .ValidationFailed { reason: "displacement.heightMm must be in 0..${max_mm}" } }
+            out.height = mm.to_f32() * 0.001f32
+        } else if keys[i] == "centre" {
+            let .Some(c) = number else { fail .ValidationFailed { reason: "displacement.centre must be in 0..1" } }
+            if c < 0.0 || c > 1.0 { fail .ValidationFailed { reason: "displacement.centre must be in 0..1" } }
+            out.centre = c.to_f32()
+        } else {
+            fail .ValidationFailed { reason: "displacement has no setting '${keys[i]}', only heightMm and centre" }
+        }
+    }
+    if out.height > 0.0f32 { .Some(out) } else { .None }
+}
+
 pub fn cook_pbr_material(
     pm: PbrMaterial,
     images: [EmbeddedImage],
@@ -230,6 +267,11 @@ fn cook_scene_pbr_material(
     let height_img = img_cache.get_or_decode(images, pm.height_tex)?
     let aniso_img = img_cache.get_or_decode(images, pm.anisotropy_tex)?
 
+    let displacement = mo_displacement(settings, name, pm.carried_displacement_json, height_mm)?
+    if displacement is .Some(_) && height_img is .None && mo_has_explicit_mat_option(settings, name, "displacement") {
+        fail .ValidationFailed { reason: "materials.${name}.displacement needs a height map: give the material a height image" }
+    }
+
     let has_aniso = pm.anisotropy_strength > 0.0f32 || aniso_img is .Some(_)
     let mapped = color_img is .Some(_) || normal_img is .Some(_) || orm_img is .Some(_) || ao_img is .Some(_)
     let use_relief = (mapped || height_img is .Some(_) || has_aniso)
@@ -302,10 +344,22 @@ fn cook_scene_pbr_material(
             fin.relief_map = .Some(r_idx)
             let has_h = height_img is .Some(_) && height_mm > 0.0f32
             fin.height = if has_h { height_mm * 0.001f32 } else { 0.0f32 }
+            if has_h && !fin.blend && displacement is .Some(d) {
+                fin.displacement = .Some(art.Displacement { height: d.height, centre: d.centre, shade: normal_img is .None })
+            }
 
             let ro = std.json.object()
             ro.push("occlusion", j_bool(ao_img is .Some(_)))
             if has_h { ro.push("heightMm", mo_f32_json(height_mm)) } else { ro.push("heightMm", .Null) }
+            if fin.displacement is .Some(d) {
+                let moved = std.json.object()
+                moved.push("heightMm", mo_f32_json(d.height * 1000.0f32))
+                moved.push("centre", mo_f32_json(d.centre))
+                moved.push("shadedByHeights", j_bool(d.shade))
+                ro.push("displacement", moved.finish())
+            } else {
+                ro.push("displacement", .Null)
+            }
             if has_aniso {
                 let ao_j = std.json.object()
                 ao_j.push("strength", mo_f32_json(pm.anisotropy_strength))
