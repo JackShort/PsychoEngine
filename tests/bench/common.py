@@ -1,6 +1,6 @@
 """Shared infrastructure for the PsychoEngine 15-subsystem cross-engine benchmark suite.
 
-Compares Rust (`origin/main`) vs Venom (`origin/venom`) across native CLI,
+Compares Rust (`origin/rust`) vs Venom (`origin/main`) across native CLI,
 desktop player, and WebAssembly execution using identical inputs, cryptographic
 output verification, ABBA alternating execution, and standardized statistics.
 """

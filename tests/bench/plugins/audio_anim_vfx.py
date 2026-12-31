@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """W7-D2 Differential Functional & Performance Parity Benchmark Suite:
-   `audio`, `character-animation`, and `vfx` plugins (Rust `origin/main` vs Venom `origin/venom`).
+   `audio`, `character-animation`, and `vfx` plugins (Rust `origin/rust` vs Venom `origin/main`).
 
 Drives BOTH Rust and Venom engines across Native CLI (`engine`) and Wasm `Game` (Node)
 on identical, non-trivial deterministic workloads across ABBA interleaved repeats using
