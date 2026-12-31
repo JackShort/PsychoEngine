@@ -902,7 +902,7 @@ fn df_decals_scenery(p: vec3f, n: vec3f, mapped: vec3f, base: vec3f, rough: f32,
     let c = vec2u(clamp(floor((p.xz - g.xy + g.w) / g.z), vec2f(0.0), vec2f(f32(DF_DECAL_SIDE - 1u))));
     var cell=clusters[f.decal.y+(level*DF_DECAL_SIDE+c.y)*DF_DECAL_SIDE+c.x];
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DF_DECAL_COUNT_BITS);
+        let paint_start=f.decal.y+((cell&0x1fffffffu)>>DF_DECAL_COUNT_BITS);
         let owners=clusters[paint_start];
         if (cell&0x40000000u)!=0u{
             let rel=frag_tag-owners;

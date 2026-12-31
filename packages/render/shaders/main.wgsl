@@ -1510,6 +1510,19 @@ const FAR_FACES=33554432u;
 const NEAR_FACES=67108864u;
 // Projected decals. Rows and their grid follow the light clusters in the
 // same buffer. See decals.rs for the layout.
+// One bit per candidate in scene order. The same twenty exclusion masks
+// contain indices for the bind and world spaces. Their domains are
+// disjoint because a free projector can never carry a recipient.
+fn decal_selection(at:u32,c:vec2u,tag:u32,p:vec3f,local_p:vec3f)->u32{
+    let child=c&vec2u(7u);
+    let ground=decal_world_bins(p)+vec3u(16u,24u,28u);
+    let skin=decal_bind_bins(local_p)+vec3u(16u,22u,30u);
+    let reach=clusters[at+child.x]&clusters[at+8u+child.y];
+    let match_tag=clusters[at+36u+((tag+(tag>>5u))&31u)];
+    let miss_ground=clusters[at+ground.x]|clusters[at+ground.y]|clusters[at+ground.z];
+    let miss_skin=clusters[at+skin.x]|clusters[at+skin.y]|clusters[at+skin.z];
+    return (reach&~miss_ground)|(match_tag&~miss_skin);
+}
 fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
 fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
 // Bit 26 only has meaning in a packed shape. The old float 1 (disc)
@@ -1548,24 +1561,34 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     let g=f.decal_grid[level];
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
     var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
+    var world_only=false;
+    var groups_start=0u;
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DECAL_COUNT_BITS);
+        let paint_start=f.decal.y+((cell&0x1fffffffu)>>DECAL_COUNT_BITS);
         let owners=clusters[paint_start];
         if (cell&0x40000000u)!=0u{
             let rel=frag_tag-owners;
             cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
         }else{
             let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+            if possible&&(cell&0x20000000u)!=0u{groups_start=f.decal.y+clusters[paint_start+3u];}
             cell=clusters[paint_start+select(1u,2u,possible)];
         }
+        world_only=cell==clusters[paint_start+1u];
     }
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
-    let local_bin=vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
-    let local_bits=(1u<<(12u+local_bin.x))|(1u<<(18u+local_bin.y))|(1u<<(26u+local_bin.z));
+    let excluded=decal_bin_bits(p,local_p,world_only);
     // Scene order: a later decal paints over an earlier one.
+    var candidates=0u;
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
+        if groups_start!=0u{
+            if (k&31u)==0u{candidates=decal_selection(groups_start+68u*(k>>5u),c,frag_tag,p,local_p);}
+            if candidates==0u{k|=31u;continue;}
+            k=(k&~31u)+firstTrailingBit(candidates);
+            candidates&=candidates-1u;
+        }
         let owner_word=clusters[first+k];
-        if (owner_word&local_bits)!=0u{continue;}
+        if (owner_word&excluded)!=0u{continue;}
         let row=f.decal.z+(owner_word&4095u)*DECAL_ROW_WORDS;
         let raw_shape=clusters[row+16u];
         let tagged=(raw_shape&0x80000000u)!=0u;

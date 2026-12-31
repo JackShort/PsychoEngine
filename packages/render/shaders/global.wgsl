@@ -13,6 +13,20 @@ const oe_traced:u32=128u;
 const oe_lit:u32=256u;
 const oe_standard:u32=512u;
 fn oe_has(flag:u32)->bool{return (oe_forward_absent&flag)==0u;}
+// Only a world list can carry the wrapping half-metre mask. All other
+// lists use the original mesh position for their skinned assignments.
+fn decal_bind_bins(local_p:vec3f)->vec3u{
+    return vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
+}
+fn decal_world_bins(p:vec3f)->vec3u{
+    return bitcast<vec3u>(vec3i(floor(p*vec3f(16.,8.,16.))))&vec3u(7u,3u,7u);
+}
+fn decal_bin_bits(p:vec3f,local_p:vec3f,world_only:bool)->u32{
+    let local_bin=decal_bind_bins(local_p);
+    let world_bin=decal_world_bins(p);
+    let bit=select(local_bin+vec3u(12u,18u,26u),world_bin+vec3u(12u,20u,24u),world_only);
+    return (1u<<bit.x)|(1u<<bit.y)|(1u<<bit.z);
+}
 // Linear light in metres, world Y up. Textures are top left, Reverse-Z clip Z in [0,1] (near=1, far=0).
 struct AirCell {
     center:vec4f,     // moving centre and noise scale
