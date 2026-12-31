@@ -11,8 +11,9 @@ Plants that live. Each plant is a plot with a species, an age and its share of l
 ## Examples
 
 - [use.venom](examples/use.venom) plants one oak and reads its plot.
+- [grove.venom](examples/grove.venom) grows a clearing of four species. Simple models follow the size of their plots and lose their leaves in winter.
 
-Run it with `script.run` in a blank project.
+Run them with `script.run` in a blank project.
 
 ## Build the model of a plant
 
