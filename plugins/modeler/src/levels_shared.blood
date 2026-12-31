@@ -200,54 +200,6 @@ priv fn shared_locks(mut pieces:Vec<SharedPiece>) {
     }
 }
 
-/// One piece with some of its triangles, for the comparison.
-priv fn shared_set(file:art.ModelFile,piece:u64,ids:[u32],indices:[u32])->MeshSet {
-    let p: view art.Piece=file.model.pieces[piece]
-    let out=level_blank(MeshPiece{
-        name:"piece",node:.None,material_index:0u32,material_name:p.material_name.clone() ?? "",color:p.material.color,
-        roughness:p.material.roughness,metallic:p.material.metallic,positions:[],normals:[],uvs:[],colors:[],joints:[],weights:[],triangles:[]
-    })
-    let lookup=Vec.filled<u32>(ids.len(),std.u32.MAX)
-    for t in 0..indices.len()/3 {
-        let tri=[0u32;3]
-        for k in 0..3 {
-            let own=indices[3*t+k].to_u64()
-            if lookup[own]==std.u32.MAX {
-                lookup[own]=out.positions.len().to_u32()
-                let v=file.stream.vertices[ids[own].to_u64()]
-                out.positions.push(DVec3.new(v.pos[0].to_f64(),v.pos[1].to_f64(),v.pos[2].to_f64()))
-                out.normals.push(DVec3.new(v.normal[0].to_f64()/127.0,v.normal[1].to_f64()/127.0,v.normal[2].to_f64()/127.0))
-                out.uvs.push(v.uv)
-            }
-            tri[k]=lookup[own]
-        }
-        out.triangles.push(tri)
-    }
-    MeshSet{pieces:[move out],rig:world.Rig.none(),keys:[],maps:[]}
-}
-
-/// One piece with all its triangles, prepared for every comparison.
-priv struct SharedJudge {
-    set:MeshSet
-    ground:CompareGround
-    proof:Option<CompareProof>
-}
-
-priv fn shared_judge(file:art.ModelFile,piece:u64,p:SharedPiece)->SharedJudge {
-    let set=shared_set(file,piece,p.ids,p.indices)
-    let ground=compare_ground(set)
-    let proof=compare_proof(ground,ground.bounds,compare_labels(set,set))
-    SharedJudge{set:move set,ground:move ground,proof:.Some(move proof)}
-}
-
-/// Compares what is left of a piece with all of it.
-priv fn shared_cut(file:art.ModelFile,p:SharedPiece,judge:SharedJudge,piece:u64,kept:[u32],error:f64,size:f64)->SharedCut {
-    let judged=measure_mesh_comparison_with_ground(judge.set,judge.ground,shared_set(file,piece,p.ids,kept),SHARED_SAMPLES,0.0,0x5eedu64,false,judge.proof)
-    let good=judged.good_to.to_f64()*size/kernel.max(p.stands,1.0e-12)
-    SharedCut{indices:[v for v in kept],error:error*p.stands/kernel.max(p.own,1.0e-12),
-        good_to:kernel.min(good,8192.0).to_u64(),verdict:judged.verdict.clone()}
-}
-
 priv fn shared_whole(p:SharedPiece)->SharedCut {SharedCut{indices:p.indices.clone(),error:0.0,good_to:8192,verdict:""}}
 
 priv fn shared_spec(p:SharedPiece,triangles:u64,error:f64)->art.MeshoptSimplifySpec {
@@ -404,7 +356,9 @@ priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant])->Vec<LodRow> fai
     })
     shared_locks(mut pieces)
     let levels=if wants.is_empty() {SHARED_LADDER.len()} else {wants.len()}
-    let judges=kernel.check.each(count,1,|i:u64|->SharedJudge {shared_judge(file,i,pieces[i])})
+    let judges=kernel.check.each(count,1,|i:u64|->SharedJudge {
+        shared_judge(file,i,pieces[i],if file.model.pieces[i].skin is .Some(skin) {poses[skin].view_of()} else {none.view_of()})
+    })
     let cuts=if wants.is_empty() {shared_search(file,pieces,judges,SHARED_LADDER,size)} else {shared_wanted(file,pieces,judges,wants,total,size)}
     // What the whole model is good for is what its worst piece is.
     let rows=Vec.new<LodRow>()
