@@ -410,11 +410,15 @@ priv fn pin_model_file_binding(
     mut next: Project,
     id: str,
     now: AssetRecord,
-    mf: art.ModelFile,
+    move mf: art.ModelFile,
 ) -> Result<std.json.Value, EngineFault> {
     let rec_val = object_value(now.to_json())
     let sv = object_value(now.settings_json)
+    // The names count the keys of the model file. The pin holds the clips as an export packs them,
+    // so that the simulation and the picture read the same ones
     let (mesh_id, rig_id) = art.model_mesh_ids(mf)
+    let keys = mf.stream.keys.len()
+    let animation = match art_cook.pack_pinned_clips(mut mf, sv) { .Ok(r) => move r, .Err(e) => return .Err(art_fault(e)) }
     let corr: Option<[f32; 16]> = match mf.model.correction {
         .Some(m) => .Some(m.to_cols_array())
         .None => .None
@@ -442,7 +446,8 @@ priv fn pin_model_file_binding(
     let row = summarize_pose_binding_record(id, updated)?
     set_member(mut row, "nodes", std.json.Value.from_u64(mf.model.rig.nodes.len()))
     set_member(mut row, "clips", std.json.Value.from_u64(mf.model.rig.clips.len()))
-    set_member(mut row, "keys", std.json.Value.from_u64(mf.stream.keys.len()))
+    set_member(mut row, "keys", std.json.Value.from_u64(keys))
+    set_member(mut row, "animation", move animation)
     .Ok(move row)
 }
 
@@ -555,7 +560,7 @@ pub fn EngineService.bind_pose_with_errands(
                 ))
             }
         }
-        let row = pin_model_file_binding(mut next, asset_id, asset, mf)?
+        let row = pin_model_file_binding(mut next, asset_id, asset, move mf)?
         check_project_hit_regions(next)?
         move row
     }
@@ -584,7 +589,7 @@ priv fn settle_binding(
             return .Err(EngineFault.new("invalid_request", "rebind pins the rig of a model. Leave it out for a ${now.format} asset"))
         }
         let mf = art.ModelFile.read(payload) catch { e => return .Err(art_fault(e)) }
-        let row = pin_model_file_binding(mut next, id, now, mf)?
+        let row = pin_model_file_binding(mut next, id, now, move mf)?
         if old_pin is .Some(opb) {
             let new_pin = match next.assets.get_view(id) {
                 .Some(na) => match object_value(na.settings_json).get_view(world.POSE_BINDING_FIELD) {

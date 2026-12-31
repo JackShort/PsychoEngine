@@ -629,3 +629,42 @@ test "an import refuses a setting that nothing reads" {
         assert told.contains(why)
     }
 }
+
+/// The quad on a bone that swings for a second, with a key for each 60th of it.
+priv fn swinging_quad() -> Vec<u8> {
+    let mf = art.ModelFile.read(make_test_vmd1_quad("swing").view_of()) catch { _ => return Vec.new<u8>() }
+    mf.model.pieces[0u64].node = .Some(0u64)
+    mf.model.rig.nodes.push(world.RigNode { name: "root", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+    for k in 0u64..61u64 {
+        let t = k.to_f32() / 60.0f32
+        mf.stream.keys.push(world.RigKey { time: t, value: pe_math.Quat.from_rotation_y(std.f32.sin(t * pe_math.TAU_F32) * 0.7f32).to_array() })
+    }
+    mf.model.rig.clips.push(world.RigClip { name: "swing", length: 1.0f32, channels: [world.RigChannel { node: 0u64, path: .Rotation, curve: .Linear, first: 0u64, count: 61u64 }] })
+    mf.write()
+}
+
+test "a pinned model holds its clips packed, unless its settings keep them exact" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(pins_a_model())
+    }
+}
+
+fn pins_a_model() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("pins")?
+    assert (try std.sys.Fs.make_dir_all("${db.root}/assets/in")).is_ok() && (try std.sys.Fs.write("${db.root}/assets/in/swing.model", swinging_quad())).is_ok()
+    for (id, settings, packed) in [("swing", "{}", true), ("stiff", "{\"clipPrecision\":\"exact\"}", false)] {
+        let made = folder_asks(mut svc, "asset.import", "\"session\":\"${sid}\",\"base\":\"${head_of(svc)}\",\"id\":\"${id}\",\"path\":\"assets/in/swing.model\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":${settings},\"requestKey\":\"in-${id}\"")
+        assert made.contains("\"revision\"")
+        let told = folder_asks(mut svc, "plugin.animation.bind", "\"session\":\"${sid}\",\"base\":\"${head_of(svc)}\",\"asset\":\"${id}\",\"requestKey\":\"pin-${id}\"")
+        let row = value_below(object_value(told), ["details"])
+        assert j_opt_bool(row, "bound", false) && j_opt_bool(row, "packed", !packed) == packed && j_opt_u64(row, "keys", 0u64)? == 61u64
+        let size = value_below(row, ["animation"])
+        assert j_opt_u64(size, "packedClips", 9u64)? == (if packed { 1u64 } else { 0u64 })
+        assert (j_opt_u64(size, "bytes", 0u64)? < j_opt_u64(size, "bytesBefore", 0u64)?) == packed
+        // The simulation reads the pin
+        let p = svc.store.read_revision(head_of(svc))?
+        let .Some(a) = p.assets.get_view(id) else { assert false; return .Ok(()) }
+        assert world.decode_pose_binding(value_below(object_value(a.settings_json), [world.POSE_BINDING_FIELD])) is .Ok(_)
+    }
+    .Ok(())
+}
