@@ -277,6 +277,13 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 - **A change that needs a whole build takes long to show in a large scene.** *Large.* Places and colours [show before their build is finished](live.md#a-change-shows-before-its-build-is-finished), in a city of 12 offices after 1.6 and 1.2 s and in a small scene after 0.2 s. Another shape, script, model or number of objects still waits for its build: 12.5 s in that city and 1.1 s in the small scene. So do a copied object, a deleted one and one that was placed from the list. The next step would be drafts for added and removed objects whose model the scene already has, which also takes a renderer that can add an actor for good.
 - **What the hand shows only once it lets go.** *Small.* Lamps and decals on a held object stay behind until then. A prefab, a model with a skeleton and one that the scene hasn't loaded show as an outline while they are placed.
 
+## Modeler
+
+- **Procedural pieces, more distance shapes and variants.** *Owner: Claude (Windows), branch `claude/modeler-scatter`. Large.* Three pieces that land one after another, all in the recipe language and baked into the model, so nothing runs in a game:
+  - Pieces scattered over a surface or set along edges, held to places by slope, height, noise and nearness. Touches `packages/recipe` and `packages/kernel`.
+  - Blends with shapes from formulas, a radius for each shape, rounding, lattices and warping. Touches `packages/kernel/src/organic`.
+  - Seeded variants of one recipe that the placement graph in `plugins/pcg` can pick from.
+
 ## Startup and long frames
 
 ### ER-123 · Near building fronts fold across windows under streaming pressure · Owner: Codex (Meridian)
