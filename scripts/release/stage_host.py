@@ -226,7 +226,7 @@ def stage_current_host(output, *, root=ROOT, skip_tests=False, allow_dirty=False
               file=sys.stderr, flush=True)
         subprocess.run(
             [sys.executable, "-B", str(root / "scripts/native_player.py"),
-             "--target", target, "--self-test"],
+             "--target", target, "--force", "--self-test"],
             cwd=root, env=env, check=True, stdout=sys.stderr,
         )
         if target == "windows-x64":

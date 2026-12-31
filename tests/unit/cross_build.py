@@ -454,6 +454,9 @@ class WasmCheckout(unittest.TestCase):
             (self.base / "scripts" / name).write_text("")
         (self.base / "targets/player-web/package.blood").write_text(
             'Package { name: "player-web", deps: [Dep { name: "art", caps: [] }] }')
+        (self.base / "targets/player-recorder/src").mkdir(parents=True)
+        (self.base / "targets/player-recorder/package.blood").write_text(
+            'Package { name: "player-recorder", deps: [Dep { name: "player-web", caps: [] }] }')
         (self.base / "web/player.mjs").write_text("import './video.mjs'")
         (self.base / "web/video.mjs").write_text("export const video = true")
         self.compiler = self.base / "compiler.py"
@@ -463,6 +466,9 @@ import sys, time
 
 db = Path(sys.argv[sys.argv.index("--db") + 1])
 out = Path(sys.argv[sys.argv.index("-o") + 1])
+if "pe_player_recorder.main" in sys.argv:
+    out.write_bytes(b"recorder")
+    sys.exit(0)
 record = db / "checkout"
 name = sys.argv[1]
 old = Path(record.read_text()) if record.exists() else None
@@ -486,6 +492,13 @@ def build_reader(root, compiler, destination):
     assert destination.name == "transfer.wasm"
     destination.write_text("reader-" + sys.argv[1])
 transfer.build = build_reader
+orig_run = wasm_stage.run
+def fake_run(cmd, cwd):
+    if "pe_player_recorder.main" in cmd:
+        Path(cmd[cmd.index("-o") + 1]).write_bytes(b"recorder")
+        return
+    orig_run(cmd, cwd)
+wasm_stage.run = fake_run
 signal.signal(getattr(signal, "SIGBREAK", signal.SIGTERM), wasm_stage.interrupt)
 project = Path.cwd()
 with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
@@ -530,6 +543,9 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
         paths = {}
 
         def compiler(command, stage):
+            if "pe_player_recorder.main" in command:
+                Path(command[command.index("-o") + 1]).write_bytes(b"recorder")
+                return
             paths["stage"] = stage.resolve()
             paths["db"] = Path(command[command.index("--db") + 1]).resolve()
             paths["objects"] = Path(os.environ["BLOOD_CACHE_DIR"]).resolve()
@@ -554,7 +570,7 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
         stage.mkdir()
         wasm_stage.prepare(self.base, stage)
         found = sorted(p.parent.relative_to(stage).as_posix() for p in stage.rglob("package.blood"))
-        self.assertEqual(found, ["packages/art", "plugins/pcg", "targets/player-web"])
+        self.assertEqual(found, ["packages/art", "plugins/pcg", "targets/player-recorder", "targets/player-web"])
 
     def test_parallel_builds_see_their_own_checkout(self):
         first = self.launch("first")
@@ -607,6 +623,55 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
         self.assertFalse(stage.exists())
         self.assertFalse(list(self.base.glob(".player-web.*")))
         self.assertEqual((self.base / "second/player_bg.wasm").read_text().split()[0], "second")
+
+
+class TransferCacheTests(unittest.TestCase):
+    def test_transfer_build_caches_by_input_digest_and_invalidates_on_edit(self):
+        import transfer
+        with tempfile.TemporaryDirectory(prefix="pe-transfer-cache-test-") as td:
+            root = Path(td)
+            for rel, body in (
+                ("pkg/brotli/src/lib.blood", "namespace brotli\n"),
+                ("packages/pe-codec/src/lib.blood", "namespace pe_codec\n"),
+                ("tools/transfer/src/lib.blood", "namespace transfer // v1\n"),
+                ("web/transfer.mjs", "export function bindTransfer() {}\n"),
+                ("scripts/transfer.py", "# stub\n"),
+                ("scripts/venom.pin", "name=venom-v16\n"),
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding="utf-8")
+            fake_compiler = root / "venom"
+            fake_compiler.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            compile_calls = []
+
+            def fake_run(cmd, cwd):
+                compile_calls.append(list(cmd))
+                out_path = Path(cmd[cmd.index("-o") + 1])
+                out_path.write_bytes(b"\x00asm\x01\x00\x00\x00" + str(len(compile_calls)).encode())
+
+            out1 = root / "out1/transfer.wasm"
+            out2 = root / "out2/transfer.wasm"
+            out3 = root / "out3/transfer.wasm"
+            with mock.patch.object(transfer, "run", side_effect=fake_run), \
+                    mock.patch.object(transfer.release_env, "verify"), \
+                    mock.patch.object(transfer.release_env, "for_game"), \
+                    mock.patch.object(transfer.subprocess, "run"):
+                transfer.build(root, str(fake_compiler), out1)
+                self.assertEqual(len(compile_calls), 1)
+                first_bytes = out1.read_bytes()
+
+                # Identical inputs -> cache hit, compiler not invoked
+                transfer.build(root, str(fake_compiler), out2)
+                self.assertEqual(len(compile_calls), 1)
+                self.assertEqual(out2.read_bytes(), first_bytes)
+
+                # Source edit -> cache miss, compiler invoked again
+                (root / "tools/transfer/src/lib.blood").write_text("namespace transfer // v2\n", encoding="utf-8")
+                transfer.build(root, str(fake_compiler), out3)
+                self.assertEqual(len(compile_calls), 2)
+                self.assertNotEqual(out3.read_bytes(), first_bytes)
 
 
 if __name__ == "__main__":

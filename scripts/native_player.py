@@ -190,8 +190,17 @@ def native(binary, jobs=None, entry=ENTRY):
     db_dir = Path(env.get("VENOM_DB") or ROOT / "target/venom-db")
 
     mac = sys.platform == "darwin"
+    is_authoring = entry == AUTHORING_ENTRY
+    want_symbols = mac and (
+        os.environ.get("PE_AUTHORING_SYMBOLS", "0") == "1"
+        if is_authoring
+        else os.environ.get("PE_NATIVE_SYMBOLS", "1") != "0"
+    )
     built = binary.with_name(binary.stem + ".unstripped" + binary.suffix)
+    dsym = built.with_name(built.name + ".dSYM")
     built.unlink(missing_ok=True)
+    if dsym.exists():
+        shutil.rmtree(dsym, ignore_errors=True)
 
     cmd = [
         venom,
@@ -202,14 +211,15 @@ def native(binary, jobs=None, entry=ENTRY):
         "-o",
         str(built),
     ]
-    if mac:
+    if want_symbols:
         # The compiler drops the names of functions unless asked. crash_symbols.py and samples of
         # a running player read them from the copy kept below, and the player itself is stripped.
         cmd.append("--symbols")
     # A linked game is built from a staged copy. The mark names the checkout it was copied from.
-    package = "author-worker" if entry == AUTHORING_ENTRY else player_sources.DESKTOP_ENTRY
+    package = "author-worker" if is_authoring else player_sources.DESKTOP_ENTRY
     digests = player_sources.digests(ROOT, [player_sources.PLAYER])
-    print(f"==> [native] Building Venom {package} ({entry} --release --fp-strict)...", file=sys.stderr)
+    sym_note = " --symbols" if want_symbols else ""
+    print(f"==> [native] Building Venom {package} ({entry} --release --fp-strict{sym_note})...", file=sys.stderr)
     with link_game.native_workspace(ROOT, sources(ROOT, package)) as workspace:
         if link:
             db_dir = workspace / "target/linked-player-db"
@@ -233,8 +243,14 @@ def native(binary, jobs=None, entry=ENTRY):
         import macos_runtime
         subprocess.run(["strip", "-S", "-x", str(fresh)], check=True, stdout=sys.stderr)
         libraries = macos_runtime.relocate(fresh)
-        shutil.copy2(built, binary.with_name(binary.name + ".symbols"))
+        sym_file = binary.with_name(binary.name + ".symbols")
+        if want_symbols:
+            shutil.copy2(built, sym_file)
+        else:
+            sym_file.unlink(missing_ok=True)
     built.unlink(missing_ok=True)
+    if dsym.exists():
+        shutil.rmtree(dsym, ignore_errors=True)
     os.chmod(fresh, 0o755)
     os.replace(fresh, binary)
     return libraries
@@ -289,7 +305,78 @@ def build_wasm():
     }
 
 
-def build(target, jobs=None, self_test=False, game_only=False):
+def _compiler_pin_digest(root=ROOT):
+    pin = Path(root) / "scripts/venom.pin"
+    return sha(pin.read_bytes()) if pin.is_file() else ""
+
+
+def _read_existing_receipt(out):
+    path = out / RECEIPT
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_bytes())
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _native_up_to_date(binary, existing, *, expected_source, expected_version, expected_pin, want_symbols, target):
+    if not existing or not binary.is_file():
+        return False
+    if existing.get("linkedGame"):
+        return False
+    if existing.get("target") != target or existing.get("version") != expected_version:
+        return False
+    if existing.get("compilerPinSha256") != expected_pin:
+        return False
+    if existing.get("sourceSha256") != expected_source:
+        return False
+    if existing.get("symbols", True) != want_symbols:
+        return False
+    if want_symbols and sys.platform == "darwin" and not binary.with_name(binary.name + ".symbols").is_file():
+        return False
+    if not (binary.parent / NOTICES).is_file():
+        return False
+    if player_sources.compare(binary) != "same":
+        return False
+    if sha(binary.read_bytes()) != existing.get("sha256"):
+        return False
+    for lib_name in (existing.get("dylibs") or {}):
+        if not (binary.parent / lib_name).is_file():
+            return False
+    for dll_name in (existing.get("runtimeDlls") or {}):
+        if not (binary.parent / dll_name).is_file():
+            return False
+    return True
+
+
+def _authoring_up_to_date(authoring_binary, existing, *, expected_source, expected_version, expected_pin, want_symbols, target):
+    if not existing or not authoring_binary.is_file():
+        return False
+    if existing.get("linkedGame"):
+        return False
+    if existing.get("target") != target or existing.get("version") != expected_version:
+        return False
+    if existing.get("compilerPinSha256") != expected_pin:
+        return False
+    if existing.get("authoringSourceSha256") != expected_source:
+        return False
+    if existing.get("authoringSymbols", False) != want_symbols:
+        return False
+    if want_symbols and sys.platform == "darwin" and not authoring_binary.with_name(authoring_binary.name + ".symbols").is_file():
+        return False
+    if player_sources.compare(authoring_binary) != "same":
+        return False
+    if sha(authoring_binary.read_bytes()) != existing.get("authoringSha256"):
+        return False
+    for lib_name in (existing.get("authoringDylibs") or {}):
+        if not (authoring_binary.parent / lib_name).is_file():
+            return False
+    return True
+
+
+def build(target, jobs=None, self_test=False, game_only=False, force=False):
     require(
         target in TARGETS,
         f"Unsupported target '{target}'. Locked platform matrix: {', '.join(TARGETS)}",
@@ -302,103 +389,154 @@ def build(target, jobs=None, self_test=False, game_only=False):
     out = folder(target)
     out.mkdir(parents=True, exist_ok=True)
     binary = out / (NAME + (".exe" if target.startswith("windows-") else ""))
-    (out / RECEIPT).unlink(missing_ok=True)
+    force = force or os.environ.get("PE_FORCE_NATIVE", "0") == "1"
 
     source = source_digest()
     link = link_game.configured()
     require(not link or target == here, "Build a linked native player on the target host")
+    existing = None if (force or link or target != here) else _read_existing_receipt(out)
+    ver = version()
+    pin_sha = _compiler_pin_digest()
+    mac = sys.platform == "darwin"
+    want_player_symbols = mac and os.environ.get("PE_NATIVE_SYMBOLS", "1") != "0"
+    want_author_symbols = mac and os.environ.get("PE_AUTHORING_SYMBOLS", "0") == "1"
+    (out / RECEIPT).unlink(missing_ok=True)
+
     libraries = {}
-    if target == here:
-        libraries = native(binary, jobs, entry=ENTRY)
-    else:
-        cross(target, binary, jobs)
-
-    release_env.verify(binary)
-    release_env.for_game(binary)
-    write_notices(triple, out / NOTICES)
-
     runtime_dlls = {}
-    if target.startswith("windows-"):
-        arch = target.split("-")[1]
-        sdl_dll = ROOT / "ffi/sdl3/vendor" / target / "lib/SDL3.dll"
-        if sdl_dll.is_file():
-            dst_sdl = out / "SDL3.dll"
-            if os.name == "nt":
-                shader_compiler.make_way(dst_sdl)
-            shutil.copy2(sdl_dll, dst_sdl)
-        vc_proc = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(ROOT / "scripts/vc_runtime.py"),
-                "--binary",
-                str(binary),
-                "--output",
-                str(out),
-                "--arch",
-                arch,
-                "--notices",
-                str(out / NOTICES),
-            ],
-            cwd=ROOT,
-            check=True,
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-        vc_out = vc_proc.stdout if isinstance(getattr(vc_proc, "stdout", None), str) else ""
-        if vc_out.strip():
-            runtime_dlls = json.loads(vc_out).get("runtimeDlls") or {}
-        subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(ROOT / "scripts/shader_compiler.py"),
-                "--output",
-                str(out),
-                "--arch",
-                arch,
-                "--notices",
-                str(out / NOTICES),
-            ],
-            cwd=ROOT,
-            check=True,
-            stdout=sys.stderr,
-        )
+    reused_player = False
+    if target == here and _native_up_to_date(
+        binary,
+        existing,
+        expected_source=source,
+        expected_version=ver,
+        expected_pin=pin_sha,
+        want_symbols=want_player_symbols,
+        target=target,
+    ):
+        reused_player = True
+        libraries = existing.get("dylibs") or {}
+        runtime_dlls = existing.get("runtimeDlls") or {}
+        print("==> [native] Reusing up-to-date psychoengine-player (pass --force or PE_FORCE_NATIVE=1 to rebuild)", file=sys.stderr)
+    else:
+        if target == here:
+            libraries = native(binary, jobs, entry=ENTRY)
+        else:
+            cross(target, binary, jobs)
 
-    authoring_binary = None
-    if target == here and not game_only:
-        authoring_dir = out / "authoring"
-        authoring_dir.mkdir(parents=True, exist_ok=True)
+        release_env.verify(binary)
+        release_env.for_game(binary)
+        write_notices(triple, out / NOTICES)
+
         if target.startswith("windows-"):
+            arch = target.split("-")[1]
             sdl_dll = ROOT / "ffi/sdl3/vendor" / target / "lib/SDL3.dll"
             if sdl_dll.is_file():
-                dst_sdl = authoring_dir / "SDL3.dll"
+                dst_sdl = out / "SDL3.dll"
                 if os.name == "nt":
                     shader_compiler.make_way(dst_sdl)
                 shutil.copy2(sdl_dll, dst_sdl)
-        authoring_binary = authoring_dir / (NAME + (".exe" if target.startswith("windows-") else ""))
-        native(authoring_binary, jobs, entry=AUTHORING_ENTRY)
-        release_env.verify(authoring_binary)
-        if target.startswith("windows-"):
-            subprocess.run(
+            vc_proc = subprocess.run(
                 [
                     sys.executable,
                     "-B",
                     str(ROOT / "scripts/vc_runtime.py"),
                     "--binary",
-                    str(authoring_binary),
+                    str(binary),
                     "--output",
-                    str(authoring_dir),
+                    str(out),
                     "--arch",
-                    target.split("-")[1],
+                    arch,
+                    "--notices",
+                    str(out / NOTICES),
+                ],
+                cwd=ROOT,
+                check=True,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            vc_out = vc_proc.stdout if isinstance(getattr(vc_proc, "stdout", None), str) else ""
+            if vc_out.strip():
+                runtime_dlls = json.loads(vc_out).get("runtimeDlls") or {}
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "scripts/shader_compiler.py"),
+                    "--output",
+                    str(out),
+                    "--arch",
+                    arch,
+                    "--notices",
+                    str(out / NOTICES),
                 ],
                 cwd=ROOT,
                 check=True,
                 stdout=sys.stderr,
             )
 
+    authoring_binary = None
+    authoring_source = None
+    authoring_libraries = {}
+    if target == here and not game_only:
+        authoring_dir = out / "authoring"
+        authoring_dir.mkdir(parents=True, exist_ok=True)
+        authoring_binary = authoring_dir / (NAME + (".exe" if target.startswith("windows-") else ""))
+        authoring_source = sha(f"{source}\n{player_sources.digest(ROOT, 'author-worker')}\n".encode())
+        if not force and not link and _authoring_up_to_date(
+            authoring_binary,
+            existing,
+            expected_source=authoring_source,
+            expected_version=ver,
+            expected_pin=pin_sha,
+            want_symbols=want_author_symbols,
+            target=target,
+        ):
+            authoring_libraries = existing.get("authoringDylibs") or {}
+            print("==> [native] Reusing up-to-date authoring/psychoengine-player (pass --force or PE_FORCE_NATIVE=1 to rebuild)", file=sys.stderr)
+        else:
+            if target.startswith("windows-"):
+                sdl_dll = ROOT / "ffi/sdl3/vendor" / target / "lib/SDL3.dll"
+                if sdl_dll.is_file():
+                    dst_sdl = authoring_dir / "SDL3.dll"
+                    if os.name == "nt":
+                        shader_compiler.make_way(dst_sdl)
+                    shutil.copy2(sdl_dll, dst_sdl)
+            authoring_libraries = native(authoring_binary, jobs, entry=AUTHORING_ENTRY)
+            release_env.verify(authoring_binary)
+            if target.startswith("windows-"):
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(ROOT / "scripts/vc_runtime.py"),
+                        "--binary",
+                        str(authoring_binary),
+                        "--output",
+                        str(authoring_dir),
+                        "--arch",
+                        target.split("-")[1],
+                    ],
+                    cwd=ROOT,
+                    check=True,
+                    stdout=sys.stderr,
+                )
+
     require(source_digest() == source, "The player's source changed during the build. Run it again")
     record = receipt(target, triple, binary.read_bytes(), (out / NOTICES).read_bytes(), source)
+    record["compilerPinSha256"] = pin_sha
+    record["symbols"] = want_player_symbols
+    if authoring_binary is not None and authoring_source is not None:
+        record["authoringSourceSha256"] = authoring_source
+        record["authoringSha256"] = sha(authoring_binary.read_bytes())
+        record["authoringSymbols"] = want_author_symbols
+        if authoring_libraries:
+            record["authoringDylibs"] = authoring_libraries
+    elif existing and existing.get("authoringSourceSha256"):
+        # Preserve prior authoring metadata if `--game-only` skipped rebuilding it.
+        for key in ("authoringSourceSha256", "authoringSha256", "authoringSymbols", "authoringDylibs"):
+            if key in existing:
+                record[key] = existing[key]
     if link:
         link.verify_player(binary)
         record["linkedGame"] = link.digest
@@ -409,6 +547,8 @@ def build(target, jobs=None, self_test=False, game_only=False):
     (out / RECEIPT).write_bytes((json.dumps(record, indent=2) + "\n").encode())
 
     result = dict(record, player=str(binary))
+    if reused_player:
+        result["reusedPlayer"] = True
     if authoring_binary is not None:
         result["authoringPlayer"] = str(authoring_binary)
     if self_test and target == here:
@@ -430,7 +570,12 @@ def main():
     parser.add_argument(
         "--game-only",
         action="store_true",
-        help="Accepted for compatibility; Venom builds one unified player-desktop target",
+        help="Build only the shipping player-desktop binary (skip authoring/psychoengine-player)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force rebuilding native binaries even when source digests already match",
     )
     parser.add_argument(
         "--self-test",
@@ -439,7 +584,7 @@ def main():
     )
     args = parser.parse_args()
     target = host() if args.target == "native" else args.target
-    print(json.dumps(build(target, args.jobs, self_test=args.self_test, game_only=args.game_only)))
+    print(json.dumps(build(target, args.jobs, self_test=args.self_test, game_only=args.game_only, force=args.force)))
 
 
 if __name__ == "__main__":

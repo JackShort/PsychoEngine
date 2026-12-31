@@ -6,6 +6,9 @@ operations, Tint WGSL reflection, and native desktop surfaces across macOS,
 Linux, and Windows. This build neither invokes nor links Rust.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -335,8 +338,8 @@ def discover_linux_toolchain(env=None):
 
 def _build_macos(artifact, sources, root, source, sdk, includes, work, result):
     prefix_flags = [f"-ffile-prefix-map={src}={dst}" for src, dst in _prefix_pairs(root, work, sdk)]
-    objects = []
-    for src in sources:
+
+    def compile_one(src):
         obj = work / f"{src.stem}.o"
         cmd = [
             "xcrun", "clang++", "-std=c++20", "-fno-rtti",
@@ -355,7 +358,11 @@ def _build_macos(artifact, sources, root, source, sdk, includes, work, result):
             "-c", str(src), "-o", str(obj),
         ]
         run(*cmd)
-        objects.append(obj)
+        return obj
+
+    workers = min(len(sources), os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        objects = list(pool.map(compile_one, sources))
     dawn_lib = sdk / artifact["dawn_lib"]
     if not dawn_lib.is_file():
         raise ValueError(f"Missing Dawn library in archive: {dawn_lib}")
@@ -366,8 +373,8 @@ def _build_macos(artifact, sources, root, source, sdk, includes, work, result):
 def _build_linux(artifact, sources, root, source, sdk, includes, work, result):
     cxx, ar = discover_linux_toolchain()
     prefix_flags = [f"-ffile-prefix-map={src}={dst}" for src, dst in _prefix_pairs(root, work, sdk)]
-    objects = []
-    for src in sources:
+
+    def compile_one(src):
         obj = work / f"{src.stem}.o"
         run(
             cxx, "-std=c++20", "-fno-rtti", "-fPIC", "-fvisibility=hidden",
@@ -380,7 +387,11 @@ def _build_linux(artifact, sources, root, source, sdk, includes, work, result):
             "-I", str(source / "include"),
             "-c", str(src), "-o", str(obj),
         )
-        objects.append(obj)
+        return obj
+
+    workers = min(len(sources), os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        objects = list(pool.map(compile_one, sources))
     dawn_lib = sdk / artifact["dawn_lib"]
     if not dawn_lib.is_file():
         raise ValueError(f"Missing Dawn library in archive: {dawn_lib}")
@@ -426,7 +437,56 @@ def _build_windows(artifact, sources, root, source, sdk, includes, work, result)
     )
 
 
-def build(target=None, *, root=ROOT, source=None, output_dir=None, artifact=None):
+def _input_digest(target, entry, source):
+    """Deterministic SHA-256 over Dawn artifact spec, build script, and ffi/wgpu/dawn sources."""
+    state = hashlib.sha256()
+    state.update(b"pe-dawn-stamp-v1\n")
+    for k in ("name", "sha256", "arch", "dawn_lib", "output"):
+        state.update(f"{k}:{entry.get(k, '')}\n".encode())
+    state.update(f"target:{target}\nrevision:{REVISION}\n".encode())
+    script_path = Path(__file__)
+    if script_path.is_file():
+        state.update(f"script:{digest(script_path)}\n".encode())
+    for folder, dirs, files in os.walk(source):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        here_dir = Path(folder)
+        for name in sorted(files):
+            if name.startswith("."):
+                continue
+            p = here_dir / name
+            rel = p.relative_to(source).as_posix()
+            state.update(f"src:{rel}:{digest(p)}\n".encode())
+    return state.hexdigest()
+
+
+def _stamp_matches(output, stamp_path, expected_digest):
+    if not output.is_file() or not stamp_path.is_file():
+        return False
+    try:
+        meta = json.loads(stamp_path.read_text(encoding="utf-8"))
+        st = output.stat()
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(meta, dict)
+        and meta.get("inputDigest") == expected_digest
+        and meta.get("size") == st.st_size
+        and meta.get("mtimeNs") == st.st_mtime_ns
+    )
+
+
+def _write_stamp(output, stamp_path, input_digest):
+    st = output.stat()
+    payload = json.dumps(
+        {"inputDigest": input_digest, "size": st.st_size, "mtimeNs": st.st_mtime_ns},
+        sort_keys=True,
+    ) + "\n"
+    tmp = stamp_path.with_name(stamp_path.name + ".tmp")
+    tmp.write_text(payload, encoding="utf-8")
+    os.replace(tmp, stamp_path)
+
+
+def build(target=None, *, root=ROOT, source=None, output_dir=None, artifact=None, force=False):
     host = here()
     target = target or host
     if target not in ARTIFACTS:
@@ -438,8 +498,14 @@ def build(target=None, *, root=ROOT, source=None, output_dir=None, artifact=None
     source = Path(source) if source is not None else (root / "ffi/wgpu/dawn")
     output_dir = Path(output_dir) if output_dir is not None else (root / "ffi/wgpu/lib")
     output = output_dir / entry["output"]
+    stamp_path = output.with_name(output.name + ".stamp")
+    force = force or os.environ.get("PE_FORCE_DAWN", "0") == "1"
 
     sources = sources_for(target, source)
+    input_digest = _input_digest(target, entry, source)
+    if not force and _stamp_matches(output, stamp_path, input_digest):
+        return output
+
     archive_path = kit(target, entry)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -467,6 +533,7 @@ def build(target=None, *, root=ROOT, source=None, output_dir=None, artifact=None
         )
         if not output.is_file() or digest(output) != digest(result):
             result.replace(output)
+    _write_stamp(output, stamp_path, input_digest)
     return output
 
 
@@ -478,8 +545,13 @@ def main(argv=None):
         default=None,
         help="Target platform (defaults to current host)",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Rebuild even when input sources and Dawn revision stamp already match",
+    )
     args = parser.parse_args(argv)
-    build(args.platform)
+    build(args.platform, force=args.force)
 
 
 if __name__ == "__main__":

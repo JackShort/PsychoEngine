@@ -109,11 +109,13 @@ if (expectZeroNames && nameSections.length !== 0) {
   process.exit(1);
 }
 
-const br = zlib.brotliCompressSync(raw, {
-  params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
-});
 const fmt = (n) => `${n} B (${(n / 1024).toFixed(2)} KiB / ${(n / 1048576).toFixed(2)} MiB)`;
 console.log(`wasm_ok path=${wasmPath} imports=${imports.length} name_sections=${nameSections.length}`);
 console.log(`wasm_raw=${fmt(raw.length)}`);
-console.log(`wasm_brotli11=${fmt(br.length)}`);
+if (process.env.PE_WASM_MEASURE_BROTLI === '1') {
+  const br = zlib.brotliCompressSync(raw, {
+    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
+  });
+  console.log(`wasm_brotli11=${fmt(br.length)}`);
+}
 EOF

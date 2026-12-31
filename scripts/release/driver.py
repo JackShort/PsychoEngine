@@ -514,7 +514,14 @@ def compile_targets(out, args, host, build_env=None):
         build_root = trial.prepare(out / "staged-source", version=args.version, root=ROOT)
         staged_db = out / "venom-db-staged"
         staged_db.mkdir(parents=True, exist_ok=True)
-        staged_env = dict(env, ENGINE_HOME=str(build_root), VENOM_DB=str(staged_db))
+        staged_env = dict(
+            env,
+            ENGINE_HOME=str(build_root),
+            VENOM_DB=str(staged_db),
+            PE_BUILD_LTO="thin",
+            PE_FORCE_WASM="1",
+            PE_FORCE_NATIVE="1",
+        )
         native = build_root / "target/release/engine"
         native.parent.mkdir(parents=True, exist_ok=True)
         run("sh", str(build_root / "scripts/build.sh"), env=staged_env, root=build_root)
@@ -525,13 +532,14 @@ def compile_targets(out, args, host, build_env=None):
             run("sh", str(build_root / "scripts/native.sh"), env=staged_env, root=build_root)
             native_desktop = build_root / "target/native/psychoengine-player"
     else:
-        run("sh", "scripts/build.sh", env=env)
+        rel_build_env = dict(env, PE_BUILD_LTO="thin", PE_FORCE_WASM="1", PE_FORCE_NATIVE="1")
+        run("sh", "scripts/build.sh", env=rel_build_env)
         native = ROOT / "target/release/engine"
         player_dir = ROOT / "target/client"
         native_desktop = None
         if host in args.targets:
             run("sh", "scripts/wgpu.sh", env=env)
-            run("sh", "scripts/native.sh", env=env)
+            run("sh", "scripts/native.sh", env=rel_build_env)
             native_desktop = ROOT / "target/native" / ("psychoengine-player.exe" if host == "windows-x64" else "psychoengine-player")
 
     require(json.loads(read(native, "version", env=env))["version"] == args.version, "Unexpected host version")

@@ -206,6 +206,33 @@ class DawnBuildLocalPathScrubbing(unittest.TestCase):
         self.assertNotIn(NAME.lower(), data.lower())
         self.assertRegex(data, rb"/psychoengine[/\\]ffi[/\\]wgpu[/\\]dawn[/\\]device\.cpp")
 
+        # Second build with identical inputs hits the stamp without invoking extraction/compiler.
+        with patch.dict(os.environ, env_patch), \
+                patch.object(dawn_build, "extract", side_effect=AssertionError("should not re-extract")):
+            out2 = dawn_build.build(
+                self.target,
+                root=self.root,
+                source=self.source,
+                output_dir=self.output_dir,
+                artifact=self.artifact,
+            )
+        self.assertEqual(out2, out)
+
+        # Editing a Dawn source invalidates the stamp and triggers a real rebuild.
+        (self.source / "device.cpp").write_text(
+            'extern "C" const char* pe_test_dawn_v2() { return __FILE__; }\n',
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, env_patch):
+            out3 = dawn_build.build(
+                self.target,
+                root=self.root,
+                source=self.source,
+                output_dir=self.output_dir,
+                artifact=self.artifact,
+            )
+        self.assertIn(b"pe_test_dawn_v2", out3.read_bytes())
+
     def test_library_embedding_home_path_is_refused(self):
         leaked = self.home.as_posix() + "/leaked_secret"
         (self.source / "device.cpp").write_text(
