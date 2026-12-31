@@ -10,11 +10,11 @@ struct Job{
   reach:f32,stretch:f32,near:f32,spare:u32,
 }
 struct Look{
-  planes:array<vec4f,5>, // of the view, towards its inside
+  planes:array<vec4f,5>, // of the view, towards its inside, not the far one
   eye:vec4f,             // and the pixels of a metre at one metre
   jobs:vec4u,            // how many, the flag that a job needs, room for triangles and for parts
   room:vec4u,            // first index and how many, first block and how many groups
-  dice:vec4f,            // pixels of an edge, texels of a repeat that an edge spans at least
+  dice:vec4f,            // pixels of an edge, texels that it spans at least, its share when seen along its length, texels as wide as so many of its gaps
 }
 const LAYERS=2016u;
 struct Sizes{layer:array<vec4f,LAYERS>}
@@ -36,6 +36,8 @@ const SPLITS=4u;     // parts that there would be, for each of 16 scales
 const VERTICES=20u;  // the same for vertices and triangles
 const FACES=36u;
 const SCALES=16u;
+const CASTS=2u;      // REFINE_CASTS of the renderer
+const BESIDE=4.;     // how much larger the triangles get that nobody sees, only their shadows
 const NOWHERE=32u;   // a scale by which nothing is divided
 const TABLE=64u;     // where the words of the jobs begin
 const J_FIRST=0u;    // its triangles in `tris`
@@ -180,10 +182,11 @@ fn edge_code(j:u32,a:vec3f,b:vec3f)->u32{
   if share_of_height(j,away)<=0.{return 0u;}
   let toward=dot(along,ray)/away;
   // Seen along its length an edge is short, yet what stands on it shows.
-  let seen=max(sqrt(max(square-toward*toward,0.)),.25*sqrt(square));
+  let seen=max(sqrt(max(square-toward*toward,0.)),look.dice.z*sqrt(square));
   // Nothing is gained by corners between the texels.
   let texels=distance(a,b)*jobs[j].spread*max(abs(jobs[j].uv.x),abs(jobs[j].uv.y))*max(sizes.layer[jobs[j].relief].x,1.);
-  let n=min(seen*look.eye.w/(away*look.dice.x),texels*look.dice.y);
+  let gap=look.dice.x*select(1.,BESIDE,look.jobs.y==CASTS&&beside(j,array<vec3f,3>(a,b,b)));
+  let n=min(seen*look.eye.w/(away*gap),texels*look.dice.y);
   return u32(clamp(round(log2(max(n,1.))*16.),0.,255.));
 }
 // Whether a triangle cannot show in the view, however far its heights move it.

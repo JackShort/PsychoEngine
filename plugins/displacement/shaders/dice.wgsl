@@ -27,6 +27,21 @@ fn height_at(uv:vec2f,lod:f32)->f32{
   if size.x>512.{return finer_height(size,uv,lod);}
   return textureSampleLevel(materials_rgb,tile_sampler,uv,i32(layer),lod).a;
 }
+// Smoothed heights fill what is narrow, and would throw shadows into it. What
+// only throws shadows stays below the surface that shows: it goes by the
+// lowest height around.
+fn height_of(uv:vec2f,lod:f32,size:vec4f)->f32{
+  var h=height_at(uv,lod);
+  if look.jobs.y!=CASTS{return h;}
+  let far=exp2(lod)/max(size.w,1.);
+  let finer=max(size.y,lod-1.);
+  // Eight around, and four halfway.
+  for(var i=0u;i<12u;i++){
+    let turn=select(.785398163*f32(i),1.570796327*f32(i)+.785398163,i>7u);
+    h=min(h,height_at(uv+vec2f(cos(turn),sin(turn))*select(far,.5*far,i>7u),finer));
+  }
+  return h;
+}
 fn seam_between(a:u32,b:u32)->bool{
   return ((a&15u)!=0u&&(a&15u)==(b>>4u))||((b&15u)!=0u&&(b&15u)==(a>>4u));
 }
@@ -105,10 +120,14 @@ fn write_point(l:vec3i,v:u32,scale:f32,slope:mat2x3f){
   var moved=base;
   if share>0.{
     let size=sizes.layer[own.relief];
-    // A texel as wide as the corners lie apart.
-    let texels=look.dice.x*scale*away/look.eye.w/own.stretch*own.spread*max(abs(own.uv.x),abs(own.uv.y))*size.w;
+    // A texel as wide as the corners lie apart, which is farther where the
+    // surface is seen from its side. Heights that change faster would show as teeth.
+    let up=vec3f(dot(own.place[0].xyz,n),dot(own.place[1].xyz,n),dot(own.place[2].xyz,n));
+    let facing=abs(dot(up,in_world(job,base)-look.eye.xyz))/max(length(up)*away,1e-9);
+    let gap=look.dice.x*scale*select(1.,BESIDE,look.jobs.y==CASTS&&beside(job,array<vec3f,3>(base,base,base)));
+    let texels=look.dice.w*gap*away/max(facing,look.dice.z)/look.eye.w/own.stretch*own.spread*max(abs(own.uv.x),abs(own.uv.y))*size.w;
     let lod=max(size.y,log2(max(texels,1e-3)));
-    moved+=n*((height_at(at,lod)-own.centre)*own.height*share);
+    moved+=n*((height_of(at,lod,size)-own.centre)*own.height*share);
     if (own.flags&4u)!=0u{
       let step=exp2(lod)/max(size.w,1.);
       let du=height_at(at+vec2f(step,0.),lod)-height_at(at-vec2f(step,0.),lod);

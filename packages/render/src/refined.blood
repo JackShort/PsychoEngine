@@ -71,7 +71,6 @@ pub struct RefineJob {
 }
 
 /// The same while the lists of a picture are made.
-@derive(Copy)
 pub struct RaisedPiece {
     /// Its number among the clustered ones
     pub job: u32
@@ -87,7 +86,6 @@ pub struct RaisedPiece {
 }
 
 /// What the cut picked for one eye, and where the finer triangles go.
-@derive(Copy)
 pub struct RefineSide {
     /// Indices of the triangles that the cut picked. The room for finer ones is behind them, in the same buffer.
     pub indices: pe_gpu_abi.Buffer
@@ -104,7 +102,6 @@ pub struct RefineSide {
 
 /// The textures of the surfaces, bound as the shaders of the engine bind them: the sampler at 9, all layers
 /// at 10, their sizes at 12, and those with finer levels at 35 and 36.
-@derive(Copy)
 pub struct RefineMaps {
     pub sampler: pe_gpu_abi.BindGroupEntry
     pub layers: pe_gpu_abi.BindGroupEntry
@@ -113,11 +110,15 @@ pub struct RefineMaps {
 }
 
 /// What a plugin needs for `RenderStage.MeshRefine`.
-@derive(Copy)
 pub struct RefineWork {
     /// `RefineJob`, the nearest first
     pub jobs: pe_gpu_abi.Buffer
     pub count: u32
+    /// The most triangles that the cut can pick for all of them
+    pub triangles: u32
+    /// Not for a browser, whose dispatches cannot take their size from a buffer
+    pub native: bool
+    pub tier: QualityTier
     /// Vertices of the models, packed as `global.wgsl` reads them
     pub vertices: pe_gpu_abi.Buffer
     pub seen: RefineSide
@@ -177,12 +178,13 @@ pub struct SceneRefine {
     clip: pe_math.Mat4 = pe_math.Mat4.identity()
     eye: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
     pixels: f32 = 0.0f32
+    triangles: u32 = 0u32
     /// Pieces of the last picture that did not fit into the jobs
     pub left_out: u64 = 0u64
 }
 
 /// `first_block` is where the room behind the vertices of the models begins, see `ModelPages.refined`.
-pub fn SceneRefine.new(mut k: Keeper, room: RefineRoom, first_block: u32) -> SceneRefine fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+pub fn SceneRefine.new(mut k: Keeper, room: RefineRoom, first_block: u32) -> SceneRefine fails { KeepError, pe_gpu_abi.AbiError } {
     let module = k.dev.create_shader_module("draws of refined pieces", WGSL_REFINED_DRAWS)?
     let program = k.dev.create_compute_pipeline(0u32, module, "name_refined", false)?
     k.let_go([module.lease])
@@ -215,6 +217,7 @@ pub fn SceneRefine.count(r: SceneRefine) -> u64 { r.upload.len() }
 fn SceneRefine.take(mut r: SceneRefine, mut k: Keeper, raised: [RaisedPiece], cut: Cuts, sight: Sight, eye: pe_math.Vec3) fails { pe_gpu_abi.AbiError } {
     r.upload.clear()
     r.left_out = 0u64
+    r.triangles = 0u32
     if raised.is_empty() { return }
     r.clip = sight.clip
     r.eye = eye
@@ -229,6 +232,7 @@ fn SceneRefine.take(mut r: SceneRefine, mut k: Keeper, raised: [RaisedPiece], cu
         }
         let one: view RaisedPiece = raised[at.to_u64()]
         let how = one.how
+        r.triangles += cut.elements[one.job.to_u64()].capacity / 3u32
         r.upload.push(RefineJob {
             place: place_rows(one.place), row: one.job, relief: one.relief
             flags: (if one.seen { REFINE_SEEN } else { 0u32 }) | (if one.casts { REFINE_CASTS } else { 0u32 }) | (if how.shade { REFINE_SHADES } else { 0u32 })
@@ -240,7 +244,7 @@ fn SceneRefine.take(mut r: SceneRefine, mut k: Keeper, raised: [RaisedPiece], cu
     r.mirror.send(mut k.dev, r.jobs, std.pod.vec_as_bytes<RefineJob>(r.upload))?
 }
 
-priv fn SceneRefine.side(r: SceneRefine, of: u64, pair: (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)) -> RefineSide {
+fn SceneRefine.side(r: SceneRefine, of: u64, pair: (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)) -> RefineSide {
     let first = if of == 0u64 { r.first_block } else { r.first_block + r.room.blocks[0u64] }
     let room = r.room.indices[of]
     RefineSide {
@@ -277,7 +281,7 @@ pub fn Painter.has_refine(t: Painter) -> bool { !t.scene.is_empty() && !t.scene[
 fn SceneModels.refines(m: SceneModels) -> bool { !m.refine.is_empty() && !m.refine[0u64].upload.is_empty() && !m.cuts.is_empty() }
 
 /// What the plugin gets, after the first run of the cut. `reads` are the textures that surfaces read.
-fn SceneModels.refine_work(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, reads: [pe_gpu_abi.BindGroupEntry]) -> Option<RefineWork> {
+fn SceneModels.refine_work(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, reads: [pe_gpu_abi.BindGroupEntry], tier: QualityTier) -> Option<RefineWork> {
     let r: view SceneRefine = m.refine[0u64]
     let cut: view Cuts = m.cuts[0u64].cut
     let at = |binding: u32| -> Option<pe_gpu_abi.BindGroupEntry> {
@@ -295,7 +299,7 @@ fn SceneModels.refine_work(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, rea
         }
     }
     .Some(RefineWork {
-        jobs: r.jobs, count: r.upload.len().to_u32(), vertices: m.geometry.vertices, seen: r.side(0u64, cut.first_run()), cast
+        jobs: r.jobs, count: r.upload.len().to_u32(), triangles: r.triangles, native: cut.native, tier, vertices: m.geometry.vertices, seen: r.side(0u64, cut.first_run()), cast
         maps: RefineMaps { sampler, layers, sizes, finer }, clip: r.clip, eye: r.eye, pixels: r.pixels
     })
 }

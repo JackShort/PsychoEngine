@@ -17,19 +17,41 @@
 /// bit. That is all that keeps the surface closed, there are no lists of neighbours.
 namespace pe_displacement
 
-/// Pixels between two corners, for what shows and for what only throws a shadow
-priv const DICE_PIXELS: [f32; 2] = [5.0f32, 10.0f32]
-/// Corners for each texel of the heights at most
-priv const DICE_TEXELS: f32 = 1.0f32
+/// How fine the triangles get. Teeth show along steep slopes where corners lie farther apart than the
+/// texels of the heights, so a coarser setting also reads smoother heights.
+@derive(Copy, Eq, Show)
+pub struct Fineness {
+    /// Pixels between two corners. What throws shadows into the picture is as fine: a coarser surface
+    /// fills narrow gaps, and would throw shadows into those that show.
+    pub pixels: f32 = 4.0f32
+    /// An edge that is seen along its length counts as at least this share of it, as what stands on it shows.
+    pub grazing: f32 = 0.5f32
+    /// Corners for each texel of the heights at most
+    pub texels: f32 = 1.0f32
+    /// Texels of the smaller map that is read are as wide as this many gaps between corners.
+    pub blur: f32 = 1.25f32
+}
+
 /// Indices of the room for each triangle that the plugin can take over
 priv const INDICES_PER_TRIANGLE: u32 = 24u32
 /// The most triangles that it takes over, and the parts of each that there is room for on average
 priv const MOST_TRIANGLES: u32 = 131_072u32
 priv const PARTS_PER_TRIANGLE: u32 = 2u32
+/// The most parts that one triangle is split into
+priv const MOST_PARTS: u32 = PATTERN_MOST * PATTERN_MOST
 /// Bytes of a triangle and of a part, and blocks of the vertices for each group of them, as in the shaders
 priv const TRIANGLE_BYTES: u64 = 20u64
 priv const GROUP_BLOCKS: u32 = 16u32
 priv const STATE_WORDS: u64 = 64u64 + 8u64 * pe_render.REFINE_JOBS
+
+/// A small triangle costs its picture more than its pixels, so better cards get more of them.
+pub fn Fineness.of(tier: pe_render.QualityTier) -> Fineness {
+    match tier {
+        .Ultra => Fineness { pixels: 2.0f32, blur: 1.0f32 }
+        .High => Fineness { pixels: 3.0f32 }
+        .Mobile | .Compact | .Standard => Fineness {}
+    }
+}
 
 /// What the scene of a project should set aside for the plugin. A game can switch the plugin off, and then
 /// its surfaces only look as if they had heights.
@@ -38,14 +60,14 @@ pub fn room_for(project: view world.Project, native: bool) -> Option<pe_render.R
     .Some(displacement_room(native))
 }
 
-/// The room that `room_for` answers: about 510 000 vertices and a million triangles for what
-/// shows on a desktop card, half of that for the shadows, and half of everything in a browser.
+/// The room that `room_for` answers: about 510 000 vertices and a million triangles for what shows on a
+/// desktop card, as much for the shadows, and half of everything in a browser. That is 56 MB and 28 MB.
 @deterministic
 pub fn displacement_room(native: bool) -> pe_render.RefineRoom {
     let groups = if native { 4_096u32 } else { 2_048u32 }
     let triangles = if native { 1_048_576u32 } else { 524_288u32 }
     pe_render.RefineRoom {
-        blocks: [groups * GROUP_BLOCKS, groups * GROUP_BLOCKS / 2u32], indices: [triangles * 3u32, triangles * 3u32 / 2u32]
+        blocks: [groups * GROUP_BLOCKS, groups * GROUP_BLOCKS], indices: [triangles * 3u32, triangles * 3u32]
     }
 }
 
@@ -91,6 +113,8 @@ priv struct Gear {
     state: pe_gpu_abi.Buffer
     triangles: pe_gpu_abi.Buffer
     parts: pe_gpu_abi.Buffer
+    /// Workgroups for the triangles, then for the parts
+    groups: pe_gpu_abi.Buffer
     /// How many triangles the buffer holds
     room: u32
     /// Whether the shaders read heights of layers with finer levels
@@ -103,6 +127,8 @@ pub struct DisplacementState {
     gear: Option<Gear> = .None
     /// Why there are no finer triangles any more
     pub fault: Option<str> = .None
+    /// In place of what the tier of the picture asks for
+    pub fineness: Option<Fineness> = .None
     /// Pieces of the last picture that got finer triangles
     pub pieces: u32 = 0u32
 }
@@ -154,10 +180,11 @@ priv fn DisplacementState.refine(
         s.gear = .Some(Gear.new(mut d, room, finer)?)
     }
     let .Some(gear) = std.mem.replace(mut s.gear, Option<Gear>.None) else { return }
+    let fine = s.fineness ?? Fineness.of(work.tier)
     let own = move gear
     let done = try {
-        own.encode(work, 0u64, work.seen, mut e, mut d)?
-        if work.cast is .Some(cast) { own.encode(work, 1u64, cast, mut e, mut d)? }
+        own.encode(work, 0u64, work.seen, fine, mut e, mut d)?
+        if work.cast is .Some(cast) { own.encode(work, 1u64, cast, fine, mut e, mut d)? }
         true
     } catch {
         why => {
@@ -182,9 +209,9 @@ priv fn Gear.new(mut d: pe_gpu_abi.GpuDevice, room: u32, finer: bool) -> Gear fa
     let maps = if finer { WGSL_FINER_MAPS } else { "fn finer_height(size:vec4f,uv:vec2f,lod:f32)->f32{return 0.;}" }
     let dice = d.create_shader_module("displaced triangles", "${WGSL_COMMON}${WGSL_DICE.replace("/*PE_FINER_MAPS*/", maps)}")?
     let passes: Vec<Pass> = [
-        Pass { program: program(mut d, split, "plan")?, over: .One, reads: [0u32, 1u32, 4u32, 6u32] }
+        Pass { program: program(mut d, split, "plan")?, over: .One, reads: [0u32, 1u32, 4u32, 6u32, 13u32] }
         Pass { program: program(mut d, split, "gather")?, over: .Triangles, reads: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 12u32] }
-        Pass { program: program(mut d, split, "pick_split")?, over: .One, reads: [0u32, 4u32] }
+        Pass { program: program(mut d, split, "pick_split")?, over: .One, reads: [0u32, 4u32, 13u32] }
         Pass { program: program(mut d, split, "split")?, over: .Triangles, reads: [0u32, 4u32, 5u32, 7u32, 8u32] }
         Pass { program: program(mut d, split, "measure")?, over: .Parts, reads: [0u32, 1u32, 2u32, 4u32, 5u32, 7u32, 8u32, 12u32] }
         Pass { program: program(mut d, split, "pick_dice")?, over: .One, reads: [0u32, 4u32] }
@@ -202,6 +229,7 @@ priv fn Gear.new(mut d: pe_gpu_abi.GpuDevice, room: u32, finer: bool) -> Gear fa
         state: buffer(mut d, "counts of displaced triangles", STATE_WORDS * 4u64, gpu.BUF_STORAGE)?
         triangles: buffer(mut d, "displaced triangles of the cut", room.to_u64() * TRIANGLE_BYTES, gpu.BUF_STORAGE)?
         parts: buffer(mut d, "parts of displaced triangles", (room * PARTS_PER_TRIANGLE).to_u64() * TRIANGLE_BYTES, gpu.BUF_STORAGE)?
+        groups: buffer(mut d, "steps of displaced triangles", 24u64, gpu.BUF_STORAGE | gpu.BUF_INDIRECT)?
         sides: [
             Bound { look: buffer(mut d, "look at displaced triangles", look, gpu.BUF_UNIFORM)? }
             Bound { look: buffer(mut d, "look at displaced casters", look, gpu.BUF_UNIFORM)? }
@@ -215,7 +243,7 @@ priv fn Gear.retire(mut g: Gear, mut d: pe_gpu_abi.GpuDevice) {
         let _ = d.retire_resource(g.sides[i].look.lease)
     }
     for one in g.passes { let _ = d.retire_resource(one.program.lease) }
-    for one in ([g.patterns, g.state, g.triangles, g.parts]) { let _ = d.retire_resource(one.lease) }
+    for one in ([g.patterns, g.state, g.triangles, g.parts, g.groups]) { let _ = d.retire_resource(one.lease) }
 }
 
 priv fn Bound.unbind(mut b: Bound, mut d: pe_gpu_abi.GpuDevice) {
@@ -245,6 +273,7 @@ priv fn Gear.bind(mut g: Gear, work: pe_render.RefineWork, of: u64, side: pe_ren
     given.push(pe_render.whole(5u32, g.patterns))
     given.push(pe_render.whole(7u32, g.triangles))
     given.push(pe_render.whole(8u32, g.parts))
+    given.push(pe_render.whole(13u32, g.groups))
     for pass in g.passes {
         let entries: Vec<pe_gpu_abi.BindGroupEntry> = []
         for one in given { if pass.reads.contains(one.binding) { entries.push(one) } }
@@ -252,37 +281,41 @@ priv fn Gear.bind(mut g: Gear, work: pe_render.RefineWork, of: u64, side: pe_ren
     }
 }
 
-/// What the passes of a side have to know. Only what shows can be left out for lying beside the picture.
-priv fn Gear.look(g: Gear, work: pe_render.RefineWork, of: u64, side: pe_render.RefineSide) -> Look {
+/// What the passes of a side have to know.
+priv fn Gear.look(g: Gear, work: pe_render.RefineWork, of: u64, side: pe_render.RefineSide, fine: Fineness) -> Look {
     let planes = [[0.0f32; 4]; 5]
-    if of == 0u64 {
-        let all = pe_render.FrustumPlanes.from_clip(work.clip).planes
-        // Not the far one, which lies nowhere.
-        for (to, from) in ([(0u64, 0u64), (1u64, 1u64), (2u64, 2u64), (3u64, 3u64), (4u64, 5u64)]) {
-            planes[to] = [all[from].x, all[from].y, all[from].z, all[from].w]
-        }
+    let all = pe_render.FrustumPlanes.from_clip(work.clip).planes
+    // Not the far one, which lies nowhere.
+    for (to, from) in ([(0u64, 0u64), (1u64, 1u64), (2u64, 2u64), (3u64, 3u64), (4u64, 5u64)]) {
+        planes[to] = [all[from].x, all[from].y, all[from].z, all[from].w]
     }
     Look {
         planes, eye: [work.eye.x, work.eye.y, work.eye.z, work.pixels]
         jobs: [work.count, if of == 0u64 { pe_render.REFINE_SEEN } else { pe_render.REFINE_CASTS }, g.room, g.room * PARTS_PER_TRIANGLE]
         room: [side.first_index, side.index_room, side.first_block, side.blocks / GROUP_BLOCKS]
-        dice: [DICE_PIXELS[of], DICE_TEXELS, 0.0f32, 0.0f32]
+        dice: [fine.pixels, fine.texels, fine.grazing, fine.blur]
     }
 }
 
 priv fn Gear.encode(
-    mut g: Gear, work: pe_render.RefineWork, of: u64, side: pe_render.RefineSide, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
+    mut g: Gear, work: pe_render.RefineWork, of: u64, side: pe_render.RefineSide, fine: Fineness, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
 ) fails { pe_gpu_abi.AbiError } {
     g.bind(work, of, side, mut d)?
-    let look: Vec<Look> = [g.look(work, of, side)]
+    let look: Vec<Look> = [g.look(work, of, side, fine)]
     d.queue_write_buffer(g.sides[of].look, 0u32, std.pod.vec_as_bytes<Look>(look))?
     e.clear_buffer(g.state, 0u32, 0u32)
+    // What there can be at most, for a browser. `plan` and `pick_split` count what there is.
+    let triangles = std.num.min(work.triangles, g.room)
+    let parts = std.num.min(triangles * MOST_PARTS, g.room * PARTS_PER_TRIANGLE)
     e.begin_wide_compute(if of == 0u64 { "displaced surfaces" } else { "displaced casters" }, .None)
     for i in 0u64..g.passes.len() {
         e.set_compute_pipeline(g.passes[i].program)
         e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.sides[of].groups[i], [])
-        let groups = match g.passes[i].over { .One => 1u32, .Triangles => (g.room + 63u32) / 64u32, .Parts => (g.room * PARTS_PER_TRIANGLE + 63u32) / 64u32 }
-        e.dispatch_workgroups(groups, 1u32, 1u32)
+        match g.passes[i].over {
+            .One => e.dispatch_workgroups(1u32, 1u32, 1u32)
+            .Triangles => if work.native { e.dispatch_indirect(g.groups, 0u32) } else { e.dispatch_workgroups((triangles + 63u32) / 64u32, 1u32, 1u32) }
+            .Parts => if work.native { e.dispatch_indirect(g.groups, 12u32) } else { e.dispatch_workgroups((parts + 63u32) / 64u32, 1u32, 1u32) }
+        }
     }
     e.end_compute_pass()
 }

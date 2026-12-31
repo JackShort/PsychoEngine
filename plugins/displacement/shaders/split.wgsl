@@ -5,6 +5,9 @@
 @group(0) @binding(7) var<storage,read_write> tris:array<u32>;
 @group(0) @binding(8) var<storage,read_write> parts:array<u32>;
 @group(0) @binding(11) var<storage,read_write> found:array<vec2u>;
+// Workgroups for all triangles, then for all parts.
+@group(0) @binding(13) var<storage,read_write> steps:array<u32,6>;
+fn step_over(first:u32,count:u32){steps[first]=(count+63u)/64u;steps[first+1u]=1u;steps[first+2u]=1u;}
 
 // Shares the room for triangles out, the nearest jobs first. One that does
 // not fit shows the triangles of the cut.
@@ -21,6 +24,7 @@
     sum+=count;
   }
   atomicStore(&state[TRIANGLES],sum);
+  step_over(0u,sum);
 }
 
 // The job that has this triangle: the last that begins at or before it. Jobs
@@ -54,7 +58,7 @@ var<workgroup> sums:array<atomic<u32>,32>;
     if before(p[2],p[1]){v=v.xzy;p=array<vec3f,3>(p[0],p[2],p[1]);flip^=FLIP;}
     if before(p[1],p[0]){v=v.yxz;p=array<vec3f,3>(p[1],p[0],p[2]);flip^=FLIP;}
     var codes=CULLED;
-    if !beside(j,p){
+    if look.jobs.y==CASTS||!beside(j,p){
       codes=0u;
       for(var e=0u;e<3u;e++){codes|=edge_code(j,p[e/2u],p[min(e+1u,2u)])<<(8u*e);}
       for(var k=0u;k<SCALES;k++){atomicAdd(&sums[k],pattern_of(split_factors(codes,k)).w);}
@@ -76,6 +80,7 @@ var<workgroup> sums:array<atomic<u32>,32>;
     if atomicLoad(&state[SPLITS+k-1u])<=look.jobs.w{scale=k-1u;}else{break;}
   }
   atomicStore(&state[SPLIT],scale);
+  step_over(3u,min(atomicLoad(&state[SPLITS+min(scale,SCALES-1u)]),look.jobs.w));
 }
 
 @compute @workgroup_size(64) fn split(@builtin(global_invocation_id) id:vec3u){
@@ -119,7 +124,7 @@ fn earlier(a:vec3i,b:vec3i)->bool{
     var p:array<vec3f,3>;
     for(var c=0u;c<3u;c++){p[c]=blend(spot(l[c]),whole);}
     var codes=CULLED;
-    if !beside(j,p){
+    if look.jobs.y==CASTS||!beside(j,p){
       codes=0u;
       for(var e=0u;e<3u;e++){
         let a=e/2u;let b=min(e+1u,2u);
