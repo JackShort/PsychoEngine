@@ -396,6 +396,49 @@ fn imports_all_asset_kinds() -> Result<(), EngineFault> needs { std.sys.Env, Err
     end_service(mut svc, db)
 }
 
+test "a baked material is a surface of the project, stored with its file" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(bakes_a_material())
+    }
+}
+
+fn bakes_a_material() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("bakes")?
+    assert (try std.sys.Fs.make_dir_all("${db.root}/assets/in")).is_ok()
+    let red = Vec.new<u8>()
+    for _ in 0u64..16u64 { red.push(200u8); red.push(20u8); red.push(20u8); red.push(255u8) }
+    let png = art.png_encode_rgba(red.view_of(), 4u32, 4u32) catch { _ => Vec.new<u8>() }
+    assert (try std.sys.Fs.write("${db.root}/assets/in/red.png", png)).is_ok()
+    let rights = "\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true"
+    let red_in = folder_asks(mut svc, "asset.import", "\"session\":\"${sid}\",\"base\":\"${head_of(svc)}\",\"id\":\"red\",\"path\":\"assets/in/red.png\",${rights},\"settings\":{\"kind\":\"surface\"},\"requestKey\":\"r\"")
+    assert red_in.contains("\"slot\":0")
+    let set = folder_asks(mut svc, "material.set", "\"session\":\"${sid}\",\"base\":\"${head_of(svc)}\",\"id\":\"plain\",\"material\":{\"baseSurface\":\"red\",\"roughness\":0.5,\"emission\":2},\"requestKey\":\"m\"")
+    assert set.contains("\"revision\":")
+    let head = head_of(svc)
+    let ask = "\"session\":\"${sid}\",\"base\":\"${head}\",\"id\":\"baked\",\"material\":\"plain\",\"edge\":512"
+    // What it cannot do says so and changes nothing
+    assert folder_asks(mut svc, "material.bake", "${ask},\"requestKey\":\"b\"".replace("512", "256")).starts_with("invalid_request\nedge must be 512")
+    assert folder_asks(mut svc, "material.bake", "${ask},\"requestKey\":\"b\"".replace("plain", "nothing")).contains("nothing")
+    let shown = folder_asks(mut svc, "material.bake", "${ask},\"dryRun\":true")
+    assert shown.contains("\"dryRun\":true") && head_of(svc) == head
+    let done = folder_asks(mut svc, "material.bake", "${ask},\"requestKey\":\"b\"")
+    assert done.contains("\"revision\":") && done.contains("does not store emission") && head_of(svc) != head
+    let after = svc.store.read_revision(head_of(svc))?
+    let .Some(baked) = after.assets.get_view("baked") else { assert false; return .Ok(()) }
+    assert baked.format == "surface"
+    let kept = std.sys.Fs.read("${db.root}/.engine/blobs/${baked.digest}") catch { _ => Vec.new<u8>() }
+    assert pe_codec.digest(kept.view_of()) == baked.digest
+    let levels = art.parse_material_stream(kept.view_of()) catch { _ => { assert false; return .Ok(()) } }
+    let tile = art.decode_material_tile(kept.view_of(), levels[0u64]) catch { _ => { assert false; return .Ok(()) } }
+    assert tile.color[0u64] > tile.color[1u64] + 60u8
+    // The code of a material runs on a graphics card only
+    assert after.put_record("materials/coded.json", .Some("{\"surface\":\"var o = p; return o;\"}")) is .Ok(_)
+    assert bake_into_project(mut after, "other", "coded", BakeMaterialOptions.default_with(512u32), pe_codec.SortedMap.new<BakeSurfaceInput>()) is .Err(EngineFault { code: "unsupported_material", .. })
+    // The same request again gives the same answer
+    assert folder_asks(mut svc, "material.bake", "${ask},\"requestKey\":\"b\"") == done
+    end_service(mut svc, db)
+}
+
 test "a recording needs a cue, and only a recording has one" {
     let p = Project.blank("cues", "Cues")
     let digest = pe_codec.digest_str("x")

@@ -180,7 +180,6 @@ pub fn BakeSurfaceInput.from_mat1(raw: [u8]) -> Result<BakeSurfaceInput, EngineF
 @derive(Copy, Eq, Show)
 pub struct BakeMaterialOptions {
     pub edge: u32
-    pub time: f32
     pub wetness: f32
     pub tile_scale: f32
     pub virtual_texture: bool
@@ -190,7 +189,6 @@ pub struct BakeMaterialOptions {
 pub fn BakeMaterialOptions.default_with(edge: u32) -> BakeMaterialOptions {
     BakeMaterialOptions {
         edge
-        time: 0.0f32
         wetness: 0.0f32
         tile_scale: 1.0f32
         virtual_texture: false
@@ -367,6 +365,7 @@ priv fn resize_rgba8_square(src: [u8], src_edge: u32, dst_edge: u32) -> Vec<u8> 
 /// Evaluates a real project `MaterialAsset` or `MaterialInstance` (or built-in preset name) into
 /// deterministic RGBA8 PBR planes, sampling any referenced `baseSurface` and applying real
 /// linear albedo, roughness, metallic, opacity, wetness, emission, and blend/cutoff settings.
+/// The shader code of a material runs on a graphics card only, so one that has any is refused.
 pub fn bake_material_planes(
     p: Project,
     mat_id: str,
@@ -375,9 +374,6 @@ pub fn bake_material_planes(
 ) -> Result<BakedSurfacePlanes, EngineFault> {
     if opts.edge < 4u32 || opts.edge > 8192u32 || (opts.edge % 2u32) != 0u32 {
         return .Err(EngineFault.new("invalid_request", "bake edge must be an even integer in 4..8192"))
-    }
-    if !std.f32.is_finite(opts.time) {
-        return .Err(EngineFault.new("invalid_request", "time must be finite"))
     }
     if !std.f32.is_finite(opts.wetness) || opts.wetness < 0.0f32 || opts.wetness > 1.0f32 {
         return .Err(EngineFault.new("invalid_request", "wetness must be finite in [0, 1]"))
@@ -401,6 +397,17 @@ pub fn bake_material_planes(
     let base_surface_id: Option<str> = .None
 
     if resolved_opt is .Some(res) {
+        let master = j_opt_str(res, "masterId") ?? mat_id.clone()
+        if p.materials.get_cloned(master) is .Some(text) {
+            let code = parse_json_obj(text)?
+            for part in ["surface", "mask"] {
+                if j_opt_str(code, part) is .None { continue }
+                return .Err(EngineFault.new(
+                    "unsupported_material",
+                    "Material '${master}' draws with its own `${part}` code, and this engine cannot run that for a bake. It bakes color, roughness, metallic, opacity, wetness and baseSurface. Keep the material live, or import its textures with asset.import",
+                ))
+            }
+        }
         if j_opt_str(res, "color") is .Some(hex) {
             base_rgb = match world.parse_hex_color_linear(hex) {
                 .Ok(c) => c
