@@ -1,0 +1,725 @@
+/// Chunk 1/2 of `packages/render/shaders/light.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_LIGHT_PART_0: str = r#"
+@group(0) @binding(1) var oe_shadow_a:texture_depth_2d;
+@group(0) @binding(2) var oe_shadow_b:texture_depth_2d;
+@group(0) @binding(3) var oe_shadow_compare:sampler_comparison;
+@group(0) @binding(37) var sun_distant:texture_depth_2d_array;
+
+
+@group(0) @binding(39) var sun_pair:texture_depth_2d_array;
+const SHADE_MEGA_LIGHTS:u32=1u<<28u;
+const LAMP_ALLOW_MEGA:u32=64u;
+/*OE_VSM_BINDINGS*/
+struct Probe {
+
+
+
+
+
+
+   pos:vec4u,
+   sh0:vec4u,
+   sh1:vec4u,
+   vis:vec4u,
+}
+@group(0) @binding(6) var<storage,read> field:array<Probe>;
+fn probe_pos(p:Probe)->vec3f{
+   return vec3f(bitcast<f32>(p.pos.x),bitcast<f32>(p.pos.y),bitcast<f32>(p.pos.z));
+}
+fn probe_valid(p:Probe)->f32{return f32(p.pos.w&1u);}
+
+
+fn probe_there(w:u32)->f32{return f32(w&1u)*(1.-f32((w>>1u)&15u)*(1./15.));}
+
+
+
+
+
+
+
+
+fn probe_balance(w:u32)->vec3f{
+   return vec3f(bitcast<vec3i>(vec3u(w<<18u,w<<9u,w))>>vec3u(23u))*(1./255.);
+}
+
+
+struct ProbeLight{n:vec3f,r:vec3f,x:vec3f,y:vec3f,z:vec3f}
+
+
+fn add_probe(sum:ptr<function,ProbeLight>,pos_w:u32,sh0:vec4u,sh1_xy:vec2u,n:vec3f,r:vec3f,w:f32){
+   let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
+   let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
+   let y0=unpack2x16float(sh1_xy.x);let y1=unpack2x16float(sh1_xy.y);
+   let mean=vec3f(r0,r1.x)*w;
+   let balance=probe_balance(pos_w);
+   (*sum).n+=mean*(1.+dot(balance*n,n));
+   (*sum).r+=mean*(1.+dot(balance*r,r));
+   (*sum).x+=vec3f(x0,x1.x)*w;
+   (*sum).y+=vec3f(y0,y1.x)*w;
+   (*sum).z+=vec3f(r1.y,x1.y,y1.y)*w;
+}
+
+
+
+
+
+
+const PROBE_LEAST:f32=.6;
+fn probe_light(even:vec3f,sum:ProbeLight,n:vec3f)->vec3f{
+   let s=n*abs(n);
+   let along=even+n.x*sum.x+n.y*sum.y+n.z*sum.z;
+   let least=PROBE_LEAST*(even+s.x*sum.x+s.y*sum.y+s.z*sum.z);
+   return max(vec3f(0.),max(along,least));
+}
+
+
+
+fn baked_dir(p:Probe,n:vec3f)->vec3f{
+   let r0=unpack2x16float(p.sh0.x);let r1=unpack2x16float(p.sh0.y);
+   let x0=unpack2x16float(p.sh0.z);let x1=unpack2x16float(p.sh0.w);
+   let y0=unpack2x16float(p.sh1.x);let y1=unpack2x16float(p.sh1.y);
+   let balance=f32(bitcast<i32>(p.pos.w)>>20u)*(1./2047.);
+   let all=vec3f(r0,r1.x)*(1.+balance*(1.875*n.y*n.y-.625*dot(n,n)));
+   return max(vec3f(0.),all+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
+}
+
+
+struct Incident{
+    wi:vec3f, radiance:vec3f, cosine:f32, kind:u32,
+}
+
+
+
+
+
+
+
+
+
+
+fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)->Incident{
+    var result:Incident;
+    if (((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&((mode&(8u|16u|LAMP_ALLOW_MEGA))==0u)&&(!on_glass)){return result;}
+    let light=lights[index];
+    if light.color_watts.w<=0.{return result;}
+    let d=light.pos_radius.xyz-p;let dd=dot(d,d);
+    let r2=sq(light.pos_radius.w);
+    if dd>=r2||dd<.000001{return result;}
+    let shape=(mode&3u);
+    let plain=shape==0u;
+    let kind=select(0u,lamp_kind(light),oe_has(oe_lamp_shapes)&&(f.shading.x&AREA_BIT)!=0u);
+    var wi=vec3f(0.);
+    var flux=vec3f(0.);
+    if kind==1u||kind==2u{
+        let area=area_light(lamp_area(light),p,n,plain);
+        if area.w<=0.{return result;}
+        wi=area.xyz;
+        flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/r2))*area.w);
+    }else{
+        if plain&&dot(d,n)<=0.{return result;}
+        wi=d*inverseSqrt(dd);
+        flux=source_power(light,wi,dd);
+    }
+    let ndl=sat(dot(wi,n));
+    let peak=max(flux.x,max(flux.y,flux.z));
+    let irrad=select(peak,peak*ndl,plain);
+    if irrad<=1e-4{return result;}
+    let facing=dot(wi,side);
+    let entry=oe_face_entries(index);
+    let mapping=lamp_entry_mode(entry);
+    let force_mesh=(mode&32u)!=0u;
+    var transmittance=1.;
+    if mapping!=2u||lamp_enclosed(entry){
+
+
+
+
+
+        let proxy_path=mapping==0u||mapping==3u;
+        let trace_floor=select(max(.004,.025*floor_irrad),0.,force_mesh);
+        if !(proxy_path&&irrad<trace_floor){
+            let mesh_floor=select(max(.02,.08*floor_irrad),0.,force_mesh);
+            let allow_mesh=(mode&16u)==0u&&(force_mesh||mapping!=3u)&&irrad>=mesh_floor;
+            transmittance=lamp_visibility(index,light,p,select(side,-side,shape==1u&&facing<0.),(mode&8u)==0u,allow_mesh);
+            if transmittance<=0.{return result;}
+        }
+    }
+    return Incident(wi,flux*transmittance,select(facing,ndl,plain),kind);
+}
+fn ris_pcg(v:u32)->u32{
+    let s=v*747796405u+2891336453u;
+    let w=((s>>((s>>28u)+4u))^s)*277803737u;
+    return (w>>22u)^w;
+}
+
+
+
+
+
+fn ris_coord(px:vec2f)->vec2u{
+    let raw=vec2u(max(vec2f(0.),floor(px)));
+    return select(raw,raw>>vec2u(3u,2u),f.settings.y==0u);
+}
+fn ris_base_seed(q:vec2u,frame:u32)->u32{
+    return (q.x*1664525u)^(q.y*1013904223u)^(frame*374761393u);
+}
+fn ris_base_ign(q:vec2u,frame:u32)->f32{
+    return fract(52.9829189*fract(dot(vec2f(q),vec2f(.06711056,.00583715)))+f32(frame&1023u)*.6180339887);
+}
+fn ris_step(seed:u32,ign:f32,salt:u32)->vec2f{
+    let h0=ris_pcg(seed^(salt*668265263u));
+    let h1=ris_pcg(h0^0x9e3779b9u);
+    return vec2f(fract(ign+f32(h0&0x00ffffffu)*(1./16777216.)),fract(ign+.5+f32(h1&0x00ffffffu)*(1./16777216.)));
+}
+fn ris_pair(px:vec2f,frame:u32,salt:u32)->vec2f{
+    let q=ris_coord(px);
+    return ris_step(ris_base_seed(q,frame),ris_base_ign(q,frame),salt);
+}
+
+
+
+
+
+
+fn lamp_unshadowed_weight(index:u32,p:vec3f,n:vec3f)->f32{
+    if (((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass)){return 0.;}
+    let light=lights[index];
+    if light.color_watts.w<=0.{return 0.;}
+    let d=light.pos_radius.xyz-p;let dd=dot(d,d);
+    let r2=sq(light.pos_radius.w);
+    if dd>=r2||dd<.000001{return 0.;}
+    let kind=select(0u,lamp_kind(light),oe_has(oe_lamp_shapes)&&(f.shading.x&AREA_BIT)!=0u);
+    let inv_d=inverseSqrt(dd);
+    if kind==1u{
+        let cos_l=-dot(d,light.direction.xyz)*inv_d;
+        if cos_l<=0.{return 0.;}
+        let hx=light.direction.w;let hy=light.cone.w;
+        let reach=hx+hy;
+        let dn=dot(d,n);
+        if dn<=-reach{return 0.;}
+        let vis=sat((dn+reach)/max(2.*reach,1e-4));
+        let eff_ndl=max(dn*inv_d,vis*.5*reach*inv_d);
+        let m=min(4.*cos_l*inv_d*inverseSqrt(dd+hx*hx+hy*hy),2.*PI/max(hx*hy,1e-4));
+        let flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/r2))*m);
+        let peak=max(flux.x,max(flux.y,flux.z))*eff_ndl;
+        if peak<=1e-4{return 0.;}
+        return max(1e-4,luma(flux)*eff_ndl);
+    }
+    if kind==2u{
+        let span=tube_span(d,light.direction.xyz*light.direction.w,n,true);
+        if span.fraction<=0.{return 0.;}
+        let m=span.fraction*area_line(span.e0,span.e1,n,light.cone.w);
+        let flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/r2))*m);
+        let peak=max(flux.x,max(flux.y,flux.z));
+        if peak<=1e-4{return 0.;}
+        return max(1e-4,luma(flux));
+    }
+    if dot(d,n)<=0.{return 0.;}
+    let wi=d*inv_d;
+    let flux=oe_source_power(light,wi,dd);
+    let ndl=sat(dot(wi,n));
+    let peak=max(flux.x,max(flux.y,flux.z))*ndl;
+    if peak<=1e-4{return 0.;}
+    return max(1e-4,luma(flux)*ndl);
+}
+fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{return lamp_sample_at(index,p,n,side,mode,0.);}
+
+
+fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{return lamp_sample(index,p,n,gn,LAMP_ALLOW_MEGA);}
+
+
+
+const RESTIR_DI_INVALID_ID:u32=0xffffffffu;
+fn restir_di_unpack_sample_uv(packed:u32)->vec2f{
+   return vec2f(f32(packed&0xffffu)*(1./65535.),f32((packed>>16u)&0xffffu)*(1./65535.));
+}
+fn restir_di_lamp_incident(light_id:u32,weight_w:f32,p:vec3f,n:vec3f,gn:vec3f,mode:u32)->Incident{
+   var empty:Incident;
+   if (light_id==RESTIR_DI_INVALID_ID)||(light_id>=f.counts.z)||!(weight_w>0.){return empty;}
+   var inc=lamp_sample_at(light_id,p,n,gn,mode|32u|LAMP_ALLOW_MEGA,0.);
+   if all(inc.radiance<=vec3f(0.)){return empty;}
+   inc.radiance*=weight_w;
+   return inc;
+}
+
+fn lamps(p:vec3f,n:vec3f)->vec3f{
+   if !oe_has(oe_lamps)||f.counts.z==0u{return vec3f(0.);}
+   var total=vec3f(0.);
+   let list=lamp_list(p);
+   for(var i=0u;i<list.count;i++){
+      let sample=lamp_sample(lamp_at(list,i),p,n,n,8u);
+      total+=sample.radiance*sample.cosine;
+   }
+   return total;
+}
+
+
+
+
+const SUN_DETAIL:u32=4u;
+fn sun_clip(i:u32)->mat4x4f{
+   if i==0u{return f.sun_near;}
+   if i==1u{return f.sun_far;}
+   return f.sun_wide[i-2u];
+}
+fn sun_side(i:u32)->f32{
+   if i<2u{return f32(textureDimensions(sun_pair).x);}
+   return f32(textureDimensions(sun_distant).x);
+}
+
+
+fn sun_pitch(i:u32)->f32{
+   if i==SUN_DETAIL{return f.soft.w;}
+   return f.cascade_pitch[i];
+}
+fn sun_span(i:u32)->f32{return f.cascade_depth[select(i,0u,i==SUN_DETAIL)];}
+fn sun_mid(i:u32)->f32{return f.cascade_mid[select(i,0u,i==SUN_DETAIL)];}
+fn sun_compare(i:u32,uv:vec2f,z:f32)->f32{
+   if i<2u{return textureSampleCompareLevel(sun_pair,oe_shadow_compare,uv,i32(i),z);}
+   return textureSampleCompareLevel(sun_distant,oe_shadow_compare,uv,i32(i)-2,z);
+}
+fn sun_depth(i:u32,uv:vec2f)->f32{
+   let side=sun_side(i);
+   let at=clamp(vec2i(uv*side),vec2i(0),vec2i(i32(side)-1));
+   if i<2u{return textureLoad(sun_pair,at,i32(i),0);}
+   return textureLoad(sun_distant,at,i32(i)-2,0);
+}
+fn sun_four(i:u32,uv:vec2f,z:f32)->f32{
+   let r=1.15/sun_side(i);
+   let d0=vec2f(.3827,-.9239)*r;let d1=vec2f(.9239,.3827)*r;
+   return .25*(sun_compare(i,uv+d0,z)+sun_compare(i,uv-d0,z)+sun_compare(i,uv+d1,z)+sun_compare(i,uv-d1,z));
+}
+
+
+
+
+
+
+fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f,moving:bool)->f32{
+   var slope=vec2f(0.);
+   {
+      let clip=sun_clip(i);
+      let ax=vec3f(clip[0].x,clip[1].x,clip[2].x);
+      let ay=vec3f(clip[0].y,clip[1].y,clip[2].y);
+      let az=vec3f(clip[0].z,clip[1].z,clip[2].z);
+      let cx=cross(ay,n);let cy=cross(n,ax);
+      let det=dot(ax,cx);
+      if abs(det)>1e-9{slope=vec2f(dot(az,cx),dot(az,cy))/det*vec2f(2.,-2.);}
+   }
+   let metres=sun_pitch(i);
+   let side=sun_side(i);
+   let texel=1./side;
+   let span=sun_span(i);
+   let limit=1.5/span;
+
+   let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+   let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
+
+
+   let widest=24.*select(metres,f.cascade_pitch[0],i==SUN_DETAIL)*max(1.,side*(1./2048.));
+   let reach=clamp(f.soft.z,1.5*metres,widest)/metres*texel;
+   let bias=(.5*metres+.02)/span;
+   let start=vec2f(cos(spin),sin(spin));
+   let seen=soft_share(f.soft.y,p);
+
+
+
+   let refine=moving&&i==SUN_DETAIL;
+   let search=soft_taps(select(f.cascade.y,max(64u,f.cascade.y),refine),seen);
+   var near=0.;var found=0.;
+   var turn=start;
+   let per_search=1./f32(search);
+   for(var k=0u;k<search;k+=4u){
+      let o0=turn*(disk_reach(k,per_search)*reach);
+      turn=golden_turn(turn);
+      let o1=turn*(disk_reach(k+1u,per_search)*reach);
+      turn=golden_turn(turn);
+      let o2=turn*(disk_reach(k+2u,per_search)*reach);
+      turn=golden_turn(turn);
+      let o3=turn*(disk_reach(k+3u,per_search)*reach);
+      turn=golden_turn(turn);
+      let d0=sun_depth(i,uv+o0);
+      let d1=sun_depth(i,uv+o1);
+      let d2=sun_depth(i,uv+o2);
+      let d3=sun_depth(i,uv+o3);
+      if d0<z+clamp(dot(slope,o0),-limit,limit)-bias{near+=d0;found+=1.;}
+      if k+1u<search&&d1<z+clamp(dot(slope,o1),-limit,limit)-bias{near+=d1;found+=1.;}
+      if k+2u<search&&d2<z+clamp(dot(slope,o2),-limit,limit)-bias{near+=d2;found+=1.;}
+      if k+3u<search&&d3<z+clamp(dot(slope,o3),-limit,limit)-bias{near+=d3;found+=1.;}
+   }
+
+
+
+   if found==0.{return sun_four(i,uv,z);}
+
+
+   if found==f32(search){return 0.;}
+   let gap=max(0.,z-near/found)*span;
+   let radius=min(reach,clamp(gap*f.soft.x,1.15*metres,f.soft.y)/metres*texel);
+   var lit=0.;
+   turn=start;
+   let taps=soft_taps(select(f.cascade.z,max(96u,f.cascade.z),refine),seen);
+   let per_tap=1./f32(taps);
+   for(var k=0u;k<taps;k+=4u){
+      let o0=turn*(disk_reach(k,per_tap)*radius);
+      turn=golden_turn(turn);
+      let o1=turn*(disk_reach(k+1u,per_tap)*radius);
+      turn=golden_turn(turn);
+      let o2=turn*(disk_reach(k+2u,per_tap)*radius);
+      turn=golden_turn(turn);
+      let o3=turn*(disk_reach(k+3u,per_tap)*radius);
+      turn=golden_turn(turn);
+      let d0=sun_compare(i,uv+o0,z+clamp(dot(slope,o0),-limit,limit));
+      let d1=sun_compare(i,uv+o1,z+clamp(dot(slope,o1),-limit,limit));
+      let d2=sun_compare(i,uv+o2,z+clamp(dot(slope,o2),-limit,limit));
+      let d3=sun_compare(i,uv+o3,z+clamp(dot(slope,o3),-limit,limit));
+      lit+=d0;
+      if k+1u<taps{lit+=d1;}
+      if k+2u<taps{lit+=d2;}
+      if k+3u<taps{lit+=d3;}
+   }
+   return lit*per_tap;
+}
+
+fn sun_pair_sample(i:u32,p:vec3f,n:vec3f,sun:vec3f,wide:bool,clip:mat4x4f,spacing:f32)->f32{
+    let ndl=clamp(dot(n,sun),0.,1.);
+    let q=p+n*(.68-.44*ndl)*spacing+sun*spacing*.34;
+    let coord=clip*vec4f(q,1.);
+    let uv=coord.xy/max(coord.w,.000001)*vec2f(.5,-.5)+.5;
+    if any(uv<vec2f(.002))||any(uv>vec2f(.998))||coord.z<0.||coord.z>1.{return 1.;}
+    if !wide{return sun_compare(i,uv,coord.z);}
+    let inv=vec2f(1.)/vec2f(textureDimensions(sun_pair));
+    let r=1.15*inv;
+    let d0=vec2f(.3827,-.9239)*r;
+    let d1=vec2f(.9239,.3827)*r;
+    let a=sun_compare(i,uv+d0,coord.z);
+    let b=sun_compare(i,uv-d0,coord.z);
+    let c=sun_compare(i,uv+d1,coord.z);
+    let e=sun_compare(i,uv-d1,coord.z);
+    return (a+b+c+e)*.25;
+}
+
+
+fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f,moving:bool)->f32{
+   let soft=wide&&f.cascade.z>0u;
+   if i<2u&&!soft{
+      return sun_pair_sample(i,p,n,f.sun.xyz,wide,sun_clip(i),f.cascade_pitch[i]);
+   }
+   let spacing=sun_pitch(i);
+   let ndl=sat(dot(n,f.sun.xyz));
+   let q=p+n*(.68-.44*ndl)*spacing+f.sun.xyz*spacing*.34;
+   let coord=sun_clip(i)*vec4f(q,1.);
+   let uv=coord.xy/max(coord.w,.000001)*vec2f(.5,-.5)+.5;
+   if any(uv<vec2f(.002))||any(uv>vec2f(.998))||coord.z<0.||coord.z>1.{return 1.;}
+   if soft{return sun_soft(i,p,uv,coord.z,plane,px,moving);}
+   if !wide{return sun_compare(i,uv,coord.z);}
+   return sun_four(i,uv,coord.z);
+}
+
+
+
+
+fn sun_edge(i:u32,p:vec3f)->f32{
+   let c=sun_clip(i)*vec4f(p,1.);
+
+   if f.cascade.x<=2u||i==SUN_DETAIL{return max(abs(c.x),abs(c.y));}
+   let half=.5*sun_pitch(i)*sun_side(i);
+   return length(vec3f(c.xy*half,(c.z-sun_mid(i))*sun_span(i)))/half;
+}
+
+
+
+
+
+
+
+
+fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{return umbra_on(p,n,n,wide,px);}
+
+
+fn umbra_on(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
+   return surface_umbra(p,n,plane,wide,px,false);
+}
+fn surface_umbra(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f,moving:bool)->f32{
+   /*OE_VSM_UMBRA*/
+   let count=f.cascade.x;
+   var lit=0.;var share=1.;
+   var i=SUN_DETAIL;var edge=1.;
+   if wide&&f.cascade.w>0u{edge=sun_edge(SUN_DETAIL,p);}
+
+   var stage=select(1u,0u,edge<.985);
+   loop{
+      if stage==1u{
+         i=0u;edge=0.;
+         for(;i<count;i++){
+            edge=sun_edge(i,p);
+            if edge<.985||i+1u==count{break;}
+         }
+      }
+      let a=sun_cascade(i,p,n,plane,wide,px,moving);
+      if edge<=.88||stage==2u{lit+=share*a;break;}
+      let fade=smoothstep(.88,.985,edge);
+
+      if stage==1u&&i+1u>=count{lit+=share*select(a,mix(a,1.,fade),count>2u);break;}
+      lit+=share*a*(1.-fade);
+      share*=fade;
+      if stage==0u{stage=1u;}else{stage=2u;i+=1u;}
+   }
+   return lit;
+}
+
+
+
+const VSM_SUN_VIRTUAL_RES:f32=16384.;
+const VSM_SUN_PAGE_SIZE:f32=128.;
+const VSM_SUN_PAGE_MASK:u32=127u;
+const VSM_SUN_FLAG_MAPPED:u32=0x00020000u;
+fn vsm_sun_toroidal_page(local_page:vec2u,origin_pages:vec2i)->vec2u{
+   return vec2u(
+      bitcast<u32>(i32(local_page.x)+origin_pages.x)&VSM_SUN_PAGE_MASK,
+      bitcast<u32>(i32(local_page.y)+origin_pages.y)&VSM_SUN_PAGE_MASK
+   );
+}
+fn vsm_sun_select_level(p:vec3f,base_texel_m:f32,lod_bias:f32,level_count:u32)->u32{
+   if level_count<=1u{return 0u;}
+   let view_d=length(p-f.eye.xyz);
+   let pixel_m=view_d/max(f.lens.x,1.);
+   let ratio=max(pixel_m/max(base_texel_m,1e-6),1.);
+   return u32(clamp(ceil(log2(ratio)+lod_bias),0.,f32(level_count-1u)));
+}
+fn vsm_sun_pool_uv(entry:u32,in_page:vec2f,pool_texels:vec2f)->vec2f{
+   let phys=vec2f(f32((entry&63u)<<7u),f32(((entry>>6u)&63u)<<7u));
+   return (phys+clamp(in_page,vec2f(.5),vec2f(VSM_SUN_PAGE_SIZE-.5)))/max(pool_texels,vec2f(1.));
+}
+
+fn vsm_sun_compare_quad(
+   pool:texture_depth_2d_array,cmp:sampler_comparison,pool_texels:vec2f,
+   vtex:vec2f,ref_z:f32,entries:vec4u
+)->f32{
+   let clamped=clamp(vtex,vec2f(.5),vec2f(VSM_SUN_VIRTUAL_RES-.5));
+   let vpage=vec2u(floor(clamped))>>vec2u(7u);
+   let in_page=clamped-vec2f(vpage<<vec2u(7u));
+   if all(in_page>=vec2f(.5))&&all(in_page<=vec2f(VSM_SUN_PAGE_SIZE-.5)){
+      if (entries.x&VSM_SUN_FLAG_MAPPED)==0u{return 1.;}
+      let uv=vsm_sun_pool_uv(entries.x,in_page,pool_texels);
+      return textureSampleCompareLevel(pool,cmp,uv,0,ref_z);
+   }
+   let shifted=clamped-vec2f(.5);
+   let t0=vec2u(floor(shifted));
+   let fr=shifted-vec2f(t0);
+   let p00=t0;let p10=min(t0+vec2u(1u,0u),vec2u(16383u));
+   let p01=min(t0+vec2u(0u,1u),vec2u(16383u));let p11=min(t0+vec2u(1u,1u),vec2u(16383u));
+   let e00=entries.x;let e10=entries.y;let e01=entries.z;let e11=entries.w;
+   let m00=select(0.,1.,(e00&VSM_SUN_FLAG_MAPPED)!=0u);
+   let m10=select(0.,1.,(e10&VSM_SUN_FLAG_MAPPED)!=0u);
+   let m01=select(0.,1.,(e01&VSM_SUN_FLAG_MAPPED)!=0u);
+   let m11=select(0.,1.,(e11&VSM_SUN_FLAG_MAPPED)!=0u);
+   let w00=(1.-fr.x)*(1.-fr.y)*m00;
+   let w10=fr.x*(1.-fr.y)*m10;
+   let w01=(1.-fr.x)*fr.y*m01;
+   let w11=fr.x*fr.y*m11;
+   let wsum=w00+w10+w01+w11;
+   if wsum<=1e-6{return 1.;}
+   let d00=select(1.,textureLoad(pool,vec2i(vec2u((e00&63u)<<7u,((e00>>6u)&63u)<<7u)+(p00&vec2u(127u))),0,0),m00>.5);
+   let d10=select(1.,textureLoad(pool,vec2i(vec2u((e10&63u)<<7u,((e10>>6u)&63u)<<7u)+(p10&vec2u(127u))),0,0),m10>.5);
+   let d01=select(1.,textureLoad(pool,vec2i(vec2u((e01&63u)<<7u,((e01>>6u)&63u)<<7u)+(p01&vec2u(127u))),0,0),m01>.5);
+   let d11=select(1.,textureLoad(pool,vec2i(vec2u((e11&63u)<<7u,((e11>>6u)&63u)<<7u)+(p11&vec2u(127u))),0,0),m11>.5);
+   let c00=select(0.,1.,ref_z<=d00);let c10=select(0.,1.,ref_z<=d10);
+   let c01=select(0.,1.,ref_z<=d01);let c11=select(0.,1.,ref_z<=d11);
+   return ((c00*w00)+(c10*w10)+(c01*w01)+(c11*w11))/wsum;
+}
+
+
+var<private> grid_before:bool=false;
+
+struct GridView{dims:vec4u,origin:vec3f,spacing:vec3f,shift:vec3u,first:u32,ready:bool}
+fn grid_view(level:u32)->GridView{
+   let shift=f.grid_shift[level].xyz;
+   var v=GridView(grid_dims(level),grid_origin(level).xyz,grid_spacing(level),shift&vec3u(0xffffu),grid_first(level),true);
+   if grid_before{
+      v.origin=f.grid_old[level].xyz;v.shift=shift>>vec3u(16u);v.ready=f.grid_old[level].w>0.;
+   }
+   return v;
+}
+fn grid_at(v:GridView,slot:vec3u)->u32{return v.first+slot.x+v.dims.x*(slot.z+slot.y*v.dims.z);}
+fn grid_dir(p:Probe,n:vec3f)->vec3f{
+   var sum:ProbeLight;
+   add_probe(&sum,p.pos.w,p.sh0,p.sh1.xy,n,n,1.);
+   return probe_light(sum.n,sum,n);
+}
+
+
+
+
+
+fn probe_visibility(probe:Probe,v:vec3f,dst:f32)->f32{
+    let p_xy=unpack2x16float(probe.sh1.z);
+    let pm=unpack2x16float(probe.sh1.w);
+    let m_yz=unpack2x16float(probe.vis.x);
+    let ahead=v>=vec3f(0.);
+    let mean=select(vec3f(pm.y,m_yz),vec3f(p_xy,pm.x),ahead);
+
+
+    let past=max(vec3f(0.),abs(v)*dst-mean-.046);
+    if all(past<=vec3f(0.)){return 1.;}
+    let p2_xy=unpack2x16float(probe.vis.y);
+    let pm2=unpack2x16float(probe.vis.z);
+    let m2_yz=unpack2x16float(probe.vis.w);
+    let second=select(vec3f(pm2.y,m2_yz),vec3f(p2_xy,pm2.x),ahead);
+
+
+    let variance=max(vec3f(0.),second-mean*mean)+.012;
+    let bound=variance/(variance+past*past);
+    let weight=min(bound.x,min(bound.y,bound.z));
+    return weight*weight*weight;
+}
+fn observed(probe:Probe,delta:vec3f)->f32{
+    let dst=length(delta);
+    return probe_visibility(probe,delta/max(.0001,dst),dst);
+}
+fn tap_weight(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->f32{
+    let valid=probe_valid(probe);
+    if valid<=0.||spatial<=0.{return 0.;}
+    let d=biased-probe_pos(probe);
+    let dd=dot(d,d);
+    let inv=inverseSqrt(max(1e-8,dd));
+    let direction=d*inv;
+
+    let facing=sq(max(.0,.5-.5*dot(direction,n)))+.0005;
+
+    let visibility=max(.00032,probe_visibility(probe,direction,dd*inv));
+    return spatial*valid*facing*visibility;
+}
+fn irradiance_tap(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->vec4f{
+    let weight=tap_weight(biased,n,probe,spatial);
+    if weight<=0.{return vec4f(0.);}
+    return vec4f(grid_dir(probe,n)*weight,weight);
+}
+
+
+var<private> grid_held:f32=0.;
+
+
+fn grid_trust(weight:f32,level:u32)->f32{
+   let sees=sat(weight*1000.);
+   return select(max(sees,grid_held),sees,level==1u);
+}
+
+
+struct GridCorners{lo:vec3u,hi:vec3u,w:vec3f}
+fn grid_corners(p:vec3f,v:GridView)->GridCorners{
+   let u=(p-v.origin)/v.spacing;
+   let b=clamp(u,vec3f(0.),vec3f(v.dims.xyz)-1.001);
+   let low=vec3u(floor(b));
+   return GridCorners(grid_wrap(low,v.shift,v.dims),grid_wrap(low+1u,v.shift,v.dims),fract(b));
+}
+fn field_tap_weight(idx:u32,pos_u:vec4u,biased:vec3f,n:vec3f,spatial:f32,sh1_zw:vec2u)->f32{
+   let d=biased-vec3f(bitcast<f32>(pos_u.x),bitcast<f32>(pos_u.y),bitcast<f32>(pos_u.z));
+   let dd=dot(d,d);
+   let inv=inverseSqrt(max(1e-8,dd));
+   let direction=d*inv;
+   let facing=sq(max(.0,.5-.5*dot(direction,n)))+.0005;
+   let p_xy=unpack2x16float(sh1_zw.x);
+   let pm=unpack2x16float(sh1_zw.y);
+   let m_yz=unpack2x16float(field[idx].vis.x);
+   let ahead=direction>=vec3f(0.);
+   let mean=select(vec3f(pm.y,m_yz),vec3f(p_xy,pm.x),ahead);
+   let past=max(vec3f(0.),abs(direction)*(dd*inv)-mean-.046);
+   var vis=1.;
+   if any(past>vec3f(0.)){
+      let p2_xy=unpack2x16float(field[idx].vis.y);
+      let pm2=unpack2x16float(field[idx].vis.z);
+      let m2_yz=unpack2x16float(field[idx].vis.w);
+      let second=select(vec3f(pm2.y,m2_yz),vec3f(p2_xy,pm2.x),ahead);
+      let variance=max(vec3f(0.),second-mean*mean)+.012;
+      let bound=variance/(variance+past*past);
+      let weight=min(bound.x,min(bound.y,bound.z));
+      vis=max(.00032,weight*weight*weight);
+   }
+   return spatial*facing*vis;
+}
+fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
+   var c:GridCorners;
+   var biased:vec3f;
+   var first=0u;var dx=0u;var dz=0u;
+   {
+      let v=grid_view(level);
+
+
+      grid_held=0.;
+      if !v.ready{return vec4f(0.);}
+      biased=p+n*min(.179,.118*v.spacing.x);
+      c=grid_corners(biased,v);
+      first=v.first;dx=v.dims.x;dz=v.dims.z;
+   }
+
+
+   var sa=vec4f(0.);var sl=vec3f(0.);
+   for(var j=0u;j<8u;j++){
+      let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
+      let t=select(1.-c.w,c.w,k);
+      let part=t.x*t.y*t.z;
+      if part<=0.{continue;}
+      let slot=select(c.lo,c.hi,k);
+      let idx=first+slot.x+dx*(slot.z+slot.y*dz);
+      let pos_u=field[idx].pos;
+      let sp=part*probe_there(pos_u.w);
+      if sp<=0.{continue;}
+      grid_held+=sp;
+      let sh1=field[idx].sh1;
+      let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
+      if w>0.{
+         let sh0=field[idx].sh0;
+         let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
+         let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
+         let y0=unpack2x16float(sh1.x);let y1=unpack2x16float(sh1.y);
+         let bal=probe_balance(pos_u.w);
+         let en=vec3f(r0,r1.x)*(1.+dot(bal*n,n));
+         let cx=vec3f(x0,x1.x);let cy=vec3f(y0,y1.x);let cz=vec3f(r1.y,x1.y,y1.y);
+         let sn=n*abs(n);
+         sa+=vec4f((en+n.x*cx+n.y*cy+n.z*cz)*w,w);
+         sl+=(en+sn.x*cx+sn.y*cy+sn.z*cz)*w;
+      }
+   }
+   return vec4f(max(vec3f(0.),max(sa.xyz,PROBE_LEAST*sl))/max(.0001,sa.w),sa.w);
+}
+
+
+
+
+struct LightPair{n:vec3f,r:vec3f,weight:f32}
+
+
+
+
+
+fn probe_kernel(t:f32,amount:f32)->vec3f{
+   let tent=vec3f(max(0.,.5-t),1.-abs(t-.5),max(0.,t-.5));
+   let quadratic=vec3f(.5*sq(1.-t),.75-sq(t-.5),.5*sq(t));
+   let d=.8*sq(t*(1.-t));
+   return mix(tent,quadratic+vec3f(d,-2.*d,d),amount);
+}
+fn grid_near_pair(v:GridView,biased:vec3f,n:vec3f,r:vec3f,amount:f32)->LightPair{
+   let coord=(biased-v.origin)/v.spacing+vec3f(.5);
+   let low=vec3u(floor(coord))-1u;
+   let t=fract(coord);
+   let wx=probe_kernel(t.x,amount);
+   let wy=probe_kernel(t.y,amount);
+   let wz=probe_kernel(t.z,amount);
+   var sum:ProbeLight;var total=0.;
+   for(var j=0u;j<27u;j++){
+      let rel=vec3u(j%3u,j/9u,(j/3u)%3u);
+      let part=wx[rel.x]*wy[rel.y]*wz[rel.z];
+      if part<=0.{continue;}
+      let idx=grid_at(v,grid_wrap(low+rel,v.shift,v.dims));
+      let pos_u=field[idx].pos;
+      let sp=part*probe_there(pos_u.w);
+      if sp<=0.{continue;}
+      grid_held+=sp;
+      let sh1=field[idx].sh1;
+      let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
+      if w>0.{add_probe(&sum,pos_u.w,field[idx].sh0,sh1.xy,n,r,w);total+=w;}
+"#

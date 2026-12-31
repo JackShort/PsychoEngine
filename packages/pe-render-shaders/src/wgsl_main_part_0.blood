@@ -1,0 +1,725 @@
+/// Chunk 1/6 of `packages/render/shaders/main.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_MAIN_PART_0: str = r#"@group(0) @binding(8) var material_map:texture_2d<f32>;
+@group(0) @binding(9) var tile_sampler:sampler;
+
+@group(0) @binding(10) var materials_rgb:texture_2d_array<f32>;
+@group(0) @binding(11) var materials_orm:texture_2d_array<f32>;
+
+const MATERIAL_COUNT=2016u;
+const MODEL_LAYER_END=64u+MATERIAL_COUNT;
+const RTT_FIRST=MATERIAL_COUNT+1u;
+const RTT_END=RTT_FIRST+16u;
+const RTT_REACTIVE:vec2f=vec2f(.64,1.);
+struct LayerTable{ layer:array<vec4f,MATERIAL_COUNT> }
+@group(0) @binding(12) var<uniform> surfaces:LayerTable;
+/*OE_MATERIAL_DETAIL*/
+/*OE_MATERIAL_VIRTUAL*/
+/*OE_RTT_DECL*/
+/*OE_BAKED_DECL*/
+/*OE_BINDLESS_DECL*/
+fn surface_color(slot:u32,p:vec2f,lod:f32)->vec4f{
+    /*OE_VIRTUAL_COLOR*/
+    /*OE_DETAIL_COLOR*/
+    /*OE_BINDLESS_COLOR*/
+    return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
+}
+struct SurfaceSample{
+    base:vec3f, alpha:f32, detail:vec2f, roughness:f32, metal:f32
+}
+fn loaded(slot:u32)->bool{return surfaces.layer[slot].x>0.&&(u32(surfaces.layer[slot].z)&32u)==0u;}
+fn baked(slot:u32,p:vec2f,span:f32)->SurfaceSample{
+    /*OE_VIRTUAL_PAIR*/
+    /*OE_BINDLESS_PAIR*/
+    let config=surfaces.layer[slot];
+    let lod=max(config.y,log2(max(.001,span*config.w))-.36);
+    var tex:vec4f;
+    var nrm:vec4f;
+    /*OE_DETAIL_PAIR*/{
+        tex=textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
+        nrm=textureSampleLevel(materials_orm,tile_sampler,p,i32(slot),lod);
+    }
+
+
+    let tangent=max(vec2f(-1.),(nrm.xy*255.-128.)/127.);
+    return SurfaceSample(rgb(tex.rgb),tex.a,tangent,nrm.z,nrm.w);
+}
+
+fn baked_grad(slot:u32,p:vec2f,ds:vec2f,dt:vec2f)->SurfaceSample{
+    /*OE_VIRTUAL_GRAD*/
+    return baked(slot,p,max(length(ds),length(dt)));
+}
+
+
+var<private> vertex_frame:vec4f;
+
+fn frame_axes(n:vec3f)->mat2x3f{
+    let tangent=normalize(vertex_frame.xyz-n*dot(n,vertex_frame.xyz)+vec3f(1e-12,0.,0.));
+    return mat2x3f(tangent,cross(n,tangent)*vertex_frame.w);
+}
+
+
+
+
+
+fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
+    if vertex_frame.w!=0.{
+        let axes=frame_axes(n);
+        return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+axes[0]*delta.x+axes[1]*delta.y);
+    }
+    let a=cross(dy,n);
+    let b=cross(n,dx);
+    let tangent=a*s.x+b*t.x;
+    let bitangent=a*s.y+b*t.y;
+    let inv=inverseSqrt(max(1e-15,max(dot(tangent,tangent),dot(bitangent,bitangent))));
+    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(bitangent*delta.y-tangent*delta.x)*inv);
+}
+fn axis_uv(p:vec3f,n:vec3f)->vec2f{
+    if abs(n.y)>.84{return p.xz;}
+    return vec2f(select(p.z,p.x,abs(n.z)>abs(n.x)),-p.y);
+}
+/*OE_CUSTOM_MATERIAL_DECLS*/
+
+struct Vertex{
+    @location(0) pos:vec3f,
+    @location(1) norm:vec4f,
+    @location(2) color:vec4f,
+    @location(3) props:vec4u,
+    @location(4) uv:vec2f,
+    @location(5) tag:u32,
+}
+struct Object{
+    @location(6) right:vec4f,
+    @location(7) up:vec4f,
+    @location(8) front:vec4f,
+    @location(9) center:vec4f,
+    @location(10) info:vec4f,
+}
+struct ShadePoint{
+    @builtin(position) pos:vec4f,
+    @location(0) uv:vec2f,
+    @location(1) @interpolate(flat) kind:u32,
+    @location(2) card:vec2f,
+}
+fn model_matrix(obj:Object)->mat4x4f{
+    return mat4x4f(obj.right,obj.up,obj.front,obj.center);
+}
+
+
+alias OEMaskLane=/*OE_MASK_LANE*/f32;
+fn oe_mask_lane(alpha:f32,point:vec3f)->OEMaskLane{return /*OE_MASK_PACK*/alpha;}
+fn oe_mask_alpha(value:OEMaskLane)->f32{return value/*OE_MASK_READ*/;}
+struct Varying{
+   @invariant @builtin(position) pos:vec4f,
+   @location(0) p:vec3f,
+   @location(1) n:vec3f,
+   @location(2) albedo:vec4f,
+   @location(3) uv:vec2f,
+   @location(4) @interpolate(flat) props:vec4u,
+   @location(5) @interpolate(flat) dye:vec4f,
+   @location(6) @interpolate(flat) data:vec4f,
+   @location(7) old:vec4f,
+   @location(8) vertex_mask:OEMaskLane,
+   @location(9) flow:vec3f,
+   @location(10) tangent:vec4f,
+   @location(11) @interpolate(flat) slab:vec4u,
+   @location(12) blend_v:f32,
+   @location(13) @interpolate(flat) custom_mat:vec4u,
+   @location(14) local_p:vec3f,
+   @location(15) local_n:vec3f,
+}
+struct Pixel{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+   /*OE_SIGNAL_FIELDS*/
+}
+fn understory(m:u32)->bool{return (m>=29u&&m<32u)||m==44u||m==52u;}
+fn blade_t(ao:f32)->f32{return sat((ao*255.-163.)*(1./92.));}
+fn sway(p:vec3f,v:Vertex,t:f32)->vec3f{
+    let m=v.props.z;let uv=v.uv;
+    var o=p;
+    let k=uv.y;let wind=f.weather.x;
+    if m==2u||m==22u||understory(m){
+       let wave=sin(t*2.2+p.x*1.9-p.z*.631)+.38*sin(t*4.3+p.z*.8);
+
+       let bend=select(1.-uv.y,blade_t(v.color.a),v.norm.w>.125);
+       let d=wave*wind*.047*select(select(1.,bend,m>=29u),k,m==2u);
+       o+=vec3f(d,-.25*abs(d),d*.407);
+    }else if m==3u||m==23u||m==45u||m==51u||m==53u||m==54u{
+       let x=sin(t*1.3+p.x*.49-p.z*.341+p.y*.28);
+       o+=vec3f(x,x*.14,-.33*x)*wind*min(.076,max(.0,p.y)*.012);
+    }else if m==9u||m==25u{
+       let phase=p.x*.75+p.z*.32-t*4.2+uv.x*9.;
+       o+=vec3f(-.038*sin(phase*.7),.052*cos(phase*.63)-.088,.179*sin(phase)+.052*sin(phase*1.7+uv.y*3.))*uv.x*wind;
+    }
+    return o;
+}
+
+
+
+
+fn card_layer(v:Vertex)->u32{
+    if v.props.z>=29u&&v.props.z<64u{
+        if v.norm.w<-.125{return u32(round(-127.*v.norm.w));}
+        return fixed_layer(v.props.z);
+    }
+    return v.props.w;
+}
+fn vs_main(v:Vertex,model:mat4x4f,old:mat4x4f,dye:vec4f,state:vec4f)->Varying{
+    var o:Varying;
+    let p=model*vec4f(v.pos,1.);
+    let prev=old*vec4f(v.pos,1.);
+    o.p=sway(p.xyz,v,f.eye.w);
+    o.pos=f.clip*vec4f(o.p,1.);
+    o.old=f.previous*vec4f(sway(prev.xyz,v,f.view.w),1.);
+    o.n=normalize((model*vec4f(v.norm.xyz,0.)).xyz);
+    if v.props.z==9u||v.props.z==25u{
+       let phase=p.x*.75+p.z*.32-f.eye.w*4.2+v.uv.x*9.;
+       o.n=normalize(o.n-vec3f(cos(phase)*v.uv.x*.82,.12*sin(phase),0.)*f.weather.x);
+    }
+    o.albedo=vec4f(rgb(v.color.rgb),v.color.a);
+    o.uv=v.uv;o.props=vec4u(v.props.xyz,card_layer(v));
+
+    if v.props.z==1u{o.uv.x*=4.;}
+    o.dye=dye;o.data=state;
+    o.vertex_mask=oe_mask_lane(v.norm.w,vec3f(0.));
+    o.slab=vec4u(0u);
+    o.blend_v=v.color.r;
+    o.custom_mat=vec4u(0u);
+    o.local_p=v.pos;
+    o.local_n=v.norm.xyz;
+    return o;
+}
+const IDENTITY=mat4x4f(1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.);
+@vertex fn scenery(v:Vertex,obj:Object)->Varying{
+    let model=model_matrix(obj);
+    let id=select(f32(v.tag),obj.info.w,obj.info.w>0.);
+    var o=vs_main(v,model,model,vec4f(1.),vec4f(id,0.,0.,0.));
+    o.albedo=vec4f(o.albedo.rgb*obj.info.rgb,o.albedo.a);
+    if v.props.z>=32u&&v.props.z<64u{o.uv*=f32(max(1u,v.props.w));}
+    let axis=mat3x3f(obj.right.xyz,obj.up.xyz,obj.front.xyz);
+    let len2=vec3f(dot(axis[0],axis[0]),dot(axis[1],axis[1]),dot(axis[2],axis[2]));
+    o.n=normalize(axis*(v.norm.xyz/max(vec3f(1e-12),len2))+vec3f(1e-8));
+    let rtt_tag=u32(round(id));
+    if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){o.pos=vec4f(0.,0.,2.,1.);}
+    return o;
+}
+fn caster(v:Vertex,model:mat4x4f,light:mat4x4f)->vec4f{
+    let p=model*vec4f(v.pos,1.);
+    return light*vec4f(sway(p.xyz,v,f.eye.w),1.);
+}
+fn terrain_shadow(v:Vertex,obj:Object,light:mat4x4f)->ShadePoint{
+    return ShadePoint(caster(v,model_matrix(obj),light),v.uv*f32(max(1u,v.props.w)),
+        v.props.z,vec2f(v.norm.w,v.color.a));
+}
+@vertex fn terrain_near(v:Vertex,obj:Object)->ShadePoint{return terrain_shadow(v,obj,f.sun_near);}
+@vertex fn terrain_far(v:Vertex,obj:Object)->ShadePoint{return terrain_shadow(v,obj,f.sun_far);}
+fn fixed_layer(kind:u32)->u32{
+    if kind<32u{return max(1u,f.ground_layers[1][kind-28u])-1u;}
+    return kind-32u;
+}
+fn threshold(layer:u32,footprint:f32)->f32{
+   let t=smoothstep(.0038,.148,footprint);
+   if layer==19u{return mix(.442,.476,t);}
+   if layer==20u{return mix(.379,.09,t);}
+   if layer==21u||layer==22u{return mix(.293,.148,t);}
+   if layer==12u{return mix(.321,.135,t);}
+   return mix(.432,.335,t);
+}
+
+
+
+fn card_alpha(alpha:f32,uv:vec2f,card:vec2f)->f32{
+    if card.x<.125{return alpha;}
+    let t=blade_t(card.y);
+    let x=(card.x*254.-159.)*(1./95.);
+    let phase=uv.x*18.+x*6.8+(x*.91+.43)*t*(1.-t)*1.9;
+    let blade=abs(fract(phase)*2.-1.);
+    let canopy=t+t*t*(.15*x*x+.122*blade);
+    let bound=abs(x)+.151*t*t;
+    return alpha*(1.-smoothstep(.91,.996,max(canopy,bound)));
+}
+@fragment fn cutout(v:ShadePoint){
+    let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
+    if v.kind>=29u&&v.kind<64u{
+        let slot=fixed_layer(v.kind);
+        let config=surfaces.layer[slot];
+        if (u32(config.z)&1u)!=0u{
+            let lod=max(config.y,log2(max(.001,span*config.w))-.77);
+            let opacity=surface_color(slot,v.uv,lod).a;
+            if card_alpha(opacity,v.uv,v.card)<threshold(slot,span){discard;}
+        }
+    }
+}
+
+
+
+struct ModelInstance {
+    mx:vec4f, my:vec4f, mz:vec4f,
+    lx:vec4f, ly:vec4f, lz:vec4f,
+    tint:vec4f,
+    glow:vec4f,
+    response:vec4f,
+    refs:vec4u,
+    uv_xform:vec4f,
+    custom_mat:vec4u,
+}
+struct ModelJoint{current:mat4x4f,old:mat4x4f}
+@group(0) @binding(14) var<storage,read> model_joints:array<ModelJoint>;
+@group(0) @binding(15) var<storage,read> model_instances:array<ModelInstance>;
+
+
+@group(0) @binding(26) var<storage,read> model_deltas:array<u32>;
+
+
+struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f,wrinkle:u32/*OE_COORD_FIELDS*/}
+/*OE_STREAM_FUNCTIONS*/
+
+
+
+
+fn morph_address(tag:u32,vertex:u32)->u32{
+    if (tag & 0x80000000u)==0u {return tag+vertex*3u;}
+    let first=tag & 0x7fffffffu;
+    let table=first+(vertex>>6u)*3u;
+    let high=(vertex & 32u)!=0u;
+    let bit=1u<<(vertex & 31u);
+    let lo=model_deltas[table+1u];
+    let mask=select(lo,model_deltas[table+2u],high);
+    if (mask & bit)==0u {return 0u;}
+    let rank=countOneBits(mask & (bit-1u))+select(0u,countOneBits(lo),high);
+    return first+(model_deltas[table]+rank)*3u;
+}
+fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
+    var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u/*OE_COORD_INIT*/);
+    /*OE_COORD_BEGIN*/
+    var row=refs>>8u;
+    /*OE_STREAM_MORPH*/
+    if row==0u {return result;}
+    let head=(row-1u)*4u;
+    let vertex=index-model_deltas[head];
+    let count=model_deltas[head+1u];
+    result.wrinkle=model_deltas[head+3u];
+    for(var i=0u;i<count;i++){
+        let base=head+(i+1u)*4u;
+        let first=morph_address(model_deltas[base],vertex);
+        if first==0u {continue;}
+        let tagged_scale=bitcast<f32>(model_deltas[base+1u]);
+        let scale=/*OE_COORD_SCALE*/(tagged_scale);
+        let weight=bitcast<f32>(model_deltas[base+2u]);
+        let prior=bitcast<f32>(model_deltas[base+3u]);
+        let xy=unpack2x16snorm(model_deltas[first]);
+        let zx=unpack2x16snorm(model_deltas[first+1u]);
+        let yz=unpack2x16snorm(model_deltas[first+2u]);
+        let delta=vec3f(xy,zx.x)*scale;
+        /*OE_COORD_STEP*/
+        result.point+=delta*weight;
+        result.previous+=delta*prior;
+        result.normal+=vec3f(zx.y,yz)*(weight*2.);
+    }
+    if dot(result.normal,result.normal)<1e-12 {result.normal=vec3f(0.,1.,0.);}
+    /*OE_COORD_FINISH*/
+    return result;
+}
+fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
+    var point=v.pos;
+    var row=refs>>8u;
+    /*OE_STREAM_MORPH*/
+    if row==0u {return point;}
+    let head=(row-1u)*4u;
+    let vertex=index-model_deltas[head];
+    let count=model_deltas[head+1u];
+    for(var i=0u;i<count;i++){
+        let base=head+(i+1u)*4u;
+
+        let weight=bitcast<f32>(model_deltas[base+2u]);
+        if weight==0.{continue;}
+        let first=morph_address(model_deltas[base],vertex);
+        if first==0u {continue;}
+        let scale=/*OE_COORD_SCALE*/(bitcast<f32>(model_deltas[base+1u]));
+        let xy=unpack2x16snorm(model_deltas[first]);
+        let zx=unpack2x16snorm(model_deltas[first+1u]);
+        let delta=vec3f(xy,zx.x)*scale;
+        point+=delta*weight;
+    }
+    return point;
+}
+
+
+const SLAB_FLAG:u32=0x80000000u;
+fn slab_for(refs:u32)->vec4u{
+    var row=refs>>8u;
+    /*OE_STREAM_MORPH*/
+    if row==0u{return vec4u(0u);}
+    let head=(row-1u)*4u;
+    let tag=model_deltas[head+2u];
+    if (tag&SLAB_FLAG)==0u{return vec4u(0u);}
+    let s=((tag&0x7fffffffu)-1u)*4u;
+    return vec4u(model_deltas[s],model_deltas[s+1u],model_deltas[s+2u],model_deltas[s+3u]);
+}
+fn unpack_slab_rgb5(bits:u32)->vec3f{
+    let s=vec3f(f32(bits&31u),f32((bits>>5u)&31u),f32((bits>>10u)&31u))*(1./31.);
+    return s*s;
+}
+
+
+
+fn slab_displacement(local_p:vec3f,world_n:vec3f,slab:vec4u)->vec3f{
+    let scale_bits=slab.w&2047u;
+    if scale_bits==0u{return vec3f(0.);}
+    let scale=f32(scale_bits)*(.25/2047.);
+    let freq=f32(((slab.w>>11u)&63u)+1u)*.5;
+    let q=local_p*freq;
+    let w0=sin(q.x*TAU)*cos(q.z*TAU)+.5*sin((q.y*1.31+q.x*.73)*TAU);
+    let w1=.35*sin((q.x*2.17-q.z*1.83)*TAU)*cos((q.y*1.91+q.z*1.47)*TAU);
+    let h=sat(.5+.33*(w0+w1));
+    return normalize(world_n+vec3f(1e-20))*(h*scale);
+}
+fn affine(x:vec4f,y:vec4f,z:vec4f)->mat4x4f{
+    return transpose(mat4x4f(x,y,z,vec4f(0.,0.,0.,1.)));
+}
+fn model_joint(index:u32,previous:bool)->mat4x4f{
+    if previous{return model_joints[index].old;}
+    return model_joints[index].current;
+}
+const JOINT_MASK=0x000fffffu;
+fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
+    var m=affine(instance.mx,instance.my,instance.mz);
+    if previous{m=affine(instance.lx,instance.ly,instance.lz);}
+    /*OE_STREAM_SKIN_BYPASS*/
+    let joint_base=instance.refs.y&JOINT_MASK;
+    if joint_base==0u{return m;}
+    let joint=v.joints+vec4u(joint_base-1u);
+    let weights=v.weights;
+    var skin=model_joint(joint.x,previous)*weights.x;
+    if weights.y>0.{skin+=model_joint(joint.y,previous)*weights.y;}
+    if weights.z>0.{skin+=model_joint(joint.z,previous)*weights.z;}
+    if weights.w>0.{skin+=model_joint(joint.w,previous)*weights.w;}
+    return m*skin;
+}
+fn transform_normal(m:mat4x4f,n:vec3f)->vec3f{
+    let x=m[0].xyz;let y=m[1].xyz;let z=m[2].xyz;
+    let right=cross(y,z);
+    let normal=mat3x3f(right,cross(z,x),cross(x,y))*n;
+    let sign_det=select(1.,-1.,dot(x,right)<0.);
+    return normalize(normal*sign_det+vec3f(1e-20));
+}
+
+
+struct Coating { family:u32, weight:f32, rough:f32, reflectance:f32 }
+
+var<private> pane_body:vec3f=vec3f(0.);
+fn coating(bits:u32)->Coating{
+    let ior=1.+1.5*f32(bits>>25u)/127.;
+    return Coating((bits>>8u)&7u,f32((bits>>11u)&127u)/127.,f32((bits>>18u)&127u)/127.,sq((ior-1.)/(ior+1.)));
+}
+
+
+
+fn pane_haze(rough:f32,nov:f32)->f32{let x=sq(sq(rough)/max(nov,.2));return .22*x/(x+.28);}
+fn pane_share(layer:Coating,nov:f32,lost:f32)->f32{
+    let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-sat(nov),5.);
+    return 1.-layer.weight*(1.-fresnel)*(1.-lost);
+}
+
+fn pane_alpha(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,pane_haze(layer.rough,nov));}
+
+fn pane_glow(layer:Coating,nov:f32)->f32{return pane_share(layer,nov,.055+.19*layer.rough);}
+
+
+
+fn fibre_flow(norm:vec4f)->vec3f{
+    let step=round(norm.w*127.);
+    if step==0.{return vec3f(0.);}
+    let n=normalize(norm.xyz);
+    let side=normalize(cross(n,select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(norm.y)*127.>114.5)));
+    let angle=(step-.5*sign(step))*.024736950;
+    return side*cos(angle)+cross(n,side)*sin(angle);
+}
+
+
+
+
+const STRAND_PIXELS=1.;
+struct Strand{shift:vec3f,cover:f32}
+fn strand_face(p:vec3f,n:vec3f,along:vec3f,half:f32)->Strand{
+    let t=normalize(along+vec3f(0.,1e-12,0.));
+    let flat=normalize(cross(normalize(n+vec3f(0.,1e-12,0.)),t)+vec3f(1e-12,0.,0.));
+    let centre=p-flat*half;
+    let side=normalize(cross(f.eye.xyz-centre,t)+vec3f(1e-12,0.,0.));
+    let least=.5*STRAND_PIXELS*max((f.clip*vec4f(centre,1.)).w,0.)/f.lens.x;
+    let wide=max(abs(half),least);
+    return Strand(centre+side*(sign(half)*wide)-p,sat(abs(half)/max(wide,1e-12)));
+}
+
+
+
+
+fn strand_dither(p:vec2f,own:f32)->f32{
+    let phase=fract(dot(f.lens.yz*f.screen.xy,vec2f(.754877669,.569840296)));
+    return fract(52.9829189*fract(dot(floor(p),vec2f(.06711056,.00583715)))+phase+own*97.618034);
+}
+/*OE_FOLIAGE*/
+
+
+
+fn plant_normal(n:vec3f,delta:vec3f,height:f32)->vec3f{
+    let axis=normalize(vec3f(delta.x*1.4,max(.015,height+delta.y),delta.z*1.4));
+    let twist=vec3f(axis.z,0.,-axis.x);
+    let change=cross(twist,n);
+    return n+change+cross(twist,change)/(1.+axis.y);
+}
+
+
+fn instance_primary_slot(instance:ModelInstance)->u32{
+    return (instance.refs.z&255u)|(((instance.custom_mat.z>>16u)&15u)<<8u);
+}
+fn instance_glow_slot(instance:ModelInstance)->u32{
+    return (instance.refs.w&255u)|(((instance.custom_mat.z>>20u)&15u)<<8u);
+}
+fn varying_glow_slot(props:vec4u)->u32{
+    return (props.w&255u)|(((props.y>>16u)&15u)<<8u);
+}
+
+const RECEIVER_MOTION:u32=512u;
+
+
+fn metal_and_glow(y:f32)->u32{
+    let live=y>1.5;
+    return u32(round(sat(y-select(0.,2.,live))*255.))|select(0u,256u,live);
+}
+@vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
+    let instance=model_instances[inst];
+    let v=model_decode(corner,true,true,true,(instance.refs.y&JOINT_MASK)!=0u);
+    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
+    var o:Varying;
+    let m=deform(v,instance,false);
+    let old=deform(v,instance,true);
+    var shape=morph_vertex(v,instance.refs.w,index);
+
+
+    o.local_p=/*OE_COORD_POSITION*/shape.point;
+    o.local_n=/*OE_COORD_NORMAL*/shape.normal;
+    var tangent=v.tangent;
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_VERTEX*/
+    let slab=slab_for(instance.refs.w);
+    var disp_n:vec3f;
+    var old_disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{
+        disp_n=transform_normal(m,disp_base_n);
+        old_disp_n=transform_normal(old,disp_base_n);
+    }
+    let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
+    let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
+    o.p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    o.pos=f.clip*vec4f(o.p,1.);
+    var old_p=model_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,true);
+    o.old=f.previous*vec4f(old_p,1.);
+    o.n=transform_normal(m,shape.normal);
+    if (instance.custom_mat.z&32512u)!=0u&&v.norm.w>0.{
+        o.n=plant_normal(o.n,o.p-rest_p,rest_p.y-m[3].y);
+    }
+
+
+
+    let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
+    o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
+
+
+
+    let family=(instance.refs.z>>8u)&7u;
+    if family==3u{
+        o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
+    }else if family==4u||instance.glow.w<0.||instance.custom_mat.x!=0u{
+        o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
+    }
+    /*OE_STREAM_VISUAL*/
+    o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
+    /*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/
+    let mask=instance.glow.w>0.&&instance.response.w<.5;
+    o.slab=slab;
+    o.blend_v=v.color.r;
+    o.custom_mat=instance.custom_mat;
+    let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
+    let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
+    o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
+    o.dye=instance.glow;
+    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
+    let primary_slot=instance_primary_slot(instance);
+    let glow_slot=instance_glow_slot(instance);
+    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
+
+
+    let travel=rest_p-rest_old;
+    o.props.y|=select(0u,RECEIVER_MOTION,dot(travel,travel)>sq(4.*f.soft.w));
+    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
+    o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,select(0.,instance.tint.a,(instance.custom_mat.z&SOLID_FADE)!=0u));
+    if glass_pane(instance.response.w){
+
+        let axis=u32(instance.response.z);
+        if abs(v.norm[axis])>PANE_SIDE{
+            o.uv=vec2f(v.pos[(axis+1u)%3u],v.pos[(axis+2u)%3u])*instance.uv_xform.xy+instance.uv_xform.zw;
+        }else{o.data.y-=.375;}
+    }
+    o.vertex_mask=oe_mask_lane(select(1.,v.color.a,mask),v.pos);
+
+    if instance.glow.w<0.{
+        let strand=strand_face(o.p,o.n,o.flow,v.uv.x*length(m[0].xyz));
+        o.p+=strand.shift;
+        o.pos=f.clip*vec4f(o.p,1.);
+        o.old+=f.previous*vec4f(strand.shift,0.);
+        o.vertex_mask=oe_mask_lane(strand.cover*-instance.glow.w,v.pos);
+        o.albedo.a=instance.tint.a;
+        o.data.w=v.color.a;
+    }
+    let rtt_tag=instance.refs.x&0x00ffffffu;
+    if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){o.pos=vec4f(0.,0.,2.,1.);}
+    return o;
+}
+struct DepthPoint{
+    @invariant @builtin(position) pos:vec4f,
+}
+
+
+
+@vertex fn visual_depth(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->DepthPoint{
+    let instance=model_instances[inst];
+    let slab=slab_for(instance.refs.w);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
+    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
+    let m=deform(v,instance,false);
+    var point=morph_point(v,instance.refs.w,index);
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
+    let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
+    var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    /*OE_STREAM_DEPTH*/
+    /*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/
+    let rtt_tag=instance.refs.x&0x00ffffffu;
+    if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){return DepthPoint(vec4f(0.,0.,2.,1.));}
+    return DepthPoint(f.clip*vec4f(p,1.));
+}
+
+
+struct MaskShape{point:vec3f,local_p:vec3f}
+fn fitted_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    let shape=morph_vertex(v,refs,index);
+    return MaskShape(shape.point,/*OE_COORD_POSITION*/shape.point);
+}
+fn bind_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    return MaskShape(morph_point(v,refs,index),v.pos);
+}
+fn mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    return /*OE_MASK_SHAPE*/bind_mask_shape(v,refs,index);
+}
+struct ModelShadow {
+    @builtin(position) pos:vec4f,
+    @location(0) uv:vec2f,
+    @location(1) @interpolate(flat) kind:u32,
+    @location(2) opacity:vec4f,
+    @location(3) @interpolate(flat) custom_mat:vec4u,
+    @location(4) p:vec3f,
+    /*OE_MASK_SHADOW_FIELD*/
+}
+
+
+struct CasterPoint{projected:vec4f,swayed:vec3f,local_p:vec3f}
+fn caster_point(corner:u32,v:ModelVertex,instance:ModelInstance,light:mat4x4f,slab:vec4u)->CasterPoint{
+    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
+    let m=deform(v,instance,false);
+    let shape=mask_shape(v,instance.refs.w,index);
+    var point=shape.point;
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
+    let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
+    var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    /*OE_STREAM_SHADOW_ANCHOR*/
+    /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
+    var projected=light*vec4f(swayed,1.);
+    /*OE_STREAM_CASTER*/
+    return CasterPoint(projected,swayed,shape.local_p);
+}
+fn solid_caster(corner:u32,instance:ModelInstance,light:mat4x4f)->vec4f{
+    let slab=slab_for(instance.refs.w);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
+    return caster_point(corner,v,instance,light,slab).projected;
+}
+@vertex fn solid_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->@builtin(position) vec4f{
+    return solid_caster(corner,model_instances[inst],f.sun_near);
+}
+@vertex fn solid_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->@builtin(position) vec4f{
+    return solid_caster(corner,model_instances[inst],f.sun_far);
+}
+fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
+    let slab=slab_for(instance.refs.w);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true,slab.w);
+    let clip=caster_point(corner,v,instance,light,slab);
+    let mask=instance.glow.w>0.&&instance.response.w<.5;
+
+
+    let tint_alpha=instance.tint.a*select(1.,-1.,coating(instance.refs.z).family==2u);
+
+
+
+    let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
+    let separate=mask||solid;
+    return ModelShadow(clip.projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
+        vec4f(tint_alpha*select(v.color.a,1.,separate),instance.glow.w,instance.response.w,select(1.,v.color.a,separate)),
+        instance.custom_mat,clip.swayed/*OE_MASK_SHADOW_POINT*/);
+}
+@vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
+@vertex fn visual_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_far);}
+
+
+
+
+fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
+    if kind<64u||kind>=MODEL_LAYER_END{return 1.;}
+    let slot=kind-64u;
+    let config=surfaces.layer[slot];
+    if config.x==0.||(u32(config.z)&1u)==0u{return 1.;}
+    let across=dot(dx,dx)>=dot(dy,dy);
+    let sweep=select(dy,dx,across);
+    let wide=length(sweep);
+    let narrow=length(select(dx,dy,across));
+    let steps=clamp(ceil(wide/max(narrow,1e-9)-.25),1.,4.);
+    let lod=max(config.y,log2(max(.001,wide/steps*config.w))-.36);
+
+
+    if steps==1.{return surface_color(slot,uv,lod).a;}
+    let a=surface_color(slot,uv+sweep*(.5/steps-.5),lod).a;
+    let b=surface_color(slot,uv+sweep*(1.5/steps-.5),lod).a;
+    var sum=a+b;
+    if steps>2.{sum+=surface_color(slot,uv+sweep*(2.5/steps-.5),lod).a;}
+    if steps>3.{sum+=surface_color(slot,uv+sweep*(3.5/steps-.5),lod).a;}
+    return sum/steps;
+}
+
+
+
+fn even_dots(at:vec2f)->f32{
+    let p=vec2u(at);let q=p>>vec2u(1u);
+    let fine=(((p.x^p.y)&1u)<<1u)|(p.y&1u);
+    let wide=(((q.x^q.y)&1u)<<1u)|(q.y&1u);
+    return (f32(fine*4u+wide)+.5)/16.;
+}
+@fragment fn visual_cutout(v:ModelShadow){
+
+
+    let dx=dpdx(v.uv);let dy=dpdy(v.uv);
+    var coverage=v.opacity.w;
+    if v.opacity.y!=0.||v.opacity.z>.5||(v.custom_mat.z&2u)!=0u{
+        coverage=model_alpha(v.kind,v.uv,dx,dy)*v.opacity.w;
+    }
+    if coverage<v.opacity.y||(v.opacity.y==0.&&v.opacity.w<.005){discard;}
+    let opacity=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
+    if opacity<1.&&opacity<select(hash2(floor(v.pos.xy)),even_dots(v.pos.xy),v.opacity.x<0.){discard;}
+    /*OE_CUSTOM_SHADOW_MASK*/
+"#

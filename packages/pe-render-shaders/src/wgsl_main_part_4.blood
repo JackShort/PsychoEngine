@@ -1,0 +1,725 @@
+/// Chunk 5/6 of `packages/render/shaders/main.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_MAIN_PART_4: str = r#"          let rim=sq(1.-nv);
+          c+=base*.049+s.body_dye*(.014+s.body_data.x*rim*.327*smoothstep(5.,14.,dist));
+          c+=s.body_data.y*(.1+.9*rim)*vec3f(.088,.043,.014);
+       }
+       if organic&&!canopy{c+=base*sun*.032*sat(dot(-f.sun.xyz,V));}
+
+
+
+       let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel||s.no_fog);
+       c=mix(horizon(-V),c,through);
+       pane_body*=through;
+       var ambient_share=1.;
+       if f.settings.z==0u{ambient_share=sat(through*luma(gi/*OE_BAKED_SHARE*/+ambient_spec)/max(1e-6,luma(c)));}
+       switch f.settings.z{
+          case 1u:{c=direct;}
+          case 2u:{c=gi;}
+          case 3u:{c=spec;}
+          case 5u:{c=.5+.5*n;}
+          case 6u:{c=vec3f(shade);}
+          case 7u:{c=base;}
+          case 8u:{c=bounce;}
+          case 9u:{c=p+vec3f(96.);}
+          case 10u:{c=s.emission;}
+          case 11u:{c=vec3f(s.pos_w); if s.pos_w>0.{c=vec3f(1./s.pos_w);}}
+          case 13u:{c=atmosphere(p,vec3f(0.),-V,dist);}
+          case 14u:{c=n;}
+          case 15u:{c=vec3f(rough,metal,ao);}
+          case 17u:{c=local_env.rgb;}
+          case 18u:{c=vec3f(shade,cloud_shadow(p),aerial_transmittance(f.eye.xyz,p,dist));}
+
+
+          case 19u:{
+             c=vec3f(0.);
+             if flesh{c=vec3f(sat(1.-log2(max(skin.depth,.0005)/.0005)/7.),smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*skin_px),sat(2.5*skin_px/8.));}
+          }
+
+
+
+          case 20u:{c=split*env_ref;}
+          case 21u:{c=local.diffuse;}
+          case 22u:{c=f0;}
+          case 23u:{c=vec3f(spec_rough,select(metal,metal/.698,conducts),0.);}
+
+
+
+          case 24u:{
+             let layered=has_coat||sheen_w>0.||s.irid.x>0.||layer.family==2u||layer.family==5u||flesh||hair;
+             let modelled=!(layered||canopy||organic||body||lightmapped||spec_scale!=1.||built==15u);
+             c=vec3f(select(0.,1.,modelled),local_env.a,0.);
+          }
+          default:{}
+       }
+
+
+       if near>0.&&f.settings.z==0u{
+           scatter=vec4f((direct+gi)*through,skin_pack(skin_level,luma(diffuse),s.entity_odd));
+       }
+       let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.||f.settings.z>=20u);
+
+
+
+       color_alpha=select(ambient_share,-max(.001,dist),is_viewmodel);
+       c=min(c,vec3f(ceiling));
+
+       reflection=select(.0,sat(.71-rough)+metal*.24,built==1u||built==6u||built==19u);
+       if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
+       if has_coat{reflection=max(reflection,.44*coat_w*(1.-smoothstep(.075,.29,coat_r_base)));}
+       if flesh{reflection*=layer.rough;}
+       if glossy_note!=0u{reflection=0.;}
+       let gi_ok=allow_light&&!lightmapped/*OE_BAKED_ALONE*/&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
+       /*OE_GLOSSY_DITHER*/
+       indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi/*OE_BAKED_SHARE*/*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&(!is_viewmodel||glossy_note!=0u));
+   }
+   var o:Pixel;
+   o.color=vec4f(c,color_alpha);
+   o.motion=vec4f(s.vel,s.reactive,reflection);
+   /*OE_NORMAL_OUT*/
+   /*OE_SCATTER_OUT*/
+   /*OE_GLOSSY_OUT*/
+   /*OE_INDIRECT_OUT*/
+   return o;
+}
+struct ModelGlow{light:vec3f,baked:vec3f,change:f32,lightmapped:bool,screen:bool}
+
+
+fn model_glow(v:Varying,model_slot:bool,repaint:vec3f,ds:vec2f,dt:vec2f)->ModelGlow{
+
+
+
+   let glow_slot=varying_glow_slot(v.props);
+   let lightmapped=model_slot&&glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.
+       &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
+   var baked_indirect=vec3f(0.);
+   if lightmapped{
+       baked_indirect=v.dye.xyz*baked(glow_slot,v.uv,max(length(ds),length(dt))).base*repaint;
+   }
+   var glow=vec3f(0.);
+   var picture_change=0.;
+   var direct=vec3f(1.);
+   var gi=vec3f(1.);
+   if model_slot&&!lightmapped{
+       if glow_slot<RTT_FIRST{
+           glow=v.dye.xyz;
+           if glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.{
+               glow*=baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
+           }
+       }
+       /*OE_RTT_SAMPLE*/
+   }
+   return ModelGlow(glow,baked_indirect,picture_change,lightmapped,direct.x<.5);
+}
+fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool,deep:bool,coated:bool,over:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
+   let built=select(s.kind,0u,model_slot);
+   let own=model_glow(v,model_slot,s.repaint,ds,dt);
+   let glow_slot=varying_glow_slot(v.props);
+   let lightmapped=own.lightmapped;let baked_indirect=own.baked;let picture_change=own.change;
+   var glow=own.light;
+   let rtt_screen=own.screen;
+   if built==15u{
+       var power=1.;
+       if v.props.w!=0u{
+           power=0.;
+           if v.props.w<=f.counts.z{power=sat(lights[v.props.w-1u].color_watts.w);}
+       }
+       glow=s.base*3.61*power;
+   }
+   let glow_base=glow+s.painted_glow;
+   let emission=glow_base+s.custom_emission;
+   let slab_sheen_w=select(0.,f32(v.slab.y&255u)*(1./255.),model_slot);
+   var sheen_w=slab_sheen_w;
+   var sheen_r=select(.5,f32((v.slab.y>>8u)&255u)*(1./255.),slab_sheen_w>0.);
+   let sheen_col=select(vec3f(1.),unpack_slab_rgb5(v.slab.w>>17u),slab_sheen_w>0.);
+   if s.custom_sheen.x>=0.{sheen_w=sat(s.custom_sheen.x);}
+   if s.custom_sheen.y>=0.{sheen_r=sat(s.custom_sheen.y);}
+   var has_coat=false;
+   var coat_w=0.;
+   var coat_r_base=.18;
+   var coat_f0=.04;
+   var coat_ior_val=1.5;
+   var coat_tint=vec3f(1.);
+   var coat_n=s.n;
+   var coat_var=spec_var;
+   let coat_is_cornea=deep&&s.detail.cornea>0.;
+   if coat_is_cornea{
+       has_coat=true;
+       coat_var=.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y));
+       coat_w=s.detail.cornea;
+       coat_r_base=.02;
+       coat_f0=s.layer.reflectance;
+       coat_n=s.gn;
+   }else if coated&&model_slot&&((v.slab.x&255u)>0u){
+       has_coat=true;
+       coat_w=f32(v.slab.x&255u)*(1./255.);
+       coat_r_base=f32((v.slab.x>>8u)&255u)*(1./255.);
+       coat_ior_val=1.+1.5*f32((v.slab.x>>16u)&255u)*(1./255.);
+       coat_f0=sq((coat_ior_val-1.)/(coat_ior_val+1.));
+       let n_scale=f32((v.slab.x>>24u)&255u)*(1./255.);
+       coat_tint=unpack_slab_rgb5(v.slab.y>>16u);
+       coat_n=normalize(mix(s.gn,s.n,n_scale)+vec3f(1e-20));
+       coat_var=mix(.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y)),spec_var,n_scale);
+   }else if coated&&model_slot&&s.layer.family==1u{
+       has_coat=true;
+       coat_w=s.layer.weight;
+       coat_r_base=s.layer.rough;
+       coat_f0=s.layer.reflectance;
+   }
+   if coated&&s.custom_coat.x>=0.{
+       coat_w=sat(s.custom_coat.x);
+       has_coat=coat_w>.001;
+   }
+   if s.custom_coat.y>=0.{
+       coat_r_base=sat(s.custom_coat.y);
+   }
+   var irid=vec4f(0.);
+   if model_slot&&(v.slab.y&SLAB_IRID_FLAG)!=0u&&(v.slab.z&SLAB_FLAG)==0u{
+       let irid_f=f32(v.slab.z&255u)*(1./255.);
+       let irid_ior=1.+1.5*f32((v.slab.z>>8u)&255u)*(1./255.);
+       let irid_thick=f32((v.slab.z>>16u)&4095u)*(1200./4095.);
+       let irid_out=select(1.,coat_ior_val,has_coat);
+       if irid_f>0.{irid=vec4f(irid_f,irid_ior,irid_thick,irid_out);}
+   }
+   let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
+   let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
+
+
+
+
+   let live_glow=((v.props.y&256u)!=0u&&luma(glow_base)>.25)||luma(s.painted_glow)>.25;
+   let reactive=max(max(select(.0,.64,s.organic||s.cloth||built==15u||(model_slot&&live_glow)),select(bend_stir(v.p),0.,is_viewmodel)),
+      select(0.,mix(RTT_REACTIVE.x,RTT_REACTIVE.y,picture_change),model_slot&&glow_slot>=RTT_FIRST&&glow_slot<RTT_END));
+   let lit=LitInput(
+       v.pos.xy, v.pos.w,
+       v.p, s.V, s.dist,
+       s.n, s.gn, s.macro_n,
+       s.base, s.ao, s.rough, s.metal, s.wetness, spec_var,
+       s.kind, s.allow_light, s.unlit, (v.custom_mat.z&NO_FOG)!=0u, s.canopy, s.organic, s.cloth,
+       s.body, s.fibre_strand, s.flesh, s.layer,
+       emission, lightmapped, baked_indirect, rtt_screen,
+       sheen_w, sheen_r, sheen_col,
+       has_coat, coat_w, coat_r_base, coat_f0, coat_tint,
+       coat_n, coat_var, coat_is_cornea,
+       irid,
+       velocity, reactive, model_slot&&(v.props.y&RECEIVER_MOTION)!=0u,
+       s.detail.shadow, s.detail.axis, s.detail.iris,
+       s.cavity, s.relief, s.skin_reach,
+       v.flow, s.veil, v.dye.w, (u32(v.data.x)&1u)==1u,
+       v.dye.rgb, v.data.zw,
+       dx, dy, ds, dt, bend_x, bend_y,
+   );
+   return without_shadow(shade_lit_surface(lit,model_slot,strands,deep,coated,over),model_slot&&v.data.y<0.);
+}
+
+
+fn without_shadow(shaded:Pixel,yes:bool)->Pixel{
+   var o=shaded;
+   if yes{o.motion.w=-1.-o.motion.w;}
+   return o;
+}
+fn shade_surface_d(v:Varying,model_slot:bool,skin:bool,hair:bool,deep:bool,coated:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,ldx:vec3f,ldy:vec3f,bend_x:vec3f,bend_y:vec3f)->Pixel{
+   let state=eval_surface_material(v,model_slot,skin,deep,dx,dy,ds,dt,bend_x,bend_y,ldx,ldy);
+   let dndu=dpdx(state.n);
+   let dndv=dpdy(state.n);
+   let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
+   return finish_surface_lighting(v,state,model_slot,hair,deep,coated,false,dx,dy,ds,dt,bend_x,bend_y,spec_var);
+}
+fn shade_surface(v:Varying,model_slot:bool,skin:bool,hair:bool,deep:bool,coated:bool)->Pixel{
+   let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+   let ldx=dpdx(v.local_p);let ldy=dpdy(v.local_p);
+   let vn=normalize(v.n+vec3f(1e-15));
+   let bend_x=dpdx(vn);let bend_y=dpdy(vn);
+   return shade_surface_d(v,model_slot,skin,hair,deep,coated,dx,dy,ds,dt,ldx,ldy,bend_x,bend_y);
+}
+fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
+   let zero=vec3f(0.);
+   let state=eval_surface_material(v,true,false,false,dx,dy,ds,dt,zero,zero,dx,dy);
+   return finish_surface_lighting(v,state,true,false,false,false,false,dx,dy,ds,dt,zero,zero,0.);
+}
+@fragment fn surface(v:Varying)->Pixel{
+   let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+   var bend_x=vec3f(0.);var bend_y=vec3f(0.);
+   if PLAIN_COAT{let vn=normalize(v.n+vec3f(1e-15));bend_x=dpdx(vn);bend_y=dpdy(vn);}
+   return shade_surface_d(v,false,false,false,false,PLAIN_COAT,dx,dy,ds,dt,dx,dy,bend_x,bend_y);
+}
+@fragment fn model_surface(v:Varying)->Pixel{
+   /*OE_BAKED_READ*/
+   let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+   let ldx=dpdx(v.local_p);let ldy=dpdy(v.local_p);
+   var bend_x=vec3f(0.);var bend_y=vec3f(0.);
+   if PLAIN_COAT{let vn=normalize(v.n+vec3f(1e-15));bend_x=dpdx(vn);bend_y=dpdy(vn);}
+   return shade_surface_d(v,true,false,false,false,PLAIN_COAT,dx,dy,ds,dt,ldx,ldy,bend_x,bend_y);
+}
+@fragment fn coat_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false,true);}
+@fragment fn deep_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,true,true);}
+@fragment fn living_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,true,false,false,true);}
+@fragment fn hair_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,true,false,true);}
+
+
+
+
+
+@group(0) @binding(50) var vis_gbuf0:texture_2d<u32>;
+@group(0) @binding(51) var vis_gbuf1:texture_2d<u32>;
+
+
+
+
+
+
+
+
+@group(0) @binding(54) var surface_layers:texture_2d_array<f32>;
+@group(0) @binding(55) var surface_glow:texture_2d<f32>;
+fn layer_linear(c:vec3f)->vec3f{
+   return select(pow((c+.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(.04045));
+}
+
+struct ThinPixel{
+   p:vec3f, V:vec3f, dist:f32, axial:f32, n:vec3f, gn:vec3f,
+   base:vec3f, ao:f32, rough:f32, metal:f32, wetness:f32, spec_var:f32,
+   vel:vec2f, reactive:f32, emission:vec3f,
+   flags:u32, coat_w:f32, coat_r:f32, sheen_w:f32, sheen_r:f32, layer:Coating,
+}
+fn thin_pixel(q:Quad)->ThinPixel{
+   let px=vec2i(q.pos.xy);
+   let g0=textureLoad(vis_gbuf0,px,0);
+   let g1=textureLoad(vis_gbuf1,px,0);
+   var t:ThinPixel;
+
+   t.axial=camera_axial(bitcast<f32>(g0.x&0x7fffffffu));
+   let dir=camera_ray(q.uv)*t.axial;
+   t.p=f.eye.xyz+dir;
+   t.dist=length(dir);
+   t.V=-dir/max(.001,t.dist);
+   t.n=vis_oct_decode(unpack2x16snorm(g0.y));
+   let base_ao=unpack4x8unorm(g0.z);
+   t.base=base_ao.rgb*base_ao.rgb;
+   t.ao=base_ao.a;
+   let rmvw=unpack4x8unorm(g0.w);
+   t.rough=rmvw.x;
+   t.metal=rmvw.y;
+   t.spec_var=rmvw.z*.09;
+   t.wetness=rmvw.w;
+   t.vel=unpack2x16float(g1.x);
+   t.emission=unpack_rgb9e5(g1.y);
+   let cs=unpack4x8unorm(g1.z);
+   t.gn=unpack_oct2x8(g1.w&0xffffu);
+   t.reactive=f32((g1.w>>16u)&255u)*(1./255.);
+   t.flags=g1.w>>24u;
+   let has_sheen=(t.flags&CGBUF_HAS_SHEEN)!=0u;
+   t.coat_w=select(0.,cs.x,(t.flags&CGBUF_HAS_COAT)!=0u);
+   t.coat_r=cs.y;
+   t.sheen_w=select(0.,cs.z,has_sheen);
+   t.sheen_r=select(.5,cs.w,has_sheen);
+   let fabric=vec2f(select(cs.z,1.,has_sheen),select(cs.w,t.rough,has_sheen));
+   if (t.flags&CGBUF_UNLIT)==0u&&textureDimensions(surface_layers).x>1u&&(f.shading.y&SHADE_VIEWMODEL)==0u{
+       let over=textureLoad(surface_layers,px,0,0);
+       let left=over.a;
+       if left<1.{
+           let bent=textureLoad(surface_layers,px,1,0).xyz*2.-(1.-left);
+           let told=textureLoad(surface_layers,px,2,0).xyz;
+           t.base=t.base*left+layer_linear(over.rgb);
+           t.n=normalize(t.n*left+bent+vec3f(0.,1e-6,0.));
+           t.rough=t.rough*left+told.x;t.metal=t.metal*left+told.y;t.wetness=t.wetness*left+told.z;
+           t.emission=t.emission*left+textureLoad(surface_glow,px,0).rgb;
+           t.spec_var*=left;t.coat_w*=left;t.sheen_w*=left;
+       }
+   }
+   t.layer=Coating(0u,0.,0.,.04);
+   if (t.flags&CGBUF_FABRIC)!=0u{t.layer=Coating(5u,fabric.x,fabric.y,.04);}
+   else if (t.flags&CGBUF_CONDUCTOR)!=0u{t.layer.weight=1./127.;}
+   return t;
+}
+
+
+
+
+@group(0) @binding(56) var told_shade:texture_2d<f32>;
+
+
+@group(0) @binding(57) var told_words:texture_2d_array<u32>;
+fn thin_lit(q:Quad)->bool{
+   return textureLoad(vis_gbuf0,vec2i(q.pos.xy),0).x!=0u&&((textureLoad(vis_gbuf1,vec2i(q.pos.xy),0).w>>24u)&CGBUF_UNLIT)==0u;
+}
+@fragment fn custom_shade(q:Quad)->@location(0) vec4f{
+   if !thin_lit(q){return vec4f(1.);}
+   let t=thin_pixel(q);
+   if (t.flags&CGBUF_ALLOW_LIGHT)==0u{return vec4f(1.);}
+   let ndl=dot(t.n,f.sun.xyz);
+
+
+   let wraps=CGBUF_CANOPY|CGBUF_ORGANIC|CGBUF_FABRIC|CGBUF_HAS_COAT|CGBUF_HAS_SHEEN;
+   if ndl<=0.&&(t.flags&wraps)==0u&&f.settings.z==0u{return vec4f(0.);}
+   let n=select(t.n,t.n*clamp(ndl*5.,-1.,1.),(t.flags&CGBUF_CANOPY)!=0u);
+   return vec4f(umbra(t.p,n,true,q.pos.xy));
+}
+struct BounceOut{@location(0) n:u32,@location(1) r:u32}
+@fragment fn custom_bounce(q:Quad)->BounceOut{
+   if !thin_lit(q){return BounceOut(0u,0u);}
+   let t=thin_pixel(q);
+   if (t.flags&CGBUF_ALLOW_LIGHT)==0u{let plain=pack_rgb9e5(PLAIN_BOUNCE);return BounceOut(plain,plain);}
+   let pair=indirect_pair(t.p,select(t.n,t.n*THIN_BOTH,(t.flags&CGBUF_CANOPY)!=0u),gather_normal(t.n,t.n,t.V,lobe_rough(t.rough,2.*t.spec_var,0.)));
+   return BounceOut(pack_rgb9e5(pair.n),pack_rgb9e5(pair.r));
+}
+struct LampsOut{@location(0) diffuse:u32,@location(1) glossy:u32,@location(2) coat:u32}
+@fragment fn custom_lamps(q:Quad)->LampsOut{
+   if f.counts.z==0u||!thin_lit(q){return LampsOut(0u,0u,0u);}
+   let t=thin_pixel(q);
+   let px=vec2i(q.pos.xy);
+   let canopy=(t.flags&CGBUF_CANOPY)!=0u;
+   let organic=(t.flags&CGBUF_ORGANIC)!=0u;
+   let sunlit=scene_sun(t.p)*textureLoad(told_shade,px,0).x*sun_wrap(t.n,t.V,select(0.,.29,organic),canopy);
+   let floor_irrad=luma(sunlit)+luma(unpack_rgb9e5(textureLoad(told_words,px,0,0).x)*t.ao)*PI;
+   let skin=Flesh();
+   let has_coat=(t.flags&CGBUF_HAS_COAT)!=0u;
+   let rough=lobe_rough(t.rough,2.*t.spec_var,0.);
+   let coat_r=lobe_rough(t.coat_r,2.*t.spec_var,0.);
+   let floor_r=select(rough,min(rough,coat_r),has_coat);
+   let got=lamp_light_coated(t.p,t.n,t.gn,t.V,surface_f0(t.base,t.metal,t.wetness),rough,
+       select(0.,floor_irrad*sat(floor_r*2.),f.settings.z==0u),q.pos.xy,
+       has_coat,t.n,coat_r,.04,false);
+   var out:LampsOut;
+   out.diffuse=pack_rgb9e5(got.surface.diffuse);
+   out.glossy=pack_rgb9e5(got.surface.glossy);
+   if has_coat{out.coat=pack_rgb9e5(got.coat);}
+   return out;
+}
+@fragment fn custom_resolve(q:Quad)->Pixel{
+   let px=vec2i(q.pos.xy);
+   let word=textureLoad(vis_gbuf0,px,0).x;
+   if word==0u{discard;}
+   let t=thin_pixel(q);
+   told_light=ToldLight(textureLoad(told_shade,px,0).x,
+       unpack_rgb9e5(textureLoad(told_words,px,0,0).x),unpack_rgb9e5(textureLoad(told_words,px,1,0).x),
+       unpack_rgb9e5(textureLoad(told_words,px,2,0).x),unpack_rgb9e5(textureLoad(told_words,px,3,0).x),unpack_rgb9e5(textureLoad(told_words,px,4,0).x));
+   let lit=LitInput(
+       q.pos.xy, 1./max(t.axial,1e-5),
+       t.p, t.V, t.dist,
+       t.n, t.gn, t.n,
+       t.base, t.ao, t.rough, t.metal, t.wetness, t.spec_var,
+       64u, (t.flags&CGBUF_ALLOW_LIGHT)!=0u, (t.flags&CGBUF_UNLIT)!=0u, false, (t.flags&CGBUF_CANOPY)!=0u, (t.flags&CGBUF_ORGANIC)!=0u, false,
+       false, false, false, t.layer,
+       t.emission, false, vec3f(0.), false,
+       t.sheen_w, t.sheen_r, vec3f(1.),
+       (t.flags&CGBUF_HAS_COAT)!=0u, t.coat_w, t.coat_r, .04, vec3f(1.),
+       t.n, t.spec_var, false,
+       vec4f(0.),
+       t.vel, t.reactive, false,
+       1., vec4f(0.), 0.,
+       1., 0., 1.,
+       vec3f(0.), 1., 0., false,
+       vec3f(0.), vec2f(0.),
+       vec3f(0.), vec3f(0.), vec2f(0.), vec2f(0.), vec3f(0.), vec3f(0.),
+   );
+   return without_shadow(shade_lit_surface(lit,true,false,false,true,false),(word>>31u)!=0u);
+}
+struct VisPixel{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+   /*OE_SIGNAL_FIELDS*/
+   @builtin(frag_depth) depth:f32,
+}
+@fragment fn vis_resolve(q:Quad)->VisPixel{
+   let px=vec2i(q.pos.xy);
+   let g0=textureLoad(vis_gbuf0,px,0);
+   if g0.x==0u{discard;}
+   let z=bitcast<f32>(g0.x);
+   let g1=textureLoad(vis_gbuf1,px,0);
+   let inst=g0.y&0x7fffffu;
+   let instance=model_instances[inst];
+   let span=exp2((f32((g0.y>>23u)&255u)-128.)/12.);
+   let uv=vec2f(bitcast<f32>(g0.z),bitcast<f32>(g0.w));
+   let n=vis_oct_decode(unpack2x16snorm(g1.x));
+   let vel=unpack2x16float(g1.y);
+   let vcol=unpack4x8unorm(g1.z);
+   let tangent=select(vec4f(0.),unpack4x8snorm(g1.w),(g0.y&0x80000000u)!=0u);
+
+   let axial=camera_axial(z);
+   let ray=camera_ray(q.uv);
+   let p=f.eye.xyz+ray*axial;
+   let inv_res=vec2f(1.)/max(f.screen.xy,vec2f(1.));
+   let rx=camera_ray(q.uv+vec2f(inv_res.x,0.));
+   let ry=camera_ray(q.uv+vec2f(0.,inv_res.y));
+   let dc=dot(ray,n);
+   let drx=dot(rx,n);
+   let dry=dot(ry,n);
+   let dx=select((rx-ray)*axial,rx*(axial*dc/drx)-ray*axial,abs(drx)>1e-4&&abs(dc)>1e-4);
+   let dy=select((ry-ray)*axial,ry*(axial*dc/dry)-ray*axial,abs(dry)>1e-4&&abs(dc)>1e-4);
+   let ds=vec2f(span,0.);
+   let dt=vec2f(0.,span);
+
+   var v:Varying;
+   v.pos=vec4f(q.pos.xy,z,1./max(axial,1e-5));
+   v.p=p;
+   v.n=n;
+   v.albedo=instance.tint*vec4f(rgb(vcol.rgb),vcol.a);
+   v.uv=uv;
+   let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
+   let primary_slot=instance_primary_slot(instance);
+   let glow_slot=instance_glow_slot(instance);
+   v.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
+   v.dye=instance.glow;
+   let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
+   v.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
+   v.old=vec4f(0.,0.,0.,1.);
+   v.vertex_mask=oe_mask_lane(1.,vec3f(0.));
+   v.flow=vec3f(0.);
+   v.tangent=tangent;
+   v.slab=vec4u(0u);
+   v.blend_v=vcol.r;
+   v.custom_mat=instance.custom_mat;
+
+
+   v.local_p=p;
+   v.local_n=n;
+
+   let shaded=shade_vis_surface(v,dx,dy,ds,dt);
+   var out:VisPixel;
+   out.color=shaded.color;
+   out.motion=vec4f(vel,shaded.motion.z,shaded.motion.w);
+   out.depth=z;
+   /*OE_VIS_SIGNALS*/
+   return out;
+}
+
+
+
+@group(1) @binding(0) var scene_color:texture_2d<f32>;
+@group(1) @binding(1) var scene_depth:texture_depth_2d;
+@group(1) @binding(2) var scene_filter:sampler;
+
+
+const PANE_SIDE:f32=.9;
+fn glass_entry(y:f32)->f32{return y-select(0.,1.,y>.5);}
+fn glass_pane(y:f32)->bool{return glass_entry(y)>=.375;}
+fn glass_extent(y:f32)->f32{let e=glass_entry(y);return 4.*(e-select(0.,.375,e>=.375));}
+fn scene_z(uv:vec2f)->f32{
+    let size=vec2f(textureDimensions(scene_depth));
+    return textureLoad(scene_depth,vec2i(clamp(uv*size,vec2f(0.),size-1.)),0);
+}
+
+
+
+fn bent_uv(v:Varying,inside:vec3f,eye:vec3f,thickness:f32,here:vec2f)->vec2f{
+   let uv=uv_for(f.clip*vec4f(v.p+(inside+eye)*thickness,1.));
+   let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
+   return mix(here,uv,smoothstep(0.,.03,border));
+}
+
+struct Through{
+
+
+   light:vec3f,
+
+
+
+   share:f32,
+
+
+   soft:f32,
+   away:f32,
+}
+
+
+
+fn scene_bell(uv:vec2f,sigma:f32,share:f32,n:u32,turn:f32,front:f32)->vec4f{
+    let size=vec2f(textureDimensions(scene_color));
+
+
+
+
+    let ring=select(min(1.35,.25+.17*f32(n)),0.,n==1u);
+    let own=clamp(.62*log2(max(sigma,1.))-.68,.1,.98);
+    let texel=sigma*inverseSqrt(.3+own+.5*ring*ring);
+    let level=clamp(log2(max(texel,1.)),0.,f32(textureNumLevels(scene_color)-1u));
+    var sum=vec4f(0.);
+    for(var k=0u;k<n;k++){
+        let a=TAU*f32(k)/f32(n)+turn;
+        let tap=clamp(uv+ring*texel*vec2f(cos(a),sin(a))/size,vec2f(0.),vec2f(1.));
+        if scene_z(tap)<=front{sum+=vec4f(textureSampleLevel(scene_color,scene_filter,tap,level).rgb,1.);}
+    }
+    return sum*(share/f32(n));
+}
+
+
+fn scene_beyond(uv:vec2f,reach:f32,front:f32)->f32{
+    let level=min(max(1.,log2(max(1.5*reach,1.))),f32(textureNumLevels(scene_color)-1u));
+    let z=textureSampleLevel(scene_color,scene_filter,uv,level).a;
+
+    let n=camera_near();let span=camera_far()-n;
+    return sat(1.-(n+z*span)/(n+front*span));
+}
+
+
+
+
+fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through{
+   let size=vec2f(textureDimensions(scene_color));
+   let at=vec2i(v.pos.xy);
+   let straight=textureLoad(scene_color,at,0).rgb;
+   let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
+   let n=normalize(v.n+vec3f(1e-15));
+   let root=sqrt(layer.reflectance);
+   let ior=(1.+root)/max(.01,1.-root);
+   let inside=refract(-eye,n,1./ior);
+   let sheet=extent/max(.2,-dot(inside,n));
+   let crossing=mix(sheet,extent*dot(n,eye),curved);
+   let thickness=clamp(crossing,f.refraction.y,f.refraction.w)*layer.weight;
+   let here=v.pos.xy/size;
+   let uv=bent_uv(v,inside,eye,thickness,here);
+
+
+
+   let path=select(1.,crossing/max(extent,.0001),extent>.0001);
+   let kept=pow(clamp(tint,vec3f(.05),vec3f(.995)),vec3f(mix(.18,.43,layer.weight)*min(path,3.)));
+   let share=min(kept.r,min(kept.g,kept.b));
+
+
+
+
+
+
+   let grain=sq(layer.rough);
+   let widest=.835*grain/(1.+.85*grain*grain)*f.lens.x;
+   var middle=widest;
+   var beyond=0.;
+   if widest>.4{
+       for(var k=0;k<3;k++){beyond=scene_beyond(uv,middle,v.pos.z);middle=widest*beyond;}
+       middle=min(middle,f.refraction.z*size.y);
+   }
+   if middle<=.4{
+
+
+
+       let split=.024*layer.weight*(1.-layer.rough);
+       let red=bent_uv(v,refract(-eye,n,1./max(1.01,ior-split)),eye,thickness,here);
+       let blue=bent_uv(v,refract(-eye,n,1./max(1.01,ior+split)),eye,thickness,here);
+       let near=vec3f(scene_z(red),scene_z(uv),scene_z(blue))>vec3f(v.pos.z);
+       let found=vec3f(textureSampleLevel(scene_color,scene_filter,red,0.).r,
+           textureSampleLevel(scene_color,scene_filter,uv,0.).g,
+           textureSampleLevel(scene_color,scene_filter,blue,0.).b);
+       return Through(select(found,straight,near)*kept-straight*share,share,0.,1.);
+   }
+
+
+
+
+   let reads=u32(f.refraction.x);
+   let wide=clamp((5u*reads+7u)/8u,4u,8u);
+   let sum=scene_bell(uv,.65*middle,.65,max(1u,reads-wide),.4,v.pos.z)+scene_bell(uv,1.8*middle,.35,wide,3.54,v.pos.z);
+   return Through(select(straight,sum.rgb/max(sum.a,.01),sum.a>.01)*kept-straight*share,share,smoothstep(.4,3.,middle),1./max(.002,1.-beyond));
+}
+
+
+
+
+
+
+fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
+    let film=f.aux.x<0.;
+    let steps=select(select(24,12,oe_compact()),40,film);
+
+
+    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+    let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+phase),film);
+    var prev_off=0.;
+    var offset=select(.10,.05,film)*(.45+.55*jitter);
+    let near_z=camera_near();let far_z=camera_far();
+    for(var i=0;i<steps;i++){
+        let pos=origin+dir*offset*scale;
+        let u=f.clip*vec4f(pos,1.);
+        let v=uv_for(u);
+        if u.w<=max(.12,near_z)||u.w>far_z||any(abs(v-.5)>vec2f(.498)){break;}
+        let z=scene_z(v);
+        if z>0.{
+            let gap=u.w-camera_axial(z);
+            let thick=(.14+offset*.22)*scale;
+            if gap>=.0&&gap<thick{
+
+
+                var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
+                for(var b=0;b<4;b++){
+                    let mid=.5*(lo+hi);
+                    let mu=f.clip*vec4f(origin+dir*mid*scale,1.);
+                    if mu.w<=max(.12,near_z){lo=mid;continue;}
+                    let mv=uv_for(mu);
+                    let mz=scene_z(mv);
+                    let mg=mu.w-camera_axial(mz);
+                    if mz>0.&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
+                }
+                let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.);
+                let solid=1.-smoothstep(.4,1.,best_gap/((.04+offset*.05)*scale));
+                if solid>0.{return vec4f(textureSampleLevel(scene_color,scene_filter,hit_uv,0.).rgb,fade*solid*.92);}
+            }
+        }
+        prev_off=offset;
+        offset=select(offset*1.16+.045,offset*1.09+.03,film);
+    }
+    return vec4f(0.);
+}
+
+struct Veiled{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+
+
+
+   @location(2) veil:vec4f,
+}
+
+struct Held{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+}
+@fragment fn transparent(v:Varying)->Veiled{return see_through(v,true);}
+
+
+@fragment fn transparent_plain(v:Varying)->Veiled{return see_through(v,false);}
+@fragment fn transparent_held(v:Varying)->Held{let o=see_through(v,true);return Held(o.color,o.motion);}
+const MOST_BEND=.15;
+
+fn bent_view(v:Varying,bend:vec2f)->vec3f{
+   let size=vec2f(textureDimensions(scene_color));
+   let here=v.pos.xy/size;
+
+
+   let turn=bend*v.pos.w;
+   let held=turn/sqrt(1.+dot(turn,turn)/(MOST_BEND*MOST_BEND));
+   let uv=here+vec2f(held.x,-held.y)*f.lens.x/size;
+   let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
+   let bent=mix(here,uv,smoothstep(0.,.03,border));
+   let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
+
+   return select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
+}
+
+struct Shown{base:vec3f,n:vec3f,uv:vec2f,V:vec3f,dist:f32,rough:f32,metal:f32,ao:f32,veil:f32,wetness:f32}
+fn shown_model(v:Varying,facing:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f)->Shown{
+   let away=v.p-f.eye.xyz;let dist=length(away);
+   let flags=v.props.x>>8u;
+   var o=Shown(v.albedo.rgb,facing,v.uv,-away/max(.001,dist),dist,1.-f32(v.props.x&255u)/255.,f32(v.props.y&255u)/255.,1.,1.,
+       select(f.storm.z*v.data.z,v.data.z,(flags&1024u)!=0u));
+   vertex_frame=vec4f(0.);
+   if abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
+       let along=v.tangent.xyz-facing*dot(facing,v.tangent.xyz);
+       if dot(along,along)>1e-12{vertex_frame=vec4f(normalize(along),sign(v.tangent.w));}
+   }
+   if v.props.z>=MODEL_LAYER_END{return o;}
+   let slot=v.props.z-64u;
+   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z);
+   o.ao=detail.occlusion;o.uv=detail.uv;
+   if surfaces.layer[slot].x<=0.{return o;}
+   let sample=baked_grad(slot,o.uv,ds,dt);
+   o.veil=sample.alpha;o.base*=sample.base;
+   var bump=sample.detail;
+   if (flags&256u)==0u{o.rough*=sample.roughness;}
+   if (flags&512u)==0u{o.metal*=sample.metal;}
+   if detail.blend>0.{
+       let over=baked_grad(detail.layer,o.uv,ds,dt);
+       o.base=mix(o.base,over.base,detail.blend);
+       bump=mix(bump,over.detail,detail.blend);
+"#

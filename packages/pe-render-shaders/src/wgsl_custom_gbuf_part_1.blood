@@ -1,0 +1,283 @@
+/// Chunk 2/2 of `packages/render/shaders/custom_gbuf.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_CUSTOM_GBUF_PART_1: str = r#"
+        let normal_sum=fluid_normal*inv;
+        let grain=clamp(dot(out.base,vec3f(.2126,.7152,.0722))*3.7,.42,1.26);
+        let transmission=mix(grain,1.,.23+.58*depth);
+        let c=fluid_tint*inv*transmission*(1.-.32*depth);
+        let response=fluid_response*inv;
+        let r=response.x+out.rough*max(0.,1.-response.y);
+        let detail=mix(.29,.59,depth);
+        out.normal=normalize(mix(out.normal,normal_sum,coverage*detail)+vec3f(1e-12,0.,0.));
+        out.base=mix(out.base,c,coverage);
+        out.rough=mix(out.rough,r,coverage*(.71+.29*fill));
+        out.metal=mix(out.metal,response.z,coverage);
+        out.glow=mix(out.glow,fluid_glow*inv,coverage);
+        out.cover=max(out.cover,coverage);
+    }
+    return out;
+}
+
+
+struct Told{
+    n:vec3f,gn:vec3f,base:vec3f,ao:f32,rough:f32,metal:f32,wetness:f32,veil:f32,
+    glow:vec3f,painted_glow:vec3f,emission:vec3f,
+    layer:Coating,canopy:bool,organic:bool,cloth:bool,allow_light:bool,unlit:bool,
+    alpha:f32,coat:vec2f,sheen:vec2f,
+}
+
+
+struct Slopes{dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,ldx:vec3f,ldy:vec3f}
+fn slopes(v:Varying)->Slopes{
+    return Slopes(dpdx(v.p),dpdy(v.p),dpdx(v.uv),dpdy(v.uv),dpdx(v.local_p),dpdy(v.local_p));
+}
+fn told_surface(v:Varying,by:Slopes)->Told{
+    let dx=by.dx;let dy=by.dy;let ds=by.ds;let dt=by.dt;
+    let ldx=by.ldx;let ldy=by.ldy;
+    let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
+    let kind=v.props.z;
+    vertex_frame=vec4f(0.);
+    if abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
+        let gn0=normalize(v.n+vec3f(1e-15));
+        let along=v.tangent.xyz-gn0*dot(gn0,v.tangent.xyz);
+        if dot(along,along)>1e-12{vertex_frame=vec4f(normalize(along),sign(v.tangent.w));}
+    }
+    var n=normalize(v.n+vec3f(.000001));
+    var base=v.albedo.xyz;
+    let mat_flags=v.props.x>>8u;
+    let rough_ov=(mat_flags&256u)!=0u;
+    let metal_ov=(mat_flags&512u)!=0u;
+    let wet_direct=(mat_flags&1024u)!=0u;
+    var ao=1.;
+    let rough_base=1.-f32(v.props.x&255u)/255.;
+    let metal_base=f32(v.props.y&255u)/255.;
+    var rough=rough_base;var metal=metal_base;
+    var wetness=select(f.storm.z*v.data.z,v.data.z,wet_direct);
+    let lod=clamp(log2(max(.0001,dist*31./f.lens.x)),.0,7.);
+    let allow_light=kind!=17u&&v.data.x!=1001.;
+    let layer=coating(v.props.w);
+    var canopy=layer.family==6u;
+    var organic=canopy;
+    let cloth=false;
+    var veil=1.;
+    let uv=v.uv;
+    if kind>=64u&&kind<MODEL_LAYER_END{
+        let slot=kind-64u;
+        if surfaces.layer[slot].x>0.{
+            let sample=baked_grad(slot,uv,ds,dt);
+            veil=sample.alpha;
+            base*=sample.base;
+            rough=select(rough*sample.roughness,rough_base,rough_ov);
+            metal=select(metal*sample.metal,metal_base,metal_ov);
+            n=cotangent(n,sample.detail,dx,dy,ds,dt);
+            if (u32(surfaces.layer[slot].z)&2u)!=0u{
+                organic=true;
+                canopy=true;
+                n=normalize(mix(v.n,n,.58)+vec3f(0.,.0001,0.));
+                n=select(n,-n,dot(n,V)<0.);
+                metal=0.;
+                rough=max(.51,rough);
+            }
+        }
+    }
+    if organic{
+        let fleck=detail_tex(v.p.xz*.32+v.p.y*.087-fract(f.origin.xz*.32+f.origin.y*.087),lod+.9);
+        base*=.72+.36*fleck.b+.22*fleck.a;
+    }
+    var custom_alpha=-1.;
+    var custom_coat=vec2f(-1.);
+    var custom_sheen=vec2f(-1.);
+    var custom_emission=vec3f(0.);
+    var custom_unlit=false;
+
+    /*OE_CUSTOM_MATERIAL_SURFACE*/
+    /*OE_MATERIAL_HAS_SPOKEN*/
+    if !custom_unlit&&f.storm.w>.0001{
+        let grain=anchored_noise(v.p.xz*4.2+v.p.y*.92,f.origin.xz*4.2+f.origin.y*.92);
+        let cling=smoothstep(.039,.78,n.y+(grain-.5)*.43);
+        let coverage=smoothstep(.0,.73,cling*1.18+f.storm.w-1.03)*smoothstep(.0,.21,f.storm.w);
+        base=mix(base,vec3f(.66,.75,.81)*(.89+.19*grain),coverage);
+        n=normalize(mix(n,vec3f(0.,1.,0.),coverage*.41));
+        rough=mix(rough,.84,coverage);
+        metal*=1.-coverage;
+        wetness*=1.-coverage;
+    }
+    var gn=normalize(v.n+vec3f(1e-15));
+    let fibre_strand=layer.family==4u&&v.dye.w<0.;
+    if layer.family==2u||layer.family==4u||layer.family==5u||layer.family==6u{
+        n=select(n,-n,!fibre_strand&&dot(n,V)<0.);
+        gn=select(gn,-gn,!fibre_strand&&dot(gn,V)<0.);
+    }
+    if v.custom_mat.x!=0u&&(v.custom_mat.z&1u)!=0u{
+        gn=select(gn,-gn,dot(gn,V)<0.);
+    }
+    if !custom_unlit{
+        if layer.family==2u{
+            rough=mix(rough,layer.rough,layer.weight);
+            metal*=1.-layer.weight;
+        }
+        if layer.family==6u{
+            metal*=1.-layer.weight;
+            rough=max(rough,.51*layer.weight);
+        }
+    }
+    var painted_glow=vec3f(0.);
+    if !custom_unlit&&allow_light&&layer.family!=2u&&f.decal.w!=0u&&(v.custom_mat.z&NO_DECALS)==0u{
+
+        let bind_n=(v.local_n+vec3f(1e-12,0.,0.))*select(1.,-1.,dot(gn,v.n)<0.);
+        let paint=decals(v.p,gn,n,base,rough,dx,dy,v.local_p,bind_n,ldx,ldy,u32(round(v.data.x)));
+        base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
+        n=paint.normal;painted_glow=paint.glow;
+    }
+    if !custom_unlit{
+        base*=1.-.19*wetness;
+        rough=mix(rough,max(.118,rough*.384),wetness);
+    }
+    let glow_slot=varying_glow_slot(v.props);
+    let lightmapped=glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.
+        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
+    var glow=vec3f(0.);
+    if !lightmapped&&glow_slot<RTT_FIRST{
+        glow=v.dye.xyz;
+        if glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.{
+            glow*=baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
+        }
+    }
+    return Told(n,gn,base,ao,rough,metal,wetness,veil,glow,painted_glow,custom_emission+glow+painted_glow,
+        layer,canopy,organic,cloth,allow_light,custom_unlit,custom_alpha,custom_coat,custom_sheen);
+}
+
+
+
+
+
+
+struct SurfacePoint{
+    @invariant @builtin(position) pos:vec4f,
+    @location(0) p:vec3f,
+    @location(1) n:vec3f,
+    @location(2) albedo:vec4f,
+    @location(3) uv:vec2f,
+    @location(4) @interpolate(flat) model:vec3u,
+    @location(5) old:vec4f,
+    @location(6) tangent:vec4f,
+    @location(7) local_p:vec3f,
+    @location(8) local_n:vec3f,
+}
+@vertex fn visual_surface(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->SurfacePoint{
+    let v=visual_point(inst,corner);
+    return SurfacePoint(v.pos,v.p,v.n,v.albedo,v.uv,vec3u(inst,v.slab.xy),v.old,v.tangent,v.local_p,v.local_n);
+}
+@fragment fn custom_gbuf_surface(at:SurfacePoint)->CustomGbufOut{
+    var v:Varying;
+    model_fields(&v,model_instances[at.model.x]);
+    v.slab=vec4u(at.model.yz,0u,0u);
+    v.pos=at.pos;v.p=at.p;v.n=at.n;v.albedo=at.albedo;v.uv=at.uv;
+    v.old=at.old;v.tangent=at.tangent;v.local_p=at.local_p;v.local_n=at.local_n;
+    return material_words(v);
+}
+
+
+@fragment fn custom_gbuf_holes(v:Varying)->CustomGbufOut{
+    coverage_test(v);
+    return material_words(v);
+}
+fn material_words(v:Varying)->CustomGbufOut{
+    let t=told_surface(v,slopes(v));
+    return gbuf_words(v,t,dpdx(t.n),dpdy(t.n));
+}
+fn gbuf_words(v:Varying,t:Told,dndu:vec3f,dndv:vec3f)->CustomGbufOut{
+    let n=t.n;let layer=t.layer;
+    let custom_coat=t.coat;let custom_sheen=t.sheen;
+    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
+    let vel=v.pos.xy/f.screen.xy-uv_for(v.old);
+
+    let slab_sheen_w=f32(v.slab.y&255u)*(1./255.);
+    var sheen_w=slab_sheen_w;
+    var sheen_r=select(.5,f32((v.slab.y>>8u)&255u)*(1./255.),slab_sheen_w>0.);
+    if custom_sheen.x>=0.{sheen_w=sat(custom_sheen.x);}
+    if custom_sheen.y>=0.{sheen_r=sat(custom_sheen.y);}
+    let has_sheen=sheen_w>0.;
+
+    var has_coat=false;
+    var coat_w=0.;
+    var coat_r=.18;
+    if (v.slab.x&255u)>0u{
+        has_coat=true;
+        coat_w=f32(v.slab.x&255u)*(1./255.);
+        coat_r=f32((v.slab.x>>8u)&255u)*(1./255.);
+    }else if layer.family==1u{
+        has_coat=true;
+        coat_w=layer.weight;
+        coat_r=layer.rough;
+    }
+    if custom_coat.x>=0.{
+        coat_w=sat(custom_coat.x);
+        has_coat=coat_w>.001;
+    }
+    if custom_coat.y>=0.{
+        coat_r=sat(custom_coat.y);
+    }
+
+    let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
+    let live_glow=((v.props.y&256u)!=0u&&luma(t.glow+t.painted_glow)>.25)||luma(t.painted_glow)>.25;
+    let reactive=sat(max(
+        select(.0,.64,t.organic||t.cloth||live_glow),
+        select(bend_stir(v.p),0.,is_viewmodel),
+    ));
+
+    let is_fabric=layer.family==5u;
+    let pack_sheen_w=select(select(0.,layer.weight,is_fabric),sheen_w,has_sheen);
+    let pack_sheen_r=select(select(0.,layer.rough,is_fabric),sheen_r,has_sheen);
+    var flags=0u;
+    if t.unlit{flags|=CGBUF_UNLIT;}
+    if t.canopy{flags|=CGBUF_CANOPY;}
+    if t.organic{flags|=CGBUF_ORGANIC;}
+    if t.allow_light{flags|=CGBUF_ALLOW_LIGHT;}
+    if has_coat{flags|=CGBUF_HAS_COAT;}
+    if has_sheen{flags|=CGBUF_HAS_SHEEN;}
+    if is_fabric{flags|=CGBUF_FABRIC;}
+    if layer.family==0u&&layer.weight>0.{flags|=CGBUF_CONDUCTOR;}
+
+    let z_bits=max(1u,bitcast<u32>(v.pos.z))|select(0u,0x80000000u,v.data.y<0.);
+    let base_enc=vec4f(sqrt(clamp(t.base,vec3f(0.),vec3f(1.))),sat(t.ao));
+    let rmvw=vec4f(sat(t.rough),sat(t.metal),sat(spec_var*(1./.09)),sat(t.wetness));
+    let cs=vec4f(select(0.,coat_w,has_coat),sat(coat_r),sat(pack_sheen_w),sat(pack_sheen_r));
+    let g0=vec4u(
+        z_bits,
+        pack_s2x16(oct_encode(n)),
+        pack_u4x8(base_enc),
+        pack_u4x8(rmvw),
+    );
+    let g1=vec4u(
+        pack2x16float(vel),
+        pack_rgb9e5(t.emission),
+        pack_u4x8(cs),
+        pack_oct2x8(t.gn)|((u32(round(reactive*255.))&255u)<<16u)|((flags&255u)<<24u),
+    );
+    return CustomGbufOut(g0,g1);
+}
+
+
+
+
+
+struct LayerOut{
+    @location(0) base:vec4f,
+    @location(1) normal:vec4f,
+    @location(2) surface:vec4f,
+    @location(3) glow:vec4f,
+}
+@fragment fn custom_layer_model(v:Varying)->LayerOut{
+    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
+    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
+    let t=told_surface(v,slopes(v));
+    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+    if t.alpha>=0.{alpha=sat(t.alpha);}
+    if coverage<v.dye.w||alpha<.002{discard;}
+    return LayerOut(vec4f(clamp(t.base,vec3f(0.),vec3f(1.)),alpha),vec4f(.5+.5*t.n,alpha),
+        vec4f(sat(t.rough),sat(t.metal),sat(t.wetness),alpha),vec4f(t.emission,alpha));
+}
+"#

@@ -1,0 +1,725 @@
+/// Chunk 3/4 of `packages/render/shaders/screen.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_SCREEN_PART_2: str = r#"            let oy=select(-1.,1.,(k&2)!=0);
+            let cuv=clamp(uv+vec2f(ox,oy)*px,half_in,vec2f(1.)-half_in);
+            let sc=textureSampleLevel(image,interpolate_color,cuv,0.);
+            let y=rgb_to_ycocg(taa_tonemap_g(sc.rgb,gain));
+            m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);
+            if sc.w<min_d{min_d=sc.w;best_uv=cuv;}
+            if sc.w>max_d{max_d=sc.w;far_uv=cuv;}
+        }
+        if holding{
+            for(var oy=-1;oy<=1;oy++){
+                for(var ox=-1;ox<=1;ox++){
+                    let texel=clamp(cur_px+vec2i(ox,oy),vec2i(0),img_max);
+                    let tw=textureLoad(image,texel,0).w;
+                    let held=tw<0.;
+                    let same=held==cur_vm;
+                    let mid_uv=(vec2f(texel)+.5)*px;
+                    has_vm|=held;vm_has_both|=!same;
+                    if held&&-tw<held_d{held_d=-tw;held_uv=mid_uv;}
+                    if same{
+                        let ad=abs(tw);
+                        if ad<vm_min_d{vm_min_d=ad;near_uv=mid_uv;}
+                        vm_max_d=max(vm_max_d,ad);
+                    }
+                }
+            }
+            if has_vm{out_w=textureLoad(image,cur_px,0).w;best_uv=select(near_uv,held_uv,vm_has_both);}
+        }
+    }else{
+        let exact_center=textureLoad(image,cur_px,0);
+        out_w=exact_center.w;
+        cur_vm=holding&&exact_center.w<0.;
+        if holding&&cur_vm{has_vm=true;held_d=-exact_center.w;}
+        let bh_sigma=mix(.85,.62,upscale_t);
+        let l2_tight=mix(1.,1.35,upscale_t);
+        let c_din=(vec2f(cur_px)+.5)-in_pos;
+        let low_in=max(c_din-1.,.5-in_pos);
+        let high_in=min(c_din+1.,vec2f(img_max)+.5-in_pos);
+        let along_x=vec3f(low_in.x,c_din.x,high_in.x);
+        let along_y=vec3f(low_in.y,c_din.y,high_in.y);
+        let bx=exp(along_x*along_x*(-2.29/(bh_sigma*bh_sigma)));
+        let by=exp(along_y*along_y*(-2.29/(bh_sigma*bh_sigma)));
+        let lx=tsr_lanczos2(along_x*l2_tight);
+        let ly=tsr_lanczos2(along_y*l2_tight);
+        var d_w=abs(out_w);var d_e=d_w;var d_n=d_w;var d_s=d_w;
+        for(var oy=-1;oy<=1;oy++){
+            let bwy=by[oy+1];let lwy=ly[oy+1];
+            for(var ox=-1;ox<=1;ox++){
+                let texel=clamp(cur_px+vec2i(ox,oy),vec2i(0),img_max);
+                let there=textureLoad(image,texel,0);
+                let rgb=max(vec3f(0.),there.rgb);
+                let held=holding&&there.w<0.;
+                let same=held==cur_vm;
+                let mid_uv=(vec2f(texel)+.5)*px;
+                if holding{
+                    has_vm|=held;vm_has_both|=!same;
+                    if held&&-there.w<held_d{held_d=-there.w;held_uv=mid_uv;}
+                }
+                let shown_c=taa_tonemap_g(rgb,gain);
+                if same{
+                    let ad=abs(there.w);
+                    if holding{if ad<vm_min_d{vm_min_d=ad;near_uv=mid_uv;}vm_max_d=max(vm_max_d,ad);}
+                    if ox==1&&oy==0{d_e=ad;}else if ox==-1&&oy==0{d_w=ad;}
+                    else if ox==0&&oy==1{d_s=ad;}else if ox==0&&oy==-1{d_n=ad;}
+                    let lum=luma(rgb);
+                    if ox!=0||oy!=0{nb_luma_sum+=lum;nb_luma_cnt+=1.;}
+                    tm_min=min(tm_min,shown_c);tm_max=max(tm_max,shown_c);
+                    bh+=vec4f(shown_c,1.)*(bx[ox+1]*bwy*(1./(1.+lum)));
+                    l2+=vec4f(shown_c,1.)*(lx[ox+1]*lwy);
+                }
+                let y=rgb_to_ycocg(shown_c);
+                m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);
+                if there.w<min_d{min_d=there.w;best_uv=mid_uv;}
+                if there.w>max_d{max_d=there.w;far_uv=mid_uv;}
+            }
+        }
+        let cd0=abs(out_w);
+        let s_ex=d_e-cd0;let s_wx=cd0-d_w;
+        let s_sy=d_s-cd0;let s_ny=cd0-d_n;
+        d_slope=vec2f(select(s_wx,s_ex,abs(s_ex)<abs(s_wx)),select(s_ny,s_sy,abs(s_sy)<abs(s_ny)));
+        let inner=vec2f((cur_px>vec2i(0))&(cur_px<img_max));
+        depth_bend=max(abs(s_ex-s_wx)*inner.x,abs(s_sy-s_ny)*inner.y)>max(.015,cd0*.005);
+        c_y=rgb_to_ycocg(taa_tonemap_g(max(vec3f(0.),exact_center.rgb),gain));
+        if has_vm{best_uv=select(near_uv,held_uv,vm_has_both);}
+    }
+
+    let mean=m1*(1./9.);
+    let sigma=sqrt(max(vec3f(0.),m2*(1./9.)-mean*mean));
+    let movement_center=textureSampleLevel(vectors,interpolate_color,uv,0.);
+    var movement_near=movement_center;
+    if any(best_uv!=uv){movement_near=textureSampleLevel(vectors,interpolate_color,best_uv,0.);}
+    let velocity=movement_near.xy;
+    let reactive=sat(max(movement_center.z,movement_near.z*.5));
+    let own_d=select(abs(min_d),select(vm_min_d,held_d,vm_has_both),has_vm);
+    let own=own_motion_from(best_uv,own_d,velocity);
+    let moves=own>.05;
+    if upscaling{
+        let c_tm=taa_tonemap_g(max(vec3f(0.),textureLoad(image,cur_px,0).rgb),gain);
+        let bh_tm=select(c_tm,bh.rgb/max(1e-4,bh.w),bh.w>1e-4);
+        let l2_tm=select(bh_tm,clamp(l2.rgb/max(1e-4,l2.w),tm_min,tm_max),l2.w>1e-4);
+        let rec_tm=mix(bh_tm,l2_tm,mix(.88,.40,reactive));
+        cur_rgb=clamp(taa_untonemap_g(clamp(rec_tm,vec3f(0.),vec3f(.9999)),inv_gain),vec3f(0.),vec3f(65504.));
+        corr_rgb=cur_rgb;
+    }
+    let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
+    if any(abs(old-.5)>vec2f(.5))||cut_history{
+        return vec4f(cur_rgb,out_w);
+    }
+
+
+    if f.motion_ctrl.w<0.&&reactive<.01&&length((old-v.uv)*f.screen.xy)<.02{
+        let was=textureLoad(history,vec2i(v.pos.xy),0).rgb;
+        let sum=mix(taa_tonemap_g(was,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
+        return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
+    }
+    let dim=f.screen.zw;
+    let inv=1./dim;
+    let pos=old*dim;
+    let tc1=floor(pos-.5)+.5;
+    let t=pos-tc1;
+    let a=select(.53,.66,upscaling);
+    let w0=t*(-a+t*(2.*a-a*t));
+    let w1=1.+t*t*(a-3.+(2.-a)*t);
+    let w2=t*(a+t*(3.-2.*a-(2.-a)*t));
+    let w3=t*t*(-a+a*t);
+    let w12=w1+w2;
+    let off12=w2/max(w12,vec2f(1e-5));
+    let half_px=inv*.5;
+    let tc0=clamp((tc1-1.)*inv,half_px,vec2f(1.)-half_px);
+    let tc3=clamp((tc1+2.)*inv,half_px,vec2f(1.)-half_px);
+    let tc12=clamp((tc1+off12)*inv,half_px,vec2f(1.)-half_px);
+    let center_h=textureSampleLevel(history,interpolate_color,tc12,0.);
+
+    let screen_motion=length((old-v.uv)*f.screen.xy);
+    let cur_d_abs=abs(out_w);
+    let sub_off_in=in_pos-(vec2f(cur_px)+.5);
+    let plane_d=max(.01,cur_d_abs+dot(d_slope,sub_off_in));
+    let slope=abs(d_slope.x)+abs(d_slope.y);
+    let tolerance=select(max(.06,cur_d_abs*.046),max(.05,cur_d_abs*.05),cur_vm);
+    let world_hd=center_h.w;
+    var stale=min(abs(cur_d_abs-world_hd),abs(plane_d-world_hd))>tolerance;
+    var edge=max_d-min_d>tolerance+slope*1.5;
+    let margin=tolerance+(max_d-min_d)*.7*(1.-smoothstep(.012,.32,screen_motion));
+    var support=world_hd>=min_d-margin&&world_hd<=max_d+margin;
+    var hard_disocc=false;
+    var vm_case=false;
+    if holding{
+        let hist_px=clamp(vec2i(old*dim),vec2i(0),vec2i(dim)-vec2i(1));
+        let exact_hw=textureLoad(history,hist_px,0).w;
+        let hist_vm=exact_hw<0.;
+        vm_case=has_vm||hist_vm;
+        if vm_case{
+            let layer_match=cur_vm==hist_vm;
+            let hist_d=abs(exact_hw);
+            stale=!layer_match||min(abs(cur_d_abs-hist_d),abs(plane_d-hist_d))>tolerance;
+            edge=vm_has_both||(vm_max_d-vm_min_d)>tolerance;
+            let vm_margin=tolerance+(vm_max_d-vm_min_d)*.7*(1.-smoothstep(.012,.32,screen_motion));
+            support=layer_match&&hist_d>=vm_min_d-vm_margin&&hist_d<=vm_max_d+vm_margin;
+            if !layer_match||hist_d<vm_min_d-tolerance{stale=true;support=false;hard_disocc=true;}
+            if vm_has_both{stale=false;edge=true;support=true;hard_disocc=false;}
+        }
+    }
+    let bg_reveal=!vm_case&&world_hd<min_d-tolerance;
+    if bg_reveal{
+        stale=true;
+        support=false;
+    }
+
+    var mismatch=length((movement_center.xy-velocity)*f.screen.xy);
+    if ((edge&&(support||screen_motion<.20)&&jittered)||upscaling)&&any(far_uv!=uv)&&!vm_case{
+        let far_motion=textureSampleLevel(vectors,interpolate_color,far_uv,0.).xy;
+        mismatch=max(mismatch,length((far_motion-velocity)*f.screen.xy));
+    }
+    let parked=jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64&&!vm_case&&!hard_disocc;
+    if bg_reveal&&!(parked&&edge){return vec4f(cur_rgb,out_w);}
+    let vel_div_reject=smoothstep(.45,1.35,mismatch);
+    let adjacent=select(0.,(1.-smoothstep(.25,1.45,screen_motion))*(1.-vel_div_reject*select(0.,.85,stale)),edge&&support&&jittered&&!hard_disocc);
+    let base_cap=mix(.89,.938,upscale_t);
+    let reactive_drop=mix(.55,.68,upscale_t);
+    let base=max(0.,base_cap-reactive*reactive_drop)*(.42+.58*exp(-.078*screen_motion));
+    let stable=select(0.,(1.-smoothstep(.012,.3,screen_motion))*(1.-smoothstep(.62,.91,reactive)),jittered);
+    let still=stable*(1.-sat(reactive));
+    let stable_target=mix(.885,.938,upscale_t);
+    let pan_target=select(.94,.95,upscaling);
+    let pan=(1.-smoothstep(.05,.25,own))*select(0.,smoothstep(.03,.48,screen_motion)*
+        (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale)&&!hard_disocc);
+    let layered=select(0.,(1.-smoothstep(1.,2.,mismatch))*(1.-smoothstep(.1,.65,reactive)),edge&&support&&jittered);
+    let normal_weight=mix(select(mix(base,stable_target,stable),base*layered,stale),mix(mix(.915,.935,upscale_t)-.14*reactive,mix(.86,.915,upscale_t),stable),adjacent);
+    var k=mix(normal_weight,pan_target,pan);
+
+
+
+
+    let tn=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc0.y),0.);
+    var r=center_h.rgb*(w12.x*w12.y)+tn.rgb*(w12.x*w0.y);
+    var old_near=tn.w;var old_far=tn.w;
+    let yn=rgb_to_ycocg(taa_tonemap_g(tn.rgb,gain));
+    var prev_y_sum=yn.x;var prev_lo=yn;var prev_hi=yn;
+    var seen_lo=min(center_h.rgb,tn.rgb);var seen_hi=max(center_h.rgb,tn.rgb);
+    {
+        let tw=textureSampleLevel(history,interpolate_color,vec2f(tc0.x,tc12.y),0.);
+        r+=tw.rgb*(w0.x*w12.y);
+        old_near=min(old_near,tw.w);old_far=max(old_far,tw.w);
+        let yw=rgb_to_ycocg(taa_tonemap_g(tw.rgb,gain));
+        prev_y_sum+=yw.x;prev_lo=min(prev_lo,yw);prev_hi=max(prev_hi,yw);
+        if upscaling{seen_lo=min(seen_lo,tw.rgb);seen_hi=max(seen_hi,tw.rgb);}
+    }
+    {
+        let te=textureSampleLevel(history,interpolate_color,vec2f(tc3.x,tc12.y),0.);
+        r+=te.rgb*(w3.x*w12.y);
+        old_near=min(old_near,te.w);old_far=max(old_far,te.w);
+        let ye=rgb_to_ycocg(taa_tonemap_g(te.rgb,gain));
+        prev_y_sum+=ye.x;prev_lo=min(prev_lo,ye);prev_hi=max(prev_hi,ye);
+        if upscaling{seen_lo=min(seen_lo,te.rgb);seen_hi=max(seen_hi,te.rgb);}
+    }
+    {
+        let ts=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc3.y),0.);
+        r+=ts.rgb*(w12.x*w3.y);
+        old_near=min(old_near,ts.w);old_far=max(old_far,ts.w);
+        let ys=rgb_to_ycocg(taa_tonemap_g(ts.rgb,gain));
+        prev_y_sum+=ys.x;prev_lo=min(prev_lo,ys);prev_hi=max(prev_hi,ys);
+        if upscaling{seen_lo=min(seen_lo,ts.rgb);seen_hi=max(seen_hi,ts.rgb);}
+    }
+    let norm=w12.x*w0.y+w0.x*w12.y+w12.x*w12.y+w3.x*w12.y+w12.x*w3.y;
+    var hist_rgb=clamp(r/max(1e-5,norm),vec3f(0.),vec3f(65504.));
+    if upscaling{
+
+
+        let clamp_lo=min(seen_lo,taa_untonemap_g(tm_min,inv_gain));
+        let clamp_hi=max(seen_hi,taa_untonemap_g(tm_max,inv_gain));
+        hist_rgb=clamp(clamp(hist_rgb,clamp_lo,clamp_hi),vec3f(0.),vec3f(65504.));
+    }
+    let hist_y=rgb_to_ycocg(taa_tonemap_g(hist_rgb,gain));
+
+
+
+    let shared_edge=edge&&old_far>=min_d-tolerance&&old_near<=max_d+tolerance
+        &&old_far>=world_hd-margin&&old_near<=world_hd+margin;
+    if bg_reveal&&!(parked&&shared_edge){return vec4f(cur_rgb,out_w);}
+    let near_gap=max(.015,cur_d_abs*.005)+slope+distance(f.eye.xyz,f.prev_eye.xyz);
+    if !vm_case&&world_hd<min_d-near_gap{
+        let flat_reveal=old_far<min_d-near_gap&&(!parked||upscaling||max_d-min_d<near_gap);
+        let passed=!jittered||moves||slip(v.uv,world_hd,uv-velocity)>.75;
+        if (screen_motion>.5&&passed)||flat_reveal{
+            let missing=max(lo_y-hist_y,hist_y-hi_y);
+            if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,out_w);}
+        }
+    }
+    let usual=.2*(hist_y.x+prev_y_sum);
+    let previous_luma=.125*(4.*hist_y.x+prev_y_sum);
+    let disjoint=max(prev_lo-hi_y,lo_y-prev_hi)-min(vec3f(.08),.55*(prev_hi-prev_lo));
+    let spread=max(disjoint.x,max(disjoint.y,disjoint.z));
+    let replaced=spread/shown_scale(max(hi_y.x,prev_hi.x))>.04;
+    let shifted=parked&&!depth_bend&&abs(mean.x-usual)>.01+max(1.25*sigma.x,.625*(prev_hi.x-prev_lo.x));
+    if parked&&shared_edge&&!replaced{
+        k=max(k,mix(base,stable_target,stable));
+    }
+    let var_ratio=abs(hist_y.x-mean.x)/max(sigma.x+.01,.015);
+    let var_disocc=select(0.,smoothstep(3.,6.,var_ratio),(stale||mismatch>.35)&&!parked);
+    k*=1.-var_disocc*.85;
+
+
+    if !vm_case{
+        let step_seen=shown_scale(max(hist_y.x,hi_y.x));
+        let delta=mean.x-previous_luma;
+        let observed=(c_y.x-hist_y.x)*sign(delta);
+        let signal=min(abs(delta)-.46*sigma.x,observed);
+        let lighting=select(smoothstep(.016,.065,signal/step_seen),0.,edge||depth_bend||moves);
+        let off=max(lo_y-hist_y,hist_y-hi_y)/step_seen;
+        let outside=max(off.x,max(off.y,off.z));
+        let changed_light=max(lighting,select(0.,smoothstep(.012,.055,outside),!depth_bend&&(replaced||shifted)));
+        let separates=smoothstep(.6,2.4,mismatch)*smoothstep(.2,1.4,own);
+        let conflict=smoothstep(.014,.085,length(hist_y-c_y)/step_seen);
+        let reject=max(changed_light,.84*separates*conflict);
+        k=min(k,mix(1.,.115,reject));
+    }
+    k=min(k,1.-f.motion_ctrl.w);
+    if k<=0.{return vec4f(cur_rgb,out_w);}
+    let moving=smoothstep(.05,1.7,screen_motion);
+    let confidence=max(still,pan);
+    let gamma=mix(mix(1.25,2.35,confidence),.90,max(moving*(1.-pan),reactive*.75));
+    let relax=vec3f(.003+confidence*.007,.0015+confidence*.0035,.0015+confidence*.0035)+confidence*.04*(hi_y-lo_y);
+    let footprint=pan*(vec3f(.004,.002,.002)+.082*(hi_y-lo_y));
+    let box_lo=max(lo_y-relax,mean-gamma*sigma)-footprint;
+    let box_hi=min(hi_y+relax,mean+gamma*sigma)+footprint;
+    let clipped_y=clip_aabb(box_lo,box_hi,hist_y);
+    var fresh=mix(corr_rgb,cur_rgb,stable*.94*(1.-k));
+    if upscaling&&reactive<.5{
+        let cur_luma=luma(cur_rgb);
+        let nb_luma=nb_luma_sum/max(1.,nb_luma_cnt);
+        let spike=smoothstep(3.,9.,cur_luma/max(nb_luma,.2))*smoothstep(2.,6.,cur_luma);
+        if spike>1e-3{
+            let cap_luma=mix(cur_luma,max(nb_luma*3.,2.),spike*.55*(1.-reactive*2.));
+            fresh=cur_rgb*(cap_luma/max(cur_luma,1e-4));
+        }
+    }
+    let fresh_y=rgb_to_ycocg(taa_tonemap_g(fresh,gain));
+    let resolved=taa_untonemap_g(ycocg_to_rgb(mix(fresh_y,clipped_y,k)),inv_gain);
+    return vec4f(clamp(resolved,vec3f(0.),vec3f(65504.)),out_w);
+}
+fn bloom_karis_weight(c:hp3)->hp{
+    return hp(1.)/(hp(1.)+dot(c,hp3(.2126,.7152,.0722)));
+}
+fn bloom_threshold_color(c:hp3)->hp3{
+    let br=max(c.r,max(c.g,c.b));
+    let thr=hp(f.display[3].w);
+    let knee=max(thr*hp(.5),hp(.05));
+    let soft=clamp(br-thr+knee,hp(0.),hp(2.)*knee);
+    let contrib=max(br-thr,(soft*soft)/(hp(4.)*knee+hp(1e-4)))/max(br,hp(1e-4));
+    return min(c*max(hp(0.),contrib),hp3(64.));
+}
+
+
+fn bloom_source(uv:vec2f)->hp3{return hp3(min(max(source(uv),vec3f(0.)),vec3f(1024.)));}
+fn bloom_step()->vec2f{return 1./vec2f((textureDimensions(image)+vec2u(1u))/vec2u(2u));}
+fn bloom_combine(q0:hp3,q1:hp3,q2:hp3,q3:hp3,q4:hp3)->vec4f{
+    let t0=bloom_threshold_color(q0*hp(.25));
+    let t1=bloom_threshold_color(q1*hp(.25));
+    let t2=bloom_threshold_color(q2*hp(.25));
+    let t3=bloom_threshold_color(q3*hp(.25));
+    let t4=bloom_threshold_color(q4*hp(.25));
+    let w0=bloom_karis_weight(t0)*hp(.5);
+    let w1=bloom_karis_weight(t1)*hp(.125);
+    let w2=bloom_karis_weight(t2)*hp(.125);
+    let w3=bloom_karis_weight(t3)*hp(.125);
+    let w4=bloom_karis_weight(t4)*hp(.125);
+    return vec4f(vec3f((t0*w0+t1*w1+t2*w2+t3*w3+t4*w4)/max(hp(1e-4),w0+w1+w2+w3+w4)),1.);
+}
+fn bloom_gather_source(at:vec2f,step:vec2f)->vec4f{
+    let hs=step*.5;
+    let q0=bloom_source(at-hs)+bloom_source(at+vec2f(hs.x,-hs.y))+bloom_source(at+vec2f(-hs.x,hs.y))+bloom_source(at+hs);
+    let c0=bloom_source(at-step);
+    let c1=bloom_source(at+vec2f(0.,-step.y));
+    let c2=bloom_source(at+vec2f(step.x,-step.y));
+    let c3=bloom_source(at+vec2f(-step.x,0.));
+    let c4=bloom_source(at);
+    let c5=bloom_source(at+vec2f(step.x,0.));
+    let c6=bloom_source(at+vec2f(-step.x,step.y));
+    let c7=bloom_source(at+vec2f(0.,step.y));
+    let c8=bloom_source(at+step);
+    return bloom_combine(q0,c0+c1+c3+c4,c1+c2+c4+c5,c3+c4+c6+c7,c4+c5+c7+c8);
+}
+@fragment fn bloom_prefilter(v:Quad)->@location(0) vec4f{
+    let step=bloom_step();
+    let at=(floor(v.pos.xy)+.5)*step;
+    return bloom_gather_source(at,step);
+}
+
+
+fn bloom_over_layer(uv:vec2f)->hp3{
+    let light=max(source(uv),vec3f(0.));
+    let layer=textureSampleLevel(particle_layer,interpolate_color,uv,0.);
+    return hp3(min(light*layer.w+layer.rgb,vec3f(1024.)));
+}
+@fragment fn bloom_before(v:Quad)->@location(0) vec4f{
+    let step=bloom_step();
+    let here=(floor(v.pos.xy)+.5)*step+f.lens.yz*vec2f(.5,-.5);
+    let texel=clamp(vec2i(here*f.screen.xy),vec2i(0),vec2i(f.screen.xy)-1);
+    let at=here-textureLoad(vectors,texel,0).xy-f.aux.zw*vec2f(.5,-.5);
+    if textureDimensions(particle_layer).x==1u{
+        return bloom_gather_source(at,step);
+    }
+    let hs=step*.5;
+    let q0=bloom_over_layer(at-hs)+bloom_over_layer(at+vec2f(hs.x,-hs.y))+bloom_over_layer(at+vec2f(-hs.x,hs.y))+bloom_over_layer(at+hs);
+    let c0=bloom_over_layer(at-step);
+    let c1=bloom_over_layer(at+vec2f(0.,-step.y));
+    let c2=bloom_over_layer(at+vec2f(step.x,-step.y));
+    let c3=bloom_over_layer(at+vec2f(-step.x,0.));
+    let c4=bloom_over_layer(at);
+    let c5=bloom_over_layer(at+vec2f(step.x,0.));
+    let c6=bloom_over_layer(at+vec2f(-step.x,step.y));
+    let c7=bloom_over_layer(at+vec2f(0.,step.y));
+    let c8=bloom_over_layer(at+step);
+    return bloom_combine(q0,c0+c1+c3+c4,c1+c2+c4+c5,c3+c4+c6+c7,c4+c5+c7+c8);
+}
+
+
+
+@fragment fn bloom_eighth(v:Quad)->@location(0) vec4f{
+    let px=1./vec2f(textureDimensions(bloom));
+    var sum=hp3(0.);
+    for(var y=-3;y<=3;y+=2){
+        for(var x=-3;x<=3;x+=2){
+            let weight=select(hp(.03125),hp(.15625),abs(x)==1&&abs(y)==1);
+            sum+=weight*hp3(textureSampleLevel(bloom,interpolate_color,v.uv+vec2f(f32(x),f32(y))*px,0.).rgb);
+        }
+    }
+    return vec4f(vec3f(sum),1.);
+}
+
+
+
+fn bloom_sizes(eighth:vec2u)->array<vec2u,2>{
+    let a=(eighth+1u)/2u;
+    return array(a,(a+1u)/2u);
+}
+@fragment fn bloom_small(v:Quad)->@location(0) vec4f{
+    let above=textureDimensions(bloom);
+    let sizes=bloom_sizes(above);
+    var at=vec2u(v.pos.xy);
+    let last=at.x>=sizes[0].x;
+    if last{at.x-=sizes[0].x;}
+    if any(at>=select(sizes[0],sizes[1],last)){return vec4f(0.);}
+    let px=1./vec2f(above);
+
+    let most=vec2f(above)-.5;
+    var sum=vec3f(0.);
+    if !last{sum=textureSampleLevel(bloom,interpolate_color,min(vec2f(at)*2.+1.,most)*px,0.).rgb;}
+    else{for(var i=0u;i<4u;i++){
+        sum+=.25*textureSampleLevel(bloom,interpolate_color,min(vec2f(at)*4.+vec2f(1.)+2.*vec2f(vec2u(i&1u,i>>1u)),most)*px,0.).rgb;
+    }}
+    return vec4f(sum,1.);
+}
+fn bloom_tent(level:texture_2d<f32>,uv:vec2f,at:vec2u,size:vec2u)->vec3f{
+    let whole=1./vec2f(textureDimensions(level));
+    var sum=vec3f(0.);
+    for(var i=0u;i<4u;i++){
+        let by=select(vec2f(-.65),vec2f(.65),vec2<bool>((i&1u)!=0u,(i&2u)!=0u));
+
+        let texel=clamp(uv*vec2f(size)+by,vec2f(.5),vec2f(size)-.5);
+        sum+=textureSampleLevel(level,interpolate_color,(vec2f(at)+texel)*whole,0.).rgb;
+    }
+    return sum*.25;
+}
+
+
+@fragment fn bloom_join(v:Quad)->@location(0) vec4f{
+    let eighth=textureDimensions(bloom_in_a);
+    let sizes=bloom_sizes(eighth);
+
+    var sum=.5*textureSampleLevel(bloom,interpolate_color,(floor(v.pos.xy)*2.+1.)/vec2f(textureDimensions(bloom)),0.).rgb;
+    sum+=.25*bloom_tent(bloom_in_a,v.uv,vec2u(0u),eighth);
+    sum+=.125*bloom_tent(bloom_in_b,v.uv,vec2u(0u),sizes[0]);
+    sum+=.125*bloom_tent(bloom_in_b,v.uv,vec2u(sizes[0].x,0u),sizes[1]);
+    return vec4f(sum,1.);
+}
+
+
+
+const ACES2_RGB_TO_LMS=mat3x3f(
+    vec3f(0.3103371, 0.1512899, 0.0257851),
+    vec3f(0.6174493, 0.7647279, 0.1362905),
+    vec3f(0.0722136, 0.0839823, 0.8379245),
+);
+const ACES2_LMS_TO_RGB=mat3x3f(
+    vec3f( 5.3137690,-1.0520842, 0.0076059),
+    vec3f(-4.2853236, 2.1798976,-0.2226954),
+    vec3f(-0.0284454,-0.1278134, 1.2150895),
+);
+
+const ACES2_LMS_TO_AAB=mat3x3f(
+    vec3f(0.6557377, 1.0000000, 0.1111111),
+    vec3f(0.3278689,-1.0909091, 0.1111111),
+    vec3f(0.0163934, 0.0909091,-0.2222222),
+);
+const ACES2_AAB_TO_LMS=mat3x3f(
+    vec3f(1.0000000, 1.0000000, 1.0000000),
+    vec3f(0.3214540,-0.6350677,-0.1568068),
+    vec3f(0.2052744,-0.1860299,-4.4903778),
+);
+const ACES2_K_CAM:f32=6.472;
+fn aces2_cam_fwd1(x:f32)->f32{
+    let p=pow(max(x,0.),.42);
+    return (1.+ACES2_K_CAM)*p/(ACES2_K_CAM+p);
+}
+fn aces2_cam_fwd3(x:vec3f)->vec3f{
+    let p=pow(max(x,vec3f(0.)),vec3f(.42));
+    return (1.+ACES2_K_CAM)*p/(vec3f(ACES2_K_CAM)+p);
+}
+fn aces2_cam_inv1(y:f32)->f32{
+    let yc=clamp(y,0.,(1.+ACES2_K_CAM)*.9999);
+    let p=ACES2_K_CAM*yc/max((1.+ACES2_K_CAM)-yc,1e-5);
+    return pow(p,1./.42);
+}
+fn aces2_cam_inv3(y:vec3f)->vec3f{
+    let yc=clamp(y,vec3f(0.),vec3f((1.+ACES2_K_CAM)*.9999));
+    let p=ACES2_K_CAM*yc/max(vec3f(1.+ACES2_K_CAM)-yc,vec3f(1e-5));
+    return pow(p,vec3f(1./.42));
+}
+
+fn aces2_tonescale(y_in:f32,peak:f32)->f32{
+    let y=max(y_in,0.);
+    let t1=.04;
+    let m2=.5*(peak+sqrt(peak*(peak+4.*t1)));
+    let s2=.18*(pow(m2/.213646,1./1.15)-1.);
+    let r=m2*pow(y/max(y+s2,1e-6),1.15);
+    return (r*r)/(r+t1);
+}
+fn aces2_tonemap(rgb:vec3f,peak:f32)->vec3f{
+    let c=max(rgb,vec3f(0.));
+    let lms_a=aces2_cam_fwd3(ACES2_RGB_TO_LMS*c);
+    let aab=ACES2_LMS_TO_AAB*lms_a;
+    if aab.x<=1e-6{return vec3f(0.);}
+    let y_scene=aces2_cam_inv1(aab.x);
+    let y_ts=aces2_tonescale(y_scene,peak);
+    let a_ts=aces2_cam_fwd1(y_ts);
+
+    let j_ratio=a_ts/max(aab.x,1e-6);
+    let m_chroma=length(aab.yz);
+    let hi_t=sat(y_ts/max(peak,1e-4));
+    let hi_desat=1.-.85*pow(hi_t,2.4);
+    let m_comp=1./(1.+.12*m_chroma*(1.+2.*hi_t));
+    let ab_scale=j_ratio*hi_desat*m_comp;
+    let lms_a_out=ACES2_AAB_TO_LMS*vec3f(a_ts,aab.y*ab_scale,aab.z*ab_scale);
+    let out_raw=ACES2_LMS_TO_RGB*aces2_cam_inv3(max(lms_a_out,vec3f(0.)));
+
+    let mn=min(out_raw.r,min(out_raw.g,out_raw.b));
+    let mx=max(out_raw.r,max(out_raw.g,out_raw.b));
+    var t_scale=1.;
+    if mn<0.&&y_ts>0.{t_scale=min(t_scale,y_ts/max(y_ts-mn,1e-6));}
+    if mx>peak&&y_ts<peak{t_scale=min(t_scale,(peak-y_ts)/max(mx-y_ts,1e-6));}
+    return clamp(vec3f(y_ts)+(out_raw-vec3f(y_ts))*t_scale,vec3f(0.),vec3f(peak));
+}
+
+
+const AGX_INSET=mat3x3f(
+    vec3f(0.84247906,0.04232824,0.04237565),
+    vec3f(0.07843360,0.87846864,0.07843360),
+    vec3f(0.07922375,0.07916613,0.87914297),
+);
+const AGX_OUTSET=mat3x3f(
+    vec3f( 1.19687901,-0.05289685,-0.05297164),
+    vec3f(-0.09802088, 1.15190313,-0.09804345),
+    vec3f(-0.09902974,-0.09896118, 1.15107367),
+);
+fn agx_contrast(x:vec3f)->vec3f{
+    let x2=x*x;
+    let x4=x2*x2;
+    return 15.5*x4*x2-40.14*x4*x+31.96*x4-6.868*x2*x+.4298*x2+.1191*x-.00232;
+}
+fn agx_tonemap(rgb:vec3f,punchy:bool)->vec3f{
+    var v=AGX_INSET*max(rgb,vec3f(0.));
+    v=clamp((log2(max(v,vec3f(1e-10)))+12.47393)*(1./16.5),vec3f(0.),vec3f(1.));
+    v=sat3(agx_contrast(v));
+    if punchy{
+        v=pow(v,vec3f(1.35));
+        let l=luma(v);
+        v=max(vec3f(0.),vec3f(l)+1.4*(v-vec3f(l)));
+    }
+    v=sat3(AGX_OUTSET*v);
+
+    return pow(v,vec3f(2.2));
+}
+
+
+
+fn lens_optics()->vec4f{
+    let bits=bitcast<u32>(f.air_reach.z);
+    if (bits&0x20000000u)==0u{return vec4f(0.);}
+    let ca=f32(bits&127u)*(.04/127.);
+    let dist_q=(bits>>7u)&255u;
+    let k1=select(0.,(f32(dist_q)-128.)*(.40/127.),dist_q!=0u);
+    let streak=f32((bits>>15u)&127u)*(1./127.);
+    let lut_w=f32((bits>>22u)&127u)*(1./127.);
+    return vec4f(ca,k1,streak,lut_w);
+}
+
+
+
+fn lens_distort_uv(uv:vec2f,k1:f32)->vec2f{
+    let aspect=f.screen.z/max(f.screen.w,1.);
+    let d=uv-vec2f(.5);
+    let da=d*vec2f(min(1.,aspect),min(1.,1./max(aspect,1e-4)));
+    let r2=dot(da,da);
+    let scale=1.+k1*r2+(.25*k1*k1)*r2*r2;
+    return vec2f(.5)+d*scale;
+}
+
+fn sample_chromatic_hdr(uv:vec2f,ca:f32)->vec3f{
+    let px=.5/max(f.screen.zw,vec2f(1.));
+    let d=uv-vec2f(.5);
+    let shift=d*(ca*(.35+1.3*dot(d,d)));
+    let uv_r=clamp(uv+shift,px,vec2f(1.)-px);
+    let uv_b=clamp(uv-shift,px,vec2f(1.)-px);
+    let r=textureSampleLevel(image,interpolate_color,uv_r,0.).r;
+    let g=textureSampleLevel(image,interpolate_color,uv,0.).g;
+    let b=textureSampleLevel(image,interpolate_color,uv_b,0.).b;
+    return vec3f(r,g,b);
+}
+
+fn sample_lut_3d_tetrahedral(rgb:vec3f)->vec3f{
+    let dims=vec3i(textureDimensions(color_lut,0));
+    let max_i=dims-vec3i(1);
+    let scaled=sat3(rgb)*vec3f(max_i);
+    let base=vec3i(floor(scaled));
+    let frac=scaled-vec3f(base);
+    let c000=textureLoad(color_lut,clamp(base,vec3i(0),max_i),0).rgb;
+    let c111=textureLoad(color_lut,clamp(base+vec3i(1,1,1),vec3i(0),max_i),0).rgb;
+    var o1:vec3i;var o2:vec3i;
+    var w0:f32;var w1:f32;var w2:f32;var w3:f32;
+    if frac.r>=frac.g{
+        if frac.g>=frac.b{
+            o1=vec3i(1,0,0);o2=vec3i(1,1,0);
+            w0=1.-frac.r;w1=frac.r-frac.g;w2=frac.g-frac.b;w3=frac.b;
+        }else if frac.r>=frac.b{
+            o1=vec3i(1,0,0);o2=vec3i(1,0,1);
+            w0=1.-frac.r;w1=frac.r-frac.b;w2=frac.b-frac.g;w3=frac.g;
+        }else{
+            o1=vec3i(0,0,1);o2=vec3i(1,0,1);
+            w0=1.-frac.b;w1=frac.b-frac.r;w2=frac.r-frac.g;w3=frac.g;
+        }
+    }else{
+        if frac.b>=frac.g{
+            o1=vec3i(0,0,1);o2=vec3i(0,1,1);
+            w0=1.-frac.b;w1=frac.b-frac.g;w2=frac.g-frac.r;w3=frac.r;
+        }else if frac.b>=frac.r{
+            o1=vec3i(0,1,0);o2=vec3i(0,1,1);
+            w0=1.-frac.g;w1=frac.g-frac.b;w2=frac.b-frac.r;w3=frac.r;
+        }else{
+            o1=vec3i(0,1,0);o2=vec3i(1,1,0);
+            w0=1.-frac.g;w1=frac.g-frac.r;w2=frac.r-frac.b;w3=frac.b;
+        }
+    }
+    let c1=textureLoad(color_lut,clamp(base+o1,vec3i(0),max_i),0).rgb;
+    let c2=textureLoad(color_lut,clamp(base+o2,vec3i(0),max_i),0).rgb;
+    return c000*w0+c1*w1+c2*w2+c111*w3;
+}
+fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
+    let balance=f.display[0];
+    let gain=f.display[1];
+    let lift=f.display[2];
+    let vignette=1.-f.display[3].x*(.654*r2*r2+.11*r2);
+    let v=max(vec3f(0.),input_rgb*(f.grade.y*vignette)*balance.rgb);
+
+
+    let headroom=f.display[4].w;
+    if headroom>1.{return hdr_display_rgb(v,headroom);}
+    var mapped=v;
+    if balance.w==0.{
+        mapped=sat3((v*(2.51*v+.03))/(v*(2.43*v+.59)+.14));
+    }else if balance.w==1.{
+        let peak=max(v.r,max(v.g,v.b));
+        if peak>.72{
+            let cap=1.-.0784/(peak-.44);
+            let over=peak-cap;
+            mapped=mix(v*(cap/peak),vec3f(cap),over/(over+3.));
+        }
+    }else if balance.w==3.{
+        mapped=aces2_tonemap(v,1.);
+    }else if balance.w==4.{
+        mapped=agx_tonemap(v,false);
+    }else if balance.w==5.{
+        mapped=agx_tonemap(v,true);
+    }
+    let contrast=f.display[4].y;
+    if contrast!=1.{mapped=(mapped-.18)*contrast+.18;}
+    let tinted=max(vec3f(0.),mix(vec3f(luma(mapped)),mapped,gain.w)*gain.rgb+lift.rgb);
+    if lift.w==1.{return sat3(tinted);}
+    return pow(sat3(tinted),vec3f(lift.w));
+}
+fn hdr_display_rgb(v:vec3f,headroom:f32)->vec3f{
+    let gain=f.display[1];
+    let lift=f.display[2];
+    var mapped=v;
+    if f.display[0].w==0.{
+
+        let e=max(v-vec3f(.48),vec3f(0.));
+        let t=e/(e+.5*headroom);
+        mapped=min((v*(2.51*v+.03))/(v*(2.43*v+.59)+.14),vec3f(1.))+(headroom-1.)*t*t;
+    }else if f.display[0].w==1.{
+        let peak=max(v.r,max(v.g,v.b));
+        if peak>.72{
+            let room=headroom-.72;
+            let cap=headroom-room*room/(peak-(1.44-headroom));
+            let over=peak-cap;
+            mapped=mix(v*(cap/peak),vec3f(cap),over/(over+3.));
+        }
+    }else if f.display[0].w==3.{
+        mapped=aces2_tonemap(v,headroom);
+    }else if f.display[0].w==4.||f.display[0].w==5.{
+        let sdr=agx_tonemap(v,f.display[0].w==5.);
+        let e=max(v-vec3f(.48),vec3f(0.));
+        let t=e/(e+.5*headroom);
+        mapped=sdr+(headroom-1.)*t*t;
+    }
+    let contrast=f.display[4].y;
+    if contrast!=1.{mapped=(mapped-.18)*contrast+.18;}
+    let tinted=clamp(mix(vec3f(luma(mapped)),mapped,gain.w)*gain.rgb+lift.rgb,vec3f(0.),vec3f(headroom));
+    if lift.w==1.{return tinted;}
+    return select(pow(tinted,vec3f(lift.w)),tinted,tinted>vec3f(1.));
+}
+fn axial_depth(uv:vec2f,ray_distance:f32)->f32{
+    let sensor=(uv*2.-1.)*f.optics.w*vec2f(f.screen.z/f.screen.w,1.);
+    return max(.001,ray_distance*inverseSqrt(1.+dot(sensor,sensor)));
+}
+fn confusion_radius(depth:f32)->f32{
+    return min(f.optics.z,abs(1.-f.optics.x/depth)*f.optics.y);
+}
+
+fn signed_confusion(depth:f32)->f32{
+    return clamp((1.-f.optics.x/max(.001,depth))*f.optics.y,-f.optics.z,f.optics.z);
+}
+fn clamp_vel_px(v:vec2f,max_r:f32)->vec2f{
+    let l=length(v);
+    if l<=max_r||l<=1e-5{return v;}
+    return v*(max_r/l);
+}
+
+@compute @workgroup_size(16,16)
+fn vel_tile_max(@builtin(global_invocation_id) gid:vec3u,@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_index) lid:u32){
+    let out_dims=vec2u(f.screen.zw);
+    var entry=vec4f(0.,0.,0.,1e6);
+    if gid.x<out_dims.x&&gid.y<out_dims.y{
+        let uv=(vec2f(gid.xy)+.5)/f.screen.zw;
+        let v_coord=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
+        let raw_v=textureLoad(vectors,v_coord,0).xy;
+
+        let v_px=clamp_vel_px(raw_v*(.5*f.motion_ctrl.x)*f.screen.zw,f.motion_ctrl.y);
+        let d=textureLoad(image,vec2i(gid.xy),0).w;
+        entry=vec4f(v_px,length(v_px),d);
+    }
+    tile_vel[lid]=entry;
+    workgroupBarrier();
+    for(var stride=128u;stride>0u;stride>>=1u){
+        if lid<stride{
+            let a=tile_vel[lid];
+            let b=tile_vel[lid+stride];
+            let best=select(a,b,b.z>a.z);
+            tile_vel[lid]=vec4f(best.xyz,min(a.w,b.w));
+        }
+        workgroupBarrier();
+"#

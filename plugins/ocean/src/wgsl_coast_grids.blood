@@ -1,0 +1,90 @@
+/// Embedded WGSL source for `plugins/ocean/shaders/coast_grids.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_ocean
+
+pub const WGSL_COAST_GRIDS: str = r#"
+
+
+
+
+
+fn coastGrid(k: u32) -> vec3f {
+    if (k == 0u) { return vec3f(sea[7].xy, 1.0); }
+    return sea[u32(sea[7].w) + k - 1u].xyz;
+}
+
+
+fn coastCell(cell: vec2u) -> vec2f {
+    return vec2f(vec2u(cell.x, cell.y % 256u)) * 0.5 - 64.0 + coastGrid(cell.y / 256u).xy;
+}
+
+
+fn coastRest(p: vec2f) -> f32 {
+    var open = 1.0;
+    for (var k = 1u; k <= u32(sea[7].z); k++) {
+        let grid = coastGrid(k);
+        open *= 1.0 - grid.z * coastFade(p - grid.xy);
+    }
+    return open;
+}
+
+
+fn coastOpen(p: vec2f) -> f32 {
+    let r = abs(p - sea[7].xy + 0.25);
+    return smoothstep(57.5, 63.75, max(r.x, r.y)) * coastRest(p);
+}
+
+
+fn coastAt(p: vec2f) -> vec3f {
+    var at = vec3f(p - sea[7].xy, 0.0);
+    if (sea[7].z == 0.0) { return at; }
+    var most = coastFade(at.xy);
+    for (var k = 1u; k <= u32(sea[7].z); k++) {
+        let grid = coastGrid(k);
+        let share = grid.z * coastFade(p - grid.xy);
+        if (share > most) {
+            most = share;
+            at = vec3f(p - grid.xy, f32(k));
+        }
+    }
+    return at;
+}
+
+fn coastTap(source: texture_2d<f32>, sam: sampler, at: vec3f) -> vec4f {
+    return textureSampleLevel(source, sam, coastRow(source, coastUV(at.xy), u32(at.z)), 0.0);
+}
+
+
+fn coastalSample(coast: texture_2d<f32>, sam: sampler, p: vec2f) -> vec4f {
+    return coastalBeside(coast, sam, p, vec2f(0.0));
+}
+
+
+fn coastalBeside(coast: texture_2d<f32>, sam: sampler, p: vec2f, by: vec2f) -> vec4f {
+    let first = p - sea[7].xy + by;
+    var total = coastFade(first) * coastTap(coast, sam, vec3f(first, 0.0));
+    var open = 1.0 - coastFade(first);
+    for (var k = 1u; k <= u32(sea[7].z); k++) {
+        let grid = coastGrid(k);
+        let near = p - grid.xy + by;
+        let share = open * grid.z * coastFade(near);
+        if (share > 0.0) {
+            total += share * coastTap(coast, sam, vec3f(near, f32(k)));
+            open -= share;
+        }
+    }
+    return total;
+}
+
+
+fn interactionSample(wake: texture_2d<f32>, sam: sampler, p: vec2f) -> vec4f {
+    var local = coastalSample(wake, sam, p);
+    if (sea[7].z > 0.0 && coastRest(p) < 1.0) { local.w /= 1.0 - coastOpen(p); }
+    return local;
+}
+
+fn washCurrentSample(flow: texture_2d<f32>, sam: sampler, p: vec2f, exposed: f32) -> vec2f {
+    let s = coastTap(flow, sam, coastAt(p));
+    return select(vec2f(0.0), s.yz, s.w < -0.9999) * exposed * (1.0 - coastOpen(p));
+}
+"#

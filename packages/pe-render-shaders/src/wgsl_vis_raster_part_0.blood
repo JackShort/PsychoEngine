@@ -1,0 +1,725 @@
+/// Chunk 1/4 of `packages/render/shaders/vis_raster.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_VIS_RASTER_PART_0: str = r#"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+struct SwCluster {
+    first_index: u32,
+    tri_count: u32,
+    instance: u32,
+    packed: u32,
+}
+struct SwQueue {
+    dispatch_x: u32,
+    dispatch_y: u32,
+    dispatch_z: u32,
+    count: u32,
+    items: array<SwCluster>,
+}
+struct ModelInstance {
+    mx: vec4f, my: vec4f, mz: vec4f,
+    lx: vec4f, ly: vec4f, lz: vec4f,
+    tint: vec4f,
+    glow: vec4f,
+    response: vec4f,
+    refs: vec4u,
+    uv_xform: vec4f,
+    custom_mat: vec4u,
+}
+struct ModelJoint {
+    current: mat4x4f,
+    old: mat4x4f,
+}
+
+
+
+struct SwMicroDispConfig {
+    params: vec4f,
+    wind_ctrl: vec4f,
+    grid_meta: vec4u,
+    origin_scale: vec4f,
+}
+
+
+struct SwTriPacket {
+    p01: vec4f,
+    p2_z01: vec4f,
+    uv_z2: vec4u,
+    info: vec4u,
+}
+
+
+
+struct SwPacketBuffer {
+    single_count: atomic<u32>,
+    multi_count: atomic<u32>,
+    dispatch_z: u32,
+    reserved: u32,
+    items: array<vec4u>,
+}
+
+
+struct FoliageVoxelBrick {
+    aabb_min_area: vec4f,
+    aabb_max_cone: vec4f,
+    occ_attrs: vec4u,
+    info: vec4u,
+}
+struct FoliageVoxelQueue {
+    dispatch_x: u32,
+    dispatch_y: u32,
+    dispatch_z: u32,
+    count: u32,
+    items: array<FoliageVoxelBrick>,
+}
+
+
+struct SwMicroTri {
+    p0_z0: vec4f,
+    p1_z1: vec4f,
+    p2_z2: vec4f,
+    tri_meta: vec4u,
+}
+struct SwMicroTriQueue {
+    dispatch_x: u32,
+    dispatch_y: u32,
+    dispatch_z: u32,
+    count: u32,
+    items: array<SwMicroTri>,
+}
+
+struct SwHwIndirectArgs {
+    index_count: atomic<u32>,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    overflow_tris: atomic<u32>,
+    sw_raster_tris: atomic<u32>,
+    culled_tris: atomic<u32>,
+}
+
+
+@group(0) @binding(1) var<storage, read> sw_queue: SwQueue;
+@group(0) @binding(3) var<storage, read> indices: array<u32>;
+@group(0) @binding(4) var<storage, read> model_instances: array<ModelInstance>;
+@group(0) @binding(5) var<storage, read> model_joints: array<ModelJoint>;
+@group(0) @binding(6) var<storage, read_write> vis_depth: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> vis_payload: array<atomic<u32>>;
+@group(0) @binding(8) var vis_gbuf0: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(9) var vis_gbuf1: texture_storage_2d<rgba32uint, write>;
+
+@group(0) @binding(16) var<storage, read_write> vis_resolve_args: array<u32, 7>;
+
+@group(0) @binding(17) var<uniform> sw_cfg: SwMicroDispConfig;
+@group(0) @binding(18) var<storage, read_write> sw_packets: SwPacketBuffer;
+@group(0) @binding(19) var<storage, read> sw_height_alpha: array<u32>;
+@group(0) @binding(20) var<storage, read> foliage_voxels: FoliageVoxelQueue;
+
+@group(0) @binding(21) var<storage, read> sw_micro_tris: SwMicroTriQueue;
+@group(0) @binding(22) var<storage, read_write> sw_hw_indirect: SwHwIndirectArgs;
+
+
+struct PatchNode {
+    lower: vec4f,
+    upper: vec4f,
+    mesh: vec4u,
+    tree: vec4u,
+}
+struct Floor {
+    lower: vec4f,
+    upper: vec4f,
+    range: vec4u,
+    first: array<vec4u, 2>,
+    count: array<vec4u, 2>,
+    error: array<vec4f, 2>,
+    page: array<vec4u, 2>,
+}
+struct NodeBone {
+    min_joint: vec4f,
+    max_pad: vec4f,
+}
+
+@group(0) @binding(4) var<storage, read> cluster_choices: array<vec4u>;
+@group(0) @binding(10) var<storage, read_write> cluster_nodes: array<PatchNode>;
+@group(0) @binding(11) var<storage, read> cluster_rest_nodes: array<PatchNode>;
+@group(0) @binding(12) var<storage, read> cluster_bone_ranges: array<vec2u>;
+@group(0) @binding(13) var<storage, read> cluster_node_bones: array<NodeBone>;
+@group(0) @binding(14) var<storage, read> cluster_skin_meta: array<vec4u>;
+@group(0) @binding(15) var<storage, read_write> cluster_floors: array<Floor>;
+
+const SHADE_VERTEX_TANGENTS: u32 = 8388608u;
+
+
+const MAX_RASTER_BBOX_PIXELS: i32 = 262144;
+const MAX_RASTER_BBOX_EDGE: i32 = 4096;
+const MAX_VOXEL_SPLAT_RAD: i32 = 16;
+const VIS_RASTER_WORKGROUPS: u32 = 512u;
+const JOINT_MASK: u32 = 0x000fffffu;
+const PLAIN: u32 = 1u << 25u;
+const CLUSTER_FOLIAGE_DENSE_BIT: u32 = 1u << 24u;
+const VIS_VOXEL_FLAG: u32 = 0x80000000u;
+
+
+const SW_DISP_OFF: u32 = 0u;
+const SW_DISP_HEIGHTMAP_UV: u32 = 1u;
+const SW_DISP_ANALYTIC_WORLD_UV: u32 = 2u;
+const SW_DISP_HYBRID: u32 = 3u;
+
+
+const SW_CFG_ALPHA_MAP: u32 = 1u;
+const SW_CFG_WIND_OVERRIDE: u32 = 2u;
+const SW_CFG_VOXEL_TEMPORAL: u32 = 4u;
+const SW_CFG_BACKFACE_CULL: u32 = 8u;
+const SW_CFG_HIER_TILE_CULL: u32 = 16u;
+const SW_CFG_RASTER_LARGE_SW: u32 = 32u;
+
+const SW_SINGLE_PASS_MAX_BBOX_EDGE: i32 = 64;
+const SW_SUBPIXEL_SCALE: f32 = 256.0;
+const SW_SUBPIXEL_INV: f32 = 1.0 / 256.0;
+/*OE_VIS_PACKED_MODE*/const VIS_SINGLE_PASS_PACKED_DEFAULT: bool = true;/*OE_VIS_PACKED_MODE_END*/
+
+
+const SW_PKT_SINGLE_PX_BIT: u32 = 1u << 30u;
+const SW_PKT_ALPHA_MAP_BIT: u32 = 1u << 31u;
+
+
+
+
+fn corners(cluster: SwCluster, tri: u32) -> vec3u {
+    if (cluster.packed & PLAIN) != 0u {
+        let base = cluster.first_index + (tri * 3u);
+        return vec3u(indices[base], indices[base + 1u], indices[base + 2u]);
+    }
+    let word = indices[cluster.first_index + tri];
+    let before = cluster.tri_count >> 10u;
+    let blk_idx = ((cluster.first_index - before) - 1u) - ((before + tri) >> 8u);
+    let block = indices[blk_idx] << 10u;
+    return vec3u(block) | ((vec3u(word) >> vec3u(0u, 10u, 20u)) & vec3u(1023u));
+}
+
+fn triangles(cluster: SwCluster) -> u32 {
+    return cluster.tri_count & 1023u;
+}
+
+fn affine(x: vec4f, y: vec4f, z: vec4f) -> mat4x4f {
+    return transpose(mat4x4f(x, y, z, vec4f(0., 0., 0., 1.)));
+}
+
+fn model_joint(index: u32, previous: bool) -> mat4x4f {
+    if previous { return model_joints[index].old; }
+    return model_joints[index].current;
+}
+
+fn deform_mat_fast(v: ModelVertex, base_m: mat4x4f, joint_base: u32, skin_flags: u32, previous: bool) -> mat4x4f {
+    if joint_base == 0u { return base_m; }
+    let _unused_flags = skin_flags;
+    let joint = v.joints + vec4u(joint_base - 1u);
+    let w = v.weights;
+    var skin = model_joint(joint.x, previous) * w.x;
+    if w.y > 0. { skin += model_joint(joint.y, previous) * w.y; }
+    if w.z > 0. { skin += model_joint(joint.z, previous) * w.z; }
+    if w.w > 0. { skin += model_joint(joint.w, previous) * w.w; }
+    return base_m * skin;
+}
+
+fn deform_mat(v: ModelVertex, instance: ModelInstance, previous: bool) -> mat4x4f {
+    var m = affine(instance.mx, instance.my, instance.mz);
+    if previous { m = affine(instance.lx, instance.ly, instance.lz); }
+    return deform_mat_fast(v, m, instance.refs.y & JOINT_MASK, instance.custom_mat.z, previous);
+}
+
+fn transform_normal(m: mat4x4f, n: vec3f) -> vec3f {
+    let x = m[0].xyz;
+    let y = m[1].xyz;
+    let z = m[2].xyz;
+    let right = cross(y, z);
+    let normal = mat3x3f(right, cross(z, x), cross(x, y)) * n;
+    let sign_det = select(1., -1., dot(x, right) < 0.);
+    return normalize(normal * sign_det + vec3f(1e-20));
+}
+
+fn edge_fn(a: vec2f, b: vec2f, c: vec2f) -> f32 {
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+fn is_top_left(a: vec2f, b: vec2f) -> bool {
+    return (b.y < a.y) || ((b.y == a.y) && (b.x > a.x));
+}
+
+
+
+
+
+/*OE_FOLIAGE*/
+
+fn sw_has_instance_wind(refs_z: u32) -> bool {
+    let fam = (refs_z >> 8u) & 7u;
+    let amp_bits = (refs_z >> 18u) & 127u;
+    return ((fam == 0u) || (fam == 6u)) && (amp_bits != 0u);
+}
+
+
+
+fn sw_override_wind(
+    rest_p: vec3f,
+    root: vec3f,
+    norm_w: f32,
+    old: bool,
+    amp: f32,
+    phase: f32,
+    freq: f32,
+) -> vec3f {
+    let w = max(0., norm_w);
+    if w <= 0. { return vec3f(0.); }
+    let flut = amp * 0.25;
+    let wind = select(f.weather.x, 1.0, f.weather.x == 0.);
+    let tau_t = select(f.eye.w, f.view.w, old) * max(freq, 0.25) + phase;
+    let abs_w = abs(wind);
+    let w_mag = min(abs_w, 3. + 0.25 * max(0., abs_w - 3.));
+    let w_eff = sign(wind) * w_mag;
+    let gust_dir = vec2f(0.9325048, 0.3611576);
+    let cross_dir = vec2f(-0.3611576, 0.9325048);
+    let root_phase = root.x * 0.27 + root.z * 0.19;
+    let front = dot(root.xz, gust_dir) * 0.09;
+    let origin = wind_origin(old);
+    let root_lag = origin_phase_at(origin, vec3f(0.27, 0., 0.19), 10.);
+    let front_lag = origin_phase_at(origin, vec3f(gust_dir.x, 0., gust_dir.y) * 0.09, 10.);
+    let primary = sin(tau_t * 1.45 - front + root_phase - (root_lag - front_lag))
+        + 0.42 * sin(tau_t * 2.73 - front * 1.6 + root_phase * 1.7 - (root_lag * 1.7 - front_lag * 1.6));
+    let lateral = 0.35 * sin(tau_t * 1.91 + root_phase * 2.3 + rest_p.y * 0.25 - (root_lag * 2.3 + origin_phase_at(origin, vec3f(0., 0.25, 0.), 1.)));
+    let lean = 0.35 + 0.65 * primary;
+    let xz = (gust_dir * lean + cross_dir * lateral) * (amp * w * w_eff);
+    let droop = -0.18 * length(xz);
+    let f_phase = rest_p.x * 2.31 + rest_p.y * 1.77 - rest_p.z * 1.93 + root_phase;
+    let f_lag = origin_phase_at(origin, vec3f(2.31, 1.77, -1.93), 10.) + root_lag;
+    let flutter = vec3f(
+        sin(tau_t * 4.6 + f_phase - f_lag),
+        0.55 * cos(tau_t * 5.3 + f_phase * 1.3 - f_lag * 1.3),
+        cos(tau_t * 4.1 - f_phase * 0.8 + f_lag * 0.8),
+    ) * (flut * w * w_mag);
+    return vec3f(xz.x, droop, xz.y) + flutter;
+}
+
+fn sw_apply_foliage(
+    rest_p: vec3f,
+    root: vec3f,
+    norm_w: f32,
+    refs_z: u32,
+    flags: u32,
+    old: bool,
+    amp_override: f32,
+    phase_override: f32,
+    freq_override: f32,
+    use_override: bool,
+) -> vec3f {
+    let custom = use_override && (amp_override > 0.);
+    if !custom { return model_foliage(rest_p, root, norm_w, refs_z, flags, old); }
+    let p = rest_p + sw_override_wind(rest_p, root, norm_w, old, amp_override, phase_override, freq_override);
+    let count = select(f.bend.x, f.bend.y, old);
+    if (count == 0u) || (norm_w <= 0.) || ((flags & 32768u) != 0u) { return p; }
+    if count >= 4u && outside_pressure(p) { return p; }
+    return foliage_press(p, norm_w, select(0u, 64u, old), count);
+}
+
+
+
+
+
+fn sw_unpack_height_alpha(word: u32) -> vec2f {
+    let h = f32(word & 0xffffu) * (1. / 65535.);
+    let a = f32((word >> 16u) & 0xffffu) * (1. / 65535.);
+    return vec2f(h, a);
+}
+
+fn sw_sample_height_alpha(uv: vec2f, gw: u32, gh: u32) -> vec2f {
+    let cap = arrayLength(&sw_height_alpha);
+    if (gw == 0u) || (gh == 0u) || (cap == 0u) { return vec2f(0.5, 1.0); }
+    let w_f = f32(gw);
+    let h_f = f32(gh);
+    let tc = fract(uv) * vec2f(w_f, h_f) - vec2f(0.5);
+    let base = floor(tc);
+    let frac = tc - base;
+    let x0 = u32((i32(base.x) % i32(gw) + i32(gw)) % i32(gw));
+    let y0 = u32((i32(base.y) % i32(gh) + i32(gh)) % i32(gh));
+    let x1 = (x0 + 1u) % gw;
+    let y1 = (y0 + 1u) % gh;
+    let max_i = cap - 1u;
+    let s00 = sw_unpack_height_alpha(sw_height_alpha[min((y0 * gw) + x0, max_i)]);
+    let s10 = sw_unpack_height_alpha(sw_height_alpha[min((y0 * gw) + x1, max_i)]);
+    let s01 = sw_unpack_height_alpha(sw_height_alpha[min((y1 * gw) + x0, max_i)]);
+    let s11 = sw_unpack_height_alpha(sw_height_alpha[min((y1 * gw) + x1, max_i)]);
+    let top = mix(s00, s10, frac.x);
+    let bot = mix(s01, s11, frac.x);
+    return mix(top, bot, frac.y);
+}
+
+
+fn sw_analytic_height(world_p: vec3f, uv: vec2f, cfg: SwMicroDispConfig) -> f32 {
+    let rel_xz = (opening_place(world_p).xz - cfg.origin_scale.xy) * max(cfg.origin_scale.z, 1e-4);
+    let h_world = fbm(rel_xz);
+    let h_uv = fbm(uv * cfg.params.zw);
+    return sat(mix(h_world, h_uv, sat(cfg.origin_scale.w)));
+}
+
+
+
+fn sw_eval_micro_disp(world_p: vec3f, world_n: vec3f, uv: vec2f, cfg: SwMicroDispConfig) -> vec3f {
+    let scale = cfg.params.x;
+    let mode = cfg.grid_meta.z;
+    if (scale == 0.) || (mode == SW_DISP_OFF) { return vec3f(0.); }
+    var h = 0.5;
+    if mode == SW_DISP_HEIGHTMAP_UV {
+        h = sw_sample_height_alpha(uv * cfg.params.zw, cfg.grid_meta.x, cfg.grid_meta.y).x;
+    } else if mode == SW_DISP_ANALYTIC_WORLD_UV {
+        h = sw_analytic_height(world_p, uv, cfg);
+    } else {
+        let h_map = sw_sample_height_alpha(uv * cfg.params.zw, cfg.grid_meta.x, cfg.grid_meta.y).x;
+        let h_det = sw_analytic_height(world_p, uv, cfg);
+        h = sat(h_map + (h_det - 0.5) * 0.25);
+    }
+    return normalize(world_n + vec3f(1e-20)) * ((h - cfg.params.y) * scale);
+}
+
+fn sw_alpha_cutoff(instance: ModelInstance, override_cutoff: f32) -> f32 {
+    if override_cutoff > 0. { return override_cutoff; }
+    if (instance.glow.w > 0.) && (instance.response.w < 0.5) { return instance.glow.w; }
+    return 0.;
+}
+
+
+
+
+
+var<workgroup> wg_inst: ModelInstance;
+var<workgroup> wg_base_m: mat4x4f;
+var<workgroup> wg_mvp: mat4x4f;
+var<workgroup> wg_joint_base: u32;
+var<workgroup> wg_flags: u32;
+var<workgroup> wg_cutoff: f32;
+var<workgroup> wg_pkt_base: array<vec2u, 2>;
+
+var<workgroup> sizes: array<u32, 64>;
+var<workgroup> scan_tiles: array<u32, 8>;
+/*OE_SG_VIS_SCAN*/
+fn vis_scan64(lane: u32, val: u32) -> vec2u {
+    sizes[lane] = val;
+    workgroupBarrier();
+    if lane < 8u {
+        let base = lane * 8u;
+        var s = 0u;
+        for (var k = 0u; k < 8u; k++) {
+            let v = sizes[base + k];
+            sizes[base + k] = s;
+            s += v;
+        }
+        scan_tiles[lane] = s;
+    }
+    workgroupBarrier();
+    if lane == 0u {
+        var s = 0u;
+        for (var k = 0u; k < 8u; k++) {
+            let v = scan_tiles[k];
+            scan_tiles[k] = s;
+            s += v;
+        }
+        scan_tiles[0u] = s;
+    }
+    workgroupBarrier();
+    let total = scan_tiles[0u];
+    let tile_off = select(scan_tiles[lane >> 3u], 0u, (lane >> 3u) == 0u);
+    return vec2u(sizes[lane] + tile_off, total);
+}
+/*OE_SG_VIS_SCAN_END*/
+
+
+
+
+
+struct TriScreen {
+    valid: bool,
+    p0: vec2f,
+    p1: vec2f,
+    p2: vec2f,
+    z0: f32,
+    z1: f32,
+    z2: f32,
+    uv0: vec2f,
+    uv1: vec2f,
+    uv2: vec2f,
+    inv_area: f32,
+    tri_alpha: f32,
+    min_px: vec2i,
+    max_px: vec2i,
+}
+
+fn finish_tri_screen(
+    c0: vec4f,
+    c1: vec4f,
+    c2: vec4f,
+    uv0_in: vec2f,
+    uv1_in: vec2f,
+    uv2_in: vec2f,
+    tri_alpha: f32,
+    dim: vec2f,
+    dim_i: vec2i,
+) -> TriScreen {
+    var out: TriScreen;
+    out.valid = false;
+    let near_guard = camera_near() * 0.5;
+    if (c0.w <= near_guard) || (c1.w <= near_guard) || (c2.w <= near_guard) { return out; }
+    let inv_w0 = 1. / c0.w;
+    let inv_w1 = 1. / c1.w;
+    let inv_w2 = 1. / c2.w;
+    var p0 = (c0.xy * inv_w0 * vec2f(0.5, -0.5) + 0.5) * dim;
+    var p1 = (c1.xy * inv_w1 * vec2f(0.5, -0.5) + 0.5) * dim;
+    var p2 = (c2.xy * inv_w2 * vec2f(0.5, -0.5) + 0.5) * dim;
+    var z0 = c0.z * inv_w0;
+    var z1 = c1.z * inv_w1;
+    var z2 = c2.z * inv_w2;
+    var uv0 = uv0_in;
+    var uv1 = uv1_in;
+    var uv2 = uv2_in;
+    var area = edge_fn(p0, p1, p2);
+    if abs(area) < 1e-6 { return out; }
+
+
+    if area < 0. {
+        let tp = p1; p1 = p2; p2 = tp;
+        let tz = z1; z1 = z2; z2 = tz;
+        let tuv = uv1; uv1 = uv2; uv2 = tuv;
+
+        area = edge_fn(p0, p1, p2);
+        if abs(area) < 1e-6 { return out; }
+    }
+    let lo = min(p0, min(p1, p2));
+    let hi = max(p0, max(p1, p2));
+    let min_px = max(vec2i(0), vec2i(ceil(lo - 0.5)));
+    let max_px = min(dim_i - vec2i(1), vec2i(floor(hi - 0.5)));
+    if (min_px.x > max_px.x) || (min_px.y > max_px.y) { return out; }
+    let span = (max_px - min_px) + vec2i(1);
+    if (span.x > MAX_RASTER_BBOX_EDGE) || (span.y > MAX_RASTER_BBOX_EDGE) || ((span.x * span.y) > MAX_RASTER_BBOX_PIXELS) { return out; }
+
+    out.valid = true;
+    out.p0 = p0; out.p1 = p1; out.p2 = p2;
+    out.z0 = z0; out.z1 = z1; out.z2 = z2;
+    out.uv0 = uv0; out.uv1 = uv1; out.uv2 = uv2;
+    out.inv_area = 1. / area;
+    out.tri_alpha = tri_alpha;
+    out.min_px = min_px;
+    out.max_px = max_px;
+    return out;
+}
+
+
+fn sw_decode_pos(index: u32) -> vec3f {
+    let head = (index >> 10u) * 64u;
+    let px = model_words[head + 1u];
+    let py = model_words[head + 2u];
+    let pz = model_words[head + 3u];
+    let format = model_words[head + 4u];
+    let data = head + 16u;
+    let at = (index & 1023u) * (format >> 16u);
+    let unit = bitcast<f32>(((format & 255u) - 1u) << 23u);
+    let nx = (px >> 24u) & 31u;
+    let ny = (py >> 24u) & 31u;
+    return vec3f(
+        model_coordinate(px, data, at),
+        model_coordinate(py, data, at + nx),
+        model_coordinate(pz, data, at + nx + ny),
+    ) * unit;
+}
+
+struct SwVertOut {
+    clip: vec4f,
+    uv: vec2f,
+    alpha: f32,
+}
+
+
+fn sw_xform_basic(corner_id: u32, joint_base: u32, has_wind: bool, has_cutout: bool) -> SwVertOut {
+    var o: SwVertOut;
+    o.uv = vec2f(0.);
+    o.alpha = 1.0;
+    if (joint_base == 0u) && (!has_wind) && (!has_cutout) {
+        o.clip = wg_mvp * vec4f(sw_decode_pos(corner_id), 1.);
+        return o;
+    }
+    let skinned = joint_base != 0u;
+    let v = model_decode(corner_id, has_cutout, has_wind, false, skinned);
+    if has_cutout { o.alpha = v.color.a; }
+    if (!skinned) && (!has_wind) {
+        o.clip = wg_mvp * vec4f(v.pos, 1.);
+        return o;
+    }
+    let m = deform_mat_fast(v, wg_base_m, joint_base, wg_inst.custom_mat.z, false);
+    var wp = (m * vec4f(v.pos, 1.)).xyz;
+    if has_wind {
+        wp = sw_apply_foliage(wp, wg_base_m[3].xyz, v.norm.w, wg_inst.refs.z, wg_inst.custom_mat.z, false, 0., 0., 1., false);
+    }
+    o.clip = f.clip * vec4f(wp, 1.);
+    return o;
+}
+
+fn sw_xform_displaced(corner_id: u32, joint_base: u32, has_wind: bool, has_cutout: bool, has_disp: bool) -> SwVertOut {
+    var o: SwVertOut;
+    o.uv = vec2f(0.);
+    o.alpha = 1.0;
+    if (joint_base == 0u) && (!has_wind) && (!has_cutout) && (!has_disp) {
+        o.clip = wg_mvp * vec4f(sw_decode_pos(corner_id), 1.);
+        return o;
+    }
+    let need_uv = has_cutout || has_disp;
+    let need_norm = has_wind || has_disp;
+    let skinned = joint_base != 0u;
+    let v = model_decode(corner_id, need_uv, need_norm, false, skinned);
+    if need_uv {
+        let uv_scale = wg_inst.response.z * wg_inst.uv_xform.xy;
+        o.uv = v.uv * uv_scale + wg_inst.uv_xform.zw;
+    }
+    if has_cutout { o.alpha = v.color.a; }
+    if (!skinned) && (!has_wind) && (!has_disp) {
+        o.clip = wg_mvp * vec4f(v.pos, 1.);
+        return o;
+    }
+    let m = deform_mat_fast(v, wg_base_m, joint_base, wg_inst.custom_mat.z, false);
+    var wp = (m * vec4f(v.pos, 1.)).xyz;
+    if has_disp {
+        let wn = transform_normal(m, v.norm.xyz);
+        wp += sw_eval_micro_disp(wp, wn, o.uv, sw_cfg);
+    }
+    if has_wind {
+        let use_ovr = (sw_cfg.grid_meta.w & SW_CFG_WIND_OVERRIDE) != 0u;
+        let w_amp = select(0., sw_cfg.wind_ctrl.x, use_ovr);
+        let w_ph = select(0., sw_cfg.wind_ctrl.y, use_ovr);
+        let w_fq = select(1., sw_cfg.wind_ctrl.z, use_ovr);
+        wp = sw_apply_foliage(wp, wg_base_m[3].xyz, v.norm.w, wg_inst.refs.z, wg_inst.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
+    }
+    o.clip = f.clip * vec4f(wp, 1.);
+    return o;
+}
+
+
+fn setup_tri_basic(
+    cluster: SwCluster,
+    tri: u32,
+    dim: vec2f,
+    dim_i: vec2i,
+    joint_base: u32,
+    has_wind: bool,
+    has_cutout: bool,
+) -> TriScreen {
+    let corner = corners(cluster, tri);
+    if (joint_base == 0u) && (!has_wind) && (!has_cutout) {
+        let c0 = wg_mvp * vec4f(sw_decode_pos(corner.x), 1.);
+        let c1 = wg_mvp * vec4f(sw_decode_pos(corner.y), 1.);
+        let c2 = wg_mvp * vec4f(sw_decode_pos(corner.z), 1.);
+        return finish_tri_screen(c0, c1, c2, vec2f(0.), vec2f(0.), vec2f(0.), 1.0, dim, dim_i);
+    }
+    let a = sw_xform_basic(corner.x, joint_base, has_wind, has_cutout);
+    let b = sw_xform_basic(corner.y, joint_base, has_wind, has_cutout);
+    let c = sw_xform_basic(corner.z, joint_base, has_wind, has_cutout);
+    let tri_alpha = select(1.0, wg_inst.tint.a * ((a.alpha + b.alpha + c.alpha) * (1. / 3.)), has_cutout);
+    return finish_tri_screen(a.clip, b.clip, c.clip, vec2f(0.), vec2f(0.), vec2f(0.), tri_alpha, dim, dim_i);
+}
+
+
+fn setup_tri_displaced(
+    cluster: SwCluster,
+    tri: u32,
+    dim: vec2f,
+    dim_i: vec2i,
+    joint_base: u32,
+    has_wind: bool,
+    has_cutout: bool,
+    has_disp: bool,
+) -> TriScreen {
+    let corner = corners(cluster, tri);
+    if (joint_base == 0u) && (!has_wind) && (!has_cutout) && (!has_disp) {
+        let c0 = wg_mvp * vec4f(sw_decode_pos(corner.x), 1.);
+        let c1 = wg_mvp * vec4f(sw_decode_pos(corner.y), 1.);
+        let c2 = wg_mvp * vec4f(sw_decode_pos(corner.z), 1.);
+        return finish_tri_screen(c0, c1, c2, vec2f(0.), vec2f(0.), vec2f(0.), 1.0, dim, dim_i);
+    }
+    let a = sw_xform_displaced(corner.x, joint_base, has_wind, has_cutout, has_disp);
+    let b = sw_xform_displaced(corner.y, joint_base, has_wind, has_cutout, has_disp);
+    let c = sw_xform_displaced(corner.z, joint_base, has_wind, has_cutout, has_disp);
+    let tri_alpha = select(1.0, wg_inst.tint.a * ((a.alpha + b.alpha + c.alpha) * (1. / 3.)), has_cutout);
+    return finish_tri_screen(a.clip, b.clip, c.clip, a.uv, b.uv, c.uv, tri_alpha, dim, dim_i);
+}
+
+
+
+
+
+
+@compute @workgroup_size(64)
+fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let total = min(sw_queue.count, arrayLength(&sw_queue.items));
+    if wg.x >= total { return; }
+    let dim = f.screen.xy;
+    let dim_i = vec2i(dim);
+    let stride = u32(dim_i.x);
+    for (var cluster_idx = wg.x; cluster_idx < total; cluster_idx += VIS_RASTER_WORKGROUPS) {
+        let cluster = sw_queue.items[cluster_idx];
+        if lane == 0u {
+            let inst = model_instances[cluster.instance];
+            let bm = affine(inst.mx, inst.my, inst.mz);
+            wg_inst = inst;
+            wg_base_m = bm;
+            wg_mvp = f.clip * bm;
+            wg_joint_base = inst.refs.y & JOINT_MASK;
+            let wind_on = sw_has_instance_wind(inst.refs.z) && ((f.weather.x != 0.) || (f.bend.x != 0u));
+            let cut_thr = sw_alpha_cutoff(inst, 0.);
+            wg_cutoff = cut_thr;
+            wg_flags = select(0u, 1u, wind_on) | select(0u, 2u, cut_thr > 0.);
+        }
+        workgroupBarrier();
+        let joint_base = wg_joint_base;
+        let has_wind = (wg_flags & 1u) != 0u;
+        let has_cutout = (wg_flags & 2u) != 0u;
+        let cutoff = wg_cutoff;
+        let tri_n = triangles(cluster);
+        for (var tri = lane; tri < tri_n; tri += 64u) {
+            let t = setup_tri_basic(cluster, tri, dim, dim_i, joint_base, has_wind, has_cutout);
+            if !t.valid { continue; }
+            if has_cutout && (t.tri_alpha < cutoff) { continue; }
+            let tl0 = is_top_left(t.p1, t.p2);
+            let tl1 = is_top_left(t.p2, t.p0);
+            let tl2 = is_top_left(t.p0, t.p1);
+            let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
+            let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
+            let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
+            let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
+            var w0_row = edge_fn(t.p1, t.p2, p_start);
+            var w1_row = edge_fn(t.p2, t.p0, p_start);
+            var w2_row = edge_fn(t.p0, t.p1, p_start);
+            for (var py = t.min_px.y; py <= t.max_px.y; py++) {
+                var w0 = w0_row;
+                var w1 = w1_row;
+                var w2 = w2_row;
+"#

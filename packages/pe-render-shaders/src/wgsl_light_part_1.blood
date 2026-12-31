@@ -1,0 +1,135 @@
+/// Chunk 2/2 of `packages/render/shaders/light.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_LIGHT_PART_1: str = r#"   }
+   let inv=1./max(.0001,total);
+   return LightPair(probe_light(sum.n,sum,n)*inv,probe_light(sum.r,sum,r)*inv,total);
+}
+fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
+   var c:GridCorners;
+   var biased:vec3f;
+   var first=0u;var dx=0u;var dz=0u;
+   {
+      let v=grid_view(level);
+      grid_held=0.;
+      if !v.ready{return LightPair(vec3f(0.),vec3f(0.),0.);}
+      biased=p+n*min(.179,.118*v.spacing.x);
+      if level==1u&&!grid_before&&!oe_compact()&&f.aux.x>=0.{
+         let amount=1.-smoothstep(2.4,3.6,distance(p,f.grid_reach[1].xyz));
+         let cell=(biased-v.origin)/v.spacing;
+         if amount>0.&&all(cell>=vec3f(.5))&&all(cell<vec3f(v.dims.xyz)-1.5){
+            return grid_near_pair(v,biased,n,r,amount);
+         }
+      }
+      c=grid_corners(biased,v);
+      first=v.first;dx=v.dims.x;dz=v.dims.z;
+   }
+   var sum:ProbeLight;var total=0.;
+   for(var j=0u;j<8u;j++){
+      let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
+      let t=select(1.-c.w,c.w,k);
+      let part=t.x*t.y*t.z;
+      if part<=0.{continue;}
+      let slot=select(c.lo,c.hi,k);
+      let idx=first+slot.x+dx*(slot.z+slot.y*dz);
+      let pos_u=field[idx].pos;
+      let sp=part*probe_there(pos_u.w);
+      if sp<=0.{continue;}
+      grid_held+=sp;
+      let sh1=field[idx].sh1;
+      let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
+      if w>0.{add_probe(&sum,pos_u.w,field[idx].sh0,sh1.xy,n,r,w);total+=w;}
+   }
+   let inv=1./max(.0001,total);
+   return LightPair(probe_light(sum.n,sum,n)*inv,probe_light(sum.r,sum,r)*inv,total);
+}
+
+
+
+fn far_sides(at:vec2f)->vec4f{
+   let u=at/max(1.,length(at));
+   let q=u*u;
+   let ahead=select(vec2f(0.),q,u>vec2f(0.));
+   return vec4f(ahead.x,q.x-ahead.x,ahead.y,q.y-ahead.y)+max(0.,.9999-q.x-q.y)*.25;
+}
+
+
+
+
+struct LightEdge{n:vec3f,r:vec3f}
+fn grid_edge(p:vec3f,n:vec3f,r:vec3f)->LightEdge{
+   let v=grid_view(2u);
+   var sum:ProbeLight;var total=0.;
+   if v.ready{
+      let reach=f.grid_reach[2];
+      let half=(.5*(vec2f(v.dims.xz)-1.)-1.-reach.w)*v.spacing.xz;
+      let sides=far_sides((p.xz-reach.xz)/half);
+      for(var i=0u;i<4u;i++){
+         if sides[i]<=0.{continue;}
+         let idx=v.first+v.dims.w+i;
+         let pos_w=field[idx].pos.w;
+         if (pos_w&1u)==0u{continue;}
+         add_probe(&sum,pos_w,field[idx].sh0,field[idx].sh1.xy,n,r,sides[i]);total+=sides[i];
+      }
+   }
+   if total>.001{return LightEdge(probe_light(sum.n,sum,n)/total,probe_light(sum.r,sum,r)/total);}
+   return LightEdge(environment_diffuse(n),environment_diffuse(r));
+}
+
+
+
+
+
+
+
+
+fn wide_hidden(seen:f32,weight:f32)->f32{return sat(seen*10.)*(1.-sat(weight*1000.-.33));}
+fn indirect_pair(p:vec3f,n:vec3f,r:vec3f)->LightPair{
+    var sum=LightPair(vec3f(0.),vec3f(0.),0.);
+    if f.settings.w==3u{return sum;}
+    var rest=1.;
+    /*OE_BAKED_AIR_PAIR*/
+    var seen=0.;
+    for(var i=0u;i<3u&&rest>.001;i++){
+        let level=select(1u-i,2u,i==2u);
+        let share=grid_weight(p,level);
+        if share<=.001{continue;}
+        let g=grid_gather_pair(p,n,r,level);
+        if i==2u{
+            let keep=wide_hidden(seen,g.weight);
+            let more=1.+rest*keep/max(.001,1.-rest);
+            sum.n*=more;sum.r*=more;rest*=1.-keep;
+        }
+        let t=rest*share*grid_trust(g.weight,level);
+        seen+=t*sat(g.weight*1000.);
+        sum.n+=g.n*t;sum.r+=g.r*t;sum.weight=max(sum.weight,g.weight);
+        rest-=t;
+    }
+    if rest>.001{let far=grid_edge(p,n,r);sum.n+=far.n*rest;sum.r+=far.r*rest;}
+    return sum;
+}
+fn indirect(p:vec3f,n:vec3f)->vec3f{
+    if f.settings.w==3u{return vec3f(0.);}
+    var sum=vec3f(0.);
+    var rest=1.;
+    /*OE_BAKED_AIR*/
+    var seen=0.;
+    for(var i=0u;i<3u&&rest>.001;i++){
+        let level=select(1u-i,2u,i==2u);
+        let share=grid_weight(p,level);
+        if share<=.001{continue;}
+        let g=grid_gather(p,n,level);
+        if i==2u{
+            let keep=wide_hidden(seen,g.w);
+            sum*=1.+rest*keep/max(.001,1.-rest);rest*=1.-keep;
+        }
+        let t=rest*share*grid_trust(g.w,level);
+        seen+=t*sat(g.w*1000.);
+        sum+=g.xyz*t;
+        rest-=t;
+    }
+    if rest>.001{sum+=grid_edge(p,n,n).n*rest;}
+    return sum;
+}
+"#

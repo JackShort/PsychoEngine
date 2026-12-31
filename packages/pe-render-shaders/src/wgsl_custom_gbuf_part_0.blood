@@ -1,0 +1,725 @@
+/// Chunk 1/2 of `packages/render/shaders/custom_gbuf.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_CUSTOM_GBUF_PART_0: str = r#"
+
+
+
+
+
+
+
+
+
+@group(0) @binding(8) var material_map:texture_2d<f32>;
+@group(0) @binding(9) var tile_sampler:sampler;
+@group(0) @binding(10) var materials_rgb:texture_2d_array<f32>;
+@group(0) @binding(11) var materials_orm:texture_2d_array<f32>;
+
+const MATERIAL_COUNT=2016u;
+const MODEL_LAYER_END=64u+MATERIAL_COUNT;
+const RTT_FIRST=MATERIAL_COUNT+1u;
+struct LayerTable{ layer:array<vec4f,MATERIAL_COUNT> }
+@group(0) @binding(12) var<uniform> surfaces:LayerTable;
+@group(0) @binding(29) var<storage,read> clusters:array<u32>;
+/*OE_MATERIAL_DETAIL*/
+/*OE_MATERIAL_VIRTUAL*/
+
+fn surface_color(slot:u32,p:vec2f,lod:f32)->vec4f{
+    /*OE_VIRTUAL_COLOR*/
+    /*OE_DETAIL_COLOR*/
+    return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
+}
+struct SurfaceSample{
+    base:vec3f, alpha:f32, detail:vec2f, roughness:f32, metal:f32
+}
+fn baked(slot:u32,p:vec2f,span:f32)->SurfaceSample{
+    /*OE_VIRTUAL_PAIR*/
+    let config=surfaces.layer[slot];
+    let lod=max(config.y,log2(max(.001,span*config.w))-.36);
+    var tex:vec4f;
+    var nrm:vec4f;
+    /*OE_DETAIL_PAIR*/{
+        tex=textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
+        nrm=textureSampleLevel(materials_orm,tile_sampler,p,i32(slot),lod);
+    }
+    let tangent=max(vec2f(-1.),(nrm.xy*255.-128.)/127.);
+    return SurfaceSample(rgb(tex.rgb),tex.a,tangent,nrm.z,nrm.w);
+}
+fn baked_grad(slot:u32,p:vec2f,ds:vec2f,dt:vec2f)->SurfaceSample{
+    /*OE_VIRTUAL_GRAD*/
+    return baked(slot,p,max(length(ds),length(dt)));
+}
+fn detail_tex(p:vec2f,lod:f32)->vec4f{
+    return textureSampleLevel(material_map,tile_sampler,p,lod);
+}
+
+var<private> vertex_frame:vec4f;
+fn frame_axes(n:vec3f)->mat2x3f{
+    let tangent=normalize(vertex_frame.xyz-n*dot(n,vertex_frame.xyz)+vec3f(1e-12,0.,0.));
+    return mat2x3f(tangent,cross(n,tangent)*vertex_frame.w);
+}
+fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
+    if vertex_frame.w!=0.{
+        let axes=frame_axes(n);
+        return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+axes[0]*delta.x+axes[1]*delta.y);
+    }
+    let a=cross(dy,n);
+    let b=cross(n,dx);
+    let tangent=a*s.x+b*t.x;
+    let bitangent=a*s.y+b*t.y;
+    let inv=inverseSqrt(max(1e-15,max(dot(tangent,tangent),dot(bitangent,bitangent))));
+    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(bitangent*delta.y-tangent*delta.x)*inv);
+}
+/*OE_CUSTOM_MATERIAL_DECLS*/
+
+
+
+alias OEMaskLane=/*OE_MASK_LANE*/f32;
+fn oe_mask_lane(alpha:f32,point:vec3f)->OEMaskLane{return /*OE_MASK_PACK*/alpha;}
+fn oe_mask_alpha(value:OEMaskLane)->f32{return value/*OE_MASK_READ*/;}
+struct Varying{
+   @invariant @builtin(position) pos:vec4f,
+   @location(0) p:vec3f,
+   @location(1) n:vec3f,
+   @location(2) albedo:vec4f,
+   @location(3) uv:vec2f,
+   @location(4) @interpolate(flat) props:vec4u,
+   @location(5) @interpolate(flat) dye:vec4f,
+   @location(6) @interpolate(flat) data:vec4f,
+   @location(7) old:vec4f,
+   @location(8) vertex_mask:OEMaskLane,
+   @location(9) flow:vec3f,
+   @location(10) tangent:vec4f,
+   @location(11) @interpolate(flat) slab:vec4u,
+   @location(12) blend_v:f32,
+   @location(13) @interpolate(flat) custom_mat:vec4u,
+   @location(14) local_p:vec3f,
+   @location(15) local_n:vec3f,
+}
+struct Pixel{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+   /*OE_SIGNAL_FIELDS*/
+}
+struct CustomGbufOut{
+   @location(0) gbuf0:vec4u,
+   @location(1) gbuf1:vec4u,
+}
+
+struct ModelInstance {
+    mx:vec4f, my:vec4f, mz:vec4f,
+    lx:vec4f, ly:vec4f, lz:vec4f,
+    tint:vec4f,
+    glow:vec4f,
+    response:vec4f,
+    refs:vec4u,
+    uv_xform:vec4f,
+    custom_mat:vec4u,
+}
+
+
+
+const PLAIN:bool=false;
+struct ModelJoint{current:mat4x4f,old:mat4x4f}
+@group(0) @binding(14) var<storage,read> model_joints:array<ModelJoint>;
+@group(0) @binding(15) var<storage,read> model_instances:array<ModelInstance>;
+@group(0) @binding(26) var<storage,read> model_deltas:array<u32>;
+struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f,wrinkle:u32/*OE_COORD_FIELDS*/}
+/*OE_STREAM_FUNCTIONS*/
+
+fn morph_address(tag:u32,vertex:u32)->u32{
+    if (tag & 0x80000000u)==0u {return tag+vertex*3u;}
+    let first=tag & 0x7fffffffu;
+    let table=first+(vertex>>6u)*3u;
+    let high=(vertex & 32u)!=0u;
+    let bit=1u<<(vertex & 31u);
+    let lo=model_deltas[table+1u];
+    let mask=select(lo,model_deltas[table+2u],high);
+    if (mask & bit)==0u {return 0u;}
+    let rank=countOneBits(mask & (bit-1u))+select(0u,countOneBits(lo),high);
+    return first+(model_deltas[table]+rank)*3u;
+}
+fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
+    var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u/*OE_COORD_INIT*/);
+    /*OE_COORD_BEGIN*/
+    var row=refs>>8u;
+    /*OE_STREAM_MORPH*/
+    if row==0u {return result;}
+    let head=(row-1u)*4u;
+    let vertex=index-model_deltas[head];
+    let count=model_deltas[head+1u];
+    result.wrinkle=model_deltas[head+3u];
+    for(var i=0u;i<count;i++){
+        let base=head+(i+1u)*4u;
+        let first=morph_address(model_deltas[base],vertex);
+        if first==0u {continue;}
+        let tagged_scale=bitcast<f32>(model_deltas[base+1u]);
+        let scale=/*OE_COORD_SCALE*/(tagged_scale);
+        let weight=bitcast<f32>(model_deltas[base+2u]);
+        let prior=bitcast<f32>(model_deltas[base+3u]);
+        let xy=unpack2x16snorm(model_deltas[first]);
+        let zx=unpack2x16snorm(model_deltas[first+1u]);
+        let yz=unpack2x16snorm(model_deltas[first+2u]);
+        let delta=vec3f(xy,zx.x)*scale;
+        /*OE_COORD_STEP*/
+        result.point+=delta*weight;
+        result.previous+=delta*prior;
+        result.normal+=vec3f(zx.y,yz)*(weight*2.);
+    }
+    if dot(result.normal,result.normal)<1e-12 {result.normal=vec3f(0.,1.,0.);}
+    /*OE_COORD_FINISH*/
+    return result;
+}
+fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
+    var point=v.pos;
+    var row=refs>>8u;
+    /*OE_STREAM_MORPH*/
+    if row==0u {return point;}
+    let head=(row-1u)*4u;
+    let vertex=index-model_deltas[head];
+    let count=model_deltas[head+1u];
+    for(var i=0u;i<count;i++){
+        let base=head+(i+1u)*4u;
+
+        let weight=bitcast<f32>(model_deltas[base+2u]);
+        if weight==0.{continue;}
+        let first=morph_address(model_deltas[base],vertex);
+        if first==0u {continue;}
+        let scale=/*OE_COORD_SCALE*/(bitcast<f32>(model_deltas[base+1u]));
+        let xy=unpack2x16snorm(model_deltas[first]);
+        let zx=unpack2x16snorm(model_deltas[first+1u]);
+        let delta=vec3f(xy,zx.x)*scale;
+        point+=delta*weight;
+    }
+    return point;
+}
+const SLAB_FLAG:u32=0x80000000u;
+fn slab_for(refs:u32)->vec4u{
+    var row=refs>>8u;
+    /*OE_STREAM_MORPH*/
+    if PLAIN||row==0u{return vec4u(0u);}
+    let head=(row-1u)*4u;
+    let tag=model_deltas[head+2u];
+    if (tag&SLAB_FLAG)==0u{return vec4u(0u);}
+    let s=((tag&0x7fffffffu)-1u)*4u;
+    return vec4u(model_deltas[s],model_deltas[s+1u],model_deltas[s+2u],model_deltas[s+3u]);
+}
+fn slab_displacement(local_p:vec3f,world_n:vec3f,slab:vec4u)->vec3f{
+    let scale_bits=slab.w&2047u;
+    if scale_bits==0u{return vec3f(0.);}
+    let scale=f32(scale_bits)*(.25/2047.);
+    let freq=f32(((slab.w>>11u)&63u)+1u)*.5;
+    let q=local_p*freq;
+    let w0=sin(q.x*TAU)*cos(q.z*TAU)+.5*sin((q.y*1.31+q.x*.73)*TAU);
+    let w1=.35*sin((q.x*2.17-q.z*1.83)*TAU)*cos((q.y*1.91+q.z*1.47)*TAU);
+    let h=sat(.5+.33*(w0+w1));
+    return normalize(world_n+vec3f(1e-20))*(h*scale);
+}
+fn affine(x:vec4f,y:vec4f,z:vec4f)->mat4x4f{
+    return transpose(mat4x4f(x,y,z,vec4f(0.,0.,0.,1.)));
+}
+fn model_joint(index:u32,previous:bool)->mat4x4f{
+    if previous{return model_joints[index].old;}
+    return model_joints[index].current;
+}
+const JOINT_MASK=0x000fffffu;
+fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
+    var m=affine(instance.mx,instance.my,instance.mz);
+    if previous{m=affine(instance.lx,instance.ly,instance.lz);}
+    /*OE_STREAM_SKIN_BYPASS*/
+    let joint_base=instance.refs.y&JOINT_MASK;
+    if joint_base==0u{return m;}
+    let joint=v.joints+vec4u(joint_base-1u);
+    let weights=v.weights;
+    var skin=model_joint(joint.x,previous)*weights.x;
+    if weights.y>0.{skin+=model_joint(joint.y,previous)*weights.y;}
+    if weights.z>0.{skin+=model_joint(joint.z,previous)*weights.z;}
+    if weights.w>0.{skin+=model_joint(joint.w,previous)*weights.w;}
+    return m*skin;
+}
+fn transform_normal(m:mat4x4f,n:vec3f)->vec3f{
+    let x=m[0].xyz;let y=m[1].xyz;let z=m[2].xyz;
+    let right=cross(y,z);
+    let normal=mat3x3f(right,cross(z,x),cross(x,y))*n;
+    let sign_det=select(1.,-1.,dot(x,right)<0.);
+    return normalize(normal*sign_det+vec3f(1e-20));
+}
+struct Coating { family:u32, weight:f32, rough:f32, reflectance:f32 }
+
+
+const ONE_JOINT=134217728u;
+
+
+const SOLID_FADE=536870912u;
+
+
+fn plain_model(instance:ModelInstance)->bool{
+    return ((instance.refs.y&JOINT_MASK)==0u||(instance.custom_mat.z&ONE_JOINT)!=0u)&&(instance.custom_mat.z&16u)==0u&&(instance.refs.w>>8u)==0u&&(instance.refs.z&0x1fc0700u)==0u&&instance.glow.w>=0.;
+}
+fn coating(bits:u32)->Coating{
+    let ior=1.+1.5*f32(bits>>25u)/127.;
+    if PLAIN{return Coating(0u,f32((bits>>11u)&127u)/127.,0.,sq((ior-1.)/(ior+1.)));}
+    return Coating((bits>>8u)&7u,f32((bits>>11u)&127u)/127.,f32((bits>>18u)&127u)/127.,sq((ior-1.)/(ior+1.)));
+}
+fn fibre_flow(norm:vec4f)->vec3f{
+    let step=round(norm.w*127.);
+    if step==0.{return vec3f(0.);}
+    let n=normalize(norm.xyz);
+    let side=normalize(cross(n,select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(norm.y)*127.>114.5)));
+    let angle=(step-.5*sign(step))*.024736950;
+    return side*cos(angle)+cross(n,side)*sin(angle);
+}
+fn skin_depth(w:f32)->f32{
+    let step=round(w*127.);
+    return select(1.,.0005*exp2((step-1.)/18.),step>0.);
+}
+const STRAND_PIXELS=1.;
+struct Strand{shift:vec3f,cover:f32}
+fn strand_face(p:vec3f,n:vec3f,along:vec3f,half:f32)->Strand{
+    let t=normalize(along+vec3f(0.,1e-12,0.));
+    let flat=normalize(cross(normalize(n+vec3f(0.,1e-12,0.)),t)+vec3f(1e-12,0.,0.));
+    let centre=p-flat*half;
+    let side=normalize(cross(f.eye.xyz-centre,t)+vec3f(1e-12,0.,0.));
+    let least=.5*STRAND_PIXELS*max((f.clip*vec4f(centre,1.)).w,0.)/f.lens.x;
+    let wide=max(abs(half),least);
+    return Strand(centre+side*(sign(half)*wide)-p,sat(abs(half)/max(wide,1e-12)));
+}
+fn strand_dither(p:vec2f,own:f32)->f32{
+    let phase=fract(dot(f.lens.yz*f.screen.xy,vec2f(.754877669,.569840296)));
+    return fract(52.9829189*fract(dot(floor(p),vec2f(.06711056,.00583715)))+phase+own*97.618034);
+}
+/*OE_FOLIAGE*/
+fn gbuf_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,flags:u32,old:bool)->vec3f{
+    if PLAIN{return rest_p;}
+    return model_foliage(rest_p,root,norm_w,refs_z,flags,old);
+}
+
+
+
+fn plant_normal(n:vec3f,delta:vec3f,height:f32)->vec3f{
+    let axis=normalize(vec3f(delta.x*1.4,max(.015,height+delta.y),delta.z*1.4));
+    let twist=vec3f(axis.z,0.,-axis.x);
+    let change=cross(twist,n);
+    return n+change+cross(twist,change)/(1.+axis.y);
+}
+fn instance_primary_slot(instance:ModelInstance)->u32{
+    return (instance.refs.z&255u)|(((instance.custom_mat.z>>16u)&15u)<<8u);
+}
+fn instance_glow_slot(instance:ModelInstance)->u32{
+    return (instance.refs.w&255u)|(((instance.custom_mat.z>>20u)&15u)<<8u);
+}
+fn varying_glow_slot(props:vec4u)->u32{
+    return (props.w&255u)|(((props.y>>16u)&15u)<<8u);
+}
+fn metal_and_glow(y:f32)->u32{
+    let live=y>1.5;
+    return u32(round(sat(y-select(0.,2.,live))*255.))|select(0u,256u,live);
+}
+
+
+fn visual_alike(o:ptr<function,Varying>,inst:u32){
+    let instance=model_instances[inst];
+    (*o).slab=slab_for(instance.refs.w);
+    model_fields(o,instance);
+}
+fn model_fields(o:ptr<function,Varying>,instance:ModelInstance){
+    (*o).custom_mat=instance.custom_mat;
+    (*o).dye=instance.glow;
+    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
+    let primary_slot=instance_primary_slot(instance);
+    let glow_slot=instance_glow_slot(instance);
+    (*o).props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
+    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
+    (*o).data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,select(0.,instance.tint.a,(instance.custom_mat.z&SOLID_FADE)!=0u));
+}
+@vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
+    return visual_point(inst,corner);
+}
+fn visual_point(inst:u32,corner:u32)->Varying{
+    let instance=model_instances[inst];
+    let v=model_decode(corner,true,true,true,(instance.refs.y&JOINT_MASK)!=0u);
+    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
+    var o:Varying;
+    let m=deform(v,instance,false);
+    let old=deform(v,instance,true);
+    var shape=morph_vertex(v,instance.refs.w,index);
+
+
+    o.local_p=/*OE_COORD_POSITION*/shape.point;
+    o.local_n=/*OE_COORD_NORMAL*/shape.normal;
+    var tangent=v.tangent;
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_VERTEX*/
+    let slab=slab_for(instance.refs.w);
+    var disp_n:vec3f;
+    var old_disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{
+        disp_n=transform_normal(m,disp_base_n);
+        old_disp_n=transform_normal(old,disp_base_n);
+    }
+    let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
+    let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
+    o.p=gbuf_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    o.pos=f.clip*vec4f(o.p,1.);
+    var old_p=gbuf_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,true);
+    o.old=f.previous*vec4f(old_p,1.);
+    o.n=transform_normal(m,shape.normal);
+    if (instance.custom_mat.z&32512u)!=0u&&v.norm.w>0.{
+        o.n=plant_normal(o.n,o.p-rest_p,rest_p.y-m[3].y);
+    }
+    let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
+    o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
+    let family=(instance.refs.z>>8u)&7u;
+    if family==3u{
+        o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
+    }else if family==4u||instance.glow.w<0.||instance.custom_mat.x!=0u{
+        o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
+    }
+    /*OE_STREAM_VISUAL*/
+    o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
+    /*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/
+    let mask=instance.glow.w>0.&&instance.response.w<.5;
+    o.blend_v=v.color.r;
+    visual_alike(&o,inst);
+    let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
+    let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
+    o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
+    o.vertex_mask=oe_mask_lane(select(1.,v.color.a,mask),v.pos);
+    if instance.glow.w<0.{
+        let strand=strand_face(o.p,o.n,o.flow,v.uv.x*length(m[0].xyz));
+        o.p+=strand.shift;
+        o.pos=f.clip*vec4f(o.p,1.);
+        o.old+=f.previous*vec4f(strand.shift,0.);
+        o.vertex_mask=oe_mask_lane(strand.cover*-instance.glow.w,v.pos);
+        o.albedo.a=instance.tint.a;
+        o.data.w=v.color.a;
+    }
+    let rtt_tag=instance.refs.x&0x00ffffffu;
+    if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){o.pos=vec4f(0.,0.,2.,1.);}
+    return o;
+}
+struct DepthPoint{
+    @invariant @builtin(position) pos:vec4f,
+}
+@vertex fn visual_depth(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->DepthPoint{
+    let instance=model_instances[inst];
+    let slab=slab_for(instance.refs.w);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
+    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
+    let m=deform(v,instance,false);
+    var point=morph_point(v,instance.refs.w,index);
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
+    let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
+    var p=gbuf_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    /*OE_STREAM_DEPTH*/
+    /*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/
+    let rtt_tag=instance.refs.x&0x00ffffffu;
+    if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){return DepthPoint(vec4f(0.,0.,2.,1.));}
+    return DepthPoint(f.clip*vec4f(p,1.));
+}
+
+
+struct MaskShape{point:vec3f,local_p:vec3f}
+fn fitted_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    let shape=morph_vertex(v,refs,index);
+    return MaskShape(shape.point,/*OE_COORD_POSITION*/shape.point);
+}
+fn bind_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    return MaskShape(morph_point(v,refs,index),v.pos);
+}
+fn mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    return /*OE_MASK_SHAPE*/bind_mask_shape(v,refs,index);
+}
+struct ModelShadow {
+    @builtin(position) pos:vec4f,
+    @location(0) uv:vec2f,
+    @location(1) @interpolate(flat) kind:u32,
+    @location(2) opacity:vec4f,
+    @location(3) @interpolate(flat) custom_mat:vec4u,
+    @location(4) p:vec3f,
+    /*OE_MASK_SHADOW_FIELD*/
+}
+fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
+    let slab=slab_for(instance.refs.w);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true,slab.w);
+    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
+    let m=deform(v,instance,false);
+    let mask=instance.glow.w>0.&&instance.response.w<.5;
+    let clip=mask_shape(v,instance.refs.w,index);
+    var point=clip.point;
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
+
+
+    let tint_alpha=instance.tint.a*select(1.,-1.,coating(instance.refs.z).family==2u);
+
+
+
+    let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
+    let separate=mask||solid;
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
+    let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
+    var swayed=gbuf_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    /*OE_STREAM_SHADOW_ANCHOR*/
+    /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
+    var projected=light*vec4f(swayed,1.);
+    /*OE_STREAM_CASTER*/
+    return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
+        vec4f(tint_alpha*select(v.color.a,1.,separate),instance.glow.w,instance.response.w,select(1.,v.color.a,separate)),
+        instance.custom_mat,swayed/*OE_MASK_SHADOW_POINT*/);
+}
+@vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
+@vertex fn visual_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_far);}
+
+
+@vertex fn visual_haze(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{
+    var v=model_shadow(corner,model_instances[inst],f.sun_far);
+    let at=vec4f(v.p,1.);
+    v.pos=vec4f(dot(f.haze_u,at)*2.-1.,1.-dot(f.haze_v,at)*2.,.5,1.);
+    return v;
+}
+@fragment fn custom_haze_model(v:ModelShadow)->@location(0) vec4f{
+    let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
+    var alpha=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
+    /*OE_CUSTOM_HAZE*/
+    let taken=-log(1.-clamp(alpha,0.,.98));
+    if taken<.001{discard;}
+    let depth=dot(f.haze_z,vec4f(v.p,1.));
+    return vec4f(taken,taken*depth,taken*depth*depth,1.);
+}
+
+fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
+    if kind<64u||kind>=MODEL_LAYER_END{return 1.;}
+    let slot=kind-64u;
+    let config=surfaces.layer[slot];
+    if config.x==0.||(u32(config.z)&1u)==0u{return 1.;}
+    let across=dot(dx,dx)>=dot(dy,dy);
+    let sweep=select(dy,dx,across);
+    let wide=length(sweep);
+    let narrow=length(select(dx,dy,across));
+    let steps=clamp(ceil(wide/max(narrow,1e-9)-.25),1.,4.);
+    let lod=max(config.y,log2(max(.001,wide/steps*config.w))-.36);
+
+
+    if steps==1.{return surface_color(slot,uv,lod).a;}
+    let a=surface_color(slot,uv+sweep*(.5/steps-.5),lod).a;
+    let b=surface_color(slot,uv+sweep*(1.5/steps-.5),lod).a;
+    var sum=a+b;
+    if steps>2.{sum+=surface_color(slot,uv+sweep*(2.5/steps-.5),lod).a;}
+    if steps>3.{sum+=surface_color(slot,uv+sweep*(3.5/steps-.5),lod).a;}
+    return sum/steps;
+}
+
+
+
+fn even_dots(at:vec2f)->f32{
+    let p=vec2u(at);let q=p>>vec2u(1u);
+    let fine=(((p.x^p.y)&1u)<<1u)|(p.y&1u);
+    let wide=(((q.x^q.y)&1u)<<1u)|(q.y&1u);
+    return (f32(fine*4u+wide)+.5)/16.;
+}
+@fragment fn visual_cutout(v:ModelShadow){
+
+
+    let dx=dpdx(v.uv);let dy=dpdy(v.uv);
+    var coverage=v.opacity.w;
+    if v.opacity.y!=0.||v.opacity.z>.5||(v.custom_mat.z&2u)!=0u{
+        coverage=model_alpha(v.kind,v.uv,dx,dy)*v.opacity.w;
+    }
+    if coverage<v.opacity.y||(v.opacity.y==0.&&v.opacity.w<.005){discard;}
+    let opacity=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
+    if opacity<1.&&opacity<select(hash2(floor(v.pos.xy)),even_dots(v.pos.xy),v.opacity.x<0.){discard;}
+    /*OE_CUSTOM_SHADOW_MASK*/
+}
+
+fn encode_id(i:u32)->vec3f{
+    return vec3f(f32(i&255u),f32((i>>8u)&255u),f32((i>>16u)&255u))/255.;
+}
+fn coverage_test(v:Varying){
+    let kind=v.props.z;
+    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
+    if kind>=64u{
+        let coverage=model_alpha(kind,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
+        if v.dye.w<0.{
+            if coverage<=strand_dither(v.pos.xy,v.data.w)*.9999{discard;}
+        }else if coverage<v.dye.w||v.albedo.a*select(1.,coverage,v.data.y>.5)<.005{discard;}
+
+        if (v.custom_mat.z&SOLID_FADE)!=0u&&v.data.w<=strand_dither(v.pos.xy,0.)*.9999{discard;}
+        /*OE_CUSTOM_MATERIAL_MASK*/
+    }
+}
+
+fn id_wanted(v:Varying)->bool{
+    if f.settings.z!=4u||f.mask.x==0u{return true;}
+    let tag=u32(v.data.x);
+    return tag>=f.mask.x&&tag<=f.mask.y&&(f.mask.z!=1u||v.props.z==9u||v.props.z==25u);
+}
+@fragment fn id_coverage(v:Varying)->Pixel{
+    coverage_test(v);
+    if !id_wanted(v){discard;}
+    let id=select(u32(v.data.x),v.props.z+1u,f.settings.z==12u);
+    var o:Pixel;
+    o.color=vec4f(encode_id(id),1.);
+    return o;
+}
+@fragment fn coverage(v:Varying)->Pixel{
+    coverage_test(v);
+    var o:Pixel;
+    /*OE_COVERAGE_ID*/
+    return o;
+}
+@fragment fn solid_coverage(v:Varying)->Pixel{
+    var o:Pixel;
+    /*OE_COVERAGE_ID*/
+    return o;
+}
+@fragment fn solid_depth(){}
+
+
+const SHADE_PARALLAX=131072u;
+const SHADE_VERTEX_TANGENTS=8388608u;
+const SHADE_VIEWMODEL=2u;
+
+const NO_DECALS=16777216u;
+const DECAL_ROW_WORDS=24u;
+const DECAL_ROWS=4096u;
+const DECAL_SIDE=64u;
+const DECAL_COUNT_BITS=12u;
+fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
+fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
+
+
+fn decal_facing(raw_shape:u32,sn:vec3f,along:vec3f)->f32{
+    let cosine=dot(sn,normalize(along));
+    return select(abs(cosine),cosine,(raw_shape&0x84000000u)==0x84000000u);
+}
+fn relief_link(slot:u32)->vec2u{
+    let base=f.decal.z+DECAL_ROWS*DECAL_ROW_WORDS+2u*slot;
+    return vec2u(clusters[base],clusters[base+1u]);
+}
+struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
+fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,ldx:vec3f,ldy:vec3f,frag_tag:u32)->Paint{
+    var out=Paint(base,rough,0.,mapped,0.,vec3f(0.));
+
+
+
+    var mass=0.;
+    var open_area=1.;
+    var fluid_tint=vec3f(0.);
+    var fluid_glow=vec3f(0.);
+    var fluid_normal=vec3f(0.);
+    var fluid_response=vec3f(0.);
+    var level=0u;
+    for(;level+1u<f.decal.x;level++){
+        let g=f.decal_grid[level];
+        if all(abs(p.xz-g.xy)<vec2f(g.w)){break;}
+    }
+    let g=f.decal_grid[level];
+    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
+    var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
+    if (cell&0x80000000u)!=0u{
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DECAL_COUNT_BITS);
+        let owners=clusters[paint_start];
+        if (cell&0x40000000u)!=0u{
+            let rel=frag_tag-owners;
+            cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
+        }else{
+            let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+            cell=clusters[paint_start+select(1u,2u,possible)];
+        }
+    }
+    let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
+    let local_bin=vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
+    let local_bits=(1u<<(12u+local_bin.x))|(1u<<(18u+local_bin.y))|(1u<<(26u+local_bin.z));
+    for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
+        let owner_word=clusters[first+k];
+        if (owner_word&local_bits)!=0u{continue;}
+        let row=f.decal.z+(owner_word&4095u)*DECAL_ROW_WORDS;
+        let raw_shape=clusters[row+16u];
+        let tagged=(raw_shape&0x80000000u)!=0u;
+        let target_tag=select(0u,(raw_shape>>2u)&0x00ffffffu,tagged);
+        if target_tag!=0u&&target_tag!=frag_tag{continue;}
+        let is_local=tagged&&(raw_shape&2u)!=0u;
+        let is_disc=select(bitcast<f32>(raw_shape)>.5,(raw_shape&1u)!=0u,tagged);
+        let across=decal_row(row);
+        let along=decal_row(row+4u);
+        let ahead=decal_row(row+8u);
+        let sp=select(p,local_p,is_local);
+        let sn=select(n,normalize(local_n),is_local);
+        let q=vec3f(dot(across,vec4f(sp,1.)),dot(along,vec4f(sp,1.)),dot(ahead,vec4f(sp,1.)));
+        if any(abs(q)>vec3f(1.)){continue;}
+        let facing=decal_facing(raw_shape,sn,along.xyz);
+        if facing<0.{continue;}
+        let tint=decal_row(row+12u);
+        let form=decal_row(row+16u);
+        let more=decal_row(row+20u);
+        let rim=select(max(abs(q.x),abs(q.z)),length(q.xz),is_disc);
+        var a=tint.a*(1.-smoothstep(1.-max(form.y,.001),1.,rim))*(1.-smoothstep(.8,1.,abs(q.y)))
+            *smoothstep(.15,.45,facing);
+        var color=tint.rgb;
+        var paint_rough=form.z;
+        var paint_metal=more.w;
+        var light=color;
+        let is_fluid=tagged&&(raw_shape&0x08000000u)!=0u;
+        var wet_normal=mapped;
+        if form.w>0.{
+            let slot=u32(form.w)-1u;
+            let uv=q.xz*.5+.5;
+            let sdx=select(dx,ldx,is_local);
+            let sdy=select(dy,ldy,is_local);
+            let dux=dot(across.xyz,sdx);
+            let dvx=dot(ahead.xyz,sdx);
+            let duy=dot(across.xyz,sdy);
+            let dvy=dot(ahead.xyz,sdy);
+            let span=.5*max(length(vec2f(dux,dvx)),length(vec2f(duy,dvy)));
+            let s=baked(slot,uv,span);
+            color*=s.base;
+            light=color;
+            a*=s.alpha;
+            paint_rough=select(s.roughness,form.z,form.z>=0.);
+            paint_metal=select(s.metal,more.w,more.w>=0.);
+            if more.z>0.{
+                let det=dux*dvy-duy*dvx;
+                let sgn=select(-1.,1.,det>=0.);
+                let t_dir=select(across.xyz,(dx*dvy-dy*dvx)*sgn,is_local&&abs(det)>1e-12);
+                let b_dir=select(ahead.xyz,(dy*dux-dx*duy)*sgn,is_local&&abs(det)>1e-12);
+                let t=normalize(t_dir-n*dot(t_dir,n)+vec3f(1e-12,0.,0.));
+                let b=normalize(b_dir-n*dot(b_dir,n)+vec3f(1e-12,0.,0.));
+                let d=s.detail*more.z;
+                let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x-b*d.y);
+                if is_fluid{wet_normal=bent;}
+                else{out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));}
+            }
+            if more.x>0.{light=tint.rgb*baked(u32(more.x)-1u,uv,span).base;}
+        }
+        if is_fluid{
+
+
+            let volume=a*(.27+.73*a);
+            open_area*=1.-a;
+            mass+=volume;
+            fluid_tint+=volume*color;
+            fluid_glow+=volume*light*more.y;
+            fluid_normal+=volume*wet_normal;
+            fluid_response+=volume*vec3f(max(0.,paint_rough),select(0.,1.,paint_rough>=0.),max(0.,paint_metal));
+            continue;
+        }
+        out.base=mix(out.base,color,a);
+        if paint_rough>=0.{out.rough=mix(out.rough,paint_rough,a);}
+        out.metal=select(out.metal*(1.-a),mix(out.metal,paint_metal,a),paint_metal>=0.);
+        out.glow=mix(out.glow,light*more.y,a);
+        out.cover=max(out.cover,a);
+    }
+    if mass>1e-6{
+        let inv=1./mass;
+        let depth=mass/(mass+1.);
+        let coverage=1.-open_area;
+        let fill=smoothstep(.15,1.3,mass);
+
+"#

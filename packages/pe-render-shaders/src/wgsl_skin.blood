@@ -1,0 +1,69 @@
+/// Embedded WGSL source for `packages/render/shaders/skin.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+pub const WGSL_SKIN: str = r#"
+
+
+
+
+
+@group(0) @binding(1) var skin_light:texture_2d<f32>;
+@group(0) @binding(2) var skin_z:texture_depth_2d;
+const SKIN_SHAPE=vec3f(.00045,.00009,.000072);
+const SKIN_NEAR=vec2f(.75,2.);
+
+const SKIN_LIMIT=48.;
+/*SKIN_TAPS*/
+
+fn skin_form(x:vec3f)->vec3f{return exp(-x)+exp(-x/3.);}
+@fragment fn skin_diffusion(v:Quad)->@location(0) vec4f{
+    let size=vec2f(textureDimensions(skin_light));
+    let at=vec2i(v.pos.xy);
+    let here=textureLoad(skin_light,at,0);
+    let mark=abs(here.a);
+
+    if mark<1.{discard;}
+    let forward=normalize(f.view.xyz-f.eye.xyz);
+    let centre=point(v.pos.xy/size,textureLoad(skin_z,at,0));
+    let axial=max(1e-4,dot(centre-f.eye.xyz,forward));
+    let scale=f.lens.x/axial;
+    let whole=SKIN_SHAPE*(floor(mark)/7.);
+
+    let near=smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*whole.x*scale);
+    if near<=0.{discard;}
+    let shape=whole*near;
+    let fit=min(1.,SKIN_LIMIT/(SKIN_TAPS[SKIN_COUNT-1u].x*shape.x*scale));
+
+    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+    let spin=TAU*fract(52.9829189*fract(dot(v.pos.xy,vec2f(.06711056,.00583715)))+phase);
+    var sum=vec3f(0.);
+    var total=vec3f(0.);
+    for(var i=0u;i<SKIN_COUNT;i++){
+        let tap=SKIN_TAPS[i];
+        let r=tap.x*shape.x*fit;
+        let turn=tap.y+spin;
+        let q=vec2i(clamp(v.pos.xy+vec2f(cos(turn),sin(turn))*r*scale,vec2f(0.),size-1.));
+        let there=textureLoad(skin_light,q,0);
+
+        if abs(there.a)<1.||(there.a<0.)!=(here.a<0.){continue;}
+        let p=point((vec2f(q)+.5)/size,textureLoad(skin_z,q,0));
+
+
+
+
+        let deep=select(dot(p-centre,forward),0.,all(q==at));
+        let d=sqrt(r*r+deep*deep);
+
+
+        let w=shape.x*r/(shape*d)*skin_form(vec3f(d)/shape)/skin_form(vec3f(r/shape.x)).x;
+
+
+        sum+=w*there.rgb/max(fract(abs(there.a)),.02);
+        total+=w;
+    }
+    let spread=sum/max(total,vec3f(1e-6))*max(fract(mark),.02);
+
+    return vec4f(select(vec3f(0.),spread-here.rgb,total>vec3f(0.)),0.);
+}
+"#

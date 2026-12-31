@@ -1,0 +1,725 @@
+/// Chunk 3/6 of `packages/render/shaders/main.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_MAIN_PART_2: str = r#"
+
+@fragment fn id_coverage(v:Varying)->Pixel{
+   coverage_test(v);
+   if !id_wanted(v){discard;}
+   let id=select(u32(v.data.x),v.props.z+1u,f.settings.z==12u);
+   var o:Pixel;
+   o.color=vec4f(encode_id(id),1.);
+   return o;
+}
+@fragment fn coverage(v:Varying)->Pixel{
+   coverage_test(v);
+   var o:Pixel;
+   /*OE_COVERAGE_ID*/
+   return o;
+}
+
+
+
+@fragment fn solid_coverage(v:Varying)->Pixel{
+   var o:Pixel;
+   /*OE_COVERAGE_ID*/
+   return o;
+}
+@fragment fn solid_depth(){}
+fn mix_ground(a:SurfaceSample,b:SurfaceSample,t:f32)->SurfaceSample{
+   return SurfaceSample(mix(a.base,b.base,t),1.,mix(a.detail,b.detail,t),mix(a.roughness,b.roughness,t),mix(a.metal,b.metal,t));
+}
+@group(0) @binding(32) var local_radiance:texture_cube_array<f32>;
+fn local_tap(index:u32,ray:vec3f)->vec4f{
+    return textureSampleLevel(local_radiance,sky_sampler,ray,i32(index),0.);
+}
+
+
+fn local_lobe(index:u32,ray:vec3f,r:f32)->vec4f{
+    /*OE_BAKED_MIRROR*/
+    if r<.18{return local_tap(index,ray);}
+    let axis=select(vec3f(0.,1.,0.),vec3f(0.,0.,1.),abs(ray.y)>.95);
+    let u=normalize(cross(axis,ray))*(r*r*.61);
+    let v=cross(ray,u);
+    return (local_tap(index,ray+u)+local_tap(index,ray-u)+local_tap(index,ray+v)+local_tap(index,ray-v))*.25;
+}
+fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
+    if !oe_has(oe_reflection_boxes)||f.reflection_counts.x==0u||r>=.68||f.settings.w==3u{return vec4f(0.);}
+    var result=vec4f(0.);
+    var total=0.;
+    for(var j=0u;j<f.reflection_counts.x;j++){
+        let b=f.reflections[j];
+        let border=b.extent_gain.xyz-abs(p-b.center_fade.xyz);
+        let wall=min(border.x,min(border.y,border.z));
+        if wall<=0.||b.extent_gain.w<=0.{continue;}
+        let w=smoothstep(0.,b.center_fade.w,wall)*b.extent_gain.w;
+        let dist=reflection_exit(b,p,reflected);
+        let ray=normalize(p+dist*reflected-b.capture.xyz);
+        result+=local_lobe(j,ray,r)*w;
+        total+=w;
+    }
+    return result*((1.-smoothstep(.32,.68,r))/max(1.,total));
+}
+
+const NO_DECALS=16777216u;
+
+
+const SOLID_FADE=536870912u;
+const STRAIGHT_GLASS=268435456u;
+
+const NO_FOG=128u;
+
+const FAR_FACES=33554432u;
+const NEAR_FACES=67108864u;
+
+
+fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
+fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
+
+
+fn decal_facing(raw_shape:u32,sn:vec3f,along:vec3f)->f32{
+    let cosine=dot(sn,normalize(along));
+    return select(abs(cosine),cosine,(raw_shape&0x84000000u)==0x84000000u);
+}
+
+const DECAL_ROW_WORDS=24u;
+const DECAL_ROWS=4096u;
+
+
+const DECAL_SIDE=64u;
+const DECAL_COUNT_BITS=12u;
+
+
+struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
+
+fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,ldx:vec3f,ldy:vec3f,frag_tag:u32)->Paint{
+    var out=Paint(base,rough,0.,mapped,0.,vec3f(0.));
+
+
+
+    var mass=0.;
+    var open_area=1.;
+    var fluid_tint=vec3f(0.);
+    var fluid_glow=vec3f(0.);
+    var fluid_normal=vec3f(0.);
+    var fluid_response=vec3f(0.);
+    var level=0u;
+    for(;level+1u<f.decal.x;level++){
+        let g=f.decal_grid[level];
+        if all(abs(p.xz-g.xy)<vec2f(g.w)){break;}
+    }
+    let g=f.decal_grid[level];
+    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
+    var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
+    if (cell&0x80000000u)!=0u{
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DECAL_COUNT_BITS);
+        let owners=clusters[paint_start];
+        if (cell&0x40000000u)!=0u{
+            let rel=frag_tag-owners;
+            cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
+        }else{
+            let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+            cell=clusters[paint_start+select(1u,2u,possible)];
+        }
+    }
+    let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
+    let local_bin=vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
+    let local_bits=(1u<<(12u+local_bin.x))|(1u<<(18u+local_bin.y))|(1u<<(26u+local_bin.z));
+
+    for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
+        let owner_word=clusters[first+k];
+        if (owner_word&local_bits)!=0u{continue;}
+        let row=f.decal.z+(owner_word&4095u)*DECAL_ROW_WORDS;
+        let raw_shape=clusters[row+16u];
+        let tagged=(raw_shape&0x80000000u)!=0u;
+        let target_tag=select(0u,(raw_shape>>2u)&0x00ffffffu,tagged);
+        if target_tag!=0u&&target_tag!=frag_tag{continue;}
+        let is_local=tagged&&(raw_shape&2u)!=0u;
+        let is_disc=select(bitcast<f32>(raw_shape)>.5,(raw_shape&1u)!=0u,tagged);
+        let across=decal_row(row);
+        let along=decal_row(row+4u);
+        let ahead=decal_row(row+8u);
+        let sp=select(p,local_p,is_local);
+        let sn=select(n,normalize(local_n),is_local);
+        let q=vec3f(dot(across,vec4f(sp,1.)),dot(along,vec4f(sp,1.)),dot(ahead,vec4f(sp,1.)));
+        if any(abs(q)>vec3f(1.)){continue;}
+        let facing=decal_facing(raw_shape,sn,along.xyz);
+        if facing<0.{continue;}
+        let tint=decal_row(row+12u);
+        let form=decal_row(row+16u);
+        let more=decal_row(row+20u);
+        let rim=select(max(abs(q.x),abs(q.z)),length(q.xz),is_disc);
+
+
+        var a=tint.a*(1.-smoothstep(1.-max(form.y,.001),1.,rim))*(1.-smoothstep(.8,1.,abs(q.y)))
+            *smoothstep(.15,.45,facing);
+        var color=tint.rgb;
+        var paint_rough=form.z;
+        var paint_metal=more.w;
+        var light=color;
+        let is_fluid=tagged&&(raw_shape&0x08000000u)!=0u;
+        var wet_normal=mapped;
+        if form.w>0.{
+
+
+
+
+            let slot=u32(form.w)-1u;
+            let uv=q.xz*.5+.5;
+            let sdx=select(dx,ldx,is_local);
+            let sdy=select(dy,ldy,is_local);
+            let dux=dot(across.xyz,sdx);
+            let dvx=dot(ahead.xyz,sdx);
+            let duy=dot(across.xyz,sdy);
+            let dvy=dot(ahead.xyz,sdy);
+            let span=.5*max(length(vec2f(dux,dvx)),length(vec2f(duy,dvy)));
+            let s=baked(slot,uv,span);
+            color*=s.base;
+            light=color;
+            a*=s.alpha;
+            paint_rough=select(s.roughness,form.z,form.z>=0.);
+            paint_metal=select(s.metal,more.w,more.w>=0.);
+            if more.z>0.{
+                let det=dux*dvy-duy*dvx;
+                let sgn=select(-1.,1.,det>=0.);
+                let t_dir=select(across.xyz,(dx*dvy-dy*dvx)*sgn,is_local&&abs(det)>1e-12);
+                let b_dir=select(ahead.xyz,(dy*dux-dx*duy)*sgn,is_local&&abs(det)>1e-12);
+                let t=normalize(t_dir-n*dot(t_dir,n)+vec3f(1e-12,0.,0.));
+                let b=normalize(b_dir-n*dot(b_dir,n)+vec3f(1e-12,0.,0.));
+                let d=s.detail*more.z;
+
+                let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x-b*d.y);
+                if is_fluid{wet_normal=bent;}
+                else{out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));}
+            }
+            if more.x>0.{light=tint.rgb*baked(u32(more.x)-1u,uv,span).base;}
+        }
+        if is_fluid{
+
+
+            let volume=a*(.27+.73*a);
+            open_area*=1.-a;
+            mass+=volume;
+            fluid_tint+=volume*color;
+            fluid_glow+=volume*light*more.y;
+            fluid_normal+=volume*wet_normal;
+            fluid_response+=volume*vec3f(max(0.,paint_rough),select(0.,1.,paint_rough>=0.),max(0.,paint_metal));
+            continue;
+        }
+        out.base=mix(out.base,color,a);
+        if paint_rough>=0.{out.rough=mix(out.rough,paint_rough,a);}
+        out.metal=select(out.metal*(1.-a),mix(out.metal,paint_metal,a),paint_metal>=0.);
+        out.glow=mix(out.glow,light*more.y,a);
+        out.cover=max(out.cover,a);
+    }
+    if mass>1e-6{
+        let inv=1./mass;
+        let depth=mass/(mass+1.);
+        let coverage=1.-open_area;
+        let fill=smoothstep(.15,1.3,mass);
+
+
+        let normal_sum=fluid_normal*inv;
+        let grain=clamp(dot(out.base,vec3f(.2126,.7152,.0722))*3.7,.42,1.26);
+        let transmission=mix(grain,1.,.23+.58*depth);
+        let c=fluid_tint*inv*transmission*(1.-.32*depth);
+        let response=fluid_response*inv;
+        let r=response.x+out.rough*max(0.,1.-response.y);
+        let detail=mix(.29,.59,depth);
+        out.normal=normalize(mix(out.normal,normal_sum,coverage*detail)+vec3f(1e-12,0.,0.));
+        out.base=mix(out.base,c,coverage);
+        out.rough=mix(out.rough,r,coverage*(.71+.29*fill));
+        out.metal=mix(out.metal,response.z,coverage);
+        out.glow=mix(out.glow,fluid_glow*inv,coverage);
+        out.cover=max(out.cover,coverage);
+    }
+    return out;
+}
+
+const SHADE_OCCLUSION_MAPS=65536u;
+const SHADE_PARALLAX=131072u;
+const SHADE_ANISOTROPY=262144u;
+const SHADE_EYES=1048576u;
+const SHADE_LAYER_BLEND=2097152u;
+const SHADE_SKIN_MAPS=4194304u;
+const SHADE_VERTEX_TANGENTS=8388608u;
+const SHADE_WRINKLES=16777216u;
+
+const SHADE_VIEWMODEL=2u;
+
+
+const PARALLAX_STEPS=vec3f(8.,32.,8.);
+const PARALLAX_PIXELS=.5;
+
+
+
+
+const HEIGHT_STEP_M=.00025;
+fn relief_link(slot:u32)->vec2u{
+    let base=f.decal.z+DECAL_ROWS*DECAL_ROW_WORDS+2u*slot;
+    return vec2u(clusters[base],clusters[base+1u]);
+}
+
+struct Detail{
+    uv:vec2f,
+    occlusion:f32,
+    shadow:f32,
+    axis:vec4f,
+    iris:f32,
+    cornea:f32,
+    limbus:f32,
+    forward:vec3f,
+    blend:f32,
+    layer:u32,
+}
+
+
+fn parallax_search(slot:u32,uv:vec2f,shift:vec2f,lod:f32,steps:f32)->vec3f{
+    let step=1./steps;
+    var depth=0.;
+    var gap=1.-surface_color(slot,uv,lod).a;
+    var last_depth=0.;
+    var last_gap=gap;
+    for(var i=0.;i<steps&&gap>depth;i+=1.){
+        last_depth=depth;
+        last_gap=gap-depth;
+        depth+=step;
+        gap=1.-surface_color(slot,uv+shift*depth,lod).a;
+    }
+    var lo=last_depth;
+    var hi=min(depth,1.);
+    if gap<=depth&&hi>lo{
+        for(var b=0;b<4;b++){
+            let mid=.5*(lo+hi);
+            let h=1.-surface_color(slot,uv+shift*mid,lod).a;
+            if h>mid{lo=mid;}else{hi=mid;}
+        }
+        let t=.5*(lo+hi);
+        return vec3f(uv+shift*t,t);
+    }
+    let after=gap-depth;
+    let t=mix(last_depth,depth,sat(last_gap/max(1e-5,last_gap-after)));
+    return vec3f(uv+shift*t,t);
+}
+
+
+fn parallax_shadow(slot:u32,uv:vec2f,rise:vec2f,depth:f32,lod:f32,toward:f32)->f32{
+    var over=0.;
+    let n_steps=PARALLAX_STEPS.z;
+    for(var k=1.;k<=n_steps;k+=1.){
+        let s=depth*k/n_steps;
+        let ray=1.-depth+s;
+        let sample_h=surface_color(slot,uv+rise*s,lod).a;
+        let diff=max(0.,sample_h-ray);
+        let horizon=diff/max(s,.12);
+        let penumbra=1.-k/(n_steps+1.);
+        over=max(over,max(diff*4.,horizon*.55)*penumbra);
+    }
+    let grazing=smoothstep(.02,.18,toward);
+    return 1.-sat(over)*grazing;
+}
+
+fn eval_blend_mask(slab_z:u32,mask_map:f32,h:f32,ny:f32,vertex_r:f32,world_p:vec3f,blend_byte:u32,blend_weight_mode:bool)->f32{
+    let mode=slab_z&7u;
+    let contrast=f32((slab_z>>3u)&127u)*(1./127.);
+    let slope_bias=f32((slab_z>>10u)&127u)*(2./127.)-1.;
+    let slope_sharp=f32((slab_z>>17u)&127u)*(1./127.);
+    let height_bias=f32((slab_z>>24u)&127u)*(2./127.)-1.;
+    let edge=max(.04,1.-.96*contrast);
+    let slope_edge=max(.02,1.-.96*slope_sharp);
+    let has_ov=blend_byte!=0u;
+    let ov_weight=select(1.,f32(blend_byte-1u)/254.,has_ov&&blend_weight_mode);
+    let ov_offset=select(0.,(f32(blend_byte)-128.)/127.,has_ov&&!blend_weight_mode);
+    if mode==0u{
+        if has_ov&&blend_weight_mode{return ov_weight;}
+        let m=sat(mask_map+ov_offset);
+        return sat((m+height_bias*.5-.5)/edge+.5);
+    }
+    if mode==1u{
+        let drive=select(sat(mask_map+ov_offset),ov_weight,has_ov&&blend_weight_mode);
+        let raw=drive+height_bias*.5+(drive-h)*(.5+.5*contrast);
+        return sat((raw-.5)/edge+.5);
+    }
+    if mode==2u{
+        let sf=sat((ny-slope_bias)/slope_edge+.5);
+        let raw=select(sat(sf+ov_offset),sf*ov_weight,has_ov&&blend_weight_mode);
+        return sat((raw-.5)/edge+.5);
+    }
+    if mode==3u{
+        let sf=sat((ny-slope_bias)/slope_edge+.5);
+        let cov=select(sat(.5+height_bias*.5+ov_offset),ov_weight,has_ov&&blend_weight_mode);
+        let raw=cov+(cov-h)*(.5+.5*contrast);
+        return sat((raw-.5)/edge+.5)*sf;
+    }
+    if mode==4u{
+        let drive=select(sat(vertex_r+ov_offset),sat(vertex_r)*ov_weight,has_ov&&blend_weight_mode);
+        let raw=drive+height_bias*.5+(drive-h)*(.5*contrast);
+        return sat((raw-.5)/edge+.5);
+    }
+    let np=world_p*.75;
+    let no=f.origin.xyz*.75;
+    let n0=anchored_noise(np.xz+vec2f(np.y*.37,-np.y*.29),no.xz+vec2f(no.y*.37,-no.y*.29));
+    let n1=anchored_noise(np.xz*2.13+vec2f(17.3+np.y*.81,9.7-np.y*.63),no.xz*2.13+vec2f(no.y*.81,-no.y*.63));
+    let mn=sat(n0*.65+n1*.35);
+    let drive=select(sat(mn+ov_offset),sat(mn+(ov_weight-.5)*2.),has_ov&&blend_weight_mode);
+    let raw=drive+height_bias*.5+(drive-h)*(.35*contrast);
+    return sat((raw-.5)/edge+.5);
+}
+
+
+fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32,blend_byte:u32,blend_weight_mode:bool,world_p:vec3f,vertex_r:f32,slab_z:u32)->Detail{
+    var out=Detail(uv0,1.,1.,vec4f(0.),0.,0.,0.,gn,0.,0u);
+    let features=f.shading.x;
+
+    let det=dot(gn,cross(dx,dy));
+    if abs(det)<1e-24{return out;}
+    let a=cross(dy,gn);let b=cross(gn,dx);
+    let gu=(a*ds.x+b*dt.x)/det;
+    let gv=(a*ds.y+b*dt.y)/det;
+    let span=max(length(ds),length(dt));
+    if layer.family==7u&&(features&SHADE_EYES)!=0u{
+
+
+
+        let radius=layer.weight*.5;
+        let c=uv0-.5;
+        let r0=length(c);
+
+
+        let m=ds.x*dt.y-ds.y*dt.x;
+        if abs(m)>1e-14{
+            let along_u=(bend_x*dt.y-bend_y*ds.y)/m;
+            let along_v=(bend_y*ds.x-bend_x*dt.x)/m;
+            out.forward=normalize(gn-along_u*c.x-along_v*c.y+vec3f(1e-12,0.,0.));
+        }
+
+
+        let lift=1./max(dot(gn,out.forward),.2);
+        let pu=gu-gn*(dot(gu,out.forward)*lift);
+        let pv=gv-gn*(dot(gv,out.forward)*lift);
+        let metres=2./max(1e-6,length(pu)+length(pv));
+        let deepest=layer.rough*radius*metres;
+        let k=sqrt(layer.reflectance);
+        let ray=refract(-V,gn,(1.-k)/(1.+k));
+        let down=max(dot(ray,-out.forward),.1);
+        var e=uv0;
+        for(var i=0;i<2;i++){
+            let r=length(e-.5)/max(radius,1e-4);
+            let lateral=ray*(deepest*max(0.,1.-r*r)/down);
+            e=uv0+vec2f(dot(pu,lateral),dot(pv,lateral));
+        }
+        out.iris=1.-smoothstep(radius*.94,radius*1.02,r0);
+        out.uv=mix(uv0,e,out.iris);
+        out.cornea=1.-smoothstep(radius*1.04,radius*1.22,r0);
+        out.limbus=smoothstep(radius*.72,radius,r0)*(1.-smoothstep(radius,radius*1.16,r0));
+    }
+    let link=relief_link(slot);
+    let relief_1=link.x&0xffffu;
+    if relief_1==0u{return out;}
+    let relief=relief_1-1u;
+    let config=surfaces.layer[relief];
+    if config.x<=0.{return out;}
+    let lod=max(config.y,log2(max(.001,span*config.w))-.36);
+    let is_skin=(link.y&0x80000000u)!=0u;
+    let height=select(f32(link.y&255u)*HEIGHT_STEP_M,0.,is_skin);
+    let nv=dot(V,gn);
+    if height>0.&&nv>0.&&(features&SHADE_PARALLAX)!=0u&&layer.family!=7u{
+
+        let horizon_fade=smoothstep(.06,.32,nv);
+        let eff_height=height*horizon_fade;
+        let tilt=max(nv,.22);
+        let reach=sqrt(max(0.,1.-nv*nv))/tilt*eff_height*f.lens.x*px;
+        var hit_depth=-1.;
+        if reach>=PARALLAX_PIXELS&&eff_height>0.{
+            let reach_fade=smoothstep(PARALLAX_PIXELS,PARALLAX_PIXELS*2.5,reach);
+            let shift=-vec2f(dot(gu,V),dot(gv,V))*(eff_height*reach_fade)/tilt;
+            if !oe_has(oe_standard)||f.settings.x==1u{
+
+                out.uv=uv0+shift*tilt*(1.-surface_color(relief,uv0,lod).a);
+            }else{
+                let steps=clamp(min(mix(PARALLAX_STEPS.x,PARALLAX_STEPS.y,1.-nv),reach),PARALLAX_STEPS.x,PARALLAX_STEPS.y);
+                let hit=parallax_search(relief,uv0,shift,lod,round(steps));
+                out.uv=hit.xy;
+                hit_depth=hit.z;
+            }
+        }
+
+
+
+        if oe_has(oe_standard)&&f.settings.x!=1u&&eff_height>0.{
+            let toward=dot(f.sun.xyz,gn);
+            if toward>0.{
+                let sun_tilt=max(toward,.16);
+                let sun_reach=sqrt(max(0.,1.-toward*toward))/sun_tilt*eff_height*f.lens.x*px;
+                if sun_reach>=PARALLAX_PIXELS{
+                    let depth=select(1.-surface_color(relief,out.uv,lod).a,hit_depth,hit_depth>=0.);
+                    if depth>0.{
+                        let s_fade=smoothstep(PARALLAX_PIXELS,PARALLAX_PIXELS*2.5,sun_reach);
+                        let rise=vec2f(dot(gu,f.sun.xyz),dot(gv,f.sun.xyz))*(eff_height*s_fade)/sun_tilt;
+                        out.shadow=parallax_shadow(relief,out.uv,rise,depth,lod,toward);
+                    }
+                }
+            }
+        }
+    }
+    let held=baked(relief,out.uv,span);
+    if (features&SHADE_OCCLUSION_MAPS)!=0u{out.occlusion=held.base.r;}
+    if (features&SHADE_ANISOTROPY)!=0u&&held.roughness>.004&&layer.family<=1u{
+
+
+        var t=normalize(gu+vec3f(1e-20,0.,0.))*held.detail.x-normalize(gv+vec3f(1e-20,0.,0.))*held.detail.y;
+        if vertex_frame.w!=0.{t=frame_axes(gn)*held.detail.xy;}
+        out.axis=vec4f(normalize(t-gn*dot(t,gn)+vec3f(1e-12,0.,0.)),held.roughness);
+    }
+    let second=select(link.x>>16u,0u,is_skin);
+    if second>0u&&(features&SHADE_LAYER_BLEND)!=0u&&surfaces.layer[second-1u].x>0.{
+        if (slab_z&SLAB_FLAG)!=0u{
+            out.blend=eval_blend_mask(slab_z,held.base.g,held.alpha,gn.y,vertex_r,world_p,blend_byte,blend_weight_mode);
+        }else if blend_byte!=0u&&blend_weight_mode{
+            out.blend=f32(blend_byte-1u)/254.;
+        }else{
+
+            let follow=f32((link.y>>8u)&15u)/15.;
+            let edge=1.-.98*f32((link.y>>12u)&15u)/15.;
+            var mask=held.base.g;
+            if blend_byte!=0u{
+                mask=sat(mask+(f32(blend_byte)-128.)/127.);
+            }
+            out.blend=sat((mask+follow*(mask-held.alpha)-.5)/edge+.5);
+        }
+        out.layer=second-1u;
+        out.axis.w*=1.-out.blend;
+    }
+    return out;
+}
+
+
+
+
+fn wrinkled(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f,bump:vec2f,packed:vec2f)->vec2f{
+    let weights=unpack4x8snorm(u32(round(packed.x))|(u32(round(packed.y))<<16u));
+    let link=relief_link(slot);
+    let relief_1=link.x&0xffffu;
+    if relief_1==0u||all(weights==vec4f(0.)){return bump;}
+    let held=baked(relief_1-1u,uv,max(length(ds),length(dt)));
+    let regions=vec4f(held.base.rg,held.alpha,held.roughness);
+    let stretch=sat(dot(regions,max(weights,vec4f(0.))));
+    let squeeze=sat(dot(regions,max(-weights,vec4f(0.))));
+    let is_skin=(link.y&0x80000000u)!=0u;
+    let stretched=select(0u,link.y&0xffffu,is_skin);
+    let compressed=select(0u,link.x>>16u,is_skin);
+    var out=bump;
+    if stretch>0.&&stretched>0u&&surfaces.layer[stretched-1u].x>0.{out=mix(out,baked_grad(stretched-1u,uv,ds,dt).detail,stretch);}
+    if squeeze>0.&&compressed>0u&&surfaces.layer[compressed-1u].x>0.{out=mix(out,baked_grad(compressed-1u,uv,ds,dt).detail,squeeze);}
+    return out;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+const PLAIN_COAT:bool=false/*OE_CUSTOM_MATERIAL_COAT*/;
+struct SurfaceState{
+   V:vec3f, dist:f32, kind:u32,
+   n:vec3f, gn:vec3f, macro_n:vec3f,
+   base:vec3f, ao:f32, rough:f32, metal:f32, wetness:f32,
+   allow_light:bool, layer:Coating,
+   canopy:bool, organic:bool, cloth:bool, body:bool, fibre_strand:bool, flesh:bool,
+   unlit:bool,
+   veil:f32, detail:Detail,
+   custom_emission:vec3f, repaint:vec3f, painted_glow:vec3f,
+   cavity:f32, relief:f32, skin_reach:f32,
+   custom_alpha:f32, custom_coat:vec2f, custom_sheen:vec2f,
+}
+fn eval_surface_material(v:Varying,model_slot:bool,skin:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,ldx:vec3f,ldy:vec3f)->SurfaceState{
+   let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
+   let kind=v.props.z;
+
+
+
+   let built=select(kind,0u,model_slot);
+   vertex_frame=vec4f(0.);
+   if model_slot&&abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
+       let gn=normalize(v.n+vec3f(1e-15));
+       let along=v.tangent.xyz-gn*dot(gn,v.tangent.xyz);
+       if dot(along,along)>1e-12{vertex_frame=vec4f(normalize(along),sign(v.tangent.w));}
+   }
+   let body=!model_slot&&((v.data.x>0.&&v.data.x<1000.)||v.data.x>=10000.);
+   var n=normalize(v.n+vec3f(.000001));
+   var base=v.albedo.xyz;
+   let mat_flags=select(0u,v.props.x>>8u,model_slot);
+   let rough_ov=(mat_flags&256u)!=0u;
+   let metal_ov=(mat_flags&512u)!=0u;
+   let wet_direct=(mat_flags&1024u)!=0u;
+   let blend_weight_mode=(mat_flags&2048u)!=0u;
+   let blend_byte=mat_flags&255u;
+   var ao=select(v.albedo.a,1.,model_slot);
+   let rough_base=1.-f32(v.props.x&255u)/255.;
+   let metal_base=f32(v.props.y&255u)/255.;
+   var rough=rough_base;var metal=metal_base;
+   var wetness=select(f.storm.z*select(1.,v.data.z,model_slot),v.data.z,model_slot&&wet_direct);
+   let lod=clamp(log2(max(.0001,dist*31./f.lens.x)),.0,7.);
+   let allow_light=built!=17u&&v.data.x!=1001.;
+   var layer=coating(select(0u,v.props.w,model_slot&&oe_has(oe_lit)));
+   if built==20u{layer=Coating(5u,.69,.74,.04);}
+   var canopy=layer.family==6u;
+   var organic=built==2u||built==3u||built==22u||built==23u||canopy;
+   let flag=built==9u||built==25u;
+   let cloth=built==7u||built==8u||flag||built==10u||built==20u;
+   let badge=u32(v.dye.w);
+   let tiled_ground=built==1u&&oe_has(oe_ground_tiles)&&f.ground_layers[0].x>0u;
+   if built==1u {
+       let p=v.p.xz;
+       let fine=detail_tex(p*.159,lod);
+       let pool=select(.0,1.-smoothstep(f.weather.w+.05,f.weather.w+.42,v.p.y),f.lake.w>.5);
+       wetness=sat(max(pool,f.storm.z*(.5+fine.g)));
+       ao*=.962+.119*(fine.a-.5);
+       if !tiled_ground{
+           let shape=detail_tex(p*.023,lod-1.);
+           let speck=detail_tex(p*.524,lod+1.8);
+           let rd=select(v.uv.x*.69,paths(p+shape.rg*.48-.24),f.land.w>.5);
+           let path=1.-smoothstep(.12,.937,rd+(shape.b-.5)*.86+(fine.a-.5)*.43);
+           let edges=smoothstep(.26,.49,rd)*(1.-smoothstep(.51,.65,rd));
+           let clearing=(1.-smoothstep(1.9,4.92,length(p)+.64*(fine.r-.5)))*.67;
+           let soil=max(path,clearing*f.land.w);
+           let dirt=select(f.trail.rgb*(.67+.86*fine.a),mix(vec3f(.365,.221,.103),vec3f(.669,.492,.255),fine.a),f.land.w>.5);
+           let variation=(.76+.413*fine.b+.182*speck.a)*(.782+.388*shape.r);
+           base=mix(base*(.81+.311*shape.g),dirt*(1.-.162*edges),soil)*variation;
+           base=mix(base,vec3f(.173,.157,.088)*(.5+fine.a),pool*.83);
+           n=normalize(n+vec3f(speck.r-.5,.0,speck.g-.5)*.186+vec3f(fine.r-.5,.0,fine.g-.5)*.209);
+       }
+   }else if built==4u||built==16u||built==5u{
+       let stone=triplanar(v.p*.26,n,lod+.94);
+       var blend=.776+.434*stone.z+.122*(stone.w-.5);
+       if built==4u{
+          let wall=vec2f(select(v.p.z,v.p.x,abs(n.z)>abs(n.x)),v.p.y);
+          let y=wall.y*2.06+stone.g*.064;
+          let x=wall.x*.91+floor(y)*.461+stone.r*.074;
+          let brick=vec2f(x,y);
+          let edge=min(abs(fract(x)-.5),abs(fract(y)-.5));
+          let g=.5-max(abs(fract(x)-.5),abs(fract(y)-.5));
+          let face=step(abs(n.y),.65)*(.67+edge*.47);
+          blend*=1.+face*(.17*(hash2(floor(brick))-.5)-(1.-smoothstep(.0,.047,g))*.44);
+          let moss=smoothstep(.614,.872,stone.b)*sat(n.y+.44);
+          base=mix(base,vec3f(.18,.242,.053),moss*.73);
+       }
+       if built==5u{blend*=.96+.109*sin((v.p.x+v.p.z)*44.+stone.b*7.);}
+       n=normalize(n+(stone.rgb-.5)*.122);
+       base*=blend;
+   }else if built==8u||built==20u{
+       base*=v.dye.rgb;
+       if built==20u{
+          let edge=min(1.-v.uv.y,.5-abs(v.uv.x-.5));
+          let blur=clamp(.58*max(length(ds),length(dt)),.001,.026);
+          let band=1.-smoothstep(.018-blur,.018+blur,edge);
+          let piping=1.-smoothstep(.005-blur,.005+blur,abs(edge-.038));
+          let stitching=symbol((v.uv-.5)*1.38,badge);
+          let thread=max(max(band,.91*piping),stitching*.84);
+          base=mix(base*vec3f(.445,.411,.381),vec3f(.477,.294,.089),thread);
+          base*=.72+.28*ao;
+       }
+   }else if built==9u||built==10u{
+       base=heraldry(v.uv,v.dye.xyz,badge,flag);
+   }else if built==13u{
+       base*=fur(v.data.y);
+   }else if built==11u{
+       base*=vec3f(1.,.969,.904)*(.55+.51*hash1(v.data.y*63.));
+   }else if built==12u{
+       base*=.46+1.08*hash1(v.data.y*18.553);
+   }
+   if tiled_ground{
+       let layer=f.ground_layers[0];let scale=f.ground_rates[0];
+       let p=v.p.xz;
+       let broad=detail_tex((p+vec2f(11.,9.))*.013,0.);
+       let medium=detail_tex(p*.074,lod);
+       let footprint=max(length(dx.xz),length(dy.xz));
+       let warp=(broad.xy-.5)*.171;
+       var ground=baked(layer.x-1u,p*scale.x+warp,footprint*scale.x);
+       if layer.z>0u{
+           let amount=smoothstep(.23,.82,broad.a*.68+medium.b*.36);
+           if amount>0.{
+               var variant_tile=baked(layer.z-1u,vec2f(p.y,-p.x)*scale.z+warp.yx,footprint*scale.z);
+
+
+               variant_tile.detail=vec2f(variant_tile.detail.y,-variant_tile.detail.x);
+               ground=mix_ground(ground,variant_tile,amount);
+           }
+       }
+       if layer.y>0u{
+           let path=select(v.uv.x*.79,paths(p+(broad.rg-.5)*.61),f.land.w>.5);
+           let weight=1.-smoothstep(.05,1.08,path+(broad.r-.5)*.65+(medium.a-.5)*.47);
+           if weight>0.{
+               let trail=baked(layer.y-1u,p*scale.y+warp*.56,footprint*scale.y);
+               ground=mix_ground(ground,trail,weight);
+           }
+       }
+       if f.ground_layers[1].x>0u&&v.uv.y>0.{
+           let rate=f.ground_rates[1].x;
+           let coast=baked(f.ground_layers[1].x-1u,p*rate+warp.yx,footprint*rate);
+           ground=mix_ground(ground,coast,smoothstep(.0,1.,v.uv.y));
+       }
+
+       var detail=vec3f(ground.detail.x,0.,-ground.detail.y);
+       if layer.w>0u&&v.n.y<.92{
+           let steep=1.-smoothstep(.54,.92,v.n.y+(medium.r-.5)*.19);
+           if steep>0.{
+               let projection=select(v.p.xy,v.p.zy,abs(v.n.x)>abs(v.n.z));
+               let cliff=baked(layer.w-1u,projection*scale.w,max(length(dx),length(dy))*scale.w);
+
+               let projected=select(vec3f(cliff.detail.x,-cliff.detail.y,0.),vec3f(0.,-cliff.detail.y,cliff.detail.x),abs(v.n.x)>abs(v.n.z));
+               detail=mix(detail,projected,steep);
+               ground=mix_ground(ground,cliff,steep);
+           }
+       }
+       base=ground.base*(.74+broad.b*.38+medium.b*.14);
+       n=normalize(v.n+detail*.89);rough=max(.04,ground.roughness);metal=ground.metal;
+       ao*=.91+broad.b*.15;
+   }else if built==1u&&loaded(0u)&&loaded(1u){
+       let p=v.p.xz;
+       let broad_noise=detail_tex((p+vec2f(11.,9.))*.013,0.);
+       let path=select(v.uv.x*.79,paths(p+(broad_noise.rg-.5)*.61),f.land.w>.5);
+       let ring=1.-smoothstep(1.45,6.1,length(p)+1.1*(broad_noise.g-.5));
+       let footprint=max(length(dx.xz),length(dy.xz));
+       let warp=(detail_tex(p*.009,0.).xy-.5)*.147;
+       let meadow=baked(0u,p*.34+warp,footprint*.34);
+       let trail=baked(1u,p*.274+warp,footprint*.274);
+       let dry=baked(select(0u,7u,loaded(7u)),vec2f(p.y,-p.x)*.201+warp*.71,footprint*.201);
+       let coverage_mix=smoothstep(.19,.815,broad_noise.a*.68+broad_noise.b*.32+dry.base.r*.48);
+       let soil=max(1.-smoothstep(.06,1.13,path+(broad_noise.r-.5)*.8+(meadow.base.g-.14)*1.312),ring*.53*f.land.w);
+       let broad=mix(vec3f(.71,.68,.54),vec3f(1.37,1.24,1.02),broad_noise.b);
+       let blend=mix(meadow.base,dry.base,coverage_mix*.68);
+       let turf=blend*mix(vec3f(1.024,1.037,1.05),base*2.92,vec3f(.203));
+       let trodden=trail.base*vec3f(1.09,1.034,.982);
+       base=mix(turf,trodden,soil)*broad*1.19;
+       let low=1.-smoothstep(f.weather.w+.12,f.weather.w+.66,v.p.y);
+       base=mix(base,trail.base*vec3f(.69,.734,.61),low*.83);
+       let perturb=mix(mix(meadow.detail,vec2f(dry.detail.y,-dry.detail.x),coverage_mix*.61),trail.detail,soil);
+       n=normalize(v.n+vec3f(perturb.x,.0,-perturb.y)*.895);
+       rough=max(.66,mix(meadow.roughness,trail.roughness,soil));
+       ao*=.9+broad_noise.b*.166;
+   }else if built==28u&&loaded(9u){
+       let leather=baked(9u,v.uv*.46,max(length(ds),length(dt))*.46);
+       base*=.334+3.28*leather.base;
+       n=cotangent(v.n,clamp(leather.detail*3.2,vec2f(-.42),vec2f(.42)),dx,dy,ds,dt);
+       rough=clamp(.43+2.68*(leather.roughness-.677),.28,.8);
+   }else if built==4u||built==5u||built==16u||built==27u{
+       var layer=2u;
+       var rate=.332;
+       if built==5u{layer=3u;rate=.423;}
+       if built==27u{layer=6u;rate=.211;}
+       if built==16u{layer=select(4u,5u,base.r>base.b*1.47);rate=.51;}
+       if loaded(layer){
+           let coord=axis_uv(v.p,v.n)*rate;
+           let s=axis_uv(dx,v.n)*rate;
+"#

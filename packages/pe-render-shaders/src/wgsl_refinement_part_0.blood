@@ -1,0 +1,725 @@
+/// Chunk 1/2 of `packages/render/shaders/refinement.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_REFINEMENT_PART_0: str = r#"
+
+struct PatchNode {
+  lower: vec4f,
+  upper: vec4f,
+  mesh: vec4u,
+  tree: vec4u,
+}
+struct Placement {
+  a:vec4f,b:vec4f,c:vec4f,
+  control:vec4u,
+  span:vec4u,
+}
+
+
+
+struct Selection { flags:u32, projected:u32, reason:u32, destination:u32 }
+
+
+
+
+struct Block { lower:vec4f, upper:vec4f }
+struct DrawIndexed {
+  count:atomic<u32>, instances:u32, first:u32, base:i32, first_instance:u32
+}
+
+
+
+struct Floor {
+  lower:vec4f,
+  upper:vec4f,
+  range:vec4u,
+  first:array<vec4u,2>,
+  count:array<vec4u,2>,
+  error:array<vec4f,2>,
+  page:array<vec4u,2>,
+}
+
+
+
+struct Grant { wanted:u32, least:u32, first:u32, mode:u32, floor:u32, node:u32, pad:vec2u }
+
+
+
+
+struct SwCluster { first_index:u32, tri_count:u32, instance:u32, packed:u32 }
+struct SwQueue {
+  dispatch_x:u32, dispatch_y:u32, dispatch_z:u32, count:atomic<u32>,
+  items:array<SwCluster>,
+}
+@group(0) @binding(1) var<storage,read> nodes:array<PatchNode>;
+@group(0) @binding(2) var<storage,read> placements:array<Placement>;
+
+
+@group(0) @binding(3) var<storage,read> pages:array<vec2u>;
+@group(0) @binding(4) var<storage,read_write> choices:array<Selection>;
+@group(0) @binding(5) var depth_tiles:texture_2d<f32>;
+@group(0) @binding(6) var<storage,read> source:array<u32>;
+@group(0) @binding(7) var<storage,read_write> compacted:array<u32>;
+@group(0) @binding(8) var<storage,read_write> draws:array<DrawIndexed>;
+@group(0) @binding(9) var<storage,read_write> feedback:array<atomic<u32>>;
+@group(0) @binding(10) var wide_tiles:texture_2d<f32>;
+@group(0) @binding(11) var<storage,read> floors:array<Floor>;
+@group(0) @binding(12) var<storage,read_write> grants:array<Grant>;
+@group(0) @binding(13) var<storage,read_write> sw_queue:SwQueue;
+
+@group(0) @binding(14) var<storage,read> seen:array<Selection>;
+@group(0) @binding(15) var<storage,read> blocks:array<Block>;
+
+@group(0) @binding(16) var<storage,read_write> words:array<atomic<u32>>;
+
+@group(0) @binding(17) var<storage,read_write> sieve:array<atomic<u32>,4>;
+
+@group(0) @binding(18) var<storage,read_write> copies:array<u32,4>;
+
+
+@group(0) @binding(19) var<storage,read> tasks:array<vec4u>;
+
+
+
+
+const FIELDS:u32=26u;
+
+
+
+const APEX:u32=1u;
+const SHED:u32=2u;
+const IDLE:u32=4u;
+const STANDIN:u32=8u;
+const PAGED:u32=16u;
+const FAR:u32=32u;
+const AHEAD:u32=64u;
+const KEPT:u32=128u;
+const CLUMPED:u32=0x100000u;
+const UNSURE:u32=0x200000u;
+
+const SPARE:u32=1u;
+
+
+const PLACE_ACTIVE:u32=1u;
+const PLACE_PROTOTYPE:u32=2u;
+const PLACE_VIS_ELIGIBLE:u32=4u;
+const PLACE_FOLIAGE:u32=8u;
+
+const PLACE_CASTER:u32=16u;
+
+
+const PLACE_IDLE:u32=32u;
+
+const PLACE_CLUMPS:u32=64u;
+
+const IN_VIEW:u32=1u;
+const WANTS_DETAIL:u32=2u;
+const AVAILABLE:u32=4u;
+const PREFETCH:u32=8u;
+const OCCLUDED:u32=16u;
+const ACTIVE:u32=32u;
+const SW_RASTER:u32=64u;
+const FOLIAGE_DENSE:u32=128u;
+
+
+const SW_CLUSTER_MAX_PX:f32=64.;
+const SW_TRI_MAX_PX:f32=4.;
+const SW_MAX_TRIS:u32=512u;
+const SW_MAX_BBOX_PIXELS:i32=4096;
+const FOLIAGE_DENSE_TRI_PX:f32=6.;
+
+struct Box {mid:vec3f,extent:vec3f}
+fn world_box(node:PatchNode, place:Placement)->Box{
+  let point4=vec4f(.5*(node.lower.xyz+node.upper.xyz),1.);
+  let half_size=.5*(node.upper.xyz-node.lower.xyz);
+  let center=vec3f(dot(place.a,point4),dot(place.b,point4),dot(place.c,point4));
+  let extent=vec3f(dot(abs(place.a.xyz),half_size),dot(abs(place.b.xyz),half_size),dot(abs(place.c.xyz),half_size));
+  let pad=select(.001,.08+.27*abs(f.weather.x),(place.control.y&2u)!=0u);
+  return Box(center,extent+vec3f(pad));
+}
+/*OE_BEND_BOUNDS*/
+
+
+
+fn pressed_box(box:Box,place:Placement)->Box{
+  if f.bend.x==0u||(place.control.y&2u)==0u{return box;}
+  var low=box.mid-box.extent;
+  var high=box.mid+box.extent;
+  var sweep=0.;
+  for(var i=0u;i<min(f.bend.x,64u);i++){
+    let b=f.bends[i];
+
+    let gap=clamp(b.base.xyz,low,high)-b.base.xyz;
+    if dot(gap,gap)>b.reach.x{continue;}
+    let q=b.turn;
+    let up=vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
+    if b.reach.z<0.{
+
+
+      let top=dot(box.mid-b.base.xyz,up)+dot(abs(up),box.extent);
+      let distance=clamp(top,0.,b.size.y+b.size.w)*b.base.w;
+      sweep=max(sweep,distance*sqrt(1.+b.reach.z*b.reach.z));
+      continue;
+    }
+    let top=dot(.5*(low+high)-b.base.xyz,up)+dot(abs(up),.5*(high-low));
+    let drop=min(top,b.size.y+b.size.w)+b.reach.z;
+    if drop<=0.{continue;}
+    let shift=-up*(drop*b.base.w);
+    low+=min(shift,vec3f(0.));
+    high+=max(shift,vec3f(0.));
+  }
+  return Box(.5*(low+high),.5*(high-low)+vec3f(sweep));
+}
+/*OE_BEND_BOUNDS_END*/
+fn intersects(box:Box)->bool{
+
+  let axes=transpose(f.clip);
+  let p=f.clip*vec4f(box.mid,1.);
+  let e=box.extent;
+  let w=axes[3].xyz;
+  return p.w+p.x>=-dot(abs(w+axes[0].xyz),e)
+      && p.w-p.x>=-dot(abs(w-axes[0].xyz),e)
+      && p.w+p.y>=-dot(abs(w+axes[1].xyz),e)
+      && p.w-p.y>=-dot(abs(w-axes[1].xyz),e)
+      && p.z>=-dot(abs(axes[2].xyz),e)
+      && p.w-p.z>=-dot(abs(w-axes[2].xyz),e);
+}
+
+fn encloses(box:Box)->bool{
+  let axes=transpose(f.clip);
+  let p=f.clip*vec4f(box.mid,1.);
+  let e=box.extent;
+  let w=axes[3].xyz;
+  return p.w+p.x>=dot(abs(w+axes[0].xyz),e)
+      && p.w-p.x>=dot(abs(w-axes[0].xyz),e)
+      && p.w+p.y>=dot(abs(w+axes[1].xyz),e)
+      && p.w-p.y>=dot(abs(w-axes[1].xyz),e)
+      && p.z>=dot(abs(axes[2].xyz),e)
+      && p.w-p.z>=dot(abs(w-axes[2].xyz),e);
+}
+
+
+fn pixel_limit(base:f32,place:Placement)->f32{
+  let custom=bitcast<f32>(place.control.w);
+  let scale=max(1.,bitcast<f32>(place.span.w));
+  return select(base*select(1.,1.65,f.settings.x!=0u)*scale,custom,custom>=0.);
+}
+fn projected(lower:vec4f,box:Box,place:Placement)->f32{
+  let depth=(f.clip*vec4f(box.mid,1.)).w;
+  let front=max(camera_near(),depth-dot(abs(transpose(f.clip)[3].xyz),box.extent));
+  let stretch=bitcast<f32>(place.control.z);
+  let oblique=max(1.,distance(box.mid,f.eye.xyz)/max(camera_near(),depth));
+  return min(1e6,lower.w*stretch*f.lens.x*oblique/front);
+}
+
+fn beyond(error:f32,box:Box,place:Placement)->f32{
+  let front=max(camera_near(),distance(box.mid,f.eye.xyz)-length(box.extent));
+  return min(1e6,error*bitcast<f32>(place.control.z)*f.lens.x/front);
+}
+
+fn screen_extent_px(box:Box)->f32{
+  let depth=(f.clip*vec4f(box.mid,1.)).w;
+  let front=depth-dot(abs(transpose(f.clip)[3].xyz),box.extent);
+  if front<=camera_near()*1.25{return 1e6;}
+  return min(1e6,2.*length(box.extent)*f.lens.x/front);
+}
+
+
+
+
+
+fn sw_bbox_safe(box:Box)->bool{
+  let near_guard=camera_near()*1.25;
+  let dim=f.screen.xy;
+  let dim_i=vec2i(dim);
+  var lo=vec2f(1e30);
+  var hi=vec2f(-1e30);
+  for(var corner=0u;corner<8u;corner++){
+    let dir=select(vec3f(-1.),vec3f(1.),(vec3u(corner)&vec3u(1u,2u,4u))!=vec3u(0u));
+    let c=f.clip*vec4f(box.mid+dir*box.extent,1.);
+    if c.w<=near_guard{return false;}
+    let p=(c.xy/c.w*vec2f(.5,-.5)+.5)*dim;
+    lo=min(lo,p);
+    hi=max(hi,p);
+  }
+  let min_px=max(vec2i(0),vec2i(ceil(lo-1.5)));
+  let max_px=min(dim_i-vec2i(1),vec2i(floor(hi+0.5)));
+  if min_px.x>max_px.x||min_px.y>max_px.y{return true;}
+  let span=max_px-min_px+vec2i(1);
+  if span.x>SW_MAX_BBOX_PIXELS||span.y>SW_MAX_BBOX_PIXELS{return false;}
+  return span.x*span.y<=SW_MAX_BBOX_PIXELS;
+}
+
+
+fn is_sw_node(flags:u32,reason:u32)->bool{
+  return (flags&SW_RASTER)!=0u&&(reason==1u||reason==3u);
+}
+
+
+
+
+const NONE:u32=0xffffffffu;
+
+const LEAVES:u32=0x80000000u;
+fn listed_at()->u32{return arrayLength(&nodes)+(arrayLength(&nodes)+63u)/64u;}
+fn taken_at()->u32{return listed_at()+((arrayLength(&nodes)+63u)/64u+3u)/4u;}
+
+
+
+fn reaches(at:u32,draw:u32,place:Placement)->bool{
+  var block=blocks[at];
+  if block.lower.w<0.{return true;}
+  if block.upper.w<0.{
+    let low=floors[draw];
+    block=Block(vec4f(low.lower.xyz,block.lower.w*max(low.lower.w,0.)),vec4f(low.upper.xyz,-block.upper.w));
+
+    if low.lower.w<=0.{return true;}
+  }
+  let around=world_box(PatchNode(block.lower,block.upper,vec4u(0u),vec4u(0u)),place);
+  let box=Box(around.mid,around.extent*1.001+vec3f(.001));
+  let caster=(place.control.y&PLACE_CASTER)!=0u;
+  let inside=intersects(pressed_box(box,place));
+  if !inside&&!caster{return false;}
+  let depth=(f.clip*vec4f(box.mid,1.)).w;
+  let front=max(camera_near(),depth-dot(abs(transpose(f.clip)[3].xyz),box.extent));
+  let away=distance(box.mid,f.eye.xyz)+length(box.extent);
+  var error=min(1e6,block.lower.w*bitcast<f32>(place.control.z)*f.lens.x*max(1.,away/front)/front);
+  if caster{
+    let apart=beyond(block.lower.w,box,place);
+    error=select(apart,max(error,apart),inside);
+  }
+  return error>=.79*pixel_limit(block.upper.w,place);
+}
+@compute @workgroup_size(64)
+fn sift(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
+  let k=(wg.x+wg.y*65535u)*64u+lane;
+  let all=(arrayLength(&nodes)+63u)/64u;
+  if k>=all{return;}
+  let block=atomicLoad(&words[listed_at()*4u+k]);
+  if block>=all{return;}
+  let node=nodes[block*64u];
+  let place=placements[node.tree.y];
+
+  let stays=node.mesh.z!=0u&&(place.control.y&PLACE_ACTIVE)!=0u&&
+    (node.tree.x==NONE||(!foreseen(node.tree.y)&&reaches(block,node.tree.y,place)));
+  let stayed=atomicExchange(&words[(arrayLength(&nodes)+block)*4u],select(0u,1u,stays))!=0u;
+  if !stays&&!stayed{return;}
+  let slot=atomicAdd(&sieve[3],1u);
+  let count=taken_at()*4u;
+  atomicStore(&words[count+4u+slot],block|select(LEAVES,0u,stays));
+  atomicMax(&words[count],slot+1u);
+  atomicMax(&sieve[0],min(slot+1u,65535u));
+  atomicMax(&sieve[1],slot/65535u+1u);
+  atomicMax(&sieve[2],1u);
+}
+
+fn walked(wg:vec3u)->u32{
+  let k=wg.x+wg.y*65535u;
+  let at=taken_at();
+  if k>=choices[at].flags{return NONE;}
+  let four=choices[at+1u+k/4u];
+  return vec4u(four.flags,four.projected,four.reason,four.destination)[k%4u];
+}
+
+fn visited(wg:vec3u,lane:u32)->u32{
+  let block=walked(wg);
+  return select((block&~LEAVES)*64u+lane,NONE,block==NONE);
+}
+fn state_of(i:u32)->u32{return arrayLength(&nodes)+i/64u;}
+@compute @workgroup_size(64)
+fn assess(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
+  let i=visited(wg,lane);
+  if i>=arrayLength(&nodes){return;}
+  if (walked(wg)&LEAVES)!=0u{choices[i]=Selection(0u,0u,8u,0u);return;}
+  let node=nodes[i];
+  if node.mesh.z==0u{return;}
+  let placement=placements[node.tree.y];
+  var flags=0u;
+  var error=0.;
+  if (placement.control.y&PLACE_ACTIVE)!=0u{
+    flags=ACTIVE;
+    let box=world_box(node,placement);
+    if intersects(pressed_box(box,placement)){
+      flags|=IN_VIEW;
+      error=projected(node.lower,box,placement);
+      let tris=node.mesh.z/3u;
+      if tris>0u{
+        let ext_px=screen_extent_px(box);
+        let tri_px=ext_px/sqrt(max(1.,f32(tris)));
+        if f.rtt.x==0u&&(placement.control.y&PLACE_VIS_ELIGIBLE)!=0u&&ext_px<=SW_CLUSTER_MAX_PX&&tri_px<=SW_TRI_MAX_PX&&tris<=SW_MAX_TRIS&&sw_bbox_safe(box){
+          flags|=SW_RASTER;
+        }
+        if (placement.control.y&PLACE_FOLIAGE)!=0u&&tri_px<=FOLIAGE_DENSE_TRI_PX{
+          flags|=FOLIAGE_DENSE;
+        }
+      }
+      if node.mesh.w!=0u&&!foreseen(node.tree.y){
+        let px=pixel_limit(node.upper.w,placement);
+        let previous=(choices[i].flags&WANTS_DETAIL)!=0u&&f.settings.y==0u;
+        if error>=px*select(1.,.8,previous){flags|=WANTS_DETAIL;}
+        if error>=px*.62{flags|=PREFETCH;}
+        if pages[node.mesh.w].y!=0u{flags|=AVAILABLE;}
+      }
+    }
+  }
+  choices[i]=Selection(flags,bitcast<u32>(error),0u,0u);
+}
+
+
+
+fn loose(place:Placement)->f32{return f32(place.control.y>>8u)/16.;}
+
+
+
+
+
+
+@compute @workgroup_size(64)
+fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
+  let i=visited(wg,lane);
+  if i>=arrayLength(&nodes){return;}
+  if (walked(wg)&LEAVES)!=0u{choices[i]=Selection(0u,0u,8u,0u);return;}
+  let node=nodes[i];
+  if node.mesh.z==0u{return;}
+  let placement=placements[node.tree.y];
+  var flags=0u;
+  var error=0.;
+  if (placement.control.y&PLACE_ACTIVE)!=0u{
+    flags=ACTIVE|IN_VIEW;
+    let box=world_box(node,placement);
+    let inside=intersects(pressed_box(box,placement));
+    if inside{error=projected(node.lower,box,placement);}else{error=beyond(node.lower.w,box,placement);}
+    if node.mesh.w!=0u&&!foreseen(node.tree.y){
+      let before=seen[i];
+      var px=pixel_limit(node.upper.w,placement);
+      if !inside||before.reason>=5u||(before.flags&ACTIVE)==0u{
+
+        var free=placement;
+        free.control.w=bitcast<u32>(-1.);
+        px=max(px,loose(placement)*pixel_limit(node.upper.w,free));
+      }else if (before.flags&WANTS_DETAIL)!=0u&&f.settings.y==0u{px*=.8;}
+
+      if error>=px{flags|=WANTS_DETAIL|PREFETCH;}
+      if pages[node.mesh.w].y!=0u{flags|=AVAILABLE;}
+    }
+  }
+  choices[i]=Selection(flags,bitcast<u32>(error),0u,0u);
+}
+
+
+fn hiz_occluded(tex:texture_2d<f32>,a:vec2i,b:vec2i,limit:f32)->bool{
+  let au=vec2u(a);
+  let bu=vec2u(b);
+  let span=max(bu.x-au.x,bu.y-au.y);
+  var m=0u;
+  if span>1u{
+    m=32u-countLeadingZeros(span-1u);
+    let prev=m-1u;
+    if ((bu.x>>prev)-(au.x>>prev)<=1u)&&((bu.y>>prev)-(au.y>>prev)<=1u){m=prev;}
+  }
+  m=min(m,textureNumLevels(tex)-1u);
+  let mip_last=vec2u(textureDimensions(tex,i32(m)))-vec2u(1u);
+  let lo=vec2i(min(au>>vec2u(m),mip_last));
+  let hi=vec2i(min(bu>>vec2u(m),mip_last));
+  let z0=min(textureLoad(tex,lo,i32(m)).x,textureLoad(tex,vec2i(hi.x,lo.y),i32(m)).x);
+  let z1=min(textureLoad(tex,vec2i(lo.x,hi.y),i32(m)).x,textureLoad(tex,hi,i32(m)).x);
+  return min(z0,z1)>limit;
+}
+
+
+
+fn obscured(box:Box)->bool{return hidden(box,f.clip);}
+
+fn hidden(box:Box,clip:mat4x4f)->bool{
+  var low=vec2f(1.);
+  var high=vec2f(0.);
+  var front=0.;
+  for(var corner=0u;corner<8u;corner++){
+    let dir=select(vec3f(-1.),vec3f(1.),(vec3u(corner)&vec3u(1u,2u,4u))!=vec3u(0u));
+    let p=clip*vec4f(box.mid+dir*box.extent,1.);
+    if p.w<=camera_near(){return false;}
+    let uv=uv_for(p);
+    low=min(low,uv);high=max(high,uv);
+    front=max(front,p.z/p.w);
+  }
+  let limit=front+max(1e-7,front*1e-4);
+  let last=vec2i(textureDimensions(depth_tiles))-1;
+  let a=clamp(vec2i(floor((low*f.screen.xy-1.)*.125)),vec2i(0),last);
+  let b=clamp(vec2i(floor((high*f.screen.xy+1.)*.125)),vec2i(0),last);
+  if textureNumLevels(depth_tiles)>1u{
+    return hiz_occluded(depth_tiles,a,b,limit);
+  }
+  if any(b-a>vec2i(16)){
+    let l=a/8;
+    let h=b/8;
+    if any(h-l>vec2i(24)){return false;}
+    for(var y=l.y;y<=h.y;y++){
+      for(var x=l.x;x<=h.x;x++){
+        if textureLoad(wide_tiles,vec2i(x,y),0).x<=limit{return false;}
+      }
+    }
+    return true;
+  }
+  for(var y=a.y;y<=b.y;y++){
+    for(var x=a.x;x<=b.x;x++){
+      if textureLoad(depth_tiles,vec2i(x,y),0).x<=limit{return false;}
+    }
+  }
+  return true;
+}
+
+@compute @workgroup_size(64)
+fn test_depth(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
+  let i=visited(wg,lane);
+  if i>=arrayLength(&nodes){return;}
+  let node=nodes[i];
+  if node.mesh.z==0u{return;}
+  let placement=placements[node.tree.y];
+  let flags=choices[i].flags;
+
+
+
+  let reason=choices[i].reason;
+  if (flags&IN_VIEW)!=0u&&(reason<=4u||reason==DUE)&&obscured(pressed_box(world_box(node,placement),placement)){
+    choices[i].flags=flags|OCCLUDED;
+  }
+}
+
+
+
+
+const DUE:u32=9u;
+
+
+
+fn classification(i:u32,flags:u32)->u32{
+  if (flags&ACTIVE)==0u{return 8u;}
+  var p=nodes[i].tree.x;
+  let open=IN_VIEW|WANTS_DETAIL;
+  var arrived=AVAILABLE;
+  for(var level=0u;level<13u&&p!=0xffffffffu;level++){
+    let above=choices[p].flags;
+    if (above&(open|OCCLUDED))!=open{return 7u;}
+    arrived&=above;
+    p=nodes[p].tree.x;
+  }
+  if arrived==0u{return select(7u,DUE,(flags&(open|OCCLUDED))==open);}
+  if (flags&IN_VIEW)==0u{return 5u;}
+  if (flags&OCCLUDED)!=0u{return 6u;}
+  if (flags&WANTS_DETAIL)!=0u{return select(2u,4u,(flags&AVAILABLE)!=0u);}
+  return select(1u,3u,nodes[i].mesh.w==0u);
+}
+
+
+
+var<workgroup> sizes:array<vec2u,64>;
+var<workgroup> judge_tiles:array<vec2u,8>;
+const WAITS:u32=0x80000000u;
+/*OE_SG_REF_JUDGE*/
+fn ref_judge_scan(lane:u32,size:vec2u,waits:u32)->vec3u{
+  sizes[lane]=vec2u(size.x,size.y|waits);
+  workgroupBarrier();
+  if lane<8u{
+    let base=lane*8u;
+    var sx=0u;var sy=0u;var sw=0u;
+    for(var k=0u;k<8u;k++){
+      let v=sizes[base+k];
+      sizes[base+k].x=sx;
+      sx+=v.x;
+      sy+=v.y&~WAITS;
+      sw|=v.y&WAITS;
+    }
+    judge_tiles[lane]=vec2u(sx,sy|sw);
+  }
+  workgroupBarrier();
+  if lane==0u{
+    var sx=0u;var sy=0u;var sw=0u;
+    for(var k=0u;k<8u;k++){
+      let v=judge_tiles[k];
+      judge_tiles[k].x=sx;
+      sx+=v.x;
+      sy+=v.y&~WAITS;
+      sw|=v.y&WAITS;
+    }
+    judge_tiles[0u]=vec2u(sx,sy|sw);
+  }
+  workgroupBarrier();
+  let totals=judge_tiles[0u];
+  let tile_off=select(judge_tiles[lane>>3u].x,0u,(lane>>3u)==0u);
+  return vec3u(sizes[lane].x+tile_off,totals.x,totals.y);
+}
+/*OE_SG_REF_JUDGE_END*/
+@compute @workgroup_size(64)
+fn judge(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){
+  let i=visited(wg,lane);
+  let there=i<arrayLength(&nodes)&&nodes[min(i,arrayLength(&nodes)-1u)].mesh.z!=0u;
+  var size=vec2u(0u);
+  var waits=0u;
+  if there{
+    let flags=choices[i].flags;
+    let reason=classification(i,flags);
+    choices[i].reason=reason;
+    if reason==2u{waits=WAITS;}
+    if reason<=3u{
+      let count=nodes[i].mesh.z;
+      if is_sw_node(flags,reason){size.y=count;}
+      else{size.x=count+select(0u,nodes[i].tree.w>>8u,reason==2u);}
+    }
+  }
+  let scanned=ref_judge_scan(lane,size,waits/*OE_SG_ARGS*/);
+  if lane==0u&&i<arrayLength(&nodes){
+    let at=state_of(i);
+    choices[at].projected=scanned.y;
+    choices[at].reason=scanned.z;
+  }
+  if there{choices[i].destination=select(scanned.x,0u,size.y>0u);}
+}
+
+
+
+var<workgroup> offsets:array<u32,64>;
+var<workgroup> sw_offsets:array<u32,64>;
+var<workgroup> absent:atomic<u32>;
+
+
+var<workgroup> unfinished:atomic<u32>;
+
+var<workgroup> asked:u32;
+
+
+
+fn needs_root(i:u32,flags:u32)->bool{
+  let open=WANTS_DETAIL|AVAILABLE;
+  return (flags&IN_VIEW)!=0u&&(flags&open)!=open&&nodes[i].tree.x==0xffffffffu;
+}
+fn level_page(draw:u32,k:i32)->u32{return floors[draw].page[k/4][k%4];}
+fn level_there(draw:u32,k:i32)->bool{
+  let page=level_page(draw,k);
+  return page==0u||pages[page].y!=0u;
+}
+fn mark(page:u32){
+  if page!=0u{atomicOr(&feedback[FIELDS+arrayLength(&pages)+page],1u);}
+}
+fn request(page:u32,priority:u32){
+  if page!=0u&&pages[page].y==0u{atomicMax(&feedback[FIELDS+page],priority);}
+}
+/*OE_SG_REF_RANK*/
+fn ref_rank_scan(lane:u32,local:u32,sw_local:u32)->vec3u{
+  offsets[lane]=local;
+  sw_offsets[lane]=sw_local;
+  workgroupBarrier();
+  if lane<8u{
+    let base=lane*8u;
+    var sl=0u;var ss=0u;
+    for(var k=0u;k<8u;k++){
+      let v=offsets[base+k];
+      offsets[base+k]=sl;
+      sl+=v;
+      ss+=sw_offsets[base+k];
+    }
+    judge_tiles[lane]=vec2u(sl,ss);
+  }
+  workgroupBarrier();
+  if lane==0u{
+    var sl=0u;var ss=0u;
+    for(var k=0u;k<8u;k++){
+      let v=judge_tiles[k];
+      judge_tiles[k].x=sl;
+      sl+=v.x;
+      ss+=v.y;
+    }
+    judge_tiles[0u]=vec2u(sl,ss);
+  }
+  workgroupBarrier();
+  let totals=judge_tiles[0u];
+  let tile_off=select(judge_tiles[lane>>3u].x,0u,(lane>>3u)==0u);
+  return vec3u(offsets[lane]+tile_off,totals.x,totals.y);
+}
+/*OE_SG_REF_RANK_END*/
+@compute @workgroup_size(64)
+fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){rank(id.x,lane,false/*OE_SG_ARGS*/);}
+
+
+@compute @workgroup_size(64)
+fn rank_again(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){rank(id.x,lane,true/*OE_SG_ARGS*/);}
+
+fn off(draw:u32,k:i32,low:Floor,box:Box,place:Placement,inside:bool)->f32{
+  let error=floors[draw].error[k/4][k%4];
+  return select(beyond(error,box,place),projected(vec4f(low.lower.xyz,error),box,place),inside);
+}
+
+
+
+fn level_for(draw:u32,low:Floor,box:Box,place:Placement,inside:bool,before:u32)->i32{
+  let held=select(-1,i32((before>>16u)&15u)-1,f.settings.y==0u);
+  var limit=pixel_limit(low.upper.w,place);
+  if !inside{limit*=loose(place);}
+  for(var k=i32(min(low.range.z,8u))-1;k>=0;k--){
+    if off(draw,k,low,box,place,inside)<limit*select(.8,1.,held>=k){return k;}
+  }
+  return -1;
+}
+fn foreseen(draw:u32)->bool{return (grants[draw].mode&AHEAD)!=0u;}
+
+
+
+
+@compute @workgroup_size(64)
+fn foresee(@builtin(global_invocation_id) id:vec3u){
+  let draw=id.x;
+  if draw>=min(arrayLength(&placements),arrayLength(&grants)){return;}
+  let place=placements[draw];
+  let before=grants[draw].mode;
+  var mode=before&~AHEAD;
+  if (place.control.y&PLACE_ACTIVE)!=0u{
+    let low=floors[draw];
+    let box=world_box(PatchNode(low.lower,low.upper,vec4u(0u),vec4u(0u)),place);
+    let caster=(place.control.y&PLACE_CASTER)!=0u;
+    if caster||encloses(box){
+      let level=level_for(draw,low,box,place,!caster||intersects(pressed_box(box,place)),before);
+      if level>=0&&level_there(draw,level){mode|=AHEAD;}
+    }
+  }
+  grants[draw].mode=mode;
+}
+fn rank(draw:u32,lane:u32,again:bool/*OE_SG_FN_PARAMS*/){
+  let place=placements[draw];
+
+  if (place.control.y&PLACE_ACTIVE)==0u{
+    if lane==0u{grants[draw]=Grant(0u,0u,0u,0u,0u,place.span.x,vec2u(0u));}
+    return;
+  }
+
+  let states=state_of(place.span.x);
+  let all=(place.span.y+63u)/64u;
+  let share=(all+63u)/64u;
+  let a=states+min(share*lane,all);
+  let b=min(a+share,states+all);
+  let end=place.span.x+place.span.y;
+  var local=0u;
+  var sw_local=0u;
+  if lane==0u{atomicStore(&absent,0u);atomicStore(&unfinished,0u);}
+  workgroupBarrier();
+
+  for(var i=place.span.x+lane;i<end&&nodes[i].tree.x==0xffffffffu;i+=64u){
+    if needs_root(i,choices[i].flags)&&pages[nodes[i].mesh.x].y==0u{atomicStore(&absent,1u);}
+  }
+  for(var k=a;k<b;k++){
+    if choices[k].flags!=0u{
+      local+=choices[k].projected;
+      sw_local+=choices[k].reason&~WAITS;
+      if (choices[k].reason&WAITS)!=0u{atomicStore(&unfinished,1u);}
+    }
+  }
+  let scanned=ref_rank_scan(lane,local,sw_local/*OE_SG_ARGS*/);
+  if lane==0u{
+    var size=scanned.y;
+    var sw_size=scanned.z;
+    if size+sw_size>place.span.z{size=0u;sw_size=0u;}
+    let total=size+sw_size;
+
+
+    let low=floors[draw];
+    let box=world_box(PatchNode(low.lower,low.upper,vec4u(0u),vec4u(0u)),place);
+"#

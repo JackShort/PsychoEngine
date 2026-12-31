@@ -1,0 +1,725 @@
+/// Chunk 1/4 of `packages/render/shaders/screen.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_SCREEN_PART_0: str = r#"
+@group(0) @binding(1) var image:texture_2d<f32>;
+@group(0) @binding(2) var vectors:texture_2d<f32>;
+@group(0) @binding(3) var depth_map:texture_depth_2d;
+@group(0) @binding(4) var interpolate_color:sampler;
+@group(0) @binding(5) var history:texture_2d<f32>;
+@group(0) @binding(6) var bloom:texture_2d<f32>;
+@group(0) @binding(7) var contact_map:texture_2d<u32>;
+
+@group(0) @binding(8) var sun_shadows:texture_depth_2d_array;
+@group(0) @binding(9) var contact_out:texture_storage_2d<r32uint,write>;
+@group(0) @binding(10) var bloom_in_a:texture_2d<f32>;
+@group(0) @binding(12) var bloom_in_b:texture_2d<f32>;
+struct ExposureState { bins:array<atomic<u32>,64>, state:vec4f }
+struct ExposureRead { bins:array<u32,64>, state:vec4f }
+@group(0) @binding(14) var<storage,read_write> exposure_buf:ExposureState;
+@group(0) @binding(15) var<storage,read> exposure_read:ExposureRead;
+
+
+@group(0) @binding(16) var color_lut:texture_3d<f32>;
+struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
+@group(0) @binding(18) var vel_tiles:texture_2d<f32>;
+@group(0) @binding(19) var dof_near_tex:texture_2d<f32>;
+@group(0) @binding(20) var dof_far_tex:texture_2d<f32>;
+@group(0) @binding(21) var dof_tile_out:texture_storage_2d<r32float,write>;
+@group(0) @binding(24) var dof_tile_in:texture_2d<f32>;
+@group(0) @binding(26) var<storage,read> gi_probes:array<SSRProbe>;
+@group(0) @binding(35) var vel_out:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(48) var cloud_color:texture_2d<f32>;
+@group(0) @binding(49) var cloud_meta:texture_2d<f32>;
+@group(0) @binding(50) var ssgi_in:texture_2d<f32>;
+@group(0) @binding(51) var ssgi_out:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(52) var ssgi_gbuf:texture_2d<u32>;
+
+
+@group(0) @binding(54) var particle_layer:texture_2d<f32>;
+@group(0) @binding(55) var particle_hidden:texture_2d<f32>;
+@group(1) @binding(0) var indirect_gbuf:texture_2d<u32>;
+@group(1) @binding(1) var ssgi_map:texture_2d<f32>;
+
+
+@group(1) @binding(2) var veil_map:texture_2d<f32>;
+
+
+
+@group(1) @binding(3) var w12_megalights_tex:texture_2d<f32>;
+@group(1) @binding(4) var w12_restir_gi_tex:texture_2d<f32>;
+@group(1) @binding(5) var<uniform> w12_compose_u:vec4f;
+var<workgroup> hist_local:array<atomic<u32>,64>;
+var<workgroup> hist_bins:array<u32,64>;
+var<workgroup> tile_vel:array<vec4f,256>;
+
+fn load_ssgi_gbuf(ipx:vec2i)->vec4u{
+   let dim=vec2i(textureDimensions(ssgi_gbuf));
+   if dim.x<=1&&dim.y<=1{return vec4u(0u);}
+   return textureLoad(ssgi_gbuf,clamp(ipx,vec2i(0),dim-vec2i(1)),0);
+}
+fn load_indirect_gbuf(ipx:vec2i)->vec4u{
+   let dim=vec2i(textureDimensions(indirect_gbuf));
+   if dim.x<=1&&dim.y<=1{return vec4u(0u);}
+   return textureLoad(indirect_gbuf,clamp(ipx,vec2i(0),dim-vec2i(1)),0);
+}
+fn source(uv:vec2f)->vec3f{return textureSampleLevel(image,interpolate_color,uv,0.).rgb;}
+fn z_at(uv:vec2f)->f32{
+    let p=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
+    return textureLoad(depth_map,p,0);
+}
+fn ssr_probe_dir(pos_w:u32,sh0:vec4u,sh1_xy:vec2u,n:vec3f)->vec3f{
+    let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
+    let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
+    let y0=unpack2x16float(sh1_xy.x);let y1=unpack2x16float(sh1_xy.y);
+
+    let balance=vec3f(bitcast<vec3i>(vec3u(pos_w<<18u,pos_w<<9u,pos_w))>>vec3u(23u))*(1./255.);
+    let x=vec3f(x0,x1.x);let y=vec3f(y0,y1.x);let z=vec3f(r1.y,x1.y,y1.y);
+    let all=vec3f(r0,r1.x)*(1.+dot(balance,n*n));
+    let s=n*abs(n);
+    return max(vec3f(0.),max(all+n.x*x+n.y*y+n.z*z,.6*(all+s.x*x+s.y*y+s.z*z)));
+}
+
+fn ssr_probe_there(w:u32)->f32{return f32(w&1u)*(1.-f32((w>>1u)&15u)*(1./15.));}
+
+
+fn ssr_probe_gather(p:vec3f,r:vec3f,level:u32)->vec4f{
+    let share=grid_weight(p,level);
+    if share<=.001{return vec4f(0.);}
+    let dims=grid_dims(level);
+    let origin=grid_origin(level);
+    let shift=f.grid_shift[level].xyz&vec3u(0xffffu);
+    let u=(p+r*min(.25,.2*origin.w)-origin.xyz)/grid_spacing(level);
+    let b=clamp(u,vec3f(0.),vec3f(dims.xyz)-1.001);
+    let w=fract(b);
+    let lo=grid_wrap(vec3u(floor(b)),shift,dims);
+    let hi=grid_wrap(vec3u(floor(b))+1u,shift,dims);
+    let first=grid_first(level);
+    var acc=vec4f(0.);
+    for(var j=0u;j<8u;j++){
+        let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
+        let t=select(1.-w,w,k);
+        let slot=select(lo,hi,k);
+        let idx=first+slot.x+dims.x*(slot.z+slot.y*dims.z);
+        let pos_w=gi_probes[idx].pos.w;
+        let tap=t.x*t.y*t.z*ssr_probe_there(pos_w);
+        if tap>0.{acc+=vec4f(ssr_probe_dir(pos_w,gi_probes[idx].sh0,gi_probes[idx].sh1.xy,r)*tap,tap);}
+    }
+    if acc.w<.001{return vec4f(0.);}
+    return vec4f(acc.xyz/acc.w,share*sat(acc.w*2.));
+}
+fn ssr_fallback(p:vec3f,r:vec3f,sky:vec3f)->vec3f{
+    if f.settings.w==3u{return sky;}
+
+    var probe=vec4f(0.);
+    for(var i=0u;i<3u&&probe.w<.999;i++){
+        let next=ssr_probe_gather(p,r,select(1u-i,2u,i==2u));
+        let t=(1.-probe.w)*next.w;
+        probe=vec4f(probe.rgb+next.rgb*t,probe.w+t);
+    }
+    probe=vec4f(probe.rgb/max(probe.w,.001),probe.w);
+    if probe.w<=.001{return sky;}
+    let sky_vis=sat(.18+r.y*.85);
+    let combined=mix(probe.rgb,sky,sky_vis*.55);
+    return mix(sky,combined,probe.w);
+}
+
+fn reflected_hit(p:vec3f,dir:vec3f,limit:i32,px_pos:vec2f)->vec4f{
+   let film=f.aux.x<0.;
+   let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
+   var prev_off=0.;
+   var offset=select(.12,.06,film)*(.45+.55*jitter);
+   let steps=select(limit,limit*2,film);
+   let near_z=camera_near();let far_z=camera_far();
+   let nf=near_z*far_z;let fmn=far_z-near_z;
+   let min_w=max(.12,near_z);
+   let clip_p=f.clip*vec4f(p,1.);
+   let clip_dir=f.clip*vec4f(dir,0.);
+   let fmax=f.screen.xy-1.;
+   for(var i=0;i<steps;i++){
+       let u=clip_p+clip_dir*offset;
+       let v=uv_for(u);
+       if u.w<=min_w||u.w>far_z||any(abs(v-.5)>vec2f(.499)){break;}
+       let z=textureLoad(depth_map,vec2i(clamp(v*f.screen.xy,vec2f(0.),fmax)),0);
+       if z>0.{
+           let gap=u.w-nf/max(1e-7,near_z+z*fmn);
+           let thick=.145+offset*.21;
+           if gap>=.0&&gap<thick{
+
+              var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
+              for(var b=0;b<4;b++){
+                  let mid=.5*(lo+hi);
+                  let mu=clip_p+clip_dir*mid;
+                  if mu.w<=min_w{lo=mid;continue;}
+                  let mv=uv_for(mu);
+                  let mz=textureLoad(depth_map,vec2i(clamp(mv*f.screen.xy,vec2f(0.),fmax)),0);
+                  let mg=mu.w-nf/max(1e-7,near_z+mz*fmn);
+                  if mz>0.&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
+              }
+              let edge_fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*9.);
+              let thick_fade=1.-smoothstep(thick*.60,thick,best_gap);
+              return vec4f(source(hit_uv),edge_fade*thick_fade*.94);
+           }
+       }
+       prev_off=offset;
+       offset=select(offset*1.26+.115,offset*1.11+.055,film);
+   }
+   return vec4f(0.);
+}
+
+
+
+fn depth_normal_fast(ipx:vec2i,cam_ray:vec3f,axial_c:f32)->vec3f{
+   let px=1./f.screen.xy;
+   let max_i=vec2i(f.screen.xy)-vec2i(1);
+   let n=camera_near();let far=camera_far();
+   let nf=n*far;let fmn=far-n;
+   let p_rel=cam_ray*axial_c;
+   let z_r=textureLoad(depth_map,vec2i(min(ipx.x+1,max_i.x),ipx.y),0);
+   let z_l=textureLoad(depth_map,vec2i(max(ipx.x-1,0),ipx.y),0);
+   let dx_ray=f.inv_clip[0].xyz*(2.*px.x);
+   let dr=(cam_ray+dx_ray)*(nf/max(1e-7,n+z_r*fmn))-p_rel;
+   let dl=p_rel-(cam_ray-dx_ray)*(nf/max(1e-7,n+z_l*fmn));
+   let left2=dot(dl,dl);let right2=dot(dr,dr);
+   let dx=select(dl,dr,right2<left2);
+   let min_x2=min(left2,right2);
+   let z_u=textureLoad(depth_map,vec2i(ipx.x,min(ipx.y+1,max_i.y)),0);
+   let z_d=textureLoad(depth_map,vec2i(ipx.x,max(ipx.y-1,0)),0);
+   let dy_ray=f.inv_clip[1].xyz*(-2.*px.y);
+   let du=(cam_ray+dy_ray)*(nf/max(1e-7,n+z_u*fmn))-p_rel;
+   let dd=p_rel-(cam_ray-dy_ray)*(nf/max(1e-7,n+z_d*fmn));
+   let down2=dot(dd,dd);let up2=dot(du,du);
+   let dy=select(dd,du,up2<down2);
+   let raw_n=cross(dy,dx);
+   let nn=dot(raw_n,raw_n);
+   if nn<=1e-8*min_x2*min(down2,up2){return vec3f(0.);}
+   return raw_n*inverseSqrt(nn);
+}
+fn depth_normal(uv:vec2f,p:vec3f)->vec3f{
+   let ipx=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
+   let cam_ray=camera_ray(uv);
+   let axial_c=camera_axial(textureLoad(depth_map,ipx,0));
+   return depth_normal_fast(ipx,cam_ray,axial_c);
+}
+
+
+fn occlusion_arc_cs(h:f32,g:f32,cg:f32,sg:f32)->f32{
+   return .25*(-cos(2.*h-g)+cg+2.*h*sg);
+}
+
+
+const OCCLUSION_TILE:u32=3u;
+
+
+
+
+
+
+fn ambient_occlusion(uv:vec2f,p:vec3f,gn:vec3f,d:f32,z:f32,px_pos:vec2f)->f32{
+   let radius=f.occlusion.x;
+   if radius<=0.||f.occlusion.y<=0.||d>=f.occlusion_range.y||dot(gn,gn)<.5{return 1.;}
+   let view=(f.eye.xyz-p)/d;
+   let reach=min(radius*f.lens.x/d,f.occlusion_range.z);
+   if reach<2.{return 1.;}
+
+
+
+   let film_ao=f.aux.x<0.;
+   let slices=u32(f.occlusion.z);
+   let steps=u32(f.occlusion.w);
+   if slices==0u||steps==0u{return 1.;}
+   let px=1./f.screen.xy;
+   let tile=vec2u(px_pos)%OCCLUSION_TILE;
+   let third=vec2u(tile.x+tile.y,tile.x+2u*tile.y)%OCCLUSION_TILE;
+   let nine=f32(OCCLUSION_TILE*OCCLUSION_TILE);
+   var phase=(f32(OCCLUSION_TILE*third.x+third.y)+.5)/nine;
+   var stride=(f32(OCCLUSION_TILE*third.y+third.x)+.5)/nine;
+   if film_ao{
+      let frame=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+      phase=fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+frame);
+      stride=fract(52.9829189*fract(dot(px_pos+vec2f(47.,17.),vec2f(.00583715,.06711056)))+frame*1.7);
+   }
+   let stagger=.35+.65*stride;
+   let limit=1./(radius*radius);
+   let inv_slices=PI/f32(slices);
+   let inv_steps=1./f32(steps);
+   var seen=0.;var open=0.;
+   for(var i=0u;i<slices;i++){
+      let phi=(f32(i)+phase)*inv_slices;
+      let dir=vec2f(cos(phi),sin(phi));
+      let ahead=point(uv+dir*px*4.,z)-p;
+      let across=ahead-view*dot(ahead,view);
+      let aa=dot(across,across);
+      if aa<1e-14{continue;}
+      let tangent=across*inverseSqrt(aa);
+      let axis=cross(tangent,view);
+      let flat_n=gn-axis*dot(gn,axis);
+      let len=length(flat_n);
+      if len<1e-4{continue;}
+      let g=clamp(atan2(dot(flat_n,tangent),dot(flat_n,view)),-1.52,1.52);
+      let sg=sin(g);let cg=cos(g);
+      var high=vec2f(-sg,sg);
+      for(var j=0u;j<steps;j++){
+         let s=(f32(j)+stagger)*inv_steps;
+         let offset=dir*px*max(1.,reach*s*s);
+         for(var k=0u;k<2u;k++){
+            let suv=uv+select(offset,-offset,k==1u);
+            if any(abs(suv-.5)>=vec2f(.5)){continue;}
+            let sz=z_at(suv);
+            if sz<=0.{continue;}
+            let h=point(suv,sz)-p;
+            let hh=dot(h,h);
+            let rise=dot(h,view)*inverseSqrt(max(hh,1e-10))-.03;
+            let near=sat(1.-hh*limit);
+            high[k]=max(high[k],mix(select(-sg,sg,k==1u),rise,near*near));
+         }
+      }
+      let h_plus=min(acos(clamp(high.x,-1.,1.)),g+1.5707963);
+      let h_minus=max(-acos(clamp(high.y,-1.,1.)),g-1.5707963);
+      seen+=len*(occlusion_arc_cs(h_plus,g,cg,sg)+occlusion_arc_cs(h_minus,g,cg,sg));
+      open+=len*(cg+g*sg);
+   }
+   if open<1e-5{return 1.;}
+   let fade=(1.-smoothstep(f.occlusion_range.x,f.occlusion_range.y,d))*smoothstep(2.,4.,reach);
+   return 1.-f.occlusion.y*fade*(1.-sat(seen/open));
+}
+
+
+fn reflection_strength(w:f32)->f32{return select(w,-1.-w,w<0.);}
+
+
+fn sun_contact_shadow(uv:vec2f,p:vec3f,gn:vec3f,d:f32,px_pos:vec2f)->f32{
+   if f.sun.w<=.01||f.sun.y<=.04||d>=48.||dot(gn,gn)<.5{return 1.;}
+   let ndl=dot(gn,f.sun.xyz);
+   if ndl<=.05{return 1.;}
+
+   let sc=f.sun_near*vec4f(p+gn*(.55*f.grade.z)+f.sun.xyz*(.35*f.grade.z),1.);
+   let suv=sc.xy/max(sc.w,.000001)*vec2f(.5,-.5)+.5;
+   if all(suv>vec2f(.005))&&all(suv<vec2f(.995))&&sc.z>=0.&&sc.z<=1.{
+      if textureSampleCompareLevel(sun_shadows,local_filter,suv,0,sc.z)<.18{return 1.;}
+   }
+   let steps=select(8,5,f.settings.x!=0u);
+   let reach=clamp(d*.032,.16,.58);
+   let dt=reach/f32(steps);
+   let inv_reach=1./reach;
+   let jitter=fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715))));
+   let bias=clamp(.008+d*.0015,.008,.055);
+   let clip_p=f.clip*vec4f(p,1.);
+   let clip_dir=f.clip*vec4f(f.sun.xyz,0.);
+   let clip_step=clip_dir*dt;
+   let near_z=camera_near();let far_z=camera_far();
+   let nf=near_z*far_z;let fmn=far_z-near_z;
+   let fmax=f.screen.xy-1.;
+   var dist=(.35+jitter*.65)*dt;
+   var u=clip_p+clip_dir*dist;
+   var occ=.0;
+   for(var i=0;i<steps;i++){
+      let v=uv_for(u);
+      if u.w<near_z||u.w>far_z||any(abs(v-.5)>vec2f(.498)){break;}
+      let vp=vec2i(clamp(v*f.screen.xy,vec2f(0.),fmax));
+      let sz=textureLoad(depth_map,vp,0);
+      if sz>0.{
+         let gap=u.w-nf/max(1e-7,near_z+sz*fmn);
+         let thick=clamp(.045+dist*.32,.045,.28);
+         if gap>bias&&gap<thick&&textureLoad(vectors,vp,0).w>=0.{
+            let edge_fade=sat((.5-max(abs(v.x-.5),abs(v.y-.5)))*16.);
+            let depth_fade=1.-smoothstep(thick*.62,thick,gap);
+            let ray_fade=1.-smoothstep(.58,1.,dist*inv_reach);
+            occ=max(occ,edge_fade*depth_fade*ray_fade);
+            if occ>.95{break;}
+         }
+      }
+      dist+=dt;
+      u+=clip_step;
+   }
+   if occ<=0.{return 1.;}
+   let sun_l=luma(sunlight())*ndl;
+   let amb_l=luma(sky_ambient())+.18;
+   let share=sat(sun_l/(sun_l+amb_l));
+   let dist_fade=1.-smoothstep(34.,48.,d);
+   return 1.-occ*share*.78*dist_fade;
+}
+
+
+const CONTACT_SKY_DEPTH:f32=65504.;
+
+
+fn pack_contact(ao:f32,sun:f32,d:f32)->vec4u{
+   let depth=pack2x16float(vec2f(min(d,CONTACT_SKY_DEPTH),0.))&0xffffu;
+   return vec4u(u32(round(sat(ao)*255.))|(u32(round(sat(sun)*255.))<<8u)|(depth<<16u),0u,0u,0u);
+}
+fn unpack_contact(bits:u32)->vec3f{
+   return vec3f(f32(bits&255u)*(1./255.),f32((bits>>8u)&255u)*(1./255.),unpack2x16float(bits>>16u).x);
+}
+
+const CONTACT_REACH=112.;
+
+
+@compute @workgroup_size(8,8)
+fn contact_half(@builtin(global_invocation_id) gid:vec3u){
+   let cdim=textureDimensions(contact_out);
+   if gid.x>=cdim.x||gid.y>=cdim.y{return;}
+   let fdim=vec2i(f.screen.xy);
+   let px_i=min(vec2i(gid.xy*2u),fdim-vec2i(1));
+   let uv=(vec2f(px_i)+.5)/f.screen.xy;
+   let z=textureLoad(depth_map,px_i,0);
+   if z<=0.{
+      textureStore(contact_out,vec2i(gid.xy),pack_contact(1.,1.,CONTACT_SKY_DEPTH));
+      return;
+   }
+   let cam_ray=camera_ray(uv);
+   let axial=camera_axial(z);
+   let p_rel=cam_ray*axial;
+   let p=f.eye.xyz+p_rel;
+   let d=max(.001,length(p_rel));
+   var terms=vec2f(1.);
+   if d<CONTACT_REACH{
+      let gn=depth_normal_fast(px_i,cam_ray,axial);
+      terms=vec2f(ambient_occlusion(uv,p,gn,d,z,vec2f(gid.xy)),sun_contact_shadow(uv,p,gn,d,vec2f(gid.xy)));
+   }
+   textureStore(contact_out,vec2i(gid.xy),pack_contact(terms.x,terms.y,min(d,65000.)));
+}
+
+
+
+@compute @workgroup_size(8,8)
+fn contact_filter(@builtin(global_invocation_id) gid:vec3u){
+   let cdim=textureDimensions(contact_out);
+   if gid.x>=cdim.x||gid.y>=cdim.y{return;}
+   let at=vec2i(gid.xy);
+   let own=textureLoad(contact_map,at,0).x;
+   let mid=unpack_contact(own);
+   if mid.z>CONTACT_REACH*1.1{textureStore(contact_out,at,vec4u(own));return;}
+   let cmax=vec2i(cdim)-vec2i(1);
+   let east=unpack2x16float(textureLoad(contact_map,vec2i(min(at.x+1,cmax.x),at.y),0).x>>16u).x-mid.z;
+   let west=mid.z-unpack2x16float(textureLoad(contact_map,vec2i(max(at.x-1,0),at.y),0).x>>16u).x;
+   let south=unpack2x16float(textureLoad(contact_map,vec2i(at.x,min(at.y+1,cmax.y)),0).x>>16u).x-mid.z;
+   let north=mid.z-unpack2x16float(textureLoad(contact_map,vec2i(at.x,max(at.y-1,0)),0).x>>16u).x;
+   let slope=vec2f(select(west,east,abs(east)<abs(west)),select(north,south,abs(south)<abs(north)));
+   let inv_d=24./max(mid.z,.35);
+   var sum=vec2f(0.);var weight=0.;
+   for(var oy=-2;oy<=2;oy++){
+      let wy=f32(3-abs(oy));
+      let ty=clamp(at.y+oy,0,cmax.y);
+      let plane_y=mid.z+slope.y*f32(oy);
+      for(var ox=-2;ox<=2;ox++){
+         let tap=unpack_contact(textureLoad(contact_map,vec2i(clamp(at.x+ox,0,cmax.x),ty),0).x);
+         let plane=plane_y+slope.x*f32(ox);
+         let w=(f32(3-abs(ox))*wy)/(1.+abs(tap.z-plane)*inv_d);
+         sum+=tap.xy*w;weight+=w;
+      }
+   }
+   let v=sum/max(weight,1e-5);
+   textureStore(contact_out,at,pack_contact(v.x,v.y,mid.z));
+}
+struct ContactSample{
+   terms:vec2f,
+   base:vec2i,
+   bw:vec4f,
+   cmax:vec2i,
+   valid_w:bool,
+   smooth_d:bool,
+}
+fn sample_contact_bilateral_full(uv:vec2f,d:f32)->ContactSample{
+   let cmax=vec2i(textureDimensions(contact_map))-vec2i(1);
+   let pos=uv*f.screen.xy*.5-vec2f(.25);
+   let base=vec2i(floor(pos));
+   let frac=fract(pos);
+   let w00=(1.-frac.x)*(1.-frac.y);
+   let w10=frac.x*(1.-frac.y);
+   let w01=(1.-frac.x)*frac.y;
+   let w11=frac.x*frac.y;
+   let s00=unpack_contact(textureLoad(contact_map,clamp(base,vec2i(0),cmax),0).x);
+   let s10=unpack_contact(textureLoad(contact_map,clamp(base+vec2i(1,0),vec2i(0),cmax),0).x);
+   let s01=unpack_contact(textureLoad(contact_map,clamp(base+vec2i(0,1),vec2i(0),cmax),0).x);
+   let s11=unpack_contact(textureLoad(contact_map,clamp(base+vec2i(1,1),vec2i(0),cmax),0).x);
+   let inv_d=6./max(d,.35);
+   let e00=abs(d-s00.z);let e10=abs(d-s10.z);
+   let e01=abs(d-s01.z);let e11=abs(d-s11.z);
+   let bw00=w00/(1.+e00*inv_d);
+   let bw10=w10/(1.+e10*inv_d);
+   let bw01=w01/(1.+e01*inv_d);
+   let bw11=w11/(1.+e11*inv_d);
+   let inv_wsum=1./max(1e-5,bw00+bw10+bw01+bw11);
+   let terms=(s00.xy*bw00+s10.xy*bw10+s01.xy*bw01+s11.xy*bw11)*inv_wsum;
+   let smooth_d=max(max(e00,e10),max(e01,e11))*inv_d<.12;
+   return ContactSample(terms,base,vec4f(bw00,bw10,bw01,bw11)*inv_wsum,cmax,true,smooth_d);
+}
+fn sample_contact_bilateral(uv:vec2f,d:f32)->vec2f{
+   return sample_contact_bilateral_full(uv,d).terms;
+}
+
+fn contact_terms_full(uv:vec2f,p:vec3f,d:f32,z:f32,px_pos:vec2f)->ContactSample{
+   if f.aux.x<0.{
+      let gn=depth_normal(uv,p);
+      return ContactSample(vec2f(ambient_occlusion(uv,p,gn,d,z,px_pos),sun_contact_shadow(uv,p,gn,d,px_pos)),vec2i(0),vec4f(0.),vec2i(0),false,false);
+   }
+   return sample_contact_bilateral_full(uv,d);
+}
+fn contact_terms(uv:vec2f,p:vec3f,d:f32,z:f32,px_pos:vec2f)->vec2f{
+   return contact_terms_full(uv,p,d,z,px_pos).terms;
+}
+
+
+
+fn occlude(c:vec3f,share:f32,terms:vec2f)->vec3f{
+   return c*(terms.y*(1.-sat(share)*(1.-terms.x)));
+}
+
+
+
+
+
+
+
+const SSGI_SHARE:f32=.08;
+fn ssgi_earlier(px:vec2i,p:vec3f,d:f32)->vec4f{
+   let inv_sc=1./f.screen.xy;
+   let uv=(vec2f(px)+.5)*inv_sc-textureLoad(vectors,px,0).xy;
+   let size=vec2i(textureDimensions(ssgi_in));
+   let full=vec2f(textureDimensions(history));
+   let full_max=vec2i(full)-1;
+   let hist_scale=2.*inv_sc*full;
+   let hist_bias=(.5*inv_sc-f.aux.zw*vec2f(.5,-.5))*full;
+   let at=(uv*f.screen.xy-.5)*.5;
+   let base=vec2i(floor(at));
+   let frac=at-floor(at);
+   let was=length(p-f.prev_eye.xyz);
+   let tol=.03+.02*d;
+   var sum=vec4f(0.);var total=0.;
+   for(var k=0;k<4;k++){
+      let o=vec2i(k&1,k>>1u);
+      let q=base+o;
+      if any(q<vec2i(0))||any(q>=size){continue;}
+      let shown=vec2f(q)*hist_scale+hist_bias;
+      let there=textureLoad(history,clamp(vec2i(floor(shown)),vec2i(0),full_max),0).w;
+      if abs(there-was)>tol{continue;}
+      let side=mix(1.-frac,frac,vec2f(o));
+      let w=side.x*side.y;
+      sum+=textureLoad(ssgi_in,q,0)*w;total+=w;
+   }
+   return select(vec4f(-1.),sum/max(total,1e-5),total>.05);
+}
+@compute @workgroup_size(8,8)
+fn ssgi_half(@builtin(global_invocation_id) gid:vec3u){
+   let sdim=textureDimensions(ssgi_out);
+   if gid.x>=sdim.x||gid.y>=sdim.y{return;}
+   let at=vec2i(gid.xy);
+   if f.settings.x!=0u||f.settings.w==3u||f.settings.z!=0u{
+      textureStore(ssgi_out,at,vec4f(0.));
+      return;
+   }
+   let fdim=vec2i(f.screen.xy);
+   let px_i=min(vec2i(gid.xy*2u),fdim-vec2i(1));
+   let z=textureLoad(depth_map,px_i,0);
+   if z<=0.{
+      textureStore(ssgi_out,at,vec4f(0.));
+      return;
+   }
+   let ind=unpack_indirect_gbuf(load_ssgi_gbuf(px_i));
+   if !ind.valid||!ind.gi_ok{
+      textureStore(ssgi_out,at,vec4f(0.));
+      return;
+   }
+   let uv=(vec2f(px_i)+.5)/f.screen.xy;
+   let cam_ray=camera_ray(uv);
+   let axial=camera_axial(z);
+   let p_rel=cam_ray*axial;
+   let p=f.eye.xyz+p_rel;
+   let d=max(.001,length(p_rel));
+   if d>=42.{
+      textureStore(ssgi_out,at,vec4f(0.));
+      return;
+   }
+   let gn=depth_normal_fast(px_i,cam_ray,axial);
+   if dot(gn,gn)<.5{
+      textureStore(ssgi_out,at,vec4f(0.));
+      return;
+   }
+   let up=select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(gn.y)>.9);
+   let t=normalize(cross(up,gn));
+   let b=cross(gn,t);
+   let film=f.aux.x<0.;
+
+
+
+   let rays=select(2u,8u,film);
+   let steps=select(5u,10u,film);
+   let inv_steps=1./f32(steps);
+   let reach=clamp(2.8+d*.08,2.8,7.5);
+   let use_hist=!film&&f.settings.y==0u;
+   let near_z=camera_near();let far_z=camera_far();
+   let nf=near_z*far_z;let fmn=far_z-near_z;
+   let min_w=max(.12,near_z);
+   let fmax=f.screen.xy-1.;
+   let prev_jitter=f.aux.zw*vec2f(.5,-.5);
+   let temporal_phase=select(0.,f32(f.counts.w&63u)*.6180339887,!film&&any(f.lens.yz!=vec2f(0.)));
+   let p_xy=vec2f(gid.xy);
+   let h0=fract(52.9829189*fract(dot(p_xy,vec2f(.06711056,.00583715)))+temporal_phase);
+   let h1=fract(52.9829189*fract(dot(p_xy+vec2f(31.,19.),vec2f(.00583715,.06711056)))+temporal_phase*1.32471796);
+   let rad_lim=select(12.,24.,film);
+   let origin=p+gn*.035;
+   let clip_origin=f.clip*vec4f(origin,1.);
+   let inv_r=1./f32(rays);
+   var rad_sum=vec3f(0.);
+   var cov_sum=0.;
+   for(var r=0u;r<rays;r++){
+      let u1=fract((f32(r)+h0)*inv_r);
+      let u2=fract(f32(r)*.6180339887+h1);
+      let phi=TAU*u2;
+      let rad_xy=sqrt(u1);
+      let wi=normalize(t*(rad_xy*cos(phi))+b*(rad_xy*sin(phi))+gn*sqrt(max(.01,1.-u1)));
+      let clip_wi=f.clip*vec4f(wi,0.);
+      let step_jitter=fract(h1+f32(r)*.38196601);
+      for(var k=0u;k<steps;k++){
+         let s=(f32(k)+.35+.65*step_jitter)*inv_steps;
+         let off=reach*(.04+.96*s*s);
+         let u=clip_origin+clip_wi*off;
+         let suv=uv_for(u);
+         if u.w<=min_w||u.w>far_z||any(abs(suv-.5)>vec2f(.496)){break;}
+         let sipx=vec2i(clamp(suv*f.screen.xy,vec2f(0.),fmax));
+         let sz=textureLoad(depth_map,sipx,0);
+         if sz<=0.{continue;}
+         let sz_ax=nf/max(1e-7,near_z+sz*fmn);
+         let gap=u.w-sz_ax;
+         let thick=clamp(.14+off*.24,.14,1.4);
+         if gap>=.015&&gap<thick{
+
+
+            let z_r=textureLoad(depth_map,vec2i(min(sipx.x+1,fdim.x-1),sipx.y),0);
+            let z_l=textureLoad(depth_map,vec2i(max(sipx.x-1,0),sipx.y),0);
+            let z_u=textureLoad(depth_map,vec2i(sipx.x,min(sipx.y+1,fdim.y-1)),0);
+            let z_d=textureLoad(depth_map,vec2i(sipx.x,max(sipx.y-1,0)),0);
+            let use_r=(sipx.x<fdim.x-1)&&(sipx.x==0||abs(z_r-sz)<abs(sz-z_l));
+            let use_u=(sipx.y<fdim.y-1)&&(sipx.y==0||abs(z_u-sz)<abs(sz-z_d));
+            let sx=select(-1.,1.,use_r);
+            let sy=select(-1.,1.,use_u);
+            let z_x=select(z_l,z_r,use_r);
+            let z_y=select(z_d,z_u,use_u);
+            let hit_uv=(vec2f(sipx)+.5)/f.screen.xy;
+            let cr_h=camera_ray(hit_uv);let pr_h=cr_h*sz_ax;
+            let dx_h=((cr_h+f.inv_clip[0].xyz*(sx*(2./f.screen.x)))*(nf/max(1e-7,near_z+z_x*fmn))-pr_h)*sx;
+            let dy_h=((cr_h+f.inv_clip[1].xyz*(sy*(-2./f.screen.y)))*(nf/max(1e-7,near_z+z_y*fmn))-pr_h)*sy;
+            let rn_h=cross(dy_h,dx_h);let nn_h=dot(rn_h,rn_h);
+            let hit_n=select(vec3f(0.),rn_h*inverseSqrt(max(nn_h,1e-12)),nn_h>1e-8*dot(dx_h,dx_h)*dot(dy_h,dy_h));
+            if dot(hit_n,hit_n)>.5&&dot(hit_n,wi)>.35{continue;}
+            let edge_fade=sat((.5-max(abs(suv.x-.5),abs(suv.y-.5)))*10.);
+            let thick_fade=1.-smoothstep(thick*.5,thick,gap);
+            let range_fade=1.-smoothstep(reach*.65,reach,off);
+            let w=edge_fade*thick_fade*range_fade;
+            if w<=1e-3{continue;}
+            var sample_rgb=vec3f(0.);
+            if use_hist{
+               let vel=textureSampleLevel(vectors,interpolate_color,suv,0.).xy;
+               let prev_uv=suv-vel-prev_jitter;
+               if all(abs(prev_uv-.5)<vec2f(.498)){
+                  sample_rgb=textureSampleLevel(history,interpolate_color,prev_uv,0.).rgb;
+               }else{
+                  sample_rgb=source(suv);
+               }
+            }else{
+               sample_rgb=source(suv);
+            }
+            sample_rgb=max(vec3f(0.),sample_rgb);
+            let lm=luma(sample_rgb);
+            if lm>rad_lim{sample_rgb*=rad_lim/lm;}
+            rad_sum+=sample_rgb*w;
+            cov_sum+=w;
+            break;
+         }
+      }
+   }
+   var light=vec4f(rad_sum*inv_r,sat(cov_sum*inv_r));
+   if use_hist&&f.motion_ctrl.w<1.{
+      let earlier=ssgi_earlier(px_i,p,d);
+      if earlier.a>=0.{light=mix(earlier,light,max(SSGI_SHARE,f.motion_ctrl.w));}
+   }
+   textureStore(ssgi_out,at,light);
+}
+
+
+@compute @workgroup_size(8,8)
+fn ssgi_filter(@builtin(global_invocation_id) gid:vec3u){
+   let sdim=textureDimensions(ssgi_out);
+   if gid.x>=sdim.x||gid.y>=sdim.y{return;}
+   let at=vec2i(gid.xy);
+   let fmax=vec2i(f.screen.xy)-vec2i(1);
+   let cz=textureLoad(depth_map,min(at*2,fmax),0);
+   if cz<=0.{textureStore(ssgi_out,at,vec4f(0.));return;}
+   let near_z=camera_near();let far_z=camera_far();
+   let nf=near_z*far_z;let fmn=far_z-near_z;
+   let mid_d=nf/max(1e-7,near_z+cz*fmn);
+   if mid_d>=44.{textureStore(ssgi_out,at,vec4f(0.));return;}
+   let smax=vec2i(sdim)-vec2i(1);
+   let xm=max(at.x-1,0);let xp=min(at.x+1,smax.x);
+   let ym=max(at.y-1,0);let yp=min(at.y+1,smax.y);
+   let ze=textureLoad(depth_map,min(vec2i(xp,at.y)*2,fmax),0);
+   let zw=textureLoad(depth_map,min(vec2i(xm,at.y)*2,fmax),0);
+   let zs=textureLoad(depth_map,min(vec2i(at.x,yp)*2,fmax),0);
+   let zn=textureLoad(depth_map,min(vec2i(at.x,ym)*2,fmax),0);
+   let de=select(far_z,nf/max(1e-7,near_z+ze*fmn),ze>0.);
+   let dw=select(far_z,nf/max(1e-7,near_z+zw*fmn),zw>0.);
+   let ds=select(far_z,nf/max(1e-7,near_z+zs*fmn),zs>0.);
+   let dn=select(far_z,nf/max(1e-7,near_z+zn*fmn),zn>0.);
+   let east=de-mid_d;let west=mid_d-dw;
+   let south=ds-mid_d;let north=mid_d-dn;
+   let slope=vec2f(select(west,east,abs(east)<abs(west)),select(north,south,abs(south)<abs(north)));
+   let inv_d=18./max(mid_d,.35);
+   var sum=textureLoad(ssgi_in,at,0)*4.;var weight=4.;
+   let we=2./(1.+abs(de-(mid_d+slope.x))*inv_d);
+   let ww=2./(1.+abs(dw-(mid_d-slope.x))*inv_d);
+   let ws=2./(1.+abs(ds-(mid_d+slope.y))*inv_d);
+   let wn=2./(1.+abs(dn-(mid_d-slope.y))*inv_d);
+   sum+=textureLoad(ssgi_in,vec2i(xp,at.y),0)*we+textureLoad(ssgi_in,vec2i(xm,at.y),0)*ww
+      +textureLoad(ssgi_in,vec2i(at.x,yp),0)*ws+textureLoad(ssgi_in,vec2i(at.x,ym),0)*wn;
+   weight+=we+ww+ws+wn;
+   for(var k=0;k<4;k++){
+      let sx=select(-1,1,(k&1)!=0);
+      let sy=select(-1,1,(k&2)!=0);
+      let c=vec2i(select(xm,xp,(k&1)!=0),select(ym,yp,(k&2)!=0));
+      let kz=textureLoad(depth_map,min(c*2,fmax),0);
+      let kd=select(far_z,nf/max(1e-7,near_z+kz*fmn),kz>0.);
+      let plane=mid_d+slope.x*f32(sx)+slope.y*f32(sy);
+      let w=1./(1.+abs(kd-plane)*inv_d);
+      sum+=textureLoad(ssgi_in,c,0)*w;weight+=w;
+   }
+   textureStore(ssgi_out,at,sum/max(weight,1e-5));
+}
+fn sample_ssgi_bilateral_with_contact(uv:vec2f,d:f32,cs:ContactSample)->vec4f{
+   let sdim=vec2i(textureDimensions(ssgi_map));
+   if sdim.x<=1&&sdim.y<=1{return vec4f(0.);}
+   let smax=sdim-vec2i(1);
+   if cs.valid_w&&all(smax==cs.cmax){
+      if cs.smooth_d{
+         return textureSampleLevel(ssgi_map,interpolate_color,(uv*f.screen.xy*.5+vec2f(.25))/vec2f(sdim),0.);
+      }
+      let b=cs.base;
+      let s00=textureLoad(ssgi_map,clamp(b,vec2i(0),smax),0);
+      let s10=textureLoad(ssgi_map,clamp(b+vec2i(1,0),vec2i(0),smax),0);
+      let s01=textureLoad(ssgi_map,clamp(b+vec2i(0,1),vec2i(0),smax),0);
+      let s11=textureLoad(ssgi_map,clamp(b+vec2i(1,1),vec2i(0),smax),0);
+      return s00*cs.bw.x+s10*cs.bw.y+s01*cs.bw.z+s11*cs.bw.w;
+   }
+   let fmax=vec2i(f.screen.xy)-vec2i(1);
+   let pos=uv*f.screen.xy*.5-vec2f(.25);
+   let base=vec2i(floor(pos));
+   let frac=fract(pos);
+   let near_z=camera_near();let far_z=camera_far();
+   let nf=near_z*far_z;let fmn=far_z-near_z;
+   let inv_d=6./max(d,.35);
+   let c00=clamp(base,vec2i(0),smax);
+   let c10=clamp(base+vec2i(1,0),vec2i(0),smax);
+   let c01=clamp(base+vec2i(0,1),vec2i(0),smax);
+   let c11=clamp(base+vec2i(1,1),vec2i(0),smax);
+   let z00=textureLoad(depth_map,min(c00*2,fmax),0);
+   let z10=textureLoad(depth_map,min(c10*2,fmax),0);
+   let z01=textureLoad(depth_map,min(c01*2,fmax),0);
+   let z11=textureLoad(depth_map,min(c11*2,fmax),0);
+   let sd00=select(far_z,nf/max(1e-7,near_z+z00*fmn),z00>0.);
+   let sd10=select(far_z,nf/max(1e-7,near_z+z10*fmn),z10>0.);
+   let sd01=select(far_z,nf/max(1e-7,near_z+z01*fmn),z01>0.);
+   let sd11=select(far_z,nf/max(1e-7,near_z+z11*fmn),z11>0.);
+   let bw00=((1.-frac.x)*(1.-frac.y))/(1.+abs(d-sd00)*inv_d);
+   let bw10=(frac.x*(1.-frac.y))/(1.+abs(d-sd10)*inv_d);
+"#

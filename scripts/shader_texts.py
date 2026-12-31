@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Writes the shaders of the renderer into Venom, which cannot read a file while it compiles.
 
-    python3 scripts/shader_texts.py          update the embedded shader sources
-    python3 scripts/shader_texts.py --check  fail if that file is not what the shaders give
+    python3 scripts/shader_texts.py [--write]  update the embedded shader sources
+    python3 scripts/shader_texts.py --check    fail if generated files do not match the shaders
 
 Run it after a change to a file in packages/render/shaders or packages/world/shaders. A test
 of the renderer compares both as well.
@@ -13,6 +13,10 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "packages/render/src/shader_files.blood"
+RENDER_SHADERS_DIR = ROOT / "packages/pe-render-shaders/src"
+RENDER_SHADERS_NS = "pe_render_shaders"
+MAX_CHUNK_LINES = 720
+MAX_FILE_LINES = 800
 FOLDERS = (("", "packages/render/shaders"), ("WORLD_", "packages/world/shaders/illumination"))
 KEPT = ("// oe:", "// pe-authoring-only:")
 # Words that WGSL keeps for later. A shader that names something so is refused by the graphics
@@ -64,6 +68,125 @@ def reserved(text):
     return None
 
 
+def _check_shader_text(rel_path, text):
+    if found := reserved(text):
+        sys.exit(f"{rel_path}:{found[1]} uses `{found[0]}`, which WGSL reserves")
+    if '"#' in text:
+        sys.exit(f"{rel_path} holds the end mark of a raw string")
+
+
+def split_shader_files(out_dir, file_prefix, namespace, items, generator_script):
+    """Emit `<= MAX_FILE_LINES`-LOC `.blood` files for `(slug, const_name, rel_path, text)` items.
+
+    Shaders with `<= MAX_CHUNK_LINES` lines become a single raw string literal; larger shaders are
+    split on line boundaries into `priv const <NAME>_PART_<k>` chunk files folded at compile time
+    via `"${...}"` const interpolation so every generated `.blood` file stays strictly `<= 800` LOC.
+    """
+    generated = {}
+    for slug, const_name, rel_path, text in items:
+        _check_shader_text(rel_path, text)
+        lines = text.splitlines(keepends=True)
+        if len(lines) <= MAX_CHUNK_LINES:
+            body = (
+                f"/// Embedded WGSL source for `{rel_path}` without line comments.\n"
+                f"/// `{generator_script}` writes this file. Change the `.wgsl` file, then run it.\n"
+                f"namespace {namespace}\n\n"
+                f'pub const {const_name}: str = r#"{text}"#\n'
+            )
+            generated[out_dir / f"{file_prefix}{slug}.blood"] = body
+        else:
+            chunks = ["".join(lines[i:i + MAX_CHUNK_LINES]) for i in range(0, len(lines), MAX_CHUNK_LINES)]
+            total = len(chunks)
+            for idx, chunk in enumerate(chunks):
+                part_body = (
+                    f"/// Chunk {idx + 1}/{total} of `{rel_path}` without line comments.\n"
+                    f"/// `{generator_script}` writes this file. Change the `.wgsl` file, then run it.\n"
+                    f"namespace {namespace}\n\n"
+                    f'priv const {const_name}_PART_{idx}: str = r#"{chunk}"#\n'
+                )
+                generated[out_dir / f"{file_prefix}{slug}_part_{idx}.blood"] = part_body
+            interp = "".join(f"${{{const_name}_PART_{idx}}}" for idx in range(total))
+            join_body = (
+                f"/// Embedded WGSL source for `{rel_path}` without line comments ({total} chunks).\n"
+                f"/// `{generator_script}` writes this file. Change the `.wgsl` file, then run it.\n"
+                f"namespace {namespace}\n\n"
+                f'pub const {const_name}: str = "{interp}"\n'
+            )
+            generated[out_dir / f"{file_prefix}{slug}.blood"] = join_body
+    for path, body in generated.items():
+        line_count = body.count("\n")
+        if line_count > MAX_FILE_LINES:
+            sys.exit(f"generated {path.relative_to(ROOT)} has {line_count} lines (limit {MAX_FILE_LINES})")
+    return generated
+
+
+def sync_generated_dir(out_dir, glob_pattern, expected, check_only, refresh_cmd):
+    """Verify or write `expected` (`{Path: str}`) and reject/remove stale files matching `glob_pattern`."""
+    expected_set = set(expected.keys())
+    existing = sorted(out_dir.glob(glob_pattern)) if out_dir.exists() else []
+    stale = [p for p in existing if p not in expected_set]
+    if check_only:
+        if stale:
+            names = ", ".join(str(p.relative_to(ROOT)) for p in stale)
+            sys.exit(f"stale generated shader file(s) ({names}): run {refresh_cmd}")
+        for out, text in sorted(expected.items()):
+            # Universal-newline reads hide CRLF inside raw shader strings. The
+            # player specializes these strings using exact multiline marks.
+            if not out.exists() or out.read_bytes() != text.encode("utf-8"):
+                sys.exit(f"{out.relative_to(ROOT)} is old: run {refresh_cmd}")
+    else:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for p in stale:
+            p.unlink()
+        for out, text in sorted(expected.items()):
+            raw = text.encode("utf-8")
+            # Preserve mtime on unchanged files so incremental compiler caching skips them.
+            if not out.exists() or out.read_bytes() != raw:
+                out.write_bytes(raw)
+
+
+def render_shader_outputs(folders=FOLDERS):
+    """Return `(leaf_files, shim_text)` for `packages/pe-render-shaders/src/wgsl_*.blood`
+    and the thin forwarding shim `packages/render/src/shader_files.blood`."""
+    items = []
+    names = []
+    for prefix, folder in folders:
+        for path in sorted((ROOT / folder).glob("*.wgsl")):
+            stem = path.stem.replace("-", "_")
+            slug = (prefix.lower() + stem)
+            const_name = "WGSL_" + prefix + stem.upper()
+            rel_path = f"{folder}/{path.name}"
+            text = bare(path.read_text(encoding="utf-8"))
+            items.append((slug, const_name, rel_path, text))
+            names.append((rel_path, const_name))
+
+    leaf_files = split_shader_files(
+        RENDER_SHADERS_DIR, "wgsl_", RENDER_SHADERS_NS, items, "scripts/shader_texts.py"
+    )
+    rows = "".join(f'    ("{rel_path}", {const_name}),\n' for rel_path, const_name in names)
+    leaf_files[RENDER_SHADERS_DIR / "wgsl_files.blood"] = (
+        "/// Manifest of all embedded renderer WGSL sources. `scripts/shader_texts.py` writes\n"
+        "/// this file from the `.wgsl` files. Change those, then run it.\n"
+        f"namespace {RENDER_SHADERS_NS}\n\n"
+        f"/// Every shader above with its file.\n"
+        f"pub const WGSL_FILES: [(str, str); {len(names)}] = [\n{rows}]\n"
+    )
+
+    reexports = "".join(
+        f"pub const {const_name}: str = {RENDER_SHADERS_NS}.{const_name}\n"
+        for _, const_name in names
+    )
+    shim_text = (
+        "/// Thin forwarding shim to `packages/pe-render-shaders`. `scripts/shader_texts.py`\n"
+        "/// writes this file from the `.wgsl` files. Change those, then run it.\n"
+        "namespace pe_render\n\n"
+        f"{reexports}\n"
+        f"/// Every shader above with its file.\n"
+        f"pub const WGSL_FILES: [(str, str); {len(names)}] = {RENDER_SHADERS_NS}.WGSL_FILES\n"
+    )
+    return leaf_files, shim_text
+
+
 def written(folders=FOLDERS, namespace="pe_render"):
     parts = ["/// The shaders of the renderer without their comments. `scripts/shader_texts.py` writes this\n"
              "/// file from the `.wgsl` files. Change those, then run it.\n"
@@ -73,10 +196,7 @@ def written(folders=FOLDERS, namespace="pe_render"):
         for path in sorted((ROOT / folder).glob("*.wgsl")):
             name = "WGSL_" + prefix + path.stem.replace("-", "_").upper()
             text = bare(path.read_text(encoding="utf-8"))
-            if found := reserved(text):
-                sys.exit(f"{path.relative_to(ROOT)}:{found[1]} uses `{found[0]}`, which WGSL reserves")
-            if '"#' in text:
-                sys.exit(f"{path} holds the end mark of a raw string")
+            _check_shader_text(path.relative_to(ROOT), text)
             parts.append(f'pub const {name}: str = r#"{text}"#\n')
             names.append((f"{folder}/{path.name}", name))
     rows = "".join(f'    ("{path}", {name}),\n' for path, name in names)
@@ -96,19 +216,62 @@ def material_library():
     return path, before + mark + source + end + after
 
 
+SPLIT_PLUGINS = ("ocean", "path-tracer", "ray-tracing")
+INLINE_PLUGINS = ("destruction", "ui", "vsm")
+
+
+def plugin_split_outputs(plugin):
+    """Return `(src_dir, wgsl_files, manifest_path, manifest_text)` for a split plugin."""
+    folder = f"plugins/{plugin}/shaders"
+    namespace = f"pe_{plugin.replace('-', '_')}"
+    src_dir = ROOT / "plugins" / plugin / "src"
+    items = []
+    names = []
+    for path in sorted((ROOT / folder).glob("*.wgsl")):
+        stem = path.stem.replace("-", "_")
+        slug = stem.lower()
+        const_name = "WGSL_" + stem.upper()
+        rel_path = f"{folder}/{path.name}"
+        text = bare(path.read_text(encoding="utf-8"))
+        items.append((slug, const_name, rel_path, text))
+        names.append((rel_path, const_name))
+    leaf_files = split_shader_files(src_dir, "wgsl_", namespace, items, "scripts/shader_texts.py")
+    rows = "".join(f'    ("{rel_path}", {const_name}),\n' for rel_path, const_name in names)
+    manifest_text = (
+        f"/// Manifest of embedded WGSL sources for `{folder}` (`wgsl_*.blood`).\n"
+        "/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` files, then run it.\n"
+        f"namespace {namespace}\n\n"
+        f"/// Every shader above with its file.\n"
+        f"pub const WGSL_FILES: [(str, str); {len(names)}] = [\n{rows}]\n"
+    )
+    return src_dir, leaf_files, src_dir / "shader_files.blood", manifest_text
+
+
 if __name__ == "__main__":
-    files = [(OUT, written()), material_library()]
-    for plugin in ("destruction", "ocean", "path-tracer", "ray-tracing", "ui", "vsm"):
+    check_only = "--check" in sys.argv[1:]
+    render_leaf_files, render_shim = render_shader_outputs()
+    sync_generated_dir(
+        RENDER_SHADERS_DIR, "wgsl_*.blood", render_leaf_files, check_only, "python3 scripts/shader_texts.py"
+    )
+
+    files = [(OUT, render_shim), material_library()]
+    for plugin in SPLIT_PLUGINS:
+        src_dir, wgsl_files, manifest_path, manifest_text = plugin_split_outputs(plugin)
+        sync_generated_dir(src_dir, "wgsl_*.blood", wgsl_files, check_only, "python3 scripts/shader_texts.py")
+        files.append((manifest_path, manifest_text))
+    for plugin in INLINE_PLUGINS:
         folder = ROOT / "plugins" / plugin
         files.append((folder / "src/shader_files.blood",
                       written((("", f"plugins/{plugin}/shaders"),), f"pe_{plugin.replace('-', '_')}")))
     files.append((ROOT / "plugins/vegetation/src/pressure_shaders.blood",
                   written((("PRESSURE_", "plugins/vegetation/shaders/pressure"),), "pe_vegetation")))
     for out, text in files:
-        if "--check" in sys.argv[1:]:
+        raw = text.encode("utf-8")
+        if check_only:
             # Universal-newline reads hide CRLF inside raw shader strings. The
             # player specializes these strings using exact multiline marks.
-            if not out.exists() or out.read_bytes() != text.encode("utf-8"):
+            if not out.exists() or out.read_bytes() != raw:
                 sys.exit(f"{out.relative_to(ROOT)} is old: run python3 scripts/shader_texts.py")
         else:
-            out.write_bytes(text.encode("utf-8"))
+            if not out.exists() or out.read_bytes() != raw:
+                out.write_bytes(raw)

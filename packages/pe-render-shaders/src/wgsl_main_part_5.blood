@@ -1,0 +1,235 @@
+/// Chunk 6/6 of `packages/render/shaders/main.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_MAIN_PART_5: str = r#"       o.rough=mix(o.rough,over.roughness,detail.blend);
+       o.metal=mix(o.metal,over.metal,detail.blend);
+   }
+   o.n=cotangent(o.n,bump,dx,dy,ds,dt);
+   if (u32(surfaces.layer[slot].z)&2u)!=0u{
+
+       let n=normalize(mix(v.n,o.n,.58)+vec3f(0.,.0001,0.));
+       o.n=select(n,-n,dot(n,o.V)<0.);
+       o.metal=0.;o.rough=max(.51,o.rough);
+       let lod=clamp(log2(max(.0001,dist*31./f.lens.x)),.0,7.);
+       let fleck=detail_tex(v.p.xz*.32+v.p.y*.087-fract(f.origin.xz*.32+f.origin.y*.087),lod+.9);
+       o.base*=.72+.36*fleck.b+.22*fleck.a;
+   }
+   return o;
+}
+
+
+
+
+fn shining(v:Varying,shown:Shown,n:vec3f,light:vec3f,alpha:f32,ao:f32,coverage:f32,bend:vec2f,ds:vec2f,dt:vec2f)->Veiled{
+   let bends=any(bend!=vec2f(0.))&&f.refraction.x>0.&&f.settings.z==0u&&textureDimensions(scene_color).x>1u;
+   if coverage<v.dye.w||(alpha<.005&&!bends){discard;return Veiled();}
+   let glow=model_glow(v,true,vec3f(1.),ds,dt).light;
+   var c=unlit_light(v.p,shown.V,shown.dist,v.pos.w,n,vec3f(0.),glow+light,1.,0.,ao,(v.custom_mat.z&NO_FOG)!=0u);
+   var blend=alpha;
+   if bends{
+       blend=1.;
+       c=clamp(c*alpha+bent_view(v,bend)*(1.-alpha),vec3f(0.),vec3f(65504.));
+   }
+   return Veiled(vec4f(c,blend),vec4f(v.pos.xy/f.screen.xy-uv_for(v.old),.93,alpha),vec4f(shown.dist,1.,0.,alpha));
+}
+
+fn see_through(v:Varying,any_kind:bool)->Veiled{
+   let ux=dpdx(v.uv);let uy=dpdy(v.uv);
+   let span=max(length(ux),length(uy));
+
+
+
+   let facing=normalize(v.n+vec3f(1e-15));
+   let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
+   let lpx=dpdx(v.local_p);let lpy=dpdy(v.local_p);
+   let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
+
+
+   let faces=v.custom_mat.z&(FAR_FACES|NEAR_FACES);
+   if faces!=0u&&(dot(facing,f.eye.xyz-v.p)>0.)!=(faces==NEAR_FACES){discard;}
+
+
+
+   var thin=oe_has(oe_lit)&&glass_pane(v.data.y);
+   if thin{
+       let away=v.p-f.eye.xyz;
+       let far_side=dot(away,v.n)>0.;
+
+
+       let step=away*(glass_extent(v.data.y)*length(v.n)/max(abs(dot(away,v.n)),1e-9))*select(1.,-1.,far_side);
+       let plane=cross(px,py);let area=max(dot(plane,plane),1e-30);
+       let other=v.uv+ux*(dot(cross(step,py),plane)/area)+uy*(dot(cross(px,step),plane)/area);
+       thin=all(abs(other)<vec2f(1.));
+       if thin&&far_side{discard;}
+   }
+   let coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
+   /*OE_CUSTOM_BLEND_MASK*/
+   /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
+   /*OE_CUSTOM_MATERIAL_UNLIT*/
+   let lit=oe_has(oe_lit);
+   on_glass=lit&&coating(v.props.w).family==2u;
+   let state=eval_surface_material(v,true,any_kind&&lit,any_kind,px,py,ux,uy,nx,ny,lpx,lpy);
+
+
+   var bend=vec2f(0.);
+   /*OE_CUSTOM_MATERIAL_SCENE_BEND*/
+   let bends=any(bend!=vec2f(0.))&&f.refraction.x>0.&&f.settings.z==0u&&textureDimensions(scene_color).x>1u;
+   let dndu=dpdx(state.n);
+   let dndv=dpdy(state.n);
+   let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
+   var out=finish_surface_lighting(v,state,true,any_kind&&lit,any_kind,any_kind||PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
+
+   let layer=coating(select(0u,v.props.w,lit));
+   var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+   if state.custom_alpha>=0.{alpha=sat(state.custom_alpha);}
+   var pane=1.;
+
+
+
+   var other_alpha=alpha;
+   var other_light=out.color.rgb;
+   if layer.family==2u{
+       let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
+       let nov=abs(dot(facing,eye));
+       pane=pane_alpha(layer,nov);
+       let open=alpha;
+       alpha*=pane;
+       other_alpha=alpha;
+       if f.settings.z==0u{
+           other_alpha=open*pane_alpha(Coating(2u,1.,layer.rough,layer.reflectance),nov);
+           other_light=max(vec3f(0.),other_light-pane_body)*(alpha/max(other_alpha,1e-6));
+           if !thin&&glass_extent(v.data.y)>0.&&dot(facing,f.eye.xyz-v.p)<=0.{
+               alpha=other_alpha;
+               out.color=vec4f(other_light,out.color.a);
+           }
+       }
+   }
+   if coverage<v.dye.w||(alpha<.005&&!bends){discard;}
+
+
+
+   let toward=f.eye.xyz-v.p;
+   var blend=alpha;
+   var soft=0.;
+   var away=1.;
+
+   let extent=glass_extent(v.data.y);
+   let refracts=layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u&&(v.custom_mat.z&STRAIGHT_GLASS)==0u;
+   let near=thin||dot(facing,toward)>0.;
+
+   let back=other_light*other_alpha;
+   let closed=extent>0.;
+   let hides=select(alpha,other_alpha,closed);
+   if refracts&&!near{
+
+
+
+
+
+       blend=hides*select(1.,.01,closed);
+       let ahead=select(1.,1./max(.2,1.-hides),closed);
+       out.color=vec4f(out.color.rgb*(alpha/blend*ahead),out.color.a);
+   }
+   if refracts&&near{
+
+
+
+
+       let dist=length(toward);
+       let V=toward/max(dist,.001);
+       let nv=sat(dot(facing,V));
+       if layer.rough<.35&&dist<64.{
+           let mirrored=reflect(-V,facing);
+           let ahead=smoothstep(-.15,.35,dot(mirrored,-V));
+           if ahead>.01{
+
+
+
+               let scale=clamp(.27*dist*f.screen.y/f.lens.x,.02,1.);
+               let hit=glass_ssr(v.p+facing*.035*scale,mirrored,v.pos.xy,scale);
+               if hit.a>0.{
+                   let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-nv,5.);
+                   let share=hit.a*ahead*(1.-smoothstep(.08,.35,layer.rough))*(1.-smoothstep(44.,64.,dist))*.85;
+                   out.color=vec4f(mix(out.color.rgb,hit.rgb*fresnel/max(.035,pane),share),out.color.a);
+               }
+           }
+       }
+       var tint=v.albedo.rgb;
+       if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(v.props.z-64u){tint*=baked(v.props.z-64u,v.uv,span).base;}
+       let through=refraction(v,layer,extent,curved,tint);
+       soft=through.soft;
+       away=through.away;
+
+
+       blend=1.-(1.-alpha)*through.share;
+
+
+
+       let beyond=select(0.,hides,closed);
+       var light=out.color.rgb*alpha+through.light*(1.-alpha)*(1.-beyond);
+
+       if thin{light+=(1.-blend)*back;}
+       blend=1.-(1.-blend)*(1.-beyond);
+       light/=max(blend,.02);
+       out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
+   }
+   if bends&&layer.family!=2u{
+       let found=bent_view(v,bend);
+
+
+
+
+       blend=1.;
+       let light=out.color.rgb*alpha+found*(1.-alpha);
+       out.color=vec4f(clamp(light,vec3f(0.),vec3f(65504.)),out.color.a);
+   }
+   var cover=alpha;
+   if thin{
+       cover=1.-(1.-alpha)*(1.-other_alpha);
+       if !refracts{
+           blend=cover;
+           out.color=vec4f((out.color.rgb*alpha+(1.-alpha)*back)/max(cover,1e-6),out.color.a);
+       }
+   }
+
+
+
+   if soft>0.&&scene_z(v.pos.xy/vec2f(textureDimensions(scene_depth)))<=0.{soft=0.;}
+   let hidden=mix(cover,1.,soft);
+   let mean=length(toward)*mix(1.,away,soft*(1.-cover)/max(hidden,1e-6));
+   return Veiled(vec4f(out.color.rgb,blend),vec4f(out.motion.xy,.93,cover),vec4f(mean,1.,0.,hidden));
+}
+fn scene_sun(p:vec3f)->vec3f{return sunlight()*cloud_shadow(p);}
+fn painted_sky(d:vec3f)->vec3f{
+   if f.sky.x>1.5{return panorama_lookup(d,0.,1./f32(textureDimensions(sky_image,0).x));}
+   if f.sky.x>.5{return f.zenith.xyz;}
+   var sky=integrated_sky(d);
+   let aa=.61/max(1.,f.lens.x);
+   let r=.00465;
+
+
+   if f.solar.w>0.&&dot(f.sun.xyz,f.solar.xyz)>.999{
+       let disk=1.-smoothstep(r-aa,r+aa,length(d-f.solar.xyz));
+       sky+=min(f.direct.rgb*24.,vec3f(160.))*disk;
+   }
+   if f.lunar.y> -r&&dot(d,f.lunar.xyz)>.9998&&f.lunar.w>.0001{
+       let t=(d-f.lunar.xyz)/r;
+       let normal=t-f.lunar.xyz*sqrt(sat(1.-dot(t,t)));
+       let reflected=max(0.,dot(normal,f.solar.xyz));
+       let disk=1.-smoothstep(1.-aa/r,1.+aa/r,length(t));
+       let power=select(vec3f(.32),min(vec3f(4.),f.direct.rgb*34./max(.12,f.lunar.w)),dot(f.sun.xyz,f.lunar.xyz)>.999);
+       sky+=disk*reflected*power;
+   }
+   return sky;
+}
+@fragment fn sky(v:Quad)->Pixel{
+   let d=normalize(camera_ray(v.uv));
+   let c=painted_sky(d);
+   let sky_dist=select(480.,camera_far(),camera_far()>490.);
+   var o:Pixel;
+   o.color=vec4f(select(c,vec3f(0.),f.settings.z>0u&&f.settings.z!=13u),1.);
+   o.motion=vec4f(v.uv-uv_for(f.previous*vec4f(f.eye.xyz+d*sky_dist,1.)),.236,0.);
+   return o;
+}
+"#

@@ -1,0 +1,383 @@
+/// Chunk 2/2 of `plugins/path-tracer/shaders/path_trace.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_path_tracer
+
+priv const WGSL_PATH_TRACE_PART_1: str = r#"    return select(h,1u,h==0u||h==0xfffffffeu);
+}
+fn pt_see(s:PathSurface,far:f32,surf_id:u32){
+    let reflectance=pt_reflectance(s.f0,s.e)*s.gloss;
+    let below=s.diffuse*(1.-reflectance)*pt_under_coat(s);
+    pt_seen_albedo=clamp(below+s.back+reflectance,vec3f(0.),vec3f(1.));
+    pt_seen_n=s.n;pt_seen_far=far;
+    pt_seen_pos=s.p;pt_seen_id=surf_id;pt_seen_hit=true;
+}
+fn pt_nudge(p:vec3f)->f32{return max(1.2e-4,pt_most(abs(p))*2.4e-6);}
+
+fn pt_direct(s:PathSurface,lift:vec3f,cone:vec2f,weight:vec3f){
+    let nudge=pt_nudge(s.p);
+    let q=pt_random();
+    let sun=sunlight()*cloud_shadow(s.p);
+    if pt_most(sun)>0.{
+        let size=pt_sun_size();
+        let r=sqrt(q.x)*size;
+        let wi=normalize(pt_basis(f.sun.xyz)*vec3f(r*cos(TAU*q.y),r*sin(TAU*q.y),1.));
+        let c=pt_response(s,wi);
+        if pt_most(c.rgb)>0.{
+            let side=select(-1.,1.,dot(wi,s.g)>=0.);
+            let density=1./(PI*size*size);
+            let start=s.p+lift*max(side,0.)+s.g*(side*nudge);
+            pt_ask(start,wi,PT_FAR,cone,false,weight*sun*c.rgb*pt_sea_open(start,wi,PT_FAR,pt_wet)*(density/(density+c.w)));
+        }
+    }
+    let lamp=pt_ask_lamp(s.p);
+    if pt_most(lamp.e)>0.{
+        let c=pt_response(s,lamp.wi);
+        if pt_most(c.rgb)>0.{
+            let side=select(-1.,1.,dot(lamp.wi,s.g)>=0.);
+            let start=s.p+lift*max(side,0.)+s.g*(side*nudge);
+            var light=weight*lamp.e*c.rgb*select(1.,lamp.pdf/(lamp.pdf+c.w),lamp.pdf>0.);
+            if lamp.dist>0.{light*=pt_sea_open(start,lamp.wi,lamp.dist,pt_wet);}
+            pt_ask(start,lamp.wi,lamp.dist,cone,true,light);
+        }
+    }
+}
+
+
+
+struct PathSample{glow:vec3f,direct:vec3f,found:vec3f,indirect:vec3f}
+fn pt_tally(out:ptr<function,PathSample>,depth:u32,light:vec3f,lamps:vec3f){
+    if depth==0u{(*out).glow+=light+lamps;return;}
+    if depth==1u{(*out).found+=lamps;(*out).indirect+=light;return;}
+    (*out).indirect+=light+lamps;
+}
+
+
+fn pt_uv_step(q:PathPoint,step:vec3f)->f32{
+    let to=q.p-f.eye.xyz;
+    let ahead=camera_forward();
+    let turn=step*dot(to,ahead)/dot(f.camera_dir.xyz,ahead);
+    let along=turn-to*(dot(turn,q.g)/dot(to,q.g));
+    return length(q.ds*(dot(along,q.dx)/dot(q.dx,q.dx))+q.dt*(dot(along,q.dy)/dot(q.dy,q.dy)));
+}
+
+
+var<private> pt_viewed:vec4f;
+fn pt_view(q:PathPoint)->vec4f{
+    let view=pt.places.w;
+    let v=q.v;
+    if view==1u{
+        let ahead=camera_forward();
+        let clip=f.clip*vec4f(q.p,1.);
+        return bitcast<vec4f>(vec4u(u32(v.data.x),v.props.z+1u,bitcast<u32>(dot(q.p-f.eye.xyz,ahead)),bitcast<u32>(clip.z/clip.w)));
+    }
+    if view==2u{return vec4f(pt_material.base,1.);}
+    if view==3u{return vec4f(pt_material.response,1.);}
+    if view==4u{return vec4f(pt_material.n*q.turn,1.);}
+    if view==30u{return vec4f(v.uv,max(pt_uv_step(q,f.inv_clip[0].xyz*2./f32(pt.size.x)),pt_uv_step(q,f.inv_clip[1].xyz*2./f32(pt.size.y))),1.);}
+    if view==31u{return vec4f(q.p,1.);}
+
+    let n=view_unit(v.n)*q.turn;
+    if view==32u{return vec4f(n,1.);}
+    if view==33u{return vec4f(vec3f(select(0.,1.,select(q.turn>0.,q.wound,q.model))),1.);}
+    let eye=view_unit(f.eye.xyz-q.p);
+    if view==34u{return vec4f(view_matcap(n,eye,f.inv_clip[1].xyz),1.);}
+    let stored=q.model&&abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u;
+    let s=view_frame(n,v.tangent,stored,q.dx,q.dy,q.ds,q.dt);
+    if view==35u{return vec4f(s.tangent,1.);}
+    if view==36u{return vec4f(cross(n,s.tangent)*s.hand,1.);}
+    return vec4f(s.hand,s.turn,s.stored,1.);
+}
+
+
+
+
+var<private> pt_leaves:f32;
+var<private> pt_buried:bool;
+var<private> pt_first:f32;
+fn pt_path(origin:vec3f,direction:vec3f,near:f32)->PathSample{
+    var out:PathSample;
+    let viewing=pt.places.w!=0u;
+    var o=origin;var d=direction;var least=near;
+    var weight=vec3f(1.);
+    var cone=vec2f(0.,pt.limits.y);
+    var gone=0.;
+    var direct=pt_leaves<=0.;
+    var shows=direct&&(pt.places.y&PT_LAMPS_SHOW)!=0u;
+    var density=pt_leaves;
+    var asked=o;
+    var bent=!direct;
+    var absorb=vec3f(0.);var inside=false;
+    var depth=0u;
+    let most=pt.sample.y;
+    pt_wet=direct&&pt_sea_start();
+    if !direct{cone.y=min(.2,.18*inverseSqrt(max(density,.01)));}
+    var early=true;
+    var over=false;
+    for(var turn=0u;;turn++){
+        if pt_asked_for>0u{
+            let lit=pt_answers();
+            if early{out.direct+=lit;}else{out.indirect+=lit;}
+        }
+        if over||turn>=most+24u{break;}
+        early=depth==0u;
+        let hit=pt_closest(o,d,least,PT_FAR,cone);
+        if turn==0u{pt_first=select(hit.t,PT_FAR,hit.index==0xffffffffu);}
+        if turn==0u&&pt_leaves>0.&&hit.index!=0xffffffffu{
+            let met=pt_tris[hit.index];
+            let flags=bitcast<u32>(met.b.w);
+            pt_buried=(flags&PT_BODY)!=0u&&(dot(cross(met.b.xyz,met.c.xyz),d)>0.)!=((flags&PT_MIRROR)!=0u);
+            if pt_buried{return out;}
+        }
+
+        var sea=pt_sea(o,d,least,hit.t,cone);
+
+        if viewing{sea.found=false;sea.t=hit.t;}
+        var mist=pt_mist(o,d,least,sea.t);
+
+        var smoke=false;
+        if !viewing{
+            let plume=pt_plumes(o,d,least,mist.t,pt_plumes_straight(direct,density),select(-1.,gone,direct));
+            pt_tally(&out,depth,weight*plume.glow,vec3f(0.));
+            if depth==0u{pt_seen_air+=luma(weight*plume.glow);}
+            weight*=plume.kept;
+            smoke=plume.found;
+            if smoke{mist=PathMist(plume.t,plume.albedo,true);}
+        }
+        let missed=hit.index==0xffffffffu&&!sea.found&&(viewing||!mist.found);
+        var add=vec3f(0.);var lamps=vec3f(0.);
+        if direct&&!pt_wet&&!viewing{pt_haze(o,d,mist.t,weight);pt_air_lamps(o,d,least,sea.t,weight);}
+        if pt_wet{
+            let clear=exp(-pt_sea_sigma()*min(mist.t,1e4));
+            add+=(1.-clear)*pt_sea_glow();
+            if shows&&!bent{lamps+=clear*pt_met_lamps(asked,d,mist.t,density);}
+            pt_tally(&out,depth,weight*add,weight*lamps);
+            add=vec3f(0.);lamps=vec3f(0.);
+            weight*=clear;
+        }else if shows&&!bent{lamps+=pt_met_lamps(asked,d,mist.t,density);}
+        if missed{
+            add+=pt_sky(d,direct);
+            let c=dot(d,f.sun.xyz);
+            let size=pt_sun_size();
+            if !direct&&!bent&&c>0.&&1.-c*c<=size*size*c*c{
+                let chance=1./(PI*size*size);
+                lamps+=sunlight()*cloud_shadow(asked)*chance*select(1.,density/(density+chance),density>0.);
+            }
+            pt_tally(&out,depth,weight*add,weight*lamps);
+            over=true;continue;
+        }
+        weight*=exp(-absorb*mist.t);
+        add*=weight;lamps*=weight;
+        let width=cone.x+cone.y*mist.t;
+        gone+=mist.t;
+        if direct{
+            let through=aerial_transmittance(f.eye.xyz,o+d*mist.t,gone);
+            add+=weight*(1.-through)*horizon(d);
+            weight*=through;
+        }
+        if mist.found&&!viewing{
+            if depth==0u&&(pt.places.y&(PT_GUIDES|PT_TEMPORAL))!=0u{
+                pt_seen_air=-1.;
+
+
+                let past=gone+sea.t-mist.t;
+                if sea.found{pt_see(pt_sea_surface(sea,o+d*sea.t,d),past,0xfffffffeu);}
+                else if hit.index!=0xffffffffu{
+                    let tri_bg=pt_tris[hit.index];
+                    let q_bg=pt_point(tri_bg,hit.t,hit.bary,d,cone.x+cone.y*hit.t,past);
+                    pt_see(pt_surface(q_bg,d,direct,inside),past,pt_surface_id(bitcast<u32>(tri_bg.a.w),q_bg));
+                }
+            }
+            let p=o+d*mist.t;
+            weight*=mist.albedo;
+
+            if smoke{pt_plume_lit(p,d,weight);}else{pt_mist_lit(p,d,!direct,weight);}
+            pt_tally(&out,depth,add,lamps);
+            over=depth>=most;
+            if over{continue;}
+            depth+=1u;
+            let live=min(.97,pt_most(weight)*1.4);
+            over=pt_random().x>=live;
+            if over{continue;}
+            weight/=live;
+            let onward=pt_phase_draw(d);
+            density=pt_phase(dot(onward,d));
+            o=p;d=onward;least=0.;asked=p;
+            cone=vec2f(width,max(cone.y,.1));
+            direct=false;shows=false;bent=false;
+            continue;
+        }
+        var s:PathSurface;var ahead=vec3f(0.);var surf_id=0xfffffffeu;
+        if sea.found{
+            s=pt_sea_surface(sea,o+d*sea.t,d);
+        }else{
+            let tri_hit=pt_tris[hit.index];
+            let q=pt_point(tri_hit,hit.t,hit.bary,d,width,gone);
+            s=pt_surface(q,d,direct,inside);
+            if viewing{pt_viewed=pt_view(q);return out;}
+            ahead=q.lift;
+            surf_id=pt_surface_id(bitcast<u32>(tri_hit.a.w),q);
+        }
+        add+=weight*s.glow;
+        let reflectance=pt_reflectance(s.f0,s.e)*s.gloss;
+        let below=s.diffuse*(1.-reflectance)*pt_under_coat(s);
+        if depth==0u{pt_see(s,gone,surf_id);}
+        if s.flesh{s.diffuse=vec3f(0.);}
+        let last=depth>=most;
+        if !s.inside&&!s.past{pt_direct(s,ahead,vec2f(width,cone.y),weight);}
+        var lift=ahead;
+        if s.flesh{
+
+            let shine=clamp(luma(reflectance)*2.+s.coat.x*.1,.1,.6);
+            if pt_random().x<shine{
+                weight/=shine;
+            }else{
+                weight*=below/(1.-shine);
+                var exit=PathExit(s.p,s.macro_n,vec3f(1.),false);
+                if s.scatter.x*4.>width{exit=pt_under_skin(s);}
+                s.p=exit.p;s.n=exit.n;
+                if exit.found{weight*=exit.weight;s.g=exit.n;lift=vec3f(0.);}
+                s.v=s.n;s.flesh=false;s.diffuse=vec3f(1.);s.f0=vec3f(0.);s.gloss=0.;s.tight=1.;
+                s.coat=vec3f(0.);s.fuzz=vec4f(0.);s.e=vec2f(1.,0.);
+                pt_direct(s,lift,vec2f(width,cone.y),weight);
+            }
+        }
+        pt_tally(&out,depth,add,lamps);
+        let next=pt_bounce(s);
+
+        over=next.kind==0u||(last&&next.kind==1u);
+        if over{continue;}
+        weight*=next.weight;
+        over=pt_most(weight)<=0.;
+        if over{continue;}
+        let side=select(-1.,1.,dot(next.d,s.g)>=0.);
+        o=s.p+lift*max(side,0.)+s.g*(side*pt_nudge(s.p));
+        d=next.d;least=0.;
+        cone.x=width;
+        if next.kind==1u{
+            depth+=1u;direct=false;shows=true;bent=false;
+            density=next.pdf;asked=s.p;
+
+
+            cone.y=max(cone.y,min(.2,.18*inverseSqrt(max(next.pdf,.01))));
+        }else if next.kind==3u{
+            if side<0.&&sea.found{
+                pt_wet=!s.inside;
+            }else if side<0.{
+                inside=!s.inside;
+                absorb=select(vec3f(0.),-log(s.tint)*(s.depth/s.extent),inside);
+            }
+            if density>0.{bent=true;}else{shows=true;asked=s.p;}
+        }else if next.kind==4u{
+
+            if density>0.{bent=true;}else{direct=false;shows=true;asked=s.p;}
+            cone.y=max(cone.y,min(.2,.5*s.a.x));
+        }
+
+        if depth>=3u{
+            let live=min(.97,pt_most(weight)*1.4);
+            over=pt_random().x>=live;
+            weight/=live;
+        }
+    }
+    return out;
+}
+@compute @workgroup_size(8,8)
+fn path_trace(@builtin(global_invocation_id) gid:vec3u){
+    let at=gid.xy+vec2u((pt.size.w>>16u)*8u,pt.size.z);
+    if at.x>=pt.size.x||at.y>=pt.size.y||gid.y>=(pt.size.w&0xffffu){return;}
+    let i=at.y*pt.size.x+at.x;
+    pt_seed=pt_hash(i^pt_hash(pt.sample.z));
+    pt_stream=pt_hash(pt_seed^pt_hash(pt.sample.x*0x9e3779b9u+1u));
+
+
+    let viewing=pt.places.w!=0u;
+    var u=pt_random();
+    if viewing{u=vec2f(.5);}
+    let still=(pt.places.y&PT_STILL)!=0u;
+    let uv=(vec2f(at)+u)/vec2f(pt.size.xy);
+    var ray=camera_ray(uv+select(vec2f(0.),f.lens.yz*vec2f(.5,-.5),still));
+    var eye=f.eye.xyz;
+    if pt.limits.z>0.&&!viewing{
+
+
+        let ahead=camera_forward();
+        let meet=ray*(pt.limits.w/abs(dot(ray,ahead)));
+        let v=pt_random();
+        let r=pt.limits.z*sqrt(v.x);let phi=2.*PI*v.y;
+        let shift=r*(cos(phi)*normalize(f.inv_clip[0].xyz)+sin(phi)*normalize(f.inv_clip[1].xyz));
+        eye+=shift;
+        ray=(meet-shift)*(length(ray)/length(meet));
+    }
+    pt_seen_albedo=vec3f(1.);pt_seen_n=vec3f(0.);pt_seen_far=6e4;pt_seen_air=0.;
+    pt_seen_pos=vec3f(0.);pt_seen_id=0u;pt_seen_hit=false;
+    let path=pt_path(eye,normalize(ray),length(ray)*near_along(ray));
+    let pixels=pt.size.x*pt.size.y;
+    let has_guides=(pt.places.y&PT_GUIDES)!=0u;
+    let has_temporal=(pt.places.y&PT_TEMPORAL)!=0u;
+    let svgf_base=select(1u,3u,has_guides);
+    let base_blocks=svgf_base+select(0u,3u,has_temporal);
+
+    let parts=i+pixels*base_blocks;
+    if viewing{pt_sums[parts]=pt_viewed;return;}
+    let found=max(vec3f(0.),pt_finite(path.found));
+    var indirect=max(vec3f(0.),pt_finite(path.indirect));
+    let peak=pt_most(found+indirect);
+    var kept=1.;
+    if pt.limits.x>0.&&peak>pt.limits.x{kept=pt.limits.x/peak;}
+    indirect*=kept;
+    let straight=max(vec3f(0.),pt_finite(path.direct))+found*kept;
+    let glow=max(vec3f(0.),pt_finite(path.glow));
+    let color=glow+straight+indirect;
+    if (pt.places.y&PT_PARTS)!=0u{
+        let first=pt.sample.x==pt.places.z;
+        pt_sums[parts]=select(pt_sums[parts],vec4f(0.),first)+vec4f(straight,1.);
+        pt_sums[parts+pixels]=select(pt_sums[parts+pixels],vec4f(0.),first)+vec4f(indirect,1.);
+        pt_sums[parts+2u*pixels]=select(pt_sums[parts+2u*pixels],vec4f(0.),first)+vec4f(glow,1.);
+    }
+    var sum=pt_sums[i];
+    if pt.sample.x==pt.places.z{sum=vec4f(0.);}
+    pt_sums[i]=sum+vec4f(color,sq(luma(color)));
+    if !has_guides&&!has_temporal{return;}
+    let turn=pt.sample.x-pt.places.z;
+    let share=1./f32(turn+1u);
+    let air_val=min(select(pt_seen_air,luma(color),pt_seen_air<0.),6e4);
+    if has_guides{
+
+        var half=pt_sums[i+pixels];var means=bitcast<vec4u>(pt_sums[i+2u*pixels]);
+        if turn==0u{half=vec4f(0.);means=vec4u(0u);}
+        if (turn&1u)!=0u{half+=vec4f(color,0.);}
+        let a=mix(vec4f(unpack2x16float(means.x),unpack2x16float(means.y)),vec4f(pt_seen_albedo,log2(1.+min(pt_seen_far,6e4))),share);
+        let b=mix(vec4f(unpack2x16float(means.z),unpack2x16float(means.w)),vec4f(pt_seen_n,air_val),share);
+        pt_sums[i+pixels]=half;
+        pt_sums[i+2u*pixels]=bitcast<vec4f>(vec4u(pack2x16float(a.xy),pack2x16float(a.zw),pack2x16float(b.xy),pack2x16float(b.zw)));
+    }
+    if has_temporal{
+
+
+
+
+        let aov_albedo=i+pixels*svgf_base;
+        let aov_guide=aov_albedo+pixels;
+        let aov_motion=aov_guide+pixels;
+        let prev_alb=select(pt_sums[aov_albedo],vec4f(0.),turn==0u);
+        pt_sums[aov_albedo]=mix(prev_alb,vec4f(pt_seen_albedo,air_val),share);
+        if turn==0u{
+            let jitter_curr=select(vec2f(0.),f.lens.yz*vec2f(.5,-.5),still);
+            let jitter_prev=select(vec2f(0.),f.aux.zw*vec2f(.5,-.5),still);
+            let ray_dir=normalize(ray);
+            let p_curr=select(f.eye.xyz+ray_dir*1000.,pt_seen_pos,pt_seen_hit);
+            let p_prev=select(f.prev_eye.xyz+ray_dir*1000.,pt_seen_pos,pt_seen_hit);
+            let clip_curr=f.clip*vec4f(p_curr,1.);
+            let clip_prev=f.previous*vec4f(p_prev,1.);
+            let uv_curr=uv_for(clip_curr)-jitter_curr;
+            let uv_prev=uv_for(clip_prev)-jitter_prev;
+            let valid_proj=clip_curr.w>1e-5&&clip_prev.w>1e-5;
+            let motion=select(vec2f(2.,2.),uv_curr-uv_prev,valid_proj);
+            let lin_z=select(PT_FAR,max(clip_curr.w,1e-4),pt_seen_hit);
+            let prev_z=select(-1.,max(clip_prev.w,1e-4),pt_seen_hit&&valid_proj);
+            pt_sums[aov_guide]=vec4f(pt_seen_n,lin_z);
+            pt_sums[aov_motion]=vec4f(motion,bitcast<f32>(pt_seen_id),prev_z);
+        }
+    }
+}
+"#

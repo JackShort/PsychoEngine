@@ -1,0 +1,725 @@
+/// Chunk 1/4 of `packages/render/shaders/deferred_light.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_DEFERRED_LIGHT_PART_0: str = r#"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+const DF_GBUF_VALID: u32          = 1u;
+const DF_GBUF_ALLOW_LIGHT: u32    = 2u;
+const DF_GBUF_GROUND_SPEC: u32    = 4u;
+const DF_GBUF_HAS_COAT: u32       = 8u;
+const DF_GBUF_HAS_IRID: u32       = 16u;
+const DF_GBUF_UNLIT: u32          = 32u;
+const DF_GBUF_NO_FOG: u32         = 64u;
+const DF_GBUF_MODEL_SLOT: u32     = 128u;
+const DF_GBUF_CANOPY: u32         = 256u;
+const DF_GBUF_ORGANIC: u32        = 512u;
+const DF_GBUF_CLOTH: u32          = 1024u;
+const DF_GBUF_LIGHTMAPPED: u32    = 2048u;
+const DF_GBUF_CONDUCTS: u32       = 4096u;
+const DF_GBUF_NO_SHADOW_CAST: u32 = 8192u;
+const DF_GBUF_REACTIVE: u32       = 16384u;
+const DF_GBUF_HAS_EXT: u32        = 32768u;
+
+
+const DF_SCENERY_SPEC_REFL: u32   = 1u;
+const DF_SCENERY_TRANS_11: u32    = 2u;
+const DF_SCENERY_FABRIC_20: u32   = 4u;
+const DF_SCENERY_LAMP_15: u32     = 8u;
+
+
+const DF_EXT_SHEEN: u32           = 1u;
+const DF_EXT_ANISO: u32           = 2u;
+const DF_EXT_FLESH: u32           = 4u;
+const DF_EXT_HAIR: u32            = 8u;
+const DF_EXT_EYE: u32             = 16u;
+const DF_EXT_LEGACY_FABRIC: u32   = 32u;
+const DF_EXT_ENTITY_ODD: u32      = 64u;
+const DF_EXT_HAS_IRID: u32        = 128u;
+
+const DF_MATERIAL_COUNT: u32        = 2016u;
+const DF_MODEL_LAYER_END: u32       = 64u + DF_MATERIAL_COUNT;
+const DF_JOINT_MASK: u32            = 0x000fffffu;
+const DF_SLAB_FLAG: u32             = 0x80000000u;
+const DF_SLAB_IRID_FLAG: u32        = 0x80000000u;
+const DF_STREAM_SKIN_REPLACED: u32  = 8u;
+const DF_VIS_GLASS_BIT: u32         = 0x80000000u;
+const DF_SHADE_VERTEX_TANGENTS: u32 = 8388608u;
+const DF_SHADE_VIEWMODEL: u32       = 2u;
+const DF_SHADE_SSS_PROFILES: u32    = 4u;
+const DF_PLAIN_BOUNCE: vec3f        = vec3f(0.296, 0.321, 0.351);
+const DF_THIN_BOTH: f32             = (1.0 - 0.56) / (1.0 + 0.56);
+const DF_SKIN_SHAPE: vec3f          = vec3f(0.00045, 0.00009, 0.000072);
+const DF_SKIN_NEAR: vec2f           = vec2f(0.75, 2.0);
+const DF_HAIR_STOP: f32             = 300.0;
+const DF_DECAL_ROW_WORDS: u32       = 24u;
+const DF_DECAL_SIDE: u32            = 64u;
+const DF_DECAL_COUNT_BITS: u32      = 12u;
+
+
+
+
+@group(0) @binding(8)  var df_material_map: texture_2d<f32>;
+@group(0) @binding(9)  var df_tile_sampler: sampler;
+@group(0) @binding(10) var df_materials_rgb: texture_2d_array<f32>;
+@group(0) @binding(11) var df_materials_orm: texture_2d_array<f32>;
+struct DfLayerTable { layer: array<vec4f, DF_MATERIAL_COUNT> }
+@group(0) @binding(12) var<uniform> df_surfaces: DfLayerTable;
+
+struct DfModelInstance {
+    mx: vec4f, my: vec4f, mz: vec4f,
+    lx: vec4f, ly: vec4f, lz: vec4f,
+    tint: vec4f,
+    glow: vec4f,
+    response: vec4f,
+    refs: vec4u,
+    uv_xform: vec4f,
+    custom_mat: vec4u,
+}
+struct DfModelJoint { current: mat4x4f, old: mat4x4f }
+@group(0) @binding(14) var<storage, read> df_model_joints: array<DfModelJoint>;
+@group(0) @binding(15) var<storage, read> df_model_instances: array<DfModelInstance>;
+@group(0) @binding(26) var<storage, read> df_model_deltas: array<u32>;
+@group(0) @binding(32) var df_local_radiance: texture_cube_array<f32>;
+
+
+
+
+@group(1) @binding(0)  var df_depth: texture_depth_2d;
+@group(1) @binding(1)  var df_albedo_metal: texture_2d<f32>;
+@group(1) @binding(2)  var df_normal_rough: texture_2d<f32>;
+@group(1) @binding(3)  var df_emissive_ao: texture_2d<f32>;
+@group(1) @binding(4)  var df_extra: texture_2d<u32>;
+@group(1) @binding(5)  var df_sun_vis_out: texture_storage_2d<r32uint, write>;
+@group(1) @binding(6)  var df_sun_vis_tex: texture_2d<u32>;
+@group(1) @binding(8)  var df_lamp_rad_tex: texture_2d<f32>;
+@group(1) @binding(9)  var df_vis_gbuf1: texture_2d<u32>;
+@group(1) @binding(10) var df_refl_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(11) var df_coat_refl_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(12) var df_refl_tex: texture_2d<f32>;
+@group(1) @binding(13) var df_coat_refl_tex: texture_2d<f32>;
+@group(1) @binding(14) var<storage, read> df_gbuf_ext: array<vec4u>;
+
+
+
+
+fn df_pow5(x: f32) -> f32 { let u = x * x; return u * u * x; }
+
+fn df_pack_s4x8(v: vec4f) -> u32 {
+    let q = vec4i(round(clamp(v, vec4f(-1.0), vec4f(1.0)) * 127.0));
+    return (u32(q.x) & 255u)
+        | ((u32(q.y) & 255u) << 8u)
+        | ((u32(q.z) & 255u) << 16u)
+        | ((u32(q.w) & 255u) << 24u);
+}
+
+fn df_unpack_slab_rgb5(bits: u32) -> vec3f {
+    let s = vec3f(f32(bits & 31u), f32((bits >> 5u) & 31u), f32((bits >> 10u) & 31u)) * (1.0 / 31.0);
+    return s * s;
+}
+
+fn df_surface_f0(base: vec3f, metal: f32, wetness: f32) -> vec3f {
+    return mix(vec3f(0.039 + 0.039 * wetness), base, metal);
+}
+
+fn df_multiscatter_gain(f0: vec3f, ess: f32) -> vec3f {
+    return vec3f(1.0) + f0 * ((1.0 - ess) / max(ess, 0.05));
+}
+
+fn df_ggx_ess(nv: f32, rough: f32) -> f32 {
+    if (rough < 0.15) { return 1.0; }
+    return clamp(lobe_albedo(nv, rough, vec3f(1.0)).x, 0.05, 1.0);
+}
+
+fn df_ggx_ms_k(nv: f32, rough: f32) -> f32 {
+    let e = df_ggx_ess(nv, rough);
+    return (1.0 - e) / max(e, 0.05);
+}
+
+fn df_lobe_normal_about(n: vec3f, v: vec3f, rough: f32, axis: vec4f) -> vec3f {
+    let t = normalize(axis.xyz - n * dot(axis.xyz, n) + vec3f(1e-12, 0.0, 0.0));
+    let bent = cross(cross(t, v), t);
+    let k = 1.0 - axis.w * (1.0 - rough);
+    return normalize(mix(bent, n, k * k * k * k) + vec3f(1e-12, 0.0, 0.0));
+}
+
+fn df_gather_normal_lobe(n: vec3f, lobe_n: vec3f, V: vec3f, spec_rough: f32) -> vec3f {
+    let alpha = spec_rough * spec_rough;
+    return normalize(mix(n, reflect(-V, lobe_n), (1.0 - alpha) * (sqrt(1.0 - alpha) + alpha)));
+}
+
+fn df_environment_brdf_ab(nv: f32, r: f32) -> vec2f {
+    let p = (clamp(vec2f(nv, r), vec2f(0.0), vec2f(1.0)) * 63.0 + 0.5) / vec2f(128.0, 64.0);
+    let lod = 4.0 - f32(f.settings.x);
+    return vec2f(
+        textureSampleLevel(sky_image, sky_sampler, p, lod).a,
+        textureSampleLevel(sky_image, sky_sampler, p + vec2f(0.5, 0.0), lod).a,
+    );
+}
+
+var<private> df_irid_slab: vec4f;
+
+const DF_IRID_XYZ_TO_RGB = mat3x3f(
+    vec3f( 3.0799545, -0.9212582,  0.0528874),
+    vec3f(-1.5371385,  1.8760108, -0.2040259),
+    vec3f(-0.5428160,  0.0452474,  1.1511385),
+);
+
+fn df_eval_irid_sensitivity(opd: f32, shift: vec3f) -> vec3f {
+    let phase = TAU * opd * 1e-9;
+    let val = vec3f(5.4856e-13, 4.4201e-13, 5.2481e-13);
+    let pos = vec3f(1.6810e6, 1.7953e6, 2.2084e6);
+    let v = vec3f(4.3278e9, 9.3046e9, 6.6121e9);
+    var xyz = val * sqrt(TAU * v) * cos(pos * phase + shift) * exp(-phase * phase * v);
+    xyz.x += 9.7470e-14 * sqrt(TAU * 4.5282e9) * cos(2.2399e6 * phase + shift.x) * exp(-4.5282e9 * phase * phase);
+    return DF_IRID_XYZ_TO_RGB * (xyz * (1.0 / 1.0685e-7));
+}
+
+fn df_eval_iridescence(outside_ior: f32, eta2: f32, cos_theta1: f32, thickness_nm: f32, base_f0: vec3f) -> vec3f {
+    let irid_ior = mix(outside_ior, eta2, smoothstep(0.0, 30.0, thickness_nm));
+    let sin2_t2 = sq(outside_ior / max(irid_ior, 1e-4)) * (1.0 - sq(cos_theta1));
+    let cos2_t2 = 1.0 - sin2_t2;
+    if (cos2_t2 < 0.0) { return vec3f(1.0); }
+    let cos_t2 = sqrt(cos2_t2);
+    let r0 = sq((outside_ior - irid_ior) / (outside_ior + irid_ior));
+    let r12 = r0 + (1.0 - r0) * df_pow5(1.0 - sat(cos_theta1));
+    let t121 = 1.0 - r12;
+    let phi12 = select(0.0, PI, irid_ior < outside_ior);
+    let phi21 = PI - phi12;
+    let sf = sqrt(clamp(base_f0, vec3f(0.0), vec3f(0.9999)));
+    let base_ior = (vec3f(1.0) + sf) / max(vec3f(1.0) - sf, vec3f(1e-5));
+    let r1_k = (vec3f(irid_ior) - base_ior) / (vec3f(irid_ior) + base_ior);
+    let r1 = r1_k * r1_k;
+    let r23 = clamp(r1 + (vec3f(1.0) - r1) * df_pow5(1.0 - cos_t2), vec3f(0.0), vec3f(0.9999));
+    let phi23 = select(vec3f(0.0), vec3f(PI), base_ior < vec3f(irid_ior));
+    let opd = 2.0 * irid_ior * thickness_nm * cos_t2;
+    let phi = vec3f(phi21) + phi23;
+    let r123 = clamp(r12 * r23, vec3f(0.0), vec3f(0.9999));
+    let sr123 = sqrt(r123);
+    let rs = (t121 * t121) * r23 / max(vec3f(1.0) - r123, vec3f(1e-5));
+    var irid = vec3f(r12) + rs;
+    var cm = rs - vec3f(t121);
+    for (var m = 1; m <= 2; m++) {
+        cm *= sr123;
+        let fm = f32(m);
+        irid += cm * (2.0 * df_eval_irid_sensitivity(fm * opd, fm * phi));
+    }
+    return clamp(irid, vec3f(0.0), vec3f(1.0));
+}
+
+fn df_specular_mk(n: vec3f, v: vec3f, l: vec3f, f0: vec3f, rough: f32, ms_k: f32, has_irid: bool) -> vec3f {
+    let nl = sat(dot(n, l));
+    if (nl <= 0.0) { return vec3f(0.0); }
+    let h = (v + l) * inverseSqrt(max(0.000001, dot(v + l, v + l)));
+    let nh = sat(dot(n, h));
+    let nv = sat(dot(n, v));
+    let a = max(0.034, rough * rough);
+    let a2 = a * a;
+    let distribution = a2 / max(0.0001, PI * sq(nh * nh * (a2 - 1.0) + 1.0));
+    let k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    let geom = 0.25 / max(0.001, (nv * (1.0 - k) + k) * (nl * (1.0 - k) + k));
+    let vh = sat(dot(v, h));
+    var fresnel = f0 + (1.0 - f0) * df_pow5(1.0 - vh);
+    if (has_irid && (df_irid_slab.x > 0.0)) {
+        fresnel = mix(fresnel, df_eval_iridescence(df_irid_slab.w, df_irid_slab.y, vh, df_irid_slab.z, f0), df_irid_slab.x);
+    }
+    return min(vec3f(4.0), fresnel * (vec3f(1.0) + f0 * ms_k) * distribution * geom * nl);
+}
+
+fn df_specular(n: vec3f, v: vec3f, l: vec3f, f0: vec3f, rough: f32) -> vec3f {
+    return df_specular_mk(n, v, l, f0, rough, df_ggx_ms_k(sat(dot(n, v)), rough), false);
+}
+
+fn df_gloss_lobe_mk(n: vec3f, v: vec3f, l: vec3f, f0: vec3f, rough: f32, ms_k: f32, aniso_axis: vec4f, has_irid: bool) -> vec3f {
+    if (aniso_axis.w <= 0.0) { return df_specular_mk(n, v, l, f0, rough, ms_k, has_irid); }
+    let nl = sat(dot(n, l));
+    if (nl <= 0.0) { return vec3f(0.0); }
+    let h = (v + l) * inverseSqrt(max(0.000001, dot(v + l, v + l)));
+    let t = normalize(aniso_axis.xyz - n * dot(aniso_axis.xyz, n) + vec3f(1e-12, 0.0, 0.0));
+    let nh = sat(dot(n, h));
+    let nv = sat(dot(n, v));
+    let a = max(0.034, rough * rough);
+    let along = mix(a, 1.0, aniso_axis.w * aniso_axis.w);
+    let w = vec3f(dot(t, h) / along, dot(cross(n, t), h) / a, nh);
+    let distribution = 1.0 / max(0.0001, PI * along * a * sq(dot(w, w)));
+    let k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    let geom = 0.25 / max(0.001, (nv * (1.0 - k) + k) * (nl * (1.0 - k) + k));
+    let vh = sat(dot(v, h));
+    var fresnel = f0 + (1.0 - f0) * df_pow5(1.0 - vh);
+    if (has_irid && (df_irid_slab.x > 0.0)) {
+        fresnel = mix(fresnel, df_eval_iridescence(df_irid_slab.w, df_irid_slab.y, vh, df_irid_slab.z, f0), df_irid_slab.x);
+    }
+    return min(vec3f(4.0), fresnel * (vec3f(1.0) + f0 * ms_k) * distribution * geom * nl);
+}
+
+fn df_sheen_albedo(nv: f32, r: f32) -> f32 {
+    let x = 1.0 - sat(nv);
+    let rc = sat(r);
+    let p_exp = 1.5 + 3.5 * (1.0 - rc);
+    let base_s = 0.02 + 0.18 * rc * rc;
+    let edge_s = 0.35 + 0.38 * rc;
+    return clamp(base_s + (edge_s - base_s) * pow(max(x, 1e-5), p_exp), 0.0, 0.95);
+}
+
+fn df_charlie_brdf(n: vec3f, v: vec3f, l: vec3f, rough: f32) -> f32 {
+    let nl = sat(dot(n, l));
+    if (nl <= 0.0) { return 0.0; }
+    let nv = sat(dot(n, v));
+    let h = (v + l) * inverseSqrt(max(1e-6, dot(v + l, v + l)));
+    let nh = sat(dot(n, h));
+    let r = sat(rough);
+    let alpha = max(0.02, r * r);
+    let inv_r = 1.0 / alpha;
+    let sin2_h = max(1.0 - nh * nh, 0.0078125);
+    let d_val = (2.0 + inv_r) * pow(sin2_h, 0.5 * inv_r) / (2.0 * PI);
+    let vis = 0.25 / max(0.05, nv + nl - nv * nl);
+    return min(4.0, d_val * vis * nl);
+}
+
+fn df_sun_wrap(n: vec3f, V: vec3f, trans: f32, canopy: bool) -> vec3f {
+    let ndl = dot(n, f.sun.xyz);
+    if (!canopy) { return vec3f(sat(ndl) + trans * sat(-ndl)); }
+    let facing = smoothstep(-0.49, 0.49, dot(n, V));
+    let front = sat((0.19 + ndl) * (1.0 / 1.19));
+    let back = sat((0.19 - ndl) * (1.0 / 1.19));
+    let fwd = sq(sq(sat(0.5 - 0.5 * dot(f.sun.xyz, V))));
+    let through = vec3f(0.96, 1.0, 0.64) * (0.52 + 0.47 * fwd);
+    return vec3f(mix(back, front, facing)) + through * mix(front, back, facing);
+}
+
+
+fn df_skin_depth(w: f32) -> f32 {
+    let st = round(w * 127.0);
+    return select(1.0, 0.0005 * exp2((st - 1.0) / 18.0), st > 0.0);
+}
+
+fn df_pack_skin_depth_f(depth_m: f32) -> f32 {
+    if (depth_m >= 0.99) { return 0.0; }
+    let q = round(sat(log2(max(depth_m, 0.0005) / 0.0005) / 11.0) * 254.0) + 1.0;
+    return q * (1.0 / 255.0);
+}
+
+fn df_unpack_skin_depth_u8(u: u32) -> f32 {
+    if (u == 0u) { return 1.0; }
+    return 0.0005 * exp2((f32(u - 1u) / 254.0) * 11.0);
+}
+
+fn df_skin_near(px_r: f32) -> f32 {
+    return select(0.0, smoothstep(DF_SKIN_NEAR.x, DF_SKIN_NEAR.y, 2.5 * px_r), (f.shading.y & 1u) != 0u);
+}
+
+fn df_skin_wrap(x: vec3f, k: vec3f) -> vec3f {
+    let w = 1.65 * k * inverseSqrt(1.0 + 4.4 * k * k) + 1e-5;
+    let w2 = w * w;
+    return 0.5 * (x + sqrt(x * x + w2)) / (sqrt(1.0 + w2) + w2 * asinh(1.0 / w));
+}
+
+fn df_skin_through(metres: f32, shape: vec3f) -> vec3f {
+    return 0.25 * exp(-metres / shape) + 0.75 * exp(-metres / (3.0 * shape));
+}
+
+fn df_skin_pack(level: f32, albedo_luma: f32, odd: bool) -> f32 {
+    return (level + sat(albedo_luma) * 0.996) * select(1.0, -1.0, odd);
+}
+
+struct DfFlesh { red: vec3f, green: vec3f, blue: vec3f, k: vec3f, thin: vec3f, back: vec3f, depth: f32, near: f32, skin_px: f32 }
+
+fn df_build_flesh(n: vec3f, gn: vec3f, axial: f32, level: f32, curve: f32, depth_m: f32) -> DfFlesh {
+    let shape = DF_SKIN_SHAPE * (level / 7.0);
+    let pos_w = 1.0 / max(axial, 1e-5);
+    let skin_px = shape.x * f.lens.x * pos_w;
+    let near = df_skin_near(skin_px);
+    let far_w = 1.0 - near;
+    let soft = vec3f(0.85, 0.35, 0.25) * far_w;
+    return DfFlesh(
+        normalize(mix(n, gn, soft.x)),
+        normalize(mix(n, gn, soft.y)),
+        normalize(mix(n, gn, soft.z)),
+        min(shape * curve, vec3f(1.0)) * far_w,
+        df_skin_through(depth_m, shape),
+        gn,
+        depth_m,
+        near,
+        skin_px,
+    );
+}
+
+fn df_flesh_diffuse(s: DfFlesh, l: vec3f) -> vec3f {
+    return df_skin_wrap(vec3f(dot(s.red, l), dot(s.green, l), dot(s.blue, l)), s.k);
+}
+
+fn df_flesh_through(s: DfFlesh, l: vec3f) -> vec3f {
+    return s.thin * sat((0.3 - dot(s.back, l)) / 1.3);
+}
+
+
+struct DfFibre { front: vec3f, through: vec3f, body: f32 }
+
+fn df_fibre_lobe(x: f32, width: f32) -> f32 {
+    return exp(-x * x / (8.0 * width * width)) / (5.01326 * width);
+}
+
+fn df_fibre_ring(kappa: f32, c: f32) -> f32 {
+    return exp(kappa * (c - 1.0)) * sqrt(kappa * 0.159155);
+}
+
+fn df_fibre(axis: vec3f, v: vec3f, l: vec3f, pigment: vec3f, f0: f32, rough: f32, thin: f32) -> DfFibre {
+    let si = dot(axis, l);
+    let so = dot(axis, v);
+    let ci = sqrt(max(0.0, 1.0 - si * si));
+    let co = sqrt(max(0.0, 1.0 - so * so));
+    let cd = sqrt(sat(0.5 + 0.5 * (ci * co + si * so)));
+    let azimuth = clamp((dot(l, v) - si * so) / max(0.0001, ci * co), -1.0, 1.0);
+    let mid = sqrt(0.5 + 0.5 * azimuth);
+    let s = si + so;
+    let width = mix(0.06, 0.22, rough * rough);
+    let tilt = 0.07;
+    let dye = max(pigment, vec3f(0.0001));
+    let depth_k = 1.0 / max(0.25, cd);
+    let fr = f0 + (1.0 - f0) * df_pow5(1.0 - cd * mid);
+    var front = vec3f(df_fibre_lobe(s + 2.0 * tilt, width) * 0.25 * mid * fr);
+    let fi = f0 + (1.0 - f0) * df_pow5(1.0 - 0.5 * cd);
+    front += df_fibre_lobe(s - 3.0 * tilt, 2.0 * width) * df_fibre_ring(mix(18.0, 5.0, rough), azimuth) * sq(1.0 - fi) * fi * pow(dye, vec3f(0.8 * depth_k));
+    let ft = f0 + (1.0 - f0) * df_pow5(1.0 - cd);
+    let through = df_fibre_lobe(s - tilt, 0.5 * width) * df_fibre_ring(mix(6.0, 2.5, rough), -azimuth) * sq(1.0 - ft) * thin * pow(dye, vec3f(0.5 * depth_k));
+    let spread = ci / max(0.09, cd * cd);
+    return DfFibre(front * spread, through * spread, ci);
+}
+
+fn df_fibre_side(facing: f32) -> f32 { return smoothstep(-0.2, 0.3, facing); }
+
+fn df_hair_takes(dye: vec3f) -> vec3f {
+    return DF_HAIR_STOP * (vec3f(1.0) - 0.75 * sqrt(clamp(dye, vec3f(0.0), vec3f(1.0))));
+}
+
+fn df_hair_sun(p: vec3f, n: vec3f, plane: vec3f, dye: vec3f, px: vec2f) -> vec4f {
+    var i = SUN_DETAIL;
+    var edge = 1.0;
+    var next_p = f.cascade_pitch[0];
+    if (f.cascade.w > 0u) { edge = sun_edge(i, p); }
+    if (edge >= 0.985) {
+        for (var k = 0u; k < min(f.cascade.x, 2u); k++) {
+            i = k;
+            edge = sun_edge(k, p);
+            next_p = f.cascade_pitch[k + 1u];
+            if (edge < 0.985) { break; }
+        }
+    }
+    if (edge >= 0.985) { return vec4f(0.0); }
+    let pitch = sun_pitch(i);
+    let known = 1.0 - smoothstep(vec2f(0.012), vec2f(0.03), vec2f(pitch, next_p));
+    let share = mix(known.x, known.y, smoothstep(0.88, 0.985, edge));
+    if (share <= 0.0) { return vec4f(0.0); }
+    let q = p + (n * (0.68 - 0.44 * sat(dot(n, f.sun.xyz))) + f.sun.xyz * 0.34) * pitch;
+    let clip = sun_clip(i);
+    let c = clip * vec4f(q, 1.0);
+    let uv = c.xy / max(c.w, 0.000001) * vec2f(0.5, -0.5) + 0.5;
+    if (any(uv < vec2f(0.002)) || any(uv > vec2f(0.998)) || (c.z < 0.0) || (c.z > 1.0)) { return vec4f(0.0); }
+    let span = sun_span(i);
+    let count = select(4u, 8u, !oe_compact());
+    let reach = max(HAIR_SPREAD, 1.5 * pitch) / (pitch * sun_side(i));
+    let ax = vec3f(clip[0].x, clip[1].x, clip[2].x);
+    let ay = vec3f(clip[0].y, clip[1].y, clip[2].y);
+    let az = vec3f(clip[0].z, clip[1].z, clip[2].z);
+    let cx = cross(ay, plane);
+    let cy = cross(plane, ax);
+    let det = dot(ax, cx);
+    var slope = vec2f(0.0);
+    if (abs(det) > 1e-9) { slope = vec2f(dot(az, cx), dot(az, cy)) / det * vec2f(2.0, -2.0); }
+    let phase = dot(f.lens.yz * f.screen.xy, vec2f(2.83, 4.57));
+    let spin = TAU * fract(52.9829189 * fract(dot(px, vec2f(0.06711056, 0.00583715))) + phase);
+    let stop_k = df_hair_takes(dye);
+    var through = vec3f(0.0);
+    var turn = vec2f(cos(spin), sin(spin));
+    let per = 1.0 / f32(count);
+    for (var k = 0u; k < count; k++) {
+        let o = turn * (disk_reach(k, per) * reach);
+        turn = golden_turn(turn);
+        let rise = clamp(dot(slope, o) * span, -2.0 * HAIR_SPREAD, 2.0 * HAIR_SPREAD);
+        let behind = (c.z - sun_depth(i, uv + o)) * span + rise;
+        through += exp(-stop_k * max(0.0, behind - pitch));
+    }
+    return vec4f(through * per, share);
+}
+
+fn df_scene_sun(p: vec3f) -> vec3f { return sunlight() * cloud_shadow(p); }
+
+
+
+
+fn df_load_ext(flags: u32, px: vec2i, dims_x: u32) -> vec4u {
+    if ((flags & DF_GBUF_HAS_EXT) == 0u) { return vec4u(0u); }
+    let eidx = u32(px.y) * dims_x + u32(px.x);
+    if (eidx >= arrayLength(&df_gbuf_ext)) { return vec4u(0u); }
+    return df_gbuf_ext[eidx];
+}
+
+fn df_ext_coat_tint(has_coat: bool, ext: vec4u) -> vec3f {
+    if (has_coat && ((ext.x & 0x8000u) != 0u)) {
+        return df_unpack_slab_rgb5(ext.x & 0x7fffu);
+    }
+    return vec3f(1.0);
+}
+
+fn df_ext_irid(flags: u32, ext: vec4u, has_coat: bool, coat_ior: f32) -> vec4f {
+    let ext_flags = (ext.x >> 24u) & 255u;
+    if (((flags & DF_GBUF_HAS_IRID) == 0u) && ((ext_flags & DF_EXT_HAS_IRID) == 0u)) {
+        return vec4f(0.0);
+    }
+    let irid_f = f32(ext.y & 255u) * (1.0 / 255.0);
+    if (irid_f <= 0.0) { return vec4f(0.0); }
+    let irid_ior = 1.0 + 1.5 * f32((ext.y >> 8u) & 255u) * (1.0 / 255.0);
+    let irid_thick = f32((ext.y >> 16u) & 255u) * (1200.0 / 255.0);
+    return vec4f(irid_f, irid_ior, irid_thick, select(1.0, coat_ior, has_coat));
+}
+
+fn df_ext_aniso(ext: vec4u) -> vec4f {
+    if ((((ext.x >> 24u) & 255u) & DF_EXT_ANISO) == 0u) { return vec4f(0.0); }
+    return vec4f(unpack_oct2x8(ext.w & 0xffffu), f32((ext.w >> 16u) & 255u) * (1.0 / 255.0));
+}
+
+
+
+
+
+
+fn df_affine(x: vec4f, y: vec4f, z: vec4f) -> mat4x4f {
+    return transpose(mat4x4f(x, y, z, vec4f(0.0, 0.0, 0.0, 1.0)));
+}
+
+fn df_model_joint(index: u32, previous: bool) -> mat4x4f {
+    if (previous) { return df_model_joints[index].old; }
+    return df_model_joints[index].current;
+}
+
+fn df_stream_head(refs: u32) -> u32 {
+    return (((refs >> 8u) & 0x7fffffu) - 1u) * 4u;
+}
+
+fn df_stream_replaces_skin(refs: u32) -> bool {
+    if ((refs & 0x80000000u) == 0u) { return false; }
+    let h = df_stream_head(refs);
+    if ((h + 4u) >= arrayLength(&df_model_deltas)) { return false; }
+    return (df_model_deltas[h + 4u] & DF_STREAM_SKIN_REPLACED) != 0u;
+}
+
+fn df_stream_load(i: u32) -> vec4f {
+    return bitcast<vec4f>(vec4u(df_model_deltas[i], df_model_deltas[i + 1u], df_model_deltas[i + 2u], df_model_deltas[i + 3u]));
+}
+
+fn df_stream_address(h: u32, index: u32, prior: bool) -> u32 {
+    let flags = df_model_deltas[h + 4u];
+    let stride = select(select(8u, 16u, (flags & 2u) != 0u), 12u, (flags & DF_STREAM_SKIN_REPLACED) != 0u);
+    return df_model_deltas[h + 1u + u32(prior)] + (index - df_model_deltas[h]) * stride;
+}
+
+fn df_stream_replaced_pos(h: u32, index: u32, base: vec3f, prior: bool) -> vec3f {
+    let first = df_model_deltas[h];
+    if ((index < first) || ((index - first) >= df_model_deltas[h + 5u])) { return base; }
+    let p = df_stream_load(df_stream_address(h, index, prior));
+    if ((p.w > 0.0) && all(abs(p) <= vec4f(200000.0))) { return p.xyz; }
+    if (prior) {
+        let cur = df_stream_load(df_stream_address(h, index, false));
+        if ((cur.w > 0.0) && all(abs(cur) <= vec4f(200000.0))) { return cur.xyz; }
+    }
+    return base;
+}
+
+fn df_stream_replaced_normal(h: u32, index: u32, base: vec3f) -> vec3f {
+    let first = df_model_deltas[h];
+    if ((index < first) || ((index - first) >= df_model_deltas[h + 5u])) { return base; }
+    let n = df_stream_load(df_stream_address(h, index, false) + 4u);
+    if (!((n.w > 0.0) && all(abs(n) <= vec4f(200000.0)) && (dot(n.xyz, n.xyz) > 1e-12))) { return base; }
+    return normalize(n.xyz);
+}
+
+fn df_stream_replaced_tangent(h: u32, index: u32, base: vec4f) -> vec4f {
+    let first = df_model_deltas[h];
+    if ((index < first) || ((index - first) >= df_model_deltas[h + 5u])) { return base; }
+    let t = df_stream_load(df_stream_address(h, index, false) + 8u);
+    if (!((abs(t.w) > 0.5) && all(abs(t) <= vec4f(200000.0)) && (dot(t.xyz, t.xyz) > 1e-12))) { return base; }
+    return vec4f(normalize(t.xyz), sign(t.w));
+}
+
+fn df_deform(v: ModelVertex, instance: DfModelInstance, previous: bool) -> mat4x4f {
+    var m = df_affine(instance.mx, instance.my, instance.mz);
+    if (previous) { m = df_affine(instance.lx, instance.ly, instance.lz); }
+    if (df_stream_replaces_skin(instance.refs.w)) { return m; }
+    let joint_base = instance.refs.y & DF_JOINT_MASK;
+    if (joint_base == 0u) { return m; }
+    let joint = v.joints + vec4u(joint_base - 1u);
+    let weights = v.weights;
+    var skin = df_model_joint(joint.x, previous) * weights.x;
+    if (weights.y > 0.0) { skin += df_model_joint(joint.y, previous) * weights.y; }
+    if (weights.z > 0.0) { skin += df_model_joint(joint.z, previous) * weights.z; }
+    if (weights.w > 0.0) { skin += df_model_joint(joint.w, previous) * weights.w; }
+    return m * skin;
+}
+
+fn df_transform_normal(m: mat4x4f, n: vec3f) -> vec3f {
+    let x = m[0].xyz; let y = m[1].xyz; let z = m[2].xyz;
+    let right = cross(y, z);
+    let normal = mat3x3f(right, cross(z, x), cross(x, y)) * n;
+    let sign_det = select(1.0, -1.0, dot(x, right) < 0.0);
+    return normalize(normal * sign_det + vec3f(1e-20));
+}
+
+fn df_morph_address(tag: u32, vertex: u32) -> u32 {
+    if ((tag & 0x80000000u) == 0u) { return tag + vertex * 3u; }
+    let first = tag & 0x7fffffffu;
+    let table = first + (vertex >> 6u) * 3u;
+    let high = (vertex & 32u) != 0u;
+    let bit = 1u << (vertex & 31u);
+    let lo = df_model_deltas[table + 1u];
+    let mask = select(lo, df_model_deltas[table + 2u], high);
+    if ((mask & bit) == 0u) { return 0u; }
+    let rank = countOneBits(mask & (bit - 1u)) + select(0u, countOneBits(lo), high);
+    return first + (df_model_deltas[table] + rank) * 3u;
+}
+
+struct DfShapeSample { point: vec3f, normal: vec3f, previous: vec3f }
+
+fn df_morph_vertex(v: ModelVertex, refs: u32, index: u32) -> DfShapeSample {
+    var result = DfShapeSample(v.pos, v.norm.xyz, v.pos);
+    var row = refs >> 8u;
+    if ((refs & 0x80000000u) != 0u) {
+        let sh = df_stream_head(refs);
+        if ((sh + 3u) >= arrayLength(&df_model_deltas)) { return result; }
+        row = df_model_deltas[sh + 3u] >> 8u;
+    }
+    if (row == 0u) { return result; }
+    let head = (row - 1u) * 4u;
+    let vertex = index - df_model_deltas[head];
+    let count = df_model_deltas[head + 1u];
+    for (var i = 0u; i < count; i++) {
+        let base = head + (i + 1u) * 4u;
+        let first = df_morph_address(df_model_deltas[base], vertex);
+        if (first == 0u) { continue; }
+
+
+        let scale = abs(bitcast<f32>(df_model_deltas[base + 1u]));
+        let weight = bitcast<f32>(df_model_deltas[base + 2u]);
+        let prior = bitcast<f32>(df_model_deltas[base + 3u]);
+        let xy = unpack2x16snorm(df_model_deltas[first]);
+        let zx = unpack2x16snorm(df_model_deltas[first + 1u]);
+        let yz = unpack2x16snorm(df_model_deltas[first + 2u]);
+        let delta = vec3f(xy, zx.x) * scale;
+        result.point += delta * weight;
+        result.previous += delta * prior;
+        result.normal += vec3f(zx.y, yz) * (weight * 2.0);
+    }
+    if (dot(result.normal, result.normal) < 1e-12) { result.normal = vec3f(0.0, 1.0, 0.0); }
+    return result;
+}
+
+fn df_slab_for(refs: u32) -> vec4u {
+    var row = refs >> 8u;
+    if ((refs & 0x80000000u) != 0u) {
+        let sh = df_stream_head(refs);
+        if ((sh + 3u) >= arrayLength(&df_model_deltas)) { return vec4u(0u); }
+        row = df_model_deltas[sh + 3u] >> 8u;
+    }
+    if (row == 0u) { return vec4u(0u); }
+    let head = (row - 1u) * 4u;
+    let tag = df_model_deltas[head + 2u];
+    if ((tag & DF_SLAB_FLAG) == 0u) { return vec4u(0u); }
+    let s = ((tag & 0x7fffffffu) - 1u) * 4u;
+    return vec4u(df_model_deltas[s], df_model_deltas[s + 1u], df_model_deltas[s + 2u], df_model_deltas[s + 3u]);
+}
+
+fn df_slab_displacement(local_p: vec3f, world_n: vec3f, slab: vec4u) -> vec3f {
+    let scale_bits = slab.w & 2047u;
+    if (scale_bits == 0u) { return vec3f(0.0); }
+    let scale = f32(scale_bits) * (0.25 / 2047.0);
+    let freq = f32(((slab.w >> 11u) & 63u) + 1u) * 0.5;
+    let q = local_p * freq;
+    let w0 = sin(q.x * TAU) * cos(q.z * TAU) + 0.5 * sin((q.y * 1.31 + q.x * 0.73) * TAU);
+    let w1 = 0.35 * sin((q.x * 2.17 - q.z * 1.83) * TAU) * cos((q.y * 1.91 + q.z * 1.47) * TAU);
+    let h = sat(0.5 + 0.33 * (w0 + w1));
+    return normalize(world_n + vec3f(1e-20)) * (h * scale);
+}
+
+
+/*OE_FOLIAGE*/
+
+fn df_bend_stir(p: vec3f, is_viewmodel: bool) -> f32 {
+    if (is_viewmodel) { return 0.0; }
+    return bend_stir(p);
+}
+
+fn df_plant_normal(n: vec3f, delta: vec3f, height: f32) -> vec3f {
+    let axis = normalize(vec3f(delta.x * 1.4, max(0.015, height + delta.y), delta.z * 1.4));
+    let twist = vec3f(axis.z, 0.0, -axis.x);
+    let change = cross(twist, n);
+    return n + change + cross(twist, change) / (1.0 + axis.y);
+}
+
+struct DfVisModelVarying {
+    @invariant @builtin(position) pos: vec4f,
+    @location(0) n: vec3f,
+    @location(1) uv: vec2f,
+    @location(2) old: vec4f,
+    @location(3) vcol: vec4f,
+    @location(4) tangent: vec4f,
+    @location(5) @interpolate(flat) inst: u32,
+}
+
+struct DfVisModelOut {
+    @location(0) gbuf0: vec4u,
+    @location(1) gbuf1: vec4u,
+}
+
+@vertex
+fn deferred_vis_models_vs(@location(6) inst: u32, @builtin(vertex_index) corner: u32) -> DfVisModelVarying {
+    let instance = df_model_instances[inst];
+    let v = model_decode(corner, true, true, true, (instance.refs.y & DF_JOINT_MASK) != 0u);
+    let index = model_effect_index(corner, instance.refs, instance.custom_mat.z);
+    let m = df_deform(v, instance, false);
+    let old_m = df_deform(v, instance, true);
+    var shape = df_morph_vertex(v, instance.refs.w, index);
+    var tangent = v.tangent;
+    var disp_base_n = v.norm.xyz;
+    if (df_stream_replaces_skin(instance.refs.w)) {
+        let h = df_stream_head(instance.refs.w);
+        shape.point = df_stream_replaced_pos(h, index, shape.point, false);
+        shape.previous = df_stream_replaced_pos(h, index, shape.previous, true);
+        shape.normal = df_stream_replaced_normal(h, index, shape.normal);
+        tangent = df_stream_replaced_tangent(h, index, tangent);
+        disp_base_n = shape.normal;
+    }
+    let slab = df_slab_for(instance.refs.w);
+    var disp_n = vec3f(0.0);
+"#

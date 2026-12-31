@@ -1,0 +1,40 @@
+/// Embedded WGSL source for `packages/render/shaders/virtual_gather.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+pub const WGSL_VIRTUAL_GATHER: str = r#"
+
+
+@group(0) @binding(0) var feedback:texture_2d<u32>;
+@group(0) @binding(1) var<storage,read_write> wanted:array<atomic<u32>>;
+const MATERIAL_COUNT=2016u;
+struct VirtualTable{ layer:array<vec4u,MATERIAL_COUNT> }
+@group(0) @binding(2) var<uniform> vt_table:VirtualTable;
+
+@group(0) @binding(3) var<uniform> step:vec4u;
+@compute @workgroup_size(8,8)
+fn gather(@builtin(global_invocation_id) id:vec3u){
+    let size=textureDimensions(feedback);
+    let s=step.y;
+    let phase=step.x%(s*s);
+    let p=id.xy*s+vec2u(phase%s,phase/s);
+    if p.x>=size.x||p.y>=size.y{ return; }
+    let code=textureLoad(feedback,p,0).x;
+    if code==0u{ return; }
+    let slot=(code>>20u)-1u;
+    if slot>=MATERIAL_COUNT{ return; }
+    let info=vt_table.layer[slot];
+    let level=(code>>16u)&15u;
+    let x=code&255u;
+    let y=(code>>8u)&255u;
+    let t0=info.y/128u;
+    let count=t0>>level;
+    if info.y==0u||level>=info.w||x>=count||y>=count{ return; }
+    var offset=0u;
+    for(var k=0u;k<level;k++){ let t=t0>>k; offset+=t*t; }
+    let bit=info.z+offset+y*count+x;
+    let word=bit>>5u;
+    let mask=1u<<(bit&31u);
+    if word<step.z&&(atomicLoad(&wanted[word])&mask)==0u{ atomicOr(&wanted[word],mask); }
+}
+"#

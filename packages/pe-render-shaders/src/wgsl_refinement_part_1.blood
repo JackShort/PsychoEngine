@@ -1,0 +1,456 @@
+/// Chunk 2/2 of `packages/render/shaders/refinement.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_REFINEMENT_PART_1: str = r#"    let reach=max(distance(box.mid,f.eye.xyz)-length(box.extent),.25);
+    var bucket=min(31u,u32(max(0.,3.*log2(reach/.25))));
+
+    let caster=(place.control.y&PLACE_CASTER)!=0u;
+    let inside=!caster||intersects(pressed_box(box,place));
+    if caster{bucket=(bucket>>1u)+select(16u,0u,inside);}
+    let idle=caster&&(place.control.y&PLACE_IDLE)!=0u;
+    var mode=(bucket<<8u)|select(0u,IDLE,idle);
+    var wanted=total;
+    var least=min(total,low.range.y);
+    var source=low.range.x;
+
+
+
+
+    let first=grants[draw];
+    let levels=i32(min(low.range.z,8u));
+    let kept=again&&total>0u&&(first.mode&(APEX|SHED))!=0u;
+    let live=(place.control.y&PLACE_ACTIVE)!=0u;
+    asked=0u;
+    if !again&&total>0u&&levels>0&&live{
+      var want=level_for(draw,low,box,place,inside,first.mode);
+      if want>=0&&floors[draw].count[want/4][want%4]>total&&(first.mode&AHEAD)==0u{
+        if atomicLoad(&unfinished)!=0u&&level_there(draw,want){mode|=UNSURE;}else{want=-1;}
+      }
+
+
+
+      var show=want;
+      let whole=atomicLoad(&absent)==0u;
+      if want>=0&&!level_there(draw,want){
+        show=want-1;
+        while(show>=0&&!level_there(draw,show)){show--;}
+        if show<0&&!whole{show=want+1;}
+      }else if want<0&&!whole{show=0;}
+      while(show>want&&show<levels-1&&!level_there(draw,show)){show++;}
+      mode|=u32(want+1)<<16u;
+      if show>=0{
+        mode|=APEX|(u32(show)<<13u)|select(0u,STANDIN,show!=want)|select(0u,FAR,want>=0);
+        wanted=floors[draw].count[show/4][show%4];
+        least=min(wanted,low.range.y);
+        let page=level_page(draw,show);
+        source=select(pages[page].x,floors[draw].first[show/4][show%4],page==0u);
+        mode|=select(0u,PAGED,page!=0u);
+        sw_size=0u;
+        let own=low.range.w+u32(show);
+
+        if (place.control.y&PLACE_CLUMPS)==0u{mark(own);}
+        if pages[own].y!=0u{
+          source=pages[own].x;
+          mode=(mode&~PAGED)|KEPT;
+        }
+      }else if want>=0{mode|=STANDIN;}
+    }
+    if (mode&APEX)==0u&&total==0u{least=0u;}
+
+    if again{mode|=first.mode&(STANDIN|FAR|UNSURE|0xf0000u);}
+    if !kept{grants[draw]=Grant(wanted,least,0u,mode,source,place.span.x,vec2u(place.control.y>>8u,sw_size));}
+
+
+    if live&&levels>0{
+      asked=SPARE;
+      for(var k=0;k<levels;k++){request(level_page(draw,k),SPARE);}
+      let now=select(mode,first.mode,again);
+      let want=i32((now>>16u)&15u)-1;
+      let show=select(-1,i32((now>>13u)&7u),(now&APEX)!=0u);
+      if show>=0{mark(level_page(draw,show));}
+
+
+      var due=want;
+      var error=off(draw,max(show,0),low,box,place,inside);
+      var limit=pixel_limit(low.upper.w,place);
+      if !inside{limit*=loose(place);}
+      let early=(now&STANDIN)==0u&&want>=0&&!caster&&error>=limit*.7;
+      if early{due=want-1;}
+      if early||(now&STANDIN)!=0u{
+        let priority=max(2u,bitcast<u32>(error))|select(0u,0x80000000u,!early&&show>want);
+        if due>=0{
+          request(level_page(draw,due),priority);
+          mark(level_page(draw,due));
+        }else{asked=priority;}
+      }
+    }
+  }
+  let priority=workgroupUniformLoad(&asked);
+  if priority!=0u{
+    for(var i=place.span.x+lane;i<end&&nodes[i].tree.x==0xffffffffu;i+=64u){
+      let page=nodes[i].mesh.x;
+      if page==0u{continue;}
+      let due=priority!=SPARE&&needs_root(i,choices[i].flags);
+      request(page,select(SPARE,priority,due));
+      if due{mark(page);}
+    }
+  }
+  var at=scanned.x;
+  for(var k=a;k<b;k++){
+    choices[k].destination=at;
+    if choices[k].flags!=0u{at+=choices[k].projected;}
+  }
+}
+
+
+
+
+
+
+var<workgroup> wanted_by:array<atomic<u32>,32>;
+var<workgroup> least_by:array<atomic<u32>,32>;
+var<workgroup> idle_by:atomic<u32>;
+var<workgroup> lanes:array<u32,256>;
+var<workgroup> edge:vec2u;
+fn bucket_of(g:Grant)->u32{return (g.mode>>8u)&31u;}
+var<workgroup> lane_tiles:array<u32,16>;
+/*OE_SG_SCAN256*/
+fn scan_lanes(lane:u32){
+  workgroupBarrier();
+  if lane<16u{
+    let base=lane*16u;
+    var s=0u;
+    for(var k=0u;k<16u;k++){let v=lanes[base+k];lanes[base+k]=s;s+=v;}
+    lane_tiles[lane]=s;
+  }
+  workgroupBarrier();
+  if lane==0u{
+    var s=0u;
+    for(var k=0u;k<16u;k++){let v=lane_tiles[k];lane_tiles[k]=s;s+=v;}
+  }
+  workgroupBarrier();
+  lanes[lane]+=lane_tiles[lane>>4u];
+  workgroupBarrier();
+}
+/*OE_SG_SCAN256_END*/
+@compute @workgroup_size(256)
+fn allocate(@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){share_out(lane,false/*OE_SG_ARGS*/);}
+
+
+@compute @workgroup_size(256)
+fn allocate_again(@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){share_out(lane,true/*OE_SG_ARGS*/);}
+fn share_out(lane:u32,again:bool/*OE_SG_FN_PARAMS*/){
+  let n=arrayLength(&grants);
+  let block=(n+255u)/256u;
+  let a=min(lane*block,n);
+  let b=min(a+block,n);
+  if lane<32u{atomicStore(&wanted_by[lane],0u);atomicStore(&least_by[lane],0u);}
+  if lane==0u{atomicStore(&idle_by,0u);}
+  workgroupBarrier();
+  for(var e=a;e<b;e++){
+    let g=grants[e];
+    if (g.mode&IDLE)!=0u{atomicAdd(&idle_by,g.wanted);continue;}
+    atomicAdd(&wanted_by[bucket_of(g)],g.wanted);
+    atomicAdd(&least_by[bucket_of(g)],g.least);
+  }
+  workgroupBarrier();
+  if lane==0u{
+    let budget=min(arrayLength(&compacted),placements[0].control.x);
+    var demand=0u;
+    var cost=0u;
+    for(var j=0u;j<32u;j++){demand+=atomicLoad(&wanted_by[j]);cost+=atomicLoad(&least_by[j]);}
+    var cut=32u;
+    var room=0u;
+    if demand>budget{
+      cut=0u;
+      for(var j=0u;j<32u;j++){
+        let next=cost+atomicLoad(&wanted_by[j])-atomicLoad(&least_by[j]);
+        if next>budget{break;}
+        cost=next;
+        cut=j+1u;
+      }
+      room=select(0u,budget-cost,cost<=budget);
+    }
+    edge=vec2u(cut,room);
+    if !again{
+      atomicStore(&feedback[18],demand+atomicLoad(&idle_by));
+      atomicStore(&feedback[19],cut);
+    }
+  }
+  workgroupBarrier();
+  let cut=edge.x;
+  var more=0u;
+  for(var e=a;e<b;e++){
+    let g=grants[e];
+    if bucket_of(g)==cut&&(g.mode&IDLE)==0u{more+=g.wanted-g.least;}
+  }
+  lanes[lane]=more;
+  scan_lanes(lane/*OE_SG_ARGS*/);
+  var before=lanes[lane];
+  var total=0u;
+  for(var e=a;e<b;e++){
+    var g=grants[e];
+    if (g.mode&IDLE)!=0u{grants[e].first=0u;continue;}
+    let bucket=bucket_of(g);
+    var whole=bucket<cut;
+    if bucket==cut{
+      let extra=g.wanted-g.least;
+      whole=before+extra<=edge.y;
+      before+=extra;
+    }
+    let shedding=select(!whole&&g.least<g.wanted,(g.mode&SHED)!=0u,again);
+    g.mode=(g.mode&~SHED)|select(0u,SHED,shedding);
+    if shedding{
+      g.floor=floors[e].range.x;
+      g.mode&=~(PAGED|KEPT);
+    }
+    g.first=room_of(g);
+    total+=g.first;
+    grants[e]=g;
+  }
+  workgroupBarrier();
+  lanes[lane]=total;
+  scan_lanes(lane/*OE_SG_ARGS*/);
+  var first=lanes[lane];
+  if lane==255u{
+    copies[0]=(first+total+COPIED-1u)/COPIED;
+    copies[1]=1u;
+    copies[2]=1u;
+  }
+  let front=copies[3];
+  for(var e=a;e<b;e++){
+    let g=grants[e];
+    let size=g.first;
+    grants[e].first=first;
+    atomicStore(&draws[e].count,length_of(g));
+    draws[e].instances=1u;
+    draws[e].first=select(front+first,g.floor,(g.mode&KEPT)!=0u);
+    draws[e].base=0;
+
+
+    draws[e].first_instance=0u;
+    first+=size;
+  }
+}
+
+
+const COPIED:u32=2048u;
+fn length_of(g:Grant)->u32{
+  if (g.mode&IDLE)!=0u{return 0u;}
+  return select(g.wanted-g.pad.y,g.least,(g.mode&SHED)!=0u);
+}
+
+fn room_of(g:Grant)->u32{return select(length_of(g),0u,(g.mode&KEPT)!=0u);}
+
+fn corner(first:u32,at:u32)->u32{
+  let t=at/3u;
+  return (source[first-1u-(t>>8u)]<<10u)|((source[first+t]>>(at%3u*10u))&1023u);
+}
+const UNPACKED:u32=3072u;
+@compute @workgroup_size(64)
+fn unpack_levels(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  let task=tasks[id.x];
+  let packed=(task.w&0x80000000u)!=0u;
+  for(var k=lane;k<min(task.w&0x7fffffffu,UNPACKED);k+=64u){
+    let at=task.z+k;
+    if packed{compacted[task.y+at]=corner(task.x,at);}
+    else{compacted[task.y+at]=source[task.x+at];}
+  }
+}
+
+
+
+fn owner(at:u32)->u32{
+  var e=0u;
+  var above=arrayLength(&grants);
+  while(above-e>1u){
+    let mid=(e+above)/2u;
+    if grants[mid].first<=at{e=mid;}else{above=mid;}
+  }
+  return e;
+}
+@compute @workgroup_size(64)
+fn copy_levels(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  let start=id.x*COPIED;
+  var g=grants[owner(start+lane)];
+  var end=g.first+room_of(g);
+  for(var k=start+lane;k<min(start+COPIED,arrayLength(&compacted));k+=64u){
+    if k>=end{
+      g=grants[owner(k)];
+      end=g.first+room_of(g);
+    }
+    if k>=end{break;}
+    if (g.mode&(APEX|SHED))==0u||k<g.first{continue;}
+    let at=k-g.first;
+    if (g.mode&PAGED)==0u{
+      if g.floor+at<arrayLength(&source){compacted[k]=source[g.floor+at];}
+    }else if g.floor+at/3u<arrayLength(&source){compacted[k]=corner(g.floor,at);}
+  }
+}
+
+
+
+
+
+const PACKED:u32=64u;
+
+
+
+var<workgroup> spans:array<vec4u,PACKED>;
+var<workgroup> supports:array<vec2u,PACKED>;
+var<workgroup> filled:atomic<u32>;
+var<workgroup> tally:array<atomic<u32>,FIELDS>;
+fn count(field:u32,value:u32){atomicAdd(&tally[field],value);}
+
+
+fn settle(i:u32,lane:u32){
+  let node=nodes[i];
+
+  if node.mesh.z==0u{return;}
+  let flags=choices[i].flags;
+  if (flags&ACTIVE)==0u{return;}
+  let reason=choices[i].reason;
+  let error=choices[i].projected;
+  let draw=node.tree.y;
+  let grant=grants[draw];
+  let whole=(grant.mode&(APEX|SHED|IDLE))==0u;
+  let within=choices[state_of(i)].destination+choices[i].destination;
+  let offset=grant.first+within;
+
+
+  let granted=select(grant.wanted-grant.pad.y,grant.least,(grant.mode&SHED)!=0u);
+  if (grant.mode&(APEX|SHED))!=0u&&(grant.mode&IDLE)==0u&&i==grant.node&&granted>0u{
+    let packed=(grant.mode&PAGED)!=0u;
+    let there=(grant.mode&KEPT)!=0u;
+    if !there&&(grant.floor+select(granted,granted/3u,packed)>arrayLength(&source)||grant.first+granted>arrayLength(&compacted)){
+      count(7u,1u);
+    }else{
+      count(10u,granted);
+      count(13u,1u);
+      count(22u,1u);
+      count(select(16u,17u,(grant.mode&SHED)!=0u),1u);
+    }
+  }
+
+
+
+
+
+
+  let marks=FIELDS+arrayLength(&pages);
+  let root=node.tree.x==0xffffffffu;
+  let level_only=(grant.mode&FAR)!=0u;
+  let drawn=select(reason<=4u,needs_root(i,flags),root);
+  if drawn&&node.mesh.x!=0u&&!level_only{atomicOr(&feedback[marks+node.mesh.x],1u);}
+  if reason<=3u{
+    let page=pages[node.mesh.x];
+
+    let plain=node.mesh.x==0u;
+    let first=page.x+select(node.mesh.y/3u,node.mesh.y,plain);
+    let end=first+select(node.mesh.z/3u,node.mesh.z,plain);
+    let extra=select(0u,node.tree.w>>8u,reason==2u);
+    let size=node.mesh.z+extra;
+    let level=node.tree.w&255u;
+    let sw=is_sw_node(flags,reason);
+
+    if (page.y==0u&&(whole||!root))||(page.y!=0u&&(end>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)))||
+        (!sw&&whole&&(offset+size>arrayLength(&compacted)||within+size>granted)){
+      count(7u,1u);
+    }else{
+
+
+
+      if whole{
+        if sw{
+          let slot=atomicAdd(&sw_queue.count,1u);
+          if slot<arrayLength(&sw_queue.items){
+            let foliage_bit=select(0u,1u<<24u,(flags&FOLIAGE_DENSE)!=0u);
+            let before=select(node.mesh.y/3u,0u,plain);
+            sw_queue.items[slot]=SwCluster(first,(node.mesh.z/3u)|(before<<10u),grant.pad.x,(draw&65535u)|((level&255u)<<16u)|foliage_bit|select(0u,1u<<25u,plain));
+            count(20u,1u);
+            count(21u,node.mesh.z);
+          }else{
+            count(7u,1u);
+          }
+        }else{
+          let slot=atomicAdd(&filled,1u);
+          spans[slot]=vec4u(select(node.mesh.y,first,plain),node.mesh.z,offset,select(page.x+1u,0u,plain));
+          supports[slot]=vec2u(node.tree.z,extra);
+          count(10u,size);
+          count(22u,1u);
+          if within==0u{count(13u,1u);}
+        }
+        atomicMax(&tally[8],error);
+        atomicMax(&tally[14],level);
+        atomicOr(&tally[15],1u<<level);
+        if reason==2u{atomicMax(&tally[9],error);}
+        if (flags&FOLIAGE_DENSE)!=0u{count(23u,1u);}
+      }
+      count(0u,1u);
+      if reason==2u{count(2u,1u);}
+      if reason==3u{count(12u,1u);}
+
+      if (flags&(AVAILABLE|PREFETCH))==(AVAILABLE|PREFETCH)&&node.mesh.w!=0u&&!level_only{
+        atomicOr(&feedback[marks+node.mesh.w],1u);
+      }
+      if (flags&(AVAILABLE|PREFETCH))==PREFETCH&&!level_only{
+        let priority=max(1u,error)|select(0u,0x80000000u,reason==2u);
+        atomicMax(&feedback[FIELDS+node.mesh.w],priority);
+        count(11u,1u);
+      }else if reason==2u&&(grant.mode&UNSURE)!=0u{
+        atomicMax(&feedback[FIELDS+node.mesh.w],SPARE);
+      }
+    }
+  }else if reason==DUE{
+
+
+    if !level_only{
+      if (flags&AVAILABLE)!=0u{atomicOr(&feedback[marks+node.mesh.w],1u);}
+      else{
+        atomicMax(&feedback[FIELDS+node.mesh.w],0x80000000u|max(1u,error));
+        count(11u,1u);
+      }
+    }
+    count(5u,1u);
+  }else{
+    count(select(reason-2u,1u,reason==4u),1u);
+  }
+}
+@compute @workgroup_size(64)
+fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  let i=visited(id,lane);
+  if lane<FIELDS{atomicStore(&tally[lane],0u);}
+  if lane==0u{atomicStore(&filled,0u);}
+  workgroupBarrier();
+  if i<arrayLength(&nodes){settle(i,lane);}
+  workgroupBarrier();
+  if lane<FIELDS{
+    let value=atomicLoad(&tally[lane]);
+    if value!=0u{
+      if lane==8u||lane==9u||lane==14u{atomicMax(&feedback[lane],value);}
+      else if lane==15u{atomicOr(&feedback[lane],value);}
+      else{atomicAdd(&feedback[lane],value);}
+    }
+  }
+
+  let some=atomicLoad(&filled);
+  for(var j=0u;j<some;j++){
+    let span=spans[j];
+    let support=supports[j];
+    if span.w==0u{
+      for(var k=lane;k<span.y;k+=64u){compacted[span.z+k]=source[span.x+k];}
+    }else{
+
+      for(var k=lane;k<span.y;k+=64u){
+        let t=(span.x+k)/3u;
+        let corner=(source[span.w-1u+t]>>((span.x+k)%3u*10u))&1023u;
+        compacted[span.z+k]=(source[span.w-2u-(t>>8u)]<<10u)|corner;
+      }
+    }
+
+
+    for(var k=lane;k<support.y;k+=64u){compacted[span.z+span.y+k]=source[support.x+k];}
+  }
+}
+"#

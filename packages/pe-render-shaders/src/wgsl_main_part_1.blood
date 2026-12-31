@@ -1,0 +1,725 @@
+/// Chunk 2/6 of `packages/render/shaders/main.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_MAIN_PART_1: str = r#"}
+
+fn symbol(p:vec2f,emblem:u32)->f32{
+    let q=abs(p);let r=length(p);
+    if emblem==0u{
+       let outline=.193+.053*cos((p.y+.02)*32.)-.348*pow(q.y,1.13);
+       let leaf=1.-smoothstep(outline,outline+.014,q.x);
+       let small=1.-smoothstep(.0,.018,abs(fract((p.y+q.x*.64)*5.)-.5));
+       let vein=1.-smoothstep(.006,.017,abs(p.x-p.y*.022));
+       return sat(leaf*(1.-smoothstep(.257,.331,q.y))*(1.-vein*.81-small*.45)+vein*step(.194,p.y)*step(p.y,.433));
+    }
+    if emblem==1u{
+       let angle=atan2(p.y,p.x);
+       return max(1.-smoothstep(.183,.198,r),step(.223,r)*(1.-smoothstep(.252,.289,r-.082*cos(angle*12.))));
+    }
+    if emblem==2u{
+        let v=p.y+.068*sin(p.x*10.);
+        return (1.-smoothstep(.038,.054,min(abs(v),abs(abs(v)-.149))))*(1.-smoothstep(.28,.34,q.x));
+    }
+    let diamond=q.x*1.19+q.y;
+    return (1.-smoothstep(.357,.383,diamond))*smoothstep(.124,.148,diamond);
+}
+fn heraldry(uv:vec2f,tint:vec3f,emblem:u32,banner:bool)->vec3f{
+    let p=uv-vec2f(.5);
+    let edge=min(.5-abs(p.x),.5-abs(p.y));
+    let rim=(1.-smoothstep(.026,.034,edge))+step(.067,edge)*(1.-step(.078,edge));
+    let gold=vec3f(.997,.635,.196);
+    let detail=symbol((p+select(vec2f(0.,.056),vec2f(.05,0.),banner))*select(vec2f(1.08,1.13),vec2f(1.312,1.),banner),emblem);
+    let accent=select(vec3f(1.,.885,.622),vec3f(.239,.052,.008),emblem==1u);
+    return mix(mix(tint,gold,sat(rim)),accent,detail);
+}
+fn paths(q:vec2f)->f32{
+    let x=q.x;let z=q.y;
+    let a=abs(x*.81-z*.69+1.65*sin(z*.09)-1.);
+    let b=abs(x*.65+z*.75+2.15*sin(x*.074)+.8);
+    let c=abs(z+4.+1.6*sin(x*.155))+max(.0,17.-x);
+    return min(min(a,b),min(c,abs(length(q)-4.2)+.2));
+}
+fn detail_tex(p:vec2f,lod:f32)->vec4f{
+    return textureSampleLevel(material_map,tile_sampler,p,lod);
+}
+fn triplanar(p:vec3f,n:vec3f,lod:f32)->vec4f{
+   let a=n*n;let b=a*a;
+   let w=b/max(.001,b.x+b.y+b.z);
+   return detail_tex(p.yz,lod)*w.x+detail_tex(p.xz,lod)*w.y+detail_tex(p.xy,lod)*w.z;
+}
+fn fur(seed:f32)->vec3f{
+    if seed<.16{return vec3f(.746,.642,.477);}
+    if seed<.41{return vec3f(.307,.102,.052);}
+    if seed<.66{return vec3f(.175,.084,.046);}
+    if seed<.83{return vec3f(.082,.062,.051);}
+    return vec3f(.454,.151,.054);
+}
+
+
+
+
+fn multiscatter_gain(f0:vec3f,ess:f32)->vec3f{
+   return vec3f(1.)+f0*((1.-ess)/max(ess,.05));
+}
+
+
+
+fn ggx_ess(nv:f32,rough:f32)->f32{
+   if rough<.15{return 1.;}
+   return clamp(lobe_albedo(nv,rough,vec3f(1.)).x,.05,1.);
+}
+
+
+fn environment_brdf_ab(nv:f32,r:f32)->vec2f{
+   let p=(clamp(vec2f(nv,r),vec2f(0.),vec2f(1.))*63.+.5)/vec2f(128.,64.);
+   let lod=4.-f32(f.settings.x);
+   return vec2f(
+      textureSampleLevel(sky_image,sky_sampler,p,lod).a,
+      textureSampleLevel(sky_image,sky_sampler,p+vec2f(.5,0.),lod).a,
+   );
+}
+
+
+
+const SLAB_IRID_FLAG:u32=0x80000000u;
+var<private> irid_slab:vec4f;
+
+const IRID_XYZ_TO_RGB=mat3x3f(
+   vec3f( 3.0799545,-0.9212582, 0.0528874),
+   vec3f(-1.5371385, 1.8760108,-0.2040259),
+   vec3f(-0.5428160, 0.0452474, 1.1511385),
+);
+fn eval_irid_sensitivity(opd:f32,shift:vec3f)->vec3f{
+   let phase=TAU*opd*1e-9;
+   let val=vec3f(5.4856e-13,4.4201e-13,5.2481e-13);
+   let pos=vec3f(1.6810e6,1.7953e6,2.2084e6);
+   let v=vec3f(4.3278e9,9.3046e9,6.6121e9);
+   var xyz=val*sqrt(TAU*v)*cos(pos*phase+shift)*exp(-phase*phase*v);
+   xyz.x+=9.7470e-14*sqrt(TAU*4.5282e9)*cos(2.2399e6*phase+shift.x)*exp(-4.5282e9*phase*phase);
+   return IRID_XYZ_TO_RGB*(xyz*(1./1.0685e-7));
+}
+fn pow5(x:f32)->f32{let u=x*x;return u*u*x;}
+fn eval_iridescence(outside_ior:f32,eta2:f32,cos_theta1:f32,thickness_nm:f32,base_f0:vec3f)->vec3f{
+   let irid_ior=mix(outside_ior,eta2,smoothstep(0.,30.,thickness_nm));
+   let sin2_t2=sq(outside_ior/max(irid_ior,1e-4))*(1.-sq(cos_theta1));
+   let cos2_t2=1.-sin2_t2;
+   if cos2_t2<0.{return vec3f(1.);}
+   let cos_t2=sqrt(cos2_t2);
+
+   let r0=sq((outside_ior-irid_ior)/(outside_ior+irid_ior));
+   let r12=r0+(1.-r0)*pow5(1.-sat(cos_theta1));
+   let t121=1.-r12;
+   let phi12=select(0.,PI,irid_ior<outside_ior);
+   let phi21=PI-phi12;
+
+   let sf=sqrt(clamp(base_f0,vec3f(0.),vec3f(.9999)));
+   let base_ior=(vec3f(1.)+sf)/max(vec3f(1.)-sf,vec3f(1e-5));
+   let r1_k=(vec3f(irid_ior)-base_ior)/(vec3f(irid_ior)+base_ior);
+   let r1=r1_k*r1_k;
+   let r23=clamp(r1+(vec3f(1.)-r1)*pow5(1.-cos_t2),vec3f(0.),vec3f(.9999));
+   let phi23=select(vec3f(0.),vec3f(PI),base_ior<vec3f(irid_ior));
+
+   let opd=2.*irid_ior*thickness_nm*cos_t2;
+   let phi=vec3f(phi21)+phi23;
+   let r123=clamp(r12*r23,vec3f(0.),vec3f(.9999));
+   let sr123=sqrt(r123);
+   let rs=(t121*t121)*r23/max(vec3f(1.)-r123,vec3f(1e-5));
+   var irid=vec3f(r12)+rs;
+   var cm=rs-vec3f(t121);
+   for(var m=1;m<=2;m++){
+      cm*=sr123;
+      let fm=f32(m);
+      irid+=cm*(2.*eval_irid_sensitivity(fm*opd,fm*phi));
+   }
+   return clamp(irid,vec3f(0.),vec3f(1.));
+}
+fn ggx_ms_k(nv:f32,rough:f32)->f32{
+   let e=ggx_ess(nv,rough);
+   return (1.-e)/max(e,.05);
+}
+fn specular_mk(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32,ms_k:f32,has_irid:bool)->vec3f{
+   let nl=sat(dot(n,l));
+   if nl<=0.{return vec3f(0.);}
+   let h=(v+l)*inverseSqrt(max(.000001,dot(v+l,v+l)));
+   let nh=sat(dot(n,h));let nv=sat(dot(n,v));
+   let a=max(.034,rough*rough);
+   let a2=a*a;
+   let distribution=a2/max(.0001,PI*sq(nh*nh*(a2-1.)+1.));
+   let k=(rough+1.)*(rough+1.)*.125;
+   let geom=.25/max(.001,(nv*(1.-k)+k)*(nl*(1.-k)+k));
+   let vh=sat(dot(v,h));
+   var fresnel=f0+(1.-f0)*pow5(1.-vh);
+   if has_irid{
+      if irid_slab.x>0.{
+         fresnel=mix(fresnel,eval_iridescence(irid_slab.w,irid_slab.y,vh,irid_slab.z,f0),irid_slab.x);
+      }
+   }
+   return min(vec3f(4.),fresnel*(vec3f(1.)+f0*ms_k)*distribution*geom*nl);
+}
+fn specular(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32)->vec3f{
+   return specular_mk(n,v,l,f0,rough,ggx_ms_k(sat(dot(n,v)),rough),true);
+}
+
+
+
+var<private> lobe_axis:vec4f;
+fn lobe_tangent(n:vec3f)->vec3f{return normalize(lobe_axis.xyz-n*dot(lobe_axis.xyz,n)+vec3f(1e-12,0.,0.));}
+fn gloss_lobe_mk(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32,ms_k:f32,aniso:bool,has_irid:bool)->vec3f{
+   if !aniso||lobe_axis.w<=0.{return specular_mk(n,v,l,f0,rough,ms_k,has_irid);}
+   let nl=sat(dot(n,l));
+   if nl<=0.{return vec3f(0.);}
+   let h=(v+l)*inverseSqrt(max(.000001,dot(v+l,v+l)));
+   let t=lobe_tangent(n);
+   let nh=sat(dot(n,h));let nv=sat(dot(n,v));
+   let a=max(.034,rough*rough);
+   let along=mix(a,1.,lobe_axis.w*lobe_axis.w);
+   let w=vec3f(dot(t,h)/along,dot(cross(n,t),h)/a,nh);
+   let distribution=1./max(.0001,PI*along*a*sq(dot(w,w)));
+   let k=(rough+1.)*(rough+1.)*.125;
+   let geom=.25/max(.001,(nv*(1.-k)+k)*(nl*(1.-k)+k));
+   let vh=sat(dot(v,h));
+   var fresnel=f0+(1.-f0)*pow5(1.-vh);
+   if has_irid&&irid_slab.x>0.{
+      fresnel=mix(fresnel,eval_iridescence(irid_slab.w,irid_slab.y,vh,irid_slab.z,f0),irid_slab.x);
+   }
+   return min(vec3f(4.),fresnel*(vec3f(1.)+f0*ms_k)*distribution*geom*nl);
+}
+fn gloss_lobe(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32)->vec3f{
+   let a=max(.034,rough*rough);
+   let eff_r=select(rough,sqrt(sqrt(mix(a,1.,lobe_axis.w*lobe_axis.w)*a)),lobe_axis.w>0.);
+   return gloss_lobe_mk(n,v,l,f0,rough,ggx_ms_k(sat(dot(n,v)),eff_r),true,true);
+}
+
+
+fn lobe_normal(n:vec3f,v:vec3f,rough:f32)->vec3f{return lobe_normal_about(n,v,rough,lobe_axis);}
+fn lobe_normal_about(n:vec3f,v:vec3f,rough:f32,axis:vec4f)->vec3f{
+   let t=normalize(axis.xyz-n*dot(axis.xyz,n)+vec3f(1e-12,0.,0.));
+   let bent=cross(cross(t,v),t);
+   let k=1.-axis.w*(1.-rough);
+   return normalize(mix(bent,n,k*k*k*k)+vec3f(1e-12,0.,0.));
+}
+struct Reflections { diffuse:vec3f, glossy:vec3f }
+
+
+
+
+
+
+struct Fibre { front:vec3f, through:vec3f, body:f32 }
+
+
+fn fibre_lobe(x:f32,width:f32)->f32{return exp(-x*x/(8.*width*width))/(5.01326*width);}
+
+fn fibre_ring(kappa:f32,c:f32)->f32{return exp(kappa*(c-1.))*sqrt(kappa*.159155);}
+fn fibre(axis:vec3f,v:vec3f,l:vec3f,pigment:vec3f,f0:f32,rough:f32,thin:f32)->Fibre{
+    let si=dot(axis,l);let so=dot(axis,v);
+    let ci=sqrt(max(0.,1.-si*si));let co=sqrt(max(0.,1.-so*so));
+    let cd=sqrt(sat(.5+.5*(ci*co+si*so)));
+    let azimuth=clamp((dot(l,v)-si*so)/max(.0001,ci*co),-1.,1.);
+    let mid=sqrt(.5+.5*azimuth);
+    let s=si+so;
+
+
+    let width=mix(.06,.22,rough*rough);
+    let tilt=.07;
+    let dye=max(pigment,vec3f(.0001));
+    let depth=1./max(.25,cd);
+    let fr=f0+(1.-f0)*pow5(1.-cd*mid);
+    var front=vec3f(fibre_lobe(s+2.*tilt,width)*.25*mid*fr);
+    let fi=f0+(1.-f0)*pow5(1.-.5*cd);
+    front+=fibre_lobe(s-3.*tilt,2.*width)*fibre_ring(mix(18.,5.,rough),azimuth)*sq(1.-fi)*fi*pow(dye,vec3f(.8*depth));
+    let ft=f0+(1.-f0)*pow5(1.-cd);
+    let through=fibre_lobe(s-tilt,.5*width)*fibre_ring(mix(6.,2.5,rough),-azimuth)*sq(1.-ft)*thin*pow(dye,vec3f(.5*depth));
+    let spread=ci/max(.09,cd*cd);
+    return Fibre(front*spread,through*spread,ci);
+}
+
+
+
+fn fibre_side(facing:f32)->f32{return smoothstep(-.2,.3,facing);}
+
+
+
+
+
+const HAIR_STOP:f32=300.;
+fn hair_takes(dye:vec3f)->vec3f{return HAIR_STOP*(vec3f(1.)-.75*sqrt(clamp(dye,vec3f(0.),vec3f(1.))));}
+fn hair_sun(p:vec3f,n:vec3f,plane:vec3f,dye:vec3f,px:vec2f)->vec4f{
+
+    var i=SUN_DETAIL;var edge=1.;var next=f.cascade_pitch[0];
+    if f.cascade.w>0u{edge=sun_edge(i,p);}
+    if edge>=.985{
+        for(var k=0u;k<min(f.cascade.x,2u);k++){
+            i=k;edge=sun_edge(k,p);next=f.cascade_pitch[k+1u];
+            if edge<.985{break;}
+        }
+    }
+    if edge>=.985{return vec4f(0.);}
+    let pitch=sun_pitch(i);
+
+    let known=1.-smoothstep(vec2f(.012),vec2f(.03),vec2f(pitch,next));
+    let share=mix(known.x,known.y,smoothstep(.88,.985,edge));
+    if share<=0.{return vec4f(0.);}
+    let q=p+(n*(.68-.44*sat(dot(n,f.sun.xyz)))+f.sun.xyz*.34)*pitch;
+    let clip=sun_clip(i);
+    let c=clip*vec4f(q,1.);
+    let uv=c.xy/max(c.w,.000001)*vec2f(.5,-.5)+.5;
+    if any(uv<vec2f(.002))||any(uv>vec2f(.998))||c.z<0.||c.z>1.{return vec4f(0.);}
+    let span=sun_span(i);
+
+
+    let count=select(4u,8u,!oe_compact());
+    let reach=max(HAIR_SPREAD,1.5*pitch)/(pitch*sun_side(i));
+
+    let ax=vec3f(clip[0].x,clip[1].x,clip[2].x);
+    let ay=vec3f(clip[0].y,clip[1].y,clip[2].y);
+    let az=vec3f(clip[0].z,clip[1].z,clip[2].z);
+    let cx=cross(ay,plane);let cy=cross(plane,ax);let det=dot(ax,cx);
+    var slope=vec2f(0.);
+    if abs(det)>1e-9{slope=vec2f(dot(az,cx),dot(az,cy))/det*vec2f(2.,-2.);}
+    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+    let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
+    let stop=hair_takes(dye);
+    var through=vec3f(0.);
+    var turn=vec2f(cos(spin),sin(spin));
+    let per=1./f32(count);
+    for(var k=0u;k<count;k++){
+        let o=turn*(disk_reach(k,per)*reach);
+        turn=golden_turn(turn);
+        let rise=clamp(dot(slope,o)*span,-2.*HAIR_SPREAD,2.*HAIR_SPREAD);
+        let behind=(c.z-sun_depth(i,uv+o))*span+rise;
+
+        through+=exp(-stop*max(0.,behind-pitch));
+    }
+    return vec4f(through*per,share);
+}
+
+
+
+
+
+fn fibre_axis(n:vec3f,gn:vec3f,stored:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->vec3f{
+    let det=ds.x*dt.y-ds.y*dt.x;
+    let span=dot(ds,ds)*dot(dt,dt);
+    var along=stored;
+    if dot(stored,stored)<=0.{
+        along=(dy*ds.x-dx*dt.x)*select(-1.,1.,det>=0.);
+        if det*det<=1e-6*span{
+
+            let side=select(-1.,1.,dot(dx,cross(dy,gn))>=0.);
+            along=(cross(dy,gn)*ds.y+cross(gn,dx)*dt.y)*side;
+        }
+    }
+    var flat=along-gn*dot(gn,along);
+    if dot(flat,flat)<=1e-6*dot(along,along)||dot(along,along)<1e-30{
+
+
+        let fall=select(vec3f(0.,-1.,0.),vec3f(1.,0.,0.),abs(gn.y)>.999);
+        flat=fall-gn*dot(gn,fall);
+    }
+    flat=normalize(flat);
+
+
+
+    let bent=flat-n*dot(n,flat);
+    return select(flat,normalize(bent),dot(bent,bent)>.06);
+}
+
+
+
+
+const SKIN_SHAPE=vec3f(.00045,.00009,.000072);
+
+
+const SKIN_NEAR=vec2f(.75,2.);
+
+fn skin_depth(w:f32)->f32{
+    let step=round(w*127.);
+    return select(1.,.0005*exp2((step-1.)/18.),step>0.);
+}
+
+
+fn skin_near(px:f32)->f32{
+    return select(0.,smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*px),(f.shading.y&1u)!=0u);
+}
+
+
+fn skin_wrap(x:vec3f,k:vec3f)->vec3f{
+    let w=1.65*k*inverseSqrt(1.+4.4*k*k)+1e-5;
+    let w2=w*w;
+    return .5*(x+sqrt(x*x+w2))/(sqrt(1.+w2)+w2*asinh(1./w));
+}
+fn skin_through(metres:f32,shape:vec3f)->vec3f{
+    return .25*exp(-metres/shape)+.75*exp(-metres/(3.*shape));
+}
+
+
+
+fn skin_pack(level:f32,albedo:f32,odd:bool)->f32{
+    return (level+sat(albedo)*.996)*select(1.,-1.,odd);
+}
+
+
+
+
+fn skin_pores(uv:vec2f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->vec4f{
+    let span=max(1e-20,dot(ds,ds)+dot(dt,dt));
+    let level=log2(max(1e-3,sqrt((dot(dx,dx)+dot(dy,dy))/span)/.021));
+    let low=floor(level);
+    let rate=exp2(low);
+    let lod=log2(max(1e-6,256.*rate*sqrt(.5*span)));
+    let fine=mix(detail_tex(uv*rate,lod),detail_tex(uv*rate*2.,lod+1.),smoothstep(.35,.65,level-low));
+    let lost=sat(lod*.4);
+    return vec4f((fine.rg-.5)*.18,mix(.7+.3*smoothstep(.28,.52,fine.a),.92,lost),.004*lost);
+}
+
+
+struct Flesh { red:vec3f, green:vec3f, blue:vec3f, k:vec3f, thin:vec3f, back:vec3f, depth:f32 }
+fn flesh_diffuse(s:Flesh,l:vec3f)->vec3f{
+    return skin_wrap(vec3f(dot(s.red,l),dot(s.green,l),dot(s.blue,l)),s.k);
+}
+
+fn flesh_through(s:Flesh,l:vec3f)->vec3f{return s.thin*sat((.3-dot(s.back,l))/1.3);}
+
+fn gloss_pair(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,tight:f32,broad:f32)->vec3f{
+    return mix(specular(n,v,l,f0,broad),specular(n,v,l,f0,tight),.85);
+}
+struct Tress { surface:Reflections, gloss:vec3f, body:vec3f, coat:vec3f }
+
+
+
+
+fn lamp_gloss_mk(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32,plain:bool,ms_k:f32,aniso:bool,has_irid:bool)->vec3f{
+   if sample.kind==0u{return sample.radiance*gloss_lobe_mk(n,v,sample.wi,f0,rough,ms_k,aniso,has_irid);}
+   if sample.kind<3u{
+      let ax=select(vec4f(0.),lobe_axis,aniso);
+      return sample.radiance*area_gloss(lights[lamp],p,n,v,f0,rough,ax,plain)*(vec3f(1.)+f0*ms_k);
+   }
+
+   var stretch=0.;
+   if aniso&&lobe_axis.w>0.{stretch=mix(max(.034,rough*rough),1.,lobe_axis.w*lobe_axis.w);}
+   let g=area_glint(lights[lamp],p,reflect(-v,n),rough,stretch);
+   return sample.radiance*gloss_lobe_mk(n,v,g.l,f0,rough,ms_k,aniso,has_irid)*g.scale;
+}
+fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32,plain:bool)->vec3f{
+   let a=max(.034,rough*rough);
+   let eff_r=select(rough,sqrt(sqrt(mix(a,1.,lobe_axis.w*lobe_axis.w)*a)),lobe_axis.w>0.&&sample.kind!=1u&&sample.kind!=2u);
+   return lamp_gloss_mk(lamp,sample,p,n,v,f0,rough,plain,ggx_ms_k(sat(dot(n,v)),eff_r),true,true);
+}
+
+
+
+fn lamp_light_plain(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_irrad:f32,px:vec2f,has_irid:bool,allow_mega:bool)->Reflections{
+   var lit:Reflections;
+   if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}
+   let list=lamp_list(p);
+   if list.count==0u{return lit;}
+   let mega_flag=select(0u,LAMP_ALLOW_MEGA,allow_mega);
+   let ms_k=ggx_ms_k(sat(dot(n,v)),rough);
+   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
+   var proxy_count=0u;
+   var first0=0u;var first1=0u;
+   var res0=0u;var w0=0.;
+   var res1=0u;var w1=0.;
+   var w_sum=0.;
+   let steps=select(list.count,list.count+2u,ris_eligible);
+   var run_floor=floor_irrad;
+   let rough_scale=select(0.,sat(rough*2.),f.settings.z==0u);
+   for(var i=0u;i<steps;i++){
+      let picked=i>=list.count;
+      var lamp=0u;
+      var inv_pdf=1.;
+      if picked{
+         let second=i>list.count;
+         if proxy_count==0u||(second&&proxy_count==1u){break;}
+         if !second&&proxy_count>2u&&res0>res1{
+            let tl=res0;res0=res1;res1=tl;
+            let tw=w0;w0=w1;w1=tw;
+         }
+         if proxy_count<=2u{lamp=select(first0,first1,second);}
+         else if res0==res1{
+            if second{break;}
+            lamp=res0;inv_pdf=w_sum/max(w0,1e-6);
+         }else{
+            lamp=select(res0,res1,second);
+            inv_pdf=.5*w_sum/max(select(w0,w1,second),1e-6);
+         }
+      }else{
+         lamp=lamp_at(list,i);
+         if ris_eligible{
+            let mapping=lamp_mode(lamp);
+            if mapping==0u||mapping==3u{
+               let w=lamp_unshadowed_weight(lamp,p,n);
+               if w>0.{
+                  if proxy_count==0u{first0=lamp;}
+                  else if proxy_count==1u{first1=lamp;}
+                  proxy_count+=1u;
+                  w_sum+=w;
+                  let u=ris_pair(px,f.counts.w,i);
+                  if u.x*w_sum<w{res0=lamp;w0=w;}
+                  if u.y*w_sum<w{res1=lamp;w1=w;}
+               }
+               continue;
+            }
+         }
+      }
+      let sample=lamp_sample_at(lamp,p,n,gn,select(0u,32u,picked)|mega_flag,select(run_floor,0.,picked));
+      if all(sample.radiance<=vec3f(0.)){continue;}
+      if sample.cosine>0.{
+         lit.diffuse+=sample.radiance*(sample.cosine*inv_pdf);
+         lit.glossy+=lamp_gloss_mk(lamp,sample,p,n,v,f0,rough,true,ms_k,false,has_irid)*inv_pdf;
+         run_floor=max(run_floor,luma(lit.diffuse)*rough_scale);
+      }
+   }
+   return lit;
+}
+struct CoatLamps { surface:Reflections, coat:vec3f }
+
+
+fn lamp_light_coated(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_irrad:f32,px:vec2f,has_coat:bool,coat_n:vec3f,coat_r:f32,coat_f0:f32,allow_mega:bool)->CoatLamps{
+   var lit:CoatLamps;
+   if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}
+   let list=lamp_list(p);
+   if list.count==0u{return lit;}
+   let mega_flag=select(0u,LAMP_ALLOW_MEGA,allow_mega);
+   let ms_k=ggx_ms_k(sat(dot(n,v)),rough);
+   var coat_ms_k=0.;
+   if has_coat{coat_ms_k=ggx_ms_k(sat(dot(coat_n,v)),coat_r);}
+   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
+   var proxy_count=0u;
+   var first0=0u;var first1=0u;
+   var res0=0u;var w0=0.;
+   var res1=0u;var w1=0.;
+   var w_sum=0.;
+   let steps=select(list.count,list.count+2u,ris_eligible);
+   var run_floor=floor_irrad;
+   let eff_floor_r=select(rough,min(rough,coat_r),has_coat);
+   let rough_scale=select(0.,sat(eff_floor_r*2.),f.settings.z==0u);
+   for(var i=0u;i<steps;i++){
+      let picked=i>=list.count;
+      var lamp=0u;
+      var inv_pdf=1.;
+      if picked{
+         let second=i>list.count;
+         if proxy_count==0u||(second&&proxy_count==1u){break;}
+         if !second&&proxy_count>2u&&res0>res1{
+            let tl=res0;res0=res1;res1=tl;
+            let tw=w0;w0=w1;w1=tw;
+         }
+         if proxy_count<=2u{lamp=select(first0,first1,second);}
+         else if res0==res1{
+            if second{break;}
+            lamp=res0;inv_pdf=w_sum/max(w0,1e-6);
+         }else{
+            lamp=select(res0,res1,second);
+            inv_pdf=.5*w_sum/max(select(w0,w1,second),1e-6);
+         }
+      }else{
+         lamp=lamp_at(list,i);
+         if ris_eligible{
+            let mapping=lamp_mode(lamp);
+            if mapping==0u||mapping==3u{
+               let w=lamp_unshadowed_weight(lamp,p,n);
+               if w>0.{
+                  if proxy_count==0u{first0=lamp;}
+                  else if proxy_count==1u{first1=lamp;}
+                  proxy_count+=1u;
+                  w_sum+=w;
+                  let u=ris_pair(px,f.counts.w,i);
+                  if u.x*w_sum<w{res0=lamp;w0=w;}
+                  if u.y*w_sum<w{res1=lamp;w1=w;}
+               }
+               continue;
+            }
+         }
+      }
+      let sample=lamp_sample_at(lamp,p,n,gn,select(0u,32u,picked)|mega_flag,select(run_floor,0.,picked));
+      if all(sample.radiance<=vec3f(0.)){continue;}
+      if sample.cosine>0.{
+         lit.surface.diffuse+=sample.radiance*(sample.cosine*inv_pdf);
+         lit.surface.glossy+=lamp_gloss_mk(lamp,sample,p,n,v,f0,rough,true,ms_k,false,true)*inv_pdf;
+         run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
+      }
+      if has_coat&&dot(sample.wi,coat_n)>0.{
+         lit.coat+=lamp_gloss_mk(lamp,sample,p,coat_n,v,vec3f(coat_f0),coat_r,true,coat_ms_k,false,false)*inv_pdf;
+      }
+   }
+   return lit;
+}
+
+
+
+
+
+
+fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:Flesh,tight:f32,broad:f32,axis:vec3f,pigment:vec3f,layer:Coating,thin:f32,floor_irrad:f32,px:vec2f,has_coat:bool,coat_n:vec3f,coat_r:f32,coat_f0:f32,allow_mega:bool)->Tress{
+   var lit:Tress;
+   if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}
+   let list=lamp_list(p);
+   if list.count==0u{return lit;}
+   let mega_flag=select(0u,LAMP_ALLOW_MEGA,allow_mega);
+   let flesh=family==3u;
+   let hair=family==4u;
+
+
+   var ms_k:f32;
+   {
+      let nv0=sat(dot(n,v));
+      let a0=max(.034,rough*rough);
+      let eff_r=select(rough,sqrt(sqrt(mix(a0,1.,lobe_axis.w*lobe_axis.w)*a0)),lobe_axis.w>0.);
+      ms_k=ggx_ms_k(nv0,eff_r);
+   }
+   var ms_k_tight=ms_k;
+   var ms_k_broad=ms_k;
+   if flesh{
+      let nv0=sat(dot(n,v));
+      ms_k_tight=ggx_ms_k(nv0,tight);
+      ms_k_broad=ggx_ms_k(nv0,broad);
+   }
+   var coat_ms_k=0.;
+   if has_coat{
+      coat_ms_k=ggx_ms_k(sat(dot(coat_n,v)),coat_r);
+   }
+
+   if hair&&!oe_compact(){hair_stop=hair_takes(pigment);}
+   let mode=select(select(0u,1u,hair),2u,flesh);
+
+
+
+
+   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&!flesh&&!hair&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
+   var proxy_count=0u;
+   var first0=0u;var first1=0u;
+   var res0=0u;var w0=0.;
+   var res1=0u;var w1=0.;
+   var w_sum=0.;
+
+
+   let looks=select(1u,2u,flesh&&s.thin.x>.004);
+   let steps=select(list.count*looks,list.count+2u,ris_eligible);
+   var run_floor=floor_irrad;
+   let eff_floor_r=select(rough,min(rough,coat_r),has_coat);
+   let rough_scale=select(0.,sat(eff_floor_r*2.),f.settings.z==0u);
+   for(var i=0u;i<steps;i++){
+      let later=i>=list.count;
+      let behind=later&&!ris_eligible;
+      let picked=later&&ris_eligible;
+      var lamp=0u;
+      var inv_pdf=1.;
+      if picked{
+         let second=i>list.count;
+         if proxy_count==0u||(second&&proxy_count==1u){break;}
+         if !second&&proxy_count>2u&&res0>res1{
+            let tl=res0;res0=res1;res1=tl;
+            let tw=w0;w0=w1;w1=tw;
+         }
+         if proxy_count<=2u{lamp=select(first0,first1,second);}
+         else if res0==res1{
+            if second{break;}
+            lamp=res0;inv_pdf=w_sum/max(w0,1e-6);
+         }else{
+            lamp=select(res0,res1,second);
+            inv_pdf=.5*w_sum/max(select(w0,w1,second),1e-6);
+         }
+      }else{
+         lamp=lamp_at(list,select(i,i-list.count,behind));
+         if ris_eligible{
+            let mapping=lamp_mode(lamp);
+            if mapping==0u||mapping==3u{
+               let w=lamp_unshadowed_weight(lamp,p,n);
+               if w>0.{
+                  if proxy_count==0u{first0=lamp;}
+                  else if proxy_count==1u{first1=lamp;}
+                  proxy_count+=1u;
+                  w_sum+=w;
+                  let u=ris_pair(px,f.counts.w,i);
+                  if u.x*w_sum<w{res0=lamp;w0=w;}
+                  if u.y*w_sum<w{res1=lamp;w1=w;}
+               }
+               continue;
+            }
+         }
+      }
+      let origin=select(p,p-s.back*s.depth,behind);
+      if behind{
+
+         let td=lights[lamp].pos_radius.xyz-origin;
+         let tdn=dot(td,s.back);
+         if tdn>0.&&tdn*tdn>=.09*dot(td,td){continue;}
+      }
+      if hair{hair_tint=vec3f(1.);}
+      var sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),select(mode,32u,picked)|mega_flag,select(run_floor,0.,picked));
+      if all(sample.radiance<=vec3f(0.)){continue;}
+      if hair{sample.radiance*=hair_tint;}
+      if behind{
+         lit.surface.diffuse+=sample.radiance*flesh_through(s,sample.wi);
+         continue;
+      }
+      if flesh{
+         lit.surface.diffuse+=sample.radiance*flesh_diffuse(s,sample.wi);
+         if dot(sample.wi,n)>0.{lit.surface.glossy+=mix(lamp_gloss_mk(lamp,sample,p,n,v,f0,broad,false,ms_k_broad,false,true),lamp_gloss_mk(lamp,sample,p,n,v,f0,tight,false,ms_k_tight,false,true),.85);}
+         if has_coat&&dot(sample.wi,coat_n)>0.{
+            lit.coat+=lamp_gloss_mk(lamp,sample,p,coat_n,v,vec3f(coat_f0),coat_r,true,coat_ms_k,false,false);
+         }
+         run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
+         continue;
+      }
+      let facing=select(sample.cosine,dot(sample.wi,n),hair);
+      if facing>0.{
+         lit.surface.diffuse+=sample.radiance*(facing*inv_pdf);
+         lit.surface.glossy+=lamp_gloss_mk(lamp,sample,p,n,v,f0,rough,!hair,ms_k,true,true)*inv_pdf;
+         run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
+      }
+      if has_coat&&dot(sample.wi,coat_n)>0.{
+         lit.coat+=lamp_gloss_mk(lamp,sample,p,coat_n,v,vec3f(coat_f0),coat_r,true,coat_ms_k,false,false)*inv_pdf;
+      }
+      if hair{
+         let strand=fibre(axis,v,sample.wi,pigment,layer.reflectance,layer.rough,thin);
+         lit.gloss+=sample.radiance*(strand.front*fibre_side(facing)+strand.through);
+         lit.body+=sample.radiance*strand.body*sat((facing+.35)/1.35);
+      }
+   }
+   hair_stop=vec3f(0.);
+   return lit;
+}
+fn encode_id(i:u32)->vec3f{
+    return vec3f(f32(i&255u),f32((i>>8u)&255u),f32((i>>16u)&255u))/255.;
+}
+
+
+
+fn coverage_test(v:Varying){
+   let kind=v.props.z;
+   let ux=dpdx(v.uv);let uy=dpdy(v.uv);
+   let span=max(length(ux),length(uy));
+   if kind>=64u{
+       let coverage=model_alpha(kind,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
+       if v.dye.w<0.{
+
+           if coverage<=strand_dither(v.pos.xy,v.data.w)*.9999{discard;}
+       } else if coverage<v.dye.w||v.albedo.a*select(1.,coverage,v.data.y>.5)<.005{discard;}
+
+       if (v.custom_mat.z&SOLID_FADE)!=0u&&v.data.w<=strand_dither(v.pos.xy,0.)*.9999{discard;}
+       /*OE_CUSTOM_MATERIAL_MASK*/
+   }
+   if kind>=29u&&kind<64u{
+       let slot=fixed_layer(kind);
+       let config=surfaces.layer[slot];
+       if (u32(config.z)&1u)!=0u{
+           let lod=max(config.y,log2(max(.001,span*config.w))-.36);
+           let alpha=surface_color(slot,v.uv,lod).a;
+           let coverage=card_alpha(alpha,v.uv,vec2f(oe_mask_alpha(v.vertex_mask),v.albedo.a));
+           if coverage<threshold(slot,span){discard;}
+       }
+   }
+}
+
+
+
+fn id_wanted(v:Varying)->bool{
+   if f.settings.z!=4u||f.mask.x==0u{return true;}
+   let tag=u32(v.data.x);
+   return tag>=f.mask.x&&tag<=f.mask.y&&(f.mask.z!=1u||v.props.z==9u||v.props.z==25u);
+}
+"#

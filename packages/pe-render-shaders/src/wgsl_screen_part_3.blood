@@ -1,0 +1,545 @@
+/// Chunk 4/4 of `packages/render/shaders/screen.wgsl` without line comments.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
+namespace pe_render_shaders
+
+priv const WGSL_SCREEN_PART_3: str = r#"    }
+    if lid==0u{
+        let td=textureDimensions(vel_out);
+        if wid.x<td.x&&wid.y<td.y{
+            textureStore(vel_out,vec2i(wid.xy),tile_vel[0]);
+        }
+    }
+}
+
+@compute @workgroup_size(8,8)
+fn vel_neighbor_max(@builtin(global_invocation_id) gid:vec3u){
+    let dims=textureDimensions(vel_out);
+    if gid.x>=dims.x||gid.y>=dims.y{return;}
+    let max_i=vec2i(dims)-1;
+    var best=vec4f(0.,0.,0.,1e6);
+    for(var oy=-2;oy<=2;oy++){
+        for(var ox=-2;ox<=2;ox++){
+            let c=clamp(vec2i(gid.xy)+vec2i(ox,oy),vec2i(0),max_i);
+            let s=textureLoad(vel_tiles,c,0);
+            let pick=select(best,s,s.z>best.z);
+            best=vec4f(pick.xyz,min(best.w,s.w));
+        }
+    }
+    textureStore(vel_out,vec2i(gid.xy),best);
+}
+fn mb_soft_depth(za:f32,zb:f32)->f32{
+    if (za<0.)!=(zb<0.){return select(0.,1.,za<0.);}
+    let a=abs(za);let b=abs(zb);
+    let ext=max(.08,.04*min(a,b));
+    return sat(1.-(a-b)/ext);
+}
+fn mb_cone(dist:f32,speed:f32)->f32{
+    return sat(1.-dist/max(.5,speed));
+}
+fn mb_cyl(dist:f32,speed:f32)->f32{
+    return 1.-smoothstep(.95*speed,1.05*speed+.001,dist);
+}
+
+struct Overlaid{@location(0) color:vec4f,@location(1) open:vec4f}
+
+
+struct Aloft{layer:vec4f,open:f32}
+const NOTHING_ALOFT=Aloft(vec4f(0.,0.,0.,1.),0.);
+fn aloft(uv:vec2f)->Aloft{
+
+    let at=uv+f.lens.yz*vec2f(.5,-.5);
+    let last=vec2i(f.screen.xy)-1;
+    let spot=at*f.screen.xy;
+    let here=clamp(vec2i(spot),vec2i(0),last);
+
+    let size=f.screen.xy;
+    var covered=0.;var clear=1.;
+    for(var k=0;k<4;k++){
+        let corner=(vec2f(here)+vec2f(f32(k&1),f32(k>>1)))/size;
+        let hidden=textureGather(0,particle_hidden,interpolate_color,corner);
+        let through=textureGather(3,particle_layer,interpolate_color,corner);
+        covered=max(covered,max(max(hidden.x,hidden.y),max(hidden.z,hidden.w)));
+        clear=min(clear,min(min(through.x,through.y),min(through.z,through.w)));
+    }
+    var layer=textureSampleLevel(particle_layer,interpolate_color,uv,0.);
+
+    if 1.-layer.a<.004&&any(layer.rgb>vec3f(.004)){return Aloft(layer,1.);}
+    if covered==0.&&1.-clear<.004{return NOTHING_ALOFT;}
+    if covered==0.{return Aloft(layer,1.);}
+
+
+    var weight=0.;var mean=0.;var square=0.;
+    var bare=vec4f(0.);var share=0.;var motion=vec3f(0.);
+    for(var y=-1;y<=1;y++){
+        for(var x=-1;x<=1;x++){
+            let p=clamp(here+vec2i(x,y),vec2i(0),last);
+            let hidden=textureLoad(particle_hidden,p,0).r;
+            let near=textureLoad(particle_layer,p,0);
+            let shown=1.-near.w;
+            let sum=shown+hidden;
+            if sum<.004{continue;}
+            let open=shown/sum;
+            let off=vec2f(here+vec2i(x,y))+.5-spot;
+            let wide=max((1.-off.x*off.x/2.25)*(1.-off.y*off.y/2.25),1e-4);
+            weight+=wide;mean+=wide*open;square+=wide*open*open;
+
+            let close=max(vec2f(0.),1.-abs(off));
+
+            let w=(close.x*close.y+.05*wide)*min(shown*50.,1.);
+            bare+=w*vec4f(near.rgb,shown);share+=w*open;
+            if open<.99{
+                let covers=(1.-open)*(1.-open);
+                motion+=wide*covers*covers*vec3f(textureLoad(vectors,p,0).xy,1.);
+            }
+        }
+    }
+
+    if weight<=0.{return NOTHING_ALOFT;}
+    mean/=weight;
+    let spread=sqrt(max(0.,square/weight-mean*mean));
+    let outline=smoothstep(.05,.25,2.*spread)*smoothstep(0.,.01,share);
+    var open=mean;
+    if outline>0.{
+
+
+
+        let hidden=textureSampleLevel(particle_hidden,interpolate_color,at,0.).r;
+        let shown=1.-textureSampleLevel(particle_layer,interpolate_color,at,0.).w;
+        open=sat(shown/max(.004,shown+hidden));
+
+
+        let was=at-motion.xy/max(motion.z,1e-9)-f.aux.zw*vec2f(.5,-.5);
+        if f.settings.y==0u&&all(was>=vec2f(0.))&&all(was<=vec2f(1.)){
+            let held=textureSampleLevel(history,interpolate_color,was,0.).r;
+            let kept=clamp(held,mean-.6*spread,mean+.6*spread);
+            if held>0.{open=mix(open,kept,.92);}
+        }
+
+        let whole=bare*(open/max(share,1e-4));
+        layer=mix(layer,vec4f(min(whole.rgb,vec3f(65000.)),1.-sat(whole.a)),outline);
+    }
+    return Aloft(layer,max(open,.004));
+}
+
+
+@fragment fn particle_overlay(v:Quad)->Overlaid{
+    let scene=textureLoad(image,vec2i(v.pos.xy),0);
+    let on=aloft(v.uv);
+    return Overlaid(vec4f(scene.rgb*on.layer.w+on.layer.rgb,scene.w),vec4f(on.open));
+}
+@fragment fn motion_blur(v:Quad)->@location(0) vec4f{
+    let uv=v.uv;
+    let img_max=vec2i(textureDimensions(image))-vec2i(1);
+    let center=textureLoad(image,clamp(vec2i(v.pos.xy),vec2i(0),img_max),0);
+    let center_w=center.w;
+    let shutter=f.motion_ctrl.x;
+    let max_r=f.motion_ctrl.y;
+    if shutter<=.001||max_r<.5{return vec4f(center.rgb,center_w);}
+    let td=vec2i(textureDimensions(vel_tiles));
+    let tile_xy=clamp(vec2i(v.pos.xy)/16,vec2i(0),td-1);
+    let tile_v=textureLoad(vel_tiles,tile_xy,0).xy;
+    let tile_len=length(tile_v);
+    let vel_scale=(.5*shutter)*f.screen.zw;
+    let center_v=clamp_vel_px(textureSampleLevel(vectors,interpolate_color,uv,0.).xy*vel_scale,max_r);
+    let center_len=length(center_v);
+    if tile_len<.5&&center_len<.5{return vec4f(center.rgb,center_w);}
+    let inv_res=1./f.screen.zw;
+    let samples=select(15,9,f.settings.x!=0u);
+    let inv_samples=1./f32(samples);
+    let jitter_seed=select(v.pos.xy,v.pos.xy+vec2f(f32(f.counts.w&31u)*13.7,f32(f.counts.w&15u)*7.3),any(f.lens.yz!=vec2f(0.)));
+    let jitter=fract(52.9829189*fract(dot(jitter_seed,vec2f(.06711056,.00583715))))-.5;
+    var fg_sum=vec3f(0.);
+    var fg_cov=0.;
+    var bg_sum=vec3f(0.);
+    var bg_w=0.;
+    for(var i=0;i<samples;i++){
+        let t=((f32(i)+.5+jitter*.65)*inv_samples)*2.-1.;
+        let use_center=(i&1)==1&&center_len>.5;
+        let dir_v=select(tile_v,center_v,use_center);
+        let off_px=dir_v*t;
+        let dist_px=length(off_px);
+        if dist_px<.15{continue;}
+        let tc=clamp(uv+off_px*inv_res,inv_res*.5,vec2f(1.)-inv_res*.5);
+        let sy=textureSampleLevel(image,interpolate_color,tc,0.);
+        let sy_w=textureLoad(image,clamp(vec2i(tc*f.screen.zw),vec2i(0),img_max),0).w;
+        let vy=clamp_vel_px(textureSampleLevel(vectors,interpolate_color,tc,0.).xy*vel_scale,max_r);
+        let speed_y=length(vy);
+        let fg=mb_soft_depth(sy_w,center_w);
+        let bg=mb_soft_depth(center_w,sy_w);
+        let a=fg*mb_cone(dist_px,speed_y);
+        let b=bg*mb_cone(dist_px,center_len);
+        let c_w=mb_cyl(dist_px,speed_y)*mb_cyl(dist_px,center_len);
+        if center_len<.5{
+            fg_sum+=sy.rgb*a;
+            fg_cov+=a;
+        }else{
+            let w=a+b+c_w*2.;
+            bg_sum+=sy.rgb*w;
+            bg_w+=w;
+        }
+    }
+    if center_len<.5{
+        let cov=sat(fg_cov/(f32(samples)*.52));
+        let fg_rgb=select(center.rgb,fg_sum/max(1e-5,fg_cov),fg_cov>1e-4);
+        return vec4f(max(vec3f(0.),mix(center.rgb,fg_rgb,cov)),center_w);
+    }
+    let w_center=1./max(.5,center_len);
+    let total=bg_sum+center.rgb*w_center;
+    let norm=bg_w+w_center;
+    return vec4f(max(vec3f(0.),total/max(1e-5,norm)),center_w);
+}
+
+
+
+@fragment fn dof_prefilter(v:Quad)->@location(0) vec4f{
+    let uv=v.uv;
+    let px=.5/f.screen.zw;
+    let dim=vec2i(textureDimensions(image))-vec2i(1);
+    let b=vec2i(v.pos.xy)*2;
+    let s0=textureLoad(image,clamp(b,vec2i(0),dim),0);
+    let s1=textureLoad(image,clamp(b+vec2i(1,0),vec2i(0),dim),0);
+    let s2=textureLoad(image,clamp(b+vec2i(0,1),vec2i(0),dim),0);
+    let s3=textureLoad(image,clamp(b+vec2i(1,1),vec2i(0),dim),0);
+    let c0=select(signed_confusion(axial_depth(uv+vec2f(-px.x,-px.y),s0.w)),0.,s0.w<0.);
+    let c1=select(signed_confusion(axial_depth(uv+vec2f(px.x,-px.y),s1.w)),0.,s1.w<0.);
+    let c2=select(signed_confusion(axial_depth(uv+vec2f(-px.x,px.y),s2.w)),0.,s2.w<0.);
+    let c3=select(signed_confusion(axial_depth(uv+vec2f(px.x,px.y),s3.w)),0.,s3.w<0.);
+    let w0=1./(1.+luma(s0.rgb));
+    let w1=1./(1.+luma(s1.rgb));
+    let w2=1./(1.+luma(s2.rgb));
+    let w3=1./(1.+luma(s3.rgb));
+    let rgb=(s0.rgb*w0+s1.rgb*w1+s2.rgb*w2+s3.rgb*w3)/max(1e-5,w0+w1+w2+w3);
+    let min_c=min(min(c0,c1),min(c2,c3));
+    let avg_c=(c0+c1+c2+c3)*.25;
+    let coc=select(avg_c,min_c,min_c<-.35);
+    return vec4f(max(vec3f(0.),rgb),coc);
+}
+
+
+@compute @workgroup_size(8,8)
+fn dof_near_dilate(@builtin(global_invocation_id) gid:vec3u){
+    let tdims=textureDimensions(dof_tile_out);
+    if gid.x>=tdims.x||gid.y>=tdims.y{return;}
+    let idims=vec2i(textureDimensions(image));
+    let base=vec2i(gid.xy)*8;
+    var max_near=0.;
+    for(var oy=-8;oy<16;oy+=2){
+        for(var ox=-8;ox<16;ox+=2){
+            let p=clamp(base+vec2i(ox,oy),vec2i(0),idims-1);
+            let coc=textureLoad(image,p,0).a;
+            max_near=max(max_near,-coc);
+        }
+    }
+
+    for(var oy=0;oy<8;oy++){
+        for(var ox=0;ox<8;ox++){
+            let p=clamp(base+vec2i(ox,oy),vec2i(0),idims-1);
+            let coc=textureLoad(image,p,0).a;
+            max_near=max(max_near,-coc);
+        }
+    }
+    textureStore(dof_tile_out,vec2i(gid.xy),vec4f(max_near,0.,0.,0.));
+}
+struct DofOut{
+    @location(0) near:vec4f,
+    @location(1) far:vec4f,
+}
+fn aperture_scale(angle:f32,blades:f32)->f32{
+    if blades<5.{return 1.;}
+    let sector=TAU/blades;
+    let rel=angle-floor(angle/sector)*sector-sector*.5;
+    return cos(sector*.5)/max(.35,cos(rel));
+}
+
+@fragment fn dof_bokeh(v:Quad)->DofOut{
+    let uv=v.uv;
+    let dims=vec2f(textureDimensions(image));
+    let inv=1./dims;
+    let c0=textureSampleLevel(image,interpolate_color,uv,0.);
+    let tdims=vec2i(textureDimensions(dof_tile_in));
+    let tile_xy=clamp(vec2i(v.pos.xy)/8,vec2i(0),tdims-1);
+    let tile_near=textureLoad(dof_tile_in,tile_xy,0).r;
+    let far_r=max(0.,c0.a);
+    let near_r=max(tile_near,max(0.,-c0.a));
+    if far_r<.35&&near_r<.35{
+        return DofOut(vec4f(0.),vec4f(c0.rgb,0.));
+    }
+    let blades=f.motion_ctrl.z;
+    let n=select(32u,16u,f.settings.x!=0u);
+    let inv_n=1./f32(n);
+    let half_inv=inv*.5;
+    let uv_hi=vec2f(1.)-half_inv;
+    var far_sum=select(vec3f(0.),c0.rgb,far_r>=.35);
+    var far_w=select(0.,1.,far_r>=.35);
+    var near_sum=vec3f(0.);
+    var near_w=0.;
+    var near_hits=0.;
+    var dir=vec2f(1.,0.);
+    for(var i=0u;i<n;i++){
+        let ang=f32(i)*2.3999632;
+        let radial=sqrt((f32(i)+.5)*inv_n)*aperture_scale(ang,blades);
+        if far_r>=.35{
+            let d_out=far_r*radial;
+            let tc=clamp(uv+dir*(d_out*half_inv),half_inv,uv_hi);
+            let s=textureSampleLevel(image,interpolate_color,tc,0.);
+            if s.a>.25{
+                let coc_w=smoothstep(d_out-.85,d_out+.85,s.a);
+                let hi_w=1.+.35*sat(luma(s.rgb)-.9);
+                let w=coc_w*hi_w;
+                far_sum+=s.rgb*w;
+                far_w+=w;
+            }
+        }
+        if near_r>=.35{
+            let d_out=near_r*radial;
+            let tc=clamp(uv+dir*(d_out*half_inv),half_inv,uv_hi);
+            let s=textureSampleLevel(image,interpolate_color,tc,0.);
+            let tap_near=max(0.,-s.a);
+            if tap_near>.35{
+                let cov=smoothstep(d_out-1.15,d_out+1.15,tap_near);
+                let hi_w=1.+.35*sat(luma(s.rgb)-.9);
+                near_sum+=s.rgb*cov*hi_w;
+                near_w+=cov*hi_w;
+                near_hits+=cov;
+            }
+        }
+        dir=golden_turn(dir);
+    }
+    let far_rgb=select(c0.rgb,far_sum/max(1e-5,far_w),far_w>1e-4);
+    let far_alpha=smoothstep(.35,1.8,far_r);
+    let near_rgb=select(vec3f(0.),near_sum/max(1e-5,near_w),near_w>1e-4);
+    let near_alpha=sat((near_hits/f32(n))*1.65)*smoothstep(.35,1.8,near_r);
+    return DofOut(vec4f(max(vec3f(0.),near_rgb),near_alpha),vec4f(max(vec3f(0.),far_rgb),far_alpha));
+}
+
+
+fn transfer(c:vec3f)->vec3f{
+    if f.grid_params.w>0.{return c*f.grid_params.w;}
+    return select(12.92*c,1.055*pow(c,vec3f(1./2.4))-.055,c>vec3f(.0031308));
+}
+
+
+fn grained(c:vec3f,grain:f32)->vec3f{
+    if f.grid_params.w<=0.{return transfer(c)+grain;}
+    let e=max(select(12.92*c,1.055*pow(c,vec3f(1./2.4))-.055,c>vec3f(.0031308))+grain,vec3f(0.));
+    return select(e/12.92,pow((e+.055)/1.055,vec3f(2.4)),e>vec3f(.04045))*f.grid_params.w;
+}
+fn soft_bloom(uv:vec2f)->vec3f{
+
+    let m0=hp3(min(max(textureSampleLevel(bloom,interpolate_color,uv,0.).rgb,vec3f(0.)),vec3f(64.)));
+    let up1=hp3(min(max(textureSampleLevel(bloom_in_a,interpolate_color,uv,0.).rgb,vec3f(0.)),vec3f(64.)));
+    var out=vec3f(m0*hp(.5)+up1*hp(.5));
+    let streak_w=lens_optics().z;
+    if streak_w>0.{
+        let bx=1./max(f32(textureDimensions(bloom).x),1.);
+        let s1=min(max(textureSampleLevel(bloom,interpolate_color,vec2f(sat(uv.x-2.*bx),uv.y),0.).rgb,vec3f(0.)),vec3f(64.))
+              +min(max(textureSampleLevel(bloom,interpolate_color,vec2f(sat(uv.x+2.*bx),uv.y),0.).rgb,vec3f(0.)),vec3f(64.));
+        let s2=min(max(textureSampleLevel(bloom_in_a,interpolate_color,vec2f(sat(uv.x-5.*bx),uv.y),0.).rgb,vec3f(0.)),vec3f(64.))
+              +min(max(textureSampleLevel(bloom_in_a,interpolate_color,vec2f(sat(uv.x+5.*bx),uv.y),0.).rgb,vec3f(0.)),vec3f(64.));
+        let anamorphic=(s1*.30+s2*.20)*vec3f(.88,.96,1.12);
+        out=mix(out,out*.65+anamorphic,streak_w);
+    }
+    return out;
+}
+fn sharpened(uv:vec2f,c:vec3f)->vec3f{
+    let px=1./f.screen.zw;
+    let rcas_gain=tsr_rcas_gain();
+    var sharp=c;
+    if f.display[3].y>1e-4||rcas_gain>1e-4{
+        let a=source(uv+vec2f(px.x,0.));let b=source(uv-vec2f(px.x,0.));
+        let h=source(uv+vec2f(0.,px.y));let e=source(uv-vec2f(0.,px.y));
+        if f.display[3].y>1e-4{
+            let avg=(a+b+h+e)*.25;
+            let limit=max(vec3f(.014),c*.16);
+            let grade_w=f.display[3].y*(1.-rcas_gain*.5);
+            sharp=c+clamp((c-avg)*grade_w,-limit,limit);
+        }
+        if rcas_gain>1e-4{
+
+
+            let mc=taa_tonemap(sharp);
+            let ma=taa_tonemap(a);let mb=taa_tonemap(b);
+            let mh=taa_tonemap(h);let me=taa_tonemap(e);
+            let lc=luma(mc);let la=luma(ma);let lb=luma(mb);let lh=luma(mh);let le=luma(me);
+            let mn4=min(min(la,lb),min(lh,le));
+            let mx4=max(max(la,lb),max(lh,le));
+            let mn=min(mn4,lc);
+            let mx=max(mx4,lc);
+            let cap_lo=mn/max(4.*mx4,1e-4);
+            let cap_hi=(1.-mx)/max(4.*(1.-mn4),1e-4);
+            let max_lobe=min(.1875,min(cap_lo,cap_hi));
+            let w_rcas=-rcas_gain*max_lobe*smoothstep(.002,.015,mx-mn);
+            let rcas_tm=(mc+w_rcas*(ma+mb+mh+me))/(1.+4.*w_rcas);
+            sharp=clamp(taa_untonemap(clamp(rcas_tm,vec3f(0.),vec3f(.9999))),vec3f(0.),vec3f(65504.));
+        }
+    }
+    return sharp;
+}
+fn graded(c:vec3f,uv:vec2f,pos:vec2f)->vec4f{
+    var hdr=c;
+    if f.display[3].z>0.{hdr+=f.display[3].z*soft_bloom(uv);}
+    let r=dot(uv-.5,uv-.5);
+    let disp=display_rgb(hdr*auto_gain(),r);
+    if f.display[4].x<=0.{return vec4f(transfer(disp),1.);}
+    let grain=(hash2(pos)-.5)*(f.display[4].x/255.);
+    return vec4f(grained(disp,grain),1.);
+}
+struct PresentSample{hdr:vec3f,uv:vec2f,inside:bool}
+fn present_focused_hdr(v:Quad)->PresentSample{
+    let opt=lens_optics();
+    var uv=v.uv;
+    if opt.y!=0.{
+        uv=lens_distort_uv(uv,opt.y);
+        if any(uv<vec2f(0.))||any(uv>vec2f(1.)){
+            return PresentSample(vec3f(0.),clamp(uv,vec2f(0.),vec2f(1.)),false);
+        }
+    }
+    let pixel=textureSampleLevel(image,interpolate_color,uv,0.);
+    var c=pixel.rgb;
+    if opt.x>0.{c=sample_chromatic_hdr(uv,opt.x);}
+    let sharp=sharpened(uv,c);
+    var focused=sharp;
+    let dof_on=f.optics.x>0.&&f.optics.y>0.&&f.optics.z>=.35;
+    if dof_on||f.aux.x>0.{
+        let img_dim=textureDimensions(image);
+        let raw_w=textureLoad(image,clamp(vec2i(uv*vec2f(img_dim)),vec2i(0),vec2i(img_dim)-vec2i(1)),0).w;
+
+
+        if raw_w>=0.{
+            if dof_on{
+               let coc=signed_confusion(axial_depth(uv,pixel.w));
+               let far_dof=textureSampleLevel(dof_far_tex,interpolate_color,uv,0.);
+               let near_dof=textureSampleLevel(dof_near_tex,interpolate_color,uv,0.);
+               focused=mix(sharp,far_dof.rgb,smoothstep(.35,1.8,coc)*far_dof.a);
+               focused=mix(focused,near_dof.rgb,near_dof.a);
+            }else{
+               let distance_to_focus=distance(f.eye.xyz,f.view.xyz);
+               let blur=f.aux.x*smoothstep(.36,1.82,abs(pixel.w-distance_to_focus)/max(.1,distance_to_focus));
+               if blur>.004{
+                  let px=1./f.screen.zw;
+                  var total=vec3f(0.);
+                  var dir=vec2f(1.,0.);
+                  for(var i=0;i<10;i++){
+                      let d=px*dir*(1.73+f32(i)*.64);
+                      total+=source(uv+d*blur);
+                      dir=golden_turn(dir);
+                  }
+                  focused=mix(sharp,total*.1,min(.921,blur));
+               }
+            }
+        }
+    }
+    return PresentSample(focused,uv,true);
+}
+@fragment fn present(v:Quad)->@location(0) vec4f{
+    let uv0=v.uv;
+    if f.settings.z==4u{return vec4f(textureLoad(image,vec2i(uv0*vec2f(textureDimensions(image))),0).rgb,1.);}
+    if f.settings.z!=0u{return vec4f(transfer(sat3(source(uv0)*f.grade.y)),1.);}
+    let s=present_focused_hdr(v);
+    if !s.inside{return vec4f(0.,0.,0.,1.);}
+    return graded(s.hdr,s.uv,v.pos.xy);
+}
+
+
+@fragment fn present_lut(v:Quad)->@location(0) vec4f{
+    let uv0=v.uv;
+    if f.settings.z==4u{return vec4f(textureLoad(image,vec2i(uv0*vec2f(textureDimensions(image))),0).rgb,1.);}
+    if f.settings.z!=0u{return vec4f(transfer(sat3(source(uv0)*f.grade.y)),1.);}
+    let s=present_focused_hdr(v);
+    if !s.inside{return vec4f(0.,0.,0.,1.);}
+    var hdr=s.hdr;
+    if f.display[3].z>0.{hdr+=f.display[3].z*soft_bloom(s.uv);}
+    let r=dot(s.uv-.5,s.uv-.5);
+    var disp=display_rgb(hdr*auto_gain(),r);
+    let lut_w=lens_optics().w;
+    if lut_w>0.{
+        let peak=max(disp.r,max(disp.g,disp.b));
+        if peak>1.{
+            let base01=disp/peak;
+            let srgb_in=select(12.92*base01,1.055*pow(base01,vec3f(1./2.4))-.055,base01>vec3f(.0031308));
+            let srgb_lut=sample_lut_3d_tetrahedral(srgb_in);
+            let lin_lut=select(srgb_lut/12.92,pow((srgb_lut+.055)/1.055,vec3f(2.4)),srgb_lut>vec3f(.04045));
+            disp=mix(disp,lin_lut*peak,lut_w);
+        }else{
+            let c01=sat3(disp);
+            let srgb_in=select(12.92*c01,1.055*pow(c01,vec3f(1./2.4))-.055,c01>vec3f(.0031308));
+            let srgb_lut=sample_lut_3d_tetrahedral(srgb_in);
+            let lin_lut=select(srgb_lut/12.92,pow((srgb_lut+.055)/1.055,vec3f(2.4)),srgb_lut>vec3f(.04045));
+            disp=mix(disp,lin_lut,lut_w);
+        }
+    }
+    if f.display[4].x<=0.{return vec4f(transfer(disp),1.);}
+    let grain=(hash2(v.pos.xy)-.5)*(f.display[4].x/255.);
+    return vec4f(grained(disp,grain),1.);
+}
+
+@fragment fn present_aloft(v:Quad)->Overlaid{
+    let on=aloft(v.uv);
+    let c=sharpened(v.uv,source(v.uv));
+    return Overlaid(graded(c*on.layer.w+on.layer.rgb,v.uv,v.pos.xy),vec4f(on.open));
+}
+
+@compute @workgroup_size(16,16)
+fn histogram_build(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index) lid:u32){
+    if lid<64u{atomicStore(&hist_local[lid],0u);}
+    workgroupBarrier();
+    let dims=textureDimensions(image);
+    let px=gid.xy*2u;
+    if px.x<dims.x&&px.y<dims.y{
+        let rgb=max(vec3f(0.),textureLoad(image,vec2i(px),0).rgb);
+        let y=luma(rgb);
+        var bin=0u;
+        if y>1e-4{
+            let norm=clamp((log2(y)+8.)*(1./16.),0.,1.);
+            bin=1u+min(62u,u32(norm*62.+.5));
+        }
+        let uv=(vec2f(px)+.5)/vec2f(dims);
+        let w=select(1u,2u,length(uv-.5)<.28);
+        atomicAdd(&hist_local[bin],w);
+    }
+    workgroupBarrier();
+    if lid<64u{
+        let count=atomicLoad(&hist_local[lid]);
+        if count>0u{atomicAdd(&exposure_buf.bins[lid],count);}
+    }
+}
+
+
+@compute @workgroup_size(64)
+fn histogram_adapt(@builtin(local_invocation_index) lid:u32){
+    hist_bins[lid]=atomicExchange(&exposure_buf.bins[lid],0u);
+    workgroupBarrier();
+    if lid!=0u{return;}
+    var total=0u;
+    for(var i=0u;i<64u;i++){total+=hist_bins[i];}
+    if total==0u{return;}
+    let lo_cut=u32(f32(total)*.10);
+    let hi_cut=u32(f32(total)*.85);
+    var seen=0u;
+    var weighted=0.;
+    var kept=0u;
+    for(var i=0u;i<64u;i++){
+        let c=hist_bins[i];
+        let next=seen+c;
+        let a=max(seen,lo_cut);
+        let b=min(next,hi_cut);
+        if b>a&&i>0u{
+            let n=b-a;
+            let ev=-8.+(f32(i)-1.)*(16./62.);
+            weighted+=ev*f32(n);
+            kept+=n;
+        }
+        seen=next;
+    }
+    let avg_ev=select(-2.,weighted/f32(kept),kept>0u);
+    let avg_lum=exp2(avg_ev);
+    let key=max(.02,f.exposure_ctrl.x);
+    let goal=clamp(key/max(avg_lum,1e-4),f.exposure_ctrl.y,f.exposure_ctrl.z);
+    let dt=clamp(abs(f.eye.w-f.view.w),1./120.,.25);
+    let rate=1.-exp(-dt*max(.05,f.exposure_ctrl.w));
+    let has_prev=exposure_buf.state.w>.5&&(f.settings.y&1u)==0u;
+    let adapted=select(goal,mix(exposure_buf.state.x,goal,rate),has_prev);
+    exposure_buf.state=vec4f(adapted,goal,avg_lum,1.);
+}
+fn sat3(c:vec3f)->vec3f{return clamp(c,vec3f(0.),vec3f(1.));}
+"#
