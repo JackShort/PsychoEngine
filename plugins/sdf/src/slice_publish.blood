@@ -1,0 +1,73 @@
+/// A changed command replaces the two marker sections of each slice.
+/// Retain the existing GPU registration and skin palette across edits.
+namespace pe_sdf
+
+fn validate_slices(recipe: view SculptRecipe) -> Result<(), str> {
+    if recipe.pieces.len() + 2u64 * recipe.slices.len() > 32u64 {
+        return .Err("sculpt: at most 32 output pieces")
+    }
+    for i in 0u64..recipe.slices.len() {
+        let s: view SculptSlice = recipe.slices[i]
+        if s.asset.is_empty() || s.cap == s.piece || !valid_sculpt_plane(s.point, s.normal) ||
+            s.normal == [0.0f32; 3] || !std.f32.is_finite(s.scale) || s.scale <= 0.0f32 {
+            return .Err("sdf: invalid source, plane, output pair or cap scale on slice ${i}")
+        }
+        for p in recipe.pieces {
+            if p.piece == s.piece || p.piece == s.cap { return .Err("sdf: field and slice share an output") }
+        }
+        for j in 0u64..i {
+            let p: view SculptSlice = recipe.slices[j]
+            if p.piece == s.piece || p.piece == s.cap || p.cap == s.piece || p.cap == s.cap {
+                return .Err("sdf: overlapping slice outputs")
+            }
+        }
+        let seen = std.Map.new<str, bool>()
+        for m in s.morphs {
+            if m.name.is_empty() || !std.f32.is_finite(m.weight) || seen.contains(m.name) {
+                return .Err("sdf: invalid or duplicate slice shape")
+            }
+            seen.insert(m.name.clone(), true)
+        }
+    }
+    .Ok(())
+}
+
+fn slice_output(requests: [SculptSlice], id: u32) -> bool {
+    for r in requests {
+        if id == r.piece || id == r.cap { return true }
+    }
+    false
+}
+
+priv fn slice_request(sources: [SliceSource], r: view SculptSlice) -> Result<SliceMesh, str> {
+    for i in 0u64..sources.len() {
+        let source: view SliceSource = sources[i]
+        if source.asset == r.asset && source.piece == r.source_piece { return source.cut(r) }
+    }
+    .Err("sdf: declare ${r.asset} piece ${r.source_piece} in pluginConfigs.sdf.sources")
+}
+
+/// Build all exterior and cap lists before touching the painter. Retire
+/// missing sections in the same transaction, including on replay rewind.
+fn sculpt_slices(sources: [SliceSource], mut painter: pe_render.Painter, mut k: pe_render.Keeper,
+    actor: str, requests: [SculptSlice], prior: view Option<std.Cow<SculptRecipe>>) -> Result<(), str> {
+    let edits = Vec.with_capacity<pe_render.PatchReplacement>(2u64 * requests.len())
+    for r in requests {
+        let mesh = slice_request(sources, r)?
+        let SliceMesh { shell, cap, extent } = move mesh
+        edits.push(pe_render.PatchReplacement { piece: r.piece, extent, mesh: move shell })
+        edits.push(pe_render.PatchReplacement { piece: r.cap, extent, mesh: move cap })
+    }
+    if prior is .Some(old) {
+        let previous: view SculptRecipe = old.view()
+        for r in previous.slices {
+            if !slice_output(requests, r.piece) { edits.push(pe_render.PatchReplacement { piece: r.piece }) }
+            if !slice_output(requests, r.cap) { edits.push(pe_render.PatchReplacement { piece: r.cap }) }
+        }
+    }
+    painter.replace_patch_pieces(mut k, actor, edits.view_of()) catch {
+        pe_render.PagesRefused { why } => return .Err("sdf: ${actor} slice set: ${why}")
+        err => return .Err("sdf: ${actor} slice set refused: ${err}")
+    }
+    .Ok(())
+}

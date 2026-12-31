@@ -179,6 +179,85 @@ pub fn Painter.patch_meshes(
     t.scene[0u64].write_patches(mut k, owner, slots, extent, patches)?
 }
 
+/// Fully replace one section with a single triangle list. An empty
+/// list retires the section while leaving its host registered.
+pub struct PatchReplacement {
+    pub piece: u32
+    pub extent: f32 = 1.0f32
+    pub mesh: MeshPatch = MeshPatch { slot: 0u32 }
+}
+
+priv struct PatchStaged {
+    owner: PatchOwner
+    section: PatchSection
+    boxes: Vec<PieceBounds>
+}
+
+/// A single actor can replace mutually dependent sections as a unit.
+/// Every new range must coexist with every old one until the last GPU
+/// write succeeds. This leaves ordinary incremental slot edits alone.
+pub fn Painter.replace_patch_pieces(
+    mut t: Painter, mut k: Keeper, actor: str, edits: [PatchReplacement]
+) fails { PagesRefused, pe_gpu_abi.AbiError } {
+    if edits.is_empty() { return }
+    if t.scene.is_empty() { fail PagesRefused { why: "no scene for patch geometry" } }
+    t.scene[0u64].replace_pieces(mut k, actor, edits)?
+}
+
+priv fn SceneModels.replace_pieces(
+    mut m: SceneModels, mut k: Keeper, actor: str, edits: [PatchReplacement]
+) fails { PagesRefused, pe_gpu_abi.AbiError } {
+    let first = m.patch_owner(actor, edits[0u64].piece)?
+    if edits.len() > first.count { fail PagesRefused { why: "too many replacement sections" } }
+    let plan = m.pages[0u64].pages.patches.plan()
+    let staged = Vec.with_capacity<PatchStaged>(edits.len())
+    let uploads = Vec.with_capacity<PatchUpload>(edits.len())
+    let gi = m.lists.groups[first.group].actors[first.actor].parts[0u64].gi
+    for i in 0u64..edits.len() {
+        let edit: view PatchReplacement = edits[i]
+        let owner = if i == 0u64 { first } else { m.patch_owner(actor, edit.piece)? }
+        for prior in 0u64..i {
+            if edits[prior].piece == edit.piece { fail PagesRefused { why: "duplicate replacement section" } }
+        }
+        if edit.mesh.slot != 0u32 || !std.f32.is_finite(edit.extent) ||
+            edit.extent <= 0.0f32 || edit.extent > 65536.0f32 {
+            fail PagesRefused { why: "replacement needs slot zero and a valid coordinate extent" }
+        }
+        let section = PatchSection {}
+        let work = PatchWork { boxes: Vec.filled<PieceBounds>(owner.joints, PieceBounds {}) }
+        if !edit.mesh.vertices.is_empty() || !edit.mesh.indices.is_empty() {
+            section.slots = 1u32
+            section.extent = edit.extent
+            if gi { work.regions = Vec.filled<SkinRegion>(owner.joints, SkinRegion {}) }
+            let upload = work.pack(mut plan, mut section, edit.mesh)?
+            uploads.push(move upload)
+            section.redraw()
+            section.finish_light(mut work.regions)
+        }
+        staged.push(PatchStaged { owner, section: move section, boxes: move work.boxes })
+    }
+    // Old spans return only to the private plan, after the last
+    // allocation. A refused write cannot poison a live draw address.
+    if first.host < m.living[0u64].patch_hosts.len() {
+        for edit in edits {
+            let old: view PatchSection = m.living[0u64].patch_hosts[first.host].sections[edit.piece.to_u64()]
+            for span in old.spans { plan.release(span) }
+        }
+        plan.merge()
+    }
+    let buffers = m.pages[0u64].pages.buffers
+    for i in 0u64..uploads.len() {
+        let up: view PatchUpload = uploads[i]
+        buffers.write(mut k, up.at, up.blocks, up.words)?
+    }
+    m.pages[0u64].pages.patches = move plan
+    while !staged.is_empty() {
+        let .Ok(row) = try staged.pop() else { break }
+        let PatchStaged { owner, section, boxes } = move row
+        m.publish_patches(owner, move section, move boxes)
+    }
+}
+
 /// Copy allocation and joint metadata only. The packed triangles stay put.
 priv fn PatchSection.keep_span(mut next: PatchSection, old: view PatchSection, index: u64) {
     let span = old.spans[index]

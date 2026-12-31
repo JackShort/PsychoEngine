@@ -536,6 +536,30 @@ Use one permanent, single-level skinned visual for the carrier. The patch path r
 
 The sculpt command controls the visual. In a package that links `pe-sdf`, use `pe_sdf.SculptField.carve` and `extract` to publish edits, then `trace` to query the extracted triangles in the same local frame. `sample` reads the signed distance to removed material. Rigid bodies keep their current shape until gameplay changes it. For an open passage, [replace the collider](physics.md#change-a-collider-while-retaining-its-joints) and update any secondary contact models in the same tick.
 
+### Slice an indexed skin
+
+To clip a solid at a plane, select the source model and its piece numbers in the level's configuration. Use the asset ID in the scene catalogue. An empty `sdf` configuration continues to support only sculpted interiors.
+
+```json
+"pluginConfigs": { "sdf": { "sources": [{ "asset": "bough", "pieces": [2] }] } }
+```
+
+At load, the plugin retains each selected piece's original indexed vertices and compact morph blocks once per scene. Select a single resident skinned level without clusters, strands or wind. Cloth simulation offsets and live vertex deformations are outside this bind-space operation. A carrier requires a permanent, single-level skin as above. Its palette, inverse binds and exterior material must match the source. Provide a second piece for the inside material. Keep the original actor visible until the cut, then hide the edited part and show the carrier in the same step.
+
+For example, pass this recipe to `Frame.set_model_patch` on a four-piece carrier. Both sides share a point in fitted bind metres. Each keeps the non-positive side of its outward normal. Here each side is rigidly bound to a separate carrier joint.
+
+```json
+{"slices":[
+  {"asset":"bough","sourcePiece":2,"piece":0,"cap":1,"point":[0,0.31,0],"normal":[0.2,1,0.1],"joints":[0]},
+  {"asset":"bough","sourcePiece":2,"piece":2,"cap":3,"point":[0,0.31,0],"normal":[-0.2,-1,-0.1],"joints":[1]}
+]}
+```
+
+* Omit `joints` to retain the cooked skin. One index binds that side rigidly. Otherwise specify one carrier joint per source joint. New vertices interpolate by joint identity. A cut edge requiring more than four influences is rejected. The cap inherits the same joints and weights as the rim, with its own normal, tangent and white colour. Its UV origin is (0.5, 0.5) at `point`. The optional positive `scale` defaults to 2 UV units per metre. Both sides share a projection.
+* Send current named weights in `morphs`, for example `[{"name":"full","weight":0.6}]`. They are applied before clipping. A shape change requires a new recipe. Joint motion uses the normal palette without resending geometry.
+* Use a plane crossing a solid with closed, non-branching contours. Hollow interiors stay hollow. Set `fillHoles` to cover nested cavities. Set `openSheets` when a solid also carries thin trim. Open contours stay uncapped and at least one closed loop is required. Keep each output piece unique across `pieces` and `slices` in the same recipe.
+* Update the physical split, joint ownership and contact shapes in the same simulation step. The two surfaces remain in source coordinates. Native packages using `pe-sdf` can call `SliceSource.capture` on a validated model and visual stream, then `cut` for the actual shell and cap triangle lists. The presentation path does not change collision automatically. Restore the source with the original section visibility, hide the carrier and release its edits with `Frame.clear_model_patch`.
+
 ## Character exports
 
 A character GLB needs nothing new to import. Everything below is optional, and a file without it reads as it did before: families come from the import settings, hair direction from the UVs, skin depth from the mesh, and no strands grow.

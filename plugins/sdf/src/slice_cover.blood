@@ -1,0 +1,431 @@
+/// Weld only positions on the cut, retaining every rim joint and weight.
+/// Disjoint solids, concave boundaries and holes use the engine's earcut.
+namespace pe_sdf
+
+@derive(Copy)
+priv struct SliceJunction {
+    vertex: u32
+    neighbours: [u32; 2] = [SCULPT_NONE; 2]
+    visited: bool = false
+}
+
+priv struct SliceRim {
+    nodes: Vec<SliceJunction> = []
+    numbers: std.Map<(u64, u64, u64), u32> = std.Map.new<(u64, u64, u64), u32>()
+}
+
+@derive(Copy)
+priv struct SlicePoint {
+    vertex: u32
+    x: f64
+    y: f64
+}
+
+priv struct SliceLoop {
+    points: Vec<SlicePoint> = []
+    area: f64 = 0.0
+    lo: [f64; 2] = [0.0f64; 2]
+    hi: [f64; 2] = [0.0f64; 2]
+    parent: u64 = std.u64.MAX
+    depth: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct SliceChart {
+    point: pe_math.DVec3
+    u: pe_math.Vec3
+    v: pe_math.Vec3
+    normal: pe_math.Vec3
+    sign: f32
+    scale: f32
+}
+
+priv fn slice_chart(r: view SculptSlice) -> SliceChart {
+    let n = pe_math.Vec3.from_array(r.normal).normalize_or_zero()
+    let a = n.abs()
+    let main = if a.x >= a.y && a.x >= a.z { n.x } else if a.y >= a.z { n.y } else { n.z }
+    let sign = if main < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let u = slice_tangent(n)
+    SliceChart { point: slice_double(r.point), normal: n, u, v: n.cross(u).scale(sign), sign, scale: r.scale }
+}
+
+priv fn slice_bits(x: f32) -> u64 {
+    if x == 0.0f32 { 0u64 } else { std.f32.to_bits(x).to_u64() }
+}
+
+priv fn slice_share(v: view art.ModelVertex, joint: u16) -> u32 {
+    let sum = 0u32
+    for j in 0u64..4u64 {
+        if v.joints[j] == joint { sum += v.weights[j].to_u32() }
+    }
+    sum
+}
+
+priv fn SliceRim.locate(mut rim: SliceRim, vertices: [art.ModelVertex], index: u32) -> Result<u32, str> {
+    let p = vertices[index.to_u64()].pos
+    let key = (slice_bits(p[0u64]), slice_bits(p[1u64]), slice_bits(p[2u64]))
+    if rim.numbers.get_cloned(key) is .Some(i) {
+        let old = rim.nodes[i.to_u64()].vertex
+        if old != index {
+            let a: view art.ModelVertex = vertices[old.to_u64()]
+            let b: view art.ModelVertex = vertices[index.to_u64()]
+            for k in 0u64..4u64 {
+                if a.weights[k] != 0u8 && slice_share(a, a.joints[k]) != slice_share(b, a.joints[k]) {
+                    return .Err("sdf: coincident rim vertices follow different joints")
+                }
+            }
+        }
+        return .Ok(i)
+    }
+    let i = rim.nodes.len().to_u32()
+    rim.nodes.push(SliceJunction { vertex: index })
+    rim.numbers.insert(key, i)
+    .Ok(i)
+}
+
+priv fn SliceRim.connect(mut rim: SliceRim, a: u32, b: u32) -> Result<(), str> {
+    let i = a.to_u64()
+    if rim.nodes[i].neighbours[0u64] == SCULPT_NONE { rim.nodes[i].neighbours[0u64] = b }
+    else if rim.nodes[i].neighbours[1u64] == SCULPT_NONE { rim.nodes[i].neighbours[1u64] = b }
+    else { return .Err("sdf: branching cut contour on a non-manifold edge") }
+    .Ok(())
+}
+
+priv fn slice_rim(vertices: [art.ModelVertex], edges: [[u32; 2]]) -> Result<SliceRim, str> {
+    let rim = SliceRim {}
+    let numbers = std.Map.new<u64, u64>()
+    let segments = Vec.with_capacity<[u32; 2]>(edges.len())
+    for pair in edges {
+        let a = rim.locate(vertices, pair[0u64])?
+        let b = rim.locate(vertices, pair[1u64])?
+        if a == b { continue }
+        let key = slice_edge(a, b)
+        if numbers.get_cloned(key) is .Some(i) {
+            // A coplanar edge with two retained faces is internal.
+            if segments[i][0u64] != b || segments[i][1u64] != a {
+                return .Err("sdf: inconsistent or non-manifold rim winding")
+            }
+            segments[i] = [SCULPT_NONE; 2]
+        } else {
+            numbers.insert(key, segments.len())
+            segments.push([a, b])
+        }
+    }
+    for edge in segments {
+        if edge[0u64] == SCULPT_NONE { continue }
+        rim.connect(edge[0u64], edge[1u64])?
+        rim.connect(edge[1u64], edge[0u64])?
+    }
+    .Ok(move rim)
+}
+
+priv fn SliceRim.extract_loops(mut rim: SliceRim, vertices: [art.ModelVertex], chart: SliceChart,
+    open_sheets: bool) -> Result<Vec<SliceLoop>, str> {
+    let rings = Vec.new<SliceLoop>()
+    let u = slice_double(chart.u.to_array())
+    let v = slice_double(chart.v.to_array())
+    // Start open components at an endpoint. A sheet has no volume to
+    // close, but its original faces remain clipped on the exterior.
+    for pass in 0u64..2u64 {
+        for i in 0u64..rim.nodes.len() {
+            if rim.nodes[i].visited || rim.nodes[i].neighbours[0u64] == SCULPT_NONE { continue }
+            let open = rim.nodes[i].neighbours[1u64] == SCULPT_NONE
+            if pass == 0u64 && !open { continue }
+            if open && !open_sheets { return .Err("sdf: open cut contour on a solid source") }
+            let ring = SliceLoop {}
+            let (prior, here) = (SCULPT_NONE, i.to_u32())
+            while here != SCULPT_NONE {
+                let node = rim.nodes[here.to_u64()]
+                if node.visited { break }
+                rim.nodes[here.to_u64()].visited = true
+                if !open {
+                    let d = slice_double(vertices[node.vertex.to_u64()].pos).sub(chart.point)
+                    ring.points.push(SlicePoint { vertex: node.vertex, x: d.dot(u), y: d.dot(v) })
+                }
+                let next = if node.neighbours[0u64] != prior { node.neighbours[0u64] } else { node.neighbours[1u64] }
+                prior = here
+                here = next
+            }
+            if open { continue }
+            let n = ring.points.len()
+            if here != i.to_u32() || n < 3u64 { return .Err("sdf: incomplete cut contour") }
+            let first = ring.points[0u64]
+            ring.lo = [first.x, first.y]
+            ring.hi = ring.lo
+            for p in ring.points {
+                ring.lo = [pe_math.f64_min(ring.lo[0u64], p.x), pe_math.f64_min(ring.lo[1u64], p.y)]
+                ring.hi = [pe_math.f64_max(ring.hi[0u64], p.x), pe_math.f64_max(ring.hi[1u64], p.y)]
+            }
+            ring.area = std.f64.abs(slice_signed(ring.points.view_of()))
+            if !(ring.area > 0.0) { return .Err("sdf: collapsed cut contour") }
+            rings.push(move ring)
+        }
+    }
+    if rings.is_empty() { return .Err("sdf: no closed solid at the requested plane") }
+    .Ok(move rings)
+}
+
+priv fn slice_contains(ring: [SlicePoint], point: SlicePoint) -> bool {
+    let inside = false
+    let a = ring[ring.len() - 1u64]
+    for b in ring {
+        if (a.y > point.y) != (b.y > point.y) &&
+            point.x < a.x + (point.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+            inside = !inside
+        }
+        a = b
+    }
+    inside
+}
+
+/// Reject even a tangent contact as a hole. The projected loops can
+/// belong to different closed solids, e.g. a rivet sunk into a handle.
+priv fn slice_touch(a: SlicePoint, b: SlicePoint, c: SlicePoint, d: SlicePoint) -> bool {
+    if pe_math.f64_max(a.x, b.x) < pe_math.f64_min(c.x, d.x) || pe_math.f64_min(a.x, b.x) > pe_math.f64_max(c.x, d.x) ||
+        pe_math.f64_max(a.y, b.y) < pe_math.f64_min(c.y, d.y) || pe_math.f64_min(a.y, b.y) > pe_math.f64_max(c.y, d.y) {
+        return false
+    }
+    let ac = slice_area(a, b, c)
+    let ad = slice_area(a, b, d)
+    if (ac > 0.0 && ad > 0.0) || (ac < 0.0 && ad < 0.0) { return false }
+    let ca = slice_area(c, d, a)
+    let cb = slice_area(c, d, b)
+    !((ca > 0.0 && cb > 0.0) || (ca < 0.0 && cb < 0.0))
+}
+
+priv fn slice_overlap(inner: view SliceLoop, outer: view SliceLoop) -> bool {
+    if inner.hi[0u64] < outer.lo[0u64] || inner.lo[0u64] > outer.hi[0u64] ||
+        inner.hi[1u64] < outer.lo[1u64] || inner.lo[1u64] > outer.hi[1u64] { return false }
+    let a = inner.points[inner.points.len() - 1u64]
+    for b in inner.points {
+        let c = outer.points[outer.points.len() - 1u64]
+        for d in outer.points {
+            if slice_touch(a, b, c, d) { return true }
+            c = d
+        }
+        a = b
+    }
+    false
+}
+
+/// A witness point suffices only for *disjoint* boundaries. An inner
+/// segment can cross a concave bay with both its endpoints inside.
+priv fn slice_encloses(outer: view SliceLoop, inner: view SliceLoop) -> bool {
+    if inner.lo[0u64] <= outer.lo[0u64] || inner.hi[0u64] >= outer.hi[0u64] ||
+        inner.lo[1u64] <= outer.lo[1u64] || inner.hi[1u64] >= outer.hi[1u64] { return false }
+    slice_contains(outer.points.view_of(), inner.points[0u64]) && !slice_overlap(inner, outer)
+}
+
+priv fn slice_nest(mut rings: Vec<SliceLoop>, fill: bool) -> Result<(), str> {
+    for i in 0u64..rings.len() {
+        let parent = std.u64.MAX
+        let best = std.f64.MAX
+        for j in 0u64..rings.len() {
+            if rings[j].area <= rings[i].area || rings[j].area >= best { continue }
+            if !slice_encloses(rings[j], rings[i]) { continue }
+            parent = j
+            best = rings[j].area
+        }
+        rings[i].parent = parent
+    }
+    // Two crossing children of one outer loop cannot be passed to
+    // earcut as holes. Filled independent solids retain distinct skin
+    // boundaries. Avoid inventing a Boolean for intersecting cavities.
+    for i in 0u64..rings.len() {
+        if rings[i].parent == std.u64.MAX { continue }
+        for j in 0u64..i {
+            if rings[j].parent != rings[i].parent || !slice_overlap(rings[i], rings[j]) { continue }
+            if !fill { return .Err("sdf: intersecting holes need a manifold source") }
+            rings[i].parent = std.u64.MAX
+            break
+        }
+    }
+    for i in 0u64..rings.len() {
+        let ancestor = rings[i].parent
+        while ancestor != std.u64.MAX {
+            rings[i].depth += 1u64
+            ancestor = rings[ancestor].parent
+        }
+    }
+    .Ok(())
+}
+
+priv fn slice_area(a: SlicePoint, b: SlicePoint, c: SlicePoint) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Signed twice-area in a frame local to the loop. Avoid subtracting
+/// two large world-space products when the plane's origin is far away.
+priv fn slice_signed(loop_points: [SlicePoint]) -> f64 {
+    let area = 0.0f64
+    for i in 2u64..loop_points.len() {
+        area += slice_area(loop_points[0u64], loop_points[i - 1u64], loop_points[i])
+    }
+    area
+}
+
+/// Earcut can omit collinear corners. Only split the original boundary
+/// edge in this same contour. A coincident interior diagonal or nearby
+/// hole is not a substitute for the missing neighbour.
+priv fn slice_recover(mut ids: Vec<u64>, points: [SlicePoint], holes: [u64]) -> Result<(), str> {
+    let expected = points.len() + 2u64 * holes.len() - 2u64
+    if ids.len() == expected * 3u64 { return .Ok(()) }
+    let seen = Vec.filled<bool>(points.len(), false)
+    for i in ids { seen[i] = true }
+    let contour = 0u64
+    let lo = 0u64
+    let hi = if holes.is_empty() { points.len() } else { holes[0u64] }
+    for i in 0u64..points.len() {
+        if i == hi {
+            lo = hi
+            contour += 1u64
+            hi = if contour == holes.len() { points.len() } else { holes[contour] }
+        }
+        if seen[i] { continue }
+        let left = i
+        let right = i
+        for j in 1u64..(hi - lo) {
+            let a = lo + (i - lo + j) % (hi - lo)
+            let b = lo + (i - lo + hi - lo - j) % (hi - lo)
+            if left == i && seen[b] { left = b }
+            if right == i && seen[a] { right = a }
+            if left != i && right != i { break }
+        }
+        if left == right { return .Err("sdf: triangulation lost a contour") }
+        let p = points[i]
+        let found = false
+        for k in 0u64..ids.len() / 3u64 {
+            let first = 3u64 * k
+            for j in 0u64..3u64 {
+                let a = ids[first + j]
+                let corner = first + (j + 1u64) % 3u64
+                let b = ids[corner]
+                if !((left == a && right == b) || (left == b && right == a)) { continue }
+                let c = ids[first + (j + 2u64) % 3u64]
+                let d = (p.x - points[a].x) * (p.x - points[b].x) + (p.y - points[a].y) * (p.y - points[b].y)
+                if d >= 0.0 || std.f64.abs(slice_area(points[a], points[b], p)) > 1e-14 { continue }
+                ids[corner] = i
+                ids.push(i)
+                ids.push(b)
+                ids.push(c)
+                seen[i] = true
+                found = true
+                break
+            }
+            if found { break }
+        }
+        if !found { return .Err("sdf: triangulation omitted a rim corner") }
+    }
+    if ids.len() != expected * 3u64 { return .Err("sdf: incomplete cap triangulation") }
+    .Ok(())
+}
+
+priv fn slice_direction_bit(a: u64, b: u64) -> u8 {
+    if a < b { 1u8 } else { 2u8 }
+}
+
+/// A triangle count alone cannot prove that a concavity is covered or
+/// that a hole was bridged correctly. Require every indexed boundary
+/// once with its proper orientation, every internal edge in opposite
+/// directions, and the filled area of the outer loop minus its holes.
+priv fn slice_coverage(ids: [u64], points: [SlicePoint], holes: [u64]) -> Result<(), str> {
+    let edges = std.Map.with_capacity<u64, u8>(ids.len())
+    let single = 0u64
+    let area = 0.0f64
+    for k in 0u64..ids.len() / 3u64 {
+        let first = k * 3u64
+        let value = slice_area(points[ids[first]], points[ids[first + 1u64]], points[ids[first + 2u64]])
+        if value == 0.0 { return .Err("sdf: collapsed cap triangle") }
+        area += std.f64.abs(value)
+        for j in 0u64..3u64 {
+            let a = ids[first + j]
+            let b = ids[first + (j + 1u64) % 3u64]
+            let key = slice_edge(a.to_u32(), b.to_u32())
+            let was = edges.get_cloned(key) ?? 0u8
+            let bit = if value > 0.0 { slice_direction_bit(a, b) } else { slice_direction_bit(b, a) }
+            if (was & bit) != 0u8 { return .Err("sdf: overlapping cap triangles") }
+            edges.insert(key, was | bit)
+            if was == 0u8 { single += 1u64 } else { single -= 1u64 }
+        }
+    }
+    if single != points.len() { return .Err("sdf: open edges inside the cap") }
+    let wanted = 0.0f64
+    let outer = 0.0f64
+    let start = 0u64
+    for row in 0u64..(holes.len() + 1u64) {
+        let stop = if row == holes.len() { points.len() } else { holes[row] }
+        let signed = slice_signed(points[start..stop])
+        if row == 0u64 {
+            outer = std.f64.abs(signed)
+            wanted = outer
+        } else {
+            wanted -= std.f64.abs(signed)
+        }
+        let forward = (row == 0u64) == (signed > 0.0)
+        let a = stop - 1u64
+        for b in start..stop {
+            let key = slice_edge(a.to_u32(), b.to_u32())
+            let bit = if forward { slice_direction_bit(a, b) } else { slice_direction_bit(b, a) }
+            if (edges.get_cloned(key) ?? 0u8) != bit { return .Err("sdf: cap does not follow the rim") }
+            a = b
+        }
+        start = stop
+    }
+    if wanted <= 0.0 || std.f64.abs(area - wanted) > outer * 1e-9 {
+        return .Err("sdf: cap area differs from the source contours")
+    }
+    .Ok(())
+}
+
+priv fn slice_face(mut cap: pe_render.MeshPatch, vertices: [art.ModelVertex], rings: [SliceLoop],
+    index: u64, chart: SliceChart) -> Result<(), str> {
+    let points = Vec.new<SlicePoint>()
+    points.append_copy(rings[index].points)
+    let holes = Vec.new<u64>()
+    for j in 0u64..rings.len() {
+        if rings[j].parent != index { continue }
+        holes.push(points.len())
+        points.append_copy(rings[j].points)
+    }
+    let xy = Vec.with_capacity<f64>(points.len() * 2u64)
+    for p in points { xy.push(p.x); xy.push(p.y) }
+    let ids = pe_math.triangulate_2d(xy.view_of(), holes.view_of()) catch {
+        pe_math.TriangulationError { message } => return .Err("sdf: cannot close cut contour: ${message}")
+    }
+    slice_recover(mut ids, points.view_of(), holes.view_of())?
+    slice_coverage(ids.view_of(), points.view_of(), holes.view_of())?
+    let start = cap.vertices.len().to_u32()
+    let sign = if chart.sign < 0.0f32 { -127i8 } else { 127i8 }
+    for p in points {
+        // Clone the GPU-snapped position and its full original skin.
+        let v = vertices[p.vertex.to_u64()]
+        v.uv = [0.5f32 + p.x.to_f32() * chart.scale, 0.5f32 + p.y.to_f32() * chart.scale]
+        v.color = [255u8; 4]
+        v.normal = [0i8; 4]
+        slice_basis(mut v, chart.normal, chart.u, sign)
+        cap.vertices.push(v)
+    }
+    for k in 0u64..ids.len() / 3u64 {
+        let (a, b, c) = (ids[3u64 * k], ids[3u64 * k + 1u64], ids[3u64 * k + 2u64])
+        let side = slice_area(points[a], points[b], points[c]) * chart.sign.to_f64()
+        cap.indices.push(start + a.to_u32())
+        cap.indices.push(start + (if side < 0.0 { c } else { b }).to_u32())
+        cap.indices.push(start + (if side < 0.0 { b } else { c }).to_u32())
+    }
+    .Ok(())
+}
+
+fn slice_cover(vertices: [art.ModelVertex], edges: [[u32; 2]],
+    r: view SculptSlice) -> Result<pe_render.MeshPatch, str> {
+    let chart = slice_chart(r)
+    let rim = slice_rim(vertices, edges)?
+    let rings = rim.extract_loops(vertices, chart, r.open_sheets)?
+    slice_nest(mut rings, r.fill_holes)?
+    let cap = pe_render.MeshPatch { slot: 0u32 }
+    for i in 0u64..rings.len() {
+        if r.fill_holes || rings[i].depth % 2u64 == 0u64 {
+            slice_face(mut cap, vertices, rings.view_of(), i, chart)?
+        }
+    }
+    .Ok(move cap)
+}

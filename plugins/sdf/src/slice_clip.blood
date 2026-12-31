@@ -1,0 +1,214 @@
+/// Clip the indexed exterior in fitted bind space. One vertex per
+/// crossed source edge preserves the exterior's separate UV charts.
+namespace pe_sdf
+
+/// Both sections use the same palette and packing grid. Local indices
+/// are ready for the renderer, or a caller's own triangle contact query.
+pub struct SliceMesh {
+    pub shell: pe_render.MeshPatch
+    pub cap: pe_render.MeshPatch
+    pub extent: f32
+}
+
+priv struct SliceClip {
+    kept: Vec<u32>
+    edges: std.Map<u64, u32> = std.Map.new<u64, u32>()
+    rim: Vec<[u32; 2]> = []
+    shell: pe_render.MeshPatch = pe_render.MeshPatch { slot: 0u32 }
+}
+
+@inline
+fn slice_direction(row: [i8; 4]) -> pe_math.Vec3 {
+    pe_math.Vec3.new(row[0u64].to_f32(), row[1u64].to_f32(), row[2u64].to_f32()).scale(1.0f32 / 127.0f32)
+}
+
+priv fn slice_axis(d: pe_math.Vec3, fourth: i8) -> [i8; 4] {
+    [std.f32.round(127.0f32 * d.x).to_i8(), std.f32.round(127.0f32 * d.y).to_i8(),
+        std.f32.round(127.0f32 * d.z).to_i8(), fourth]
+}
+
+fn slice_tangent(n: pe_math.Vec3) -> pe_math.Vec3 {
+    let a = if std.f32.abs(n.x) > 0.85f32 { pe_math.Vec3.unit_z() } else { pe_math.Vec3.unit_x() }
+    a.sub(n.scale(n.dot(a))).normalize_or_zero()
+}
+
+fn slice_basis(mut v: art.ModelVertex, normal: pe_math.Vec3, tangent: pe_math.Vec3, hand: i8) {
+    let n = normal.normalize_or_zero()
+    if n == pe_math.Vec3.zero() { n = slice_direction(v.normal).normalize_or_zero() }
+    let t = tangent.sub(n.scale(tangent.dot(n))).normalize_or_zero()
+    if t == pe_math.Vec3.zero() { t = slice_tangent(n) }
+    v.normal = slice_axis(n, v.normal[3u64])
+    v.tangent = slice_axis(t, hand)
+}
+
+/// Blend in joint space, not in the order of the four slots. Allocate
+/// the 255 integer weight units by largest remainder, breaking equal
+/// remainders by joint number. Refuse an unrepresentable edge explicitly.
+priv fn slice_weights(mut v: art.ModelVertex, a: view art.ModelVertex, b: view art.ModelVertex,
+    t: f64) -> Result<(), str> {
+    if a.joints == b.joints && a.weights == b.weights { return .Ok(()) }
+    let ids = [0u16; 4]
+    let amounts = [0.0f64; 4]
+    let count = 0u64
+    for k in 0u64..8u64 {
+        let slot = k % 4u64
+        let id = if k < 4u64 { a.joints[slot] } else { b.joints[slot] }
+        let value = if k < 4u64 { a.weights[slot].to_f64() * (1.0 - t) }
+            else { b.weights[slot].to_f64() * t }
+        if value <= 0.0 { continue }
+        let at = 0u64
+        while at < count && ids[at] != id { at += 1u64 }
+        if at == count {
+            if count == 4u64 { return .Err("sdf: cut edge exceeds the four available joint influences") }
+            ids[count] = id
+            count += 1u64
+        }
+        amounts[at] += value
+    }
+    v.joints = ids
+    v.weights = [0u8; 4]
+    let total = 0u64
+    for k in 0u64..count {
+        let whole = std.f64.floor(amounts[k])
+        total += whole.to_u64()
+        v.weights[k] = whole.to_u8()
+        amounts[k] -= whole
+    }
+    if total > 255u64 || total + count < 255u64 { return .Err("sdf: invalid source joint weights") }
+    while total < 255u64 {
+        let best = 0u64
+        for k in 1u64..count {
+            if amounts[k] > amounts[best] || (amounts[k] == amounts[best] && ids[k] < ids[best]) { best = k }
+        }
+        v.weights[best] += 1u8
+        amounts[best] = -1.0
+        total += 1u64
+    }
+    .Ok(())
+}
+
+priv fn slice_between(a: view art.ModelVertex, b: view art.ModelVertex, t: f64) -> Result<art.ModelVertex, str> {
+    let base = if t <= 0.5 { a } else { b }
+    let v = art.ModelVertex {
+        pos: base.pos, normal: base.normal, tangent: base.tangent, uv: base.uv
+        color: base.color, joints: base.joints, weights: base.weights
+    }
+    for i in 0u64..3u64 { v.pos[i] = ((1.0 - t) * a.pos[i].to_f64() + t * b.pos[i].to_f64()).to_f32() }
+    for i in 0u64..2u64 { v.uv[i] = ((1.0 - t) * a.uv[i].to_f64() + t * b.uv[i].to_f64()).to_f32() }
+    for i in 0u64..4u64 {
+        v.color[i] = std.f64.round((1.0 - t) * a.color[i].to_f64() + t * b.color[i].to_f64()).to_u8()
+    }
+    let normal = slice_direction(a.normal).lerp(slice_direction(b.normal), t.to_f32())
+    let tangent = slice_direction(a.tangent).lerp(slice_direction(b.tangent), t.to_f32())
+    let hand = v.tangent[3u64]
+    slice_basis(mut v, normal, tangent, hand)
+    slice_weights(mut v, a, b, t)?
+    .Ok(v)
+}
+
+priv fn SliceClip.original(mut c: SliceClip, vertices: [art.ModelVertex], i: u32) -> u32 {
+    let at = i.to_u64()
+    if c.kept[at] == SCULPT_NONE {
+        c.kept[at] = c.shell.vertices.len().to_u32()
+        c.shell.vertices.push(vertices[at])
+    }
+    c.kept[at]
+}
+
+fn slice_edge(a: u32, b: u32) -> u64 {
+    (std.num.min(a, b).to_u64() << 32u64) | std.num.max(a, b).to_u64()
+}
+
+priv fn SliceClip.crossing(mut c: SliceClip, vertices: [art.ModelVertex], distances: [f64],
+    a: u32, b: u32) -> Result<u32, str> {
+    let key = slice_edge(a, b)
+    if c.edges.get_cloned(key) is .Some(index) { return .Ok(index) }
+    // Same arithmetic on both sides, including independently split UV
+    // seams whose two triangles may store their edges in opposite order.
+    let i = a.to_u64()
+    let j = b.to_u64()
+    for axis in 0u64..3u64 {
+        if vertices[i].pos[axis] == vertices[j].pos[axis] { continue }
+        if vertices[i].pos[axis] > vertices[j].pos[axis] { i = b.to_u64(); j = a.to_u64() }
+        break
+    }
+    let t = distances[i] / (distances[i] - distances[j])
+    let v = slice_between(vertices[i], vertices[j], t)?
+    let index = c.shell.vertices.len().to_u32()
+    c.shell.vertices.push(v)
+    c.edges.insert(key, index)
+    .Ok(index)
+}
+
+priv fn SliceClip.triangle(mut c: SliceClip, vertices: [art.ModelVertex], distances: [f64],
+    corners: [u32; 3]) -> Result<(), str> {
+    let kept = [0u32; 4]
+    let boundary = [false; 4]
+    let n = 0u64
+    for i in 0u64..3u64 {
+        let a = corners[i]
+        let b = corners[(i + 1u64) % 3u64]
+        let u = distances[a.to_u64()]
+        let v = distances[b.to_u64()]
+        if u <= 0.0 {
+            kept[n] = c.original(vertices, a)
+            boundary[n] = u == 0.0
+            n += 1u64
+        }
+        if (u < 0.0 && v > 0.0) || (u > 0.0 && v < 0.0) {
+            kept[n] = c.crossing(vertices, distances, a, b)?
+            boundary[n] = true
+            n += 1u64
+        }
+    }
+    if n < 3u64 { return .Ok(()) }
+    for j in 2u64..n {
+        c.shell.indices.push(kept[0u64])
+        c.shell.indices.push(kept[j - 1u64])
+        c.shell.indices.push(kept[j])
+    }
+    for j in 0u64..n {
+        let next = (j + 1u64) % n
+        if boundary[j] && boundary[next] { c.rim.push([kept[j], kept[next]]) }
+    }
+    .Ok(())
+}
+
+@inline
+fn slice_double(v: [f32; 3]) -> pe_math.DVec3 {
+    pe_math.DVec3.new(v[0u64].to_f64(), v[1u64].to_f64(), v[2u64].to_f64())
+}
+
+/// Clip the fitted triangles, then weld just the boundary on the actual
+/// GPU packing lattice. Both complementary sections derive their extent
+/// from the entire source, so a long piece and its short end still meet.
+pub fn SliceSource.cut(src: view SliceSource, r: view SculptSlice) -> Result<SliceMesh, str> {
+    let point = slice_double(r.point)
+    let normal = slice_double(r.normal).normalize_or_zero()
+    if normal == pe_math.DVec3.zero() || !point.is_finite() || !normal.is_finite() ||
+        !(r.scale > 0.0f32) || !std.f32.is_finite(r.scale) {
+        return .Err("sdf: expected a finite cutting plane and positive cap scale")
+    }
+    let vertices = src.fitted(r)?
+    let reach = art.pack_reach(vertices.view_of())
+    if reach <= 0.0f32 || reach >= 65536.0f32 { return .Err("sdf: slice is outside the patch coordinate range") }
+    // Snapping an 18-bit position may round the last 32 f32 values
+    // of a binade to its upper boundary. Validate both sides on that
+    // common grid, including when only one half contains the extremum.
+    let bits = std.f32.to_bits(reach)
+    let high = bits | 0x007f_ffffu32
+    let extent = std.f32.from_bits(if high - bits < 32u32 { high + 1u32 } else { high })
+    let distances = Vec.with_capacity<f64>(vertices.len())
+    for v in vertices { distances.push(slice_double(v.pos).sub(point).dot(normal)) }
+    let clip = SliceClip { kept: Vec.filled<u32>(vertices.len(), SCULPT_NONE) }
+    let ids = src.stream.indices.view_of()
+    clip.shell.indices = Vec.with_capacity<u32>(ids.len())
+    for j in 0u64..ids.len() / 3u64 {
+        let a = 3u64 * j
+        clip.triangle(vertices.view_of(), distances.view_of(), [ids[a], ids[a + 1u64], ids[a + 2u64]])?
+    }
+    if clip.rim.is_empty() { return .Err("sdf: plane misses the source surface") }
+    art.pack_snap_to(mut clip.shell.vertices, extent)
+    let cap = slice_cover(clip.shell.vertices.view_of(), clip.rim.view_of(), r)?
+    .Ok(SliceMesh { shell: move clip.shell, cap: move cap, extent })
+}

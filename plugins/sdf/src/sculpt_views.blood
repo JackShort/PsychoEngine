@@ -7,6 +7,7 @@ pub struct SculptSurfaces {
     last: Option<std.Cow<Vec<world.ActorPatch>>> = .None
     live: Vec<SculptTrack> = []
     owners: Vec<SculptBody> = []
+    sources: Vec<SliceSource> = []
 }
 
 struct SculptBody {
@@ -14,6 +15,7 @@ struct SculptBody {
     actor: str
     payload: std.Cow<str>
     recipe: std.Cow<SculptRecipe>
+    installed: Option<std.Cow<SculptRecipe>> = .None
 }
 
 struct SculptTrack {
@@ -240,6 +242,34 @@ priv fn SculptSurfaces.retire(mut s: SculptSurfaces, mut painter: pe_render.Pain
     .Ok(())
 }
 
+/// Keep the actual published recipe separate from the requested one.
+/// An unsuccessful replacement still owns the old geometry. Another
+/// edit can supersede it or retry it without losing the old slot list.
+priv fn SculptSurfaces.replace_slices(mut s: SculptSurfaces, mut painter: pe_render.Painter,
+    mut k: pe_render.Keeper, j: u64) -> Result<(), str> {
+    let recipe = s.owners[j].recipe.clone()
+    if s.owners[j].installed is .Some(previous) {
+        if previous.shares(recipe) { return .Ok(()) }
+    } else if recipe.view().slices.is_empty() {
+        return .Ok(())
+    }
+    let actor = s.owners[j].actor.clone()
+    let cuts = recipe.view().slices.view_of()
+    sculpt_slices(s.sources.view_of(), mut painter, mut k, actor, cuts, s.owners[j].installed)?
+    // The transaction can take over an old incremental slot. Forget
+    // that field only after commit and never clear its new replacement.
+    let i = 0u64
+    while i < s.live.len() {
+        if s.live[i].actor == actor && slice_output(cuts, s.live[i].piece) {
+            let _ = s.live.swap_remove(i) catch { _ => return .Err("Sculpt lost a replaced field") }
+        } else {
+            i += 1u64
+        }
+    }
+    s.owners[j].installed = if cuts.is_empty() { .None } else { .Some(recipe.clone()) }
+    .Ok(())
+}
+
 /// No scan or allocation on an unchanged frame, including the empty case.
 pub fn SculptSurfaces.present(mut s: SculptSurfaces, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
     poses: view world.Poses) -> Result<(), str> {
@@ -253,17 +283,35 @@ pub fn SculptSurfaces.present(mut s: SculptSurfaces, mut painter: pe_render.Pain
             let .Some(place) = poses.place_of(entry.who) else { continue }
             let .Some(id) = poses.key_at(place) else { continue }
             let data = s.decode(entry)?
-            if data.view().pieces.is_empty() { continue }
-            owners.push(SculptBody { who: entry.who, actor: id.to_owned(), payload: entry.payload.clone(), recipe: move data })
+            if data.view().pieces.is_empty() && data.view().slices.is_empty() { continue }
+            let installed: Option<std.Cow<SculptRecipe>> = .None
+            if !s.sources.is_empty() {
+                for owner in s.owners {
+                    if owner.who == entry.who && owner.actor == id {
+                        if owner.installed is .Some(old) { installed = .Some(old.clone()) }
+                        break
+                    }
+                }
+            }
+            owners.push(SculptBody {
+                who: entry.who, actor: id.to_owned(), payload: entry.payload.clone(), recipe: move data, installed: move installed
+            })
         }
     }
     // The actor generation and chart must match before reusing slots.
     // apply_piece compares actual strokes, including edits made on rewind.
     s.last = .None
     s.retire(mut painter, owners.view_of())?
+    // Preserve the intended owner even if a later upload is refused.
+    s.owners = move owners
+    for j in 0u64..s.owners.len() {
+        if s.owners[j].installed is .Some(_) || !s.owners[j].recipe.view().slices.is_empty() {
+            s.replace_slices(mut painter, mut k, j)?
+        }
+    }
     let i = 0u64
     while i < s.live.len() {
-        if s.live[i].current(owners.view_of()) {
+        if s.live[i].current(s.owners.view_of()) {
             i += 1u64
         } else {
             // The host stays registered, but this piece changed or vanished.
@@ -271,9 +319,6 @@ pub fn SculptSurfaces.present(mut s: SculptSurfaces, mut painter: pe_render.Pain
             let _ = s.live.swap_remove(i) catch { _ => return .Err("Sculpt list lost its region") }
         }
     }
-    // Retain the intended owner list even on a refused upload. Releasing
-    // an owner before its first piece was accepted is a no-op.
-    s.owners = move owners
     for j in 0u64..s.owners.len() {
         let who = s.owners[j].who
         let actor = s.owners[j].actor.clone()

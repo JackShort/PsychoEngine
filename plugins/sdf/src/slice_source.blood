@@ -1,0 +1,190 @@
+/// Retain only selected indexed sections and their packed shape rows.
+/// Capture once from the same foundation the renderer will upload. No
+/// geometry is added to a script, pose snapshot, or actor's wire edit.
+namespace pe_sdf
+
+@derive(std.Json)
+priv struct SliceSelection {
+    asset: str
+    pieces: Vec<u32>
+}
+
+@derive(std.Json)
+priv struct SliceConfig {
+    sources: Vec<SliceSelection> = []
+}
+
+pub struct SliceSource {
+    asset: str
+    piece: u32
+    palette: u64
+    stream: art.VisualStream
+    offset: u32 = 0u32
+    span: Option<art.MorphSpan> = .None
+    targets: Vec<SculptMorph> = []
+}
+
+/// Open a fresh live cache and report whether this scene needs the patch arena.
+pub fn SculptSurfaces.prepare(mut s: SculptSurfaces, p: view world.Project, cat: view art.Catalogue,
+    stream: view art.VisualStream) -> Result<bool, str> {
+    let next = SculptSurfaces.for_scene(p, cat, stream)?
+    s = move next
+    .Ok(p.plugin_enabled("sdf"))
+}
+
+/// A view owns this cache. No source, vertex-scan or per-frame capture
+/// in a project that only uses subtractive fields.
+pub fn SculptSurfaces.for_scene(p: view world.Project, cat: view art.Catalogue,
+    stream: view art.VisualStream) -> Result<SculptSurfaces, str> {
+    let result = SculptSurfaces {}
+    if !p.plugin_enabled("sdf") { return .Ok(move result) }
+    let .Some(text) = p.game.plugin_configs.get_view("sdf") else { return .Ok(move result) }
+    if text == "{}" || text == "null" || text == "true" || text == "false" { return .Ok(move result) }
+    let cfg = std.json.decode<SliceConfig>(text) catch {
+        std.json.Bad { at, expected, .. } => return .Err("sdf.sources: expected ${expected} at byte ${at}")
+    }
+    for j in 0u64..cfg.sources.len() {
+        let row: view SliceSelection = cfg.sources[j]
+        if row.asset.is_empty() || row.pieces.is_empty() { return .Err("sdf.sources: specify an asset and pieces") }
+        let match_at = cat.models.len()
+        for i in 0u64..cat.models.len() {
+            if cat.models[i].source != row.asset { continue }
+            if match_at != cat.models.len() {
+                return .Err("sdf.sources: ambiguous model ${row.asset}")
+            }
+            match_at = i
+        }
+        if match_at == cat.models.len() { return .Err("sdf.sources: missing scene model ${row.asset}") }
+        for id in row.pieces {
+            for old in result.sources {
+                if old.asset == row.asset && old.piece == id {
+                    return .Err("sdf.sources: duplicate ${row.asset} piece ${id}")
+                }
+            }
+            for group in cat.groups {
+                if group.slot.to_u64() == match_at && group.piece.to_u64() == id.to_u64() {
+                    return .Err("sdf.sources: ${row.asset} piece ${id} is clustered")
+                }
+            }
+            let source = SliceSource.capture(cat.models[match_at], id, stream)?
+            result.sources.push(move source)
+        }
+    }
+    .Ok(move result)
+}
+
+/// 'stream' must be the validated visual stream that contains this model.
+/// Number its indices locally without splitting UV seams or combining
+/// vertices that legitimately have different material coordinates.
+pub fn SliceSource.capture(model: view art.Model, id: u32,
+    stream: view art.VisualStream) -> Result<SliceSource, str> {
+    if id.to_u64() >= model.pieces.len() || model.detail is .Some(_) || !model.steps.is_empty() ||
+        (model.page is .Some(page) && page != 0u32) {
+        return .Err("sdf.sources: ${model.source} piece ${id} needs a single resident level")
+    }
+    let p: view art.Piece = model.pieces[id.to_u64()]
+    let .Some(skin) = p.skin else { return .Err("sdf.sources: ${model.source} piece ${id} has no skin") }
+    let start = p.first.to_u64()
+    let end = start + p.count.to_u64()
+    if skin >= model.rig.skins.len() || p.count < 3u32 || p.count % 3u32 != 0u32 ||
+        end > stream.indices.len() || p.tress is .Some(_) || p.material.wind is .Some(_) {
+        return .Err("sdf.sources: ${model.source} piece ${id} needs indexed, skinned triangles")
+    }
+    let ids = stream.indices.view_of()[start..end]
+    let (lo, hi) = (ids[0u64], ids[0u64])
+    for at in ids { lo = std.num.min(lo, at); hi = std.num.max(hi, at) }
+    if hi.to_u64() >= stream.vertices.len() {
+        return .Err("sdf.sources: ${model.source} piece ${id} lies outside resident vertices")
+    }
+    let count = 1u64 + (hi - lo).to_u64()
+    let src = SliceSource {
+        asset: model.source.clone(), piece: id, palette: model.rig.skins[skin].joints.len()
+        stream: art.VisualStream.new()
+    }
+    src.stream.vertices = Vec.with_capacity<art.ModelVertex>(count)
+    for i in 0u64..count { src.stream.vertices.push(stream.vertices[lo.to_u64() + i]) }
+    src.stream.indices = Vec.with_capacity<u32>(ids.len())
+    for index in ids { src.stream.indices.push(index - lo) }
+    let .Some(span) = p.morph else { return .Ok(move src) }
+    let .Some(node) = p.node else { return .Err("sdf.sources: missing shape node on ${model.source} piece ${id}") }
+    for row in model.rig.morphs {
+        if row.node != node { continue }
+        for target in row.targets {
+            src.targets.push(SculptMorph { name: target.name.clone(), weight: target.weight })
+        }
+    }
+    if src.targets.len() != span.scales.len() || span.vertex > lo ||
+        hi - span.vertex >= span.vertices || span.first.to_u64() + span.count() > stream.deltas.len() {
+        return .Err("sdf.sources: invalid morph rows on ${model.source} piece ${id}")
+    }
+    // Keep each compacted block intact. Sparse offsets are relative to
+    // its first record and vertex numbers relative to the original span.
+    let local = art.MorphSpan {
+        vertex: 0u32, vertices: span.vertices, first: 0u32
+        scales: [v for v in span.scales], blocks: [v for v in span.blocks], ends: [v for v in span.ends]
+    }
+    src.offset = lo - span.vertex
+    let changes = span.count()
+    src.stream.deltas = Vec.with_capacity<art.MorphDelta>(changes)
+    let base = span.first.to_u64()
+    for i in 0u64..changes { src.stream.deltas.push(stream.deltas[base + i]) }
+    src.span = .Some(move local)
+    .Ok(move src)
+}
+
+priv fn SliceSource.weights(src: view SliceSource, request: view SculptSlice) -> Result<Vec<f32>, str> {
+    let weights = [target.weight for target in src.targets]
+    for setting in request.morphs {
+        let found = false
+        for i in 0u64..src.targets.len() {
+            if src.targets[i].name != setting.name { continue }
+            weights[i] = setting.weight
+            found = true
+        }
+        if !found { return .Err("sdf: unknown shape ${setting.name} on ${src.asset} piece ${src.piece}") }
+    }
+    .Ok(move weights)
+}
+
+fn SliceSource.fitted(src: view SliceSource, r: view SculptSlice) -> Result<Vec<art.ModelVertex>, str> {
+    if r.asset != src.asset || r.source_piece != src.piece { return .Err("sdf: slice source mismatch") }
+    if r.joints.len() > 1u64 && r.joints.len() != src.palette {
+        return .Err("sdf: ${src.asset} piece ${src.piece} needs ${src.palette} joint indices or one rigid index")
+    }
+    let weights = src.weights(r)?
+    let fitted = Vec.with_capacity<art.ModelVertex>(src.stream.vertices.len())
+    for i in 0u64..src.stream.vertices.len() {
+        let v = src.stream.vertices[i]
+        if src.span is .Some(span) {
+            let p = pe_math.Vec3.from_array(v.pos)
+            let normal = slice_direction(v.normal)
+            let changed = false
+            for j in 0u64..weights.len() {
+                if weights[j] == 0.0f32 { continue }
+                let d = span.delta_at(src.stream, j, src.offset + i.to_u32())
+                p = p.add(d.displacement(span.scales[j]).scale(weights[j]))
+                if d.normal != [0i16; 3] {
+                    normal = normal.add(d.direction().scale(weights[j]))
+                    changed = true
+                }
+            }
+            if !p.is_finite() { return .Err("sdf: non-finite fitted vertex") }
+            v.pos = p.to_array()
+            if changed {
+                slice_basis(mut v, normal, slice_direction(v.tangent), v.tangent[3u64])
+            }
+        }
+        if r.joints.len() == 1u64 {
+            v.joints = [r.joints[0u64], 0u16, 0u16, 0u16]
+            v.weights = [255u8, 0u8, 0u8, 0u8]
+        } else if !r.joints.is_empty() {
+            for k in 0u64..4u64 {
+                if v.weights[k] == 0u8 { v.joints[k] = 0u16; continue }
+                if v.joints[k].to_u64() >= src.palette { return .Err("sdf: source joint out of range") }
+                v.joints[k] = r.joints[v.joints[k].to_u64()]
+            }
+        }
+        fitted.push(v)
+    }
+    .Ok(move fitted)
+}
