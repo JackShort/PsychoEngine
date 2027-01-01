@@ -3383,13 +3383,23 @@ fn scene_z(uv:vec2f)->f32{
     let size=vec2f(textureDimensions(scene_depth));
     return textureLoad(scene_depth,vec2i(clamp(uv*size,vec2f(0.),size-1.)),0);
 }
+// A bent view from `here` to `uv` that stays in the frame, since nothing is known
+// beyond it. The shift takes at most half of the way to the border. So what lies
+// behind keeps its order there and is drawn at most twice as wide. A shift that
+// ended within a few pixels would fold the image over itself, and one that went up
+// to the border would pull its last pixels into long streaks.
+fn held_uv(here:vec2f,uv:vec2f)->vec2f{
+   let shift=clamp(uv-here,vec2f(-4.),vec2f(4.));
+   let room=max(select(here,1.-here,shift>vec2f(0.)),vec2f(.0001));
+   let r=sq2(2.*shift/room);
+   return here+shift*inverseSqrt(sqrt(1.+r*r));
+}
+fn sq2(v:vec2f)->vec2f{return v*v;}
 // Where the view ray bent into glass and followed for `thickness` metres
-// meets the frame. A ray that leaves the frame has nothing to show, so it
-// returns to the straight view before it gets there.
+// meets the frame.
 fn bent_uv(v:Varying,inside:vec3f,eye:vec3f,thickness:f32,here:vec2f)->vec2f{
    let uv=uv_for(f.clip*vec4f(v.p+(inside+eye)*thickness,1.));
-   let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
-   return mix(here,uv,smoothstep(0.,.03,border));
+   return held_uv(here,uv);
 }
 // What a glass pixel lets through of the light behind it.
 struct Through{
@@ -3438,8 +3448,9 @@ fn scene_beyond(uv:vec2f,reach:f32,front:f32)->f32{
 // `extent` is how deep the glass is in metres. Behind a flat face it is a
 // sheet that deep, which shifts the image sideways. Behind a curved face it
 // is the width of a solid, crossed fully at its middle and not at all at its
-// rim.
-fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through{
+// rim. `bump` is the normal that the maps and the code of the material give the
+// face: ripples and cast glass bend the image, and the depth goes by the face.
+fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f,bump:vec3f)->Through{
    let size=vec2f(textureDimensions(scene_color));
    let at=vec2i(v.pos.xy);
    let straight=textureLoad(scene_color,at,0).rgb;
@@ -3447,7 +3458,7 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through
    let n=normalize(v.n+vec3f(1e-15));
    let root=sqrt(layer.reflectance);
    let ior=(1.+root)/max(.01,1.-root);
-   let inside=refract(-eye,n,1./ior);
+   let inside=refract(-eye,bump,1./ior);
    let sheet=extent/max(.2,-dot(inside,n));
    let crossing=mix(sheet,extent*dot(n,eye),curved);
    let thickness=clamp(crossing,f.refraction.y,f.refraction.w)*layer.weight;
@@ -3478,8 +3489,8 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through
        // most. Where a channel lands on a surface in front of the glass,
        // that channel keeps the straight view.
        let split=.024*layer.weight*(1.-layer.rough);
-       let red=bent_uv(v,refract(-eye,n,1./max(1.01,ior-split)),eye,thickness,here);
-       let blue=bent_uv(v,refract(-eye,n,1./max(1.01,ior+split)),eye,thickness,here);
+       let red=bent_uv(v,refract(-eye,bump,1./max(1.01,ior-split)),eye,thickness,here);
+       let blue=bent_uv(v,refract(-eye,bump,1./max(1.01,ior+split)),eye,thickness,here);
        let near=vec3f(scene_z(red),scene_z(uv),scene_z(blue))>vec3f(v.pos.z);
        let found=vec3f(textureSampleLevel(scene_color,scene_filter,red,0.).r,
            textureSampleLevel(scene_color,scene_filter,uv,0.).g,
@@ -3572,8 +3583,7 @@ fn bent_view(v:Varying,bend:vec2f)->vec3f{
    let turn=bend*v.pos.w;
    let held=turn/sqrt(1.+dot(turn,turn)/(MOST_BEND*MOST_BEND));
    let uv=here+vec2f(held.x,-held.y)*f.lens.x/size;
-   let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
-   let bent=mix(here,uv,smoothstep(0.,.03,border));
+   let bent=held_uv(here,uv);
    let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
    // A surface in front of this one is not behind it.
    return select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
@@ -3740,9 +3750,12 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
        // hit is divided the same way.
        let dist=length(toward);
        let V=toward/max(dist,.001);
-       let nv=sat(dot(facing,V));
+       // The normal of the material, held on the side of the eye.
+       let leaning=normalize(state.n+facing*max(0.,.02-dot(state.n,V))/max(.05,dot(facing,V)));
+       let bump=select(facing,leaning,dot(state.n,facing)>0.);
+       let nv=sat(dot(bump,V));
        if layer.rough<.35&&dist<64.{
-           let mirrored=reflect(-V,facing);
+           let mirrored=reflect(-V,bump);
            let ahead=smoothstep(-.15,.35,dot(mirrored,-V));
            if ahead>.01{
                // Steps follow the height of what the lens shows at that
@@ -3759,7 +3772,7 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
        }
        var tint=v.albedo.rgb;
        if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(v.props.z-64u){tint*=baked(v.props.z-64u,v.uv,span).base;}
-       let through=refraction(v,layer,extent,curved,tint);
+       let through=refraction(v,layer,extent,curved,tint,bump);
        soft=through.soft;
        away=through.away;
        // The blend multiplies by its alpha and adds the rest of what is

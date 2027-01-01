@@ -1,0 +1,288 @@
+/// Lights what a collapse left like the surface that it stands for.
+///
+/// The simplifier keeps a level near the source, but not its faces turned the same way: where a roof tile loses its
+/// front edge, a strip remains that leans from the top of one tile to the foot of it, as wide as its distance to the
+/// source allows. Its corners have the normal of the top or that of the edge, whichever were left. So every face looks
+/// up what the source shows there, and corners that say something else get a copy: the same place and paint, and the
+/// normal of the source. Nothing moves, so no gap can open. Leaves that are lit as one ball stay so, because that is what
+/// the source shows.
+///
+/// The copies belong to the draft, which is stored. The levels still name the vertices of the source, and
+/// `cluster_turn_faces` puts the copies in when the pages are written.
+namespace art_cook
+
+/// A corner keeps its normal up to here, 8 degrees from what the source shows. Snow and wet lie where a face is only a
+/// little flatter than the next one, so more than that is seen.
+priv const TURN_KEEPS: f32 = 0.99f32
+/// What turns further than this, 26 degrees, is another side of the source and no curve.
+priv const TURN_SIDE: f32 = 0.9f32
+/// Less than 3 degrees: one normal is enough.
+priv const TURN_FLAT: f32 = 0.9986f32
+/// How much the normals at the corners of a face hold to their mean. A single view counts 1.
+priv const TURN_HOLD: f32 = 0.02f32
+
+/// A copy of the vertex `place` of the source that looks another way, in steps of 1/127. The texture runs `along` there.
+@derive(Copy, Eq, Show)
+pub struct ClusterTurned {
+    pub place: u32
+    pub way: [i8; 3]
+    pub along: [i8; 3]
+}
+
+@derive(Copy)
+priv struct TurnCorner {
+    place: u32
+    at: u32
+    /// The normal that the source shows, and twice the area of the face.
+    way: pe_math.Vec3
+    size: f32
+    /// Where the texture runs, or zero.
+    along: pe_math.Vec3
+}
+
+priv struct TurnGroup {
+    first: pe_math.Vec3
+    way: pe_math.Vec3
+    along: pe_math.Vec3
+    corners: Vec<u32>
+}
+
+/// The copies that one level needs, and which of its corners take which.
+priv struct TurnLevel {
+    turned: Vec<ClusterTurned> = []
+    corners: Vec<[u32; 2]> = []
+}
+
+/// The normal of a triangle and twice its area, or nothing if it has none.
+@deterministic
+@inline
+priv fn turn_face<V: ClusterVertex>(vertices: [V], a: u32, b: u32, c: u32) -> Option<(pe_math.Vec3, f32)> {
+    let p = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[a.to_u64()]))
+    let across = pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[b.to_u64()])).sub(p)
+        .cross(pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[c.to_u64()])).sub(p))
+    let size = across.length()
+    if size > 0.0f32 && std.f32.is_finite(size) { .Some((across.scale(1.0f32 / size), size)) } else { .None }
+}
+
+/// The normal of a vertex.
+@deterministic
+@inline
+priv fn turn_light<V: ClusterVertex>(v: V) -> pe_math.Vec3 {
+    let n = ClusterVertex.cv_attributes(v)
+    pe_math.Vec3.new(n[0u64], n[1u64], n[2u64]).normalize_or_zero()
+}
+
+/// The direction in which U grows over a triangle, or zero.
+@deterministic
+priv fn turn_along<V: ClusterVertex>(vertices: [V], a: u32, b: u32, c: u32) -> pe_math.Vec3 {
+    let va = vertices[a.to_u64()]
+    let vb = vertices[b.to_u64()]
+    let vc = vertices[c.to_u64()]
+    let p = pe_math.Vec3.from_array(ClusterVertex.cv_place(va))
+    let q = pe_math.Vec3.from_array(ClusterVertex.cv_place(vb)).sub(p)
+    let r = pe_math.Vec3.from_array(ClusterVertex.cv_place(vc)).sub(p)
+    let (ta, tb, tc) = (ClusterVertex.cv_attributes(va), ClusterVertex.cv_attributes(vb), ClusterVertex.cv_attributes(vc))
+    let (qu, qv) = (tb[3u64] - ta[3u64], tb[4u64] - ta[4u64])
+    let (ru, rv) = (tc[3u64] - ta[3u64], tc[4u64] - ta[4u64])
+    let det = qu * rv - ru * qv
+    let way = q.scale(rv).sub(r.scale(qv)).scale(if det < 0.0f32 { -1.0f32 } else { 1.0f32 })
+    let size = way.length()
+    if det != 0.0f32 && size > 0.0f32 && std.f32.is_finite(size) { way.scale(1.0f32 / size) } else { pe_math.Vec3.zero() }
+}
+
+/// What the source shows at a place on or near it, seen from where `way` points. Zero if nothing looks there.
+@deterministic
+priv fn turn_shown<V: ClusterVertex>(vertices: [V], source: [u32], near: NearFaces, p: pe_math.Vec3, way: pe_math.Vec3, mut trail: NearTrail) -> pe_math.Vec3 {
+    let .Some((t, at)) = near.find(p, way, mut trail) else { return pe_math.Vec3.zero() }
+    let corner = |k: u64| -> u64 { source[t.to_u64() * 3u64 + k].to_u64() }
+    let place = |k: u64| -> pe_math.Vec3 { pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[corner(k)])) }
+    let light = |k: u64| -> pe_math.Vec3 { turn_light(vertices[corner(k)]) }
+    let a = place(0u64)
+    let (ab, ac, ap) = (place(1u64).sub(a), place(2u64).sub(a), at.sub(a))
+    let (bb, bc, cc, pb, pc) = (ab.dot(ab), ab.dot(ac), ac.dot(ac), ap.dot(ab), ap.dot(ac))
+    let all = bb * cc - bc * bc
+    if all <= 0.0f32 { return light(0u64) }
+    let v = (cc * pb - bc * pc) / all
+    let w = (bb * pc - bc * pb) / all
+    light(0u64).scale(1.0f32 - v - w).add(light(1u64).scale(v)).add(light(2u64).scale(w)).normalize_or_zero()
+}
+
+/// The normals at the corners of a triangle that come closest to what was seen on it. Every view has the shares of the
+/// second and third corner. They stay near the `mean` where the views say little.
+@deterministic
+priv fn turn_fit(seen: [(f32, f32, pe_math.Vec3)], mean: pe_math.Vec3) -> [pe_math.Vec3; 3] {
+    let flat = for s in seen { if s.2.dot(mean) < TURN_FLAT { break false } } else { true }
+    if flat { return [mean; 3] }
+    let (xx, yy, zz, xy, xz, yz) = (TURN_HOLD, TURN_HOLD, TURN_HOLD, 0.0f32, 0.0f32, 0.0f32)
+    let (x, y, z) = (mean.scale(TURN_HOLD), mean.scale(TURN_HOLD), mean.scale(TURN_HOLD))
+    for s in seen {
+        let (b, c) = (s.0, s.1)
+        let a = 1.0f32 - b - c
+        xx += a * a; yy += b * b; zz += c * c; xy += a * b; xz += a * c; yz += b * c
+        x = x.add(s.2.scale(a)); y = y.add(s.2.scale(b)); z = z.add(s.2.scale(c))
+    }
+    let (p, q, r) = (yy * zz - yz * yz, xz * yz - xy * zz, xy * yz - xz * yy)
+    let (s, t, u) = (xx * zz - xz * xz, xy * xz - xx * yz, xx * yy - xy * xy)
+    let all = xx * p + xy * q + xz * r
+    if all <= 0.0f32 { return [mean; 3] }
+    let fit = |a: f32, b: f32, c: f32| -> pe_math.Vec3 { x.scale(a).add(y.scale(b)).add(z.scale(c)).scale(1.0f32 / all).normalize_or_zero() }
+    [fit(p, q, r), fit(q, s, t), fit(r, t, u)]
+}
+
+/// The normals with which a triangle looks most like what the source shows in its place. If that is more than one side of
+/// it, the one that it shows most of.
+@deterministic
+priv fn turn_look<V: ClusterVertex>(
+    vertices: [V], source: [u32], near: NearFaces, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, way: pe_math.Vec3, mut trail: NearTrail,
+    mut seen: Vec<(f32, f32, pe_math.Vec3)>,
+) -> [pe_math.Vec3; 3] {
+    for parts in [2u64, 3u64] {
+        // The middles of equal triangles that fill this one.
+        seen.clear()
+        let sum = pe_math.Vec3.zero()
+        for i in 0u64..parts {
+            for j in 0u64..(parts - i) {
+                for half in 1u64..3u64 {
+                    if half == 2u64 && i + j + 1u64 >= parts { continue }
+                    let u = (i.to_f32() + half.to_f32() / 3.0f32) / parts.to_f32()
+                    let v = (j.to_f32() + half.to_f32() / 3.0f32) / parts.to_f32()
+                    let n = turn_shown(vertices, source, near, a.add(b.sub(a).scale(u)).add(c.sub(a).scale(v)), way, mut trail)
+                    if n.length() > 0.0f32 { seen.push((u, v, n)); sum = sum.add(n) }
+                }
+            }
+        }
+        let mean = sum.normalize_or_zero()
+        if seen.is_empty() || mean.length() == 0.0f32 { return [way; 3] }
+        let agree = for s in seen { if s.2.dot(mean) < TURN_SIDE { break false } } else { true }
+        if agree { return turn_fit(seen.view_of(), mean) }
+        if parts == 2u64 { continue }
+        let most = 0u64
+        let side = mean
+        for s in seen {
+            let like = 0u64
+            for o in seen { if s.2.dot(o.2) >= TURN_SIDE { like += 1u64 } }
+            if like > most { most = like; side = s.2 }
+        }
+        if most * 2u64 < seen.len() { return turn_fit(seen.view_of(), mean) }
+        let own = Vec.with_capacity<(f32, f32, pe_math.Vec3)>(most)
+        sum = pe_math.Vec3.zero()
+        for s in seen { if s.2.dot(side) >= TURN_SIDE { own.push(s); sum = sum.add(s.2) } }
+        return turn_fit(own.view_of(), sum.normalize_or_zero())
+    }
+    [way; 3]
+}
+
+/// Finds the corners of one level that need a copy.
+@deterministic
+priv fn turn_level<V: ClusterVertex>(vertices: [V], source: [u32], near: NearFaces, ids: [u32]) -> TurnLevel {
+    let found = Vec.new<TurnCorner>()
+    let trail = NearTrail {}
+    let seen = Vec.with_capacity<(f32, f32, pe_math.Vec3)>(9u64)
+    for t in 0u64..(ids.len() / 3u64) {
+        let (a, b, c) = (ids[t * 3u64], ids[t * 3u64 + 1u64], ids[t * 3u64 + 2u64])
+        let .Some((way, size)) = turn_face(vertices, a, b, c) else { continue }
+        // A face whose corners agree and look about its way has lost nothing.
+        let corners = [turn_light(vertices[a.to_u64()]), turn_light(vertices[b.to_u64()]), turn_light(vertices[c.to_u64()])]
+        let mean = corners[0u64].add(corners[1u64]).add(corners[2u64]).normalize_or_zero()
+        if mean.dot(way) >= TURN_SIDE && for n in corners { if n.dot(mean) < TURN_KEEPS { break false } } else { true } { continue }
+        let place = |v: u32| -> pe_math.Vec3 { pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[v.to_u64()])) }
+        let look = turn_look(vertices, source, near, place(a), place(b), place(c), way, mut trail, mut seen)
+        let along = pe_math.Vec3.zero()
+        let asked = false
+        for k in 0u64..3u64 {
+            let v = ids[t * 3u64 + k]
+            if corners[k].dot(look[k]) >= TURN_KEEPS { continue }
+            if !asked { along = turn_along(vertices, a, b, c); asked = true }
+            found.push(TurnCorner { place: v, at: (t * 3u64 + k).to_u32(), way: look[k], size, along })
+        }
+    }
+    found.sort_unstable_by({ x: TurnCorner, y: TurnCorner => if x.place != y.place { x.place.cmp(y.place) } else { x.at.cmp(y.at) } })
+    let out = TurnLevel {}
+    let i = 0u64
+    while i < found.len() {
+        let place = found[i].place
+        let groups = Vec.new<TurnGroup>()
+        while i < found.len() && found[i].place == place {
+            let c = found[i]
+            i += 1u64
+            let own = for g in 0u64..groups.len() { if groups[g].first.dot(c.way) >= TURN_KEEPS { break g } } else {
+                groups.push(TurnGroup { first: c.way, way: pe_math.Vec3.zero(), along: pe_math.Vec3.zero(), corners: [] })
+                groups.len() - 1u64
+            }
+            groups[own].way = groups[own].way.add(c.way.scale(c.size))
+            groups[own].along = groups[own].along.add(c.along.scale(c.size))
+            groups[own].corners.push(c.at)
+        }
+        for g in groups {
+            let (n, u) = (vertex_normal(g.way, 0i8), vertex_normal(g.along, 0i8))
+            for at in g.corners { out.corners.push([at, out.turned.len().to_u32()]) }
+            out.turned.push(ClusterTurned { place, way: [n[0u64], n[1u64], n[2u64]], along: [u[0u64], u[1u64], u[2u64]] })
+        }
+    }
+    out
+}
+
+/// Finds the copies for every level of a draft that is off its source. `vertices` are the ones that it was built from, and
+/// `source` the triangles of its piece. The result is the same for any number of `threads`.
+@deterministic
+pub fn cluster_turn_find<V: ClusterVertex>(vertices: [V], source: [u32], mut draft: ClusterDraft, threads: u64 = 0u64) {
+    let near = NearFaces.of(vertices, source)
+    let nodes = draft.indices.len()
+    let count = nodes + draft.apex.len()
+    let levels = Vec.with_capacity<TurnLevel>(count)
+    for _ in 0u64..count { levels.push(TurnLevel {}) }
+    let make = |i: u64| -> TurnLevel {
+        let (ids, error) = if i < nodes { (draft.indices[i].view_of(), draft.group.nodes[i].error) } else {
+            (draft.apex[i - nodes].0.view_of(), draft.apex[i - nodes].1)
+        }
+        if error > 0.0f32 { turn_level(vertices, source, near, ids) } else { TurnLevel {} }
+    }
+    let workers = cluster_threads(threads)
+    if workers <= 1u64 {
+        for i in 0u64..count { levels[i] = make(i) }
+    } else {
+        std.sync.SimPool.with_threads<()>(workers, || {
+            std.sync.SimPool.par_chunks_mut<TurnLevel>(mut levels.items.slice_mut(0u64, count), 1u64, |i: u64, mut slot: [TurnLevel]| { slot[0u64] = make(i) })
+        })
+    }
+    draft.turned.clear()
+    draft.turns.clear()
+    for level in move levels {
+        let first = draft.turned.len().to_u32()
+        for one in level.turned { draft.turned.push(one) }
+        draft.turns.push([[c[0u64], c[1u64] + first] for c in level.corners])
+    }
+}
+
+/// A draft with its copies.
+@deterministic
+pub fn build_lit_draft<V: ClusterVertex, O: art.MeshoptSeam>(
+    opt: O, vertices: [V], indices: [u32], coarse: u64, settings: ClusterSettings, slot: u32, piece: u32, threads: u64 = 0u64,
+) -> Option<ClusterDraft> {
+    let .Some(draft) = build_cluster_draft_with(opt, vertices, indices, coarse, settings, slot, piece, threads) else { return .None }
+    cluster_turn_find(vertices, indices, mut draft, threads)
+    .Some(move draft)
+}
+
+/// Puts the copies into every level that is further than `from` off its source. They go to the end of `vertices`, which
+/// starts with the ones that the draft was built from.
+@deterministic
+pub fn cluster_turn_faces<V: ClusterVertex>(mut vertices: Vec<V>, mut draft: ClusterDraft, from: f32 = 0.0f32) {
+    let ids = Vec.filled<u32>(draft.turned.len(), std.u32.MAX)
+    let nodes = draft.indices.len()
+    for i in 0u64..draft.turns.len() {
+        if (if i < nodes { draft.group.nodes[i].error } else { draft.apex[i - nodes].1 }) <= from { continue }
+        for c in draft.turns[i] {
+            let k = c[1u64].to_u64()
+            if ids[k] == std.u32.MAX {
+                let one = draft.turned[k]
+                let toward = |n: [i8; 3]| -> pe_math.Vec3 { pe_math.Vec3.new(n[0u64].to_f32(), n[1u64].to_f32(), n[2u64].to_f32()) }
+                ids[k] = vertices.len().to_u32()
+                vertices.push(ClusterVertex.cv_turned(vertices[one.place.to_u64()], toward(one.way), toward(one.along)))
+            }
+            if i < nodes { draft.indices[i][c[0u64].to_u64()] = ids[k] } else { draft.apex[i - nodes].0[c[0u64].to_u64()] = ids[k] }
+        }
+    }
+    draft.turned.clear()
+    draft.turns.clear()
+}

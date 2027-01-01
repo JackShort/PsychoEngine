@@ -104,6 +104,9 @@ if [ "${_PE_WITH_ENV:-0}" != "1" ]; then
     "$ROOT/scripts/with-env" "$0"
 fi
 
+# A program with an older copy of the shaders would draw the old picture without a word.
+for texts in shader_texts cloud_text particle_shader_texts; do python3 -B "scripts/$texts.py" --check; done
+
 if [ ! -x "$VENOM_BIN" ]; then
   echo "error: Venom compiler not found at VENOM_BIN=$VENOM_BIN" >&2
   exit 1

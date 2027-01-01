@@ -159,6 +159,8 @@ part("ivy", ivy.paint(bark, on: "stem"), touches: ["wall"])
 
 Stems follow the cheapest ways along the surface from the roots to ends that lie `every` apart ([Xu and Mould 2015](https://doi.org/10.1111/cgf.12744)). Going up costs least, and a way never leaves the surface, so the plant forks, creeps around windows and holds on around corners. Stems get thinner with what they carry, and leaves sit along them, smaller at the ends. With a parameter as `reach` the plant has an age, and variants are older or younger. The result is a solid like any other, made once in the modeler, so a game does no work for it. `guide "model vines"` has every option.
 
+A tool that puts something else on those ways, such as roots, cables or veins, gets them from `kernel.scatter.vine_stems`: places, the way off the surface and a radius for each stem, and each stem starts on one before it.
+
 Some forms are easier to say with distances than with edges:
 
 ```venom

@@ -97,6 +97,33 @@ test "stems get thinner from fork to fork and the root is as thick as asked" {
     for s in stems { for i in 2..s.radius.len() { assert s.radius[i] <= s.radius[i - 1] + 1.0e-12 && s.radius[i] >= 0.01 * END - 1.0e-12 } }
 }
 
+test "the ways of a vine bend gently, also around a ledge, and each starts on one before it" {
+    let steps = ["{'op':'box','size':[2,2,0.4]}", "{'op':'box','size':[2,0.2,0.9]}", "{'op':'union','items':[0,1]}"]
+    let wall = last_shape(steps)
+    let growth = recipe.VineGrowth { toward: .Some([0.0, -1.0, 0.0]), pull: .Some(0.6), ..plain(2.6, 0.5) }
+    let stems = match try vine_stems(wall, [[0.0, 0.95, -0.2], [0.5, 0.95, -0.2]], growth, 5, []) { .Ok(x) => x, .Err(e) => { assert e.display() == ""; return } }
+    assert stems.len() > 3
+    let body = kernel.check.Body.new(wall)
+    let over = false
+    for k in 0..stems.len() {
+        let s = stems[k]
+        assert s.at.len() == s.out.len() && s.at.len() == s.radius.len()
+        if k > 1 {
+            let on = false
+            for j in 0..k { for p in stems[j].at { if kernel.distance(p, s.at[0]) < stems[j].radius[0] * 2.0 { on = true } } }
+            assert on
+        }
+        for i in 1..s.at.len() - 1 {
+            if s.at[i].z < -0.44 { over = true }
+            let (before, after) = (DVec3.normalize(s.at[i] - s.at[i - 1]), DVec3.normalize(s.at[i + 1] - s.at[i]))
+            // 60 degrees at the very edge of the ledge, and a good deal less elsewhere.
+            if s.radius[i] > SUPPLE { assert DVec3.dot(before, after) > 0.5 }
+            if body.nearest(s.at[i], 1.0) is .Some(near) { assert near.signed > 0.0 }
+        }
+    }
+    assert over
+}
+
 test "a vine stays below a height and out of what is bare" {
     let growth = "'reach':2.5,'every':0.25,'width':0.02,'toward':[0,1,0],'pull':0.5,'below':0.2,'bare':[1]"
     let s = last_shape([WALL, "{'op':'box','size':[0.6,0.8,1]}", vine_on(0, "[0,-1.5,-0.1]", growth, "")])

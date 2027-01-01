@@ -183,6 +183,32 @@ priv struct ClusterBuilderState {
     regularize: bool = true
 }
 
+/// What a turn of the light and a change of paint cost, and how the simplifier is to work.
+@deterministic
+priv fn builder_spec(
+    count: u64, vcount: u64, target: u64, limit: f32, open: bool, whole: bool, regularize: bool,
+) -> ([f32; 8], art.MeshoptSimplifySpec) {
+    let shade: f32 = if open { 0.03f32 } else { 0.012f32 }
+    let paint: f32 = if open { 0.1f32 } else { 0.0f32 }
+    let weights: [f32; 8] = [shade, shade, shade, 0.037f32, 0.037f32, paint, paint, paint]
+    let options = art.MESHOPT_OPT_LOCK_BORDER | art.MESHOPT_OPT_ERROR_ABSOLUTE
+    if regularize { options = options | art.MESHOPT_OPT_REGULARIZE }
+    if open { options = options | art.MESHOPT_OPT_PERMISSIVE }
+    if whole {
+        options = options & (0xffff_ffffu32 ^ art.MESHOPT_OPT_LOCK_BORDER)
+        if count * 4u64 < vcount { options = options | art.MESHOPT_OPT_SPARSE }
+    }
+    let spec = art.MeshoptSimplifySpec {
+        target_index_count: target.to_u32()
+        target_error: limit
+        options
+        vertex_stride: 12u32
+        vertex_count: vcount.to_u32()
+        attribute_count: 8u32
+    }
+    (weights, spec)
+}
+
 @deterministic
 priv fn builder_reduce<O: art.MeshoptSeam>(
     opt: O,
@@ -197,39 +223,34 @@ priv fn builder_reduce<O: art.MeshoptSeam>(
     whole: bool,
     regularize: bool,
 ) -> (Vec<u32>, f32) {
-    let shade: f32 = if open { 0.03f32 } else { 0.012f32 }
-    let paint: f32 = if open { 0.1f32 } else { 0.0f32 }
-    let weights: [f32; 8] = [shade, shade, shade, 0.037f32, 0.037f32, paint, paint, paint]
-    let options = art.MESHOPT_OPT_LOCK_BORDER | art.MESHOPT_OPT_ERROR_ABSOLUTE
-    if regularize { options = options | art.MESHOPT_OPT_REGULARIZE }
-    if open { options = options | art.MESHOPT_OPT_PERMISSIVE }
-    if whole {
-        options = options & (0xffff_ffffu32 ^ art.MESHOPT_OPT_LOCK_BORDER)
-        if indices.len() * 4u64 < vcount { options = options | art.MESHOPT_OPT_SPARSE }
-    }
-    let spec = art.MeshoptSimplifySpec {
-        target_index_count: target.to_u32()
-        target_error: limit
-        options
-        vertex_stride: 12u32
-        vertex_count: vcount.to_u32()
-        attribute_count: 8u32
-    }
+    let (weights, spec) = builder_spec(indices.len(), vcount, target, limit, open, whole, regularize)
     let (out, res) = art.MeshoptSeam.simplify_with_attributes(opt, indices, pos_flat, attrs, weights, locks, spec)
     (move out, res.surface_error) // The cut compares this with pixels: it holds what the eye can see and no more.
 }
 
+/// Triangles with their own list of vertices, and what the simplifier has to know about these.
+priv struct BuildSurface {
+    original: Vec<u32>
+    local: Vec<u32>
+    attrs: Vec<f32>
+    pos_flat: Vec<f32>
+    equivalents: Vec<u32>
+    locks: Vec<u8>
+    edges: Vec<BorderPair>
+    creases: bool
+    parent: Vec<u32>
+    seen: Vec<bool>
+}
+
+/// Nothing if no vertex may move.
 @deterministic
-priv fn builder_collapse_surface<V: ClusterVertex, O: art.MeshoptSeam>(
-    opt: O,
+priv fn builder_surface<V: ClusterVertex>(
     vertices: [V],
     st: ClusterBuilderState,
     mut remap: [u32],
     indices: [u32],
-    target_in: u64,
-    limit: f32,
     whole: bool,
-) -> Option<(Vec<u32>, f32)> {
+) -> Option<BuildSurface> {
     let original = Vec.new<u32>()
     let local = Vec.with_capacity<u32>(indices.len())
     for k in 0u64..indices.len() {
@@ -334,16 +355,34 @@ priv fn builder_collapse_surface<V: ClusterVertex, O: art.MeshoptSeam>(
     }
     let all_locked = for i in 0u64..orig_n { if (locks[i] & CLUSTER_LOCK) == 0u8 { break false } } else { true }
     if all_locked { return .None }
+    .Some(BuildSurface {
+        original: move original, local: move local, attrs: move attrs, pos_flat: move pos_flat,
+        equivalents: move equivalents, locks: move locks, edges: move edges, creases, parent: move parent, seen: move seen,
+    })
+}
 
-    let target = art.min_u64(target_in, (local.len() / 6u64) * 3u64)
-    let open = whole && creases
+@deterministic
+priv fn builder_collapse_surface<V: ClusterVertex, O: art.MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    st: ClusterBuilderState,
+    mut remap: [u32],
+    indices: [u32],
+    target_in: u64,
+    limit: f32,
+    whole: bool,
+) -> Option<(Vec<u32>, f32)> {
+    let .Some(sf) = builder_surface(vertices, st, mut remap, indices, whole) else { return .None }
+    let orig_n = sf.original.len()
+    let target = art.min_u64(target_in, (sf.local.len() / 6u64) * 3u64)
+    let open = whole && sf.creases
     let has_cutout = st.cutout
     let before_area: [f64; 2] = if has_cutout { cluster_area_pair(vertices, indices) } else { [0.0, 0.0] }
     let reduced = Vec.new<u32>()
     let error: f32 = 0.0f32
     while true {
-        let (cand, err) = builder_reduce(opt, local.view_of(), pos_flat.view_of(), orig_n, attrs.view_of(), locks.view_of(), target, limit, open, whole, st.regularize)
-        if creases && !open && !has_cutout && cand.len() > target {
+        let (cand, err) = builder_reduce(opt, sf.local.view_of(), sf.pos_flat.view_of(), orig_n, sf.attrs.view_of(), sf.locks.view_of(), target, limit, open, whole, st.regularize)
+        if sf.creases && !open && !has_cutout && cand.len() > target {
             open = true
             continue
         }
@@ -353,26 +392,49 @@ priv fn builder_collapse_surface<V: ClusterVertex, O: art.MeshoptSeam>(
             break
         }
         let mapped = Vec.with_capacity<u32>(cand.len())
-        for k in 0u64..cand.len() { mapped.push(original[cand[k].to_u64()]) }
+        for k in 0u64..cand.len() { mapped.push(sf.original[cand[k].to_u64()]) }
         if cluster_covers(before_area, cluster_area_pair(vertices, mapped.view_of())) {
             reduced = move cand
             error = err
             break
         }
-        let next = ((target + local.len()) / 6u64) * 3u64
-        if next >= local.len() || next <= target { return .None }
+        let next = ((target + sf.local.len()) / 6u64) * 3u64
+        if next >= sf.local.len() || next <= target { return .None }
         target = next
     }
+    builder_surface_finish(opt, vertices, st, mut sf, move reduced, error, limit, whole, open, indices.len())
+}
+
+/// Puts back the pieces that a run lost, checks what it left and gives it the vertices of the model. `of` is how many
+/// indices there were. Nothing if that did not become less, or cannot be used.
+@deterministic
+priv fn builder_surface_finish<V: ClusterVertex, O: art.MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    st: ClusterBuilderState,
+    mut sf: BuildSurface,
+    move reduced: Vec<u32>,
+    error_in: f32,
+    limit: f32,
+    whole: bool,
+    open: bool,
+    of: u64,
+) -> Option<(Vec<u32>, f32)> {
+    let orig_n = sf.original.len()
+    let ntris = sf.local.len() / 3u64
+    let error = error_in
     if whole {
         let left = Vec.filled<bool>(orig_n, false)
         for k in 0u64..reduced.len() {
-            left[dsu_find(mut parent.items.slice_mut(0u64, orig_n), reduced[k]).to_u64()] = true
+            left[dsu_find(mut sf.parent.items.slice_mut(0u64, orig_n), reduced[k]).to_u64()] = true
         }
         let gone_keys = Vec.new<u32>()
         let gone_map = std.Map.new<u32, u64>()
         let gone_lists = Vec.new<Vec<u32>>()
         for t in 0u64..ntris {
-            let k = dsu_find(mut parent.items.slice_mut(0u64, orig_n), local[t * 3u64])
+            let k = dsu_find(mut sf.parent.items.slice_mut(0u64, orig_n), sf.local[t * 3u64])
+            // A loose piece that is smaller than the limit went on purpose.
+            if st.islands.alone[st.islands.of[sf.original[k.to_u64()].to_u64()].to_u64()] <= limit { continue }
             if !left[k.to_u64()] {
                 let gi = match gone_map.get_cloned(k) {
                     .Some(idx) => idx
@@ -384,14 +446,14 @@ priv fn builder_collapse_surface<V: ClusterVertex, O: art.MeshoptSeam>(
                         ni
                     }
                 }
-                gone_lists[gi].push(local[t * 3u64])
-                gone_lists[gi].push(local[t * 3u64 + 1u64])
-                gone_lists[gi].push(local[t * 3u64 + 2u64])
+                gone_lists[gi].push(sf.local[t * 3u64])
+                gone_lists[gi].push(sf.local[t * 3u64 + 1u64])
+                gone_lists[gi].push(sf.local[t * 3u64 + 2u64])
             }
         }
         for gi in 0u64..gone_lists.len() {
             let ids = gone_lists[gi].view_of()
-            let (few, off) = builder_reduce(opt, ids, pos_flat.view_of(), orig_n, attrs.view_of(), locks.view_of(), art.min_u64(ids.len(), 12u64), limit, open, whole, st.regularize)
+            let (few, off) = builder_reduce(opt, ids, sf.pos_flat.view_of(), orig_n, sf.attrs.view_of(), sf.locks.view_of(), art.min_u64(ids.len(), 12u64), limit, open, whole, st.regularize)
             error = pe_math.f32_max(error, off)
             if few.is_empty() {
                 for k in 0u64..ids.len() { reduced.push(ids[k]) }
@@ -400,22 +462,22 @@ priv fn builder_collapse_surface<V: ClusterVertex, O: art.MeshoptSeam>(
             }
         }
     }
-    if reduced.len() >= indices.len() || reduced.is_empty() || !std.f32.is_finite(error) || error < 0.0f32 {
+    if reduced.len() >= of || reduced.is_empty() || !std.f32.is_finite(error) || error < 0.0f32 {
         return .None
     }
     if !whole {
         let red_topo = Vec.with_capacity<u32>(reduced.len())
-        for k in 0u64..reduced.len() { red_topo.push(equivalents[reduced[k].to_u64()]) }
+        for k in 0u64..reduced.len() { red_topo.push(sf.equivalents[reduced[k].to_u64()]) }
         let red_edges = directed_border(red_topo.view_of())
-        if !borders_equal(red_edges.view_of(), edges.view_of()) { return .None }
+        if !borders_equal(red_edges.view_of(), sf.edges.view_of()) { return .None }
     }
     for k in 0u64..reduced.len() {
-        seen[dsu_find(mut parent.items.slice_mut(0u64, orig_n), reduced[k]).to_u64()] = false
+        sf.seen[dsu_find(mut sf.parent.items.slice_mut(0u64, orig_n), reduced[k]).to_u64()] = false
     }
-    for i in 0u64..orig_n { if seen[i] { return .None } }
+    for i in 0u64..orig_n { if sf.seen[i] { return .None } }
     let opt_red = art.MeshoptSeam.optimize_vertex_cache(opt, reduced.view_of(), orig_n)
     let triangles = Vec.with_capacity<u32>(opt_red.len())
-    for k in 0u64..opt_red.len() { triangles.push(original[opt_red[k].to_u64()]) }
+    for k in 0u64..opt_red.len() { triangles.push(sf.original[opt_red[k].to_u64()]) }
     let rtris = triangles.len() / 3u64
     for t in 0u64..rtris {
         let sec = ClusterVertex.cv_section(vertices[triangles[t * 3u64].to_u64()])
@@ -428,21 +490,9 @@ priv fn builder_collapse_surface<V: ClusterVertex, O: art.MeshoptSeam>(
     .Some((move triangles, error))
 }
 
+/// The triangles of every joint of a model whose parts are solid, in the order of the joints.
 @deterministic
-priv fn builder_collapse<V: ClusterVertex, O: art.MeshoptSeam>(
-    opt: O,
-    vertices: [V],
-    st: ClusterBuilderState,
-    mut remap: [u32],
-    indices: [u32],
-    target: u64,
-    limit: f32,
-    whole_in: bool,
-) -> Option<(Vec<u32>, f32)> {
-    let whole = whole_in && !st.cutout
-    if !st.solid {
-        return builder_collapse_surface(opt, vertices, st, mut remap, indices, if whole { 0u64 } else { target }, limit, whole)
-    }
+priv fn builder_parts<V: ClusterVertex>(vertices: [V], indices: [u32]) -> Vec<Vec<u32>> {
     let part_map = std.Map.new<u32, u64>()
     let part_ids = Vec.new<u32>()
     let part_lists = Vec.new<Vec<u32>>()
@@ -466,11 +516,103 @@ priv fn builder_collapse<V: ClusterVertex, O: art.MeshoptSeam>(
     let order = Vec.with_capacity<u64>(part_ids.len())
     for i in 0u64..part_ids.len() { order.push(i) }
     order.sort_unstable_by({ a: u64, b: u64 => part_ids[a].cmp(part_ids[b]) })
+    let sorted = Vec.with_capacity<Vec<u32>>(order.len())
+    for i in order { sorted.push(std.mem.take(mut part_lists[i])) }
+    sorted
+}
+
+/// The whole model at rising error `limits`, finest first, each much smaller than the one before. One run of the
+/// simplifier goes through all of them, so this costs about as much as the coarsest one alone. Ends at `goal` indices.
+@deterministic
+priv fn builder_levels<V: ClusterVertex, O: art.MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    st: ClusterBuilderState,
+    source: [u32],
+    goal: u64,
+    limits: [f32],
+    threads: u64,
+) -> Vec<(Vec<u32>, f32)> {
+    let parts: Vec<Vec<u32>> = if st.solid { builder_parts(vertices, source) } else { [source.to_vec()] }
+    let remap = Vec.filled<u32>(vertices.len(), std.u32.MAX)
+    let surfaces = Vec.with_capacity<Option<BuildSurface>>(parts.len())
+    let runs = Vec.with_capacity<Vec<(Vec<u32>, f32)>>(parts.len())
+    for pi in 0u64..parts.len() {
+        let surface = builder_surface(vertices, st, mut remap.items.slice_mut(0u64, vertices.len()), parts[pi].view_of(), true)
+        let run = Vec.new<(Vec<u32>, f32)>()
+        if surface is .Some(sf) {
+            let count = sf.original.len()
+            let sizes = Vec.with_capacity<f32>(count)
+            for v in sf.original.view_of() { sizes.push(st.islands.alone[st.islands.of[v.to_u64()].to_u64()]) }
+            let (weights, spec) = builder_spec(sf.local.len(), count, 0u64, 0.0f32, sf.creases, true, st.regularize)
+            let found = art.MeshoptSeam.simplify_levels(opt, sf.local.view_of(), sf.pos_flat.view_of(), sf.attrs.view_of(), weights,
+                sf.locks.view_of(), sizes.view_of(), limits, spec, threads)
+            for (ids, info) in move found { run.push((move ids, info.surface_error)) }
+        }
+        runs.push(move run)
+        surfaces.push(move surface)
+    }
+    let levels = Vec.new<(Vec<u32>, f32)>()
+    for li in 0u64..limits.len() {
+        let limit = limits[li]
+        let last = if levels.is_empty() { source.len() } else { levels[levels.len() - 1u64].0.len() }
+        let error: f32 = if levels.is_empty() { 0.0f32 } else { levels[levels.len() - 1u64].1 }
+        // What is put back can only add to this.
+        let least = 0u64
+        for pi in 0u64..parts.len() { if li < runs[pi].len() { least += runs[pi][li].0.len() } }
+        if least * 4u64 > last * 3u64 || least * 2u64 > source.len() { continue }
+        let next = Vec.new<u32>()
+        for pi in 0u64..parts.len() {
+            let ids = parts[pi].view_of()
+            let kept = Vec.with_capacity<u32>(ids.len())
+            for t in 0u64..(ids.len() / 3u64) {
+                let alone = st.islands.alone[st.islands.of[ids[t * 3u64].to_u64()].to_u64()]
+                if alone <= limit { error = pe_math.f32_max(error, alone); continue }
+                for k in 0u64..3u64 { kept.push(ids[t * 3u64 + k]) }
+            }
+            if kept.is_empty() { continue }
+            if li < runs[pi].len() {
+                if std.mem.take(mut surfaces[pi]) is .Some(sf) {
+                    let (ids, off) = std.mem.take(mut runs[pi][li])
+                    let done = builder_surface_finish(opt, vertices, st, mut sf, move ids, off, limit, true, sf.creases, kept.len())
+                    surfaces[pi] = .Some(move sf)
+                    if move done is .Some((some, off)) {
+                        error = pe_math.f32_max(error, off)
+                        kept = move some
+                    }
+                }
+            }
+            for id in kept { next.push(id) }
+        }
+        if next.is_empty() { break }
+        let done = next.len() <= goal
+        if next.len() * 4u64 <= last * 3u64 && next.len() * 2u64 <= source.len() { levels.push((move next, error)) }
+        if done { break }
+    }
+    levels
+}
+
+@deterministic
+priv fn builder_collapse<V: ClusterVertex, O: art.MeshoptSeam>(
+    opt: O,
+    vertices: [V],
+    st: ClusterBuilderState,
+    mut remap: [u32],
+    indices: [u32],
+    target: u64,
+    limit: f32,
+    whole_in: bool,
+) -> Option<(Vec<u32>, f32)> {
+    let whole = whole_in && !st.cutout
+    if !st.solid {
+        return builder_collapse_surface(opt, vertices, st, mut remap, indices, if whole { 0u64 } else { target }, limit, whole)
+    }
+    let parts = builder_parts(vertices, indices)
     let out = Vec.with_capacity<u32>(indices.len())
     let error: f32 = 0.0f32
     let simpler = false
-    for oi in 0u64..order.len() {
-        let ids = part_lists[order[oi]].view_of()
+    for pi in 0u64..parts.len() {
+        let ids = parts[pi].view_of()
         let share = ((target * ids.len()) / art.max_u64(indices.len(), 1u64)) / 3u64 * 3u64
         match builder_collapse_surface(opt, vertices, st, mut remap, ids, if whole { 0u64 } else { art.max_u64(share, 36u64) }, limit, whole) {
             .Some((next, off)) => {
