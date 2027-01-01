@@ -10,7 +10,7 @@ const [, ,directory,proof='target/delivery-proof'] = process.argv
 if(!directory) throw Error('Pass a collection folder followed by an optional output folder')
 const root=path.resolve(directory)
 const release=JSON.parse(await readFile(path.join(root,'collection.json')))
-const server=spawn(process.env.ENGINE||'target/release/engine',['serve',root,'--port','0'],{stdio:['ignore','ignore','pipe']})
+const server=spawn(process.env.ENGINE||'target/release/engine',['serve',root,'--port','0'],{stdio:['ignore','pipe','pipe']})
 const closed=once(server,'close')
 function endpoint(){
  return new Promise((resolve,reject)=>{
@@ -18,10 +18,13 @@ function endpoint(){
    const timer=setTimeout(()=>reject(Error('No server URL after 45 seconds\n'+output)),45000)
    server.once('error',e=>{clearTimeout(timer);reject(e)})
    server.once('exit',code=>{clearTimeout(timer);reject(Error(code+' '+output))})
-   server.stderr.on('data',data=>{
-      output+=data.toString()
-      const url=output.match(/Serving game at (http:\/\/127\.0\.0\.1:\d+\/)/)?.[1]
-      if(url){clearTimeout(timer);resolve(url)}
+   server.stderr.on('data',data=>{output+=data.toString()})
+   // The first line says where it listens. It also holds the token, so it is not printed.
+   let line=''
+   server.stdout.on('data',data=>{
+      if(line.includes('\n'))return
+      line+=data.toString()
+      if(line.includes('\n')){clearTimeout(timer);resolve(JSON.parse(line.split('\n')[0]).http+'/')}
    })
  })
 }

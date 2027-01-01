@@ -466,6 +466,7 @@ psychoengine-player [content] [options]
   --live               No window. Run a game for the service that started
                        this player, until the connection to it ends.
   --version            Print the engine version.
+  --help               Print this.
 ```
 
 The exit status is zero after a normal close and non-zero with a message on standard error otherwise.

@@ -1,0 +1,65 @@
+/// The runs of `qa.playtest`. They step as those of `run.step` do, with the compiled scripts of the game and its
+/// world plugins.
+namespace engine
+
+struct PlaytestRun {
+    run: world.Run<world.StillModule, world.NoPlugins>
+    guests: Vec<EngineCompiledSession>
+    hooks: Option<WorldPluginHooks>
+    handle: u64 = 0u64
+}
+
+/// Starts a revision with a seed. `source` has its compiled program, or nothing where it has none.
+fn EngineService.start_playtest(
+    svc: EngineService, revision: str, source: [EngineCompiledSession], seed: u32,
+) -> Result<PlaytestRun, EngineFault> {
+    let run = svc.start_project(revision, .Some(seed))?
+    let guests = worker_programs(source, run, seed)?
+    if !guests.is_empty() { svc_sync_compiled_initial_state(mut run, mut guests[0u64]) }
+    .Ok(PlaytestRun { run: move run, guests: move guests, hooks: svc.plugins.world_hooks })
+}
+
+fn PlaytestRun.step(mut p: PlaytestRun) -> Result<(), str> {
+    step_project_run_one_impl(mut p.run, p.hooks, mut p.handle, mut p.guests)
+}
+
+fn PlaytestRun.close(mut p: PlaytestRun) {
+    if p.handle != 0u64 && p.hooks is .Some(h) { h.call_close_session(p.handle) }
+    p.handle = 0u64
+    for i in 0u64..p.guests.len() { p.guests[i].close() }
+    p.guests.clear()
+}
+
+/// Keeps a run with a finding, so that `run.inspect` and the others can open it.
+fn EngineService.keep_playtest(mut svc: EngineService, sid: str, revision: str, mut p: PlaytestRun) -> Option<str> {
+    let .Ok(kept) = p.run.twin() else { return .None }
+    let (id, _) = svc.runner.add_run(sid, revision, move kept)
+    svc.persist_run_to_store(id)
+    .Some(id)
+}
+
+/// `qa.playtest` in a host that can compile. The program is built and loaded once, and every run gets a copy.
+fn EngineService.playtest_with_host(mut svc: EngineService, args_json: str) -> Result<str, EngineFault>
+needs { Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let args = parse_json_obj(args_json)?
+    // A job opens the program itself
+    if j_opt_bool(args, "background", false) { return svc.run(QA_PLAYTEST_OP, args_json) }
+    svc.check_change(QA_PLAYTEST_OP, args)?
+    let sess = svc.session_with(args, .Execute)?
+    let sid = sess.id.clone()
+    let asked = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let revision = svc_route_resolve_revision(svc, asked, args)
+    svc.sync_world_hooks()
+    svc.sync_runner_next_id()
+    let source = Vec.new<EngineCompiledSession>()
+    let project = svc.played_at(revision)?.reading.project
+    if project_uses_compiled_pe_frame(project) {
+        match EngineCompiledSession.open(project, project.game.seed, svc.plugins.world_hooks, svc.program_place()) {
+            .Ok(s) => source.push(move s)
+            .Err(why) => return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
+        }
+    }
+    let answer = svc.run_qa_playtest(sid, revision, args, args_json, source.view_of())
+    for i in 0u64..source.len() { source[i].close() }
+    move answer
+}
