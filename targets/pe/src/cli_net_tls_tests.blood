@@ -1,6 +1,16 @@
 /// TLS on the ports of `pe host`, `pe proxy` and `pe mesh`.
 namespace pe
 
+/// Whether this `pe` was built without a TLS library. On macOS and Linux it always has one.
+priv fn built_without_tls() -> bool needs { pe.ffi.net_tls.NetTlsRaw } {
+    let caps = pe.ffi.net_tls.PeNetCaps {
+        tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
+        tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+    }
+    pe.ffi.net_tls.NetTlsRaw.caps(mut caps)
+    std.os.target() is .Windows && caps.tls_backend == pe.ffi.net_tls.TLS_BACKEND_NONE
+}
+
 /// Writes a new certificate and its key into a folder and returns their paths.
 priv fn tls_test_files(dir: str, name: str) -> (str, str) needs { std.sys.Fs, pe.ffi.net_tls.NetTlsRaw } {
     let made = pe.ffi.net_tls.TlsIdentity.generate_self_signed(name, 1u32)
@@ -41,6 +51,7 @@ test "a host with a certificate speaks TLS, and one bad client does not disturb 
         std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
         std.sys.Poll.Live, std.sys.Random.Live, pe.ffi.net_tls.NetTlsRaw,
     } {
+        if built_without_tls() { return }
         let (cert, key) = tls_test_files(test_folder.fresh("net-tls-host"), "localhost")
         let host = match HostServer.start(["host", "--rooms", "2", "--bind", "127.0.0.1:0", "--tls-cert", cert.clone(), "--tls-key", key.clone()], .None) {
             .Ok(s) => move s
@@ -109,6 +120,7 @@ test "a proxy with a certificate speaks TLS" {
         std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
         std.sys.Poll.Live, pe.ffi.net_tls.NetTlsRaw,
     } {
+        if built_without_tls() { return }
         let (cert, key) = tls_test_files(test_folder.fresh("net-tls-proxy"), "localhost")
         let proxy = match MeshProxyServerCli.start(["proxy", "--bind", "127.0.0.1:0", "--tls-cert", cert.clone(), "--tls-key", key.clone()], .None) {
             .Ok(s) => move s
@@ -125,6 +137,7 @@ test "a proxy with a certificate speaks TLS" {
 
 test "a large reply over TLS arrives whole while more is queued behind it" {
     provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, pe.ffi.net_tls.NetTlsRaw } {
+        if built_without_tls() { return }
         let (cert, key) = tls_test_files(test_folder.fresh("net-tls-large"), "localhost")
         let .Ok(serve) = NetTls.open(cert, key, .None, pe.ffi.net_tls.tls_server_config(false, pe.ffi.net_tls.TLS_VER_1_2)) else { assert false; return }
         let .Ok(trust) = NetTls.open(cert, key, .Some(cert.clone()), pe.ffi.net_tls.tls_client_config(true, pe.ffi.net_tls.TLS_VER_1_2)) else { assert false; return }
@@ -173,6 +186,7 @@ test "servers of a mesh let in only certificates of their own authority" {
         std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
         std.sys.Poll.Live, pe.ffi.net_tls.NetTlsRaw,
     } {
+        if built_without_tls() { return }
         let dir = test_folder.fresh("net-tls-mesh")
         let (cert, key) = tls_test_files(dir, "mesh")
         let (other_cert, other_key) = tls_test_files(dir, "stranger")

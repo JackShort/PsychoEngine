@@ -552,6 +552,8 @@ test "unix_daemon_socket_privacy_stale_cleanup_pid_and_stay_offer" {
         std.sys.Poll.Live,
     } {
         let dir = test_folder.fresh("unix-daemon")
+        // A service on Windows answers over a named pipe, and pipe_channel_tests cover it
+        if std.os.target() is .Windows { return }
 
         // Relative socket path MUST be refused
         match bind_unix_daemon_socket("relative.sock") {
@@ -1284,13 +1286,13 @@ test "direct_cli_and_resident_wait_for_transient_jobs_lock_without_project_in_us
         let bundle = StockPluginBundle.new(filter)
         let warm = StayWarmCache.new()
         let schema = engine.registry_schema_digest()
-        let state_dir = user_state_folder(home)
+        let state_dir = std.json.encode<str>(user_state_folder(home))
 
-        let rt_req = "{\"api\":1,\"id\":\"r1\",\"schema\":\"${schema}\",\"op\":\"runtime.apply\",\"args\":{\"session\":\"${sid}\"},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let rt_req = "{\"api\":1,\"id\":\"r1\",\"schema\":\"${schema}\",\"op\":\"runtime.apply\",\"args\":{\"session\":\"${sid}\"},\"actor\":\"local\",\"state\":${state_dir}}"
         let (rt_rep, rt_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, rt_req, "/tmp/test-res.sock", home, bundle, reg_sum, 1u64, mut warm)
         assert !rt_stop && rt_rep.contains("\"invalid_request\"")
 
-        let patch_req = "{\"api\":1,\"id\":\"r2\",\"schema\":\"${schema}\",\"op\":\"scene.patch\",\"args\":{\"session\":\"${sid}\",\"base\":\"${rev0}\",\"requestKey\":\"hl-p1\",\"ops\":[{\"op\":\"create\",\"id\":\"desk-1\",\"name\":\"Desk 1\"}]},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let patch_req = "{\"api\":1,\"id\":\"r2\",\"schema\":\"${schema}\",\"op\":\"scene.patch\",\"args\":{\"session\":\"${sid}\",\"base\":\"${rev0}\",\"requestKey\":\"hl-p1\",\"ops\":[{\"op\":\"create\",\"id\":\"desk-1\",\"name\":\"Desk 1\"}]},\"actor\":\"local\",\"state\":${state_dir}}"
         let (p_rep, p_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, patch_req, "/tmp/test-res.sock", home, bundle, reg_sum, 2u64, mut warm)
         assert !p_stop && p_rep.contains("\"result\":") && p_rep.contains("\"revision\":")
 
@@ -1398,13 +1400,13 @@ test "verify_accepts_json_positional_flags_and_resident_dispatch" {
         let bundle = StockPluginBundle.new(filter)
         let warm = StayWarmCache.new()
         let schema = engine.registry_schema_digest()
-        let state_dir = user_state_folder(home)
+        let state_dir = std.json.encode<str>(user_state_folder(home))
 
-        let direct_req = "{\"api\":1,\"id\":\"v1\",\"schema\":\"${schema}\",\"op\":\"verify\",\"args\":{\"path\":\"${dist_dir}\"},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let direct_req = "{\"api\":1,\"id\":\"v1\",\"schema\":\"${schema}\",\"op\":\"verify\",\"args\":{\"path\":\"${dist_dir}\"},\"actor\":\"local\",\"state\":${state_dir}}"
         let (d_rep, d_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, direct_req, "/tmp/test-verify-res.sock", home, bundle, reg_sum, 1u64, mut warm)
         assert !d_stop && d_rep.contains("\"result\":") && d_rep.contains("\"build\":\"${bid}\"")
 
-        let cli_req = "{\"api\":1,\"id\":\"v2\",\"schema\":\"${schema}\",\"op\":\"daemon.cli\",\"args\":{\"argv\":[\"verify\",\"{\\\"path\\\":\\\"${dist_dir}\\\"}\"]},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let cli_req = "{\"api\":1,\"id\":\"v2\",\"schema\":\"${schema}\",\"op\":\"daemon.cli\",\"args\":{\"argv\":[\"verify\",\"{\\\"path\\\":\\\"${dist_dir}\\\"}\"]},\"actor\":\"local\",\"state\":${state_dir}}"
         let (c_rep, c_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, cli_req, "/tmp/test-verify-res.sock", home, bundle, reg_sum, 2u64, mut warm)
         assert !c_stop && c_rep.contains("\"exitCode\":0") && c_rep.contains("\"build\":\"${bid}\"")
         warm.close_all()
