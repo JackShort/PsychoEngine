@@ -3334,6 +3334,8 @@ export function createGpuDriver(device, options = {}) {
       const msg = typeof e.pe_gpu_last_error === 'function'
         ? readSessionError(e, 'pe_gpu_last_error', handle, 'Wasm GPU frame call returned failure')
         : 'Wasm GPU frame call returned failure'
+      // The call may have made or destroyed something before it failed.
+      if (e.pe_gpu_refused?.(handle, headerSlot.ptr, HEADER_WORDS)) replaySessionHeader(handle, headerSlot.ptr)
       throw new Error(msg)
     }
     const res = replaySessionHeader(handle, headerSlot.ptr, null, frameOpts)
@@ -4626,6 +4628,8 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
       const msg = typeof e.pe_gpu_last_error === 'function'
         ? readSessionError(e, 'pe_gpu_last_error', handle, 'Wasm GPU frame call returned failure')
         : 'Wasm GPU frame call returned failure'
+      // The call may have made or destroyed something before it failed.
+      if (e.pe_gpu_refused?.(handle, headerSlot.ptr, HEADER_WORDS)) replaySessionHeader(handle, headerSlot.ptr)
       throw new Error(msg)
     }
     const res = replaySessionHeader(handle, headerSlot.ptr, null, frameOpts)
