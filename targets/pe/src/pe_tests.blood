@@ -1259,12 +1259,18 @@ test "direct_cli_and_resident_wait_for_transient_jobs_lock_without_project_in_us
 
             // Non-waiting `open_project_database` sees the active holder immediately (`hold.ours == false`)
             let svc_nowait = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("hl", "HL"))
-            let db_nw = match open_project_database(root, mut svc_nowait) {
-                .Ok(d) => move d
+            let db_nw: Option<engine.SqliteProjectStore> = match open_project_database(root, mut svc_nowait) {
+                .Ok(d) => .Some(move d)
                 .Err(_) => { child.abort(); assert false; return }
             }
             assert !svc_nowait.jobs.hold.ours
-            close_project_database(db_nw, mut svc_nowait)
+
+            // A single command may still read. But a session of its would end with it, so it must not hand out the ID.
+            assert save_command(db_nw, mut svc_nowait) is .None
+            assert svc_nowait.run("session.open", "{\"requestKey\":\"hl-lost\"}") is .Ok(_)
+            assert save_changes(db_nw, mut svc_nowait) is .None
+            assert save_command(db_nw, mut svc_nowait) is .Some(engine.EngineFault { code: "project_in_use", .. })
+            if db_nw is .Some(d) { close_project_database(d, mut svc_nowait) }
 
             // Waiting `open_project_database_waiting` waits cleanly for the 180ms holder to release & acquires `hold.ours == true`!
             let svc_wait = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("hl", "HL"))
