@@ -1,0 +1,108 @@
+/// Prefabs in prefabs: a command makes what the core makes of them.
+namespace pe_pcg
+
+priv const BULB: str = r##"{"Transform":{"translation":[0,1,0]},"Visual":{"kind":"sphere","color":"#ffcc88","size":[0.25,0.25,0.25]},"Light":{"color":"#ffeecc","lumens":300,"radius":6},"Body":{"kind":"static","angularDamping":0.75,"shape":{"type":"sphere","radius":0.25}},"Custom":{"hp":3,"set":{"a":1}}}"##
+priv const LAMP: str = r##"{"tree":{"name":"Lamp","tags":["lamp","metal"],"components":{"Visual":{"kind":"cylinder","size":[0.1,3,0.1]}},"children":{"bulb":{"prefab":"bulb","at":[0,2,0],"tags":["hot"]},"base":{"components":{"Transform":{"translation":[0,0.25,0]},"Visual":{"kind":"box","size":[1,0.25,1]}},"children":{"foot":{"at":[0.5,0,0],"rotation":[0,0.6,0,0.8],"components":{"Custom":{"steel":true}}}}}}}}"##
+
+/// Starts from the lamp, changes its children, adds some and overrides single fields of all of them
+priv const STREET: str = r##"{"tree":{"prefab":"lamp","name":"Street lamp","tags":["metal","street"],"components":{"Custom":{"watt":40},"Policy":{"policy":"guard"}},"children":{"bulb":{"name":"Cold bulb","tags":["cold"],"components":{"Light":{"color":"#ffffff","lumens":800,"radius":9}}},"base":{"children":{"screw":{"prefab":"bulb","components":{"Spot":{"tags":["cover"]}}}}},"sign":{"components":{"Visual":{"kind":"box","size":[1,0.5,0.125],"color":"#102030"}}}},"overrides":{"":{"rotation":[0,1,0,0]},"bulb":{"Light":{"lumens":1200},"Custom":{"hp":7,"set":{"b":2}}},"base/foot":{"Visual":{"kind":"box"},"Custom":{"steel":false}},"base/screw":{"Light":null,"at":[0,0,0.75]}}}}"##
+priv const AVENUE: str = r##"{"tree":{"children":{"left":{"prefab":"street","at":[-5,0,0]},"right":{"prefab":"street","at":[5,0,0],"overrides":{"root":{"Custom":{"who":"right"}},"sign":{"Visual":{"color":"#ffffff"}}}}},"overrides":{"left/bulb":{"Light":{"radius":12}},"right/base/foot":{"at":[0,0,0.125]}}}}"##
+
+priv fn nested_harness() -> PcgHarness {
+    PcgHarness.new(
+        r##"{"schema":1,"id":"nested","name":"Nested","scene":"main","seed":1,"tickLimit":600,"rules":"rules","environment":{"waterY":-2},"terrain":{"form":"flat"}}"##,
+        "{\"schema\":1,\"scene\":\"main\",\"entities\":[],\"prefabs\":{\"bulb\":$BULB,\"lamp\":$LAMP,\"street\":$STREET,\"avenue\":$AVENUE}}",
+    )
+}
+
+/// The parts of a prefab from the core, which reads the scene that the command wrote.
+priv fn PcgHarness.parts(h: PcgHarness, prefab: str) -> Vec<world.PrefabPart> needs { std.test.Asserts } {
+    let reading = world.read_project(h.to_project_texts())
+    for issue in reading.issues { std.test.assert_eq("${issue.path}: ${issue.message}", issue.is_later(), true) }
+    match move reading.project.scene.expand_prefab(prefab) {
+        .Ok(parts) => move parts
+        .Err(why) => { std.test.assert_eq(why, false, true); [] }
+    }
+}
+
+/// Holds the copy `root` to the parts that the core makes of its prefab. Its root stands at a place of its own.
+priv fn PcgHarness.check_copy(h: PcgHarness, root: str, prefab: str) needs { std.test.Asserts } fails { PcgError } {
+    let parts = h.parts(prefab)
+    for part in parts {
+        let id = if part.path.is_empty() { root.clone() } else { "$root--${part.path.replace("/", "--")}" }
+        let e = h.entity(id)?
+        std.test.assert_eq("the name of $id", jget_str(e, "name"), .Some(part.name.clone()))
+        let all = Vec.new<str>()
+        // A place that says nothing may be written or not, so both are read first
+        let own = Components.from_scene(jget(e, "components") ?? jnull())?.to_json()
+        let given = Components.from_scene(part.components_json())?.to_json()
+        if part.path.is_empty() {
+            own = jremove(own, "Transform")
+            given = jremove(given, "Transform")
+        }
+        lost(given, own, "components", mut all)
+        nothing_lost(id, all)
+        // And there is nothing that the core does not make
+        if own is .Object { keys, .. } {
+            for i in 0u64..keys.len() { std.test.assert_eq("${keys[i]} of $id", jhas(given, keys[i]) || keys[i] == "Transform", true) }
+        }
+        let tags = j_as_str_vec(jget(e, "tags") ?? jnull()) ?? []
+        for tag in part.tags { std.test.assert_eq("the tag $tag of $id", tags.contains(tag), true) }
+    }
+}
+
+test "a graph makes every part of a prefab in a prefab as the core does" {
+    let h = nested_harness()
+    for prefab in ["avenue", "street", "lamp", "bulb"] {
+        let out = h.edit("geometry.pcg", "{\"id\":\"$prefab\",\"recipe\":{\"nodes\":[{\"id\":\"at\",\"type\":\"sample\",\"bounds\":[40,40,60,60],\"count\":2,\"spacing\":4},{\"id\":\"made\",\"type\":\"spawnPrefab\",\"input\":\"at\",\"prefab\":\"$prefab\"}]}}")?
+        let count = h.parts(prefab).len()
+        std.test.assert_eq("the entities of $prefab", jget_u64(jget(out, "info") ?? jnull(), "entities"), .Some(count * 2u64))
+        for n in 0u32..2u32 { h.check_copy("$prefab--$n", prefab)? }
+    }
+    // The avenue has two of everything in a street, down to the bulb in its base
+    assert h.parts("avenue").len() == 13u64
+    lost_nothing(h, "avenue--1--left--bulb", r##"{"Light":{"color":"#ffffff","lumens":1200,"radius":12},"Body":{"angularDamping":0.75},"Custom":{"hp":7,"set":{"a":1,"b":2}}}"##)?
+    // An override of the recipe reaches a part that comes from another prefab
+    let _ = h.edit("geometry.pcg", r##"{"id":"lit","recipe":{"nodes":[{"id":"at","type":"sample","bounds":[40,40,60,60],"count":1},{"id":"made","type":"spawnPrefab","input":"at","prefab":"avenue","overrides":{"right/base/screw":{"Visual":{"color":"#ff0000"}}}}]}}"##)?
+    lost_nothing(h, "lit--0--right--base--screw", r##"{"Visual":{"kind":"sphere","color":"#ff0000"},"Spot":{"tags":["cover"]}}"##)?
+}
+
+priv fn lost_nothing(h: PcgHarness, id: str, components: str) needs { std.test.Asserts } fails { PcgError } {
+    let all = Vec.new<str>()
+    lost(parsed(components)?, jget(h.entity(id)?, "components") ?? jnull(), "components", mut all)
+    nothing_lost(id, all)
+}
+
+test "rooms have all parts of the prefabs that stand in them" {
+    let h = nested_harness()
+    let _ = h.edit("geometry.interior", r##"{"id":"cabin","prefab":"cabin","blueprint":{"floors":[{"rooms":[{"id":"hall","bounds":[-3,-3,3,3]}]}],"fixtures":[{"id":"light","at":[1,0,1],"prefab":"street"}]},"instantiate":{"id":"cabin_a","at":[90,0,0],"overrides":{"fixture_light/bulb":{"Light":{"lumens":5}}}}}"##)?
+    for part in h.parts("cabin") {
+        let id = if part.path.is_empty() { "cabin_a" } else { "cabin_a--${part.path.replace("/", "--")}" }
+        let _ = h.entity(id)?
+    }
+    lost_nothing(h, "cabin_a--fixture_light--bulb", r##"{"Light":{"color":"#ffffff","lumens":5,"radius":9},"Custom":{"hp":7}}"##)?
+    lost_nothing(h, "cabin_a--fixture_light--base--foot", r##"{"Visual":{"kind":"box"},"Custom":{"steel":false}}"##)?
+}
+
+test "copies of a prefab have what its root takes from another one" {
+    let h = nested_harness()
+    let _ = h.edit("geometry.instance", r##"{"id":"row","recipe":{"transforms":[{"translation":[9,0,0]}],"prefab":"street"}}"##)?
+    lost_nothing(h, "row--0", r##"{"Visual":{"kind":"cylinder"},"Custom":{"watt":40},"Policy":{"policy":"guard"}}"##)?
+}
+
+test "a prefab that cannot be laid out is refused with its name" {
+    for (tree, says) in [
+        (r##"{"children":{"a":{"prefab":"missing"}}}"##, "unknown prefab missing")
+        (r##"{"children":{"a":{"prefab":"bad"}}}"##, "prefab cycle detected: bad -> bad")
+        (r##"{"prefab":"bulb","overrides":{"nobody":{}}}"##, "unknown prefab override target nobody")
+    ] {
+        let h = nested_harness()
+        let scene = h.scene_json()?
+        let prefabs = jset(jget(scene, "prefabs") ?? jnull(), "bad", parsed("{\"tree\":$tree}")?)
+        let _ = h.records.insert("scenes/main.scene.json", jencode_canonical(jset(scene, "prefabs", move prefabs)))
+        match h.refusal_or("geometry.pcg", r##"{"id":"bad","recipe":{"nodes":[{"id":"at","type":"sample","bounds":[40,40,60,60],"count":1},{"id":"made","type":"spawnPrefab","input":"at","prefab":"bad"}]}}"##) {
+            .Ok(_) => std.test.assert_eq("made: $says", false, true)
+            .Err(why) => std.test.assert_eq(why, why.contains("Cannot lay out prefab bad: $says"), true)
+        }
+    }
+}

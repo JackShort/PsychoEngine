@@ -297,14 +297,6 @@ pub fn PrefabTree.from_scene_json(v: std.json.Value) -> Option<PrefabTree> fails
     })
 }
 
-pub struct ExpandedPrefabNode {
-    pub path: str
-    pub parent: Option<str>
-    pub name: str
-    pub tags: Vec<str>
-    pub components: Components
-}
-
 @derive(Eq)
 pub struct AssetMeta {
     pub digest: str
@@ -547,90 +539,6 @@ pub fn PcgProject.entity_matrix(p: PcgProject, e: Entity) -> pe_math.Mat4 {
 pub fn PcgProject.entity_world_pos(p: PcgProject, e: Entity) -> [f32; 3] {
     let m = p.entity_matrix(e)
     m.transform_point3(pe_math.Vec3.zero()).to_array()
-}
-
-priv fn expand_node_rec(
-    p: PcgProject,
-    node: PrefabNode,
-    path: str,
-    move parent: Option<str>,
-    depth: u64,
-    mut out: Vec<ExpandedPrefabNode>,
-) fails { PcgError } {
-    if depth > 16u64 { fail pcg_err("Prefab nesting depth exceeded") }
-    let comps = match node.components {
-        .Some(c) => c.clone_components()
-        .None => Components.default()
-    }
-    if node.at is .Some(a) { comps.transform.translation = a }
-    if node.rotation is .Some(r) { comps.transform.rotation = r }
-    if node.scale is .Some(s) { comps.transform.scale = s }
-    let tags = Vec.with_capacity<str>(node.tags.len())
-    for i in 0u64..node.tags.len() { tags.push(node.tags[i].clone()) }
-    let nm = match node.name { .Some(s) => s.clone(), .None => path.clone() }
-    out.push(ExpandedPrefabNode {
-        path: path.clone()
-        parent: move parent
-        name: move nm
-        tags: move tags
-        components: move comps
-    })
-    let ckeys = node.children.keys_cloned()
-    for i in 0u64..ckeys.len() {
-        let ck = ckeys[i].clone()
-        let ch_opt: Option<PrefabNode> = match node.children.get_view(ck) {
-            .Some(ch) => .Some(ch.clone_node())
-            .None => .None
-        }
-        let .Some(ch_owned) = ch_opt else { continue }
-        let child_path = if path.is_empty() { ck.clone() } else { "$path/$ck" }
-        let par_opt: Option<str> = .Some(path.clone())
-        expand_node_rec(p, ch_owned, child_path, move par_opt, depth + 1u64, mut out)?
-    }
-}
-
-pub fn PcgProject.expand_prefab(p: PcgProject, name: str) -> Vec<ExpandedPrefabNode> fails { PcgError } {
-    if p.prefab_trees.get_view(name) is .Some(tree) {
-        let out = Vec.new<ExpandedPrefabNode>()
-        let root_comps = match tree.components {
-            .Some(c) => c.clone_components()
-            .None => Components.default()
-        }
-        let tags = Vec.with_capacity<str>(tree.tags.len())
-        for i in 0u64..tree.tags.len() { tags.push(tree.tags[i].clone()) }
-        let nm = match tree.name { .Some(s) => s.clone(), .None => name.clone() }
-        out.push(ExpandedPrefabNode {
-            path: ""
-            parent: .None
-            name: move nm
-            tags: move tags
-            components: move root_comps
-        })
-        let ckeys = tree.children.keys_cloned()
-        for i in 0u64..ckeys.len() {
-            let ck = ckeys[i].clone()
-            let ch_opt: Option<PrefabNode> = match tree.children.get_view(ck) {
-                .Some(ch) => .Some(ch.clone_node())
-                .None => .None
-            }
-            let .Some(ch_owned) = ch_opt else { continue }
-            let par_opt: Option<str> = .Some("")
-            expand_node_rec(p, ch_owned, ck.clone(), move par_opt, 1u64, mut out)?
-        }
-        return out
-    }
-    if p.prefabs.get_view(name) is .Some(comps) {
-        let out = Vec.with_capacity<ExpandedPrefabNode>(1u64)
-        out.push(ExpandedPrefabNode {
-            path: ""
-            parent: .None
-            name: name.clone()
-            tags: Vec.new<str>()
-            components: comps.clone_components()
-        })
-        return out
-    }
-    fail pcg_err("Unknown prefab $name")
 }
 
 pub fn PcgProject.define_prefab_tree(mut p: PcgProject, name: str, move tree: PrefabTree) -> std.json.Value fails { PcgError } {
