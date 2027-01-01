@@ -3384,13 +3384,14 @@ fn scene_z(uv:vec2f)->f32{
     return textureLoad(scene_depth,vec2i(clamp(uv*size,vec2f(0.),size-1.)),0);
 }
 // A bent view from `here` to `uv` that stays in the frame, since nothing is known
-// beyond it. The closer to the border, the less is left of the shift. What lies
-// behind keeps its order on the way there: a shift that ended within a few pixels
-// would fold the image over itself.
+// beyond it. The shift takes at most half of the way to the border. So what lies
+// behind keeps its order there and is drawn at most twice as wide. A shift that
+// ended within a few pixels would fold the image over itself, and one that went up
+// to the border would pull its last pixels into long streaks.
 fn held_uv(here:vec2f,uv:vec2f)->vec2f{
    let shift=clamp(uv-here,vec2f(-4.),vec2f(4.));
    let room=max(select(here,1.-here,shift>vec2f(0.)),vec2f(.0001));
-   let r=sq2(shift/room);
+   let r=sq2(2.*shift/room);
    return here+shift*inverseSqrt(sqrt(1.+r*r));
 }
 fn sq2(v:vec2f)->vec2f{return v*v;}
