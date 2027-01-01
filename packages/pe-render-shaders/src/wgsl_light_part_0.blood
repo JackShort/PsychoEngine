@@ -100,6 +100,8 @@ struct Incident{
 
 
 
+
+const LAMP_SEEN:u32=128u;
 fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)->Incident{
     var result:Incident;
     if (((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&((mode&(8u|16u|LAMP_ALLOW_MEGA))==0u)&&(!on_glass)){return result;}
@@ -133,8 +135,9 @@ fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)
     let force_mesh=(mode&32u)!=0u;
     var transmittance=1.;
     var tint=vec3f(1.);
-    if mapping!=2u||lamp_enclosed(entry){
-
+    if (mode&LAMP_SEEN)!=0u{
+        if lamp_enclosed(entry){transmittance=lamp_reach(entry&0xffffu,p+side*.05-light.pos_radius.xyz,light.pos_radius.w);}
+    }else if mapping!=2u||lamp_enclosed(entry){
 
 
 
@@ -151,81 +154,91 @@ fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)
     }
     return Incident(wi,flux*transmittance*tint,select(facing,ndl,plain),kind);
 }
-fn ris_pcg(v:u32)->u32{
-    let s=v*747796405u+2891336453u;
-    let w=((s>>((s>>28u)+4u))^s)*277803737u;
-    return (w>>22u)^w;
+
+
+
+
+
+const CROWD:u32=8u;
+const CROWD_REST:f32=.2;
+struct LampWalk{
+
+    lamp:u32,share:f32,mode:u32,
+    crowded:bool,
+    at:u32,steps:u32,
+
+    count:u32,next:u32,spare:u32,
+
+    left:f32,
+
+    held:array<u32,CROWD>,
+}
+fn lamp_walk(steps:u32,crowded:bool)->LampWalk{
+    var w:LampWalk;
+    w.steps=steps;w.crowded=crowded;
+    return w;
 }
 
 
+fn lamp_next(w:ptr<function,LampWalk>,list:LampList,p:vec3f,gn:vec3f,lit:f32,scale:f32)->bool{
+    var sure=lit;
+    loop{
+        var depth=1.;
+        var held=0u;
+        let spare=(*w).spare!=0u;
+        if spare{
+            (*w).lamp=(*w).spare-1u;(*w).spare=0u;
+        }else if (*w).at<(*w).steps{
+            let i=(*w).at;
+            (*w).at=i+1u;
+            (*w).lamp=lamp_at(list,select(i,i-list.count,i>=list.count));
+            (*w).share=1.;(*w).mode=0u;
+            if (*w).crowded{
+                let mapping=lamp_mode((*w).lamp);
+                if mapping==0u||mapping==3u{(*w).mode=LAMP_SEEN;}
+            }
+            return true;
+        }else{
+            let rest=CROWD_REST*sure;
+            if (*w).next>=(*w).count||(*w).left<=rest{break;}
+            depth=min(1.,(*w).left/max(rest,1e-9)-1.);
+            held=(*w).held[(*w).next];
+            (*w).lamp=held&0xffffu;
+        }
 
-
-
-fn ris_coord(px:vec2f)->vec2u{
-    let raw=vec2u(max(vec2f(0.),floor(px)));
-    return select(raw,raw>>vec2u(3u,2u),f.settings.y==0u);
-}
-fn ris_base_seed(q:vec2u,frame:u32)->u32{
-    return (q.x*1664525u)^(q.y*1013904223u)^(frame*374761393u);
-}
-fn ris_base_ign(q:vec2u,frame:u32)->f32{
-    return fract(52.9829189*fract(dot(vec2f(q),vec2f(.06711056,.00583715)))+f32(frame&1023u)*.6180339887);
-}
-fn ris_step(seed:u32,ign:f32,salt:u32)->vec2f{
-    let h0=ris_pcg(seed^(salt*668265263u));
-    let h1=ris_pcg(h0^0x9e3779b9u);
-    return vec2f(fract(ign+f32(h0&0x00ffffffu)*(1./16777216.)),fract(ign+.5+f32(h1&0x00ffffffu)*(1./16777216.)));
-}
-fn ris_pair(px:vec2f,frame:u32,salt:u32)->vec2f{
-    let q=ris_coord(px);
-    return ris_step(ris_base_seed(q,frame),ris_base_ign(q,frame),salt);
-}
-
-
-
-
-
-
-fn lamp_unshadowed_weight(index:u32,p:vec3f,n:vec3f)->f32{
-    if (((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass)){return 0.;}
-    let light=lights[index];
-    if light.color_watts.w<=0.{return 0.;}
-    let d=light.pos_radius.xyz-p;let dd=dot(d,d);
-    let r2=sq(light.pos_radius.w);
-    if dd>=r2||dd<.000001{return 0.;}
-    let kind=select(0u,lamp_kind(light),oe_has(oe_lamp_shapes)&&(f.shading.x&AREA_BIT)!=0u);
-    let inv_d=inverseSqrt(dd);
-    if kind==1u{
-        let cos_l=-dot(d,light.direction.xyz)*inv_d;
-        if cos_l<=0.{return 0.;}
-        let hx=light.direction.w;let hy=light.cone.w;
-        let reach=hx+hy;
-        let dn=dot(d,n);
-        if dn<=-reach{return 0.;}
-        let vis=sat((dn+reach)/max(2.*reach,1e-4));
-        let eff_ndl=max(dn*inv_d,vis*.5*reach*inv_d);
-        let m=min(4.*cos_l*inv_d*inverseSqrt(dd+hx*hx+hy*hy),2.*PI/max(hx*hy,1e-4));
-        let flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/r2))*m);
-        let peak=max(flux.x,max(flux.y,flux.z))*eff_ndl;
-        if peak<=1e-4{return 0.;}
-        return max(1e-4,luma(flux)*eff_ndl);
+        let start=p+gn*.025;
+        (*w).share=depth*(traced_proxy_visibility(start,lights[(*w).lamp].pos_radius.xyz-start,!spare)-1.);
+        (*w).mode=LAMP_SEEN;
+        if !spare{
+            let light=unpack2x16float(held>>16u).x;
+            (*w).next++;
+            (*w).left=max(0.,(*w).left-light);
+            sure+=light*(1.+(*w).share)*scale;
+        }
+        if (*w).share<0.{return true;}
     }
-    if kind==2u{
-        let span=tube_span(d,light.direction.xyz*light.direction.w,n,true);
-        if span.fraction<=0.{return 0.;}
-        let m=span.fraction*area_line(span.e0,span.e1,n,light.cone.w);
-        let flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/r2))*m);
-        let peak=max(flux.x,max(flux.y,flux.z));
-        if peak<=1e-4{return 0.;}
-        return max(1e-4,luma(flux));
-    }
-    if dot(d,n)<=0.{return 0.;}
-    let wi=d*inv_d;
-    let flux=oe_source_power(light,wi,dd);
-    let ndl=sat(dot(wi,n));
-    let peak=max(flux.x,max(flux.y,flux.z))*ndl;
-    if peak<=1e-4{return 0.;}
-    return max(1e-4,luma(flux)*ndl);
+    return false;
+}
+
+
+
+fn lamp_told(w:ptr<function,LampWalk>,sample:Incident,gn:vec3f){
+    if (*w).mode!=LAMP_SEEN||(*w).share<=0.{return;}
+    let half=pack2x16float(vec2f(min(60000.,luma(sample.radiance)*max(sample.cosine,dot(sample.wi,gn))),0.));
+    if half==0u{return;}
+    let mine=(half<<16u)|(*w).lamp;
+    (*w).left+=unpack2x16float(half).x;
+    var at=(*w).count;
+    if at==CROWD{
+        at--;
+        let last=(*w).held[at];
+        let out=min(mine,last);
+        (*w).spare=(out&0xffffu)+1u;
+        (*w).left-=unpack2x16float(out>>16u).x;
+        if out==mine{return;}
+    }else{(*w).count=at+1u;}
+    for(;at>0u&&(*w).held[at-1u]<mine;at--){(*w).held[at]=(*w).held[at-1u];}
+    (*w).held[at]=mine;
 }
 fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{return lamp_sample_at(index,p,n,side,mode,0.);}
 
@@ -709,17 +722,4 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
       biased=p+n*min(.179,.118*v.spacing.x);
       c=grid_corners(biased,v);
       first=v.first;dx=v.dims.x;dz=v.dims.z;
-   }
-
-
-   var sa=vec4f(0.);var sl=vec3f(0.);
-   for(var j=0u;j<8u;j++){
-      let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
-      let t=select(1.-c.w,c.w,k);
-      let part=t.x*t.y*t.z;
-      if part<=0.{continue;}
-      let slot=select(c.lo,c.hi,k);
-      let idx=first+slot.x+dx*(slot.z+slot.y*dz);
-      let pos_u=field[idx].pos;
-      let sp=part*probe_there(pos_u.w);
 "#

@@ -417,74 +417,36 @@ fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f3
 
 
 
-fn lamp_light_plain(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_irrad:f32,px:vec2f,has_irid:bool,allow_mega:bool)->Reflections{
+fn lamp_light_plain(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_irrad:f32,has_irid:bool,allow_mega:bool)->Reflections{
    var lit:Reflections;
    if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}
    let list=lamp_list(p);
    if list.count==0u{return lit;}
    let mega_flag=select(0u,LAMP_ALLOW_MEGA,allow_mega);
    let ms_k=ggx_ms_k(sat(dot(n,v)),rough);
-   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
-   var proxy_count=0u;
-   var first0=0u;var first1=0u;
-   var res0=0u;var w0=0.;
-   var res1=0u;var w1=0.;
-   var w_sum=0.;
-   let steps=select(list.count,list.count+2u,ris_eligible);
+   let crowded=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
+   var walk=lamp_walk(list.count,crowded);
    var run_floor=floor_irrad;
    let rough_scale=select(0.,sat(rough*2.),f.settings.z==0u);
-   for(var i=0u;i<steps;i++){
-      let picked=i>=list.count;
-      var lamp=0u;
-      var inv_pdf=1.;
-      if picked{
-         let second=i>list.count;
-         if proxy_count==0u||(second&&proxy_count==1u){break;}
-         if !second&&proxy_count>2u&&res0>res1{
-            let tl=res0;res0=res1;res1=tl;
-            let tw=w0;w0=w1;w1=tw;
-         }
-         if proxy_count<=2u{lamp=select(first0,first1,second);}
-         else if res0==res1{
-            if second{break;}
-            lamp=res0;inv_pdf=w_sum/max(w0,1e-6);
-         }else{
-            lamp=select(res0,res1,second);
-            inv_pdf=.5*w_sum/max(select(w0,w1,second),1e-6);
-         }
-      }else{
-         lamp=lamp_at(list,i);
-         if ris_eligible{
-            let mapping=lamp_mode(lamp);
-            if mapping==0u||mapping==3u{
-               let w=lamp_unshadowed_weight(lamp,p,n);
-               if w>0.{
-                  if proxy_count==0u{first0=lamp;}
-                  else if proxy_count==1u{first1=lamp;}
-                  proxy_count+=1u;
-                  w_sum+=w;
-                  let u=ris_pair(px,f.counts.w,i);
-                  if u.x*w_sum<w{res0=lamp;w0=w;}
-                  if u.y*w_sum<w{res1=lamp;w1=w;}
-               }
-               continue;
-            }
-         }
-      }
-      let sample=lamp_sample_at(lamp,p,n,gn,select(0u,32u,picked)|mega_flag,select(run_floor,0.,picked));
+   loop{
+      run_floor=max(floor_irrad,(luma(lit.diffuse)-walk.left)*rough_scale);
+      if !lamp_next(&walk,list,p,gn,run_floor,rough_scale){break;}
+      let lamp=walk.lamp;
+      let sample=lamp_sample_at(lamp,p,n,gn,walk.mode|mega_flag,run_floor);
+      lamp_told(&walk,sample,gn);
       if all(sample.radiance<=vec3f(0.)){continue;}
       if sample.cosine>0.{
-         lit.diffuse+=sample.radiance*(sample.cosine*inv_pdf);
-         lit.glossy+=lamp_gloss_mk(lamp,sample,p,n,v,f0,rough,true,ms_k,false,has_irid)*inv_pdf;
-         run_floor=max(run_floor,luma(lit.diffuse)*rough_scale);
+         lit.diffuse+=sample.radiance*(sample.cosine*walk.share);
+         lit.glossy+=lamp_gloss_mk(lamp,sample,p,n,v,f0,rough,true,ms_k,false,has_irid)*walk.share;
       }
    }
+   lit.diffuse=max(lit.diffuse,vec3f(0.));lit.glossy=max(lit.glossy,vec3f(0.));
    return lit;
 }
 struct CoatLamps { surface:Reflections, coat:vec3f }
 
 
-fn lamp_light_coated(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_irrad:f32,px:vec2f,has_coat:bool,coat_n:vec3f,coat_r:f32,coat_f0:f32,allow_mega:bool)->CoatLamps{
+fn lamp_light_coated(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_irrad:f32,has_coat:bool,coat_n:vec3f,coat_r:f32,coat_f0:f32,allow_mega:bool)->CoatLamps{
    var lit:CoatLamps;
    if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}
    let list=lamp_list(p);
@@ -493,65 +455,27 @@ fn lamp_light_coated(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_i
    let ms_k=ggx_ms_k(sat(dot(n,v)),rough);
    var coat_ms_k=0.;
    if has_coat{coat_ms_k=ggx_ms_k(sat(dot(coat_n,v)),coat_r);}
-   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
-   var proxy_count=0u;
-   var first0=0u;var first1=0u;
-   var res0=0u;var w0=0.;
-   var res1=0u;var w1=0.;
-   var w_sum=0.;
-   let steps=select(list.count,list.count+2u,ris_eligible);
+   let crowded=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
+   var walk=lamp_walk(list.count,crowded);
    var run_floor=floor_irrad;
    let eff_floor_r=select(rough,min(rough,coat_r),has_coat);
    let rough_scale=select(0.,sat(eff_floor_r*2.),f.settings.z==0u);
-   for(var i=0u;i<steps;i++){
-      let picked=i>=list.count;
-      var lamp=0u;
-      var inv_pdf=1.;
-      if picked{
-         let second=i>list.count;
-         if proxy_count==0u||(second&&proxy_count==1u){break;}
-         if !second&&proxy_count>2u&&res0>res1{
-            let tl=res0;res0=res1;res1=tl;
-            let tw=w0;w0=w1;w1=tw;
-         }
-         if proxy_count<=2u{lamp=select(first0,first1,second);}
-         else if res0==res1{
-            if second{break;}
-            lamp=res0;inv_pdf=w_sum/max(w0,1e-6);
-         }else{
-            lamp=select(res0,res1,second);
-            inv_pdf=.5*w_sum/max(select(w0,w1,second),1e-6);
-         }
-      }else{
-         lamp=lamp_at(list,i);
-         if ris_eligible{
-            let mapping=lamp_mode(lamp);
-            if mapping==0u||mapping==3u{
-               let w=lamp_unshadowed_weight(lamp,p,n);
-               if w>0.{
-                  if proxy_count==0u{first0=lamp;}
-                  else if proxy_count==1u{first1=lamp;}
-                  proxy_count+=1u;
-                  w_sum+=w;
-                  let u=ris_pair(px,f.counts.w,i);
-                  if u.x*w_sum<w{res0=lamp;w0=w;}
-                  if u.y*w_sum<w{res1=lamp;w1=w;}
-               }
-               continue;
-            }
-         }
-      }
-      let sample=lamp_sample_at(lamp,p,n,gn,select(0u,32u,picked)|mega_flag,select(run_floor,0.,picked));
+   loop{
+      run_floor=max(floor_irrad,(luma(lit.surface.diffuse)-walk.left)*rough_scale);
+      if !lamp_next(&walk,list,p,gn,run_floor,rough_scale){break;}
+      let lamp=walk.lamp;
+      let sample=lamp_sample_at(lamp,p,n,gn,walk.mode|mega_flag,run_floor);
+      lamp_told(&walk,sample,gn);
       if all(sample.radiance<=vec3f(0.)){continue;}
       if sample.cosine>0.{
-         lit.surface.diffuse+=sample.radiance*(sample.cosine*inv_pdf);
-         lit.surface.glossy+=lamp_gloss_mk(lamp,sample,p,n,v,f0,rough,true,ms_k,false,true)*inv_pdf;
-         run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
+         lit.surface.diffuse+=sample.radiance*(sample.cosine*walk.share);
+         lit.surface.glossy+=lamp_gloss_mk(lamp,sample,p,n,v,f0,rough,true,ms_k,false,true)*walk.share;
       }
       if has_coat&&dot(sample.wi,coat_n)>0.{
-         lit.coat+=lamp_gloss_mk(lamp,sample,p,coat_n,v,vec3f(coat_f0),coat_r,true,coat_ms_k,false,false)*inv_pdf;
+         lit.coat+=lamp_gloss_mk(lamp,sample,p,coat_n,v,vec3f(coat_f0),coat_r,true,coat_ms_k,false,false)*walk.share;
       }
    }
+   lit.surface.diffuse=max(lit.surface.diffuse,vec3f(0.));lit.surface.glossy=max(lit.surface.glossy,vec3f(0.));lit.coat=max(lit.coat,vec3f(0.));
    return lit;
 }
 
@@ -560,7 +484,7 @@ fn lamp_light_coated(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_i
 
 
 
-fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:Flesh,tight:f32,broad:f32,axis:vec3f,pigment:vec3f,layer:Coating,thin:f32,floor_irrad:f32,px:vec2f,has_coat:bool,coat_n:vec3f,coat_r:f32,coat_f0:f32,allow_mega:bool)->Tress{
+fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:Flesh,tight:f32,broad:f32,axis:vec3f,pigment:vec3f,layer:Coating,thin:f32,floor_irrad:f32,has_coat:bool,coat_n:vec3f,coat_r:f32,coat_f0:f32,allow_mega:bool)->Tress{
    var lit:Tress;
    if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}
    let list=lamp_list(p);
@@ -593,61 +517,18 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
    let mode=select(select(0u,1u,hair),2u,flesh);
 
 
-
-
-   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&!flesh&&!hair&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
-   var proxy_count=0u;
-   var first0=0u;var first1=0u;
-   var res0=0u;var w0=0.;
-   var res1=0u;var w1=0.;
-   var w_sum=0.;
-
+   let crowded=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&!flesh&&!hair&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
 
    let looks=select(1u,2u,flesh&&s.thin.x>.004);
-   let steps=select(list.count*looks,list.count+2u,ris_eligible);
+   var walk=lamp_walk(list.count*looks,crowded);
    var run_floor=floor_irrad;
    let eff_floor_r=select(rough,min(rough,coat_r),has_coat);
    let rough_scale=select(0.,sat(eff_floor_r*2.),f.settings.z==0u);
-   for(var i=0u;i<steps;i++){
-      let later=i>=list.count;
-      let behind=later&&!ris_eligible;
-      let picked=later&&ris_eligible;
-      var lamp=0u;
-      var inv_pdf=1.;
-      if picked{
-         let second=i>list.count;
-         if proxy_count==0u||(second&&proxy_count==1u){break;}
-         if !second&&proxy_count>2u&&res0>res1{
-            let tl=res0;res0=res1;res1=tl;
-            let tw=w0;w0=w1;w1=tw;
-         }
-         if proxy_count<=2u{lamp=select(first0,first1,second);}
-         else if res0==res1{
-            if second{break;}
-            lamp=res0;inv_pdf=w_sum/max(w0,1e-6);
-         }else{
-            lamp=select(res0,res1,second);
-            inv_pdf=.5*w_sum/max(select(w0,w1,second),1e-6);
-         }
-      }else{
-         lamp=lamp_at(list,select(i,i-list.count,behind));
-         if ris_eligible{
-            let mapping=lamp_mode(lamp);
-            if mapping==0u||mapping==3u{
-               let w=lamp_unshadowed_weight(lamp,p,n);
-               if w>0.{
-                  if proxy_count==0u{first0=lamp;}
-                  else if proxy_count==1u{first1=lamp;}
-                  proxy_count+=1u;
-                  w_sum+=w;
-                  let u=ris_pair(px,f.counts.w,i);
-                  if u.x*w_sum<w{res0=lamp;w0=w;}
-                  if u.y*w_sum<w{res1=lamp;w1=w;}
-               }
-               continue;
-            }
-         }
-      }
+   loop{
+      if walk.at<=list.count{run_floor=max(floor_irrad,(luma(lit.surface.diffuse)-walk.left)*rough_scale);}
+      if !lamp_next(&walk,list,p,gn,run_floor,rough_scale){break;}
+      let lamp=walk.lamp;
+      let behind=walk.at>list.count;
       let origin=select(p,p-s.back*s.depth,behind);
       if behind{
 
@@ -656,7 +537,8 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
          if tdn>0.&&tdn*tdn>=.09*dot(td,td){continue;}
       }
       if hair{hair_tint=vec3f(1.);}
-      var sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),select(mode,32u,picked)|mega_flag,select(run_floor,0.,picked));
+      var sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),mode|walk.mode|mega_flag,run_floor);
+      lamp_told(&walk,sample,gn);
       if all(sample.radiance<=vec3f(0.)){continue;}
       if hair{sample.radiance*=hair_tint;}
       if behind{
@@ -669,17 +551,15 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
          if has_coat&&dot(sample.wi,coat_n)>0.{
             lit.coat+=lamp_gloss_mk(lamp,sample,p,coat_n,v,vec3f(coat_f0),coat_r,true,coat_ms_k,false,false);
          }
-         run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
          continue;
       }
       let facing=select(sample.cosine,dot(sample.wi,n),hair);
       if facing>0.{
-         lit.surface.diffuse+=sample.radiance*(facing*inv_pdf);
-         lit.surface.glossy+=lamp_gloss_mk(lamp,sample,p,n,v,f0,rough,!hair,ms_k,true,true)*inv_pdf;
-         run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
+         lit.surface.diffuse+=sample.radiance*(facing*walk.share);
+         lit.surface.glossy+=lamp_gloss_mk(lamp,sample,p,n,v,f0,rough,!hair,ms_k,true,true)*walk.share;
       }
       if has_coat&&dot(sample.wi,coat_n)>0.{
-         lit.coat+=lamp_gloss_mk(lamp,sample,p,coat_n,v,vec3f(coat_f0),coat_r,true,coat_ms_k,false,false)*inv_pdf;
+         lit.coat+=lamp_gloss_mk(lamp,sample,p,coat_n,v,vec3f(coat_f0),coat_r,true,coat_ms_k,false,false)*walk.share;
       }
       if hair{
          let strand=fibre(axis,v,sample.wi,pigment,layer.reflectance,layer.rough,thin);
@@ -687,6 +567,7 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
          lit.body+=sample.radiance*strand.body*sat((facing+.35)/1.35);
       }
    }
+   lit.surface.diffuse=max(lit.surface.diffuse,vec3f(0.));lit.surface.glossy=max(lit.surface.glossy,vec3f(0.));lit.coat=max(lit.coat,vec3f(0.));
    hair_stop=vec3f(0.);
    return lit;
 }
@@ -721,5 +602,124 @@ fn coverage_test(v:Varying){
        }
    }
 }
+
+
+
+fn id_wanted(v:Varying)->bool{
+   if f.settings.z!=4u||f.mask.x==0u{return true;}
+   let tag=u32(v.data.x);
+   return tag>=f.mask.x&&tag<=f.mask.y&&(f.mask.z!=1u||v.props.z==9u||v.props.z==25u);
+}
+
+
+
+
+@fragment fn pane_tint(v:Varying)->@location(0) vec4f{
+    let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+    let bent=pane_round(v.p,v.n);
+    let coverage=model_alpha(v.props.z,v.uv,ds,dt)*oe_mask_alpha(v.vertex_mask);
+    var tone=v.albedo.rgb;
+    let slot=v.props.z-64u;
+    if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(slot)&&!glass_pane(v.data.y){
+        let config=surfaces.layer[slot];
+        tone*=rgb(surface_color(slot,v.uv,max(config.y,log2(max(.001,max(length(ds),length(dt))*config.w))-.36)).rgb);
+    }
+    let opacity=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+    let layer=coating(v.props.w);
+    var passed=vec3f(1.-opacity);
+    if layer.family==2u{passed=pane_passes(v.p,v.n,bent,tone,opacity,layer.weight,layer.reflectance,(v.custom_mat.z&CLOSED_PIECE)!=0u);}
+    if coverage<v.dye.w{discard;}
+    return vec4f(passed,pane_reach(v.p));
+}
+
+
+@fragment fn id_coverage(v:Varying)->Pixel{
+   coverage_test(v);
+   if !id_wanted(v){discard;}
+   let id=select(u32(v.data.x),v.props.z+1u,f.settings.z==12u);
+   var o:Pixel;
+   o.color=vec4f(encode_id(id),1.);
+   return o;
+}
+@fragment fn coverage(v:Varying)->Pixel{
+   coverage_test(v);
+   var o:Pixel;
+   /*OE_COVERAGE_ID*/
+   return o;
+}
+
+
+
+@fragment fn solid_coverage(v:Varying)->Pixel{
+   var o:Pixel;
+   /*OE_COVERAGE_ID*/
+   return o;
+}
+@fragment fn solid_depth(){}
+fn mix_ground(a:SurfaceSample,b:SurfaceSample,t:f32)->SurfaceSample{
+   return SurfaceSample(mix(a.base,b.base,t),1.,mix(a.detail,b.detail,t),mix(a.roughness,b.roughness,t),mix(a.metal,b.metal,t));
+}
+@group(0) @binding(32) var local_radiance:texture_cube_array<f32>;
+fn local_tap(index:u32,ray:vec3f)->vec4f{
+    return textureSampleLevel(local_radiance,sky_sampler,ray,i32(index),0.);
+}
+
+
+fn local_lobe(index:u32,ray:vec3f,r:f32)->vec4f{
+    /*OE_BAKED_MIRROR*/
+    if r<.18{return local_tap(index,ray);}
+    let axis=select(vec3f(0.,1.,0.),vec3f(0.,0.,1.),abs(ray.y)>.95);
+    let u=normalize(cross(axis,ray))*(r*r*.61);
+    let v=cross(ray,u);
+    return (local_tap(index,ray+u)+local_tap(index,ray-u)+local_tap(index,ray+v)+local_tap(index,ray-v))*.25;
+}
+fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
+    if !oe_has(oe_reflection_boxes)||f.reflection_counts.x==0u||r>=.68||f.settings.w==3u{return vec4f(0.);}
+    var result=vec4f(0.);
+    var total=0.;
+    for(var j=0u;j<f.reflection_counts.x;j++){
+        let b=f.reflections[j];
+        let border=b.extent_gain.xyz-abs(p-b.center_fade.xyz);
+        let wall=min(border.x,min(border.y,border.z));
+        if wall<=0.||b.extent_gain.w<=0.{continue;}
+        let w=smoothstep(0.,b.center_fade.w,wall)*b.extent_gain.w;
+        let dist=reflection_exit(b,p,reflected);
+        let ray=normalize(p+dist*reflected-b.capture.xyz);
+        result+=local_lobe(j,ray,r)*w;
+        total+=w;
+    }
+    return result*((1.-smoothstep(.32,.68,r))/max(1.,total));
+}
+
+const NO_DECALS=16777216u;
+
+
+const SOLID_FADE=536870912u;
+const STRAIGHT_GLASS=268435456u;
+
+const ROW_REAL_RELIEF=1073741824u;
+const REAL_RELIEF=1048576u;
+
+const NO_FOG=128u;
+
+const FAR_FACES=33554432u;
+const NEAR_FACES=67108864u;
+
+
+fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
+fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
+
+
+fn decal_facing(raw_shape:u32,sn:vec3f,along:vec3f)->f32{
+    let cosine=dot(sn,normalize(along));
+    return select(abs(cosine),cosine,(raw_shape&0x84000000u)==0x84000000u);
+}
+
+const DECAL_ROW_WORDS=24u;
+const DECAL_ROWS=4096u;
+
+
+const DECAL_SIDE=64u;
+const DECAL_COUNT_BITS=12u;
 
 "#

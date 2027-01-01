@@ -14,8 +14,8 @@
 //   - Pass B1 (`deferred_sun_csm_vsm`): CSM PCSS / VSM sun shadow visibility (plus back-side
 //     thin-skin transmission `shades.y`, colored `hair_sun` transmission, and POM self-shadow)
 //     -> `sun_vis` (`r32uint`).
-//   - Pass B2 (`deferred_lamps_mapped` + `deferred_lamps_ris`): 16+ clustered lamps (2-reservoir
-//     RIS, LTC area lights with anisotropy, sphere glints with stretch, IES profiles, PCSS,
+//   - Pass B2 (`deferred_lamps_mapped` + `deferred_lamps_traced`): 16+ clustered lamps (shadows
+//     for the strongest first, LTC area lights with anisotropy, sphere glints with stretch, IES profiles, PCSS,
 //     mapped-lamp OOB proxy fallback, proxy/mesh BVH shadows, multiscatter GGX, clearcoat with
 //     `coat_n`, uncorrupted `coat_tint` + iridescence, Charlie sheen, legacy fabric, Burley SSS
 //     dual-lobe + back-transmission, Marschner hair) -> `lamp_rad` (`rgba16float`).
@@ -1429,7 +1429,7 @@ fn deferred_sun_csm_vsm(@builtin(global_invocation_id) gid: vec3u) {
 
 // ===========================================================================
 // STAGE B2: Split Full-Fidelity Clustered Lamps (`deferred_lamps_mapped` +
-// `deferred_lamps_ris`) — Full parity with `main.wgsl` including mapped-lamp
+// `deferred_lamps_traced`) — Full parity with `main.wgsl` including mapped-lamp
 // OOB `traced_proxy_visibility` fallback, anisotropy, `coat_n`, uncorrupted
 // `coat_tint` + iridescence, Charlie sheen, legacy fabric, Burley SSS
 // (dual-lobe + thin back-transmission), Marschner hair, eye, and `conducts`!
@@ -1786,9 +1786,10 @@ fn df_lamp_map_in_bounds(index: u32, p: vec3f, sh_side: vec3f, is_hair: bool) ->
     return (pos.w > 0.0) && (pos.z >= 0.0) && (pos.z <= pos.w) && all(abs(ndc) <= vec2f(select(1.1, 1.0, spot)));
 }
 
-// Pass B2b: 2-reservoir RIS proxy / mesh / unshadowed lamps (`mapping != 1u`) PLUS exact
-// mapped-lamp OOB `traced_proxy_visibility` fallback — ZERO `lamp_soft` PCSS, ZERO `local_depth`!
-fn df_lamp_sample_proxy(index: u32, p: vec3f, n: vec3f, side: vec3f, shape_mode: u32, force_mesh: bool, floor_irrad: f32) -> Incident {
+// Pass B2b: proxy / mesh / unshadowed lamps (`mapping != 1u`) PLUS exact mapped-lamp OOB
+// `traced_proxy_visibility` fallback — ZERO `lamp_soft` PCSS, ZERO `local_depth`! `seen` leaves
+// the shadow out, which `lamp_next` looks for.
+fn df_lamp_sample_proxy(index: u32, p: vec3f, n: vec3f, side: vec3f, shape_mode: u32, seen: bool, floor_irrad: f32) -> Incident {
     var result: Incident;
     let light = lights[index];
     if (light.color_watts.w <= 0.0) { return result; }
@@ -1819,17 +1820,19 @@ fn df_lamp_sample_proxy(index: u32, p: vec3f, n: vec3f, side: vec3f, shape_mode:
     let entry = oe_face_entries(index);
     let mapping = lamp_entry_mode(entry);
     var transmittance = 1.0;
-    if ((mapping != 2u) || lamp_enclosed(entry)) {
+    if (seen) {
+        if (lamp_enclosed(entry)) {
+            transmittance = lamp_reach(entry & 0xffffu, p + side * 0.05 - light.pos_radius.xyz, light.pos_radius.w);
+        }
+    } else if ((mapping != 2u) || lamp_enclosed(entry)) {
         let proxy_path = (mapping == 0u) || (mapping == 3u);
-        let trace_floor = select(max(0.004, 0.025 * floor_irrad), 0.0, force_mesh);
-        if (!(proxy_path && (irrad < trace_floor))) {
+        if (!(proxy_path && (irrad < max(0.004, 0.025 * floor_irrad)))) {
             if (lamp_enclosed(entry)) {
                 transmittance = lamp_reach(entry & 0xffffu, p + sh_side * 0.05 - light.pos_radius.xyz, light.pos_radius.w);
                 if (transmittance <= 0.0) { return result; }
             }
             if (mapping != 2u) {
-                let mesh_floor = select(max(0.02, 0.08 * floor_irrad), 0.0, force_mesh);
-                let allow_mesh = (force_mesh || (mapping != 3u)) && (irrad >= mesh_floor);
+                let allow_mesh = (mapping != 3u) && (irrad >= max(0.02, 0.08 * floor_irrad));
                 let start = p + sh_side * 0.025;
                 transmittance *= traced_proxy_visibility(start, light.pos_radius.xyz - start, allow_mesh);
                 if (transmittance <= 0.0) { return result; }
@@ -1844,7 +1847,7 @@ fn df_lamp_sample_proxy(index: u32, p: vec3f, n: vec3f, side: vec3f, shape_mode:
 }
 
 @fragment
-fn deferred_lamps_ris(q: Quad) -> @location(0) vec4f {
+fn deferred_lamps_traced(q: Quad) -> @location(0) vec4f {
     if (!oe_has(oe_lamps) || (f.counts.z == 0u) || ((f.shading.x & SHADE_MEGA_LIGHTS) != 0u)) {
         discard;
     }
@@ -1917,7 +1920,7 @@ fn deferred_lamps_ris(q: Quad) -> @location(0) vec4f {
     if (has_coat) { coat_ms_k = df_ggx_ms_k(sat(dot(coat_n, V)), coat_r); }
 
     let shape_mode = select(select(0u, 1u, is_hair), 2u, is_flesh);
-    let ris_eligible = (f.settings.z == 0u) && !oe_compact() && (f.aux.x >= 0.0) && !is_flesh && !is_hair && (list.count > 2u);
+    let crowded = (f.settings.z == 0u) && !oe_compact() && (f.aux.x >= 0.0) && !is_flesh && !is_hair && (list.count > 2u);
     var do_back = false;
     var skin_depth = 1.0;
     if (is_flesh) {
@@ -1926,14 +1929,10 @@ fn deferred_lamps_ris(q: Quad) -> @location(0) vec4f {
         do_back = df_skin_through(skin_depth, s_shape).x > 0.004;
     }
 
-    var proxy_count = 0u;
-    var first0 = 0u; var first1 = 0u;
-    var res0 = 0u; var w0 = 0.0;
-    var res1 = 0u; var w1 = 0.0;
-    var w_sum = 0.0;
     let eff_floor_r = select(spec_rough, min(spec_rough, coat_r), has_coat);
     let rough_scale = select(0.0, sat(eff_floor_r * 2.0), f.settings.z == 0u);
-    var run_floor = select(0.0, base_irrad * sat(eff_floor_r * 2.0), f.settings.z == 0u);
+    let first_floor = select(0.0, base_irrad * sat(eff_floor_r * 2.0), f.settings.z == 0u);
+    var run_floor = first_floor;
 
     var diff_acc = vec3f(0.0);
     var gloss_acc = vec3f(0.0);
@@ -1942,51 +1941,19 @@ fn deferred_lamps_ris(q: Quad) -> @location(0) vec4f {
     var hair_body = vec3f(0.0);
 
     let looks = select(1u, 2u, do_back);
-    let steps = select(list.count * looks, list.count + 2u, ris_eligible);
-    for (var i = 0u; i < steps; i++) {
-        let later = i >= list.count;
-        let behind = later && !ris_eligible;
-        let picked = later && ris_eligible;
-        var lamp = 0u;
-        var inv_pdf = 1.0;
-        if (picked) {
-            let second = i > list.count;
-            if ((proxy_count == 0u) || (second && (proxy_count == 1u))) { break; }
-            if (!second && (proxy_count > 2u) && (res0 > res1)) {
-                let tl = res0; res0 = res1; res1 = tl;
-                let tw = w0; w0 = w1; w1 = tw;
+    var walk = lamp_walk(list.count * looks, crowded);
+    loop {
+        if (walk.at <= list.count) { run_floor = max(first_floor, (luma(diff_acc) - walk.left) * rough_scale); }
+        if (!lamp_next(&walk, list, p, gn, run_floor, rough_scale)) { break; }
+        let lamp = walk.lamp;
+        let behind = walk.at > list.count;
+        if (lamp_mode(lamp) == 1u) {
+            let test_p = select(p, p - gn * skin_depth, behind);
+            var test_side = select(gn, -gn, behind);
+            if (is_hair && !behind && (dot(lights[lamp].pos_radius.xyz - p, gn) < 0.0)) {
+                test_side = -gn;
             }
-            if (proxy_count <= 2u) { lamp = select(first0, first1, second); }
-            else if (res0 == res1) {
-                if (second) { break; }
-                lamp = res0; inv_pdf = w_sum / max(w0, 1e-6);
-            } else {
-                lamp = select(res0, res1, second);
-                inv_pdf = 0.5 * w_sum / max(select(w0, w1, second), 1e-6);
-            }
-        } else {
-            lamp = lamp_at(list, select(i, i - list.count, behind));
-            let mapping = lamp_mode(lamp);
-            if (mapping == 1u) {
-                let test_p = select(p, p - gn * skin_depth, behind);
-                var test_side = select(gn, -gn, behind);
-                if (is_hair && !behind && (dot(lights[lamp].pos_radius.xyz - p, gn) < 0.0)) {
-                    test_side = -gn;
-                }
-                if (df_lamp_map_in_bounds(lamp, test_p, test_side, is_hair)) { continue; }
-            } else if (ris_eligible && ((mapping == 0u) || (mapping == 3u))) {
-                let w = lamp_unshadowed_weight(lamp, p, n);
-                if (w > 0.0) {
-                    if (proxy_count == 0u) { first0 = lamp; }
-                    else if (proxy_count == 1u) { first1 = lamp; }
-                    proxy_count += 1u;
-                    w_sum += w;
-                    let u = ris_pair(q.pos.xy, f.counts.w, i);
-                    if (u.x * w_sum < w) { res0 = lamp; w0 = w; }
-                    if (u.y * w_sum < w) { res1 = lamp; w1 = w; }
-                }
-                continue;
-            }
+            if (df_lamp_map_in_bounds(lamp, test_p, test_side, is_hair)) { continue; }
         }
         let origin_s = select(p, p - gn * skin_depth, behind);
         if (behind) {
@@ -1996,8 +1963,9 @@ fn deferred_lamps_ris(q: Quad) -> @location(0) vec4f {
         }
         let sample = df_lamp_sample_proxy(
             lamp, origin_s, n, select(gn, -gn, behind),
-            shape_mode, picked, select(run_floor, 0.0, picked),
+            shape_mode, walk.mode == LAMP_SEEN, run_floor,
         );
+        lamp_told(&walk, sample, gn);
         if (all(sample.radiance <= vec3f(0.0))) { continue; }
         if (behind) {
             let s_shape = DF_SKIN_SHAPE * (max(1.0, f32(ext.w & 7u)) / 7.0);
@@ -2006,7 +1974,7 @@ fn deferred_lamps_ris(q: Quad) -> @location(0) vec4f {
         }
         if (is_flesh) {
             let skin = df_build_flesh(n, gn, axial, max(1.0, f32(ext.w & 7u)), f32((ext.w >> 16u) & 255u) * (32.0 / 255.0), skin_depth);
-            diff_acc += sample.radiance * (df_flesh_diffuse(skin, sample.wi) * inv_pdf);
+            diff_acc += sample.radiance * (df_flesh_diffuse(skin, sample.wi) * walk.share);
             if (dot(sample.wi, n) > 0.0) {
                 let base_r = max(0.04, f32((ext.y >> 24u) & 255u) * (1.0 / 255.0));
                 let spread = max(0.0, spec_rough * spec_rough - base_r * base_r);
@@ -2014,21 +1982,19 @@ fn deferred_lamps_ris(q: Quad) -> @location(0) vec4f {
                 let broad = sqrt(clamp(sq(1.3 * base_r) + spread, 0.0016, 1.0));
                 let g_b = df_lamp_gloss_mk(lamp, sample, p, n, V, f0, broad, false, df_ggx_ms_k(nv0, broad), vec4f(0.0), has_irid);
                 let g_t = df_lamp_gloss_mk(lamp, sample, p, n, V, f0, tight, false, df_ggx_ms_k(nv0, tight), vec4f(0.0), has_irid);
-                gloss_acc += mix(g_b, g_t, 0.85) * inv_pdf;
+                gloss_acc += mix(g_b, g_t, 0.85) * walk.share;
             }
             if (has_coat && (dot(sample.wi, coat_n) > 0.0)) {
-                coat_acc += df_lamp_gloss_mk(lamp, sample, p, coat_n, V, vec3f(coat_f0), coat_r, true, coat_ms_k, vec4f(0.0), false) * inv_pdf;
+                coat_acc += df_lamp_gloss_mk(lamp, sample, p, coat_n, V, vec3f(coat_f0), coat_r, true, coat_ms_k, vec4f(0.0), false) * walk.share;
             }
-            run_floor = max(run_floor, luma(diff_acc) * rough_scale);
         } else {
             let facing = select(sample.cosine, dot(sample.wi, n), is_hair);
             if (facing > 0.0) {
-                diff_acc += sample.radiance * (facing * inv_pdf);
-                gloss_acc += df_lamp_gloss_mk(lamp, sample, p, n, V, f0, spec_rough, !is_hair, ms_k, aniso_axis, has_irid) * inv_pdf;
-                run_floor = max(run_floor, luma(diff_acc) * rough_scale);
+                diff_acc += sample.radiance * (facing * walk.share);
+                gloss_acc += df_lamp_gloss_mk(lamp, sample, p, n, V, f0, spec_rough, !is_hair, ms_k, aniso_axis, has_irid) * walk.share;
             }
             if (has_coat && (dot(sample.wi, coat_n) > 0.0)) {
-                coat_acc += df_lamp_gloss_mk(lamp, sample, p, coat_n, V, vec3f(coat_f0), coat_r, true, coat_ms_k, vec4f(0.0), false) * inv_pdf;
+                coat_acc += df_lamp_gloss_mk(lamp, sample, p, coat_n, V, vec3f(coat_f0), coat_r, true, coat_ms_k, vec4f(0.0), false) * walk.share;
             }
             if (is_hair) {
                 let h_str = unpack_oct2x8(ext.w & 0xffffu);
@@ -2036,11 +2002,14 @@ fn deferred_lamps_ris(q: Quad) -> @location(0) vec4f {
                 let h_r = f32((ext.w >> 22u) & 63u) * (1.0 / 63.0);
                 let h_thin = f32((ext.w >> 28u) & 15u) * (1.0 / 15.0);
                 let st = df_fibre(h_str, V, sample.wi, am.rgb, h_f0, h_r, h_thin);
-                hair_gloss += sample.radiance * (st.front * df_fibre_side(facing) + st.through) * inv_pdf;
-                hair_body += sample.radiance * (st.body * sat((facing + 0.35) / 1.35) * inv_pdf);
+                hair_gloss += sample.radiance * (st.front * df_fibre_side(facing) + st.through) * walk.share;
+                hair_body += sample.radiance * (st.body * sat((facing + 0.35) / 1.35) * walk.share);
             }
         }
     }
+    diff_acc = max(diff_acc, vec3f(0.0));
+    gloss_acc = max(gloss_acc, vec3f(0.0));
+    coat_acc = max(coat_acc, vec3f(0.0));
     return df_lamp_combine_lean(am.rgb, metal, wetness, flags, scenery_aux, ext, n, V, f0, has_coat, coat_w, coat_f0, coat_n, coat_ior, diff_acc, gloss_acc, coat_acc, hair_gloss, hair_body);
 }
 
