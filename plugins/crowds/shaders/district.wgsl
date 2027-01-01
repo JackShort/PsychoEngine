@@ -188,7 +188,7 @@ fn fs_main(i: FarVertex) -> CrowdFragOut {
         discard;
     }
 
-    let motion = uv_for(i.prev_clip) - uv_for(i.curr_clip);
+    let motion = uv_for(i.curr_clip) - uv_for(i.prev_clip);
 
     if (i.marker != 0u) {
         let tag = vec3f(

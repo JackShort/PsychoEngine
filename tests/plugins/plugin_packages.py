@@ -66,8 +66,7 @@ pub fn step(mut _s: State, mut f: pe.Frame) {
 # Where the mesh and the flipbook of plugins/vfx/examples/graphics.venom appear, as [x, y, width, height].
 PLACES = {"mesh": [180, 120, 118, 120], "flipbook": [342, 120, 118, 120]}
 # What these leave in the picture is large enough to measure: the least share of changed pixels.
-# The sheets of the cloth plugin and the plots of vegetation are not drawn yet.
-DRAWN = {"atmosphere": .005, "fluids": .04, "ocean": .3, "vfx": .008}
+DRAWN = {"atmosphere": .005, "cloth": .01, "fluids": .04, "ocean": .3, "vegetation": .003, "vfx": .008}
 # The same between two stills of a fire or of a flag, one at the start.
 GROWN = {"fluids": .05, "cloth": .02}
 CLEAR = {"ocean": "water.clear"}

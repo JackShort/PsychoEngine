@@ -2,7 +2,7 @@
 
 Flags, sails, curtains and garments. Sheets and panels are simulated on the CPU at 60 Hz, so the game can cut them, push them and read their forces.
 
-**The players do not draw these sheets and garments yet.** A game script can use a sheet, but nobody sees it, and a garment has no effect at all. A capture says so in its `notices` as `cloth_left_out`. For cloth that shows, import a model with [`liveCloth`](../../docs/cloth.md).
+The players and pictures draw panels, sheets and garments with sun, shade and their own weave. The [path tracer](../../docs/path-tracer.md) lays them over its picture. To move the cloth of a model that you import, use [`liveCloth`](../../docs/cloth.md) instead.
 
 ## Use it
 
@@ -26,7 +26,7 @@ Run it with `script.run` in a blank project.
 | MiniSurface, MiniTextile, MiniRender, MiniAnchors, MiniStitches | Smaller records with the same field semantics. Use all small or all full within a panel. |
 | ReactionBody | Explicit `accept:true` on a separate dynamic recipient allows reactions to that body. |
 | Playback | A cached, cosmetic-only sample with current and previous origins and positions. |
-| Scatter | Optional mapping to an existing model's vertex stream. Each entry points at a Render vertex. The unsigned value 4294967295 preserves unbound vertices. |
+| Scatter | Optional mapping to an existing model's vertices, which is checked and kept. No renderer moves the model by it: the sheet draws its own mesh. Each entry points at a Render vertex. The unsigned value 4294967295 preserves unbound vertices. |
 | Wardrobe | The original visual batch of up to 200 root-relative garments. It owns the entire garment channel. |
 | Garment | One independent cosmetic garment per scene root or controller subject. |
 | GarmentSet | A shared fit with per-wearer actor IDs, slots, colours, motifs and damage. Up to 16 sets and individual Garment records can share 240 slots. |
@@ -124,7 +124,7 @@ The shared limit is four physical owner records including inactive slots, up to 
 
 ### GPU, inspection and replay
 
-The three draw passes submit complete channel rows. `fabricDraw` and `garmentDraw` use 1,856 and 144 bytes per instance. For `surfaceDraw`, each four-byte `drawRanges` row selects up to 32 triangles. Bits 8–9 hold the active physical packet index and bits 0–7 the group number within that packet. Other bits remain zero. A maximum of 24 groups covers 768 triangles per owner. The vertex shader rejects the unused tail of the last group. A bound model supplies its own beauty draw. Its inspection overlays still submit the appropriate physical or display triangles. Use `submittedVertices`, `submittedInstances` and `executed` to inspect a given frame.
+The three draw passes submit complete channel rows. `fabricDraw` and `garmentDraw` use 1,856 and 144 bytes per instance. For `surfaceDraw`, each four-byte `drawRanges` row selects up to 32 triangles. Bits 8–9 hold the active physical packet index and bits 0–7 the group number within that packet. Other bits remain zero. A maximum of 24 groups covers 768 triangles per owner. The vertex shader rejects the unused tail of the last group. Use `submittedVertices`, `submittedInstances` and `executed` to inspect a given frame.
 
 [The live shader](shaders/indexed.wgsl) reconstructs world positions from the corresponding barycentric binding and signed normal offset. UV seams have independent mappings. Smooth normals and position and UV derivatives define a two-sided woven finish. The previous origin and previous sample travel with the surface. Mode 0 restores regular shading.
 
@@ -141,11 +141,11 @@ The per-instance simulation channel `deformation` uses 22,016 bytes. Read the fo
 
 The `timeline` channel adds 1,120 bytes per indexed owner. It pairs the topology keys and solver version with input and receipt ticks, flow values, authority, cache state and up to 64 event entries. `poses` supplies a 208-byte sample per live skeletal attachment. `scatterMap` reserves 2,064 bytes per slot through the highest occupied slot. The `projectMesh` compute pass writes up to four 512-entry world streams. Each vertex contains four float4 values for current position and normal, followed by the previous pair. Each fourth lane is a blend weight. Missing lanes have zero weight.
 
-Set `Visual.deformation` to the returned binding and provide its complete mapped span. The producer dispatch runs before shadows and indexed drawing. The ordinary surface and its material take over when a Scatter slot exists. The separate shader remains active for inspection views and unbound geometry.
+No model reads these streams. An owner with a Scatter slot draws its sheet like any other, so hide the model that it was mapped to or leave the mapping out.
 
 The `panel` stream uses world positions and a conservative 6.5 m radius measured from the ordinary posed mesh. Choose rig bounds and offsets accordingly. The renderer clamps larger motion. Coarse-only spans stay at that representation. Use whole-tile UV offsets to identify coincident split vertices in a repeating material. Non-repeating materials require separate islands or another unambiguous vertex correspondence. Four 512-entry slots at 64 bytes reserve 131,072 bytes and another 262,144 bytes for the two presentation histories.
 
-Bit zero of row zero is the first texel at the low-UV corner. A set bit selects the trim colour. The mask spans the central 70% of each UV axis with filtered edges. This overrides the built-in motif on both sides of a Cloth-drawn indexed surface. A visual with an engine model still uses the model's material and texture. The `emblems` channel contains tick, owner, topology key, active flag and 32 row words. It uses 144 bytes per slot through the highest printed slot.
+Bit zero of row zero is the first texel at the low-UV corner. A set bit selects the trim colour. The mask spans the central 70% of each UV axis with filtered edges. This overrides the built-in motif on both sides of a Cloth-drawn indexed surface. The `emblems` channel contains tick, owner, topology key, active flag and 32 row words. It uses 144 bytes per slot through the highest printed slot.
 
 ### Diagnose and reserve contact capacity
 

@@ -113,6 +113,7 @@ struct DesktopEffects {
     // #if pe-displacement
     displacement: pe_displacement.DisplacementState = pe_displacement.DisplacementState.dormant()
     // #endif pe-displacement
+    placed: PlacedEffects = PlacedEffects {}
     surface: DesktopStageSurface = DesktopStageSurface {}
 }
 
@@ -192,6 +193,7 @@ fn DesktopEffects.prepare_terrain_with_drain(
 // #endif pe-terrain
 
 fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice) {
+    e.placed.retire_all(mut d)
     // #if pe-atmosphere
     e.atmosphere.retire_all(mut d)
     // #endif pe-atmosphere
@@ -328,6 +330,7 @@ fn DesktopEffects.precompile(
         fx.vfx.niagara_active = false
     }
     // #endif pe-vfx
+    if plugins is .Some(set) { fx.placed.precompile(mut k.dev, painter.plugin_frame_layout(), set)? }
     .Ok(())
 }
 
@@ -344,6 +347,10 @@ struct LaterWishes {
     sparks: bool = false
     /// How many broken pieces the game simulates on the card. They need no script to appear.
     pieces: u32 = 0u32
+    cloth: bool = false
+    crowd: bool = false
+    /// Plots, which may grow without a script
+    plants: bool = false
 }
 
 fn LaterWishes.of(run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>) -> LaterWishes {
@@ -367,6 +374,15 @@ fn LaterWishes.of(run: world.Run<world.VenomScriptModule, pe_stock.DesktopPlugin
     // #if pe-destruction
     if world.plugin_view(run.plugins.slots[0u64].destruction) is .Some(sim) { w.pieces = sim.game.config.effective_gpu_debris_capacity() }
     // #endif pe-destruction
+    // #if pe-cloth
+    w.cloth = run.plugins.slots[0u64].cloth is .Some(_) && run.mentions("cloth")
+    // #endif pe-cloth
+    // #if pe-crowds
+    w.crowd = run.plugins.slots[0u64].crowds is .Some(_) && run.mentions("crowds")
+    // #endif pe-crowds
+    // #if pe-vegetation
+    if world.plugin_view(run.plugins.slots[0u64].vegetation) is .Some(sim) { w.plants = sim.vegetation.may_have_picture() }
+    // #endif pe-vegetation
     w
 }
 
@@ -391,7 +407,7 @@ fn DesktopEffects.prepare_next_program(mut fx: DesktopEffects, mut k: pe_render.
     // #if pe-destruction
     if fx.debris.prepare_next_program(mut k.dev, painter.plugin_frame_layout(), w.pieces)? { return .Ok(true) }
     // #endif pe-destruction
-    .Ok(false)
+    fx.placed.prepare_next_program(mut k.dev, painter.plugin_frame_layout(), w.cloth, w.crowd, w.plants)
 }
 
 fn DesktopEffects.prepare(
@@ -482,6 +498,7 @@ fn DesktopEffects.prepare(
         if e.vfx.active { e.active = true }
     }
     // #endif pe-vfx
+    if plugins is .Some(set) && e.placed.prepare(mut k.dev, painter, picture, set, alpha)? { e.active = true }
     // #if pe-photoreal
     let pr_toggles = painter.render_toggles()
     e.photoreal_bloom.sync_enabled(mut k.dev, pr_toggles.fft_bloom)
@@ -510,6 +527,7 @@ fn DesktopEffects.encode(
     mut e: DesktopEffects, stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx,
     mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
 ) {
+    e.placed.encode(stage, ctx, mut enc)
     // #if pe-pcg
     e.pcg.encode(stage, mut enc, .Some(ctx.pass_ctx), .Some(ctx.frame_group), ctx.path_shown)
     // #endif pe-pcg

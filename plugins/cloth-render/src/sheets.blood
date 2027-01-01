@@ -1,0 +1,304 @@
+/// Draws what the cloth plugin simulates on its own: woven panels and sheets, and the garments that hang
+/// from actors. Cloth that is part of a model goes through `LiveClothHost`.
+///
+/// Nothing exists on the card before the first of them, and each kind brings only its own programs.
+namespace pe_cloth_render
+
+priv const ROWS_RO: u32 = pe_gpu_abi.BIND_READ_STORAGE
+priv const BOTH_STAGES: u32 = pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+priv const SHEET_UNIFORM_BYTES: u32 = 80u32
+/// The garments that one dispatch can drape, each in a workgroup of its own
+priv const MOST_GARMENTS: u64 = 65_535u64
+
+/// The kinds of cloth that a state holds, and how many of each
+@derive(Copy, Eq, Show)
+priv struct SheetCounts {
+    panels: u32 = 0u32
+    sheets: u32 = 0u32
+    /// Batches of the triangles of all sheets
+    ranges: u32 = 0u32
+    garments: u32 = 0u32
+}
+
+priv fn SheetCounts.of(cloth: pe_cloth.ClothState) -> SheetCounts {
+    let indexed: view pe_cloth.IndexedFrameOutputs = cloth.indexed.view()
+    SheetCounts {
+        panels: cloth.panel_packets.view().len().to_u32()
+        sheets: indexed.sheet_bases.len().to_u32()
+        ranges: indexed.draw_ranges.len().to_u32()
+        garments: cloth.garment_packets.view().len().to_u32()
+    }
+}
+
+priv fn SheetCounts.any(c: SheetCounts) -> bool { c.panels != 0u32 || c.ranges != 0u32 || c.garments != 0u32 }
+
+/// The sheets and garments of one game in its pictures
+pub struct ClothSheetsPresentation {
+    /// Whether the next picture shows any
+    pub active: bool = false
+    frame: Option<pe_render.PluginFrameKey> = .None
+    counts: SheetCounts = SheetCounts {}
+    uniform: Option<pe_gpu_abi.Buffer> = .None
+    panels: pe_render.RowStore = pe_render.RowStore {}
+    sheets: pe_render.RowStore = pe_render.RowStore {}
+    remap: pe_render.RowStore = pe_render.RowStore {}
+    prints: pe_render.RowStore = pe_render.RowStore {}
+    curves: pe_render.RowStore = pe_render.RowStore {}
+    ranges: pe_render.RowStore = pe_render.RowStore {}
+    rack: pe_render.RowStore = pe_render.RowStore {}
+    /// How each garment hangs. It stays on the card from picture to picture.
+    drape: pe_render.RowStore = pe_render.RowStore {}
+    woven: Option<pe_render.PluginProgram> = .None
+    indexed: Option<pe_render.PluginProgram> = .None
+    garments: Option<pe_render.PluginProgram> = .None
+    wardrobe: Option<pe_render.RowProgram> = .None
+}
+
+/// Lets go of everything on the card, as a level with other cloth begins or the device is lost.
+pub fn ClothSheetsPresentation.retire_all(mut p: ClothSheetsPresentation, mut d: pe_gpu_abi.GpuDevice) {
+    if p.woven is .Some(w) { w.retire(mut d) }
+    if p.indexed is .Some(w) { w.retire(mut d) }
+    if p.garments is .Some(w) { w.retire(mut d) }
+    if p.wardrobe is .Some(w) { w.retire(mut d) }
+    if p.uniform is .Some(u) { let _ = d.retire_resource(u.lease) }
+    p.panels.retire(mut d)
+    p.sheets.retire(mut d)
+    p.remap.retire(mut d)
+    p.prints.retire(mut d)
+    p.curves.retire(mut d)
+    p.ranges.retire(mut d)
+    p.rack.retire(mut d)
+    p.drape.retire(mut d)
+    p = ClothSheetsPresentation {}
+}
+
+/// The programs belong to one device and one layout of the frame. Others start anew.
+fn ClothSheetsPresentation.settle(
+    mut p: ClothSheetsPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+) -> pe_gpu_abi.Buffer fails { pe_gpu_abi.AbiError } {
+    let frame = pe_render.PluginFrameKey.of(d, layout)
+    if p.frame != .Some(frame) {
+        p.retire_all(mut d)
+        p.frame = .Some(frame)
+    }
+    if p.uniform is .Some(held) { return held }
+    let made = d.create_buffer("cloth frame", gpu.BufferDesc {
+        size: SHEET_UNIFORM_BYTES.to_u64()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    p.uniform = .Some(made)
+    made
+}
+
+// ---------------------------------------------------------------------------
+// Programs
+// ---------------------------------------------------------------------------
+
+priv fn woven_program(
+    mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+) -> pe_render.PluginProgram fails { pe_plugin.PluginError } {
+    pe_render.PluginProgram.new(mut d, "woven cloth", layout, [
+        pe_gpu_abi.Slot.buffer(0u32, BOTH_STAGES, pe_gpu_abi.BIND_UNIFORM)
+        pe_gpu_abi.Slot.buffer(1u32, BOTH_STAGES, ROWS_RO)
+    ], pe_cloth.cloth_link_draw(pe_cloth.WGSL_CLOTH_WOVEN))?
+}
+
+priv fn indexed_program(
+    mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+) -> pe_render.PluginProgram fails { pe_plugin.PluginError } {
+    pe_render.PluginProgram.new(mut d, "cloth sheets", layout, [
+        pe_gpu_abi.Slot.buffer(0u32, BOTH_STAGES, pe_gpu_abi.BIND_UNIFORM)
+        pe_gpu_abi.Slot.buffer(1u32, BOTH_STAGES, ROWS_RO)
+        pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_VERTEX, ROWS_RO)
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_FRAGMENT, ROWS_RO)
+        pe_gpu_abi.Slot.buffer(4u32, pe_gpu_abi.STAGE_VERTEX, ROWS_RO)
+        pe_gpu_abi.Slot.buffer(5u32, pe_gpu_abi.STAGE_VERTEX, ROWS_RO)
+    ], pe_cloth.cloth_link_draw(pe_cloth.WGSL_CLOTH_INDEXED))?
+}
+
+priv fn garment_program(
+    mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+) -> pe_render.PluginProgram fails { pe_plugin.PluginError } {
+    pe_render.PluginProgram.new(mut d, "garments", layout, [
+        pe_gpu_abi.Slot.buffer(0u32, BOTH_STAGES, pe_gpu_abi.BIND_UNIFORM)
+        pe_gpu_abi.Slot.buffer(1u32, BOTH_STAGES, ROWS_RO)
+        pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_VERTEX, ROWS_RO)
+    ], pe_cloth.cloth_link_draw(pe_cloth.WGSL_CLOTH_GARMENTS))?
+}
+
+priv fn wardrobe_program(mut d: pe_gpu_abi.GpuDevice) -> pe_render.RowProgram fails { pe_plugin.PluginError } {
+    let here = pe_gpu_abi.STAGE_COMPUTE
+    pe_render.RowProgram.new(mut d, "drape garments", .None, [
+        pe_gpu_abi.Slot.buffer(0u32, here, pe_gpu_abi.BIND_UNIFORM)
+        pe_gpu_abi.Slot.buffer(1u32, here, ROWS_RO)
+        pe_gpu_abi.Slot.buffer(2u32, here, pe_gpu_abi.BIND_STORAGE)
+    ], pe_cloth.WGSL_CLOTH_WARDROBE)?
+}
+
+fn ClothSheetsPresentation.link(
+    mut p: ClothSheetsPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout, c: SheetCounts,
+) fails { pe_plugin.PluginError } {
+    if c.panels != 0u32 && p.woven is .None { p.woven = .Some(woven_program(mut d, layout)?) }
+    if c.ranges != 0u32 && p.indexed is .None { p.indexed = .Some(indexed_program(mut d, layout)?) }
+    if c.garments != 0u32 {
+        if p.garments is .None { p.garments = .Some(garment_program(mut d, layout)?) }
+        if p.wardrobe is .None { p.wardrobe = .Some(wardrobe_program(mut d)?) }
+    }
+}
+
+/// Has the programs made that the cloth of a level needs, while the level opens.
+pub fn ClothSheetsPresentation.precompile(
+    mut p: ClothSheetsPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout, cloth: pe_cloth.ClothState,
+) -> Result<(), str> {
+    let counts = SheetCounts.of(cloth)
+    if !counts.any() { return .Ok(()) }
+    let _ = p.settle(mut d, layout) catch { why => return .Err("prepare cloth: ${why}") }
+    p.link(mut d, layout, counts) catch { why => return .Err("compile the programs of cloth: ${why}") }
+    .Ok(())
+}
+
+/// Has one more program made that the cloth could still need. Whether one was missing.
+pub fn ClothSheetsPresentation.prepare_next_program(
+    mut p: ClothSheetsPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+) -> Result<bool, str> {
+    let _ = p.settle(mut d, layout) catch { why => return .Err("prepare cloth: ${why}") }
+    let next = if p.indexed is .None { SheetCounts { ranges: 1u32 } }
+        else if p.woven is .None { SheetCounts { panels: 1u32 } }
+        else if p.garments is .None || p.wardrobe is .None { SheetCounts { garments: 1u32 } }
+        else { return .Ok(false) }
+    p.link(mut d, layout, next) catch { why => return .Err("compile the programs of cloth: ${why}") }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// A picture
+// ---------------------------------------------------------------------------
+
+/// Takes in the cloth as it is now. `frame.alpha` says where between the last two ticks the picture lies.
+pub fn ClothSheetsPresentation.prepare(
+    mut p: ClothSheetsPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+    cloth: pe_cloth.ClothState, frame: pe_plugin.FrameView,
+) -> Result<(), str> {
+    p.active = false
+    let counts = SheetCounts.of(cloth)
+    if !counts.any() { return .Ok(()) }
+    check_sheet_room(cloth)?
+    let uniform = p.settle(mut d, layout) catch { why => return .Err("prepare cloth: ${why}") }
+    p.counts = counts
+    p.link(mut d, layout, counts) catch { why => return .Err("compile the programs of cloth: ${why}") }
+    // A new store knows nothing of how the garments hung.
+    let anew = p.fill(mut d, uniform, cloth) catch { why => return .Err("upload cloth: ${why}") }
+    let bytes = std.pod.to_bytes<pe_cloth.ClothUniformGpu>(sheet_uniform(cloth, counts, frame, anew))
+    d.queue_write_buffer(uniform, 0u32, bytes.view_of()) catch { why => return .Err("upload cloth: ${why}") }
+    p.active = true
+    .Ok(())
+}
+
+priv fn sheet_uniform(cloth: pe_cloth.ClothState, c: SheetCounts, frame: pe_plugin.FrameView, anew: bool) -> pe_cloth.ClothUniformGpu {
+    let indexed: view pe_cloth.IndexedFrameOutputs = cloth.indexed.view()
+    let restart = anew || frame.reset || frame.camera_cut || frame.restart
+    pe_cloth.ClothUniformGpu {
+        clock: std.simd.f32x4.from_array([frame.time_seconds, frame.dt, frame.tick.to_f32(), frame.alpha])
+        ids: std.simd.u32x4.from_array([c.panels, c.sheets, c.garments, if restart { 1u32 } else { 0u32 }])
+        // No model takes its shape from a sheet, so each sheet draws itself.
+        params: std.simd.u32x4.from_array([0u32, c.ranges, indexed.emblems.len().to_u32(), indexed.edge_curves.slots.len().to_u32()])
+        eye: std.simd.f32x4.from_array([frame.eye.x, frame.eye.y, frame.eye.z, 0.0f32])
+        extra: std.simd.u32x4.from_array([indexed.scatter_slot_stride, 0u32, 0u32, 0u32])
+    }
+}
+
+/// The largest store that the cloth would need
+priv fn check_sheet_room(cloth: pe_cloth.ClothState) -> Result<(), str> {
+    let indexed: view pe_cloth.IndexedFrameOutputs = cloth.indexed.view()
+    let garments = cloth.garment_packets.view().len()
+    if garments > MOST_GARMENTS { return .Err("the cloth plugin has ${garments} garments, and a picture can show ${MOST_GARMENTS}: use fewer") }
+    let panels = cloth.panel_packets.view().len() * pe_cloth.PANEL_PACKET_WORDS * 16u64
+    let sheets = indexed.gpu_words.len() * 16u64
+    let drape = garments * pe_cloth.DRAPE_WORDS_PER_GARMENT * 16u64
+    let (most, what) = if panels >= sheets && panels >= drape { (panels, "panels") }
+        else if sheets >= drape { (sheets, "sheets") }
+        else { (drape, "garments") }
+    if most <= pe_render.MOST_ROW_BYTES { return .Ok(()) }
+    .Err("the ${what} of the cloth plugin need ${most / 1048576u64} MiB on the graphics card, and it can show 128 MiB of them at once: use fewer, or a coarser grid")
+}
+
+/// Uploads the rows and binds the stores. Whether the garments have to start again.
+fn ClothSheetsPresentation.fill(
+    mut p: ClothSheetsPresentation, mut d: pe_gpu_abi.GpuDevice, uniform: pe_gpu_abi.Buffer, cloth: pe_cloth.ClothState,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    let now = pe_gpu_abi.BindGroupEntry {
+        binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: uniform.id, offset: 0u32, size: SHEET_UNIFORM_BYTES
+    }
+    if p.counts.panels != 0u32 && p.woven is .Some(woven) {
+        let rows = pe_cloth.pack_panel_packets_bytes(cloth.panel_packets.view().view_of())
+        if p.panels.fit(mut d, "cloth panels", rows.len())? || woven.unbound() {
+            p.woven = .Some(woven.bound(mut d, [now, p.panels.entry(1u32)])?)
+        }
+        p.panels.write(mut d, rows.view_of())?
+    }
+    if p.counts.ranges != 0u32 && p.indexed is .Some(program) { p.fill_sheets(mut d, now, program, cloth.indexed.view())? }
+    if p.counts.garments == 0u32 { return false }
+    let .Some(garments) = p.garments else { return false }
+    let .Some(wardrobe) = p.wardrobe else { return false }
+    let rows = pe_cloth.pack_garment_packets_bytes(cloth.garment_packets.view().view_of())
+    let drape_bytes = p.counts.garments.to_u64() * pe_cloth.DRAPE_WORDS_PER_GARMENT * 16u64
+    let racked = p.rack.fit(mut d, "garments", rows.len())?
+    let draped = p.drape.fit(mut d, "how garments hang", drape_bytes)?
+    if racked || draped || garments.unbound() {
+        let entries: [pe_gpu_abi.BindGroupEntry; 3] = [now, p.rack.entry(1u32), p.drape.entry(2u32)]
+        p.garments = .Some(garments.bound(mut d, entries)?)
+        p.wardrobe = .Some(wardrobe.bound(mut d, entries)?)
+    }
+    p.rack.write(mut d, rows.view_of())?
+    draped
+}
+
+fn ClothSheetsPresentation.fill_sheets(
+    mut p: ClothSheetsPresentation, mut d: pe_gpu_abi.GpuDevice, now: pe_gpu_abi.BindGroupEntry,
+    program: pe_render.PluginProgram, of: pe_cloth.IndexedFrameOutputs,
+) fails { pe_gpu_abi.AbiError } {
+    let sheets = pe_cloth.pack_u32x4_bytes(of.gpu_words.view_of())
+    let prints = pe_cloth.pack_emblems_bytes(of.emblems.view_of())
+    let curves = pe_cloth.pack_u32x4_bytes(of.edge_curves.gpu_words.view_of())
+    let ranges = pe_cloth.pack_draw_ranges_bytes(of.draw_ranges.view_of())
+    let anew = program.unbound()
+    if p.sheets.fit(mut d, "cloth sheets", sheets.len())? { anew = true }
+    if p.remap.fit(mut d, "cloth on models", 0u64)? { anew = true }
+    if p.prints.fit(mut d, "cloth prints", prints.len())? { anew = true }
+    if p.curves.fit(mut d, "cloth seams", curves.len())? { anew = true }
+    if p.ranges.fit(mut d, "cloth batches", ranges.len())? { anew = true }
+    if anew {
+        p.indexed = .Some(program.bound(mut d, [
+            now, p.sheets.entry(1u32), p.remap.entry(2u32), p.prints.entry(3u32), p.curves.entry(4u32), p.ranges.entry(5u32)
+        ])?)
+    }
+    p.sheets.write(mut d, sheets.view_of())?
+    p.prints.write(mut d, prints.view_of())?
+    p.curves.write(mut d, curves.view_of())?
+    p.ranges.write(mut d, ranges.view_of())?
+}
+
+/// Takes part in the passes of a picture. A path-traced one shows no cloth, as its rays find none.
+pub fn ClothSheetsPresentation.encode(
+    p: ClothSheetsPresentation, stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    if !p.active { return }
+    if stage == .VertexDeform {
+        if p.counts.garments != 0u32 && p.wardrobe is .Some(wardrobe) {
+            ctx.fill_rows(mut enc, "drape garments", wardrobe, p.counts.garments)
+        }
+        return
+    }
+    if stage != .Opaque || ctx.path_shown { return }
+    ctx.begin_surfaces(mut enc, "cloth")
+    if p.counts.panels != 0u32 && p.woven is .Some(woven) {
+        ctx.draw_surfaces(mut enc, woven, pe_cloth.PANEL_VERTICES, p.counts.panels)
+    }
+    if p.counts.ranges != 0u32 && p.indexed is .Some(indexed) {
+        ctx.draw_surfaces(mut enc, indexed, pe_cloth.INDEXED_BATCH_VERTICES, p.counts.ranges)
+    }
+    if p.counts.garments != 0u32 && p.garments is .Some(garments) {
+        ctx.draw_surfaces(mut enc, garments, pe_cloth.GARMENT_VERTICES, p.counts.garments)
+    }
+    enc.end_render_pass()
+}
