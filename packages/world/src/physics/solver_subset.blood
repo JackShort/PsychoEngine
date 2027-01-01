@@ -21,6 +21,111 @@ priv struct SubsetStage {
     use_substeps: bool
 }
 
+/// What the solver needs of the body at `list[i]`, which a mover leads if it has a `slot`. False if the body that it
+/// rides on is not in the list.
+@deterministic
+priv fn Physics.stage_body(w: Physics, list: [u32], i: u64, slot: u32, movers: [Movement], is_partial: bool, hz: f64, mut out: Rigid) -> bool {
+    let e = w.entries[list[i].to_u64()].view()
+    let p = vec3_d(e.pose.translation)
+    let q = quat_d(e.pose.rotation)
+    let (v, av) = if slot != NONE_U32 {
+        (vec3_d(movers[slot.to_u64()].translation).sub(p).scale(hz), pe_math.DVec3.zero())
+    } else {
+        match e.target {
+            .Some((dest, orient)) => (vec3_d(dest).sub(p).scale(hz), rotation_delta(q, quat_d(orient)).scale(hz))
+            .None => {
+                let pv = vec3_d(e.pose.velocity)
+                if physics_leaves(p, pv) {
+                    (pe_math.DVec3.zero(), pe_math.DVec3.zero())
+                } else {
+                    (pv, vec3_d(e.pose.angular_velocity))
+                }
+            }
+        }
+    }
+    let frame_idx: Option<u64> = match e.pose.frame {
+        .Some(fid) => {
+            let (ff, fi_g) = w.find_body(fid)
+            if !ff || !w.entries[fi_g].view().pose.enabled {
+                .None
+            } else if !is_partial {
+                .Some(fi_g)
+            } else {
+                let (fl, fi_l) = find_u32_sorted(list, fi_g.to_u32())
+                if !fl { return false }
+                .Some(fi_l)
+            }
+        }
+        .None => .None
+    }
+    let pl = w.config.plane
+    let b_def: view Body = e.body.view()
+    let is_dyn = b_def.kind is .Dynamic
+    let moments = if is_dyn && !b_def.lock_rotation {
+        match pl { .Some(axis) => pe_math.DVec3.splat(axis.moment(b_def)), .None => e.moments }
+    } else {
+        pe_math.DVec3.zero()
+    }
+    let inv_i = rigid_inv_inertia(q, moments, e.principal, pl)
+    let com = vec3_d(b_def.center_of_mass)
+    let p_eff = match pl { .Some(axis) => axis.project(p), .None => p }
+    let v_eff = match pl { .Some(axis) => axis.project(v), .None => v }
+    let light_shape: Shape = match b_def.shape {
+        .Sphere { radius } => .Sphere { radius }
+        .Box { half_extents } => .Box { half_extents }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .Mesh { .. } | .Cylinder { .. } | .Cone { .. } | .Convex { .. } | .Compound { .. } => .Sphere { radius: 0.0f32 }
+    }
+    out = Rigid {
+        id: ""
+        entry_idx: list[i]
+        kind: b_def.kind
+        shape: move light_shape
+        sensor: b_def.sensor
+        layer: b_def.layer, mask: b_def.mask, overlaps: b_def.overlaps, group: b_def.group
+        terrain_on: b_def.terrain
+        friction: b_def.friction, restitution: b_def.restitution
+        gravity_scale: b_def.gravity_scale
+        linear_damping: b_def.linear_damping, angular_damping: b_def.angular_damping
+        lock_rotation: b_def.lock_rotation, can_sleep: b_def.can_sleep, buoyancy: b_def.buoyancy
+        com: com, inertia_orientation: e.principal
+        surface: .None
+        p: p_eff.add(q.mul_vec3(com)), q: q, v: v_eff, w: av
+        force: vec3_d(e.force), torque: vec3_d(e.torque)
+        mass_inv: if is_dyn { 1.0 / b_def.mass.to_f64() } else { 0.0 }
+        moments: moments, inverse: inv_i
+        enabled: e.pose.enabled, quiet: e.quiet, sleeping: e.pose.sleeping
+        lift: e.lift, has_support: false, support_idx: 0u64, support_y: 0.0
+        supported_up: false, frame: frame_idx, up: pe_math.DVec3.unit_y()
+        plane: pl, ccd: b_def.ccd
+    }
+    true
+}
+
+/// What everybody stands on who is on nobody else, without a layer, since no body passes through the ground.
+@deterministic
+priv fn ground_body(c: PhysicsConfig) -> Rigid {
+    Rigid {
+        id: GROUND_ID
+        entry_idx: NONE_U32
+        kind: .Static
+        shape: .Sphere { radius: 0.5f32 }
+        sensor: false, layer: 0u32, mask: 0xffffffffu32, overlaps: 0u32, group: 0u32, terrain_on: true
+        friction: c.terrain_friction, restitution: c.terrain_restitution
+        gravity_scale: 1.0f32, linear_damping: 0.0f32, angular_damping: 0.0f32
+        lock_rotation: false, can_sleep: true, buoyancy: 0.0f32
+        com: pe_math.DVec3.zero(), inertia_orientation: .None, surface: .None
+        p: pe_math.DVec3.zero(), q: pe_math.DQuat.identity()
+        v: pe_math.DVec3.zero(), w: pe_math.DVec3.zero()
+        force: pe_math.DVec3.zero(), torque: pe_math.DVec3.zero()
+        mass_inv: 0.0, moments: pe_math.DVec3.zero(), inverse: pe_math.DMat3.zero()
+        enabled: true, quiet: 0u16, sleeping: false, lift: .None
+        has_support: false, support_idx: 0u64, support_y: 0.0, supported_up: false
+        frame: .None, up: pe_math.DVec3.unit_y()
+        plane: c.plane, ccd: false
+    }
+}
+
 @inline(never)
 priv fn prepare_step_subset(
     mut w: Physics,
@@ -64,119 +169,29 @@ priv fn prepare_step_subset(
     let hz = 1.0 / rules.tick_dt
 
     // 2. Stage `Rigid` bodies (+ trailing `@terrain` ground body at index `end`)
-    let bodies = Vec.with_capacity<Rigid>(end + 1u64)
     let local_mover = Vec.with_capacity<u32>(end)
     let mc: u64 = 0u64
     let n_movers = mover_globals.len()
     for i in 0u64..end {
-        let gi_u32 = list[i]
-        let gi = gi_u32.to_u64()
-        let e = w.entries[gi].view()
-        while mc < n_movers && mover_globals[mc] < gi_u32 {
-            mc += 1u64
-        }
-        let m_slot = if mc < n_movers && mover_globals[mc] == gi_u32 {
-            let s = mc.to_u32()
-            mc += 1u64
-            s
-        } else {
-            NONE_U32
-        }
-        local_mover.push(m_slot)
-        let p = vec3_d(e.pose.translation)
-        let q = quat_d(e.pose.rotation)
-        let (v, av) = if m_slot != NONE_U32 {
-            (vec3_d(mover_results[m_slot.to_u64()].translation).sub(p).scale(hz), pe_math.DVec3.zero())
-        } else {
-            match e.target {
-                .Some((dest, orient)) => (vec3_d(dest).sub(p).scale(hz), rotation_delta(q, quat_d(orient)).scale(hz))
-                .None => {
-                    let pv = vec3_d(e.pose.velocity)
-                    if physics_leaves(p, pv) {
-                        (pe_math.DVec3.zero(), pe_math.DVec3.zero())
-                    } else {
-                        (pv, vec3_d(e.pose.angular_velocity))
-                    }
-                }
-            }
-        }
-        let frame_idx: Option<u64> = match e.pose.frame {
-            .Some(fid) => {
-                let (ff, fi_g) = w.find_body(fid)
-                if !ff || !w.entries[fi_g].view().pose.enabled {
-                    .None
-                } else if !is_partial {
-                    .Some(fi_g)
-                } else {
-                    let (fl, fi_l) = find_u32_sorted(list.view_of(), fi_g.to_u32())
-                    if !fl { return .Err("missing frame body in subset") }
-                    .Some(fi_l)
-                }
-            }
-            .None => .None
-        }
-        let pl = w.config.plane
-        let b_def: view Body = e.body.view()
-        let is_dyn = b_def.kind is .Dynamic
-        let moments = if is_dyn && !b_def.lock_rotation {
-            match pl { .Some(axis) => pe_math.DVec3.splat(axis.moment(b_def)), .None => e.moments }
-        } else {
-            pe_math.DVec3.zero()
-        }
-        let inv_i = rigid_inv_inertia(q, moments, e.principal, pl)
-        let com = vec3_d(b_def.center_of_mass)
-        let p_eff = match pl { .Some(axis) => axis.project(p), .None => p }
-        let v_eff = match pl { .Some(axis) => axis.project(v), .None => v }
-        let light_shape: Shape = match b_def.shape {
-            .Sphere { radius } => .Sphere { radius }
-            .Box { half_extents } => .Box { half_extents }
-            .Capsule { radius, half_height } => .Capsule { radius, half_height }
-            .Mesh { .. } | .Cylinder { .. } | .Cone { .. } | .Convex { .. } | .Compound { .. } => .Sphere { radius: 0.0f32 }
-        }
-        bodies.push(Rigid {
-            id: ""
-            entry_idx: gi_u32
-            kind: b_def.kind
-            shape: move light_shape
-            sensor: b_def.sensor
-            layer: b_def.layer, mask: b_def.mask, overlaps: b_def.overlaps, group: b_def.group
-            terrain_on: b_def.terrain
-            friction: b_def.friction, restitution: b_def.restitution
-            gravity_scale: b_def.gravity_scale
-            linear_damping: b_def.linear_damping, angular_damping: b_def.angular_damping
-            lock_rotation: b_def.lock_rotation, can_sleep: b_def.can_sleep, buoyancy: b_def.buoyancy
-            com: com, inertia_orientation: e.principal
-            surface: .None
-            p: p_eff.add(q.mul_vec3(com)), q: q, v: v_eff, w: av
-            force: vec3_d(e.force), torque: vec3_d(e.torque)
-            mass_inv: if is_dyn { 1.0 / b_def.mass.to_f64() } else { 0.0 }
-            moments: moments, inverse: inv_i
-            enabled: e.pose.enabled, quiet: e.quiet, sleeping: e.pose.sleeping
-            lift: e.lift, has_support: false, support_idx: 0u64, support_y: 0.0
-            supported_up: false, frame: frame_idx, up: pe_math.DVec3.unit_y()
-            plane: pl, ccd: b_def.ccd
-        })
+        while mc < n_movers && mover_globals[mc] < list[i] { mc += 1u64 }
+        let leads = mc < n_movers && mover_globals[mc] == list[i]
+        local_mover.push(if leads { mc.to_u32() } else { NONE_U32 })
+        if leads { mc += 1u64 }
     }
-    bodies.push(Rigid {
-        id: GROUND_ID
-        entry_idx: NONE_U32
-        kind: .Static
-        shape: .Sphere { radius: 0.5f32 }
-        // Without a layer, since no body passes through the ground
-        sensor: false, layer: 0u32, mask: 0xffffffffu32, overlaps: 0u32, group: 0u32, terrain_on: true
-        friction: w.config.terrain_friction, restitution: w.config.terrain_restitution
-        gravity_scale: 1.0f32, linear_damping: 0.0f32, angular_damping: 0.0f32
-        lock_rotation: false, can_sleep: true, buoyancy: 0.0f32
-        com: pe_math.DVec3.zero(), inertia_orientation: .None, surface: .None
-        p: pe_math.DVec3.zero(), q: pe_math.DQuat.identity()
-        v: pe_math.DVec3.zero(), w: pe_math.DVec3.zero()
-        force: pe_math.DVec3.zero(), torque: pe_math.DVec3.zero()
-        mass_inv: 0.0, moments: pe_math.DVec3.zero(), inverse: pe_math.DMat3.zero()
-        enabled: true, quiet: 0u16, sleeping: false, lift: .None
-        has_support: false, support_idx: 0u64, support_y: 0.0, supported_up: false
-        frame: .None, up: pe_math.DVec3.unit_y()
-        plane: w.config.plane, ccd: false
-    })
+    let bodies = Vec.with_capacity<Rigid>(end + 1u64)
+    for _ in 0u64..end + 1u64 { bodies.push(ground_body(w.config)) }
+    {
+        // Each looks only at its own entry, so threads can share them.
+        let (rows, slots) = (list.view_of(), local_mover.view_of())
+        let lost = std.sync.Atomic.new<bool>(false)
+        std.sync.SimPool.par_chunks_mut(mut bodies.slice_mut(0u64, end), DRIFT_SHARE, |ci, mut chunk| {
+            for k in 0u64..chunk.len() {
+                let i = ci * DRIFT_SHARE + k
+                if !w.stage_body(rows, i, slots[i], mover_results, is_partial, hz, mut chunk[k]) { std.sync.Atomic.store<bool>(lost, true, std.sync.Ordering.Relaxed) }
+            }
+        })
+        if std.sync.Atomic.load<bool>(lost, std.sync.Ordering.Relaxed) { return .Err("missing frame body in subset") }
+    }
 
     // Apply reference-frame velocity carry (`crates/world/src/physics/solver.rs:1855`)
     let any_framed = false

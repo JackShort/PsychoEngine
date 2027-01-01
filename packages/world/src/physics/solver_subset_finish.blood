@@ -1,6 +1,100 @@
 /// Finishes a step of only the bodies that are awake.
 namespace world
 
+/// What a tick makes of a body.
+priv struct BodyOutcome {
+    /// None for a body that nothing moves
+    pose: Option<Pose>
+    lift: Option<f32>
+    frame_motion: Option<([f32; 3], [f32; 3])>
+}
+
+/// The outcome for `bodies[i]`, the body of the entry at `entry_at`, which a mover led if it has a `slot`.
+@deterministic
+priv fn body_outcome(
+    entries: [std.Cow<BodyEntry>], bodies: [Rigid], i: u64, entry_at: u32, quiet: u16,
+    slot: u32, movers: [Movement], wheels: WheelPlan,
+) -> BodyOutcome {
+    let r: view Rigid = bodies[i]
+    let entry = entries[entry_at.to_u64()].view()
+    if !r.enabled || r.kind is .Static { return BodyOutcome { pose: .None, lift: entry.lift, frame_motion: .None } }
+    let sleeping = quiet >= SLEEP_TICKS
+    let support: Option<str> = if r.has_support {
+        let se = bodies[r.support_idx].entry_idx
+        if se == NONE_U32 {
+            .Some(GROUND_ID)
+        } else {
+            let sup = entries[se.to_u64()].view()
+            .Some(sup.id.clone())
+        }
+    } else {
+        .None
+    }
+    let frame_opt: Option<str> = match entry.pose.frame { .Some(s) => .Some(s.clone()), .None => .None }
+    let pv = r.v
+    let pw = r.w
+    hold_vec(mut pv, MAX_SPEED)
+    hold_vec(mut pw, MAX_SPIN)
+    let new_t = vector_snap(r.origin())
+    if r.plane is .Some(pl) {
+        new_t[pl.depth()] = entry.pose.translation[pl.depth()]
+    }
+    let new_r = rotation_snap(r.q)
+    let w_contacts = Vec.new<WheelContact>()
+    if wheels.contacts_for(entry_at) is .Some(wi) {
+        let src = wheels.contacts[wi]
+        for k in 0u64..src.len() { w_contacts.push(src[k].clone_wheel_contact()) }
+    }
+    let pose = Pose {
+        translation: new_t
+        rotation: new_r
+        velocity: if sleeping { [0.0f32, 0.0f32, 0.0f32] } else { vector_snap(pv) }
+        angular_velocity: if sleeping { [0.0f32, 0.0f32, 0.0f32] } else { vector_snap(pw) }
+        enabled: true
+        sleeping: sleeping
+        grounded: r.has_support
+        support: move support
+        frame: move frame_opt
+        movement: if slot != NONE_U32 { .Some(movers[slot.to_u64()].clone_movement()) } else { .None }
+        wheels: move w_contacts
+    }
+    if !pose.grounded {
+        for wi in 0u64..pose.wheels.len() {
+            if pose.wheels[wi].hit is .Some(wh) {
+                if wh.normal[1u64] >= 0.55f32 {
+                    pose.grounded = true
+                    pose.support = .Some(wh.id.clone())
+                    break
+                }
+            }
+        }
+    }
+    if slot != NONE_U32 {
+        let m: view Movement = movers[slot.to_u64()]
+        pose.translation = m.translation
+        if m.rotation is .Some(mr) { pose.rotation = mr }
+        pose.grounded = m.grounded
+        pose.support = match m.support { .Some(s) => .Some(s.clone()), .None => .None }
+        pose.velocity = [0.0f32, 0.0f32, 0.0f32]
+        pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
+    }
+    if entry.target is .Some((dest, orient)) {
+        pose.translation = dest
+        pose.rotation = orient
+        pose.velocity = [0.0f32, 0.0f32, 0.0f32]
+        pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
+    }
+    let frame_motion: Option<([f32; 3], [f32; 3])> = match r.frame {
+        // Also in the tick in which it falls asleep, as in `main`
+        .Some(fi) if r.is_dynamic() && !r.sleeping => {
+            let f: view Rigid = bodies[fi]
+            .Some((vector_snap(f.v.add(f.w.cross(r.p.sub(f.p)))), vector_snap(f.w)))
+        }
+        _ => .None
+    }
+    BodyOutcome { pose: .Some(move pose), lift: if sleeping { r.lift } else { .None }, frame_motion }
+}
+
 @inline(never)
 priv fn finish_step_subset(
     mut w: Physics,
@@ -121,114 +215,28 @@ priv fn finish_step_subset(
     }
 
     // Stage outputs before mutating `w.entries` so `entry_stays` can compare old vs new
-    let out_poses = Vec.with_capacity<Option<Pose>>(end)
-    let out_lifts = Vec.with_capacity<Option<f32>>(end)
-    let out_frame_motions = Vec.with_capacity<Option<([f32; 3], [f32; 3])>>(end)
+    let outcomes = Vec.with_capacity<BodyOutcome>(end)
     let new_sleeping = Vec.with_capacity<bool>(end)
     let new_has_frame = Vec.with_capacity<bool>(end)
     let busy: u64 = 0u64
     for i in 0u64..end {
-        let gi = list[i].to_u64()
         let r: view Rigid = bodies[i]
-        let entry = w.entries[gi].view()
-        new_has_frame.push(entry.pose.frame is .Some(_))
-        if r.enabled && !(r.kind is .Static) {
-            let qi = quiet[i]
-            let sleeping = qi >= SLEEP_TICKS
-            new_sleeping.push(sleeping)
-            let moves_b = if r.is_dynamic() {
-                !sleeping
-            } else {
-                !dvec3_is_zero(r.v) || !dvec3_is_zero(r.w)
+        let moves = r.enabled && !(r.kind is .Static)
+        let pose: view Pose = ev_post[list[i].to_u64()].view().pose
+        let sleeping = if moves { quiet[i] >= SLEEP_TICKS } else { pose.sleeping }
+        new_sleeping.push(sleeping)
+        new_has_frame.push(pose.frame is .Some(_))
+        if moves && (if r.is_dynamic() { !sleeping } else { !dvec3_is_zero(r.v) || !dvec3_is_zero(r.w) }) { busy += 1u64 }
+        outcomes.push(BodyOutcome { pose: .None, lift: .None, frame_motion: .None })
+    }
+    {
+        let (all, rows, slots, still) = (bodies.view_of(), list.view_of(), local_mover.view_of(), quiet.view_of())
+        std.sync.SimPool.par_chunks_mut(mut outcomes, DRIFT_SHARE, |ci, mut chunk| {
+            for k in 0u64..chunk.len() {
+                let i = ci * DRIFT_SHARE + k
+                chunk[k] = body_outcome(ev_post, all, i, rows[i], still[i], slots[i], mover_results, wheel_plan)
             }
-            if moves_b { busy += 1u64 }
-            let support: Option<str> = if r.has_support {
-                let se = bodies[r.support_idx].entry_idx
-                if se == NONE_U32 {
-                    .Some(GROUND_ID)
-                } else {
-                    let sup = ev_post[se.to_u64()].view()
-                    .Some(sup.id.clone())
-                }
-            } else {
-                .None
-            }
-            let frame_opt: Option<str> = match entry.pose.frame { .Some(s) => .Some(s.clone()), .None => .None }
-            let pv = r.v
-            let pw = r.w
-            hold_vec(mut pv, MAX_SPEED)
-            hold_vec(mut pw, MAX_SPIN)
-            let new_t = vector_snap(r.origin())
-            if r.plane is .Some(pl) {
-                new_t[pl.depth()] = entry.pose.translation[pl.depth()]
-            }
-            let new_r = rotation_snap(r.q)
-            let m_slot = local_mover[i]
-            let w_contacts = Vec.new<WheelContact>()
-            if wheel_plan.contacts_for(list[i]) is .Some(wi) {
-                let src = wheel_plan.contacts[wi]
-                for k in 0u64..src.len() { w_contacts.push(src[k].clone_wheel_contact()) }
-            }
-            let pose = Pose {
-                translation: new_t
-                rotation: new_r
-                velocity: if sleeping { [0.0f32, 0.0f32, 0.0f32] } else { vector_snap(pv) }
-                angular_velocity: if sleeping { [0.0f32, 0.0f32, 0.0f32] } else { vector_snap(pw) }
-                enabled: true
-                sleeping: sleeping
-                grounded: r.has_support
-                support: move support
-                frame: move frame_opt
-                movement: if m_slot != NONE_U32 { .Some(mover_results[m_slot.to_u64()].clone_movement()) } else { .None }
-                wheels: move w_contacts
-            }
-            if !pose.grounded {
-                for wi in 0u64..pose.wheels.len() {
-                    if pose.wheels[wi].hit is .Some(wh) {
-                        if wh.normal[1u64] >= 0.55f32 {
-                            pose.grounded = true
-                            pose.support = .Some(wh.id.clone())
-                            break
-                        }
-                    }
-                }
-            }
-            if m_slot != NONE_U32 {
-                let m: view Movement = mover_results[m_slot.to_u64()]
-                pose.translation = m.translation
-                if m.rotation is .Some(mr) { pose.rotation = mr }
-                pose.grounded = m.grounded
-                pose.support = match m.support { .Some(s) => .Some(s.clone()), .None => .None }
-                pose.velocity = [0.0f32, 0.0f32, 0.0f32]
-                pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
-            }
-            if w.entries[gi].view().target is .Some((dest, orient)) {
-                pose.translation = dest
-                pose.rotation = orient
-                pose.velocity = [0.0f32, 0.0f32, 0.0f32]
-                pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
-            }
-            out_poses.push(.Some(move pose))
-            out_lifts.push(if sleeping { r.lift } else { .None })
-            out_frame_motions.push(match r.frame {
-                .Some(fi) => {
-                    // Also in the tick in which it falls asleep, as in `main`
-                    if r.enabled && r.is_dynamic() && !r.sleeping {
-                        let f: view Rigid = bodies[fi]
-                        let v_f = f.v.add(f.w.cross(r.p.sub(f.p)))
-                        .Some((vector_snap(v_f), vector_snap(f.w)))
-                    } else {
-                        .None
-                    }
-                }
-                .None => .None
-            })
-        } else {
-            new_sleeping.push(w.entries[gi].view().pose.sleeping)
-            out_poses.push(.None)
-            out_lifts.push(w.entries[gi].view().lift)
-            out_frame_motions.push(.None)
-        }
+        })
     }
 
     let idle = end - busy
@@ -470,8 +478,8 @@ priv fn finish_step_subset(
     let found_groups: Option<SleepGroups> = if want_find && !lost {
         for i in 0u64..end {
             let gi = list[i].to_u64()
-            if out_poses[i] is .Some(np) {
-                if !entry_stays(w.entries[gi].view(), np, quiet[i], out_lifts[i]) {
+            if outcomes[i].pose is .Some(np) {
+                if !entry_stays(w.entries[gi].view(), np, quiet[i], outcomes[i].lift) {
                     changed[i] = true
                 }
             } else {
@@ -532,7 +540,7 @@ priv fn finish_step_subset(
     let resting_changed = false
     for i in 0u64..end {
         let gi = list[i].to_u64()
-        let taken_pose = std.mem.replace(mut out_poses[i], .None)
+        let taken_pose = std.mem.replace(mut outcomes[i].pose, .None)
         if move taken_pose is .Some(np) {
             if bodies[i].kind is .Dynamic {
                 let was_sleeping = w.entries[gi].view().pose.sleeping
@@ -556,8 +564,8 @@ priv fn finish_step_subset(
             own[0u64].prev_pose = .Some((own[0u64].pose.translation, own[0u64].pose.rotation))
             own[0u64].pose = move np
             own[0u64].quiet = quiet[i]
-            own[0u64].lift = out_lifts[i]
-            own[0u64].frame_motion = out_frame_motions[i]
+            own[0u64].lift = outcomes[i].lift
+            own[0u64].frame_motion = outcomes[i].frame_motion
         }
         // Most bodies in the solve are walls that nobody pushes. They stay shared.
         if w.entries[gi].view().has_requests() {
