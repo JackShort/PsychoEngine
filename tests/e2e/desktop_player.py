@@ -425,8 +425,10 @@ def windowed(p, folder, binary):
     assert not re.search(r"[:,\[]-?\d+\.0[,}\]]", (work/"played.json").read_text())
     inputs = [c["input"] for c in played["recording"]["inputs"]]
     # Space, the first controller button and a left click each fire once. D
-    # and the left stick move in opposite directions.
-    assert sum(1 for i in inputs if i.get("fire") == 1) == 3, inputs
+    # and the left stick move in opposite directions. A press that lasts two
+    # ticks takes two entries, for only the first says when it began.
+    held = [i.get("fire") == 1 for i in inputs]
+    assert sum(now and not before for before, now in zip([False, *held], held)) == 3, inputs
     assert {i.get("moveX") for i in inputs} >= {1, -1}, inputs
     assert play["input"]["padConnected"] and play["hud"]["tick"] == play["tick"]
     # A headless run that is handed only the window's inputs arrives at its digest.
