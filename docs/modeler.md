@@ -24,7 +24,7 @@ pub fn model() needs { Recipe } {
 pe --session "$SID" model.build --base "$REV" --id cupboard --path recipes/cupboard.venom --key cupboard-1
 ```
 
-Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model scattering`, `model forms`, `model lines`, `model variants`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
+Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model scattering`, `model vines`, `model forms`, `model lines`, `model variants`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
 
 ## Build
 
@@ -149,6 +149,15 @@ let rivets = scatter_along(plate, "top", rivet, every: 0.06, face: "top", inset:
 ```
 
 Slope, height, noise, nearness to another shape and the names of surfaces say where pieces may lie. All of them are cut, joined, unwrapped, checked and exported like any other shape, up to 10,000 in one call. The same recipe gives the same places, and nothing is left to do in the game. `guide "model scattering"` has every option.
+
+Ivy, creepers and roots grow over a shape by themselves with `vine`:
+
+```venom
+let ivy = vine(wall, [[-0.3, 0.0, -0.15]], reach: age, every: 0.28, width: 0.03, on: [patch("front")], leaves: [leaf])
+part("ivy", ivy.paint(bark, on: "stem"), touches: ["wall"])
+```
+
+Stems follow the cheapest ways along the surface from the roots to ends that lie `every` apart ([Xu and Mould 2015](https://doi.org/10.1111/cgf.12744)). Going up costs least, and a way never leaves the surface, so the plant forks, creeps around windows and holds on around corners. Stems get thinner with what they carry, and leaves sit along them, smaller at the ends. With a parameter as `reach` the plant has an age, and variants are older or younger. The result is a solid like any other, made once in the modeler, so a game does no work for it. `guide "model vines"` has every option.
 
 Some forms are easier to say with distances than with edges:
 

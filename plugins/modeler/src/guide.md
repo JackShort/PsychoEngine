@@ -2,7 +2,7 @@
 
 Make a model with `model.build`, then check its shape, dimensions and materials with `model.inspect`. For geometry computed by a script or fitted cloth with `anchoredCloth`, use `model.mesh` (see `pe guide "model levels"`). For existing asset files, read `pe guide models`.
 
-`model.build` turns a recipe, a Venom program with a `pub fn model() needs { Recipe }` entry point, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model scattering` for rivets, pebbles, moss and other pieces that find their own places, `model forms` for rounding, padding, lattices and warping, `model variants` for many models from one recipe, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model export` for files with a budget, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
+`model.build` turns a recipe, a Venom program with a `pub fn model() needs { Recipe }` entry point, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model scattering` for rivets, pebbles, moss and other pieces that find their own places, `model vines` for ivy, creepers and roots, `model forms` for rounding, padding, lattices and warping, `model variants` for many models from one recipe, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model export` for files with a budget, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
 
 ```json
 {"name": "model.build", "args": {"base": "r_…", "id": "chair", "source": "pub fn model() needs { Recipe } { part(\"seat\", box(0.45, 0.04, 0.45).shift([0.0, 0.45, 0.0])) }", "requestKey": "chair-1"}}
@@ -335,7 +335,45 @@ pub fn model() needs { Recipe } {
 - **How they stand**: with their own top away from the surface. `front` turns them all one way, `spin` lets them differ, `lean` tips them, `upright: 1.0` makes plants grow up on a slope, and `vary` changes sizes. Without `sink` each goes in as deep as its underside needs, so round things want a `sink` of their own, about a third of their height.
 - **Mix**: `[pebble, pebble, moss]` gives twice as many pebbles as moss.
 - **Triangles** add up: 800 pieces of 80 triangles are 64,000. `reduce` the piece first.
-- For places that you do know, such as tiles in rows, `scatter(shapes, places)` takes a list. For hair, leaves and scales that overlap all over, use a `coat`.
+- For places that you do know, such as tiles in rows, `scatter(shapes, places)` takes a list. For hair, leaves and scales that overlap all over, use a `coat`. For ivy on a wall, see `model vines`.
+
+## vines
+
+`vine` grows ivy, creepers and roots over a finished shape. Stems cling to the surface, fork, go around windows and doors by themselves and get thinner to their ends. Leaves sit along them. Never lay such stems by hand with `sweep`.
+
+```venom
+/// An ivy leaf that lies on the ground with its tip to the front: five lobes around a raised middle.
+fn ivy_leaf(size: f64) -> Shape needs { Recipe } {
+    let rim: Vec<[f64; 2]> = [[0.0, -0.32], [0.05, -0.05], [0.28, -0.14], [0.46, 0.2], [0.24, 0.38], [0.0, 0.85], [-0.24, 0.38], [-0.46, 0.2], [-0.28, -0.14], [-0.05, -0.05]]
+    let points: Vec<[f64; 3]> = [[p[0] * size, 0.0, -p[1] * size] for p in rim]
+    points.push([0.0, 0.1 * size, -0.2 * size])
+    points.push([0.0, 0.06 * size, -0.2 * size])
+    let faces: Vec<Vec<u32>> = []
+    for i in 0u32..10u32 { faces.push([i, (i + 1u32) % 10u32, 10u32]); faces.push([(i + 1u32) % 10u32, i, 11u32]) }
+    mesh(points, faces, names: ["leaf"], crease: 60.0)
+}
+
+pub fn model() needs { Recipe } {
+    let age = param("age", 2.6, min: 0.4, max: 4.0, vary: 1.0, about: "metres that the ivy has climbed")
+    let brick = material("brick", .Brick)
+    let bark = material("bark", .Wood, color: "#5b4a38", roughness: 0.95)
+    let green = material("green", .Plain, color: "#3f5f2a", roughness: 0.55)
+    let dark = material("dark", .Plain, color: "#2c4a22", roughness: 0.5)
+    let window = box(1.0, 1.2, 1.0).on(ground()).shift([0.4, 1.0, 0.0])
+    let wall = box(3.6, 3.0, 0.3).on(ground()).cut(window, label: "opening").paint(brick)
+    part("wall", wall)
+    let ivy = vine(wall, [[-0.3, 0.0, -0.15], [1.4, 0.0, -0.15]], reach: age, every: 0.28, width: 0.03, on: [patch("front")], leaves: [ivy_leaf(0.075).paint(green), ivy_leaf(0.085).paint(dark)])
+    part("ivy", ivy.paint(bark, on: "stem"), touches: ["wall"])
+}
+```
+
+- **Roots**: a list of points where it comes out of the ground, at the foot of the wall. Each one moves to the nearest place on the surface. Several roots make several plants, which share the wall between them.
+- **Size**: `reach` is how far the longest shoots get, in metres along the surface. Let a parameter be this, and the plant has an age. With `vary` on it each variant is older or younger. `every` is how far apart shoots end: 0.3 is open, 0.15 dense. `width` is the thickness at the root.
+- **Habit**: it grows up, and `pull` says how much it keeps to that: 0 spreads to all sides, 1 goes nearly straight. `toward: DOWN` hangs from a ledge or roots down a rock. `wander` from 0 to 1 makes shoots crooked.
+- **Where**: `on: [patch("front")]` keeps it to one face. Without `on` it goes around corners, over the top, down the back and into the sides of windows, but not under the face that the shape stands on. Cut openings with a label and give `bare: [patch("opening")]` to keep it out of them. `bare: [patch_inside(shape)]` keeps any place free: leave 10 cm around doors and windows that open, or the checks say that they push into leaves. `above` and `below` are heights.
+- **Leaves**: each is modelled lying on the ground with its front as the tip, like a piece for `coat_of`, and with few triangles: 20 are enough. `leaf_every` is the way from one to the next, half a leaf if you leave it out. `lift` is how many degrees their tips stand off, `vary` how much they differ in size. Young leaves at the ends are smaller by themselves, and the oldest stems have none. Two or three greens look better than one.
+- **It gives the vine alone.** Paint leaves first, and the stems with `paint(bark, on: "stem")`. Make the vine a part of its own with `touches` for the wall, so that a game can hide or move it.
+- **Triangles**: a wall of 3 by 3 metres takes about 30,000 with leaves of 20. Half as many leaves are half of that.
 
 ## forms
 
@@ -699,6 +737,7 @@ Read `model example cottage` first. Metres.
 - Braces that end in plaster look painted on. Run them into a post.
 - Everything level and equal. Vary width, depth and angle by 1 to 5% with `random("7")`.
 - Flat glass on the wall. Set it 6 cm back, with frame, sill and bars.
+- Ivy drawn by hand. `vine` grows it around the windows: `model vines`.
 - Open eaves. Add boards under the tiles, rafters, and bargeboards.
 
 **Triangles**: 60,000 to 90,000 to walk into, half of it tiles. 5,000 in the distance.
