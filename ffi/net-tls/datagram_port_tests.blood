@@ -226,3 +226,29 @@ test "a full port has room for a player with an invitation" {
         assert second.state == .Open && host.peer_count() == PORT_PEERS
     }
 }
+
+test "a player notices that the host is gone, and a player who pauses stays" {
+    provide { NetTlsRaw, std.sys.Clock.Live } {
+        let .Ok(host) = DatagramPort.open(loopback_v4(0u16)) else { assert false; return }
+        let tap = Tap.open(loopback_v4(host.local_port), 0u32)
+        let .Ok(line) = DatagramLine.open(loopback_v4(tap.port), host.pin) else { assert false; return }
+        defer { line.close(); host.close(); NetTlsRaw.udp_close(tap.sock) }
+        let now = 0u64
+        meet(mut host, mut line, mut tap, mut now)
+        for _ in 0u32..30u32 {
+            now += 1000u64
+            let _ = line.take(16u64, now)
+            tap.pass()
+            let _ = host.take(64u64, now)
+            tap.pass()
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        assert line.state == .Open && host.peer_count() == 1u64
+        // The tap passes nothing on from here
+        assert line.say(b"are you there")
+        let _ = line.take(16u64, now + 9000u64)
+        assert line.state == .Open
+        let _ = line.take(16u64, now + 10_001u64)
+        assert line.state == .Closed && line.why.contains("any more")
+    }
+}

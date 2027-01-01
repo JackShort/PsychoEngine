@@ -276,6 +276,9 @@ pub struct DatagramLine {
     knock: [u8; 12]
     began_ms: Option<u64>
     knocked_ms: u64
+    /// Since when the host owes an answer
+    asked_ms: Option<u64>
+    now_ms: u64
     pub state: LineState
     /// Why the line closed.
     pub why: str
@@ -302,7 +305,7 @@ pub fn DatagramLine.open(to: PeNetAddr, pin: str) -> Result<DatagramLine, str> n
     knock[1u64] = (local.port >> 8u16).to_u8()
     .Ok(DatagramLine {
         sock, ctx, dtls: 0u64, to, pin: hash, door: pe_network.PortDoor.of(hash), knock,
-        began_ms: .None, knocked_ms: 0u64, state: .Knocking, why: ""
+        began_ms: .None, knocked_ms: 0u64, asked_ms: .None, now_ms: 0u64, state: .Knocking, why: ""
     })
 }
 
@@ -310,6 +313,7 @@ pub fn DatagramLine.open(to: PeNetAddr, pin: str) -> Result<DatagramLine, str> n
 pub fn DatagramLine.take(mut l: DatagramLine, most: u64, now_ms: u64) -> Vec<Vec<u8>> needs { NetTlsRaw } {
     let said = Vec.new<Vec<u8>>()
     if l.state == .Closed { return said }
+    l.now_ms = now_ms
     let began = match l.began_ms { .Some(t) => t, .None => { l.began_ms = .Some(now_ms); now_ms } }
     if l.state != .Open && now_ms > began + LINE_PATIENCE_MS {
         l.end("the host does not answer on UDP port ${l.to.port}")
@@ -331,8 +335,14 @@ pub fn DatagramLine.take(mut l: DatagramLine, most: u64, now_ms: u64) -> Vec<Vec
         } else if l.dtls != 0u64 {
             let heard = dtls_hear(l.dtls, raw)
             if l.state == .Greeting && !l.greeted() { break }
+            if !heard.is_empty() { l.asked_ms = .None }
             if l.state == .Open { for i in 0u64..heard.len() { said.push(heard[i].clone()) } }
         }
+    }
+    // A host that crashed says no goodbye. Who says nothing, as in a pause, expects no answer either
+    if l.state == .Open && l.asked_ms is .Some(asked) && now_ms > asked + LINE_PATIENCE_MS {
+        l.end("the host does not answer any more")
+        return said
     }
     // Later knocks keep the place of a player who has nothing to say
     let pause = if l.state == .Knocking { KNOCK_EVERY_MS } else { PORT_SILENT_MS / 4u64 }
@@ -347,9 +357,10 @@ pub fn DatagramLine.take(mut l: DatagramLine, most: u64, now_ms: u64) -> Vec<Vec
     said
 }
 
-/// False until the line is open.
-pub fn DatagramLine.say(mut l: DatagramLine, data: [u8]) -> bool needs { NetTlsRaw } {
+/// False until the line is open. `answered` says whether the host answers this kind of message.
+pub fn DatagramLine.say(mut l: DatagramLine, data: [u8], answered: bool = true) -> bool needs { NetTlsRaw } {
     if l.state != .Open { return false }
+    if answered && l.asked_ms is .None { l.asked_ms = .Some(l.now_ms) }
     let fine = dtls_say_all(l.dtls, data)
     dtls_send(l.sock, l.dtls, l.to)
     fine
