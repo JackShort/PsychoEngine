@@ -1,0 +1,107 @@
+/// How a sound that joins late finds its place without playing what it missed.
+namespace sound
+
+/// Where the clock is after `n` samples at one tempo. What it passed on the way stays silent.
+priv fn ClockState.skip(mut c: ClockState, n: u32, bpm: f32) {
+    c.tempo(bpm)
+    c.run += n.to_u64()
+    let now = c.base + c.run.to_f64() * c.rate - UNIT_EPS
+    let guess = std.f64.floor(now * c.spec.steps_per_beat.to_f64())
+    let k = if guess > 1.0 { guess.to_u64() - 1u64 } else { 0u64 }
+    while c.begins(k) < now { k += 1u64 }
+    c.next_step = k
+    c.step = if k > 0u64 { k - 1u64 } else { 0u64 }
+    while c.next_mark < c.spec.marks.len() && c.spec.marks[c.next_mark].beat < now { c.next_mark += 1u64 }
+}
+
+/// How many pulses the clock gave on the way to where it is, if its tempo was always the same.
+priv fn ClockState.given(c: ClockState) -> u64 {
+    let per_beat = c.spec.steps_per_beat.to_u64()
+    let count = if c.spec.on_steps { c.next_step } else if c.spec.on_beats { (c.next_step + per_beat - 1u64) / per_beat } else { 0u64 }
+    if count > 0u64 && !c.spec.from_start { count -= 1u64 }
+    for i in 0u64..c.next_mark {
+        let beat = c.spec.marks[i].beat
+        // A mark on a step that fires is the same pulse.
+        let near = std.f64.max(std.f64.round(beat * per_beat.to_f64()) - 1.0, 0.0).to_u64()
+        let same = i > 0u64 && beat - c.spec.marks[i - 1u64].beat < 1.5 * c.rate
+        for k in near..near + 3u64 {
+            let fires = (k > 0u64 || c.spec.from_start) && (c.spec.on_steps || (c.spec.on_beats && k % per_beat == 0u64))
+            if fires && std.f64.abs(c.begins(k) - beat) < 1.5 * c.rate { same = true }
+        }
+        if !same { count += 1u64 }
+    }
+    count
+}
+
+/// The value of a counter after this many triggers. It starts over after `count` of them, or where its range ends.
+priv fn counted(f: [f32; 12], seen: u64) -> f32 {
+    if seen < 2u64 || f[1u64] == 0.0f32 { return f[0u64] }
+    let past = seen - 1u64
+    if f[2u64] > 0.0f32 { past = past % f[2u64].to_u64() }
+    let room = if f[1u64] > 0.0f32 { UNIT_MOST - f[0u64] } else { UNIT_MOST + f[0u64] }
+    past = past % (std.f64.floor(room.to_f64() / std.f32.abs(f[1u64]).to_f64()).to_u64() + 1u64)
+    (f[0u64].to_f64() + past.to_f64() * f[1u64].to_f64()).to_f32()
+}
+
+/// How many pulses came in on a lane, if that is known: from a clock, or from one of the ports of a counter on it.
+priv fn BankUnits.passed_lane(us: BankUnits, u: u64, lane: u64) -> Option<u64> {
+    let l = us.units[u].lanes[lane]
+    if l.kind != 3u8 || l.scale <= 0.0f32 || l.bias != 0.0f32 { return .None }
+    for i in 0u64..us.units.len() {
+        let from = us.units[i]
+        if from.kind == .Clock && from.slot == l.slot.to_u64() {
+            // Another node may have paused it, or changed its tempo.
+            for k in 0u64..from.lanes.len() { if from.lanes[k].kind == 3u8 { return .None } }
+            return .Some(us.clocks[from.at].given())
+        }
+        if from.kind != .Counter { continue }
+        if from.extra == l.slot.to_u64() { return us.passed_lane(i, 0u64) }
+        if from.extra + 1u64 == l.slot.to_u64() && from.lanes[1u64].kind == 0u8 {
+            let seen = us.counters[from.at].seen
+            return .Some(if seen > 0u64 && from.fixed[2u64] > 0.0f32 { (seen - 1u64) / from.fixed[2u64].to_u64() } else { 0u64 })
+        }
+    }
+    .None
+}
+
+/// Moves a voice that joins late. Clocks and tones keep time, and a counter on a clock is as far as the clock.
+/// An envelope whose gate is up holds its sustain level, like one that a clock started and that nothing ends.
+/// Others stay at rest, since their trigger has passed.
+fn BankUnits.skip(mut us: BankUnits, n: u32, params: [f32], pitch: f32) {
+    for u in 0u64..us.units.len() {
+        let at = us.units[u].at
+        match us.units[u].kind {
+            .Clock => {
+                let bpm = us.units[u].lanes[CLOCK_BPM].at(n, params)
+                if us.units[u].lanes[CLOCK_ENABLED].at(n, params) > 0.0f32 { us.clocks[at].skip(n, bpm) }
+            }
+            .ClockGrains => {
+                let bpm = us.units[u].lanes[GRAIN_BPM].at(n, params)
+                if us.grains[at].clock is .Some(ci) { us.clocks[ci].skip(n, bpm) }
+            }
+            .Tone => {
+                let hz = std.f32.clamp(us.units[u].lanes[0u64].at(n, params) * pitch, 0.0f32, 21600.0f32)
+                let p = us.units[u].phase + hz.to_f64() / BANK_RATE.to_f64() * n.to_f64()
+                us.units[u].phase = p - std.f64.floor(p)
+            }
+            .Adsr => {
+                let up = us.units[u].lanes[2u64].kind != 3u8 && us.units[u].lanes[2u64].at(n, params) > 0.0f32
+                let begun = us.units[u].lanes[1u64].kind == 0u8 && (us.passed_lane(u, 0u64) ?? 0u64) > 0u64
+                if (up || begun) && us.units[u].fixed[0u64] < 0.0f32 {
+                    us.adsrs[at].stage = .Sustain
+                    us.adsrs[at].level = us.units[u].lanes[5u64].at(n, params).to_f64()
+                }
+                us.units[u].high[2u64] = up
+            }
+            .Counter => if us.units[u].lanes[1u64].kind == 0u8 && us.passed_lane(u, 0u64) is .Some(seen) {
+                us.counters[at] = CounterState { value: counted(us.units[u].fixed, seen), seen }
+            }
+            _ => {}
+        }
+        // A trigger that was up from the start has fired already.
+        let first: Option<u64> = match us.units[u].kind { .Counter | .Chance | .TriggerDelay | .Adsr | .Grains => .Some(0u64), _ => .None }
+        if first is .Some(k) && us.units[u].lanes[k].kind != 3u8 && us.units[u].lanes[k].at(n, params) > 0.0f32 {
+            us.units[u].high[0u64] = true
+        }
+    }
+}

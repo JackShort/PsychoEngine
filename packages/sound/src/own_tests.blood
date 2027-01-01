@@ -1,0 +1,236 @@
+/// Parameters that only one playing sound hears, and triggers.
+namespace sound
+
+priv const OWN_BANK: str = r#"{"parameters":{"level":{"default":0,"min":0,"max":1,"smoothMs":10},"hit":{"trigger":true}},
+"cues":{"dc":{"graph":"dc"},"count":{"graph":"count"}},
+"graphs":{"dc":{"continuous":true,"fade":0,"gain":1,"nodes":[{"id":"o","type":"math","op":"add","a":{"parameter":"level"},"b":0}]},
+"count":{"continuous":true,"fade":0,"gain":1,"nodes":[{"id":"n","type":"counter","trigger":{"parameter":"hit"}}]}}}"#
+
+/// Renders in blocks of this many samples. One row has ten values, two for each bus.
+priv fn own_render(events: str, frames: u64, block: u64) -> (Vec<f32>, str) needs { std.test.Asserts } {
+    let .Ok(b) = GraphBank.compile(OWN_BANK) else { assert false; return (Vec.new<f32>(), "") }
+    let s = BankStream.new(b)
+    if s.schedule_json(mut b, events) is .Err(e) { std.test.assert_eq("events", e, "") }
+    let out = Vec.new<f32>()
+    while out.len() < frames * 10u64 {
+        let n = frames - out.len() / 10u64
+        let .Ok(part) = s.render(b, if n < block { n } else { block }, true) else { assert false; break }
+        for i in 0u64..part.len() { out.push(part[i]) }
+    }
+    (move out, s.report_json(b))
+}
+
+priv const MUSIC: u64 = 0u64
+priv const EFFECTS: u64 = 4u64
+
+test "an instance has its own value of a parameter until it stops" {
+    let events = r#"[{"sample":0,"cue":"dc","instance":"a","bus":"music"},{"sample":0,"cue":"dc","instance":"b","bus":"effects","parameters":{"level":0.25}},
+{"sample":100,"parameter":"level","value":1},{"sample":1000,"parameter":"level","value":0.5,"instance":"a"},{"sample":2000,"parameter":"level","value":0},
+{"sample":3000,"stop":"b"},{"sample":3000,"cue":"dc","instance":"b","bus":"effects"},{"sample":3100,"parameter":"level","value":0.5,"instance":"nobody"}]"#
+    let (pcm, report) = own_render(events, 4000u64, 4000u64)
+    let at = |k: u64, bus: u64| -> f32 { pcm[k * 10u64 + bus] }
+    // Full level of this bus, as the shared value is at 1 by then.
+    let music = at(900u64, MUSIC)
+    assert music > 0.1f32 && at(0u64, MUSIC) == 0.0f32
+    let effects = at(0u64, EFFECTS) * 4.0f32
+    assert effects > 0.1f32
+    // The shared value glides for 480 samples, and b does not hear it.
+    assert unit_near(at(340u64, MUSIC), 0.5f32 * music, 0.001f32)
+    for k in 0u64..2999u64 { assert at(k, EFFECTS) == 0.25f32 * effects }
+    // From 1000 on a goes its own way, from where the shared value was.
+    assert unit_near(at(1240u64, MUSIC), 0.75f32 * music, 0.001f32)
+    for k in 1480u64..4000u64 { assert at(k, MUSIC) == 0.5f32 * music }
+    // The next b is a new sound, which hears the shared value.
+    for k in 3000u64..4000u64 { assert at(k, EFFECTS) == 0.0f32 }
+    assert report.contains("\"missedParameters\":1") && report.contains("\"lastMissed\":\"nobody\"")
+    assert report.contains("\"parameters\":{\"level\":{\"value\":0.5,\"target\":0.5,\"endSample\":1480}}")
+}
+
+test "own values and triggers are alike in blocks of any size" {
+    let events = r#"[{"sample":0,"cue":"dc","instance":"a","bus":"music"},{"sample":5,"cue":"count","instance":"n","bus":"effects"},{"sample":30,"parameter":"hit","value":1},
+{"sample":31,"parameter":"hit","value":0.5},{"sample":70,"parameter":"level","value":0.7,"instance":"a"},{"sample":300,"parameter":"hit","value":1,"instance":"n"},
+{"sample":301,"cue":"dc","instance":"c","bus":"ui","parameters":{"level":1}},{"sample":500,"parameter":"level","value":0.1}]"#
+    let (whole, _) = own_render(events, 1200u64, 1200u64)
+    for block in [1u64, 7u64, 256u64] {
+        let (parts, _) = own_render(events, 1200u64, block)
+        assert parts.len() == whole.len()
+        for i in 0u64..parts.len() { assert parts[i] == whole[i] }
+    }
+}
+
+test "a trigger is a pulse of one sample, for all sounds or for one" {
+    let events = r#"[{"sample":0,"cue":"count","instance":"a","bus":"music"},{"sample":0,"cue":"count","instance":"b","bus":"effects","parameters":{"hit":1}},
+{"sample":100,"parameter":"hit","value":1},{"sample":200,"parameter":"hit","value":1,"instance":"a"},{"sample":300,"parameter":"hit","value":1}]"#
+    let (pcm, _) = own_render(events, 400u64, 400u64)
+    // A counter starts at 0 and the first trigger leaves it there. So look for what follows.
+    let steps = |bus: u64| -> Vec<u64> {
+        let out = Vec.new<u64>()
+        for k in 1u64..400u64 { if pcm[k * 10u64 + bus] != pcm[(k - 1u64) * 10u64 + bus] { out.push(k) } }
+        move out
+    }
+    let a = steps(MUSIC)
+    assert a.len() == 2u64 && a[0u64] == 200u64 && a[1u64] == 300u64
+    let b = steps(EFFECTS)
+    assert b.len() == 2u64 && b[0u64] == 100u64 && b[1u64] == 300u64
+}
+
+test "rows of own values are used again" {
+    let .Ok(b) = GraphBank.compile(OWN_BANK) else { assert false; return }
+    let s = BankStream.new(b)
+    let text = "["
+    for i in 0u64..40u64 {
+        let at = i * 20u64
+        text = "${text}${if i == 0u64 { "" } else { "," }}{\"sample\":${at},\"cue\":\"dc\",\"instance\":\"x${i}\",\"parameters\":{\"level\":1}},{\"sample\":${at + 10u64},\"stop\":\"x${i}\"}"
+    }
+    assert s.schedule_json(mut b, "${text}]") is .Ok(_) && s.render(b, 900u64, true) is .Ok(_)
+    assert s.starts == 40u64 && s.voices.is_empty() && s.own.len() == 1u64 && !s.own[0u64].live
+}
+
+test "a start and a change say what is wrong with a parameter" {
+    let .Ok(b) = GraphBank.compile(OWN_BANK) else { assert false; return }
+    let s = BankStream.new(b)
+    let why = |mut b: GraphBank, mut s: BankStream, event: str| -> str {
+        match s.schedule_json(mut b, "[${event}]") { .Ok(_) => "", .Err(e) => e }
+    }
+    assert why(mut b, mut s, r#"{"sample":0,"cue":"dc","parameters":{"lvl":1}}"#) == "unknown audio parameter lvl"
+    assert why(mut b, mut s, r#"{"sample":0,"cue":"dc","parameters":{"level":2}}"#) == "audio parameter level outside bounds"
+    assert why(mut b, mut s, r#"{"sample":0,"cue":"dc","parameters":{"level":"loud"}}"#) == "expected a number for audio parameter level"
+    assert why(mut b, mut s, r#"{"sample":0,"cue":"dc","parameters":[1]}"#) == "parameters must be an object of numbers"
+    assert why(mut b, mut s, r#"{"sample":0,"parameter":"level","value":1,"instance":"a b"}"#) == "invalid stream ID"
+    let bad = |spec: str| -> str {
+        let .Ok(v) = try std.json.Value.parse("{\"parameters\":{\"p\":${spec}}}") else { return "json" }
+        match parse_parameters(v) { .Ok(_) => "", .Err(e) => e }
+    }
+    assert bad("{\"trigger\":true}").is_empty() && bad("{\"trigger\":true,\"min\":-2,\"max\":2}").is_empty()
+    assert bad("{\"trigger\":true,\"smoothMs\":5}").contains("no smoothMs") && bad("{\"trigger\":1}").contains("true or false")
+    assert bad("{\"min\":0,\"max\":1}").contains("missing default")
+}
+
+priv const OWN_MOTOR: str = r#"{"parameters":{"level":{"default":0,"min":0,"max":1,"smoothMs":10},"hit":{"trigger":true}},
+"graphs":{"motor":{"continuous":true,"nodes":[{"id":"o","type":"oscillator","hz":{"parameter":"level","scale":400,"bias":200}}]},"ping":{"duration":0.1,"nodes":[{"id":"o","type":"oscillator","hz":200}]}}}"#
+
+test "the timeline keeps what an instance hears, also in a snapshot, and forgets it with the stop" {
+    let .Ok(v) = try std.json.Value.parse(OWN_MOTOR) else { assert false; return }
+    let .Ok(sb) = SoundEventBank.compile(v) else { assert false; return }
+    let t = SoundTimeline.new()
+    let run = |mut t: SoundTimeline, tick: u32, commands: [str]| -> str {
+        match t.step(sb, tick, 1u32, false, commands) {
+            .Ok(out) => { let all = ""; for i in 0u64..out.len() { all = "${all}${out[i]}" }; all }
+            .Err(e) => e
+        }
+    }
+    let first = run(mut t, 1u32, [r#"{"cue":"motor","instance":"a","parameters":{"level":0.25}}"#, r#"{"cue":"motor","instance":"b"}"#,
+        r#"{"parameter":"level","value":1}"#, r#"{"parameter":"level","value":0.5,"instance":"b","offsetSamples":480}"#,
+        r#"{"parameter":"hit","value":1,"instance":"b"}"#])
+    assert first.contains(r#"{"parameter":"level","value":0.5,"instance":"b","offsetSamples":480}"#)
+    assert first.contains(r#"{"parameter":"hit","value":1.0,"instance":"b"}"#) && first.contains("\"parameters\":{\"level\":0.25}")
+    assert t.parameter_value(sb, "level", 1600u64) == .Some(1.0f32) && t.instance_value(sb, "a", "level", 1600u64) == .Some(0.25f32)
+    // b leaves the shared value at 1 on sample 1280 and is half way after 240 more.
+    assert unit_near(t.instance_value(sb, "b", "level", 1520u64) ?? 0.0f32, 0.75f32, 0.001f32)
+    assert t.parameter_value(sb, "hit", 1600u64) == .Some(0.0f32)
+    let seen = t.inspect_json(sb, 1u32)
+    assert seen.contains("\"instanceParameters\":{\"a\":{\"level\":{\"start\":800,")
+    let .Ok(shown) = try std.json.Value.parse(seen) else { assert false; return }
+    assert sound_part(shown, "streams") is .Object { .. }
+
+    let .Ok(again) = SoundTimeline.from_snapshot_json(t.snapshot_json()) else { assert false; return }
+    assert again.snapshot_json() == t.snapshot_json() && again.inspect_json(sb, 1u32) == seen && t.clone_timeline().snapshot_json() == t.snapshot_json()
+
+    let _ = run(mut t, 2u32, [r#"{"stop":"b"}"#])
+    assert t.instance_value(sb, "b", "level", 2400u64) == .Some(1.0f32) && !t.inspect_json(sb, 2u32).contains("\"b\"")
+    assert run(mut t, 3u32, [r#"{"parameter":"level","value":0,"instance":"b"}"#]) == "unknown continuous sound instance b"
+    assert run(mut SoundTimeline.new(), 1u32, [r#"{"cue":"ping","parameters":{"level":1}}"#]) == "only a continuous graph takes parameters"
+    assert run(mut SoundTimeline.new(), 1u32, [r#"{"cue":"motor","instance":"a","parameters":{"level":7}}"#]) == "audio parameter level outside bounds"
+}
+
+test "the conductor brings own values back after a seek, and not a trigger" {
+    let s = stage(OWN_MOTOR)
+    let news = |tick: i64, text: str| -> SoundNews { SoundNews { id: "${tick}${text}", tick, kind: "audio", detail: text.clone() } }
+    s.c.happen(1i64, [news(1i64, r#"{"cue":"motor","instance":"a","parameters":{"level":0.25}}"#), news(1i64, r#"{"cue":"motor","instance":"b"}"#),
+        news(1i64, r#"{"parameter":"level","value":1}"#), news(1i64, r#"{"parameter":"level","value":0.5,"instance":"a"}"#),
+        news(1i64, r#"{"parameter":"hit","value":1,"instance":"a"}"#)])
+    assert s.c.counts.dropped == 0u64 && s.c.sustained.len() == 2u64 && s.c.settings.len() == 1u64
+    let own = s.c.sustained[0u64].request.settings
+    assert own.len() == 1u64 && own[0u64].name == "level" && own[0u64].value == 0.5f32 && s.c.sustained[1u64].request.settings.is_empty()
+    s.c.happen(2i64, [news(2i64, r#"{"stop":"a"}"#), news(2i64, r#"{"cue":"motor","instance":"a"}"#)])
+    assert s.c.sustained.len() == 2u64 && s.c.sustained[1u64].request.settings.is_empty()
+    s.c.happen(3i64, [news(3i64, r#"{"cue":"motor","instance":"c","parameters":{"nope":1}}"#)])
+    assert s.c.counts.dropped == 1u64
+}
+
+test "a command that reaches the device bank late is heard at once and holds nothing up" {
+    let .Ok(bank) = GraphBank.compile(OWN_MOTOR) else { assert false; return }
+    let d = DeviceBank.new(move bank)
+    let dry = Vec.filled<f32>(10u64, 0.0f32)
+    let placed = Vec.filled<f32>(10u64, 0.0f32)
+    for _ in 0u64..500u64 { d.frame(mut dry, mut placed) }
+    assert d.accept(.Start { graph: "motor", instance: "a", voice_name: "", bus: .Music, gain: 1.0f32, pitch: 1.0f32, priority: 1u8
+        range: 20.0f32, at: .None, velocity: [0.0f32; 3], start_sample: 300u64, elapsed: 0u32 }) is .Ok(_)
+    assert d.accept(.SetParam { name: "level", value: 1.0f32, at_sample: 400u64 }) is .Ok(_)
+    assert d.accept(.Stop { instance: "a", at_sample: 900u64 }) is .Ok(_)
+    d.frame(mut dry, mut placed)
+    assert d.stream.voices.len() == 1u64 && d.stream.voices[0u64].since == 500u64 && d.stream.targets[1u64] == 1.0f32
+    for _ in 0u64..3000u64 { d.frame(mut dry, mut placed) }
+    assert d.stream.voices.is_empty() && d.stream.pending_at.is_empty() && d.error.is_empty()
+}
+
+test "the stream without a bank has own values too" {
+    let cfg = r#"{"parameters":{"level":{"default":0,"min":0,"max":1}},"graphs":{"dc":{"continuous":true,"fade":0,"nodes":[{"id":"o","type":"oscillator","hz":1000},{"id":"g","type":"gain","input":"o","gain":{"parameter":"level"}}]}}}"#
+    let b = match move SoundBank.new(cfg) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("bank", e, ""); return } }
+    let events = r#"[{"sample":0,"cue":"dc","instance":"a","bus":"music"},{"sample":0,"cue":"dc","instance":"b","bus":"effects","parameters":{"level":0.5}}]"#
+    let .Ok(pcm) = b.stream_buses(events, 480u64) else { assert false; return }
+    let peak = |pcm: [f32], bus: u64| -> f32 {
+        let most = 0.0f32
+        for k in 0u64..pcm.len() / 10u64 { most = std.f32.max(most, std.f32.abs(pcm[k * 10u64 + bus])) }
+        most
+    }
+    assert peak(pcm.view_of(), MUSIC) == 0.0f32 && peak(pcm.view_of(), EFFECTS) > 0.1f32
+    let .Ok(next) = b.stream_buses(r#"[{"sample":480,"parameter":"level","value":1,"instance":"a"},{"sample":480,"parameter":"level","value":0,"instance":"b"}]"#, 480u64) else { assert false; return }
+    assert peak(next.view_of(), MUSIC) > 0.1f32 && peak(next.view_of(), EFFECTS) == 0.0f32
+}
+
+test "own values reach the device bank through the conductor, and come back after a seek" {
+    let .Ok(plan) = SoundPlan.read(OWN_MOTOR) else { assert false; return }
+    let .Ok(bank) = GraphBank.compile(OWN_MOTOR) else { assert false; return }
+    assert plan.needs_bank()
+    let m = Mixer.new(48000.0f64, 0.0f32)
+    m.exact = true
+    let s = SoundStage { c: Conductor.new(move plan, SoundPrefs.new(), 48000.0f64, true), m: move m, out: Vec.new<f32>() }
+    s.c.install_device_graph(move bank)
+    s.scene(.Playing, 0u32, 800u64)
+    let log = Vec.new<SoundNews>()
+    cue_news(mut log, 1i64, r#"{"cue":"motor","instance":"a","parameters":{"level":0.25}}"#)
+    cue_news(mut log, 1i64, r#"{"cue":"motor","instance":"b"}"#)
+    cue_news(mut log, 1i64, r#"{"parameter":"level","value":1}"#)
+    cue_news(mut log, 4i64, r#"{"parameter":"level","value":0.5,"instance":"b"}"#)
+    for t in 1u32..12u32 {
+        let due = if t == 1u32 { log.view_of()[0u64..3u64] } else if t == 4u32 { log.view_of()[3u64..4u64] } else { log.view_of()[4u64..4u64] }
+        s.step(t, SoundScene.new(), due)
+    }
+    let heard = |s: SoundStage| -> str {
+        let d = s.m.stream.device[0u64]
+        let out = ""
+        for i in 0u64..d.stream.voices.len() {
+            let v = d.stream.voices[i]
+            if v.release is .Some(_) { continue }
+            let own = if v.own == 0u32 { "shared" } else { "${d.stream.own[v.own.to_u64() - 1u64].values[1u64]}" }
+            out = "${out}${v.start.instance} ${own}, "
+        }
+        "${out}${d.stream.ramps[1u64].target}${d.error}"
+    }
+    std.test.assert_eq("playing", heard(s), "a 0.25, b 0.5, 1.0")
+    // The window went away and came back.
+    s.look()
+    s.c.suspend()
+    s.hear(2400u64)
+    s.look()
+    s.c.resume()
+    s.hear(2400u64)
+    std.test.assert_eq("after a pause", heard(s), "a 0.25, b 0.5, 1.0")
+    // A jump reads the whole log again.
+    cue_news(mut log, 11i64, r#"{"parameter":"level","value":0.75,"instance":"a"}"#)
+    s.look()
+    s.c.state(12u32, SoundScene.new(), log.view_of(), true)
+    s.hear(2400u64)
+    std.test.assert_eq("after a seek", heard(s), "a 0.75, b 0.5, 1.0")
+}

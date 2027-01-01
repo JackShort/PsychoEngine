@@ -1,0 +1,75 @@
+/// Which fields of a sound graph's nodes name other nodes. The sound bank, the DSP libraries, the
+/// project check and the audio plugin all read graphs, so they share this.
+///
+/// A field names a node as text (`"input":"osc"`), as a control that follows one
+/// (`{"node":"lfo","scale":200}`), or in a list of `inputs`. `clock.beat` is a further result of `clock`.
+namespace pe_plugin
+
+pub const SOUND_NODE_TYPES: [str; 27] = [
+    "oscillator", "noise", "sample", "envelope", "filter", "gain", "delay", "reverb", "mix", "multiply", "drive",
+    "clock", "quartz", "quartzClock", "counter", "chance", "triggerDelay", "adsr", "math", "multiFilter",
+    "stereoDelay", "mixer", "shaper", "granular", "granularSynth", "quartzGranular", "plugin",
+]
+
+priv const SOUND_NODE_FIELDS: [str; 34] = [
+    "input", "modulator", "a", "b", "trigger", "releaseTrigger", "reset", "gate", "sync", "enabled",
+    "hz", "depth", "gain", "pan", "mix", "amount", "rate", "width", "bpm", "probability", "seconds",
+    "attack", "decay", "sustain", "release", "q", "left", "right", "feedback", "drive",
+    "grainDuration", "density", "pitchRatio", "timeStretch",
+]
+
+pub fn is_sound_node_type(name: str) -> bool {
+    for i in 0u64..SOUND_NODE_TYPES.len() { if SOUND_NODE_TYPES[i] == name { return true } }
+    false
+}
+
+/// Whether text in this field of a node is the name of another node.
+pub fn sound_field_names_node(field: str) -> bool {
+    for i in 0u64..SOUND_NODE_FIELDS.len() { if SOUND_NODE_FIELDS[i] == field { return true } }
+    false
+}
+
+/// The node that a name with a port belongs to: `clock` for `clock.beat`. None without a dot.
+pub fn sound_port_owner(name: str) -> Option<str> {
+    let at: Option<u64> = .None
+    for i in 0u64..name.len() { if name.byte(i) == 46u8 { at = .Some(i) } }
+    let .Some(dot) = at else { return .None }
+    if dot == 0u64 { return .None }
+    .Some(name[0u64..dot].clone())
+}
+
+priv fn push_ref(mut out: Vec<str>, v: std.json.Value) {
+    match v {
+        .Str { value } => { if !value.is_empty() { out.push(value.clone()) } }
+        .Object { .. } => { if v.get_view("node") is .Some(.Str { value }) { out.push(value.clone()) } }
+        _ => {}
+    }
+}
+
+/// Every node that `node` reads, as it is written there. Not for nodes of a library (`"type":"plugin"`).
+pub fn sound_node_reads(node: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let .Object { keys, values } = node else { return move out }
+    for i in 0u64..keys.len() {
+        if keys[i] == "inputs" {
+            let .List { items } = values[i] else { continue }
+            for k in 0u64..items.len() {
+                let .Object { keys: ks, values: vs } = items[k] else { push_ref(mut out, items[k]); continue }
+                for n in 0u64..ks.len() { if sound_field_names_node(ks[n]) { push_ref(mut out, vs[n]) } }
+            }
+        } else if sound_field_names_node(keys[i]) {
+            push_ref(mut out, values[i])
+        }
+    }
+    move out
+}
+
+test "a node names others as text, as controls and in lists" {
+    let .Ok(v) = try std.json.Value.parse(r#"{"id":"m","type":"mixer","gain":{"node":"lfo","scale":2},"inputs":["a",{"input":"b.mono","gain":"env","pan":0.5}]}"#) else { assert false; return }
+    let r = sound_node_reads(v)
+    assert r.len() == 4u64 && r[0u64] == "lfo" && r[1u64] == "a" && r[2u64] == "b.mono" && r[3u64] == "env"
+    assert sound_port_owner("b.mono") == .Some("b") && sound_port_owner("b") is .None
+    let .Ok(o) = try std.json.Value.parse(r#"{"id":"o","type":"oscillator","wave":"sine","hz":{"parameter":"pitch"},"modulator":"m"}"#) else { assert false; return }
+    let s = sound_node_reads(o)
+    assert s.len() == 1u64 && s[0u64] == "m"
+}

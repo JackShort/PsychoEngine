@@ -1,0 +1,144 @@
+/// The nodes of `unit_ops.blood` in sounds that play on: block sizes, late starts and memory.
+namespace sound
+
+/// `synth` is an arpeggio with two envelopes, a filter sweep, a shaper and echoes. `rest` has every other node.
+priv const LIVE_BANK: str = r#"{"parameters":{"bpm":{"default":120,"min":30,"max":300},"run":{"default":1,"min":0,"max":1,"smoothMs":0},
+"cutoff":{"default":900,"min":100,"max":8000,"smoothMs":20},"echo":{"default":0.35,"min":0,"max":1,"smoothMs":20},"hit":{"trigger":true}},
+"cues":{"synth":{"graph":"synth"},"rest":{"graph":"rest"},"where":{"graph":"where"},"held":{"graph":"held"},"notes":{"graph":"notes"},"marks":{"graph":"marks"}},
+"graphs":{"synth":{"continuous":true,"gain":0.9,"fade":0,"output":"limit","nodes":[
+{"id":"limit","type":"shaper","input":"delay","mode":"tanh"},
+{"id":"delay","type":"stereoDelay","input":"shape","left":0.045,"right":0.072,"maxSeconds":0.5,"feedback":0.45,"damping":3500,"mix":{"parameter":"echo"},"pingPong":true},
+{"id":"shape","type":"shaper","input":"svf","mode":"tanh","drive":1.8,"gain":0.85,"mix":0.6},
+{"id":"svf","type":"multiFilter","input":"amp","hz":"sweep","q":2.2},
+{"id":"sweep","type":"math","op":"add","a":{"parameter":"cutoff"},"b":{"node":"fenv","scale":2400}},
+{"id":"fenv","type":"adsr","trigger":"clock","attack":0.003,"decay":0.07,"sustain":0.15,"release":0.05,"curve":"exponential","hold":0.02},
+{"id":"amp","type":"adsr","input":"osc","trigger":"clock","attack":0.005,"decay":0.045,"sustain":0.45,"release":0.06,"curve":"exponential","hold":0.04},
+{"id":"osc","type":"oscillator","wave":"sawtooth","hz":"note"},
+{"id":"note","type":"math","op":"midiToHz","a":"count"},
+{"id":"count","type":"counter","trigger":"clock","start":48,"step":3,"count":4},
+{"id":"clock","type":"clock","bpm":{"parameter":"bpm"},"enabled":{"parameter":"run"},"swing":0.25,"triggerOnSubdivisions":true}]},
+"rest":{"continuous":true,"gain":0.5,"fade":0,"output":"out","nodes":[
+{"id":"clock","type":"clock","bpm":280,"subdivisionsPerBeat":4,"triggerOnSubdivisions":true},
+{"id":"odds","type":"chance","trigger":"clock","probability":0.6,"seed":7},
+{"id":"later","type":"triggerDelay","trigger":"odds.missed","seconds":0.011},
+{"id":"gate","type":"adsr","gate":{"node":"clock.phase","bias":-0.5},"attack":0.004,"decay":0.01,"sustain":0.6,"release":0.02},
+{"id":"env","type":"adsr","trigger":{"parameter":"hit"},"attack":0.001,"decay":0.02,"sustain":0.5,"release":0.03,"hold":0.01},
+{"id":"square","type":"oscillator","wave":"square","hz":330,"width":{"node":"gate","scale":0.5,"bias":0.2},"sync":"odds"},
+{"id":"hiss","type":"noise","color":"pink"},
+{"id":"tone","type":"math","op":"multiply","a":"square","b":"env"},
+{"id":"bands","type":"multiFilter","input":"hiss","mode":"bandpass","hz":{"node":"clock.phase","scale":2000,"bias":500},"q":3},
+{"id":"grains","type":"granular","hz":440,"trigger":"later","grainDuration":0.03,"voices":8,"seed":3},
+{"id":"cloud","type":"quartzGranular","hz":330,"bpm":300,"grainDuration":0.02,"voices":8,"panSpread":0.8,"seed":4},
+{"id":"out","type":"mixer","gain":0.7,"inputs":[{"input":"tone","pan":-0.5},{"input":"bands.highpass","gain":0.3},{"input":"bands","pan":0.5},{"input":"grains","gain":0.5},"cloud"]}]},
+"where":{"continuous":true,"gain":1,"fade":0,"nodes":[{"id":"c","type":"clock","bpm":137,"swing":0.3},
+{"id":"o","type":"math","op":"add","a":"c.step","b":"c.phase"}]},
+"held":{"continuous":true,"gain":1,"fade":0,"nodes":[{"id":"e","type":"adsr","gate":1,"attack":0.1,"decay":0.1,"sustain":0.6}]},
+"notes":{"continuous":true,"gain":1,"fade":0,"nodes":[{"id":"c","type":"clock","bpm":500,"fireOnStart":false,"swing":0.2,"triggerOnSubdivisions":true},
+{"id":"n","type":"counter","trigger":"c","start":3,"step":-2,"count":5},{"id":"bar","type":"counter","trigger":"n.wrapped","start":100,"step":100},
+{"id":"two","type":"counter","trigger":"n.trigger","step":0.5},
+{"id":"a","type":"math","op":"add","a":"n","b":"bar"},{"id":"o","type":"math","op":"add","a":"a","b":"two"}]},
+"marks":{"continuous":true,"gain":1,"fade":0,"nodes":[{"id":"c","type":"clock","bpm":600,"triggerOnBeats":true,"triggers":[{"beat":0.5},{"beat":1},{"beat":1},{"beat":2.25},{"beat":9}]},
+{"id":"n","type":"counter","trigger":"c"},{"id":"e","type":"adsr","trigger":"c","attack":0,"decay":0,"sustain":0.25},{"id":"o","type":"math","op":"add","a":"n","b":"e"}]}}}"#
+
+priv const LIVE_EVENTS: str = r#"[{"sample":0,"cue":"synth","instance":"a","bus":"music"},{"sample":13,"cue":"rest","instance":"b","bus":"effects"},
+{"sample":900,"cue":"synth","instance":"c","bus":"ui","parameters":{"bpm":180,"cutoff":3000}},{"sample":1500,"parameter":"hit","value":1},
+{"sample":2000,"parameter":"cutoff","value":1600},{"sample":2500,"parameter":"run","value":0,"instance":"a"},{"sample":4000,"parameter":"hit","value":1,"instance":"b"},
+{"sample":5000,"parameter":"run","value":1,"instance":"a"},{"sample":7000,"stop":"c"}]"#
+
+/// Renders in blocks of this many samples. One row has ten values, two for each bus.
+priv fn live_render(events: str, frames: u64, block: u64) -> Vec<f32> needs { std.test.Asserts } {
+    let out = Vec.new<f32>()
+    let b = match move GraphBank.compile(LIVE_BANK) { .Ok(v) => move v, .Err(e) => { std.test.assert_eq(e, "compiled", ""); return move out } }
+    let s = BankStream.new(b)
+    if s.schedule_json(mut b, events) is .Err(e) { std.test.assert_eq(e, "scheduled", "") }
+    while out.len() < frames * 10u64 {
+        let n = frames - out.len() / 10u64
+        match move s.render(b, if n < block { n } else { block }, true) {
+            .Ok(part) => { for i in 0u64..part.len() { out.push(part[i]) } }
+            .Err(e) => { std.test.assert_eq(e, "rendered", ""); break }
+        }
+    }
+    move out
+}
+
+test "a live synth plays its notes, in stereo, and the same each time" {
+    let pcm = live_render(r#"[{"sample":0,"cue":"synth","instance":"a","bus":"music"},{"sample":12800,"parameter":"cutoff","value":1600}]"#, 25600u64, 4096u64)
+    let again = live_render(r#"[{"sample":0,"cue":"synth","instance":"a","bus":"music"},{"sample":12800,"parameter":"cutoff","value":1600}]"#, 25600u64, 4096u64)
+    let energy: [f64; 2] = [0.0; 2]
+    let apart = 0.0
+    let peak = 0.0f32
+    for k in 0u64..25600u64 {
+        let l = pcm[k * 10u64]
+        let r = pcm[k * 10u64 + 1u64]
+        assert std.f32.is_finite(l) && std.f32.is_finite(r) && l == again[k * 10u64] && r == again[k * 10u64 + 1u64]
+        energy[0u64] += (l * l).to_f64()
+        energy[1u64] += (r * r).to_f64()
+        apart += std.f32.abs(l - r).to_f64()
+        peak = std.f32.max(peak, std.f32.max(std.f32.abs(l), std.f32.abs(r)))
+    }
+    assert energy[0u64] > 20.0 && energy[1u64] > 20.0 && apart > 10.0
+    assert peak > 0.1f32 && peak <= 1.0f32
+}
+
+test "the new nodes give the same live sound in blocks of any size" {
+    let whole = live_render(LIVE_EVENTS, 9000u64, 4096u64)
+    let heard: [bool; 3] = [false; 3]
+    for k in 0u64..9000u64 {
+        if whole[k * 10u64] != 0.0f32 { heard[0u64] = true }
+        if whole[k * 10u64 + 4u64] != 0.0f32 { heard[1u64] = true }
+        if whole[k * 10u64 + 8u64] != 0.0f32 { heard[2u64] = true }
+    }
+    assert heard[0u64] && heard[1u64] && heard[2u64]
+    for block in [1u64, 128u64, 801u64] {
+        let parts = live_render(LIVE_EVENTS, 9000u64, block)
+        assert parts.len() == whole.len()
+        for i in 0u64..parts.len() { assert std.f32.to_bits(parts[i]) == std.f32.to_bits(whole[i]) }
+    }
+}
+
+test "who starts late hears a clock and a held envelope where the others are" {
+    let whole = live_render(r#"[{"sample":0,"cue":"where","instance":"a","bus":"music"}]"#, 60000u64, 4096u64)
+    for late in [1u32, 9999u32, 48000u32] {
+        let part = live_render("[{\"sample\":0,\"cue\":\"where\",\"instance\":\"a\",\"bus\":\"music\",\"elapsed\":${late}}]", 12000u64, 4096u64)
+        for k in 0u64..12000u64 { assert unit_near(part[k * 10u64], whole[(k + late.to_u64()) * 10u64], 2.0e-3f32) }
+    }
+    let held = live_render(r#"[{"sample":0,"cue":"held","instance":"a","bus":"music"},{"sample":0,"cue":"held","instance":"b","bus":"effects","elapsed":48000}]"#, 48000u64, 4096u64)
+    // The first one is still rising when the late one is at its level already.
+    assert held[1000u64 * 10u64] < held[1000u64 * 10u64 + 4u64] * 0.5f32
+    assert held[47999u64 * 10u64 + 4u64] == held[1000u64 * 10u64 + 4u64] && held[47999u64 * 10u64 + 4u64] > 0.0f32
+}
+
+test "who starts late hears the note that the clock has reached" {
+    for cue in ["notes", "marks"] {
+        let whole = live_render("[{\"sample\":0,\"cue\":\"${cue}\",\"instance\":\"a\",\"bus\":\"music\"}]", 60000u64, 4096u64)
+        // Just before, on and after a step, and far into the sound
+        for late in [1u32, 1439u32, 1440u32, 1441u32, 4800u32, 4801u32, 2400u32, 2401u32, 10801u32, 48001u32, 50000u32] {
+            let part = live_render("[{\"sample\":0,\"cue\":\"${cue}\",\"instance\":\"a\",\"bus\":\"music\",\"elapsed\":${late}}]", 9000u64, 4096u64)
+            for k in 0u64..9000u64 {
+                if !unit_near(part[k * 10u64], whole[(k + late.to_u64()) * 10u64], 1.0e-3f32) {
+                    std.test.assert_eq("${cue} late ${late} sample ${k}: ${part[k * 10u64]}", "${whole[(k + late.to_u64()) * 10u64]}", "")
+                }
+            }
+        }
+    }
+}
+
+test "a live sound with the new nodes and its own values asks for no memory" {
+    let .Ok(b) = GraphBank.compile(LIVE_BANK) else { assert false; return }
+    let s = BankStream.new(b)
+    assert s.schedule_json(mut b, LIVE_EVENTS) is .Ok(_)
+    // Starts, stops and changes are past by then.
+    assert s.render(b, 4096u64, true) is .Ok(_) && s.render(b, 4096u64, true) is .Ok(_)
+    assert s.schedule_json(mut b, r#"[{"sample":8192,"parameter":"cutoff","value":700},{"sample":8192,"parameter":"echo","value":0.6,"instance":"a"}]"#) is .Ok(_)
+    assert s.render(b, 1u64, true) is .Ok(_)
+    let raw: [[f32; 2]; 5] = [[0.0f32; 2]; 5]
+    let placed: [[f32; 2]; 5] = [[0.0f32; 2]; 5]
+    let energy = 0.0
+    let before = std.perf.heap_allocs()
+    for _ in 0u64..24000u64 {
+        if s.frame_split(b, mut raw, mut placed) is .Err(_) { assert false }
+        energy += (raw[0u64][0u64] * raw[0u64][0u64] + raw[2u64][0u64] * raw[2u64][0u64]).to_f64()
+    }
+    assert std.perf.heap_allocs() - before == 0u64
+    assert energy > 1.0
+}

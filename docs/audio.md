@@ -89,6 +89,8 @@ A control accepts either a number or `{"keys":[[0,440],[0.12,660],[0.4,550]]}`. 
 | `reverb` | `input` | Four delay lines with damped feedback (`room`, `damping`, `mix` in 0–1), or deterministic zero-latency partitioned stereo FFT convolution when `ir` is set (preset `"room"|"chamber"|"hall"|"cathedral"|"plate"|"vault"|"cavern"`, procedural config `{decay, damping, predelay, density, width, seed, maxSeconds, normalize, gain}`, or imported WAV/stream `{file, maxSeconds?, normalize?, gain?}`, up to 4 seconds). |
 | `drive` | `input`, `amount` | Soft saturation. `amount` is a 0–32 control and `mix` a 0–1 control. |
 
+More nodes play notes and rhythms on their own: clocks, counters, chance, triggered envelopes, maths, a mixer, a stereo delay and grains. With them a control can also follow another node, for example `"hz":{"node":"lfo","scale":200,"bias":440}`. See [clocks, triggers and envelopes](sound-graph-nodes.md).
+
 Source duration is 0.005–3600 seconds. The number of graphs, nodes and seconds in a catalog is not limited, so no setting has to be raised for a large one. Every finite graph is rendered to stereo 32-bit PCM when the player starts, about 0.37 MiB for each second of output, and a player holds more than one copy. `audio.inspect` reports the processing cost and memory per source. The renderer checks each intermediate sample for overflow and reports the node and sample number.
 
 `play.audio` can hold up to 128 KiB of JSON when it has `graphs`, or 32 KiB without. A larger one is refused with its size in bytes, the limit and the largest parts.

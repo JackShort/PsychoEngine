@@ -41,9 +41,46 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 }
 ```
 
-A tick contains 800 samples. Within a tick `offsetSamples` ranges from 0 to 799. A parameter update at sample s takes the previous ramp's exact value at s. It reaches its new target after `round(smoothMs × 48)` samples. Zero smoothing takes effect at s. The default scale is one and the default bias is zero. The compiler verifies that the entire declared parameter interval maps to a legal input range. Commands address global parameters and named voice instances independently.
+A tick contains 800 samples. Within a tick `offsetSamples` ranges from 0 to 799. A parameter update at sample s takes the previous ramp's exact value at s. It reaches its new target after `round(smoothMs × 48)` samples. Zero smoothing takes effect at s. The default scale is one and the default bias is zero. The compiler verifies that the entire declared parameter interval maps to a legal input range.
 
-A stopped instance fades over its graph's `fade`. Starting the same `instance` again during that release begins a new voice beside it. The release keeps its place and its occlusion, and later moves and stops go to the new start. Parameters are global, so both hear them. When voices run out, such a release is the first to go. Starting an instance that was not stopped replaces it at once.
+## Give one sound its own value
+
+`f.sound_parameter` sets a parameter for every sound that uses it. To change it for one sound, name its instance:
+
+```venom
+f.tune_sound("tractor", "rpm", 0.8, 0u32)
+```
+
+The tractor glides from what it heard until then, over `smoothMs`. From then on it keeps its own value and no longer follows the shared one. The other sounds do not notice. A sound can also start with own values, which it has from its first sample on:
+
+```venom
+@derive(std.Json)
+struct Tuning { rpm: f64 }
+
+@derive(std.Json)
+struct Start {
+    instance: str
+    parameters: Tuning
+}
+
+f.sound("motor", Start { instance: "car-7", parameters: Tuning { rpm: 0.3 } })
+```
+
+In JSON these are `{"parameter":"rpm","value":0.8,"instance":"tractor"}` and `"parameters":{"rpm":0.3}` in the cue. Own values end when the sound stops or is replaced. The next start with that name hears the shared values again. Only continuous graphs take `parameters`. The stream report lists the own values of each voice, and counts changes for an instance that did not play in `missedParameters`.
+
+## Trigger a sound from the game
+
+Declare a parameter as a trigger to start an envelope or step a counter in a sound that is already playing:
+
+```json
+{"parameters":{"hit":{"trigger":true}}}
+```
+
+Setting it gives a pulse of one sample, for all sounds with `f.sound_parameter("hit", 1.0, 0u32)` or for one with `f.tune_sound("car-7", "hit", 1.0, 0u32)`. Use it where a node takes a trigger, such as `"trigger":{"parameter":"hit"}` in an [`adsr` or `counter`](sound-graph-nodes.md). The value is the strength of the pulse, 0 to 1 unless you declare `min` and `max`. A trigger has no `smoothMs`, and it does not fire again after a seek.
+
+## Stops and restarts
+
+A stopped instance fades over its graph's `fade`. Starting the same `instance` again during that release begins a new voice beside it. The release keeps its place and its occlusion, and later moves and stops go to the new start. Both hear the shared parameters. A change for that instance only reaches the new start. When voices run out, such a release is the first to go. Starting an instance that was not stopped replaces it at once.
 
 Lower-level `audio.render` accepts the same events with `sample`, or with `tick` and `offsetSamples`.
 
@@ -51,6 +88,7 @@ Lower-level `audio.render` accepts the same events with `sample`, or with `tick`
 {"mix":{"samples":48000,"events":[
   {"sample":0,"cue":"motor","instance":"tractor"},
   {"sample":6000,"parameter":"rpm","value":1},
+  {"sample":9000,"parameter":"rpm","value":0.4,"instance":"tractor"},
   {"sample":41000,"stop":"tractor"}
 ]}}
 ```
@@ -86,7 +124,7 @@ The controlled interruption test ran the actual Wasm bank and worklet at 44.1, 4
 
 ## Pause and muted sound
 
-A continuous sound lasts through a pause. The mixer also follows named starts, stops, moves and parameters while nothing can be heard: sound turned off, no user gesture yet, or a hidden page. No audio context opens for this. When sound comes on during play, each sound still active starts with its usual fade, with file readers and oscillators where they would have been by that tick. Readers and oscillators assume the current value of a parameter that changes their speed. Filters, delays, reverbs and noise start fresh. One-shot cues missed in the meantime never play late. A new run, the menu or a result forgets the tracked sounds. After a load or a seek the mixer goes through the game's earlier events again: each sound active at that tick joins the same way and the others stop. One-shot cues from before that tick stay silent, and those after it play, even if they have been heard before. `inspect().sustained` lists the tracked sounds. The native player does the same, and also rejoins this way after a pause.
+A continuous sound lasts through a pause. The mixer also follows named starts, stops, moves and parameters while nothing can be heard: sound turned off, no user gesture yet, or a hidden page. No audio context opens for this. When sound comes on during play, each sound still active starts with its usual fade, with file readers and oscillators where they would have been by that tick. Readers and oscillators assume the current value of a parameter that changes their speed. Filters, delays, reverbs and noise start fresh. [Clocks and the counters on them](sound-graph-nodes.md#what-to-know) are where they would be. A sound keeps its own parameter values. One-shot cues missed in the meantime never play late. A new run, the menu or a result forgets the tracked sounds. After a load or a seek the mixer goes through the game's earlier events again: each sound active at that tick joins the same way and the others stop. One-shot cues from before that tick stay silent, and those after it play, even if they have been heard before. `inspect().sustained` lists the tracked sounds. The native player does the same, and also rejoins this way after a pause.
 
 Browsers start sound only after a click, tap or key press. A menu's own sound switch works too, although its command comes back from the worker once the click is over. Chromium allows that at any time after the first click. The WebKit of Safari 27.2 allows it for about 5 seconds after each one: measured with a page that asks for sound 30 ms to 6 s after a real click. Should a browser be stricter, sound starts with the next click.
 
