@@ -19,6 +19,10 @@ priv const CARRIED_TURN: f64 = 0.004
 priv const APART_SLACK: f64 = 0.0005
 /// A substep may make two bodies this much faster than they were when it began.
 priv const QUICKER: f64 = 1.25
+/// How far the solver may look ahead for a thin body beside a thick one: this much of half the thick one's width,
+/// and no more than so many times the speculative distance.
+priv const THICK_SHARE: f64 = 0.75
+priv const THICK_LOOK: f64 = 4.0
 
 /// Where the origin of a body is, and how it is turned.
 @derive(Copy)
@@ -182,6 +186,11 @@ priv fn WatchedPair.sight(p: WatchedPair, a: WatchedBody, b: WatchedBody) -> Sta
     if p.from_b { b.now.sees(a.now) } else { a.now.sees(b.now) }
 }
 
+/// Whether one senses the other already. Then there is no first touch to look for.
+@deterministic
+@inline
+priv fn WatchedPair.is_sensed(p: WatchedPair) -> bool { p.senses && p.known && p.carried != NONE_U32 }
+
 /// What is to be done for a pair of the substep.
 @derive(Copy)
 priv struct PairLook {
@@ -268,6 +277,16 @@ fn meets_ground(config: PhysicsConfig, terrain: Terrain, r: Rigid, b: Bounds) ->
         && (!terrain.is_flat_plane() || b.min.y <= terrain.elevation.to_f64() + PHYS_MARGIN)
 }
 
+/// How far the solver may look ahead for two bodies, by half the width of each where it is thinnest. Neither may
+/// get through the other, and the place that is nearest now has to be about where they hit: thin things
+/// soon pass beside something round.
+@deterministic
+priv fn bears_up_to(ahead: f64, thin: f64, thick: f64) -> f64 {
+    let through = pe_math.f64_min(2.0 * thin, MAX_EXTENDED_SPECULATIVE)
+    let beside = if thick >= F64_INF { 0.0 } else { pe_math.f64_min(THICK_SHARE * thick, THICK_LOOK * ahead) }
+    pe_math.f64_max(ahead, pe_math.f64_max(through, beside))
+}
+
 @deterministic
 priv fn PairWatch.pair_of(mut t: PairWatch, entries: [std.Cow<BodyEntry>], bodies: [Rigid], p: BodyPair) -> WatchedPair {
     let ground = p.b + 1u64 == bodies.len()
@@ -280,8 +299,8 @@ priv fn PairWatch.pair_of(mut t: PairWatch, entries: [std.Cow<BodyEntry>], bodie
     let a = t.seats[p.a]
     let b = t.seats[p.b]
     let core = t.bodies[a.to_u64()].mover.core
-    if !ground { core = pe_math.f64_min(core, t.bodies[b.to_u64()].mover.core) }
-    let bears = if t.ahead > 0.0 { pe_math.f64_max(t.ahead, pe_math.f64_min(2.0 * core, MAX_EXTENDED_SPECULATIVE)) } else { 0.0 }
+    let other = if ground { core } else { t.bodies[b.to_u64()].mover.core }
+    let bears = if t.ahead > 0.0 { bears_up_to(t.ahead, pe_math.f64_min(core, other), pe_math.f64_max(core, other)) } else { 0.0 }
     WatchedPair {
         pair: p, a, b, ccd: bodies[p.a].ccd || bodies[p.b].ccd, senses: bodies[p.a].senses(bodies[p.b])
         unmoved: !bodies[p.a].is_dynamic() && !bodies[p.b].is_dynamic(), bears, looked: t.ahead
@@ -380,18 +399,32 @@ fn PairWatch.give(t: PairWatch, body: u64) -> f64 {
     pe_math.f64_max(CCD_GIVE, CCD_GIVE_SHARE * t.bodies[t.seats[body].to_u64()].mover.core)
 }
 
-/// How far the solver looked ahead for a pair in this substep.
+/// The place of a pair among the watched ones
 @deterministic
-fn PairWatch.looked(t: PairWatch, pair: BodyPair) -> f64 {
+priv fn PairWatch.place_of(t: PairWatch, pair: BodyPair) -> u64 {
     let lo = 0u64
     let hi = t.pairs.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
         let p = t.pairs[mid].pair
-        if p.a == pair.a && p.b == pair.b { return t.pairs[mid].looked }
+        if p.a == pair.a && p.b == pair.b { return mid }
         if p.a < pair.a || (p.a == pair.a && p.b < pair.b) { lo = mid + 1u64 } else { hi = mid }
     }
-    t.ahead
+    NO_PLACE
+}
+
+/// How far the solver looked ahead for a pair in this substep.
+@deterministic
+fn PairWatch.looked(t: PairWatch, pair: BodyPair) -> f64 {
+    let at = t.place_of(pair)
+    if at == NO_PLACE { t.ahead } else { t.pairs[at].looked }
+}
+
+/// Whether one of a pair sensed the other already at the start of the substep.
+@deterministic
+fn PairWatch.is_sensed(t: PairWatch, pair: BodyPair) -> bool {
+    let at = t.place_of(pair)
+    at != NO_PLACE && t.pairs[at].is_sensed()
 }
 
 /// How far the two have moved against each other at most since they were measured, and the sine of half their turn.
@@ -550,7 +583,7 @@ fn PairWatch.may_meet(
         let ra: view Rigid = bodies[p.pair.a]
         let rb: view Rigid = bodies[p.pair.b]
         if dvec3_eq(ra.v, rb.v) && dvec3_is_zero(ra.w) && dvec3_is_zero(rb.w) { continue }
-        if t.way(p, rules) <= p.looked && !holds_body_pair(toi, p.pair) { continue }
+        if p.is_sensed() || (t.way(p, rules) <= p.looked && !holds_body_pair(toi, p.pair)) { continue }
         if !ground && p.known && p.apart > 0.0 && !t.planar {
             let (way, _) = t.moved(p)
             if p.apart - way - a.mover.travel(t.bodies[p.b.to_u64()].mover, rules.h) > PHYS_MARGIN + APART_SLACK { continue }
