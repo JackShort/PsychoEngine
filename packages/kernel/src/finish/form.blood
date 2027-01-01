@@ -1,0 +1,364 @@
+/// What a point of a surface knows about the shape around it: how near a worn edge or a dirty corner is, and how
+/// large the piece of material is that it belongs to. All of it comes from the faces themselves, so a rafter
+/// inside a house wears along its own edges and not along those of the house.
+namespace kernel.finish
+
+/// A fold between two faces.
+priv struct Fold {
+    a: Vec3
+    b: Vec3
+    /// The way out, between the two faces.
+    out: Vec3
+    /// Above zero for an outer edge, below for an inner corner.
+    strength: f32
+    /// The pieces on its two sides.
+    of: [u32; 2]
+}
+pub struct Form {
+    /// How far wear spreads from an edge, in metres: millimetres on a tool and a centimetre or two on a house.
+    pub reach: f32
+    /// The piece of each triangle. A piece is a plank, a bolt or a plate: faces that meet at outer edges and
+    /// share a material. An inner corner is where one piece was joined to another.
+    pub of: Vec<u32>
+    /// How long, wide and thick each piece is, along its own edges.
+    pub sizes: Vec<Vec3>
+    /// Triangles that are a rounded edge all over: how strongly it is an outer edge and an inner corner.
+    pub bands: Vec<[f32; 2]>
+    /// The shaded normal at each corner. Empty when every face is flat.
+    pub normals: Vec<[Vec3; 3]>
+    /// Whether every edge has two faces, so that it has an inside.
+    pub closed: bool
+    folds: Vec<Fold>
+}
+priv const ALONE: u32 = 0xffff_ffff
+
+/// From 0 at `a` to 1 at `b`, without a corner at either end.
+@inline @deterministic
+pub fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = kernel.single.share((x - a) / (b - a))
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+@inline @deterministic
+priv fn smooth_wide(a: f64, b: f64, x: f64) -> f64 {
+    let t = kernel.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+/// How far wear gets from the edges of a piece. Thin bars keep most of their skin.
+@inline @deterministic
+priv fn within(reach: f32, size: Vec3) -> f32 { kernel.single.max(kernel.single.min(reach, kernel.single.min_element(size) * 0.2f32), reach * 0.1f32) }
+
+priv fn leader(mut root: Vec<u32>, of: u32) -> u32 {
+    let i = of
+    while root[i.to_u64()] != i {
+        root[i.to_u64()] = root[root[i.to_u64()].to_u64()]
+        i = root[i.to_u64()]
+    }
+    i
+}
+
+/// `paints` has the material of every surface.
+pub fn Form.new(solid: kernel.Solid, paints: [Option<u32>]) -> Form {
+    let skin = kernel.shade.Skin.new(solid)
+    let size = if solid.bounds() is .Some(b) { kernel.max_element(b.size()) } else { 1.0 }
+    let reach = kernel.clamp(0.010 * std.f64.sqrt(size), 0.0012, 0.018)
+    // Boards that a recipe turned apart stay apart, also when the rounded edge between them could go with either.
+    let way: Vec<Option<DVec3>> = [solid.surfaces[f.surface.to_u64()].grain for f in skin.facets]
+    let wide = bevels(solid, skin)
+    let bevel = |f: u32| -> bool { skin.kind(f) == .Bevel }
+    let root: Vec<u32> = [i.to_u32() for i in 0..skin.facets.len()]
+    let folds: Vec<(Fold, [u32; 2], f64)> = []
+    // The length of all folds around each facet.
+    let around: Vec<f64> = Vec.filled(skin.facets.len(), 0.0)
+    let closed = true
+    for h in 0..skin.mates.len() {
+        if skin.mates[h] == ALONE { closed = false; continue }
+        let m = skin.mates[h].to_u64()
+        if m < h { continue }
+        let (f, g) = (skin.facet_of[h / 3], skin.facet_of[m / 3])
+        if f == g { continue }
+        let (first, second) = (skin.facets[f.to_u64()], skin.facets[g.to_u64()])
+        let angle = pe_math.libm_atan2(DVec3.length(DVec3.cross(first.normal, second.normal)), DVec3.dot(first.normal, second.normal))
+        let t = solid.triangles[h / 3]
+        let (a, b) = (solid.points[t[h % 3].to_u64()], solid.points[t[(h % 3 + 1) % 3].to_u64()])
+        let mid = (a + b) * 0.5
+        // The far corner of the second triangle lies below the first face on an outer edge.
+        let far = solid.points[solid.triangles[m / 3][(m % 3 + 2) % 3].to_u64()]
+        let outer = DVec3.dot(kernel.unit_or_zero(far - mid), first.normal) < 0.0
+        if (outer || angle < 0.35) && paints[first.surface.to_u64()] == paints[second.surface.to_u64()] {
+            let (x, y) = (leader(mut root, f), leader(mut root, g))
+            let (p, q) = (way[x.to_u64()], way[y.to_u64()])
+            let along = if p is .Some(p1) && q is .Some(q1) { std.f64.abs(DVec3.dot(p1, q1)) > 0.99 } else { true }
+            if along {
+                let (low, high) = (std.num.min(x, y), std.num.max(x, y))
+                root[high.to_u64()] = low
+                way[low.to_u64()] = if p is .Some(_) { p } else { q }
+            }
+        }
+        let soft = bevel(f) || bevel(g)
+        // Only an edge that turns enough can be knocked.
+        let sharp = |turn: f64| -> f64 { smooth_wide(0.45, 1.1, turn) }
+        let radius = 0.0
+        let strength = if soft || (first.surface == second.surface && skin.kind(f) != .Flat) {
+            // A rounded edge counts by how tight it is. Its narrower side is the edge, the other may be a wide face.
+            let line = kernel.normalize_or(b - a, DVec3.X)
+            let across = |c: DVec3| -> f64 { DVec3.length((c - mid) - line * DVec3.dot(c - mid, line)) }
+            let step = 2.0 * kernel.min(across(first.center), across(second.center))
+            radius = step / kernel.max(angle, 1.0e-3)
+            // A strip of n facets has n + 1 folds.
+            let broad = kernel.max(wide[first.surface.to_u64()], wide[second.surface.to_u64()])
+            let turn = if soft { angle * (broad / kernel.max(step, 1.0e-9) + 1.0) } else { 9.0 }
+            (1.0 - smooth_wide(reach * 1.2, reach * 5.0, radius)) * sharp(turn)
+        } else { sharp(angle) }
+        let long = kernel.distance(a, b)
+        around[f.to_u64()] += long
+        around[g.to_u64()] += long
+        if strength > 0.02 && angle > 0.02 {
+            let out = kernel.unit_or_zero(first.normal + second.normal)
+            let fold = Fold { a: kernel.single.of(a), b: kernel.single.of(b), out: kernel.single.of(out), strength: (if outer { strength } else { -strength }).to_f32(), of: [0; 2] }
+            folds.push((move fold, [f, g], radius))
+        }
+    }
+    // Number the pieces in order and measure them.
+    let number: Vec<u32> = Vec.filled(skin.facets.len(), ALONE)
+    let members: Vec<Vec<u32>> = []
+    let of: Vec<u32> = Vec.with_capacity(solid.triangles.len())
+    for t in 0..solid.triangles.len() {
+        let r = leader(mut root, skin.facet_of[t]).to_u64()
+        if number[r] == ALONE {
+            number[r] = members.len().to_u32()
+            members.push([])
+        }
+        of.push(number[r])
+        members[number[r].to_u64()].push(t.to_u32())
+    }
+    let sizes = kernel.check.each<Vec3>(members.len(), 32, |i: u64| -> Vec3 { extents(solid, skin, members[i]) })
+    let bands: Vec<[f32; 2]> = Vec.filled(skin.facets.len(), [0.0f32; 2])
+    let kept: Vec<Fold> = []
+    for (made, both, radius) in move folds {
+        let fold = made
+        fold.of = [number[leader(mut root, both[0]).to_u64()], number[leader(mut root, both[1]).to_u64()]]
+        // A tube is round all over and has no edge.
+        let thin = kernel.max(kernel.single.min_element(sizes[fold.of[0].to_u64()]).to_f64(), 1.0e-9)
+        fold.strength *= (1.0 - smooth_wide(0.36, 0.48, radius / thin)).to_f32()
+        if std.f32.abs(fold.strength) < 0.02f32 { continue }
+        for f in both {
+            if !bevel(f) { continue }
+            // Its long sides say what it is, not the corners at its ends.
+            let side = if fold.strength > 0.0f32 { 0u64 } else { 1u64 }
+            bands[f.to_u64()][side] += std.f32.abs(fold.strength) * ((fold.b - fold.a).length() / kernel.max(around[f.to_u64()], 1.0e-9).to_f32())
+        }
+        kept.push(move fold)
+    }
+    let flat = for s in solid.surfaces { if s.kind != .Flat { break false } } else { true }
+    let normals: Vec<[Vec3; 3]> = []
+    if !flat {
+        let shaded = kernel.shade.shade_with(skin)
+        for t in shaded.triangles { normals.push([kernel.single.of(shaded.normals[t[0].to_u64()]), kernel.single.of(shaded.normals[t[1].to_u64()]), kernel.single.of(shaded.normals[t[2].to_u64()])]) }
+    }
+    Form { reach: reach.to_f32(), of: move of, sizes: move sizes, bands: [bands[f.to_u64()] for f in skin.facet_of], normals: move normals, closed, folds: move kept }
+}
+
+/// How wide each rounded edge is: its area over half its outline.
+priv fn bevels(solid: kernel.Solid, skin: kernel.shade.Skin) -> Vec<f64> {
+    let area: Vec<f64> = Vec.filled(solid.surfaces.len(), 0.0)
+    let outline: Vec<f64> = Vec.filled(solid.surfaces.len(), 0.0)
+    for h in 0..skin.mates.len() {
+        let own = solid.owner[h / 3]
+        if solid.surfaces[own.to_u64()].kind != .Bevel { continue }
+        if skin.mates[h] == ALONE || solid.owner[skin.mates[h].to_u64() / 3] != own {
+            let c = solid.corners(h / 3)
+            outline[own.to_u64()] += kernel.distance(c[h % 3], c[(h % 3 + 1) % 3])
+        }
+        if h % 3 == 0 { area[own.to_u64()] += DVec3.length(solid.cross(h / 3)) * 0.5 }
+    }
+    [2.0 * area[i] / kernel.max(outline[i], 1.0e-12) for i in 0..area.len()]
+}
+
+/// A direction along edges of a piece, and how much edge runs that way.
+@derive(Copy)
+priv struct Run { weight: f64, way: DVec3 }
+
+/// How long, wide and thick a piece is. The main way is its longest extent along an edge direction, so a crooked
+/// plank gets its length and not its diagonal.
+priv fn extents(solid: kernel.Solid, skin: kernel.shade.Skin, list: [u32]) -> Vec3 {
+    let runs: Vec<Run> = []
+    let known = Map.new<u64, u64>()
+    for t in list {
+        let c = solid.corners(t.to_u64())
+        for k in 0u64..3u64 {
+            // Lines that only divide a flat face into triangles say nothing.
+            let h = t.to_u64() * 3 + k
+            if skin.mates[h] != ALONE && skin.facet_of[skin.mates[h].to_u64() / 3] == skin.facet_of[t.to_u64()] { continue }
+            let side = c[(k + 1) % 3] - c[k]
+            let long = DVec3.length(side)
+            if long <= 1.0e-12 { continue }
+            // One name for a direction and its reverse.
+            let d = side * (1.0 / long)
+            if d.x + d.y * 1.0e-3 + d.z * 1.0e-6 < 0.0 { d = -d }
+            let part = |x: f64| -> u64 { (std.f64.round(x * 24.0) + 32.0).to_u64() }
+            let name = part(d.x) | part(d.y) << 8 | part(d.z) << 16
+            if known.get_cloned(name) is .Some(i) { runs[i].weight += long } else {
+                known.insert(name, runs.len())
+                runs.push(Run { weight: long, way: d })
+            }
+        }
+    }
+    runs.sort_by(|a: Run, b: Run| -> Ordering { if a.weight > b.weight { .Less } else if a.weight < b.weight { .Greater } else { .Equal } })
+    runs.truncate(10)
+    let main = if runs.is_empty() { 0.0 } else { runs[0].weight }
+    let span = |d: DVec3| -> f64 {
+        let (low, high) = (kernel.INFINITY, -kernel.INFINITY)
+        for t in list { for p in solid.corners(t.to_u64()) {
+            let x = DVec3.dot(p, d)
+            if x < low { low = x }
+            if x > high { high = x }
+        } }
+        high - low
+    }
+    // Short edges, as on a cut corner, do not lead. The model's own axes always may, and settle ties.
+    let (x, most, lead): (DVec3, f64, f64) = (DVec3.X, 0.0, 0.0)
+    let offer = |d: DVec3, by: f64| -> () {
+        let s = span(d)
+        if s * by > lead * 1.001 { x = d; most = s; lead = s * by }
+    }
+    for d in [DVec3.X, DVec3.Y, DVec3.Z] { offer(d, 1.02) }
+    for r in runs { if r.weight >= main * 0.1 { offer(r.way, 1.0) } }
+    // The width follows long edges too, or a square end would get a diagonal.
+    let sides: Vec<Run> = []
+    for r in runs {
+        let d = kernel.unit_or_zero(r.way - x * DVec3.dot(r.way, x))
+        if d != DVec3.ZERO && std.f64.abs(DVec3.dot(r.way, x)) < 0.95 { sides.push(Run { weight: r.weight, way: d }) }
+    }
+    if sides.is_empty() { sides.push(Run { weight: 1.0, way: kernel.any_orthonormal_vector(x) }) }
+    let (y, broad): (DVec3, f64) = (sides[0].way, 0.0)
+    for r in sides {
+        if r.weight < sides[0].weight * 0.4 { continue }
+        let s = span(r.way)
+        if s > broad * 1.001 { y = r.way; broad = s }
+    }
+    let deep = span(DVec3.cross(x, y))
+    Vec3.new(most.to_f32(), kernel.max(broad, deep).to_f32(), kernel.min(broad, deep).to_f32())
+}
+
+/// Edges that lie in or against something else wear no more than a wall behind a cupboard. `free` gets a place on
+/// an edge, the way out and how far that has to be clear, and says how clear it is, from 0 to 1.
+pub fn Form.bury(mut f: Form, free: |Vec3, Vec3, f32| -> f32) {
+    let old = std.mem.take(mut f.folds)
+    let reach = f.reach
+    let made = kernel.check.each<Vec<Fold>>(old.len(), 64, |i: u64| -> Vec<Fold> {
+        let l = old[i]
+        if l.strength < 0.0f32 { return [l.clone()] }
+        // A long beam may cross a wall, so each stretch is asked by itself.
+        let n = kernel.single.clamp(std.f32.ceil((l.b - l.a).length() / (reach * 6.0f32)), 1.0f32, 32.0f32).to_u64()
+        let clear = [free(kernel.single.lerp(l.a, l.b, (k.to_f32() + 0.5f32) / n.to_f32()), l.out, reach) for k in 0..n]
+        let out: Vec<Fold> = []
+        let from = 0u64
+        for k in 1..n + 1 {
+            if k < n && std.f32.abs(clear[k] - clear[from]) < 0.05f32 { continue }
+            if clear[from] * l.strength > 0.02f32 {
+                let part = l.clone()
+                part.a = kernel.single.lerp(l.a, l.b, from.to_f32() / n.to_f32())
+                part.b = kernel.single.lerp(l.a, l.b, k.to_f32() / n.to_f32())
+                part.strength = l.strength * clear[from]
+                out.push(move part)
+            }
+            from = k
+        }
+        out
+    })
+    for list in move made { for l in move list { f.folds.push(move l) } }
+}
+/// How wide a band along the edges of a piece may be, so that small things keep most of their skin. A thin sheet
+/// still has wide faces.
+@inline @deterministic
+pub fn Form.band(f: Form, triangle: u64, width: f32) -> f32 {
+    let s = f.sizes[f.of[triangle].to_u64()]
+    let middle = s.x + s.y + s.z - kernel.single.max_element(s) - kernel.single.min_element(s)
+    kernel.single.min(width, kernel.single.max(middle * 0.25f32, 1.0e-5f32))
+}
+/// How far from an edge its wear can get.
+@inline @deterministic
+pub fn Form.reach_at(f: Form, triangle: u64) -> f32 { within(f.reach, f.sizes[f.of[triangle].to_u64()]) }
+/// The furthest that wear gets on any piece. A form of thin bars asks no further than its thickest one.
+pub fn Form.furthest(f: Form) -> f32 {
+    let most = f.reach * 0.1f32
+    for s in f.sizes { most = kernel.single.max(most, within(f.reach, s)) }
+    most
+}
+/// The shaded normal inside a triangle, or none where all is flat.
+@inline @deterministic
+pub fn Form.normal(f: Form, triangle: u64, at: [f32; 3]) -> Option<Vec3> {
+    if f.normals.is_empty() { return .None }
+    let n = f.normals[triangle]
+    .Some(n[0] * at[0] + n[1] * at[1] + n[2] * at[2])
+}
+
+/// The folds of a form in a grid of cells, to find those near a point.
+pub struct Edges {
+    /// The first link of each cell.
+    heads: Map<u64, u32>
+    /// A fold, and the next link of the same cell.
+    links: Vec<[u32; 2]>
+    /// The furthest that may be asked for.
+    pub reach: f32
+}
+@inline @deterministic
+priv fn cell_part(x: f32, cell: f32) -> i64 { std.f32.floor(x / cell).to_i64() }
+@inline @deterministic
+priv fn cell_name(x: i64, y: i64, z: i64) -> u64 { ((x + 0x10_0000).to_u64() & 0x1f_ffff) | ((y + 0x10_0000).to_u64() & 0x1f_ffff) << 21 | ((z + 0x10_0000).to_u64() & 0x1f_ffff) << 42 }
+
+/// `reach` is the furthest that will be asked for.
+pub fn Edges.new(f: Form, reach: f32) -> Edges {
+    let out = Edges { heads: Map.new<u64, u32>(), links: [], reach }
+    let cell = reach * 2.0f32
+    // Balls this large, one reach apart, hold everything within reach of the line.
+    let ball = reach * 1.2f32
+    for i in 0..f.folds.len() {
+        let l = f.folds[i]
+        let steps = kernel.single.clamp(std.f32.ceil((l.b - l.a).length() / reach), 1.0f32, 20000.0f32).to_u64()
+        for k in 0..steps + 1 {
+            let p = kernel.single.lerp(l.a, l.b, k.to_f32() / steps.to_f32()).to_array()
+            let (low, high) = ([0i64; 3], [0i64; 3])
+            for a in 0u64..3u64 {
+                low[a] = cell_part(p[a] - ball, cell)
+                high[a] = cell_part(p[a] + ball, cell)
+            }
+            for x in low[0]..high[0] + 1 { for y in low[1]..high[1] + 1 { for z in low[2]..high[2] + 1 {
+                let gap = 0.0f32
+                for (at, c) in [(p[0], x), (p[1], y), (p[2], z)] {
+                    let from = c.to_f32() * cell
+                    let d = kernel.single.max(kernel.single.max(from - at, at - from - cell), 0.0f32)
+                    gap += d * d
+                }
+                if gap > ball * ball { continue }
+                let name = cell_name(x, y, z)
+                let head = out.heads.get_cloned(name) ?? ALONE
+                if head != ALONE && out.links[head.to_u64()][0] == i.to_u32() { continue }
+                out.heads.insert(name, out.links.len().to_u32())
+                out.links.push([i.to_u32(), head])
+            } } }
+        }
+    }
+    out
+}
+/// How near a point of a piece is to an outer edge and to an inner corner of that piece, from 0 at `reach` to 1.
+/// `reach` is no more than the grid was made for.
+@deterministic
+pub fn Edges.at(e: Edges, f: Form, p: Vec3, piece: u32, reach: f32) -> [f32; 2] {
+    let out = [0.0f32; 2]
+    let cell = e.reach * 2.0f32
+    let link = e.heads.get_cloned(cell_name(cell_part(p.x, cell), cell_part(p.y, cell), cell_part(p.z, cell))) ?? ALONE
+    while link != ALONE {
+        let l = f.folds[e.links[link.to_u64()][0].to_u64()]
+        link = e.links[link.to_u64()][1]
+        if l.of[0] != piece && l.of[1] != piece { continue }
+        let side = l.b - l.a
+        let t = kernel.single.share((p - l.a).dot(side) / kernel.single.max(side.length_squared(), 1.0e-18f32))
+        let far = (p - l.a - side * t).length_squared()
+        if far >= reach * reach { continue }
+        let near = (1.0f32 - std.f32.sqrt(far) / reach) * std.f32.abs(l.strength)
+        let slot = if l.strength > 0.0f32 { 0u64 } else { 1u64 }
+        if near > out[slot] { out[slot] = near }
+    }
+    out
+}

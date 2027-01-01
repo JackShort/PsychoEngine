@@ -8,6 +8,8 @@ priv struct GlbPaint {
     normal:u64
     orm:u64
     glow:Option<u64> = .None
+    /// The packed masks of finish(masks: true), for shaders that know them.
+    masks:Option<u64> = .None
     colour_only:bool = false
 }
 
@@ -86,13 +88,27 @@ priv fn glb_paint(mut out:GlbArchive,set:MeshSet,model:Option<kernel.Model>,limi
                 else { glow = .Some(idx) }
                 ei += 1u64
             }
-            pages.push(GlbPaint{slot:0u32,color,normal,orm,glow})
+            let masks:Option<u64> = if f.masks is .Some(bytes) {.Some(glb_png(mut out,"shapeMasks",bytes,edge,true,limit))} else {.None}
+            pages.push(GlbPaint{slot:0u32,color,normal,orm,glow,masks})
         }
         for p in set.pieces {
-            let .Some(kind)=p.coat else {continue}
             let .Some(f)=p.finish else {continue}
             let .Some(slot)=f.texture else {continue}
             if for page in pages {if page.slot==slot {break true}} else {false} {continue}
+            let picture:Option<kernel.finish.Image> = if p.eye {
+                .Some(kernel.eye.image(m.materials[p.material_index.to_u64()]))
+            } else if p.tile>0u32 && m.finish is .Some(own) {
+                .Some(own.repeating[own.tiles[p.tile.to_u64()-1].image].clone())
+            } else {.None}
+            if picture is .Some(image) {
+                let edge=image.size()
+                let color=glb_png(mut out,"${p.material_name}Color",image.bytes(.Color),edge,false,limit)
+                let normal=glb_png(mut out,"${p.material_name}Normal",image.bytes(.Normal),edge,false,limit)
+                let orm=glb_png(mut out,"${p.material_name}Orm",image.bytes(.Orm),edge,false,limit)
+                pages.push(GlbPaint{slot,color,normal,orm})
+                continue
+            }
+            let .Some(kind)=p.coat else {continue}
             let pic=kernel.coat.Picture.of(kind)
             let rgba=coat_rgba(pic)
             let color=glb_png(mut out,p.material_name,rgba,pic.edge,true,limit)
@@ -178,13 +194,19 @@ priv fn glb_material(mut out:GlbArchive,p:MeshPiece,model:Option<kernel.Model>,p
     } else {.None}
     glb_layers(mut out,mut extensions,finish,spec)
     let extras=Fields.new()
+    let details=Fields.new()
     if spec is .Some(own) && (own.preset is .Some(_) || !own.settings.is_empty() || own.shared is .Some(_)) {
-        let details=Fields.new()
         if own.preset is .Some(name) {details.put("preset",name)}
         details.put("settings",own.settings)
         if own.shared is .Some(name) {details.put("shared",name)}
-        extras.raw("modeler",details.text())
     }
+    if atlas && pages[page].masks is .Some(index) {
+        let named=Fields.new()
+        named.put("index",index)
+        named.put("channels",kernel.finish.MASKS)
+        details.raw("masks",named.text())
+    }
+    if !details.is_empty() {extras.raw("modeler",details.text())}
     if finish.shading is .Some(s) {
         extras.raw("psychoengine","{\"shading\":${s.to_json()},\"version\":1}")
     }

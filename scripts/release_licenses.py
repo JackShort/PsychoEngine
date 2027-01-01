@@ -990,9 +990,11 @@ def binary_pin(path, target):
     with path.open("rb") as stream:
         head = stream.read(64)
         if target.endswith("-apple-darwin"):
-            valid = head[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf")
+            cpu = b"\x0c\0\0\1" if target.startswith("aarch64") else b"\x07\0\0\1"
+            valid = head[:4] == b"\xcf\xfa\xed\xfe" and head[4:8] == cpu
         elif "linux" in target:
-            valid = head[:5] == b"\x7fELF\x02"
+            cpu = b"\xb7\0" if target.startswith("aarch64") else b"\x3e\0"
+            valid = head[:5] == b"\x7fELF\x02" and head[18:20] == cpu
         else:
             offset = int.from_bytes(head[60:64], "little") if len(head) >= 64 else 0
             stream.seek(offset)
@@ -1007,7 +1009,7 @@ def binary_pin(path, target):
     return {"bytes": size, "sha256": state.hexdigest()}
 
 
-def worklist(book, binary=None, runtime=None):
+def worklist(book, binary=None):
     """Unsigned observations of any open review items for a human reviewer."""
     data = book.data
     rows = []
@@ -1017,7 +1019,7 @@ def worklist(book, binary=None, runtime=None):
             "action": issue["action"],
         }
         if issue["code"] == "nativeRuntime" and binary:
-            row["candidateBinary"] = binary_pin(binary, data["target"])
+            row["candidateBinary"] = binary
         rows.append(row)
     return {
         "schema": 2,
@@ -1034,8 +1036,8 @@ def worklist(book, binary=None, runtime=None):
 class Supplement:
     """Apply a separately pinned external review supplement when blockers exist."""
 
-    def __init__(self, book, folder, pin, binary=None):
-        self.book, self.folder, self.binary = book, folder, binary
+    def __init__(self, book, folder, pin):
+        self.book, self.folder = book, folder
         self.output = Collection(book.data["target"])
         self.output.data = document(book.files["manifest.json"])
         self.output.files = {
@@ -1175,8 +1177,7 @@ def main(argv=None):
     cli.add_argument("--worklist", type=Path, help="write open review items to a new private JSON file")
     cli.add_argument("--supplement", type=Path, help="directory with a reviewed supplement.json")
     cli.add_argument("--supplement-sha256", help="independently trusted SHA-256 of supplement.json")
-    cli.add_argument("--binary", type=Path, help="optional packaged executable to pin")
-    cli.add_argument("--runtime-inventory", type=Path, help="accepted for CLI compatibility")
+    cli.add_argument("--binary", type=Path, help="packaged executable: refused if it is not one for the target, else its size and SHA-256 are reported")
     args = cli.parse_args(argv)
     dest = args.dest
 
@@ -1216,6 +1217,8 @@ def main(argv=None):
 
         inventory = collect(args.target)
 
+        binary = binary_pin(args.binary, inventory.data["target"]) if args.binary else None
+
         if args.check_browser:
             if __package__:
                 from . import browser_notices
@@ -1224,7 +1227,7 @@ def main(argv=None):
             browser_notices.check(ROOT, inventory)
 
         if args.worklist:
-            todo = encoded(worklist(inventory, args.binary, args.runtime_inventory))
+            todo = encoded(worklist(inventory, binary))
             require(not PRIVATE.search(todo), "private machine path in worklist")
             with os.fdopen(os.open(args.worklist, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
                 handle.write(todo)
@@ -1233,7 +1236,7 @@ def main(argv=None):
             pin = args.supplement_sha256 or os.environ.get(PIN)
             if folder or pin:
                 require(folder and pin, "supply both review directory and independent SHA-256")
-                inventory = Supplement(inventory, Path(folder), pin, args.binary).apply()
+                inventory = Supplement(inventory, Path(folder), pin).apply()
             if not (args.verify or args.check):
                 write_dir(dest, inventory.files)
             verify_dir(dest, inventory.files)
@@ -1261,6 +1264,8 @@ def main(argv=None):
             "workspaceSha256": info["workspaceSha256"],
             "lockSha256": info["lockSha256"],
         }
+        if binary:
+            summary["binary"] = binary
         if args.worklist:
             summary["worklistSha256"] = digest(todo)
         if "supplement" in info:

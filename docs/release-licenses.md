@@ -62,7 +62,7 @@ First-party plugins (`plugins/*`) are packages of the workspace under the same r
 
 Use the manifest's `blockers` list to identify the affected components. `missingText` means that no notice of the component has a full license text, `missingTerms` that no license expression is declared, and `reviewTerms` that the expression has a license the collector does not know. Review unfamiliar, dual and compound grants.
 
-Review the actual release binary and shipping files for additional linked runtimes or manually supplied dependencies. Reading the workspace does not inspect a final executable. Keep unresolved items visible in any local handoff and rerun verification against an extracted archive before any separate decision to redistribute.
+Review the actual release binary and shipping files for additional linked runtimes or manually supplied dependencies. Reading the workspace does not inspect a final executable. `--binary FILE` refuses one that was built for another system or processor than `--target`, and reports its size and SHA-256. Keep unresolved items visible in any local handoff and rerun verification against an extracted archive before any separate decision to redistribute.
 
 ## Private review worklist
 

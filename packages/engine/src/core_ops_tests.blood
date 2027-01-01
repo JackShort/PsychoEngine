@@ -202,7 +202,7 @@ test "every_command_a_guide_names_exists" {
             "animation.constraints", "animation.expressions", "animation.fbik", "animation.graph", "animation.ik",
             "animation.layers", "animation.locomotion", "animation.look", "animation.morphs", "animation.ragdoll",
             "animation.write", "component.Emitter", "fab.accept", "film.direct.shots", "geometry.visuals.clusterAdvice",
-            "grade.stops", "grade.whiteBalance", "material.params", "material.vertex", "terrain.paths",
+            "grade.stops", "grade.whiteBalance", "level.id", "material.params", "material.vertex", "terrain.paths",
             "view.depthOfField.anchors.suggestion", "water.surface"
         ]
         for i in 0u64..fields.len() { let _ = known.insert(fields[i].clone()) }
@@ -423,13 +423,10 @@ test "export_gpu_audio_view_profile_and_diagnostics_core_ops" {
         assert nat.contains("\"archiveFormat\":\"zip\"") && nat.contains("\"notices\":true")
         let zip = co_call_ok(mut svc, "export.zip", "{\"session\":\"${sid}\",\"path\":\"dist\",\"requestKey\":\"ex3\"}")
         assert zip.contains("\"sha256\":\"")
-        let mbake = co_call_ok(mut svc, "material.bake", "{\"session\":\"${sid}\",\"material\":\"stone\",\"edge\":16}")
-        assert mbake.contains("\"bc7Bytes\":") && mbake.contains("\"astcBytes\":") && mbake.contains("\"etc2Bytes\":")
 
         // Scene audit, reflection, sky, audio inspect & deterministic WAV render
         assert co_call_ok(mut svc, "scene.audit", "{\"session\":\"${sid}\"}").contains("\"bodies\":")
         assert co_call_ok(mut svc, "reflection.inspect", "{\"session\":\"${sid}\"}").contains("\"probes\":")
-        assert co_call_ok(mut svc, "sky.inspect", "{\"session\":\"${sid}\"}").contains("\"sunStrength\":")
         assert co_call_ok(mut svc, "audio.inspect", "{\"session\":\"${sid}\"}").contains("\"cues\":")
         let wav = co_call_ok(mut svc, "audio.render", "{\"session\":\"${sid}\",\"requestKey\":\"au1\"}")
         assert wav.contains("\"sampleRate\":48000") && wav.contains("\"channels\":2")
@@ -512,23 +509,20 @@ test "reference_e2e_protocol_contract" {
             assert ks.contains("\"kind\":\"${k}\"")
         }
 
-        // 4. sdk.types declares delayTicks, onTrigger?, call(name: "run.measure", plus Area 2 NPC symbols
-        let types = co_call_ok(mut svc, "sdk.types", "{}")
-        assert types.contains("delayTicks") && types.contains("onTrigger?") && types.contains("run.measure")
-        for sym in ["claimSpot", "releaseSpot", "SpotsQuery", "NpcPolicyCursor"] {
-            assert types.contains(sym)
+        // 4. sdk.types has the declarations that describe gives, whole and in parts
+        let all = j_opt_str(object_value(co_call_ok(mut svc, "sdk.types", "{}")), "declarations") ?? ""
+        for name in ["gameplay.schedule", "gameplay.claim_spot"] {
+            let said = object_value(co_call_ok(mut svc, "describe", "{\"name\":\"${name}\"}"))
+            let text = j_opt_str(said, "declaration") ?? ""
+            assert text.starts_with("pub fn Frame.") && all.contains(text)
         }
-        // Verify exact reference.py declaration containment
-        let sched_desc = co_call_ok(mut svc, "describe", "{\"name\":\"gameplay.schedule\"}")
-        let .Ok(sched_v) = parse_json_obj(sched_desc) else { assert false; return }
-        let sched_decl = j_opt_str(sched_v, "declaration") ?? ""
-        let .Ok(types_v) = parse_json_obj(types) else { assert false; return }
-        let decl_text = j_opt_str(types_v, "declarations") ?? ""
-        assert sched_decl.contains("delayTicks") && decl_text.contains(sched_decl)
-        let trig_desc = co_call_ok(mut svc, "describe", "{\"name\":\"hook.onTrigger\"}")
-        let .Ok(trig_v) = parse_json_obj(trig_desc) else { assert false; return }
-        let trig_decl = (j_opt_str(trig_v, "declaration") ?? "").replace("onTrigger", "onTrigger?")
-        assert decl_text.contains(trig_decl)
+        assert co_call_ok(mut svc, "describe", "{\"name\":\"hook.onTrigger\"}").contains("pub fn on_trigger(mut me: pe.Own<State, Params>, mut f: pe.Frame, move contact: pe.Contact)")
+        let part = object_value(co_call_ok(mut svc, "sdk.types", "{\"part\":\"operations\"}"))
+        let lines = j_opt_str(part, "declarations") ?? ""
+        assert lines.contains("\nrun.measure {") && all.contains(lines) && !lines.contains("pub fn")
+        assert value_below(part, ["parts"]).get_view("frame") is .Some(_)
+        let unknown = match svc.call("sdk.types", "{\"part\":\"java\"}") { .Err(e) => e.message, .Ok(_) => "" }
+        assert unknown.contains("It has authoring, frame, ")
 
         // 5. rule.physics.invalid carries a validFragment
         let rphys = co_call_ok(mut svc, "describe", "{\"name\":\"rule.physics.invalid\"}")

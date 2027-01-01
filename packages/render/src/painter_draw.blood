@@ -46,7 +46,7 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
 }
 
 /// Complete 1:1 `origin/main` render-graph frame draw invoking `on_stage` at every canonical
-/// `pe_plugin.RenderStage` (`PreCompute`, `VertexDeform`, `PreShadow`, `Opaque`, `SkyAndAtmosphere`,
+/// `pe_plugin.RenderStage` (`PreCompute`, `VertexDeform`, `MeshRefine`, `PreShadow`, `Opaque`, `SkyAndAtmosphere`,
 /// `Water`, `Translucent`, `PostLinear`, `Overlay`) with a live `@group(0)` `PluginFrame`.
 pub fn Painter.draw_with_stages(
     mut t: Painter,
@@ -90,7 +90,7 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         && pe_plugin.RenderExtensions.replaces_direct_lamps(ext)
     t.draw_phase_prepare(mut k, mut ds, p, how, active_ext_mask, ext_replaces_direct_lamps)?
 
-    // Stage 0 / SpineSlot.PreCompute: plugin compute (e.g. `pe-hair` XPBD/DSM, `pe-photoreal` RVT, `pe-nanite-ext` tessellation/assemblies)
+    // Stage 0 / SpineSlot.PreCompute: plugin compute (e.g. `pe-hair` XPBD/DSM, `pe-photoreal` RVT)
     on_stage(.PreCompute, t.make_stage_ctx(.PreCompute, t.canvas.painted, t.canvas.color, t.drawn, ds.turn), mut ds.e, mut k.dev)
     t.draw_phase_after_precompute(k, mut ds, p, how)
 
@@ -104,11 +104,11 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         t.try_record_ext_accel(mut k, mut ds.e, p, ds.ext_ctx, ds.toggles, active_ext_mask, mut ext)?
     }
 
-    if t.draw_phase_pre_shadow(mut k, mut ds, p)? is .Some(fence) {
+    if t.draw_phase_pre_shadow(mut k, mut ds, p, on_stage)? is .Some(fence) {
         return fence
     }
 
-    // Stage 2: PreShadow
+    // Stage 3: PreShadow
     on_stage(.PreShadow, t.make_stage_ctx(.PreShadow, t.canvas.painted, t.canvas.color, t.drawn, ds.turn), mut ds.e, mut k.dev)
     let attempted_ext_shadow = !ds.follower && !ds.secondary && !ds.ids && !how.unseen && (active_ext_mask & pe_plugin.EXT_SHADOW) != 0u32
     let sh_leases = if attempted_ext_shadow { k.dev.leases.live_count().to_i64() } else { 0i64 }
@@ -268,6 +268,7 @@ fn Painter.look_out(mut t: Painter, mut k: Keeper) fails { KeepError, ShaderErro
     if o == t.outlook { return }
     t.outlook = o
     t.air.follow(mut k, o)?
+    t.forget_mega_fog_views(mut k)
     t.reads = o.seen_in(t.reads.view_of())
     t.surfaces.bind(mut k, t.reads.view_of(), t.crowd)?
     t.rebind_particles(mut k)?
@@ -307,9 +308,8 @@ priv fn Painter.depth_targets(t: Painter, keep_tags: bool) -> Vec<pe_gpu_abi.Pas
 fn Painter.draw_depth(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
     let into = t.depth_targets(false)
     e.begin_wide_pass("depth prepass", into.view_of(), .Some(pe_gpu_abi.PassDepth { view: t.canvas.depth.id }), pe_gpu_abi.PassExtra {})
-    let (coverage, coverage_group) = t.coverage
     let (solid, solid_group) = t.solid
-    t.scenery.draw(mut e, coverage, coverage_group, t.scenery.runs.view_of())
+    if t.coverage is .Some((ground, group)) { t.scenery.draw(mut e, ground, group, t.scenery.runs.view_of()) }
     t.crowd.draw(mut e, solid, solid_group, t.crowd.draws.view_of(), |r: Run| !r.holes)
     if t.pierced is .Some((pierced, pierced_group)) { t.crowd.draw(mut e, pierced, pierced_group, t.crowd.draws.view_of(), |r: Run| r.holes) }
     if !t.scene.is_empty() { t.scene[0u64].draw_depth(mut e, solid, .First) }

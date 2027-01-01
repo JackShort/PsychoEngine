@@ -281,7 +281,7 @@ def author(args):
 
 if __name__ == "__main__":
     flags = argparse.ArgumentParser(description=__doc__)
-    flags.add_argument("program", type=Path, help="Psychoscript authoring program")
+    flags.add_argument("program", type=Path, help="authoring program, such as examples/programs/after-hours.venom")
     flags.add_argument("--out", type=Path, help="output directory for the test report and new projects")
     flags.add_argument("--id", help="project id, defaults to program name")
     flags.add_argument("--engine", type=Path, default=root/"target/release/engine")

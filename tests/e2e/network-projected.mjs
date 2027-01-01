@@ -3,11 +3,14 @@
 // datagram continuity, and networked 3D spatial audio wiring.
 //
 // Run:
-//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial] [gameplay] [seats] [defaults] [package] [voting]
+//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial] [gameplay] [seats] [defaults] [package] [voting] [transports] [service]
 import assert from 'node:assert/strict'
 import {spawn, spawnSync} from 'node:child_process'
 import {createHash, randomUUID} from 'node:crypto'
+import dgram from 'node:dgram'
 import fs from 'node:fs'
+import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
@@ -22,7 +25,7 @@ const key = 'netproj/' + randomUUID()
 const only = new Set(process.argv.slice(2))
 if (only.delete('all')) only.clear()
 for (const group of only) {
-  assert.ok(['projected', 'multiroom', 'migration', 'spatial', 'gameplay', 'seats', 'defaults', 'package', 'voting'].includes(group),
+  assert.ok(['projected', 'multiroom', 'migration', 'spatial', 'gameplay', 'seats', 'defaults', 'package', 'voting', 'transports', 'service'].includes(group),
     'unknown network test group ' + group)
 }
 const wanted = name => !only.size || only.has(name)
@@ -45,8 +48,8 @@ async function until(label, probe, timeoutMs = 25000, everyMs = 40) {
   throw Error(`Timed out waiting for ${label}`)
 }
 
-function cli(op, args = {}, failure) {
-  const proc = spawnSync(engine, [op, '-'], {
+function cli(op, args = {}, failure, flags = []) {
+  const proc = spawnSync(engine, [...flags, op, '-'], {
     input: JSON.stringify(args),
     encoding: 'utf8',
     maxBuffer: 64e6,
@@ -57,7 +60,7 @@ function cli(op, args = {}, failure) {
   const data = JSON.parse(proc.stdout)
   if (op === 'session.open' && !proc.status) sessions.push(data.session)
   if (failure) {
-    assert.notEqual(proc.status, 0, `${op} unexpectedly succeeded`)
+    assert.notEqual(proc.status, 0, `${op} should have failed with ${failure}: ${proc.stdout.slice(0, 1200)}`)
     assert.match(`${data.message || ''} ${data.code || ''}`, failure)
   } else if (proc.status !== 0) {
     throw Error(`${op} failed: ${proc.stdout.slice(0, 1200)} ${proc.stderr}`)
@@ -395,14 +398,31 @@ async function testMultiRoomPeHost(ctx, sdk) {
     assert.ok(p0 && Math.abs(p0.at[0] - frame.to*0.25) < 0.002, 'expected game script to move p0')
     assert.equal(doc.rooms[0].started, true)
     assert.equal(doc.rooms[1].started, false)
+
+    // A page without a WebSocket is told what to use, and its messages are answered
+    const plan = await (await fetch(new URL('transport.json', r1.url))).json()
+    assert.equal(plan.transport, 'ws')
+    const post = await fetch(new URL('messages', r1.url), {method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + alice.invitation}, body: JSON.stringify({op: 'roster'})})
+    assert.equal(post.status, 200)
+    assert.equal((await post.json()).roster.seats[0].online, true)
+    assert.equal(await upgradeStatus(r1.wsUrl, 'https://other.example'), 403)
+
+    // Asked to stop, the server lets the match play on, but lets nobody in
+    proc.stop()
+    const health = new URL('/healthz', r1.url)
+    await until('the drain to start', async () => (await fetch(health)).status === 503)
+    const tick = frames.at(-1).to
+    assert.equal(await upgradeStatus(r1.wsUrl), 503)
+    await until('a second more of the match', () => frames.at(-1).to >= tick + 60)
+    assert.ok(!lines.some(l => l.ended), 'the server waits for the match')
   } finally {
     transport.close()
     l1.close()
     l2.close()
   }
 
-  // A request to stop drains the rooms
-  proc.stop()
+  // With the last player gone nothing is left to wait for
   const ended = await until('multi-room drained summary', () =>
     lines.find(l => l.ended === true && l.multiRoom === true && Array.isArray(l.rooms))
   )
@@ -432,6 +452,7 @@ async function testMigrationDatagramContinuity(ctx, sdk) {
     transport: 'ws',
     bind: '127.0.0.1:0',
     standby: true,
+    lobby: true,
     datagram: true,
     ttlSeconds: 120,
   })
@@ -451,7 +472,12 @@ async function testMigrationDatagramContinuity(ctx, sdk) {
   assert.ok(standby.datagram?.url?.startsWith('https://'), 'standby advertises WebTransport datagram URL')
   assert.notEqual(standby.datagram.url, host.datagram.url)
 
-  const ws = new sdk.WebSocketTransport(host.invitations.alice, {url: host.wsUrl, datagram: host.datagram})
+  // A page leaves the port of the desktop player alone. One behind a WebTransport server would say so
+  const page = new sdk.WebSocketTransport(host.invitations.alice, {url: host.wsUrl, datagram: host.datagram})
+  assert.equal(page.datagramInfo, null)
+  page.close()
+  const spoken = offer => ({...offer, protocol: 'webtransport'})
+  const ws = new sdk.WebSocketTransport(host.invitations.alice, {url: host.wsUrl, datagram: spoken(host.datagram)})
   let successor = null
   ws.onroster = msg => {
     if (msg?.roster?.successor) successor = msg.roster.successor
@@ -469,10 +495,14 @@ async function testMigrationDatagramContinuity(ctx, sdk) {
     assert.equal(successor.wsUrl, standby.wsUrl)
     assert.equal(successor.datagram.url, standby.datagram.url)
     assert.deepEqual(successor.datagram.certificateHashes, standby.datagram.certificateHashes)
+    assert.equal(successor.datagram.protocol, standby.datagram.protocol)
+
+    ctx.write('network.play', {network: opened.network, listener: host.listener, ticks: 3600})
+    await sleep(1200)
 
     // Kill primary host without warning and rebind transport to standby with its datagram descriptor!
     process.kill(hostPid[0], 'SIGKILL')
-    ws.redirect(successor.wsUrl, successor.datagram)
+    ws.redirect(successor.wsUrl, spoken(successor.datagram))
     assert.equal(ws.counters.datagramRebinds, 1)
     assert.equal(ws.counters.datagramUrl, standby.datagram.url)
 
@@ -486,6 +516,14 @@ async function testMigrationDatagramContinuity(ctx, sdk) {
     }, 15000, 150)
     assert.equal(resumed.client, 'alice')
     assert.equal(resumed.network, opened.network)
+    // The match goes on by itself, and the join code is still good
+    const later = () => sCtx.read('network.inspect', {network: opened.network}).server.tick
+    const taken = later()
+    assert.ok(taken > 30, `the room had reached tick ${taken}`)
+    await until('the clock of the new host', () => later() >= taken + 60)
+    const lobby = await sdk.LobbyClient.open(host.joinCode, {wsUrl: standby.wsUrl})
+    assert.equal(lobby.network, opened.network)
+    lobby.close()
     console.log(`   OK: migrated to ${standby.wsUrl} and rebound datagram target to ${ws.counters.datagramUrl}`)
   } finally {
     ws.close()
@@ -993,6 +1031,224 @@ async function testVoterAuthority() {
   console.log('   OK: ordered voter roster, disconnect pruning and replay match in flat and compact rooms')
 }
 
+// What a server answers to a WebSocket request from a page of this origin.
+function upgradeStatus(wsUrl, origin) {
+  const url = new URL(wsUrl.replace(/^ws/, 'http'))
+  return new Promise((resolve, reject) => {
+    const request = http.get(url, {headers: {
+      Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
+      'Sec-WebSocket-Key': Buffer.from(randomUUID().slice(0, 16)).toString('base64'), ...(origin && {Origin: origin}),
+    }})
+    request.on('upgrade', (reply, socket) => { socket.destroy(); resolve(reply.statusCode) })
+    request.on('response', reply => { reply.resume(); resolve(reply.statusCode) })
+    request.on('error', reject)
+  })
+}
+
+function askLine(port, message) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, '127.0.0.1', () => {
+      const line = JSON.stringify(message) + '\n'
+      // In two parts, as a network may deliver it
+      socket.write(line.slice(0, 20))
+      setTimeout(() => socket.write(line.slice(20)), 60)
+    })
+    let text = ''
+    socket.on('data', part => { text += part })
+    socket.on('end', () => { try { resolve(JSON.parse(text)) } catch (error) { reject(error) } })
+    socket.on('error', reject)
+  })
+}
+
+let framesSaid = 0
+// Says something to the plain port for datagrams, and gives back what it answers, or null.
+function sayDatagram(socket, port, message) {
+  return new Promise(resolve => {
+    const wait = setTimeout(() => { socket.off('message', heard); resolve(null) }, 700)
+    const heard = part => {
+      clearTimeout(wait)
+      socket.off('message', heard)
+      resolve(JSON.parse(part.subarray(7).toString()))
+    }
+    socket.on('message', heard)
+    // One frame in one part: the magic byte, the number of the frame, which is heard once, the first part of one
+    socket.send(Buffer.concat([Buffer.from([0xd1, 0, 0, 0, ++framesSaid, 0, 1]), Buffer.from(JSON.stringify(message))]), port, '127.0.0.1')
+  })
+}
+
+async function testTransports(ctx, sdk) {
+  console.log('9) A room on a relay, and the options of the other transports...')
+  const seats = [{axes: ['moveX'], entities: ['p0']}, {axes: ['moveY'], entities: ['p1']}]
+  const open = () => ctx.write('network.open', {build: ctx.build, mode: 'projected', snapshotTicks: 1, seats})
+
+  const proc = startServer(['relay', '--bind', '127.0.0.1:0', '--token', 'relay-secret'])
+  servers.push(proc)
+  const lines = []
+  readline.createInterface({input: proc.stdout}).on('line', line => { try { lines.push(JSON.parse(line)) } catch {} })
+  const relay = await until('the relay', () => lines.find(l => l.ready))
+  // By name, so that the host has to look it up
+  const address = `ws://localhost:${new URL(relay.url).port}`
+
+  const far = open()
+  const onRelay = {network: far.network, transport: 'relay', relay: address, relayToken: 'relay-secret', lobby: true,
+    maxSpectators: 1, minReady: 1, autoStartTicks: 90, publicUrl: 'https://game.example/arena/', ttlSeconds: 600}
+  ctx.write('network.listen', {...onRelay, relayToken: 'wrong'}, /relay refused/)
+  ctx.write('network.listen', {...onRelay, relay: 'ws://no-such-host.invalid:1'}, /cannot find the host/)
+  ctx.write('network.listen', {...onRelay, bind: '0.0.0.0:0'}, /bind/)
+  const host = ctx.write('network.listen', onRelay)
+  assert.equal(new URL(host.wsUrl).port, new URL(relay.url).port, 'players reach the relay, not the host')
+  assert.equal(host.shareUrl, `https://game.example/arena/?ws=${host.wsUrl}&code=${host.joinCode}`)
+  // A relay is shared, so it says how many rooms it has, and not which
+  const roomCount = async () => (await (await fetch(relay.roomsUrl)).json()).active
+  assert.equal(await roomCount(), 1)
+
+  const lobby = await sdk.LobbyClient.open(host.joinCode, {wsUrl: host.wsUrl})
+  const second = await sdk.LobbyClient.open(host.joinCode, {wsUrl: host.wsUrl})
+  const third = await sdk.LobbyClient.open(host.joinCode, {wsUrl: host.wsUrl})
+  await assert.rejects(() => sdk.LobbyClient.open('WRONG-CODE', {wsUrl: host.wsUrl}), /join code/i)
+  const watching = await second.spectate({name: 'watcher'})
+  await assert.rejects(() => third.spectate({name: 'one too many'}), /[Ss]pectator/)
+  const alice = await lobby.claim({seat: 0, name: 'alice'})
+  const state = {names: new Map(), baselines: new Map()}
+  const frames = []
+  alice.transport.onbinarypush = bytes => frames.push(sdk.decodeBinaryDelta(bytes, state))
+  try {
+    assert.ok((await alice.transport.asset('world.json')).length > 100, 'files come through the relay')
+    const sync = await alice.transport.exchange({op: 'sync', handshake: alice.handshake, binaryDelta: true})
+    assert.equal(sync.mode, 'projected')
+    const ready = await alice.transport.exchange({op: 'ready', ready: true})
+    assert.equal(ready.autoStarted, true)
+    await until('90 ticks through the relay', () => frames.some(f => f.to >= 90))
+    await sleep(300)
+    assert.equal(ctx.read('network.inspect', {network: far.network}).server.tick, 90, 'the clock stops at autoStartTicks')
+    const p0 = state.baselines.get([...state.names.entries()].find(([, name]) => name === 'p0')?.[0])
+    assert.ok(p0 && Math.abs(p0.at[0] - frames.at(-1).to * 0.25) < 0.002, 'the game moves p0')
+  } finally {
+    alice.transport.close()
+    watching.transport.close()
+    third.close()
+  }
+  ctx.write('network.close', {network: far.network})
+  await until('the relay to forget the room', async () => await roomCount() === 0)
+  proc.stop()
+
+  const near = open()
+  const direct = ctx.write('network.listen', {network: near.network, transport: 'ws', bind: '0.0.0.0:0', datagram: true,
+    allowOrigins: ['https://game.example'], lobby: true})
+  const {hostname, port} = new URL(direct.url)
+  assert.notEqual(hostname, '0.0.0.0')
+  assert.equal(new URL(direct.datagram.url).hostname, hostname)
+  assert.equal(new URL(direct.datagram.url).port, port, 'datagrams come in on the number of the TCP port')
+  const local = direct.wsUrl.replace(hostname, '127.0.0.1')
+  assert.equal(await upgradeStatus(local), 101)
+  assert.equal(await upgradeStatus(local, 'https://game.example'), 101)
+  assert.equal(await upgradeStatus(local, 'https://other.example'), 403)
+  ctx.write('network.close', {network: near.network})
+
+  // Anybody can reach a UDP port, but only an invitation has a seat there
+  const played = open()
+  ctx.write('network.join', {network: played.network, client: 'alice', seat: 0, handshake: played.handshake})
+  const udp = ctx.write('network.listen', {network: played.network, transport: 'ws', datagram: true, clients: ['alice']})
+  const mine = {invitation: udp.invitations.alice}
+  const tick = () => ctx.read('network.inspect', {network: played.network}).server.tick
+  const socket = dgram.createSocket('udp4')
+  try {
+    const say = message => sayDatagram(socket, udp.datagram.udpFallbackPort, message)
+    const input = {type: 'input', seq: 1, tick: 5, seat: 0, input: {moveX: 1}}
+    assert.equal((await say({type: 'hello', seat: 0})).bound, false)
+    assert.equal((await say(input)).code, 'invalid_invitation')
+    assert.equal(await say({op: 'sync', invitation: udp.invitations.alice}), null)
+    assert.equal((await say({type: 'req', id: 1, ...mine, message: {op: 'sync'}})).status, 403)
+    assert.equal(tick(), 0, 'no datagram moves the clock')
+    const hello = await say({type: 'hello', ...mine})
+    assert.ok(hello.bound && hello.seat === 0 && !hello.running, JSON.stringify(hello))
+    ctx.write('network.play', {network: played.network, listener: udp.listener, ticks: 120})
+    await until('the clock', async () => (await say({type: 'hello', ...mine})).running)
+    const seen = await say({...input, ...mine, tick: undefined})
+    assert.ok(seen.type === 'state' && seen.poses.p0 && seen.ack === 1, JSON.stringify(seen))
+    await until('the end of the clock', () => tick() === 120)
+    const last = await say({...input, ...mine, seq: 2})
+    assert.equal(last.running, false)
+    assert.ok(last.poses.p0.at[0] > seen.poses.p0.at[0], 'the input of the player moves p0')
+  } finally {
+    socket.close()
+  }
+  ctx.write('network.close', {network: played.network})
+
+  const quiet = open()
+  ctx.write('network.join', {network: quiet.network, client: 'alice', seat: 0, handshake: quiet.handshake})
+  const wrong = (options, message) => ctx.write('network.listen', {network: quiet.network, ...options}, message)
+  wrong({transport: 'http', bind: '0.0.0.0:0'}, /this computer only/)
+  wrong({transport: 'ws', relay: address}, /only for transport relay/)
+  wrong({transport: 'ws', datagramLoss: 5}, /needs datagram/)
+  wrong({transport: 'ws', lobby: true, minReady: 9, autoStartTicks: 5}, /1 to 2/)
+  wrong({transport: 'ws', autoStartTicks: 5}, /lobby/)
+  const message = {op: 'sync', handshake: quiet.handshake}
+  const page = ctx.write('network.listen', {network: quiet.network, transport: 'http', clients: ['alice']})
+  const plan = await (await fetch(new URL('transport.json', page.url))).json()
+  assert.equal(plan.transport, 'http')
+  const post = (key, type = 'application/json') => fetch(new URL('messages', page.url), {
+    method: 'POST', headers: {'Content-Type': type, ...(key && {Authorization: 'Bearer ' + key})}, body: JSON.stringify(message)})
+  const answer = await post(page.invitations.alice)
+  assert.equal(answer.status, 200)
+  assert.equal((await answer.json()).client, 'alice')
+  assert.equal((await post('')).status, 401)
+  assert.equal((await post(page.invitations.alice, 'text/plain')).status, 415)
+  assert.notEqual((await post('peer_wrong')).status, 200)
+
+  const native = ctx.write('network.listen', {network: quiet.network, transport: 'tcp-json', clients: ['alice']})
+  const lineReply = await askLine(Number(new URL(native.url).port), {invitation: native.invitations.alice, message})
+  assert.equal(lineReply.status, 200)
+  assert.equal(lineReply.body.client, 'alice')
+  ctx.write('network.close', {network: quiet.network})
+  console.log(`   OK: ${frames.length} pushes through the relay, HTTP and TCP answers, and unusable options refused`)
+}
+
+// A room that is opened through the background service is the same server as any other, and outlives it.
+async function testRoomOfTheService(ctx) {
+  console.log('10) A room that the background service opens...')
+  const address = process.platform === 'win32' ? `\\\\.\\pipe\\pe-room-${process.pid}` : path.join(ctx.dir, 'pe.sock')
+  const service = startServer(['daemon', '--socket', address, '--root', ctx.dir])
+  servers.push(service)
+  const ended = new Promise(resolve => service.on('exit', resolve))
+  let said = ''
+  service.stdout.on('data', part => { said += part })
+  await until('the service', () => said.includes('\n'))
+  const ask = (op, args, failure) => cli(op, args, failure, ['--socket', address])
+  const {session} = ask('session.open', {project: ctx.project, requestKey: `${key}/open-service`})
+  const write = (op, args, failure) => ask(op, {session, requestKey: `${key}/${++seq}`, ...args}, failure)
+
+  const opened = write('network.open', {build: ctx.build, seats: [{axes: ['moveX'], entities: ['p0']}]})
+  const {network} = opened
+  write('network.join', {network, client: 'alice', seat: 0, handshake: opened.handshake})
+  write('network.listen', {network, clients: ['alice'], transport: 'http', bind: '0.0.0.0:0'}, /this computer only/)
+  const before = new Set(workers())
+  const host = write('network.listen', {network, clients: ['alice'], transport: 'ws', allowOrigins: ['https://game.example']})
+  const room = workers().filter(pid => !before.has(pid))
+  assert.equal(room.length, 1, 'the room has a process of its own')
+  assert.equal(await upgradeStatus(host.wsUrl, 'https://game.example'), 101)
+  assert.equal(await upgradeStatus(host.wsUrl, 'https://other.example'), 403)
+  write('network.play', {network, listener: host.listener, ticks: 3600})
+  const tick = () => ask('network.inspect', {session, network}).server.tick
+  await until('the clock', () => tick() > 10)
+
+  // A second room, closed while the service runs: nothing of it stays
+  const brief = write('network.open', {build: ctx.build, seats: [{axes: ['moveX'], entities: ['p0']}]})
+  write('network.listen', {network: brief.network, transport: 'ws', lobby: true})
+  const [gone] = workers().filter(pid => !before.has(pid) && !room.includes(pid))
+  write('network.close', {network: brief.network})
+  if (process.platform !== 'win32') {
+    await until('the closed room to be gone', () => spawnSync('ps', ['-o', 'stat=', '-p', String(gone)], {encoding: 'utf8'}).stdout.trim() === '')
+  }
+
+  service.stop()
+  await ended
+  const reached = ctx.read('network.inspect', {network}).server.tick
+  await until('the room without the service', () => ctx.read('network.inspect', {network}).server.tick > reached)
+  ctx.write('network.close', {network})
+  console.log('   OK: its own process, its own rules about origins, and it goes on without the service')
+}
+
 async function main() {
   const sdk = await loadNetworkModule()
   const ctx = createProjectedProject('main')
@@ -1005,6 +1261,8 @@ async function main() {
   if (wanted('defaults')) await testDefaultOwnership(createProjectedProject('defaults'))
   if (wanted('package')) await testNetworkPackage(sdk)
   if (wanted('voting')) await testVoterAuthority()
+  if (wanted('transports')) await testTransports(ctx, sdk)
+  if (wanted('service')) await testRoomOfTheService(ctx)
   console.log('ALL PROJECTED NETWORK CHECKS PASSED')
 }
 

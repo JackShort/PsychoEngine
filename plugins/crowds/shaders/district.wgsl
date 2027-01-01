@@ -1,6 +1,6 @@
 // Camera-facing far silhouettes for logical pedestrian streams and decorative audience rows
 // (`RenderStage::Opaque`). Linked against core `@group(0)` (`f: Frame`, `umbra`,
-// `cloud_shadow`, `lamp_list`, `local_light`, `sky_light`, `indirect`, `aerial_transmittance`,
+// `cloud_shadow`, `lamp_list`, `local_light`, `sky_light`, `indirect`, `atmosphere`,
 // `horizon`, `camera_ray`, `uv_for`) via `render::plugin::link_shader(..., true)`.
 
 struct CrowdUniform {
@@ -245,8 +245,7 @@ fn fs_main(i: FarVertex) -> CrowdFragOut {
     let irradiance = sky + direct * 0.318309886;
     let light_mod = 0.58 + 0.17 * (1.0 - abs(x)) + 0.12 * seed + 0.38 * y;
     let lit = color * light_mod * irradiance;
-    let trans = aerial_transmittance(f.eye.xyz, i.world, dist);
-    let final_rgb = mix(horizon(view_ray), lit, trans);
+    let final_rgb = atmosphere(i.world, lit, view_ray, dist);
 
     var out: CrowdFragOut;
     out.color = vec4f(max(final_rgb, vec3f(0.0)), 1.0);

@@ -506,7 +506,7 @@ fn run_network_worker_live(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>) 
 needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock,
         pe.ffi.net_tls.NetTlsRaw, pe_script.ScriptDlRaw, pe_script.GameDlRaw, std.Unsafe } {
     let place = pe_script.ProgramPlace { named: pe_script.named_packages(), stored: true }
-    run_network_worker_process_quic(args, stop_sig_fd,
+    run_network_worker_process(args, stop_sig_fd,
         |project: world.Project, seed: u32, plugins: PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str> {
             engine.EngineCompiledSession.open_with_methods(project, seed, world.plugin_script_methods(plugins), place)
         })
@@ -515,20 +515,17 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
 /// Ask for the primary's build identity before choosing *local* executable code.
 /// Never trust a remote project or assume the standby session's branch is the game.
 fn network_standby_revision(svc: engine.EngineService, url: str, token: str) -> Result<str, engine.EngineFault>
-needs { std.sys.Net, std.sys.Clock } {
-    let client = match try pe_network.WsClient.connect(url, [], 2000u64) {
+needs { std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.net_tls.NetTlsRaw } {
+    let failed = |why: str| -> engine.EngineFault { engine.EngineFault.new("standby_connect", why) }
+    let client = match NetWs.open(url, 4u64 * 1024u64 * 1024u64, 5000u64) {
         .Ok(c) => move c
-        .Err(err) => return .Err(engine.EngineFault.new("standby_connect", err.message))
+        .Err(why) => return .Err(failed(why))
     }
     let request = "{\"type\":\"req\",\"id\":1,\"invitation\":${std.json.encode(token)},\"message\":{\"op\":\"standby.pull\"}}"
-    if (try client.send_text(request)) is .Err(err) {
-        client.close()
-        return .Err(engine.EngineFault.new("standby_connect", err.message))
-    }
-    let result = try client.recv_frame(3000u64)
+    let answer: Option<str> = if client.say(request, 3000u64) { client.hear(5000u64) } else { .None }
     client.close()
-    let .Ok(.Some(frame)) = result else { return .Err(engine.EngineFault.new("standby_connect", "no response from primary host")) }
-    let reply = engine.parse_json_obj(std.text.from_utf8_lossy(frame.payload.view_of()))?
+    let .Some(text) = answer else { return .Err(failed("no response from primary host")) }
+    let reply = engine.parse_json_obj(text)?
     if engine.j_opt_u64(reply, "status", 0u64)? != 200u64 {
         return .Err(engine.EngineFault.new("standby_connect", "primary refused the standby token"))
     }

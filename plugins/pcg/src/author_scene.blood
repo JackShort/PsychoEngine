@@ -83,14 +83,12 @@ priv fn hydrate_project_from_scene_text(
                             let pk = pks[pi]
                             let pv_raw = pvs[pi]
                             rps_ks.push(pk.clone()); rps_vs.push(pv_raw.clone())
-                            if (try parse_json_str(pv_raw)) is .Ok(pv) {
-                                if (try PrefabTree.from_scene_json(pv)) is .Ok(.Some(tree)) {
-                                    let root_c = match tree.components { .Some(c) => c.clone_components(), .None => Components.default() }
-                                    pf_ks.push(pk.clone()); pf_vs.push(move root_c)
-                                    pt_ks.push(pk.clone()); pt_vs.push(move tree)
-                                } else if (try Components.from_json(pv)) is .Ok(comps) {
+                            match (try read_prefab_text(pv_raw)) {
+                                .Ok((comps, tree)) => {
                                     pf_ks.push(pk.clone()); pf_vs.push(move comps)
+                                    if tree is .Some(t) { pt_ks.push(pk.clone()); pt_vs.push(move t) }
                                 }
+                                .Err(e) => p.unread.push("prefab $pk: ${e.message}")
                             }
                         }
                         raw_prefabs_str = sorted_map_from_pairs(move rps_ks, move rps_vs)
@@ -241,21 +239,26 @@ priv fn hydrate_project_from_scene_text(
     }
 }
 
-priv fn merge_entity_with_raw(ent: Entity, raw_opt: Option<std.json.Value>) -> std.json.Value {
-    let fresh = ent.to_json()
-    let .Some(raw) = raw_opt else { return fresh }
-    // Preserve any unknown components on `raw.components` (e.g. `Camera`, `Driver`, `PluginData`)
-    let out = fresh
-    if jget(raw, "components") is .Some(.Object { keys: rks, values: rvs }) {
-        let comps = jget(out, "components") ?? jobj_empty()
-        let n = min_u64(rks.len(), rvs.len())
-        for i in 0u64..n {
-            let ck = rks[i]
-            if ck != "Transform" && ck != "Visual" && ck != "Body" && ck != "Light" && ck != "Prop" {
-                comps = jset(comps, ck, jclone(rvs[i]))
+/// Puts back what a record has but the types here do not know, such as a Camera or the `ccd` of a Body.
+/// `known` is the old record as these types write it.
+priv fn keep_unknown(move fresh: std.json.Value, known: std.json.Value, raw: std.json.Value) -> std.json.Value {
+    let out = move fresh
+    if raw is .Object { keys, values } && out is .Object { .. } {
+        for i in 0u64..min_u64(keys.len(), values.len()) {
+            match (jget(out, keys[i]), jget(known, keys[i])) {
+                (.None, .None) => { out = jset(out, keys[i], jclone(values[i])) }
+                (.Some(now), .Some(before)) => { out = jset(out, keys[i], keep_unknown(move now, before, values[i])) }
+                _ => {}
             }
         }
-        out = jset(out, "components", move comps)
+        return out
+    }
+    if raw is .List { items } && out is .List { items: now } && known is .List { items: before } {
+        if items.len() == now.len() && items.len() == before.len() && items.len() > 0u64 && items[0u64].is_object() {
+            let all = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { all.push(keep_unknown(jclone(now[i]), before[i], items[i])) }
+            return jlist(move all)
+        }
     }
     out
 }
@@ -373,8 +376,8 @@ priv fn serialize_updated_scene_str(h: HydratedProject) -> str {
                             continue
                         }
                     }
-                    if h.raw_entities.get_view(e.id) is .Some(rv) {
-                        push_json_canonical(mut out, merge_entity_with_raw(e, .Some(jclone(rv))))
+                    if h.raw_entities.get_view(e.id) is .Some(rv) && h.initial_entities.get_view(e.id) is .Some(orig) {
+                        push_json_canonical(mut out, keep_unknown(e.to_json(), orig.to_json(), rv))
                     } else {
                         push_entity_canonical(mut out, e)
                     }
@@ -449,12 +452,13 @@ priv fn serialize_updated_scene_str(h: HydratedProject) -> str {
                 let pk = pkeys[porder[pi]]
                 push_jstr_canonical(mut out, pk)
                 out.push_byte(58u8)
-                if h.project.prefab_trees.get_view(pk) is .Some(tr) {
-                    push_prefab_tree_canonical(mut out, tr)
-                } else if h.raw_prefabs_str.get_view(pk) is .Some(rs) {
+                let mine = h.project.defined_prefabs.contains(pk)
+                if !mine && h.raw_prefabs_str.get_view(pk) is .Some(rs) {
                     out.push_str(rs.to_owned())
-                } else if h.raw_prefabs.get_view(pk) is .Some(rv) {
+                } else if !mine && h.raw_prefabs.get_view(pk) is .Some(rv) {
                     push_json_canonical(mut out, rv)
+                } else if h.project.prefab_trees.get_view(pk) is .Some(tr) {
+                    push_prefab_tree_canonical(mut out, tr)
                 } else if h.project.prefabs.get_view(pk) is .Some(comps) {
                     push_components_canonical(mut out, comps)
                 }
@@ -545,13 +549,13 @@ priv fn pcg_try_vegetation_mesh_read(revision: str, args: std.json.Value) -> Opt
 
 priv fn pcg_try_biome_scatter_read(
     revision: str,
-    terrain: Terrain,
+    project: PcgProject,
     args: std.json.Value,
 ) -> Option<std.json.Value> fails { PcgError } {
     let slice_opt = jget(args, "slice")
     if jget(args, "biomeConfig") is .Some(bspec) && bspec.is_object() {
         let rows = Vec.with_capacity<std.json.Value>(1u64)
-        rows.push(evaluate_biome_scatter_json(bspec, terrain, slice_opt)?)
+        rows.push(evaluate_biome_scatter_json(bspec, project.biome_ground(bspec)?, slice_opt)?)
         return .Some(pcg_w15_wrap_rows(revision, move rows, 1u64))
     }
     if jget(args, "items") is .Some(.List { items }) {
@@ -562,7 +566,7 @@ priv fn pcg_try_biome_scatter_read(
             let rows = Vec.with_capacity<std.json.Value>(items.len())
             for i in 0u64..items.len() {
                 if jget(items[i], "biomeConfig") is .Some(bspec) && bspec.is_object() {
-                    rows.push(evaluate_biome_scatter_json(bspec, terrain, slice_opt)?)
+                    rows.push(evaluate_biome_scatter_json(bspec, project.biome_ground(bspec)?, slice_opt)?)
                 } else {
                     fail pcg_err("geometry.scatter biomeConfig mode requires biomeConfig object on every item")
                 }
@@ -577,7 +581,7 @@ priv fn pcg_try_biome_scatter_read(
 priv fn pcg_apply_biome_edit(mut project: PcgProject, args: std.json.Value, bspec: std.json.Value) -> std.json.Value fails { PcgError } {
     let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("geometry.pcg biomeConfig requires id") }
     let name = check_pcg_id(raw_id)?
-    let (cfg, cells) = BiomeWorldConfig.from_json(bspec, project.terrain)?
+    let (cfg, cells) = BiomeWorldConfig.from_json(bspec, project.biome_ground(bspec)?)?
     let eval = BiomeEvaluator.new(move cfg)?
     let batch = eval.evaluate_tiles(cells.view_of())?
     let max_spawn = jget_u64(bspec, "maxInstances") ?? 4096u64

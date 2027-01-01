@@ -6,7 +6,7 @@
 namespace pe_pcg
 
 @deterministic
-pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<AuthoredSpace>) -> PcgResult fails { PcgError } {
+fn PcgGraph.evaluate_round(g: PcgGraph, project: PcgProject, space: Option<AuthoredSpace>, mut ground: GroundColumns) -> PcgResult fails { PcgError } {
     if g.nodes.is_empty() || g.nodes.len() > MAX_PCG_NODES {
         fail pcg_err("PCG graph requires 1–$MAX_PCG_NODES nodes")
     }
@@ -74,7 +74,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                         let tcopy = Vec.with_capacity<str>(tags.len())
                         for ti in 0u64..tags.len() { tcopy.push(tags[ti].clone()) }
                         if use_mesh && conform_terrain {
-                            let col = sample_mesh_terrain_column(project.mesh_terrain, pos[0u64], pos[2u64])
+                            let col = ground.at(project, pos[0u64], pos[2u64])
                             let allowed = select_surface_hit_indices(col.view_of(), surface_mode)
                             let .Some(hi) = nearest_hit_idx(col.view_of(), allowed.view_of(), pos[1u64]) else { continue }
                             let hit = col[hi]
@@ -159,7 +159,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                     if !in_m { continue }
                                 }
                                 if use_mesh && conform_terrain {
-                                    let col = sample_mesh_terrain_column(project.mesh_terrain, x, z)
+                                    let col = ground.at(project, x, z)
                                     let allowed = select_surface_hit_indices(col.view_of(), surface_mode)
                                     if allowed.is_empty() { slot += 1u32; continue }
                                     for hi in 0u64..allowed.len() {
@@ -210,7 +210,9 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                 std.fuel.charge(1u64)
                                 let stream = root_rng.fork_fast(idx.to_u32())
                                 let variation = stream.integer(-2147483648i32, 2147483647i32)?.to_u32()
+                                ground.begin_slot()
                                 for att in 0u16..attempts {
+                                    if ground.slot_waits() { break }
                                     let x = (x0.to_f64() + (x1 - x0).to_f64() * stream.unit()?).to_f32()
                                     let z = (z0.to_f64() + (z1 - z0).to_f64() * stream.unit()?).to_f32()
                                     let pt2 = pe_math.DVec2.new(x.to_f64(), z.to_f64())
@@ -219,7 +221,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                         for mi in 0u64..masks.len() { if masks[mi].contains([pt2.x, pt2.y]) { in_m = true; break } }
                                         if !in_m { continue }
                                     }
-                                    let col = sample_mesh_terrain_column(project.mesh_terrain, x, z)
+                                    let col = ground.at(project, x, z)
                                     let allowed = select_surface_hit_indices(col.view_of(), surface_mode)
                                     if allowed.is_empty() { continue }
                                     let cx = if sp > 0.0 { std.f64.floor(pt2.x / sp).to_i32() } else { 0i32 }
@@ -413,10 +415,10 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                             .Some(s) => std.f32.abs(s.point[0u64] - x) <= 1.0e-3f32 && std.f32.abs(s.point[2u64] - z) <= 1.0e-3f32
                             .None => false
                         }
-                        let resolved: Option<TerrainSurfaceSample> = if cached_valid && surface_mode is .None {
+                        let resolved: Option<pe_plugin.TerrainSurfaceSample> = if cached_valid && surface_mode is .None {
                             match pt_item.surface { .Some(s) => .Some(s.clone_sample()), .None => .None }
                         } else {
-                            let col = sample_mesh_terrain_column(project.mesh_terrain, x, z)
+                            let col = ground.at(project, x, z)
                             if col.is_empty() {
                                 .None
                             } else if surface_mode is .Some(mode) {
@@ -584,7 +586,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                     let z = pt.transform.translation[2u64] + offset[2u64] + jz.to_f32()
                     let snapped_normal = Option<pe_math.DVec3>.None
                     let y: f32 = if use_mesh && (snap_terrain || align_normal) {
-                        let col = sample_mesh_terrain_column(project.mesh_terrain, x, z)
+                        let col = ground.at(project, x, z)
                         let mode = surface_mode ?? (if pt.surface is .Some(_) { SurfaceMode.All } else { SurfaceMode.Top })
                         let allowed = select_surface_hit_indices(col.view_of(), mode)
                         let m_idx = nearest_hit_idx(col.view_of(), allowed.view_of(), pt.transform.translation[1u64])

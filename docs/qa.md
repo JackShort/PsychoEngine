@@ -3,7 +3,7 @@
 PsychoEngine provides two headless, deterministic QA operations that require no browser or GPU:
 
 - `qa.check`: Static preflight audit of a project revision.
-- `qa.playtest`: Deterministic multi-seed autonomous headless explorer modeled on `run.sweep`.
+- `qa.playtest`: Plays the game with random input for several seeds.
 
 Both operations are exposed through the `pe` CLI, authoring scripts, and the MCP `qa` toolset (`qa_check`, `qa_playtest`).
 
@@ -45,7 +45,7 @@ Scripts whose world script is `step(mut s: State, mut f: pe.Frame)`, and those o
 
 The walking mesh is not baked yet, so nothing says whether every place can be reached: `play.navigation` is `not_playable_yet`. `progress_never_read` and `level` are missing.
 
-A part that this version cannot play is the error `not_playable_yet`, apart from `schema_validation` for a value that is wrong. `checks.play` has the ticks that were played and the digest of the end. With `includeWarnings: false` the answer lists errors only. The verdict and the counts stay the same.
+A part that this version cannot play is the error `not_playable_yet`, apart from `schema_validation` for a value that is wrong. `checks.play` has the ticks that were played and the digest of the end. It plays the scene without its scripts: `qa.playtest` plays those. With `includeWarnings: false` the answer lists errors only. The verdict and the counts stay the same.
 
 ### Example
 
@@ -55,34 +55,32 @@ A part that this version cannot play is the error `not_playable_yet`, apart from
 
 ---
 
-## `qa.playtest` — Deterministic Multi-Seed Headless Playtester
+## `qa.playtest` — Play with Random Input
 
-`qa.playtest` fans any number of seeds across scoped worker threads (one per core, or fewer when [free memory](parallel-simulation.md#limits) is short, or 1–1,024 with `workers`; identical reports for any worker count, excluding `execution` timing metadata). Large runs (or `background: true`) automatically queue as durable background jobs inspectable with `job.status` and `job.wait`.
+`qa.playtest` plays a revision with random input and looks for what goes wrong. It plays the compiled scripts and the world plugins as `run.step` does, without a window. The same seeds always give the same report. The seeds are played one after another, so `workers` changes nothing. With `background: true` it runs as a job for `job.status` and `job.wait`.
 
-### Autonomous exploration
+### Random input
 
-Each seed runs a deterministic exploration policy seeded strictly from `(seed, simulationFingerprint)`:
-- **Portable UI transitions**: Mounts the interface, tests visible interactive controls, follows `start` transitions into active play, and forwards emitted `input` axes and `uiEvents` into gameplay ticks.
-- **Control sweep & exploration**: Systematically exercises every declared axis (`+1`/`-1`) and action press/release (plus inputs read in scripts).
-- **Navigation goal-seeking**: When `play.navigation` is configured, samples reachable waypoints from the baked navigation mesh and steers movement axes toward waypoints, rotating targets upon arrival or stagnation.
+The input follows from the seed alone. Every `actionEvery` ticks (default `15`) it pushes one of the axes to one end, and presses one of the buttons or lets it go. It uses the controls of `play.controls` and the inputs that scripts read by name. A game that needs a route or the buttons of its interface to get going needs a `route.play` instead.
 
-### Detectors
+### What it finds
 
-1. **Soft-locks (`soft_lock`)**: Computes an authoritative progress digest per tick (state, quantized actor positions, UI data, active level, and outcome — excluding the monotonic tick counter) and flags stagnation lasting `stagnationWindow` consecutive ticks (default `90`, set `0` to disable).
-2. **Script faults & tick aborts (`script_fault`)**: Catches script errors, invariant rejections, and tick aborts at their exact failing tick.
-3. **Dead UI controls (`dead_ui_control`)**: Flags interactive portable UI nodes that never change state, screen contents, or emit commands when activated.
-4. **Audio issues**:
-   - `audio_unused_cue`: Declared audio cues/graphs/soundEvents never triggered across any seed (excluding continuous music/ambient beds).
-   - `audio_voice_overflow`: Concurrent active voices exceeding `play.audio.voiceLimits.active` / `graphMix.voices`, or tick aborts exceeding the per-tick sound limit.
-   - `audio_invalid_trigger`: Undeclared cue names or invalid sound event/stream/parameter triggers.
+| Kind | Meaning |
+| --- | --- |
+| `script_fault` | A tick failed. Every run with the same input stops there. |
+| `soft_lock` | The state, the actors, the interface and the level did not change for `stagnationWindow` ticks (default `90`, `0` turns it off). Only for games with input. |
+| `dead_ui_control` | A button of the interface has no handler. This reads the code of the interface and does not press it. |
+| `audio_voice_overflow`, `audio_invalid_trigger` | A tick failed because of too many sounds or a wrong one. |
 
-### Minimal deterministic reproducers
+`coverage` lists the controls that were used and the sounds that were heard, next to those that the game declares.
 
-Every finding includes a `reproducer` object containing:
+### The shortest input that shows it
+
+Every finding has a `reproducer` with:
 - `seed`, `seat`, `revision`, `failureTick`, `lastValidTick`, `digest`
-- `inputs`: A delta-debugged, minimal `Command` input ledger (`trimmedInputs <= originalInputs`) verified (`verified: true`) to replay cleanly to the exact `failureTick` via `run.start` + `run.input` + `run.step`.
-- `uiInputs`: Present on `dead_ui_control` findings for direct replay with `ui.test`.
-- `run`: Present when `persist: true` is passed, providing an immediately inspectable `run` handle for `run.inspect`, `run.profile`, or `profile.triage`.
+- `inputs`: The fewest inputs that still show it, `trimmedInputs` of the `originalInputs`. `verified: true` says that they were played again and failed at the same `failureTick`. Play them yourself with `run.start`, `run.input` and `run.step`.
+
+With `persist: true` the report lists the runs with a finding in `persisted`. `run.inspect`, `play.inspect` and `run.profile` open them as any other run.
 
 ### Example
 
@@ -91,12 +89,10 @@ Every finding includes a `reproducer` object containing:
   "seeds": [1, 2, 3, 4],
   "ticks": 300,
   "stagnationWindow": 90,
-  "workers": 4,
   "persist": true,
   "requestKey": "qa-playtest-01"
 }'
 ```
-
 
 ---
 

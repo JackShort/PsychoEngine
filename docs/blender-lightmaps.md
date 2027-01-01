@@ -1,5 +1,7 @@
 # Import a Blender lightmap through glTF
 
+> This engine does not import lightmaps. `asset.import` refuses `lightmap`. Bake the light of a level with [`scene.bake`](baked-light.md). This page describes what a file needs once the import exists.
+
 Use this path for static surfaces with tiling PBR textures and a separate baked lighting atlas. The importer works from an exported file. Blender is only needed for authoring.
 
 ## Prepare the mesh

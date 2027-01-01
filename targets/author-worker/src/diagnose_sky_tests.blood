@@ -1,0 +1,57 @@
+/// A diagnosis shows the sky and the weather of a still.
+namespace pe_player_desktop
+
+priv fn lit_scene(mut k: pe_render.Keeper, env: world.Environment, tier: pe_render.QualityTier) -> Result<(pe_stage.RunningScene, world.Arcade), str> needs { std.sys.Fs } {
+    let game = world.Game.default("sky", "Sky")
+    game.environment = env.clone_env()
+    let data = world.SceneData.new("main")
+    let box = world.Entity.new("box", "Box")
+    box.visual = .Some(world.VisualSpec.default())
+    data.entities.push(move box)
+    let project = world.Project.new(move game, move data)
+    let a = world.Arcade.at_rest(project)?
+    let cooked = art_cook.cook_scene(project, pe_codec.SortedMap.new<Result<Vec<u8>, str>>()) catch { why => return .Err("${why}") }
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let read = world.Reading { project: move project, issues: [], library: world.MaterialLibrary {} }
+    let pack = pe_stage.ScenePack.of(move read, manifest, "", .Rgba8)?
+    let size = [64u32, 36u32]
+    let scene = pe_stage.RunningScene.open(mut k, move pack, a, pe_stage.SceneOptions { drawn: size, shown: size, tier, jitter: false })?
+    .Ok((move scene, move a))
+}
+
+test "a diagnosis has the sky and the weather of a still, in every profile" {
+    provide { std.sys.MemFs } {
+        for tier in [pe_render.QualityTier.Compact, pe_render.QualityTier.Standard] {
+            let env = world.Environment.default()
+            env.clouds = 0.4f32
+            let (card, other) = (pe_render.Keeper.new(64u32, 36u32, 1u64 << 30u64), pe_render.Keeper.new(64u32, 36u32, 1u64 << 30u64))
+            let .Ok((still, a)) = lit_scene(mut card, env, tier) else { assert false; return }
+            let .Ok((seen, _)) = lit_scene(mut other, env, tier) else { assert false; return }
+            // The game has changed its weather since it began.
+            let now = a.weather.current()
+            now.sun = [0.3f32, 0.2f32, 0.5f32]
+            now.fog = 1.5f32
+            now.rain = 0.6f32
+            a.weather = world.TickWeather.from_weather(now)
+            let opened = seen.picture.sky.table_size
+
+            let skin = StillSkin.of(env, tier.is_compact())
+            assert skin.draw(mut card, mut still, a, 1.0f32) is .Ok(_)
+            let own = StillSkin.of(env, tier.is_compact())
+            seen.picture.lens.eye = still.picture.lens.eye
+            gd_light(mut own, mut seen, a, gd_weather(a, std.json.Value.Null), 0.0f32)
+
+            let (x, y) = (still.picture, seen.picture)
+            // The painter takes only a table of the size that it began with.
+            assert y.sky.table_size == opened && x.sky.table_size == opened
+            assert std.bytes.eq(x.sky.table.view_of(), y.sky.table.view_of())
+            assert x.sky.sun == y.sky.sun && x.sky.direct == y.sky.direct && x.sky.diffuse == y.sky.diffuse
+            assert x.sky.exposure_gain == y.sky.exposure_gain && x.now.exposure == y.now.exposure
+            assert x.now.fog == y.now.fog && y.now.fog == 1.5f32 && x.now.weather == y.now.weather && y.now.weather.z == 0.6f32
+
+            let req = std.json.Value.parse("{\"camera\":{\"fog\":0.25,\"sun\":[0,1,0]}}")?
+            let asked = gd_weather(a, req)
+            assert asked.fog == 0.25f32 && asked.sun == [0.0f32, 1.0f32, 0.0f32] && asked.rain == 0.6f32
+        }
+    }
+}

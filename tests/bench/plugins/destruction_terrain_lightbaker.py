@@ -7,7 +7,7 @@
   3. light-baker (3-reflection-probe GPU bake, multi-mirror incremental reuse, unchanged short-circuit,
                   scene.bakes empty/fresh/stale, validation)
 
-Drives BOTH Rust (`origin/main`) and Venom (`origin/venom`) engines on identical
+Drives BOTH Rust (`origin/rust`) and Venom (`origin/main`) engines on identical
 deterministic inputs using ABBA alternating execution, peak RSS telemetry, and
 cryptographic output parity verification via `tests/bench/common.py`.
 

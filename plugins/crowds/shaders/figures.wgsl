@@ -1,6 +1,6 @@
 // Articulated low-poly crowd figures (people, birds, fish) for `pe-crowds` (`RenderStage::Opaque`).
 // Linked against core `@group(0)` (`f: Frame`, `umbra`, `cloud_shadow`, `lamp_list`, `local_light`,
-// `sky_light`, `indirect`, `aerial_transmittance`, `horizon`, `camera_ray`, `uv_for`) via
+// `sky_light`, `indirect`, `atmosphere`, `horizon`, `camera_ray`, `uv_for`) via
 // `render::plugin::link_shader(..., true)`. Body axes are +Y up, +Z forward.
 
 struct CrowdUniform {
@@ -238,8 +238,7 @@ fn fs_main(in: Vertex) -> CrowdFragOut {
     let lit = in.color * (sky + lamp * 0.79 + vec3f(0.06, 0.045, 0.035) * min(f.direct.w, 1.0) + nearby * 0.318309886)
         + vec3f(gleam + rim);
 
-    let trans = aerial_transmittance(f.eye.xyz, in.world, dist);
-    let final_rgb = mix(horizon(view_ray), lit, trans);
+    let final_rgb = atmosphere(in.world, lit, view_ray, dist);
     let motion = uv_for(in.prev_clip) - uv_for(in.curr_clip);
 
     var out: CrowdFragOut;

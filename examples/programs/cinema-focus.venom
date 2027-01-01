@@ -1,52 +1,110 @@
-// Pure-Venom group depth-of-field solver (`examples/programs/cinema-focus.venom`, `caps: []`, `@deterministic`).
-// Computes hyperfocal / group focus & minimum f-number adjustments from depthOfField span suggestions
-// without moving camera or actors, and emits `sequence.sample` + `film.estimate` calls.
+// Finds one focus and f-number that keep several subjects sharp, without moving the camera or the actors.
+// It samples a frame, takes the proposal for the lens, samples again with it and returns both blurs and the
+// tracks for the shot. The saved sequence stays as it is. Run cinema-arch.venom first, or name your own film:
+// {"sequence":"arch","take":"stroll","shot":"arch","frame":150,"subjects":["face","friend"],"limitPx":0.2}.
+// `limitPx` is the largest blur in output pixels. With "coverBounds":true the whole boxes must be sharp.
 
-@deterministic
-pub fn adjust_lens(cur_aperture: f64, suggested_focus: f64, min_f_number: f64) -> (f64, f64) {
-    let ap = if cur_aperture > min_f_number { cur_aperture } else { min_f_number }
-    (suggested_focus, ap)
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
 }
 
+// A field of the input as JSON, or what the stage of cinema-arch.venom needs.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
+
+// Which film to look at. `build` pins a finished build. Without it the project is taken as it is now.
+priv fn source(req: std.json.Value) -> str {
+    let build = match req.get_view("build") { .Some(v) => ",\"build\":${v.encode()}", .None => "" }
+    "\"take\":${pick(req, "take", "\"stroll\"")}${build}"
+}
+
+// A copy of an object with one field set.
+priv fn with(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = object else { return object.clone() }
+    let names: Vec<str> = []
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..keys.len() {
+        if keys[i] != key { names.push(keys[i].clone()); out.push(values[i].clone()) }
+    }
+    names.push(key.clone())
+    out.push(value.clone())
+    std.json.Value.Object { keys: names.items, values: out.items }
+}
+
+// The timeline with another version of one shot.
+priv fn with_shot(timeline: std.json.Value, id: str, shot: std.json.Value) -> std.json.Value {
+    let shots: Vec<std.json.Value> = []
+    if at(timeline, "shots") is .List { items } {
+        for i in 0u64..items.len() {
+            shots.push(if (at(items[i], "id").as_str() ?? "") == id { shot.clone() } else { items[i].clone() })
+        }
+    }
+    with(timeline, "shots", std.json.Value.List { items: shots.items })
+}
+
+priv fn find_shot(timeline: std.json.Value, id: str) -> std.json.Value {
+    if at(timeline, "shots") is .List { items } {
+        for i in 0u64..items.len() { if (at(items[i], "id").as_str() ?? "") == id { return items[i].clone() } }
+    }
+    std.json.Value.Null
+}
+
+// A copy of an object without some of its fields.
+priv fn without(object: std.json.Value, gone: [str]) -> std.json.Value {
+    let .Object { keys, values } = object else { return object.clone() }
+    let names: Vec<str> = []
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..keys.len() {
+        let dropped = false
+        for g in gone { if g == keys[i] { dropped = true } }
+        if !dropped { names.push(keys[i].clone()); out.push(values[i].clone()) }
+    }
+    std.json.Value.Object { keys: names.items, values: out.items }
+}
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let build = match req.get_view("build") { .Some(v) => v.as_str() ?? "", .None => "" }
-    let rev = match req.get_view("revision") { .Some(v) => v.as_str() ?? "rev_0", .None => "rev_0" }
-    let res: Vec<u64> = match req.get_view("resolution") {
-        .Some(v) => (try std.json.decode<Vec<u64>>(std.json.encode(v.to_owned()))).ok() ?? [640u64, 400u64]
-        .None => [640u64, 400u64]
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let kept = std.json.Value.parse(state) catch { _ => return .Err("Expected the state of the last step") }
+    let step = at(req, "step").as_u64() ?? 0u64
+    if step == 0u64 {
+        let name = pick(req, "sequence", "\"arch\"")
+        let look = "${source(req)},\"frame\":${pick(req, "frame", "150")},\"width\":${pick(req, "width", "1280")},\"height\":${pick(req, "height", "720")},\"subjects\":${pick(req, "subjects", "[\"face\",\"friend\"]")},\"focusTolerancePx\":${pick(req, "limitPx", "0.2")}"
+        return .Ok("{\"continue\":true,\"shot\":${pick(req, "shot", "\"arch\"")},\"box\":${pick(req, "coverBounds", "false")},\"look\":${std.json.encode(look)},\"calls\":[
+            {\"op\":\"sequence.read\",\"args\":{\"sequence\":${name},\"revision\":\"$$revision\"}},
+            {\"op\":\"sequence.sample\",\"args\":{\"sequence\":${name},${look}}}
+        ]}")
     }
-    let width = if res.len() >= 1u64 { res[0u64] } else { 640u64 }
-    let height = if res.len() >= 2u64 { res[1u64] } else { 400u64 }
-    let limit_px = match req.get_view("limitPx") { .Some(v) => v.as_f64() ?? 1.0, .None => 1.0 }
-    let focal_mm = match req.get_view("focalMm") { .Some(v) => v.as_f64() ?? 35.0, .None => 35.0 }
-    let near_m = match req.get_view("nearMeters") { .Some(v) => v.as_f64() ?? 0.07, .None => 0.07 }
-    let far_m = match req.get_view("farMeters") { .Some(v) => v.as_f64() ?? 490.0, .None => 490.0 }
-    let focus_m = match req.get_view("focusMeters") { .Some(v) => v.as_f64() ?? 3.0, .None => 3.0 }
-    let aperture = match req.get_view("aperture") { .Some(v) => v.as_f64() ?? 2.0, .None => 2.0 }
-    let tick = match req.get_view("tick") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-    let spatial = match req.get_view("samples") { .Some(v) => v.as_u64() ?? 8u64, .None => 8u64 }
-    let cover_bounds = match req.get_view("coverBounds") { .Some(v) => v.as_bool() ?? false, .None => false }
-    let eye_json = match req.get_view("eye") { .Some(v) => std.json.encode(v.to_owned()), .None => "[0,1.6,4]" }
-    let tgt_json = match req.get_view("target") { .Some(v) => std.json.encode(v.to_owned()), .None => "[0,1.4,0]" }
-    let subj_json = match req.get_view("subjects") { .Some(v) => std.json.encode(v.to_owned()), .None => "[]" }
-
-    // If caller provides a depthOfField suggestion from the initial sample, compute the adjusted lens directly.
-    if req.get_view("suggestion") is .Some(sug) {
-        let excluded = match req.get_view("excluded") { .Some(v) => v.as_bool() ?? false, .None => false }
-        let feasible = match sug.get_view("feasible") { .Some(v) => v.as_bool() ?? false, .None => false }
-        if excluded || !feasible {
-            return .Ok("{\"ready\":false,\"coverBounds\":${cover_bounds}}")
-        }
-        let sf = match sug.get_view("focusMeters") { .Some(v) => v.as_f64() ?? focus_m, .None => focus_m }
-        let mf = match sug.get_view("minimumFNumber") { .Some(v) => v.as_f64() ?? aperture, .None => aperture }
-        let (new_focus, new_ap) = adjust_lens(aperture, sf, mf)
-        return .Ok("{\"ready\":true,\"tracks\":{\"eye\":${eye_json},\"target\":${tgt_json},\"focalMm\":${focal_mm},\"nearMeters\":${near_m},\"farMeters\":${far_m},\"focusMeters\":${new_focus},\"aperture\":${new_ap}}}")
+    let part = if at(kept, "box").as_bool() ?? false { "depthOfField.bounds" } else { "depthOfField.anchors" }
+    if step == 2u64 {
+        let after = at(req, "lastResults.0.result.measures.depthOfField.worst")
+        return .Ok("{\"ready\":true,\"blurPx\":{\"before\":${at(kept, "before").encode()},\"after\":${after.encode()}},\"tracks\":${at(kept, "lens").encode()}}")
     }
-
-    let seq = "{\"version\":1,\"aspect\":[${width},${height}],\"fps\":[24,1],\"shots\":[{\"id\":\"check\",\"range\":[0,1],\"startTick\":${tick},\"tracks\":{\"eye\":${eye_json},\"target\":${tgt_json},\"focalMm\":${focal_mm},\"nearMeters\":${near_m},\"farMeters\":${far_m},\"focusMeters\":${focus_m},\"aperture\":${aperture}}}]}"
-    let common = "\"build\":${std.json.encode(build)},\"revision\":${std.json.encode(rev)},\"sequence\":${seq},\"subjects\":${subj_json},\"focusTolerancePx\":${limit_px}"
-    .Ok("{\"script\":\"examples/programs/cinema-focus.venom\",\"coverBounds\":${cover_bounds},\"calls\":[{\"op\":\"sequence.sample\",\"args\":{${common},\"width\":${width},\"height\":${height},\"frame\":0}},{\"op\":\"film.estimate\",\"args\":{${common},\"resolution\":[${width},${height}],\"temporal\":1,\"spatial\":${spatial}}}]}")
+    let view = at(req, "lastResults.1.result.rows.0.views.0")
+    let advice = at(view, part)
+    if (at(advice, "excluded").as_u64() ?? 1u64) > 0u64 || !(at(advice, "suggestion.feasible").as_bool() ?? false) {
+        return .Ok("{\"ready\":false,\"advice\":${advice.encode()}}")
+    }
+    // The aperture only closes. A shot that is sharp enough keeps the look that it has.
+    let aperture = std.f64.max(at(view, "camera.aperture").as_f64() ?? 0.5f64, at(advice, "suggestion.minimumFNumber").as_f64() ?? 0.5f64)
+    let focus = at(advice, "suggestion.focusMeters")
+    let timeline = at(req, "lastResults.0.result.timeline")
+    let name = at(kept, "shot").as_str() ?? ""
+    let shot = find_shot(timeline, name)
+    if shot.is_null() { return .Err("The sequence has no shot ${name}") }
+    let tracks = without(at(shot, "tracks"), ["focusMix"])
+    tracks = with(with(tracks, "focusMeters", focus), "aperture", std.json.Value.from_f64(aperture))
+    let trial = with_shot(timeline, name, with(without(shot, ["focusOn", "focusFrom"]), "tracks", tracks))
+    .Ok("{\"continue\":true,\"box\":${at(kept, "box").encode()},\"before\":${at(req, "lastResults.1.result.measures.depthOfField.worst").encode()},\"lens\":{\"focusMeters\":${focus.encode()},\"aperture\":${aperture}},\"calls\":[
+        {\"op\":\"sequence.sample\",\"args\":{\"sequence\":${trial.encode()},${at(kept, "look").as_str() ?? ""}}}
+    ]}")
 }

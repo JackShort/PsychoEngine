@@ -1,0 +1,80 @@
+/// Tests of the particles and veils that the simulation packs, on the real card.
+namespace pe_player_desktop
+
+// #if pe-vfx
+priv fn preset_after_20_ticks(name: str) -> pe_stock.DesktopPluginSet fails { pe_vfx.VfxError, pe_plugin.PluginError } {
+    let state = pe_vfx.VfxState.from_preset_seeded(name, 1u32, 9_127u32, [0.0f32, 0.4f32, 0.0f32])?
+    for tick in 1u32..21u32 {
+        let now = pe_plugin.SimTickCtx { tick, dt: pe_vfx.VFX_DT, seed: 1u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(pe_vfx.VfxSimPlugin {}, mut state, now)?
+    }
+    let slots = pe_stock.DesktopPluginSlots.empty()
+    slots.vfx = .Some(std.Cow.new(pe_vfx.SimState { vfx: move state, air_volumes: std.Cow.new(Vec.new<world.AirVolume>()) }))
+    let plugins = pe_stock.DesktopPluginSet.new()
+    plugins.order.push(5u64)
+    plugins.slots.push(move slots)
+    plugins
+}
+
+/// The picture that the player draws with these plugins, 320 by 180
+priv fn effect_shot(
+    ctx: u64, mut fx: DesktopEffects, mut painter: pe_render.Painter, mut k: pe_render.Keeper, pic: pe_render.Picture,
+    plugins: Option<view pe_stock.DesktopPluginSet>,
+) -> Vec<u8> needs { std.sys.Stdio, std.test.Asserts, pe.ffi.wgpu.WgpuRaw } {
+    let still = pe_render.Onset { cut: true, jitter: false, read: true }
+    if fx.draw_picture(mut painter, mut k, pic, still, 1.0f32, plugins) is .Err(why) { std.test.assert_eq("draw", why, "") }
+    if w13_exec_check(ctx, mut k) is .Err(why) { std.test.assert_eq("card", why, "") }
+    match picture_rows(ctx, [320u32, 180u32]) { .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("read", why, ""); Vec.new<u8>() } }
+}
+
+test "simulated particles and veils appear in the picture of the player" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, card_turn.Shared } {
+        let (ctx, feats) = w13_open_validated_metal_ctx()
+        assert ctx != 0u64
+        defer { pe.ffi.wgpu.WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (320u32, 180u32)
+        let game = world.Game.default("effects", "Effects")
+        let ground = world.Terrain.default()
+        ground.form = .Flat
+        ground.water = .Dry
+        game.terrain = .Some(move ground)
+        game.environment.vegetation = 0.0f32
+        game.environment.clouds = 0.0f32
+        game.environment.fog = 0.0f32
+        let proj = world.Project.new(move game, world.SceneData.new("main"))
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        pic.lens.eye = pe_math.Vec3.new(3.0f32, 2.2f32, 6.0f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+        k.dev.set_features(feats)
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("open", why, ""); return }
+        }
+        let fx = DesktopEffects {}
+        let empty = effect_shot(ctx, mut fx, mut painter, mut k, pic, .None)
+        assert !fx.vfx.has_gpu()
+        for name in ["prism-fan", "waterfall", "campfire", "trail", "leaves"] {
+            let plugins = preset_after_20_ticks(name)?
+            let full = effect_shot(ctx, mut fx, mut painter, mut k, pic, .Some(plugins))
+            let changed: u64 = 0u64
+            for i in 0u64..(w * h).to_u64() {
+                let apart = 0i32
+                for c in 0u64..3u64 { apart += std.i32.abs(full[i * 4u64 + c].to_i32() - empty[i * 4u64 + c].to_i32()) }
+                if apart > 24i32 { changed += 1u64 }
+            }
+            std.sys.Stdio.eprintln("${name}: ${changed} of ${w * h} pixels differ")
+            assert fx.vfx.rows_active && changed > 100u64
+        }
+        // Without particles the picture is the same as before, and nothing is drawn for them.
+        let drawn = fx.vfx.draws_encoded
+        let _ = effect_shot(ctx, mut fx, mut painter, mut k, pic, .None)
+        assert !fx.vfx.active && fx.vfx.draws_encoded == drawn
+
+        fx.retire_all(mut k.dev)
+        assert !fx.vfx.has_gpu()
+        if w9_b1_metal_drain_give_back(ctx, mut k, mut painter) is .Err(why) { std.test.assert_eq("give back", why, "") }
+        std.test.assert_eq("leases", k.dev.leases.live_count() + k.dev.leases.retired_count(), 0u64)
+    }
+}
+// #endif pe-vfx

@@ -262,6 +262,8 @@ export class Reassembly{
 }
 
 function datagramOf(value){
+  // The port of `pe` speaks to the desktop player only. A page needs one that speaks WebTransport.
+  if(value?.protocol&&value.protocol!=='webtransport')return null
   try{
     const pins=value?.hashes?.map?.(h=>({algorithm:h?.algorithm,value:h?.value instanceof Uint8Array?Array.from(h.value):null}))
     const hashes=route('pins',{url:value?.url,pins,certificateHashes:value?.certificateHashes})
@@ -1084,12 +1086,12 @@ export class NetworkPeer{
   connectWebRtc(options={}){
     if(this.#closed)throw Error('Network peer closed')
     if(this.#rtc)return this.#rtc
-    const dg=this.#transport?.datagramInfo??null
+    // Voice goes over WebRTC. The datagram session of the socket carries input, and a second one has no seat in the room
     this.#rtc=new WebRtcDataChannelClient({
       localSeat:this.seat??0,
       signalingSend:msg=>{this.#transport?.exchange?.(msg)?.catch(()=>{})},
-      webTransportUrl:options.webTransportUrl??dg?.url??null,
-      webTransportCertHashes:options.webTransportCertHashes??dg?.hashes??null,
+      webTransportUrl:options.webTransportUrl??null,
+      webTransportCertHashes:options.webTransportCertHashes??null,
       onChannelMessage:(remoteSeat,label,bytes)=>{
         if(label==='voip-opus')this.#voip?.receiveVoipPacket(bytes)
         options.onChannelMessage?.(remoteSeat,label,bytes)

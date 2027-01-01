@@ -581,3 +581,45 @@ test "compiled_pe_frame_dialogue_kit_route_play_and_cross_process_hydration" {
         svc.close_all_compiled_runs()
     }
 }
+
+priv fn heard_run_ask(mut svc: EngineService, sid: str, op: str, args: str) -> std.json.Value needs { std.test.Asserts } {
+    match svc.call(op, "{\"session\":\"${sid}\",\"requestKey\":\"${op}\",${args}}") {
+        .Ok(s) => object_value(s)
+        .Err(e) => { std.test.assert_eq(op, "${e.code}: ${e.message}", ""); empty_object() }
+    }
+}
+
+test "audio.render of a run hears the corner of a wall and the room that an entity carries" {
+    let render = |zone: str| -> std.json.Value {
+        let svc = EngineService.local("/tmp/svc-audio-rooms", Project.blank("rooms", "Rooms"))
+        let (sess, info_json) = match svc.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return empty_object() }
+        }
+        let head = j_opt_str(object_value(info_json), "revision") ?? ""
+        let sid = sess.id.clone()
+        let script = "@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let tick = std.json.Cursor.new(input).i64_or(\"tick\", 0i64) catch { _ => 0i64 }\n    if tick == 2i64 { return .Ok(\"{\\\"camera\\\":{\\\"eye\\\":[0,2,0],\\\"target\\\":[6,2,0],\\\"fov\\\":50},\\\"sounds\\\":[{\\\"cue\\\":\\\"motor\\\",\\\"instance\\\":\\\"m\\\",\\\"at\\\":[6,2,0]}]}\") }\n    .Ok(\"{\\\"camera\\\":{\\\"eye\\\":[0,2,0],\\\"target\\\":[6,2,0],\\\"fov\\\":50}}\")\n}\n"
+        let audio = "{\"reverb\":0,\"graphs\":{\"motor\":{\"continuous\":true,\"gain\":0.35,\"nodes\":[{\"type\":\"oscillator\",\"id\":\"hum\",\"hz\":450}]}},\"graphMix\":{\"spatial\":{\"panning\":\"pan\",\"occlusion\":{\"budget\":64,\"diffraction\":{\"enabled\":true}}},\"zones\":[${zone}]}}"
+        let play = "{\"state\":{},\"controls\":{\"move\":false,\"look\":false},\"physics\":{\"gravity\":[0,0,0]},\"audio\":${audio}}"
+        let out = JsonOut.with_capacity(1024u64)
+        out.push_str(script)
+        let wall = "{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.2,1,1]}}"
+        let ops = "[{\"op\":\"create\",\"id\":\"blocker\",\"components\":{\"Transform\":{\"translation\":[3,2,0]},\"Body\":${wall}}},{\"op\":\"game.set\",\"field\":\"play\",\"value\":${play}},{\"op\":\"game.set\",\"field\":\"terrain\",\"value\":{\"form\":\"flat\",\"water\":\"dry\"}},{\"op\":\"script.set\",\"id\":\"game\",\"source\":${out.into_str()}}]"
+        let rev = j_opt_str(heard_run_ask(mut svc, sid, "scene.patch", "\"base\":\"${head}\",\"ops\":${ops}"), "revision") ?? ""
+        let rid = j_opt_str(heard_run_ask(mut svc, sid, "run.start", "\"revision\":\"${rev}\""), "run") ?? ""
+        let _ = heard_run_ask(mut svc, sid, "run.step", "\"run\":\"${rid}\",\"expectedTick\":0,\"ticks\":30")
+        heard_run_ask(mut svc, sid, "audio.render", "\"run\":\"${rid}\"")
+    }
+    let box = "\"center\":[0,0,0],\"halfExtents\":[9,9,9],\"send\":0.8"
+    let tied = render("{\"id\":\"cab\",\"entity\":\"blocker\",${box}}")
+    let measured = value_below(tied, ["source", "acoustics"])
+    let count = |v: std.json.Value, key: str| -> u64 { value_below(v, [key.clone()]).as_u64() ?? 0u64 }
+    assert count(measured, "voices") == 1u64 && count(measured, "budget") == 64u64
+    // Five rays to the sound, and more around the wall
+    assert count(measured, "probes") > 20u64 && count(measured, "rays") > count(measured, "probes") * 5u64
+    assert count(value_below(tied, ["source"]), "rooms") == 1u64
+    // The room of the wall reaches the listener
+    let far = render("{\"id\":\"cab\",\"center\":[500,0,0],\"halfExtents\":[1,1,1],\"send\":0.8}")
+    assert value_below(far, ["source"]).get_view("rooms") is .None
+    assert j_opt_f64(tied, "rms", 0.0) > j_opt_f64(far, "rms", 0.0) * 1.05
+}

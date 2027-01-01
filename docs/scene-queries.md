@@ -78,6 +78,7 @@ Ties sort by decreasing penetration, then stable ID, region and bone. Terrain hi
 All reads see the same committed poses throughout dispatch. A pending command to move or disable a platform takes effect during commit. A preview accounts for the kinematic motion already present in the read view. Another command issued this tick can still change the eventual result. Check `movement` on the next tick. A route search shares the navigation expansion budget with the followers. Use `routeCheck` to check a saved corridor or hold `navigate` to continue a search. A ticket is a plan. Actual traversal also depends on moving supports and controllers.
 
 - Behaviors need `Transform` and `Body` read permissions. Terrain, atmosphere and `bone` samples require only `Transform`. The world script has access to both. Calls outside live gameplay hooks fail.
+- `f.queries(…)` of the world script takes a value with one query in each field. All types of the table work. The next tick has the answer of each in `f.result<T>("field")`, and the hits of the rays, sweeps and overlaps in [`f.hits<T>()`](physics.md#queries-and-movement).
 - `f.request("key", query)` delivers its result as `f.result<T>("key")` on the following tick. Use it for asynchronous game systems such as level changes. `f.query` retains its own actor selection, aggregate and visit limits.
 - Neither `f.scene` nor `f.request` has a limit on the number of items. The instruction budget of the script applies to the caller. Route searches also stop at the expansions of the tick, `expansionsPerTick` in [the navigation settings](navigation.md#configure-a-level), and then report `budget`.
 
@@ -91,9 +92,9 @@ pe --session "$SID" script.run tests/fixtures/navigation_sdk.venom --key crossin
 
 It links an irregular collision mesh and a landing with a moving platform. A sensor closes a gate. The bound controller waits until its saved route, ray, sphere sweep and speculative capsule motion agree about the obstruction. The world receives the behavior's verification message, reopens the gate and rechecks the route. The result is the route that `navigation.route` finds over the platform.
 
-In the 360-tick fixture the courier climbed 0.60 m with a short downhill section. It spent 57 ticks riding and missed support on zero ticks. The sensor fired at tick 225, the obstructed route appeared on tick 226, the route cleared on tick 252 and arrival was observed on tick 356.
+In the 360-tick fixture the courier climbed 0.60 m with a short downhill section. It spent 57 ticks riding and missed support on zero ticks. The sensor fired at tick 225, the obstructed route appeared on tick 226, the route cleared on tick 252 and arrival was observed on tick 350.
 
-The behavior also probed 64 remote sensors' layer. Its 2,160 immediate items triggered 3,020 physical scans, including controller subqueries. A lazily built tree reduced candidate visits from a full-scan baseline of 211,400 to 4,661, with 40,792 bounds checks. These are counts of work in this fixture. Construction cost, shape complexity and the density of nearby candidates affect actual frame times.
+The behavior also probed 64 remote sensors' layer. With an earlier version of its scripts, its 2,160 immediate items triggered 3,020 physical scans, including controller subqueries. A lazily built tree reduced candidate visits from a full-scan baseline of 211,400 to 4,661, with 40,792 bounds checks. These are counts of work in this fixture. Construction cost, shape complexity and the density of nearby candidates affect actual frame times.
 
 
 ## Spatial Audits (`scene.audit`) and Causal Inspection (`play.why`)

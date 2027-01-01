@@ -1,0 +1,258 @@
+/// The triangles of a scene at rest, for cameras that must not touch them.
+///
+/// Every shape and every model that stands still is one tree of triangles, shared by all that draw it.
+/// What moves, plays a clip, or bends with a skeleton or a morph keeps its box.
+namespace pe_cinema
+
+/// More triangles than this over all different meshes stay boxes.
+priv const SURVEY_TRIANGLES: u64 = 1_600_000u64
+
+priv const SURVEY_EXAMPLES: u64 = 12u64
+
+/// The records of a scene of the project with its models, as the player reads them.
+fn scene_texts(mut ctx: pe_plugin.AuthorCtx, level: Option<str>) -> Option<world.ProjectTexts> fails { pe_plugin.PluginError } {
+    let .Some(game_txt) = ctx.record("game.json")? else { return .None }
+    let game_val = parse_json_str(game_txt) catch { e => fail to_plugin_err(e) }
+    let own = jread_str(game_val, "scene", "main", "game") catch { e => fail to_plugin_err(e) }
+    let scene_id = match level { .Some(l) => l.clone(), .None => own.clone() }
+    let .Some(scene_txt) = ctx.record("scenes/${scene_id}.scene.json")? else { return .None }
+    let scene_val = parse_json_str(scene_txt) catch { e => fail to_plugin_err(e) }
+    if scene_id != own {
+        jset(mut game_val, "scene", jstr(scene_id))
+        game_txt = jencode_canonical(game_val)
+    }
+
+    let texts = world.ProjectTexts.new(game_txt)
+    let _ = texts.scenes.insert(scene_id.clone(), scene_txt.clone())
+    let rules_id = jread_str(game_val, "rules", "", "game") catch { e => fail to_plugin_err(e) }
+    if !rules_id.is_empty() {
+        if ctx.record("scripts/${rules_id}.venom")? is .Some(stxt) {
+            let _ = texts.scripts.insert(rules_id.clone(), stxt)
+        }
+    }
+    let asset_ids = pe_codec.SortedMap.new<bool>()
+    if jget(scene_val, "entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if jget(items[i], "components") is .Some(comp) {
+                if jget(comp, "Visual") is .Some(vis) {
+                    cinema_collect_visual_assets(vis, mut asset_ids)
+                }
+            }
+        }
+    }
+    let aids = asset_ids.keys_cloned()
+    for i in 0u64..aids.len() {
+        let aid = aids[i].clone()
+        if ctx.record("assets/${aid}.asset.json")? is .Some(atxt) {
+            let _ = texts.assets.insert(aid, atxt)
+        }
+    }
+    .Some(move texts)
+}
+
+/// Ask for the files of all models before any of them is read, since each question starts the
+/// command again.
+priv fn ask_models(mut ctx: pe_plugin.AuthorCtx, texts: world.ProjectTexts) fails { pe_plugin.PluginError } {
+    for i in 0u64..texts.assets.len() {
+        let .Some(text) = texts.assets.val_at_view(i) else { continue }
+        let asset = parse_json_str(text) catch { e => fail to_plugin_err(e) }
+        let digest = jread_str(asset, "digest", "", "asset") catch { e => fail to_plugin_err(e) }
+        let format = jread_str(asset, "format", "", "asset") catch { e => fail to_plugin_err(e) }
+        if !digest.is_empty() && is_model_format(format) { let _ = ctx.stored(digest, format)? }
+    }
+}
+
+fn is_model_format(format: str) -> bool { format == "model" || pe_plugin.model_exchange_format(format) }
+
+/// The triangles of one mesh, or why it has none that hold still.
+priv struct SurveyMesh {
+    faces: Vec<[pe_math.Vec3; 3]>
+    correction: Option<pe_math.Mat4>
+    alpha: bool
+    why: str
+}
+
+priv fn SurveyMesh.none(why: str) -> SurveyMesh {
+    SurveyMesh { faces: Vec.new<[pe_math.Vec3; 3]>(), correction: .None, alpha: false, why: why.clone() }
+}
+
+priv fn SurveyMesh.add(mut m: SurveyMesh, vertices: [art.ModelVertex], indices: [u32], at: pe_math.Mat4) {
+    let i = 0u64
+    while i + 3u64 <= indices.len() {
+        let face = [pe_math.Vec3.zero(); 3]
+        for k in 0u64..3u64 {
+            face[k] = at.transform_point3(pe_math.Vec3.from_array(vertices[indices[i + k].to_u64()].pos))
+        }
+        i += 3u64
+        if face[1u64].sub(face[0u64]).cross(face[2u64].sub(face[0u64])).length_squared() > 1e-24f32 { m.faces.push(face) }
+    }
+}
+
+priv fn shape_faces(v: world.VisualSpec) -> SurveyMesh {
+    let spec = art.VisualSpec.new(v.kind, v.size)
+    spec.segments = v.segments
+    spec.tube = v.tube
+    spec.bevel = v.bevel
+    spec.uv_meters = v.uv_meters
+    if v.kind == "mesh" {
+        spec.positions = v.mesh.positions.clone()
+        spec.indices = v.mesh.indices.clone()
+    }
+    let made = art.build_primitive(spec) catch { e => return SurveyMesh.none("$e") }
+    let out = SurveyMesh.none("")
+    out.add(made.vertices.view_of(), made.indices.view_of(), pe_math.Mat4.identity())
+    out
+}
+
+/// The finest mesh of a model where its nodes rest.
+priv fn model_faces(f: art.ModelFile, shown: u32) -> SurveyMesh {
+    let out = SurveyMesh.none("")
+    out.correction = f.model.correction
+    let rest = f.model.rig.at_rest()
+    let level: art.Level = if f.model.detail is .Some(_) { .Fine { step: 0u64 } } else { .Base }
+    for i in 0u64..f.model.pieces.len() {
+        let p = f.model.pieces[i]
+        if p.skin is .Some(_) || p.morph is .Some(_) { return SurveyMesh.none("skinOrMorph") }
+        if i < 32u64 && (shown >> i.to_u32()) & 1u32 == 0u32 { continue }
+        if p.material.blend || p.material.cutoff > 0.0f32 { out.alpha = true }
+        let at = match p.node { .Some(n) => rest[n], .None => pe_math.Mat4.identity() }
+        let r = f.model.range(level, i)
+        let (a, b) = (r[0u64].to_u64(), r[0u64].to_u64() + r[1u64].to_u64())
+        if level == .Base {
+            out.add(f.stream.vertices.view_of(), f.stream.indices.view_of()[a..b], at)
+        } else {
+            out.add(f.detail.vertices.view_of(), f.detail.indices.view_of()[a..b], at)
+        }
+    }
+    out
+}
+
+priv fn read_faces(mut ctx: pe_plugin.AuthorCtx, p: world.Project, v: world.VisualSpec) -> SurveyMesh fails { pe_plugin.PluginError } {
+    let .Some(aid) = v.asset else { return shape_faces(v) }
+    let .Some(asset) = p.assets.get_view(aid) else { return SurveyMesh.none("missingModel") }
+    if asset.digest.is_empty() || !is_model_format(asset.format) { return SurveyMesh.none("missingModel") }
+    let .Some(raw) = ctx.model_bytes(asset.digest, asset.format, asset.source, asset.settings)? else { return SurveyMesh.none("missingModel") }
+    let file = art.ModelFile.read(raw.view_of()) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed { reason: "cannot read model ${aid}: $e" }
+    }
+    model_faces(file, v.section_mask)
+}
+
+/// What a mesh became: the number of its tree, or why it has none.
+priv struct SurveyTree { tree: Option<u64>, correction: Option<pe_math.Mat4>, alpha: bool, why: str }
+
+/// The triangles of everything in the scene that stands still, as the player places it.
+fn survey_scene(mut ctx: pe_plugin.AuthorCtx, scene: CinemaScene, level: Option<str>) -> MeshSurvey fails { pe_plugin.PluginError } {
+    let out = MeshSurvey.empty()
+    let .Some(texts) = scene_texts(mut ctx, level)? else { return out }
+    ask_models(mut ctx, texts)?
+    let open = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..scene.entities.len() {
+        let e = scene.entities[i]
+        if e.body_sensor || e.collider_sensor || e.is_water_prop { let _ = open.insert(e.id.clone(), true) }
+    }
+    let p = world.read_project_playable(texts).project
+    let parts = art.collect_placed_parts(p)
+    let known = pe_codec.SortedMap.new<SurveyTree>()
+    let fallback = pe_codec.SortedMap.new<str>()
+    let hidden = pe_codec.SortedMap.new<bool>()
+    let triangles = 0u64
+    let closed = 0u64
+    let alpha = 0u64
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        let v = part.visual
+        let e = p.scene.entities[part.entity_index]
+        let seen = v.visible && v.opacity > 0.0f32 && !v.shadow_only && !v.viewmodel && v.form != .Some(.Broken)
+            && (e.visual is .Some(root) && root.visible)
+        if open.contains(part.entity) || !seen {
+            let _ = hidden.insert(part.entity.clone(), true)
+            continue
+        }
+        if fallback.contains(part.entity) { continue }
+        if !part.is_static && p.game.play is .Some(_) {
+            let _ = fallback.insert(part.entity.clone(), "driven")
+            continue
+        }
+        if v.clip is .Some(_) {
+            let _ = fallback.insert(part.entity.clone(), "animated")
+            continue
+        }
+        let key = "${art.scene_mesh_key(v)}/${v.section_mask}"
+        if !known.contains(key) {
+            let mesh = read_faces(mut ctx, p, v)?
+            let row = SurveyTree { tree: .None, correction: mesh.correction, alpha: mesh.alpha, why: mesh.why.clone() }
+            if row.why.is_empty() {
+                if mesh.faces.is_empty() {
+                    row.why = "noTriangles"
+                } else if triangles + mesh.faces.len() > SURVEY_TRIANGLES {
+                    row.why = "tooManyTriangles"
+                } else {
+                    triangles += mesh.faces.len()
+                    let tree = MeshBvhTree.build(mesh.faces.clone())
+                    if tree.solid() { closed += 1u64 }
+                    row.tree = .Some(out.trees.len())
+                    out.trees.push(move tree)
+                }
+            }
+            let _ = known.insert(key.clone(), move row)
+        }
+        let .Some(row) = known.get_view(key) else { continue }
+        let .Some(tree) = row.tree else {
+            let _ = fallback.insert(part.entity.clone(), row.why.clone())
+            continue
+        }
+        let at = DMat4.from_mat4(world.visual_placement_fit(part.local, v.size, row.correction))
+        if !at.is_finite() || std.f64.abs(at.determinant()) <= 1e-18 {
+            let _ = fallback.insert(part.entity.clone(), "flat")
+            continue
+        }
+        if row.alpha || v.opacity < 1.0f32 || v.material is .Some(_) { alpha += 1u64 }
+        out.placements.push(MeshPlacement { id: part.entity.clone(), world: at, tree })
+    }
+
+    // An entity has either all its triangles or its box, so that a box never fills an opening.
+    let kept = Vec.with_capacity<MeshPlacement>(out.placements.len())
+    let placed = 0u64
+    for i in 0u64..out.placements.len() {
+        let pl = out.placements[i]
+        if fallback.contains(pl.id) { continue }
+        placed += out.trees[pl.tree].len()
+        let _ = out.replaced.insert(pl.id.clone(), true)
+        kept.push(MeshPlacement { id: pl.id.clone(), world: pl.world, tree: pl.tree })
+    }
+    let entities = out.replaced.len()
+    out.placements = move kept
+    for i in 0u64..hidden.len() {
+        let .Some(id) = hidden.key_at(i) else { continue }
+        if !fallback.contains(id) { let _ = out.replaced.insert(id.to_owned(), true) }
+    }
+
+    let reasons = pe_codec.SortedMap.new<u64>()
+    let examples = JObj.new()
+    for i in 0u64..fallback.len() {
+        if fallback.key_at(i) is .Some(id) && fallback.val_at_view(i) is .Some(why) {
+            let _ = reasons.insert(why.to_owned(), (reasons.get_cloned(why) ?? 0u64) + 1u64)
+            if i < SURVEY_EXAMPLES { examples.put(id.to_owned(), jstr(why.to_owned())) }
+        }
+    }
+    let counts = JObj.new()
+    for i in 0u64..reasons.len() {
+        if reasons.key_at(i) is .Some(why) && reasons.val_at_view(i) is .Some(n) { counts.put(why.to_owned(), ju64(n)) }
+    }
+    let report = JObj.new()
+    report.put("source", jstr("finest triangles of shapes and models at rest"))
+    report.put("instances", ju64(out.placements.len()))
+    report.put("entities", ju64(entities))
+    report.put("uniqueMeshes", ju64(out.trees.len()))
+    report.put("closedMeshes", ju64(closed))
+    report.put("uniqueTriangles", ju64(triangles))
+    report.put("placedTriangles", ju64(placed))
+    report.put("materialOrAlphaOverrides", ju64(alpha))
+    report.put("fallbackCounts", counts.build())
+    report.put("fallbackExamples", examples.build())
+    report.put("hiddenOrSensorEntities", ju64(hidden.len()))
+    report.put("opacity", jstr("two-sided surface, no texture alpha test"))
+    out.report = report.build()
+    out
+}

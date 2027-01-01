@@ -37,7 +37,9 @@ typedef HMODULE pe_dylib_t;
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netdb.h>
 #include <netinet/tcp.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
@@ -489,6 +491,34 @@ int64_t pe_net_tcp_accept(int64_t listener, PeNetAddr *out_peer, PeNetIoResult *
     return (int64_t)c;
 }
 
+int32_t pe_net_resolve(const uint8_t *host_ptr, uint64_t host_len, uint16_t port, PeNetAddr *out, uint64_t out_len) {
+    if (!out || out_len == 0u) return PE_NET_ERR_INVALID_ARG;
+    if (!host_ptr || host_len == 0u || host_len > 253u) return PE_NET_ERR_INVALID_ARG;
+    pe_net_ensure_init();
+    char host[256];
+    memcpy(host, host_ptr, (size_t)host_len);
+    host[host_len] = '\0';
+    struct addrinfo want;
+    memset(&want, 0, sizeof(want));
+    want.ai_family = AF_UNSPEC;
+    want.ai_socktype = SOCK_STREAM;
+    struct addrinfo *found = NULL;
+    if (getaddrinfo(host, NULL, &want, &found) != 0) return PE_NET_ERR_ADDR;
+    int32_t count = 0;
+    for (struct addrinfo *a = found; a && (uint64_t)count < out_len; a = a->ai_next) {
+        if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
+        struct sockaddr_storage ss;
+        memset(&ss, 0, sizeof(ss));
+        memcpy(&ss, a->ai_addr, (size_t)a->ai_addrlen);
+        memset(&out[count], 0, sizeof(out[count]));
+        pe_sockaddr_to_addr(&ss, &out[count]);
+        out[count].port = port;
+        count++;
+    }
+    freeaddrinfo(found);
+    return count > 0 ? count : PE_NET_ERR_ADDR;
+}
+
 int64_t pe_net_tcp_connect(const PeNetAddr *remote_addr, PeNetIoResult *out) {
     pe_net_ensure_init();
     if (out) memset(out, 0, sizeof(*out));
@@ -912,6 +942,15 @@ uint64_t pe_net_tls_ctx_new_pem(
         SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     }
 
+    /* The sockets never block, so a write may take a part, and the caller's buffer may have moved
+     * or grown by the time it repeats the rest. */
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    if (cfg->is_server) {
+        /* A server that asks for certificates refuses to resume a session without this. */
+        static const unsigned char name[] = "psychoengine";
+        SSL_CTX_set_session_id_context(ctx, name, (unsigned int)(sizeof(name) - 1u));
+    }
+
     if (!cfg->is_server && alpn_ptr && alpn_len > 0 && alpn_len <= 255u) {
         unsigned char wire[256];
         wire[0] = (unsigned char)alpn_len;
@@ -939,6 +978,25 @@ void pe_net_tls_ctx_free(uint64_t ctx_handle) {
 #endif
 }
 
+/* OpenSSL writes with write(), which raises SIGPIPE when the other side is gone. That would end the
+ * whole server because one player left. */
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+static void pe_quiet_broken_pipe(int64_t tcp_sock) {
+#if defined(SO_NOSIGPIPE)
+    int one = 1;
+    setsockopt((pe_sock_t)tcp_sock, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, sizeof(one));
+#elif defined(SIGPIPE)
+    struct sigaction now;
+    (void)tcp_sock;
+    if (sigaction(SIGPIPE, NULL, &now) == 0 && now.sa_handler == SIG_DFL) {
+        signal(SIGPIPE, SIG_IGN);
+    }
+#else
+    (void)tcp_sock;
+#endif
+}
+#endif
+
 uint64_t pe_net_tls_wrap_fd(
     uint64_t ctx_handle,
     int64_t tcp_sock,
@@ -954,6 +1012,7 @@ uint64_t pe_net_tls_wrap_fd(
         SSL_free(ssl);
         return 0u;
     }
+    pe_quiet_broken_pipe(tcp_sock);
     if (is_server) {
         SSL_set_accept_state(ssl);
     } else {
@@ -962,7 +1021,17 @@ uint64_t pe_net_tls_wrap_fd(
             char host[256];
             memcpy(host, sni_ptr, (size_t)sni_len);
             host[sni_len] = '\0';
-            SSL_set_tlsext_host_name(ssl, host);
+            /* A certificate counts only for the server that it names. Without this, whoever has any
+             * certificate of a known authority could answer for every other server. */
+            X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+            if (X509_VERIFY_PARAM_set1_ip_asc(param, host) != 1) {
+                ERR_clear_error();
+                if (X509_VERIFY_PARAM_set1_host(param, host, 0) != 1) {
+                    SSL_free(ssl);
+                    return 0u;
+                }
+                SSL_set_tlsext_host_name(ssl, host);
+            }
         }
     }
     return (uint64_t)(uintptr_t)ssl;
@@ -976,6 +1045,8 @@ int32_t pe_net_tls_handshake(uint64_t ssl_handle) {
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
     if (ssl_handle == 0u) return PE_NET_ERR_INVALID_ARG;
     SSL *ssl = (SSL *)(uintptr_t)ssl_handle;
+    /* SSL_get_error also looks at what an earlier connection of this thread left behind. */
+    ERR_clear_error();
     int rc = SSL_do_handshake(ssl);
     if (rc == 1) return PE_NET_OK;
     int err = SSL_get_error(ssl, rc);
@@ -1006,6 +1077,7 @@ void pe_net_tls_send(uint64_t ssl_handle, const uint8_t *data_ptr, uint64_t data
     }
     SSL *ssl = (SSL *)(uintptr_t)ssl_handle;
     int chunk = (data_len > 0x7FFFFFFFu) ? 0x7FFFFFFF : (int)data_len;
+    ERR_clear_error();
     int n = SSL_write(ssl, data_ptr, chunk);
     if (n > 0) {
         out->bytes = (uint64_t)n;
@@ -1037,6 +1109,7 @@ void pe_net_tls_recv(uint64_t ssl_handle, uint8_t *buf_ptr, uint64_t buf_len, Pe
     }
     SSL *ssl = (SSL *)(uintptr_t)ssl_handle;
     int chunk = (buf_len > 0x7FFFFFFFu) ? 0x7FFFFFFF : (int)buf_len;
+    ERR_clear_error();
     int n = SSL_read(ssl, buf_ptr, chunk);
     if (n > 0) {
         out->bytes = (uint64_t)n;
@@ -1099,8 +1172,10 @@ void pe_net_tls_close(uint64_t ssl_handle) {
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
     if (ssl_handle != 0u) {
         SSL *ssl = (SSL *)(uintptr_t)ssl_handle;
+        ERR_clear_error();
         SSL_shutdown(ssl);
         SSL_free(ssl);
+        ERR_clear_error();
     }
 #else
     (void)ssl_handle;
@@ -1118,7 +1193,8 @@ void pe_net_tls_close(uint64_t ssl_handle) {
 
 #define PE_QUIC_MAX_MTU         1200u
 #define PE_QUIC_MIN_MTU         128u
-#define PE_QUIC_MAX_CONNS       64u
+#define PE_QUIC_MAX_CONNS       256u
+#define PE_QUIC_IDLE_NS         10000000000ull /* A silent connection gives its place to a new one after 10 s */
 #define PE_QUIC_RX_RING_CAP     64u
 
 #define PE_QUIC_LONG_INITIAL    0xC0u
@@ -1203,6 +1279,7 @@ typedef struct PeQuicConnSlot {
     uint32_t  tx_pkt_num;
     uint32_t  rx_pkt_num;
     uint8_t   peer_cert_sha256[32];
+    uint64_t  heard_ns; /* When the peer sent something last */
 } PeQuicConnSlot;
 
 typedef struct PeQuicRxItem {
@@ -1267,19 +1344,31 @@ static PeQuicConnSlot *pe_quic_find_conn(PeQuicEndpoint *ep, uint64_t cid) {
 static PeQuicConnSlot *pe_quic_alloc_conn(PeQuicEndpoint *ep, uint64_t cid, const PeNetAddr *peer) {
     PeQuicConnSlot *existing = pe_quic_find_conn(ep, cid);
     if (existing) return existing;
+    uint64_t now = pe_now_ns();
+    PeQuicConnSlot *slot = NULL;
     for (uint32_t i = 0; i < PE_QUIC_MAX_CONNS; i++) {
-        if (ep->conns[i].state == 0u) {
-            memset(&ep->conns[i], 0, sizeof(ep->conns[i]));
-            ep->conns[i].conn_id = cid;
-            ep->conns[i].peer_cid = cid;
-            if (peer) ep->conns[i].peer_addr = *peer;
-            ep->conns[i].state = 1u;
-            ep->conns[i].negotiated_mtu = ep->mtu;
-            ep->stats.active_conns++;
-            return &ep->conns[i];
-        }
+        PeQuicConnSlot *c = &ep->conns[i];
+        if (c->state == 0u) { slot = c; break; }
+        if (now - c->heard_ns > PE_QUIC_IDLE_NS && (!slot || c->heard_ns < slot->heard_ns)) slot = c;
     }
-    return NULL;
+    if (!slot) return NULL;
+    if (slot->state == 0u) ep->stats.active_conns++;
+    memset(slot, 0, sizeof(*slot));
+    slot->conn_id = cid;
+    slot->peer_cid = cid;
+    if (peer) slot->peer_addr = *peer;
+    slot->state = 1u;
+    slot->negotiated_mtu = ep->mtu;
+    slot->heard_ns = now;
+    return slot;
+}
+
+/* The connection that a packet names. 0 stands for "the latest one" only when this side sends:
+ * a stranger must not reach the connection of somebody else with it. */
+static PeQuicConnSlot *pe_quic_heard_conn(PeQuicEndpoint *ep, uint64_t cid) {
+    PeQuicConnSlot *conn = cid ? pe_quic_find_conn(ep, cid) : NULL;
+    if (conn) conn->heard_ns = pe_now_ns();
+    return conn;
 }
 
 static void pe_quic_send_long_pkt(
@@ -1527,8 +1616,9 @@ void pe_net_quic_poll(uint64_t ep_handle, uint32_t max_events, PeNetIoResult *ou
             const uint8_t *peer_cert = wire + 32u + alen;
 
             if (first == PE_QUIC_LONG_INITIAL) {
-                PeQuicConnSlot *conn = pe_quic_alloc_conn(ep, dcid, &from);
+                PeQuicConnSlot *conn = dcid ? pe_quic_alloc_conn(ep, dcid, &from) : NULL;
                 if (conn) {
+                    conn->heard_ns = pe_now_ns();
                     conn->peer_addr = from;
                     conn->peer_cid = scid;
                     conn->rx_pkt_num = pn;
@@ -1544,7 +1634,7 @@ void pe_net_quic_poll(uint64_t ep_handle, uint32_t max_events, PeNetIoResult *ou
                     pe_quic_send_long_pkt(ep, &from, PE_QUIC_LONG_SRV_HELLO, dcid, dcid, conn->tx_pkt_num++, NULL, 0u);
                 }
             } else if (first == PE_QUIC_LONG_SRV_HELLO) {
-                PeQuicConnSlot *conn = pe_quic_find_conn(ep, dcid);
+                PeQuicConnSlot *conn = pe_quic_heard_conn(ep, dcid);
                 if (conn) {
                     conn->peer_addr = from;
                     conn->peer_cid = scid;
@@ -1561,13 +1651,13 @@ void pe_net_quic_poll(uint64_t ep_handle, uint32_t max_events, PeNetIoResult *ou
                     pe_quic_send_long_pkt(ep, &from, PE_QUIC_LONG_HS_DONE, dcid, dcid, conn->tx_pkt_num++, NULL, 0u);
                 }
             } else if (first == PE_QUIC_LONG_HS_DONE) {
-                PeQuicConnSlot *conn = pe_quic_find_conn(ep, dcid);
+                PeQuicConnSlot *conn = pe_quic_heard_conn(ep, dcid);
                 if (conn) {
                     conn->state = 2u;
                     ep->stats.last_rx_conn_id = dcid;
                 }
             } else if (first == PE_QUIC_LONG_CLOSE) {
-                PeQuicConnSlot *conn = pe_quic_find_conn(ep, dcid);
+                PeQuicConnSlot *conn = pe_quic_heard_conn(ep, dcid);
                 if (conn && conn->state != 0u) {
                     conn->state = 0u;
                     if (ep->stats.active_conns > 0u) ep->stats.active_conns--;
@@ -1594,15 +1684,14 @@ void pe_net_quic_poll(uint64_t ep_handle, uint32_t max_events, PeNetIoResult *ou
             size_t payload_len = (size_t)dgram_len - qsid_bytes;
             if (payload_len > PE_QUIC_MAX_MTU) continue;
 
-            PeQuicConnSlot *conn = pe_quic_find_conn(ep, dcid);
-            if (!conn && ep->cfg.is_server) {
+            PeQuicConnSlot *conn = pe_quic_heard_conn(ep, dcid);
+            if (!conn && dcid && ep->cfg.is_server) {
                 conn = pe_quic_alloc_conn(ep, dcid, &from);
                 if (conn) conn->state = 2u;
             }
-            if (conn) {
-                conn->peer_addr = from;
-                conn->rx_pkt_num = pn;
-            }
+            if (!conn) continue;
+            conn->peer_addr = from;
+            conn->rx_pkt_num = pn;
             ep->stats.last_rx_conn_id = dcid;
             ep->stats.packets_recv++;
             ep->stats.bytes_recv += (uint64_t)payload_len;

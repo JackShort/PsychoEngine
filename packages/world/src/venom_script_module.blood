@@ -175,32 +175,6 @@ priv fn vm_member_json(obj: std.json.Value, name: str, otherwise: str) -> str {
     match obj.get_view(name) { .Some(val) => std.json.encode<std.json.Value>(val), _ => otherwise.clone() }
 }
 
-/// Give every callback its argument names. A caller can name its arguments freely.
-priv fn vm_callback(source: str, callback: str) -> str {
-    if !source.contains("pub fn ${callback}(") { return "" }
-    let .Some((params, body)) = vm_extract_named_fn_body(source, "pub fn ${callback}(") else { return "" }
-    let args = vm_split_top_args(params)
-    if args.len() != 2u64 || !args[0].contains("str") || !args[1].contains("str") { return "" }
-    let a = args[0].split(":")[0].trim()
-    let b = args[1].split(":")[0].trim()
-    let prefix = ""
-    if a != "state" && a != "_" { prefix = "let ${a} = state\n" }
-    if b != "input" && b != "_" { prefix = "${prefix}let ${b} = input\n" }
-    "${prefix}${body}"
-}
-
-priv fn vm_source_callbacks(src: str) -> pe_codec.SortedMap<str> {
-    let out = pe_codec.SortedMap.new<str>()
-    for pair in [
-        ("step", "run"), ("step", "step"), ("onSpawn", "on_spawn"), ("onTick", "on_tick"), ("onTrigger", "on_trigger"),
-        ("onBatch", "on_batch"), ("onMessage", "on_message"), ("onTimer", "on_timer"), ("onDestroy", "on_destroy")
-    ] {
-        let body = vm_callback(src, pair.1)
-        if !body.is_empty() { let _ = out.insert(pair.0.clone(), move body) }
-    }
-    out
-}
-
 /// Pure-Venom deterministic standalone script, shared by the authoring host and both players.
 pub struct VenomScriptModule {
     /// Diagnostic only. Forks inherit the total so abandoned worker rows
@@ -225,8 +199,7 @@ pub fn VenomScriptModule.for_script(script_source: str, rules_id: str) -> VenomS
     let extracted = extract_rules_script(script_source, rules_id)
     let still = extracted.trim().is_empty() || script_keeps_its_state(extracted)
     let sig = if still { "still_v1" } else { canonical_script_digest(extracted) }
-    let callbacks = if still { pe_codec.SortedMap.new<str>() } else { vm_source_callbacks(extracted) }
-    let programs = vm_compile_callbacks(callbacks)
+    let (callbacks, programs) = vm_source_programs(if still { "" } else { extracted })
     VenomScriptModule {
         state_json: "{}"
         script_source: move extracted
@@ -289,10 +262,9 @@ pub fn VenomScriptModule.load_behaviors(mut m: VenomScriptModule, proj: Project,
         } else {
             proj.scripts.get_cloned(script) ?? ""
         }
-        let callbacks = vm_source_callbacks(source)
+        let (callbacks, programs) = vm_source_programs(source)
         // Typed pe.Own programs have their own compiled ScriptRun, never interpret them as JSON hooks.
         if callbacks.is_empty() && !source.trim().is_empty() { continue }
-        let programs = vm_compile_callbacks(callbacks)
         m.behaviors.push(VmBehavior {
             source: move source
             version: vm_member_u64(def, "version", 1u64).to_u32()
@@ -331,32 +303,14 @@ pub fn VenomScriptModule.needs_full_view(m: VenomScriptModule) -> bool {
 /// Evaluates `pub fn migrate(state: str, from: u32) -> Result<str, str>` from `script_source` if present.
 /// Returns `.None` when the script declares no `migrate` function.
 pub fn eval_migrate_fn(script_source: str, state_json: str, from_version: u32) -> Option<Result<str, str>> {
-    let extracted = vm_extract_named_fn_body(script_source, "pub fn migrate(")
-    let .Some((params_str, body)) = extracted else { return .None }
-    let state_param = "state"
-    let from_param = "from"
+    if !script_source.contains("pub fn migrate(") { return .None }
+    let plain = vm_plain_source(script_source)
+    let .Some((params_str, body, line)) = vm_extract_named_fn_body(plain, "pub fn migrate(") else { return .None }
     let params = vm_split_top_args(params_str)
-    if params.len() >= 1u64 {
-        let p0 = params[0u64]
-        let pb0: [u8] = p0
-        let n0 = match vm_find_top_byte(pb0, 0u64, 58u8) {
-            .Some(c) => vm_slice_str(pb0, 0u64, c).trim()
-            .None => p0.trim()
-        }
-        if !n0.is_empty() { state_param = n0 }
-    }
-    if params.len() >= 2u64 {
-        let p1 = params[1u64]
-        let pb1: [u8] = p1
-        let n1 = match vm_find_top_byte(pb1, 0u64, 58u8) {
-            .Some(c) => vm_slice_str(pb1, 0u64, c).trim()
-            .None => p1.trim()
-        }
-        if !n1.is_empty() { from_param = n1 }
-    }
-    let prefix = ""
-    if state_param != "state" && state_param != "_" { prefix = "let ${state_param} = state\n" }
-    let prog = vm_compile_body("${prefix}${body}", from_param)
+    let from_param = if params.len() >= 2u64 { params[1u64].split(":")[0u64].trim() } else { "from" }
+    let prefix = if params.is_empty() { "" } else { vm_renamed(params[0u64], "state") }
+    let prog = vm_compile_body("${prefix}${body}", line, if from_param.is_empty() { "from" } else { from_param }, vm_constants(plain))
+    if prog.refusal() is .Some(why) { return .Some(.Err(why)) }
     let env = VmEnv.for_migrate(prog.slot_count, state_json, prog.extra_slot, from_version.to_i64())
     let dummy_view = WorldView {
         world_id: "main"
@@ -459,6 +413,27 @@ pub fn VenomScriptModule.migrate_from(
         sdk.inbox[i].data_json = migration_value(schema, key, sdk.inbox[i].data_json)?
     }
     .Ok(())
+}
+
+/// What the interpreter cannot run in the scripts of a project that have the form with `state: str`:
+/// the rules, and the behaviors of `play.sdk`.
+pub fn Project.script_refusals(p: Project) -> Vec<Issue> {
+    let out = Vec.new<Issue>()
+    let names: Vec<str> = [p.game.rules.clone()]
+    if p.game.play is .Some(play) && play.sdk_json is .Some(sdk) && json_parse(sdk) is .Ok(config) {
+        if config.get_view("behaviors") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                let name = vm_member_str(values[i], "script", keys[i])
+                if !names.contains(name) { names.push(move name) }
+            }
+        }
+    }
+    for name in names {
+        let source = p.scripts.get_cloned(name) ?? ""
+        if name == p.game.rules && !has_json_entry(source) { continue }
+        for why in script_refusals(source) { out.push(Issue { path: "scripts/${name}", message: why.clone() }) }
+    }
+    out
 }
 
 impl GameplayModule for VenomScriptModule {

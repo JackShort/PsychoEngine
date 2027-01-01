@@ -94,6 +94,7 @@ pub fn execute_network_author_command(
         if !(transport == "ws" || transport == "relay") {
             fail pe_plugin.refused("invalid_transport", "a standby listens with transport ws or relay", "{}")
         }
+        check_standby_options(args, transport)?
         let ttl = arg_opt_u64(args, "ttlSeconds").unwrap_or(120u64)
         let takeover = arg_opt_u64(args, "takeoverSeconds").unwrap_or(5u64)
         if takeover < 2u64 || takeover > 120u64 {
@@ -369,44 +370,39 @@ pub fn execute_network_author_command(
         let from_t = arg_opt_u64(args, "from").unwrap_or(0u64).to_u32()
         let to_t = arg_opt_u64(args, "to").unwrap_or(0xFFFF_FFFFu64).to_u32()
         let limit = arg_opt_u64(args, "limit").unwrap_or(64u64)
+        let after = arg_opt_u64(args, "cursor").unwrap_or(0u64)
         let rows = Vec.new<u8>()
         rows.push(91u8)
         let total: u64 = 0u64
         let emitted: u64 = 0u64
         for i in 0u64..doc.room.trace.entries.len() {
             let e = doc.room.trace.entries[i]
-            if e.tick < from_t || e.tick > to_t { continue }
+            if e.tick < from_t || e.tick >= to_t { continue }
             if client_f is .Some(cf) && cf != e.client { continue }
             if kind_f is .Some(kf) && kf != e.kind { continue }
             total += 1u64
-            if emitted >= limit { continue }
+            if e.cursor <= after || emitted >= limit { continue }
             if emitted > 0u64 { rows.push(44u8) }
             let row = "{\"cursor\":${e.cursor},\"tick\":${e.tick},\"kind\":${json_str_lit(e.kind)},\"client\":${json_str_lit(e.client)},\"detail\":${json_str_lit(e.detail)}}"
             let rb: [u8] = row; push_bytes(mut rows, rb)
             emitted += 1u64
         }
         rows.push(93u8)
-        return "{\"network\":${json_str_lit(net_id)},\"tick\":${doc.room.tick()},\"rows\":${std.text.from_utf8_lossy(rows.view_of())},\"total\":${total},\"discarded\":0}"
+        return "{\"network\":${json_str_lit(net_id)},\"tick\":${doc.room.tick()},\"rows\":${std.text.from_utf8_lossy(rows.view_of())},\"total\":${total},\"discarded\":${doc.room.trace.cursor - doc.room.trace.entries.len()}}"
     }
 
     if cmd == "network.compare" {
         let client_f = arg_opt_str(args, "client")
-        let auth_dig = doc.room.server.world.digest()
-        let mismatches: u64 = doc.room.trace.mismatches
-        let first_j: str = "null"
+        let from_t = arg_opt_u64(args, "from").unwrap_or(0u64).to_u32()
+        let to_t = arg_opt_u64(args, "to").unwrap_or(0xFFFF_FFFFu64).to_u32()
+        let (first, mismatches) = doc.room.trace.divergence(client_f, from_t, to_t)
         let min_conf: u32 = doc.room.tick()
         for i in 0u64..doc.room.peers.len() {
-            let p = doc.room.peers[i]
+            let p: view PeerReplica = doc.room.peers[i]
             if client_f is .Some(cf) && cf != p.id { continue }
             if p.confirmed_tick < min_conf { min_conf = p.confirmed_tick }
-            if p.confirmed_digest_str() != auth_dig {
-                mismatches += 1u64
-                if first_j == "null" {
-                    first_j = "{\"client\":${json_str_lit(p.id)},\"tick\":${p.confirmed_tick},\"expected\":${json_str_lit(auth_dig)},\"actual\":${json_str_lit(p.confirmed_digest_str())}}"
-                }
-            }
         }
-        return "{\"network\":${json_str_lit(net_id)},\"first\":${first_j},\"mismatches\":${mismatches},\"confirmedTick\":${min_conf},\"converged\":${doc.room.is_converged()}}"
+        return "{\"network\":${json_str_lit(net_id)},\"first\":${first ?? "null"},\"mismatches\":${mismatches},\"confirmedTick\":${min_conf},\"converged\":${doc.room.is_converged()}}"
     }
 
     if cmd == "network.query" {
@@ -533,6 +529,7 @@ pub fn execute_network_author_command(
         let lobby = arg_opt_bool(args, "lobby").unwrap_or(false)
             || arg_opt_str(args, "joinCode") is .Some(_)
             || arg_opt_u64(args, "maxSpectators").unwrap_or(0u64) > 0u64
+        check_listen_options(args, transport, lobby, doc.room.config.seats.len())?
         let standby = arg_opt_bool(args, "standby").unwrap_or(false)
         let datagram = arg_opt_bool(args, "datagram").unwrap_or(false)
         let presentation = arg_opt_bool(args, "presentation").unwrap_or(false) || arg_opt_str(args, "package") is .Some(_)

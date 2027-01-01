@@ -110,10 +110,9 @@ struct DesktopEffects {
     hair: pe_hair.HairRenderState = pe_hair.HairRenderState.dormant()
     hair_bridge: pe_hair.HairStageBridge = pe_hair.HairStageBridge.new()
     // #endif pe-hair
-    // #if pe-nanite-ext
-    nanite_ext: pe_nanite_ext.NaniteExtRenderState = pe_nanite_ext.NaniteExtRenderState.dormant()
-    nanite_disp_bridge: pe_nanite_ext.NaniteMicroDispBridge = pe_nanite_ext.NaniteMicroDispBridge.new()
-    // #endif pe-nanite-ext
+    // #if pe-displacement
+    displacement: pe_displacement.DisplacementState = pe_displacement.DisplacementState.dormant()
+    // #endif pe-displacement
     surface: DesktopStageSurface = DesktopStageSurface {}
 }
 
@@ -240,10 +239,9 @@ fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice)
     e.hair.retire(mut d)
     e.hair_bridge.clear()
     // #endif pe-hair
-    // #if pe-nanite-ext
-    e.nanite_ext.retire(mut d)
-    e.nanite_disp_bridge.clear()
-    // #endif pe-nanite-ext
+    // #if pe-displacement
+    e.displacement.retire(mut d)
+    // #endif pe-displacement
 }
 
 fn DesktopEffects.has_destruction(project: world.Project) -> bool {
@@ -342,6 +340,8 @@ struct LaterWishes {
     /// The smoke of a gas, also of one that has been there from the start and is still clear.
     smoke: bool = false
     sky: bool = false
+    /// Particles of an effect, which a script or a moment in the game may start
+    sparks: bool = false
     /// How many broken pieces the game simulates on the card. They need no script to appear.
     pieces: u32 = 0u32
 }
@@ -361,6 +361,9 @@ fn LaterWishes.of(run: world.Run<world.VenomScriptModule, pe_stock.DesktopPlugin
     // #if pe-atmosphere
     w.sky = run.plugins.slots[0u64].atmosphere is .Some(_) && run.mentions("atmosphere")
     // #endif pe-atmosphere
+    // #if pe-vfx
+    if world.plugin_view(run.plugins.slots[0u64].vfx) is .Some(sim) { w.sparks = pe_vfx.vfx_state_may_have_rows(sim.vfx) }
+    // #endif pe-vfx
     // #if pe-destruction
     if world.plugin_view(run.plugins.slots[0u64].destruction) is .Some(sim) { w.pieces = sim.game.config.effective_gpu_debris_capacity() }
     // #endif pe-destruction
@@ -382,6 +385,9 @@ fn DesktopEffects.prepare_next_program(mut fx: DesktopEffects, mut k: pe_render.
     // #if pe-atmosphere
     if w.sky && fx.atmosphere.prepare_next_program(mut k)? { return .Ok(true) }
     // #endif pe-atmosphere
+    // #if pe-vfx
+    if w.sparks && fx.vfx.prepare_programs(mut k.dev, painter.plugin_frame_layout())? { return .Ok(true) }
+    // #endif pe-vfx
     // #if pe-destruction
     if fx.debris.prepare_next_program(mut k.dev, painter.plugin_frame_layout(), w.pieces)? { return .Ok(true) }
     // #endif pe-destruction
@@ -494,12 +500,9 @@ fn DesktopEffects.prepare(
         if e.hair.active { e.active = true }
     }
     // #endif pe-hair
-    // #if pe-nanite-ext
-    if painter.render_toggles().nanite_tessellation || e.nanite_ext.has_gpu() {
-        e.nanite_ext.prepare_from_painter(mut k.dev, painter, picture)?
-        if e.nanite_ext.active { e.active = true }
-    }
-    // #endif pe-nanite-ext
+    // #if pe-displacement
+    if painter.has_refine() { e.active = true }
+    // #endif pe-displacement
     .Ok(())
 }
 
@@ -527,7 +530,7 @@ fn DesktopEffects.encode(
     // #endif pe-destruction
     // #if pe-vfx
     if e.vfx.active {
-        e.vfx.encode(stage, mut enc, ctx.frame_group, ctx.pass_ctx, mut d, ctx.path_shown)
+        e.vfx.encode(stage, mut enc, ctx.frame_group, ctx.pass_ctx, mut d, ctx.path_shown, .Some(ctx.color_image.id), ctx.motion_view.id)
     }
     // #endif pe-vfx
     // #if pe-photoreal
@@ -536,9 +539,9 @@ fn DesktopEffects.encode(
     // #if pe-hair
     e.hair.encode_stage(stage, ctx, mut enc, mut d)
     // #endif pe-hair
-    // #if pe-nanite-ext
-    e.nanite_ext.encode_stage(stage, ctx, mut enc, mut d)
-    // #endif pe-nanite-ext
+    // #if pe-displacement
+    e.displacement.encode_stage(stage, ctx, mut enc, mut d)
+    // #endif pe-displacement
 }
 
 fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
@@ -572,9 +575,9 @@ fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
     // #if pe-hair
     if e.hair.active { e.hair.check()? }
     // #endif pe-hair
-    // #if pe-nanite-ext
-    if e.nanite_ext.active { e.nanite_ext.check()? }
-    // #endif pe-nanite-ext
+    // #if pe-displacement
+    e.displacement.check()?
+    // #endif pe-displacement
     .Ok(())
 }
 

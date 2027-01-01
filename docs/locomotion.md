@@ -87,15 +87,14 @@ pub fn step(mut _s: State, mut f: pe.Frame) {
 
 For a collision-aware controller, send its desired velocity to animation and let the movement system decide how far to travel. For a root-motion action, submit the displacement of the clip to the [character sweep](physics.md) before moving a solid kinematic body. The selector itself never moves a body. A phase jump suppresses markers and root displacement from skipped portions of the clip.
 
-This example runs a non-looping `walk` action with stripped XZ movement. The simulation does not pass the root displacement to scripts yet, so the script takes it from the clip's clock. It uses the previous playback interval even on the tick when the clip reaches its end. The final displacement therefore reaches the sweep. Keeping the animation clock independent of the achieved distance allows a blocked action to finish.
+This example runs a non-looping `walk` action with stripped XZ movement. `rootDelta` is what the root of the clip went in the last tick, in world axes, also on the tick when the clip reaches its end. The final displacement therefore reaches the sweep. Keeping the animation clock independent of the achieved distance allows a blocked action to finish.
 
 ```venom
-/// The length of the clip and how far it goes, from the last row of its motion table.
-const LENGTH: f32 = 1.1f32
-const DISTANCE: f32 = 1.2f32
+@derive(std.Json)
+pub struct State { pub done: bool = false }
 
 @derive(std.Json)
-pub struct State { pub seconds: f32 = 0.0f32, pub done: bool = false }
+struct Played { clipEnded: bool, rootDelta: [f32; 3] }
 
 @derive(std.Json)
 struct Rest { velocity: [f32; 3] }
@@ -112,13 +111,10 @@ struct Sweep { displacement: [f32; 3], stepHeight: f32 }
 struct Move { r#type: str, value: Sweep }
 
 pub fn step(mut s: State, mut f: pe.Frame) {
-    let guide = f.look("guide")
-    if f.text(guide.clip) == "walk" && !s.done {
-        let ahead = DISTANCE * (guide.seconds - s.seconds) / LENGTH
-        let actions: Vec<Move> = [Move { r#type: "moveAndSlide", value: Sweep { displacement: [0.0f32, 0.0f32, ahead], stepHeight: 0.0f32 } }]
+    if !s.done && f.text(f.look("guide").clip) == "walk" && f.read<str, Played>("guide", "Animation") is .Some(walk) {
+        let actions: Vec<Move> = [Move { r#type: "moveAndSlide", value: Sweep { displacement: walk.rootDelta, stepHeight: 0.0f32 } }]
         f.set_field("guide", "actions", actions)
-        s.seconds = guide.seconds
-        s.done = guide.seconds >= LENGTH
+        s.done = walk.clipEnded
     }
     if s.done {
         f.set_field("guide", "animation", Resting { locomotion: Rest { velocity: [0.0f32, 0.0f32, 0.0f32] } })
@@ -156,7 +152,7 @@ The graph evaluates one phase per eligible clip. It continues the current phase 
 - `play.actors` exposes `animation.locomotion` with the last decision, support-relative velocity, contact start ticks and anchors. `since` is the tick the pin was set. After a renewal, `landed` is the tick of the first contact, and `settle.offset` is what is left of the slide, in the support's frame. A decision records clip, sample frame, playback rate, reason, candidate count, component costs, RMS errors and contact bit changes.
 - `view.diagnose` followed by `view.records` with `table:"visuals"` returns the rendered foot transforms. In a visual's `locomotion` object, `tick` is the last selection tick. Use `frameStamp.tick` for the observation time. Match consecutive contacts by node, support and `since`. Compare `rawLocal` and `local` to measure sliding independently of platform movement. `error` is the final distance to the anchor. `angle` is the residual normal angle in radians.
 - A supported forefoot reports `contacts[].toe` with the node index, effective weight and `rawAngle` and `angle` before and after correction. Angles are radians from the support normal. `models.pose` with a locomotion request also returns `summary.locomotion.surfaces` at the requested `lod`. This measures actual vertices after morphing and skinning, including rigid attachments and vertices with at least 128 of 255 weight units assigned to the ankle and its descendants. It reports `minimum` signed clearance in metres, the lowest vertex, its piece and position, and `belowTwoMm` as a vertex count. Negative clearance means penetration. A foot with no qualifying geometry has no surface row.
-- `database.trackBytes` counts the JSON-encoded gait tracks. Feature bytes estimate the numeric descriptors and names used by each selector. They exclude allocation overhead, clip keys, root samples and event metadata. `micros` measures warm native search and boundary metrics only. Use 1–256 iterations. Browser frame time, collision queries and skinning require separate profiling.
+- `database.trackBytes` counts the JSON-encoded gait tracks. Feature bytes estimate the numeric descriptors and names used by each selector. They exclude allocation overhead, clip keys, root samples and event metadata. `micros` is the mean time of one query over the `iterations`, for the search and the boundary metrics of a warm index only. Use 1–256 iterations. Browser frame time, collision queries and skinning require separate profiling.
 
 ## Verification
 
@@ -201,7 +197,7 @@ On the prepared witch content from `877c49866221c5455350`, each pass sampled 549
 With an updated client on the same moving-deck fixture, WebGPU measured 214 full-weight forefeet over 204 ticks. The maximum angle dropped from 0.37184 to 0.000598 radians. All eight saved native checkpoints and the rewind replay matched. This checks a support plane and majority-weight shoe vertices. It does not guarantee garment clearance, full triangle contact on uneven terrain or support under separate toes.
 ## Checking two movement policies
 
-Use `models.prepare` with `settings.locomotion` on a rig that already has clips and skinning. Give it a new ID. `verify_indexed` in the [indexing helper](../examples/programs/lib/locomotion.venom) checks the source digest and recipe before you use an existing result again. Commit subsequent changes against the returned revision.
+Use `models.prepare` with `settings.locomotion` on a rig that already has clips and skinning. Give it a new ID. The program [index-locomotion.venom](../examples/programs/index-locomotion.venom) does this with `{"source":"source-actor","id":"walker"}`. If the ID is there already, it checks the source and its settings instead. Commit subsequent changes against the returned revision.
 
 Use graph mode for ordinary travel and select explicit clips for casts and celebrations. This lets the graph match the measured movement of the actor. A manual walk at a constant playback rate produced noticeable ground slip when the actor was moving much faster than the recorded stride.
 

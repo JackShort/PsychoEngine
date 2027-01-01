@@ -1,0 +1,120 @@
+/// Reads the numbers of a script, and calculates with its values.
+namespace world
+
+/// Whether `vm_parse_number` can read a text.
+priv fn vm_is_number_text(s: str) -> bool {
+    let b: [u8] = s.replace("_", "")
+    let end = 0u64
+    while end < b.len() && ((b[end] >= 48u8 && b[end] <= 57u8) || b[end] == 46u8 || b[end] == 101u8 || b[end] == 69u8 || ((b[end] == 43u8 || b[end] == 45u8) && (b[end - 1u64] == 101u8 || b[end - 1u64] == 69u8))) { end += 1u64 }
+    let suffix = vm_slice_str(b, end, b.len())
+    for known in ["", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8", "f32", "f64"] {
+        if suffix != known { continue }
+        let digits = vm_slice_str(b, 0u64, end)
+        let is_whole = !digits.contains(".") && !digits.contains("e") && !digits.contains("E") && !suffix.starts_with("f")
+        if !is_whole { return (try std.num.parse_f64(digits)) is .Ok(x) && x >= 0.0f64 }
+        let whole: Option<i64> = try std.num.parse_i64(digits)
+        return whole is .Some(n) && n >= 0i64
+    }
+    false
+}
+
+priv fn vm_parse_number(s: str) -> VmVal {
+    let suffixes: [str; 10] = ["u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8", "f32", "f64"]
+    let clean = s.clone()
+    let is_f32 = false
+    let is_f64 = false
+    for i in 0u64..10u64 {
+        let suf = suffixes[i]
+        if clean.ends_with(suf) {
+            let cb: [u8] = clean
+            clean = vm_slice_str(cb, 0u64, cb.len() - suf.len())
+            if i == 8u64 { is_f32 = true }
+            if i == 9u64 { is_f64 = true }
+            break
+        }
+    }
+    let clean_no_under = clean.replace("_", "")
+    if is_f32 {
+        .Float32 { v: vm_real(clean_no_under).to_f32() }
+    } else if is_f64 || clean_no_under.contains(".") || clean_no_under.contains("e") || clean_no_under.contains("E") {
+        .Float64 { v: vm_real(clean_no_under) }
+    } else {
+        let whole: Option<i64> = try std.num.parse_i64(clean_no_under)
+        .Int { v: whole ?? 0i64 }
+    }
+}
+
+/// The text is a number, as `vm_is_number_text` has seen.
+priv fn vm_real(text: str) -> f64 { if (try std.num.parse_f64(text)) is .Ok(x) { x } else { 0.0f64 } }
+
+/// Calculates with two values. A vector takes another vector, or one number for all three parts.
+priv fn vm_arith(op: u8, a: VmVal, b: VmVal, mut env: VmEnv) -> VmVal {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => {
+            if op == 43u8 { .Int { v: x + y } }
+            else if op == 45u8 { .Int { v: x - y } }
+            else if op == 42u8 { .Int { v: x * y } }
+            else if y == 0i64 { .Int { v: 0i64 } }
+            else if op == 47u8 { .Int { v: x / y } }
+            else { .Int { v: x % y } }
+        }
+        (.Float32 { v: x }, .Float32 { v: y }) => {
+            if op == 43u8 { .Float32 { v: x + y } }
+            else if op == 45u8 { .Float32 { v: x - y } }
+            else if op == 42u8 { .Float32 { v: x * y } }
+            else if y == 0.0f32 { .Float32 { v: 0.0f32 } }
+            else if op == 47u8 { .Float32 { v: x / y } }
+            else { .Float32 { v: x % y } }
+        }
+        (.Vec3 { x: ax, y: ay, z: az }, .Vec3 { x: bx, y: by, z: bz }) => {
+            if op == 43u8 { return .Vec3 { x: ax + bx, y: ay + by, z: az + bz } }
+            if op == 45u8 { return .Vec3 { x: ax - bx, y: ay - by, z: az - bz } }
+            if op == 42u8 { return .Vec3 { x: ax * bx, y: ay * by, z: az * bz } }
+            env.fault = "two vectors can only be added, subtracted or multiplied"
+            .Fail
+        }
+        (.Vec3 { x, y, z }, _) if vm_is_number(b) => {
+            let n = b.as_f32()
+            if op == 42u8 { return .Vec3 { x: x * n, y: y * n, z: z * n } }
+            if op == 47u8 && n != 0.0f32 { return .Vec3 { x: x / n, y: y / n, z: z / n } }
+            env.fault = "a vector can only be multiplied with a number, or divided by one that is not 0"
+            .Fail
+        }
+        (_, .Vec3 { x, y, z }) if vm_is_number(a) && op == 42u8 => {
+            let n = a.as_f32()
+            .Vec3 { x: x * n, y: y * n, z: z * n }
+        }
+        _ => {
+            if vm_is_whole(a) || vm_is_whole(b) {
+                env.fault = "cannot calculate with a vector, a struct or a JSON value. Take a number out of it first"
+                return .Fail
+            }
+            let x = a.as_f64()
+            let y = b.as_f64()
+            if op == 43u8 { .Float64 { v: x + y } }
+            else if op == 45u8 { .Float64 { v: x - y } }
+            else if op == 42u8 { .Float64 { v: x * y } }
+            else if y == 0.0f64 { .Float64 { v: 0.0f64 } }
+            else if op == 47u8 { .Float64 { v: x / y } }
+            else { .Float64 { v: x % y } }
+        }
+    }
+}
+
+priv fn vm_is_number(v: VmVal) -> bool { v is .Int { .. } || v is .Float32 { .. } || v is .Float64 { .. } }
+
+/// Whether a value has parts and is no number or text itself.
+priv fn vm_is_whole(v: VmVal) -> bool {
+    v is .Vec3 { .. } || v is .Struct { .. } || v is .Cursor { .. } || v is .StateCursor || v is .InputCursor
+}
+
+priv fn vm_apply_compound(a: VmVal, b: VmVal, kind: u8, mut env: VmEnv) -> VmVal {
+    if kind == 1u8 { return vm_arith(43u8, a, b, mut env) }
+    if kind == 2u8 { return vm_arith(45u8, a, b, mut env) }
+    if kind == 3u8 { return vm_arith(42u8, a, b, mut env) }
+    if b.as_f64() == 0.0f64 && !vm_is_whole(b) {
+        let alike = (a is .Int { .. } && b is .Int { .. }) || !(b is .Float64 { .. } || a is .Float64 { .. } || a is .Int { .. } || b is .Int { .. })
+        return if alike { a.clone_val() } else { .Float64 { v: a.as_f64() } }
+    }
+    vm_arith(47u8, a, b, mut env)
+}

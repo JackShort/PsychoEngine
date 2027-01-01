@@ -1,0 +1,110 @@
+/// What the interpreter of scripts with `state: str` reads, and what it names as not possible.
+namespace world
+
+priv const VM_TEST_HEAD: str = "pub fn step(state: str, input: str) -> Result<str, str> {\n"
+
+/// The state after `ticks` ticks of a script whose `step` has this body, or why it stopped.
+priv fn vm_state_after(body: str, ticks: u32) -> str {
+    let source = "${VM_TEST_HEAD}${body}\n}\n"
+    let texts = ProjectTexts.new("{\"schema\":1,\"id\":\"vm\",\"name\":\"VM\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{},\"terrain\":{\"form\":\"flat\"},\"play\":{\"state\":{\"n\":2}}}")
+    let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,1,0],"fov":45}}}]}"#)
+    let _ = texts.scripts.insert("game", source.clone())
+    let r = read_project_playable(texts)
+    let run = match Run.start(r.project, source, VenomScriptModule.for_script(source, "game"), 1u32) {
+        .Ok(v) => move v
+        .Err(e) => return "start: ${e}"
+    }
+    for _ in 0u32..ticks { if run.step() is .Err(why) { return why } }
+    run.module.state_json.clone()
+}
+
+test "script vm: a raw text gives back its state and its events" {
+    let raw = r###"    .Ok(r#"{"state":{"a":1,"b":"${x} \\n"},"events":[{"kind":"hello"}]}"#)"###
+    assert vm_state_after(raw, 1u32) == r#"{"a":1,"b":"${x} \\n"}"#
+    let block = r###"    let n = 4i64
+    .Ok("""
+      {"state":{"n":${n},
+        "m":"$n $$n"}}
+      """)"###
+    assert vm_state_after(block, 1u32) == r#"{"n":4,"m":"4 $n"}"#
+}
+
+test "script vm: std.json.Value reads the same input as a cursor" {
+    let body = r###"    let all = std.json.Value.parse(input) catch { _ => return .Err("no input") }
+    let .Some(tick) = all.get_view("tick") else { return .Err("no tick") }
+    let own = std.json.Value.parse(state) catch { _ => return .Err("no state") }
+    let sum = 0i64
+    if own.get_view("list") is .Some(list) {
+        for i in 0u64..list.len() { if list.at_view(i) is .Some(one) { sum += one.as_i64() ?? 0i64 } }
+    }
+    let missing = own.get_view("nothing") is .None
+    .Ok("{\"state\":{\"tick\":${tick.as_u64() ?? 0u64},\"sum\":${sum},\"missing\":${missing},\"list\":[1,2,${sum}]}}")"###
+    assert vm_state_after(body, 3u32) == r#"{"tick":3,"sum":6,"missing":true,"list":[1,2,6]}"#
+}
+
+test "script vm: constants, loops that end early, vectors and long expressions" {
+    let body = r###"    let n = 0i64
+    for i in 0u64..10u64 {
+        if i == 1u64 { continue }
+        if i == 4u64 { break }
+        n += i.to_i64()
+    }
+    let far = n
+        + LIMIT
+    let v = (Vec3.new(1.0f32, 2.0f32, 3.0f32) + Vec3.new(1.0f32, 0.0f32, 0.0f32)) * 2.0f32
+    v.y = 9.0f32
+    .Ok("{\"state\":{\"n\":$n,\"far\":${far},\"v\":[${v.x},${v.y},${v.z}],\"letter\":${'{'}}}")
+}
+const LIMIT: i64 = 10i64 * 2i64
+fn unused() {"###
+    assert vm_state_after(body, 1u32) == r#"{"n":5,"far":25,"v":[4.0,9.0,6.0],"letter":123}"#
+}
+
+test "script vm: what it cannot run is named with its line" {
+    for (line, part) in [
+        ("let a = helper(1)", "cannot call `helper`")
+        ("let a = [1, 2, 3]", "cannot work out `[1, 2, 3]`")
+        ("let a = nothing", "`nothing` has no value here")
+        ("let a = std.f64.hypot(1.0, 2.0)", "cannot call `std.f64.hypot`")
+        ("let (a, b) = (1, 2)", "a value goes into one name")
+        ("let a = match 1 { _ => 2 }", "cannot work out `match 1 { _ => 2 }`")
+        ("for a in state { }", "a loop goes over a range")
+        ("let a = 0x10", "cannot read the number `0x10`")
+        ("let a = state.shout()", "cannot call `.shout()`")
+        ("state.push(1)", "cannot run `state.push(1)`")
+        ("let a = \"x $${[1]} y\"", "cannot work out `[1]`")
+    ] {
+        let source = "// one\n${VM_TEST_HEAD}    let ok = r#\"\n\"#\n    ${line}\n    .Ok(state)\n}\n"
+        let told = script_refusals(source)
+        std.test.assert_eq(line, told.len(), 1u64)
+        assert told[0u64].starts_with("Line 5: ")
+        if !told[0u64].contains(part) { std.test.assert_eq(line, told[0u64], part) }
+        let body = "    ${line}\n    .Ok(state)"
+        if !vm_state_after(body, 1u32).contains("script 'game': Line 2: ") { assert vm_state_after(body, 1u32) == line }
+    }
+    assert vm_state_after("    let own = std.json.Cursor.new(state)\n    .Ok(\"$${own}\")", 1u32).contains("Line 3: a struct or a JSON value cannot be put into a text")
+}
+
+test "script vm: a project names each script that it cannot run" {
+    let game = "{\"schema\":1,\"id\":\"vm\",\"name\":\"VM\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{},\"terrain\":{\"form\":\"flat\"},\"play\":{\"state\":{},\"sdk\":{\"version\":1,\"behaviors\":{\"walk\":{\"script\":\"legs\",\"hooks\":[\"onTick\"]}}}}}"
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}")
+    let _ = texts.scripts.insert("game", "${VM_TEST_HEAD}    .Ok(state)\n}\n")
+    let _ = texts.scripts.insert("legs", "pub fn on_tick(state: str, input: str) -> Result<str, str> {\n    let a = go()\n    .Ok(state)\n}\n")
+    let _ = texts.scripts.insert("unused", "${VM_TEST_HEAD}    go()\n}\n")
+    let told = read_project_playable(texts).project.script_refusals()
+    std.test.assert_eq("count", told.len(), 1u64)
+    std.test.assert_eq("path", told[0u64].path, "scripts/legs")
+}
+
+test "script vm: requests and queries are answered together in the next tick" {
+    let body = r###"    let all = std.json.Value.parse(input) catch { _ => return .Err("no input") }
+    let seen = if all.get_view("results") is .Some(r) { std.json.encode(r) } else { "{}" }
+    .Ok("{\"state\":{\"seen\":${seen}},\"requests\":{\"ground\":{\"type\":\"terrain\",\"point\":[1,2]}},\"queries\":{\"shot\":{\"type\":\"ray\",\"origin\":[0,1,0],\"direction\":[0,0,1],\"distance\":4}}}")"###
+    let state = vm_state_after(body, 2u32)
+    assert state.contains("\"shot\":[]") && state.contains("\"ground\":{\"height\":0.0,")
+    let list = vm_state_after(r###"    .Ok("{\"state\":{},\"requests\":[{\"type\":\"ray\"}]}")"###, 1u32)
+    assert list.contains("requests: needs an object with a query in each field")
+    let level = vm_state_after(r###"    .Ok("{\"state\":{},\"requests\":{\"go\":{\"type\":\"transition\"}}}")"###, 1u32)
+    assert level.contains("requests.go: a transition needs a level request in value")
+}

@@ -2,7 +2,7 @@
 ///
 /// Ported from `crates/engine/src/runner/qa_playtest.rs`:
 /// - Uses deterministic SplitMix64 PRNG (never reads wall clock for decisions).
-/// - Autonomously exercises declared controls, script inputs, UI controls, and navigation waypoints.
+/// - Presses the declared controls and the inputs that scripts read.
 /// - Detects script faults, soft-locks (stagnation windows), audio trigger/voice issues, and dead UI controls.
 /// - Minimizes and verifies a deterministic reproducer for every finding.
 /// - Optionally persists failing runs in `RunnerHost` (`persist: true`).
@@ -310,26 +310,34 @@ priv struct PtFinding {
 }
 
 priv fn pt_verify_reproducer(
-    played: PlayedProject,
+    svc: EngineService, revision: str, source: [EngineCompiledSession],
     seed: u32,
     inputs: [world.Command],
     target_tick: u32,
     predicate: PtFailureKind,
 ) -> Option<(u32, str)> {
-    let .Ok(run) = played.start(.Some(seed)) else { return .None }
+    let .Ok(game) = svc.start_playtest(revision, source, seed) else { return .None }
+    let found = pt_reproduce(mut game, inputs, target_tick, predicate)
+    game.close()
+    move found
+}
+
+priv fn pt_reproduce(
+    mut game: PlaytestRun, inputs: [world.Command], target_tick: u32, predicate: PtFailureKind,
+) -> Option<(u32, str)> {
     for i in 0u64..inputs.len() {
         if inputs[i].tick <= target_tick {
-            let _ = run.input(inputs[i].clone_cmd())
+            if game.run.input(inputs[i].clone_cmd()) is .Err(_) { return .None }
         }
     }
     match predicate {
         .ScriptFault { message } => {
-            while run.state.tick < target_tick {
-                let next = run.state.tick + 1u32
-                match run.step() {
-                    .Ok(()) => { if !(run.state.result is .None) { return .None } }
+            while game.run.state.tick < target_tick {
+                let next = game.run.state.tick + 1u32
+                match game.step() {
+                    .Ok(()) => { if !(game.run.state.result is .None) { return .None } }
                     .Err(err) => {
-                        if next == target_tick && err == message { return .Some((run.state.tick, run.digest())) }
+                        if next == target_tick && err == message { return .Some((game.run.state.tick, game.run.digest())) }
                         return .None
                     }
                 }
@@ -337,13 +345,13 @@ priv fn pt_verify_reproducer(
             .None
         }
         .AudioVoiceOverflow { .. } | .AudioInvalidTrigger { .. } => {
-            while run.state.tick < target_tick {
-                let next = run.state.tick + 1u32
-                match run.step() {
-                    .Ok(()) => { if !(run.state.result is .None) { return .None } }
+            while game.run.state.tick < target_tick {
+                let next = game.run.state.tick + 1u32
+                match game.step() {
+                    .Ok(()) => { if !(game.run.state.result is .None) { return .None } }
                     .Err(err) => {
                         if next == target_tick && pt_classify_audio_abort(err) is .Some(_) {
-                            return .Some((run.state.tick, run.digest()))
+                            return .Some((game.run.state.tick, game.run.digest()))
                         }
                         return .None
                     }
@@ -352,15 +360,15 @@ priv fn pt_verify_reproducer(
             .None
         }
         .SoftLock { stagnation_window } => {
-            let prev = pt_progress_digest(run)
+            let prev = pt_progress_digest(game.run)
             let stagnant = 0u32
-            while run.state.tick < target_tick && run.state.result is .None {
-                if run.step() is .Err(_) { return .None }
-                let now = pt_progress_digest(run)
+            while game.run.state.tick < target_tick && game.run.state.result is .None {
+                if game.step() is .Err(_) { return .None }
+                let now = pt_progress_digest(game.run)
                 if now == prev {
                     stagnant += 1u32
                     if stagnant >= stagnation_window {
-                        return .Some((run.state.tick, run.digest()))
+                        return .Some((game.run.state.tick, game.run.digest()))
                     }
                 } else {
                     prev = now
@@ -369,13 +377,13 @@ priv fn pt_verify_reproducer(
             }
             .None
         }
-        .DeadUiControl { .. } => .Some((0u32, run.digest()))
+        .DeadUiControl { .. } => .Some((0u32, game.run.digest()))
     }
 }
 
 /// Binary-splitting delta debugger to minimize a reproducing input trace (up to 24 trials).
 priv fn pt_minimize_inputs(
-    played: PlayedProject,
+    svc: EngineService, revision: str, source: [EngineCompiledSession],
     seed: u32,
     original: Vec<world.Command>,
     target_tick: u32,
@@ -385,7 +393,7 @@ priv fn pt_minimize_inputs(
     let current = Vec.with_capacity<world.Command>(original.len())
     for i in 0u64..original.len() { current.push(original[i].clone_cmd()) }
 
-    let .Some((base_tick, base_digest)) = pt_verify_reproducer(played, seed, current.view_of(), target_tick, predicate) else {
+    let .Some((base_tick, base_digest)) = pt_verify_reproducer(svc, revision, source, seed, current.view_of(), target_tick, predicate) else {
         return (move current, false, target_tick, "")
     }
     let best_tick = base_tick
@@ -395,7 +403,7 @@ priv fn pt_minimize_inputs(
     if !current.is_empty() && trials < PT_MAX_MINIMIZE_REPLAYS {
         trials += 1u64
         let empty = Vec.new<world.Command>()
-        if pt_verify_reproducer(played, seed, empty.view_of(), target_tick, predicate) is .Some((t, d)) {
+        if pt_verify_reproducer(svc, revision, source, seed, empty.view_of(), target_tick, predicate) is .Some((t, d)) {
             return (move empty, true, t, d)
         }
     }
@@ -412,7 +420,7 @@ priv fn pt_minimize_inputs(
                 if i < start || i >= end { cand.push(current[i].clone_cmd()) }
             }
             trials += 1u64
-            if pt_verify_reproducer(played, seed, cand.view_of(), target_tick, predicate) is .Some((t, d)) {
+            if pt_verify_reproducer(svc, revision, source, seed, cand.view_of(), target_tick, predicate) is .Some((t, d)) {
                 current = move cand
                 best_tick = t
                 best_digest = d
@@ -445,6 +453,7 @@ fn EngineService.run_qa_playtest(
     revision: str,
     args: std.json.Value,
     args_json: str,
+    source: [EngineCompiledSession],
 ) -> Result<str, EngineFault> {
     let key = extract_request_key(args)?
     let rhash = request_hash(args_json)
@@ -456,14 +465,12 @@ fn EngineService.run_qa_playtest(
     let controls = pt_extract_controls(p, game)
     let audio = pt_extract_audio(game)
     let waypoints = if plan.explore_navigation { pt_extract_waypoints(p, game) } else { Vec.new<[f32; 3]>() }
-    let played = PlayedProject { reading: pe_project.game_project(p.files) }
 
     // Probe run once to confirm the project can start and grab simulation ID
-    let probe_run = match played.start(.Some(plan.seeds[0u64])) {
-        .Ok(r) => move r
-        .Err(stops) => return .Err(not_playable(stops))
-    }
-    let simulation = probe_run.simulation.clone()
+    let probe = svc.start_playtest(revision, source, plan.seeds[0u64])?
+    let simulation = probe.run.simulation.clone()
+    let opening = probe.run.digest()
+    probe.close()
 
     let findings = Vec.new<PtFinding>()
     let seed_reports = Vec.new<std.json.Value>()
@@ -497,32 +504,30 @@ fn EngineService.run_qa_playtest(
                     inputs: Vec.new<world.Command>()
                     original_inputs: 0u64
                     verified: true
-                    digest: probe_run.digest()
+                    digest: opening.clone()
                 })
             }
         }
         ui_responsive = if ui_tested >= dead_count { ui_tested - dead_count } else { 0u64 }
     }
 
-    let has_inputs_to_try = !controls.axes.is_empty() || !controls.actions.is_empty() || !waypoints.is_empty()
+    let has_inputs_to_try = !controls.axes.is_empty() || !controls.actions.is_empty()
 
     for si in 0u64..plan.seeds.len() {
         let seed = plan.seeds[si]
         let rng = PtRng.new(seed, 0x706c_6179_7465_7374u64)
-        let run = match played.start(.Some(seed)) {
-            .Ok(r) => move r
-            .Err(stops) => return .Err(not_playable(stops))
-        }
+        let game = svc.start_playtest(revision, source, seed)?
         let sent_inputs = Vec.new<world.Command>()
-        let prev_prog = pt_progress_digest(run)
+        let prev_prog = pt_progress_digest(game.run)
         let stagnant_ticks = 0u32
         let soft_lock_reported = false
         let failed_seed = false
         let input_seq = 0u64
+        let held = ""
 
         for step_idx in 0u32..plan.ticks {
-            if !(run.state.result is .None) { break }
-            let next_tick = run.state.tick + 1u32
+            if !(game.run.state.result is .None) { break }
+            let next_tick = game.run.state.tick + 1u32
             if has_inputs_to_try && (step_idx % plan.action_every == 0u32) {
                 let payload = empty_object()
                 let chose_any = false
@@ -535,7 +540,10 @@ fn EngineService.run_qa_playtest(
                 }
                 if !controls.actions.is_empty() {
                     let act = controls.actions[rng.range(controls.actions.len())].clone()
-                    set_member(mut payload, act, std.json.Value.Bool { value: true })
+                    // An input replaces the one before, so only the same button has to be let go
+                    let press = act != held
+                    set_member(mut payload, act, std.json.Value.from_f64(if press { 1.0 } else { 0.0 }))
+                    held = if press { act.clone() } else { "" }
                     let _ = exercised_controls.insert(act, true)
                     chose_any = true
                 }
@@ -547,61 +555,61 @@ fn EngineService.run_qa_playtest(
                         plan.seat,
                         std.json.encode<std.json.Value>(payload),
                     )
-                    let _ = run.input(cmd.clone_cmd())
+                    if game.run.input(cmd.clone_cmd()) is .Err(why) {
+                        game.close()
+                        return .Err(EngineFault.new("sim_error", "input of tick ${next_tick}: ${why}"))
+                    }
                     sent_inputs.push(move cmd)
                 }
             }
-            match run.step() {
+            match game.step() {
                 .Ok(()) => {
                     // Track audio cue events if any
                     if plan.check_audio {
-                        let ev_len = run.events.len()
+                        let ev_len = game.run.events.len()
                         let ei = ev_len
                         while ei > 0u64 {
                             ei -= 1u64
-                            if run.events[ei].tick != run.state.tick { break }
-                            if run.events[ei].kind == "sound" || run.events[ei].kind == "audio.cue" {
-                                let cname = run.events[ei].detail.clone()
+                            if game.run.events[ei].tick != game.run.state.tick { break }
+                            if game.run.events[ei].kind == "sound" || game.run.events[ei].kind == "audio.cue" {
+                                let cname = game.run.events[ei].detail.clone()
                                 if !cname.is_empty() { let _ = triggered_cues.insert(cname, true) }
                             }
                         }
                     }
                     // Check stagnation / soft-lock when inputs exist
                     if plan.stagnation_window > 0u32 && !soft_lock_reported && has_inputs_to_try {
-                        let cur_prog = pt_progress_digest(run)
+                        let cur_prog = pt_progress_digest(game.run)
                         if cur_prog == prev_prog {
                             stagnant_ticks += 1u32
-                            if stagnant_ticks >= plan.stagnation_window && run.state.result is .None {
+                            if stagnant_ticks >= plan.stagnation_window && game.run.state.result is .None {
                                 soft_lock_reported = true
                                 let orig_len = sent_inputs.len()
                                 let pred = PtFailureKind.SoftLock { stagnation_window: plan.stagnation_window }
                                 let (min_in, ver, lvt, dig) = if plan.minimize {
-                                    pt_minimize_inputs(played, seed, sent_inputs, run.state.tick, pred)
+                                    pt_minimize_inputs(svc, revision, source, seed, sent_inputs, game.run.state.tick, pred)
                                 } else {
                                     let copy = Vec.with_capacity<world.Command>(sent_inputs.len())
                                     for ci in 0u64..sent_inputs.len() { copy.push(sent_inputs[ci].clone_cmd()) }
-                                    (move copy, true, run.state.tick, run.digest())
+                                    (move copy, true, game.run.state.tick, game.run.digest())
                                 }
                                 findings.push(PtFinding {
                                     severity: "warning"
                                     kind: "soft_lock"
                                     seed
-                                    tick: run.state.tick
+                                    tick: game.run.state.tick
                                     last_valid_tick: lvt
                                     target: "run/seed_${seed}"
                                     message: "Game state and poses did not change for ${plan.stagnation_window} ticks under autonomous input"
-                                    hint: "Inspect controls, win/loss conditions, or blocking collisions at tick ${run.state.tick}."
+                                    hint: "Inspect controls, win/loss conditions, or blocking collisions at tick ${game.run.state.tick}."
                                     predicate: pred
                                     inputs: move min_in
                                     original_inputs: orig_len
                                     verified: ver
-                                    digest: if dig.is_empty() { run.digest() } else { dig }
+                                    digest: if dig.is_empty() { game.run.digest() } else { dig }
                                 })
                                 if plan.persist {
-                                    if run.twin() is .Ok(kept) {
-                                        let (rid, _) = svc.runner.add_run(sid, revision, move kept)
-                                        persisted_runs.push(rid)
-                                    }
+                                    if svc.keep_playtest(sid, revision, mut game) is .Some(rid) { persisted_runs.push(rid) }
                                 }
                             }
                         } else {
@@ -612,7 +620,7 @@ fn EngineService.run_qa_playtest(
                 }
                 .Err(err) => {
                     failed_seed = true
-                    let fail_tick = run.state.tick + 1u32
+                    let fail_tick = game.run.state.tick + 1u32
                     let (fkind, pred) = match pt_classify_audio_abort(err) {
                         .Some("audio_voice_overflow") => ("audio_voice_overflow", PtFailureKind.AudioVoiceOverflow { voice_limit: audio.voice_limit })
                         .Some(_) => ("audio_invalid_trigger", PtFailureKind.AudioInvalidTrigger { message: err.clone() })
@@ -620,11 +628,11 @@ fn EngineService.run_qa_playtest(
                     }
                     let orig_len = sent_inputs.len()
                     let (min_in, ver, lvt, dig) = if plan.minimize {
-                        pt_minimize_inputs(played, seed, sent_inputs, fail_tick, pred)
+                        pt_minimize_inputs(svc, revision, source, seed, sent_inputs, fail_tick, pred)
                     } else {
                         let copy = Vec.with_capacity<world.Command>(sent_inputs.len())
                         for ci in 0u64..sent_inputs.len() { copy.push(sent_inputs[ci].clone_cmd()) }
-                        (move copy, true, run.state.tick, run.digest())
+                        (move copy, true, game.run.state.tick, game.run.digest())
                     }
                     findings.push(PtFinding {
                         severity: "error"
@@ -639,13 +647,10 @@ fn EngineService.run_qa_playtest(
                         inputs: move min_in
                         original_inputs: orig_len
                         verified: ver
-                        digest: if dig.is_empty() { run.digest() } else { dig }
+                        digest: if dig.is_empty() { game.run.digest() } else { dig }
                     })
                     if plan.persist {
-                        if run.twin() is .Ok(kept) {
-                            let (rid, _) = svc.runner.add_run(sid, revision, move kept)
-                            persisted_runs.push(rid)
-                        }
+                        if svc.keep_playtest(sid, revision, mut game) is .Some(rid) { persisted_runs.push(rid) }
                     }
                     break
                 }
@@ -654,13 +659,14 @@ fn EngineService.run_qa_playtest(
 
         let srow = empty_object()
         set_member(mut srow, "seed", std.json.Value.from_u64(seed.to_u64()))
-        set_member(mut srow, "ticks", std.json.Value.from_u64(run.state.tick.to_u64()))
-        set_member(mut srow, "ended", std.json.Value.Bool { value: !(run.state.result is .None) })
+        set_member(mut srow, "ticks", std.json.Value.from_u64(game.run.state.tick.to_u64()))
+        set_member(mut srow, "ended", std.json.Value.Bool { value: !(game.run.state.result is .None) })
         set_member(mut srow, "aborted", std.json.Value.Bool { value: failed_seed })
         set_member(mut srow, "inputsSent", std.json.Value.from_u64(sent_inputs.len()))
-        set_member(mut srow, "events", std.json.Value.from_u64(run.events.len()))
-        set_member(mut srow, "digest", text_value(run.digest()))
+        set_member(mut srow, "events", std.json.Value.from_u64(game.run.events.len()))
+        set_member(mut srow, "digest", text_value(game.run.digest()))
         seed_reports.push(move srow)
+        game.close()
     }
 
     // Assemble deterministic report matching origin/main qa_playtest.rs
@@ -728,7 +734,7 @@ fn EngineService.run_qa_playtest(
     set_member(mut coverage, "navigationWaypoints", std.json.Value.from_u64(waypoints.len()))
 
     let exec_obj = empty_object()
-    set_member(mut exec_obj, "workers", std.json.Value.from_u64(plan.workers))
+    set_member(mut exec_obj, "workers", std.json.Value.from_u64(1u64))
     set_member(mut exec_obj, "wallMs", std.json.Value.from_u64(0u64))
 
     let report = empty_object()

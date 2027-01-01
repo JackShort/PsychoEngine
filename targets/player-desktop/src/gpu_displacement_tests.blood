@@ -1,0 +1,294 @@
+/// Finer triangles of displaced surfaces on a real card, read back and looked at one by one.
+///
+/// A closed shape has to stay closed: every edge between two places has as many triangles on its one side
+/// as on its other, down to the last bit of a coordinate.
+namespace pe_player_desktop
+
+/// Copies words of a buffer that has no use for copies.
+priv const FINER_COPY: str = "@group(0) @binding(0) var<storage,read> source:array<u32>;\n@group(0) @binding(1) var<storage,read_write> kept:array<u32>;\n@group(0) @binding(2) var<storage,read> how:array<u32>;\n@compute @workgroup_size(64) fn copy(@builtin(global_invocation_id) id:vec3u){if id.x<how[1]{kept[id.x]=source[how[0]+id.x];}}"
+
+priv fn finer_words(bytes: [u8]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(bytes.len() / 4u64)
+    let i = 0u64
+    while i + 4u64 <= bytes.len() {
+        out.push(bytes[i].to_u32() | bytes[i + 1u64].to_u32() << 8u32 | bytes[i + 2u64].to_u32() << 16u32 | bytes[i + 3u64].to_u32() << 24u32)
+        i += 4u64
+    }
+    out
+}
+
+/// Reads `count` words of `of` from `first` on.
+priv fn finer_read(ctx: u64, mut k: pe_render.Keeper, program: pe_gpu_abi.ComputePipeline, of: pe_gpu_abi.Buffer, first: u32, count: u32) -> Result<Vec<u32>, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    if count == 0u32 { return .Ok([]) }
+    let how: Vec<u8> = []
+    for n in [first, count] { for s in [0u32, 8u32, 16u32, 24u32] { how.push((n >> s & 255u32).to_u8()) } }
+    let given = k.filled(.Rest, "what to read", gpu.BUF_STORAGE | gpu.BUF_COPY_DST, how.view_of()) catch { _ => return .Err("no room for what to read") }
+    let kept = k.buffer(.Rest, "read words", count.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) catch { _ => return .Err("no room for the words") }
+    let shown = k.buffer(.Rest, "words to read", count.to_u64() * 4u64, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) catch { _ => return .Err("no room to read") }
+    let group = k.dev.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32,
+        [pe_render.whole(0u32, of), pe_render.whole(1u32, kept), pe_render.whole(2u32, given)]) catch { e => return .Err("${e}") }
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.begin_wide_compute("read words", .None)
+    e.set_compute_pipeline(program)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+    let groups = (count + 63u32) / 64u32
+    // No more than 65 535 at once.
+    if groups > 65_535u32 { return .Err("too much to read at once") }
+    e.dispatch_workgroups(groups, 1u32, 1u32)
+    e.end_compute_pass()
+    e.copy_buffer_to_buffer(kept, 0u32, shown, 0u32, count * 4u32)
+    e.request_readback(901u32, shown, 0u32, count * 4u32)
+    let _ = k.submit(e) catch { why => return .Err("${why}") }
+    let _ = send_and_wait(ctx, mut k)?
+    let raw = gd_take_readback(ctx, 901u32, count.to_u64() * 4u64)?
+    k.release_buffer(.Rest, given)
+    k.release_buffer(.Rest, kept)
+    k.release_buffer(.Rest, shown)
+    k.let_go([group.lease])
+    .Ok(finer_words(raw.view_of()))
+}
+
+/// A field of a record that begins `at` bits behind the word `data`.
+priv fn finer_bits(words: [u32], data: u64, at: u64, n: u64) -> u32 {
+    if n == 0u64 { return 0u32 }
+    let word = data + at / 32u64
+    let shift = (at % 32u64).to_u32()
+    let v = words[word].to_u64() >> shift.to_u64()
+    if shift.to_u64() + n > 32u64 { v |= words[word + 1u64].to_u64() << (32u64 - shift.to_u64()) }
+    (v & ((1u64 << n) - 1u64)).to_u32()
+}
+
+priv fn finer_least(word: u32) -> i64 {
+    let v = (word & 0xff_ffffu32).to_i64()
+    if v >= 0x80_0000i64 { v - 0x100_0000i64 } else { v }
+}
+
+/// Where the vertex `index` is, as `global.wgsl` decodes it. `words` begin with the block `first`.
+priv fn finer_place(words: [u32], first: u32, index: u32) -> [f32; 3] {
+    let head = ((index >> 10u32) - first).to_u64() * 64u64
+    let format = words[head + 4u64]
+    let at = (index & 1023u32).to_u64() * (format >> 16u32).to_u64()
+    let unit = std.f32.from_bits(((format & 255u32) - 1u32) << 23u32)
+    let out = [0.0f32; 3]
+    for axis in 0u64..3u64 {
+        let word = words[head + 1u64 + axis]
+        let n = (word >> 24u32 & 31u32).to_u64()
+        out[axis] = (finer_least(word) + finer_bits(words, head + 16u64, at, n).to_i64()).to_f32() * unit
+        at += n
+    }
+    out
+}
+
+/// What the card wrote for one eye of one piece.
+priv struct FinerAnswer { triangles: Vec<[[f32; 3]; 3]>, vertices: u64 }
+
+priv fn finer_answer(ctx: u64, mut k: pe_render.Keeper, program: pe_gpu_abi.ComputePipeline, work: pe_render.RefineWork, side: pe_render.RefineSide) -> Result<FinerAnswer, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let found = finer_read(ctx, mut k, program, side.found, 0u32, 2u32 * work.count)?
+    let out = FinerAnswer { triangles: [], vertices: 0u64 }
+    if work.count != 1u32 { return .Err("there are ${work.count} pieces and not one") }
+    if found[0u64] < 3u32 { return .Ok(move out) }
+    if found[1u64] < side.first_index || found[1u64] + found[0u64] > side.first_index + side.index_room { return .Err("indices outside of their room") }
+    let indices = finer_read(ctx, mut k, program, side.indices, found[1u64], found[0u64])?
+    let (low, high) = (std.u32.MAX, 0u32)
+    for i in indices { low = std.num.min(low, i >> 10u32); high = std.num.max(high, i >> 10u32) }
+    if low < side.first_block || high >= side.first_block + side.blocks { return .Err("vertices outside of their room: ${low} to ${high}") }
+    let words = finer_read(ctx, mut k, program, work.vertices, low * 64u32, (high - low + 16u32) * 64u32)?
+    for t in 0u64..indices.len() / 3u64 {
+        out.triangles.push([
+            finer_place(words, low, indices[3u64 * t]), finer_place(words, low, indices[3u64 * t + 1u64]), finer_place(words, low, indices[3u64 * t + 2u64])
+        ])
+    }
+    out.vertices = ((high - low) / 16u32 + 1u32).to_u64() * 126u64
+    .Ok(move out)
+}
+
+/// Edges between two places that have more triangles on one side than on the other.
+priv fn open_edges(triangles: [[[f32; 3]; 3]]) -> u64 {
+    let names = std.Map.new<(u32, u32, u32), u32>()
+    let sides: Vec<(u32, u32)> = []
+    let name = |p: [f32; 3]| -> u32 {
+        // Zero has two signs.
+        let key = (std.f32.to_bits(p[0u64] + 0.0f32), std.f32.to_bits(p[1u64] + 0.0f32), std.f32.to_bits(p[2u64] + 0.0f32))
+        if names.get_cloned(key) is .Some(n) { return n }
+        let n = names.len().to_u32()
+        names.insert(key, n)
+        n
+    }
+    for t in triangles {
+        let own = [name(t[0u64]), name(t[1u64]), name(t[2u64])]
+        for e in 0u64..3u64 {
+            let (a, b) = (own[e], own[(e + 1u64) % 3u64])
+            if a < b { sides.push((a, b << 1u32)) } else if b < a { sides.push((b, a << 1u32 | 1u32)) }
+        }
+    }
+    sides.sort_unstable()
+    let open = 0u64
+    let i = 0u64
+    while i < sides.len() {
+        let balance = 0i64
+        let j = i
+        while j < sides.len() && sides[j].0 == sides[i].0 && sides[j].1 >> 1u32 == sides[i].1 >> 1u32 {
+            balance += if sides[j].1 & 1u32 == 0u32 { 1i64 } else { -1i64 }
+            j += 1u64
+        }
+        if balance != 0i64 { open += 1u64 }
+        i = j
+    }
+    open
+}
+
+priv const FINER_HEIGHT: f32 = 0.08f32
+
+/// Heights of round bumps, eight in each direction.
+priv fn finer_map(edge: u32, relief: bool) -> Result<Vec<u8>, str> {
+    let (color, response): (Vec<u8>, Vec<u8>) = ([], [])
+    for y in 0u32..edge {
+        for x in 0u32..edge {
+            let wave = |n: u32| std.f32.sin((n.to_f32() + 0.5f32) / edge.to_f32() * 8.0f32 * 3.14159265f32)
+            let h = wave(x) * wave(x) * wave(y) * wave(y)
+            for v in [180u8, 170u8, 160u8] { color.push(v) }
+            color.push(if relief { std.f32.round(h * 255.0f32).to_u8() } else { 255u8 })
+            // Straight up, rough and without metal
+            if relief { for v in [255u8, 128u8, 128u8, 255u8] { response.push(v) } } else { for v in [128u8, 128u8, 200u8, 0u8] { response.push(v) } }
+        }
+    }
+    match try art.encode_mat1_from_rgba(0u32, edge, art.MAT_FLAG_MODEL, color.view_of(), response.view_of()) {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(why) => .Err("${why}")
+    }
+}
+
+/// A shape with bumps, as an importer would leave it.
+priv fn finer_model(kind: str, size: [f32; 3]) -> Result<Vec<u8>, str> {
+    let art.PrimitiveMesh { vertices, indices, .. } = art.build_primitive(art.VisualSpec.new(kind, size)) catch { why => return .Err("${why}") }
+    let (lo, hi) = ([1.0e30f32; 3], [-1.0e30f32; 3])
+    for i in 0u64..vertices.len() {
+        for a in 0u64..3u64 {
+            vertices[i].pos[a] *= size[a]
+            lo[a] = std.num.min(lo[a], vertices[i].pos[a])
+            hi[a] = std.num.max(hi[a], vertices[i].pos[a])
+        }
+    }
+    let model = art.Model.none()
+    model.source = "bumps"
+    let finish = art.Finish { texture: .Some(0u32), relief_map: .Some(1u32), height: 0.03f32, displacement: .Some(art.Displacement { height: FINER_HEIGHT }) }
+    model.pieces.push(art.Piece { first: 0u32, count: indices.len().to_u32(), min: lo, max: hi, material: move finish })
+    let stream = art.VisualStream.new()
+    stream.vertices = move vertices
+    stream.indices = move indices
+    let maps: Vec<Vec<u8>> = [[], []]
+    for edge in art.EDGES {
+        maps[0u64].append_move(finer_map(edge, false)?)
+        maps[1u64].append_move(finer_map(edge, true)?)
+    }
+    let file = art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: move maps }
+    file.model.vertex_count = file.stream.vertices.len().to_u32()
+    file.model.mesh_id = art.model_mesh_ids(file).0
+    .Ok(file.write())
+}
+
+/// What one look at a shape gives: for the eye, and for the sun.
+priv struct FinerLook { seen: FinerAnswer, cast: Option<FinerAnswer>, pieces: u32 }
+
+priv fn finer_look(kind: str, size: [f32; 3], eye: [f32; 3], drawn: [u32; 2]) -> Result<FinerLook, str> needs {
+    std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
+} {
+    let backend = NativeGpuBackend.open_headless(drawn[0u64], drawn[1u64], .None)
+    defer { backend.close() }
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 { return .Err("there is no graphics card") }
+    let ctx = backend.wgpu_ctx
+    let bytes = finer_model(kind, size)?
+    let (none, scenes, assets) = (pe_codec.SortedMap.new<str>(), pe_codec.SortedMap.new<str>(), pe_codec.SortedMap.new<str>())
+    let _ = scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"stone\",\"name\":\"Stone\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,3,0],\"rotation\":[0,0.3826834,0,0.9238795],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"stone\"}}},{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[${eye[0u64]},${eye[1u64]},${eye[2u64]}],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,3,0],\"fov\":50}}}]}")
+    let _ = assets.insert("stone", "{\"license\":\"original\",\"format\":\"model\",\"source\":\"stone.model\",\"digest\":\"${pe_codec.digest(bytes.view_of())}\",\"bytes\":${bytes.len()}}")
+    let read = world.read_project(world.ProjectTexts {
+        scripts: none.clone(), material_functions: none.clone(), materials: none.clone(), material_instances: move none
+        ui: "", game: "{\"schema\":1,\"id\":\"bumps\",\"name\":\"Bumps\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"environment\":{\"sun\":[0.5,0.8,0.6],\"sunStrength\":3.5,\"fog\":0,\"exposure\":1.0,\"wind\":0,\"clouds\":0,\"rain\":0,\"waterY\":-5,\"vegetation\":0},\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#48556a\"}}", scenes: move scenes, assets: move assets
+    })
+    for issue in read.issues { std.sys.Stdio.eprintln("${issue.path}: ${issue.message}") }
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = sources.insert("stone", .Ok(move bytes))
+    let cooked = art_cook.cook_scene(read.project, sources) catch { why => return .Err("${why}") }
+    for fault in cooked.faults { std.sys.Stdio.eprintln("${fault.path}: ${fault.message}") }
+    let play = world.Arcade.at_rest(read.project)?
+    let (_, limits) = backend.level(read.project)
+    let (pack, manifest, _) = cooked_manifest(move read, move cooked, backend.texture_format(), false)?
+    let files = art.PackFiles.new(move manifest)
+    defer { art.PackFiles.close(move files) }
+    if !pack.catalogue.is_displaced() { return .Err("the cook took the heights away") }
+    let k = backend.open_keeper(drawn[0u64], drawn[1u64], limits)
+    let options = pe_stage.SceneOptions {
+        drawn, shown: drawn, binding: backend.largest_binding(), notes: backend.material_notes(), jitter: false, traces: false
+        refine: pe_displacement.room_for(pack.project, true)
+    }
+    let skin = StillSkin.of(pack.project.game.environment, options.tier.is_compact())
+    let scene = pe_stage.RunningScene.open(mut k, move pack, play, move options)?
+    if !scene.painter.has_refine() { return .Err("the scene has no room for finer triangles") }
+    let (maps, tiles, pages) = (files.reader(.Maps), files.reader(.Tiles), files.page_reader())
+    defer { maps.close(); tiles.close(); pages.close() }
+    let work: Option<pe_render.RefineWork> = .None
+    let cast: Option<pe_render.RefineSide> = .None
+    for shown in 0u32..400u32 {
+        scene.stream(mut k, mut files)?
+        let _ = skin.draw_staged(mut k, mut scene, play, 1.0f32,
+            { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice =>
+                if stage == .MeshRefine { work = ctx.refine }
+            }, false)?
+        let _ = sent_and_heard(ctx, mut k, mut scene)?
+        let (map, page) = (maps.step(), pages.step())
+        let _ = read_wanted(tiles)
+        if shown >= 8u32 && !map && !page && !scene.is_loading(files) { break }
+    }
+    skin.finer.check()?
+    let .Some(own) = work else { return .Err("the picture had nothing to refine") }
+    let module = k.dev.create_shader_module("read words", FINER_COPY) catch { e => return .Err("${e}") }
+    let program = k.dev.create_compute_pipeline(0u32, module, "copy", false) catch { e => return .Err("${e}") }
+    let seen = finer_answer(ctx, mut k, program, own, own.seen)?
+    let thrown: Option<FinerAnswer> = .None
+    cast = own.cast
+    if cast is .Some(side) { thrown = .Some(finer_answer(ctx, mut k, program, own, side)?) }
+    let pieces = skin.finer.pieces
+    skin.finer.retire(mut k.dev)
+    .Ok(FinerLook { seen: move seen, cast: move thrown, pieces })
+}
+
+/// How far a point is outside of a box around zero, or inside if it is less than zero.
+priv fn outside_of(p: [f32; 3], half: [f32; 3]) -> f32 {
+    let out = -1.0e30f32
+    for a in 0u64..3u64 { out = std.num.max(out, std.f32.abs(p[a]) - half[a]) }
+    out
+}
+
+/// `tops` is how much of the highest bumps is left between the corners and in a smaller map. Shadows are
+/// thrown by larger triangles than the eye sees.
+priv fn finer_check(kind: str, name: str, a: FinerAnswer, least: u64, tops: f32) needs { std.sys.Stdio, std.test.Asserts } {
+    let open = open_edges(a.triangles.view_of())
+    let (low, high) = (1.0e30f32, -1.0e30f32)
+    if kind == "box" {
+        for t in a.triangles {
+            for p in t { let d = outside_of(p, [1.0f32, 0.75f32, 0.5f32]); low = std.num.min(low, d); high = std.num.max(high, d) }
+        }
+    }
+    std.sys.Stdio.eprintln("${kind} ${name}: ${a.triangles.len()} triangles, ${a.vertices} vertices, ${open} open edges, moved ${low} to ${high} m")
+    std.test.assert_eq("${kind} ${name} has finer triangles", a.triangles.len() >= least, true)
+    std.test.assert_eq("${kind} ${name}: open edges", open, 0u64)
+    if kind == "box" { std.test.assert_eq("${name} moved by its heights", low > -1.0e-4f32 && high < FINER_HEIGHT + 1.0e-4f32 && high > tops * FINER_HEIGHT, true) }
+}
+
+test "native displaced surfaces stay closed and move by their heights" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        for kind in ["box", "sphere"] {
+            let size = [2.0f32, 1.5f32, 1.0f32]
+            let look = match move finer_look(kind, size, [0.0f32, 4.0f32, 5.0f32], [1280u32, 720u32]) {
+                .Ok(l) => move l
+                .Err(why) => { std.sys.Stdio.eprintln("${kind}: ${why}"); assert false; return }
+            }
+            finer_check(kind, "seen", look.seen, 4_000u64, 0.8f32)
+            if look.cast is .Some(cast) { finer_check(kind, "cast", cast, 1_000u64, 0.5f32) }
+            assert look.pieces == 1u32
+        }
+    }
+}

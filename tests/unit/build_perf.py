@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for local build-time, cache, Wasm direct-build, parallel C++, and fast test-lane speedups."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -683,6 +685,24 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
                 self.assertEqual(p2["command"][p2["command"].index("--db") + 1], str(explicit_db))
                 self.assertNotIn("--slot", p2["command"])
 
+    def test_answers_for_the_shell_have_no_windows_line_ends(self):
+        with tempfile.TemporaryDirectory() as folder:
+            said = lambda script, *args: subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / script), *args], capture_output=True, check=True).stdout
+            answer = said("changed_targets.py", "--base", "HEAD", "--for-shell", folder)
+            plan = Path(folder) / "plan.json"
+            names = [line.split(b"=")[0].decode() for line in answer.splitlines()]
+            self.assertNotIn(b"\r", answer + plan.read_bytes())
+            for name in ("resolved_base", "changed_count", "target_count", "lint_count", "unit_count", "check_pin", "check_particle_shaders", "check_play"):
+                self.assertIn(name, names)
+
+            asked = {"base": "a b", "changedFiles": ["x"], "testTargets": ["p", "q"], "lintFiles": [], "unitTests": ["t.py"], "checkPin": True}
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                changed_targets.write_for_shell(asked, Path(folder))
+            self.assertEqual(out.getvalue(), "resolved_base='a b'\nchanged_count=1\ntarget_count=2\nlint_count=0\nunit_count=1\ncheck_pin=1\n")
+            self.assertEqual((Path(folder) / "target.txt").read_bytes(), b"p\nq\n")
+            self.assertEqual(json.loads(plan.read_bytes()), asked)
+            self.assertEqual(said("player_sources.py", "compare", str(plan)), b"none\n")
+
     def test_changed_targets_mapping_and_check_sh_tag_wiring(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -817,12 +837,16 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
         self.assertIn('verify_opt_flags="--dev --lto off --fp-strict"', check_src)
         self.assertIn("engine.dev.raw", check_src)
         self.assertIn("load --stage-only .", check_src)
+        # The store of an older compiler is moved on by a check that names no folder, and by nothing else.
+        self.assertRegex(check_src, r"store is pinned to another[^}]*?check --all-errors\n")
         self.assertIn("--read-only-store", check_src)
         build_src = (ROOT / "scripts/build.sh").read_text(encoding="utf-8")
         self.assertIn("--opt 1 --pkg-opt world=3,art=3,pe-math=3 --fp-strict --lto off", build_src)
         self.assertIn("--release)", build_src)
         wasm_src = (ROOT / "scripts/wasm.sh").read_text(encoding="utf-8")
-        self.assertIn("--no-lto)", wasm_src)
+        # A release build for WebAssembly needs LTO, so there is no option to leave it out
+        self.assertEqual(wasm_src.count("--lto thin"), 2)
+        self.assertNotIn("no-lto", wasm_src)
         if os.name != "nt":
             out = subprocess.check_output(
                 ["sh", str(ROOT / "scripts/check.sh"), "--changed", "--dry-run", "HEAD"],

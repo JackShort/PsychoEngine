@@ -308,17 +308,18 @@ fn cmd_view_arm(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) ->
         }
         _ => fail pe_plugin.PluginError.ValidationFailed { reason: "expected samples array" }
     }
-    let boxes = static_boxes_from_scene(scene)
-    let res = plan_camera_arm(samples.view_of(), boxes.view_of(), scene.terrain, MeshSurvey.empty(), radius, padding, minimum, rate, ignore) catch {
+    let survey = survey_scene(mut ctx, scene, level_opt)?
+    let all_boxes = scene_boxes(scene, true)
+    let boxes = uncovered_boxes(all_boxes.view_of(), survey)
+    let res = plan_camera_arm(samples.view_of(), boxes.view_of(), scene.terrain, survey, radius, padding, minimum, rate, ignore) catch {
         e => fail to_plugin_err(e)
     }
     let build_id = jread_str(args, "build", "workspace", cmd) catch { _ => "workspace" }
     jset(mut res, "build", jstr(build_id))
-    jset(mut res, "manifestSha256", jstr(scene_seal))
-    let mesh_o = JObj.new()
-    mesh_o.put("staticBoxes", ju64(boxes.len()))
-    mesh_o.put("triangles", ju64(0u64))
-    jset(mut res, "mesh", mesh_o.build())
+    jset(mut res, "manifestSha256", jstr(ctx.plugin_configs.get_cloned("cinema.manifestSha256") ?? scene_seal))
+    let mesh = jclone(survey.report)
+    jset(mut mesh, "staticBoxes", ju64(boxes.len()))
+    jset(mut res, "mesh", move mesh)
     return jencode_canonical(res)
 }
 

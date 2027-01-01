@@ -30,17 +30,48 @@ test "air sight matches the world reference through moving mist, clouds, clear s
     let weather = a.weather.current()
     let eye = [-10.0f32, 1.0f32, 0.0f32]
     let target = [10.0f32, 1.0f32, 0.0f32]
-    // Sampled with the same volumes against Stage::sample_atmosphere.
-    assert a.atmosphere.visibility(eye, target, 0u32, weather) == 0.07348745316267014f32
-    assert a.atmosphere.visibility(eye, target, 85u32, weather) == 0.0947585254907608f32
-    assert a.atmosphere.visibility([0.0f32, 1.0f32, 0.0f32], target, 300u32, weather) == 0.3516899347305298f32
-    assert a.atmosphere.visibility([-100.0f32, 96.0f32, 0.0f32], [100.0f32, 100.0f32, 0.0f32], 4201u32, weather) == 0.24142824113368988f32
+    // The volumes as Stage::sample_atmosphere samples them, with the fog, rain, snow and clear air
+    // worked out apart. Sight is stored in steps of 1/65535.
+    assert std.f32.abs(a.atmosphere.visibility(eye, target, 0u32, weather) - 0.07637140f32) < 0.00003f32
+    assert std.f32.abs(a.atmosphere.visibility(eye, target, 85u32, weather) - 0.09846647f32) < 0.00003f32
+    assert std.f32.abs(a.atmosphere.visibility([0.0f32, 1.0f32, 0.0f32], target, 300u32, weather) - 0.35851072f32) < 0.00003f32
+    assert std.f32.abs(a.atmosphere.visibility([-100.0f32, 96.0f32, 0.0f32], [100.0f32, 100.0f32, 0.0f32], 4201u32, weather) - 0.35487907f32) < 0.00003f32
     assert a.atmosphere.visibility(eye, eye, 2u32, weather) == 1.0f32
-    assert a.atmosphere.visibility(eye, target, 1201u32, weather) == 0.2715648114681244f32
+    assert std.f32.abs(a.atmosphere.visibility(eye, target, 1201u32, weather) - 0.28220035f32) < 0.00003f32
     let source = Ephemeris.evaluate(a.atmosphere.optics ?? AtmosphereOptics {}, weather, 1.0f32, 1201.0f32 / 60.0f32, 3.0f32)
     assert source.is_moon && source.solar_visibility == 0.0f32
     let direct = sky_direct(source.direct, weather)
     assert direct.distance(pe_math.Vec3.new(0.074781716f32, 0.07439556f32, 0.06849784f32)) < 0.000001f32
+}
+
+test "clear air thins with height and ground fog leaves a mountain top alone" {
+    let o = AtmosphereOptics {}
+    let clear = sky_clear_air(o)
+    let sight = |from: [f32; 3], to: [f32; 3], w: Weather| -> f32 {
+        air_attenuation(sky_optical_depth(pe_math.Vec3.from_array(from), pe_math.Vec3.from_array(to), sky_aerial(o, w), clear, 1500.0f32))
+    }
+    let w = Weather.default()
+    w.fog = 0.0f32
+    w.rain = 0.0f32
+    w.snow = 0.0f32
+    let eye = [0.0f32, 10.0f32, 0.0f32]
+    // Worked out apart from the engine
+    assert std.f32.abs(sight(eye, [2000.0f32, 10.0f32, 0.0f32], w) - 0.8505267f32) < 0.00001f32
+    assert std.f32.abs(sight(eye, [5000.0f32, 10.0f32, 0.0f32], w) - 0.6671444f32) < 0.00001f32
+    assert std.f32.abs(sight(eye, [8000.0f32, 900.0f32, 0.0f32], w) - 0.6153396f32) < 0.00001f32
+    // Two steps of the way are as deep as the whole way
+    let half = sight(eye, [2500.0f32, 455.0f32, 0.0f32], w) * sight([2500.0f32, 455.0f32, 0.0f32], [5000.0f32, 900.0f32, 0.0f32], w)
+    assert std.f32.abs(half - sight(eye, [5000.0f32, 900.0f32, 0.0f32], w)) < 0.0001f32
+    // Rain falls from the clouds, so it hides nothing above them
+    let rainy = w
+    rainy.rain = 1.0f32
+    assert std.f32.abs(sight(eye, [2000.0f32, 10.0f32, 0.0f32], rainy) - 0.8505267f32 * 0.0907180f32) < 0.0001f32
+    assert sight([0.0f32, 2000.0f32, 0.0f32], [2000.0f32, 2400.0f32, 0.0f32], rainy) == sight([0.0f32, 2000.0f32, 0.0f32], [2000.0f32, 2400.0f32, 0.0f32], w)
+    // Fog hides the foot of the mountain and not a view from peak to peak
+    let foggy = w
+    foggy.fog = 1.0f32
+    assert sight(eye, [5000.0f32, 10.0f32, 0.0f32], foggy) < 0.1f32 * sight(eye, [5000.0f32, 10.0f32, 0.0f32], w)
+    assert sight([0.0f32, 900.0f32, 0.0f32], [5000.0f32, 900.0f32, 0.0f32], foggy) == sight([0.0f32, 900.0f32, 0.0f32], [5000.0f32, 900.0f32, 0.0f32], w)
 }
 
 test "air sight in play.inspect and frame.scene tracks opening coordinates after a rebase" {
@@ -58,7 +89,7 @@ test "air sight in play.inspect and frame.scene tracks opening coordinates after
     assert report.contains("\"optics\":${sample}")
     assert report.contains("\"index\":1") && report.contains("\"affectsSight\":true")
     let decoded = climate_parse(sample)
-    assert decoded.get_view("transmittance") is .Some(q) && q.as_f64() is .Some(v) && v.to_f32() == 0.0947585254907608f32
+    assert decoded.get_view("transmittance") is .Some(q) && q.as_f64() is .Some(v) && std.f32.abs(v.to_f32() - 0.09846647f32) < 0.00003f32
     assert decoded.get_view("altitudeM") is .Some(h) && h.as_f64() == .Some(1.0)
     assert a.scene_air(climate_parse(r#"{"point":[100001,0,0]}"#), 0u32) is .Err(_)
     assert a.scene_air(climate_parse(r#"{"point":[0,0]}"#), 0u32) is .Err(_)

@@ -1,0 +1,434 @@
+/// The methods of lists, of which many call a function for each item.
+namespace pe_menu
+
+// The methods that call a function for each item
+priv const WALK_NONE: u8 = 0u8
+priv const WALK_MAP: u8 = 1u8
+priv const WALK_FILTER: u8 = 2u8
+priv const WALK_SOME: u8 = 3u8
+priv const WALK_EVERY: u8 = 4u8
+priv const WALK_FIND: u8 = 5u8
+priv const WALK_FIND_INDEX: u8 = 6u8
+priv const WALK_EACH: u8 = 7u8
+priv const WALK_FLAT_MAP: u8 = 8u8
+priv const WALK_REDUCE: u8 = 9u8
+priv const WALK_SORT: u8 = 10u8
+
+priv fn ui_walk_of(method: str) -> u8 {
+    match method {
+        "map" => WALK_MAP
+        "filter" => WALK_FILTER
+        "some" => WALK_SOME
+        "every" => WALK_EVERY
+        "find" => WALK_FIND
+        "findIndex" => WALK_FIND_INDEX
+        "forEach" => WALK_EACH
+        "flatMap" => WALK_FLAT_MAP
+        "reduce" => WALK_REDUCE
+        "sort" => WALK_SORT
+        _ => WALK_NONE
+    }
+}
+
+/// The methods that change their list.
+priv fn ui_changes_list(method: str) -> bool {
+    match method { "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "fill" | "sort" => true, _ => false }
+}
+
+/// Where the list of a method stands: in a name of the function, in a name of the file, or nowhere but in the value that
+/// was just made. A list in a name is read item by item, without a copy of the whole.
+@derive(Copy)
+priv enum ListPlace {
+    Local { slot: u64 }
+    Global { slot: u64 }
+    Cell { at: u64 }
+    Held
+}
+
+/// What a method calls for each item: a function value, or the code of an arrow function that stands in the call itself.
+/// That code runs in the scope around it, so it can change the names there.
+priv struct ListCallback {
+    value: Option<UiVal>
+    /// The first of the parameters in the scope, and how many there are
+    slot: u64 = 0u64
+    count: u64 = 0u64
+    /// Which of the first three parameters a function in the code keeps and changes
+    cells: [bool; 3] = [false, false, false]
+    body_expr: Option<u64> = .None
+    body_stmt: Option<u64> = .None
+}
+
+fn ui_copy_items(items: [UiVal]) -> Vec<UiVal> {
+    let out = Vec.with_capacity<UiVal>(items.len() + 1u64)
+    for i in 0u64..items.len() { out.push(items[i].clone_val()) }
+    out
+}
+
+priv fn ui_text_list(parts: Vec<str>) -> UiVal {
+    let out = Vec.with_capacity<UiVal>(parts.len())
+    for i in 0u64..parts.len() { out.push(.Str { v: parts[i].clone() }) }
+    .Array { items: move out }
+}
+
+/// The value at a place in a scope or in the file.
+priv fn UiEvalCtx.at_place(ctx: UiEvalCtx, sc: UiScope, place: ListPlace) -> Option<view UiVal> {
+    match place {
+        .Local { slot } => sc.vals.get_view(slot)
+        .Global { slot } => ctx.globals.vals.get_view(slot)
+        .Cell { at } => ctx.cells.get_view(at)
+        .Held => .None
+    }
+}
+
+/// The items of the list at a place, or the ones that are held.
+priv fn UiEvalCtx.items_at(ctx: UiEvalCtx, sc: UiScope, place: ListPlace, held: Option<view Vec<UiVal>>) -> Option<view Vec<UiVal>> {
+    if place is .Held { return held }
+    if ctx.at_place(sc, place) is .Some(list) && list is .Array { items } { return .Some(items) }
+    .None
+}
+
+priv fn UiEvalCtx.item_at(ctx: UiEvalCtx, sc: UiScope, place: ListPlace, held: Option<view Vec<UiVal>>, i: u64) -> UiVal {
+    match ctx.items_at(sc, place, held) { .Some(items) if i < items.len() => items[i].clone_val(), _ => .Undefined }
+}
+
+priv fn UiEvalCtx.list_len(ctx: UiEvalCtx, sc: UiScope, place: ListPlace, held: Option<view Vec<UiVal>>) -> u64 {
+    match ctx.items_at(sc, place, held) { .Some(items) => items.len(), .None => 0u64 }
+}
+
+priv fn UiEvalCtx.call_back(mut ctx: UiEvalCtx, env: EvalEnv, how: ListCallback, mut sc: UiScope, move a: UiVal, move b: UiVal) -> UiVal {
+    if how.value is .Some(f) { return ctx.call_callable(env, f, [move a, move b]) }
+    sc.truncate(how.slot + how.count)
+    if how.count > 0u64 { sc.vals[how.slot] = if how.cells[0u64] { ctx.new_cell(move a) } else { move a } }
+    if how.count > 1u64 { sc.vals[how.slot + 1u64] = if how.cells[1u64] { ctx.new_cell(move b) } else { move b } }
+    if how.body_expr is .Some(e) { return ctx.eval_expr(env, e, mut sc) }
+    if how.body_stmt is .Some(s) { return ctx.eval_stmt(env, s, mut sc) ?? UiVal.Undefined }
+    .Undefined
+}
+
+/// Runs a method that calls `how` for each item. `start` is the first value of `reduce`.
+priv fn UiEvalCtx.walk_list(
+    mut ctx: UiEvalCtx, env: EvalEnv, walk: u8, place: ListPlace, held: Option<view Vec<UiVal>>, how: ListCallback, move start: Option<UiVal>,
+    mut sc: UiScope,
+) -> UiVal {
+    if !ctx.in_budget() { return .Undefined }
+    ctx.depth += 1u32
+    let (saved_ctrl, around) = (ctx.loop_ctrl, ctx.block)
+    ctx.loop_ctrl = 0u8
+    defer { ctx.depth -= 1u32; ctx.loop_ctrl = saved_ctrl; ctx.block = around }
+    let n = ctx.list_len(sc, place, held)
+    if walk == WALK_SORT { return ctx.sort_list(env, place, held, how, n, mut sc) }
+    if walk == WALK_REDUCE {
+        let from = 0u64
+        let sum = match move start {
+            .Some(v) => move v
+            .None => {
+                if n == 0u64 { return ctx.fail_with("reduce needs a first value for a list without items") }
+                from = 1u64
+                ctx.item_at(sc, place, held, 0u64)
+            }
+        }
+        for i in from..n {
+            if !ctx.in_budget() { break }
+            if how.count > 2u64 { sc.vals[how.slot + 2u64] = .Num { v: i.to_f64() } }
+            let item = ctx.item_at(sc, place, held, i)
+            sum = ctx.call_back(env, how, mut sc, move sum, move item)
+            if !ctx.error.is_empty() { break }
+        }
+        return sum
+    }
+    if how.count > 2u64 {
+        let all = Vec.with_capacity<UiVal>(n)
+        for i in 0u64..n { all.push(ctx.item_at(sc, place, held, i)) }
+        sc.vals[how.slot + 2u64] = .Array { items: move all }
+    }
+    let out = Vec.with_capacity<UiVal>(if walk == WALK_MAP { n } else { 0u64 })
+    for i in 0u64..n {
+        if !ctx.in_budget() { break }
+        let item = ctx.item_at(sc, place, held, i)
+        let rv = ctx.call_back(env, how, mut sc, move item, .Num { v: i.to_f64() })
+        if !ctx.error.is_empty() { break }
+        if walk == WALK_MAP { out.push(move rv); continue }
+        if walk == WALK_FLAT_MAP {
+            match move rv { .Array { items } => { for v in move items { out.push(move v) } }, v => out.push(move v) }
+            continue
+        }
+        let yes = uival_truthy(rv)
+        if walk == WALK_EVERY && !yes { return .Bool { v: false } }
+        if !yes { continue }
+        if walk == WALK_FILTER { out.push(ctx.item_at(sc, place, held, i)) }
+        if walk == WALK_SOME { return .Bool { v: true } }
+        if walk == WALK_FIND { return ctx.item_at(sc, place, held, i) }
+        if walk == WALK_FIND_INDEX { return .Num { v: i.to_f64() } }
+    }
+    match walk {
+        WALK_MAP | WALK_FILTER | WALK_FLAT_MAP => .Array { items: move out }
+        WALK_SOME => .Bool { v: false }
+        WALK_EVERY => .Bool { v: true }
+        WALK_FIND_INDEX => .Num { v: -1.0 }
+        _ => .Undefined
+    }
+}
+
+/// The items in their order. Without a function they are ordered as texts, as in JavaScript. Equal items keep their order.
+priv fn UiEvalCtx.sort_list(
+    mut ctx: UiEvalCtx, env: EvalEnv, place: ListPlace, held: Option<view Vec<UiVal>>, how: ListCallback, n: u64, mut sc: UiScope,
+) -> UiVal {
+    let items = Vec.with_capacity<UiVal>(n)
+    for i in 0u64..n { items.push(ctx.item_at(sc, place, held, i)) }
+    let plain = how.value is .Some(.Undefined)
+    let texts = Vec.new<str>()
+    if plain { for i in 0u64..n { texts.push(uival_str(items[i])) } }
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    let width = 1u64
+    while width < n && ctx.error.is_empty() {
+        let next = Vec.with_capacity<u64>(n)
+        let from = 0u64
+        while from < n {
+            let (a, b) = (from, std.num.min<u64>(from + width, n))
+            let (a_end, b_end) = (b, std.num.min<u64>(from + 2u64 * width, n))
+            while a < a_end || b < b_end {
+                let second = if a >= a_end { true } else if b >= b_end { false } else if items[order[a]] is .Undefined { true }
+                    else if items[order[b]] is .Undefined { false }
+                    else if plain { texts[order[b]] < texts[order[a]] } else {
+                        if !ctx.in_budget() { return .Undefined }
+                        uival_num(ctx.call_back(env, how, mut sc, items[order[a]].clone_val(), items[order[b]].clone_val())) > 0.0
+                    }
+                if second { next.push(order[b]); b += 1u64 } else { next.push(order[a]); a += 1u64 }
+            }
+            from += 2u64 * width
+        }
+        order = move next
+        width *= 2u64
+    }
+    let out = Vec.with_capacity<UiVal>(n)
+    for i in 0u64..order.len() { out.push(items[order[i]].clone_val()) }
+    .Array { items: move out }
+}
+
+/// Changes a list in place. The answer is what the method gives.
+priv fn ui_change_list(mut items: Vec<UiVal>, method: str, args: [UiVal]) -> UiVal {
+    match method {
+        "push" => { for i in 0u64..args.len() { items.push(args[i].clone_val()) } }
+        "unshift" => {
+            let all = ui_copy_items(args)
+            for item in move std.mem.take(mut items) { all.push(move item) }
+            items = move all
+        }
+        "pop" => return items.pop() ?? UiVal.Undefined
+        "shift" => return if items.is_empty() { .Undefined } else { items.remove(0u64) ?? UiVal.Undefined }
+        "reverse" => {
+            let all = Vec.with_capacity<UiVal>(items.len())
+            let i = items.len()
+            while i > 0u64 { i -= 1u64; all.push(std.mem.replace(mut items[i], UiVal.Undefined)) }
+            items = move all
+        }
+        "fill" => {
+            let (from, to) = ui_range(items.len(), args, 1u64)
+            for i in from..to { items[i] = if args.is_empty() { .Undefined } else { args[0u64].clone_val() } }
+        }
+        // splice(from, count, ...more)
+        _ => {
+            if args.is_empty() { return .Array { items: Vec.new<UiVal>() } }
+            let (from, _) = ui_range(items.len(), args, 0u64)
+            let count = if args.len() < 2u64 { items.len() } else { ui_place(args[1u64]) ?? 0u64 }
+            let (all, gone) = (Vec.with_capacity<UiVal>(items.len() + args.len()), Vec.new<UiVal>())
+            let i = 0u64
+            for item in move std.mem.take(mut items) {
+                if i == from { for k in 2u64..args.len() { all.push(args[k].clone_val()) } }
+                if i >= from && i - from < count { gone.push(move item) } else { all.push(move item) }
+                i += 1u64
+            }
+            if from >= i { for k in 2u64..args.len() { all.push(args[k].clone_val()) } }
+            items = move all
+            return .Array { items: move gone }
+        }
+    }
+    if method == "push" || method == "unshift" { .Num { v: items.len().to_f64() } } else { .Array { items: ui_copy_items(items.view_of()) } }
+}
+
+/// The places from argument `at` up to the one behind it, of `len`. Below 0 they count from the end.
+priv fn ui_range(len: u64, args: [UiVal], at: u64) -> (u64, u64) {
+    let place = |i: u64, otherwise: f64| -> f64 {
+        let n = len.to_f64()
+        let v = if i >= args.len() || (args[i] is .Undefined) { otherwise } else { std.f64.trunc(uival_num(args[i])) }
+        if std.f64.is_nan(v) { return 0.0 }
+        std.f64.clamp(if v < 0.0 { v + n } else { v }, 0.0, n)
+    }
+    let from = place(at, 0.0)
+    (from.to_u64(), std.f64.max(from, place(at + 1u64, len.to_f64())).to_u64())
+}
+
+/// What a method of a list gives. Nothing if a list has no such method here.
+fn UiEvalCtx.list_method(mut ctx: UiEvalCtx, env: EvalEnv, items: Vec<UiVal>, method: str, args: [UiVal]) -> Option<UiVal> {
+    let n = items.len()
+    let walk = ui_walk_of(method)
+    if walk != WALK_NONE {
+        let start: Option<UiVal> = if args.len() > 1u64 { .Some(args[1u64].clone_val()) } else { .None }
+        let sort_plain = walk == WALK_SORT && (args.is_empty() || (args[0u64] is .Undefined))
+        if !sort_plain && (args.is_empty() || !ui_can_call(args[0u64])) { return .Some(ctx.fail_with("`${method}()` of a list needs a function")) }
+        // One scope serves for all items
+        let own = UiScope.new()
+        let how = ListCallback { value: .Some(if sort_plain { .Undefined } else { args[0u64].clone_val() }) }
+        if !sort_plain && args[0u64] is .Closure { params, body_expr, body_stmt, env_keys, env_vals } {
+            for i in 0u64..env_keys.len() { own.push(env_keys[i], env_vals[i].clone_val()) }
+            how = own.take_params(env, params, body_expr, body_stmt)
+        }
+        return .Some(ctx.walk_list(env, walk, .Held, .Some(items), how, move start, mut own))
+    }
+    let first: UiVal = if args.is_empty() { .Undefined } else { args[0u64].clone_val() }
+    .Some(match method {
+        "includes" | "indexOf" => {
+            let (from, _) = ui_range(n, args, 1u64)
+            let at = -1.0
+            for i in from..n { if uival_strict_eq(items[i], first) { at = i.to_f64(); break } }
+            if method == "includes" { .Bool { v: at >= 0.0 } } else { .Num { v: at } }
+        }
+        "lastIndexOf" => {
+            let at = -1.0
+            for i in 0u64..n { if uival_strict_eq(items[i], first) { at = i.to_f64() } }
+            .Num { v: at }
+        }
+        "concat" => {
+            let all = ui_copy_items(items.view_of())
+            for i in 0u64..args.len() {
+                if args[i] is .Array { items: more } { for k in 0u64..more.len() { all.push(more[k].clone_val()) } } else { all.push(args[i].clone_val()) }
+            }
+            .Array { items: move all }
+        }
+        "join" => .Str { v: ui_join(items, if first is .Undefined { "," } else { uival_str(first) }) }
+        "toString" => .Str { v: ui_join(items, ",") }
+        "slice" => {
+            let (from, to) = ui_range(n, args, 0u64)
+            .Array { items: ui_copy_items(items[from..to]) }
+        }
+        "at" => {
+            let at = std.f64.trunc(uival_num(first))
+            ui_index(.Array { items: ui_copy_items(items.view_of()) }, .Num { v: if at < 0.0 { at + n.to_f64() } else { at } }) ?? UiVal.Undefined
+        }
+        "flat" => {
+            let all = Vec.new<UiVal>()
+            ui_flatten(items, if first is .Undefined { 1.0 } else { uival_num(first) }, mut all)
+            .Array { items: move all }
+        }
+        "keys" | "values" | "entries" => {
+            let all = Vec.with_capacity<UiVal>(n)
+            for i in 0u64..n {
+                if method == "values" { all.push(items[i].clone_val()); continue }
+                if method == "keys" { all.push(.Num { v: i.to_f64() }); continue }
+                let pair = one_value(.Num { v: i.to_f64() })
+                pair.push(items[i].clone_val())
+                all.push(.Array { items: move pair })
+            }
+            .Array { items: move all }
+        }
+        _ => {
+            if !ui_changes_list(method) { return .None }
+            // A list that no name holds, such as a part of an answer
+            let own = ui_copy_items(items.view_of())
+            ui_change_list(mut own, method, args)
+        }
+    })
+}
+
+priv fn ui_flatten(items: Vec<UiVal>, deep: f64, mut out: Vec<UiVal>) {
+    for i in 0u64..items.len() {
+        if items[i] is .Array { items: more } && deep >= 1.0 { ui_flatten(more, std.f64.min(deep, 64.0) - 1.0, mut out) } else { out.push(items[i].clone_val()) }
+    }
+}
+
+/// Puts the parameters of a function for each item at the end of a scope.
+priv fn UiScope.take_params(mut sc: UiScope, env: EvalEnv, params: Vec<str>, body_expr: Option<u64>, body_stmt: Option<u64>) -> ListCallback {
+    let slot = sc.keys.len()
+    let cells = [false, false, false]
+    for i in 0u64..params.len() {
+        sc.push(params[i], .Undefined)
+        if i < 3u64 && !env.script.shared.is_empty() { cells[i] = env.script.shared.contains(params[i]) }
+    }
+    ListCallback { value: .None, slot, count: params.len(), cells, body_expr, body_stmt }
+}
+
+/// Whether an expression is a name or a part of one, so that a changed list can go back there.
+priv fn is_ui_place(env: EvalEnv, expr: u64) -> bool {
+    let at = expr
+    loop {
+        if at >= env.script.exprs.len() { return false }
+        match env.script.exprs[at] {
+            .Ident { .. } => return true
+            .Member { obj, .. } | .Index { obj, .. } => at = obj
+            _ => return false
+        }
+    }
+}
+
+/// `value.method(…)`. With `optional` the value may be missing, and with `maybe` the method.
+fn UiEvalCtx.eval_method_call(
+    mut ctx: UiEvalCtx, env: EvalEnv, call: u64, obj: u64, method: str, args: [u64], optional: bool, maybe: bool, mut sc: UiScope,
+) -> UiVal {
+    let place = ListPlace.Held
+    let held = UiVal.Undefined
+    if obj < env.script.exprs.len() && env.script.exprs[obj] is .Ident { name } && sc.index_of(name) is .Some(slot) {
+        place = if sc.vals[slot] is .Cell { at } { .Cell { at } } else { .Local { slot } }
+    } else if obj < env.script.exprs.len() && env.script.exprs[obj] is .Ident { name } && ctx.globals.index_of(name) is .Some(slot) {
+        place = .Global { slot }
+    } else { held = ctx.eval_expr(env, obj, mut sc) }
+    let (missing, is_list) = match ctx.at_place(sc, place) {
+        .Some(v) => ((v is .Null) || (v is .Undefined), v is .Array { .. })
+        .None => ((held is .Null) || (held is .Undefined), held is .Array { .. })
+    }
+    if (optional || maybe) && missing { return .Undefined }
+    let changes = is_list && ui_changes_list(method) && is_ui_place(env, obj)
+    let walk = if is_list { ui_walk_of(method) } else { WALK_NONE }
+    let answer = UiVal.Undefined
+    if walk != WALK_NONE && !args.is_empty() && args[0u64] < env.script.exprs.len() && env.script.exprs[args[0u64]] is .Arrow { params, body_expr, body_stmt } {
+        let start: Option<UiVal> = if args.len() > 1u64 { .Some(ctx.eval_expr(env, args[1u64], mut sc)) } else { .None }
+        if ctx.error.is_empty() { ctx.at = call }
+        let mark = sc.keys.len()
+        let how = sc.take_params(env, params, body_expr, body_stmt)
+        let from: Option<view Vec<UiVal>> = if held is .Array { items } { .Some(items) } else { .None }
+        answer = ctx.walk_list(env, walk, place, from, how, move start, mut sc)
+        sc.truncate(mark)
+        if !changes { return answer }
+        ctx.put_list(env, place, obj, answer.clone_val(), mut sc)
+        return answer
+    }
+    let values = ctx.eval_items(env, args, mut sc)
+    if ctx.error.is_empty() { ctx.at = call }
+    if !changes {
+        if place is .Local { slot } && !maybe { return ctx.call_method(env, sc.vals[slot], method, values.view_of()) }
+        if !(place is .Held) { held = match ctx.at_place(sc, place) { .Some(v) => v.clone_val(), .None => .Undefined } }
+        if method == "assign" && held is .HostFn { name } && name == "Object" && !values.is_empty() && values[0u64] is .Object { .. } && is_ui_place(env, args[0u64]) {
+            answer = ctx.call_method(env, held, method, values.view_of())
+            ctx.assign_place(env, args[0u64], answer.clone_val(), mut sc)
+            return answer
+        }
+        if maybe && !is_list && (ctx.get_prop(env, held, method) is .Undefined) { return .Undefined }
+        return ctx.call_method(env, held, method, values.view_of())
+    }
+    let list = match place {
+        .Local { slot } => std.mem.replace(mut sc.vals[slot], UiVal.Undefined)
+        .Global { slot } => std.mem.replace(mut ctx.globals.vals[slot], UiVal.Undefined)
+        .Cell { at } => std.mem.replace(mut ctx.cells[at], UiVal.Undefined)
+        .Held => move held
+    }
+    let .Array { items } = move list else { return .Undefined }
+    if method == "sort" {
+        answer = ctx.list_method(env, items, method, values.view_of()) ?? UiVal.Undefined
+        if answer is .Array { items: sorted } { items = ui_copy_items(sorted.view_of()) }
+    } else { answer = ui_change_list(mut items, method, values.view_of()) }
+    ctx.put_list(env, place, obj, .Array { items: move items }, mut sc)
+    answer
+}
+
+/// Puts a changed list back where it came from.
+priv fn UiEvalCtx.put_list(mut ctx: UiEvalCtx, env: EvalEnv, place: ListPlace, obj: u64, move list: UiVal, mut sc: UiScope) {
+    match place {
+        .Local { slot } => sc.vals[slot] = move list
+        .Global { slot } => {
+            ctx.keep_cells(list)
+            ctx.globals.vals[slot] = move list
+        }
+        .Cell { at } => ctx.set_cell(at, move list)
+        .Held => ctx.assign_place(env, obj, move list, mut sc)
+    }
+}

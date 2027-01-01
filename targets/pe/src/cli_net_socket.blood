@@ -1,0 +1,285 @@
+/// The connections of the network servers, plain or with TLS.
+/// A custom `pe` without the network plugin leaves this file out (`CLI_NETWORK_MODULES`).
+namespace pe
+
+/// What the ports of a server speak: TLS with a certificate, or nothing.
+@derive(Copy)
+struct NetTls { ctx: u64 = 0u64 }
+
+/// What a socket did when it was asked to move bytes.
+enum NetIo { Moved(u64), Wait, Gone }
+
+/// One connection. `raw` is -1 once it is closed, and `tls` is 0 for a plain one.
+struct NetSocket { raw: i32, tls: u64 }
+
+/// A connection of the mesh protocol.
+struct MeshTcpClient {
+    token: u64
+    sock: NetSocket
+    authed: bool
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    close_after_tx: bool
+    closed: bool
+}
+
+priv fn net_tls_file(path: str, what: str) -> Result<Vec<u8>, engine.EngineFault> needs { std.sys.Fs } {
+    .Ok(std.sys.Fs.read(path) catch {
+        _ => return .Err(engine.EngineFault.new("tls_error", "failed to read TLS ${what} '${path}'"))
+    })
+}
+
+/// Reads PEM files into a TLS context. The caller closes it.
+fn NetTls.open(cert_path: str, key_path: str, ca_path: Option<str>, cfg: pe.ffi.net_tls.PeNetTlsConfig) -> Result<NetTls, engine.EngineFault>
+needs { std.sys.Fs, pe.ffi.net_tls.NetTlsRaw } {
+    let cert_pem = net_tls_file(cert_path, "cert")?
+    let key_pem = net_tls_file(key_path, "key")?
+    let ca_pem = match ca_path { .Some(path) => net_tls_file(path, "CA")?, .None => Vec.new<u8>() }
+    NetTls.of_pem(cert_pem.view_of(), key_pem.view_of(), ca_pem.view_of(), cfg)
+}
+
+/// For connections to servers with a certificate that this computer trusts.
+fn NetTls.of_client() -> Result<NetTls, engine.EngineFault> needs { pe.ffi.net_tls.NetTlsRaw } {
+    let none: [u8; 0] = []
+    NetTls.of_pem(none, none, none, pe.ffi.net_tls.tls_client_config(true, pe.ffi.net_tls.TLS_VER_1_2))
+}
+
+priv fn NetTls.of_pem(cert_pem: [u8], key_pem: [u8], ca_pem: [u8], cfg: pe.ffi.net_tls.PeNetTlsConfig) -> Result<NetTls, engine.EngineFault>
+needs { pe.ffi.net_tls.NetTlsRaw } {
+    let caps = pe.ffi.net_tls.PeNetCaps {
+        tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
+        tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+    }
+    pe.ffi.net_tls.NetTlsRaw.caps(mut caps)
+    if caps.tls_backend == pe.ffi.net_tls.TLS_BACKEND_NONE {
+        return .Err(engine.EngineFault.new("tls_unavailable", "this build of pe has no TLS library"))
+    }
+    let no_alpn: [u8; 0] = []
+    let ctx = pe.ffi.net_tls.NetTlsRaw.tls_ctx_new_pem(cfg, cert_pem, key_pem, ca_pem, no_alpn)
+    if ctx == 0u64 {
+        return .Err(engine.EngineFault.new("tls_error", "OpenSSL rejected TLS cert/key/CA PEM configuration"))
+    }
+    .Ok(NetTls { ctx })
+}
+
+/// The certificate of `--tls-cert` and `--tls-key` for the port that players connect to.
+fn NetTls.public(args: [str]) -> Result<NetTls, engine.EngineFault> needs { std.sys.Fs, pe.ffi.net_tls.NetTlsRaw } {
+    match (extract_flag_value(args, "tls-cert"), extract_flag_value(args, "tls-key")) {
+        (.Some(cert), .Some(key)) => NetTls.open(cert, key, .None, pe.ffi.net_tls.tls_server_config(false, pe.ffi.net_tls.TLS_VER_1_2))
+        (.None, .None) => .Ok(NetTls {})
+        _ => .Err(engine.EngineFault.new("invalid_request", "--tls-cert and --tls-key must be supplied together"))
+    }
+}
+
+/// The certificate of `--s2s-tls-cert`, `--s2s-tls-key` and `--s2s-tls-ca` between servers. Both sides
+/// show a certificate that the CA has signed, so a stranger gets no further than the greeting.
+fn NetTls.between_servers(args: [str], accepts: bool) -> Result<NetTls, engine.EngineFault> needs { std.sys.Fs, pe.ffi.net_tls.NetTlsRaw } {
+    match (extract_flag_value(args, "s2s-tls-cert"), extract_flag_value(args, "s2s-tls-key"), extract_flag_value(args, "s2s-tls-ca")) {
+        (.Some(cert), .Some(key), .Some(ca)) => {
+            let newest = pe.ffi.net_tls.TLS_VER_1_3
+            let cfg = if accepts { pe.ffi.net_tls.tls_server_config(true, newest) } else { pe.ffi.net_tls.tls_client_config(true, newest) }
+            NetTls.open(cert, key, .Some(ca), cfg)
+        }
+        (.None, .None, .None) => .Ok(NetTls {})
+        _ => .Err(engine.EngineFault.new("invalid_request", "--s2s-tls-cert, --s2s-tls-key, and --s2s-tls-ca must all be supplied for mTLS"))
+    }
+}
+
+fn NetTls.on(t: NetTls) -> bool { t.ctx != 0u64 }
+
+fn NetTls.close(mut t: NetTls) needs { pe.ffi.net_tls.NetTlsRaw } {
+    if t.ctx != 0u64 { pe.ffi.net_tls.NetTlsRaw.tls_ctx_free(t.ctx) }
+    t.ctx = 0u64
+}
+
+/// Takes over an open descriptor. `.None` if TLS can't start on it, and then it is closed. The certificate of
+/// the other side has to be good for `name`, unless that is empty.
+fn NetSocket.wrap(raw: i32, tls: NetTls, accepted: bool, name: str) -> Option<NetSocket> needs { std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    if !tls.on() { return .Some(NetSocket { raw, tls: 0u64 }) }
+    let handle = pe.ffi.net_tls.NetTlsRaw.tls_wrap_fd(tls.ctx, raw.to_i64(), if accepted { 1u32 } else { 0u32 }, name)
+    if handle == 0u64 {
+        raw_fd_close_quiet(raw)
+        return .None
+    }
+    .Some(NetSocket { raw, tls: handle })
+}
+
+fn net_io_of(io: pe.ffi.net_tls.PeNetIoResult) -> NetIo {
+    if io.status == pe.ffi.net_tls.NET_OK { .Moved(io.bytes) }
+    else if io.status == pe.ffi.net_tls.NET_ERR_WOULD_BLOCK { .Wait }
+    else { .Gone }
+}
+
+/// Sends what fits of `tx` from `from` on. The first call also does the TLS handshake.
+fn NetSocket.send(s: NetSocket, tx: std.bytes.Bytes, from: u64) -> NetIo needs { std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    if s.tls != 0u64 {
+        let io = pe.ffi.net_tls.zero_io_result()
+        pe.ffi.net_tls.NetTlsRaw.tls_send(s.tls, tx.view_of()[from..tx.len()], mut io)
+        return net_io_of(io)
+    }
+    match raw_fd_send_from(s.raw, tx, from) {
+        .Ok(n) => if n == 0u64 { .Wait } else { .Moved(n) }
+        .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => .Wait
+        .Err(_) => .Gone
+    }
+}
+
+/// Adds everything that has arrived to `into`. True once the other side has closed. OpenSSL keeps
+/// bytes that the poller can't see, so this must read until there are none.
+fn NetSocket.read_all(s: NetSocket, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    if s.tls != 0u64 {
+        let buf: [u8; 16384] = [0u8; 16384]
+        loop {
+            let io = pe.ffi.net_tls.zero_io_result()
+            pe.ffi.net_tls.NetTlsRaw.tls_recv(s.tls, mut buf[0u64..16384u64], mut io)
+            match net_io_of(io) {
+                .Moved(n) => into.push_bytes(buf[0u64..n])
+                .Wait => return false
+                .Gone => return true
+            }
+        }
+    }
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        chunk.clear()
+        match raw_fd_recv(s.raw, mut chunk, 4096u64) {
+            .Ok(n) => {
+                if n == 0u64 { return true }
+                into.push_bytes(chunk.view_of())
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => return false
+            .Err(_) => return true
+        }
+    }
+}
+
+/// Sends what the socket takes and moves `sent` along. False once the other side is gone.
+fn NetSocket.send_some(s: NetSocket, tx: std.bytes.Bytes, mut sent: u64) -> bool needs { std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    while sent < tx.len() {
+        match s.send(tx, sent) {
+            .Moved(n) => sent += n
+            .Wait => return true
+            .Gone => return false
+        }
+    }
+    true
+}
+
+fn NetSocket.close(mut s: NetSocket) needs { std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    if s.tls != 0u64 { pe.ffi.net_tls.NetTlsRaw.tls_close(s.tls) }
+    if s.raw >= 0i32 { raw_fd_close_quiet(s.raw) }
+    s = NetSocket { raw: -1i32, tls: 0u64 }
+}
+
+/// Takes the next waiting connection of a listener and hands it to the poller. `.None` when nobody
+/// waits any more.
+fn net_accept(mut poller: std.sys.Poller, listener_raw: i32, token: u64, tls: NetTls, room: bool) -> Option<Option<NetSocket>>
+needs { std.sys.Poll, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    let lfd = std.os.from_raw(listener_raw)
+    let acc = try std.sys.Net.accept_nonblocking(lfd)
+    let _ = std.os.into_raw(move lfd)
+    let .Ok(cfd) = move acc else { return .None }
+    let raw = std.os.into_raw(move cfd)
+    if !room || (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))).is_err() {
+        raw_fd_close_quiet(raw)
+        return .Some(.None)
+    }
+    .Some(NetSocket.wrap(raw, tls, true, ""))
+}
+
+/// Takes a connection from the poller and closes it.
+fn net_drop(mut poller: std.sys.Poller, mut sock: NetSocket, mut closed: bool) needs { std.sys.Poll, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    if sock.raw >= 0i32 { let _ = try std.sys.Poll.deregister(mut poller, sock.raw) }
+    sock.close()
+    closed = true
+}
+
+/// Sends what is queued, and asks the poller to say when the rest fits.
+fn net_flush_tx(
+    mut poller: std.sys.Poller,
+    mut sock: NetSocket,
+    token: u64,
+    mut tx: std.bytes.Bytes,
+    mut tx_off: u64,
+    close_after_tx: bool,
+    mut closed: bool,
+) needs { std.sys.Poll, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    if closed { return }
+    if !sock.send_some(tx, mut tx_off) { net_drop(mut poller, mut sock, mut closed); return }
+    let waiting = tx_off < tx.len()
+    if !waiting {
+        tx.clear()
+        tx_off = 0u64
+        if close_after_tx { net_drop(mut poller, mut sock, mut closed); return }
+    }
+    let readable = std.sys.Interest.of(.Readable)
+    let _ = try std.sys.Poll.modify(mut poller, sock.raw, std.sys.Token { raw: token }, if waiting { readable.with(.Writable) } else { readable })
+}
+
+/// Opens a mesh connection to a coordinator, says who this is, and sends `then` once it is welcome.
+fn mesh_introduce(addr: str, sender: str, shard: Option<u16>, token: str, then: Option<str>, tls: NetTls, timeout_ms: u64)
+-> Result<(), engine.EngineFault> needs { std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let at = pe_network.parse_socket_addr(addr) catch { e => return .Err(mesh_connect_fault(e.message)) }
+    let fd = std.sys.Net.connect(at, .Some(std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64()
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64()
+    })) catch { _ => return .Err(mesh_connect_fault("cannot connect mesh TCP peer ${addr}")) }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(mesh_connect_fault("mesh set_nonblocking failed"))
+    }
+    let .Some(sock) = NetSocket.wrap(std.os.into_raw(move fd), tls, false, "") else { return .Err(mesh_connect_fault("TLS did not start")) }
+    let done = mesh_greet(sock, addr, pe_network.mesh_hello_json(sender, shard, token), then, timeout_ms)
+    sock.close()
+    done
+}
+
+/// `mesh_introduce` with the certificates that the command line names.
+fn mesh_join(args: [str], addr: str, sender: str, shard: Option<u16>, token: str, then: Option<str>) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let tls = NetTls.between_servers(args, false)?
+    let joined = mesh_introduce(addr, sender, shard, token, then, tls, 3000u64)
+    tls.close()
+    joined
+}
+
+priv fn mesh_connect_fault(message: str) -> engine.EngineFault { engine.EngineFault.new("mesh_connect_failed", message) }
+
+priv fn mesh_greet(sock: NetSocket, addr: str, hello: str, then: Option<str>, timeout_ms: u64) -> Result<(), engine.EngineFault>
+needs { std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    let welcome = mesh_ask(sock, addr, hello, mut rx, timeout_ms)?
+    let said = engine.parse_json_obj(welcome)?
+    if engine.j_opt_str(said, "type") != .Some("welcome") {
+        return .Err(mesh_connect_fault(engine.j_opt_str(said, "message") ?? "expected mesh Welcome message"))
+    }
+    if then is .Some(message) { let _ = mesh_ask(sock, addr, message, mut rx, timeout_ms)? }
+    .Ok(())
+}
+
+/// Sends one message and waits for the answer to it.
+priv fn mesh_ask(sock: NetSocket, addr: str, message: str, mut rx: std.bytes.Bytes, timeout_ms: u64) -> Result<str, engine.EngineFault>
+needs { std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let frame = pe_network.encode_mesh_frame(message) catch { e => return .Err(mesh_connect_fault(e.message)) }
+    let tx = std.bytes.Bytes.with_capacity(frame.len())
+    tx.push_bytes(frame.view_of())
+    let sent: u64 = 0u64
+    let gone = false
+    let end = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < end {
+        gone = !sock.send_some(tx, mut sent)
+        if sent >= tx.len() && !gone { gone = sock.read_all(mut rx) }
+        match try pe_network.decode_mesh_frame(rx.view_of()) {
+            .Ok(.Some((answer, consumed))) => {
+                net_bytes_consume_prefix(mut rx, consumed)
+                return .Ok(answer)
+            }
+            .Ok(.None) => {}
+            .Err(e) => return .Err(mesh_connect_fault(e.message))
+        }
+        if gone { return .Err(mesh_connect_fault("${addr} closed the connection; check the token and the certificates on both sides")) }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    .Err(mesh_connect_fault("mesh handshake failed: ${addr} did not answer"))
+}

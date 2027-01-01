@@ -1,0 +1,46 @@
+/// How a player's own game keeps to the clock of the host.
+namespace pe_network
+
+/// Ticks that a player's game is ahead of the host beside the way there and back, so that an input is there in time.
+priv const FOLLOW_MARGIN: u32 = 2u32
+
+/// Puts the actors where the host has them.
+fn place_poses<M: world.GameplayModule, P: world.PluginSet>(mut run: world.Run<M, P>, poses: pe_codec.SortedMap<ActorPose>) {
+    for i in 0u64..poses.len() {
+        if poses.key_at(i) is .Some(id) && poses.val_at_view(i) is .Some(pose) {
+            if run.state.play.poses.ref_of(id) is .Some(who) { let _ = run.state.play.poses.place(who, pose.at, pose.rotation) }
+        }
+    }
+}
+
+/// `reconcile`, also for a host whose tick this player has not played or no longer remembers: after joining a
+/// running game, a long gap or a new host. The player's game then goes to the host's tick and as far
+/// ahead of it as inputs are on their way. `sent` is the number of the last input, one for each tick.
+pub fn WorldRollbackPredictor.follow<M: world.GameplayModule + std.Storable, P: world.PluginSet + std.Storable>(
+    mut p: WorldRollbackPredictor<P>, mut run: world.Run<M, P>, move auth: ServerAuthorityFrame<P>, sent: u64,
+) -> Result<RollbackReconcileResult, str> {
+    let known = p.find_snapshot_slot(auth.tick) is .Some(_)
+    let old = p.stats.reconciliations > 0u64 && auth.tick < p.stats.last_ack_tick
+    if known || old || auth.authoritative_snapshot is .Some(_) { return p.reconcile(mut run, move auth) }
+    if auth.tick < p.followed && p.followed - auth.tick <= p.config.max_rollback_ticks {
+        // The host has not reached the tick yet at which this game began to follow it
+        p.stats.last_ack_tick = auth.tick
+        p.stats.last_ack_seq = auth.ack_seq
+        return .Ok(RollbackReconcileResult { ack_tick: auth.tick, ack_seq: auth.ack_seq, diverged: false, replayed_ticks: 0u32, error_m: 0.0f32, hard_snapped: false })
+    }
+    let under_way = if sent > auth.ack_seq { sent - auth.ack_seq } else { 0u64 }
+    let ahead = std.num.min<u64>(under_way, (p.config.max_rollback_ticks / 2u32).to_u64()).to_u32() + FOLLOW_MARGIN
+    let tick = auth.tick + ahead
+    run.state.tick = tick
+    run.inputs.cut(tick)
+    while run.cache.len() > 0u64 && run.cache[run.cache.len() - 1u64].tick() > tick { run.cache.truncate(run.cache.len() - 1u64) }
+    run.horizon = tick
+    place_poses(mut run, auth.authoritative_poses)
+    p.reset_from_run(run)
+    p.followed = tick
+    p.stats.reconciliations += 1u64
+    p.stats.last_ack_tick = auth.tick
+    p.stats.last_ack_seq = auth.ack_seq
+    p.stats.hard_snaps += 1u64
+    .Ok(RollbackReconcileResult { ack_tick: auth.tick, ack_seq: auth.ack_seq, diverged: true, replayed_ticks: 0u32, error_m: 0.0f32, hard_snapped: true })
+}

@@ -77,20 +77,6 @@ fn EngineService.call_checked_session_pure(
         return .Ok(jb.into_str())
     }
     if is_part_read(op) { return read_part(svc.store.read_revision(selected_rev)?, selected_rev, op, args) }
-    if op == "material.bake" {
-        let p = svc.store.read_revision(selected_rev)?
-        let slot = requested_surface_slot(args)? ?? 1u32
-        let edge = (j_opt_u64(args, "edge", 16u64)?).to_u32()
-        let mat_name = match j_opt_str(args, "material") {
-            .Some(m) => m
-            .None => match p.materials.key_at(0u64) {
-                .Some(k) => k.to_owned()
-                .None => "stone"
-            }
-        }
-        let baked = bake_project_material_mlb1(p, mat_name, slot, edge, pe_codec.SortedMap.new<BakeSurfaceInput>())?
-        return .Ok("{\"material\":\"${mat_name}\",\"slot\":${baked.slot},\"edge\":${baked.edge},\"bc7Bytes\":${baked.bc7_bytes},\"astcBytes\":${baked.astc_bytes},\"etc2Bytes\":${baked.etc2_bytes},\"bc7Digest\":\"${baked.bc7_digest}\",\"astcDigest\":\"${baked.astc_digest}\",\"etc2Digest\":\"${baked.etc2_digest}\"}")
-    }
     if op == "grade.inspect" {
         let p = svc.store.read_revision(selected_rev)?
         return inspect_grade(p, selected_rev, args)
@@ -239,7 +225,7 @@ fn EngineService.call_checked_session_pure(
         return svc.check_project(selected_rev, args, HostChecks.none())
     }
     if op == "qa.playtest" {
-        return svc.run_qa_playtest(sid, selected_rev, args, args_json)
+        return svc.run_qa_playtest(sid, selected_rev, args, args_json, [])
     }
     if op == "run.sweep" {
         svc.sync_world_hooks()
@@ -308,9 +294,6 @@ fn EngineService.call_checked_session_pure(
     if op == "reflection.inspect" {
         return svc.dispatch_reflection_inspect(selected_rev, args)
     }
-    if op == "sky.inspect" {
-        return svc.dispatch_sky_inspect(selected_rev, args)
-    }
     if op == "scene.audit" {
         return svc.dispatch_scene_audit(sid, selected_rev, args)
     }
@@ -340,8 +323,7 @@ fn EngineService.call_checked_session_pure(
     }
 
     if op == "profile.triage" {
-        let ticks = (j_opt_u64(args, "ticks", 60u64)?).to_u32()
-        return svc.triage_project(selected_rev, ticks)
+        return svc.triage(sid, args)
     }
     if op == "render.capture" || op == "render.sweep" || op == "render.export" || op == "render.close" {
         return svc.dispatch_render_op(sid, selected_rev, op, args, args_json)
@@ -402,7 +384,7 @@ fn EngineService.call_checked_session_pure(
     if op.starts_with("library.") {
         return .Err(EngineFault.new("no_library", "This host keeps no library of assets. Call via EngineService.run with Errands."))
     }
-    if op.starts_with("workspace.") || op == "project.create" || op == "asset.import" || op == "dependencies.compare" {
+    if op.starts_with("workspace.") || op == "project.create" || op == "asset.import" || op == "material.bake" || op == "dependencies.compare" {
         return .Err(EngineFault.new("no_folder", "This service has no project folder attached. Call via EngineService.run with Errands."))
     }
 
@@ -444,32 +426,6 @@ fn EngineService.project_root_dir(svc: EngineService) -> str {
         .Some(f) => f.root.clone()
         .None => svc.store.root_label.clone()
     }
-}
-
-/// Host-enabled `material.bake` delegating directly to `handle_material_bake_op` (`material_tiles.blood`).
-pub fn EngineService.material_bake_with_host(
-    mut svc: EngineService,
-    args_json: str,
-) -> Result<str, EngineFault> needs { std.sys.Fs } {
-    let args = parse_json_obj(args_json)?
-    let has_out_id = j_opt_str(args, "id") is .Some(_)
-    let dry_run = j_opt_bool(args, "dryRun", false)
-    let sess = svc.session_with(args, if has_out_id && !dry_run { .Commit } else { .Read })?
-    let base = j_opt_str(args, "base") ?? j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
-    let p = svc.store.read_revision(base)?
-    let root = svc.project_root_dir()
-    let root_opt: Option<str> = if root.is_empty() { .None } else { .Some(root) }
-    if has_out_id && !dry_run {
-        let key = extract_request_key(args)?
-        let rhash = request_hash(args_json)
-        if svc.store.check_receipt(svc.actor, "material.bake", key, rhash)? is .Some(prev) { return .Ok(prev) }
-        let out = handle_material_bake_op(root_opt, mut p, args)?
-        let rev = svc.store.commit_tree(sess, base, .None, p, "material.bake")?.id.clone()
-        let with_rev = with_members(out, ",\"revision\":\"${rev}\"")
-        with_rev = svc.store.commit_receipt(svc.actor, "material.bake", key, rhash, with_rev)?
-        return .Ok(with_rev)
-    }
-    handle_material_bake_op(root_opt, mut p, args)
 }
 
 /// Host-enabled `export.web` delegating directly to `handle_export_web_op` (`web_export_copy.blood`).
@@ -671,7 +627,7 @@ pub fn EngineService.open_ofpa_workspace(
     OfpaWorkspace.open(ofpa_root)
 }
 
-/// Unified host-enabled dispatcher routing `material.bake`, `export.web`, `export.native`,
+/// Unified host-enabled dispatcher routing `export.web`, `export.native`,
 /// `export.zip`, and `route.play` to the real filesystem/process/codec handlers and all remaining core ops to `call`.
 pub fn EngineService.call_with_host(
     mut svc: EngineService,
@@ -682,7 +638,6 @@ pub fn EngineService.call_with_host(
         let _ = svc.poll_live_data_tables()
     }
     if is_browser_measurement(op) { return svc.measure_with_host(op, args_json) }
-    if op == "material.bake" { return svc.material_bake_with_host(args_json) }
     if op == "export.web" { return svc.export_web_with_host(args_json) }
     if op == "export.native" { return svc.export_native_with_host(args_json) }
     if op == "export.zip" { return svc.export_zip_with_host(args_json) }

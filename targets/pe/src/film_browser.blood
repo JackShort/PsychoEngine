@@ -30,28 +30,15 @@ priv fn cinema_browser_unpremultiply_rgba_to_png(raw: [u8], w: u32, h: u32) -> R
     .Ok((move png, move straight))
 }
 
-priv fn cinema_locate_sealed_build(root: str, req_build: str) -> Result<(str, str, str), engine.EngineFault> needs { std.sys.Fs } {
+fn cinema_locate_sealed_build(root: str, req_build: str) -> Result<(str, str, str), engine.EngineFault> needs { std.sys.Fs } {
     if !has_disk_project_root(root) {
         return .Err(engine.EngineFault.new("invalid_request", "browser film rendering requires a project folder on disk with a sealed build"))
     }
-    let bid = req_build.clone()
-    if bid.is_empty() || bid == "workspace" {
-        let bdir_root = "${root}/.engine/builds"
-        let entries = std.sys.Fs.list(bdir_root) catch { _ => Vec.new<std.sys.DirEntry>() }
-        let best = ""
-        for i in 0u64..entries.len() {
-            if entries[i].kind is std.sys.FileKind.Dir {
-                let m = "${bdir_root}/${entries[i].name}/manifest.json"
-                if std.sys.Fs.exists(m) catch { _ => false } {
-                    best = entries[i].name.clone()
-                }
-            }
-        }
-        if best.is_empty() {
-            return .Err(engine.EngineFault.new("build_not_found", "browser film rendering requires a sealed build; run build.create first"))
-        }
-        bid = best
+    // The folder of a build does not tell which state of the game it has, so there is nothing to choose by
+    if req_build.is_empty() || req_build == "workspace" {
+        return .Err(engine.EngineFault.new("invalid_request", "a film in the browser shows a build, so name one in 'build'. build.create makes it from the game as it is now"))
     }
+    let bid = req_build.clone()
     let bdir = "${root}/.engine/builds/${bid}"
     let mbytes = std.sys.Fs.read("${bdir}/manifest.json") catch {
         _ => return .Err(engine.EngineFault.new("build_not_found", "sealed build '${bid}' not found at '${bdir}/manifest.json'"))
@@ -458,6 +445,7 @@ priv fn render_cinema_batch_browser(
     // a receipt from an earlier submission or interrupted worker.
     if checkpoint && !frames_list.is_empty() { browser.ensure()? }
     let batch_key = pe_codec.digest_str("${pe_cinema.jfingerprint(identity)}/${seal}/${browser.signature}")
+    let first_s: f64 = 0.0
     for fi in 0u64..frames_list.len() {
         let fitem = frames_list[fi]
         let frame_num = cj_u32(fitem, "frame", 0u32)
@@ -529,6 +517,7 @@ priv fn render_cinema_batch_browser(
             let result = FilmPlane { name: pname.clone(), pixels: move pixels }
             writer.submit(mut job, mut transient_blobs, move result, pi + 1u64 == missing.len())?
         }
+        if first_s == 0.0 { first_s = (std.perf.now_ns() - t0).to_f64() / 1.0e9 }
     }
     let completed_frames = writer.finish(mut job, mut transient_blobs)?
     let elapsed_s = (std.perf.now_ns() - t0).to_f64() / 1.0e9
@@ -548,6 +537,8 @@ priv fn render_cinema_batch_browser(
     out.push_u64(browser.gpu)
     out.push_raw(",\"seconds\":")
     out.push_f64(elapsed_s)
+    out.push_raw(",\"firstFrameSeconds\":")
+    out.push_f64(first_s)
     out.push_raw("},\"frames\":")
     out.push_raw(frames_str)
     out.push_byte(125u8)
@@ -567,7 +558,7 @@ priv fn handle_cinema_gpu_render_errand(
 ) -> Result<str, engine.EngineFault> needs { std.sys.Threads, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let req = engine.parse_json_obj(input)?
     // Settle the level before any player draws, so that every frame and its receipt have the same one.
-    let filmed = svc.store.read_revision(resolve_cinema_build_revision(svc, at_rev, req))?
+    let filmed = svc.store.read_revision(resolve_cinema_build_revision(svc, at_rev, req)?)?
     let level = engine.preview_profile(filmed, engine.j_opt_str(req, "profile") ?? "", true)?
     pe_cinema.jset(mut req, "profile", pe_cinema.jstr(level))
     let req_backend = engine.j_opt_str(req, "backend") ?? "auto"

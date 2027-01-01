@@ -56,7 +56,7 @@ pe --session "$SID" film.preview --build "$BUILD" --recording "$RECORDING" --seq
 
 This example assumes a take spanning at least two seconds and a subject near the origin. The first shot requires a scripted game and uses its recorded camera. Adapt the second shot's coordinates to the game. For a camera-only test, call `sequence.sample` with the same source and frame list. It runs on the CPU and does not open a GPU worker.
 
-Pin `revision` alongside `build` when reopening a project. With no explicit revision, the sequence and named take come from the current session head. The engine checks actor, lamp and camera references against that source and the sealed build. A reference that exists in the build alone can fail validation on a different branch. A camera-only revision may be newer than the game build.
+Pin `revision` alongside `build` when reopening a project. With no explicit revision, the sequence and named take come from the current session head. The engine checks actor, lamp and camera references against that source and the sealed build. A reference that exists in the build alone can fail validation on a different branch. A camera-only revision may be newer than the game build. The answers name both as `sourceRevision` and `buildRevision`. If the sequence names something that the build does not have, the engine answers `not_in_build`. A build that does not exist is `unknown_build`.
 
 The command line accepts a JSON object on standard input, including the session and source. For example, `pe sequence.sample - < sample.json`. A stored sequence can be referenced by its name and revision instead of an inline object. Use `sequence.create` with `base`, `sequence`, `timeline` and a stable `requestKey`. Read it with `sequence.read`. Change it through `sequence.patch` on a new base revision. Keep the source revision explicit when comparing alternatives.
 
@@ -65,6 +65,42 @@ A multiplayer authority can provide the same film source. Ask `network.recording
 ### Select a build
 
 `film.direct` and `film.preview` use the current revision of the session unless you name a `revision` or a `build`. Later scene edits therefore change what the next call shows. To keep several calls on one state of the scene, give all of them the same `build`. `render.capture` and `render.sweep` follow the same rule for explicit builds.
+
+### Learn how long a film takes
+
+`film.direct` with `action: "estimate"` counts frames, passes and storage without drawing. Add `benchmark: true` to draw the first two frames with the planned settings as well. The answer then has `estimate.timing`:
+
+| Field | Meaning |
+| --- | --- |
+| `firstFrameSeconds` | The first frame, with the start of the player |
+| `frameSeconds` | The second frame, which is what each further one costs |
+| `projectedRenderSeconds` | The first frame plus `frameSeconds` for all others |
+
+Sound, video encoding and changes in how much a scene shows are not in it. Nothing that a benchmark draws is kept.
+
+## Example programs
+
+Each program in `examples/programs` runs with `script.run` and returns its result. Start with `cinema-arch.venom` in a blank project. It builds an arch and two people who walk through it, saves the take `stroll` and films it in the sequence `arch`. The others work on that film, or on yours if you name it in the input. They need no build and no player unless the table says so.
+
+```sh
+pe --session "$SID" script.run examples/programs/cinema-arch.venom --key arch
+pe --session "$SID" script.run examples/programs/cinema-focus.venom --input '{"shot":"arch","frame":150,"limitPx":0.2}' --key focus
+```
+
+| Program | What it does |
+| --- | --- |
+| [cinema-arch](../examples/programs/cinema-arch.venom) | Builds the stage, the take and a timeline of four shots, and compares a frame before and after a jump. |
+| [cinema-review](../examples/programs/cinema-review.venom) | Fits two people into a safe frame with a free and a locked camera, and sends a camera into the arch to see the collision. |
+| [cinema-focus](../examples/programs/cinema-focus.venom) | Finds one focus and f-number for several subjects. See [Focus in output pixels](cinema-focus.md). |
+| [cinema-lighting](../examples/programs/cinema-lighting.venom) | Adds a portrait light that follows somebody. See [Lighting a shot](cinema-lighting.md). |
+| [cinema-clipping](../examples/programs/cinema-clipping.venom) | Tries a near and a far plane and says which subjects they cut. See [Camera clipping planes](cinema-clipping.md). |
+| [cinema-motion](../examples/programs/cinema-motion.venom) | Flies straight over a point without a flip of the horizon. See [Turning an overhead camera](cinema-motion.md). |
+| [cinema-attach](../examples/programs/cinema-attach.venom) | Mounts a camera on an actor or on a joint. See [Actor direction](cinema-actors.md#direct-a-prepared-rig). |
+| [cinema-contact](../examples/programs/cinema-contact.venom) | Measures the distance between two points on actors and fails if it is off. |
+| [cinema-sampling](../examples/programs/cinema-sampling.venom) | Shows that one `samplingSeed` gives two recordings the same camera samples. |
+| [cinema-render](../examples/programs/cinema-render.venom) | Plans the delivery with all outputs. `"queue":true` renders it and needs the authoring player. |
+| [cinema-cues](../examples/programs/cinema-cues.venom), [cinema-monitor](../examples/programs/cinema-monitor.venom) | Check the sound and the measurements of a rendered plan. |
+| [cinema-levels](../examples/programs/cinema-levels.venom), [cinema-check](../examples/programs/cinema-check.venom) | Run in the projects `examples/witchlight` and `examples/periastron`. |
 
 ## Time and tracks
 
@@ -100,7 +136,7 @@ Choose a single `frame`, explicit `frames`, a named `shot` or a half-open `range
 | `focus` | Focal plane distance and signed error for a tracked subject. |
 | `depthOfField` | Predicted circle of confusion in output pixels, near and far focus limits, and shared focus suggestions. Set `focusTolerancePx` for a custom criterion or use the 1 px default. |
 | `clearance`, `obstruction` | Swept camera sphere, near-plane tests and independent sight lines against sampled terrain and conservative scene proxies. These geometric checks do not establish exact pixel visibility. |
-| `meshClearance` | Test the camera volume, finite near plane and anchor rays against the finest sealed static triangles. Reports [fallback geometry](cinema-actors.md#test-camera-clearance), terrain and animated scenery at rest. |
+| `meshClearance` | Test the camera volume, finite near plane and anchor rays against the finest triangles of what stands still. Reports [fallback geometry](cinema-actors.md#test-camera-clearance), terrain and animated scenery at rest. |
 | `visibility` | In a GPU preview, compare a subject-only mask with a full-scene depth test at shutter center. Red records the isolated silhouette, green the visible pixels. Return visible area, occluders and contiguous intervals. Missing, offscreen and unmeasured subjects remain distinguishable. A zero-area silhouette has no fraction. |
 
 Supply up to 16 distinct `subjects` and the required `measures`. An interval summary records the worst frame, first violation, duration and whether measurement was exhaustive. Sparse sampling only establishes what happened at those samples.
@@ -185,7 +221,7 @@ On the way nothing is drawn, and a project with none of these takes as long as b
 * `png/NNNNNN.png` contains 8-bit display RGB with the engine's bloom, film curve, vignette and sRGB transfer. `exr/NNNNNN.exr` contains unclipped scene-linear half RGBA in the sRGB/D65 primaries within half precision's finite range. The header includes frame number, frame rate, camera metadata and display exposure. Compression is lossless ZIP or PIZ.
 * `passes/<name>/NNNNNN.exr` provides shutter- and pupil-integrated half RGB for `direct`, `indirect`, `specular`, `emission` and `atmosphere`. The first two isolate direct and bounced diffuse light before atmosphere. Surface lighting alone does not include sky, water, atmospheric transmittance or secondary screen effects.
 * The dominant view at shutter center supplies `albedo` in linear half RGB, signed world `normal` in half XYZ, `depth` in float Z from the half-float camera raster, `motion` in half XY pixels since the previous frame, and `objectId` or `materialId` as integer ID channels. Positive X is right, positive Y is down. Motion resets at cuts. On current builds, [motion pairs](cinema-actors.md#reconstruct-the-prior-exposure) preserve camera and joint changes through holds, reverse playback and sparse extracts. Look up integer IDs in `ids.json`.
-* `mix.wav` is 48 kHz, stereo, interleaved PCM16. WAV requires contiguous frame coverage. The offline mixer shares the game's local samples, cue definitions and procedural sound graph. It follows the camera listener and bus tracks `gain.master`, `gain.music`, `gain.ambient`, `gain.effects`, `gain.dialogue` and `gain.ui`. Select any non-master bus in `graph.stems` for a separate WAV. Timeline `cues` accept `frame`, `cue`, `gain`, `pitch`, `bus`, optional world position `at`, `caption` and an optional integer `offsetSamples` within the frame. At 24 fps use 0–1999. At a fractional frame rate, subtract the two adjacent sample boundaries to find the exact duration of that frame. `mix.json` records scheduling, listener and event data. Under `play.audio.graphMix.spatial` the film clock also measures occlusion from the take and `mix.json` keeps its `occlusion` report, as [Spatial audio](spatial-audio.md#film) describes. Audio timing and PCM lengths are checked before image work starts.
+* `mix.wav` is 48 kHz, stereo, interleaved PCM16. WAV requires contiguous frame coverage. The game's own player mixes it offline, with the recordings, cues, sound graphs, score and ambient beds of the project. It follows the camera listener and bus tracks `gain.master`, `gain.music`, `gain.ambient`, `gain.effects`, `gain.dialogue` and `gain.ui`. Select any non-master bus in `graph.stems` for a separate WAV. A timeline or plan with the older bus names `sfx`, `ambience` and `voice` still works, and they mean `effects`, `ambient` and `dialogue`. Timeline `cues` accept `frame`, `cue`, `gain`, `pitch`, `bus`, optional world position `at`, `caption` and an optional integer `offsetSamples` within the frame. At 24 fps use 0–1999. At a fractional frame rate, subtract the two adjacent sample boundaries to find the exact duration of that frame. `mix.json` records scheduling, listener and event data. A cue that the project does not have stops the render and is named in the message. A film does not measure walls, as [Spatial audio](spatial-audio.md#film) describes. Audio timing and PCM lengths are checked before image work starts.
 * Ambient and music beds swell with the game's `ui.tension` as they do in play, also across a cut or a jump in the take. They start at the level of the film's first tick. A film that starts in the middle of a swell therefore has the full level at once, and the same stretch of a longer film reaches it a moment later. The two are within 5% of the change after about a second.
 * Continuous game sound graphs use the dominant listener during a dissolve. Across adjacent source intervals a running instance keeps playing. At a jump in the take, the mixer restores the active instance names, source ages, motion and parameter ramps from the recording. An earlier one-shot or a stopped graph stays silent. A muted window releases those game voices. Inspect `sourceElapsed` in `mix.json` for the 48 kHz sample offset of a restored voice. This uses the live player's late join. Sample readers and oscillators advance using the current parameter values. The normal entry fade plays and filters, noise and delays start fresh. Include preceding frames in the same shot and request a frame range if the exact history of those effects is needed.
 * `frames/NNNNNN.json` binds the sample schedule, measured camera, pass reports and SHA-256 digests. `states.json` has the digest of every tick in the native replay. The browser compares those of the ticks that it draws. `manifest.json` binds receipts, timing, device capabilities, settings, channels, credits, contact sheet, measurements and audio. Estimates in the plan describe uncompressed sizes. Actual space and time depend on the scene and hardware.
@@ -271,7 +307,7 @@ pe --session "$SID" film.metrics --plan "$PREVIEW" --subject oak-rider --shot ra
 
 A test accepts `lt`, `le`, `gt`, `ge`, `eq` or `ne`. `matches.ranges` lists the first 128 half-open intervals where the test passed, with `more` if truncated. Statistics count each distinct frame once in time order. Paged rows preserve the request order and duplicates. Use the returned `next` as `offset` or set `limit: 0` for the summary alone. Receipt scans check metadata. Use `film.verify` to detect deleted or changed media.
 
-Run `examples/programs/cinema-monitor.venom` with `input.plan` and optionally `input.shot` or `input.range`. Its `summary` has the first, minimum, maximum and last measured frames. It defaults to `lightChangeStops`. Supply `input.field` to measure another signal. Pass `input.subject` to default to `visibleFraction` and optionally `input.viewShot` to pick a contributing shot. Give the frames to `film.inspect` for an inspection sheet, and with `lightChangeStops` also the frame before each one to see both sides of the change.
+Run [cinema-monitor.venom](../examples/programs/cinema-monitor.venom) with `{"plan":"film_..."}`. It returns the first, lowest, highest and last frame of one signal, `lightChangeStops` unless `field` names another. With a `subject` it is `visibleFraction`. `shot`, `viewShot`, `range` and `frames` choose the frames. `"images":true` adds an inspection sheet of these frames, and for a change also of the frame before each one.
 
 Run `film.verify` with `plan`. Its counts and issues are meaningful for partial runs too. By default it checks up to three frames in parallel and reports issues in frame order. Use the host variable `ENGINE_CINEMA_VERIFY_THREADS` from 1 through 8 to set a different cap. A single frame can never start more than one checker. Then inspect committed files using `film.inspect` with `plan`, a selection of up to 64 frames, optional `channels` and `tileWidth`. Choose `png`, `beauty` or a pass name. The tool reads back actual files and validates channel storage, extent and color metadata. It emits a contact sheet and per-channel statistics, including linear luminance, extrema, coverage and integer ID counts where applicable. Use smaller groups when a sheet would exceed 8192 pixels per side or 16 megapixels.
 
@@ -351,11 +387,11 @@ A checkpoint belongs to one build of the engine, one version of the game, one se
 
 Set a local free-space reserve in whole GiB with `ENGINE_CINEMA_RESERVE_GIB`, default 1. At UHD keep additional room for the readback buffer, temporary writes and platform swap. For timing tests `ENGINE_CINEMA_DELAY_MS` can add up to 250 milliseconds per sample without changing frame times. Resolution, geometry, take length, GPU limits and readback all affect throughput.
 
-For a short check, run `examples/programs/cinema-check.venom` through `script.run` with `input.build` in a session of the Periastron project. It validates a four-frame timeline at a rational frame rate and samples its cameras on the CPU. Set `input.preview: true` to render the frames as well.
+For a short check, run [cinema-check.venom](../examples/programs/cinema-check.venom) through `script.run` in a session on `examples/periastron`. It validates a four-frame timeline at a rational frame rate, samples its cameras on the CPU and compares a frame before and after a jump. `{"preview":true}` renders the frames as well.
 
 An interruption test, since removed, cancelled a private four-frame job during the third pass, checked its first two staged passes through MCP and damaged one staged image without changing its size. Resume kept the intact beauty files and PCM without rewriting them, and a changed renderer was identified before launch.
 
-The programs of the Four Banners acceptance film are in `examples/programs`: `cinema-arch.venom` has its timeline, `cinema-sheet.venom` the ordered cut samples, `cinema-review.venom` the visibility, collision and fit tests, and `cinema-render.venom` the full 24-second UHD plan. They are written for the Four Banners project, which is not in the repository.
+The Four Banners project of this film is not in the repository. The [example programs](#example-programs) show the same steps on a small stage.
 
 The master is resource intensive. At 3840 × 2160 it renders 576 full frames, each with 32 subframe samples per integrated pass, plus independent frames for comparison. Budget hours of GPU time and tens of GiB of free storage in addition to the worker reserve and system swap.
 
@@ -365,7 +401,7 @@ The master is resource intensive. At 3840 × 2160 it renders 576 full frames, ea
 
 | Check | Observed result |
 | --- | --- |
-| Direction | The [programs](../examples/programs/cinema-arch.venom) ran through the public CLI. The MCP retry returned the original job and receipt. Two evaluations of frame 364 around a seek to frame 143 returned the same pose. All eight preview samples matched the master's pose and clock, including both sides of each cut. The preview queued zero master jobs. |
+| Direction | The authoring programs ran through the public CLI. The MCP retry returned the original job and receipt. Two evaluations of frame 364 around a seek to frame 143 returned the same pose. All eight preview samples matched the master's pose and clock, including both sides of each cut. The preview queued zero master jobs. |
 | Separate camera revision | Both riders fit the requested 5% safe rectangle at 50 mm for all 192 frames at 640 × 360. Constraining the rail produced 192 infeasible frames. The worker decoded 400 paired masks. A green standard reduced the companion's visible silhouette to 11.6% at frame 185. Framing alone does not guarantee visibility. |
 | Deliberate obstruction | The masks showed that `tree_8` obscured part or all of the rider in 336, 347). It was the dominant occluder in [336, 346). A separate camera collision test reported contact with the arch proxy near frame 336.35. The final master used the original camera revision. |
 | Images | 576 PNGs at 3840 × 2160 and 24 fps. Each frame also has linear half-float beauty, direct and indirect EXRs. The two diffuse passes precede atmospheric and display effects. The verifier checked 2,889 files totaling 48,153,069,925 bytes. |

@@ -128,7 +128,7 @@ priv fn render_cinema_batch_native(
     mut transient_blobs: pe_codec.SortedMap<Vec<u8>>,
 ) -> Result<str, engine.EngineFault> needs { std.sys.Threads, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let t0 = std.perf.now_ns()
-    let target_rev = resolve_cinema_build_revision(svc, at_rev, req)
+    let target_rev = resolve_cinema_build_revision(svc, at_rev, req)?
     let proj = svc.store.read_revision(target_rev)?
 
     let width = cj_u32(req, "width", 640u32)
@@ -252,6 +252,8 @@ priv fn render_cinema_batch_native(
         pe_codec.digest(bytes.view_of())
     } else { "" }
     let batch_key = pe_codec.digest_str("${pe_cinema.jfingerprint(identity)}/${target_rev}/${renderer}")
+    // How long the first picture took, with the start of the player
+    let first_s: f64 = 0.0
     for fi in 0u64..frames_list.len() {
         let fitem = frames_list[fi]
         let frame_num = cj_u32(fitem, "frame", 0u32)
@@ -508,6 +510,7 @@ priv fn render_cinema_batch_native(
         let _ = try std.sys.Fs.remove_tree(frame_dir)
         batch_bytes += frame_budget_step
         total_readback_bytes += frame_budget_step
+        if first_s == 0.0 { first_s = (std.perf.now_ns() - t0).to_f64() / 1.0e9 }
     }
     let completed_frames = writer.finish(mut job, mut transient_blobs)?
     cinema_close_workers(mut workers)
@@ -528,6 +531,8 @@ priv fn render_cinema_batch_native(
     out.push_u64(job.restarts)
     out.push_raw(",\"seconds\":")
     out.push_f64(elapsed_s)
+    out.push_raw(",\"firstFrameSeconds\":")
+    out.push_f64(first_s)
     out.push_raw("},\"frames\":")
     out.push_raw(frames_str)
     out.push_byte(125u8)

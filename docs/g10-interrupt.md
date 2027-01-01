@@ -113,8 +113,6 @@ The resident control reproduced that address exactly on ticks 246–250 on both 
 
 ### Remaining contour differences
 
-To repeat the comparison on an existing prepared model, use [`models.refinement`](clustered-geometry.md#change-a-prepared-model) with `mode:"on"` and the same options for each build. Change only `contourSupport`. Check the prepared byte hash and scene inputs before comparing camera routes.
-
 Every expected region retained a valid parent. All 61 delayed placement or scatter views and all 11 permanent views had nonempty projections. Each profile used 266 measured static draws, one for each side of each pairing. The stress tests also measure spatial agreement inside each ID. Both profiles show differences there.
 
 | Protected samples, reported as misses / checked | Standard | Compact |

@@ -139,6 +139,7 @@ struct Frame {
                          // w: how far away the ground of a streamed world is drawn, 0 in other worlds
     shadow_book:vec4u,   // overflow local shadow book in clusters: faces offset, views offset, active views, tables of enclosed lamps
     air_reach:vec4f,     // where the grid of the air begins, now and in the frame before, in metres from the eye. It ends at air_counts.z
+    clear_air:vec4f,     // the air itself: one over the scale heights of its molecules and its dust, what a metre of dust takes at sea level, and the radius of the planet
 }/*OE_FRAME_GEOMETRY*/
 @group(0) @binding(0) var<uniform> f: Frame;
 /*OE_GEOMETRY_ACCESS*/
@@ -693,15 +694,66 @@ fn horizon(v:vec3f)->vec3f{
     if cloud_sky_coupled(){return cloud_sky_panorama(v);}
     return integrated_sky(v);
 }
-fn aerial_transmittance(origin:vec3f,target_p:vec3f,d:f32)->f32{
-    let h=max(vec2f(0.),vec2f(origin.y,target_p.y)-f.aerial.z)/max(.001,f.aerial.y);
+// Air has two parts, and both thin with height. Its molecules take blue first and reach far up, its
+// dust takes all colours nearly alike and stays low. They are those of the sky (`SkySpectrum`), so a
+// mountain fades into the sky behind it. Fog lies near the ground, and rain and snow fill the air below the clouds.
+const AIR_MOLECULES=vec3f(6.7666e-6,1.32e-5,2.9456e-5);
+const AIR_DUST=vec3f(.84615,1.,1.22222);
+struct Air{
+    through:vec3f, // what is left of the light from behind
+    share:vec3f,   // how much of the sky behind it the air shows
+}
+// The mean density of a layer between two heights, in units of its scale height.
+fn air_mean(h:vec2f)->f32{
     let span=abs(h.y-h.x);
-    let density=exp(-min(h.x,h.y))*select(1.-span*.5,(1.-exp(-span))/max(.0001,span),span>.001);
-    return exp(-d*(f.aerial.x*density+f.aerial.w));
+    return exp(-min(h.x,h.y))*select(1.-span*.5,(1.-exp(-span))/max(.0001,span),span>.001);
+}
+// Metres of air as at sea level from a height to space, on a round planet (after Schueler 2012).
+fn air_beyond(per_metre:f32,height:f32,rise:f32)->f32{
+    let level=sqrt(1.5707963*f.clear_air.w*per_metre);
+    return exp(-height*per_metre)/per_metre*level/((level-1.)*max(rise,0.)+1.);
+}
+// Rain and snow fall from the clouds: the share of a way between two heights that is below their base.
+fn below_base(y:vec2f)->f32{
+    let base=select(1500.,f.cloud_shell.y-f.aerial.z,f.cloud_shell.z>0.);
+    let low=min(y.x,y.y);
+    return sat((base-low)/max(max(y.x,y.y)-low,1.));
+}
+fn aerial_perspective(origin:vec3f,p:vec3f,d:f32)->Air{
+    return air_between(origin,p,d,1.);
+}
+// `falling` is 0 to leave out rain and snow.
+fn air_between(origin:vec3f,p:vec3f,d:f32,falling:f32)->Air{
+    let y=max(vec2f(0.),vec2f(origin.y,p.y)-f.aerial.z);
+    let fog=d*(f.aerial.x*air_mean(y/max(.001,f.aerial.y))+f.aerial.w*falling*below_base(y));
+    var air=vec3f(0.);
+    var whole=vec3f(1.);
+    if f.clear_air.x>0.{
+        air=d*(AIR_MOLECULES*air_mean(y*f.clear_air.x)+AIR_DUST*(f.clear_air.z*air_mean(y*f.clear_air.y)));
+        // The sky holds the light of all the air behind it. What lies in front of `p` is a part of that.
+        let rise=(p.y-origin.y)/max(d,.001);
+        whole=1.-exp(-AIR_MOLECULES*air_beyond(f.clear_air.x,y.x,rise)-AIR_DUST*(f.clear_air.z*air_beyond(f.clear_air.y,y.x,rise)));
+    }
+    let depth=air+fog;
+    let through=exp(-depth);
+    return Air(through,min(vec3f(1.),(1.-through)/max(depth,vec3f(1e-6))*(air/max(whole,vec3f(1e-4))+fog)));
+}
+// The same as one number, for green light.
+fn aerial_transmittance(origin:vec3f,p:vec3f,d:f32)->f32{
+    return aerial_perspective(origin,p,d).through.g;
+}
+// How much a metre of fog and dust scatters at a height, for shafts of light.
+fn haze_density(y:f32)->f32{
+    let h=max(0.,y-f.aerial.z);
+    return f.aerial.x*exp(-h/max(.001,f.aerial.y))+f.aerial.w*below_base(vec2f(h))+f.clear_air.z*exp(-h*f.clear_air.y);
+}
+// Whether there is enough in the air for shafts of light, from 0 to 1.
+fn haze_shafts()->f32{
+    return sat((f.aerial.w+f.clear_air.z+f.aerial.x)*510.);
 }
 fn atmosphere(p:vec3f,c:vec3f,dir:vec3f,d:f32)->vec3f{
-    let through=aerial_transmittance(f.eye.xyz,p,d);
-    return mix(horizon(dir),c,through);
+    let air=aerial_perspective(f.eye.xyz,p,d);
+    return c*air.through+horizon(dir)*air.share;
 }
 // Shared-exponent HDR linear RGB packing (9-bit R, 9-bit G, 8-bit B, 6-bit
 // exponent biased by 32 -> [2^-32, 2^31], ~0.2-0.4% precision) used to carry

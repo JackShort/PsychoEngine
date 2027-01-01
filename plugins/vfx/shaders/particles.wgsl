@@ -39,6 +39,9 @@ struct Billboard{
     @location(3) @interpolate(flat) form:vec4f,
     // Sunlight on a sheet of gas.
     @location(4) @interpolate(flat) key:vec3f,
+    // The air in front of it: what it leaves of the light, and what it adds.
+    @location(5) @interpolate(flat) clear:vec3f,
+    @location(6) @interpolate(flat) air:vec3f,
 }
 fn extinguish_cloud(b:Billboard)->Billboard{
     var out=b;
@@ -51,8 +54,19 @@ fn extinguish_cloud(b:Billboard)->Billboard{
     }
     return out;
 }
+// Fades a sprite into the sky behind it, as `atmosphere` does with surfaces.
+fn through_air(b:Billboard)->Billboard{
+    var out=b;
+    if out.rgba.w<=0.{return out;}
+    let way=out.origin.xyz-f.eye.xyz;
+    let d=max(length(way),.001);
+    let air=aerial_perspective(f.eye.xyz,out.origin.xyz,d);
+    out.clear=air.through;
+    out.air=horizon(way/d)*air.share;
+    return out;
+}
 @vertex fn particle(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Billboard{
-    return billboard(v,i);
+    return through_air(billboard(v,i));
 }
 // Smallest half width of an airborne sprite in the layer, in pixels.
 const LAYER_MIN:f32=.7;
@@ -60,7 +74,7 @@ const LAYER_MIN:f32=.7;
 // filter smooths them, so they leave out the camera's jitter, and one thinner
 // than a pixel is widened and made fainter by the same amount.
 @vertex fn particle_layer(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Billboard{
-    var out=billboard(v,i);
+    var out=through_air(billboard(v,i));
     let a=batch[i];let type_id=u32(a.shape.x)%SCENE_LIT;
     if a.pos.w<=0.||a.color.w<=0.||out.rgba.w<=0.{return out;}
     if plays_sheet(a.shape.x){
@@ -176,7 +190,7 @@ fn unveiled(v:Billboard)->f32{
             let ring=abs(length(t)-.6);
             a*=(1.-smoothstep(.107,.34,ring))*smoothstep(-.645,-.344,t.y);
         }
-        return vec4f(v.rgba.rgb,sat(a)*unveiled(v));
+        return vec4f(v.rgba.rgb*v.clear+v.air,sat(a)*unveiled(v));
     }
     if depth>=v.pos.z{discard;}
     // Convert Reverse-Z depth at a fixed screen point to distance along the view axis.
@@ -217,6 +231,10 @@ struct Layered{
 }
 // Colour and opacity of an airborne sprite before the scene hides any of it.
 fn surface(v:Billboard)->vec4f{
+    let own=body(v);
+    return vec4f(own.rgb*v.clear+v.air,own.a);
+}
+fn body(v:Billboard)->vec4f{
     if plays_sheet(v.form.x){return sheet_color(v);}
     let t=v.local;
     let q=dot(t,t);

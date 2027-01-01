@@ -1,0 +1,90 @@
+/// `profile.triage` on a run, on reports and on a recorded trace.
+namespace engine
+
+/// A report of three frames. The last one has a slow `simulation`, and all have `shadow` milliseconds of shadows.
+priv fn frame_report(shadow: f64) -> str {
+    "{\"operation\":\"profile.measure\",\"build\":\"b1\",\"columns\":{\"frames\":[\"frame\",\"tick\",\"interval\",\"simulation\",\"encode\",\"streaming\",\"worker\"],\"cpu\":[],\"gpu\":[\"frame\",\"gpu\",\"shadowNear\",\"forward\"]},\"samples\":{\"frames\":[[7,1,16,2,3,0,6],[8,2,16,2,3,0,6],[9,3,40,30,3,0,34]],\"cpu\":[],\"gpu\":[[7,${shadow + 5.0},${shadow},4],[8,${shadow + 5.0},${shadow},4],[9,${shadow + 5.0},${shadow},4]]}}"
+}
+
+priv fn kept(mut svc: EngineService, kind: str, raw: [u8]) -> str {
+    match svc.retain_evidence("", kind, raw, "{}") { .Ok(d) => d.id.clone(), .Err(f) => f.message.clone() }
+}
+
+priv fn first_of(answer: str, list: str) -> std.json.Value {
+    match object_value(answer).get_view(list) {
+        .Some(.List { items }) if items.len() > 0u64 => items[0u64].clone()
+        _ => std.json.Value.Null
+    }
+}
+
+priv fn ms_near(v: std.json.Value, key: str, wanted: f64) -> bool { std.f64.abs(j_opt_f64(v, key, -1.0) - wanted) < 0.001 }
+
+test "a triage of a report ranks its parts, explains its spike and compares it" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let before = kept(mut svc, "application/json", frame_report(1.0))
+        let after = kept(mut svc, "application/json", frame_report(4.0))
+        let told = ask_service(mut svc, "profile.triage", sid, ",\"evidence\":\"${after}\",\"baseline\":\"${before}\"")
+        assert part_of(told, "status") == "over_budget"
+
+        let worst = first_of(told, "bottlenecks")
+        std.test.assert_eq("worst", j_opt_str(worst, "path") ?? told, "cpu;simulation")
+        assert ms_near(worst, "selfMs", 34.0 / 3.0) && ms_near(worst, "slowMs", 30.0)
+        let row = first_of(told, "summary")
+        assert ms_near(row, "overBudget", 1.0) && ms_near(row, "p50Ms", 6.0) && ms_near(row, "maxMs", 34.0)
+        let tree = first_of(told, "callTree")
+        assert ms_near(tree, "ms", 46.0 / 3.0) && ms_near(tree, "selfMs", 1.0)
+        let spike = first_of(told, "spikes")
+        assert ms_near(spike, "frame", 9.0) && ms_near(spike, "usualMs", 6.0)
+        assert spike.encode().contains("\"path\":\"cpu;simulation\"") && !spike.encode().contains("encode")
+        assert told.contains("\"cpu;simulation 34000\"")
+
+        let grown = value_below(object_value(told), ["regression"])
+        assert j_opt_str(grown, "verdict") == .Some("slower")
+        assert first_of(grown.encode(), "changes").encode().contains("\"gpu;shadowNear\"")
+        // Only the first frame, which is within the budget
+        let quiet = ask_service(mut svc, "profile.triage", sid, ",\"target\":\"${after}\",\"center\":7,\"radius\":0")
+        assert part_of(quiet, "status") == "within_budget" && quiet.contains("\"steps\":1")
+    }
+}
+
+test "a triage reads a recorded trace, and refuses what holds no times" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let event = |pid: u64, name: str, cat: str, ts: u64, dur: u64| -> str {
+            "{\"ph\":\"X\",\"pid\":${pid},\"tid\":1,\"name\":\"${name}\",\"cat\":\"${cat}\",\"ts\":${ts},\"dur\":${dur},\"args\":{\"frame\":5}}"
+        }
+        let rows: Vec<str> = [event(1u64, "Worker frame", "frame", 100u64, 8000u64), event(1u64, "Fixed step", "simulation", 200u64, 5000u64),
+            event(1u64, "game", "script", 300u64, 4000u64), event(2u64, "Device frame", "gpu", 9000u64, 6000u64), event(2u64, "forward", "gpu", 9000u64, 4500u64)]
+        let text = "{\"traceEvents\":[{\"ph\":\"M\",\"pid\":1},${std.text.join(rows, ",")}]}"
+        let packed = std.compress.deflate.deflate_zlib_level(text, 1u8)
+        let gz = Vec.new<u8>()
+        for b in [31u8, 139u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8] { gz.push(b) }
+        gz.push_bytes(packed.view_of()[2u64..(packed.len() - 4u64)])
+        for _ in 0u64..4u64 { gz.push(0u8) }
+        for k in 0u64..4u64 { gz.push((text.len() >> (8u64 * k) & 255u64).to_u8()) }
+        let told = ask_service(mut svc, "profile.triage", sid, ",\"evidence\":\"${kept(mut svc, "application/gzip", gz.view_of())}\"")
+        assert told.contains("\"cpu;Fixed step;script game 4000\"") && told.contains("\"cpu;Fixed step 1000\"")
+        assert told.contains("\"cpu 3000\"") && told.contains("\"gpu;forward 4500\"")
+
+        let other = kept(mut svc, "application/json", "{\"operation\":\"view.capture\"}")
+        assert ask_service(mut svc, "profile.triage", sid, ",\"evidence\":\"${other}\"").contains("is no report of profile.measure")
+        assert ask_service(mut svc, "profile.triage", sid, "").contains("name one run")
+        assert ask_service(mut svc, "profile.triage", sid, ",\"run\":\"nothing\"").starts_with("not_found")
+    }
+}
+
+test "a triage plays a run again and names the phases of its ticks" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        let id = part_of(ask_service(mut svc, "run.start", sid, ",\"requestKey\":\"a\""), "run")
+        let _ = ask_service(mut svc, "run.step", sid, ",\"run\":\"${id}\",\"ticks\":20,\"requestKey\":\"b\"")
+        let told = ask_service(mut svc, "profile.triage", sid, ",\"run\":\"${id}\",\"budgetMs\":1000")
+        assert part_of(told, "status") == "within_budget"
+        let row = first_of(told, "summary")
+        assert ms_near(row, "steps", 20.0) && ms_near(row, "overBudget", 0.0) && j_opt_str(row, "unit") == .Some("tick")
+        assert first_of(told, "callTree").encode().contains("\"name\":\"physics\"")
+        let some = ask_service(mut svc, "profile.triage", sid, ",\"run\":\"${id}\",\"center\":10,\"radius\":2")
+        assert ms_near(first_of(some, "summary"), "steps", 5.0) && ms_near(first_of(some, "summary"), "first", 8.0)
+    }
+}

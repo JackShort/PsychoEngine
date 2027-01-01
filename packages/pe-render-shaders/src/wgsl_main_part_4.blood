@@ -2,7 +2,11 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_4: str = r#"           var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat_f0));
+priv const WGSL_MAIN_PART_4: str = r#"           let beneath=(1.-coat_w*coat_f)*mix(vec3f(1.),coat_tint,coat_w);
+           var sky_coat=far_env;
+           if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
+           sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
+           var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat_f0));
            var coat_ess=ggx_ess(coat_nv,coat_r);
            if f.sky.w>.5{
                let cab=environment_brdf_ab(coat_nv,coat_r);
@@ -37,11 +41,13 @@ priv const WGSL_MAIN_PART_4: str = r#"           var coat_weight=lobe_albedo(coa
 
 
 
-       let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel||s.no_fog);
-       c=mix(horizon(-V),c,through);
+       var air=Air(vec3f(1.),vec3f(0.));
+       if !(is_viewmodel||s.no_fog){air=aerial_perspective(f.eye.xyz,p,dist);}
+       let through=air.through;
+       c=c*through+horizon(-V)*air.share;
        pane_body*=through;
        var ambient_share=1.;
-       if f.settings.z==0u{ambient_share=sat(through*luma(gi/*OE_BAKED_SHARE*/+ambient_spec)/max(1e-6,luma(c)));}
+       if f.settings.z==0u{ambient_share=sat(luma(through*(gi/*OE_BAKED_SHARE*/+ambient_spec))/max(1e-6,luma(c)));}
        switch f.settings.z{
           case 1u:{c=direct;}
           case 2u:{c=gi;}
@@ -716,10 +722,4 @@ struct Held{
    let facing=normalize(v.n+vec3f(1e-15));
    let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
    let lpx=dpdx(v.local_p);let lpy=dpdy(v.local_p);
-
-
-   var coverage=1.;
-   if v.dye.w!=0.||v.data.y>.5{
-       coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
-   }
 "#

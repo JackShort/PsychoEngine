@@ -1,0 +1,237 @@
+/// The datagram port of a room: who is on it, and what they may do there.
+///
+/// Anybody can send to an open UDP port. So a player is who their invitation says, only the host's clock
+/// moves the game, and an answer holds nothing that the seat may not see.
+namespace pe_network
+
+/// Datagrams that the room takes from one player in a second. The rest is dropped.
+pub const DATAGRAMS_PER_SECOND: u32 = 240u32
+/// What fits into one datagram beside the header of the port.
+priv const STATE_BYTES: u64 = 1100u64
+
+/// A player on the port.
+pub struct DatagramSeat {
+    /// The sender: a connection of the port, or an address.
+    pub from: str
+    /// The connection to send voice to, 0 for a sender without one.
+    pub conn: u64
+    pub seat: u32
+    invitation: str
+    last_input: u64
+    second: u64
+    count: u32
+}
+
+pub struct RoomDatagrams {
+    pub seats: Vec<DatagramSeat>
+    /// Who may see what, made once for each tick that somebody asks about.
+    index: Option<(u32, ProjectionIndex)>
+    /// Drops a share of what the port gets and sends, to see a game under loss.
+    pub loss: DiagnosticLoss
+}
+
+pub fn RoomDatagrams.new(loss_percent: u32 = 0u32) -> RoomDatagrams {
+    RoomDatagrams { seats: Vec.new<DatagramSeat>(), index: .None, loss: DiagnosticLoss.new(loss_percent) }
+}
+
+/// Answers one datagram that is not voice. `.None` for one that means nothing here.
+pub fn RoomDatagrams.answer(
+    mut d: RoomDatagrams, mut rt: RoomHostRuntime, from: str, conn: u64, path: str, raw: [u8], now_sec: u64,
+) -> Option<str> {
+    let inner = Vec.new<u8>()
+    let body = raw
+    if raw.len() >= 4u64 && raw[0u64] == 0xC1u8 {
+        let .Ok(frame) = (try decode_channel_frame(raw)) else { return .None }
+        inner = move frame.payload
+        body = inner.view_of()
+    }
+    let .Ok(v) = (try std.json.Value.parse(std.text.from_utf8_lossy(body))) else { return .None }
+    let kind = json_str_field(v, "type").unwrap_or("")
+    let about = "\"transport\":${json_str_lit(path)},\"network\":${json_str_lit(rt.network_id)}"
+    if kind == "ping" {
+        return .Some("{\"type\":\"pong\",\"t\":${json_raw_field(v, "t").unwrap_or("0")},${about}}")
+    }
+    if kind != "hello" && kind != "input" && kind != "req" { return .None }
+    let id = json_raw_field(v, "id").unwrap_or("0")
+    let player = d.bind(mut rt, from, conn, json_str_field(v, "invitation").unwrap_or(""))
+    let .Some(at) = player else {
+        if kind == "hello" { return .Some("{\"type\":\"hello\",\"bound\":false,\"ok\":false,${about}}") }
+        if kind == "req" { return .Some("{\"type\":\"res\",\"id\":${id},\"status\":403,\"body\":{\"message\":\"Invalid invitation\"}}") }
+        return .Some("{\"type\":\"error\",\"code\":\"invalid_invitation\",${about}}")
+    }
+    if !d.seats[at].may_send(now_sec) { return .None }
+    let clock = "\"tick\":${rt.room.tick()},\"running\":${rt.run_until > rt.room.tick()}"
+    if kind == "hello" {
+        return .Some("{\"type\":\"hello\",\"bound\":true,\"ok\":true,\"seat\":${d.seats[at].seat},${clock},${about}}")
+    }
+    if kind == "input" { return .Some(d.play(mut rt, at, v, "${clock},${about}")) }
+    // A browser sends the request that it would send on its socket, and only an input may be lost or repeated
+    let message = match v.get_view("message") { .Some(m) => m.to_owned(), .None => return .None }
+    if json_str_field(message, "op") != .Some("input") {
+        return .Some("{\"type\":\"res\",\"id\":${id},\"status\":403,\"body\":{\"message\":\"Only an input can come in a datagram\"}}")
+    }
+    let sent: [u8] = std.json.encode<std.json.Value>(message)
+    let request = Vec.with_capacity<u8>(sent.len())
+    request.push_bytes(sent)
+    let reply = rt.handle_request(HostRequest.Message { invitation: d.seats[at].invitation.clone(), body: move request }, now_sec)
+    let text = std.text.from_utf8_lossy(reply.body.view_of())
+    .Some("{\"type\":\"res\",\"id\":${id},\"status\":${reply.status},\"body\":${if text.is_empty() { "null" } else { text }}}")
+}
+
+/// Voice of a player: the packet to pass on, under the seat of the sender, and the connections that get it.
+/// `.None` when the sender is nobody in this room.
+pub fn RoomDatagrams.voice(mut d: RoomDatagrams, rt: RoomHostRuntime, from: str, raw: [u8], now_sec: u64) -> Option<(Vec<u8>, Vec<u64>)> {
+    if (try decode_voip_packet(raw)).is_err() { return .None }
+    d.seats.retain(|s| rt.media_authorized(s.invitation))
+    let at = for i in 0u64..d.seats.len() { if d.seats[i].from == from { break i } } else { return .None }
+    if !d.seats[at].may_send(now_sec) { return .None }
+    let packet = Vec.with_capacity<u8>(raw.len())
+    packet.push_bytes(raw)
+    packet[4u64] = (d.seats[at].seat & 255u32).to_u8()
+    packet[5u64] = ((d.seats[at].seat >> 8u32) & 255u32).to_u8()
+    let others = Vec.new<u64>()
+    for i in 0u64..d.seats.len() { if i != at && d.seats[i].conn != 0u64 { others.push(d.seats[i].conn) } }
+    .Some((move packet, move others))
+}
+
+/// The player with this invitation, who sends from here now. Nobody without a valid one.
+priv fn RoomDatagrams.bind(mut d: RoomDatagrams, mut rt: RoomHostRuntime, from: str, conn: u64, key: str) -> Option<u64> {
+    let .Some(ii) = rt.find_invitation(key) else { return .None }
+    if !rt.invitations[ii].active(rt.room) { return .None }
+    for i in 0u64..d.seats.len() {
+        if d.seats[i].from == from && d.seats[i].invitation == key { return .Some(i) }
+    }
+    // One place for each player, and one player for each place
+    d.seats.retain(|s| s.from != from && s.invitation != key)
+    d.seats.push(DatagramSeat {
+        from: from.clone(), conn, seat: rt.invitations[ii].seat, invitation: key.clone(), last_input: 0u64, second: 0u64, count: 0u32
+    })
+    .Some(d.seats.len() - 1u64)
+}
+
+priv fn DatagramSeat.may_send(mut s: DatagramSeat, now_sec: u64) -> bool {
+    if s.second != now_sec { s.second = now_sec; s.count = 0u32 }
+    s.count += 1u32
+    s.count <= DATAGRAMS_PER_SECOND
+}
+
+/// Takes the input of a tick and answers with the game as the seat sees it. A lost input is gone: the next
+/// one follows a moment later. One that comes twice, or for a tick that has its input, changes nothing.
+priv fn RoomDatagrams.play(mut d: RoomDatagrams, mut rt: RoomHostRuntime, at: u64, v: std.json.Value, about: str) -> str {
+    let .Some(ii) = rt.find_invitation(d.seats[at].invitation) else { return "{\"type\":\"error\",\"code\":\"invalid_invitation\",${about}}" }
+    let client = rt.invitations[ii].client.clone()
+    let refused = ""
+    let seq = match v.get_view("seq") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    if seq > d.seats[at].last_input {
+        d.seats[at].last_input = seq
+        let now = rt.room.tick()
+        let wanted = json_u32_field(v, "tick").unwrap_or(now + 1u32)
+        let tick = if wanted > now { wanted } else { now + 1u32 }
+        let taken = match rt.room.find_peer(client) { .Some(pi) => rt.room.peers[pi].last_requested, .None => 0u32 }
+        if tick > taken {
+            let record = std.json.object()
+            record.push("tick", std.json.Value.from_u64(tick.to_u64()))
+            record.push("input", rt.room.own_controls(d.seats[at].seat, v))
+            match try rt.room.submit_record(client, record.finish()) {
+                .Ok((number, _)) => rt.journal_ops.push("input:${client}:${number}:${tick}")
+                .Err(e) => refused = ",\"refused\":${json_str_lit(e.message)}"
+            }
+        }
+    }
+    let digest = if rt.room.config.mode == .Lockstep { rt.room.server.world.digest() } else { "" }
+    let head = "{\"type\":\"state\",${about},\"ack\":${d.seats[at].last_input},\"digest\":${json_str_lit(digest)}${refused},\"poses\":{"
+    "${head}${d.poses_json(rt, at, client, head.len())}}}"
+}
+
+/// The controls of a seat out of an input. A player's window reports more than a seat owns.
+priv fn Room.own_controls(r: Room, seat: u32, v: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if seat.to_u64() < r.config.seats.len() && v.get_view("input") is .Some(.Object { keys, values }) {
+        let own = r.config.seats[seat.to_u64()]
+        for i in 0u64..keys.len() {
+            if own.has_axis(keys[i]) || (own.ui && keys[i] == "uiEvents") { out.push(keys[i], values[i].clone()) }
+        }
+    }
+    out.finish()
+}
+
+/// Where the entities are that the seat may see: its own first, then as many others as fit. Which others
+/// come first changes from tick to tick, so that all of them have their turn.
+priv fn RoomDatagrams.poses_json(mut d: RoomDatagrams, rt: RoomHostRuntime, at: u64, client: str, used: u64) -> str {
+    let world = rt.room.server.world
+    let seat = d.seats[at].seat
+    let own: [str] = if seat.to_u64() < rt.room.config.seats.len() { rt.room.config.seats[seat.to_u64()].entities } else { [] }
+    let turn = rt.room.tick().to_u64()
+    let rows = PoseRows { text: "", room: if used < STATE_BYTES { STATE_BYTES - used } else { 0u64 } }
+    if rt.room.config.mode != .Projected {
+        for i in 0u64..own.len() { if !rows.add(world, own[i]) { return rows.text } }
+        let count = world.entities.len()
+        for i in 0u64..count {
+            let name = world.entities[(turn + i) % count].id
+            if !is_listed(own, name) && !rows.add(world, name) { break }
+        }
+        return rows.text
+    }
+    let fresh = match d.index { .Some((made, _)) => made == rt.room.tick(), .None => false }
+    if !fresh { d.index = .Some((rt.room.tick(), ProjectionIndex.build(rt.room.config, rt.room.rules, rt.room.slab))) }
+    let .Some((_, index)) = d.index else { return "" }
+    // Sorted, and an entity of the seat itself can be hidden from it too
+    let seen = relevant_net_ids(rt.room.config, rt.room.rules, rt.room.slab, rt.room.grid, index, rt.room.viewer_of(client, seat, 1u32))
+    for i in 0u64..own.len() {
+        let visible = match rt.room.slab.table.get_id(own[i]) { .Some(id) => sorted_u32_contains(seen.view_of(), id), .None => false }
+        if visible && !rows.add(world, own[i]) { return rows.text }
+    }
+    for i in 0u64..seen.len() {
+        let .Some(ent) = rt.room.slab.get_view(seen[(turn + i) % seen.len()]) else { continue }
+        if !is_listed(own, ent.id) && !rows.add(world, ent.id) { break }
+    }
+    rows.text
+}
+
+priv fn is_listed(names: [str], name: str) -> bool {
+    for i in 0u64..names.len() { if names[i] == name { break true } } else { false }
+}
+
+priv struct PoseRows {
+    text: str
+    room: u64
+}
+
+/// False once the datagram is full.
+priv fn PoseRows.add(mut r: PoseRows, world: SimWorld, name: str) -> bool {
+    let .Some(pose) = world.pose_of(name) else { return true }
+    let row = "${if r.text.is_empty() { "" } else { "," }}${json_str_lit(name)}:{\"at\":${numbers_json(pose.at)},\"rotation\":${numbers_json(pose.rotation)}}"
+    // Two brackets close the message
+    if r.text.len() + row.len() + 2u64 > r.room { return false }
+    r.text.push(row)
+    true
+}
+
+priv fn numbers_json(values: [f32]) -> str {
+    let out = "["
+    for i in 0u64..values.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(pe_codec.fmt_f32_shortest(values[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// From where a player looks at the room: the first entity of the seat.
+fn Room.viewer_of(r: Room, client: str, seat: u32, generation: u32) -> ViewerContext {
+    let team: Option<str> = .None
+    let anchor: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let anchor_id: Option<str> = .None
+    if seat.to_u64() < r.config.seats.len() {
+        let own = r.config.seats[seat.to_u64()]
+        if own.team is .Some(t) { team = .Some(t.clone()) }
+        if !own.entities.is_empty() && r.server.world.pose_of(own.entities[0u64]) is .Some(pose) {
+            anchor = pose.at
+            anchor_id = .Some(own.entities[0u64].clone())
+        }
+    }
+    let viewer = ViewerContext.for_seat(client, seat, team, anchor, [1.0f32, 0.0f32, 0.0f32])
+    viewer.anchor_id = move anchor_id
+    viewer.generation = generation
+    viewer
+}

@@ -15,6 +15,10 @@ pub struct MeshPiece {
     pub pivot:DVec3 = DVec3.ZERO
     pub tress:Option<art.Tress> = .None
     pub coat:Option<recipe.CoatKind> = .None
+    /// One more than the repeating picture of the model's finish that it shows, or zero.
+    pub tile:u32 = 0u32
+    /// An eye, which shows the picture that its material draws.
+    pub eye:bool = false
     pub tint16:Vec<[u16;4]> = []
     pub morphs:Vec<MeshBlend> = []
     pub tangents:Vec<[i8;4]> = []
@@ -153,6 +157,10 @@ priv struct MeshCorner {
 }
 
 priv struct BuiltSubPiece {
+    /// One more than the repeating picture that its faces show, or zero.
+    tile: u32
+    /// An eye, laid out on a picture of its own.
+    eye: bool
     exact: Vec<DVec3>
     morphs: Vec<MeshBlend>
     mat_idx: Option<u32>
@@ -176,6 +184,7 @@ priv fn build_part_subpieces(
     part_idx: u64,
     node_idx: u64,
     skin_opt: Option<u64>,
+    sight: Option<kernel.eye.Sighted>,
     exact_normals: bool = false,
 ) -> Vec<BuiltSubPiece> {
     let p = model.parts[part_idx]
@@ -183,7 +192,7 @@ priv fn build_part_subpieces(
     if solid.triangles.is_empty() { return [] }
     let shaded = kernel.shade.shade(solid)
     let moves = part_moves(model, part_idx)
-    let turned = [kernel.morph.turned(shaded, w.by) for w in moves]
+    let turned = [kernel.morph.turned(shaded, w) for w in moves]
     let shift = if skin_opt is .Some(_) { model.rest()[part_idx].translation } else { DVec3.ZERO }
     let has_uv = match model.finish {
         .Some(f) => part_idx < f.uvs.len() && f.uvs[part_idx].len() == solid.triangles.len()
@@ -195,17 +204,19 @@ priv fn build_part_subpieces(
         .None => .None
     }
 
-    // Group triangles by material key (u32::MAX means bare/clay).
-    let mat_keys: Vec<u32> = []
-    let tri_mat: Vec<u32> = Vec.with_capacity<u32>(solid.triangles.len())
+    // Group triangles by material key (u32::MAX means bare/clay) and the repeating picture they show.
+    let mat_keys: Vec<(u32, u32)> = []
+    let tri_mat: Vec<(u32, u32)> = Vec.with_capacity(solid.triangles.len())
+    let coat: Vec<u16> = if model.finish is .Some(f) { if part_idx < f.coats.len() { f.coats[part_idx].of.clone() } else { [] } } else { [] }
     for t in 0u64..solid.triangles.len() {
-        let m = p.paint(solid.owner[t].to_u64()) ?? 0xffff_ffffu32
+        let m = (p.paint(solid.owner[t].to_u64()) ?? 0xffff_ffffu32, if t < coat.len() { coat[t].to_u32() } else { 0u32 })
         tri_mat.push(m)
         if !mat_keys.contains(m) { mat_keys.push(m) }
     }
 
     let out: Vec<BuiltSubPiece> = []
     for mk in mat_keys {
+        let eye = sight is .Some(_) && mk.0.to_u64() < model.materials.len() && kernel.eye.is_eye(model.materials[mk.0.to_u64()])
         let seen = Map.new<MeshCorner,u32>()
         let exact = Vec.new<DVec3>()
         let morphs = [MeshBlend { positions: [], normals: [] } for _ in moves]
@@ -216,7 +227,9 @@ priv fn build_part_subpieces(
         for t in 0u64..solid.triangles.len() {
             if tri_mat[t] != mk { continue }
             let stri = shaded.triangles[t]
-            let tri_uv: [[f32; 2]; 3] = if has_uv {
+            let tri_uv: [[f32; 2]; 3] = if eye && sight is .Some(s) {
+                s.of(solid.triangles[t]) ?? [[0.0f32; 2]; 3]
+            } else if has_uv {
                 match model.finish { .Some(f) => f.uvs[part_idx][t], .None => [[0.0f32; 2]; 3] }
             } else {
                 real[t]
@@ -282,8 +295,8 @@ priv fn build_part_subpieces(
         }
         if inds.is_empty() { continue }
         let _ = art.tangent_generate(mut verts, inds.view_of())
-        let mat_opt: Option<u32> = if mk == 0xffff_ffffu32 { .None } else { .Some(mk) }
-        out.push(BuiltSubPiece { exact: move exact, morphs: move morphs, mat_idx: mat_opt, node: node_idx, skin: skin_opt, verts: move verts, inds: move inds, min: lo, max: hi })
+        let mat_opt: Option<u32> = if mk.0 == 0xffff_ffffu32 { .None } else { .Some(mk.0) }
+        out.push(BuiltSubPiece { tile: mk.1, eye, exact: move exact, morphs: move morphs, mat_idx: mat_opt, node: node_idx, skin: skin_opt, verts: move verts, inds: move inds, min: lo, max: hi })
     }
     out
 }
@@ -394,7 +407,36 @@ pub fn cook_kernel_model(
         if part.joint is .Some(_) || part.reach is .Some(_) {moves.push(part.name.clone())}
     }
     coat_pages(mut set)?
+    if model.finish is .Some(f) {
+        let done=Vec.new<u32>()
+        for i in 0..set.pieces.len() {
+            let tile=set.pieces[i].tile
+            if tile==0u32 || done.contains(tile) {continue}
+            done.push(tile)
+            let slot=if set.pieces[i].finish is .Some(own) {own.texture ?? 0u32} else {0u32}
+            set.maps.push(encode_finish_mat1(f.repeating[f.tiles[tile.to_u64()-1].image],slot)?)
+        }
+    }
+    eye_pages(mut set,model)?
     cook_layers("modeler:${id}",set,wants,moves)?
+}
+
+/// The pictures of the eyes. A picture's place among those of the model is its number.
+priv fn eye_pages(mut set:MeshSet,model:kernel.Model) fails {pe_plugin.PluginError} {
+    let drawn=Map.new<u32,u32>()
+    for i in 0..set.pieces.len() {
+        if !set.pieces[i].eye {continue}
+        let .Some(own)=std.mem.take(mut set.pieces[i].finish) else {continue}
+        let material=set.pieces[i].material_index
+        let slot=drawn.get_cloned(material) ?? set.maps.len().to_u32()
+        if slot.to_u64()==set.maps.len() {
+            set.maps.push(encode_finish_mat1(kernel.eye.image(model.materials[material.to_u64()]),slot)?)
+            drawn.insert(material,slot)
+        }
+        let f=move own
+        f.texture=.Some(slot)
+        set.pieces[i].finish=.Some(move f)
+    }
 }
 
 /// Extract a `MeshSet` from a decoded `art.ModelFile` at LOD `level` (0 = finest available, 1+ = steps / base).
@@ -526,19 +568,20 @@ priv fn portable_recipe_mesh(model:kernel.Model,reader:kernel.coat.Reader = .Squ
     let motion = recipe_motion(model)
     let pieces = Vec.new<MeshPiece>()
     let n_parts = model.parts.len()
+    let eyes = kernel.eye.places(model)
     let all_subs = if n_parts >= 2u64 {
         kernel.check.each<Vec<BuiltSubPiece>>(n_parts, 1u64, |i: u64| -> Vec<BuiltSubPiece> {
-            build_part_subpieces(model, i, i, motion.skins[i], true)
+            build_part_subpieces(model, i, i, motion.skins[i], eyes.on(i), true)
         })
     } else {
-        [build_part_subpieces(model, i, i, motion.skins[i], true) for i in 0u64..n_parts]
+        [build_part_subpieces(model, i, i, motion.skins[i], eyes.on(i), true) for i in 0u64..n_parts]
     }
     let i = 0u64
     for part_subs in move all_subs {
         for sub in move part_subs {
-            let (finish,name) = build_art_finish(model,sub.mat_idx,model.finish is .Some(f) && f.wears(sub.mat_idx),portable)
+            let (finish,name) = build_art_finish(model,sub.mat_idx,sub.eye || model.finish is .Some(f) && f.wears(sub.mat_idx),portable)
             // A material of the project brings its own image, whether or not the model has one.
-            let placed = model.finish is .Some(_) || (sub.mat_idx is .Some(m) && m.to_u64() < model.materials.len() && model.materials[m.to_u64()].shared is .Some(_))
+            let placed = sub.eye || model.finish is .Some(_) || (sub.mat_idx is .Some(m) && m.to_u64() < model.materials.len() && model.materials[m.to_u64()].shared is .Some(_))
             let tris = Vec.with_capacity<[u32;3]>(sub.inds.len()/3)
             for t in 0..sub.inds.len()/3 { tris.push([sub.inds[t*3],sub.inds[t*3+1],sub.inds[t*3+2]]) }
             let positions = Vec.with_capacity<DVec3>(sub.verts.len())
@@ -549,6 +592,8 @@ priv fn portable_recipe_mesh(model:kernel.Model,reader:kernel.coat.Reader = .Squ
                 name:model.parts[i].name.clone()
                 node:.Some(i)
                 skin:sub.skin
+                tile:sub.tile
+                eye:sub.eye
                 material_index:sub.mat_idx ?? 0xffff_ffffu32
                 material_name:name ?? "clay"
                 color:finish.color
@@ -570,6 +615,27 @@ priv fn portable_recipe_mesh(model:kernel.Model,reader:kernel.coat.Reader = .Squ
         let targets=[world.MorphTarget{name:m.name.clone(),weight:0.0f32,wrinkle:[0.0f32;4]} for m in model.morphs if m.parts[i] is .Some(_)]
         if !targets.is_empty() {motion.rig.morphs.push(world.MorphRow{node:i,targets:move targets})}
         i += 1u64
+    }
+    joint_bends(model,mut motion.rig)
+    // The repeating pictures take the slots behind the shared one and those of the coats.
+    for k in 0..pieces.len() {
+        if pieces[k].tile==0u32 {continue}
+        let .Some(own)=std.mem.take(mut pieces[k].finish) else {continue}
+        let f=move own
+        f.texture=.Some(used.len().to_u32()+pieces[k].tile)
+        pieces[k].finish=.Some(move f)
+    }
+    // Each material of an eye has one picture, behind all of those.
+    let behind=(used.len()+(if model.finish is .Some(f) {f.tiles.len()} else {0u64})).to_u32()+1u32
+    let seen=Vec.new<u32>()
+    for k in 0..pieces.len() {
+        if !pieces[k].eye {continue}
+        let .Some(own)=std.mem.take(mut pieces[k].finish) else {continue}
+        let material=pieces[k].material_index
+        if !seen.contains(material) {seen.push(material)}
+        let f=move own
+        f.texture=.Some(behind+(for i in 0..seen.len() {if seen[i]==material {break i.to_u32()}} else {0u32}))
+        pieces[k].finish=.Some(move f)
     }
     MeshSet{pieces:move pieces,rig:move motion.rig,keys:move motion.keys,maps:[]}
 }

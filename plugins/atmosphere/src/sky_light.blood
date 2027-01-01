@@ -1,0 +1,113 @@
+/// The light of a sky that is no picture, for `sky.inspect`. It is worked out as the player does.
+namespace pe_atmosphere
+
+priv fn light_json(v: pe_math.Vec3) -> std.json.Value { jvec3(v.to_array()) }
+
+/// What a matt surface that faces `n` gets from the sky above it, and from the ground below, divided by π.
+priv fn matt_light(map: SkyLookup, primary: pe_math.Vec3, n: pe_math.Vec3, ground: Option<pe_math.Vec3>) -> pe_math.Vec3 {
+    let steps: u32 = 192u32
+    let side = if std.f32.abs(n.y) < 0.9f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+    let tangent = n.cross(side).normalize()
+    let bitangent = n.cross(tangent)
+    let sum = pe_math.Vec3.zero()
+    for i in 0u32..steps {
+        let r = (i.to_f32() + 0.5f32) / steps.to_f32()
+        let (y, x) = std.f32.sin_cos(i.to_f32() * GOLDEN_ANGLE)
+        let d = n.scale(std.f32.sqrt(1.0f32 - r)).add(tangent.scale(x).add(bitangent.scale(y)).scale(std.f32.sqrt(r)))
+        if d.y < 0.0f32 && ground is .Some(color) { sum = sum.add(color); continue }
+        sum = sum.add(map.sample(d, primary).truncate())
+    }
+    sum.scale(1.0f32 / steps.to_f32())
+}
+
+priv fn clouds_json(c: ResolvedClouds) -> std.json.Value {
+    let out = JObj.new()
+    for (name, on) in [("active", c.active), ("shadowActive", c.shadow_active), ("cirrusActive", c.cirrus_active), ("skyCoupled", c.sky_coupled)] { out.put(name, jbool(on)) }
+    for (name, n) in [
+        ("seaLevel", c.sea_level), ("planetRadius", c.planet_radius), ("baseAltitude", c.base_altitude), ("thickness", c.thickness), ("coverage", c.coverage),
+        ("cloudType", c.cloud_type), ("density", c.density), ("detail", c.detail), ("erosion", c.erosion), ("curl", c.curl), ("anvil", c.anvil), ("cirrus", c.cirrus),
+        ("cirrusAltitude", c.cirrus_altitude), ("multiScatter", c.multi_scatter), ("silverLining", c.silver_lining), ("evolution", c.evolution), ("shadowStrength", c.shadows.strength),
+    ] { out.put(name, jf32(n)) }
+    out.put("wind", jvec2(c.wind))
+    out.put("seed", ju32(c.seed))
+    out.build()
+}
+
+/// The answer of `sky.inspect` for a sky of one colour, or one of air.
+pub fn sky_light(env: world.Environment, ground: bool, profile: str, eye: pe_math.Vec3, seconds: f32, ways: [pe_math.Vec3]) -> std.json.Value {
+    let quality: SkyQuality = if profile == "compact" { .Compact } else if profile == "offline" { .Offline } else { .Standard }
+    let own = SkyEnvironment.of(env)
+    let w = env.weather()
+    let optics = own.optics ?? world.AtmosphereOptics.default()
+    let solver = SkySolver.new(quality)
+    let light = solver.illuminate(own, w, eye, seconds, quality is .Offline)
+    let source = light.source
+    let clouds = ResolvedClouds.resolve(own, w)
+    let out = JObj.new()
+    out.put("asset", std.json.Value.Null)
+    out.put("profile", jstr(profile))
+    out.put("eye", light_json(eye))
+    out.put("seconds", jf32(seconds))
+    out.put("optics", optics_to_json(optics))
+    out.put("primary", jstr(if source.is_moon { "moon" } else { "sun" }))
+    out.put("shadowDirection", light_json(source.primary))
+    out.put("direct", light_json(light.direct.truncate()))
+    out.put("solar", light_json(source.sun))
+    out.put("solarVisibility", jf32(source.solar_visibility))
+    out.put("solarOpticalDepth", light_json(source.solar_tau))
+    out.put("lunar", light_json(source.moon))
+    out.put("moonVisibility", jf32(source.lunar_visibility))
+    out.put("phase", jf32(source.phase))
+    out.put("aerial", jvec4(light.aerial.to_array()))
+    let cover = JObj.new()
+    cover.put("resolved", clouds_json(clouds))
+    cover.put("overcastFactor", jf32(clouds.overcast_factor()))
+    cover.put("meanTransmittance", jf32(clouds.mean_transmittance(source.primary.y)))
+    out.put("clouds", cover.build())
+    out.put("units", jstr("Linear RGB, before exposure. Diffuse is irradiance divided by pi."))
+    let rows = Vec.new<std.json.Value>()
+    if env.sky is .Some(sky) {
+        let tint = match world.parse_hex_color_linear(sky.tint) { .Ok(c) => pe_math.Vec3.from_array(c), .Err(_) => pe_math.Vec3.one() }
+        let background = tint.scale(sky.brightness)
+        let incoming = background.scale(light.ambient_gain * sky.ambient)
+        for i in 0u64..ways.len() {
+            let row = JObj.new()
+            row.put("direction", light_json(ways[i]))
+            row.put("background", light_json(background))
+            row.put("radiance", light_json(incoming))
+            row.put("diffuse", light_json(incoming))
+            rows.push(row.build())
+        }
+        out.put("mode", jstr("constant"))
+    } else if solver.lookup is .Some(map) {
+        // The ground returns the light of the sky and of the sun
+        let below: Option<pe_math.Vec3> = if ground {
+            let sunlit = light.direct.truncate().scale(pe_math.f32_max(source.primary.y, 0.0f32) * INV_PI)
+            .Some(pe_math.Vec3.from_array(optics.ground_albedo).mul(map.ambient.add(sunlit)))
+        } else { .None }
+        for i in 0u64..ways.len() {
+            let seen = map.sample(ways[i], source.primary)
+            let matt = if clouds.sky_coupled { sh_eval_diffuse(light.sky_diffuse, ways[i]) } else { matt_light(map, source.primary, ways[i], below) }
+            let row = JObj.new()
+            row.put("direction", light_json(ways[i]))
+            row.put("background", light_json(seen.truncate()))
+            row.put("radiance", light_json(seen.truncate().scale(light.ambient_gain)))
+            row.put("transmittance", jf32(seen.w))
+            row.put("diffuse", light_json(matt.scale(light.ambient_gain)))
+            rows.push(row.build())
+        }
+        let table = JObj.new()
+        table.put("size", jlist([ju32(map.size[0u64]), ju32(map.size[1u64])]))
+        table.put("bytes", ju32(map.pixels.len().to_u32() * 8u32))
+        table.put("orders", ju32(map.orders))
+        table.put("opticalDepth", light_json(map.optical_depth))
+        table.put("multiple", light_json(map.indirect))
+        table.put("hemisphere", light_json(map.ambient))
+        out.put("mode", jstr("procedural"))
+        out.put("lookup", table.build())
+        out.put("exposureGain", jf32(light.exposure_gain))
+    }
+    out.put("rows", jlist(move rows))
+    out.put("unavailable", jlist([jstr("What moves in a run, shadows, local volumes, the picture of the clouds and the disks of sun and moon need a rendered frame. Roughness only changes how a surface shows this sky.")]))
+    out.build()
+}

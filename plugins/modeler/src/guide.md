@@ -2,7 +2,7 @@
 
 Make a model with `model.build`, then check its shape, dimensions and materials with `model.inspect`. For geometry computed by a script or fitted cloth with `anchoredCloth`, use `model.mesh` (see `pe guide "model levels"`). For existing asset files, read `pe guide models`.
 
-`model.build` turns a recipe, a Venom program with a `pub fn model() needs { Recipe }` entry point, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model scattering` for rivets, pebbles, moss and other pieces that find their own places, `model forms` for rounding, padding, lattices and warping, `model variants` for many models from one recipe, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model export` for files with a budget, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
+`model.build` turns a recipe, a Venom program with a `pub fn model() needs { Recipe }` entry point, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model scattering` for rivets, pebbles, moss and other pieces that find their own places, `model vines` for ivy, creepers and roots, `model forms` for rounding, padding, lattices and warping, `model variants` for many models from one recipe, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model export` for files with a budget, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
 
 ```json
 {"name": "model.build", "args": {"base": "r_…", "id": "chair", "source": "pub fn model() needs { Recipe } { part(\"seat\", box(0.45, 0.04, 0.45).shift([0.0, 0.45, 0.0])) }", "requestKey": "chair-1"}}
@@ -173,6 +173,8 @@ finish(levels: [far(6000), far(800, error: mm(8.0)), far(300, maps: 512)])
 
 Lists are flat or nested. `normals`, `uvs` and `colors` have an entry for each vertex or for each corner. Without normals, edges that turn by more than `crease`, 40 degrees, are hard, or the pairs in `hard`. `materials` has a number for each triangle, `joints` and `weights` any number of influences, of which the four strongest stay.
 
+`"thin":0.0005` lets the finest mesh itself move by half a millimetre, so that it needs far fewer triangles. Use it for evenly spaced grids from a script or a sculpt: flat skin gives up most of them, creases keep theirs. It differs from a level in what it protects, as it is seen close up. A fold that only a morph makes counts as if it were bent already. Open edges stay point by point, so parts that meet there still meet. Loose sheets such as stitches all stay. Skin weights and morphs are read at the new place. `trianglesBefore` tells what it came from. An entry of `pieces` can have its own `thin`, or `false` for hair and the like. Measure anything that counts vertices, such as cut tables, on the full mesh. Cloth with `anchoredCloth` keeps all its points.
+
 Add `"wind":{"amplitude":0.034,"flutter":0.006,"frequency":1.5,"rootHeight":0.002,"tipHeight":0.34,"exponent":1.55}` to a standard or foliage material in `model.mesh`. The two amplitudes are metres at unit `weather.wind`. Weight rises from zero at `rootHeight` (default 0) to one at `tipHeight` (default highest Y on the material). An `exponent` above one keeps lower stems stiffer. A `BendVolume` on a moving actor presses the same flexible vertices in calm air.
 
 Add `morphs` to a mesh to shape it by name. For example, `"morphs":[{"name":"raise","indices":[2],"positions":[[0,0.02,0]]}]` raises vertex 2 by two centimetres at weight 1. Give one local displacement in metres per original vertex, or list distinct zero-based `indices` and give just those displacements in that order. Optional `normals` are changes to the unit normals in the same order. Omit them for no change. Each shape starts at `weight` 0 unless specified. Names are unique within a mesh. One shape moves every copy of a vertex across seams and materials.
@@ -335,7 +337,45 @@ pub fn model() needs { Recipe } {
 - **How they stand**: with their own top away from the surface. `front` turns them all one way, `spin` lets them differ, `lean` tips them, `upright: 1.0` makes plants grow up on a slope, and `vary` changes sizes. Without `sink` each goes in as deep as its underside needs, so round things want a `sink` of their own, about a third of their height.
 - **Mix**: `[pebble, pebble, moss]` gives twice as many pebbles as moss.
 - **Triangles** add up: 800 pieces of 80 triangles are 64,000. `reduce` the piece first.
-- For places that you do know, such as tiles in rows, `scatter(shapes, places)` takes a list. For hair, leaves and scales that overlap all over, use a `coat`.
+- For places that you do know, such as tiles in rows, `scatter(shapes, places)` takes a list. For hair, leaves and scales that overlap all over, use a `coat`. For ivy on a wall, see `model vines`.
+
+## vines
+
+`vine` grows ivy, creepers and roots over a finished shape. Stems cling to the surface, fork, go around windows and doors by themselves and get thinner to their ends. Leaves sit along them. Never lay such stems by hand with `sweep`.
+
+```venom
+/// An ivy leaf that lies on the ground with its tip to the front: five lobes around a raised middle.
+fn ivy_leaf(size: f64) -> Shape needs { Recipe } {
+    let rim: Vec<[f64; 2]> = [[0.0, -0.32], [0.05, -0.05], [0.28, -0.14], [0.46, 0.2], [0.24, 0.38], [0.0, 0.85], [-0.24, 0.38], [-0.46, 0.2], [-0.28, -0.14], [-0.05, -0.05]]
+    let points: Vec<[f64; 3]> = [[p[0] * size, 0.0, -p[1] * size] for p in rim]
+    points.push([0.0, 0.1 * size, -0.2 * size])
+    points.push([0.0, 0.06 * size, -0.2 * size])
+    let faces: Vec<Vec<u32>> = []
+    for i in 0u32..10u32 { faces.push([i, (i + 1u32) % 10u32, 10u32]); faces.push([(i + 1u32) % 10u32, i, 11u32]) }
+    mesh(points, faces, names: ["leaf"], crease: 60.0)
+}
+
+pub fn model() needs { Recipe } {
+    let age = param("age", 2.6, min: 0.4, max: 4.0, vary: 1.0, about: "metres that the ivy has climbed")
+    let brick = material("brick", .Brick)
+    let bark = material("bark", .Wood, color: "#5b4a38", roughness: 0.95)
+    let green = material("green", .Plain, color: "#3f5f2a", roughness: 0.55)
+    let dark = material("dark", .Plain, color: "#2c4a22", roughness: 0.5)
+    let window = box(1.0, 1.2, 1.0).on(ground()).shift([0.4, 1.0, 0.0])
+    let wall = box(3.6, 3.0, 0.3).on(ground()).cut(window, label: "opening").paint(brick)
+    part("wall", wall)
+    let ivy = vine(wall, [[-0.3, 0.0, -0.15], [1.4, 0.0, -0.15]], reach: age, every: 0.28, width: 0.03, on: [patch("front")], leaves: [ivy_leaf(0.075).paint(green), ivy_leaf(0.085).paint(dark)])
+    part("ivy", ivy.paint(bark, on: "stem"), touches: ["wall"])
+}
+```
+
+- **Roots**: a list of points where it comes out of the ground, at the foot of the wall. Each one moves to the nearest place on the surface. Several roots make several plants, which share the wall between them.
+- **Size**: `reach` is how far the longest shoots get, in metres along the surface. Let a parameter be this, and the plant has an age. With `vary` on it each variant is older or younger. `every` is how far apart shoots end: 0.3 is open, 0.15 dense. `width` is the thickness at the root.
+- **Habit**: it grows up, and `pull` says how much it keeps to that: 0 spreads to all sides, 1 goes nearly straight. `toward: DOWN` hangs from a ledge or roots down a rock. `wander` from 0 to 1 makes shoots crooked.
+- **Where**: `on: [patch("front")]` keeps it to one face. Without `on` it goes around corners, over the top, down the back and into the sides of windows, but not under the face that the shape stands on. Cut openings with a label and give `bare: [patch("opening")]` to keep it out of them. `bare: [patch_inside(shape)]` keeps any place free: leave 10 cm around doors and windows that open, or the checks say that they push into leaves. `above` and `below` are heights.
+- **Leaves**: each is modelled lying on the ground with its front as the tip, like a piece for `coat_of`, and with few triangles: 20 are enough. `leaf_every` is the way from one to the next, half a leaf if you leave it out. `lift` is how many degrees their tips stand off, `vary` how much they differ in size. Young leaves at the ends are smaller by themselves, and the oldest stems have none. Two or three greens look better than one.
+- **It gives the vine alone.** Paint leaves first, and the stems with `paint(bark, on: "stem")`. Make the vine a part of its own with `touches` for the wall, so that a game can hide or move it.
+- **Triangles**: a wall of 3 by 3 metres takes about 30,000 with leaves of 20. Half as many leaves are half of that.
 
 ## forms
 
@@ -364,9 +404,42 @@ pub fn model() needs { Recipe } {
 - **`soften(radius)`** rounds every edge, those that stand out and those that go in. `inner: 0.0` leaves the ones that go in sharp, `soften(0.0, inner: 0.01)` rounds only those. The radius must stay under half the thinnest wall and half the narrowest gap, or the build says what fits. `fills: true` lets the second kind close narrow gaps instead, as skin does over two muscles.
 - **`inflate(by)`** grows the shape by that much on every side, or shrinks it by a number below 0. Outer corners get round when it grows. For padding, snow or a glove: `hand.inflate(0.004)`. For a sheet around something, cut the original out of it.
 - **`lattice(kind, size, wall)`** leaves only a lattice inside the shape, one repeat every `size`. `.Gyroid`, `.Diamond` and `.Bubbles` are curved sheets, `.Bars` and `.Braces` round bars. For bone, sponge, coral, foam and printed parts. Keep `wall` between a twentieth and a fifth of `size`. Its surface is called `lattice`, and the outer faces keep their names. It is by far the heaviest of these: a repeat takes some thousand triangles, so give it large repeats and `reduce` it. For a solid core, fill only a shell and add the core.
+- Seams, cracks, veins, weld beads and other lines thinner than all of these are `carve` and `raise`, in `guide "model lines"`.
 - **`warp(by, size, seed:)`** pushes a shape softly to every side, up to `by` and about `size` from one push to the next. For driftwood, old stone, hand-made pots, tentacles. `by` stays under a quarter of `size`. It bends what is there and adds no bumps, which `displace` does. Names and flat faces survive, but the faces are no longer flat.
 - `cell` is the smallest detail that is kept. Leave it out first. A smaller one costs time and triangles with its square.
 - Plain boxes, balls, cylinders, cones, capsules and rings are measured by formula here, so their number of segments does not matter from 5 on. With 3 or 4 they are prisms and pyramids and stay so. After a `cut`, a `bevel` or a `union` their triangles count, so give round things enough segments first.
+
+## lines
+
+`carve` cuts a thin line into a surface and `raise` lays one onto it. Both take points on or near the surface, a width, and a depth or height. The mesh is split only beside the line, so a seam of one millimetre stays sharp on a shape with large triangles, and everything away from it stays as it is.
+
+```venom
+pub fn model() needs { Recipe } {
+    let bone = material("bone", .Plain, color: "#c9b48c", roughness: 0.75)
+    let dark = material("dark", .Plain, color: "#4a3522", roughness: 0.95)
+    // A seam that winds like those of a skull, with its own colour.
+    let dome = ellipsoid(0.15, 0.14, 0.19)
+        .carve([[-0.07, 0.02, -0.03], [0.0, 0.07, -0.04], [0.07, 0.02, -0.03]], mm(1.2), mm(0.8), wander: mm(2.0), step: mm(6.0), seed: 3, name: "seam")
+        .paint(bone)
+        .paint(dark, on: "seam")
+    part("dome", dome.on(ground()))
+    let steel = material("steel", .Steel)
+    // A weld around a pipe, and a vein down a limb.
+    let ring: Vec<[f64; 3]> = [[0.03, 0.1, 0.0], [0.0, 0.1, 0.03], [-0.03, 0.1, 0.0], [0.0, 0.1, -0.03]]
+    let pipe = cylinder(0.03, 0.2).on(ground()).raise(ring, mm(5.0), mm(2.0), closed: true)
+    part("pipe", pipe.shift([0.2, 0.0, 0.0]).paint(steel))
+    let limb = capsule(0.04, 0.3).on(ground()).raise([[0.0, 0.25, -0.04], [0.012, 0.18, -0.04], [-0.004, 0.08, -0.04]], mm(5.0), mm(1.5), across: .Soft, fade: 0.4)
+    part("limb", limb.shift([-0.2, 0.0, 0.0]).paint(bone))
+}
+```
+
+- **Order**: after `blend`, `reduce` and `displace`, which build the surface anew and would lose a line. Then `paint`.
+- **Points** drop onto the nearest place of the surface, so roughly right is enough. The line runs through them in a curve, or with `straight: true` from one to the next. `closed: true` leads it back to the first. Where the surface bends a lot between two points, add one.
+- **`across`** is its shape: `.Round` for a tool mark or a weld bead, `.Vee` for a crack or a sharp ridge, `.Flat` for a panel gap or a strap, `.Soft` for a vein under skin, without a rim.
+- **`fade`** is the share of the length over which each end runs out to a point, 0.12 by itself. `fade: 0.0` leaves the ends blunt.
+- **`wander`** strays that far to both sides and `step` is the distance between turns, for cracks and seams. Another `seed` gives another line. Keep `wander` under half of `step`, or the line runs into itself.
+- **`name`** names the triangles of the line, for `paint(…, on: "seam")`.
+- **Triangles**: about 35 for each stretch as long as the line is wide. A seam of 1 mm that is 300 mm long takes ten thousand, so give game models wider lines, or `model.bake` the fine model onto a light one. A depth of up to twice the width works. It must stay inside the wall.
 
 ## variants
 
@@ -437,7 +510,51 @@ pub fn model() needs { Recipe } {
 - **In a game** they are ordinary morph targets of the part, as those of `model.mesh`: 0 is the model, 1 the other values. Several add up, so judge two together before a game mixes them.
 - **They stay** until a build says `morphs` again, also after a change of the recipe. `morphs: false` lets go of them. Variants get the same ones.
 - **What the answer says**: `moves` is how far the furthest point goes and `off` how far the result is from the shape that these values make, both in metres. `folded` counts triangles that turned over. A picture shows the model and each slider at 1.
+- **For a joint that bends**, such as an elbow, see `model joint sliders`.
 - **What a slider cannot do**: add triangles, parts, holes or fingers. Every part must exist for all values. Where a muscle rises out of nothing, give the model enough triangles there, or choose the middle form as the model and make both ends sliders.
+
+## joint sliders
+
+Bones pinch a bent joint: an elbow goes flat like a hose, and a knee loses its cap. A joint slider puts that right. You sculpt the limb bent at a few angles, the engine finds the one slider that brings the skin there, and the bone fills it by itself as it bends.
+
+A recipe with a parameter that bends the flesh, and a bone at the same place:
+
+```venom
+pub fn model() needs { Recipe } {
+    let a = param("bend", 0.0, min: 0.0, max: 150.0) * std.f64.PI / 180.0
+    let foot: [f64; 3] = [0.0, 0.5 - 0.4 * std.f64.cos(a), 0.4 * std.f64.sin(a)]
+    let thigh = limb([[0.0, 0.9, 0.0], [0.0, 0.5, 0.0]], [0.075, 0.055])
+    let shin = limb([[0.0, 0.5, 0.0], foot], [0.055, 0.04])
+    part("leg", blend([thigh, shin], 0.02, cell: 0.006), material: material("skin", .Skin))
+    rig([
+        bone("thigh", [0.0, 0.5, 0.0], head: [0.0, 0.9, 0.0]),
+        bone("shin", [0.0, 0.1, 0.0], parent: "thigh"),
+    ])
+}
+```
+
+```json
+{"name": "model.build", "args": {"base": "r_…", "id": "leg", "path": "recipes/leg.venom", "morphs": {"kneeFlex": {"joint": "shin", "bend": "bend", "angles": [60, 100, 130]}}, "requestKey": "leg-1"}}
+```
+
+`joint` is the bone that turns, `bend` the parameter that bends the sculpt, in degrees, and `angles` where to look.
+
+A mesh that did not come from a recipe, such as an imported character, takes its sculpts from stored models:
+
+```json
+{"name": "model.morphs", "args": {"base": "r_…", "id": "athlete", "morphs": {"kneeFlex": {"joint": "knee", "bent": {"60": "leg_60", "100": "leg_100", "130": "leg_130"}}}, "requestKey": "knee-1"}}
+```
+
+- **Sculpts** need no bones and no matching triangles, only the surface. Three bends are a good number: a small one, a right angle and the widest. Make them from one shape, so that each leads on to the next. They stand where the model stands. If not, `at` is the place of the joint in the sculpts. `mirror: true` uses the sculpts of a left limb for the right one.
+- **`pivot`** is the place about which the joint bends, when its node stands elsewhere, such as in the middle of a body. The answer says so if it finds that.
+- **The axis** is found by itself when it is x, y or z. Otherwise give `axis`, by the right hand rule.
+- **`reach`** is how far the slider goes along the limb: one length, or `[past the joint, before it]`. It fades out towards both ends. Without it, two fifths of the shorter side.
+- **Which parts**: all whose skin goes over from one bone to the other there, with their hair and what is joined to them along a seam. `read` and `moved` name them. With a sleeve over the arm, say what the sculpt shows: `skin: ["arm"]`. The sleeve then folds along.
+- **The unbent sculpt**: if the model is another shape than your sculpt, such as a hose over the leg, give `straight` too. The model then takes the bend and keeps its own width.
+- **What the answer says**: for each bend, how far the skin is from the sculpt in millimetres, `before` with the bones alone and `after` with the slider. `middle` is the usual distance, nine of ten places are closer than `nine`, and `most` is the furthest, which `worst` places. `hidden` is the skin inside the fold that no sculpt can show. It goes along with its neighbours and is held inside the sculpts, and `out` is how far it still comes out at most. A picture shows each bend: the sculpt, the bones alone, and with the slider.
+- **In a game** there is nothing to do: the joint fills the slider whenever a clip, IK or a script bends it. `value` is how full it is at each bend: with h = cos(angle / 2) it is (1 − h) / (1.4 · max(0.4, h)), at most 1. Beyond the widest sculpt it stays as it is there. A game that names the slider in `animation.morphs` or as an expression control sets it by hand instead.
+- **Export** writes the slider into a GLB as an ordinary shape. Other programs, and a model that is imported again, have to fill it themselves.
+- **What it cannot do**: serve two axes at once. A shoulder needs one slider for each way it turns, and they add up. It corrects skin, so a hinge between rigid parts has no use for it.
 
 ## layers
 
@@ -459,7 +576,7 @@ pub fn model() needs { Recipe } {
 - `on_edges(mm(8.0))`, `on_corners` and `on_cavities` take a width. Edges are outer ones, corners inner ones, and cavities are places that see little of the sky. `strength` is the share that is covered: `on_edges(mm(8.0), strength: 0.5)` leaves half of each edge bare.
 - `on_below(0.1)` and `on_above(0.6)` count from the model's lowest point, and `width` is how softly they end. `on_slope(UP)` takes faces that look up, `on_slope(FRONT, angle: 30.0)` those within 30 degrees of a side. `on_near("pipe", width: cm(3.0))` follows another part.
 - `amount` thins the whole layer. `soft: 1.0` fades where 0 breaks off in chips, `uneven: 0.0` removes the noise and `thick: mm(1.0)` raises it.
-- On a large model such as a house, wide walls and floors repeat a sharp image of their own. A material with layers or `brushed` can not, and turns blurry there. Give wide faces a plain material, where `dirt` still gathers but edges do not wear, and small parts the layered one. The build says when this happens.
+- On a large model such as a house, `finish(repeat: true)` lets wide walls and floors repeat a sharp image of their own. A material with layers, `dirt` or `brushed` can not, and turns blurry there. Give wide faces a plain material, whose edges do not wear there, and small parts the layered one. The build says when this happens. `masks` needs every face in one image and turns it off.
 - To let an under-layer show around the bare metal, give it the narrower `on_edges`.
 
 Look before you tune: `model.inspect {id, mask: "coat"}` draws in white where a layer lies, `{id, layer: "coat"}` what it looks like alone, and `{id, mask: "edges"}` a mask of the shape. A layer that shows nowhere is reported by the build.
@@ -468,7 +585,7 @@ Old brick needs no layer. `material("hearth", .Brick, mortar: "#6b6258", wear: 0
 
 Brushed metal: `brushed: 0.7` stretches highlights along the grain, on every face alike. The previews do not draw it. The game does.
 
-`finish(masks: true)` adds one more texture to the model for a shader of your own: edges in red, corners and cavities in green, height in blue, up in alpha. It costs a texture, so leave it out unless something reads it.
+`finish(masks: true)` adds one more texture to the model for a shader of your own: edges in red, corners and cavities in green, height in blue, up in alpha. `edges`, `corners` and `cavities` in `finish()` set how wide they are. Otherwise edges and corners are two hundredths of the model's size and 3 cm at most, and cavities a tenth and 40 cm at most. The answer names the picture as `masks.file`, and an exported file carries it as well. It lies like the model's other textures, so a shader reads it at `p.uv`. Faces with a `shared_material` have no place in it. It costs a texture, so leave it out unless something reads it.
 
 ## shared
 
@@ -666,6 +783,7 @@ Read `model example cottage` first. Metres.
 - Braces that end in plaster look painted on. Run them into a post.
 - Everything level and equal. Vary width, depth and angle by 1 to 5% with `random("7")`.
 - Flat glass on the wall. Set it 6 cm back, with frame, sill and bars.
+- Ivy drawn by hand. `vine` grows it around the windows: `model vines`.
 - Open eaves. Add boards under the tiles, rafters, and bargeboards.
 
 **Triangles**: 60,000 to 90,000 to walk into, half of it tiles. 5,000 in the distance.

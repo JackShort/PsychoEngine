@@ -1,0 +1,231 @@
+/// The room that a saved network document describes.
+namespace pe
+
+/// Extracts `RoomHostRuntime` from an optional committed `documents/network-room-<id>.json` record
+/// and the `network.listen` / `network.standby` reply JSON, restoring full `RoomConfig`
+/// (`build`, `revision`, `seal`, `mode`, `diagnostics`, `relevancy`, `seats`), `NetworkRules`,
+/// `SimWorld`, active `PeerReplica`s, and exact peer `invitations`.
+fn build_room_runtime_from_doc(
+    net_id: str,
+    doc_json_opt: Option<str>,
+    reply_json: str,
+    listener_key: str,
+) -> pe_network.RoomHostRuntime {
+    let seed: u32 = 1u32
+    let mode: pe_network.ReplicationMode = .Projected
+    let build_id: str = "build-local"
+    let revision_id: str = "rev-0"
+    let seal_opt: Option<str> = .None
+    let diag_str_opt: Option<str> = .None
+    let snap_ticks: u32 = 1u32
+    let max_pred: u32 = 16u32
+    let grace_ticks: u32 = 300u32
+    let lag_ticks: u32 = 18u32
+    let compact_inputs = false
+    let seats = Vec.new<pe_network.SeatConfig>()
+
+    let rules = pe_network.NetworkRules.new()
+    let restored_sim: Option<pe_network.SimWorld> = .None
+    let parsed_doc: Option<std.json.Value> = .None
+
+    if doc_json_opt is .Some(dtxt) {
+        if engine.parse_json_obj(dtxt) is .Ok(dv) {
+            if dv.get_view("rules") is .Some(rv) {
+                rules = pe_network.NetworkRules.from_json(rv)
+            }
+            if engine.j_opt_str(dv, "worldB64") is .Some(wb64) {
+                if (try pe_codec.base64_decode(wb64)) is .Ok(wb) {
+                    if (try pe_network.decode_sim_world(wb.view_of())) is .Ok(sw) {
+                        restored_sim = .Some(move sw)
+                    }
+                }
+            }
+            if engine.j_opt_str(dv, "build") is .Some(b) { build_id = b }
+            if engine.j_opt_str(dv, "revision") is .Some(r) { revision_id = r }
+            if engine.j_opt_str(dv, "seal") is .Some(sl) && !sl.is_empty() { seal_opt = .Some(sl) }
+            if engine.j_opt_u64(dv, "seed", 1u64) is .Ok(s) { seed = s.to_u32() }
+            if engine.j_opt_str(dv, "mode") is .Some(m) {
+                if m == "lockstep" { mode = .Lockstep } else if m == "projected" { mode = .Projected }
+            }
+            if engine.j_opt_str(dv, "diagnostics") is .Some(ds) { diag_str_opt = .Some(ds) }
+            if engine.j_opt_u64(dv, "snapshotTicks", 1u64) is .Ok(v) { snap_ticks = v.to_u32() }
+            if engine.j_opt_u64(dv, "maxPrediction", 16u64) is .Ok(v) { max_pred = v.to_u32() }
+            if engine.j_opt_u64(dv, "graceTicks", 300u64) is .Ok(v) { grace_ticks = v.to_u32() }
+            if engine.j_opt_u64(dv, "lagTicks", 18u64) is .Ok(v) { lag_ticks = v.to_u32() }
+            compact_inputs = engine.j_opt_bool(dv, "compactInputs", false)
+
+            let seats_list_opt: Option<std.json.Value> = match dv.get_view("seats") {
+                .Some(sv) if sv is .List { .. } => .Some(sv.to_owned())
+                _ => match dv.get_view("config") {
+                    .Some(cv) => {
+                        if engine.j_opt_str(cv, "build") is .Some(b) { build_id = b }
+                        if engine.j_opt_u64(cv, "seed", seed.to_u64()) is .Ok(s) { seed = s.to_u32() }
+                        if engine.j_opt_str(cv, "mode") is .Some(m) {
+                            if m == "lockstep" { mode = .Lockstep } else if m == "projected" { mode = .Projected }
+                        }
+                        match cv.get_view("seats") {
+                            .Some(sv) if sv is .List { .. } => .Some(sv.to_owned())
+                            _ => .None
+                        }
+                    }
+                    .None => .None
+                }
+            }
+            if seats_list_opt is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let sc = pe_network.SeatConfig.default()
+                    let ax = engine.j_opt_str_list(items[i], "axes")
+                    for j in 0u64..ax.len() { sc.axes.push(ax[j].clone()) }
+                    let en = engine.j_opt_str_list(items[i], "entities")
+                    for j in 0u64..en.len() { sc.entities.push(en[j].clone()) }
+                    sc.ui = engine.j_opt_bool(items[i], "ui", false)
+                    sc.team = engine.j_opt_str(items[i], "team")
+                    seats.push(move sc)
+                }
+            }
+            parsed_doc = .Some(move dv)
+        }
+    }
+    if seats.is_empty() {
+        let s0 = pe_network.SeatConfig.default()
+        s0.axes.push("moveX")
+        s0.axes.push("moveY")
+        s0.entities.push("p0")
+        seats.push(move s0)
+    }
+
+    let cfg = pe_network.RoomConfig.default_with_seats(move seats, seed)
+    cfg.build = build_id
+    cfg.revision = revision_id
+    if seal_opt is .Some(sl) { cfg.seal = sl }
+    cfg.mode = mode
+    cfg.compact_inputs = compact_inputs
+    cfg.snapshot_ticks = snap_ticks
+    cfg.max_prediction = max_pred
+    cfg.grace_ticks = grace_ticks
+    cfg.lag_ticks = lag_ticks
+    cfg.diagnostics = match diag_str_opt {
+        .Some(ds) => if ds == "off" { .Off } else if ds == "sampled" { .Sampled } else { .All }
+        .None => pe_network.RoomConfig.default_diagnostics(cfg.mode, cfg.seats.len())
+    }
+    if parsed_doc is .Some(dv) {
+        if dv.get_view("relevancy") is .Some(rv) {
+            if rv.get_view("cellSize") is .Some(v) {
+                if v.as_f64() is .Some(f) { cfg.relevancy.cell_size = f.to_f32() }
+            }
+            if rv.get_view("radius") is .Some(v) {
+                if v.as_f64() is .Some(f) { cfg.relevancy.radius = f.to_f32() }
+            }
+            cfg.relevancy.occlusion = engine.j_opt_bool(rv, "occlusion", cfg.relevancy.occlusion)
+            if rv.get_view("occlusionEyeHeight") is .Some(v) {
+                if v.as_f64() is .Some(f) { cfg.relevancy.occlusion_eye_height = f.to_f32() }
+            }
+            if engine.j_opt_u64(rv, "dormancyTicks", cfg.relevancy.dormancy_ticks.to_u64()) is .Ok(d) {
+                cfg.relevancy.dormancy_ticks = d.to_u32()
+            }
+            if rv.get_view("viewConeDegrees") is .Some(v) {
+                if v.as_f64() is .Some(f) { cfg.relevancy.view_cone_degrees = f.to_f32() }
+            }
+            if rv.get_view("viewConeBoost") is .Some(v) {
+                if v.as_f64() is .Some(f) { cfg.relevancy.view_cone_boost = f.to_f32() }
+            }
+            if rv.get_view("ownerBoost") is .Some(v) {
+                if v.as_f64() is .Some(f) { cfg.relevancy.owner_boost = f.to_f32() }
+            }
+            if engine.j_opt_u64(rv, "byteBudget", cfg.relevancy.byte_budget) is .Ok(bb) {
+                cfg.relevancy.byte_budget = bb
+            }
+        }
+    }
+
+    let sim = match move restored_sim {
+        .Some(sw) => move sw
+        .None => {
+            let fresh = pe_network.SimWorld.new(cfg.seed, pe_network.MAX_TICKS)
+            for si in 0u64..cfg.seats.len() {
+                for ei in 0u64..cfg.seats[si].entities.len() {
+                    let eid = cfg.seats[si].entities[ei]
+                    if fresh.find_entity(eid) is .None {
+                        fresh.add_entity(pe_network.SimEntity.new(eid, [si.to_f32() * 2.0f32, 0.0f32, ei.to_f32()], .Some(si.to_u32())))
+                    }
+                }
+            }
+            move fresh
+        }
+    }
+    let room = pe_network.Room.new(move cfg, move rules, move sim)
+
+    // Restore persisted peers (`PeerReplica`s with exact `has_replicas`, `seat`, `generation`)
+    if parsed_doc is .Some(dv) {
+        if engine.j_opt_u64(dv, "authoritySteps", 0u64) is .Ok(ast) {
+            room.server.authority_steps = ast
+        }
+        if dv.get_view("peers") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let pv = items[i]
+                let pid = engine.j_opt_str(pv, "id") ?? "p${i}"
+                let seat = match engine.j_opt_u64(pv, "seat", 0u64) { .Ok(n) if n < world.MAX_SEATS => n.to_u32(), _ => 0u32 }
+                let gen = match engine.j_opt_u64(pv, "generation", 1u64) { .Ok(n) => n.to_u32(), .Err(_) => 1u32 }
+                let default_rep = room.config.has_diagnostic_replica(seat, room.active_replica_count())
+                let has_rep = engine.j_opt_bool(pv, "hasReplicas", default_rep)
+                let peer = pe_network.PeerReplica.attach(
+                    pid, seat, gen, pe_network.Interest.default(), pe_network.Impairment.default(),
+                    room.config, room.server, has_rep,
+                )
+                if engine.j_opt_u64(pv, "nextSeq", 1u64) is .Ok(n) { peer.next_seq = n.to_u32() }
+                if engine.j_opt_u64(pv, "ack", 0u64) is .Ok(n) { peer.ack = n.to_u32() }
+                if engine.j_opt_u64(pv, "replicaSteps", 0u64) is .Ok(n) { peer.replica_steps = n }
+                if pv.get_view("disconnectedUntil") is .Some(du) {
+                    if du.as_u64() is .Some(u) { peer.disconnected_until = .Some(u.to_u32()) }
+                }
+                room.peers.push(move peer)
+            }
+        }
+    }
+
+    let join_code: Option<str> = .None
+    let standby_tok: Option<str> = .None
+    let lobby_open = false
+    let parsed_reply: Option<std.json.Value> = .None
+    if engine.parse_json_obj(reply_json) is .Ok(rv) {
+        join_code = engine.j_opt_str(rv, "joinCode")
+        if join_code is .Some(_) { lobby_open = true }
+        standby_tok = engine.j_opt_str(rv, "standbyToken")
+        parsed_reply = .Some(move rv)
+    }
+    let lobby = pe_network.Lobby.new(lobby_open, join_code, 4u64, 0u64)
+    if doc_json_opt is .Some(doc) && parsed_doc is .Some(v) && v.get_view("journal") is .Some(_) {
+        if pe_network.RoomDocument.read(doc) is .Ok(saved) { room = move saved.room }
+    }
+    let rt = pe_network.RoomHostRuntime.new(net_id, move room, move lobby, standby_tok, listener_key)
+
+    // Bind exact `invitations` map issued by `network.listen` so peers authenticate with the returned keys!
+    if parsed_reply is .Some(rv) {
+        if rv.get_view("invitations") is .Some(.Object { keys, values }) {
+            let exact = Vec.new<pe_network.PeerInvitation>()
+            for i in 0u64..keys.len() {
+                let cli = keys[i]
+                let .Str { value: key_str } = values[i] else { continue }
+                let seat = 0u32
+                let gen: u32 = 1u32
+                if rt.room.find_peer(cli) is .Some(pi) {
+                    seat = rt.room.peers[pi].seat
+                    gen = rt.room.peers[pi].generation
+                }
+                exact.push(pe_network.PeerInvitation {
+                    client: cli.clone()
+                    seat
+                    generation: gen
+                    key: key_str.clone()
+                    adopted_digest: .None
+                    binary_delta: false
+                    synced_tick: 0u32
+                })
+            }
+            if !exact.is_empty() {
+                rt.invitations = move exact
+            }
+        }
+    }
+    rt
+}

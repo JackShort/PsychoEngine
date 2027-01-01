@@ -1,7 +1,7 @@
 /// Real native WGSL shaders for `pe-crowds` embedded verbatim from
 /// `plugins/crowds/shaders/{tiers,shadows,district,figures}.wgsl` and linked against core
 /// `@group(0)` (`f: Frame`, `umbra`, `cloud_shadow`, `lamp_list`, `local_light`, `sky_light`,
-/// `indirect`, `aerial_transmittance`, `horizon`, `camera_ray`, `uv_for`).
+/// `indirect`, `atmosphere`, `horizon`, `camera_ray`, `uv_for`).
 /// 1:1 port of `plugins/crowds/src/render.rs::shaders` (`f51dca77f`). Zero stand-in shaders!
 namespace pe_crowds
 
@@ -78,6 +78,9 @@ fn aerial_transmittance(_eye: vec3f, _world: vec3f, dist: f32) -> f32 {
 }
 fn horizon(ray: vec3f) -> vec3f {
     return mix(f.sky.xyz, f.zenith.xyz, clamp(ray.y, 0.0, 1.0));
+}
+fn atmosphere(world: vec3f, light: vec3f, ray: vec3f, dist: f32) -> vec3f {
+    return mix(horizon(ray), light, aerial_transmittance(f.eye.xyz, world, dist));
 }
 "#
 
@@ -219,7 +222,7 @@ fn fs_main(a: Shade) -> CrowdFragOut {
 /// Verbatim WGSL source of `plugins/crowds/shaders/district.wgsl`.
 pub const DISTRICT_WGSL: str = r#"// Camera-facing far silhouettes for logical pedestrian streams and decorative audience rows
 // (`RenderStage::Opaque`). Linked against core `@group(0)` (`f: Frame`, `umbra`,
-// `cloud_shadow`, `lamp_list`, `local_light`, `sky_light`, `indirect`, `aerial_transmittance`,
+// `cloud_shadow`, `lamp_list`, `local_light`, `sky_light`, `indirect`, `atmosphere`,
 // `horizon`, `camera_ray`, `uv_for`) via `render::plugin::link_shader(..., true)`.
 
 struct CrowdUniform {
@@ -464,8 +467,7 @@ fn fs_main(i: FarVertex) -> CrowdFragOut {
     let irradiance = sky + direct * 0.318309886;
     let light_mod = 0.58 + 0.17 * (1.0 - abs(x)) + 0.12 * seed + 0.38 * y;
     let lit = color * light_mod * irradiance;
-    let trans = aerial_transmittance(f.eye.xyz, i.world, dist);
-    let final_rgb = mix(horizon(view_ray), lit, trans);
+    let final_rgb = atmosphere(i.world, lit, view_ray, dist);
 
     var out: CrowdFragOut;
     out.color = vec4f(max(final_rgb, vec3f(0.0)), 1.0);
@@ -477,7 +479,7 @@ fn fs_main(i: FarVertex) -> CrowdFragOut {
 /// Verbatim WGSL source of `plugins/crowds/shaders/figures.wgsl`.
 pub const FIGURES_WGSL: str = r#"// Articulated low-poly crowd figures (people, birds, fish) for `pe-crowds` (`RenderStage::Opaque`).
 // Linked against core `@group(0)` (`f: Frame`, `umbra`, `cloud_shadow`, `lamp_list`, `local_light`,
-// `sky_light`, `indirect`, `aerial_transmittance`, `horizon`, `camera_ray`, `uv_for`) via
+// `sky_light`, `indirect`, `atmosphere`, `horizon`, `camera_ray`, `uv_for`) via
 // `render::plugin::link_shader(..., true)`. Body axes are +Y up, +Z forward.
 
 struct CrowdUniform {
@@ -715,8 +717,7 @@ fn fs_main(in: Vertex) -> CrowdFragOut {
     let lit = in.color * (sky + lamp * 0.79 + vec3f(0.06, 0.045, 0.035) * min(f.direct.w, 1.0) + nearby * 0.318309886)
         + vec3f(gleam + rim);
 
-    let trans = aerial_transmittance(f.eye.xyz, in.world, dist);
-    let final_rgb = mix(horizon(view_ray), lit, trans);
+    let final_rgb = atmosphere(in.world, lit, view_ray, dist);
     let motion = uv_for(in.prev_clip) - uv_for(in.curr_clip);
 
     var out: CrowdFragOut;

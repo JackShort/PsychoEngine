@@ -53,7 +53,7 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
             MCP_LATEST_PROTOCOL
         }
         srv.protocol = chosen.clone()
-        let res = "{\"protocolVersion\":\"${chosen}\",\"capabilities\":{\"tools\":{\"listChanged\":true},\"resources\":{\"listChanged\":true},\"prompts\":{}},\"serverInfo\":{\"name\":\"psychoengine\",\"version\":\"${ENGINE_VERSION}\",\"title\":\"PsychoEngine\"}}"
+        let res = "{\"protocolVersion\":\"${chosen}\",\"capabilities\":{\"tools\":{\"listChanged\":${srv.notifies}},\"resources\":{\"listChanged\":${srv.notifies}},\"prompts\":{}},\"serverInfo\":{\"name\":\"psychoengine\",\"version\":\"${ENGINE_VERSION}\",\"title\":\"PsychoEngine\"}}"
         return .Some(rpc_ok(id_json, res))
     }
 
@@ -199,16 +199,14 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
     }
 
     if method == "resources/list" {
-        srv.resources_listed = true
-        let meta_sid: Option<str> = match params.get_view("_meta") {
+        let asked: Option<str> = match params.get_view("_meta") {
             .Some(mv) => j_opt_str(mv, "engine/session")
             .None => .None
         }
-        let sid_opt: Option<str> = match meta_sid {
-            .Some(s) if !s.is_empty() => .Some(s)
-            _ => match srv.active_session { .Some(s) => .Some(s.clone()), .None => .None }
-        }
-        return .Some(rpc_ok(id_json, mcp_list_resources(mut svc, sid_opt)))
+        srv.note_resources(asked, "")
+        let listed = mcp_list_resources(mut svc, srv.resource_session())
+        srv.note_resources(asked, listed)
+        return .Some(rpc_ok(id_json, listed))
     }
 
     if method == "resources/templates/list" {
@@ -227,16 +225,14 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
     }
 
     if method == "prompts/list" {
-        let prompts = "{\"prompts\":[{\"name\":\"author-scene\",\"description\":\"Inspect project state and apply a transactional scene.patch.\"},{\"name\":\"run-qa\",\"description\":\"Check the open project with qa.check and report each problem with its place.\"}]}"
-        return .Some(rpc_ok(id_json, prompts))
+        return .Some(rpc_ok(id_json, mcp_prompts_json()))
     }
 
     if method == "prompts/get" {
-        let .Some(pname) = j_opt_str(params, "name") else {
-            return .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, "expected prompt name"))
+        return match mcp_prompt_json(params) {
+            .Ok(body) => .Some(rpc_ok(id_json, body))
+            .Err(why) => .Some(rpc_err(id_json, JSONRPC_INVALID_PARAMS, why))
         }
-        let body = "{\"description\":\"PsychoEngine workflow prompt\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Execute PsychoEngine workflow '${pname}' using session tools.\"}}]}"
-        return .Some(rpc_ok(id_json, body))
     }
 
     .Some(rpc_err(id_json, JSONRPC_METHOD_NOT_FOUND, "Method not found"))
