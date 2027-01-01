@@ -114,6 +114,7 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,1
 | `partSurfaces` | Empty | Optional per-part surface overrides (`(string \| null)[]`) for `compound` shapes. When nonempty, length must equal `parts.length`; `null` falls back to `surface`. |
 | `surfaces`, `triangleSurfaces` | Empty | Optional surface palette (`string[]`) and per-triangle palette indices (`u16[]`, matching `triangles.length`) for `mesh` shapes. Use `65535` (`NO_SURFACE`) for triangles that fall back to `surface`. |
 | `triangleSections` | Empty | Optional per-triangle piece/section index (`u16[]`, matching `triangles.length`) for `mesh` shapes. Preserved automatically by `geometry.fit` with `settings.kind: "mesh"`. |
+| `separateSections` | false | Each section of a `mesh` is a solid of its own, like the walls and floors of a building. The sections need rising numbers, and each needs its own vertices. |
 | `uvs` | Empty | Optional per-vertex UV coordinates (`[u, v][]`, finite within ±10,000, matching `vertices.length`) for `mesh` shapes. Interpolated via exact barycentric coordinates on hits. |
 
 | Shape | Example | Dimensions |
