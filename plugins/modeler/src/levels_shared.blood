@@ -111,10 +111,8 @@ priv fn shared_rim(positions:[DVec3],indices:[u32])->Vec<u32> {
     [i.to_u32() for i in 0..positions.len() if open[same[i].to_u64()]]
 }
 
-priv fn shared_piece(file:art.ModelFile,piece:u64,size:f64,stands:f64,poses:[Vec<pe_math.Mat4>])->SharedPiece {
-    let p: view art.Piece=file.model.pieces[piece]
-    let s: view art.VisualStream=file.stream
-    let whole=s.indices.view_of()[p.first.to_u64()..p.first.to_u64()+p.count.to_u64()]
+/// The vertices of some triangles, each once in the order that they come in, and the triangles by them.
+priv fn shared_numbers(whole:[u32])->(Vec<u32>,Vec<u32>) {
     let lookup=Map.new<u32,u32>()
     let ids=Vec.new<u32>()
     let indices=Vec.with_capacity<u32>(whole.len())
@@ -130,19 +128,39 @@ priv fn shared_piece(file:art.ModelFile,piece:u64,size:f64,stands:f64,poses:[Vec
         }
         indices.push(own)
     }
+    (move ids,move indices)
+}
+
+/// How many metres in the model one unit of a piece is.
+priv fn shared_scale(s:art.VisualStream,whole:[u32],stands:f64)->f64 {
+    let lo=pe_math.Vec3.splat(std.f32.INFINITY)
+    let hi=pe_math.Vec3.splat(-std.f32.INFINITY)
+    for id in whole {
+        let p=pe_math.Vec3.from_array(s.vertices[id.to_u64()].pos)
+        lo=lo.min(p)
+        hi=hi.max(p)
+    }
+    if whole.is_empty() {1.0} else {stands/kernel.max(hi.distance(lo).to_f64(),1.0e-12)}
+}
+
+/// `whole` are the triangles that the reducer may work on. `scale` is how many metres one unit of them is.
+priv fn shared_piece(file:art.ModelFile,piece:u64,size:f64,scale:f64,poses:[Vec<pe_math.Mat4>],whole:[u32])->SharedPiece {
+    let p: view art.Piece=file.model.pieces[piece]
+    let s: view art.VisualStream=file.stream
+    let (ids,indices)=shared_numbers(whole)
     let positions=Vec.with_capacity<f32>(3*ids.len())
     for id in ids {for x in s.vertices[id.to_u64()].pos {positions.push(x)}}
     let across=shared_box(positions)
     let side=kernel.max(across.x,kernel.max(across.y,across.z))
     let own=across.length()
+    let stands=own*scale
     // The reducer measures in sides of the box around the piece.
     let metre=(1.0/kernel.max(side,1.0e-12)).to_f32()
-    let model=(size*own/kernel.max(stands,1.0e-12)).to_f32()*metre
+    let model=(size/kernel.max(scale,1.0e-12)).to_f32()*metre
     let weights:Vec<f32> = [0.01f32*model,0.01f32*model,0.01f32*model]
     let texel=shared_texel(s,whole).to_f32()*0.5f32*metre
     if texel>0.0f32 {weights.push(texel);weights.push(texel)}
-    let first=s.vertices[ids[0].to_u64()].color
-    let painted=for id in ids {if s.vertices[id.to_u64()].color!=first {break true}} else {false}
+    let painted=for id in ids {if s.vertices[id.to_u64()].color!=s.vertices[ids[0].to_u64()].color {break true}} else {false}
     if painted {for _ in 0..4 {weights.push(0.03f32*model)}}
     let windy=p.material.wind is .Some(_)
     if windy {weights.push(0.06f32*model)}
@@ -264,6 +282,7 @@ priv fn shared_search(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudg
             limit*=SHARED_RUNG
         }
         let p: view SharedPiece=pieces[i]
+        if p.indices.is_empty() {return SharedTries{rungs:[],cuts:[]}}
         let rungs=art.mesh_simplify_rungs(p.indices,p.positions,p.attributes,p.weights,p.locks,shared_spec(p,1,last),limits,0.97f32)
         let cuts:Vec<Option<SharedCut>> = [.None for _ in 0..rungs.len()]
         SharedTries{rungs:move rungs,cuts:move cuts}
@@ -327,7 +346,7 @@ priv fn shared_wanted(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudg
 }
 
 /// Replaces the levels of a model by ones that share its vertices, and says what each is good for.
-priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant])->Vec<LodRow> fails {pe_plugin.PluginError} {
+priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant],fitted:bool)->Vec<LodRow> fails {pe_plugin.PluginError} {
     if file.model.detail is .Some(_) {
         fail pe_plugin.refused("levels_shared","These levels need the finest mesh to be the one that is always in memory. Make the model without levels first.","{\"fix\":\"levels: []\"}")
     }
@@ -351,8 +370,16 @@ priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant])->Vec<LodRow> fai
     }
     let poses=[[shared_pose(file.model.rig,skin,k) for k in 0..SHARED_POSES] for skin in 0..file.model.rig.skins.len()]
     let none:Vec<Vec<pe_math.Mat4>> = []
+    // Fitted cloth counts on the vertices as they are.
+    let owner:Option<Vec<u32>> = if fitted {.None} else {strands_rows(file)}
+    let strands=kernel.check.each(count,1,|i:u64|->Option<SharedStrands> {
+        if owner is .None || !wants.is_empty() {.None} else {shared_strands(file,i,size,stand[i],SHARED_LADDER)}
+    })
     let pieces=kernel.check.each(count,1,|i:u64|->SharedPiece {
-        shared_piece(file,i,size,stand[i],if file.model.pieces[i].skin is .Some(skin) {poses[skin].view_of()} else {none.view_of()})
+        let p: view art.Piece=file.model.pieces[i]
+        let whole=file.stream.indices.view_of()[p.first.to_u64()..p.first.to_u64()+p.count.to_u64()]
+        let bent=if p.skin is .Some(skin) {poses[skin].view_of()} else {none.view_of()}
+        shared_piece(file,i,size,shared_scale(file.stream,whole,stand[i]),bent,match strands[i] {.Some(s)=>s.rest.view_of(),.None=>whole})
     })
     shared_locks(mut pieces)
     let levels=if wants.is_empty() {SHARED_LADDER.len()} else {wants.len()}
@@ -367,6 +394,10 @@ priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant])->Vec<LodRow> fai
         for i in 0..count {
             let cut: view SharedCut=cuts[i][level]
             row.triangles+=cut.indices.len()/3
+            if strands[i] is .Some(s) {
+                row.triangles+=s.levels[level].indices.len()/3
+                row.good_to=std.num.min(row.good_to,SHARED_LADDER[level].to_u64())
+            }
             row.error=kernel.max(row.error,cut.error)
             if cut.good_to<row.good_to {
                 row.good_to=cut.good_to
@@ -397,25 +428,46 @@ priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant])->Vec<LodRow> fai
         made.push(move row)
     }
     let pixels=level_pixels(made)
+    let more=Vec.with_capacity<Vec<StrandVertex>>(count)
+    for i in 0..count {
+        let own=Vec.new<StrandVertex>()
+        if strands[i] is .Some(s) {
+            for level in kept {for m in s.levels[level].more {own.push(StrandVertex{like:s.ids[m.like.to_u64()],place:m.place})}}
+        }
+        more.push(move own)
+    }
+    let (moved,begin)=match owner {
+        .Some(o)=>strands_add(mut file,o,more)
+        .None=>([v.to_u32() for v in 0..file.stream.vertices.len()],[0u32 for _ in 0..count])
+    }
     for n in 0..kept.len() {
         let ranges=Vec.with_capacity<[u32;2]>(count)
         let ordered=kernel.check.each(count,1,|i:u64|->Vec<u32> {
             art.MeshoptSeam.optimize_vertex_cache(art.PureQemMeshopt{},cuts[i][kept[n]].indices,pieces[i].ids.len())
         })
         for i in 0..count {
-            ranges.push([file.stream.indices.len().to_u32(),ordered[i].len().to_u32()])
-            for v in ordered[i] {file.stream.indices.push(pieces[i].ids[v.to_u64()])}
+            let first=file.stream.indices.len()
+            for v in ordered[i] {file.stream.indices.push(moved[pieces[i].ids[v.to_u64()].to_u64()])}
+            if strands[i] is .Some(s) {
+                let own: view StrandLevel=s.levels[kept[n]]
+                for v in own.indices {
+                    file.stream.indices.push(if v<own.first {moved[s.ids[v.to_u64()].to_u64()]} else {begin[i]+v-own.first})
+                }
+                begin[i]+=own.more.len().to_u32()
+            }
+            ranges.push([first.to_u32(),(file.stream.indices.len()-first).to_u32()])
         }
         file.model.steps.push(art.ModelStep{below:pixels[n],ranges:move ranges})
     }
     made
 }
 
-/// Writes the levels into a cooked model and names it anew.
-priv fn shared_cook(move cooked:CookedModel,wants:[LevelWant])->CookedModel fails {pe_plugin.PluginError} {
+/// Writes the levels into a cooked model and names it anew. A `fitted` garment counts on its vertices, so
+/// none come and none move.
+priv fn shared_cook(move cooked:CookedModel,wants:[LevelWant],fitted:bool)->CookedModel fails {pe_plugin.PluginError} {
     let start=std.perf.now_ns()
     let CookedModel{file,notices,..}=move cooked
-    let rows=shared_levels(mut file,wants)?
+    let rows=shared_levels(mut file,wants,fitted)?
     let (mesh_id,_)=art.model_mesh_ids(file)
     file.model.mesh_id=move mesh_id
     let bytes=file.write()

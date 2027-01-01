@@ -1,0 +1,422 @@
+/// Hair, fur, grass and thatch from afar. A reducer cannot thin them out: each strand stands by itself, and
+/// to leave one out shows as a gap while to keep all costs more triangles than there are pixels. What the
+/// eye sees of strands much thinner than a pixel is how much of it they cover. So one strand stands for
+/// its neighbours and grows as wide as all of them together, with no more bends than can be seen.
+///
+/// The wider strands are vertices of their own beside those of the finest mesh. They hang on the same
+/// joints and follow the same blend shapes as the strand that they come from.
+namespace pe_modeler
+
+/// How wide in pixels a strand that stands for others may get on average.
+priv const STRAND_PIXELS:f64=0.35
+/// A piece with fewer strands keeps each of them.
+priv const STRAND_LEAST:u64=64
+/// How many times longer than wide a strand is at least
+priv const STRAND_SLIM:f64=8.0
+priv const STRAND_MOST_TRIANGLES:u64=96
+
+/// A ribbon from its wider end to the other one.
+priv struct Strand {
+    /// Two vertices side by side, or the same one twice where it ends in a point
+    rings:Vec<[u32;2]>
+    /// Of all its triangles
+    area:f64
+    length:f64
+    /// Which way its triangles look
+    face:DVec3
+}
+
+/// What a piece is made of. Vertices count within the piece.
+priv struct Strands {
+    /// Neighbours follow each other.
+    all:Vec<Strand>
+    /// The triangles that belong to no strand
+    rest:Vec<u32>
+}
+
+/// A vertex beside those of the finest mesh: all that `like` has, in another place.
+priv struct StrandVertex {
+    like:u32
+    place:[f32;3]
+}
+
+/// The strands of a piece at one level. Numbers from `first` on mean those in `more`.
+priv struct StrandLevel {
+    indices:Vec<u32>
+    more:Vec<StrandVertex>
+    first:u32
+}
+
+priv fn strand_link(mut links:Vec<(u64,u64)>,a:u64,b:u64) {
+    let key=(std.num.min(a,b),std.num.max(a,b))
+    for l in links {if l==key {return}}
+    links.push(key)
+}
+
+/// The ribbon that some joined triangles make, or nothing where they make something else.
+priv fn strand_of(places:[DVec3],same:[u32],triangles:[u32])->Option<Strand> {
+    if triangles.len()>3*STRAND_MOST_TRIANGLES {return .None}
+    let points=Vec.new<u32>()
+    let own=Vec.new<u32>()
+    let corner=Vec.with_capacity<u64>(triangles.len())
+    for v in triangles {
+        let p=same[v.to_u64()]
+        let at=for k in 0..points.len() {if points[k]==p {break k}} else {points.len()}
+        if at==points.len() {points.push(p);own.push(v)}
+        corner.push(at)
+    }
+    let place=|k:u64|->DVec3 {places[own[k].to_u64()]}
+    let area=0.0
+    let face=DVec3.ZERO
+    for t in 0..corner.len()/3 {
+        let turned=DVec3.cross(place(corner[3*t+1])-place(corner[3*t]),place(corner[3*t+2])-place(corner[3*t]))*0.5
+        area+=turned.length()
+        face=face+turned
+    }
+    let length=0.0
+    for a in 0..points.len() {for b in a+1..points.len() {length=kernel.max(length,(place(a)-place(b)).length())}}
+    if !(area>0.0) || length<STRAND_SLIM*area/length {return .None}
+    // Edges across are about as long as the ribbon is wide, and those along it far longer.
+    let across=4.0*area/length
+    let ring=[k for k in 0..points.len()]
+    for i in 0..corner.len() {
+        let (a,b)=(corner[i],corner[if i%3==2 {i-2} else {i+1}])
+        if (place(a)-place(b)).length()>across {continue}
+        let (keep,drop)=(std.num.min(ring[a],ring[b]),std.num.max(ring[a],ring[b]))
+        for k in 0..ring.len() {if ring[k]==drop {ring[k]=keep}}
+    }
+    let links=Vec.new<(u64,u64)>()
+    for i in 0..corner.len() {
+        let (a,b)=(ring[corner[i]],ring[corner[if i%3==2 {i-2} else {i+1}]])
+        if a!=b {strand_link(mut links,a,b)}
+    }
+    let members=[[k for k in 0..ring.len() if ring[k]==r] for r in 0..ring.len()]
+    let count=0u64
+    let ends=Vec.new<u64>()
+    for r in 0..members.len() {
+        if members[r].is_empty() {continue}
+        count+=1
+        if members[r].len()>2 {return .None}
+        let degree=0u64
+        for l in links {if l.0==r || l.1==r {degree+=1}}
+        if degree==1 {ends.push(r)} else if degree!=2 {return .None}
+    }
+    if count<2 || ends.len()!=2 || links.len()+1!=count {return .None}
+    let wide=|r:u64|->f64 {if members[r].len()==2 {(place(members[r][0])-place(members[r][1])).length()} else {0.0}}
+    let at=if wide(ends[1])>wide(ends[0]) {ends[1]} else {ends[0]}
+    let from=std.u64.MAX
+    let rings=Vec.with_capacity<[u32;2]>(count)
+    let sides=[0u64;2]
+    while true {
+        let next=[members[at][0],members[at][members[at].len()-1]]
+        // Keep to the same side from ring to ring.
+        if !rings.is_empty() {
+            let straight=(place(next[0])-place(sides[0])).length()+(place(next[1])-place(sides[1])).length()
+            let crossed=(place(next[1])-place(sides[0])).length()+(place(next[0])-place(sides[1])).length()
+            if crossed<straight {next=[next[1],next[0]]}
+        }
+        sides=next
+        rings.push([own[next[0]],own[next[1]]])
+        let on=for l in links {
+            if l.0==at && l.1!=from {break l.1}
+            if l.1==at && l.0!=from {break l.0}
+        } else {std.u64.MAX}
+        if on==std.u64.MAX {break}
+        from=at
+        at=on
+    }
+    if rings.len()!=count {return .None}
+    .Some(Strand{rings:move rings,area,length,face})
+}
+
+priv fn strand_spread(v:f64)->u64 {
+    let n=kernel.clamp(v,0.0,1023.0).to_u64()
+    let out=0u64
+    for b in 0..10 {out|=((n>>b)&1u64)<<(3*b)}
+    out
+}
+
+/// Takes a piece apart into strands and the rest. Nothing if it has too few of them to thin out.
+priv fn strands_find(places:[DVec3],indices:[u32])->Option<Strands> {
+    if indices.len()<9*STRAND_LEAST {return .None}
+    let (parts,count)=shared_parts(places,indices)
+    if count<STRAND_LEAST {return .None}
+    let same=mesh_point_ids(places)
+    let firsts=Vec.filled<u64>(count+1,0u64)
+    for t in 0..indices.len()/3 {firsts[parts[indices[3*t].to_u64()].to_u64()+1]+=1}
+    for i in 0..count {firsts[i+1]+=firsts[i]}
+    let filled=firsts.clone()
+    let sorted=Vec.filled<u32>(indices.len(),0u32)
+    for t in 0..indices.len()/3 {
+        let part=parts[indices[3*t].to_u64()].to_u64()
+        for k in 0..3 {sorted[3*filled[part]+k]=indices[3*t+k]}
+        filled[part]+=1
+    }
+    let some=kernel.check.each(count,256,|i:u64|->Option<Strand> {strand_of(places,same,sorted.view_of()[3*firsts[i]..3*firsts[i+1]])})
+    let box=kernel.Bounds.of(places) ?? kernel.Bounds{min:DVec3.ZERO,max:DVec3.ZERO}
+    let wide=kernel.max(kernel.max_element(box.size()),1.0e-12)
+    let rest=Vec.new<u32>()
+    let order=Vec.new<(u64,u64)>()
+    for i in 0..count {
+        match some[i] {
+            .Some(s)=>{
+                let p=(places[s.rings[0][0].to_u64()]-box.min)*(1023.0/wide)
+                order.push((strand_spread(p.x)|(strand_spread(p.y)<<1u64)|(strand_spread(p.z)<<2u64),i))
+            }
+            .None=>{for v in sorted.view_of()[3*firsts[i]..3*firsts[i+1]] {rest.push(v)}}
+        }
+    }
+    if order.len()<STRAND_LEAST {return .None}
+    order.sort_by({a,b=>a.cmp(b)})
+    let all=Vec.with_capacity<Strand>(order.len())
+    for (_,i) in order {if some[i].take() is .Some(s) {all.push(s)}}
+    .Some(Strands{all:move all,rest:move rest})
+}
+
+priv fn strand_middle(places:[DVec3],ring:[u32;2])->DVec3 {(places[ring[0].to_u64()]+places[ring[1].to_u64()])*0.5}
+priv fn strand_width(places:[DVec3],ring:[u32;2])->f64 {(places[ring[0].to_u64()]-places[ring[1].to_u64()]).length()}
+
+/// The rings without which its middle line would be off by more than `off`, and the widest.
+priv fn strand_bends(places:[DVec3],s:Strand,off:f64)->Vec<u64> {
+    let last=s.rings.len()-1
+    let keep=Vec.filled<bool>(last+1,false)
+    keep[0]=true
+    keep[last]=true
+    let open:Vec<(u64,u64)> = [(0u64,last)]
+    while open.len()>0 {
+        let (a,b)=open[open.len()-1]
+        open.truncate(open.len()-1)
+        if b<a+2 {continue}
+        let from=strand_middle(places,s.rings[a])
+        let way=strand_middle(places,s.rings[b])-from
+        let far:(f64,u64)=(0.0,a)
+        for k in a+1..b {
+            let to=strand_middle(places,s.rings[k])-from
+            let along=kernel.clamp(DVec3.dot(to,way)/kernel.max(DVec3.dot(way,way),1.0e-30),0.0,1.0)
+            let d=(to-way*along).length()
+            if d>far.0 {far=(d,k)}
+        }
+        if far.0<=off {continue}
+        keep[far.1]=true
+        open.push((a,far.1))
+        open.push((far.1,b))
+    }
+    let widest=0
+    for k in 1..last+1 {if strand_width(places,s.rings[k])>strand_width(places,s.rings[widest]) {widest=k}}
+    if (for k in 0..last+1 {if keep[k] && s.rings[k][0]!=s.rings[k][1] {break false}} else {true}) {keep[widest]=true}
+    [k for k in 0..last+1 if keep[k]]
+}
+
+/// The triangles between rings, each given as its two corners. `turn` swaps the way that they look.
+priv fn strand_skin(rings:[[u32;2]],turn:bool)->Vec<u32> {
+    let out=Vec.with_capacity<u32>(6*rings.len())
+    let put=|mut out:Vec<u32>,a:u32,b:u32,c:u32| {
+        if a==b || b==c || a==c {return}
+        out.push(a)
+        out.push(if turn {c} else {b})
+        out.push(if turn {b} else {c})
+    }
+    for k in 0..rings.len()-1 {
+        put(mut out,rings[k][0],rings[k][1],rings[k+1][1])
+        put(mut out,rings[k][0],rings[k+1][1],rings[k+1][0])
+    }
+    out
+}
+
+/// One strand in place of some neighbours. It covers as much as all of them.
+priv fn StrandLevel.join(mut l:StrandLevel,places:[DVec3],all:[Strand],group:[u32],pixel:f64) {
+    let area=0.0f64
+    let length=0.0f64
+    for i in group {
+        area+=all[i.to_u64()].area
+        length+=all[i.to_u64()].length
+    }
+    length/=group.len().to_f64()
+    let best=group[0]
+    for i in group {
+        if std.f64.abs(all[i.to_u64()].length-length)<std.f64.abs(all[best.to_u64()].length-length) {best=i}
+    }
+    let s: view Strand=all[best.to_u64()]
+    let rings=[s.rings[k] for k in strand_bends(places,s,0.5*pixel)]
+    let bare=strand_skin(rings,false)
+    let covered=0.0f64
+    let face=DVec3.ZERO
+    for t in 0..bare.len()/3 {
+        let o=places[bare[3*t].to_u64()]
+        let turned=DVec3.cross(places[bare[3*t+1].to_u64()]-o,places[bare[3*t+2].to_u64()]-o)*0.5
+        covered+=turned.length()
+        face=face+turned
+    }
+    let turn=DVec3.dot(face,s.face)<0.0
+    let wider=area/kernel.max(covered,1.0e-30)
+    if group.len()==1 && wider<1.1 && wider>0.9 || !(wider<1.0e6) {
+        for v in strand_skin(rings,turn) {l.indices.push(v)}
+        return
+    }
+    let made=Vec.with_capacity<[u32;2]>(rings.len())
+    for r in rings {
+        let middle=strand_middle(places,r)
+        let ids=[0u32;2]
+        for k in 0..2 {
+            if k==1 && r[1]==r[0] {ids[1]=ids[0];continue}
+            ids[k]=l.first+l.more.len().to_u32()
+            let p=middle+(places[r[k].to_u64()]-middle)*wider
+            l.more.push(StrandVertex{like:r[k],place:[p.x.to_f32(),p.y.to_f32(),p.z.to_f32()]})
+        }
+        made.push(ids)
+    }
+    for v in strand_skin(made,turn) {l.indices.push(v)}
+}
+
+/// All strands of a piece where a pixel is `pixel` of its units wide. As many neighbours become one as
+/// together are still thin, always a power of two of about the same width.
+priv fn strands_level(places:[DVec3],s:Strands,pixel:f64)->StrandLevel {
+    let out=StrandLevel{indices:[],more:[],first:places.len().to_u32()}
+    let waiting=[Vec.new<u32>() for _ in 0..12]
+    for i in 0..s.all.len() {
+        let room=STRAND_PIXELS*pixel*s.all[i].length/s.all[i].area
+        let k=0u64
+        while k<11 && room>=(1u64<<(k+1)).to_f64() {k+=1}
+        waiting[k].push(i.to_u32())
+        if waiting[k].len()<(1u64<<k) {continue}
+        out.join(places,s.all,waiting[k],pixel)
+        waiting[k].clear()
+    }
+    for k in 0..waiting.len() {if !waiting[k].is_empty() {out.join(places,s.all,waiting[k],pixel)}}
+    out
+}
+
+/// The piece that has each vertex in the row of its blend shapes, or none. Nothing at all if pieces share
+/// such a row, since there is no place then for more vertices.
+priv fn strands_rows(file:art.ModelFile)->Option<Vec<u32>> {
+    let owner=Vec.filled<u32>(file.stream.vertices.len(),std.u32.MAX)
+    for i in 0..file.model.pieces.len() {
+        let p: view art.Piece=file.model.pieces[i]
+        let .Some(span)=p.morph else {continue}
+        for v in span.vertex.to_u64()..(span.vertex+span.vertices).to_u64() {
+            if owner[v]!=std.u32.MAX {return .None}
+            owner[v]=i.to_u32()
+        }
+    }
+    .Some(move owner)
+}
+
+/// The vertices of a model laid out anew
+priv struct StrandRows {
+    vertices:Vec<art.ModelVertex>
+    deltas:Vec<art.MorphDelta>
+    /// The blend shapes of each piece that has any
+    spans:Vec<Option<art.MorphSpan>>
+    /// Where each old vertex went
+    moved:Vec<u32>
+    /// Where the new vertices of each piece begin
+    begin:Vec<u32>
+}
+
+/// Every used vertex in its old order, with the new ones of a piece behind its own. A piece with blend
+/// shapes needs all of its vertices in one row, so those of later pieces move.
+priv fn strands_rows_with(file:art.ModelFile,owner:[u32],used:[bool],more:[Vec<StrandVertex>])->StrandRows {
+    let stream: view art.VisualStream=file.stream
+    let old=owner.len()
+    let out=StrandRows{
+        vertices:Vec.with_capacity<art.ModelVertex>(old),deltas:[],spans:[.None for _ in 0..more.len()]
+        moved:Vec.filled<u32>(old,std.u32.MAX),begin:Vec.filled<u32>(more.len(),0u32)
+    }
+    let added=|m:StrandVertex|->art.ModelVertex {
+        let v=stream.vertices[m.like.to_u64()]
+        v.pos=m.place
+        v
+    }
+    let at=0u64
+    while at<old {
+        let i=owner[at].to_u64()
+        let row:Option<art.MorphSpan> = if i<more.len() {file.model.pieces[i].morph.clone()} else {.None}
+        let .Some(span)=row else {
+            if used[at] {
+                out.moved[at]=out.vertices.len().to_u32()
+                out.vertices.push(stream.vertices[at])
+            }
+            at+=1
+            continue
+        }
+        let first=out.vertices.len().to_u32()
+        let from=Vec.with_capacity<u32>(span.vertices.to_u64()+more[i].len())
+        for _ in 0..span.vertices {
+            if used[at] {
+                out.moved[at]=out.vertices.len().to_u32()
+                out.vertices.push(stream.vertices[at])
+                from.push(at.to_u32())
+            }
+            at+=1
+        }
+        out.begin[i]=out.vertices.len().to_u32()
+        for m in more[i] {
+            out.vertices.push(added(m))
+            from.push(m.like)
+        }
+        out.spans[i]=.Some(morph_span(mut out.deltas,first,from.len().to_u32(),span.scales.clone(),|t:u64,mut values:Vec<art.MorphDelta>| {
+            for v in from {values.push(span.delta_at(stream,t,v))}
+        }))
+    }
+    for i in 0..more.len() {
+        if out.spans[i] is .Some(_) {continue}
+        out.begin[i]=out.vertices.len().to_u32()
+        for m in more[i] {out.vertices.push(added(m))}
+    }
+    out
+}
+
+/// Gives pieces more vertices and drops those that neither the finest mesh nor the rays use, as the
+/// strands of earlier levels. Returns where each old vertex went and where the new ones of each piece
+/// begin. `owner` comes from `strands_rows`.
+priv fn strands_add(mut file:art.ModelFile,owner:[u32],more:[Vec<StrandVertex>])->(Vec<u32>,Vec<u32>) {
+    let used=Vec.filled<bool>(owner.len(),false)
+    for v in file.stream.indices {used[v.to_u64()]=true}
+    for v in file.stream.traced {used[v.to_u64()]=true}
+    let any=for m in more {if !m.is_empty() {break true}} else {false}
+    if !any && (for u in used {if !u {break false}} else {true}) {
+        return ([v.to_u32() for v in 0..owner.len()],Vec.filled<u32>(more.len(),0u32))
+    }
+    let StrandRows{vertices,deltas,spans,moved,begin}=strands_rows_with(file,owner,used,more)
+    for i in 0..spans.len() {if spans[i].take() is .Some(s) {file.model.pieces[i].morph=.Some(s)}}
+    for i in 0..file.stream.indices.len() {file.stream.indices[i]=moved[file.stream.indices[i].to_u64()]}
+    for i in 0..file.stream.traced.len() {file.stream.traced[i]=moved[file.stream.traced[i].to_u64()]}
+    // A wider strand may reach a little over the edge of its piece.
+    for i in 0..more.len() {
+        let lo=pe_math.Vec3.from_array(file.model.pieces[i].min)
+        let hi=pe_math.Vec3.from_array(file.model.pieces[i].max)
+        for m in more[i] {
+            let p=pe_math.Vec3.from_array(m.place)
+            lo=lo.min(p)
+            hi=hi.max(p)
+        }
+        file.model.pieces[i].min=lo.to_array()
+        file.model.pieces[i].max=hi.to_array()
+    }
+    file.model.vertex_count=vertices.len().to_u32()
+    file.stream.vertices=move vertices
+    file.stream.deltas=move deltas
+    (move moved,move begin)
+}
+
+/// The strands of a piece on every rung of a ladder of pixels across the whole model.
+priv struct SharedStrands {
+    /// The vertices of the piece in the model
+    ids:Vec<u32>
+    /// The triangles that are left for the reducer, by vertices of the model
+    rest:Vec<u32>
+    levels:Vec<StrandLevel>
+}
+
+priv fn shared_strands(file:art.ModelFile,piece:u64,size:f64,stands:f64,ladder:[f64])->Option<SharedStrands> {
+    let p: view art.Piece=file.model.pieces[piece]
+    let s: view art.VisualStream=file.stream
+    let (ids,indices)=shared_numbers(s.indices.view_of()[p.first.to_u64()..p.first.to_u64()+p.count.to_u64()])
+    let places=Vec.with_capacity<DVec3>(ids.len())
+    for id in ids {places.push(DVec3.from_array(shared_f64(pe_math.Vec3.from_array(s.vertices[id.to_u64()].pos))))}
+    let some=strands_find(places,indices)?
+    let own=(kernel.Bounds.of(places) ?? kernel.Bounds{min:DVec3.ZERO,max:DVec3.ZERO}).size().length()
+    let unit=size*own/kernel.max(stands,1.0e-12)
+    let levels=[strands_level(places,some,unit/pixels) for pixels in ladder]
+    .Some(SharedStrands{rest:[ids[v.to_u64()] for v in some.rest],levels:move levels,ids:move ids})
+}
