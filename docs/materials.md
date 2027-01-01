@@ -7,7 +7,7 @@ The renderer shares a material table across browser play and offline frames. Slo
 For authored procedural shaders, reusable PBR presets, and texture baking, PsychoEngine provides first-class **`Material`** (Master Material), zero-compile **`MaterialInstance`** (data-only child variant), and reusable WGSL **`MaterialFunction`** assets managed through `material.set`, `material.instance`, `material.function`, `material.presets`, `material.validate`, `material.inspect`, and `material.remove`.
 
 - Bind any `"surface"`, `Material`, or `MaterialInstance` ID via `Visual.material`, per-slot `Visual.materials` (`"*"`, piece index, or authored `material_name`), procedural geometry (`geometry.generate`, `geometry.interior`, `geometry.instance`, `geometry.pcg`), terrain (`Terrain.surfaces`), or at model import time via `settings.materials.<slot>.material` (authored slot names stay stable across rebuilds).
-- Bake static procedural materials or instances into standard `"surface"` texture assets (512–4096, optional `virtual: true` tile streaming and cutout flags) with `material.bake` to eliminate runtime ALU cost and reuse them across all profiles.
+- Store a material or instance as a `"surface"` texture asset (512–8192, optional `virtual: true` tile streaming and cutout flags) with `material.bake`. It works for materials without `surface` or `mask` code.
 - Animate named custom material parameters at 60 Hz globally via `materialParams` or per actor/slot via `actors.<id>.materials.<slot>.params`.
 
 See [Custom programmable materials](custom-materials.md) (or run `pe guide materials`) for the complete WGSL contract, built-in `oe_*` stdlib, starter presets, and budgets.
@@ -136,10 +136,10 @@ A model material can carry three channels besides colour, normal, roughness and 
 | Blend mask | The `mask` of a `layer` setting | [Two-layer blend](#two-layer-blend) |
 | Scattering and cavity | `scattering` and `cavity` maps on skin | [Skin](#skin) |
 
-Height spans `heightMm` millimetres, 0 to 63.75, default 10, in quarter millimetres. Set it in the import settings for the whole model or for one material, or carry it in `extras.psychoengine`. `relief: false` keeps occlusion folded into the colour map as it was before and drops height and anisotropy. Skin and hair draw with their own program, which reads no relief map, so their occlusion stays in colour, and a lightmapped material keeps its occlusion in the lightmap; both are warned about when they carry height or anisotropy.
+Height spans `heightMm` millimetres, 0 to 63.75, default 10, in quarter millimetres. Set it in the import settings for the whole model or for one material, or carry it in `extras.psychoengine`. The height map itself comes from the file, as `extras.psychoengine.height`. `relief: false` keeps occlusion folded into the colour map as it was before and drops height and anisotropy. Skin and hair draw with their own program, which reads no relief map, so their occlusion stays in colour, and a lightmapped material keeps its occlusion in the lightmap; both are warned about when they carry height or anisotropy.
 
 ```json
-{"visual":true,"materials":{"Wall":{"heightMm":24,"height":"wall_height.png"}}}
+{"visual":true,"materials":{"Wall":{"heightMm":24}}}
 ```
 
 The relief map takes one more slot (see [what uses them](delivery.md#check-the-asset-and-texture-budget-before-a-build)). Occlusion and the blend mask sit in its colour, height in the lossless fourth channel, and the anisotropy direction and strength in its response. Skin uses the colour's third channel for its scattering and the response's fourth for its cavity, and nothing else. The import report lists `relief.materials` with, per material, `occlusion`, `heightMm` (null without a height map) and `anisotropy` (`strength`, `rotation` and whether it has a `map`), plus `layer` on a material with a second layer and `scattering` and `cavity` on skin.
@@ -159,6 +159,8 @@ Parallax moves the texture, not the surface: silhouettes stay flat, the depth bu
 - **Traced reflections.** [Mesh tracing](mesh-tracing.md) skips reflections whose Fresnel weight is under 0.04. A cornea is always traced, whatever its weight, so an eye shows a sharp catchlight of the room. Clearcoats still fall under the cutoff: a coat of weight 1 reflects about 0.04 head on, so it traces only toward grazing angles.
 
 ## Two-layer blend
+
+> This engine does not import a second layer. `asset.import` refuses `layer`.
 
 A model material can carry a second layer, such as moss, dust, rust or paint, that covers it where a mask says. The layer has its own colour, normal, roughness and metalness. Set it in the import settings for the whole model (`maps.layer`) or for one material (`materials.<name>.layer`):
 
@@ -371,7 +373,7 @@ On glTF skin, the importer reads `KHR_materials_ior.ior` and `KHR_materials_spec
 
 **Pores.** The shader adds fine relief from tiling noise, about 21 mm to a tile whatever the unwrap. It bends the highlight normal, never the diffuse one, and dims the highlight in pores. Once the relief is smaller than a pixel it widens the highlight instead.
 
-**Scattering and cavity maps.** Skin can carry two maps of its own: `scattering`, how far light travels under each texel as a share of the distance `weight` sets, and `cavity`, how much of the highlight its pores and creases keep. Red is read from each, white is all. Name them in `maps` or `materials.<name>` as images, or carry them in `extras.psychoengine` as `{"index":N}`:
+**Scattering and cavity maps.** This engine does not import these maps, and `asset.import` refuses the two settings. Skin can carry two maps of its own: `scattering`, how far light travels under each texel as a share of the distance `weight` sets, and `cavity`, how much of the highlight its pores and creases keep. Red is read from each, white is all. Name them in `maps` or `materials.<name>` as images, or carry them in `extras.psychoengine` as `{"index":N}`:
 
 ```json
 {"materials":{"Head":{"shading":{"family":"skin"},"scattering":"head_scatter.png","cavity":"head_cavity.png"}}}
@@ -392,6 +394,8 @@ The fourth normal byte belongs to the family the import names. Set skin and hair
 Check it with the `skin` pass of `render.capture` or `view.diagnose`: red is thinness, green the share of scattering left to the screen pass and blue its reach in pixels. `shading.subsurface` in the renderer's report says whether the pass was `available`, whether the last frame `drawn` it and the `reachPx` that decided.
 
 ## Wrinkle maps
+
+> This engine does not import wrinkle maps. `asset.import` refuses `wrinkles`.
 
 Skin can lay two more normal maps over its own as the face moves: `stretched`, its normal map with the face stretched, and `compressed`, with the face compressed. Up to four regions say where they apply, one in each channel of a `regions` image, and each blend shape gives, at full weight, how far it stretches (above zero) or compresses (below) each region:
 

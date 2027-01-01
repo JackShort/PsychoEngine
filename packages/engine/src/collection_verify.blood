@@ -1,0 +1,82 @@
+/// Checks a folder that `scripts/collection.py` made: a page that links to several exported games.
+namespace engine
+
+const COLLECTION_PAGE_LIMIT: u64 = 2097152u64
+const COLLECTION_COVER_LIMIT: u64 = 33554432u64
+
+/// Whether the folder holds a collection, and not one exported game.
+pub fn is_collection_dir(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("${dir}/collection.json") catch { std.sys.IoError { .. } => false }
+}
+
+/// Checks the page, the covers and every game of a collection. `hosted` holds the limits of the
+/// host, as for one game. The answer has the report of each game under `player`.
+pub fn verify_collection_dir(dir: str, hosted: Option<ExportOptions>) -> Result<std.json.Value, EngineFault>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let limit: Option<u64> = match hosted {
+        .Some(o) => { o.validate()?; o.max_file_bytes }
+        .None => .None
+    }
+    let index = std.sys.Fs.read("${dir}/collection.json") catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("verify_failed", "missing collection.json in '${dir}'"))
+    }
+    let told = parse_json_obj(std.text.from_utf8_lossy(index.view_of()))?
+    if j_opt_u64(told, "schema", 0u64)? != 1u64 || j_opt_str(told, "kind") != .Some("webgpu-collection") {
+        return .Err(EngineFault.new("verify_failed", "unrecognized collection"))
+    }
+    let .Some(.List { items: rows }) = told.get_view("games") else {
+        return .Err(EngineFault.new("verify_failed", "the collection has no list of games"))
+    }
+    if rows.len() == 0u64 || rows.len() > 64u64 {
+        return .Err(EngineFault.new("verify_failed", "a collection holds 1 to 64 games"))
+    }
+    check_file_size_limit("collection.json", index.len(), limit)?
+    check_collection_file(dir, "index.html", j_req_str(told, "indexSha256")?, COLLECTION_PAGE_LIMIT, limit)?
+
+    let checked: u64 = 1u64
+    let seen = pe_codec.SortedMap.new<bool>()
+    let games = Vec.with_capacity<std.json.Value>(rows.len())
+    for i in 0u64..rows.len() {
+        let id = j_req_str(rows[i], "id")?
+        if !world.valid_id(id) || seen.insert(ascii_lower(id), true) is .Some(_) {
+            return .Err(EngineFault.new("verify_failed", "invalid or duplicate game '${id}' in the collection"))
+        }
+        let place = "games/${id}/"
+        let report = match verify_web_export_dir("${dir}/games/${id}", hosted, true, .None) {
+            .Ok(r) => move r
+            .Err(f) => return .Err(EngineFault.new(f.code, "game '${id}': ${f.message}"))
+        }
+        let sealed = std.sys.Fs.read_text("${dir}/games/${id}/manifest.json") catch {
+            _ => return .Err(EngineFault.new("verify_failed", "missing ${place}manifest.json"))
+        }
+        if j_opt_str(parse_json_obj(sealed)?, "project") != .Some(id.clone()) {
+            return .Err(EngineFault.new("verify_failed", "the folder of game '${id}' holds another project"))
+        }
+        if report.build_id != j_req_str(rows[i], "build")? || report.manifest_sha256 != j_req_str(rows[i], "manifestSha256")? {
+            return .Err(EngineFault.new("verify_failed", "game '${id}' is not the build that the collection names"))
+        }
+        check_collection_file(dir, "covers/${id}.png", j_req_str(rows[i], "coverSha256")?, COLLECTION_COVER_LIMIT, limit)?
+        checked += report.verified + 1u64
+        let row = empty_object()
+        set_member(mut row, "id", text_value(id))
+        set_member(mut row, "url", text_value(place))
+        set_member(mut row, "player", object_value(report.to_json()))
+        games.push(move row)
+    }
+    let out = empty_object()
+    set_member(mut out, "kind", text_value("webgpu-collection"))
+    set_member(mut out, "games", list_value(move games))
+    set_member(mut out, "verified", std.json.Value.from_u64(checked))
+    set_member(mut out, "collectionSha256", text_value(pe_codec.sha256(index.view_of())))
+    .Ok(move out)
+}
+
+priv fn check_collection_file(dir: str, path: str, seal: str, most: u64, limit: Option<u64>) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("${dir}/${path}") catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("verify_failed", "missing collection file '${path}'"))
+    }
+    if raw.len() > most { return .Err(EngineFault.new("verify_failed", "collection file '${path}' is over ${most} bytes")) }
+    check_file_size_limit(path, raw.len(), limit)?
+    if pe_codec.sha256(raw.view_of()) != seal { return .Err(EngineFault.new("verify_failed", "digest mismatch: '${path}'")) }
+    .Ok(())
+}

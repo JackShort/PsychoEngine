@@ -282,6 +282,7 @@ pub fn ForkWorkspace.record_qualification(
     candidate_id: str,
     eligible: bool,
     within_budget: Option<bool>,
+    undecided: Option<str> = .None,
 ) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
     let jb = engine.JsonOut.with_capacity(384u64)
     jb.push_raw("{\"candidate\":")
@@ -294,6 +295,7 @@ pub fn ForkWorkspace.record_qualification(
     jb.push_str(reference_id)
     jb.push_raw(",\"schema\":")
     jb.push_u64(FORK_SCHEMA.to_u64())
+    if undecided is .Some(why) { jb.push_raw(",\"undecided\":"); jb.push_str(why) }
     jb.push_raw(",\"withinBudget\":")
     match within_budget { .Some(b) => jb.push_bool(b), .None => jb.push_raw("null") }
     jb.push_byte(125u8)
@@ -307,6 +309,46 @@ pub fn ForkWorkspace.record_qualification(
         return .Err(engine.EngineFault.new("io_error", "failed to write comparison report.json"))
     }
     .Ok(proof_id)
+}
+
+/// Compares a candidate with its reference and keeps the receipt. A revision compared to itself is
+/// eligible. Another needs measured times and the ceiling that they have to keep.
+pub fn ForkWorkspace.qualify(
+    ws: ForkWorkspace, reference: str, candidate: str, ceiling: Option<str>, delta: Option<str>, trials: Option<str>,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let _ = ws.verify_revision(reference)?
+    let _ = ws.verify_revision(candidate)?
+    if ceiling is .None && (delta is .Some(_) || trials is .Some(_)) {
+        return .Err(engine.EngineFault.new("invalid_request", "--delta and --trials are judged by the ceiling in --max-regression, which is missing"))
+    }
+    let judged: JudgeTime = match ceiling {
+        .Some(told) => {
+            let limit = parse_max_regression(std.json.Value.Str { value: told.clone() })?
+            let change = engine.parse_json_obj(delta ?? "{}")?
+            let runs = std.json.Value.parse(trials ?? "[]") catch {
+                _ => return .Err(engine.EngineFault.new("invalid_request", "--trials takes a JSON list of trials"))
+            }
+            judge_abba_timing(change, runs, limit)
+        }
+        .None => if reference == candidate { .Within } else {
+            .Undecided { reason: "nothing was compared: measure both builds and pass --max-regression with --delta and --trials" }
+        }
+    }
+    // No times were judged where a revision is compared to itself without a ceiling.
+    let within: Option<bool> = if ceiling is .None { .None } else { judged.within_opt() }
+    let eligible = judged is .Within
+    let why: Option<str> = match judged { .Undecided { reason } => .Some(reason.clone()), _ => .None }
+    let proof = ws.record_qualification(reference, candidate, eligible, within, why)?
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"proof\":")
+    jb.push_str(proof)
+    jb.push_raw(",\"eligible\":")
+    jb.push_bool(eligible)
+    jb.push_raw(",\"withinBudget\":")
+    match within { .Some(b) => jb.push_bool(b), .None => jb.push_raw("null") }
+    if why is .Some(reason) { jb.push_raw(",\"undecided\":"); jb.push_str(reason) }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
 }
 
 pub fn ForkWorkspace.verify_qualification(ws: ForkWorkspace, proof_id: str) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {

@@ -477,6 +477,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.Pipe
     .Ok(live_encoded(live_request(rec, sub, args_json, 20000u64)?))
 }
 
+/// The pictures of an answer go along with its text. A capture names whole PNG files, so the client gets small copies.
 fn mcp_stdio_tool_reply_with_thumbs(
     svc: engine.EngineService,
     id_json: str,
@@ -493,12 +494,17 @@ fn mcp_stdio_tool_reply_with_thumbs(
         if engine.parse_json_obj(value_json) is .Ok(vv) {
             let thumbs = engine.j_opt_str_list(vv, "thumbnails")
             for i in 0u64..thumbs.len() {
-                if svc.evidence.descriptors.get_view(thumbs[i]) is .Some(desc) && desc.kind == "image/jpeg" {
-                    if svc.evidence.blobs.get_view(desc.digest) is .Some(bytes) {
-                        jb.push_raw(",{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":")
-                        jb.push_str(pe_codec.base64_encode(bytes.view_of()))
-                        jb.push_byte(125u8)
-                    }
+                let .Some(desc) = svc.evidence.descriptors.get_view(thumbs[i]) else { continue }
+                let .Some(bytes) = svc.evidence.blobs.get_view(desc.digest) else { continue }
+                let small: Option<str> = if desc.kind == "image/jpeg" {
+                    .Some(pe_codec.base64_encode(bytes.view_of()))
+                } else if desc.kind == "image/png" {
+                    match small_jpeg(bytes.view_of()) { .Ok(jpg) => .Some(pe_codec.base64_encode(jpg.view_of())), .Err(_) => .None }
+                } else { .None }
+                if small is .Some(data) {
+                    jb.push_raw(",{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":")
+                    jb.push_str(data)
+                    jb.push_byte(125u8)
                 }
             }
         }

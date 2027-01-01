@@ -165,3 +165,41 @@ test "acoustic probes: forty simultaneous voices agree with ordered single queri
         }
     }
 }
+
+test "a take has the corner, the rooms that moved and no rows of a voice that ended" {
+    let game = acoustic_fixture()
+    let .Ok(bank) = GraphBank.compile(r#"{"graphs":{"hum":{"continuous":true,"nodes":[{"id":"n","type":"oscillator","hz":330}]},"tap":{"duration":0.5,"nodes":[{"id":"n","type":"oscillator","hz":700}]}},"cues":{"hum":{"graph":"hum"},"tap":{"graph":"tap"}},
+        "graphMix":{"spatial":{"occlusion":{"diffraction":{"enabled":true}}},"zones":[{"id":"cab","entity":"blocker","center":[0,0,0],"halfExtents":[1,1,1],"send":0.5}]}}"#) else { assert false; return }
+    let .Some(take) = TakeProbe.new(bank) else { assert false; return }
+    let .Some(live) = LiveProbe.new(bank) else { assert false; return }
+    let ear = [0.0f32, 2.0f32, 0.0f32]
+    let start = r#"[{"tick":0,"packet":{"cue":"hum","at":[6,2,0]}},{"tick":0,"voice":"tap-1","packet":{"cue":"tap","at":[6,2,0],"window":{"sourceSample":0,"rate":1,"untilSample":800}}},{"tick":0,"voice":"tap-2","packet":{"cue":"tap","at":[6,2,0]}}]"#
+    let .Ok(news) = (try std.json.Value.parse(start)) else { assert false; return }
+    let .Ok(quiet) = (try std.json.Value.parse("[]")) else { assert false; return }
+    assert take.tick(bank, game, 0u32, ear, news) == .Ok(false)
+    take.end("tap-2")
+    // The entity stands still for a tick and then moves
+    assert take.tick(bank, game, 1u32, ear, quiet) == .Ok(false)
+    let pose = world.ActorPose.new(world.Presentation.default())
+    pose.at.translation = [4.0f32, 2.0f32, 0.0f32]
+    game.poses.set("blocker", move pose)
+    assert take.tick(bank, game, 2u32, ear, quiet) == .Ok(false)
+    let .Ok(heard) = live.measure(bank, game, 0u32, ear, start) else { assert false; return }
+
+    let measures = take.finish(bank)
+    assert measures.room_keys == .Some(2u64)
+    let .Ok(.List { items: rows }) = (try std.json.Value.parse(measures.acoustics)) else { assert false; return }
+    assert rows.len() == 5u64
+    let voices = ["hum", "tap-1", "tap-2", "hum", "hum"]
+    for i in 0u64..rows.len() {
+        assert (sound_text(rows[i], "voice") ?? "") == voices[i]
+        assert sound_part(rows[i], "diffraction") is .Object { .. }
+        let heard_through = sound_number(rows[i], "transmission") ?? 1.0
+        assert std.f64.abs(heard_through - 0.12) < 1.0e-6 && sound_number(rows[i], "portalTransmission") == .Some(1.0)
+    }
+    assert heard.contains("\"voice\":\"tap-2\",\"obstruction\":[0.1")
+    let .Ok(.List { items: rooms }) = (try std.json.Value.parse(measures.rooms)) else { assert false; return }
+    assert rooms.len() == 2u64 && sound_number(rooms[1u64], "tick") == .Some(2.0)
+    let .Some(report) = measures.report else { assert false; return }
+    assert report.contains("\"voices\":3,\"rows\":5,\"probes\":5,") && report.contains("\"deferred\":0,\"budget\":")
+}

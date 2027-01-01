@@ -58,7 +58,7 @@ On Metal the player passes ray queries over and takes the walk everywhere, becau
 - The probe update with ray queries takes 0.7 GB more memory for the whole program, in small scenes on an M3 Max with macOS 27. Since most probes [rest](bounce-light.md#rest-and-wake), it was 0.02 to 0.03 ms slower there, and 0.04 to 0.24 ms faster in a large game. See [the measurements](#measurements).
 - For a fragment pipeline that holds a ray query the driver sets aside 1.4 to 1.5 GB, even for one triangle and whatever the size of the picture. The forward pass was also slower in every scene measured.
 
-None of this memory appears in Metal's own count of the device's memory. `PSYCHOENGINE_RAY_QUERY=on` traces the probes in hardware on a Mac, and `forward` the forward pass as well, for comparison. Vulkan and Direct3D 12 trace both and have not been measured.
+None of this memory appears in Metal's own count of the device's memory. With a library that offers ray queries, `PSYCHOENGINE_RAY_QUERY=on` traces the probes in hardware on a Mac, and `forward` the forward pass as well, for comparison. Vulkan and Direct3D 12 trace both and have not been measured.
 
 A device that cannot trace in hardware takes the walk for the session instead of failing. For example, the library can offer the feature on an adapter whose device request then fails.
 - If the device request with ray queries fails, the player requests the device again without them, as `PSYCHOENGINE_RAY_QUERY=off` would.
@@ -70,7 +70,7 @@ The player catches these failures in error scopes, so none of them reaches `erro
 | `state` | `path` | When |
 |---|---|---|
 | `in use` | `ray queries` | The adapter offers ray queries and the probe rays use them. |
-| `not offered` | `walk` | The adapter does not offer them. |
+| `not offered` | `walk` | The adapter does not offer them. If `PSYCHOENGINE_RAY_QUERY` asked for them, `reason` says that it has no effect, and the player prints that when it starts. |
 | `passed over` | `walk` | The adapter offers them, but the walk is the better choice there, as on a Mac. |
 | `switched off` | `walk` | `PSYCHOENGINE_RAY_QUERY=off`. |
 | `device creation failed` | `walk` | The request with ray queries failed. |

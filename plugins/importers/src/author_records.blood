@@ -427,9 +427,14 @@ priv fn imp_pin_model_file_settings(
     id: str,
     digest: str,
     settings: std.json.Value,
-    mf: art.ModelFile,
+    move mf: art.ModelFile,
 ) -> (std.json.Value, std.json.Value) fails { pe_plugin.PluginError } {
     let (mesh_id, rig_id) = art.model_mesh_ids(mf)
+    let keys = mf.stream.keys.len()
+    let animation = match art_cook.pack_pinned_clips(mut mf, settings) {
+        .Ok(told) => move told
+        .Err(e) => fail pe_plugin.refused("invalid_request", "the clips cannot be packed: ${e}", "{}")
+    }
     let corr: Option<[f32; 16]> = match mf.model.correction {
         .Some(m) => .Some(m.to_cols_array())
         .None => .None
@@ -453,7 +458,8 @@ priv fn imp_pin_model_file_settings(
     let row = imp_summarize_pose_binding(id, digest, next_settings)?
     row = imp_json_obj_set(row, "nodes", j_u64(mf.model.rig.nodes.len()))
     row = imp_json_obj_set(row, "clips", j_u64(mf.model.rig.clips.len()))
-    row = imp_json_obj_set(row, "keys", j_u64(mf.stream.keys.len()))
+    row = imp_json_obj_set(row, "keys", j_u64(keys))
+    row = imp_json_obj_set(row, "animation", animation)
     (next_settings, row)
 }
 
@@ -462,7 +468,7 @@ priv fn imp_settle_replace_binding(
     target_settings: std.json.Value,
     donor_digest: str,
     donor_settings: std.json.Value,
-    donor_mf: art.ModelFile,
+    move donor_mf: art.ModelFile,
     rebind: bool,
 ) -> (std.json.Value, Option<std.json.Value>) fails { pe_plugin.PluginError } {
     let old_pin: Option<std.json.Value> = match target_settings.get_view(world.POSE_BINDING_FIELD) {
@@ -470,7 +476,7 @@ priv fn imp_settle_replace_binding(
         _ => .None
     }
     if rebind {
-        let (next_settings, row) = imp_pin_model_file_settings(id, donor_digest, donor_settings, donor_mf)?
+        let (next_settings, row) = imp_pin_model_file_settings(id, donor_digest, donor_settings, move donor_mf)?
         if old_pin is .Some(opb) {
             let new_pin = match next_settings.get_view(world.POSE_BINDING_FIELD) {
                 .Some(npb) => npb.to_owned()

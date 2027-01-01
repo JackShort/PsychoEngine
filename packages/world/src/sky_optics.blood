@@ -207,22 +207,41 @@ pub fn sky_aerial(o: AtmosphereOptics, w: Weather) -> pe_math.Vec4 {
         0.0015f32 * w.fog * wet,
         o.fog_height_m,
         o.sea_level_m,
-        0.0011f32 * w.fog * wet + 0.008f32 * w.snow,
+        0.0012f32 * w.rain + 0.008f32 * w.snow,
     )
 }
 
+/// The clear air as the shaders take it: one over the scale heights of its molecules and its dust,
+/// what a metre of dust takes from green light at sea level, and the radius of the planet.
 @deterministic
-pub fn sky_optical_depth(origin: pe_math.Vec3, p: pe_math.Vec3, a: pe_math.Vec4) -> f32 {
-    let start = pe_math.f32_max(origin.y - a.z, 0.0f32) / a.y
-    let end = pe_math.f32_max(p.y - a.z, 0.0f32) / a.y
+pub fn sky_clear_air(o: AtmosphereOptics) -> pe_math.Vec4 {
+    pe_math.Vec4.new(1.0f32 / o.molecular_height_m, 1.0f32 / o.aerosol_height_m, o.aerosol_depth / o.aerosol_height_m, o.planet_radius_m)
+}
+
+/// The mean density of a layer between two heights, in units of its scale height.
+@deterministic
+priv fn sky_layer_mean(start: f32, end: f32) -> f32 {
     let span = std.f32.abs(start - end)
-    let mean = air_attenuation(pe_math.f32_min(start, end))
+    air_attenuation(pe_math.f32_min(start, end))
         * (if span < 0.001f32 {
             1.0f32 - span * 0.5f32
         } else {
             (1.0f32 - air_attenuation(span)) / span
         })
-    origin.distance(p) * (a.x * mean + a.w)
+}
+
+/// How deep the air between two points is for green light, as `aerial_transmittance` in global.wgsl:
+/// fog of `sky_aerial`, its rain and snow below `cloud_base` metres above the sea, and the clear air of
+/// `sky_clear_air`.
+@deterministic
+pub fn sky_optical_depth(origin: pe_math.Vec3, p: pe_math.Vec3, a: pe_math.Vec4, clear: pe_math.Vec4, cloud_base: f32) -> f32 {
+    let start = pe_math.f32_max(origin.y - a.z, 0.0f32)
+    let end = pe_math.f32_max(p.y - a.z, 0.0f32)
+    let low = pe_math.f32_min(start, end)
+    let falling = pe_math.f32_clamp((cloud_base - low) / pe_math.f32_max(pe_math.f32_max(start, end) - low, 1.0f32), 0.0f32, 1.0f32)
+    let fog = a.x * sky_layer_mean(start / a.y, end / a.y) + a.w * falling
+    let air = 0.0000132f32 * sky_layer_mean(start * clear.x, end * clear.x) + clear.z * sky_layer_mean(start * clear.y, end * clear.y)
+    origin.distance(p) * (fog + air)
 }
 
 @deterministic

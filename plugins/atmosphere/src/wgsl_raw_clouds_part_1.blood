@@ -2,7 +2,66 @@
 /// `scripts/cloud_text.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_atmosphere
 
-priv const RAW_WGSL_CLOUDS_PART_1: str = r#"
+priv const RAW_WGSL_CLOUDS_PART_1: str = r#"                }
+                // Three octaves of scattering (Hillaire approximation).
+                // How far inside the body: light that turned often comes from there, and little of the sky gets in.
+                let inside = sat(sigma / (CLOUD_EXTINCTION * max(f.cloud_shape.z, 0.01)));
+                let ms_lit = exp(-od) * ph0 + (exp(-od * ms_att) * ph1 + exp(-od * ms_att2) * ph2) * mix(0.35, 1.0, inside);
+                // What is left after many turns: two streams of light, one up and one down.
+                let soft = max(f.sun.y, 0.0) * 0.22 * (1.0 - exp(-od)) / (1.0 + 0.11 * od);
+                let direct_lit = sun_e * (ms_lit + soft);
+                // Ambient sky top + ground bounce from below + internal storm lightning.
+                let top_occ = exp(-sigma * (1.0 - h) * thick * 0.14);
+                let amb_lit = amb_top * mix(0.28, 1.0, pow(h, 0.65)) * mix(0.35, 1.0, top_occ) * mix(1.0, 0.45, inside)
+                            + ground_bounce * mix(0.46, 0.05, h)
+                            + lightning_col * mix(1.35, 0.45, h);
+                let step_t = exp(-sigma * dt);
+                let contrib = trans * (1.0 - step_t);
+                rad += contrib * (direct_lit + amb_lit);
+                w_dist += contrib * t;
+                w_sum += contrib;
+                trans *= step_t;
+                t += dt;
+            }
+        }
+    }
+
+    if !cirrus_in_front && cirrus.trans < 0.9999 && trans > 0.01 {
+        rad += trans * cirrus.rad;
+        let c_alpha = trans * (1.0 - cirrus.trans);
+        w_dist += c_alpha * cirrus.depth;
+        w_sum += c_alpha;
+        trans *= cirrus.trans;
+    }
+
+    let alpha = 1.0 - trans;
+    // Rain and snow hang below the clouds, in the light that comes through them. Over open sky they
+    // hide what is behind them, which nothing else draws. In front of solid things the air does.
+    var veil = 0.0;
+    var veil_dist = 0.0;
+    if f.aerial.w > 0.0 {
+        let base = f.cloud_shell.y - f.aerial.z;
+        veil_dist = select(0.0, max(0.0, cloud_intersect_sphere(eye, ray, base).y), eye.y - f.aerial.z < base);
+        if solid || alpha > 1e-4 { veil_dist = min(veil_dist, select(eff_limit, w_dist / max(w_sum, 1e-4), alpha > 1e-4)); }
+        veil = 1.0 - exp(-f.aerial.w * veil_dist);
+    }
+    if alpha <= 1e-4 && (solid || veil <= 1e-4) {
+        return CloudResult(vec3f(0.0), 1.0, 0.0);
+    }
+    let veil_light = cloud_overcast_light() + vec3f(0.75, 0.92, 1.48) * f.storm.y * 0.45;
+    if alpha <= 1e-4 {
+        return CloudResult(veil_light * veil, 1.0 - veil, min(veil_dist, 1.0 / f.aerial.w));
+    }
+    let avg_dist = w_dist / max(w_sum, 1e-4);
+    // The clear air and the ground fog in front of the cloud, in the colour of the sky behind it.
+    let cloud_pos = eye + ray * avg_dist;
+    let air = air_between(eye, cloud_pos, avg_dist, 0.0);
+    let haze_col = select(f.zenith.rgb, integrated_sky(ray), f.sky.x < 0.5);
+    let final_rad = rad * air.through + haze_col * alpha * air.share;
+    let seen = final_rad * (1.0 - veil) + veil_light * (veil * select(1.0, alpha, solid));
+    return CloudResult(max(vec3f(0.0), seen), select(trans * (1.0 - veil), trans, solid), avg_dist);
+}
+
 // ---------------------------------------------------------------------------
 // Entry Point 4: Sun-aligned 2D Volumetric Cloud Shadow Map
 // Stores (transmittance, bottom_alt_m, top_alt_m, optical_depth) in Rgba16Float.
@@ -128,6 +187,44 @@ fn cloud_ray_and_dist(uv: vec2f, z: f32) -> vec4f {
     return vec4f(dir, d);
 }
 
+// The stored distance of a cloud in metres. Clear sky has none, and counts as far: were it near, wind
+// and a walking eye would drag the edges of the clouds across it.
+fn cloud_reach(stored: f32) -> f32 {
+    if stored <= 0.05 { return 20000.0; }
+    return max(80.0, exp2(clamp(stored, 1.0, 20.0)) - 1.0);
+}
+
+// Where a point was on the last picture. `camera_ray` leaves the jitter of the lens out, so it is taken
+// off here too: a still view then reads each texel itself and never blurs its own history.
+fn cloud_before(at: vec3f) -> vec4f {
+    let blown = f.cloud_motion.xy * f.weather.x * clamp(f.eye.w - f.view.w, 0.0, 0.25);
+    let clip = f.previous * vec4f(at.x - blown.x, at.y, at.z - blown.y, 1.0);
+    return vec4f(uv_for(clip) - f.aux.zw * vec2f(0.5, -0.5), clip.w, 0.0);
+}
+
+// The last picture between its texels, by a Catmull-Rom curve of five taps. A plain blend of four
+// texels would soften the clouds a little more with every frame of a moving view.
+fn cloud_history(uv: vec2f) -> vec4f {
+    let size = vec2f(textureDimensions(cloud_hist_prev));
+    let at = uv * size;
+    let c = floor(at - 0.5) + 0.5;
+    let t = at - c;
+    let w0 = t * (-0.5 + t * (1.0 - 0.5 * t));
+    let w1 = 1.0 + t * t * (-2.5 + 1.5 * t);
+    let w2 = t * (0.5 + t * (2.0 - 1.5 * t));
+    let w3 = t * t * (-0.5 + 0.5 * t);
+    let w12 = w1 + w2;
+    let p0 = (c - 1.0) / size;
+    let p12 = (c + w2 / w12) / size;
+    let p3 = (c + 2.0) / size;
+    var sum = textureSampleLevel(cloud_hist_prev, cloud_clamp_sampler, p12, 0.0) * (w12.x * w12.y);
+    sum += textureSampleLevel(cloud_hist_prev, cloud_clamp_sampler, vec2f(p12.x, p0.y), 0.0) * (w12.x * w0.y);
+    sum += textureSampleLevel(cloud_hist_prev, cloud_clamp_sampler, vec2f(p0.x, p12.y), 0.0) * (w0.x * w12.y);
+    sum += textureSampleLevel(cloud_hist_prev, cloud_clamp_sampler, vec2f(p3.x, p12.y), 0.0) * (w3.x * w12.y);
+    sum += textureSampleLevel(cloud_hist_prev, cloud_clamp_sampler, vec2f(p12.x, p3.y), 0.0) * (w12.x * w3.y);
+    return max(vec4f(0.0), sum / (w12.x * w12.y + w12.x * w0.y + w0.x * w12.y + w3.x * w12.y + w12.x * w3.y));
+}
+
 // Trace and resolve must agree on the current 2x2 Bayer phase: [0, 2; 3, 1].
 fn cloud_on_phase(cid: vec2u) -> bool {
     let order = 2u * ((cid.x ^ cid.y) & 1u) + (cid.y & 1u);
@@ -171,10 +268,10 @@ fn cloud_trace(@builtin(global_invocation_id) gid: vec3u) {
             should_trace = true;
         } else {
             let prev_here = textureLoad(cloud_meta_prev, vec2i(gid.xy), 0);
-            let est_d = select(max(120.0, exp2(clamp(prev_here.y, 1.0, 20.0)) - 1.0), scene_d, solid);
-            let p_clip = f.previous * vec4f(f.eye.xyz + ray * est_d, 1.0);
-            let p_uv = uv_for(p_clip);
-            if p_clip.w <= 0.05 || any(p_uv <= vec2f(0.006)) || any(p_uv >= vec2f(0.994)) || prev_here.z < 0.05 {
+            let est_d = select(cloud_reach(prev_here.y), scene_d, solid);
+            let past = cloud_before(f.eye.xyz + ray * est_d);
+            let p_uv = past.xy;
+            if past.z <= 0.05 || any(p_uv <= vec2f(0.006)) || any(p_uv >= vec2f(0.994)) || prev_here.z < 0.05 {
                 should_trace = true;
             } else {
                 let p_meta = textureSampleLevel(cloud_meta_prev, cloud_clamp_sampler, p_uv, 0.0);
@@ -277,16 +374,16 @@ fn cloud_resolve(@builtin(global_invocation_id) gid: vec3u) {
     let rd = cloud_ray_and_dist(uv, z_approx);
     let prev_local = textureLoad(cloud_meta_prev, ipx, 0);
     let use_log_d = select(prev_local.y, fallback_dist, fallback_dist > 0.05);
-    let cloud_d = select(max(80.0, exp2(clamp(use_log_d, 1.0, 20.0)) - 1.0), rd.w, !cur_sky && use_log_d <= 0.05);
-    let p_clip = f.previous * vec4f(f.eye.xyz + rd.xyz * cloud_d, 1.0);
-    let p_uv = uv_for(p_clip);
+    let cloud_d = select(cloud_reach(use_log_d), rd.w, !cur_sky && use_log_d <= 0.05);
+    let past = cloud_before(f.eye.xyz + rd.xyz * cloud_d);
+    let p_uv = past.xy;
 
     var out_col = fallback_col;
     var out_dist = fallback_dist;
     var out_age = 0.20;
 
-    if p_clip.w > 0.05 && all(p_uv > vec2f(0.002)) && all(p_uv < vec2f(0.998)) {
-        let hist_col = textureSampleLevel(cloud_hist_prev, cloud_clamp_sampler, p_uv, 0.0);
+    if past.z > 0.05 && all(p_uv > vec2f(0.002)) && all(p_uv < vec2f(0.998)) {
+        let hist_col = cloud_history(p_uv);
         let hist_meta = textureSampleLevel(cloud_meta_prev, cloud_clamp_sampler, p_uv, 0.0);
         let hist_sky = hist_meta.x > 19.0;
         let depth_ok = (hist_sky == cur_sky) && (cur_sky || abs(hist_meta.x - raw_meta.x) < 0.50);
@@ -297,12 +394,18 @@ fn cloud_resolve(@builtin(global_invocation_id) gid: vec3u) {
             // lattice visible even at rest. Ignore subpixel camera jitter,
             // then restore clipping as the reprojected footprint moves.
             let motion_px = length((p_uv - uv) * vec2f(cdim));
-            let clip_weight = select(smoothstep(0.75, 2.0, motion_px), 1.0, is_fresh);
+            // How far a cloud near the eye would have moved here. Clear sky counts as far away, so its
+            // own motion says nothing of a cloud that has just left it.
+            let passed = cloud_before(f.eye.xyz + rd.xyz * min(cloud_d, 2000.0));
+            let drift = max(motion_px, length((passed.xy - uv) * vec2f(cdim)));
+            let clip_weight = select(smoothstep(0.75, 2.0, drift), 1.0, is_fresh);
             if count > 0.5 && clip_weight > 0.0 {
                 let mean = m1 / count;
                 let sigma = sqrt(max(vec4f(0.0), m2 / count - mean * mean));
                 let gamma = select(1.45, 1.85, !is_fresh);
-                let pad = vec4f(0.008, 0.008, 0.008, 0.02);
+                // The margin steadies a view at rest. In a moving one it would leave a pale copy of
+                // each cloud behind it, which shows against a night sky.
+                let pad = vec4f(0.008, 0.008, 0.008, 0.02) * (1.0 - smoothstep(0.1, 0.8, drift));
                 let box_lo = max(lo - pad, mean - sigma * gamma - pad);
                 let box_hi = min(hi + pad, mean + sigma * gamma + pad);
                 clamped_h = mix(hist_col, clamp(hist_col, box_lo, box_hi), clip_weight);

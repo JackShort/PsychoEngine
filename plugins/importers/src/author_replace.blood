@@ -191,7 +191,7 @@ priv fn plan_model_replacement(
     }
 
     let binding_opt: Option<std.json.Value> = .None
-    match try imp_settle_replace_binding(id, target_settings, out_digest, next_settings, bind_mf, rebind) {
+    match try imp_settle_replace_binding(id, target_settings, out_digest, next_settings, move bind_mf, rebind) {
         .Ok((ns, bopt)) => {
             next_settings = ns
             binding_opt = bopt
@@ -321,7 +321,7 @@ priv fn imp_art_error_msg(e: art.ArtError) -> str {
 }
 
 /// JSON Schema for `models.refinement` `settings` matching `origin/main:plugins/importers/src/model/prep/refinement.rs::options()`.
-pub const MODELS_REFINEMENT_OPTIONS_SCHEMA_JSON: str = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"leafTriangles\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":512,\"default\":192},\"pixelError\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":64,\"default\":1.25},\"pageKiB\":{\"type\":\"integer\",\"minimum\":32,\"maximum\":2048,\"default\":144},\"nearSupportKiB\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":32,\"default\":0,\"description\":\"Additional raw KiB per asset for whole source faces or cutout patches during a detail page miss. A shared budget may limit or skip this request.\"},\"canopySupportKiB\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":8,\"default\":0,\"description\":\"Extra raw KiB for opaque branches and overhead leaf coverage on eligible mixed cutout prototypes. All canopies share an 8 KiB scenery limit.\"},\"contourSupport\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Preserve additional source faces on outlines until the fine page arrives.\"}}}"
+pub const MODELS_REFINEMENT_OPTIONS_SCHEMA_JSON: str = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"leafTriangles\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":512,\"default\":192},\"pixelError\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":64,\"default\":1.25},\"pageKiB\":{\"type\":\"integer\",\"minimum\":32,\"maximum\":2048,\"default\":144}}}"
 
 /// Enriches importer command JSON Schema `inputSchema` matching `origin/main:plugins/importers/src/model/prep/{guide.rs, refinement.rs, mesh/schema.rs}`.
 pub fn importers_enrich_input_schema(name: str, schema: std.json.Value) -> std.json.Value {
@@ -396,33 +396,15 @@ pub fn importers_enrich_input_schema(name: str, schema: std.json.Value) -> std.j
     imp_json_obj_set(root, "properties", props)
 }
 
+fn refuse_waiting_faces(settings: std.json.Value) fails { pe_plugin.PluginError } {
+    if art_cook.waiting_faces_setting(settings) is .Some(key) {
+        fail pe_plugin.refused("invalid_request", "settings.clustered.${key}: ${art_cook.NO_WAITING_FACES}", "{}")
+    }
+}
+
 priv fn imp_is_known_clustered_key(k: str) -> bool {
     k == "leafTriangles" || k == "pixelError" || k == "pageKiB" || k == "pageKib"
         || k == "contourSupport" || k == "nearSupportKiB" || k == "canopySupportKiB"
-}
-
-priv fn imp_surface_support_kib(settings: std.json.Value) -> u64 fails { pe_plugin.PluginError } {
-    let sources: [Option<std.json.Value>; 3] = [
-        .Some(settings.clone()),
-        match settings.get_view("recipe") { .Some(v) => .Some(v.to_owned()), .None => .None },
-        match settings.get_view("settings") { .Some(v) => .Some(v.to_owned()), .None => .None },
-    ]
-    for i in 0u64..3u64 {
-        let .Some(rec) = sources[i] else { continue }
-        let .Some(sec) = rec.get_view("clustered") else { continue }
-        match sec {
-            .Bool { .. } => return 0u64
-            .Str { value } if value == "auto" => return 0u64
-            _ => {
-                let wrap = imp_json_obj_set(std.json.object().finish(), "clustered", sec.to_owned())
-                let cs_opt = art_cook.ClusterSettings.resolve(wrap) catch {
-                    e => fail pe_plugin.refused("invalid_request", imp_art_error_msg(e), "{}")
-                }
-                return match cs_opt { .Some(cs) => cs.near_support_kib, .None => 0u64 }
-            }
-        }
-    }
-    0u64
 }
 
 priv fn imp_asset_users(mut ctx: pe_plugin.AuthorCtx, id: str, fmt: str, settings: std.json.Value) -> Vec<std.json.Value> fails { pe_plugin.PluginError } {
@@ -520,12 +502,10 @@ priv fn handle_models_refinement(mut ctx: pe_plugin.AuthorCtx, args: std.json.Va
                 if !v.is_object() {
                     fail pe_plugin.refused("invalid_request", "refinement settings must be an object", "{}")
                 }
-                if !surface {
-                    if v is .Object { keys, values: _ } {
-                        for i in 0u64..keys.len() {
-                            if !imp_is_known_clustered_key(keys[i]) {
-                                fail pe_plugin.refused("invalid_request", "invalid clustered settings: unknown field '${keys[i]}'", "{}")
-                            }
+                if v is .Object { keys, values: _ } {
+                    for i in 0u64..keys.len() {
+                        if !imp_is_known_clustered_key(keys[i]) {
+                            fail pe_plugin.refused("invalid_request", "invalid clustered settings: unknown field '${keys[i]}'", "{}")
                         }
                     }
                 }
@@ -534,6 +514,8 @@ priv fn handle_models_refinement(mut ctx: pe_plugin.AuthorCtx, args: std.json.Va
             .None => j_bool(true)
         }
         next_settings = imp_json_obj_set(next_settings, "clustered", clust_val)
+        refuse_waiting_faces(next_settings)?
+        if surface { fail pe_plugin.refused("invalid_request", "a cutout sheet has no clusters to turn on. Select the model that uses it", "{}") }
     } else {
         fail pe_plugin.refused("invalid_request", "mode must be auto, on or off", "{}")
     }
@@ -559,19 +541,7 @@ priv fn handle_models_refinement(mut ctx: pe_plugin.AuthorCtx, args: std.json.Va
         if !ok_sheet {
             fail pe_plugin.refused("invalid_request", "surface refinement requires a verified leaf cutout sheet", "{}")
         }
-        if mode == "on" {
-            let only_near = match next_settings.get_view("clustered") {
-                .Some(.Object { keys, values: _ }) => keys.len() == 1u64 && keys[0u64] == "nearSupportKiB"
-                _ => false
-            }
-            if !only_near {
-                fail pe_plugin.refused("invalid_request", "cutout sheets take only settings.nearSupportKiB in on mode", "{}")
-            }
-        }
-        let kib = imp_surface_support_kib(next_settings)?
-        let ro = std.json.object()
-        ro.push("nearSupportKiB", j_u64(kib))
-        ro.finish()
+        std.json.Value.Null
     } else {
         let resolved_opt = art_cook.ClusterSettings.resolve(next_settings) catch {
             e => fail pe_plugin.refused("invalid_request", imp_art_error_msg(e), "{}")
@@ -583,9 +553,6 @@ priv fn handle_models_refinement(mut ctx: pe_plugin.AuthorCtx, args: std.json.Va
                 ro.push("leafTriangles", j_u64(cs.leaf_triangles))
                 ro.push("pixelError", mo_f32_json(cs.pixel_error))
                 ro.push("pageKiB", j_u64(cs.page_kib))
-                ro.push("contourSupport", j_bool(cs.contour_support))
-                if cs.near_support_kib > 0u64 { ro.push("nearSupportKiB", j_u64(cs.near_support_kib)) }
-                if cs.canopy_support_kib > 0u64 { ro.push("canopySupportKiB", j_u64(cs.canopy_support_kib)) }
                 ro.finish()
             }
         }

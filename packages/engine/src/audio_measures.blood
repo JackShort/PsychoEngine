@@ -208,45 +208,6 @@ fn svc_effective_audio(p: Project) -> Result<std.json.Value, EngineFault> {
     .Ok(out)
 }
 
-@derive(Copy)
-priv struct SvcAcousticMat {
-    transmission: f32
-    lowpass: f32
-}
-
-priv struct SvcLayerMat {
-    mask: u32
-    material: str
-}
-
-priv struct SvcAudioOccCfg {
-    enabled: bool
-    default_mat: SvcAcousticMat
-    terrain_mat: SvcAcousticMat
-    materials: pe_codec.SortedMap<SvcAcousticMat>
-    surfaces: pe_codec.SortedMap<str>
-    layers: Vec<SvcLayerMat>
-    ignore: Vec<str>
-    rays: u32
-    radius: f32
-    clearance: f32
-    layer: u32
-    mask: u32
-}
-
-priv struct SvcTrackedVoice {
-    name: str
-    voice: str
-    is_continuous: bool
-    replaced: bool
-    stopped: bool
-    start: u64
-    end: u64
-    at: [f32; 3]
-    velocity: [f32; 3]
-    epoch: u64
-}
-
 priv struct SvcCursorRow {
     tick: u32
     instance: str
@@ -263,189 +224,6 @@ priv struct SvcCursorRow {
     gain: f64
     bus: Option<str>
     at: Option<[f64; 3]>
-}
-
-priv fn svc_parse_acoustic_mat(v: std.json.Value, def_t: f32, def_lp: f32) -> SvcAcousticMat {
-    let t = pe_math.f32_clamp(j_opt_f64(v, "transmission", def_t.to_f64()).to_f32(), 0.0f32, 1.0f32)
-    let lp = pe_math.f32_clamp(j_opt_f64(v, "lowpass", def_lp.to_f64()).to_f32(), 20.0f32, 20000.0f32)
-    SvcAcousticMat { transmission: t, lowpass: lp }
-}
-
-priv fn svc_parse_audio_occ_cfg(audio_val: std.json.Value) -> SvcAudioOccCfg {
-    let cfg = SvcAudioOccCfg {
-        enabled: false
-        default_mat: SvcAcousticMat { transmission: 0.12f32, lowpass: 900.0f32 }
-        terrain_mat: SvcAcousticMat { transmission: 0.03f32, lowpass: 500.0f32 }
-        materials: pe_codec.SortedMap.new<SvcAcousticMat>()
-        surfaces: pe_codec.SortedMap.new<str>()
-        layers: Vec.new<SvcLayerMat>()
-        ignore: Vec.new<str>()
-        rays: 5u32
-        radius: 0.35f32
-        clearance: 0.5f32
-        layer: 0xffffffffu32
-        mask: 0xffffffffu32
-    }
-    let sp = value_below(audio_val, ["graphMix", "spatial"])
-    if !sp.is_object() { return cfg }
-    cfg.enabled = true
-    let .Some(oc) = sp.get_view("occlusion") else { return cfg }
-    if !oc.is_object() {
-        if oc is .Bool { value } { cfg.enabled = value }
-        return cfg
-    }
-    cfg.enabled = j_opt_bool(oc, "enabled", true)
-    if oc.get_view("default") is .Some(dv) && dv.is_object() {
-        cfg.default_mat = svc_parse_acoustic_mat(dv, 0.12f32, 900.0f32)
-    }
-    if oc.get_view("terrain") is .Some(tv) && tv.is_object() {
-        cfg.terrain_mat = svc_parse_acoustic_mat(tv, 0.03f32, 500.0f32)
-    }
-    if oc.get_view("materials") is .Some(.Object { keys, values }) {
-        for i in 0u64..keys.len() {
-            if values[i].is_object() {
-                let _ = cfg.materials.insert(keys[i].clone(), svc_parse_acoustic_mat(values[i], 0.12f32, 900.0f32))
-            }
-        }
-    }
-    if oc.get_view("surfaces") is .Some(.Object { keys, values }) {
-        for i in 0u64..keys.len() {
-            if values[i].as_str() is .Some(mn) { let _ = cfg.surfaces.insert(keys[i].clone(), mn) }
-        }
-    }
-    if oc.get_view("layers") is .Some(.List { items }) {
-        for i in 0u64..items.len() {
-            let lmask = (j_opt_f64(items[i], "mask", 0.0)).to_u32()
-            if j_opt_str(items[i], "material") is .Some(mn) {
-                cfg.layers.push(SvcLayerMat { mask: lmask, material: mn })
-            }
-        }
-    }
-    if oc.get_view("ignore") is .Some(.List { items }) {
-        for i in 0u64..items.len() {
-            if items[i].as_str() is .Some(ig) { cfg.ignore.push(ig) }
-        }
-    }
-    let rays = (j_opt_f64(oc, "rays", 5.0)).to_u32()
-    cfg.rays = if rays < 1u32 { 1u32 } else if rays > 64u32 { 64u32 } else { rays }
-    cfg.radius = pe_math.f32_clamp(j_opt_f64(oc, "radius", 0.35).to_f32(), 0.0f32, 10.0f32)
-    cfg.clearance = pe_math.f32_clamp(j_opt_f64(oc, "clearance", 0.5).to_f32(), 0.0f32, 10.0f32)
-    cfg.layer = (j_opt_f64(oc, "layer", 4294967295.0)).to_u32()
-    cfg.mask = (j_opt_f64(oc, "mask", 4294967295.0)).to_u32()
-    cfg
-}
-
-priv fn svc_audio_occ_mat(cfg: SvcAudioOccCfg, id: str, phys: world.Physics) -> SvcAcousticMat {
-    if id == world.GROUND_ID { return cfg.terrain_mat }
-    if cfg.surfaces.get_view(id) is .Some(mn) {
-        if cfg.materials.get_cloned(mn) is .Some(m) { return m }
-    }
-    let (found, bidx) = phys.find_body(id)
-    if found {
-        let blayer = phys.entries[bidx].view().body.view().layer
-        for i in 0u64..cfg.layers.len() {
-            if (cfg.layers[i].mask & blayer) != 0u32 {
-                if cfg.materials.get_cloned(cfg.layers[i].material) is .Some(m) { return m }
-            }
-        }
-    }
-    cfg.default_mat
-}
-
-priv fn svc_audio_disc_offset(j: u32, extra_total: u32) -> [f32; 2] {
-    let disc: [[f32; 2]; 8] = [
-        [1.0f32, 0.0f32], [-1.0f32, 0.0f32], [0.0f32, 1.0f32], [0.0f32, -1.0f32],
-        [0.70710677f32, 0.70710677f32], [-0.70710677f32, -0.70710677f32],
-        [0.70710677f32, -0.70710677f32], [-0.70710677f32, 0.70710677f32],
-    ]
-    if j < 8u32 { return disc[j.to_u64()] }
-    let idx = (j - 8u32).to_f32() + 0.5f32
-    let cnt = if extra_total > 8u32 { (extra_total - 8u32).to_f32() } else { 1.0f32 }
-    let r = pe_math.f32_min(std.f32.sqrt(idx / cnt), 1.0f32)
-    let ang = idx * 2.3999632f32
-    [pe_math.libm_cos_f32(ang) * r, pe_math.libm_sin_f32(ang) * r]
-}
-
-priv fn svc_audio_measure_ray_path(
-    cfg: SvcAudioOccCfg,
-    phys: world.Physics,
-    terr: world.Terrain,
-    listener_local: pe_math.Vec3,
-    source_local: pe_math.Vec3,
-) -> SvcAcousticMat {
-    let line = source_local.sub(listener_local)
-    let dist = line.length()
-    if dist < 0.002f32 { return SvcAcousticMat { transmission: 1.0f32, lowpass: 20000.0f32 } }
-    let dir = line.scale(1.0f32 / dist)
-    let pole = if std.f32.abs(dir.y) > 0.9f32 { pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
-    let u0 = dir.cross(pole)
-    let ulen = u0.length()
-    let u = if ulen > 1e-6f32 { u0.scale(1.0f32 / ulen) } else { pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
-    let v = dir.cross(u)
-    let near_c = pe_math.f32_min(cfg.clearance, 0.5f32 * dist)
-    let far_c = cfg.clearance
-    let rays = cfg.rays
-    let extra = if rays > 1u32 { rays - 1u32 } else { 0u32 }
-    let pass_sum = 0.0f32
-    let hz_sum = 0.0f32
-    for ri in 0u32..rays {
-        let to = if ri == 0u32 {
-            source_local
-        } else {
-            let off = svc_audio_disc_offset(ri - 1u32, extra)
-            source_local.add(u.scale(off[0u64] * cfg.radius).add(v.scale(off[1u64] * cfg.radius)))
-        }
-        let a_pt = listener_local
-        let b_pt = to
-        if terr.form != .Void {
-            if terr.ground(a_pt.x, a_pt.z) is .Some(ha) {
-                let da = a_pt.y - ha
-                if da < 0.05f32 && da > -0.5f32 { a_pt = pe_math.Vec3.new(a_pt.x, ha + 0.05f32, a_pt.z) }
-            }
-            if terr.ground(b_pt.x, b_pt.z) is .Some(hb) {
-                let db = b_pt.y - hb
-                if db < 0.05f32 && db > -0.5f32 { b_pt = pe_math.Vec3.new(b_pt.x, hb + 0.05f32, b_pt.z) }
-            }
-        }
-        let seg = b_pt.sub(a_pt)
-        let seg_len = seg.length()
-        let one_t = 1.0f32
-        let one_lp = 20000.0f32
-        if seg_len >= 0.002f32 {
-            let sdir = seg.scale(1.0f32 / seg_len)
-            let flt = world.QueryFilter {
-                layer: cfg.layer, mask: cfg.mask, ignore: .None, sensors: false, terrain: true
-                limit: 8u64, hit_regions: false, subtick: .None
-            }
-            let qry = world.PhysicsQuery.Ray {
-                origin: a_pt.to_array()
-                direction: sdir.to_array()
-                distance: seg_len - 0.001f32
-                filter: move flt
-            }
-            if phys.query(terr, qry) is .Ok(hits) {
-                let seen = Vec.new<str>()
-                for hi in 0u64..hits.len() {
-                    let h = hits[hi]
-                    if h.distance < near_c || h.distance > seg_len - far_c { continue }
-                    let ignored = false
-                    for ii in 0u64..cfg.ignore.len() { if cfg.ignore[ii] == h.id { ignored = true; break } }
-                    if ignored { continue }
-                    let dup = false
-                    for si in 0u64..seen.len() { if seen[si] == h.id { dup = true; break } }
-                    if dup { continue }
-                    let m = svc_audio_occ_mat(cfg, h.id, phys)
-                    one_t *= m.transmission
-                    if m.lowpass < one_lp { one_lp = m.lowpass }
-                    seen.push(h.id.clone())
-                }
-            }
-        }
-        pass_sum += one_t
-        hz_sum += one_lp
-    }
-    let rf = rays.to_f32()
-    SvcAcousticMat { transmission: pass_sum / rf, lowpass: hz_sum / rf }
 }
 
 priv fn svc_audio_vec3_opt(v: std.json.Value, key: str) -> Option<[f64; 3]> {
@@ -529,6 +307,31 @@ priv fn svc_audio_parse_cursor(tick: u32, cv: std.json.Value) -> Option<SvcCurso
     })
 }
 
+priv fn svc_audio_measured(text: str) -> Result<std.json.Value, EngineFault> {
+    let v = std.json.Value.parse(text) catch { _ => return .Err(EngineFault.new("sim_error", "a measurement of the replay is not a finite number")) }
+    .Ok(v)
+}
+
+/// The name of the voice that plays this row in the mix.
+fn SvcCursorRow.voice(row: SvcCursorRow) -> str { "sound-${row.generation}-${row.revision}" }
+
+/// The row as the probe of the replay hears it in `tick` of the mix.
+priv fn svc_audio_cursor_heard(row: SvcCursorRow, tick: u32, until: u64) -> std.json.Value {
+    let packet = empty_object()
+    set_member(mut packet, "cue", text_value(row.cue))
+    if row.at is .Some(at) { set_member(mut packet, "at", svc_audio_vec3_val(at)) }
+    let window = empty_object()
+    set_member(mut window, "sourceSample", std.json.Value.from_u64(0u64))
+    set_member(mut window, "rate", std.json.Value.from_f64(row.rate))
+    set_member(mut window, "untilSample", std.json.Value.from_u64(until))
+    set_member(mut packet, "window", move window)
+    let out = empty_object()
+    set_member(mut out, "voice", text_value(row.voice()))
+    set_member(mut out, "tick", std.json.Value.from_u64(tick.to_u64()))
+    set_member(mut out, "packet", move packet)
+    out
+}
+
 priv fn svc_audio_flush_cursor(
     row: SvcCursorRow,
     first_tick: u32,
@@ -560,7 +363,7 @@ priv fn svc_audio_flush_cursor(
         return
     }
     let ev = empty_object()
-    set_member(mut ev, "id", text_value("sound-${row.generation}-${row.revision}"))
+    set_member(mut ev, "id", text_value(row.voice()))
     set_member(mut ev, "cue", text_value(row.cue))
     set_member(mut ev, "sample", std.json.Value.from_u64(start_sample))
     if row.at is .Some(ap) { set_member(mut ev, "at", svc_audio_vec3_val(ap)) }

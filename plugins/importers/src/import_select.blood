@@ -1,0 +1,133 @@
+/// The file, scene, meshes and clips that the settings of an import select. Only a new import comes
+/// here. A stored document is read again as it was the first time.
+namespace pe_importers
+
+/// How well a file in a ZIP stands for its model, best first.
+fn zip_model_rank(name: str) -> Option<u32> {
+    let low = ascii_lower(name)
+    for (rank, endings) in [(0u32, " glb gltf fbx "), (1u32, " obj "), (2u32, " usd usda usdc abc "), (3u32, " stl ply ")] {
+        if low.contains(".") && endings.contains(" ${file_ending(low)} ") { return .Some(rank) }
+    }
+    .None
+}
+
+priv fn file_ending(name: str) -> str {
+    let raw: [u8] = name
+    let from = raw.len()
+    while from > 0u64 && raw[from - 1u64] != 46u8 { from -= 1u64 }
+    std.text.from_utf8_lossy(raw[from..raw.len()])
+}
+
+priv fn setting_given(settings: std.json.Value, key: str) -> bool {
+    settings.get_view(key) is .Some(v) && !(v is .Null)
+}
+
+/// The models in a ZIP that share the best rank.
+priv fn zip_models(archive: ArchiveMap) -> Vec<str> {
+    let best = 99u32
+    let names = Vec.new<str>()
+    for name in archive.files.keys_view() {
+        let .Some(rank) = zip_model_rank(name) else { continue }
+        if rank < best { best = rank; names.clear() }
+        if rank == best { names.push(name.clone()) }
+    }
+    move names
+}
+
+/// The scene of an import, of which `settings` may select a part.
+fn import_selected_scene(file: str, bytes: [u8], settings_json: str, limits: ImportLimits) -> ImportedScene fails { ImportError } {
+    let settings = std.json.Value.parse(if settings_json.is_empty() { "{}" } else { settings_json }) catch {
+        _ => fail .InvalidData { reason: "settings must be an object" }
+    }
+    if bytes.len() > limits.max_file_bytes { fail .LimitExceeded { reason: "input asset exceeds max_file_bytes" } }
+    if setting_given(settings, "file") && !(settings.get_view("file") is .Some(.Str { .. })) { fail .InvalidData { reason: "settings.file must be a string" } }
+    let chosen = mo_json_str(settings, "file", "")
+    let zipped = !is_alembic_source(file, bytes) && detect_format(file, bytes) is .Zip
+    let scene = if zipped {
+        let archive = parse_zip_archive(bytes, limits.max_file_bytes)?
+        let models = zip_models(archive)
+        if chosen.is_empty() {
+            if models.is_empty() { fail .InvalidFormat { reason: "ZIP archive contains no supported 3D model file" } }
+            if models.len() > 1u64 { fail .InvalidData { reason: "the ZIP holds several models. Select one with settings.file: ${std.text.join(models, ", ")}" } }
+            chosen = models[0u64].clone()
+        }
+        let member = normalize_archive_path(chosen)
+        let .Some(data) = archive.files.get_view(member) else {
+            fail .InvalidData { reason: "settings.file ${chosen} is not in the ZIP. It holds ${std.text.join(models, ", ")}" }
+        }
+        if zip_model_rank(member) is .None { fail .InvalidData { reason: "settings.file ${chosen} is no model" } }
+        selected_scene(member, data.view_of(), .Some(archive), settings, limits)?
+    } else {
+        if !chosen.is_empty() && file_basename(chosen) != file_basename(file) {
+            fail .InvalidData { reason: "settings.file ${chosen} selects a file in a ZIP, and ${file} is none" }
+        }
+        selected_scene(file, bytes, .None, settings, limits)?
+    }
+    if !import_preparation(settings) { select_import_clips(mut scene, settings)? }
+    move scene
+}
+
+priv fn selected_scene(
+    file: str, bytes: [u8], archive: Option<view ArchiveMap>, settings: std.json.Value, limits: ImportLimits,
+) -> ImportedScene fails { ImportError } {
+    let picks = false
+    for key in ["nodes", "excludeNodes", "allNodes"] { if setting_given(settings, key) { picks = true } }
+    let format = if is_alembic_source(file, bytes) { AssetFormat.Zip } else { detect_format(file, bytes) }
+    let gltf = format is .Glb || format is .Gltf
+    if setting_given(settings, "scene") && !gltf { fail .InvalidData { reason: "settings.scene selects a scene of a glTF or GLB file, and ${file} is none" } }
+    let scene = if gltf {
+        parse_gltf_scene(file, bytes, archive, limits, PureFallbackCodecSeam {}, .None, .Some(settings))?
+    } else {
+        let whole = import_scene_auto(file, bytes, archive, limits, PureFallbackCodecSeam {})?
+        if format is .FbxBinary || format is .FbxAscii {
+            let ids = Vec.new<i64>()
+            let visible = fab_node_mask(whole, ids.view_of(), settings)?
+            keep_visible_meshes(mut whole, visible.view_of())
+        } else if picks { fail .InvalidData { reason: "settings.nodes, excludeNodes and allNodes select in a glTF, GLB or FBX file, and ${file} is none" } }
+        move whole
+    }
+    if scene.meshes.is_empty() {
+        fail .InvalidData { reason: "no mesh of ${file} is selected. Collision meshes and baked levels such as Tree_LOD1 are left out unless settings.allNodes is true" }
+    }
+    move scene
+}
+
+fn keep_visible_meshes(mut scene: ImportedScene, visible: [bool]) {
+    if !(for shown in visible { if !shown { break true } } else { false }) { return }
+    for i in 0u64..scene.nodes.len() { scene.nodes[i].mesh = .None }
+    let selected = Vec.new<ImportMesh>()
+    let all = std.mem.replace(mut scene.meshes, Vec.new<ImportMesh>())
+    for mesh in move all {
+        let .Some(id) = mesh.node_index else { continue }
+        if id.to_u64() >= visible.len() || !visible[id.to_u64()] { continue }
+        if scene.nodes[id.to_u64()].mesh is .None { scene.nodes[id.to_u64()].mesh = .Some(selected.len().to_u32()) }
+        selected.push(move mesh)
+    }
+    scene.meshes = move selected
+}
+
+/// Keeps the clips that `settings.clips` names, by name or number. An empty list keeps none.
+fn select_import_clips(mut scene: ImportedScene, settings: std.json.Value) fails { ImportError } {
+    let .Some(wanted) = settings.get_view("clips") else { return }
+    if wanted is .Null { return }
+    let one = Vec.new<std.json.Value>()
+    if wanted is .List { items } { for i in 0u64..items.len() { one.push(items[i].clone()) } } else { one.push(wanted.to_owned()) }
+    let keep = Vec.filled<bool>(scene.animations.len(), false)
+    for entry in one {
+        let found = false
+        for i in 0u64..keep.len() {
+            if entry.as_u64() == .Some(i) || entry.as_str() is .Some(name) && name == scene.animations[i].name { keep[i] = true; found = true }
+        }
+        if !found {
+            let names = Vec.new<str>()
+            for clip in scene.animations { names.push(clip.name.clone()) }
+            fail .InvalidData { reason: "settings.clips names no clip with ${std.json.encode(entry)}. The file has ${std.text.join(names, ", ")}" }
+        }
+    }
+    let all = std.mem.replace(mut scene.animations, Vec.new<AnimationClip>())
+    let at = 0u64
+    for clip in move all {
+        if keep[at] { scene.animations.push(move clip) }
+        at += 1u64
+    }
+}

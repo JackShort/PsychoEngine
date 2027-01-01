@@ -143,12 +143,11 @@ priv fn EngineService.import_asset_impl(
         .Some(v) => v.to_owned()
         .None => empty_object()
     }
-    if !(settings is .Object { .. }) { return .Err(EngineFault.new("invalid_request", "settings must be an object")) }
-
     let path = resolve_source_in_project(svc.store.root_label, j_req_str(args, "path")?)?
     let name = match rsplit_once_byte(path, 47u8) { .Some((_, last)) => last, .None => path.clone() }
     let .Some((_, ending_raw)) = rsplit_once_byte(name, 46u8) else { return .Err(EngineFault.new("invalid_request", "missing file extension")) }
     let ending = std.text.ascii_lower_str(ending_raw)
+    check_import_settings(settings, ending)?
     let base = j_req_str(args, "base")?
     let old = svc.store.read_revision(base)?
     if (ending=="model" || pe_plugin.model_exchange_format(ending)) && settings.get_view("anchoredCloth") is .Some(_) {
@@ -173,7 +172,12 @@ priv fn EngineService.import_asset_impl(
         }
         Errands.recording(id,name,raw.view_of(),settings,false)?
     } else if !has_stream && kind != "surface" && kind != "profile" && is_model_source_ending(ending) {
-        let cooked = cook_model(name, raw.view_of(), std.json.encode<std.json.Value>(settings))?
+        let selection = settings.clone()
+        // A document that stays as it came shows all of its meshes
+        if keep_exchange_document(ending, raw.view_of(), settings, source_allowance(old).max_file_bytes) {
+            set_member(mut selection, "allNodes", std.json.Value.Bool { value: true })
+        }
+        let cooked = cook_model(name, raw.view_of(), std.json.encode<std.json.Value>(selection))?
         package_imported_model(old, ending, raw.view_of(), raw_digest, move settings, move cooked)?
     } else {
         read_asset_file_core(.Some(old.clone_project()), id, name, ending, raw.view_of(), move settings, .None)?
@@ -406,11 +410,15 @@ priv fn pin_model_file_binding(
     mut next: Project,
     id: str,
     now: AssetRecord,
-    mf: art.ModelFile,
+    move mf: art.ModelFile,
 ) -> Result<std.json.Value, EngineFault> {
     let rec_val = object_value(now.to_json())
     let sv = object_value(now.settings_json)
+    // The names count the keys of the model file. The pin holds the clips as an export packs them,
+    // so that the simulation and the picture read the same ones
     let (mesh_id, rig_id) = art.model_mesh_ids(mf)
+    let keys = mf.stream.keys.len()
+    let animation = match art_cook.pack_pinned_clips(mut mf, sv) { .Ok(r) => move r, .Err(e) => return .Err(art_fault(e)) }
     let corr: Option<[f32; 16]> = match mf.model.correction {
         .Some(m) => .Some(m.to_cols_array())
         .None => .None
@@ -438,7 +446,8 @@ priv fn pin_model_file_binding(
     let row = summarize_pose_binding_record(id, updated)?
     set_member(mut row, "nodes", std.json.Value.from_u64(mf.model.rig.nodes.len()))
     set_member(mut row, "clips", std.json.Value.from_u64(mf.model.rig.clips.len()))
-    set_member(mut row, "keys", std.json.Value.from_u64(mf.stream.keys.len()))
+    set_member(mut row, "keys", std.json.Value.from_u64(keys))
+    set_member(mut row, "animation", move animation)
     .Ok(move row)
 }
 
@@ -551,7 +560,7 @@ pub fn EngineService.bind_pose_with_errands(
                 ))
             }
         }
-        let row = pin_model_file_binding(mut next, asset_id, asset, mf)?
+        let row = pin_model_file_binding(mut next, asset_id, asset, move mf)?
         check_project_hit_regions(next)?
         move row
     }
@@ -580,7 +589,7 @@ priv fn settle_binding(
             return .Err(EngineFault.new("invalid_request", "rebind pins the rig of a model. Leave it out for a ${now.format} asset"))
         }
         let mf = art.ModelFile.read(payload) catch { e => return .Err(art_fault(e)) }
-        let row = pin_model_file_binding(mut next, id, now, mf)?
+        let row = pin_model_file_binding(mut next, id, now, move mf)?
         if old_pin is .Some(opb) {
             let new_pin = match next.assets.get_view(id) {
                 .Some(na) => match object_value(na.settings_json).get_view(world.POSE_BINDING_FIELD) {

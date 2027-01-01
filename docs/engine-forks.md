@@ -40,7 +40,7 @@ Use the returned `id` for `UPSTREAM`. The first pin must match the untouched ups
 
 Make source changes under `$FORK/edit`. Call `status` again and read `patch`. Build, export and test again, and record the new revision as `CANDIDATE`. Measure both builds in the order reference, candidate, candidate, reference with the same recording and view. `--trials` takes the samples of the four trials in milliseconds, where `a` is the reference and `b` the candidate, and `--delta` how much more time the candidate takes, in percent. `gpu` and `gpuMedian` are GPU time. Use `times` and `intervalMedian` for the frame interval when GPU timestamps are unavailable.
 
-The optional `--max-regression` puts a percentage ceiling on that time. Where the two trials of one revision lie further apart than the ceiling, as on a graphics card that changes its clock, the comparison is undecided and does not qualify the candidate. Without a ceiling the command judges no times, so review them before pinning.
+The optional `--max-regression` puts a percentage ceiling on that time. Where the two trials of one revision lie further apart than the ceiling, as on a graphics card that changes its clock, the comparison is undecided and does not qualify the candidate. Without a ceiling the command judges no times. It then qualifies a revision only against itself, as for the first pin. Another candidate gets `eligible:false` with the reason in `undecided`, and cannot be pinned.
 
 ```sh
 ./pe fork status --path "$FORK"

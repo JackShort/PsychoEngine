@@ -1,0 +1,50 @@
+/// Tests for the check of a folder with several exported games.
+namespace engine
+
+priv fn sealed_text(path: str, text: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let raw = std.bytes.of_str(text)
+    let seal = pe_codec.sha256(raw.view_of())
+    assert (try std.sys.Fs.write(path, raw)).is_ok()
+    seal
+}
+
+priv fn large_cover(id: str) -> str { "the picture of ${id}${" ".repeat(70000u64)}" }
+
+test "a collection is checked with its page, its covers and each of its games" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = test_folder.fresh("collection")
+        assert (try std.sys.Fs.make_dir_all("${root}/covers")).is_ok() && (try std.sys.Fs.make_dir_all("${root}/games")).is_ok()
+        let page = sealed_text("${root}/index.html", "<!doctype html><a href=\"games/bell/\">Bell</a>")
+        let rows = ""
+        for id in ["bell", "kite"] {
+            let .Ok(b) = pack_project_bundle(Project.blank(id, "A game"), pe_codec.SortedMap.new<Vec<u8>>(), ExportOptions.default()) else { assert false; return }
+            assert b.write_dir("${root}/games/${id}") is .Ok(_)
+            let .Ok(proof) = verify_web_export_dir("${root}/games/${id}", .None, true, .None) else { assert false; return }
+            let cover = sealed_text("${root}/covers/${id}.png", large_cover(id))
+            if !rows.is_empty() { rows = "${rows}," }
+            rows = "${rows}{\"id\":\"${id}\",\"build\":\"${b.build_id}\",\"manifestSha256\":\"${proof.manifest_sha256}\",\"coverSha256\":\"${cover}\"}"
+        }
+        let list = "{\"kind\":\"webgpu-collection\",\"schema\":1,\"indexSha256\":\"${page}\",\"games\":[${rows}]}"
+        let seal = sealed_text("${root}/collection.json", list)
+        assert is_collection_dir(root) && !is_collection_dir("${root}/games/bell")
+
+        let .Ok(told) = verify_collection_dir(root, .None) else { assert false; return }
+        assert j_opt_str(told, "kind") == .Some("webgpu-collection") && j_opt_str(told, "collectionSha256") == .Some(seal)
+        let .Some(.List { items }) = told.get_view("games") else { assert false; return }
+        assert items.len() == 2u64 && j_opt_str(items[1u64], "url") == .Some("games/kite/")
+        assert j_opt_str(value_below(items[1u64], ["player"]), "manifestSha256") is .Some(_)
+        assert verify_collection_dir(root, .Some(ExportOptions { compressed_only: false, max_file_bytes: .Some(65536u64), originals_only: false, enable_brotli: true })) is .Err(EngineFault { code: "size_limit", .. })
+
+        // Another cover, two games in each other's place, and a game twice
+        let cover = sealed_text("${root}/covers/kite.png", "another picture")
+        assert verify_collection_dir(root, .None) is .Err(_)
+        let _ = sealed_text("${root}/covers/kite.png", large_cover("kite"))
+        assert verify_collection_dir(root, .None) is .Ok(_)
+        let _ = sealed_text("${root}/collection.json", list.replace("\"id\":\"kite\"", "\"id\":\"Bell\""))
+        assert verify_collection_dir(root, .None) is .Err(_)
+        let _ = sealed_text("${root}/collection.json", list.replace("\"schema\":1", "\"schema\":2"))
+        assert verify_collection_dir(root, .None) is .Err(_)
+        let _ = sealed_text("${root}/collection.json", list.replace(page, cover))
+        assert verify_collection_dir(root, .None) is .Err(_)
+    }
+}

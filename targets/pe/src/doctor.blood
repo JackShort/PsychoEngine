@@ -115,15 +115,8 @@ pub fn run_doctor_with_status(
     let player_wasm = "${home}/target/client/player_bg.wasm"
     let player_js = "${home}/target/client/player.js"
     let web_rt = "${home}/web/runtime.mjs"
-    let player_web_src = "${home}/targets/player-web/package.blood"
-    let player_ready = if packaged {
-        (std.sys.Fs.exists(player_wasm) catch { _ => false })
-            && (std.sys.Fs.exists(player_js) catch { _ => false })
-            && (std.sys.Fs.exists(web_rt) catch { _ => false })
-    } else {
-        (std.sys.Fs.exists(player_wasm) catch { _ => false })
-            || (std.sys.Fs.exists(player_web_src) catch { _ => false })
-    }
+    let player_ready = is_regular_file(player_wasm) && is_regular_file(player_js) && is_regular_file(web_rt)
+    let native_player = engine.discover_native_player_bin(home)
 
     let pin_opt: Option<str> = match find_project_root(.None) {
         .Some(pdir) => match read_pin_file(pdir) { .Ok(v) => v, .Err(_) => .None }
@@ -190,6 +183,15 @@ pub fn run_doctor_with_status(
     jb.push_bool(player_ready)
     jb.push_raw(",\"wasm\":")
     jb.push_str(player_wasm)
+    if !player_ready && mode == "checkout" { jb.push_raw(",\"action\":\"Run ${engine.web_build(false)}\"") }
+    jb.push_raw("},\"nativePlayer\":{\"ready\":")
+    jb.push_bool(native_player is .Some(_))
+    if native_player is .Some(found) {
+        jb.push_raw(",\"path\":")
+        jb.push_str(found)
+    } else if mode == "checkout" {
+        jb.push_raw(",\"action\":\"Run ./scripts/native.sh\"")
+    }
     jb.push_raw("},\"skill\":")
     jb.push_str(skill_path)
     jb.push_raw(",\"skillReady\":")
@@ -208,7 +210,7 @@ pub fn run_doctor_with_status(
         jb.push_raw(",\"playerStale\":")
         jb.push_bool(player_stale)
         if player_stale { jb.push_raw(",\"playerAction\":\"Run ${engine.web_build(false)}\"") }
-        let native_stale = match engine.discover_native_player_bin(home) {
+        let native_stale = match native_player {
             .Some(found) => engine.is_outdated_player(found)
             .None => false
         }

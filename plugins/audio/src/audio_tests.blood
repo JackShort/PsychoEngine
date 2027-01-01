@@ -513,6 +513,45 @@ test "equal-power L2 zones & AtmosphereField / WaterField underwater coupling" {
     assert dive_g > 0.5f32
 }
 
+test "a script that calls step before the physics hears its sources move, as with setEmitter" {
+    let scene = AudioScene.empty()
+    let ask = |mut st: AudioState, tick: u32, method: str, args: str| {
+        let told = jparse_str(args) catch { AudioError { .. } => { assert false; return } }
+        assert (try st.script_command(method, told, tick, scene, .None, .None, .None, .None)).is_ok()
+    }
+    // 0.8 m in each tick are 48 m/s, straight at the listener
+    let ratios = Vec.new<f64>()
+    for way in ["step", "setEmitter", "trigger"] {
+        let cfg = AudioPluginConfig.from_value(make_hall_config_val()) catch { AudioError { .. } => { assert false; return } }
+        let st = AudioState.from_project(AudioProject.blank(), move cfg, 7u32) catch { AudioError { .. } => { assert false; return } }
+        for tick in 1u32..=6u32 {
+            let x = 20.0 - 0.8 * tick.to_f64()
+            let place = "\"at\":[${x},1,0],\"room\":\"nave\""
+            let ear = "\"at\":[-2,1,0],\"room\":\"nave\""
+            if way == "step" {
+                ask(mut st, tick, "step", "{\"listener\":{${ear}},\"sources\":{\"organ\":{${place}}}}")
+                let emitted = st.last_commands.len()
+                assert tick > 1u32 || emitted > 0u64
+                st.pre_physics_tick(tick)
+                assert st.last_commands.len() == emitted && st.stepped_this_tick
+            } else {
+                ask(mut st, tick, "setListener", "{${ear}}")
+                ask(mut st, tick, "setEmitter", "{\"id\":\"organ\",${place}}")
+                if way == "trigger" { ask(mut st, tick, "trigger", "{\"id\":\"answer\"}") }
+                st.pre_physics_tick(tick)
+                assert !st.stepped_this_tick
+                assert way != "trigger" || st.last_commands.len() == 1u64
+            }
+            st.post_physics_tick(tick, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+        }
+        let .Some(em) = st.emitters.get_view("organ") else { assert false; return }
+        let .Some(d) = em.doppler else { assert false; return }
+        ratios.push(d.ratio)
+    }
+    assert ratios[0u64] > 1.15 && ratios[0u64] < 1.18
+    assert ratios[1u64] == ratios[0u64] && ratios[2u64] == ratios[0u64]
+}
+
 // ============================================================================
 // 8. Floating-Origin @world_coord shift_frame(delta) Invariance
 // ============================================================================

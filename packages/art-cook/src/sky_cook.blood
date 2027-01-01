@@ -211,4 +211,30 @@ pub fn package_sky(data: [u8], plain: bool) -> art.SkyPackage fails { art.ArtErr
     art.SkyPackage { base: move base, finer: move finer }
 }
 
+/// What a sky of `cook_sky` sends to a surface from some directions, before the tint of the scene.
+pub struct SkyReading {
+    /// The picture that a surface of this roughness mirrors, 0 the sharpest. It lies between two pictures
+    pub level: f32
+    pub radiance: Vec<pe_math.Vec3>
+    /// What a matt surface that faces there gets from all around, divided by π. Empty for a plain sky
+    pub diffuse: Vec<pe_math.Vec3>
+}
+
+/// Reads the light of `cook_sky`. The directions are those in the picture.
+pub fn read_sky_light(data: [u8], directions: [pe_math.Vec3], roughness: f32) -> SkyReading fails { art.ArtError } {
+    let source = art.read_sky(data)?
+    let smooth = !(source.brdf is .None)
+    let level = if smooth { art.sky_lod(roughness) } else { pe_math.f32_clamp(roughness * roughness, 0.0f32, 1.0f32) * 5.8f32 }
+    let lower = std.f32.floor(level).to_u64()
+    let upper = std.num.min(lower + 1u64, art.SKY_LEVELS - 1u64)
+    let a = SkyField.decode(data[source.levels[lower].start..source.levels[lower].end], art.SKY_TOP >> lower)?
+    let b = SkyField.decode(data[source.levels[upper].start..source.levels[upper].end], art.SKY_TOP >> upper)?
+    let out = SkyReading { level, radiance: Vec.new<pe_math.Vec3>(), diffuse: Vec.new<pe_math.Vec3>() }
+    for i in 0u64..directions.len() {
+        out.radiance.push(a.sample(directions[i]).lerp(b.sample(directions[i]), level - std.f32.floor(level)))
+        if smooth { out.diffuse.push(art.sh_diffuse(source.bands, directions[i])) }
+    }
+    out
+}
+
 priv fn push_sky_word(mut out: Vec<u8>, w: u32) { for i in 0u32..4u32 { out.push((w >> (8u32 * i) & 255u32).to_u8()) } }

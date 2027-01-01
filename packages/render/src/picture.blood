@@ -386,6 +386,8 @@ struct Scenery {
     casts: Vec<[u32; 2]>
     props: Vec<PropField> = []
     order: Vec<SceneryOrder> = []
+    /// Whether it has anything to draw. A target can hide all of it for a while, and it still stands.
+    stands: bool
 }
 
 fn Scenery.new(mut k: Keeper, g: art.Geometry) -> Scenery fails { KeepError, pe_gpu_abi.AbiError } {
@@ -407,6 +409,7 @@ fn Scenery.new(mut k: Keeper, g: art.Geometry) -> Scenery fails { KeepError, pe_
         vertices: k.filled(.Geometry, "resident scenery vertices", gpu.BUF_VERTEX | gpu.BUF_STORAGE, vertices.view_of())?
         indices: k.filled(.Geometry, "source indices", gpu.BUF_INDEX | gpu.BUF_STORAGE, indices.view_of())?
         places: k.filled(.Geometry, "scenery places", gpu.BUF_VERTEX, places.view_of())?
+        stands: !runs.is_empty()
         runs: move runs
         casts: move casts
     }
@@ -511,17 +514,22 @@ fn forward_pipeline(
     })?
 }
 
+/// What the casters read, with the frame of one map.
+@derive(Copy)
+struct CasterGroups { scenery: Option<pe_gpu_abi.BindGroup>, crowd: pe_gpu_abi.BindGroup }
+
 /// What draws ground and models into shadow maps: a program each for the near and the far map of
 /// the sun, and a group for each frame that a map is seen with. All maps but the far one take the
 /// first program. Those with a frame of their own stand for the near map in it.
 struct ShadowCast {
-    scenery: [pe_gpu_abi.RenderPipeline; 2]
+    /// Of the ground and its props, if any stand in the scene
+    scenery: Option<[pe_gpu_abi.RenderPipeline; 2]>
     models: [pe_gpu_abi.RenderPipeline; 2]
     solid: [pe_gpu_abi.RenderPipeline; 2]
     /// Of each map of the sun, for ground and models
-    sun: Vec<[pe_gpu_abi.BindGroup; 2]>
+    sun: Vec<CasterGroups>
     /// The same of each draw slot of the lamps
-    lamps: Vec<[pe_gpu_abi.BindGroup; 2]>
+    lamps: Vec<CasterGroups>
 }
 
 fn caster_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, vertex: str, fragment: str, move buffers: Vec<pe_gpu_abi.VertexLayout>) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
@@ -531,15 +539,14 @@ fn caster_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule,
     })?
 }
 
-/// `surfaces` is what `TextureStore.entries` gives and its sampler, for casters with holes.
+/// `surfaces` is what `TextureStore.entries` gives and its sampler, for casters with holes. `stands` if there
+/// is ground that casts.
 fn ShadowCast.new(
     mut k: Keeper, module: pe_gpu_abi.ShaderModule, light: Light, frame: pe_gpu_abi.Buffer, crowd: Crowd, surfaces: [pe_gpu_abi.BindGroupEntry],
+    stands: bool,
 ) -> ShadowCast fails { pe_gpu_abi.AbiError } {
     let out = ShadowCast {
-        scenery: [
-            caster_pipeline(mut k.dev, module, "terrain_near", "cutout", scenery_layout())?
-            caster_pipeline(mut k.dev, module, "terrain_far", "cutout", scenery_layout())?
-        ]
+        scenery: if stands { .Some(ground_casters(mut k.dev, module)?) } else { .None }
         models: [
             caster_pipeline(mut k.dev, module, "visual_near", "visual_cutout", crowd_layout())?
             caster_pipeline(mut k.dev, module, "visual_far", "visual_cutout", crowd_layout())?
@@ -557,8 +564,12 @@ fn ShadowCast.new(
 
 fn ShadowCast.unbind(mut c: ShadowCast, mut k: Keeper) {
     let old = Vec.new<gpu.ResourceId>()
-    for i in 0u64..c.sun.len() { for g in c.sun[i] { old.push(g.lease) } }
-    for i in 0u64..c.lamps.len() { for g in c.lamps[i] { old.push(g.lease) } }
+    for all in [c.sun.view_of(), c.lamps.view_of()] {
+        for i in 0u64..all.len() {
+            if all[i].scenery is .Some(g) { old.push(g.lease) }
+            old.push(all[i].crowd.lease)
+        }
+    }
     k.let_go(old.view_of())
     c.sun.clear()
     c.lamps.clear()
@@ -566,7 +577,8 @@ fn ShadowCast.unbind(mut c: ShadowCast, mut k: Keeper) {
 
 fn ShadowCast.give_back(mut c: ShadowCast, mut k: Keeper) {
     c.unbind(mut k)
-    for i in 0u64..2u64 { k.let_go([c.scenery[i].lease, c.models[i].lease, c.solid[i].lease]) }
+    if c.scenery is .Some(ground) { k.let_go([ground[0u64].lease, ground[1u64].lease]) }
+    for i in 0u64..2u64 { k.let_go([c.models[i].lease, c.solid[i].lease]) }
 }
 
 /// Makes all groups, again if textures are others than before.
@@ -579,22 +591,28 @@ fn ShadowCast.wear(mut c: ShadowCast, mut k: Keeper, light: Light, frame: pe_gpu
     for i in 0u64..light.lamps.shadows.poses.len() { c.lamps.push(c.groups(mut k, 0u64, light.lamps.shadows.poses[i], crowd, surfaces)?) }
 }
 
-fn ShadowCast.groups(c: ShadowCast, mut k: Keeper, of: u64, frame: pe_gpu_abi.Buffer, crowd: Crowd, surfaces: [pe_gpu_abi.BindGroupEntry]) -> [pe_gpu_abi.BindGroup; 2] fails { pe_gpu_abi.AbiError } {
+fn ShadowCast.groups(c: ShadowCast, mut k: Keeper, of: u64, frame: pe_gpu_abi.Buffer, crowd: Crowd, surfaces: [pe_gpu_abi.BindGroupEntry]) -> CasterGroups fails { pe_gpu_abi.AbiError } {
     let entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
     for i in 0u64..surfaces.len() { entries.push(surfaces[i]) }
-    let scenery = k.dev.create_bind_group(c.scenery[of].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries.view_of())?
+    let auto = pe_gpu_abi.BG_LAYOUT_RENDER_AUTO
+    let scenery: Option<pe_gpu_abi.BindGroup> = match c.scenery {
+        .Some(ground) => .Some(k.dev.create_bind_group(ground[of].id, auto, 0u32, entries.view_of())?)
+        .None => .None
+    }
     crowd.entries(mut entries)
-    [scenery, k.dev.create_bind_group(c.models[of].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries.view_of())?]
+    CasterGroups { scenery, crowd: k.dev.create_bind_group(c.models[of].id, auto, 0u32, entries.view_of())? }
 }
 
 /// The ground, into the map that is open.
-fn ShadowCast.draw_ground(c: ShadowCast, mut e: pe_gpu_abi.CommandEncoder, of: u64, groups: [pe_gpu_abi.BindGroup; 2], scenery: Scenery, cascade: Option<u64> = .None) {
-    scenery.draw(mut e, c.scenery[of], groups[0u64], scenery.casts.view_of(), true, cascade)
+fn ShadowCast.draw_ground(c: ShadowCast, mut e: pe_gpu_abi.CommandEncoder, of: u64, groups: CasterGroups, scenery: Scenery, cascade: Option<u64> = .None) {
+    let .Some(ground) = c.scenery else { return }
+    let .Some(group) = groups.scenery else { return }
+    scenery.draw(mut e, ground[of], group, scenery.casts.view_of(), true, cascade)
 }
 
 /// Models that keep their place, into the map that is open.
-fn ShadowCast.draw_crowd(c: ShadowCast, mut e: pe_gpu_abi.CommandEncoder, of: u64, groups: [pe_gpu_abi.BindGroup; 2], crowd: Crowd) {
-    crowd.draw(mut e, c.models[of], groups[1u64], crowd.casts.view_of(), |_r: Run| true)
+fn ShadowCast.draw_crowd(c: ShadowCast, mut e: pe_gpu_abi.CommandEncoder, of: u64, groups: CasterGroups, crowd: Crowd) {
+    crowd.draw(mut e, c.models[of], groups.crowd, crowd.casts.view_of(), |_r: Run| true)
 }
 
 /// What a picture asks of the maps of the sun, the `count`th of all.

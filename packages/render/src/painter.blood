@@ -110,8 +110,8 @@ pub fn Onset.with_overlay(how: Onset, active: bool) -> Onset {
 /// The programs that light surfaces. They leave out the code of what the scene lacks.
 struct Surfaces {
     absent: u32
-    scenery: pe_gpu_abi.RenderPipeline
-    scenery_group: pe_gpu_abi.BindGroup
+    /// Of the ground and its props, if any stand in the scene
+    scenery: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>
     /// Of each program that some model needs
     models: Vec<(SurfaceProgram, pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>
 }
@@ -157,8 +157,8 @@ pub struct Painter {
     /// that it has come to rest when they are seen.
     pub hurried: bool = false
     casters: ShadowCast
-    /// Depth of the ground, of whole models and of those with holes
-    coverage: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
+    /// Depth of the ground if there is any, of whole models and of those with holes
+    coverage: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>
     solid: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
     pierced: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>
     sky: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
@@ -306,20 +306,17 @@ fn drawing(mut d: pe_gpu_abi.GpuDevice, p: pe_gpu_abi.RenderPipeline, at: u32, e
 /// Opening and relinking the forward module must select the same depth
 /// outputs and texture feedback resources.
 struct ForwardDepth {
-    coverage: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
+    coverage: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>
     solid: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
     pierced: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>
 }
 
+/// `stands` if there is ground to draw. See `Scenery.stands`.
 fn ForwardDepth.new(
     mut k: Keeper, signals: Signals, module: pe_gpu_abi.ShaderModule, light: Light,
-    frame: pe_gpu_abi.Buffer, crowd: Crowd, worn: Vec<pe_gpu_abi.BindGroupEntry>, wear: TextureStore
+    frame: pe_gpu_abi.Buffer, crowd: Crowd, worn: Vec<pe_gpu_abi.BindGroupEntry>, wear: TextureStore, stands: bool,
 ) -> ForwardDepth fails { pe_gpu_abi.AbiError } {
-    let coverage = forward_pipeline(mut k.dev, signals, module, "scenery", "coverage", .Depth, 0u32, scenery_layout())?
-    let coverage_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
-    coverage_entries.append_copy(worn)
-    if signals.feedback { coverage_entries.push(whole(29u32, light.lamps.cells)) }
-    let coverage_group = drawing(mut k.dev, coverage, 0u32, coverage_entries.view_of())?
+    let coverage: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)> = if stands { .Some(ground_coverage(mut k.dev, signals, module, light, frame, worn.view_of())?) } else { .None }
     let has_tags = signals.ids || signals.material_ids || signals.feedback
     let solid_vs = if has_tags { "visual" } else { "visual_depth" }
     let solid_fs = if has_tags { "solid_coverage" } else { "solid_depth" }
@@ -340,13 +337,15 @@ fn ForwardDepth.new(
         if signals.feedback { pierced_entries.push(whole(29u32, light.lamps.cells)) }
         pierced = .Some((made, drawing(mut k.dev, made, 0u32, pierced_entries.view_of())?))
     }
-    ForwardDepth { coverage: (coverage, coverage_group), solid: (solid, solid_group), pierced }
+    ForwardDepth { coverage, solid: (solid, solid_group), pierced }
 }
 
-fn Surfaces.new(mut d: pe_gpu_abi.GpuDevice, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32, reads: [pe_gpu_abi.BindGroupEntry], crowd: Crowd) -> Surfaces fails { pe_gpu_abi.AbiError } {
-    let scenery = forward_pipeline(mut d, signals, module, "scenery", "surface", .Surface, absent, scenery_layout())?
+/// `stands` if there is ground to draw.
+fn Surfaces.new(
+    mut d: pe_gpu_abi.GpuDevice, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32, reads: [pe_gpu_abi.BindGroupEntry], crowd: Crowd, stands: bool,
+) -> Surfaces fails { pe_gpu_abi.AbiError } {
+    let scenery: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)> = if stands { .Some(ground_surface(mut d, signals, module, absent, reads)?) } else { .None }
     let all = [reads[i] for i in 0u64..reads.len()]
-    let scenery_group = drawing(mut d, scenery, 0u32, all.view_of())?
     crowd.entries(mut all)
     let models = Vec.new<(SurfaceProgram, pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)>()
     for program in SurfaceProgram.all() {
@@ -354,19 +353,21 @@ fn Surfaces.new(mut d: pe_gpu_abi.GpuDevice, signals: Signals, module: pe_gpu_ab
         let made = forward_pipeline(mut d, signals, module, signals.lit_vertex(), program.entry_point(), .Surface, absent, crowd_layout())?
         models.push((program, made, drawing(mut d, made, 0u32, all.view_of())?))
     }
-    Surfaces { absent, scenery, scenery_group, models: move models }
+    Surfaces { absent, scenery, models: move models }
 }
 
 fn Surfaces.give_back(s: Surfaces, mut k: Keeper) {
-    k.let_go([s.scenery_group.lease, s.scenery.lease])
+    if s.scenery is .Some((ground, group)) { k.let_go([group.lease, ground.lease]) }
     for one in s.models { k.let_go([one.2.lease, one.1.lease]) }
 }
 
 /// Binds other images in what surfaces read.
 fn Surfaces.bind(mut s: Surfaces, mut k: Keeper, reads: [pe_gpu_abi.BindGroupEntry], crowd: Crowd) fails { pe_gpu_abi.AbiError } {
     let all = [reads[i] for i in 0u64..reads.len()]
-    k.let_go([s.scenery_group.lease])
-    s.scenery_group = drawing(mut k.dev, s.scenery, 0u32, all.view_of())?
+    if s.scenery is .Some((ground, group)) {
+        k.let_go([group.lease])
+        s.scenery = .Some((ground, drawing(mut k.dev, ground, 0u32, all.view_of())?))
+    }
     crowd.entries(mut all)
     for i in 0u64..s.models.len() {
         k.let_go([s.models[i].2.lease])
@@ -567,8 +568,8 @@ pub fn Painter.over(
     if !options.toggles.lamps { opening_absent |= FWD_ABSENT_LAMPS | FWD_ABSENT_LAMP_SHAPES | FWD_ABSENT_LOCAL_DEPTH }
     if !options.toggles.traces { opening_absent |= FWD_ABSENT_TRACED }
     if !options.toggles.fog { opening_absent |= FWD_ABSENT_AIR_CELLS }
-    let surfaces = Surfaces.new(mut k.dev, signals, module, opening_absent, reads.view_of(), crowd)?
-    let casters = ShadowCast.new(mut k, module, light, frame, crowd, worn.view_of())?
+    let surfaces = Surfaces.new(mut k.dev, signals, module, opening_absent, reads.view_of(), crowd, scenery.stands)?
+    let casters = ShadowCast.new(mut k, module, light, frame, crowd, worn.view_of(), scenery.stands)?
 
     let bounce_reads: Vec<pe_gpu_abi.BindGroupEntry> = [
         whole(0u32, frame), view(39u32, light.sun.pair), sampler(3u32, samplers.nearer), view(37u32, light.sun.wide), whole(28u32, light.lamps.rows),
@@ -579,14 +580,14 @@ pub fn Painter.over(
     let air = SceneAir.new(mut k, screen, p.tier, [width, height], canvas.depth, FogInputs {
         frame, sun: light.sun.pair, nearer: samplers.nearer, clouds: blank.flat, nodes: light.bounced.card.rows, lamps: light.lamps.rows, cells: light.lamps.cells
         atlas: light.lamps.shadows.atlas, book: light.lamps.shadows.book, profiles: light.lamps.shadows.profiles, tables: light.lamps.shadows.tables
-        smooth: samplers.smooth, tile: samplers.tile
+        sky: light.sky, smooth: samplers.smooth, tile: samplers.tile
     }, light.sky, blank.flat, p.air.wants_cloud_programs())?
     scenery.order_scene(mut k, p.scenery, air.visibility, frame, air.pyramid.fine)?
     let outlook = air.outlook()
 
     let sky = forward_pipeline(mut k.dev, signals, module, "fullscreen", "sky", .Sky, 0u32, [])?
     let sky_group = drawing(mut k.dev, sky, 0u32, [whole(0u32, frame), view(22u32, light.sky), sampler(23u32, samplers.tile)])?
-    let depth = ForwardDepth.new(mut k, signals, module, light, frame, crowd, worn, wear)?
+    let depth = ForwardDepth.new(mut k, signals, module, light, frame, crowd, worn, wear, scenery.stands)?
 
     let contact = Contact.new(mut k, screen, width, height, [
         whole(0u32, frame), view(2u32, canvas.motion), view(3u32, canvas.depth), view(8u32, light.sun.pair), sampler(34u32, samplers.nearer),

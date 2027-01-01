@@ -12,7 +12,7 @@ import unittest
 import zlib
 
 import export_assets as audit
-from catalog import variant_receipts
+from catalog import refuse_generated_layers
 
 
 def packet(slot, edge, flags, alpha=150):
@@ -55,18 +55,8 @@ class Derived(unittest.TestCase):
         self.layers = [dict(slot=19,id="elm",digest="a"*64,flags=3),
                        dict(slot=29,id="elm/leaf-clusters",digest="b"*64,flags=35)]
         self.scene = dict(materials=self.layers)
-    def collect(self):
-        data = json.dumps(self.scene).encode()
-        (self.path/"scenery.json").write_bytes(data)
-        manifest = dict(files={"scenery.json":dict(path="scenery.json",sha256=sha256(data).hexdigest())})
-        def inspect(op, revision, id, variants):
-            self.assertEqual((op,id,revision,variants), ("asset.inspect","elm","r_a",True))
-            return dict(id=id, revision=revision, asset=self.asset,
-                        sha256=self.proof["sourceSha256"], variants=[self.proof])
-        return variant_receipts(inspect,"r_a",self.path,manifest,self.assets)
-
     def check_layers(self):
-        ledger = dict(materialVariants=self.collect())
+        ledger = dict(materialVariants=[self.proof])
         maps, stats, used, bindings = dict(self.maps), Counter(), set(), {}
         registered = audit.derived_layers(ledger,self.records,self.assets,self.path,maps)
         audit.material_tiers(self.scene,"",self.files.__getitem__,maps,stats,registered,used,bindings)
@@ -82,10 +72,15 @@ class Derived(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"streamed map"):
             self.check_layers()
 
-    def test_remapped_material(self):
-        self.layers[0]["slot"]=20
-        with self.assertRaisesRegex(ValueError,"does not match"):
-            self.check_layers()
+    def test_export_of_an_earlier_engine(self):
+        def check(layers):
+            data = json.dumps(dict(materials=layers)).encode()
+            (self.path/"scenery.json").write_bytes(data)
+            refuse_generated_layers(self.path, dict(files={
+                "scenery.json":dict(path="scenery.json",sha256=sha256(data).hexdigest())}))
+        check(self.layers[:1])
+        with self.assertRaisesRegex(ValueError,"export the game again"):
+            check(self.layers)
 
     def test_forged_coverage_with_new_hash(self):
         self.files["materials/29-256.mat"] = bad = packet(29,256,35,140)

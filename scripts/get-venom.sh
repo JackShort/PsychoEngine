@@ -141,6 +141,38 @@ else
   git -C "$mirror" archive "$pin" | tar -x -C "$src"
 fi
 
+# The compiler starts clang and lld-link by name. scripts/with-env finds them for every other script, but
+# it needs an installed Venom, so look here in the same places.
+if [ "$is_win" -eq 1 ] && { ! command -v clang >/dev/null 2>&1 || ! command -v lld-link >/dev/null 2>&1; }; then
+  # A linked worktree lies elsewhere, so look beside the main checkout as well.
+  root=$(dirname -- "$here")
+  common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  main_root=$root
+  if [ -n "$common" ]; then main_root=$(dirname -- "$(cygpath -u "$common")"); fi
+  found=""
+  for dir in \
+    "$root/../PsychoEngine-tools"/llvm-*/bin \
+    "$root/../PsychoEngine-tools/llvm/bin" \
+    "$main_root/../PsychoEngine-tools"/llvm-*/bin \
+    "$main_root/../PsychoEngine-tools/llvm/bin" \
+    "/c/Program Files/LLVM/bin" \
+    "$(cygpath -u "${USERPROFILE:-$HOME}")/scoop/apps/llvm/current/bin"; do
+    if [ -x "$dir/clang.exe" ] && [ -x "$dir/lld-link.exe" ]; then
+      found=$dir
+      break
+    fi
+  done
+  if [ -n "$found" ]; then
+    PATH="$found:$PATH"
+  else
+    echo 'get-venom.sh: found no clang.exe and lld-link.exe on PATH, in ../PsychoEngine-tools/llvm-*/bin or in C:/Program Files/LLVM/bin; the build may need them' >&2
+  fi
+  if [ -n "$found" ] && [ -z "${BLOOD_LIBLLVM:-}" ] && [ -f "$found/LLVM-C.dll" ]; then
+    export BLOOD_LIBLLVM="$(cygpath -m "$found/LLVM-C.dll")"
+    export BLOOD_LLVM_DLL="${BLOOD_LLVM_DLL:-$BLOOD_LIBLLVM}"
+  fi
+fi
+
 # An installed version whose compiler is the wanted one. venom-v5 was made before versions said so.
 compiler=""
 newest_venom=""

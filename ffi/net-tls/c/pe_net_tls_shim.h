@@ -217,6 +217,9 @@ void    pe_net_udp_close(int64_t sock);
 /* Non-blocking TCP sockets */
 int64_t pe_net_tcp_listen(const PeNetAddr *bind_addr, uint32_t backlog, PeNetAddr *out_local);
 int64_t pe_net_tcp_accept(int64_t listener, PeNetAddr *out_peer, PeNetIoResult *out);
+/* The addresses of a host name or of an address in text, best one first. Returns how many it wrote,
+ * or an error. Blocks while the system looks them up. */
+int32_t pe_net_resolve(const uint8_t *host_ptr, uint64_t host_len, uint16_t port, PeNetAddr *out, uint64_t out_len);
 int64_t pe_net_tcp_connect(const PeNetAddr *remote_addr, PeNetIoResult *out);
 void    pe_net_tcp_send(int64_t sock, const uint8_t *data_ptr, uint64_t data_len, PeNetIoResult *out);
 void    pe_net_tcp_recv(int64_t sock, uint8_t *buf_ptr, uint64_t buf_len, PeNetIoResult *out);

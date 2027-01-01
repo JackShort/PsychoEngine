@@ -1,0 +1,145 @@
+/// The rules of the local game services, and the options a listener refuses.
+namespace pe_network
+
+/// Queues a change and applies it. The answer is the status, or why it was refused.
+priv fn service_do(mut svc: LocalGameServices, op: str, kind: str, change: str) -> str {
+    svc.enqueue(op, kind, change) catch { e => return "queue: ${e.message}" }
+    match svc.flush(op, .None) catch { e => return "flush: ${e.message}" } {
+        .Committed => "committed"
+        .Conflict => "conflict"
+        _ => "other"
+    }
+}
+
+test "a lobby keeps one player to a seat, and only its host closes it" {
+    let svc = LocalGameServices.new()
+    for name in ["ann", "ben", "cat"] {
+        std.test.assert_eq(name, service_do(mut svc, "id-${name}", "identity", "{\"profile\":\"${name}\",\"display\":\"${name}!\"}"), "committed")
+    }
+    let go = |mut s: LocalGameServices, op: str, kind: str, rest: str, want: str| {
+        std.test.assert_eq(op, service_do(mut s, op, kind, "{\"lobby\":\"den\",${rest}}"), want)
+    }
+    go(mut svc, "early", "join", "\"profile\":\"ben\",\"seat\":1", "flush: unknown or closed lobby")
+    go(mut svc, "open", "lobby", "\"host\":\"ann\",\"build\":\"b-1\",\"seats\":3", "committed")
+    // It waited in the queue for what it needs
+    assert svc.flush("early", .None)? == .Committed
+    go(mut svc, "again", "lobby", "\"host\":\"ann\",\"build\":\"b-1\",\"seats\":3", "flush: choose a new lobby ID")
+    go(mut svc, "stranger", "join", "\"profile\":\"dan\",\"seat\":2", "flush: register the profile 'dan' first")
+    go(mut svc, "taken", "join", "\"profile\":\"cat\",\"seat\":1", "flush: seat already taken")
+    go(mut svc, "outside", "join", "\"profile\":\"cat\",\"seat\":3", "flush: seat outside lobby")
+    go(mut svc, "twice", "join", "\"profile\":\"ben\",\"seat\":2", "flush: profile already seated")
+    std.test.assert_eq("free seats", svc.lobbies_json(), "{\"rooms\":[{\"lobby\":\"den\",\"host\":\"ann\",\"build\":\"b-1\",\"seats\":3,\"available\":[2]}]}")
+    std.test.assert_eq("players", service_lobby_json(svc.lobbies[0u64]),
+        "{\"lobby\":\"den\",\"host\":\"ann\",\"build\":\"b-1\",\"players\":[\"ann\",\"ben\",null],\"closed\":false}")
+    go(mut svc, "host-leaves", "leave", "\"profile\":\"ann\"", "flush: close a lobby before removing its host")
+    go(mut svc, "ben-leaves", "leave", "\"profile\":\"ben\"", "committed")
+    // The seat is free again, so the claim that waited gets it
+    assert svc.flush("taken", .None)? == .Committed
+    go(mut svc, "wrong-close", "close", "\"host\":\"cat\"", "flush: only the registered host can close this lobby")
+    go(mut svc, "close", "close", "\"host\":\"ann\"", "committed")
+    std.test.assert_eq("closed", svc.lobbies_json(), "{\"rooms\":[]}")
+}
+
+test "leaders are the best scores in order" {
+    let svc = LocalGameServices.new()
+    let _ = service_do(mut svc, "name", "identity", "{\"profile\":\"zed\",\"display\":\"Zed\"}")
+    for row in ["amy 5", "bob 40", "zed 40", "amy 12", "bob 7", "cid -3"] {
+        let part = row.split(" ")
+        std.test.assert_eq(row, service_do(mut svc, "s-${svc.operations.len()}", "score", "{\"board\":\"solo\",\"profile\":\"${part[0u64]}\",\"points\":${part[1u64]}}"), "committed")
+    }
+    let _ = service_do(mut svc, "other", "score", "{\"board\":\"solo2\",\"profile\":\"eve\",\"points\":99}")
+    std.test.assert_eq("three of four", svc.leaders_json("solo", 3u64),
+        "{\"board\":\"solo\",\"total\":4,\"entries\":[{\"rank\":1,\"profile\":\"bob\",\"display\":null,\"points\":40},{\"rank\":2,\"profile\":\"zed\",\"display\":\"Zed\",\"points\":40},{\"rank\":3,\"profile\":\"amy\",\"display\":null,\"points\":12}]}")
+}
+
+test "a save conflict shows both sides and is settled against the version that was reviewed" {
+    let svc = LocalGameServices.new()
+    let save = |mut s: LocalGameServices, op: str, device: str, base: u32, level: u32| -> str {
+        service_do(mut s, op, "save", "{\"profile\":\"p1\",\"slot\":\"main\",\"device\":\"${device}\",\"base\":${base},\"data\":{\"level\":${level}}}")
+    }
+    std.test.assert_eq("first", save(mut svc, "a", "laptop", 0u32, 1u32), "committed")
+    std.test.assert_eq("same again", save(mut svc, "a2", "phone", 0u32, 1u32), "committed")
+    std.test.assert_eq("too new", save(mut svc, "b0", "phone", 7u32, 2u32), "flush: base version is newer than the stored save")
+    std.test.assert_eq("second", save(mut svc, "b", "laptop", 1u32, 2u32), "committed")
+    std.test.assert_eq("other device", save(mut svc, "c", "phone", 1u32, 9u32), "conflict")
+    std.test.assert_eq("both sides", svc.conflict_json("c") ?? "none",
+        "{\"conflict\":\"c\",\"profile\":\"p1\",\"slot\":\"main\",\"currentVersion\":2,\"current\":{\"version\":2,\"device\":\"laptop\",\"data\":{\"level\":2}},\"proposal\":{\"base\":1,\"observed\":2,\"device\":\"phone\",\"data\":{\"level\":9}},\"resolved\":false}")
+    std.test.assert_eq("moves on", save(mut svc, "d", "laptop", 2u32, 3u32), "committed")
+    let settle = |mut s: LocalGameServices, op: str, version: u32| -> str {
+        service_do(mut s, op, "resolve", "{\"conflict\":\"c\",\"version\":${version},\"keep\":\"incoming\"}")
+    }
+    std.test.assert_eq("stale", settle(mut svc, "r1", 2u32), "flush: save advanced, review the conflict again")
+    std.test.assert_eq("reviewed", settle(mut svc, "r2", 3u32), "committed")
+    std.test.assert_eq("once", settle(mut svc, "r3", 4u32), "flush: conflict already resolved")
+    let .Some(head) = svc.saves.get_view("p1:main") else { assert false; return }
+    assert head.version == 4u32 && head.device == "phone" && head.data_json == "{\"level\":9}"
+    // Stored and read again, everything is as it was
+    let text = services_to_json(svc)
+    let again = services_from_json(text) catch { _ => { assert false; return } }
+    // Reading puts the keys of the inner objects in order, so compare what they say
+    let content = |raw: str| -> str { match try std.json.Value.parse(raw) { .Ok(v) => canonical_json_value(v), .Err(_) => "unreadable: ${raw}" } }
+    std.test.assert_eq("stored", content(services_to_json(again)), content(text))
+}
+
+test "a change that could never apply is not queued" {
+    let svc = LocalGameServices.new()
+    for row in [
+        ("lobby", "{\"lobby\":\"den\",\"host\":\"ann\",\"build\":\"b\",\"seats\":0}", "a lobby has 1 to"),
+        ("save", "{\"profile\":\"a\",\"slot\":\"s\",\"data\":[1]}", "'data' of a save is a JSON object"),
+        ("score", "{\"board\":\"b\",\"profile\":\"a\",\"points\":1.5}", "'points' must be a whole number"),
+        ("score", "{\"board\":\"b\",\"profile\":\"a\",\"point\":1}", "no field 'point'"),
+        ("resolve", "{\"conflict\":\"c\",\"keep\":\"incoming\"}", "needs the 'version'"),
+        ("publish", "{\"channel\":\"c\",\"build\":\"b\",\"path\":\"/etc\"}", "'path' is the project-relative path"),
+        ("identity", "{\"profile\":\"a b\",\"display\":\"x\"}", "a valid 'profile'"),
+        ("gift", "{}", "unknown service change kind 'gift'"),
+    ] {
+        let (kind, change, why) = row
+        let said = service_do(mut svc, "op", kind, change)
+        std.test.assert_eq("${kind} ${change}: ${said}", if said.starts_with("queue: ") && said.contains(why) { "refused" } else { said }, "refused")
+    }
+    assert svc.operations.is_empty()
+    for i in 0u64..MAX_SERVICE_PENDING { svc.enqueue("w-${i}", "score", "{\"board\":\"b\",\"profile\":\"a\",\"points\":${i}}")? }
+    assert (try svc.enqueue("one-more", "score", "{\"board\":\"b\",\"profile\":\"a\",\"points\":1}")).is_err()
+}
+
+test "services that an earlier version stored are still read" {
+    let old = "{\"identities\":{\"ann\":\"Ann\"},\"scores\":{\"solo:ann\":7},\"saves\":{\"ann:main\":{\"version\":2,\"device\":\"device\",\"data\":{\"a\":1}}},\"conflicts\":[{\"id\":\"c1\",\"profile\":\"ann\",\"slot\":\"main\",\"currentVersion\":2,\"current\":{\"a\":1},\"incomingDevice\":\"device\",\"incoming\":{\"a\":2},\"resolved\":true}],\"operations\":[{\"id\":\"o1\",\"kind\":\"score\",\"status\":\"committed\",\"profile\":\"ann\",\"key\":\"solo\",\"value\":\"\",\"numArg\":7,\"baseVersion\":0,\"choice\":\"current\"},{\"id\":\"o2\",\"kind\":\"score\",\"status\":\"pending\",\"profile\":\"ann\",\"key\":\"solo\",\"value\":\"\",\"numArg\":9,\"baseVersion\":0,\"choice\":\"current\"}]}"
+    let svc = services_from_json(old) catch { _ => { assert false; return } }
+    assert svc.leaders_json("solo", 10u64).contains("\"points\":7") && svc.pending() == 1u64
+    assert (svc.conflict_json("c1") ?? "").contains("\"resolved\":true")
+    let said = match try svc.flush("o2", .None) { .Ok(_) => "applied", .Err(e) => e.message }
+    assert said.contains("Cancel it and queue it again")
+    svc.cancel("o2")?
+}
+
+test "a listener refuses options that would do nothing" {
+    let said = |transport: str, options: str, lobby: bool| -> str {
+        let args = std.json.Value.parse(options) catch { _ => return "bad test" }
+        match try check_listen_options(args, transport, lobby, 2u64) {
+            .Ok(_) => "ok"
+            .Err(.Refused { message, .. }) => message
+            .Err(_) => "other"
+        }
+    }
+    for row in [
+        ("ws", "{\"bind\":\"0.0.0.0:7777\",\"publicUrl\":\"https://a.example/\",\"allowOrigins\":[\"https://b.example\"]}", false, "ok"),
+        ("ws", "{\"datagram\":true,\"datagramLoss\":10}", false, "ok"),
+        ("ws", "{\"minReady\":2,\"autoStartTicks\":600}", true, "ok"),
+        ("relay", "{\"relay\":\"wss://relay.example\"}", true, "ok"),
+        ("http", "{\"bind\":\"127.0.0.1:0\"}", false, "ok"),
+        ("relay", "{}", false, "relay"),
+        ("ws", "{\"relay\":\"ws://r\"}", false, "relay"),
+        ("relay", "{\"relay\":\"ws://r\",\"datagram\":true}", false, "datagram"),
+        ("ws", "{\"datagramLoss\":10}", false, "datagram"),
+        ("ws", "{\"minReady\":3,\"autoStartTicks\":600}", true, "1 to 2"),
+        ("ws", "{\"minReady\":1}", true, "autoStartTicks"),
+        ("ws", "{\"autoStartTicks\":600}", false, "lobby"),
+        ("http", "{\"bind\":\"0.0.0.0:0\"}", false, "this computer only"),
+        ("tcp-json", "{\"publicUrl\":\"https://a.example\"}", false, "publicUrl"),
+        ("http", "{\"standby\":true}", false, "standby"),
+    ] {
+        let (transport, options, lobby, want) = row
+        let got = said(transport, options, lobby)
+        std.test.assert_eq("${transport} ${options}: ${got}", if got == want || (want != "ok" && got != "ok" && got.contains(want)) { "as expected" } else { got }, "as expected")
+    }
+}

@@ -1,0 +1,94 @@
+/// A camera that is tested against the triangles of a scene.
+namespace pe_cinema
+
+/// A gate of two walls with a way through at x = 0, whose box closes it, a model behind it at x = 6
+/// that stands on a still body, and a cart at x = -6 that drives.
+priv fn gate_host() -> TestCinemaHost needs { std.test.Asserts } {
+    let host = TestCinemaHost.new()
+    let _ = host.records.insert("game.json", "{\"id\":\"gate\",\"name\":\"Gate\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"play\":{\"state\":{}}}")
+    let walls = "\"positions\":[[-3,-2,0],[-1,-2,0],[-1,2,0],[-3,2,0],[1,-2,0],[3,-2,0],[3,2,0],[1,2,0]],\"indices\":[0,1,2,0,2,3,4,5,6,4,6,7]"
+    let gate = "{\"id\":\"gate\",\"components\":{\"Transform\":{\"translation\":[0,2,4]},\"Visual\":{\"kind\":\"mesh\",\"size\":[1,1,1],${walls}}}}"
+    let crate = "{\"id\":\"crate\",\"components\":{\"Transform\":{\"translation\":[6,2,4]},\"Body\":{\"kind\":\"static\"},\"Visual\":{\"kind\":\"model\",\"asset\":\"crate\",\"size\":[2,2,2]}}}"
+    let cart = "{\"id\":\"cart\",\"components\":{\"Transform\":{\"translation\":[-6,2,4]},\"Body\":{\"kind\":\"kinematic\"},\"Visual\":{\"kind\":\"box\",\"size\":[2,2,2]}}}"
+    let _ = host.records.insert("scenes/main.scene.json", "{\"id\":\"main\",\"entities\":[{\"id\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,2,8]},\"Camera\":{\"target\":[0,2,0],\"fov\":50}}},${gate},${crate},${cart}]}")
+
+    let made = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32])) catch { _ => { assert false; return host } }
+    let model = art.Model.none()
+    model.source = "crate"
+    model.pieces.push(art.Piece { first: 0u32, count: made.indices.len().to_u32(), min: [-0.5f32; 3], max: [0.5f32; 3] })
+    let stream = art.VisualStream.new()
+    stream.vertices = made.vertices.clone()
+    stream.indices = made.indices.clone()
+    let bytes = art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: Vec.new<Vec<u8>>() }.write()
+    let digest = pe_codec.digest(bytes.view_of())
+    let _ = host.records.insert("assets/crate.asset.json", "{\"id\":\"crate\",\"format\":\"model\",\"digest\":\"${digest}\",\"bytes\":${bytes.len()}}")
+    let _ = host.blobs.insert(digest, move bytes)
+    host
+}
+
+priv fn ask_gate(command: str, args: str) -> std.json.Value needs { std.test.Asserts } {
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return jnull() } }
+    let host = gate_host()
+    let said = match try host.call(plugin, reg, command, args) { .Ok(s) => s, .Err(e) => "$e" }
+    std.test.assert_eq(said, said.starts_with("{"), true)
+    parse_json_str(said) catch { _ => jnull() }
+}
+
+priv fn deep(v: std.json.Value, path: [str]) -> std.json.Value {
+    let at = jclone(v)
+    for i in 0u64..path.len() { at = jget(at, path[i]) ?? jnull() }
+    at
+}
+
+priv fn arm_hit(x: i32) -> std.json.Value needs { std.test.Asserts } {
+    let said = ask_gate("view.arm", "{\"samples\":[{\"seconds\":0,\"eye\":[${x},2,8],\"target\":[${x},2,0]}]}")
+    match jget(said, "rows") { .Some(.List { items }) if items.len() == 1u64 => jget(items[0u64], "requestedHit") ?? jnull(), _ => jnull() }
+}
+
+test "a camera arm goes through an opening and stops at a wall, a model and a cart" {
+    std.test.assert_eq("through the gate", jencode_canonical(arm_hit(0i32)), "null")
+    for (x, id, source) in [(2i32, "gate", "triangles"), (6i32, "crate", "triangles"), (-6i32, "cart", "bounds")] {
+        let hit = arm_hit(x)
+        let told = "${id}: ${jencode_canonical(hit)}"
+        std.test.assert_eq(told, jget(hit, "entity") == .Some(jstr(id)), true)
+        std.test.assert_eq(told, jget(hit, "source") == .Some(jstr(source)), true)
+    }
+    let mesh = deep(ask_gate("view.arm", "{\"samples\":[{\"seconds\":0,\"eye\":[0,2,8],\"target\":[0,2,0]}]}"), ["mesh"])
+    let told = jencode_canonical(mesh)
+    std.test.assert_eq(told, jread_u64(mesh, "placedTriangles", 0u64, "mesh")?, 16u64)
+    std.test.assert_eq(told, jread_u64(mesh, "closedMeshes", 0u64, "mesh")?, 1u64)
+    std.test.assert_eq(told, jread_u64(mesh, "staticBoxes", 0u64, "mesh")?, 1u64)
+    std.test.assert_eq(told, jencode_canonical(deep(mesh, ["fallbackExamples"])), "{\"cart\":\"driven\"}")
+}
+
+/// What `measure` says of a camera that flies past the gate in one shot, at its first contact if it has one.
+priv fn flight(x: i32, measure: str) -> std.json.Value needs { std.test.Asserts } {
+    let shot = "{\"id\":\"fly\",\"range\":[0,9],\"tracks\":{\"eye\":{\"keys\":[{\"frame\":0,\"value\":[${x},2,8]},{\"frame\":8,\"value\":[${x},2,1]}]},\"target\":[${x},2,-4],\"focalMm\":30}}"
+    let said = ask_gate("sequence.sample", "{\"sequence\":{\"version\":1,\"fps\":[24,1],\"shots\":[${shot}]},\"range\":[0,9],\"radius\":0.15,\"measures\":[\"${measure}\"]}")
+    let blocked: std.json.Value = jnull()
+    if jget(said, "rows") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let .Some(.List { items: views }) = jget(items[i], "views") else { continue }
+            for k in 0u64..views.len() {
+                let c = jget(views[k], "clearance") ?? jnull()
+                if jget(c, "collision") == .Some(jbool(true)) { return c }
+                blocked = move c
+            }
+        }
+    }
+    blocked
+}
+
+test "meshClearance tests the triangles, clearance the boxes" {
+    let coarse = flight(0i32, "clearance")
+    std.test.assert_eq(jencode_canonical(coarse), jget(coarse, "blocker") == .Some(jstr("gate")), true)
+    std.test.assert_eq("no triangles without meshClearance", jget(coarse, "mesh") is .None, true)
+    let exact = flight(0i32, "meshClearance")
+    let told = jencode_canonical(exact)
+    std.test.assert_eq(told, jget(exact, "collision") == .Some(jbool(false)), true)
+    std.test.assert_eq(told, jread_u64(deep(exact, ["mesh"]), "uniqueMeshes", 0u64, "mesh")?, 2u64)
+    let wall = flight(2i32, "meshClearance")
+    std.test.assert_eq(jencode_canonical(wall), jget(wall, "blocker") == .Some(jstr("gate")) && jget(wall, "blockerSource") == .Some(jstr("triangles")), true)
+}

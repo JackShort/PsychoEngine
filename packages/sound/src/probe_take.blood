@@ -1,0 +1,93 @@
+/// Measures a replayed run for an offline mix with the rules of live play: walls, portals, corners,
+/// the zones tied to an entity and the ray budget.
+namespace sound
+
+pub struct TakeProbe {
+    live: LiveProbe
+    rows: world.JsonBuf
+    rooms: world.JsonBuf
+    last_rooms: str
+    room_keys: u64 = 0u64
+}
+
+/// Nothing for a bank without occlusion and without a zone that follows an entity.
+pub fn TakeProbe.new(bank: GraphBank) -> Option<TakeProbe> {
+    let .Some(live) = LiveProbe.new(bank) else { return .None }
+    .Some(TakeProbe {
+        live: move live, rows: world.JsonBuf.with_capacity(1024u64)
+        rooms: world.JsonBuf.with_capacity(256u64), last_rooms: ""
+    })
+}
+
+/// A voice that ended before it was over takes no more rays.
+pub fn TakeProbe.end(mut p: TakeProbe, voice: str) { p.live.drop_voice(voice) }
+
+/// Measures what sounds in `tick`, which counts from the start of the mix. `events` lists what the
+/// game played in this tick, as `{"packet":{...},"voice":"..."}`. `listener` is in the frame of the
+/// colliders. True when the game went on in another level, so that the listener jumps.
+pub fn TakeProbe.tick(mut p: TakeProbe, bank: GraphBank, game: world.Arcade, tick: u32, listener: [f32; 3],
+    events: std.json.Value) -> Result<bool, str> {
+    let (rooms, rows) = p.live.step(bank, game, tick, listener, events)?
+    let cut = false
+    if rooms {
+        let now = world.JsonBuf.with_capacity(256u64)
+        cut = p.live.write_poses(mut now)
+        let text = now.into_str()
+        if p.room_keys == 0u64 || text != p.last_rooms {
+            if p.room_keys > 0u64 { p.rooms.push_byte(44u8) }
+            p.rooms.push_raw("{\"tick\":")
+            p.rooms.push_u32(tick)
+            p.rooms.push_raw(",\"rooms\":")
+            p.rooms.push_raw(text)
+            p.rooms.push_byte(125u8)
+            p.room_keys += 1u64
+            p.last_rooms = move text
+        }
+    }
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if p.live.measured > rows.len() || i > 0u64 { p.rows.push_byte(44u8) }
+        p.rows.push_raw("{\"voice\":")
+        p.rows.push_str(r.voice)
+        p.rows.push_raw(",\"sample\":")
+        p.rows.push_u64(r.sample)
+        for k in 0u64..4u64 {
+            p.rows.push_raw([",\"transmission\":", ",\"lowpass\":", ",\"portalTransmission\":", ",\"portalLowpass\":"][k])
+            p.rows.push_f64(r.obstruction[k].to_f64())
+        }
+        if r.diffraction is .Some(d) {
+            p.rows.push_raw(",\"diffraction\":{\"edge\":")
+            probe_numbers(mut p.rows, d.edge)
+            p.rows.push_raw(",\"length\":")
+            p.rows.push_f64(d.length.to_f64())
+            p.rows.push_raw(",\"gain\":")
+            p.rows.push_f64(d.gain.to_f64())
+            p.rows.push_raw(",\"lowpass\":")
+            p.rows.push_f64(d.lowpass.to_f64())
+            p.rows.push_byte(125u8)
+        }
+        p.rows.push_byte(125u8)
+    }
+    .Ok(cut)
+}
+
+pub struct TakeMeasures {
+    /// The lists for `mix.acoustics` and `mix.rooms`, as JSON.
+    pub acoustics: str
+    pub rooms: str
+    /// How many reports `rooms` has. Nothing for a bank without a zone that follows an entity.
+    pub room_keys: Option<u64>
+    /// What was measured, as JSON. Nothing when occlusion is off.
+    pub report: Option<str>
+}
+
+pub fn TakeProbe.finish(move p: TakeProbe, bank: GraphBank) -> TakeMeasures {
+    let live = p.live
+    TakeMeasures {
+        acoustics: "[${p.rows.into_str()}]", rooms: "[${p.rooms.into_str()}]"
+        room_keys: if live.has_rooms() { .Some(p.room_keys) } else { .None }
+        report: if bank.probe_settings.enabled && live.has_scene() {
+            .Some("{\"voices\":${live.followed},\"rows\":${live.measured},\"probes\":${live.measured},\"rays\":${live.rays},\"peakRaysPerTick\":${live.peak},\"deferred\":${live.deferred},\"budget\":${bank.probe_settings.budget}}")
+        } else { .None }
+    }
+}

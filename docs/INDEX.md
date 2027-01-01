@@ -90,7 +90,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [material-detail.md](material-detail.md) | Optional 1K and 2K material detail streaming (`settings.textureEdge`) for hero models and terrain. |
 | [graphics-memory.md](graphics-memory.md) | Separate memory pools for textures, geometry and shadows, and how the quality tier is chosen. |
 | [virtual-texturing.md](virtual-texturing.md) | On-demand GPU tile streaming for 4K material sources via virtual texturing. |
-| [blender-lightmaps.md](blender-lightmaps.md) | Bake and import UV2 lightmaps from Blender through glTF (`asset.import` with `lightmap: true`). |
+| [blender-lightmaps.md](blender-lightmaps.md) | How a file carries UV2 lightmaps from Blender. This engine does not import them. |
 | [fab.md](fab.md) | Search, inspect, consent to, acquire, import, and audit free Fab catalog assets with provenance tracking. |
 | [characters.md](characters.md) | Assemble modular characters from bodies, rigid socket props, and skinned outfits (`models.assemble`/`models.cast`). |
 | [metahuman.md](metahuman.md) | Import Epic MetaHuman characters with `.dna` facial rigs, corrective expressions, and LOD sections. |
@@ -147,7 +147,6 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [incremental-cooks.md](incremental-cooks.md) | What a preview or build keeps from the last one, so that only changed models are prepared again. |
 | [packed-geometry.md](packed-geometry.md) | How the vertices and triangles of models are packed for the graphics card, what stays exact and what it saves. |
 | [foliage.md](foliage.md) | Masked foliage prototypes, screen coverage accounting, and delayed detail page handling. |
-| [near-support.md](near-support.md) | Extra near-support geometry (`models.refinement`) to preserve close-up outlines while detail streams. |
 | [g10-interrupt.md](g10-interrupt.md) | Mid-shot delayed geometry streaming verification in Four Banners. |
 
 ## Live inspection, diagnostics, QA & profiling
@@ -184,7 +183,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | Document | Summary |
 | --- | --- |
 | [network.md](network.md) | Authoritative fixed-step multiplayer (lockstep rollback and server-projected relevancy, up to 64 seats, lag compensation, browser/native rooms). |
-| [network-rooms.md](network-rooms.md) | Large room scaling, standby host migration, WebTransport UDP datagrams, join-code lobbies, and dedicated `pe host` servers. |
+| [network-rooms.md](network-rooms.md) | Large room scaling, standby host migration, the UDP port for the desktop player, join-code lobbies, and dedicated `pe host` servers. |
 | [network-mesh.md](network-mesh.md) | Multi-server spatial authority sharding and seamless cross-node entity handoff for large multiplayer worlds. |
 | [network-services.md](network-services.md) | Optional private local identities, lobbies, leaderboards, release channels, and conflict-checked saves (`network.services`). |
 

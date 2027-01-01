@@ -579,21 +579,7 @@ priv fn atmo_vol_sample(v: NpcVolume, p: pe_math.Vec3, sec: f32, wind: f32) -> f
     envelope * coverage * v.density
 }
 
-@deterministic
-priv fn atmo_optical_depth(origin: pe_math.Vec3, p: pe_math.Vec3, ax: f32, ay: f32, az: f32, aw: f32) -> f32 {
-    let start = pe_math.f32_max(origin.y - az, 0.0f32) / ay
-    let end = pe_math.f32_max(p.y - az, 0.0f32) / ay
-    let span = std.f32.abs(start - end)
-    let min_se = pe_math.f32_min(start, end)
-    let mean = std.f32.exp(-min_se) * if span < 0.001f32 {
-        1.0f32 - span * 0.5f32
-    } else {
-        (1.0f32 - std.f32.exp(-span)) / span
-    }
-    origin.distance(p) * (ax * mean + aw)
-}
-
-/// Exact port of `crates/world/src/climate.rs::Atmosphere::visibility`.
+/// `world.Atmosphere.visibility` with the volumes of the plugin.
 @deterministic
 pub fn NpcAtmosphere.visibility(atmo: NpcAtmosphere, from: [f32; 3], to: [f32; 3], tick: u32, weather: NpcWeather) -> f32 {
     let a = pe_math.Vec3.from_array(from)
@@ -603,12 +589,13 @@ pub fn NpcAtmosphere.visibility(atmo: NpcAtmosphere, from: [f32; 3], to: [f32; 3
     if d < 0.00001f32 { return 1.0f32 }
     let dir = delta.scale(1.0f32 / d)
     let sec = tick.to_f32() / 60.0f32
-    let wet = 1.0f32 + 0.65f32 * weather.rain
-    let ax = 0.0015f32 * weather.fog * wet
-    let ay = atmo.fog_height_m
-    let az = atmo.sea_level_m
-    let aw = 0.0011f32 * weather.fog * wet + 0.008f32 * weather.snow
-    let extinction = atmo_optical_depth(a, b, ax, ay, az, aw)
+    // The air is that of the world, so a character sees as far as the player does.
+    let optics = world.AtmosphereOptics { sea_level_m: atmo.sea_level_m, fog_height_m: atmo.fog_height_m }
+    let w = world.Weather.default()
+    w.fog = weather.fog
+    w.rain = weather.rain
+    w.snow = weather.snow
+    let extinction = world.sky_optical_depth(a, b, world.sky_aerial(optics, w), world.sky_clear_air(optics), world.Clouds.default().base_altitude)
     for vi in 0u64..atmo.volumes.len() {
         let vol = atmo.volumes[vi]
         if atmo_vol_interval(vol, a, dir, sec, d) is .Some((near, far)) {

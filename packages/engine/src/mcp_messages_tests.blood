@@ -135,3 +135,68 @@ pub fn run(_s: str, _i: str) -> Result<str, str> {
         assert value_below(s1, ["result", "merged", "contourSupport"]).as_bool() == .Some(true)
     }
 }
+
+priv fn mcp_ask(sid: str, name: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"call\",\"arguments\":{\"name\":\"${name}\",\"args\":${args},\"session\":\"${sid}\"}}}"
+}
+
+priv fn mcp_edit(sid: str, base: str, ops: str, key: str) -> str {
+    mcp_ask(sid, "scene.patch", "{\"base\":\"${base}\",\"ops\":[${ops}],\"requestKey\":\"${key}\"}")
+}
+
+test "a client that listed the resources is told when a script or the session changes them" {
+    let svc = EngineService.local("/projects/told", Project.blank("told", "Told"))
+    let mcp = McpServer.compact([], .None, false)
+    provide { Errands.Folderless } {
+        let before = mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") ?? ""
+        assert before.contains("\"resources\":{\"listChanged\":false}")
+        mcp.notifies = true
+        let after = mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") ?? ""
+        assert after.contains("\"resources\":{\"listChanged\":true}") && after.contains("\"tools\":{\"listChanged\":true}")
+
+        let list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"}"
+        let opened = match svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\"]}") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let sid = match parse_json_obj(opened) { .Ok(v) => j_opt_str(v, "session") ?? "", .Err(_) => "" }
+        assert !sid.is_empty()
+        let tools = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"engine/session\":\"${sid}\"}}}"
+        assert (mcp.handle_raw(mut svc, tools) ?? "").contains(sid)
+        // Nobody asked for the list yet
+        mcp.note_calls(mut svc, mcp_ask(sid, "session.attach", "{}"))
+        assert !mcp.resources_changed_pending
+        assert (mcp.handle_raw(mut svc, list) ?? "").contains("${sid}/project")
+
+        let step = |mut mcp: McpServer, mut svc: EngineService, message: str| -> bool {
+            let done = !(mcp.handle_raw(mut svc, message) ?? "\"isError\":true").contains("\"isError\":true")
+            mcp.note_calls(mut svc, message)
+            assert done
+            let told = mcp.resources_changed_pending
+            mcp.resources_changed_pending = false
+            told
+        }
+        // A read and an edit that adds no script leave the list as it is
+        assert !step(mut mcp, mut svc, mcp_ask(sid, "project.inspect", "{}"))
+        let source = "pub fn step(s: str, _i: str) -> Result<str, str> { .Ok(s) }"
+        let add = "{\"op\":\"script.set\",\"id\":\"extra\",\"source\":\"${source}\"}"
+        assert step(mut mcp, mut svc, mcp_edit(sid, head_of(svc), add, "a"))
+        assert !step(mut mcp, mut svc, mcp_edit(sid, head_of(svc), add.replace(".Ok(s)", ".Ok(s.clone())"), "b"))
+        assert step(mut mcp, mut svc, mcp_ask(sid, "session.close", "{\"requestKey\":\"c\"}"))
+    }
+}
+
+test "a prompt says what to do, and one that does not exist is refused" {
+    let svc = EngineService.local("/projects/prompts", Project.blank("prompts", "Prompts"))
+    let mcp = McpServer.new([], .None)
+    provide { Errands.Folderless } {
+        let get = |mut mcp: McpServer, mut svc: EngineService, params: str| -> str {
+            mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":${params}}") ?? ""
+        }
+        assert get(mut mcp, mut svc, "{\"name\":\"run-qa\",\"arguments\":{}}").contains("qa.check")
+        assert get(mut mcp, mut svc, "{\"name\":\"author-scene\"}").contains("scene.patch")
+        for bad in ["{\"name\":\"no-such\"}", "{}", "{\"name\":\"run-qa\",\"arguments\":{\"level\":\"x\"}}"] {
+            assert get(mut mcp, mut svc, bad).contains("\"code\":-32602")
+        }
+        assert check_tool_names(svc, ["*", "scene", "scene.patch", "runtime"]) is .Ok(_)
+        assert check_tool_names(svc, ["scene", "scenes"]) is .Err(_)
+        assert check_tool_names(svc, []) is .Ok(_)
+    }
+}

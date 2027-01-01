@@ -1,0 +1,490 @@
+/// Fine lines on a surface: carved seams and cracks, raised veins and weld beads.
+///
+/// Away from the line the mesh stays as it is. Near it, long edges are split until the triangles are about as
+/// small as the line is wide. Then the middle of the line and its borders are cut in as edges, so a groove far
+/// thinner than the triangles around it still has a clean rim. Points that these cuts do not need are merged
+/// again, and only then do the ones inside the line move.
+namespace kernel.organic
+
+/// Triangles that a solid may have after a line. Every later step has to carry them.
+priv const MOST_TRACED: u64 = 300_000
+priv const MOST_STEPS: u64 = 40_000
+/// Edges beside the line as a share of its width, and how fast they may grow away from it.
+priv const CLOSE_BY: f64 = 1.0
+priv const SPREAD: f64 = 0.5
+/// A cut closer to a corner than this share of its edge moves the corner instead of making a needle.
+priv const SNAP: f64 = 0.15
+/// Closer to a border than this share of the half width counts as on it.
+priv const ON: f64 = 0.02
+
+pub struct Stroke {
+    pub points: Vec<[f64; 3]>
+    pub width: f64
+    /// How far the middle of the line stands out, or how deep it lies below 0.
+    pub by: f64
+    pub across: recipe.Across
+    /// Share of the length over which each end runs out.
+    pub fade: f64
+    /// How far the line strays to its sides, and the distance between its turns.
+    pub wander: f64
+    pub step: Option<f64>
+    pub seed: u32
+    pub closed: bool
+    /// Straight from point to point.
+    pub straight: bool
+    pub label: Option<str>
+}
+
+/// The line on the surface, in short steps. Boxes around runs of steps form a binary tree in which the
+/// children of box `i` are `2i + 1` and `2i + 2`.
+priv struct Track {
+    points: Vec<DVec3>
+    normals: Vec<DVec3>
+    low: Vec<DVec3>
+    high: Vec<DVec3>
+    leaves: u64
+    half: f64
+    fade: f64
+}
+/// Where a point lies beside a line.
+@derive(Copy)
+priv struct Beside {
+    /// Distance along the surface.
+    away: f64
+    /// The same with a sign for the side, or nothing past the ends.
+    side: Option<f64>
+    /// The distance in shares of the half width there: 0 in the middle, 1 on the border.
+    out: f64
+    /// How much of its full depth the line has there.
+    full: f64
+}
+priv const NOWHERE: Beside = Beside { away: kernel.INFINITY, side: .None, out: kernel.INFINITY, full: 0.0 }
+
+@deterministic
+pub fn trace(solid: kernel.Solid, s: Stroke) -> kernel.Solid fails { kernel.Fault } {
+    if !(s.width > 0.0 && std.f64.is_finite(s.width) && s.by != 0.0 && std.f64.is_finite(s.by)) {
+        fail kernel.Fault.new("trace_size", "A line needs a width above 0 and a depth or height that is not 0, not ${kernel.short(s.width)} and ${kernel.short(s.by)}.").with_fix("carve(points, 0.002, 0.001)")
+    }
+    if std.f64.abs(s.by) > 2.0 * s.width {
+        fail kernel.Fault.new("trace_steep", "A line ${length_text(s.width)} wide and ${length_text(std.f64.abs(s.by))} deep or high would be a wall, not a line.")
+            .with_fix("Use at most ${length_text(2.0 * s.width)}, or cut and join solids instead.")
+    }
+    let source = Source.new(solid)
+    let track = laid(source, s)?
+    if s.by < 0.0 { reach_in(source, track, -s.by)? }
+    let web = open_web(solid, "draw a line on")?
+    let ways = web_normals(web)
+    refine(mut web, mut ways, track, source)
+    if web.len() > MOST_TRACED {
+        fail kernel.Fault.new("trace_too_fine", "This line would give the shape more than $MOST_TRACED triangles.")
+            .with_fix("Make the line wider or shorter, or `reduce` the shape before drawing on it.")
+    }
+    // Which of the cuts each point lies on. 0 is none.
+    let cut = Vec.filled<u32>(web.points.len(), 0u32)
+    let middle = |p: DVec3, n: DVec3| -> Option<f64> {
+        let at = track.beside(p, n)
+        if at.side is .Some(side) { if at.away < 3.0 * s.width { return .Some(side / track.half) } }
+        .None
+    }
+    embed(mut web, mut ways, mut cut, 1, middle)
+    let borders: Vec<f64> = match s.across { .Round => [1.0, 0.64], .Vee => [1.0], .Flat => [1.0, 0.72], .Soft => [1.0, 0.55] }
+    for i in 0..borders.len() {
+        let border = borders[i]
+        embed(mut web, mut ways, mut cut, i.to_u32() + 2, |p: DVec3, n: DVec3| -> Option<f64> {
+            let at = track.beside(p, n)
+            if at.out < 4.0 { .Some(at.out - border) } else { .None }
+        })
+    }
+    tidy(mut web, ways, cut, track)
+    // Surfaces are looked up before the points move.
+    let surfaces = freed(solid)
+    let own = surfaces.len().to_u32()
+    if s.label is .Some(name) {
+        for i in 0..own.to_u64() {
+            let named = surfaces[i].clone()
+            named.name = name.clone()
+            surfaces.push(named)
+        }
+    }
+    let marked = s.label is .Some(_)
+    let out = solid_of(web, move surfaces, |p: DVec3, mut c: Scratch| -> u32 {
+        let .Some(at) = source.project(p, mut c.hint) else { return 0u32 }
+        let surface = source.surface(at.triangle)
+        if marked && track.beside(p, at.normal).out < 1.0 { surface + own } else { surface }
+    })
+    ways = web_normals(web)
+    let moved = Vec.filled<DVec3>(ways.len(), DVec3.ZERO)
+    each(mut moved, 64, |i: u64, mut _c: Scratch| -> DVec3 {
+        let p = web.points[i]
+        let at = track.beside(p, ways[i])
+        if at.out >= 1.0 - ON { p } else { p + ways[i] * (s.by * at.full * section(at.out, s.across)) }
+    })
+    web.points = move moved
+    let (points, _) = web.finish()
+    out.points = move points
+    out
+}
+/// The height across a line, from 1 in its middle to 0 at its border.
+@deterministic
+priv fn section(out: f64, across: recipe.Across) -> f64 {
+    let left = 1.0 - out
+    match across {
+        .Round => std.f64.sqrt(kernel.max(1.0 - out * out, 0.0))
+        .Vee => left
+        .Flat => kernel.min(left / 0.28, 1.0)
+        .Soft => (1.0 - out * out) * (1.0 - out * out)
+    }
+}
+
+/// Lay the points on the surface and join them there in steps shorter than the line is wide.
+@deterministic
+priv fn laid(source: Source, s: Stroke) -> Track fails { kernel.Fault } {
+    let scratch = Scratch.new()
+    let knots: Vec<DVec3> = []
+    for p in s.points {
+        let at = source.onto(DVec3.from_array(p), mut scratch).point
+        if knots.is_empty() || kernel.distance(knots[knots.len() - 1], at) > 0.01 * s.width { knots.push(at) }
+    }
+    if s.closed && knots.len() > 2 && kernel.distance(knots[0], knots[knots.len() - 1]) > 0.01 * s.width { knots.push(knots[0]) }
+    let n = knots.len()
+    if n < 2 {
+        fail kernel.Fault.new("trace_points", "A line needs at least two places on the surface that are apart.").with_fix("carve([[0.0, 0.1, 0.0], [0.1, 0.1, 0.0]], 0.002, 0.001)")
+    }
+    let total = 0.0
+    for i in 1..n { total += kernel.distance(knots[i - 1], knots[i]) }
+    let turn = s.step ?? 4.0 * s.width
+    let pace = if s.wander > 0.0 { kernel.min(0.5 * s.width, 0.2 * turn) } else { 0.5 * s.width }
+    if total / pace > MOST_STEPS.to_f64() {
+        fail kernel.Fault.new("trace_too_long", "A line ${length_text(total)} long and ${length_text(s.width)} wide is too fine to be a shape.")
+            .with_fix("Make it at least ${length_text(neat_step(2.0 * total / MOST_STEPS.to_f64()))} wide, or draw it on the texture.")
+    }
+    let line: Vec<DVec3> = []
+    for i in 1..n {
+        let (a, b) = (knots[i - 1], knots[i])
+        let loops = s.closed && n > 3
+        let before = if i > 1 { knots[i - 2] } else if loops { knots[n - 2] } else { a * 2.0 - b }
+        let after = if i + 1 < n { knots[i + 1] } else if loops { knots[1] } else { b * 2.0 - a }
+        let count = kernel.max(std.f64.ceil(kernel.distance(a, b) / pace), 1.0)
+        for k in 0..count.to_u64() {
+            let t = k.to_f64() / count
+            line.push(if s.straight { kernel.lerp(a, b, t) } else { through(before, a, b, after, t) })
+        }
+    }
+    line.push(knots[n - 1])
+    let last = line.len() - 1
+    let places = Vec.filled<Place>(line.len(), Place { point: DVec3.ZERO, normal: DVec3.Y, triangle: 0 })
+    each(mut places, 64, |i: u64, mut c: Scratch| -> Place { source.onto(line[i], mut c) })
+    if s.wander > 0.0 {
+        let strayed = Vec.filled<Place>(line.len(), places[0])
+        each(mut strayed, 64, |i: u64, mut c: Scratch| -> Place {
+            let (a, b) = (places[if i > 0 { i - 1 } else if s.closed { last - 1 } else { 0u64 }].point, places[if i < last { i + 1 } else if s.closed { 1u64 } else { last }].point)
+            let across = kernel.unit_or_zero(places[i].normal.cross(b - a))
+            source.onto(places[i].point + across * (s.wander * stray(i.to_f64() / last.to_f64(), total / turn, s)), mut c)
+        })
+        places = move strayed
+    }
+    Track.new([p.point for p in places], [p.normal for p in places], 0.5 * s.width, if s.closed { 0.0 } else { s.fade })
+}
+@inline @deterministic
+priv fn part_way(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+priv fn neat_step(x: f64) -> f64 {
+    let unit = 0.0001
+    std.f64.ceil(x / unit) * unit
+}
+/// Smooth noise from -1 to 1 along the line. On a closed one it comes back to where it began.
+@deterministic
+priv fn stray(share: f64, turns: f64, s: Stroke) -> f64 {
+    let seed = s.seed.to_u64() << 8
+    let place = |size: f64| -> DVec3 {
+        if !s.closed { return DVec3.new(share * turns * size, 0.37, 0.71) }
+        let (angle, radius) = (2.0 * kernel.PI * share, turns * size / (2.0 * kernel.PI))
+        DVec3.new(radius * kernel.cos(angle), radius * kernel.sin(angle), 0.71)
+    }
+    kernel.clamp(1.5 * hills(place(1.0), seed) + 0.75 * hills(place(2.0), seed | 1), -1.0, 1.0)
+}
+/// A smooth curve from `b` to `c` that comes from `a` and goes on to `d`: Catmull and Rom (1974), timed by the
+/// root of the distances so it makes no loops where points lie close together.
+@deterministic
+priv fn through(a: DVec3, b: DVec3, c: DVec3, d: DVec3, t: f64) -> DVec3 {
+    let time = |p: DVec3, q: DVec3| -> f64 { kernel.max(std.f64.sqrt(kernel.distance(p, q)), 1.0e-9) }
+    let t1 = time(a, b)
+    let t2 = t1 + time(b, c)
+    let t3 = t2 + time(c, d)
+    let x = part_way(t1, t2, t)
+    let mix = |p: DVec3, q: DVec3, from: f64, to: f64| -> DVec3 { p * ((to - x) / (to - from)) + q * ((x - from) / (to - from)) }
+    let (ab, bc, cd) = (mix(a, b, 0.0, t1), mix(b, c, t1, t2), mix(c, d, t2, t3))
+    mix(mix(ab, bc, 0.0, t2), mix(bc, cd, t1, t3), t1, t2)
+}
+/// Whether there is enough material below the line.
+@deterministic
+priv fn reach_in(source: Source, track: Track, depth: f64) fails { kernel.Fault } {
+    for i in 0..track.points.len() {
+        if i % 4 != 0 { continue }
+        let (p, n) = (track.points[i], track.normals[i])
+        let .Some(under) = source.sample(p - n * (1.25 * depth), NONE) else { continue }
+        if under.distance >= 0.0 {
+            fail kernel.Fault.new("trace_too_deep", "A line ${length_text(depth)} deep breaks through the wall at ${kernel.short(p.x)}, ${kernel.short(p.y)}, ${kernel.short(p.z)}.")
+                .with_fix("Make it less deep, or lead it past the thin place.")
+        }
+    }
+}
+
+@deterministic
+priv fn Track.new(move points: Vec<DVec3>, move normals: Vec<DVec3>, half: f64, fade: f64) -> Track {
+    let steps = points.len() - 1
+    let leaves = 1u64
+    while leaves < steps { leaves *= 2 }
+    let low = Vec.filled<DVec3>(2 * leaves - 1, DVec3.splat(kernel.INFINITY))
+    let high = Vec.filled<DVec3>(2 * leaves - 1, DVec3.splat(-kernel.INFINITY))
+    for i in 0..steps {
+        low[leaves - 1 + i] = kernel.min3(points[i], points[i + 1])
+        high[leaves - 1 + i] = kernel.max3(points[i], points[i + 1])
+    }
+    let i = leaves - 1
+    while i > 0 {
+        i -= 1
+        low[i] = kernel.min3(low[2 * i + 1], low[2 * i + 2])
+        high[i] = kernel.max3(high[2 * i + 1], high[2 * i + 2])
+    }
+    Track { points: move points, normals: move normals, low: move low, high: move high, leaves, half, fade }
+}
+@inline @deterministic
+priv fn Track.box_away(t: Track, i: u64, p: DVec3) -> f64 {
+    let (a, b) = (t.low[i] - p, p - t.high[i])
+    let out = kernel.max3(kernel.max3(a, b), DVec3.ZERO)
+    out.length_squared()
+}
+/// Where a point of a surface that faces `way` lies beside the line. What faces the other way is the back of a
+/// thin wall.
+@deterministic
+priv fn Track.beside(t: Track, p: DVec3, way: DVec3) -> Beside {
+    let (best, place, share) = (kernel.INFINITY, NONE.to_u64(), 0.0f64)
+    let stack: Vec<u64> = Vec.with_capacity(24)
+    stack.push(0)
+    while (try stack.pop()).ok() is .Some(i) {
+        if t.box_away(i, p) >= best { continue }
+        if i + 1 < t.leaves {
+            let (l, r) = (2 * i + 1, 2 * i + 2)
+            // The nearer one comes off the stack first.
+            if t.box_away(l, p) < t.box_away(r, p) {
+                stack.push(r)
+                stack.push(l)
+            } else {
+                stack.push(l)
+                stack.push(r)
+            }
+            continue
+        }
+        let k = i + 1 - t.leaves
+        if (t.normals[k] + t.normals[k + 1]).dot(way) <= 0.0 { continue }
+        let (a, run) = (t.points[k], t.points[k + 1] - t.points[k])
+        let x = kernel.clamp((p - a).dot(run) / kernel.max(run.length_squared(), 1.0e-300), 0.0, 1.0)
+        let d = kernel.distance_squared(p, a + run * x)
+        if d < best {
+            best = d
+            place = k
+            share = x
+        }
+    }
+    if place == NONE.to_u64() { return NOWHERE }
+    let (a, b) = (t.points[place], t.points[place + 1])
+    let n = kernel.unit_or_zero(kernel.lerp(t.normals[place], t.normals[place + 1], share))
+    let v = p - kernel.lerp(a, b, share)
+    let flat = v - n * v.dot(n)
+    let away = flat.length()
+    let steps = (t.points.len() - 1).to_f64()
+    let along = (place.to_f64() + share) / steps
+    let past = place == 0 && share <= 0.0 || place + 2 == t.points.len() && share >= 1.0
+    let full = if t.fade > 0.0 {
+        let x = kernel.min(kernel.min(along, 1.0 - along) / t.fade, 1.0)
+        std.f64.sqrt(kernel.max(x * (2.0 - x), 0.0))
+    } else { 1.0f64 }
+    let side: Option<f64> = if past { .None } else { .Some(if flat.dot(n.cross(b - a)) < 0.0 { -away } else { away }) }
+    Beside { away, side, out: away / (t.half * kernel.max(full, 1.0e-3)), full }
+}
+
+/// Split long edges near the line. The new points go onto the curve that the facets stand for, or a coarse
+/// cylinder would show its flat sides around the line. Nothing else changes.
+@deterministic
+priv fn refine(mut web: Web, mut ways: Vec<DVec3>, track: Track, source: Source) {
+    let width = 2.0 * track.half
+    let wanted_at = |p: DVec3, n: DVec3| -> f64 { CLOSE_BY * width + SPREAD * kernel.max(track.beside(p, n).away - width, 0.0) }
+    let length = Vec.filled<f64>(web.points.len(), 0.0)
+    each(mut length, 64, |i: u64, mut _c: Scratch| -> f64 { wanted_at(web.points[i], ways[i]) })
+    for _ in 0u64..60u64 {
+        let long: Vec<Ranked> = []
+        for h in 0..web.halves() {
+            if !web.is_live(h / 3) { continue }
+            let (a, b) = (web.from(h), web.to(h))
+            if a >= b { continue }
+            let l = web.length(h)
+            if l > TOO_LONG * kernel.min(length[a.to_u64()], length[b.to_u64()]) { long.push(Ranked { by: l, half: h }) }
+        }
+        if long.is_empty() || web.len() > MOST_TRACED { return }
+        long.sort_unstable_by { a, b => largest_first(a, b) }
+        // Each triangle is cut once, through its longest edge, before its new edges are looked at.
+        let done = Vec.filled<bool>(web.triangles.len(), false)
+        let chosen: Vec<[u32; 2]> = []
+        for x in long {
+            let (t, s) = ((x.half / 3).to_u64(), (web.twin(x.half) / 3).to_u64())
+            if done[t] || done[s] { continue }
+            done[t] = true
+            done[s] = true
+            chosen.push([web.from(x.half), web.to(x.half)])
+        }
+        let old = length.len()
+        for e in chosen { put_on(mut web, mut ways, e[0], e[1], 0.5) }
+        let places = Vec.filled<Place>(chosen.len(), Place { point: DVec3.ZERO, normal: DVec3.Y, triangle: 0 })
+        each(mut places, 64, |i: u64, mut c: Scratch| -> Place { source.onto(web.points[old + i], mut c) })
+        for i in 0..places.len() {
+            let v = old + i
+            if web.may_move(v.to_u32(), places[i].point) {
+                web.points[v] = places[i].point
+                ways[v] = places[i].normal
+            }
+        }
+        for i in old..web.points.len() { length.push(wanted_at(web.points[i], ways[i])) }
+    }
+}
+/// Put a point on the edge between two vertices.
+@deterministic
+priv fn put_on(mut web: Web, mut ways: Vec<DVec3>, a: u32, b: u32, share: f64) {
+    web.split(web.run(a, b), kernel.lerp(web.point(a), web.point(b), share))
+    ways.push(kernel.unit_or_zero(kernel.lerp(ways[a.to_u64()], ways[b.to_u64()], share)))
+}
+/// The half edge from one vertex to another, or none.
+@deterministic
+priv fn Web.run(w: Web, a: u32, b: u32) -> u32 {
+    let h = w.first(a)
+    while h != NONE {
+        if w.to(h) == b { return h }
+        h = w.after(h, a)
+    }
+    NONE
+}
+
+/// Cut the mesh open along the places where `value` is 0, and note `number` for the points there. The value is
+/// counted in half widths of the line.
+@deterministic
+priv fn embed(mut web: Web, mut ways: Vec<DVec3>, mut cut: Vec<u32>, number: u32, value: |DVec3, DVec3| -> Option<f64>) {
+    let values = Vec.filled<Option<f64>>(web.points.len(), .None)
+    each(mut values, 64, |i: u64, mut _c: Scratch| -> Option<f64> { value(web.points[i], ways[i]) })
+    for i in 0..values.len() { if values[i] is .Some(x) { if std.f64.abs(x) <= ON { cut[i] = number } } }
+    let crossed: Vec<[u32; 2]> = []
+    for h in 0..web.halves() {
+        if !web.is_live(h / 3) { continue }
+        let (a, b) = (web.from(h), web.to(h))
+        if a < b && crosses(values[a.to_u64()], values[b.to_u64()]) { crossed.push([a, b]) }
+    }
+    for e in crossed {
+        let (a, b) = (e[0], e[1])
+        // An end may have moved onto the line by now.
+        if !crosses(values[a.to_u64()], values[b.to_u64()]) { continue }
+        let (p, q, m, n) = (web.point(a), web.point(b), ways[a.to_u64()], ways[b.to_u64()])
+        let (low, high, at_low, at_high) = (0.0f64, 1.0f64, values[a.to_u64()] ?? 0.0, values[b.to_u64()] ?? 0.0)
+        let (share, left) = (0.5f64, kernel.INFINITY)
+        for _ in 0u64..6u64 {
+            share = part_way(low, high, kernel.clamp(at_low / (at_low - at_high), 0.05, 0.95))
+            left = value(kernel.lerp(p, q, share), kernel.unit_or_zero(kernel.lerp(m, n, share))) ?? kernel.INFINITY
+            if std.f64.abs(left) < 0.2 * ON || !std.f64.is_finite(left) { break }
+            if left * at_low > 0.0 {
+                low = share
+                at_low = left
+            } else {
+                high = share
+                at_high = left
+            }
+        }
+        // Between two bends the sides can change without a line in between.
+        if !(std.f64.abs(left) < 0.25) { continue }
+        let end: Option<u32> = if share < SNAP { .Some(a) } else if share > 1.0 - SNAP { .Some(b) } else { .None }
+        if end is .Some(v) {
+            let there = kernel.lerp(p, q, share)
+            // A point of an earlier cut stays on that one.
+            if cut[v.to_u64()] == 0 && web.may_move(v, there) {
+                web.points[v.to_u64()] = there
+                values[v.to_u64()] = .Some(0.0)
+                cut[v.to_u64()] = number
+                continue
+            }
+        }
+        put_on(mut web, mut ways, a, b, share)
+        values.push(.Some(0.0))
+        cut.push(number)
+    }
+}
+@inline @deterministic
+priv fn crosses(a: Option<f64>, b: Option<f64>) -> bool {
+    let (.Some(x), .Some(y)) = (a, b) else { return false }
+    x * y < 0.0 && std.f64.abs(x) > ON && std.f64.abs(y) > ON
+}
+/// A free vertex can go to `at` without turning a face over.
+@deterministic
+priv fn Web.may_move(w: Web, v: u32, at: DVec3) -> bool {
+    if w.held(v) > 0 { return false }
+    let h = w.first(v)
+    while h != NONE {
+        if !keeps_direction(w, h, at) { return false }
+        h = w.after(h, v)
+    }
+    true
+}
+
+/// Merge points that lie close together along one cut, and points between two cuts into either, then turn edges
+/// so that the triangles are not thinner than they need be.
+@deterministic
+priv fn tidy(mut web: Web, ways: Vec<DVec3>, cut: Vec<u32>, track: Track) {
+    let places = Vec.filled<Beside>(web.points.len(), NOWHERE)
+    each(mut places, 64, |i: u64, mut _c: Scratch| -> Beside { track.beside(web.points[i], ways[i]) })
+    let short = 0.62 * CLOSE_BY * 2.0 * track.half
+    let same = |a: u64, b: u64| -> bool {
+        if cut[a] != cut[b] { return false }
+        let (.Some(x), .Some(y)) = (places[a].side, places[b].side) else { return false }
+        cut[a] == 1 || x * y > 0.0
+    }
+    for _ in 0u64..4u64 {
+        let merged = 0u64
+        for h in 0..web.halves() {
+            if !web.is_live(h / 3) { continue }
+            let (a, b) = (web.from(h), web.to(h))
+            let (i, j) = (a.to_u64(), b.to_u64())
+            if places[j].out > 1.4 || web.length(h) > short { continue }
+            if !(cut[j] == 0 || same(i, j)) || web.held(b) > 0 || !web.may_collapse(h) { continue }
+            if !web.may_join(b, a) { continue }
+            web.collapse(h, web.point(a))
+            merged += 1
+        }
+        if merged == 0 { break }
+    }
+    for _ in 0u64..4u64 {
+        let turned = 0u64
+        for h in 0..web.halves() {
+            if !web.is_live(h / 3) || web.from(h) > web.to(h) { continue }
+            let v = web.diamond(h)
+            let (i, j) = (v[0].to_u64(), v[1].to_u64())
+            if places[i].out > 8.0 || places[j].out > 8.0 || cut[i] != 0 && cut[i] == cut[j] { continue }
+            let (a, b, c, d) = (web.point(v[0]), web.point(v[1]), web.point(v[2]), web.point(v[3]))
+            let was = kernel.min(fullness(a, b, c), fullness(b, a, d))
+            if kernel.min(fullness(d, b, c), fullness(c, a, d)) <= 1.05 * was || !may_turn(web, v) || !web.may_flip(h) { continue }
+            web.flip(h)
+            turned += 1
+        }
+        if turned == 0 { break }
+    }
+}
+/// How far a triangle is from a needle: its double area in shares of the square over its longest edge.
+@inline @deterministic
+priv fn fullness(a: DVec3, b: DVec3, c: DVec3) -> f64 {
+    let longest = kernel.max(kernel.max(kernel.distance_squared(a, b), kernel.distance_squared(b, c)), kernel.distance_squared(c, a))
+    (b - a).cross(c - a).length() / kernel.max(longest, 1.0e-300)
+}
+/// Whether vertex `v` can go into its neighbour `to` without turning a face over.
+@deterministic
+priv fn Web.may_join(w: Web, v: u32, to: u32) -> bool {
+    let h = w.first(v)
+    while h != NONE {
+        if w.to(h) != to && w.from(prev(h)) != to && !keeps_direction(w, h, w.point(to)) { return false }
+        h = w.after(h, v)
+    }
+    true
+}

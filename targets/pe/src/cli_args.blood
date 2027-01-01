@@ -8,6 +8,21 @@ fn program_request(op: str) -> bool {
         || op == "build.verify" || op == "export.web" || op == "export.native" || op == "export.zip"
 }
 
+/// Drawing needs a player and a model file needs a decoder. The service of the engine has neither: by
+/// itself it plans a picture without making it and refuses the file. Every way in that serves
+/// the tool asks here first, so that the same request does the same through all of them.
+fn host_request(op: str) -> bool {
+    op == "render.capture" || op == "view.diagnose" || op == "render.sweep" || op == "render.export"
+        || op == "render.close" || op == "session.close" || op == "asset.import"
+}
+
+/// Whether a request asks for a job instead of an answer.
+fn asks_for_job(op: str, payload: str) -> bool {
+    if engine.JobKind.of_operation(op) is .None { return false }
+    let .Ok(args) = engine.parse_json_obj(payload) else { return false }
+    engine.j_opt_bool(args, "background", false)
+}
+
 /// These commands use the native authoring host for workspace caches,
 /// staged edits and GPU evidence. A generic plugin call has no worker.
 fn authoring_workspace_op(svc: engine.EngineService, op: str) -> bool {
@@ -20,7 +35,9 @@ fn handle_program_tools(
 ) -> Option<str> needs { engine.Errands } {
     mcp.handle_raw_hosted<StockPluginBundle>(mut svc, .Some(bundle), message,
         |mut s: engine.EngineService, op: str, payload: str, active: Option<str>| -> Option<Result<str,engine.EngineFault>> {
-            if !program_request(op) && !authoring_workspace_op(s, op) && !browser_game_operation(s, op, payload) { return .None }
+            let here = program_request(op) || authoring_workspace_op(s, op) || browser_game_operation(s, op, payload)
+                || (host_request(op) && !asks_for_job(op, payload))
+            if !here { return .None }
             .Some(program(mut s, op, inject_session_into_json(payload, active)))
         })
 }
@@ -33,7 +50,8 @@ fn handle_plain_tools(
 }
 
 fn mcp_hosted_op(op: str) -> bool {
-    program_request(op) || op == "script.submit" || op == "fluid.build" || op == "fluid.inspect" || op == "fluid.bake" ||
+    // `handle_program_tools` closes a session, because the server of the client has to forget it as well.
+    program_request(op) || (host_request(op) && op != "session.close") || op == "script.submit" || op == "fluid.build" || op == "fluid.inspect" || op == "fluid.bake" ||
         op == "job.status" || op == "job.list" || op == "job.wait" || op == "job.cancel"
 }
 

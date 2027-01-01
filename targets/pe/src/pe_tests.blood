@@ -317,13 +317,13 @@ test "fork_pin_rollback_qualify_and_remap" {
         }
         let delta_ok = match engine.parse_json_obj("{\"deltaPct\":{\"gpuMedian\":2.0}}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
         let delta_over = match engine.parse_json_obj("{\"deltaPct\":{\"gpuMedian\":8.5}}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
-        assert judge_abba_timing(delta_ok, trials_stable, .Some(5.0)) is .Within
-        assert judge_abba_timing(delta_over, trials_stable, .Some(5.0)) is .Over
+        assert judge_abba_timing(delta_ok, trials_stable, 5.0) is .Within
+        assert judge_abba_timing(delta_over, trials_stable, 5.0) is .Over
 
         let trials_noisy = match (try std.json.Value.parse("[{\"source\":\"a\",\"gpu\":[10.0,10.0]},{\"source\":\"b\",\"gpu\":[10.0,10.0]},{\"source\":\"b\",\"gpu\":[10.0,10.0]},{\"source\":\"a\",\"gpu\":[12.0,12.0]}]")) {
             .Ok(v) => move v, .Err(_) => { assert false; return }
         }
-        assert judge_abba_timing(delta_ok, trials_noisy, .Some(5.0)) is .Undecided { .. }
+        assert judge_abba_timing(delta_ok, trials_noisy, 5.0) is .Undecided { .. }
 
         // 3. Full ForkWorkspace init -> status -> record revisions -> qualify -> pin -> rollback!
         let up_src = "${tmp}/upstream_src"
@@ -370,6 +370,23 @@ test "fork_pin_rollback_qualify_and_remap" {
         let proof_cand = match ws.record_qualification(rev_up, rev_ed, true, .Some(true)) { .Ok(p) => p, .Err(_) => { assert false; return } }
         let pin2 = match ws.select_pin(1u64, .Some(rev_ed.clone()), .Some(proof_cand), false) { .Ok(p) => move p, .Err(_) => { assert false; return } }
         assert pin2.generation == 2u64 && pin2.active == .Some(rev_ed.clone()) && pin2.history.len() == 1u64
+
+        // A comparison without measurements qualifies only a revision against itself, and what cannot be read is refused.
+        let trials: Option<str> = .Some("[{\"source\":\"a\",\"gpu\":[10.0]},{\"source\":\"b\",\"gpu\":[10.2]},{\"source\":\"b\",\"gpu\":[10.2]},{\"source\":\"a\",\"gpu\":[10.0]}]")
+        let change: Option<str> = .Some("{\"deltaPct\":{\"gpuMedian\":2.0}}")
+        let .Ok(itself) = ws.qualify(rev_up, rev_up, .None, .None, .None) else { assert false; return }
+        assert itself.contains("\"eligible\":true,\"withinBudget\":null}")
+        let .Ok(unmeasured) = ws.qualify(rev_up, rev_ed, .None, .None, .None) else { assert false; return }
+        assert unmeasured.contains("\"eligible\":false,\"withinBudget\":null,\"undecided\":\"nothing was compared")
+        let .Ok(within) = ws.qualify(rev_up, rev_ed, .Some("5"), change, trials) else { assert false; return }
+        assert within.contains("\"eligible\":true,\"withinBudget\":true}")
+        let .Ok(over) = ws.qualify(rev_up, rev_ed, .Some("1.5"), change, trials) else { assert false; return }
+        assert over.contains("\"eligible\":false,\"withinBudget\":false}")
+        for ceiling in ["ten", "-1", ""] { assert ws.qualify(rev_up, rev_ed, .Some(ceiling.clone()), change, trials) is .Err(_) }
+        assert ws.qualify(rev_up, rev_ed, .Some("5"), .Some("{"), trials) is .Err(_)
+        assert ws.qualify(rev_up, rev_ed, .Some("5"), change, .Some("[")) is .Err(_)
+        assert ws.qualify(rev_up, rev_ed, .None, change, trials) is .Err(_)
+        assert ws.qualify(rev_up, "0".repeat(64u64), .None, .None, .None) is .Err(engine.EngineFault { code: "not_found", .. })
 
         // Rollback restores exact upstream revision (generation 2 -> 3)
         let pin3 = match ws.select_pin(2u64, .None, .None, true) { .Ok(p) => move p, .Err(_) => { assert false; return } }

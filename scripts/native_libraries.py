@@ -19,7 +19,6 @@ Visual Studio prompt. That needs a computer of the platform itself.
 Exit status: 0 everything is there. 1 something is missing, different or failed.
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -28,10 +27,6 @@ import platform
 import shutil
 import subprocess
 import sys
-import tarfile
-import tempfile
-import urllib.request
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RECEIPT = "libraries.json"
@@ -75,13 +70,45 @@ def digest(path):
     return state.hexdigest()
 
 
-def tools_beside_checkout():
-    """PsychoEngine-tools lies beside the main checkout, also when this is another worktree of it."""
+def main_checkout():
+    """The checkout that this worktree belongs to, or this one."""
     try:
         git = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
-        return ROOT.parent / "PsychoEngine-tools"
-    return Path(git).parent.parent / "PsychoEngine-tools"
+        return ROOT
+    return Path(git).parent
+
+
+def archive_folders():
+    """PsychoEngine-tools beside the main checkout, then the archives that this checkout and the main one have loaded."""
+    main = main_checkout()
+    return list(dict.fromkeys([main.parent / "PsychoEngine-tools", ROOT / "ffi/.archives", main / "ffi/.archives"]))
+
+
+def download(entry, kept, name, timeout=60):
+    """Fetch a pinned archive into the folder `kept`. build.sh, native.sh and wasm.sh may start side by side in a
+    fresh checkout, so each writes to a file of its own, and the first complete one stays."""
+    import tempfile
+    import urllib.request
+
+    kept.mkdir(parents=True, exist_ok=True)
+    print("downloading " + entry["url"], file=sys.stderr)
+    handle, part = tempfile.mkstemp(prefix=name + ".", suffix=".part", dir=kept)
+    part = Path(part)
+    try:
+        with os.fdopen(handle, "wb") as file, urllib.request.urlopen(entry["url"], timeout=timeout) as answer:
+            shutil.copyfileobj(answer, file)
+        if digest(part) != entry["sha256"]:
+            raise ValueError(f"{name} from the net has another SHA-256 than the fixed version")
+        try:
+            part.replace(kept / name)
+        except OSError:
+            # Windows replaces no file that another build reads. Then that one is the archive.
+            if not (kept / name).is_file() or digest(kept / name) != entry["sha256"]:
+                raise
+    finally:
+        part.unlink(missing_ok=True)
+    return kept / name
 
 
 def archive(entry, given, offline):
@@ -89,7 +116,7 @@ def archive(entry, given, offline):
     name = entry.get("filename") or url_name
     names = (name,) if name == url_name else (name, url_name)
     kept = ROOT / "ffi/.archives"
-    for folder in ([given] if given else []) + [tools_beside_checkout(), kept]:
+    for folder in ([given] if given else []) + archive_folders():
         if not folder.is_dir():
             continue
         for candidate in names:
@@ -99,16 +126,7 @@ def archive(entry, given, offline):
                 print(f"{path} has another SHA-256 than the fixed version, so it is not used", file=sys.stderr)
     if offline:
         raise ValueError(f"{name} is not on this computer, and --offline does not download it")
-    kept.mkdir(parents=True, exist_ok=True)
-    print("downloading " + entry["url"], file=sys.stderr)
-    part = kept / (name + ".part")
-    with urllib.request.urlopen(entry["url"], timeout=60) as answer, open(part, "wb") as file:
-        shutil.copyfileobj(answer, file)
-    if digest(part) != entry["sha256"]:
-        part.unlink()
-        raise ValueError(f"{name} from the net has another SHA-256 than the fixed version")
-    part.replace(kept / name)
-    return kept / name
+    return download(entry, kept, name)
 
 
 def current(target, wanted, receipt=RECEIPT):
@@ -134,6 +152,8 @@ def place(target, wanted, contents, receipt=RECEIPT):
 
 
 def unpack(entry, path):
+    import zipfile
+
     contents = {}
     with zipfile.ZipFile(path) as box:
         members = dict(entry["files"])
@@ -232,6 +252,9 @@ def codecs_vendor(name, check):
         ("ufbx", codecs_root / "vendor/ufbx/ufbx.c", "ufbx.lib" if windows else "libufbx.a"),
         ("miniaudio", codecs_root / "c/miniaudio_impl.c", "miniaudio.lib" if windows else "libminiaudio.a"),
     ]
+    from concurrent.futures import ThreadPoolExecutor
+    import tempfile
+
     with tempfile.TemporaryDirectory(prefix="codecs-vendor-") as folder:
         work = Path(folder)
 
@@ -281,6 +304,9 @@ def meshoptimizer(name, check):
     else:
         flags += ["-fPIC"]
     library = "meshoptimizer.lib" if windows else "libmeshoptimizer.a"
+    from concurrent.futures import ThreadPoolExecutor
+    import tempfile
+
     with tempfile.TemporaryDirectory(prefix="meshoptimizer-") as folder:
         work = Path(folder)
         cpp_sources = sorted(source.glob("*.cpp"))
@@ -321,6 +347,10 @@ def brotli(name, check, source, offline):
         raise ValueError("no archiver beside " + cc)
     visual = Path(cc).stem.lower() == "cl"
     prefix = BROTLI["prefix"] + "/"
+    from concurrent.futures import ThreadPoolExecutor
+    import tarfile
+    import tempfile
+
     with tempfile.TemporaryDirectory(prefix="brotli-") as folder:
         work = Path(folder)
         src_root = work / "src"

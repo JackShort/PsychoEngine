@@ -249,7 +249,7 @@ priv fn ordered_f32_pair(r: [f32; 2], lo: f32, hi: f32) -> bool {
 
 @deterministic
 pub fn Scatter.build(s: Scatter, t: Terrain, water_y: f32, physics: Option<PhysicsWorld>) -> ScatterResult fails { PcgError } {
-    s.build_inner(t, water_y, physics, OceanWaterField.empty(water_y), .None)?
+    s.build_with_water(t, water_y, physics, OceanWaterField.empty(water_y))?
 }
 
 @deterministic
@@ -260,7 +260,8 @@ pub fn Scatter.build_with_water(
     physics: Option<PhysicsWorld>,
     water_field: OceanWaterField,
 ) -> ScatterResult fails { PcgError } {
-    s.build_inner(t, water_y, physics, water_field, .None)?
+    let ground = GroundColumns.new()
+    s.build_round(t, water_y, physics, water_field, PcgProject.blank(), mut ground)?
 }
 
 @deterministic
@@ -273,7 +274,7 @@ pub fn Scatter.build_for_project(s: Scatter, p: PcgProject, physics: Option<Phys
             .None => OceanWaterField.empty(p.water_y)
         }
     }
-    s.build_inner(p.terrain, p.water_y, physics, wf, p.mesh_terrain)?
+    s.build_with_project(p, p.water_y, physics, wf)?
 }
 
 @deterministic
@@ -284,17 +285,26 @@ pub fn Scatter.build_with_project(
     physics: Option<PhysicsWorld>,
     water_field: OceanWaterField,
 ) -> ScatterResult fails { PcgError } {
-    s.build_inner(p.terrain, water_y, physics, water_field, p.mesh_terrain)?
+    let ground = GroundColumns.new()
+    loop {
+        let round = try s.build_round(p.terrain, water_y, physics, water_field, p, mut ground)
+        if ground.refill(p) { continue }
+        match round {
+            .Ok(done) => return move done
+            .Err(e) => fail e
+        }
+    }
 }
 
 @deterministic
-priv fn Scatter.build_inner(
+priv fn Scatter.build_round(
     s: Scatter,
     t: Terrain,
     water_y: f32,
     physics: Option<PhysicsWorld>,
     water_field: OceanWaterField,
-    mesh_mode: MeshTerrainMode,
+    project: PcgProject,
+    mut ground: GroundColumns,
 ) -> ScatterResult fails { PcgError } {
     t.validate()?
     let mask_filter = s.surface_mask_filter()
@@ -346,7 +356,7 @@ priv fn Scatter.build_inner(
     }
     let spacing = s.spacing.to_f64()
 
-    if !(mesh_mode is .None) {
+    if !(project.mesh_terrain is .None) {
         let cells3 = SpatialHash3.with_capacity(if spacing > 0.0 { min_u64(s.count, 8192u64) } else { 16u64 })
         let spacing_3d = !s.surface_mode.is_top()
         for idx in 0u64..s.count {
@@ -356,7 +366,9 @@ priv fn Scatter.build_inner(
             let sc = (s.scale[0u64].to_f64() + (s.scale[1u64].to_f64() - s.scale[0u64].to_f64()) * stream.unit()?).to_f32()
             let yaw = f64_to_rad(s.yaw_degrees[0u64].to_f64() + (s.yaw_degrees[1u64].to_f64() - s.yaw_degrees[0u64].to_f64()) * stream.unit()?)
             let variation = stream.integer(-2147483648i32, 2147483647i32)?.to_u32()
+            ground.begin_slot()
             for att in 0u8..s.attempts {
+                if ground.slot_waits() { break }
                 result.attempts += 1u32
                 let x = (x0.to_f64() + (x1.to_f64() - x0.to_f64()) * stream.unit()?).to_f32()
                 let z = (z0.to_f64() + (z1.to_f64() - z0.to_f64()) * stream.unit()?).to_f32()
@@ -366,7 +378,7 @@ priv fn Scatter.build_inner(
                     for mi in 0u64..masks.len() { if masks[mi].contains([pt2.x, pt2.y]) { in_m = true; break } }
                     if !in_m { result.rejected.region_rej += 1u32; continue }
                 }
-                let column = sample_mesh_terrain_column(mesh_mode, x, z)
+                let column = ground.at(project, x, z)
                 if column.is_empty() { result.rejected.hole += 1u32; continue }
                 let hit_idxs = select_surface_hit_indices(column.view_of(), s.surface_mode)
                 if hit_idxs.is_empty() { result.rejected.surface += 1u32; continue }

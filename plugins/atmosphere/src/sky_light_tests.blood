@@ -1,0 +1,38 @@
+/// What `sky.inspect` tells of a sky that is no picture.
+namespace pe_atmosphere
+
+priv fn first_row(answer: std.json.Value, key: str, i: u64) -> [f32; 3] {
+    let out: [f32; 3] = [0.0f32; 3]
+    if jget(answer, "rows") is .Some(.List { items: rows }) && jget(rows[i], key) is .Some(.List { items }) {
+        for k in 0u64..3u64 { out[k] = (items[k].as_f64() ?? -1.0).to_f32() }
+    }
+    out
+}
+
+test "the light of a sky is that of the player" {
+    let env = world.Environment.default()
+    env.clouds = 0.0f32
+    let eye = pe_math.Vec3.new(0.0f32, 12.0f32, 0.0f32)
+    let ways = [pe_math.Vec3.unit_y(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y().neg()]
+    let told = sky_light(env, true, "standard", eye, 0.0f32, ways)
+    assert jget(told, "mode") is .Some(.Str { value }) && value == "procedural"
+
+    let player = PhysicalSkyProvider.of(env, false)
+    let light = player.solver.illuminate(player.env, env.weather(), eye, 0.0f32, false)
+    let up = first_row(told, "background", 0u64)
+    assert approx_vec3(light.zenith.truncate(), up[0u64], up[1u64], up[2u64], 0.00001f32)
+    assert up[2u64] > up[0u64]
+    // A matt floor gets the light of the whole sky, a ceiling only what the ground returns
+    let (floor, ceiling) = (first_row(told, "diffuse", 0u64), first_row(told, "diffuse", 2u64))
+    assert floor[2u64] > ceiling[2u64] && ceiling[1u64] > 0.0f32
+    let nothing = first_row(sky_light(env, false, "standard", eye, 0.0f32, ways), "diffuse", 2u64)
+    assert nothing != ceiling
+
+    let sky = world.Sky.default()
+    sky.brightness = 0.5f32
+    sky.ambient = 0.5f32
+    env.sky = .Some(move sky)
+    let plain = sky_light(env, true, "standard", eye, 0.0f32, ways)
+    assert jget(plain, "mode") is .Some(.Str { value }) && value == "constant"
+    assert first_row(plain, "background", 1u64) == [0.5f32, 0.5f32, 0.5f32] && first_row(plain, "diffuse", 1u64) == [0.25f32, 0.25f32, 0.25f32]
+}

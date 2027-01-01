@@ -203,7 +203,6 @@ pub fn UiOverlayPipelines.create(
     let aw = if atlas_w > 0u32 { atlas_w } else { 64u32 }
     let ah = if atlas_h > 0u32 { atlas_h } else { 64u32 }
     let gp = if glyph_pages > 0u32 { glyph_pages } else { 1u32 }
-    let cp = 1u32
     let qcap = if initial_quads > 0u64 { initial_quads } else { 256u64 }
     let q_bytes = qcap * 128u64
 
@@ -226,8 +225,9 @@ pub fn UiOverlayPipelines.create(
     })?
     let glyph_view = device.create_image_view(glyph_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
 
+    // A page takes 16 MiB, and most games never show a coloured glyph. The first one brings its page.
     let color_glyph_img = device.create_image("pe_ui_color_glyphs", pe_gpu_abi.ImageDesc {
-        width: interface.GLYPH_PAGE, height: interface.GLYPH_PAGE, layers: cp
+        width: 1u32, height: 1u32
         format: pe_gpu_abi.FMT_RGBA8UNORM
         usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC
     })?
@@ -257,7 +257,7 @@ pub fn UiOverlayPipelines.create(
         quad_buf, quad_capacity: qcap, screen_buf
         atlas_w: aw, atlas_h: ah, atlas_img, atlas_view
         glyph_pages: gp, glyph_img, glyph_view
-        color_glyph_pages: cp, color_glyph_img, color_glyph_view
+        color_glyph_pages: 0u32, color_glyph_img, color_glyph_view
         dummy_depth_img, dummy_depth_view, bound_depth_view_id: dummy_depth_view.id, sampler: samp
         programs, own_programs, bg, surface_bg
         uploaded_patches: 0u64, uploaded_color_patches: 0u64, memory_bytes: 0u64
@@ -334,13 +334,14 @@ pub fn UiOverlayPipelines.ensure_glyph_pages(
 }
 
 /// Ensures the paged RGBA8 bitmap color emoji texture array (`@binding(6) colorGlyphs`)
-/// holds at least `needed_pages` layers, preserving existing layers via GPU copy.
+/// holds at least `needed_pages` layers, preserving existing layers via GPU copy. Until the first emoji
+/// there is none, and a single texel stands in.
 pub fn UiOverlayPipelines.ensure_color_glyph_pages(
     mut ui: UiOverlayPipelines,
     mut device: pe_gpu_abi.GpuDevice,
     needed_pages: u32,
 ) fails { pe_gpu_abi.AbiError } {
-    let want = if needed_pages > 0u32 { needed_pages } else { 1u32 }
+    let want = needed_pages
     if want <= ui.color_glyph_pages { return }
     let next_img = device.create_image("pe_ui_color_glyphs", pe_gpu_abi.ImageDesc {
         width: interface.GLYPH_PAGE, height: interface.GLYPH_PAGE, layers: want
@@ -348,14 +349,16 @@ pub fn UiOverlayPipelines.ensure_color_glyph_pages(
         usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC
     })?
     let next_view = device.create_image_view(next_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
-    let enc = pe_gpu_abi.CommandEncoder.new()
-    enc.copy_image(
-        .Image { image: ui.color_glyph_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
-        .Image { image: next_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
-        [interface.GLYPH_PAGE, interface.GLYPH_PAGE, ui.color_glyph_pages],
-    )
-    let copy_fence = device.queue_submit(enc)?
-    let _ = device.complete_fence(copy_fence)
+    if ui.color_glyph_pages > 0u32 {
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        enc.copy_image(
+            .Image { image: ui.color_glyph_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            .Image { image: next_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            [interface.GLYPH_PAGE, interface.GLYPH_PAGE, ui.color_glyph_pages],
+        )
+        let copy_fence = device.queue_submit(enc)?
+        let _ = device.complete_fence(copy_fence)
+    }
     let old_img = ui.color_glyph_img
     let old_view = ui.color_glyph_view
     ui.color_glyph_img = next_img

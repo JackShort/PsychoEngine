@@ -156,7 +156,7 @@ The mixer does not touch the physics world. Obstruction reaches it as `mix.acous
 
 `voice` is the trigger's `id`, or the `instance` of a continuous sound. An instance that starts more than once can have two starts sounding at a time, the release of one and the next. `start` picks one, counted from 0 in time order. Without it a row belongs to the latest start at that time. Two rows for one start at the same sample are refused. A time is a `sample` or a `tick`. The value of the first row holds from the start of the voice, the last row holds to its end and values between rows are interpolated, then smoothed by `smoothMs`. Optional `diffraction` carries the diffracting silhouette edge position (`edge`), total bent path length (`length`), diffraction attenuation (`gain`) and low-pass cutoff (`lowpass`), steering the apparent virtual source toward the corner as direct sight closes. A voice with no rows is unobstructed. Up to 65536 rows fit in one request.
 
-`audio.render` with a `run` writes these rows for you. During the private replay it casts rays from the camera to every positional voice through the [scene query](scene-queries.md) index of that tick, the same queries NPC hearing uses. The reply's `source.acoustics` reports `voices`, `rows`, `probes`, `rays`, `peakRaysPerTick`, `deferred` and `budget`.
+`audio.render` with a `run` writes these rows for you. During the private replay it follows every positional voice, also one that a sound cursor plays, and casts rays from the camera through the [scene query](scene-queries.md) index of that tick, the same queries NPC hearing uses. It is the probe of [live play](#live-occlusion) with the same budget, so walls, portals and corners are heard as in the game. The reply's `source.acoustics` reports `voices`, `rows`, `probes`, `rays`, `peakRaysPerTick`, `deferred` and `budget`. When a zone is [tied to an entity](audio.md#rooms-that-follow-an-entity), the replay also writes `mix.rooms`, and `source.rooms` counts its reports.
 
 Each tick the rays are shared out under `budget`. A voice that has just started is measured first, then the voices measured longest ago. With five rays and one opening a measurement costs seven rays, so the default budget measures 13 voices a tick and 32 voices about every third tick. A voice waits at most a few ticks for its first measurement and, since the rows are known before the mix starts, it begins already muffled. Results change on a 256-sample control lattice with linear ramps on every gain, corner and delay, so a wall edge never clicks.
 
@@ -232,7 +232,7 @@ A voice of a sound bank that is too quiet to hear rests, which saves nearly all 
 - A voice rests once its level has stayed 84 dB below full scale or lower for a quarter of a second, or from its start if it begins that quiet. The level is an upper estimate from the graph or what is left of the clip, its parameters and envelopes, distance, walls and the gain of its bus. A graph that rings on, for example through a delay, first gets the time for that. With more than 64 `graphMix.voices` the limit is lower.
 - Its clock goes on. File readers, oscillators, envelopes, moves and parameters stand where they would have been. It is back in the sample in which it could be heard again, with its filters already ringing, so there is no fade and no missing start. A listener who jumps next to it hears it at once.
 - A jump into a crowd brings back the loudest voices at once and the others within the next blocks of 5 ms, each with a fade of one block. How many fit into a block depends on how long their graphs ring. By default it is about 15 to 30, and more with a higher `graphMix.voices`. Clips and sounds without a place never wait.
-- The decision depends only on the game and the mix clock and never on how busy the computer is, so a film still has the samples of `audio.render`, and the size of the blocks makes no difference.
+- The decision depends only on the game and the mix clock and never on how busy the computer is, so two renders have the same samples, and the size of the blocks makes no difference.
 - A voice in a zone goes on feeding that zone's reverb, wherever the listener is. Only the paths to the ears rest then. The same goes for a graph with a `reverb` node, a long `delay` or an oscillator with a `modulator`.
 
 To let distant sounds rest, let them fall silent. With `"model": "linear"` and `rolloff` 1 a sound is silent from `max` on. With `inverse` it stays as loud beyond `max` as it is there: with `min` 1 and `max` 60 that is 36 dB down, which can be heard. A sound that a script or a parameter turns down to 0 rests too, wherever it is.
@@ -258,21 +258,9 @@ The stream returns ten stereo lanes under `spatial`: the five buses, then the fi
 
 ### Film
 
-The film mix runs the same page code offline, so under `spatial` it also renders positional clips and footfalls in the stream, with the camera keys as the listener. For a still camera the result equals `audio.render` of the same events sample for sample, zone reverb included, and two renders are identical. `tests/e2e/film_audio.py` checks clips of both players against `audio.render`. On a tracking shot the two are not sample-identical: the stream glides the listener between camera keys and reads a clip through its Doppler resampler while anything moves. How far they differ there has not been measured.
+`film.render` mixes with the player of the game, offline. Under `spatial` it therefore renders positional clips and footfalls in the stream too, with the camera keys as the listener, the head model, distance, air and the reverb of the zones. Two renders are identical. The stream glides the listener between camera keys and reads a clip through its Doppler resampler while anything moves, so on a tracking shot a film is not sample-identical to `audio.render`.
 
-Film measures occlusion as well. While it builds the mix input, the film clock replays the take a second time and runs `LiveProbe` along the cut. Each listener window, the frames heard from one shot, is measured every 800 film samples from that frame's camera eye against the colliders of the source tick the shot shows at that moment. A clip that rings across a cut is measured again in the next shot, against that shot's tick. When a later shot cuts back in the take and repeats a sound, the repeat is a clip of its own, measured in that shot. Each window spends at most `occlusion.budget` rays per 800 film samples. The replay only reads the world and must end on the take's recorded digest.
-
-Every graph sound that starts with `at` is named in its event's `voice`, `film.v0`, `film.v1` and so on in mix order, and the stream plays it under that name. The input's `acoustics` holds the rows on the film clock:
-
-```json
-{"voice": "film.v0", "sample": 16000, "obstruction": [0.2, 1000, 1, 20000]}
-```
-
-`soundtrack()` queues each row on the stream at its sample plus the 432-sample guard, after the sound's own start. A sound's first row applies from its start, as in `audio.render`, so it never opens clear. A row between two equal neighbours is left out because the stream interpolates between rows. The input's `occlusion` reports `voices`, `rows`, `measured`, `rays`, `peakRaysPerTick`, `deferred`, `budget` and `unmeasuredShots`, and the plan's `mix.json` keeps it. A mix holds up to 32768 rows.
-
-A bank with no `spatial` block, or with `occlusion.enabled: false`, gets no `voice`, `acoustics` or `occlusion`, and no second replay. Its mix input and master are what they were before film measured occlusion.
-
-A shot whose source time runs backwards cannot be served by one forward replay. It is listed in `unmeasuredShots`, and a voice heard during it keeps its last row. Sounds that follow a sound cursor use the browser's stereo panner and are not measured.
+A film does not hear walls. It measures no occlusion, so a sound behind a wall is as clear as one in view, and a zone that is [tied to an entity](audio.md#rooms-that-follow-an-entity) stays silent. `audio.render` with the `run` has both.
 
 ## Where it applies
 
@@ -281,7 +269,7 @@ A shot whose source time runs backwards cannot be served by one forward replay. 
 | `audio.render` and `SoundBank.mix` | Complete, for finite and continuous sounds. Occlusion is measured during the replay of a run. |
 | Graph sounds in the browser, live | Finite clips with `at` and continuous graphs are rendered by the same code in the audio worklet: head model, distance, air, Doppler, portals and zone reverb. Occlusion is measured each simulation step. |
 | Graph sounds in a network session | The same as live play, in both deterministic lockstep and server-projected (`mode: "projected"`) rooms. Each peer compiles the player WebAssembly module once for the `AudioWorklet` and measures live raycast occlusion against its own game, as described under [Live occlusion](#live-occlusion). A page that is not a secure origin, such as a LAN address over plain HTTP, has no audio worklet, so the last row applies. |
-| Graph sounds in film | The same renderer, offline. Occlusion is measured shot by shot from a second replay of the take, except during reverse shots. |
+| Graph sounds in film | The same renderer, offline. Without occlusion and without the zones that follow an entity. |
 | WAV-file and preset cues, and sounds that follow a sound cursor | Unchanged. They use the browser's stereo panner and the legacy `range` curve. |
 | Any sound when the audio worklet is unavailable | Positional clips fall back to the stereo panner. Continuous graphs are silent, as before. |
 
@@ -298,6 +286,6 @@ A web export keeps the audio worklet when the bank has a `spatial` block or a co
 - Occlusion sees colliders, not render meshes. A wall without a body does not block. Use a zone `wall` for that.
 - Obstacle-edge diffraction (`occlusion.diffraction.enabled`) is opt-in and checks single-bounce silhouette bypasses around the primary blocking collider under `occlusion.budget`; live browser `AudioWorklet` forwarding through `web/audio-graphs.mjs` carries `[transmission, lowpass, portalTransmission, portalLowpass]` without separate edge coordinates, while native `audio.render` and Wasm `SoundBank` apply full virtual edge direction.
 - Sound takes no time to arrive. Doppler comes from velocity alone.
-- Film keeps each voice's last row through a reverse shot, as described under [Film](#film). Live occlusion only approximates the replay's, as described under [Live occlusion](#live-occlusion).
+- Live occlusion only approximates the replay's, as described under [Live occlusion](#live-occlusion).
 - In the browser the stream and the page's own clip voices each allow `graphMix.voices`, so a spatial bank can sound up to twice that many at once.
 - A continuous sound that started before `fromTick` is replayed to the start of the take without its zone reverb, so a tail from before the cut is missing.
