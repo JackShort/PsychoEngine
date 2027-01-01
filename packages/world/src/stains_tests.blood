@@ -1,0 +1,33 @@
+namespace world
+
+test "stains stay, ticks share them, and a wrong one leaves the log alone" {
+    let rt = ArcadeRuntime.empty()
+    let none = Poses.new()
+    let one = "{\"stain\":[{\"translation\":[1,0,2],\"size\":[0.3,0.2,0.3],\"color\":\"#5c080b\",\"texture\":\"splat\",\"oneSided\":true}]}"
+    for i in 0u64..600u64 { assert rt.apply_decal_json(one, i.to_u32(), none) is .Ok(_) }
+    assert rt.stains.view().count == 600u64 && rt.stains.view().blocks.len() == 3u64 && rt.stains.view().looks.len() == 1u64
+    assert rt.decals.view().is_empty()
+    let kept = rt.stains.clone()
+    rt.expire_decals(4_000_000u32)
+    assert rt.stains.view().count == 600u64
+    // The last of two is wrong, so neither counts.
+    let bad = "{\"stain\":[{\"size\":[1,1,1]},{\"size\":[1,1,1],\"ttlTicks\":4}]}"
+    let said = rt.apply_decal_json(bad, 601u32, none)
+    assert said is .Err(why) && why.contains("use spawn for a mark with ttlTicks")
+    assert rt.stains.view().count == 600u64
+    assert rt.apply_decal_json(one, 602u32, none) is .Ok(_)
+    assert rt.stains.view().count == 601u64 && kept.view().count == 600u64 && kept.view().at(599u64).position == [1.0f32, 0.0f32, 2.0f32]
+    assert kept.view().sum != rt.stains.view().sum
+    assert rt.apply_decal_json("{\"clear\":true}", 603u32, none) is .Ok(_)
+    assert rt.stains.view().count == 0u64 && rt.stains.view().wiped == 1u32
+}
+
+test "a stain keeps its place when the world moves" {
+    let rt = ArcadeRuntime.empty()
+    let none = Poses.new()
+    assert rt.apply_decal_json("{\"stain\":[{\"translation\":[1,0,0],\"size\":[1,1,1]}]}", 1u32, none) is .Ok(_)
+    rt.shift_decals([-10.0f32, 0.0f32, 0.0f32])
+    assert rt.apply_decal_json("{\"stain\":[{\"translation\":[-9,0,0],\"size\":[1,1,1]}]}", 2u32, none) is .Ok(_)
+    let log = rt.stains.view()
+    assert log.at(0u64).position == log.at(1u64).position && log.shift == [-10.0f32, 0.0f32, 0.0f32]
+}

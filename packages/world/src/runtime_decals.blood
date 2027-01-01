@@ -172,6 +172,10 @@ pub fn ArcadeRuntime.expire_decals(mut rt: ArcadeRuntime, tick: u32) {
 }
 
 pub fn ArcadeRuntime.shift_decals(mut rt: ArcadeRuntime, delta: [f32; 3]) {
+    if rt.stains.view().count != 0u64 {
+        let log = rt.stains.edit()
+        for k in 0u64..3u64 { log[0u64].shift[k] += delta[k] }
+    }
     let free = false
     {
         let decals = rt.decals.view()
@@ -487,8 +491,10 @@ priv fn ArcadeRuntime.remount_decals(mut rt: ArcadeRuntime, items: [std.json.Val
 pub fn ArcadeRuntime.apply_decal_json(mut rt: ArcadeRuntime, text: str, tick: u32, poses: Poses) -> Result<(), str> {
     let serial = rt.decal_serial
     let before = rt.decals.clone()
+    let stains = rt.stains.clone()
     let done = rt.change_decals(text, tick, poses)
     if done is .Err(_) {
+        rt.stains = move stains
         rt.decal_serial = serial
         rt.decals = move before
     }
@@ -512,8 +518,8 @@ fn ArcadeRuntime.change_decals(mut rt: ArcadeRuntime, text: str, tick: u32, pose
         if keys[k] == "clear" {
             clear = decal_bool(values[k])?
             if clear { count += 1u64 }
-        } else if keys[k] == "remove" || keys[k] == "spawn" || keys[k] == "remount" {
-            let .List { items } = values[k] else { return .Err("decals: spawn, remove and remount expect a list") }
+        } else if keys[k] == "remove" || keys[k] == "spawn" || keys[k] == "remount" || keys[k] == "stain" {
+            let .List { items } = values[k] else { return .Err("decals: spawn, remove, remount and stain expect a list") }
             count += items.len()
         } else if keys[k] == "set" {
             let .Object { keys: names, values: patches } = values[k] else { return .Err("decals: set expects an object") }
@@ -521,7 +527,16 @@ fn ArcadeRuntime.change_decals(mut rt: ArcadeRuntime, text: str, tick: u32, pose
         } else { return .Err("decals: unknown field ${keys[k]}") }
     }
     if count > most { return .Err("decals: at most ${most} decal operations per tick (got ${count})") }
-    if clear { rt.decals = std.Cow.new(Vec.new<std.Cow<RuntimeDecal>>()) }
+    if clear {
+        rt.decals = std.Cow.new(Vec.new<std.Cow<RuntimeDecal>>())
+        if rt.stains.view().count != 0u64 { let log = rt.stains.edit(); log[0u64].wipe() }
+    }
+    if changes.get_view("stain") is .Some(.List { items }) && items.len() != 0u64 {
+        let log = rt.stains.edit()
+        for i in 0u64..items.len() {
+            if log[0u64].put(items[i], poses) is .Err(e) { return .Err("decals.stain[$i]: ${e}") }
+        }
+    }
     let names = DecalNames.of(rt.decals.view(), count)
     if changes.get_view("remove") is .Some(.List { items }) {
         for i in 0u64..items.len() {
