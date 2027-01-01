@@ -377,7 +377,8 @@ await fixture(async page=>{
   results.memory=await page.evaluate(()=>{const s=JSON.parse(r.report());return {memoryEstimate:s.memoryEstimate,materialBytes:s.materialBytes,
     tier:s.tier.virtualCacheBytes,cacheBytes:s.virtualTexture.cacheBytes,tableBytes:s.virtualTexture.tableBytes,slots:s.virtualTexture.slots,format:s.virtualTexture.format}})
   results.transfer=await page.evaluate(()=>vt.transfer)
-  check('timing',results.timing.streamed.samples>=64&&results.timing.streamed.gatherMs!=null,results.timing.streamed)
+  // The player times one picture in five.
+  check('timing',results.timing.streamed.samples>=128/5-1&&results.timing.streamed.gatherMs!=null,results.timing.streamed)
 },{root:state.app,client:'.',content:'.',...viewport})
 
 // RGBA8 holds 441 tiles in the same budget, fewer than the sweep needs.
