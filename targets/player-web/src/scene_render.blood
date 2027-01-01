@@ -151,6 +151,14 @@ pub struct WebScenePainter {
     switching_levels: bool
     can_coat: bool
     later: Option<pe_render.PreparedSurface> = .None
+    /// See `scene_next.blood`
+    next: Option<std.Box<NextScene>> = .None
+    /// The stream of the pictures, while the next scene is recorded
+    pictures: Option<pe_render.ApartStream> = .None
+    /// The last group of allocations that a scene got. The first scene has 1.
+    scene_groups: u32 = 1u32
+    /// Streams of scenes that nobody wants any more, which the card still has to get
+    scraps: Vec<pe_render.ApartStream> = []
     pub ocean_active: bool
     pub last_err: str
     pub slice_slot: u32
@@ -366,11 +374,19 @@ fn web_forward_ue6_character_state(
 
 /// Prepares `keeper.dev` for a new WebGPU command stream submission, retiring completed fences.
 pub fn WebScenePainter.begin_stream(mut sp: WebScenePainter) {
+    let scrap: Option<pe_render.ApartStream> = if sp.pending_setup { .None } else { sp.scraps.try_pop() }
+    sp.begin_with(move scrap)
+}
+
+/// The same with what was recorded apart in front of everything else.
+fn WebScenePainter.begin_with(mut sp: WebScenePainter, move first: Option<pe_render.ApartStream>) {
     if sp.pending_setup {
+        assert first is .None
         sp.pending_setup = false
     } else {
         sp.submit_seq += 1u64
         sp.keeper.sent(sp.submit_seq)
+        if move first is .Some(apart) { sp.keeper.send_apart(move apart) }
         if sp.submit_seq >= 2u64 { sp.keeper.finished(sp.submit_seq - 1u64) }
     }
     sp.begun = .Some(sp.keeper.dev.frame_num)

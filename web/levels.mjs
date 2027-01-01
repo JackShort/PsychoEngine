@@ -21,6 +21,27 @@ export async function readFoundation(files,prefix,read){
   return out
 }
 
+// What the level on screen and the next one have in common, by its contents: the files of the models that
+// both show, and a sky or maps that are the same. Nobody loads, unpacks or checks these again. They were
+// checked when they came and nobody writes to them.
+export function heldBytes(files,current){
+  const held=new Map()
+  if(!current?.base?.byteLength)return held
+  const {prefix,base,materials,sky}=current,keys=foundationFiles(files,prefix)
+  if(keys.every(key=>files[key])&&base.byteLength===keys.reduce((sum,key)=>sum+files[key].bytes,0)){
+    let end=0
+    for(const key of keys){
+      const part=base.subarray(end,end+=files[key].bytes)
+      if(files[key].sha256)held.set(files[key].sha256,part)
+    }
+  }
+  for(const [name,bytes] of [['materials/coarse.mat',materials],['world.sky',sky]]){
+    const file=files[prefix+name]
+    if(file?.sha256&&bytes?.byteLength===file.bytes)held.set(file.sha256,bytes)
+  }
+  return held
+}
+
 // Keep only the bytes already paid for by a completed visit. The active
 // foundation belongs to the worker. Charge its extra metadata and at most
 // two outgoing packages. A small view must never pin a larger backing store.
@@ -137,15 +158,25 @@ export class LevelStream {
       return {id,prefix,raw,scenery,base,materials,sky}
     }
     const deadline=setTimeout(()=>controller.abort(),this.timeoutMs)
+    // Players without fingerprints load every file, as do those that say nothing of what they hold.
+    const held=this.index.stream?new Map():heldBytes(this.files,this.resident?.())
+    let keptBytes=0
+    const read=(key,into)=>{
+      const bytes=held.get(this.files[key]?.sha256)
+      if(!bytes)return this.asset(key,false,controller.signal,...(into?[null,undefined,into]:[]))
+      keptBytes+=bytes.byteLength
+      // A view would keep all of the old foundation with it.
+      return into||whole(bytes)?bytes:bytes.slice()
+    }
     const get=(name,optional=false)=>{
       const key=prefix+name
-      return optional && !this.files[key]?null:this.asset(key,false,controller.signal)
+      return optional && !this.files[key]?null:read(key)
     }
     try{
       const saved=opening&&this.bundles?await this.bundles.verified(this.files,prefix,controller.signal):null
       if(controller.signal.aborted)throw Error('Level request cancelled')
       const [meta,base,materials,sky]=saved??await Promise.all([
-        get('scenery.json'),readFoundation(this.files,prefix,(key,into)=>this.asset(key,false,controller.signal,null,undefined,into)),get('materials/coarse.mat',true),get('world.sky',true)
+        get('scenery.json'),readFoundation(this.files,prefix,read),get('materials/coarse.mat',true),get('world.sky',true)
       ])
       if(controller.signal.aborted)throw Error('Level request timed out')
       const received=this.now()
@@ -156,6 +187,7 @@ export class LevelStream {
         job.fetchMs=received-started
         job.decodeMs=this.now()-received
         job.bytes=meta.byteLength+base.byteLength+(materials?.byteLength||0)+(sky?.byteLength||0)
+        if(keptBytes)job.keptBytes=keptBytes
       }
       return {id,prefix,raw,scenery,base,materials,sky,...(opening&&this.bundles?{meta}:{})}
     }catch(error){
@@ -170,7 +202,7 @@ export class LevelStream {
       elapsedMs:end-job.start,waitMs:job.wait==null?0:end-job.wait,prepareMs:job.prepareMs||0,
       fetchMs:job.fetchMs||0,decodeMs:job.decodeMs||0,cpuMs:job.cpuMs||0,
       activateMs:job.activateMs||0,commitMs:job.commitMs||0,
-      ...(job.bytes!=null?{bytes:job.bytes,reused:!!job.reused}:{})})
+      ...(job.bytes!=null?{bytes:job.bytes,reused:!!job.reused,keptBytes:job.keptBytes||0}:{})})
   }
   evict(){
     const hint=this.warm
@@ -212,6 +244,7 @@ export class LevelStream {
     this.evict()
     this.job?.controller?.abort()
     this.job?.prepared?.free()
+    this.job?.drop?.()
     this.job=null
   }
   retry(job,error){
@@ -316,7 +349,10 @@ export class LevelStream {
     const job=this.job
     const key=this.index.cancelInput
     const cancel=input===undefined?Number(!!before.cancelling):Number((key&&input[key])||0)
-    if(job?.ready && job.to!==job.from)job.pipelines??=renderer.levelPipelines?.(game,job.ready.id,job.ready.raw,job.ready.base,job.ready.materials,job.ready.sky)??0
+    if(job?.ready && job.to!==job.from && job.pipelines==null){
+      job.pipelines=renderer.levelPipelines?.(game,job.ready.id,job.ready.raw,job.ready.base,job.ready.materials,job.ready.sky)??0
+      job.drop=()=>renderer.dropLevel?.(job.pipelines)
+    }
     const clock=this.now(),tick=game.tick()
     const plan=compiling=>this.policy.pe_level_tick(job.at,tick,cancel,job.retryAt!=null,clock-job.retryAt,
       job.to!==job.from,!!job.ready,compiling,clock-(job.wait??clock))

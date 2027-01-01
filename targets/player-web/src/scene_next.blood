@@ -1,0 +1,315 @@
+/// The scene of the next level, opened beside the one that is drawn.
+///
+/// A change of the level would otherwise open the next scene three times: to find the programs that it
+/// needs, once more before the change, and at the change itself, where the picture stands still meanwhile.
+/// Here it opens once. The card gets it when its programs are ready, and the change only puts it in place:
+///
+/// 1. `stage_scene` records all of it, and the player looks for programs in that
+/// 2. `park_scene` lays the recording aside, so that pictures of the old scene go on
+/// 3. `admit_scene` is a stream of its own with which the card gets the recording
+/// 4. `take_scene` is the change
+namespace pe_player_web
+
+struct NextScene {
+    level: str
+    fits: NextFit
+    /// Where its things on the card belong
+    group: u32
+    /// What the card hasn't got yet
+    waits: Option<pe_render.ApartStream> = .None
+    running: std.Box<pe_stage.RunningScene>
+    effects: WebEffects
+    terms: Vec<pe_render.VertexTerm>
+    // #if pe-vegetation
+    bends: Option<pe_render.BendProgram>
+    // #endif pe-vegetation
+    labels: Vec<(u32, str)>
+    material_layers: Vec<art.MaterialLayer>
+    pages_meta: Vec<art.ScenePage>
+    groups_meta: Vec<art.ClusterGroup>
+    models_meta: Vec<WebModelAdviceMeta>
+    active_cloth: u64
+    active_grooms: u64
+    proxies_count: u64
+    proxies_digest: str
+    conventional_json: str
+}
+
+/// What a scene is opened for. It can't take the place of another one where this is different by then.
+@derive(Copy, Eq)
+priv struct NextFit {
+    drawn: [u32; 2]
+    shown: [u32; 2]
+    tier: pe_render.QualityTier
+    smooth: pe_render.AntiAliasing
+    half_floats: bool
+    traces: bool
+}
+
+priv fn WebScenePainter.next_fit(sp: WebScenePainter) -> NextFit {
+    NextFit {
+        drawn: sp.drawn, shown: sp.shown, tier: sp.tier, smooth: sp.smooth, half_floats: sp.half_floats
+        traces: sp.running.view_of()[0u64].options.traces
+    }
+}
+
+/// Opens the scene of the level that `play` is in, into the stream at hand. The one that is drawn stays as
+/// it is, also if this fails.
+priv fn WebScenePainter.open_next(
+    mut sp: WebScenePainter, game: WebGameSession, play: world.Arcade, plugins: WebPluginSet, manifest_json: [u8], base_bytes: [u8], coarse_bytes: [u8], sky_bytes: [u8],
+    move given: Vec<u8>,
+) -> Result<NextScene, str> {
+    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
+    let (
+        pack_box, active_cloth, active_grooms,
+        labels, material_layers, pages_meta, groups_meta, models_meta,
+        proxies_count, proxies_digest, conventional_json,
+    ) = prepare_web_scene_pack_meta(game, active_level_of(play), manifest_json, base_bytes, coarse_bytes, sky_bytes, sp.block_format, move given)?
+    let fits = sp.next_fit()
+    let old = sp.keeper.dev.current_group()
+    // Never one that a scene had before, as things of that one may still wait to leave.
+    sp.scene_groups += 1u32
+    let group = sp.scene_groups
+    let _ = sp.keeper.dev.set_allocation_group(group)
+    let opened = false
+    defer {
+        let _ = sp.keeper.dev.set_allocation_group(old)
+        if !opened { let _ = sp.keeper.release_group(group) }
+    }
+    // The vertex layout that is installed belongs to the scene that is drawn.
+    let terms = std.mem.take(mut sp.keeper.vertex_terms)
+    defer { std.mem.swap(mut terms, mut sp.keeper.vertex_terms) }
+    // #if pe-vegetation
+    let bends = std.mem.take(mut sp.keeper.bend_program)
+    defer { std.mem.swap(mut bends, mut sp.keeper.bend_program) }
+    // #endif pe-vegetation
+    // Bindings of extensions name views of their scene too, so each scene has its own set.
+    let effects = WebEffects {}
+    let running = open_running_scene_boxed(mut sp.keeper, move pack_box, game, play, pe_stage.SceneOptions {
+        gpu_cloth: true
+        half_floats: fits.half_floats
+        drawn: fits.drawn
+        shown: fits.shown
+        tier: fits.tier
+        smooth: fits.smooth
+        binding: sp.binding_limit
+        notes: false
+        traces: fits.traces
+        jitter: fits.smooth.is_temporal()
+        read: false
+    }, mut effects)?
+    effects.precompile(mut sp.keeper, running.view_of()[0u64].painter, plugins, .Some(authored))?
+    running.view_of()[0u64].painter.prepare_surface_modules(mut sp.keeper, sp.switching_levels, sp.can_coat) catch {
+        _ => return .Err("Cannot prepare replacement WebGPU surface modules")
+    }
+    opened = true
+    .Ok(NextScene {
+        level: active_level_of(play), fits, group, running: move running, effects: move effects
+        terms: std.mem.take(mut sp.keeper.vertex_terms)
+        // #if pe-vegetation
+        bends: std.mem.take(mut sp.keeper.bend_program)
+        // #endif pe-vegetation
+        labels: move labels, material_layers: move material_layers, pages_meta: move pages_meta, groups_meta: move groups_meta
+        models_meta: move models_meta, active_cloth, active_grooms, proxies_count, proxies_digest: move proxies_digest
+        conventional_json: move conventional_json
+    })
+}
+
+/// The world of `game` and its plugins in `level`: as they are, or as the change that waits will leave them.
+/// The scripts haven't run there, but a scene follows the run as soon as it is on screen.
+priv fn WebGameSession.arrived(game: WebGameSession, level: str) -> Result<(world.Arcade, WebPluginSet), str> {
+    let (play, plugins) = (game.run.state.play.clone(), world.PluginSet.duplicate(game.run.plugins))
+    let .Some(lv) = game.run.state.play.runtime.levels else { return .Err("the game has no levels") }
+    if lv.stream is .Some(_) { return .Err("a streamed world keeps its scene") }
+    if lv.active_level == level { return .Ok((move play, move plugins)) }
+    let .Some(ask) = lv.loader.pending else { return .Err("no change of the level waits") }
+    if ask.target_level != level { return .Err("the game waits for the level ${ask.target_level}") }
+    let .Some(project) = game.run.template else { return .Err("web session has no authored project") }
+    if !play.activate_pending_level(project, std.num.max(ask.due_tick, game.run.state.tick + 1u32), false) {
+        return .Err("the level ${level} can't be entered")
+    }
+    world.PluginSet.refresh(mut plugins, play.terrain, play.physics, play.poses)?
+    .Ok((move play, move plugins))
+}
+
+/// Draws `next` from now on. What both scenes have on the card goes over, and the rest of the old one leaves
+/// it once the pictures that show it are done.
+priv fn WebScenePainter.put_scene(mut sp: WebScenePainter, game: WebGameSession, move next: NextScene) -> Result<str, str> {
+    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
+    let old = sp.keeper.dev.set_allocation_group(next.group)
+    sp.keeper.vertex_terms = move next.terms
+    // #if pe-vegetation
+    sp.keeper.bend_program = move next.bends
+    // #endif pe-vegetation
+    sp.effects = move next.effects
+    sp.live.release_gpu(mut sp.keeper)
+    {
+        let rsl = sp.running.view_of_mut()
+        rsl[0u64].painter.far_field_clear_hlod_assets(mut sp.keeper)
+        if !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].cuts.is_empty() {
+            rsl[0u64].painter.scene[0u64].cuts[0u64].cut.give_back(mut sp.keeper)
+        }
+    }
+    if std.mem.take(mut sp.cluster_snap_batch) is .Some(csb) {
+        csb.release(mut sp.keeper)
+    }
+
+    // Inherit matching resident textures from the prior `TextureStore` so unchanged materials stay crisp!
+    {
+        let next_sl = next.running.view_of_mut()
+        next_sl[0u64].sync_tick(game.run.state.play, game.run.state.tick, true)
+        if sp.has_surface {
+            let _ = next_sl[0u64].painter.use_swapchain_present(mut sp.keeper, 0u32, if sp.is_srgb_surface { 1.0f32 } else { 0.0f32 })
+        }
+        let old_sl = sp.running.view_of()
+        let _: Option<()> = try next_sl[0u64].painter.wear.inherit(
+            mut sp.keeper, old_sl[0u64].painter.wear, sp.material_layers.view_of(), next.material_layers.view_of(),
+        )
+    }
+
+    if sp.later is .Some(pending) {
+        sp.keeper.let_go([pending.pipeline.lease])
+        sp.later = .None
+    }
+    // The new effects own fresh deformation banks and surface bindings.
+    // The old GPU resources retire with their allocation group below.
+    sp.running = move next.running
+    sp.labels = move next.labels
+    sp.material_layers = move next.material_layers
+    sp.pages_meta = move next.pages_meta
+    sp.groups_meta = move next.groups_meta
+    sp.models_meta = move next.models_meta
+    sp.active_cloth = next.active_cloth
+    sp.active_grooms = next.active_grooms
+    sp.proxies_count = next.proxies_count
+    sp.proxies_digest = move next.proxies_digest
+    sp.conventional_json = move next.conventional_json
+    sp.pages_budget_opt = .None
+    sp.model_generation += 1u64
+    sp.scene_frames = 0u32
+    sp.settled_any = false
+    sp.running_fresh = true
+    sp.ocean_active = world.PluginServices.has_water(game.run.plugins)
+    sp.last_tick_seen = game.run.state.tick
+    sp.last_scene_epoch = game.scene_epoch
+    if sp.present.take() is .Some(pb) {
+        let _ = try pb.rebind_picture(mut sp.keeper, sp.running.view_of()[0u64].painter.picture_view())
+        sp.present = .Some(move pb)
+    }
+
+    // All texture copies have been submitted. Retire the old image, views,
+    // bindings and extension buffers through the normal submission fences.
+    let _ = sp.keeper.release_group(old)
+    let _ = try sp.keeper.submit(pe_gpu_abi.CommandEncoder.new())
+
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.field_u64("tick", game.run.state.tick.to_u64())
+    jw.field_u64("modelGeneration", sp.model_generation)
+    jw.field_u64("entities", authored.scene.entities.len())
+    jw.field_bool("pipelinesRebuilt", false)
+    jw.field_bool("targetsRebuilt", false)
+    jw.end_object()
+    .Ok(jw.finish())
+}
+
+/// Opens the scene of the level that `game` is in and puts it in the place of the one that is drawn.
+pub fn WebScenePainter.replace_scene(
+    mut sp: WebScenePainter,
+    game: WebGameSession,
+    expected_tick: i64,
+    manifest_json: str,
+    base_bytes: [u8],
+    coarse_bytes: [u8],
+    sky_bytes: [u8],
+) -> Result<(str, pe_gpu_abi.FrameHeader), str> {
+    if expected_tick >= 0i64 && game.run.state.tick.to_i64() != expected_tick {
+        return .Err("Scene replacement tick mismatch")
+    }
+    sp.drop_scene()
+    sp.begin_stream()
+    let next = sp.open_next(game, game.run.state.play, game.run.plugins, manifest_json, base_bytes, coarse_bytes, sky_bytes, [])?
+    let receipt = sp.put_scene(game, move next)?
+    .Ok((move receipt, sp.keeper.dev.finish_frame()))
+}
+
+/// Records the scene of `level`, which `game` is in or waits for. The stream is there to be read until
+/// `park_scene`, and no picture may be drawn before.
+fn WebScenePainter.stage_scene(
+    mut sp: WebScenePainter, game: WebGameSession, level: str, manifest_json: [u8], base_bytes: [u8], coarse_bytes: [u8], sky_bytes: [u8],
+    move given: Vec<u8>,
+) -> Result<pe_gpu_abi.FrameHeader, str> {
+    if sp.pictures is .Some(_) { return .Err("another scene is being recorded") }
+    sp.drop_scene()
+    let (play, plugins) = game.arrived(level)?
+    sp.pictures = .Some(sp.keeper.begin_apart())
+    match sp.open_next(game, play, plugins, manifest_json, base_bytes, coarse_bytes, sky_bytes, move given) {
+        .Ok(next) => {
+            sp.next = .Some(std.Box.new(move next))
+            .Ok(sp.keeper.dev.finish_frame())
+        }
+        .Err(why) => {
+            sp.park_scene()
+            .Err(why)
+        }
+    }
+}
+
+/// Goes on with the pictures.
+fn WebScenePainter.park_scene(mut sp: WebScenePainter) {
+    let .Some(pictures) = std.mem.take(mut sp.pictures) else { return }
+    let apart = sp.keeper.end_apart(move pictures)
+    if std.mem.take(mut sp.next) is .Some(box) {
+        let next = box.take()
+        next.waits = .Some(move apart)
+        sp.next = .Some(std.Box.new(move next))
+    } else {
+        // It failed halfway. What it had made by then is made and given back, as its numbers are out.
+        sp.scraps.push(move apart)
+    }
+}
+
+/// The card gets the scene that waits. The change is a matter of one picture from then on.
+fn WebScenePainter.admit_scene(mut sp: WebScenePainter) -> Result<pe_gpu_abi.FrameHeader, str> {
+    let waits = sp.take_waiting()
+    if waits is .None { return .Err("no scene waits for the card") }
+    sp.begin_with(move waits)
+    .Ok(sp.keeper.dev.finish_frame())
+}
+
+/// What the card hasn't got of the next scene. Before the first picture there is no place for it.
+priv fn WebScenePainter.take_waiting(mut sp: WebScenePainter) -> Option<pe_render.ApartStream> {
+    if sp.pending_setup { return .None }
+    let .Some(box) = std.mem.take(mut sp.next) else { return .None }
+    let next = box.take()
+    let waits = std.mem.take(mut next.waits)
+    sp.next = .Some(std.Box.new(move next))
+    move waits
+}
+
+/// Changes to the scene that was staged for the level that `game` is in.
+fn WebScenePainter.take_scene(mut sp: WebScenePainter, game: WebGameSession) -> Result<(str, pe_gpu_abi.FrameHeader), str> {
+    let fits = if sp.next is .Some(box) {
+        let next = box.view_of()
+        next[0u64].level == active_level_of(game.run.state.play) && next[0u64].fits == sp.next_fit() && !(sp.pending_setup && next[0u64].waits is .Some(_))
+    } else { false }
+    if !fits {
+        sp.drop_scene()
+        return .Err("no scene is ready for this level")
+    }
+    let waits = sp.take_waiting()
+    sp.begin_with(move waits)
+    let .Some(box) = std.mem.take(mut sp.next) else { return .Err("no scene is ready for this level") }
+    let receipt = sp.put_scene(game, box.take())?
+    .Ok((move receipt, sp.keeper.dev.finish_frame()))
+}
+
+/// Gives back the scene that was staged, if there is one.
+fn WebScenePainter.drop_scene(mut sp: WebScenePainter) {
+    let .Some(box) = std.mem.take(mut sp.next) else { return }
+    let next = box.take()
+    if std.mem.take(mut next.waits) is .Some(apart) {
+        sp.keeper.discard_apart(mut apart, next.group)
+        sp.scraps.push(move apart)
+    } else { let _ = sp.keeper.release_group(next.group) }
+}

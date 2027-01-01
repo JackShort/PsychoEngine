@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
-import {LevelStream as Stream, foundationFiles, readFoundation, CellFeed as Feed, finishCellFrame as finish} from '../../web/levels.mjs'
+import {LevelStream as Stream, foundationFiles, heldBytes, readFoundation, CellFeed as Feed, finishCellFrame as finish} from '../../web/levels.mjs'
 import {Game, policy} from '../runtime/level-player.mjs'
 
 // The real worker stages navigation in a copy. This stack crosses multiple
@@ -131,6 +131,39 @@ const enc = new TextEncoder()
   const files={...manifest.files,'scenery/foundation.mesh':seal([9]),'scenery/foundation-bb.mesh':seal([9,9])}
   assert.deepEqual([...await readBase({files})],[9,1,1,1,9,9,2,2])
   assert.deepEqual(asked,['scenery/foundation.mesh','scenery/foundation-bb.mesh'])
+}
+
+// A change of the level loads what the next one adds. Models that both show, and maps or a sky that are
+// the same, come out of what is loaded, whatever their place there is.
+{
+  const seal=bytes=>({bytes:bytes.length,sha256:createHash('sha256').update(Uint8Array.from(bytes)).digest('hex')})
+  const next='levels/0123456789abcdef0123/',files={
+    'scenery.json':seal([1]),'scenery/foundation.mesh':seal([0]),'scenery/foundation-aa.mesh':seal([1,1,1]),'scenery/foundation-cc.mesh':seal([2,2]),
+    'materials/coarse.mat':seal([5,5]),'world.sky':seal([7]),
+    [next+'scenery.json']:seal([...enc.encode('{}')]),[next+'scenery/foundation.mesh']:seal([9]),[next+'scenery/foundation-bb.mesh']:seal([8,8]),
+    [next+'scenery/foundation-cc.mesh']:seal([2,2]),[next+'materials/coarse.mat']:seal([6]),[next+'world.sky']:seal([7]),
+  }
+  const made={[next+'scenery.json']:[...enc.encode('{}')],[next+'scenery/foundation.mesh']:[9],[next+'scenery/foundation-bb.mesh']:[8,8],
+    [next+'scenery/foundation-cc.mesh']:[2,2],[next+'materials/coarse.mat']:[6],[next+'world.sky']:[7]}
+  const current={prefix:'',scenery:{},base:new Uint8Array([0,1,1,1,2,2]),materials:new Uint8Array([5,5]),sky:new Uint8Array([7])}
+  const load=async resident=>{
+    const asked=[],stream=new Stream(index,files,{policy,send:()=>{},now:()=>0,timeoutMs:1000,resident,
+      asset:async(name,_module,_signal,_pending,_near,into)=>{asked.push(name);if(into){into.set(made[name]);return into}return new Uint8Array(made[name])}})
+    const job={},bundle=await stream.fetch('w1_a',new AbortController(),job)
+    assert.deepEqual([...bundle.base],[9,8,8,2,2])
+    assert.deepEqual([[...bundle.materials],[...bundle.sky]],[[6],[7]])
+    return {asked:asked.sort(),job,bundle}
+  }
+  const {asked,job,bundle}=await load(()=>current)
+  assert.deepEqual(asked,['materials/coarse.mat','scenery.json','scenery/foundation-bb.mesh','scenery/foundation.mesh'].map(name=>next+name))
+  assert.deepEqual([job.bytes,job.keptBytes],[9,3])
+  assert.equal(bundle.sky,current.sky)
+  // A foundation that isn't the one of the list says nothing about its files, and neither does a player that holds none.
+  current.base=new Uint8Array(5)
+  assert.equal(heldBytes(files,current).size,2)
+  assert.deepEqual((await load(()=>current)).asked.includes(next+'scenery/foundation-cc.mesh'),true)
+  assert.equal((await load(undefined)).asked.length,6)
+  assert.equal(heldBytes({},{prefix:'',base:new Uint8Array(1)}).size,0)
 }
 
 function makeGame({pendingAt = null, pendingTriggerTick = null, leadTicks = 3, endAt = null} = {}) {

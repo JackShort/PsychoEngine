@@ -73,3 +73,88 @@ pub fn pe_level_matches(handle: u64, ticket: u64, same: bool, w: u32, h: u32, rw
 
 @export("pe_level_drop")
 pub fn pe_level_drop(ticket: u64) { let _ = std.hot.try_box_drop<WebLevelTicket>(ticket) }
+
+// ---------------------------------------------------------------------------
+// The scene of the next level, see `scene_next.blood`
+// ---------------------------------------------------------------------------
+
+/// Calls `act` with the painter of a session. Writes the header of a stream that it made, and keeps why it
+/// failed.
+priv fn with_scene_painter(handle: u64, mut header: [u32], act: |mut WebScenePainter| -> Result<Option<pe_gpu_abi.FrameHeader>, str>) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let .Some(spb) = std.mem.take(mut sl[0u64].scene_painter) else { return 0u32 }
+    let done = {
+        let spl = spb.view_of_mut()
+        act(mut spl[0u64])
+    }
+    sl[0u64].scene_painter = .Some(move spb)
+    match done {
+        .Ok(.Some(fh)) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+        .Ok(.None) => 1u32
+        .Err(why) => { sl[0u64].last_scene_err = why.clone(); 0u32 }
+    }
+}
+
+/// Records the scene of a level that the game is in or waits for. Read the stream for its programs, then
+/// call `pe_gpu_park_scene` before anything else is drawn, also after a failure.
+@export("pe_gpu_stage_scene")
+pub fn pe_gpu_stage_scene(
+    handle: u64, game_handle: u64, level: [u8], manifest_json: [u8], base_bytes: [u8], coarse_bytes: [u8], sky_bytes: [u8], mut header: [u32],
+) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let given = { let games = gb.view_of_mut(); std.mem.take(mut games[0u64].given_base) }
+    let game = gb.view_of()
+    with_scene_painter(handle, mut header, |mut sp: WebScenePainter| -> Result<Option<pe_gpu_abi.FrameHeader>, str> {
+        .Ok(.Some(sp.stage_scene(game[0u64], std.text.from_utf8_lossy(level), manifest_json, base_bytes, coarse_bytes, sky_bytes, std.mem.take(mut given))?))
+    })
+}
+
+/// Goes on with the pictures of the scene that is drawn.
+@export("pe_gpu_park_scene")
+pub fn pe_gpu_park_scene(handle: u64) -> u32 {
+    let none = [0u32; 1]
+    with_scene_painter(handle, mut none, |mut sp: WebScenePainter| -> Result<Option<pe_gpu_abi.FrameHeader>, str> {
+        sp.park_scene()
+        .Ok(.None)
+    })
+}
+
+/// The card gets the parked scene, in a stream of its own.
+@export("pe_gpu_admit_scene")
+pub fn pe_gpu_admit_scene(handle: u64, mut header: [u32]) -> u32 {
+    with_scene_painter(handle, mut header, |mut sp: WebScenePainter| -> Result<Option<pe_gpu_abi.FrameHeader>, str> { .Ok(.Some(sp.admit_scene()?)) })
+}
+
+/// Changes to the staged scene. Fails where none fits the level that the game is in.
+@export("pe_gpu_take_scene")
+pub fn pe_gpu_take_scene(handle: u64, game_handle: u64, mut header: [u32]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let game = gb.view_of()
+    let receipt = ""
+    let took = with_scene_painter(handle, mut header, |mut sp: WebScenePainter| -> Result<Option<pe_gpu_abi.FrameHeader>, str> {
+        let (said, fh) = sp.take_scene(game[0u64])?
+        receipt = move said
+        .Ok(.Some(fh))
+    })
+    if took == 0u32 { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    sl[0u64].attached_game = game_handle
+    sl[0u64].last_scene_out = move receipt
+    1u32
+}
+
+/// Gives back a staged scene that is not wanted any more.
+@export("pe_gpu_drop_scene")
+pub fn pe_gpu_drop_scene(handle: u64) -> u32 {
+    let none = [0u32; 1]
+    with_scene_painter(handle, mut none, |mut sp: WebScenePainter| -> Result<Option<pe_gpu_abi.FrameHeader>, str> {
+        sp.drop_scene()
+        .Ok(.None)
+    })
+}

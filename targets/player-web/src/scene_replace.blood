@@ -5,139 +5,6 @@ namespace pe_player_web
 // Live-Swap Operations (100% through `pe_stage.RunningScene` + `pe_render.Painter`)
 // ---------------------------------------------------------------------------
 
-pub fn WebScenePainter.replace_scene(
-    mut sp: WebScenePainter,
-    game: WebGameSession,
-    expected_tick: i64,
-    manifest_json: str,
-    base_bytes: [u8],
-    coarse_bytes: [u8],
-    sky_bytes: [u8],
-) -> Result<(str, pe_gpu_abi.FrameHeader), str> {
-    let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
-    if expected_tick >= 0i64 && game.run.state.tick.to_i64() != expected_tick {
-        return .Err("Scene replacement tick mismatch")
-    }
-    // Validate a replacement before releasing anything in the current scene.
-    let (
-        pack_box, active_cloth, active_grooms,
-        labels, material_layers, pages_meta, groups_meta, models_meta,
-        proxies_count, proxies_digest, conventional_json,
-    ) = prepare_web_scene_pack_meta(game, manifest_json, base_bytes, coarse_bytes, sky_bytes, sp.block_format)?
-    sp.begin_stream()
-    let old = sp.keeper.dev.current_group()
-    let incoming = if old == 1u32 { 2u32 } else { 1u32 }
-    let _ = sp.keeper.dev.set_allocation_group(incoming)
-    let accepted = false
-    defer {
-        if !accepted {
-            let _ = sp.keeper.dev.set_allocation_group(old)
-            let _ = sp.keeper.release_group(incoming)
-        }
-    }
-
-    // The installed vertex layout belongs to the active painter.
-    // Keep its terms available for rollback just like the resource group.
-    let old_terms = std.mem.take(mut sp.keeper.vertex_terms)
-    defer { if !accepted { std.mem.swap(mut old_terms, mut sp.keeper.vertex_terms) } }
-    // #if pe-vegetation
-    let old_bends = std.mem.take(mut sp.keeper.bend_program)
-    defer { if !accepted { std.mem.swap(mut old_bends, mut sp.keeper.bend_program) } }
-    // #endif pe-vegetation
-    // Extension bindings also refer to scene views. Leave the old set live
-    // until the complete replacement, including its extensions, succeeds.
-    let effects = WebEffects {}
-    let next_running = open_running_scene_boxed(mut sp.keeper, move pack_box, game, pe_stage.SceneOptions {
-        gpu_cloth: true
-        half_floats: sp.half_floats
-        drawn: sp.drawn
-        shown: sp.shown
-        tier: sp.tier
-        smooth: sp.smooth
-        binding: sp.binding_limit
-        notes: false
-        traces: sp.running.view_of()[0u64].options.traces
-        jitter: sp.smooth.is_temporal()
-        read: false
-    }, mut effects)?
-    effects.precompile(mut sp.keeper, next_running.view_of()[0u64].painter, game.run.plugins, .Some(authored))?
-    next_running.view_of()[0u64].painter.prepare_surface_modules(mut sp.keeper, sp.switching_levels, sp.can_coat) catch {
-        _ => return .Err("Cannot prepare replacement WebGPU surface modules")
-    }
-    accepted = true
-    sp.effects = move effects
-    sp.live.release_gpu(mut sp.keeper)
-    {
-        let rsl = sp.running.view_of_mut()
-        rsl[0u64].painter.far_field_clear_hlod_assets(mut sp.keeper)
-        if !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].cuts.is_empty() {
-            rsl[0u64].painter.scene[0u64].cuts[0u64].cut.give_back(mut sp.keeper)
-        }
-    }
-    if std.mem.take(mut sp.cluster_snap_batch) is .Some(csb) {
-        csb.release(mut sp.keeper)
-    }
-
-    // Inherit matching resident textures from the prior `TextureStore` so unchanged materials stay crisp!
-    {
-        let next_sl = next_running.view_of_mut()
-        next_sl[0u64].sync_tick(game.run.state.play, game.run.state.tick, true)
-        if sp.has_surface {
-            let _ = next_sl[0u64].painter.use_swapchain_present(mut sp.keeper, 0u32, if sp.is_srgb_surface { 1.0f32 } else { 0.0f32 })
-        }
-        let old_sl = sp.running.view_of()
-        let _: Option<()> = try next_sl[0u64].painter.wear.inherit(
-            mut sp.keeper, old_sl[0u64].painter.wear, sp.material_layers.view_of(), material_layers.view_of(),
-        )
-    }
-
-    if sp.later is .Some(pending) {
-        sp.keeper.let_go([pending.pipeline.lease])
-        sp.later = .None
-    }
-    // The new effects own fresh deformation banks and surface bindings.
-    // The old GPU resources retire with their allocation group below.
-    sp.running = move next_running
-    sp.labels = move labels
-    sp.material_layers = move material_layers
-    sp.pages_meta = move pages_meta
-    sp.groups_meta = move groups_meta
-    sp.models_meta = move models_meta
-    sp.active_cloth = active_cloth
-    sp.active_grooms = active_grooms
-    sp.proxies_count = proxies_count
-    sp.proxies_digest = proxies_digest
-    sp.conventional_json = conventional_json
-    sp.pages_budget_opt = .None
-    sp.model_generation += 1u64
-    sp.scene_frames = 0u32
-    sp.settled_any = false
-    sp.running_fresh = true
-    sp.ocean_active = world.PluginServices.has_water(game.run.plugins)
-    sp.last_tick_seen = game.run.state.tick
-    sp.last_scene_epoch = game.scene_epoch
-    if sp.present.take() is .Some(pb) {
-        let _ = try pb.rebind_picture(mut sp.keeper, sp.running.view_of()[0u64].painter.picture_view())
-        sp.present = .Some(move pb)
-    }
-
-    // All texture copies have been submitted. Retire the old image, views,
-    // bindings and extension buffers through the normal submission fences.
-    let _ = sp.keeper.release_group(old)
-    let _ = try sp.keeper.submit(pe_gpu_abi.CommandEncoder.new())
-
-    let jw = std.json.Writer.new()
-    jw.begin_object()
-    jw.field_u64("tick", game.run.state.tick.to_u64())
-    jw.field_u64("modelGeneration", sp.model_generation)
-    jw.field_u64("entities", authored.scene.entities.len())
-    jw.field_bool("pipelinesRebuilt", false)
-    jw.field_bool("targetsRebuilt", false)
-    jw.end_object()
-    let receipt = jw.finish()
-    .Ok((move receipt, sp.keeper.dev.finish_frame()))
-}
-
 pub fn WebScenePainter.relocate(mut sp: WebScenePainter, game: WebGameSession) {
     {
         let running = sp.running.view_of_mut()
@@ -210,6 +77,7 @@ pub fn WebScenePainter.replace_materials(
     if expected_tick >= 0i64 && game.run.state.tick.to_i64() != expected_tick {
         return .Err("Material replacement tick mismatch")
     }
+    sp.drop_scene()
     sp.begin_stream()
     if !manifest_json.trim().is_empty() {
         let mb: [u8] = manifest_json

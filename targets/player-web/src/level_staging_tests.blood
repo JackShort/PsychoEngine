@@ -245,6 +245,80 @@ test "web scene retirement releases outgoing leases and keeps presentation on th
     }
 }
 
+priv fn WebGameSession.wait_for(mut g: WebGameSession, id: str) {
+    let .Some(lv) = std.mem.take(mut g.run.state.play.runtime.levels) else { assert false; return }
+    let due = g.run.state.tick + 3u32
+    let asked = lv.loader.request(world.LevelLoadRequest { target_level: id.clone(), directive: .Activate, due_tick: due, seed: 0u32, arrival: .None }, g.run.state.tick)
+    assert asked is .Ok(_)
+    g.run.state.play.runtime.levels = .Some(move lv)
+}
+
+test "web staged scene waits beside the pictures, takes over and leaves nothing behind" {
+    let .Ok(g) = WebGameSession.open(WEB_RETIREMENT_WORLD, []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, false, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+    assert sp.stage_scene(g, "b", [], [], [], [], []) is .Err(_) && sp.pictures is .None
+    assert sp.stage_scene(g, "a", [], [], [], [], []) is .Ok(_)
+    sp.park_scene()
+    // Before the first picture there is no stream that could take it along.
+    sp.pending_setup = true
+    assert sp.admit_scene() is .Err(_)
+    assert sp.take_scene(g) is .Err(_) && sp.next is .None
+    for _ in 0u64..4u64 { assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_) }
+    let initial_bytes = sp.keeper.total()
+    let initial_count = sp.keeper.dev.leases.live_count()
+    let last_number = 0u32
+    for round in 0u64..3u64 {
+        for (id, way) in [("b", 0u64), ("c", 1u64), ("a", 2u64), ("b", 3u64), ("a", 4u64)] {
+            g.wait_for(id)
+            let digest = g.run.digest()
+            let old = sp.running.view_of()[0u64].painter.picture_view().lease
+            assert sp.stage_scene(g, id, b"?", b"?", [], [], []) is .Err(_)
+            assert sp.pictures is .None && sp.next is .None
+            assert sp.stage_scene(g, id, [], [], [], [], []) is .Ok(header) && header.cmd_words > 0u32
+            // The stream belongs to the scene that is recorded until it is out of the way.
+            assert sp.stage_scene(g, id, [], [], [], [], []) is .Err(_)
+            sp.park_scene()
+            assert g.run.digest() == digest
+            for _ in 0u64..4u64 { assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_) }
+            if way == 0u64 || way == 3u64 {
+                assert sp.admit_scene() is .Ok(header) && header.cmd_words > 0u32
+                assert sp.admit_scene() is .Err(_)
+                assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+            }
+            if way == 2u64 {
+                sp.drop_scene()
+                assert sp.scraps.len() > 0u64
+                assert sp.stage_scene(g, id, [], [], [], [], []) is .Ok(_)
+                sp.park_scene()
+            }
+            // The run is still in another level.
+            if way == 4u64 { assert sp.take_scene(g) is .Err(_) && sp.next is .None }
+            assert g.advance(3u32) is .Ok(_)
+            assert active_level_of(g.run.state.play) == id
+            if way == 3u64 { sp.drop_scene() }
+            if way >= 3u64 {
+                assert sp.take_scene(g) is .Err(_)
+                assert sp.replace_scene(g, -1i64, "", [], [], []) is .Ok(_)
+            } else {
+                assert sp.take_scene(g) is .Ok((receipt, header)) && receipt.contains("modelGeneration") && header.cmd_words > 0u32
+            }
+            assert sp.next is .None
+            for _ in 0u64..8u64 { assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_) }
+            assert !sp.keeper.dev.leases.is_live(old) && sp.scraps.is_empty()
+            let picture = sp.running.view_of()[0u64].painter.picture_view()
+            assert sp.present is .Some(blit) && blit.present_src_id == picture.id
+        }
+        assert sp.keeper.total() <= initial_bytes + 1_048_576u64
+        assert sp.keeper.dev.leases.live_count() <= initial_count + 8u64
+        if round == 1u64 { last_number = sp.keeper.dev.next_id }
+        // The numbers of scenes that left are used again.
+        if round == 2u64 { std.test.assert_eq("numbers after another round", sp.keeper.dev.next_id, last_number) }
+    }
+}
+
 // #if pe-ui
 test "web scene retirement keeps interface texture and readback across replacement" {
     let .Ok(g) = WebGameSession.open(WEB_RETIREMENT_WORLD, []) else { assert false; return }

@@ -5248,6 +5248,7 @@ export class PreparedLevel {
     const meta = this._meta
     this._meta = null
     if (meta?.ticket) meta.e.pe_level_drop(meta.ticket)
+    if (meta?.staged) meta.renderer.dropLevel(meta.staged)
   }
 }
 
@@ -5498,6 +5499,7 @@ export class Renderer {
     this._surveyActive = false
     this._warmJobs = new Map()
     this._stagedSurface = null
+    this._stagedLevel = null
     this.surfaceGeneration = 0
     this._warmNextToken = 1
     this.cellGeneration = 0
@@ -7162,6 +7164,31 @@ export class Renderer {
     return readStringExport('pe_gpu_stock_layout', [...display, ...internal, this._frameNumber])
   }
 
+  // Opens the scene of a level that the game waits for beside the one on screen, once and for all: what is
+  // read here for its programs is what the card gets later. Null where that isn't possible, as in a
+  // streamed world.
+  _stageLevel(game, id, manifestText, base, coarse, sky) {
+    const e = activeWasm?.exports
+    const handle = game?._handle
+    if (!handle || typeof e?.pe_gpu_stage_scene !== 'function') return null
+    const header = allocBytes(e, HEADER_WORDS * 4, 16)
+    try {
+      const given = giveBase(e, handle, toU8(base))
+      const staged = withU8(e, id, (ip, il) => withU8(e, manifestText, (sp, sl) => withU8(e, given ? null : base, (bp, bl) =>
+        withU8(e, coarse, (cp, cl) => withU8(e, sky, (kp, kl) => guardWasmCall(() =>
+          e.pe_gpu_stage_scene(this._handle, handle, ip, il, sp, sl, bp, bl, cp, cl, kp, kl, header.ptr, HEADER_WORDS)))))))
+      if (!staged) return null
+      let promises = []
+      // Without them the card compiles as it gets the scene.
+      try { promises = this._driver.scanAndPrewarmSessionHeader(this._handle, header.ptr) } catch {}
+      return this._stagedLevel = { token: this._warmNextToken++, id, base, promises }
+    } finally {
+      // No picture can be drawn before the recording is out of the way.
+      if (!poisoned) guardWasmCall(() => e.pe_gpu_park_scene(this._handle))
+      freeBytes(e, header.ptr, header.cap)
+    }
+  }
+
   _prewarmLevelPipelines(game, id, manifestText, baseBytes = null, coarseBytes = null, skyBytes = null) {
     const e = activeWasm?.exports
     const canAsync = this._driver?.supportsAsyncPipelines?.() ?? Boolean(
@@ -7182,6 +7209,8 @@ export class Renderer {
     const probeBase = toU8(baseBytes)
     if (!probeBase.byteLength) return []
     const probeManifestText = typeof manifestText === 'string' ? manifestText : JSON.stringify(manifestText)
+    const ahead = this._stageLevel(game, id, probeManifestText, baseBytes, toU8(coarseBytes), toU8(skyBytes))
+    if (ahead) return ahead.promises
 
     const srcGame = (game && typeof game === 'object') ? game : this._game
     let probeGame = null
@@ -7313,9 +7342,10 @@ export class Renderer {
     guardWasmCall(() => e.pe_gpu_admit_pipeline(this._handle, kind))
   }
   levelPipelines(game, id, manifestText, base, coarse, sky) {
+    this.dropLevel(this._stagedLevel?.token)
     const promises = this._prewarmLevelPipelines(game, id, manifestText, base, coarse, sky)
-    if (!promises.length) return 0
-    const token = this._warmNextToken++
+    if (!promises.length && !this._stagedLevel) return 0
+    const token = this._stagedLevel?.token ?? this._warmNextToken++
     const job = { done: false }
     this._warmJobs.set(token, job)
     Promise.allSettled(promises).then(() => { job.done = true })
@@ -7332,23 +7362,46 @@ export class Renderer {
     return true
   }
 
+  // The scene that was staged with this number is not wanted any more.
+  dropLevel(token) {
+    if (!token || this._stagedLevel?.token !== token) return
+    this._stagedLevel = null
+    const e = activeWasm?.exports
+    if (!poisoned && this._sessionHandle && e === this._exports) guardWasmCall(() => e.pe_gpu_drop_scene(this._sessionHandle))
+  }
+
   async prepareLevel(game, id, manifestText, base, coarse, sky, opening = false) {
     const {exports:e} = requireWasm()
     const same = !!(this._live && this._streamKey && game._streamKey === this._streamKey)
     const ticket = withU8(e, id, (ptr, len) =>
       e.pe_level_stage(game._handle, ptr, len, same, ...this._dimensions()))
     if (!ticket) throw new Error(readSessionError(e, 'pe_game_last_error', game._handle, 'level preparation failed'))
+    let staged
     try {
       if (e.pe_level_streamed(ticket)) return new PreparedLevel({e, ticket, streamKey: this._streamKey})
       if (opening && this._live === false && game !== this._game && this._scenePainter &&
           this._driver?.supportsAsyncPipelines?.() && e.pe_level_matches(game._handle, ticket, false, ...this._dimensions())) {
         return new PreparedLevel({e, ticket, manifestText, base, coarse, sky, opening})
       }
-      const promises = this._prewarmLevelPipelines(game, id, manifestText, base, coarse, sky)
-      if (promises.length) await Promise.allSettled(promises)
-      return new PreparedLevel({e, ticket, manifestText, base, coarse, sky})
+      let ahead = this._stagedLevel
+      if (ahead?.id !== id || ahead.base !== base) {
+        this.dropLevel(ahead?.token)
+        const promises = this._prewarmLevelPipelines(game, id, manifestText, base, coarse, sky)
+        ahead = this._stagedLevel
+        if (!ahead && promises.length) await Promise.allSettled(promises)
+      }
+      staged = ahead?.token
+      if (staged) {
+        if (ahead.promises.length) await Promise.allSettled(ahead.promises)
+        // The card gets it now. Somebody else may have staged another one meanwhile.
+        if (this._stagedLevel?.token === staged) {
+          this._driver.executeSessionFrame(this._handle, (h, ptr, words) => e.pe_gpu_admit_scene(h, ptr, words))
+        }
+      }
+      return new PreparedLevel({e, ticket, manifestText, base, coarse, sky, staged, renderer: this})
     } catch (error) {
       e.pe_level_drop(ticket)
+      this.dropLevel(staged)
       throw error
     }
   }
@@ -7372,11 +7425,13 @@ export class Renderer {
 
   commitLevel(game, prepared) {
     if (!prepared?._meta) return false
-    const { ticket, streamKey, manifestText, base, coarse, sky, opening } = prepared._meta
+    const { ticket, streamKey, manifestText, base, coarse, sky, opening, staged } = prepared._meta
     const same = !!(streamKey && streamKey === this._streamKey && streamKey === game._streamKey)
     const api = requireWasm().exports
     const valid = prepared._meta.e === api &&
       api.pe_level_matches(game._handle, ticket, same, ...this._dimensions())
+    const ahead = !!staged && valid && this._stagedLevel?.token === staged
+    if (ahead) this._stagedLevel = null
     prepared.free()
     if (!valid) throw new Error('staged level no longer matches the current frame')
     // Navigation releases a rejected private game. Keep both references
@@ -7413,7 +7468,8 @@ export class Renderer {
       const handle=this._handle, driver=this._driver
       let installed=false
       const install=(h,ptr,words)=>{
-        const ok=replace(h,ptr,words)
+        // A scene that doesn't fit any more, because the picture has another size by now, opens anew.
+        const ok=ahead && e.pe_gpu_take_scene(h,gh,ptr,words) || replace(h,ptr,words)
         installed=!!ok
         return ok
       }

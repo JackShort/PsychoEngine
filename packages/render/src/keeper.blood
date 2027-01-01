@@ -317,6 +317,57 @@ pub fn Keeper.finished(mut k: Keeper, number: u64) {
     k.flights.truncate(k.flights.len() - done)
 }
 
+/// What is recorded beside the pictures, for a scene that opens while another one is drawn. Until the card
+/// gets all of it in one piece, nothing in it exists there.
+pub struct ApartStream {
+    stream: pe_gpu_abi.CommandStream
+    /// Numbers that are free once the card has got it. A picture that took one before would use a thing
+    /// that is made only later.
+    numbers: Vec<u32> = []
+    flights: Vec<KeeperFlight> = []
+    leaving: Vec<KeeperEntry> = []
+}
+
+/// Records apart from here on. The result is what belongs to the pictures, for `end_apart`.
+pub fn Keeper.begin_apart(mut k: Keeper) -> ApartStream {
+    let live = ApartStream { stream: pe_gpu_abi.CommandStream.new() }
+    k.trade(mut live)
+    // All that is free now stays free until the recording goes to the card.
+    std.mem.swap(mut k.dev.free_ids, mut live.numbers)
+    move live
+}
+
+/// Goes on with the pictures. The result is what was recorded apart, for `send_apart`.
+pub fn Keeper.end_apart(mut k: Keeper, move live: ApartStream) -> ApartStream {
+    k.trade(mut live)
+    move live
+}
+
+priv fn Keeper.trade(mut k: Keeper, mut with: ApartStream) {
+    std.mem.swap(mut k.dev.stream, mut with.stream)
+    std.mem.swap(mut k.dev.free_ids, mut with.numbers)
+    std.mem.swap(mut k.flights, mut with.flights)
+    std.mem.swap(mut k.leaving, mut with.leaving)
+}
+
+/// What was recorded apart is not wanted any more, with all else of its group. It still has to go to the
+/// card, as its numbers are out, and takes everything back right after that.
+pub fn Keeper.discard_apart(mut k: Keeper, mut apart: ApartStream, group: u32) {
+    std.mem.swap(mut k.leaving, mut apart.leaving)
+    let _ = k.release_group(group)
+    std.mem.swap(mut k.leaving, mut apart.leaving)
+}
+
+/// Puts what was recorded apart at the front of a stream: right after `sent`, before `finished`.
+pub fn Keeper.send_apart(mut k: Keeper, move apart: ApartStream) {
+    assert k.dev.stream.cmds.is_empty()
+    let ApartStream { stream, numbers, flights, leaving } = move apart
+    k.dev.stream = move stream
+    k.dev.free_ids.append_copy(numbers)
+    k.flights.append_copy(flights)
+    k.leaving.append_copy(leaving)
+}
+
 /// How many submissions the card may still work on.
 pub fn Keeper.in_flight(k: Keeper) -> u64 { k.flights.len() }
 

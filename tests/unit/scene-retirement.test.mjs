@@ -141,6 +141,87 @@ test('web scene retirement survives rejected replacements, round trips and final
   assert(visits[1].objects <= visits[0].objects+8, 'driver handles retained across a round trip')
 })
 
+test('a staged scene reaches the card in one piece and every way out of it gives all back', async () => {
+  const ids = ['a','b','c']
+  const game = new bindings.Game({
+    game:{
+      schema:1, id:'ahead', name:'Ahead', rules:'game', scene:'main', seed:7, tickLimit:600,
+      environment:{waterY:-10}, terrain:{form:'flat',water:'dry'},
+      play:{levels:{version:1, initial:'a', scenes:{
+        a:{camera:'a_cam'}, b:{camera:'b_cam',tags:['b']}, c:{camera:'c_cam',tags:['c']},
+      }}},
+    },
+    scene:{schema:1, scene:'main', entities:ids.map((id,i)=>({
+      id:id+'_cam', name:id, tags:i ? [id] : [],
+      components:{Transform:{translation:[i*2,3,8]}, Camera:{target:[0,0,0],fov:50}},
+    }))},
+    scripts:{game:''}, assets:{},
+  })
+  const {device, live, counts} = trackingDevice()
+  const e = game._wasm(), driver = bindings.createGpuDriver(device)
+  const p = driver.headerPtr(), n = bindings.HEADER_WORDS, name = e.blood_alloc(16,16)
+  let renderer
+  try {
+    const handle = e.pe_gpu_open_scene(game._handle, 0,0, 0,0, 0,0, 0,0, 160,90,160,90, 1,0,134217728n,0, 0,0, p,n)
+    assert.notEqual(handle, 0n)
+    renderer = new bindings.Renderer(handle, driver, device, {scenePainter:true, width:160, height:90})
+    const replay = () => assert.equal(driver.replaySessionHeader(handle).ok, true)
+    const draw = (times=1) => {
+      while(times-->0){
+        assert.equal(e.pe_gpu_draw_scene(handle, 0n, 1, 0,0, p,n), 1)
+        replay()
+      }
+    }
+    const stage = id => {
+      const ahead = game.navigationCopy()
+      ahead.reset(undefined, 0, id)
+      const held = counts().made
+      new Uint8Array(e.memory.buffer,name,1)[0] = id.charCodeAt(0)
+      try { assert.equal(e.pe_gpu_stage_scene(handle, ahead._handle, name,1, 0,0, 0,0, 0,0, 0,0, p,n), 1) }
+      finally {
+        driver.scanAndPrewarmSessionHeader(handle)
+        assert.equal(e.pe_gpu_park_scene(handle), 1)
+        ahead.free()
+      }
+      assert.equal(counts().made, held, 'nothing reaches the card before the scene is admitted')
+    }
+    const take = () => e.pe_gpu_take_scene(handle, game._handle, p,n)
+    const admit = () => { assert.equal(e.pe_gpu_admit_scene(handle, p,n), 1); replay() }
+    replay()
+    draw(4)
+    const sizes = []
+    for (const [id, way] of [...'bcabacba'].map((id,i)=>[id,i%4])) {
+      stage(id)
+      draw(3)
+      if (way===0 || way===2) { admit(); draw(2) }
+      if (way===2 || way===3) {
+        assert.equal(e.pe_gpu_drop_scene(handle), 1)
+        assert.equal(take(), 0)
+        draw(2)
+        stage(id)
+      }
+      game.reset(undefined, 0, id)
+      assert.equal(take(), 1)
+      replay()
+      draw(6)
+      await settle()
+      if (id==='a') sizes.push(live.size)
+    }
+    assert(Math.max(...sizes) <= sizes[0]+4, 'GPU allocations retained: '+sizes)
+    stage('b')
+  } finally {
+    renderer?.free()
+    e.blood_free(name,16)
+    game.free()
+  }
+  await settle()
+  assert.equal(driver.resourceCount(), 0)
+  assert.equal(live.size, 0)
+  const {made, released, duplicate} = counts()
+  assert.equal(made, released)
+  assert.equal(duplicate, 0)
+})
+
 test('web scene retirement handles rejected prewarm and a partial real replay without stale owners', async () => {
   const source=readFileSync(new URL('../../web/runtime.mjs',import.meta.url),'utf8')
   const at=source.indexOf('async function navigate(')
