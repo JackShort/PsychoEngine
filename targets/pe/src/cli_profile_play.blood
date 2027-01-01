@@ -137,7 +137,7 @@ priv fn run_native_profile_gpu(
 /// Dawn/Metal/Vulkan/D3D12 hardware profiling (and supports `project` + `scene` + `gpu`).
 fn try_mcp_profile_gpu_call(
     mcp: engine.McpServer,
-    svc: engine.EngineService,
+    mut svc: engine.EngineService,
     home: str,
     trimmed: str,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -150,19 +150,18 @@ fn try_mcp_profile_gpu_call(
     let args_str = match engine.j_field_json(params, "arguments") { .Some(s) => s, .None => "{}" }
     let .Ok(args_val) = engine.parse_json_obj(args_str) else { return .None }
 
-    let inner_json: Option<str> = if tname == "call" {
+    let checked: Result<str, engine.EngineFault> = if tname == "call" {
         if engine.j_opt_str(args_val, "name") != .Some("profile.gpu") { return .None }
-        match args_val.get_view("args") {
-            .Some(av) if av.is_object() => .Some(std.json.encode<std.json.Value>(av))
-            .None => .Some("{}")
-            _ => return .Some(mcp_stdio_tool_reply(id_json, engine.EngineFault.new("invalid_request", "pass args as an object").to_envelope_json(tname), true))
-        }
+        svc.plugins.prepare_mcp_call(args_val).map(|move pair| { let (_, text) = move pair; text })
     } else if tname == "profile_gpu" && mcp.is_direct_op(svc, "profile.gpu") {
-        .Some(args_str)
+        mcp.direct_arguments(mut svc.plugins, "profile.gpu", args_val, args_str)
     } else {
-        .None
+        return .None
     }
-    let .Some(payload) = inner_json else { return .None }
+    let payload = match move checked {
+        .Ok(text) => move text
+        .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
+    }
     let (opts, proj_opt, scene_opt) = match engine.parse_profile_gpu_args_json(payload) {
         .Ok(parsed) => move parsed
         .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
