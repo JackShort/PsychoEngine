@@ -1,0 +1,96 @@
+/// Shapes that follow a joint by themselves. Bones pinch the skin where it bends, and a shape that was
+/// made for the bent joint puts that right. So the joint fills it as far as it is bent, in every pose: from
+/// a clip, a game, a target or a falling body.
+namespace world
+
+pub const MAX_MORPH_BENDS: u64 = 1024u64
+
+/// A shape and the joint that fills it.
+pub struct MorphBend {
+    /// The name of the shape, on every node that has it
+    pub name: str
+    /// The node that turns. What it turns against is its parent.
+    pub joint: u64
+    /// What a bend turns about, as the parent sees it. Of length 1
+    pub axis: [f32; 3]
+    /// The furthest bend that the shape was made for, in radians. Beyond it the shape stays as it is there.
+    pub most: f32
+}
+
+/// How full the shape is at a bend, in radians from rest. Bones lose more of the skin with every degree: a place
+/// half way between two of them comes closer to the joint by the cosine of half the angle.
+@deterministic
+pub fn bend_fill(angle: f64) -> f64 {
+    if !(angle > 0.0) { return 0.0 }
+    let (_, h) = pe_math.libm_sin_cos(0.5 * std.num.min(angle, 3.141592653589793))
+    std.num.min(1.0, (1.0 - h) / (1.4 * std.num.max(0.4, h)))
+}
+
+/// How far a joint is bent from rest about the axis of a shape. A turn of the limb about itself does not count.
+@deterministic
+priv fn RigPose.bent(p: RigPose, r: Rig, b: MorphBend) -> f64 {
+    let n = r.nodes[b.joint]
+    let up = match n.parent { .Some(i) => anim_mat4_inverse(p.nodes[i]), .None => pe_math.Mat4.identity() }
+    let now = up.mul_mat4(p.nodes[b.joint])
+    let rest = n.matrix ?? standing(n.rest)
+    let turn = bone_turn(now).mul_quat(bone_turn(rest).conjugate())
+    let along = turn.x * b.axis[0u64] + turn.y * b.axis[1u64] + turn.z * b.axis[2u64]
+    if !std.f32.is_finite(along) || !std.f32.is_finite(turn.w) { return 0.0 }
+    let sign = if turn.w < 0.0f32 { -1.0 } else { 1.0 }
+    2.0 * pe_math.libm_atan2(along.to_f64() * sign, turn.w.to_f64() * sign)
+}
+@deterministic
+priv fn bone_turn(m: pe_math.Mat4) -> pe_math.Quat {
+    pe_math.Quat.from_rotation_axes(m.x_axis.truncate().normalize(), m.y_axis.truncate().normalize(), m.z_axis.truncate().normalize())
+}
+
+/// Fill the shapes from the joints as they stand now. A shape that a game sets by its name is the game's.
+@deterministic
+fn RigPose.follow_bends(mut p: RigPose, r: Rig, by_hand: Option<view Animation>) {
+    for b in r.bends {
+        if by_hand is .Some(a) && a.names_shape(b.name) { continue }
+        let _ = rig_named_weight(r, mut p, b.name, bend_fill(std.num.min(p.bent(r, b), b.most.to_f64())).to_f32(), 1.0f32)
+    }
+}
+priv fn Animation.names_shape(a: Animation, name: str) -> bool {
+    for m in a.morphs { if m.target == name { return true } }
+    for e in a.expressions { if e.name == name { return true } }
+    false
+}
+
+/// What is wrong with them, if anything is.
+fn Rig.bends_fault(r: Rig) -> Option<str> {
+    if r.bends.len() > MAX_MORPH_BENDS { return .Some("more shapes that follow a joint than fit") }
+    for i in 0u64..r.bends.len() {
+        let b = r.bends[i]
+        if b.joint >= r.nodes.len() { return .Some("the shape ${b.name} follows a joint that is no node") }
+        let long = b.axis[0u64] * b.axis[0u64] + b.axis[1u64] * b.axis[1u64] + b.axis[2u64] * b.axis[2u64]
+        if !(std.f32.abs(long - 1.0f32) <= 0.001f32) || !(b.most > 0.0f32 && b.most <= 3.1415927f32) { return .Some("the shape ${b.name} follows no bend") }
+        let known = for row in r.morphs { if row.targets.any({ t => t.name == b.name }) { break true } } else { false }
+        if !known { return .Some("a joint fills the shape ${b.name}, which no node has") }
+        for j in 0u64..i { if r.bends[j].name == b.name { return .Some("two joints fill the shape ${b.name}") } }
+    }
+    .None
+}
+
+fn read_bends(mut f: Fields) -> Vec<MorphBend> {
+    let out: Vec<MorphBend> = []
+    for g in move f.objects("bends") {
+        out.push(MorphBend { name: g.text("name", ""), joint: g.count("joint", 0u32).to_u64(), axis: g.triple("axis", [1.0f32, 0.0f32, 0.0f32]), most: g.number("most", 0.0f32) })
+        g.end([], mut f.found)
+    }
+    out
+}
+fn write_bends(mut o: Written, bends: [MorphBend]) {
+    if bends.is_empty() { return }
+    let rows = Vec.with_capacity<str>(bends.len())
+    for b in bends {
+        let p = Written.new()
+        p.text("name", b.name)
+        p.count("joint", b.joint)
+        p.numbers("axis", b.axis)
+        p.number("most", b.most)
+        rows.push(p.done())
+    }
+    o.list("bends", rows.view_of())
+}
