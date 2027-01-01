@@ -13,8 +13,12 @@ pub const STAIN_ROW: u64 = 130u64
 pub const STAIN_TILE_WORDS: u64 = 16900u64
 const STAIN_LEVELS: u64 = 3u64
 /// Tiles and marks that one picture paints at most
-const STAIN_JOBS: u64 = 24u64
+const STAIN_JOBS: u64 = 256u64
 const STAIN_JOB_MARKS: u64 = 4096u64
+/// A tile is painted in blocks of ten texels a side, and only those that a new mark touches. One picture
+/// paints at most as many as 24 whole tiles have.
+const STAIN_BLOCK_ROW: u64 = 13u64
+const STAIN_JOB_BLOCKS: u64 = 4056u64
 /// New stains that one picture sorts into their places
 const STAIN_INTAKE: u64 = 4096u64
 /// Metres from the eye up to which each size of texel is wanted. The shaders hold the same.
@@ -85,6 +89,8 @@ pub struct StainTiles {
     /// The card still has to learn who has which tile
     fresh: bool = true
     rows: Vec<CellWord> = []
+    /// Tile of this picture in the upper bits, block in the lower eight
+    blocks: Vec<CellWord> = []
     jobs: u32 = 0u32
     pipe: pe_gpu_abi.ComputePipeline
     group: pe_gpu_abi.BindGroup
@@ -94,7 +100,7 @@ pub struct StainTiles {
 pub fn StainTiles.new(mut k: Keeper, room: StainRoom, cells: pe_gpu_abi.Buffer, surfaces: pe_gpu_abi.ImageView, smooth: pe_gpu_abi.Sampler) -> StainTiles fails { KeepError, pe_gpu_abi.AbiError } {
     let module = k.dev.create_shader_module("stains", WGSL_STAINS)?
     let pipe = k.dev.create_compute_pipeline(0u32, module, "paint", false)?
-    let work = k.buffer(.Rest, "new stains", (STAIN_JOBS * 3u64 + STAIN_JOB_MARKS * 5u64) * 16u64, gpu.BUF_STORAGE)?
+    let work = k.buffer(.Rest, "new stains", (STAIN_JOBS * 3u64 + STAIN_JOB_MARKS * 5u64 + STAIN_JOB_BLOCKS / 4u64) * 16u64, gpu.BUF_STORAGE)?
     StainTiles {
         room, owners: Vec.filled<Option<u32>>(room.tiles.to_u64(), .None), pipe, work
         group: k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, cells), whole(1u32, work), view(2u32, surfaces), sampler(3u32, smooth)])?
@@ -240,8 +246,38 @@ priv fn StainTiles.share_out(mut t: StainTiles, eye: pe_math.Vec3) {
 
 priv fn stain_bits(v: f32) -> u32 { std.f32.to_bits(v) }
 
-/// One mark for a texel of `texel` metres. What is smaller than that is spread over it.
-priv fn StainTiles.mark(mut t: StainTiles, s: world.Stain, look: world.StainLook, slot: Option<u32>, texel: f32) {
+/// The blocks of a tile that are painted, a bit each.
+@derive(Copy)
+priv struct StainBlocks { bits: [u64; 3] = [0u64; 3] }
+
+fn StainBlocks.all() -> StainBlocks { StainBlocks { bits: [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64, (1u64 << 41u64) - 1u64] } }
+
+fn StainBlocks.count(b: StainBlocks) -> u64 {
+    std.u64.popcount(b.bits[0u64]) + std.u64.popcount(b.bits[1u64]) + std.u64.popcount(b.bits[2u64])
+}
+
+/// Adds those that paint around `centre` reaches. The first texel of the tile lies at `corner`.
+fn StainBlocks.touch(mut b: StainBlocks, centre: [f32; 3], reach: [f32; 3], corner: [f32; 2], texel: f32) {
+    let lo = [0u64; 2]
+    let hi = [0u64; 2]
+    for i in 0u64..2u64 {
+        let from = std.f32.floor((centre[i] - reach[i] - corner[i]) / texel / 10.0f32)
+        let to = std.f32.floor((centre[i] + reach[i] - corner[i]) / texel / 10.0f32)
+        if to < 0.0f32 || from > 12.0f32 { return }
+        lo[i] = pe_math.f32_max(from, 0.0f32).to_u64()
+        hi[i] = pe_math.f32_min(to, 12.0f32).to_u64()
+    }
+    for y in lo[1u64]..hi[1u64] + 1u64 {
+        for x in lo[0u64]..hi[0u64] + 1u64 {
+            let n = y * STAIN_BLOCK_ROW + x
+            b.bits[n / 64u64] |= 1u64 << (n % 64u64)
+        }
+    }
+}
+
+/// One mark for a texel of `texel` metres, and the blocks that it touches. What is smaller than a texel is
+/// spread over it.
+priv fn StainTiles.mark(mut t: StainTiles, mut touched: StainBlocks, corner: [f32; 2], s: world.Stain, look: world.StainLook, slot: Option<u32>, texel: f32) {
     let size = s
     let share = 1.0f32
     for w in [0u64, 2u64] {
@@ -253,6 +289,7 @@ priv fn StainTiles.mark(mut t: StainTiles, s: world.Stain, look: world.StainLook
         }
     }
     let b = stain_box(size)
+    touched.touch(b.centre, b.reach, corner, texel)
     for v in [b.centre[0u64], b.centre[1u64], b.reach[0u64], b.reach[1u64]] { t.rows.push(CellWord { of: stain_bits(v) }) }
     for w in 0u64..3u64 { for i in 0u64..4u64 { t.rows.push(CellWord { of: stain_bits(b.rows[w][i]) }) } }
     let opacity = (s.paint >> 24u32).to_f32() * share
@@ -281,12 +318,13 @@ priv fn StainTiles.fill_jobs(mut t: StainTiles, feed: StainFeed, surfaces: [[f32
         if c.painted < c.marks.len() || !c.shown { order.push((c.far * 1000000.0f32).to_u64() << 32u64 | no.to_u64()) }
     }
     t.due = !order.is_empty()
-    if order.len() > STAIN_JOBS { order.sort() }
+    order.sort()
     let log: view world.StainLog = feed.log.view()
     let heads: Vec<CellWord> = []
+    t.blocks.clear()
     let marks = 0u64
     for i in 0u64..std.num.min(order.len(), STAIN_JOBS) {
-        if marks == STAIN_JOB_MARKS { break }
+        if marks == STAIN_JOB_MARKS || t.blocks.len() == STAIN_JOB_BLOCKS { break }
         let no = order[i] & 0xffff_ffffu64
         let level = t.cells[no].level.to_u64()
         let texel = stain_side(level) / 128.0f32
@@ -298,17 +336,34 @@ priv fn StainTiles.fill_jobs(mut t: StainTiles, feed: StainFeed, surfaces: [[f32
             if feed.slots[s.look.to_u64()] is .Some(slot) { if surfaces[slot.to_u64()][0u64] <= 0.0f32 { waits = true; break } }
         }
         if waits { continue }
+        let at = t.cells[no].at
+        let corner = [(at[0u64].to_f32() * 128.0f32 - 0.5f32) * texel, (at[1u64].to_f32() * 128.0f32 - 0.5f32) * texel]
+        let edge = [corner[0u64] - 0.5f32 * texel, corner[1u64] - 0.5f32 * texel]
+        let touched = if from == 0u64 { StainBlocks.all() } else { StainBlocks {} }
+        let before = t.rows.len()
         for m in from..to {
             let s = log.at(t.cells[no].marks[m].to_u64())
-            t.mark(s, log.looks[s.look.to_u64()], feed.slots[s.look.to_u64()], texel)
+            t.mark(mut touched, edge, s, log.looks[s.look.to_u64()], feed.slots[s.look.to_u64()], texel)
+        }
+        if t.blocks.len() + touched.count() > STAIN_JOB_BLOCKS {
+            // The next picture goes on here.
+            t.rows.truncate(before)
+            break
+        }
+        for w in 0u64..3u64 {
+            let bits = touched.bits[w]
+            while bits != 0u64 {
+                let n = w * 64u64 + std.u64.trailing_zeros(bits)
+                t.blocks.push(CellWord { of: (t.jobs << 8u32) | n.to_u32() })
+                bits &= bits - 1u64
+            }
         }
         let tile = (t.cells[no].tile ?? 0u32).to_u64()
         for v in [(t.room.first.to_u64() + tile * STAIN_TILE_WORDS).to_u32(), marks.to_u32(), (to - from).to_u32(), if from == 0u64 { 1u32 } else { 0u32 }] {
             heads.push(CellWord { of: v })
         }
-        let at = t.cells[no].at
         let rise = stain_rise(level)
-        for v in [(at[0u64].to_f32() * 128.0f32 - 0.5f32) * texel, (at[1u64].to_f32() * 128.0f32 - 0.5f32) * texel, texel, 0.0f32, at[2u64].to_f32() * rise, rise, STAIN_PAST, 0.0f32] {
+        for v in [corner[0u64], corner[1u64], texel, 0.0f32, at[2u64].to_f32() * rise, rise, STAIN_PAST, 0.0f32] {
             heads.push(CellWord { of: stain_bits(v) })
         }
         marks += to - from
@@ -324,6 +379,10 @@ priv fn StainTiles.fill_jobs(mut t: StainTiles, feed: StainFeed, surfaces: [[f32
     let skip = t.jobs * 3u32
     for i in 0u64..t.jobs.to_u64() { heads[12u64 * i + 1u64].of = skip + 5u32 * heads[12u64 * i + 1u64].of }
     for i in 0u64..t.rows.len() { heads.push(t.rows[i]) }
+    // And behind those the blocks.
+    let blocks = (heads.len() / 4u64).to_u32()
+    heads[11u64].of = blocks
+    for i in 0u64..t.blocks.len() { heads.push(t.blocks[i]) }
     t.rows = move heads
 }
 
@@ -391,7 +450,7 @@ fn StainTiles.record(t: StainTiles, mut e: pe_gpu_abi.CommandEncoder) {
     e.begin_compute_pass("new stains")
     e.set_compute_pipeline(t.pipe)
     e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, t.group, [])
-    e.dispatch_workgroups(13u32, 13u32, t.jobs)
+    e.dispatch_workgroups(t.blocks.len().to_u32(), 1u32, 1u32)
     e.end_compute_pass()
 }
 

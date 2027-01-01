@@ -1,5 +1,5 @@
-// Paints new stains into the tiles that hold them. Each layer of the dispatch owns one tile, so no two
-// of them write to the same texel. See stain_tiles.blood.
+// Paints new stains into the tiles that hold them. Each group owns a block of ten texels a side of one
+// tile, so no two of them write to the same texel. See stain_tiles.blood.
 @group(0) @binding(0) var<storage,read_write> words:array<u32>;
 @group(0) @binding(1) var<storage,read> work:array<vec4f>;
 @group(0) @binding(2) var surfaces:texture_2d_array<f32>;
@@ -8,10 +8,13 @@ const ROW=130u;
 const FULL=8.;
 fn unit_color(x:vec3f)->vec3f{return x*x;}
 @compute @workgroup_size(10,10,1)
-fn paint(@builtin(global_invocation_id) id:vec3u){
+fn paint(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) own:vec3u){
+    let block=bitcast<vec4u>(work[bitcast<u32>(work[2].w)+group.x/4u])[group.x&3u];
+    let number=block&255u;
+    let id=vec3u(vec2u(number%13u,number/13u)*10u+own.xy,block>>8u);
     let head=bitcast<vec4u>(work[id.z*3u]);      // first word of the tile, first mark, marks, start anew
     let frame=work[id.z*3u+1u];                  // centre of the first texel, texel, unused
-    let depth=work[id.z*3u+2u];                  // start and height of the cell, how far paint reaches past it
+    let depth=work[id.z*3u+2u];                  // start and height of the cell, how far paint reaches past it, first row of blocks (in the first tile)
     let at=head.x+id.y*ROW+id.x;
     let uv=frame.xy+vec2f(id.xy)*frame.z;
     let old=select(words[at],0u,head.w!=0u);

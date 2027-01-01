@@ -93,7 +93,8 @@ fn stain_over(p:vec3f,n:vec3f,base:ptr<function,vec3f>,rough:ptr<function,f32>,m
     let cover=mix(smoothstep(.05,.24,mass),rim,smoothstep(.07,.26,steep*texel));
     let fill=smoothstep(.15,1.3,mass);
     let grain=clamp(dot(*base,vec3f(.2126,.7152,.0722))*3.7,.42,1.26);
-    let ink=color*inv*mix(grain,1.,.23+.58*depth)*(1.-.32*depth);
+    // The more there is, the less of the light comes back out.
+    let ink=color*inv*mix(grain,1.,.23+.58*depth)*(1.-.62*depth*sqrt(depth));
     *base=mix(*base,ink,cover);
     *rough=mix(*rough,film_rough*inv,cover*(.71+.29*fill));
     *metal*=1.-cover;
