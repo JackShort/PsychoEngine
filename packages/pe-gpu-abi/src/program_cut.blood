@@ -167,6 +167,23 @@ priv fn in_memory(text: [u8]) -> bool {
     false
 }
 
+/// The number in brackets behind an attribute of a declaration, as the 3 of `@binding(3)`.
+priv fn attribute(text: [u8], name: str) -> Option<u32> {
+    let i = 0u64
+    while i < text.len() && text[i] == 64u8 {
+        let from = past_space(text, i + 1u64)
+        let end = word_end(text, from)
+        i = past_space(text, end)
+        if i >= text.len() || text[i] != 40u8 { continue }
+        let open = past_space(text, i + 1u64)
+        i = past_space(text, past_brackets(text, i))
+        if !says(text[from..end], name) { continue }
+        let fact = number(text[open..word_end(text, open)])
+        return if fact.kind == F_OPEN { .None } else { .Some(fact.v.to_u32()) }
+    }
+    .None
+}
+
 /// What a card needs for `entry`, and for `other` where one module has both. `inferred` for a pipeline that takes its layout from the shader.
 priv fn Programs.cut(mut p: Programs, s: u64, entry: str, other: str, constants: [Constant], inferred: bool) -> Cut {
     p.lay(s, constants)
@@ -268,6 +285,31 @@ pub fn GpuDevice.prepare_auto_entry(
     mut d: GpuDevice, shader: ShaderModule, entry: str, constants: [Constant],
 ) fails { AbiError } {
     let _ = d.program(shader, entry, "", constants, true)?
+}
+
+/// The bindings of `group` that a pipeline of these entry points has if it takes its layout from the
+/// shader. A group made from this list follows the shader when that reads something else.
+pub fn GpuDevice.bindings_of(mut d: GpuDevice, shader: ShaderModule, entries: [str], group: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(s) = d.programs.source(shader.id) else { return out }
+    d.programs.lay(s, [])
+    d.programs.roots.clear()
+    for entry in entries {
+        let name = d.programs.find_name(entry)
+        let seat = if name == NONE { NONE } else { d.programs.seat(name) }
+        if seat != NONE { d.programs.roots.push(seat) }
+    }
+    d.programs.reach(s, false)
+    for i in 0u64..d.programs.sources[s].list.len() {
+        if d.programs.got[i].turn != d.programs.walk { continue }
+        let piece = d.programs.sources[s].list[i].to_u64()
+        if d.programs.pieces[piece].kind != IS_BOUND { continue }
+        let span = d.programs.texts[piece]
+        let text = d.programs.pool.view_of()[span.at.to_u64()..span.end.to_u64()]
+        if attribute(text, "group") != .Some(group) { continue }
+        if attribute(text, "binding") is .Some(at) { out.push(at) }
+    }
+    out
 }
 
 /// The module with what these entry points need, and the constants that are still open.

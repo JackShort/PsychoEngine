@@ -50,6 +50,10 @@ fn air_sun_shadow(p:vec3f)->f32{
     }
     return 1.;
 }
+// Its light at a point, as a share of each colour.
+fn air_sun(p:vec3f)->vec3f{
+    return sun_glass_near(sun_shadows,p)*(air_sun_shadow(p)*cloud_shadow(p));
+}
 fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
     if f.counts.z==0u||(f.shading.x&(1u<<28u))!=0u{return vec3f(0.);}
     let list=lamp_list(p);
@@ -72,7 +76,7 @@ fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
         if all(power<vec3f(.002)){continue;}
         let phase=medium_phase(dot(ray,wi),.28);
         let visibility=local_visibility(index,lamp,p,vec3f(0.));
-        light+=min(power,vec3f(50.))*visibility*phase*exp(-sigma*(dd*inv_d));
+        light+=min(power,vec3f(50.))*lamp_tint*visibility*phase*exp(-sigma*(dd*inv_d));
     }
     return light;
 }
@@ -133,7 +137,7 @@ fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
         for(var j=0u;j<steps;j++){
             let distance_along=knots[edge-1u]+(f32(j)+jitter)*stride;
             let p=f.eye.xyz+distance_along*ray;
-            let sun_vis=air_sun_shadow(p)*cloud_shadow(p);
+            let sun_vis=air_sun(p);
             var extinction=0.;
             var scatter=vec3f(0.);
             var weight=vec3f(0.);
@@ -245,7 +249,7 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
 
     let mu=dot(ray,f.sun.xyz);
     // The sun's share, once something here takes light.
-    var sun_vis=-1.;
+    var sun_vis=vec3f(-1.);
 
     var extinction=0.;
     var scatter=vec3f(0.);
@@ -283,9 +287,9 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
             if sigma<=.00001{continue;}
             var visibility=sun_vis;
             if thin{
-                visibility=air_sun_shadow(location)*cloud_shadow(location);
-            }else if sun_vis<0.{
-                sun_vis=air_sun_shadow(p)*cloud_shadow(p);
+                visibility=air_sun(location);
+            }else if sun_vis.x<0.{
+                sun_vis=air_sun(p);
                 visibility=sun_vis;
             }
             // Self-shadow uses local density. Only the integrated terms are
@@ -311,7 +315,7 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
         if sigma_fog>.00002{
             let shaft_phase=mix(medium_phase(mu,.72),medium_phase(mu,-.22),.18);
             let shaft_gain=smoothstep(.08,.68,mu)*.52+.065;
-            if sun_vis<0.{sun_vis=air_sun_shadow(p)*cloud_shadow(p);}
+            if sun_vis.x<0.{sun_vis=air_sun(p);}
             scatter+=sunlight()*sun_vis*shaft_phase*sigma_fog*shaft_gain;
             if f.counts.z>0u{
                 scatter+=air_lamps(p,ray,sigma_fog)*sigma_fog*2.6;
@@ -396,7 +400,7 @@ fn restir_di_air_reservoir(light_id:u32,weight_w:f32,p:vec3f,ray:vec3f,sigma:f32
     if all(power<=vec3f(0.)){return vec3f(0.);}
     let phase=medium_phase(dot(ray,wi),phase_g);
     let vis=local_visibility(light_id,lamp,p,vec3f(0.));
-    return min(power,vec3f(50.))*(vis*phase*exp(-sigma*dist_v)*weight_w);
+    return min(power,vec3f(50.))*lamp_tint*(vis*phase*exp(-sigma*dist_v)*weight_w);
 }
 // W12-WIRE-1 MegaLights Froxel Volumetric Integration: reads `MegaLightsLiveStage.froxel_scatter_buf()`
 // alongside `medium_prev` (`air.grid.scatter[turn]`), trilinearly maps MegaLights' [fx, fy, fz] froxel

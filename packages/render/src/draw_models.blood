@@ -42,6 +42,10 @@ pub fn own_ranges(m: art.Model) -> Vec<[u32; 2]> { [[m.pieces[i].first, m.pieces
 @inline
 priv fn lets_through(f: art.Finish) -> bool { match f.shading { .Some(s) => s.transmission() > 0.0f32, .None => false } }
 
+/// Whether light goes through what wears this.
+@inline
+pub fn PiecePaint.lets_through(p: PiecePaint) -> bool { p.transmission > 0.0f32 || (p.custom[0u64] != 0u32 && p.custom[2u64] & PROGRAM_TINTS != 0u32) }
+
 priv fn DrawModel.look_for_holes(mut d: DrawModel, piece: u64, s: art.VisualStream, range: [u32; 2]) {
     if d.pieces[piece].low_alpha { return }
     for i in range[0u64].to_u64()..range[0u64].to_u64() + range[1u64].to_u64() {
@@ -60,11 +64,13 @@ pub fn DrawModel.place(mut d: DrawModel, m: art.Model, s: art.VisualStream, rang
     let more: Vec<u32> = []
     for i in 0u64..d.pieces.len() {
         let own = lets_through(m.pieces[i].material)
+        let made = i < glass.len() && glass[i]
         let indices = s.indices[ranges[i][0u64].to_u64()..ranges[i][0u64].to_u64() + ranges[i][1u64].to_u64()]
-        if own && d.pieces[i].depth is .None { d.pieces[i].depth = GlassDepth.measure(s.vertices, indices) }
+        if (own || made) && d.pieces[i].back is .None { d.pieces[i].back = GlassDepth.measure(s.vertices, indices) }
+        if own && d.pieces[i].depth is .None { d.pieces[i].depth = d.pieces[i].back }
         d.look_for_holes(i, s, ranges[i])
         // Its finer mesh may be no pane.
-        if !(own || i < glass.len() && glass[i]) || !(d.loaded is .None) || d.pieces[i].parts[1u64] > d.pieces[i].parts[0u64] { continue }
+        if !(own || made) || !(d.loaded is .None) || d.pieces[i].parts[1u64] > d.pieces[i].parts[0u64] { continue }
         if d.pieces[i].panes is .None { d.pieces[i].panes = GlassPanes.find(s.vertices, indices) }
         let .Some(split) = glass_parts(s.vertices, indices) else { continue }
         let (parts, order) = move split
@@ -120,14 +126,15 @@ priv fn one_joint_holds(s: art.VisualStream, range: [u32; 2]) -> bool {
     true
 }
 
-/// For each model and each of its pieces, whether some actor of the scene draws it as glass.
+/// For each model and each of its pieces, whether some actor of the scene draws it as glass, or in a
+/// material that colours light.
 pub fn SceneCast.glass(c: SceneCast, models: [ShownModel]) -> Vec<Vec<bool>> {
     let out = [Vec.filled<bool>(models[k].model.pieces.len(), false) for k in 0u64..models.len()]
     for i in 0u64..c.actors.len() {
         for k in 0u64..c.actors[i].parts.len() {
             let part: view ActorPart = c.actors[i].parts[k]
             let count = out[part.model.to_u64()].len()
-            for n in 0u64..part.paints.len() { if part.paints[n].transmission > 0.0f32 { out[part.model.to_u64()][n % count] = true } }
+            for n in 0u64..part.paints.len() { if part.paints[n].lets_through() { out[part.model.to_u64()][n % count] = true } }
         }
     }
     out

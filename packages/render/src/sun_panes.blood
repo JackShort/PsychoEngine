@@ -1,0 +1,118 @@
+/// The light of the sun takes the colour of tinted glass that stands in its near map, as that of a lamp
+/// does: see `lamp_panes.blood`. Once such glass is there, the pair of the near and the far map gets a
+/// third layer for its colours, which `sun_glass` in `light.wgsl` reads, and keeps it. A scene without
+/// any has neither the layer nor a pass for it. The maps beyond the near one show tinted glass in grey.
+namespace pe_render
+
+/// The maps that leave tinted glass to the colours, by their bits: the near one, and the detail in it.
+const TINTED_MAPS: u32 = 1u32 | 1u32 << 4u32
+
+pub struct SunGlass {
+    /// The third layer
+    pub onto: Option<pe_gpu_abi.ImageView> = .None
+    /// Tinted glass has stood in the near map
+    pub wanted: bool = false
+    pub panes: LampPanes = LampPanes { fragment: "pack_sun_panes" }
+    /// The view that this picture draws it in, if it does
+    pub due: Vec<LampDraw> = []
+    /// The layer shows glass that is gone
+    clears: bool = false
+    /// Of what the layer shows. Zero is a new one, and one is no glass.
+    key: u64 = 0u64
+}
+
+fn SunGlass.bytes(g: SunGlass, side: u32) -> u64 { if g.onto is .Some(_) { side.to_u64() * side.to_u64() * 4u64 + g.panes.bytes() } else { 0u64 } }
+
+/// Replaces the near and the far map by two of another size, or with a layer for the colours of glass.
+/// Nobody may have read them in this picture, and `Painter.read_sun_pair` has to follow.
+fn SunShadows.remake_pair(mut s: SunShadows, mut k: Keeper, side: u32, glass: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    let usage = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    let layers = if glass { 3u32 } else { 2u32 }
+    let desc = pe_gpu_abi.ImageDesc { width: side, height: side, layers, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage }
+    let (pair_image, pair) = k.seen(.Shadows, "sun cascades", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
+    // Only the pair changes. The image of the distant maps and the detail stays as it is.
+    let seen = Vec.new<pe_gpu_abi.ImageView>()
+    for layer in 0u32..layers { seen.push(k.dev.create_image_view(pair_image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer, layers: 1u32 })?) }
+    k.let_go([s.pair.lease, s.layers[0u64].lease, s.layers[1u64].lease])
+    if s.glass.onto is .Some(old) { k.let_go([old.lease]) }
+    k.release(.Shadows, s.images[0u64])
+    s.pair = pair
+    s.images[0u64] = pair_image
+    s.layers[0u64] = seen[0u64]
+    s.layers[1u64] = seen[1u64]
+    s.glass.onto = if glass { .Some(seen[2u64]) } else { .None }
+    s.glass.key = 0u64
+    s.side = side
+    s.invalidate()
+}
+
+/// Gives the pair of the near and the far map to all that read it, except the surfaces and what else
+/// `rebind_lamp_resources` binds again.
+fn Painter.read_sun_pair(mut t: Painter, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    let (pair, wide) = (t.light.sun.pair, t.light.sun.wide)
+    t.air.inputs.sun = pair
+    sun_entries(mut t.reads, pair, wide)
+    sun_entries(mut t.bounce_reads, pair, wide)
+    sun_entries(mut t.glossy_reads, pair, wide)
+    t.contact.resize(mut k, t.drawn[0u64], t.drawn[1u64], [
+        whole(0u32, t.frame), view(2u32, t.canvas.motion), view(3u32, t.canvas.depth),
+        view(8u32, pair), sampler(34u32, t.samplers.nearer),
+    ])?
+    for entry in mut t.compose_reads {
+        if entry.binding == 7u32 { entry = view(7u32, t.contact.seen) }
+        if entry.binding == 8u32 { entry = view(8u32, pair) }
+    }
+}
+
+priv fn sun_entries(mut entries: Vec<pe_gpu_abi.BindGroupEntry>, pair: pe_gpu_abi.ImageView, wide: pe_gpu_abi.ImageView) {
+    for entry in mut entries {
+        if entry.binding == 37u32 { entry = view(37u32, wide) }
+        if entry.binding == 39u32 { entry = view(39u32, pair) }
+    }
+}
+
+/// Decides whether this picture draws the colours again. `f` is its frame.
+fn SunShadows.prepare_glass(mut s: SunShadows, mut k: Keeper, f: FrameBlock, views: SunViews, state: SunState, skip: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    s.glass.due.clear()
+    s.glass.clears = false
+    if state.panes > 0u32 { s.glass.wanted = true }
+    if s.glass.onto is .None { return }
+    let near = views.frustums[0u64]
+    if !skip && near.active {
+        let key = 1u64
+        if near.tints && state.panes > 0u32 {
+            let h = ShadowFold { value: state.pane_hash }
+            h.vec4(near.clip.x_axis)
+            h.vec4(near.clip.y_axis)
+            h.vec4(near.clip.z_axis)
+            h.vec4(near.clip.w_axis)
+            key = std.num.max(h.value, 2u64)
+        }
+        if key != s.glass.key {
+            s.glass.key = key
+            if key == 1u64 { s.glass.clears = true } else {
+                // The sun stands so far away that its rays are as good as parallel, and without a range.
+                let sun = views.suns[0u64]
+                let center = if views.near is .Some(at) { at[0u64].center } else { pe_math.Vec3.zero() }
+                s.glass.due.push(LampDraw {
+                    slot: 0u64, tile: LampTile { level: 0u32, x: 0u32, y: 0u32, size: s.side }, clip: near.clip, axis: sun.neg()
+                    volume: LampVolume.new(near.clip, sun, 0.0f32, 0.0f32)
+                    origin: center.add(sun.scale(1.0e5f32)), range: std.f32.INFINITY
+                })
+            }
+        }
+    }
+    s.glass.panes.prepare(mut k, f, s.glass.due.view_of(), s.side)?
+}
+
+/// Draws the colours if they are due. `panes` puts everything that has them into the open pass, which is
+/// one of `PANE_TARGET`, with the frame in `glass.panes.poses[0]`.
+fn SunShadows.record_glass(s: SunShadows, mut e: pe_gpu_abi.CommandEncoder, panes: |mut pe_gpu_abi.CommandEncoder, LampDraw| -> ()) {
+    let .Some(onto) = s.glass.onto else { return }
+    if s.glass.due.is_empty() && !s.glass.clears { return }
+    let due: [LampDraw] = s.glass.due
+    if !due.is_empty() { s.glass.panes.paint(mut e, due, 0u32, panes) }
+    e.begin_wide_pass("glass before the sun", [], .Some(pe_gpu_abi.PassDepth { view: onto.id, load: pe_gpu_abi.LOAD_CLEAR, clear: 1.0f32 }), pe_gpu_abi.PassExtra {})
+    if !due.is_empty() { s.glass.panes.stow(mut e, due, 0u32) }
+    e.end_render_pass()
+}

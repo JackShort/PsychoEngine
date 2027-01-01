@@ -2,98 +2,7 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_3: str = r#"       if loaded(layer){
-           let coord=axis_uv(v.p,v.n)*rate;
-           let s=axis_uv(dx,v.n)*rate;
-           let t=axis_uv(dy,v.n)*rate;
-           let tile=baked(layer,coord,max(length(s),length(t)));
-           let weight=select(.865,.913,built==4u);
-           var tone=mix(vec3f(.56),v.albedo.rgb*1.38,.55);
-           if built==5u{tone=vec3f(.294,.251,.209)+v.albedo.rgb*3.15;}
-           if built==27u{tone=vec3f(1.396,1.112,.826);}
-           if built==16u{tone=vec3f(.73)+v.albedo.rgb*1.16;}
-           base=mix(base*.57,tile.base*tone*1.33,weight);
-           n=cotangent(v.n,tile.detail*.9,dx,dy,s,t);
-           rough=mix(rough,tile.roughness,.9);
-       }
-   }else if built>=29u&&!model_slot{
-       let slot=fixed_layer(kind);
-       if loaded(slot)||(built<32u&&surfaces.layer[slot].x>0.){
-           let sample=baked(v.props.w,v.uv,max(length(ds),length(dt)));
-           let flags=u32(surfaces.layer[slot].z);
-           n=cotangent(v.n,sample.detail*.93,dx,dy,ds,dt);
-           base*=sample.base;
-           rough=sample.roughness;
-           metal=sample.metal;
-           if (flags&2u)!=0u{
-               organic=true;
-               canopy=!understory(kind);
-               n=normalize(mix(v.n,n,select(.36,.48,canopy)));
-               if canopy{
-
-
-                   base=sample.base*sqrt(max(vec3f(0.),v.albedo.rgb));
-               }else{
-                   base*=vec3f(1.03,1.02,.943);
-               }
-               rough=max(.56,rough);metal=0.;
-           }
-           if built>=32u&&(slot==10u||slot==11u){
-              let stone=baked(2u,axis_uv(v.p,v.n)*.64,max(length(dx),length(dy))*.64);
-              n=cotangent(n,stone.detail*.44,dx,dy,axis_uv(dx,v.n)*.64,axis_uv(dy,v.n)*.64);
-              base*=vec3f(1.81,1.94,2.18)*(.79+stone.base*1.74);
-              rough=max(rough,.68);
-           }
-           if built>=32u&&slot==23u{
-               let dye=v.albedo.rgb;
-               let canvas=mix(vec3f(.863,.816,.67),dye*1.22,smoothstep(.022,.134,abs(sample.base.r-sample.base.b)));
-               base=canvas*max(.042,luma(sample.base))*(1.203+smoothstep(.04,.33,luma(sample.base)));
-               rough=max(.58,rough);
-           }
-           if (flags&8u)!=0u{
-               let coat=fur(v.data.y);
-               base*=mix(vec3f(.88,.949,.98),coat*2.41,.574);
-               let value=max(.0,luma(sample.base));
-               if v.data.y<.176 {base=mix(base,vec3f(.836,.795,.726)*sqrt(value)*1.34,.84);}
-               if v.data.y>.81 {base=mix(base,vec3f(.866,.79,.73)*value,.56);}
-               rough=mix(.61,rough,.51);
-           }
-       }
-   }
-   var veil=1.;
-   var detail=Detail(v.uv,1.,1.,vec4f(0.),0.,0.,0.,v.n,0.,0u);
-   if deep&&model_slot&&kind<MODEL_LAYER_END{
-       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,blend_byte,blend_weight_mode,v.p,v.blend_v,v.slab.z,(v.props.x&REAL_RELIEF)!=0u);
-       ao*=detail.occlusion;
-   }
-   let uv=detail.uv;
-   if model_slot&&kind<MODEL_LAYER_END{
-       let slot=kind-64u;
-       if surfaces.layer[slot].x>0.{
-           let sample=baked_grad(slot,uv,ds,dt);
-           veil=sample.alpha;
-           base*=sample.base;
-           var bump=sample.detail;
-           if skin&&layer.family==3u&&(f.shading.x&SHADE_WRINKLES)!=0u{bump=wrinkled(slot,uv,ds,dt,bump,v.flow.yz);}
-           rough=select(rough*sample.roughness,rough_base,rough_ov);
-           metal=select(metal*sample.metal,metal_base,metal_ov);
-           if detail.blend>0.{
-
-
-               let over=baked_grad(detail.layer,uv,ds,dt);
-               base=mix(base,over.base,detail.blend);
-               bump=mix(bump,over.detail,detail.blend);
-               rough=mix(rough,over.roughness,detail.blend);
-               metal=mix(metal,over.metal,detail.blend);
-           }
-           n=cotangent(n,bump,dx,dy,ds,dt);
-           if (u32(surfaces.layer[slot].z)&2u)!=0u{
-
-
-               organic=true;
-               canopy=true;
-               n=normalize(mix(v.n,n,.58)+vec3f(0.,.0001,0.));
-               n=select(n,-n,dot(n,V)<0.);
+priv const WGSL_MAIN_PART_3: str = r#"               n=select(n,-n,dot(n,V)<0.);
                metal=0.;
                rough=max(.51,rough);
            }
@@ -402,7 +311,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        }
        let hair=strands&&layer.family==4u;
        let ndl=dot(n,f.sun.xyz);
-       let sun=scene_sun(p);
+       let sun=scene_sun(p)*sun_glass(p);
        let shadow_n=select(macro_n,n*clamp(ndl*5.,-1.,1.),canopy||hair);
        var skin:Flesh;
        var near=0.;
@@ -500,17 +409,17 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
            tress.surface.glossy=told_light.glossy;
            coat_lamps=told_light.coat;
        }else if !coated&&!strands&&!deep&&!flesh{
-           tress.surface=lamp_light_plain(p,n,gn,V,f0,spec_rough,select(0.,base_irrad*sat(spec_rough*2.),f.settings.z==0u),s.pos_xy,model_slot,allow_mega);
+           tress.surface=lamp_light_plain(p,n,gn,V,f0,spec_rough,select(0.,base_irrad*sat(spec_rough*2.),f.settings.z==0u),model_slot,allow_mega);
        }else if !strands&&!deep&&!flesh{
            let floor_r=select(spec_rough,min(spec_rough,coat_r),has_coat);
-           let got=lamp_light_coated(p,n,gn,V,f0,spec_rough,select(0.,base_irrad*sat(floor_r*2.),f.settings.z==0u),s.pos_xy,has_coat,coat_n,coat_r,coat_f0,allow_mega);
+           let got=lamp_light_coated(p,n,gn,V,f0,spec_rough,select(0.,base_irrad*sat(floor_r*2.),f.settings.z==0u),has_coat,coat_n,coat_r,coat_f0,allow_mega);
            tress.surface=got.surface;
            coat_lamps=got.coat;
        }else{
            let floor_r=select(spec_rough,min(spec_rough,coat_r),has_coat);
            tress=lamp_light(p,n,gn,V,f0,spec_rough,select(0u,layer.family,flesh||hair),
                skin,tight,broad,strand,base,layer,thin,
-               select(0.,base_irrad*sat(floor_r*2.),f.settings.z==0u),s.pos_xy,
+               select(0.,base_irrad*sat(floor_r*2.),f.settings.z==0u),
                has_coat,coat_n,coat_r,coat_f0,allow_mega);
            coat_lamps=tress.coat;
        }
@@ -722,4 +631,95 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        if s.rtt_screen&&!TOLD{
            direct=vec3f(0.);
            gi=vec3f(0.);
+       }
+       c=direct+gi+spec+glow;
+       let dist=length(p-f.eye.xyz);
+       if body{
+          let rim=sq(1.-nv);
+          c+=base*.049+s.body_dye*(.014+s.body_data.x*rim*.327*smoothstep(5.,14.,dist));
+          c+=s.body_data.y*(.1+.9*rim)*vec3f(.088,.043,.014);
+       }
+       if organic&&!canopy{c+=base*sun*.032*sat(dot(-f.sun.xyz,V));}
+
+
+
+       var air=Air(vec3f(1.),vec3f(0.));
+       if !(is_viewmodel||s.no_fog){air=aerial_perspective(f.eye.xyz,p,dist);}
+       let through=air.through;
+       c=c*through+horizon(-V)*air.share;
+       pane_body*=through;
+       var ambient_share=1.;
+       if f.settings.z==0u{ambient_share=sat(luma(through*(gi/*OE_BAKED_SHARE*/+ambient_spec))/max(1e-6,luma(c)));}
+       switch f.settings.z{
+          case 1u:{c=direct;}
+          case 2u:{c=gi;}
+          case 3u:{c=spec;}
+          case 5u:{c=.5+.5*n;}
+          case 6u:{c=vec3f(shade);}
+          case 7u:{c=base;}
+          case 8u:{c=bounce;}
+          case 9u:{c=p+vec3f(96.);}
+          case 10u:{c=s.emission;}
+          case 11u:{c=vec3f(s.pos_w); if s.pos_w>0.{c=vec3f(1./s.pos_w);}}
+          case 13u:{c=atmosphere(p,vec3f(0.),-V,dist);}
+          case 14u:{c=n;}
+          case 15u:{c=vec3f(rough,metal,ao);}
+          case 17u:{c=local_env.rgb;}
+          case 18u:{c=vec3f(shade,cloud_shadow(p),aerial_transmittance(f.eye.xyz,p,dist));}
+
+
+          case 19u:{
+             c=vec3f(0.);
+             if flesh{c=vec3f(sat(1.-log2(max(skin.depth,.0005)/.0005)/7.),smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*skin_px),sat(2.5*skin_px/8.));}
+          }
+
+
+
+          case 20u:{c=split*env_ref;}
+          case 21u:{c=local.diffuse;}
+          case 22u:{c=f0;}
+          case 23u:{c=vec3f(spec_rough,select(metal,metal/.698,conducts),0.);}
+
+
+
+          case 24u:{
+             let layered=has_coat||sheen_w>0.||s.irid.x>0.||layer.family==2u||layer.family==5u||flesh||hair;
+             let modelled=!(layered||canopy||organic||body||lightmapped||spec_scale!=1.||built==15u);
+             c=vec3f(select(0.,1.,modelled),local_env.a,0.);
+          }
+          default:{}
+       }
+
+
+       if near>0.&&f.settings.z==0u{
+           scatter=vec4f((direct+gi)*through,skin_pack(skin_level,luma(diffuse),s.entity_odd));
+       }
+       let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.||f.settings.z>=20u);
+
+
+
+       color_alpha=select(ambient_share,-max(.001,dist),is_viewmodel);
+       c=min(c,vec3f(ceiling));
+
+       reflection=select(.0,sat(.71-rough)+metal*.24,built==1u||built==6u||built==19u);
+       if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
+       if has_coat{reflection=max(reflection,.44*coat_w*(1.-smoothstep(.075,.29,coat_r_base)));}
+       if flesh{reflection*=layer.rough;}
+       if glossy_note!=0u{reflection=0.;}
+       let gi_ok=allow_light&&!lightmapped/*OE_BAKED_ALONE*/&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
+       /*OE_GLOSSY_DITHER*/
+       indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi/*OE_BAKED_SHARE*/*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&(!is_viewmodel||glossy_note!=0u));
+   }
+   var o:Pixel;
+   o.color=vec4f(c,color_alpha);
+   o.motion=vec4f(s.vel,s.reactive,reflection);
+   /*OE_NORMAL_OUT*/
+   /*OE_SCATTER_OUT*/
+   /*OE_GLOSSY_OUT*/
+   /*OE_INDIRECT_OUT*/
+   return o;
+}
+struct ModelGlow{light:vec3f,baked:vec3f,change:f32,lightmapped:bool,screen:bool}
+
+
 "#

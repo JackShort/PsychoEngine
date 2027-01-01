@@ -7,6 +7,10 @@
 /// visibility: a stale image never leaves a dark patch behind a moved caster.
 /// Depth that only the wind has outdated is still used, for a few frames,
 /// while the faces it touches take turns to be drawn.
+///
+/// A face whose light goes through coloured panes gets a second tile of the same
+/// size, with what they let through and how far the nearest is. Its view follows
+/// the one of the face, whose tile then says so.
 namespace pe_render
 
 // ---------------------------------------------------------------------------
@@ -90,7 +94,11 @@ priv struct LampRequest {
     actors: u64
     step: f32
     cut: bool
+    panes: u64
 }
+
+/// How many tiles it needs.
+fn LampRequest.tiles(r: LampRequest) -> u64 { if r.panes != 0u64 { 2u64 } else { 1u64 } }
 
 /// What the lamps of one part ask for, and how many of their faces the camera cannot see.
 priv struct LampPart {
@@ -101,7 +109,12 @@ priv struct LampPart {
 
 /// A tile that keeps its depth across a resize, at its old and new place.
 @derive(Copy, Eq, Show)
-pub struct LampMove { pub from: LampTile, pub to: LampTile }
+pub struct LampMove {
+    pub from: LampTile
+    pub to: LampTile
+    /// It shows panes. Their texels mix no better than any other numbers.
+    pub pane: bool = false
+}
 
 @derive(Copy)
 pub struct LampExport { pub layer: u64, pub tile: LampTile, pub clip: pe_math.Mat4 }
@@ -139,6 +152,10 @@ pub struct LampPlan {
     /// Static depth draws, then compositions, of this frame.
     pub updates: Vec<LampDraw>
     pub compositions: Vec<LampDraw>
+    /// Pictures of panes of this frame, with slots of their own.
+    pub pane_draws: Vec<LampDraw>
+    /// How many of the views show panes.
+    pub pane_views: u64
     /// Draw slots in use this frame.
     pub slots_used: u64
     /// Whether static depth is cached apart from the atlas.
@@ -185,6 +202,8 @@ pub struct LampPlan {
     priv regrow: bool
     /// Whether the edge stays, whatever the view asks for.
     priv fixed: bool
+    /// Whether such an edge has room for panes.
+    priv glazed: bool
     /// The cut that this frame's draws take. The caller sets it.
     pub detail: LampDetail
     priv look: LampLook
@@ -310,7 +329,8 @@ pub fn LampPlan.new(move ids: Vec<LampSource>, budget: LampBudget, faces: u64) -
         ids: move ids
         budget, edge, faces
         tiles: LampTiles.new(edge, std.num.min(budget.largest, edge), budget.levels())
-        entries: [], updates: [], compositions: []
+        entries: [], updates: [], compositions: [], pane_draws: []
+        pane_views: 0u64
         slots_used: 0u64
         cache: false
         modes: Vec.filled<u8>(CLUSTER_MAX_LAMPS, 0u8)
@@ -329,7 +349,7 @@ pub fn LampPlan.new(move ids: Vec<LampSource>, budget: LampBudget, faces: u64) -
         small: 0u32
         resize: .None
         resizes: 0u32
-        regrow: false, fixed: false
+        regrow: false, fixed: false, glazed: false
         detail: LampDetail { turn: 0u64, rests: false }
         look: LampLook { turn: 0u64, drawn: 0u64, eye: pe_math.Vec3.zero(), forward: pe_math.Vec3.zero(), focal: 1.0f32 }
         nearby: Spheres.new()
@@ -376,17 +396,23 @@ pub fn LampPlan.slots(p: LampPlan) -> u64 {
 /// A film takes the time to draw every face that has changed, so none of
 /// them falls back to the coarse trace. It has the largest atlas its
 /// lamps can fill from the start, so no picture tells how far earlier
-/// ones made it grow.
-pub fn LampPlan.film(mut p: LampPlan) {
+/// ones made it grow. `glazed` leaves room for the panes before each of them.
+pub fn LampPlan.film(mut p: LampPlan, glazed: bool = false) {
     let all = std.num.min(p.faces, LAMP_VIEWS)
-    if all > 0u64 {
-        let side = p.budget.largest.to_u64()
-        p.resize = .Some(p.budget.atlas(all * side * side, all))
-    }
     p.fixed = true
+    p.glazed = glazed
+    p.resize = p.film_edge()
     p.budget.statics = std.num.max(p.budget.statics, all)
     p.budget.empty = std.num.max(p.budget.empty, all)
     p.budget.composed = std.num.max(p.budget.composed, all)
+}
+
+/// The atlas that all faces fill with their largest tiles.
+fn LampPlan.film_edge(p: LampPlan) -> Option<u32> {
+    let all = std.num.min(p.faces, LAMP_VIEWS) * (if p.glazed { 2u64 } else { 1u64 })
+    if all == 0u64 { return .None }
+    let side = p.budget.largest.to_u64()
+    .Some(p.budget.atlas(all * side * side, all))
 }
 
 /// Forget every depth image. Tiles return to the allocator.
@@ -394,10 +420,12 @@ pub fn LampPlan.clear(mut p: LampPlan) {
     for i in 0u64..p.entries.len() {
         if p.entries[i].tile is .Some(t) { p.tiles.give(t) }
         if p.entries[i].next is .Some(t) { p.tiles.give(t) }
+        if p.entries[i].pane_tile is .Some(t) { p.tiles.give(t) }
     }
     p.entries.clear()
     p.updates.clear()
     p.compositions.clear()
+    p.pane_draws.clear()
     for i in 0u64..p.legacy.len() { p.legacy[i] = .None }
 }
 
@@ -434,6 +462,8 @@ fn LampPlan.reset_frame(mut p: LampPlan) {
     p.waiting = 0u64
     p.updates.clear()
     p.compositions.clear()
+    p.pane_draws.clear()
+    p.pane_views = 0u64
     p.exports.clear()
     p.mode_counts = [0u64; 3]
     p.total_lamps = 0u64

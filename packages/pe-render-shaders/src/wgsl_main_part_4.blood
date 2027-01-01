@@ -2,98 +2,7 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_4: str = r#"       }
-       c=direct+gi+spec+glow;
-       let dist=length(p-f.eye.xyz);
-       if body{
-          let rim=sq(1.-nv);
-          c+=base*.049+s.body_dye*(.014+s.body_data.x*rim*.327*smoothstep(5.,14.,dist));
-          c+=s.body_data.y*(.1+.9*rim)*vec3f(.088,.043,.014);
-       }
-       if organic&&!canopy{c+=base*sun*.032*sat(dot(-f.sun.xyz,V));}
-
-
-
-       var air=Air(vec3f(1.),vec3f(0.));
-       if !(is_viewmodel||s.no_fog){air=aerial_perspective(f.eye.xyz,p,dist);}
-       let through=air.through;
-       c=c*through+horizon(-V)*air.share;
-       pane_body*=through;
-       var ambient_share=1.;
-       if f.settings.z==0u{ambient_share=sat(luma(through*(gi/*OE_BAKED_SHARE*/+ambient_spec))/max(1e-6,luma(c)));}
-       switch f.settings.z{
-          case 1u:{c=direct;}
-          case 2u:{c=gi;}
-          case 3u:{c=spec;}
-          case 5u:{c=.5+.5*n;}
-          case 6u:{c=vec3f(shade);}
-          case 7u:{c=base;}
-          case 8u:{c=bounce;}
-          case 9u:{c=p+vec3f(96.);}
-          case 10u:{c=s.emission;}
-          case 11u:{c=vec3f(s.pos_w); if s.pos_w>0.{c=vec3f(1./s.pos_w);}}
-          case 13u:{c=atmosphere(p,vec3f(0.),-V,dist);}
-          case 14u:{c=n;}
-          case 15u:{c=vec3f(rough,metal,ao);}
-          case 17u:{c=local_env.rgb;}
-          case 18u:{c=vec3f(shade,cloud_shadow(p),aerial_transmittance(f.eye.xyz,p,dist));}
-
-
-          case 19u:{
-             c=vec3f(0.);
-             if flesh{c=vec3f(sat(1.-log2(max(skin.depth,.0005)/.0005)/7.),smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*skin_px),sat(2.5*skin_px/8.));}
-          }
-
-
-
-          case 20u:{c=split*env_ref;}
-          case 21u:{c=local.diffuse;}
-          case 22u:{c=f0;}
-          case 23u:{c=vec3f(spec_rough,select(metal,metal/.698,conducts),0.);}
-
-
-
-          case 24u:{
-             let layered=has_coat||sheen_w>0.||s.irid.x>0.||layer.family==2u||layer.family==5u||flesh||hair;
-             let modelled=!(layered||canopy||organic||body||lightmapped||spec_scale!=1.||built==15u);
-             c=vec3f(select(0.,1.,modelled),local_env.a,0.);
-          }
-          default:{}
-       }
-
-
-       if near>0.&&f.settings.z==0u{
-           scatter=vec4f((direct+gi)*through,skin_pack(skin_level,luma(diffuse),s.entity_odd));
-       }
-       let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.||f.settings.z>=20u);
-
-
-
-       color_alpha=select(ambient_share,-max(.001,dist),is_viewmodel);
-       c=min(c,vec3f(ceiling));
-
-       reflection=select(.0,sat(.71-rough)+metal*.24,built==1u||built==6u||built==19u);
-       if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
-       if has_coat{reflection=max(reflection,.44*coat_w*(1.-smoothstep(.075,.29,coat_r_base)));}
-       if flesh{reflection*=layer.rough;}
-       if glossy_note!=0u{reflection=0.;}
-       let gi_ok=allow_light&&!lightmapped/*OE_BAKED_ALONE*/&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
-       /*OE_GLOSSY_DITHER*/
-       indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi/*OE_BAKED_SHARE*/*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&(!is_viewmodel||glossy_note!=0u));
-   }
-   var o:Pixel;
-   o.color=vec4f(c,color_alpha);
-   o.motion=vec4f(s.vel,s.reactive,reflection);
-   /*OE_NORMAL_OUT*/
-   /*OE_SCATTER_OUT*/
-   /*OE_GLOSSY_OUT*/
-   /*OE_INDIRECT_OUT*/
-   return o;
-}
-struct ModelGlow{light:vec3f,baked:vec3f,change:f32,lightmapped:bool,screen:bool}
-
-
-fn model_glow(v:Varying,model_slot:bool,repaint:vec3f,ds:vec2f,dt:vec2f)->ModelGlow{
+priv const WGSL_MAIN_PART_4: str = r#"fn model_glow(v:Varying,model_slot:bool,repaint:vec3f,ds:vec2f,dt:vec2f)->ModelGlow{
 
 
 
@@ -361,7 +270,7 @@ fn thin_lit(q:Quad)->bool{
    let wraps=CGBUF_CANOPY|CGBUF_ORGANIC|CGBUF_FABRIC|CGBUF_HAS_COAT|CGBUF_HAS_SHEEN;
    if ndl<=0.&&(t.flags&wraps)==0u&&f.settings.z==0u{return vec4f(0.);}
    let n=select(t.n,t.n*clamp(ndl*5.,-1.,1.),(t.flags&CGBUF_CANOPY)!=0u);
-   return vec4f(umbra(t.p,n,true,q.pos.xy));
+   return vec4f(umbra_on(t.p,n,n,true,q.pos.xy));
 }
 struct BounceOut{@location(0) n:u32,@location(1) r:u32}
 @fragment fn custom_bounce(q:Quad)->BounceOut{
@@ -386,7 +295,7 @@ struct LampsOut{@location(0) diffuse:u32,@location(1) glossy:u32,@location(2) co
    let coat_r=lobe_rough(t.coat_r,2.*t.spec_var,0.);
    let floor_r=select(rough,min(rough,coat_r),has_coat);
    let got=lamp_light_coated(t.p,t.n,t.gn,t.V,surface_f0(t.base,t.metal,t.wetness),rough,
-       select(0.,floor_irrad*sat(floor_r*2.),f.settings.z==0u),q.pos.xy,
+       select(0.,floor_irrad*sat(floor_r*2.),f.settings.z==0u),
        has_coat,t.n,coat_r,.04,false);
    var out:LampsOut;
    out.diffuse=pack_rgb9e5(got.surface.diffuse);
@@ -722,4 +631,95 @@ fn shown_model(v:Varying,facing:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x
    vertex_frame=vec4f(0.);
    if abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
        let along=v.tangent.xyz-facing*dot(facing,v.tangent.xyz);
+       if dot(along,along)>1e-12{vertex_frame=vec4f(normalize(along),sign(v.tangent.w));}
+   }
+   if v.props.z>=MODEL_LAYER_END{return o;}
+   let slot=v.props.z-64u;
+   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z,(v.props.x&REAL_RELIEF)!=0u);
+   o.ao=detail.occlusion;o.uv=detail.uv;
+   if surfaces.layer[slot].x<=0.{return o;}
+   let sample=baked_grad(slot,o.uv,ds,dt);
+   o.veil=sample.alpha;o.base*=sample.base;
+   var bump=sample.detail;
+   if (flags&256u)==0u{o.rough*=sample.roughness;}
+   if (flags&512u)==0u{o.metal*=sample.metal;}
+   if detail.blend>0.{
+       let over=baked_grad(detail.layer,o.uv,ds,dt);
+       o.base=mix(o.base,over.base,detail.blend);
+       bump=mix(bump,over.detail,detail.blend);
+       o.rough=mix(o.rough,over.roughness,detail.blend);
+       o.metal=mix(o.metal,over.metal,detail.blend);
+   }
+   o.n=cotangent(o.n,bump,dx,dy,ds,dt);
+   if (u32(surfaces.layer[slot].z)&2u)!=0u{
+
+       let n=normalize(mix(v.n,o.n,.58)+vec3f(0.,.0001,0.));
+       o.n=select(n,-n,dot(n,o.V)<0.);
+       o.metal=0.;o.rough=max(.51,o.rough);
+       let lod=clamp(log2(max(.0001,dist*31./f.lens.x)),.0,7.);
+       let fleck=detail_tex(v.p.xz*.32+v.p.y*.087-fract(f.origin.xz*.32+f.origin.y*.087),lod+.9);
+       o.base*=.72+.36*fleck.b+.22*fleck.a;
+   }
+   return o;
+}
+
+
+
+
+fn shining(v:Varying,shown:Shown,n:vec3f,light:vec3f,alpha:f32,ao:f32,coverage:f32,bend:vec2f,ds:vec2f,dt:vec2f)->Veiled{
+   let bends=any(bend!=vec2f(0.))&&f.refraction.x>0.&&f.settings.z==0u&&textureDimensions(scene_color).x>1u;
+   if coverage<v.dye.w||(alpha<.005&&!bends){discard;return Veiled();}
+   let glow=model_glow(v,true,vec3f(1.),ds,dt).light;
+   var c=unlit_light(v.p,shown.V,shown.dist,v.pos.w,n,vec3f(0.),glow+light,1.,0.,ao,(v.custom_mat.z&NO_FOG)!=0u);
+   var blend=alpha;
+   if bends{
+       blend=1.;
+       c=clamp(c*alpha+bent_view(v,bend)*(1.-alpha),vec3f(0.),vec3f(65504.));
+   }
+   return Veiled(vec4f(c,blend),vec4f(v.pos.xy/f.screen.xy-uv_for(v.old),.93,alpha),vec4f(shown.dist,1.,0.,alpha));
+}
+
+fn see_through(v:Varying,any_kind:bool)->Veiled{
+   let ux=dpdx(v.uv);let uy=dpdy(v.uv);
+   let span=max(length(ux),length(uy));
+
+
+
+   let facing=normalize(v.n+vec3f(1e-15));
+   let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
+   let lpx=dpdx(v.local_p);let lpy=dpdy(v.local_p);
+   let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
+
+
+   let faces=v.custom_mat.z&(FAR_FACES|NEAR_FACES);
+   if faces!=0u&&(dot(facing,f.eye.xyz-v.p)>0.)!=(faces==NEAR_FACES){discard;}
+
+
+
+   var thin=oe_has(oe_lit)&&glass_pane(v.data.y);
+   if thin{
+       let away=v.p-f.eye.xyz;
+       let far_side=dot(away,v.n)>0.;
+
+
+       let step=away*(glass_extent(v.data.y)*length(v.n)/max(abs(dot(away,v.n)),1e-9))*select(1.,-1.,far_side);
+       let plane=cross(px,py);let area=max(dot(plane,plane),1e-30);
+       let other=v.uv+ux*(dot(cross(step,py),plane)/area)+uy*(dot(cross(px,step),plane)/area);
+       thin=all(abs(other)<vec2f(1.));
+       if thin&&far_side{discard;}
+   }
+   let coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
+   /*OE_CUSTOM_BLEND_MASK*/
+   /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
+   /*OE_CUSTOM_MATERIAL_UNLIT*/
+   let lit=oe_has(oe_lit);
+   on_glass=lit&&coating(v.props.w).family==2u;
+   let state=eval_surface_material(v,true,any_kind&&lit,any_kind,px,py,ux,uy,nx,ny,lpx,lpy);
+
+
+   var bend=vec2f(0.);
+   /*OE_CUSTOM_MATERIAL_SCENE_BEND*/
+   let bends=any(bend!=vec2f(0.))&&f.refraction.x>0.&&f.settings.z==0u&&textureDimensions(scene_color).x>1u;
+   let dndu=dpdx(state.n);
+   let dndv=dpdy(state.n);
 "#
