@@ -33,6 +33,8 @@ ENGINE = Path(os.environ.get("ENGINE") or ROOT/("target/release/engine"+EXE)).re
 OUT = ROOT/"target/ray-queries"
 ROUNDS = int(os.environ.get("ROUNDS", "4"))
 SAMPLES = 12
+# A Mac's screen gives a window of 1280 x 720 four times as many pixels. Shade as many as elsewhere.
+SCALE = .5 if sys.platform == "darwin" else 1
 # Each forced failure and the state the player must then report.
 FORCED = {"fail-device": "device creation failed", "fail-pipeline": "pipeline failed", "fail-build": "build failed"}
 
@@ -94,7 +96,7 @@ def play(binary, work, switch=None):
     work.mkdir(parents=True)
     steps = [{"wait": {"frames": 10}}, {"tap": "Enter"}, {"wait": {"phase": "playing"}},
              # Automatic resolution follows the load on the GPU, and the pictures are compared.
-             {"command": {"kind": "platform", "name": "resolution", "data": {"scale": 1}}}, {"wait": {"frames": 240}}]
+             {"command": {"kind": "platform", "name": "resolution", "data": {"scale": SCALE}}}, {"wait": {"frames": 240}}]
     for i in range(SAMPLES):
         steps += [{"wait": {"frames": 15}}, {"inspect": f"t{i}.json"}]
     # Synchronize both runs at the same simulation tick after the 420-frame
