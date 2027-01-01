@@ -330,7 +330,7 @@ priv fn cast_moving_convex(
     sa: Shape, ba: Built, pa_idx: u64, a: view BodyMotion,
     sb: Shape, bb: Built, pb_idx: u64, b: view BodyMotion,
     tri: Option<[pe_math.DVec3; 3]>,
-    solved: bool = false, limit: f64 = 1.0, protective: bool = false,
+    solved: bool = false, limit: f64 = 1.0, sink: f64 = 0.0,
 ) -> Option<CastHit> {
     let relative = a.travel.sub(b.travel)
     let spin_a = motion_angular_bound(sa, ba, pa_idx, a)
@@ -380,13 +380,13 @@ priv fn cast_moving_convex(
         // the solver's penetration tolerance in this case, so rotation
         // into a deeper hit on the same piece still stops the island.
         if iter == 0u64 {
-            if protective && c.gap <= CAST_EPS {
+            if sink > 0.0 && c.gap <= CAST_EPS {
                 // A regular substep or a previous impact already handled
                 // time zero. That does not rule out a second, deeper hit on
-                // the SAME piece during the remaining drift. Sweep one
-                // contact skin beyond this depth. Static support, a slide
-                // and a withdrawal do not cross that threshold.
-                allowance = PHYS_MARGIN - pe_math.f64_min(0.0, c.gap)
+                // the SAME piece during the remaining drift. Sweep `sink`
+                // beyond this depth. Static support, a slide and a
+                // withdrawal do not cross that threshold.
+                allowance = sink - pe_math.f64_min(0.0, c.gap)
             } else if solved && c.gap > CAST_EPS && c.gap <= PHYS_SLOP {
                 allowance = PHYS_SLOP
             }
@@ -590,7 +590,7 @@ priv fn cast_moving_mesh(
 priv fn cast_moving_one(
     sa: Shape, ba: Built, pa_idx: u64, a: view BodyMotion,
     sb: Shape, bb: Built, pb_idx: u64, b: view BodyMotion,
-    solved: bool, limit: f64, protective: bool,
+    solved: bool, limit: f64, sink: f64,
 ) -> Option<CastHit> {
     if sa is .Mesh { vertices, triangles } {
         if sb is .Mesh { .. } { return .None }
@@ -605,7 +605,7 @@ priv fn cast_moving_one(
         }
         return .None
     }
-    match cast_moving_convex(sa, ba, pa_idx, a, sb, bb, pb_idx, b, .None, solved, limit, protective) {
+    match cast_moving_convex(sa, ba, pa_idx, a, sb, bb, pb_idx, b, .None, solved, limit, sink) {
         .Some(h) => if h.fraction > 1.0e-10 { .Some(h) } else { .None }
         .None => .None
     }
@@ -616,7 +616,7 @@ priv fn cast_moving_in(
     sa: Shape, ba: Built, a: view BodyMotion,
     sb: Shape, bb: Built, b: view BodyMotion,
     plane: Option<Plane>,
-    solved: Option<Feature>, limit: f64, protective: bool,
+    solved: Option<Feature>, limit: f64, sink: f64,
 ) -> Option<CastHit> {
     if plane is .Some(pl) {
         return match planar_cast(sa, a.p, a.q, a.travel, a.spin, a.center, sb, b.p, b.q, b.travel, b.spin, b.center, pl) {
@@ -627,7 +627,7 @@ priv fn cast_moving_in(
     let parts_a = ba.has_parts()
     let parts_b = bb.has_parts()
     if !parts_a && !parts_b {
-        return cast_moving_one(sa, ba, 0u64, a, sb, bb, 0u64, b, solved is .Some(_), limit, protective)
+        return cast_moving_one(sa, ba, 0u64, a, sb, bb, 0u64, b, solved is .Some(_), limit, sink)
     }
     let nb = bb.pieces()
     // Most compound casts have one or a handful of parts on this side.
@@ -635,18 +635,18 @@ priv fn cast_moving_in(
     if nb <= 16u64 {
         let few: [Bounds; 16] = [Bounds.point(pe_math.DVec3.zero()); 16]
         for j in 0u64..nb { few[j] = motion_bounds_piece(sb, bb, j, b) }
-        return cast_piece_pairs(sa, ba, a, sb, bb, b, solved, limit, protective, few[0u64..nb])
+        return cast_piece_pairs(sa, ba, a, sb, bb, b, solved, limit, sink, few[0u64..nb])
     }
     let b_boxes = Vec.with_capacity<Bounds>(nb)
     for j in 0u64..nb { b_boxes.push(motion_bounds_piece(sb, bb, j, b)) }
-    cast_piece_pairs(sa, ba, a, sb, bb, b, solved, limit, protective, b_boxes.view_of())
+    cast_piece_pairs(sa, ba, a, sb, bb, b, solved, limit, sink, b_boxes.view_of())
 }
 
 @deterministic
 priv fn cast_piece_pairs(
     sa: Shape, ba: Built, a: view BodyMotion,
     sb: Shape, bb: Built, b: view BodyMotion,
-    solved: Option<Feature>, limit: f64, protective: bool, b_boxes: [Bounds],
+    solved: Option<Feature>, limit: f64, sink: f64, b_boxes: [Bounds],
 ) -> Option<CastHit> {
     let parts_a = ba.has_parts()
     let parts_b = bb.has_parts()
@@ -660,7 +660,7 @@ priv fn cast_piece_pairs(
             let same = solved is .Some(f) && (!parts_a || f.part_a == i.to_u32()) && (!parts_b || f.part == j.to_u32())
             // Only an earlier hit counts from here on.
             let within = match best { .Some(b) => pe_math.f64_min(limit, b.fraction), .None => limit }
-            if cast_moving_one(sa, ba, i, a, sb, bb, j, b, same, within, protective) is .Some(h) {
+            if cast_moving_one(sa, ba, i, a, sb, bb, j, b, same, within, sink) is .Some(h) {
                 let hit = h
                 if parts_b { hit.feature.part = j.to_u32() }
                 if parts_a { hit.feature.part_a = i.to_u32() }
