@@ -237,8 +237,11 @@ fn edge_fn(a: vec2f, b: vec2f, c: vec2f) -> f32 {
     return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 }
 
-fn is_top_left(a: vec2f, b: vec2f) -> bool {
-    return (b.y < a.y) || ((b.y == a.y) && (b.x > a.x));
+
+
+
+fn edge_slack(dx: f32, dy: f32, inv_area: f32) -> f32 {
+    return -min((abs(dx) + abs(dy)) * (1. / 256.), 1. / (64. * inv_area));
 }
 
 
@@ -679,12 +682,12 @@ fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_
             let t = setup_tri_basic(cluster, tri, dim, dim_i, joint_base, has_wind, has_cutout);
             if !t.valid { continue; }
             if has_cutout && (t.tri_alpha < cutoff) { continue; }
-            let tl0 = is_top_left(t.p1, t.p2);
-            let tl1 = is_top_left(t.p2, t.p0);
-            let tl2 = is_top_left(t.p0, t.p1);
             let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
             let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
             let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
+            let out0 = edge_slack(e0_dx, e0_dy, t.inv_area);
+            let out1 = edge_slack(e1_dx, e1_dy, t.inv_area);
+            let out2 = edge_slack(e2_dx, e2_dy, t.inv_area);
             let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
             var w0_row = edge_fn(t.p1, t.p2, p_start);
             var w1_row = edge_fn(t.p2, t.p0, p_start);
@@ -695,9 +698,9 @@ fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_
                 var w2 = w2_row;
                 let row_off = u32(py) * stride;
                 for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                    let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                    let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                    let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
+                    let in0 = w0 >= out0;
+                    let in1 = w1 >= out1;
+                    let in2 = w2 >= out2;
                     if in0 && in1 && in2 {
                         let l0 = w0 * t.inv_area;
                         let l1 = w1 * t.inv_area;
@@ -719,7 +722,4 @@ fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_
                 w1_row += e1_dy;
                 w2_row += e2_dy;
             }
-        }
-        workgroupBarrier();
-    }
 "#

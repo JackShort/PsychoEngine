@@ -233,8 +233,11 @@ fn edge_fn(a: vec2f, b: vec2f, c: vec2f) -> f32 {
     return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 }
 
-fn is_top_left(a: vec2f, b: vec2f) -> bool {
-    return (b.y < a.y) || ((b.y == a.y) && (b.x > a.x));
+// From where on a pixel counts as inside an edge: 1/256 of a pixel further out, so that no rounding
+// leaves a gap between two triangles that share the edge. Where both cover a pixel, depth and payload
+// decide. It is less for a sliver, as the depth beyond its edges is far off.
+fn edge_slack(dx: f32, dy: f32, inv_area: f32) -> f32 {
+    return -min((abs(dx) + abs(dy)) * (1. / 256.), 1. / (64. * inv_area));
 }
 
 // ---------------------------------------------------------------------------
@@ -675,12 +678,12 @@ fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_
             let t = setup_tri_basic(cluster, tri, dim, dim_i, joint_base, has_wind, has_cutout);
             if !t.valid { continue; }
             if has_cutout && (t.tri_alpha < cutoff) { continue; }
-            let tl0 = is_top_left(t.p1, t.p2);
-            let tl1 = is_top_left(t.p2, t.p0);
-            let tl2 = is_top_left(t.p0, t.p1);
             let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
             let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
             let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
+            let out0 = edge_slack(e0_dx, e0_dy, t.inv_area);
+            let out1 = edge_slack(e1_dx, e1_dy, t.inv_area);
+            let out2 = edge_slack(e2_dx, e2_dy, t.inv_area);
             let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
             var w0_row = edge_fn(t.p1, t.p2, p_start);
             var w1_row = edge_fn(t.p2, t.p0, p_start);
@@ -691,9 +694,9 @@ fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_
                 var w2 = w2_row;
                 let row_off = u32(py) * stride;
                 for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                    let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                    let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                    let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
+                    let in0 = w0 >= out0;
+                    let in1 = w1 >= out1;
+                    let in2 = w2 >= out2;
                     if in0 && in1 && in2 {
                         let l0 = w0 * t.inv_area;
                         let l1 = w1 * t.inv_area;
@@ -760,13 +763,13 @@ fn vis_raster_payload(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocatio
             let t = setup_tri_basic(cluster, tri, dim, dim_i, joint_base, has_wind, has_cutout);
             if !t.valid { continue; }
             if has_cutout && (t.tri_alpha < cutoff) { continue; }
-            let tl0 = is_top_left(t.p1, t.p2);
-            let tl1 = is_top_left(t.p2, t.p0);
-            let tl2 = is_top_left(t.p0, t.p1);
             let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
             let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
             let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
             let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
+            let out0 = edge_slack(e0_dx, e0_dy, t.inv_area);
+            let out1 = edge_slack(e1_dx, e1_dy, t.inv_area);
+            let out2 = edge_slack(e2_dx, e2_dy, t.inv_area);
             let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
             var w0_row = edge_fn(t.p1, t.p2, p_start);
             var w1_row = edge_fn(t.p2, t.p0, p_start);
@@ -777,9 +780,9 @@ fn vis_raster_payload(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocatio
                 var w2 = w2_row;
                 let row_off = u32(py) * stride;
                 for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                    let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                    let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                    let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
+                    let in0 = w0 >= out0;
+                    let in1 = w1 >= out1;
+                    let in2 = w2 >= out2;
                     if in0 && in1 && in2 {
                         let l0 = w0 * t.inv_area;
                         let l1 = w1 * t.inv_area;
@@ -877,9 +880,6 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
             if tri < tri_n {
                 let t = setup_tri_displaced(cluster, tri, dim, dim_i, joint_base, has_wind, has_cutout, has_disp);
                 if t.valid && ((!has_cutout) || has_alpha_map || (t.tri_alpha >= cutoff)) {
-                    let tl0 = is_top_left(t.p1, t.p2);
-                    let tl1 = is_top_left(t.p2, t.p0);
-                    let tl2 = is_top_left(t.p0, t.p1);
                     var cut_u8_raw = 0u;
                     var eff_cutoff = 0.;
                     if has_alpha_map {
@@ -889,6 +889,9 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                     let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
                     let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
                     let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
+                    let out0 = edge_slack(e0_dx, e0_dy, t.inv_area);
+                    let out1 = edge_slack(e1_dx, e1_dy, t.inv_area);
+                    let out2 = edge_slack(e2_dx, e2_dy, t.inv_area);
                     let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
                     var w0_row = edge_fn(t.p1, t.p2, p_start);
                     var w1_row = edge_fn(t.p2, t.p0, p_start);
@@ -901,9 +904,9 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                             var w2 = w2_row;
                             let row_off = u32(py) * stride;
                             for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                                let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                                let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                                let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
+                                let in0 = w0 >= out0;
+                                let in1 = w1 >= out1;
+                                let in2 = w2 >= out2;
                                 if in0 && in1 && in2 {
                                     let l0 = w0 * t.inv_area;
                                     let l1 = w1 * t.inv_area;
@@ -938,9 +941,9 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                             var w2 = w2_row;
                             let row_off = u32(py) * stride;
                             for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                                let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                                let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                                let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
+                                let in0 = w0 >= out0;
+                                let in1 = w1 >= out1;
+                                let in2 = w2 >= out2;
                                 if in0 && in1 && in2 {
                                     let l0 = w0 * t.inv_area;
                                     let l1 = w1 * t.inv_area;
@@ -983,7 +986,6 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                         } else {
                             let base_v = cap_vec4 - ((m_slot + 1u) * 4u);
                             let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
-                            let tl_bits = (select(0u, 1u, tl0) << 19u) | (select(0u, 1u, tl1) << 20u) | (select(0u, 1u, tl2) << 21u);
                             let cut_u8 = cut_u8_raw << 22u;
                             let mat_bits = select(0u, SW_PKT_ALPHA_MAP_BIT, has_alpha_map);
                             sw_packets.items[base_v] = bitcast<vec4u>(vec4f(t.p0.x, t.p0.y, t.p1.x, t.p1.y));
@@ -996,7 +998,7 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                             );
                             sw_packets.items[base_v + 3u] = vec4u(
                                 payload,
-                                (cluster.instance & 0x7ffffu) | tl_bits | cut_u8 | mat_bits,
+                                (cluster.instance & 0x7ffffu) | cut_u8 | mat_bits,
                                 select(0u, pack2x16float(t.uv2), has_alpha_map),
                                 0u,
                             );
@@ -1079,9 +1081,6 @@ fn vis_raster_payload_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_in
         let z1 = p2_z01.w;
         let z2 = bitcast<f32>(uv_z2.x);
         let inv_area = bitcast<f32>(uv_z2.y);
-        let tl0 = ((flags_word >> 19u) & 1u) != 0u;
-        let tl1 = ((flags_word >> 20u) & 1u) != 0u;
-        let tl2 = ((flags_word >> 21u) & 1u) != 0u;
         let has_alpha_map = (flags_word & SW_PKT_ALPHA_MAP_BIT) != 0u;
         let cutoff = f32((flags_word >> 22u) & 255u) * (1. / 255.);
         let uv0 = select(vec2f(0.), unpack2x16float(uv_z2.z), has_alpha_map);
@@ -1098,6 +1097,9 @@ fn vis_raster_payload_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_in
         let e0_dx = p1.y - p2.y; let e0_dy = p2.x - p1.x;
         let e1_dx = p2.y - p0.y; let e1_dy = p0.x - p2.x;
         let e2_dx = p0.y - p1.y; let e2_dy = p1.x - p0.x;
+        let out0 = edge_slack(e0_dx, e0_dy, inv_area);
+        let out1 = edge_slack(e1_dx, e1_dy, inv_area);
+        let out2 = edge_slack(e2_dx, e2_dy, inv_area);
         let p_start = vec2f(f32(min_x) + 0.5, f32(min_y) + 0.5);
         var w0_row = edge_fn(p1, p2, p_start);
         var w1_row = edge_fn(p2, p0, p_start);
@@ -1108,9 +1110,9 @@ fn vis_raster_payload_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_in
             var w2 = w2_row;
             let row_off = u32(py) * stride;
             for (var px = min_x; px <= max_x; px++) {
-                let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
+                let in0 = w0 >= out0;
+                let in1 = w1 >= out1;
+                let in2 = w2 >= out2;
                 if in0 && in1 && in2 {
                     let l0 = w0 * inv_area;
                     let l1 = w1 * inv_area;
@@ -1190,13 +1192,13 @@ fn vis_raster_payload_left(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
             let t = setup_tri_displaced(cluster, tri, dim, dim_i, joint_base, has_wind, has_cutout, has_disp);
             if (!t.valid) || (has_cutout && (!has_alpha_map) && (t.tri_alpha < cutoff)) { continue; }
             let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
-            let tl0 = is_top_left(t.p1, t.p2);
-            let tl1 = is_top_left(t.p2, t.p0);
-            let tl2 = is_top_left(t.p0, t.p1);
             let eff_cutoff = f32(u32(round(sat(cutoff / max(t.tri_alpha, 1e-4)) * 255.)) & 255u) * (1. / 255.);
             let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
             let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
             let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
+            let out0 = edge_slack(e0_dx, e0_dy, t.inv_area);
+            let out1 = edge_slack(e1_dx, e1_dy, t.inv_area);
+            let out2 = edge_slack(e2_dx, e2_dy, t.inv_area);
             let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
             var w0_row = edge_fn(t.p1, t.p2, p_start);
             var w1_row = edge_fn(t.p2, t.p0, p_start);
@@ -1207,9 +1209,9 @@ fn vis_raster_payload_left(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                 var w2 = w2_row;
                 let row_off = u32(py) * stride;
                 for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                    let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                    let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                    let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
+                    let in0 = w0 >= out0;
+                    let in1 = w1 >= out1;
+                    let in2 = w2 >= out2;
                     if in0 && in1 && in2 {
                         let l0 = w0 * t.inv_area;
                         let l1 = w1 * t.inv_area;
