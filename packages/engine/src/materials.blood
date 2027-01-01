@@ -144,6 +144,9 @@ pub fn inspect_grading(p: Project, rev: str) -> str {
 // ---------------------------------------------------------------------------
 
 priv const BAKE_DEFAULT_ROUGHNESS: f32 = 0.55f32
+/// What a material leaves of its roughness and metal if it says nothing: those of its surface, if it has one
+fn usual_roughness(on_surface: bool) -> f32 { if on_surface { 1.0f32 } else { BAKE_DEFAULT_ROUGHNESS } }
+fn usual_metal(on_surface: bool) -> f32 { if on_surface { 1.0f32 } else { 0.0f32 } }
 
 /// Decoded input surface texture layer supplied to `bake_material_planes` for `baseSurface`.
 pub struct BakeSurfaceInput {
@@ -175,6 +178,48 @@ pub fn BakeSurfaceInput.from_mat1(raw: [u8]) -> Result<BakeSurfaceInput, EngineF
         color: move decoded.color
         response: move decoded.response
     })
+}
+
+/// Reads a surface asset in the finest level that is no wider than `most`.
+pub fn BakeSurfaceInput.read(raw: [u8], most: u32) -> Result<BakeSurfaceInput, EngineFault> {
+    let wrong = |e: art.ArtError| EngineFault.new("invalid_surface", "cannot read the tiles of a surface: ${e}")
+    let pages = art.stream_virtual_pages(raw) catch { e => return .Err(wrong(e)) }
+    if pages.is_empty() { return BakeSurfaceInput.from_mat1(raw) }
+    let whole = pages[0u64].edge
+    let level = 0u32
+    while (whole >> level) > most && level + 1u32 < art.vt_levels(whole) { level += 1u32 }
+    let side = whole >> level
+    // The levels up to 512 are in one piece as well
+    if side <= 512u32 { return BakeSurfaceInput.from_mat1(raw) }
+    let wide = side.to_u64() * 4u64
+    let color = Vec.filled<u8>(wide * side.to_u64(), 0u8)
+    let response = Vec.filled<u8>(wide * side.to_u64(), 0u8)
+    let (slot, tile, border) = (art.VT_SLOT.to_u64(), art.VT_TILE.to_u64(), art.VT_BORDER.to_u64())
+    for page in pages {
+        if page.level != level { continue }
+        for i in 0u32..page.count() {
+            let (c, r) = art.decode_virtual_tile(raw, page, i) catch { e => return .Err(wrong(e)) }
+            // There is a height in the place of the opacity
+            if page.layout == art.VT_RELIEF_PLANES { for k in 0u64..slot * slot { c[k * 4u64 + 3u64] = 255u8 } }
+            let x = (page.x * page.side + i % page.side).to_u64() * tile * 4u64
+            let y = (page.y * page.side + i / page.side).to_u64() * tile
+            for row in 0u64..tile {
+                let from = ((border + row) * slot + border) * 4u64
+                let to = (y + row) * wide + x
+                for k in 0u64..tile * 4u64 {
+                    color[to + k] = c[from + k]
+                    response[to + k] = r[from + k]
+                }
+            }
+        }
+    }
+    .Ok(BakeSurfaceInput { width: side, height: side, color: move color, response: move response })
+}
+
+/// The width of the finest level of a surface that a bake with `opts` can show, up to 4096.
+fn finest_useful(opts: BakeMaterialOptions) -> u32 {
+    let wanted = opts.edge.to_f32() / pe_math.f32_clamp(opts.tile_scale, 0.001f32, 1.0f32)
+    if wanted >= 4096.0f32 { 4096u32 } else { wanted.to_u32() }
 }
 
 @derive(Copy, Eq, Show)
@@ -337,41 +382,8 @@ pub fn sample_rgba8_bilinear(data: [u8], width: u32, height: u32, u: f32, v: f32
     out
 }
 
-/// Resizes an RGBA8 square image (`src_edge -> dst_edge`) using bilinear/triangle filtering
-/// matching `surfaces.rs::Maps::planes`.
-priv fn resize_rgba8_square(src: [u8], src_edge: u32, dst_edge: u32) -> Vec<u8> {
-    if src_edge == dst_edge {
-        let copy = Vec.with_capacity<u8>(src.len())
-        copy.push_bytes(src)
-        return copy
-    }
-    let n = dst_edge.to_u64()
-    let out = Vec.with_capacity<u8>(n * n * 4u64)
-    let inv = 1.0f32 / dst_edge.to_f32()
-    for y in 0u32..dst_edge {
-        let v = (y.to_f32() + 0.5f32) * inv
-        for x in 0u32..dst_edge {
-            let u = (x.to_f32() + 0.5f32) * inv
-            let s = sample_rgba8_bilinear(src, src_edge, src_edge, u, v)
-            out.push(bake_f32_to_u8(s[0u64]))
-            out.push(bake_f32_to_u8(s[1u64]))
-            out.push(bake_f32_to_u8(s[2u64]))
-            out.push(bake_f32_to_u8(s[3u64]))
-        }
-    }
-    out
-}
-
-/// Evaluates a real project `MaterialAsset` or `MaterialInstance` (or built-in preset name) into
-/// deterministic RGBA8 PBR planes, sampling any referenced `baseSurface` and applying real
-/// linear albedo, roughness, metallic, opacity, wetness, emission, and blend/cutoff settings.
-/// The shader code of a material runs on a graphics card only, so one that has any is refused.
-pub fn bake_material_planes(
-    p: Project,
-    mat_id: str,
-    inputs: pe_codec.SortedMap<BakeSurfaceInput>,
-    opts: BakeMaterialOptions,
-) -> Result<BakedSurfacePlanes, EngineFault> {
+/// Whether a bake can have these options.
+fn check_bake_options(opts: BakeMaterialOptions) -> Result<(), EngineFault> {
     if opts.edge < 4u32 || opts.edge > 8192u32 || (opts.edge % 2u32) != 0u32 {
         return .Err(EngineFault.new("invalid_request", "bake edge must be an even integer in 4..8192"))
     }
@@ -381,7 +393,46 @@ pub fn bake_material_planes(
     if !std.f32.is_finite(opts.tile_scale) || opts.tile_scale < 0.001f32 || opts.tile_scale > 65536.0f32 {
         return .Err(EngineFault.new("invalid_request", "tileScale must be finite in [0.001, 65536]"))
     }
+    .Ok(())
+}
 
+/// Which of its own shader code draws a material: the ID of its master, and `surface` or `mask`.
+fn drawing_code(p: Project, mat_id: str) -> Result<Option<(str, str)>, EngineFault> {
+    let .Some(res) = shelf_of(p).resolve(mat_id)? else { return .Ok(.None) }
+    let master = j_opt_str(res, "masterId") ?? mat_id.clone()
+    let .Some(text) = p.materials.get_cloned(master) else { return .Ok(.None) }
+    let code = parse_json_obj(text)?
+    for part in ["surface", "mask"] {
+        if j_opt_str(code, part) is .Some(_) { return .Ok(.Some((master, part.clone()))) }
+    }
+    .Ok(.None)
+}
+
+/// The flags of a surface that is baked from a material with this `blend`.
+fn baked_surface_flags(blend: str, cutoff: f32, has_alpha: bool) -> u32 {
+    if blend == "masked" {
+        art.MAT_FLAG_ALPHA | art.mat_cutout_flags(cutoff)
+    } else if blend == "translucent" || has_alpha {
+        art.MAT_FLAG_ALPHA
+    } else {
+        0u32
+    }
+}
+
+/// Evaluates a real project `MaterialAsset` or `MaterialInstance` (or built-in preset name) into
+/// deterministic RGBA8 PBR planes, sampling any referenced `baseSurface` and applying real
+/// linear albedo, roughness, metallic, opacity, wetness, emission, and blend/cutoff settings.
+/// One with shader code is refused, as only a graphics card can run that: see `painted_material_planes`.
+pub fn bake_material_planes(
+    p: Project,
+    mat_id: str,
+    inputs: pe_codec.SortedMap<BakeSurfaceInput>,
+    opts: BakeMaterialOptions,
+) -> Result<BakedSurfacePlanes, EngineFault> {
+    check_bake_options(opts)?
+    if drawing_code(p, mat_id)? is .Some((master, part)) {
+        return .Err(EngineFault.new("unsupported_material", "Material '${master}' draws with its own `${part}` code, which only a graphics card can run. The operation material.bake has it painted there"))
+    }
     let shelf = shelf_of(p)
     let resolved_opt = shelf.resolve(mat_id)?
 
@@ -397,34 +448,24 @@ pub fn bake_material_planes(
     let base_surface_id: Option<str> = .None
 
     if resolved_opt is .Some(res) {
-        let master = j_opt_str(res, "masterId") ?? mat_id.clone()
-        if p.materials.get_cloned(master) is .Some(text) {
-            let code = parse_json_obj(text)?
-            for part in ["surface", "mask"] {
-                if j_opt_str(code, part) is .None { continue }
-                return .Err(EngineFault.new(
-                    "unsupported_material",
-                    "Material '${master}' draws with its own `${part}` code, and this engine cannot run that for a bake. It bakes color, roughness, metallic, opacity, wetness and baseSurface. Keep the material live, or import its textures with asset.import",
-                ))
-            }
-        }
         if j_opt_str(res, "color") is .Some(hex) {
             base_rgb = match world.parse_hex_color_linear(hex) {
                 .Ok(c) => c
                 .Err(msg) => return .Err(EngineFault.new("invalid_request", msg))
             }
         }
-        rough_base = pe_math.f32_clamp(j_opt_f64(res, "roughness", BAKE_DEFAULT_ROUGHNESS.to_f64()).to_f32(), 0.04f32, 1.0f32)
-        metal_base = pe_math.f32_clamp(j_opt_f64(res, "metallic", 0.0).to_f32(), 0.0f32, 1.0f32)
+        if j_opt_str(res, "baseSurface") is .Some(bs) {
+            if !bs.is_empty() { base_surface_id = .Some(bs) }
+        }
+        let on_surface = base_surface_id is .Some(_)
+        rough_base = pe_math.f32_clamp(j_opt_f64(res, "roughness", usual_roughness(on_surface).to_f64()).to_f32(), 0.04f32, 1.0f32)
+        metal_base = pe_math.f32_clamp(j_opt_f64(res, "metallic", usual_metal(on_surface).to_f64()).to_f32(), 0.0f32, 1.0f32)
         opacity_base = pe_math.f32_clamp(j_opt_f64(res, "opacity", 1.0).to_f32(), 0.0f32, 1.0f32)
         em_scale = pe_math.f32_max(j_opt_f64(res, "emission", 0.0).to_f32(), 0.0f32)
         mat_wetness = pe_math.f32_clamp(j_opt_f64(res, "wetness", 1.0).to_f32(), 0.0f32, 1.0f32)
         mat_repeat = pe_math.f32_max(j_opt_f64(res, "repeat", 1.0).to_f32(), 0.001f32)
         blend = j_opt_str(res, "blend") ?? "opaque"
         cutoff = pe_math.f32_clamp(j_opt_f64(res, "cutoff", if blend == "masked" { 0.5 } else { 0.0 }).to_f32(), 0.0f32, 1.0f32)
-        if j_opt_str(res, "baseSurface") is .Some(bs) {
-            if !bs.is_empty() { base_surface_id = .Some(bs) }
-        }
     } else if find_material_preset(mat_id) is .Some(preset) {
         base_rgb = match world.parse_hex_color_linear(preset.base_color) {
             .Ok(c) => c
@@ -529,13 +570,7 @@ pub fn bake_material_planes(
     }
 
     let has_alpha = min_alpha < 254u8 || blend != "opaque"
-    let default_flags: u32 = if blend == "masked" {
-        art.MAT_FLAG_ALPHA | art.mat_cutout_flags(cutoff)
-    } else if blend == "translucent" || has_alpha {
-        art.MAT_FLAG_ALPHA
-    } else {
-        0u32
-    }
+    let default_flags = baked_surface_flags(blend, cutoff, has_alpha)
 
     .Ok(BakedSurfacePlanes {
         edge: opts.edge

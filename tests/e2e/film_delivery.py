@@ -8,6 +8,7 @@ from pathlib import Path
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -79,11 +80,25 @@ def refused(client, plan, *parts):
     raise AssertionError("a movie was made without FFmpeg")
 
 
+def middle(picture):
+    """How red and how blue the middle of a picture is."""
+    raw = subprocess.run([os.environ.get("ENGINE_FFMPEG", "ffmpeg"), "-v", "error", "-i", str(picture), "-vf",
+                          "crop=20:20,format=rgb24", "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+    return sum(raw[0::3]), sum(raw[2::3])
+
+
 def check(client, folder):
     # A percent sign starts a frame number in FFmpeg's own patterns.
     project = folder/"Film für 灯 & Co, 100%03d"/"it's a game"
     project.parent.mkdir()
-    plan = render(client, *author(client, project))
+    made = author(client, project)
+    # The box turns blue after the build. A film of the build still has the red one.
+    newest = client("session.attach")["revision"]
+    client("scene.patch", base=newest, requestKey="blue", ops=[
+        dict(op="set", entity="post", component="Visual", field="color", value="#2040E0")])
+    plan = render(client, *made)
+    red, blue = middle(next(iter(sorted(project.rglob(f"{plan}/**/*.png")))))
+    assert red > 1.5*blue, f"the film shows the newest box instead of the one of its build: red {red}, blue {blue}"
     found = {k: client.env.get(k) for k in ("ENGINE_FFMPEG", "ENGINE_FFPROBE")}
     client.env |= dict(ENGINE_FFMPEG=str(folder/"no-ffmpeg"), ENGINE_FFPROBE=str(folder/"no-ffprobe"))
     print(refused(client, plan, "ENGINE_FFPROBE", "no-ffprobe", "Master files are intact"))

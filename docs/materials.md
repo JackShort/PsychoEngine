@@ -7,7 +7,7 @@ The renderer shares a material table across browser play and offline frames. Slo
 For authored procedural shaders, reusable PBR presets, and texture baking, PsychoEngine provides first-class **`Material`** (Master Material), zero-compile **`MaterialInstance`** (data-only child variant), and reusable WGSL **`MaterialFunction`** assets managed through `material.set`, `material.instance`, `material.function`, `material.presets`, `material.validate`, `material.inspect`, and `material.remove`.
 
 - Bind any `"surface"`, `Material`, or `MaterialInstance` ID via `Visual.material`, per-slot `Visual.materials` (`"*"`, piece index, or authored `material_name`), procedural geometry (`geometry.generate`, `geometry.interior`, `geometry.instance`, `geometry.pcg`), terrain (`Terrain.surfaces`), or at model import time via `settings.materials.<slot>.material` (authored slot names stay stable across rebuilds).
-- Store a material or instance as a `"surface"` texture asset (512–8192, optional `virtual: true` tile streaming and cutout flags) with `material.bake`. It works for materials without `surface` or `mask` code.
+- Store a material or instance as a `"surface"` texture asset (512–8192, optional `virtual: true` tile streaming and cutout flags) with `material.bake`. The native player paints those with `surface` or `mask` code on the graphics card.
 - Animate named custom material parameters at 60 Hz globally via `materialParams` or per actor/slot via `actors.<id>.materials.<slot>.params`.
 
 See [Custom programmable materials](custom-materials.md) (or run `pe guide materials`) for the complete WGSL contract, built-in `oe_*` stdlib, starter presets, and budgets.
