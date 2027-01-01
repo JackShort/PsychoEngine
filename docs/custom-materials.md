@@ -324,6 +324,7 @@ struct MaterialOutput {
     coat_roughness: f32,    // < 0 leaves authored coat unchanged; >= 0 overrides in [0, 1]
     sheen_weight: f32,      // < 0 leaves authored sheen unchanged; >= 0 overrides in [0, 1]
     sheen_roughness: f32,   // < 0 leaves authored sheen unchanged; >= 0 overrides in [0, 1]
+    transmission: vec3f,    // light that passes, per colour; < 0 leaves it to the surface
 }
 
 struct OETexSample {
@@ -338,6 +339,20 @@ struct OETexSample {
 `p` holds the surface as the engine would shade it. Where the model or `baseSurface` has maps of its own, their colour, roughness and normal map are in `p` already, and `normal_tangent` is laid on top of `p.normal`. A program that samples the same normal map and returns it there counts it twice, and the relief looks too strong. Leave `normal_tangent` alone in that case, or give the model no surface if the program must sample the maps itself, such as at a place that it has moved.
 
 A [streamed world](streaming.md) moves its origin with the player. `position` and `object_origin` leave that out, so a pattern made from them stays on its wall: they count from where the level opened. To keep their millimetres they start over every 16,384 m, so choose a period that divides it if a pattern must continue there. Don't compare them with a place that a script passes in a parameter, which is in the frame of its tick.
+
+### Light that passes
+
+Set `o.transmission` to let light of the sun and of lamps with a [shadow map](local-shadows.md) through a surface, each of red, green and blue by its own share from 0 to 1. What is behind the surface is lit in that colour, and so is the mist. A surface whose code never names it blocks the light as its opacity says, and [glass](lighting-depth.md#coloured-light-behind-glass) colours it by its own tint.
+
+```wgsl
+var o = oe_surface(p);
+let lead = step(0.94, max(fract(p.uv.x * 4.0), fract(p.uv.y * 4.0)));
+o.base = mix(params.glass, vec3f(0.02), lead);
+o.transmission = params.glass * (1.0 - lead);
+return o;
+```
+
+It counts for the whole piece: of a closed pane, only the side towards the lamp is asked. It works for any `blend` and family, and only for pieces that cast shadows. It has no effect on the view through the surface, which `opacity` and the family decide. Beyond the near [cascade](lighting-depth.md#sun-shadow-cascades) of the sun the surface casts the shadow that it has without it. The code runs in the view of the light, to which `p.view_dir` points.
 
 ### World Position Offset (`vertex` & `maxDisplacementMeters`)
 

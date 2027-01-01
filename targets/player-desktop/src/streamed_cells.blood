@@ -221,6 +221,20 @@ fn StreamedCellFeed.report(f: StreamedCellFeed) -> Option<std.json.Value> {
     .Some(obj.finish())
 }
 
+/// Begins again at another place or tick. Only a world of cells has any to wait for:
+/// `live` leaves every other world alone, and so would never say that they have come.
+fn StreamedCellFeed.restart(mut f: StreamedCellFeed, a: world.Arcade) {
+    f.last_cells.clear()
+    f.models.clear()
+    f.hlod_aliases.clear()
+    f.hlod_meshes_loaded = 0u64
+    f.hlod_impostors_loaded = 0u64
+    f.wanted = std.json.Value.Null
+    f.resident = 0u64
+    f.loading_models = false
+    f.waiting = a.runtime.levels is .Some(levels) && levels.stream is .Some(_)
+}
+
 fn StreamedCellFeed.live(mut f: StreamedCellFeed, mut files: art.PackFiles, mut scene: pe_stage.RunningScene,
     run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>, eyes: [[f32; 3]]) {
     let .Some(levels) = run.state.play.runtime.levels else { return }
@@ -348,6 +362,9 @@ test "w12d2 StreamedCellFeed live cell loading fetches and attaches cooked .vmd1
         let feed = StreamedCellFeed {}
         let _ = feed.finish_field(mut files, mut ff, run.state.play, [0.0f32, 5.0f32, 0.0f32])
         art.PackFiles.close(move files)
+        let again = StreamedCellFeed {}
+        again.restart(run.state.play)
+        assert again.waiting
 
         assert feed.installed >= 1u64
         assert feed.hlod_meshes_loaded == 1u64
@@ -378,4 +395,21 @@ test "w12d2 StreamedCellFeed live cell loading fetches and attaches cooked .vmd1
         assert ff.attached_hlod_meshes() == 0u64 && ff.attached_impostor_atlases() == 0u64
         assert k.dev.leases.retired_count() == 0u64
     }
+}
+
+test "a world without streamed cells waits for none after it begins again" {
+    let sc_data = world.SceneData.new("main")
+    let cam = world.Entity.new("camera", "Camera")
+    cam.camera = .Some(world.CameraSpec { target: [0.0f32, 1.0f32, 9.0f32], fov: 50.0f32, near_meters: .None, far_meters: .None })
+    sc_data.entities.push(move cam)
+    let game = world.Game.default("plain", "Plain")
+    game.play = .Some(world.Play.default())
+    let proj = world.Project.new(move game, move sc_data)
+    let run = match world.Run.start(proj, "", world.StillModule.new(), 1u32) {
+        .Ok(r) => move r
+        .Err(why) => { std.test.assert_eq("Run.start", why, ""); return }
+    }
+    let feed = StreamedCellFeed { waiting: true }
+    feed.restart(run.state.play)
+    assert !feed.waiting
 }

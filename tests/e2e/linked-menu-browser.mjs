@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { openGPU, serve } from '../runtime/harness.mjs'
+import { openGPU, serve, opened } from '../runtime/harness.mjs'
 
 const [root, work] = process.argv.slice(2)
 const server = await serve(root)
@@ -23,6 +23,7 @@ try {
     addEventListener('securitypolicyviolation', e => denied.push(e.blockedURI))
   })
   await page.goto(server.url)
+  await opened(page)
   await page.evaluate(async () => {
     window.report = (await import(document.querySelector('script[type=module]').src)).inspect
   })

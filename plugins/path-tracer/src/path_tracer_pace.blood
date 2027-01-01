@@ -41,6 +41,20 @@ pub fn path_forward_source(
     .Ok(move linked)
 }
 
+/// What `pt_open` asks the code of a material for: its coverage, and what light it lets through.
+priv const PT_OWN_OPEN: str = r#"if row.custom.x!=0u{
+        let tints=glass&&(flags&PT_TINTS)!=0u;
+        let own=pt_own_open(at_tri,bary,d,width,coverage,tints);
+        if own<0.{return vec3f(1.);}
+        if tints&&all(oe_passed>=vec3f(0.)){
+            // It counts for the whole piece, so of a closed one only the face toward the light does,
+            // where the ray to the light leaves it.
+            let back=(flags&PT_SOLID)!=0u&&(dot(cross(e1,e2),d)<0.)!=((flags&PT_FLIP)!=0u);
+            return select(min(oe_passed,vec3f(1.)),vec3f(1.),back);
+        }
+        if row.data.y>.5{opacity=own;}
+    }"#
+
 /// Builds the real vertex-capture compute shader by retargeting `main.wgsl` and appending `WGSL_PATH_CAPTURE`
 /// (`path_tracer.rs::capture_source`).
 pub fn path_capture_source(forward: str) -> Result<str, str> {
@@ -141,7 +155,7 @@ pub fn path_trace_source(
     let with_mats = std.text.replace(
         lib.apply_all(with_custom),
         "/*PT_CUSTOM_OPEN*/",
-        "if row.custom.x!=0u{let own=pt_own_open(at_tri,bary,d,width,coverage);if own<0.{return vec3f(1.);}if row.data.y>.5{opacity=own;}}",
+        PT_OWN_OPEN,
     )
     let .Some(at) = place(with_mats, "fn pt_masked(") else {
         return .Err("the path tracer lost its cut-out test")
@@ -290,6 +304,7 @@ pub fn path_model_flags(
     if blend || opacity < 0.9999f32 || cutoff != 0.0f32 || (custom_traits & PT_MAT_CUTS) != 0u32 {
         flags |= PT_FLAG_TEST
     }
+    if (custom_traits & pe_render.PROGRAM_TINTS) != 0u32 { flags |= PT_FLAG_TINTS }
     if family == 2u32 && weight > 0.0f32 { flags |= PT_FLAG_GLASS }
     else if family == 3u32 { flags |= PT_FLAG_SKIN }
     else if family == 4u32 || family == 6u32 { flags |= PT_FLAG_LEAF }

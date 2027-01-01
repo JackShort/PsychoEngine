@@ -54,6 +54,8 @@ pub struct SceneModels {
     lit: Vec<LitPieces>
     /// Those that light what one can see through, see `glass_pass.blood`
     clear: [Option<ClearProgram>; 2] = [.None; 2]
+    /// Those that colour the light of lamps, at most one
+    panes: Vec<PaneModels> = []
     /// Whether wind moves the plants of the ground in a map of the sun
     wind: [bool; 5] = [false; 5]
     /// What draws clustered pieces. At most one, and `Painter.cut_models` makes it.
@@ -230,6 +232,7 @@ pub fn Painter.let_models_move(mut t: Painter, mut k: Keeper, m: Models) fails {
         if t.crowd.glazed[i] > 0u32 {
             let made: view GlassShape = t.crowd.glass[t.crowd.glazed[i].to_u64() - 1u64]
             piece.depth = made.depth
+            piece.back = made.back
             piece.panes = made.panes
             piece.parts = [0u32, made.parts.len().to_u32()]
             glass.append_copy(made.parts)
@@ -320,6 +323,7 @@ fn SceneModels.unbind(mut m: SceneModels, mut k: Keeper) {
         m.lit[i].group = .None
     }
     for i in 0u64..2u64 { if m.clear[i] is .Some(c) { m.clear[i] = .Some(c.unbound(mut k, true)) } }
+    m.unbind_panes(mut k, false)
     for i in 0u64..m.cuts.len() { m.cuts[i].cut.unbind(mut k) }
     for i in 0u64..m.wear.len() { m.wear[i].unbind() }
 }
@@ -330,6 +334,7 @@ fn SceneModels.release_forward(mut m: SceneModels, mut k: Keeper) {
     k.let_go([m.pierced.lease])
     for one in m.lit { k.let_go([one.pipeline.lease]) }
     m.lit.clear()
+    m.unbind_panes(mut k, true)
     for i in 0u64..2u64 {
         if m.clear[i] is .Some(c) { k.let_go([c.pipeline.lease]) }
         m.clear[i] = .None
@@ -458,7 +463,7 @@ fn SceneModels.look_around_beside(
 fn SceneModels.send(mut m: SceneModels, mut k: Keeper, light: Light, state: SunState) fails { KeepError, pe_gpu_abi.AbiError } {
     m.wind = state.wind
     let plan: view LampPlan = light.lamps.shadows.plan
-    m.lists.commit(light.sun.actions, plan.updates, plan.compositions, [light.sun.maps[0u64].tiles, light.sun.maps[1u64].tiles])
+    m.lists.commit(light.sun.actions, plan.updates, plan.compositions, [light.sun.maps[0u64].tiles, light.sun.maps[1u64].tiles], plan.pane_draws, !light.sun.glass.due.is_empty())
     let (rows_grown, ids_grown) = m.rows.send_indexed(mut k, m.lists.instances, m.lists.dirty_blocks.view_of(), m.lists.pool_full_dirty, m.lists.draw_ids)?
     m.lists.clear_dirty()
     if rows_grown { m.unbind(mut k) }
@@ -577,7 +582,7 @@ priv fn SceneModels.caster_groups(m: SceneModels, mut d: pe_gpu_abi.GpuDevice, c
 }
 
 /// What a pass reads that draws depth and leaves holes open.
-priv fn SceneModels.covered(m: SceneModels, frame: pe_gpu_abi.Buffer, surface: [pe_gpu_abi.BindGroupEntry]) -> Vec<pe_gpu_abi.BindGroupEntry> {
+fn SceneModels.covered(m: SceneModels, frame: pe_gpu_abi.Buffer, surface: [pe_gpu_abi.BindGroupEntry]) -> Vec<pe_gpu_abi.BindGroupEntry> {
     let out: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
     for i in 0u64..surface.len() { out.push(surface[i]) }
     m.entries(mut out)

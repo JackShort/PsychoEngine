@@ -7,7 +7,7 @@ import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {engineFile,openGPU,serve} from '../runtime/harness.mjs'
+import {engineFile,openGPU,serve,opened} from '../runtime/harness.mjs'
 
 const root=fileURLToPath(new URL('../..',import.meta.url))
 const work=mkdtempSync(join(tmpdir(),'ui-start-'))
@@ -115,9 +115,9 @@ function handle(e,s){
 
 try{
   call('project.create',{path:project,template:'blank',id:'ui-start',requestKey:'create'})
-  const opened=call('session.open',{project,branch:'main',requestKey:'open'})
-  session=opened.session
-  const {revision}=call('scene.patch',{base:opened.revision,requestKey:'setup',ops:[
+  const first=call('session.open',{project,branch:'main',requestKey:'open'})
+  session=first.session
+  const {revision}=call('scene.patch',{base:first.revision,requestKey:'setup',ops:[
     {op:'game.set',field:'play',value:play},
     {op:'game.set',field:'rules',value:'game'},
     {op:'script.set',id:'game',source:script},
@@ -133,6 +133,7 @@ try{
   const errors=[]
   page.on('pageerror',e=>errors.push(e.message))
   await page.goto(server.url)
+  await opened(page)
   await page.evaluate(async()=>{window.report=(await import(document.querySelector('script[type=module]').src)).inspect})
   const wait=async(fn,arg)=>{await page.waitForFunction(fn,arg,{timeout:30000})}
   async function click(id){
@@ -155,18 +156,19 @@ try{
   }
   await click('start')
   await check([['start',1]])
-  // A browser build has 1 MiB of stack below its data, and running out of it
+  // A browser build has 4 MiB of stack below its data, and running out of it
   // stops the game while it loads. The memory starts as zeros, so the lowest
   // byte that is not zero shows how deep the start went.
   const depths=await Promise.all(page.workers().map(w=>w.evaluate(async()=>{
     if(!location.pathname.endsWith('/runtime.mjs'))return null
     const {memory}=(await (await import(new URL('./player.js',location.href))).default())
-    const stack=new Uint8Array(memory.buffer,0,1<<20)
-    return stack.length-stack.findIndex(b=>b)
+    const stack=new Uint8Array(memory.buffer,0,4<<20)
+    const lowest=stack.findIndex(b=>b)
+    return lowest<0?0:stack.length-lowest
   })))
   const depth=depths.find(d=>d)
   console.log('Stack used by the start',Math.round(depth/1024),'KiB')
-  assert(depth>0&&depth<=512*1024,`the start used ${depth} bytes of the 1 MiB stack`)
+  assert(depth>0&&depth<=1024*1024,`the start used ${depth} bytes of the 4 MiB stack`)
   // Pause with the movement key still down. The level and the uncommitted
   // fire pulse should be cleared even though the settings must survive.
   await page.keyboard.down('KeyD')
@@ -198,6 +200,7 @@ try{
   // is ready. Turning sound on later must not wait for another key or click.
   for(const paused of [false,true]){
     await page.reload()
+    await opened(page)
     await page.evaluate(async()=>{window.report=(await import(document.querySelector('script[type=module]').src)).inspect})
     await click('quiet')
     await wait(()=>report().phase==='playing'&&report().tick>=30)

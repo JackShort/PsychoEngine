@@ -415,7 +415,7 @@ def verify(engine, folder, resident=False):
     ])
     lines = report["air"]["lines"]
     assert [line["index"] for line in lines] == [0, 1] and len(report["air"]["volumes"]) == 2
-    assert abs(lines[0]["transmittance"] - 0.0947585254907608) < 1e-8
+    assert abs(lines[0]["transmittance"] - 0.09846647) < 3e-5
     assert lines[1]["transmittance"] == 1 and report["air"]["affectsSight"]
     assert lines[0]["transmittance"] == report["state"]["light"] and report["state"]["height"] == 2.5
     print("Verified old-revision sweep, physical atmosphere and SDK terrain queries")

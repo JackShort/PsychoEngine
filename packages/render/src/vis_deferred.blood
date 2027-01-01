@@ -81,9 +81,17 @@ pub struct VisDeferredState {
     // Stage B split deferred lighting pipelines
     pub sun_csm_vsm_pipe: pe_gpu_abi.ComputePipeline
     pub lamps_mapped_pipe: Option<pe_gpu_abi.RenderPipeline>
-    pub lamps_ris_pipe: Option<pe_gpu_abi.RenderPipeline>
+    pub lamps_traced_pipe: Option<pe_gpu_abi.RenderPipeline>
     pub refl_pipe: pe_gpu_abi.ComputePipeline
     pub gi_ibl_pipe: pe_gpu_abi.RenderPipeline
+
+    /// What these programs read of the bindings that all surfaces share, as their code says
+    pub scenery_gbuf_reads: Vec<u32>
+    pub sun_reads: Vec<u32>
+    pub lamps_mapped_reads: Vec<u32>
+    pub lamps_traced_reads: Vec<u32>
+    pub refl_reads: Vec<u32>
+    pub gi_reads: Vec<u32>
 
     // Persistent & lazily-cached bind groups (0 allocations on steady-state frames!)
     pub classify_bg: Option<pe_gpu_abi.BindGroup>
@@ -106,10 +114,10 @@ pub struct VisDeferredState {
     pub lamps_mapped_g0_key: u64
     pub lamps_mapped_g1_bg: Option<pe_gpu_abi.BindGroup>
     pub lamps_mapped_g1_depth_id: u32
-    pub lamps_ris_g0_bg: Option<pe_gpu_abi.BindGroup>
-    pub lamps_ris_g0_key: u64
-    pub lamps_ris_g1_bg: Option<pe_gpu_abi.BindGroup>
-    pub lamps_ris_g1_depth_id: u32
+    pub lamps_traced_g0_bg: Option<pe_gpu_abi.BindGroup>
+    pub lamps_traced_g0_key: u64
+    pub lamps_traced_g1_bg: Option<pe_gpu_abi.BindGroup>
+    pub lamps_traced_g1_depth_id: u32
     pub refl_g0_bg: Option<pe_gpu_abi.BindGroup>
     pub refl_g0_key: u64
     pub refl_g1_bg: Option<pe_gpu_abi.BindGroup>
@@ -382,14 +390,14 @@ pub fn MaterialBinnedVisResolve.create_deferred(
     } else {
         .None
     }
-    let lamps_ris_pipe: Option<pe_gpu_abi.RenderPipeline> = if !signals.strip_lamps {
+    let lamps_traced_pipe: Option<pe_gpu_abi.RenderPipeline> = if !signals.strip_lamps {
         let sum = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE }
         .Some(device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
-            label: "deferred_lamps_ris"
+            label: "deferred_lamps_traced"
             vertex: deferred_mod
             vertex_entry: "fullscreen"
             fragment: .Some(deferred_mod)
-            fragment_entry: "deferred_lamps_ris"
+            fragment_entry: "deferred_lamps_traced"
             targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, blend: .Some(pe_gpu_abi.Blend { color: sum, alpha: sum }) }]
             depth: .None
             topology: pe_gpu_abi.TRIANGLES
@@ -451,7 +459,13 @@ pub fn MaterialBinnedVisResolve.create_deferred(
         vis_hw_models_pipe, sw_merge_pipe, scenery_gbuf_pipe
         count_pipe, prefix_pipe, scatter_pipe
         resolve_gbuf_pipes: [rp0, rp1, rp2, rp3, rp4, rp5, rp6]
-        sun_csm_vsm_pipe, lamps_mapped_pipe, lamps_ris_pipe, refl_pipe, gi_ibl_pipe
+        sun_csm_vsm_pipe, lamps_mapped_pipe, lamps_traced_pipe, refl_pipe, gi_ibl_pipe
+        scenery_gbuf_reads: device.bindings_of(deferred_mod, ["deferred_scenery_vs", "deferred_scenery_fs"], 0u32)
+        sun_reads: device.bindings_of(deferred_mod, ["deferred_sun_csm_vsm"], 0u32)
+        lamps_mapped_reads: device.bindings_of(deferred_mod, ["fullscreen", "deferred_lamps_mapped"], 0u32)
+        lamps_traced_reads: device.bindings_of(deferred_mod, ["fullscreen", "deferred_lamps_traced"], 0u32)
+        refl_reads: device.bindings_of(deferred_mod, ["deferred_reflections"], 0u32)
+        gi_reads: device.bindings_of(deferred_mod, ["fullscreen", "deferred_gi_ibl"], 0u32)
         classify_bg: .None, classify_key: [0u32; 2], prefix_bg, resolve_bin_bg
         resolve_engine_bg: .None, resolve_engine_key: 0u64
         vis_hw_models_bg: .None, vis_hw_models_key: [0u32; 5]
@@ -459,7 +473,7 @@ pub fn MaterialBinnedVisResolve.create_deferred(
         scenery_gbuf_bg: .None, scenery_gbuf_key: 0u64
         sun_g0_bg: .None, sun_g0_key: 0u64, sun_g1_bg: .None, sun_g1_depth_id: 0u32
         lamps_mapped_g0_bg: .None, lamps_mapped_g0_key: 0u64, lamps_mapped_g1_bg: .None, lamps_mapped_g1_depth_id: 0u32
-        lamps_ris_g0_bg: .None, lamps_ris_g0_key: 0u64, lamps_ris_g1_bg: .None, lamps_ris_g1_depth_id: 0u32
+        lamps_traced_g0_bg: .None, lamps_traced_g0_key: 0u64, lamps_traced_g1_bg: .None, lamps_traced_g1_depth_id: 0u32
         refl_g0_bg: .None, refl_g0_key: 0u64, refl_g1_bg: .None, refl_g1_depth_id: 0u32
         gi_g0_bg: .None, gi_g0_key: 0u64
         gi_g1_bg_lit: .None, gi_g1_bg_nolamp: .None, gi_g1_depth_id: 0u32

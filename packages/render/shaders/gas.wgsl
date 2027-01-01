@@ -334,7 +334,7 @@ fn gas_pixel(v:GasQuad,jitter:vec2f,layer:bool)->GasPixel {
         let airfill=mix(v.ambient,vec3f(dot(v.ambient,vec3f(.24,.68,.08))),.62);
         var scatter=airfill*mix(weight,sky_weight,.835)*1.086+vec3f(0.001)*sky_weight;
         if sun_weight>1e-6&&f.sun.w>.001{
-            scatter+=sunlight()*(sun_weight*phase*.91*gas_sun(p)*cloud_shadow(p));
+            scatter+=sunlight()*sun_glass_near(sun_pair,p)*(sun_weight*phase*.91*gas_sun(p)*cloud_shadow(p));
         }
         if row.quality.z>0.&&f.counts.z>0u{
             // Light reaching the centroid must cross the surrounding soot.
