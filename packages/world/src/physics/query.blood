@@ -16,10 +16,11 @@ pub struct QueryFilter {
     pub hit_regions: bool = false
     /// Optional intra-tick interpolation fraction in `0.0..=1.0` (`0.0` = previous committed pose, `1.0` = current).
     pub subtick: Option<f32> = .None
-    /// The layers that the body which asks passes through, and its own, see `QueryFilter.of_body`. Without them a
-    /// body is found whatever it passes through.
+    /// The layers that the body which asks passes through, its own, and its group, see `QueryFilter.of_body`.
+    /// Without them a body is found whatever it passes through and whatever group it is in.
     pub overlaps: u32 = 0u32
     pub own_layer: u32 = 0u32
+    pub group: u32 = 0u32
 }
 
 pub fn QueryFilter.default() -> QueryFilter {
@@ -47,17 +48,19 @@ pub fn QueryFilter.clone_filter(f: QueryFilter) -> QueryFilter {
         subtick: f.subtick
         overlaps: f.overlaps
         own_layer: f.own_layer
+        group: f.group
     }
 }
 
 /// What a body finds that asks for itself: all that holds it up or stands in its way, and nothing that either passes
-/// through. It finds itself too, unless `ignore` names it.
+/// through or that shares its group. It finds itself too if it has no group, unless `ignore` names it.
 pub fn QueryFilter.of_body(b: Body) -> QueryFilter {
     let f = QueryFilter.default()
     f.layer = b.layer
     f.mask = b.mask
     f.overlaps = b.overlaps
     f.own_layer = b.layer
+    f.group = b.group
     f
 }
 
@@ -74,6 +77,7 @@ pub fn QueryFilter.admits(f: QueryFilter, id: str, body: Body) -> bool {
     if (body.layer & f.mask) == 0u32 || (body.mask & f.layer) == 0u32 { return false }
     if body.sensor && !f.sensors { return false }
     if ((f.overlaps & body.layer) | (body.overlaps & f.own_layer)) != 0u32 { return false }
+    if f.group != 0u32 && f.group == body.group { return false }
     if f.ignore is .Some(left_out) { if left_out == id { return false } }
     true
 }
@@ -97,10 +101,11 @@ struct Asked {
     space: Bounds
     layer: u32
     mask: u32
-    /// The layers that the body which asks passes through, and its own. Both are zero for a question
-    /// that no body asks, which finds a body whatever that one passes through.
+    /// The layers that the body which asks passes through, its own, and its group. All are zero for a
+    /// question that no body asks, which finds a body whatever that one passes through.
     overlaps: u32 = 0u32
     own_layer: u32 = 0u32
+    group: u32 = 0u32
     sensors: bool
     ground: bool
     /// The places of two bodies to leave out, or `NO_PLACE`
@@ -140,6 +145,7 @@ fn Asked.filter(mut a: Asked, w: Physics, f: QueryFilter) {
     a.mask = f.mask
     a.overlaps = f.overlaps
     a.own_layer = f.own_layer
+    a.group = f.group
     a.sensors = f.sensors
     a.ground = f.terrain
     if f.ignore is .Some(id) {
@@ -159,9 +165,20 @@ fn Asked.probe(a: Asked, plane: Option<Plane>) -> QueryProbe {
     QueryProbe { space: a.space, ray: is_ray, origin: a.p, travel: a.travel }
 }
 
-/// Whether the body that asks passes through the other one, or the other through it.
+/// Whether the body that asks passes through the other one, or the other through it, or both share a group.
 @inline(always)
-fn Asked.passes(a: Asked, b: Body) -> bool { ((a.overlaps & b.layer) | (b.overlaps & a.own_layer)) != 0u32 }
+fn Asked.passes(a: Asked, b: Body) -> bool {
+    ((a.overlaps & b.layer) | (b.overlaps & a.own_layer)) != 0u32 || (a.group != 0u32 && a.group == b.group)
+}
+
+/// Asks for a body, which meets what it collides with and nothing else.
+fn Asked.by(mut a: Asked, b: Body) {
+    a.layer = b.layer
+    a.mask = b.mask
+    a.overlaps = b.overlaps
+    a.own_layer = b.layer
+    a.group = b.group
+}
 
 /// What the solid meets of one body. When `indexed` is true and `!a.led`, the query index
 /// already tested exact current bounds for all non-kinematic bodies.

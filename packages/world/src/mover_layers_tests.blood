@@ -1,4 +1,5 @@
-/// A mover heeds the layers of its own body: what that body passes through is no wall, floor or ceiling to it.
+/// A mover heeds the layers and the group of its own body: what that body does not collide with is no wall, floor or
+/// ceiling to it.
 namespace world
 
 priv const HERO_LAYER: u32 = 2u32
@@ -40,6 +41,12 @@ priv fn meetings() -> Vec<Meeting> {
     let m = meeting("slab's mask", false)
     m.slab.mask = 0xffffffffu32 - HERO_LAYER
     list.push(move m)
+    for (name, group, solid) in [("same group", 7u32, false), ("other group", 8u32, true)] {
+        let m = meeting(name, solid)
+        m.hero.group = 7u32
+        m.slab.group = group
+        list.push(move m)
+    }
     list
 }
 
@@ -89,21 +96,24 @@ test "a mover stands on and ducks under only what its body collides with" {
 }
 
 test "a mover climbs what climbLayer names even if its body passes through that" {
-    for (layer, overlaps, mask, found) in [
-        (LIMB_LAYER, 0u32, 0xffffffffu32, true), (LIMB_LAYER, LIMB_LAYER, 0xffffffffu32, false),
-        (VINE_LAYER, VINE_LAYER, 0xffffffffu32, true), (VINE_LAYER, 0u32, HERO_LAYER, true),
+    for (layer, overlaps, mask, group, found) in [
+        (LIMB_LAYER, 0u32, 0xffffffffu32, 0u32, true), (LIMB_LAYER, LIMB_LAYER, 0xffffffffu32, 0u32, false),
+        (VINE_LAYER, VINE_LAYER, 0xffffffffu32, 0u32, true), (VINE_LAYER, 0u32, HERO_LAYER, 0u32, true),
+        (VINE_LAYER, 0u32, 0xffffffffu32, 7u32, false),
     ] {
         let m = meeting("climb", false)
         m.hero.overlaps = overlaps
         m.hero.mask = mask
+        m.hero.group = group
+        m.slab.group = group
         m.slab.layer = layer
         m.slab.surface = .Some("climbable")
         let (w, state) = meet(m, [3.0f32, 2.0f32, 0.1f32], [0.0f32, 2.0f32, 0.5f32], [0.0f32, 0.0f32, 0.0f32])
-        std.test.assert_eq("layer $layer, overlaps $overlaps, mask $mask", seen(w, state).climb.detected, found)
+        std.test.assert_eq("layer $layer, overlaps $overlaps, mask $mask, group $group", seen(w, state).climb.detected, found)
     }
 }
 
-test "a planted foot finds all solid ground but what the body passes through" {
+test "a planted foot finds all solid ground but what the body passes through or shares a group with" {
     for m in meetings().view_of() {
         let (w, _) = meet(m, [2.0f32, 0.1f32, 2.0f32], [0.0f32, 0.1f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
         let sole = pe_math.Vec3.new(0.0f32, 0.1f32, 0.0f32)

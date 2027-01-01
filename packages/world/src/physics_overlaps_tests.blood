@@ -294,16 +294,26 @@ test "filters come first, and the ground is never passed through" {
     assert !e.sensor
 }
 
-test "a walking body passes through what it names, and a ray still finds it" {
-    for through in [false, true] {
+/// What a body of `BLADE` that asks for itself does with one of `FLESH` in group 7: the layers that it passes through,
+/// its own group, and whether it passes.
+priv const PASSAGES: [(u32, u32, bool); 4] = [(0u32, 0u32, false), (FLESH, 0u32, true), (0u32, 7u32, true), (0u32, 8u32, false)]
+
+test "a walking body passes through what it names and what shares its group, and a ray still finds it" {
+    for (overlaps, group, through) in PASSAGES {
         let w = Physics.default()
         let hero = cube(BLADE, [0.2f32, 0.5f32, 0.2f32])
         hero.kind = .Kinematic
-        hero.overlaps = if through { FLESH } else { 0u32 }
+        hero.overlaps = overlaps
+        hero.group = group
         assert w.insert("hero", hero, [0.0f32, 0.0f32, 0.0f32], LEVEL) is .Ok(_)
         let post = cube(FLESH, [0.2f32, 1.0f32, 1.0f32])
         post.kind = .Static
+        post.group = 7u32
         assert w.insert("post", post, [1.0f32, 0.0f32, 0.0f32], LEVEL) is .Ok(_)
+        let far = CharacterMove.default()
+        far.displacement = [2.0f32, 0.0f32, 0.0f32]
+        let .Ok(guess) = w.predict_character_step(no_ground(), hero, [0.0f32, 0.0f32, 0.0f32], LEVEL, far, .Some("hero"), false) else { assert false; return }
+        assert (guess.translation[0u64] > 1.9f32) == through
         for tick in 1u32..40u32 {
             let m = CharacterMove.default()
             m.displacement = [0.05f32, 0.0f32, 0.0f32]
@@ -316,6 +326,38 @@ test "a walking body passes through what it names, and a ray still finds it" {
         filter.layer = BLADE
         let .Ok(hits) = w.query(no_ground(), .Ray { origin: [1.0f32, 5.0f32, 0.0f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 10.0f32, filter }) else { assert false; return }
         assert hits.len() == 1u64 && hits[0u64].id == "post"
+    }
+}
+
+test "a wheel stands on what its chassis collides with and on nothing else" {
+    for (overlaps, group, through) in PASSAGES {
+        let w = Physics.default()
+        let frame = cube(BLADE, [0.1f32, 0.1f32, 0.3f32])
+        frame.overlaps = overlaps
+        frame.group = group
+        frame.velocity = [0.0f32, -3.0f32, 0.0f32]
+        assert w.insert("frame", frame, [0.0f32, 0.614f32, 0.0f32], LEVEL) is .Ok(_)
+        for (id, layer, group, z) in [("flesh", FLESH, 7u32, -0.5f32), ("road", WALL, 0u32, 0.5f32)] {
+            let slab = cube(layer, [2.0f32, 0.1f32, 0.45f32])
+            slab.kind = .Static
+            slab.group = group
+            assert w.insert(id, slab, [0.0f32, -0.1f32, z], LEVEL) is .Ok(_)
+        }
+        let wheel = Wheel.default()
+        wheel.rest_length = 0.26f32
+        wheel.radius = 0.35f32
+        let front = wheel
+        front.mount = [0.0f32, -0.012f32, 0.5f32]
+        // One that touches, and one that is only about to
+        let rear = wheel
+        rear.mount = [0.0f32, -0.012f32, -0.5f32]
+        let late = wheel
+        late.mount = [0.0f32, 0.0f32, -0.5f32]
+        late.landing_window = 0.018f32
+        let .Ok(c) = w.wheel_contacts(no_ground(), "frame", [front, rear, late]) else { assert false; return }
+        assert c[0u64].hit is .Some(on) && on.id == "road"
+        assert (c[1u64].hit is .None) == through
+        assert (c[2u64].hit is .None) == through
     }
 }
 

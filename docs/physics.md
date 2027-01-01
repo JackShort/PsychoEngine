@@ -96,7 +96,7 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,1
 | `enabled`, `sensor` | true, false | Disabled bodies disappear from collision and queries. Sensors generate contact events with zero impulse. |
 | `layer`, `mask` | 1, 4294967295 | Membership bits and accepted bits. Both `a.layer & b.mask` and `b.layer & a.mask` must be nonzero. Layer zero is invalid. |
 | `overlaps` | 0 | Layers that the body [passes through](#pass-through-some-layers) while it still reports contacts there |
-| `group` | 0 | Bodies sharing a nonzero group never collide with each other, whatever their layers. A ragdoll uses one group for its parts. |
+| `group` | 0 | Bodies sharing a nonzero group never collide with each other, whatever their layers. A ragdoll uses one group for its parts. `moveAndSlide`, wheels and a `Mover` heed the group of their body as well, and rays find every body. |
 | `terrain` | true | Include the terrain layer if accepted by the mask. The `void` landform has no ground. |
 | `mass` | 1 | Kilograms, 0.001 to 1,000,000 |
 | `inertia` | Automatic | Principal moments about the center in kg·m². A dynamic body can specify a positive triple. |
@@ -165,7 +165,7 @@ Everything passes through a sensor. `overlaps` does this for chosen layers only:
 
 `layer`, `mask` and `group` come first: a pair that they rule out reports nothing. Terrain is never overlapped. Use `terrain: false` for that. A character that moves with `moveAndSlide` and the wheels of a vehicle pass through the same bodies. Queries such as rays ignore `overlaps` and find the body.
 
-An actor with a `Mover` heeds the `layer`, `mask` and `overlaps` of its own body too. What the body passes through is no wall, floor or ceiling to the mover. To stand on the terrain, the mask needs the `terrainLayer`. The mover climbs bodies on its `climbLayer` even if its mask leaves them out or it overlaps them.
+An actor with a `Mover` heeds the `layer`, `mask`, `overlaps` and `group` of its own body too. What the body does not collide with is no wall, floor or ceiling to the mover. To stand on the terrain, the mask needs the `terrainLayer`. The mover climbs bodies on its `climbLayer` even if its mask leaves them out or it overlaps them, but never one of its own group.
 
 Change the mask with `f.set_overlaps(who, layers)`, or with the action of the same name between other actions. The change holds until the next one, also when a pool gives the actor out again. Setting a new mask wakes the body and what rests with it. Setting the same mask again does nothing, so a script may call it every tick.
 
