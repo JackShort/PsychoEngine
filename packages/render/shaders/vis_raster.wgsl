@@ -233,11 +233,19 @@ fn edge_fn(a: vec2f, b: vec2f, c: vec2f) -> f32 {
     return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 }
 
-// From where on a pixel counts as inside an edge: 1/256 of a pixel further out, so that no rounding
-// leaves a gap between two triangles that share the edge. Where both cover a pixel, depth and payload
-// decide. It is less for a sliver, as the depth beyond its edges is far off.
-fn edge_slack(dx: f32, dy: f32, inv_area: f32) -> f32 {
-    return -min((abs(dx) + abs(dy)) * (1. / 256.), 1. / (64. * inv_area));
+// A corner where the hardware draws it, which rounds to 1/256 of a pixel. Clusters that are large on the
+// screen go that way, and without this a pixel on the seam to them belonged to neither.
+fn on_grid(p: vec2f) -> vec2f {
+    return round(p * 256.) * (1. / 256.);
+}
+
+// Where the edge from a to b is measured from, and from what value on a pixel is inside it. Two triangles
+// that share an edge run along it in opposite directions. Both measure it from the same end, so each pixel
+// gives them the same value with opposite signs, whatever is rounded: one of the two has it, never both or
+// none. Both would leave the choice to the order of the clusters, which changes from picture to picture.
+fn edge_from(a: vec2f, b: vec2f) -> vec3f {
+    let top_left = (b.y < a.y) || ((b.y == a.y) && (b.x > a.x));
+    return select(vec3f(b, 1.2e-38), vec3f(a, 0.), top_left);
 }
 
 // ---------------------------------------------------------------------------
@@ -465,9 +473,9 @@ fn finish_tri_screen(
     let inv_w0 = 1. / c0.w;
     let inv_w1 = 1. / c1.w;
     let inv_w2 = 1. / c2.w;
-    var p0 = (c0.xy * inv_w0 * vec2f(0.5, -0.5) + 0.5) * dim;
-    var p1 = (c1.xy * inv_w1 * vec2f(0.5, -0.5) + 0.5) * dim;
-    var p2 = (c2.xy * inv_w2 * vec2f(0.5, -0.5) + 0.5) * dim;
+    var p0 = on_grid((c0.xy * inv_w0 * vec2f(0.5, -0.5) + 0.5) * dim);
+    var p1 = on_grid((c1.xy * inv_w1 * vec2f(0.5, -0.5) + 0.5) * dim);
+    var p2 = on_grid((c2.xy * inv_w2 * vec2f(0.5, -0.5) + 0.5) * dim);
     var z0 = c0.z * inv_w0;
     var z1 = c1.z * inv_w1;
     var z2 = c2.z * inv_w2;
@@ -681,22 +689,23 @@ fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_
             let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
             let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
             let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
-            let out0 = edge_slack(e0_dx, e0_dy, t.inv_area);
-            let out1 = edge_slack(e1_dx, e1_dy, t.inv_area);
-            let out2 = edge_slack(e2_dx, e2_dy, t.inv_area);
-            let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
-            var w0_row = edge_fn(t.p1, t.p2, p_start);
-            var w1_row = edge_fn(t.p2, t.p0, p_start);
-            var w2_row = edge_fn(t.p0, t.p1, p_start);
+            let from0 = edge_from(t.p1, t.p2);
+            let from1 = edge_from(t.p2, t.p0);
+            let from2 = edge_from(t.p0, t.p1);
             for (var py = t.min_px.y; py <= t.max_px.y; py++) {
-                var w0 = w0_row;
-                var w1 = w1_row;
-                var w2 = w2_row;
+                let cy = f32(py) + 0.5;
+                let w0_row = e0_dy * (cy - from0.y);
+                let w1_row = e1_dy * (cy - from1.y);
+                let w2_row = e2_dy * (cy - from2.y);
                 let row_off = u32(py) * stride;
                 for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                    let in0 = w0 >= out0;
-                    let in1 = w1 >= out1;
-                    let in2 = w2 >= out2;
+                    let cx = f32(px) + 0.5;
+                    let w0 = w0_row + e0_dx * (cx - from0.x);
+                    let w1 = w1_row + e1_dx * (cx - from1.x);
+                    let w2 = w2_row + e2_dx * (cx - from2.x);
+                    let in0 = w0 >= from0.z;
+                    let in1 = w1 >= from1.z;
+                    let in2 = w2 >= from2.z;
                     if in0 && in1 && in2 {
                         let l0 = w0 * t.inv_area;
                         let l1 = w1 * t.inv_area;
@@ -710,13 +719,7 @@ fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_
                             }
                         }
                     }
-                    w0 += e0_dx;
-                    w1 += e1_dx;
-                    w2 += e2_dx;
                 }
-                w0_row += e0_dy;
-                w1_row += e1_dy;
-                w2_row += e2_dy;
             }
         }
         workgroupBarrier();
@@ -767,22 +770,23 @@ fn vis_raster_payload(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocatio
             let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
             let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
             let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
-            let out0 = edge_slack(e0_dx, e0_dy, t.inv_area);
-            let out1 = edge_slack(e1_dx, e1_dy, t.inv_area);
-            let out2 = edge_slack(e2_dx, e2_dy, t.inv_area);
-            let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
-            var w0_row = edge_fn(t.p1, t.p2, p_start);
-            var w1_row = edge_fn(t.p2, t.p0, p_start);
-            var w2_row = edge_fn(t.p0, t.p1, p_start);
+            let from0 = edge_from(t.p1, t.p2);
+            let from1 = edge_from(t.p2, t.p0);
+            let from2 = edge_from(t.p0, t.p1);
             for (var py = t.min_px.y; py <= t.max_px.y; py++) {
-                var w0 = w0_row;
-                var w1 = w1_row;
-                var w2 = w2_row;
+                let cy = f32(py) + 0.5;
+                let w0_row = e0_dy * (cy - from0.y);
+                let w1_row = e1_dy * (cy - from1.y);
+                let w2_row = e2_dy * (cy - from2.y);
                 let row_off = u32(py) * stride;
                 for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                    let in0 = w0 >= out0;
-                    let in1 = w1 >= out1;
-                    let in2 = w2 >= out2;
+                    let cx = f32(px) + 0.5;
+                    let w0 = w0_row + e0_dx * (cx - from0.x);
+                    let w1 = w1_row + e1_dx * (cx - from1.x);
+                    let w2 = w2_row + e2_dx * (cx - from2.x);
+                    let in0 = w0 >= from0.z;
+                    let in1 = w1 >= from1.z;
+                    let in2 = w2 >= from2.z;
                     if in0 && in1 && in2 {
                         let l0 = w0 * t.inv_area;
                         let l1 = w1 * t.inv_area;
@@ -796,13 +800,7 @@ fn vis_raster_payload(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocatio
                             }
                         }
                     }
-                    w0 += e0_dx;
-                    w1 += e1_dx;
-                    w2 += e2_dx;
                 }
-                w0_row += e0_dy;
-                w1_row += e1_dy;
-                w2_row += e2_dy;
             }
         }
         workgroupBarrier();
@@ -889,24 +887,25 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                     let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
                     let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
                     let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
-                    let out0 = edge_slack(e0_dx, e0_dy, t.inv_area);
-                    let out1 = edge_slack(e1_dx, e1_dy, t.inv_area);
-                    let out2 = edge_slack(e2_dx, e2_dy, t.inv_area);
-                    let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
-                    var w0_row = edge_fn(t.p1, t.p2, p_start);
-                    var w1_row = edge_fn(t.p2, t.p0, p_start);
-                    var w2_row = edge_fn(t.p0, t.p1, p_start);
+                    let from0 = edge_from(t.p1, t.p2);
+                    let from1 = edge_from(t.p2, t.p0);
+                    let from2 = edge_from(t.p0, t.p1);
                     var win_count = 0u;
                     if !has_alpha_map {
                         for (var py = t.min_px.y; py <= t.max_px.y; py++) {
-                            var w0 = w0_row;
-                            var w1 = w1_row;
-                            var w2 = w2_row;
+                            let cy = f32(py) + 0.5;
+                            let w0_row = e0_dy * (cy - from0.y);
+                            let w1_row = e1_dy * (cy - from1.y);
+                            let w2_row = e2_dy * (cy - from2.y);
                             let row_off = u32(py) * stride;
                             for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                                let in0 = w0 >= out0;
-                                let in1 = w1 >= out1;
-                                let in2 = w2 >= out2;
+                                let cx = f32(px) + 0.5;
+                                let w0 = w0_row + e0_dx * (cx - from0.x);
+                                let w1 = w1_row + e1_dx * (cx - from1.x);
+                                let w2 = w2_row + e2_dx * (cx - from2.x);
+                                let in0 = w0 >= from0.z;
+                                let in1 = w1 >= from1.z;
+                                let in2 = w2 >= from2.z;
                                 if in0 && in1 && in2 {
                                     let l0 = w0 * t.inv_area;
                                     let l1 = w1 * t.inv_area;
@@ -926,24 +925,23 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                                         }
                                     }
                                 }
-                                w0 += e0_dx;
-                                w1 += e1_dx;
-                                w2 += e2_dx;
                             }
-                            w0_row += e0_dy;
-                            w1_row += e1_dy;
-                            w2_row += e2_dy;
                         }
                     } else {
                         for (var py = t.min_px.y; py <= t.max_px.y; py++) {
-                            var w0 = w0_row;
-                            var w1 = w1_row;
-                            var w2 = w2_row;
+                            let cy = f32(py) + 0.5;
+                            let w0_row = e0_dy * (cy - from0.y);
+                            let w1_row = e1_dy * (cy - from1.y);
+                            let w2_row = e2_dy * (cy - from2.y);
                             let row_off = u32(py) * stride;
                             for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                                let in0 = w0 >= out0;
-                                let in1 = w1 >= out1;
-                                let in2 = w2 >= out2;
+                                let cx = f32(px) + 0.5;
+                                let w0 = w0_row + e0_dx * (cx - from0.x);
+                                let w1 = w1_row + e1_dx * (cx - from1.x);
+                                let w2 = w2_row + e2_dx * (cx - from2.x);
+                                let in0 = w0 >= from0.z;
+                                let in1 = w1 >= from1.z;
+                                let in2 = w2 >= from2.z;
                                 if in0 && in1 && in2 {
                                     let l0 = w0 * t.inv_area;
                                     let l1 = w1 * t.inv_area;
@@ -967,13 +965,7 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                                         }
                                     }
                                 }
-                                w0 += e0_dx;
-                                w1 += e1_dx;
-                                w2 += e2_dx;
                             }
-                            w0_row += e0_dy;
-                            w1_row += e1_dy;
-                            w2_row += e2_dy;
                         }
                     }
                     win_single = win_count == 1u;
@@ -1097,22 +1089,23 @@ fn vis_raster_payload_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_in
         let e0_dx = p1.y - p2.y; let e0_dy = p2.x - p1.x;
         let e1_dx = p2.y - p0.y; let e1_dy = p0.x - p2.x;
         let e2_dx = p0.y - p1.y; let e2_dy = p1.x - p0.x;
-        let out0 = edge_slack(e0_dx, e0_dy, inv_area);
-        let out1 = edge_slack(e1_dx, e1_dy, inv_area);
-        let out2 = edge_slack(e2_dx, e2_dy, inv_area);
-        let p_start = vec2f(f32(min_x) + 0.5, f32(min_y) + 0.5);
-        var w0_row = edge_fn(p1, p2, p_start);
-        var w1_row = edge_fn(p2, p0, p_start);
-        var w2_row = edge_fn(p0, p1, p_start);
+        let from0 = edge_from(p1, p2);
+        let from1 = edge_from(p2, p0);
+        let from2 = edge_from(p0, p1);
         for (var py = min_y; py <= max_y; py++) {
-            var w0 = w0_row;
-            var w1 = w1_row;
-            var w2 = w2_row;
+            let cy = f32(py) + 0.5;
+            let w0_row = e0_dy * (cy - from0.y);
+            let w1_row = e1_dy * (cy - from1.y);
+            let w2_row = e2_dy * (cy - from2.y);
             let row_off = u32(py) * stride;
             for (var px = min_x; px <= max_x; px++) {
-                let in0 = w0 >= out0;
-                let in1 = w1 >= out1;
-                let in2 = w2 >= out2;
+                let cx = f32(px) + 0.5;
+                let w0 = w0_row + e0_dx * (cx - from0.x);
+                let w1 = w1_row + e1_dx * (cx - from1.x);
+                let w2 = w2_row + e2_dx * (cx - from2.x);
+                let in0 = w0 >= from0.z;
+                let in1 = w1 >= from1.z;
+                let in2 = w2 >= from2.z;
                 if in0 && in1 && in2 {
                     let l0 = w0 * inv_area;
                     let l1 = w1 * inv_area;
@@ -1134,13 +1127,7 @@ fn vis_raster_payload_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_in
                         }
                     }
                 }
-                w0 += e0_dx;
-                w1 += e1_dx;
-                w2 += e2_dx;
             }
-            w0_row += e0_dy;
-            w1_row += e1_dy;
-            w2_row += e2_dy;
         }
     }
 }
@@ -1196,22 +1183,23 @@ fn vis_raster_payload_left(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
             let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
             let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
             let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
-            let out0 = edge_slack(e0_dx, e0_dy, t.inv_area);
-            let out1 = edge_slack(e1_dx, e1_dy, t.inv_area);
-            let out2 = edge_slack(e2_dx, e2_dy, t.inv_area);
-            let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
-            var w0_row = edge_fn(t.p1, t.p2, p_start);
-            var w1_row = edge_fn(t.p2, t.p0, p_start);
-            var w2_row = edge_fn(t.p0, t.p1, p_start);
+            let from0 = edge_from(t.p1, t.p2);
+            let from1 = edge_from(t.p2, t.p0);
+            let from2 = edge_from(t.p0, t.p1);
             for (var py = t.min_px.y; py <= t.max_px.y; py++) {
-                var w0 = w0_row;
-                var w1 = w1_row;
-                var w2 = w2_row;
+                let cy = f32(py) + 0.5;
+                let w0_row = e0_dy * (cy - from0.y);
+                let w1_row = e1_dy * (cy - from1.y);
+                let w2_row = e2_dy * (cy - from2.y);
                 let row_off = u32(py) * stride;
                 for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                    let in0 = w0 >= out0;
-                    let in1 = w1 >= out1;
-                    let in2 = w2 >= out2;
+                    let cx = f32(px) + 0.5;
+                    let w0 = w0_row + e0_dx * (cx - from0.x);
+                    let w1 = w1_row + e1_dx * (cx - from1.x);
+                    let w2 = w2_row + e2_dx * (cx - from2.x);
+                    let in0 = w0 >= from0.z;
+                    let in1 = w1 >= from1.z;
+                    let in2 = w2 >= from2.z;
                     if in0 && in1 && in2 {
                         let l0 = w0 * t.inv_area;
                         let l1 = w1 * t.inv_area;
@@ -1227,13 +1215,7 @@ fn vis_raster_payload_left(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                             atomicMax(&vis_payload[idx], payload);
                         }
                     }
-                    w0 += e0_dx;
-                    w1 += e1_dx;
-                    w2 += e2_dx;
                 }
-                w0_row += e0_dy;
-                w1_row += e1_dy;
-                w2_row += e2_dy;
             }
         }
         workgroupBarrier();
