@@ -158,6 +158,21 @@ priv fn ccd_strays(f: ImpactField, r: Rigid, v: pe_math.DVec3, w: pe_math.DVec3,
     (r.v.sub(v).length() + if dvec3_is_zero(turn) { 0.0 } else { turn.length() * ccd_angular_reach(f.entries, r) }) * left
 }
 
+/// Pushes at every contact once. Returns how much that changed the speeds, as a pass over joints does.
+@deterministic
+priv fn push_contacts(mut contacts: [ContactConstraint], mut moving: [SolverBody]) -> f64 {
+    let change = 0.0
+    for ci in 0u64..contacts.len() {
+        let (a, b) = (contacts[ci].pair.a.to_u64(), contacts[ci].pair.b.to_u64())
+        let (av, aw, bv, bw) = (moving[a].v, moving[a].w, moving[b].v, moving[b].w)
+        contacts[ci].solve_at(mut moving, a, b, 0.0, true)
+        change = pe_math.f64_max(change, pe_math.f64_max(
+            vel_change_size(moving[a].v.sub(av), moving[a].w.sub(aw)), vel_change_size(moving[b].v.sub(bv), moving[b].w.sub(bw)),
+        ))
+    }
+    change
+}
+
 /// Solves the contacts and joints of an impact together, so that a blow goes through a whole crew at once.
 @deterministic
 priv fn solve_impact_rows(
@@ -165,31 +180,38 @@ priv fn solve_impact_rows(
 ) {
     let jointed = !joints.rows.is_empty()
     let iters = if f.rules.bias_iters > 4u64 { f.rules.bias_iters } else { 4u64 }
-    let j_iters = if jointed { f.rules.joint_passes.bias } else { 0u64 }
-    let passes = if iters > j_iters { iters } else { j_iters }
+    let passes = if jointed { std.num.max(iters, f.rules.joint_passes.bias) } else { iters }
     let n = moving.len()
+    let nc = contacts.len()
+    // The joints of a skeleton answer each push for good, so that both agree after a few rounds.
+    let exact = jointed && joints.settle_exactly(mut moving.slice_mut(0u64, n), 0.0, false)
     for p in 0u64..passes {
+        if exact {
+            if p == iters || f.rules.joint_passes.is_settled(push_contacts(mut contacts.slice_mut(0u64, nc), mut moving.slice_mut(0u64, n))) { break }
+            let _ = joints.settle_exactly(mut moving.slice_mut(0u64, n), 0.0, false)
+            continue
+        }
         if jointed { let _ = joints.solve_pass(mut moving.slice_mut(0u64, n), 0.0, false, true, false) }
         if p < iters || (jointed && p + 1u64 == passes) {
-            for ci in 0u64..contacts.len() {
-                let pr = contacts[ci].pair
-                contacts[ci].solve_at(mut moving.slice_mut(0u64, n), pr.a.to_u64(), pr.b.to_u64(), 0.0, true)
-            }
+            let _ = push_contacts(mut contacts.slice_mut(0u64, nc), mut moving.slice_mut(0u64, n))
         }
         if jointed { let _ = joints.solve_pass(mut moving.slice_mut(0u64, n), 0.0, false, false, false) }
     }
-    for ci in 0u64..contacts.len() {
+    let springy = false
+    for ci in 0u64..nc {
         let pr = contacts[ci].pair
+        springy = springy || contacts[ci].restitution > 0.0
         contacts[ci].apply_restitution_at(mut moving.slice_mut(0u64, n), pr.a.to_u64(), pr.b.to_u64())
     }
-    if jointed { joints.relax(mut moving.slice_mut(0u64, n), 0.0, f.rules.joint_passes, contacts.is_empty()) }
+    if jointed && (springy || !exact) { joints.relax(mut moving.slice_mut(0u64, n), 0.0, f.rules.joint_passes, contacts.is_empty()) }
     if f.config.plane is .None {
         // Couple any correction back into the existing joint rows, but
         // never finish an impact with a joint-only pass into the surface.
-        let nc = contacts.len()
         for pass in 0u64..iters {
             if !ccd_finish_normals(mut contacts.slice_mut(0u64, nc), mut moving.slice_mut(0u64, n), f.bodies, left) { break }
-            if jointed && pass + 1u64 < iters {
+            if exact {
+                if pass + 1u64 < iters { let _ = joints.settle_exactly(mut moving.slice_mut(0u64, n), 0.0, false) }
+            } else if jointed && pass + 1u64 < iters {
                 let _ = joints.solve_pass(mut moving.slice_mut(0u64, n), 0.0, false, true, false)
                 let _ = joints.solve_pass(mut moving.slice_mut(0u64, n), 0.0, false, false, false)
             }
@@ -218,6 +240,7 @@ priv fn ImpactRun.solve(mut run: ImpactRun, f: ImpactField, next: AwaitedHit, hi
     }
     if cast.team.is_empty() { return .Ok(.None) }
     let hit_crews = cast.team.len()
+    let joints = std.mem.replace(mut run.joints, JointWorkspace.new())
     let first_seen = run.observations.len()
     let split = first_seen
     run.later_ids.clear()
@@ -299,7 +322,7 @@ priv fn ImpactRun.solve(mut run: ImpactRun, f: ImpactField, next: AwaitedHit, hi
             capture_contact_witnesses(f.config.contact_witness_layers, f.bodies, cast.moving.view_of(), mut contacts, mut run.witnesses)
         }
         // #endif pe-contact-witnesses
-        let joints = JointWorkspace.new()
+        joints.clear()
         let bars = Vec.new<(u32, LocalPair)>()
         for i in 0u64..cast.team.len() {
             for li in f.crews.links_of(run.clocks[cast.team[i]].crew) {
@@ -350,6 +373,7 @@ priv fn ImpactRun.solve(mut run: ImpactRun, f: ImpactField, next: AwaitedHit, hi
         run.keep(f, cast, contacts.view_of(), t)?
         break
     }
+    run.joints = move joints
 
     for i in 0u64..hit_crews {
         let slot = cast.team[i]
