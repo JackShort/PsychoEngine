@@ -276,10 +276,13 @@ def main():
     if elsewhere:
         entries = [e for e in entries if e[0] not in elsewhere]
         print(f"Need Windows, not run: {', '.join(elsewhere)}", file=sys.stderr)
-    # `needs` names files that no ordinary build makes, each with the command that does.
+    # `needs` names files that no ordinary build makes, each with the command that does. A table of
+    # commands by system names the systems that need the file.
     for name, meta in list(entries):
         for path, command in meta.get("needs", {}).items():
-            if not args.dry_run and not (ROOT / path).exists():
+            if isinstance(command, dict):
+                command = command.get(sys.platform)
+            if command and not args.dry_run and not (ROOT / path).exists():
                 entries = [e for e in entries if e[0] != name]
                 print(f"Needs {path}, not run: {name}. Make it with: {command}", file=sys.stderr)
                 break
