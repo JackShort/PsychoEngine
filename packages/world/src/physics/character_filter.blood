@@ -11,23 +11,21 @@ pub struct CharacterFilter {
     pub query: QueryFilter
     /// Bodies of the character that `query` alone would find
     own: Vec<str>
-    /// Whether a body of the character has a group or passes through a layer
+    /// The bits of the body that asks, and whether any body of the character has a group or passes through a layer
+    bits: Option<pe_plugin.CollisionBits>
     marked: bool
+    mask: u32
+    rest: Vec<(str, pe_plugin.CollisionBits)>
 }
 
 /// For the body `asks`, or for a character without one if there are no `bits`. It answers with the nearest thing.
 @deterministic
 pub fn CharacterFilter.new(asks: str, bits: Option<pe_plugin.CollisionBits>, mask: u32) -> CharacterFilter {
-    let query = QueryFilter.default()
-    let marked = false
-    if bits is .Some(b) {
-        marked = b.group != 0u32 || b.overlaps != 0u32
-        if marked { query = QueryFilter.of_bits(b) } else { query.own_layer = b.layer }
-    }
-    query.mask = query.mask & mask
-    query.ignore = .Some(asks.clone())
-    query.limit = 1u64
-    CharacterFilter { query: move query, own: Vec.new<str>(), marked }
+    let marked = match bits { .Some(b) => b.group != 0u32 || b.overlaps != 0u32, .None => false }
+    let f = CharacterFilter { query: QueryFilter.default(), own: Vec.new<str>(), bits, marked, mask, rest: [] }
+    f.query.ignore = .Some(asks.clone())
+    f.ask_for(1u64)
+    f
 }
 
 /// Counts a body to the character. Call `ask_for` after the last one.
@@ -35,14 +33,20 @@ pub fn CharacterFilter.new(asks: str, bits: Option<pe_plugin.CollisionBits>, mas
 pub fn CharacterFilter.add_own(mut f: CharacterFilter, id: str, bits: pe_plugin.CollisionBits) {
     if f.query.ignore is .Some(asks) && asks == id { return }
     f.marked = f.marked || bits.group != 0u32 || bits.overlaps != 0u32
-    if f.query.finds(bits) { f.own.push(id.clone()) }
+    f.rest.push((id.clone(), bits))
 }
 
 /// Asks for so many answers that `count` are left without the character's own bodies
 @deterministic
 pub fn CharacterFilter.ask_for(mut f: CharacterFilter, count: u64) {
-    if !f.marked { f.own.clear() }
-    f.query.limit = f.own.len() + count
+    let query = QueryFilter.default()
+    if f.bits is .Some(b) { if f.marked { query = QueryFilter.of_bits(b) } else { query.own_layer = b.layer } }
+    query.mask = query.mask & f.mask
+    query.ignore = f.query.ignore.clone()
+    f.own.clear()
+    if f.marked { for one in f.rest { if query.finds(one.1) { f.own.push(one.0.clone()) } } }
+    query.limit = f.own.len() + count
+    f.query = move query
 }
 
 /// Whether the body is one of the character itself, which an answer may still name
