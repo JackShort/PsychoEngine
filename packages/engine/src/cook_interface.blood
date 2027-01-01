@@ -216,7 +216,8 @@ pub fn build_builtin_system_ttf() -> Vec<u8> {
     out
 }
 
-priv fn load_disk_builtin_font(engine_home: Option<str>, mono: bool) -> Vec<u8> needs { std.sys.Fs } {
+/// The font for text that names none. Without an engine folder it is a stand-in of boxes, for tests.
+priv fn load_disk_builtin_font(engine_home: Option<str>, mono: bool) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
     if engine_home is .Some(home) {
         let candidates: [str; 4] = if mono {
             ["${home}/fonts/Hack-Regular.ttf", "${home}/tests/fixtures/folio.ui/Hack-Regular.ttf", "${home}/assets/fonts/Hack-Regular.ttf", "${home}/assets/fonts/Ubuntu-Light.ttf"]
@@ -225,11 +226,13 @@ priv fn load_disk_builtin_font(engine_home: Option<str>, mono: bool) -> Vec<u8> 
         }
         for i in 0u64..candidates.len() {
             if (try std.sys.Fs.read(candidates[i])) is .Ok(raw) {
-                if raw.len() > 64u64 { return move raw }
+                if raw.len() > 64u64 { return .Ok(move raw) }
             }
         }
+        let name = if mono { "Hack-Regular.ttf" } else { "Ubuntu-Light.ttf" }
+        return .Err(EngineFault.new("font_missing", "the engine's own font ${name} is not in '${home}/fonts' or '${home}/assets/fonts'. Install the engine again, or give the interface a font of its own"))
     }
-    build_builtin_system_ttf()
+    .Ok(build_builtin_system_ttf())
 }
 
 // ---------------------------------------------------------------------------
@@ -733,7 +736,7 @@ pub fn cook_project_interface_pui_disk(
             if slot == "system" { has_system = true }
             if aid == "builtin:mono" {
                 uses_mono = true
-                font_files.push((slot.clone(), load_disk_builtin_font(engine_home, true)))
+                font_files.push((slot.clone(), load_disk_builtin_font(engine_home, true)?))
             } else {
                 let .Some(asset) = p.assets.get_view(aid) else {
                     return .Err(EngineFault.new("validation_failed", "missing UI font ${aid}"))
@@ -744,7 +747,7 @@ pub fn cook_project_interface_pui_disk(
         }
     }
     if !has_system {
-        font_files.push(("system", load_disk_builtin_font(engine_home, false)))
+        font_files.push(("system", load_disk_builtin_font(engine_home, false)?))
     }
 
     let image_files = Vec.new<(str, str, Vec<u8>)>()

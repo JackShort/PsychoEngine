@@ -14,7 +14,7 @@
 ///     6. `megaLights: true` with emissive mesh (`EmissiveMeshCdf`) & analytical area lights
 ///        (`Sphere`/`Quad`/`Disk`/`Tube`): executes inside `Painter.draw_deformed` with non-zero
 ///        pixel delta, `mega_lights_emissive_cdf_active() == true`, and 0 leaks.
-///     7. `eyePhotoreal: true` + `naniteExt: true` + ALL 7 W13 toggles active simultaneously
+///     7. ALL 7 W13 toggles active simultaneously
 ///        + live resize + dynamic toggle-off + full `Painter.leave` -> `live_count == 0`,
 ///        `retired_count == 0`, `validation_errors == 0`!
 namespace pe.ffi.wgpu
@@ -293,37 +293,6 @@ priv fn w13w_build_scene(
     }
 }
 
-priv fn w13w_append_box_verts(
-    mut verts: Vec<pe_nanite_ext.AssemblyVertGpu>,
-    mut indices: Vec<u32>,
-    bmin: pe_math.Vec3,
-    bmax: pe_math.Vec3,
-) -> (u32, u32, u32) {
-    let first_tri = (indices.len() / 3u64).to_u32()
-    let base_v = verts.len().to_u32()
-    let corners: [pe_math.Vec3; 8] = [
-        pe_math.vec3(bmin.x, bmin.y, bmin.z), pe_math.vec3(bmax.x, bmin.y, bmin.z),
-        pe_math.vec3(bmax.x, bmax.y, bmin.z), pe_math.vec3(bmin.x, bmax.y, bmin.z),
-        pe_math.vec3(bmin.x, bmin.y, bmax.z), pe_math.vec3(bmax.x, bmin.y, bmax.z),
-        pe_math.vec3(bmax.x, bmax.y, bmax.z), pe_math.vec3(bmin.x, bmax.y, bmax.z),
-    ]
-    let center = bmin.add(bmax).scale(0.5f32)
-    for i in 0u64..8u64 {
-        let n = corners[i].sub(center).normalize()
-        verts.push(pe_nanite_ext.AssemblyVertGpu.make(corners[i], n, pe_math.Vec2.new((i & 1u64).to_f32(), ((i >> 1u64) & 1u64).to_f32())))
-    }
-    let idx: [u32; 36] = [
-        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
-        1u32, 0u32, 3u32, 1u32, 3u32, 2u32,
-        5u32, 1u32, 2u32, 5u32, 2u32, 6u32,
-        0u32, 4u32, 7u32, 0u32, 7u32, 3u32,
-        7u32, 6u32, 2u32, 7u32, 2u32, 3u32,
-        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
-    ]
-    for i in 0u64..36u64 { indices.push(base_v + idx[i]) }
-    (first_tri, 12u32, 8u32)
-}
-
 test "W13-WIRE-1-METAL-1: Default Painter allocates 0 W13 GPU stages and retires with 0 leaks" {
     provide { WgpuRaw, std.sys.Env.Snapshot, card_turn.Shared } {
         let (ctx, feats, max_bl) = w13w_open_ctx()
@@ -342,7 +311,6 @@ test "W13-WIRE-1-METAL-1: Default Painter allocates 0 W13 GPU stages and retires
         let t = pe_render.Painter.new(mut k, p, opts)?
         let atmo = pe_atmosphere_render.AtmospherePresentation {}
         let photo = pe_photoreal.PhotorealRenderState.dormant()
-        let nanite = pe_nanite_ext.NaniteExtRenderState.dormant()
         let ext = pe_plugin.RenderExtensionBundle {
             upscaler: pe_plugin.NoUpscaler {}
             shadow: pe_plugin.NoShadowProvider {}
@@ -352,36 +320,33 @@ test "W13-WIRE-1-METAL-1: Default Painter allocates 0 W13 GPU stages and retires
         }
         assert !t.has_w13_resources()
         assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
-        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !nanite.has_gpu() && !ext.lighting.has_neural_radiance_cache()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !ext.lighting.has_neural_radiance_cache()
         w13w_send_checked(ctx, mut k.dev, "w13w_default_open")
 
         assert atmo.prepare_weather_surface(mut k, t, p, true) is .Ok(())
         assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
-        assert nanite.prepare_from_painter(mut k.dev, t, p) is .Ok(())
         ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
         let ff = t.draw_with_stages_and_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true },
             { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
                 atmo.encode(st, sctx, mut enc, mut d)
                 photo.encode_stage(st, sctx, mut enc, mut d)
-                nanite.encode_stage(st, sctx, mut enc, mut d)
             },
             { mut _l: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
             mut ext,
         )?
-        assert atmo.check() is .Ok(()) && photo.check() is .Ok(()) && nanite.check() is .Ok(())
+        assert atmo.check() is .Ok(()) && photo.check() is .Ok(())
         w13w_send_checked(ctx, mut k.dev, "w13w_default_draw")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
         assert k.dev.complete_fence(ff)
 
         // Strictly ZERO W13 GPU stages allocated or run when all toggles are default false!
-        assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !nanite.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu() && !ext.lighting.has_any_gpu()
+        assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu() && !ext.lighting.has_any_gpu()
         assert t.ext_mask == pe_plugin.EXT_NONE
         assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
-        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !nanite.has_gpu() && !ext.lighting.has_neural_radiance_cache()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !ext.lighting.has_neural_radiance_cache()
         assert !photo.uses_rvt() && !atmo.uses_weather_surface() && !ext.subsurface.uses_sss_profiles()
-        assert !ext.bloom.uses_fft_bloom() && !photo.uses_eye_photoreal() && !nanite.uses_nanite_ext() && !ext.lighting.uses_neural_radiance_cache()
+        assert !ext.bloom.uses_fft_bloom() && !photo.uses_eye_photoreal() && !ext.lighting.uses_neural_radiance_cache()
 
-        nanite.retire(mut k.dev)
         photo.retire(mut k.dev)
         pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
         w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_default")
@@ -1010,18 +975,18 @@ test "W13-WIRE-1-METAL-6: game.json megaLights:true with EmissiveMeshCdf + analy
     }
 }
 
-test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Asm+Skinned DQ) + resize + toggle-off + Painter.leave 0 leaks" {
+test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + resize + toggle-off + Painter.leave 0 leaks" {
     provide { WgpuRaw, std.sys.Env.Snapshot, card_turn.Shared } {
         let (ctx, feats, max_bl) = w13w_open_ctx()
         defer { WgpuRaw.context_destroy(ctx) }
         WgpuRaw.clear_resources(ctx)
         let (w, h) = (192u32, 128u32)
 
-        let env = w13w_parse_game_env("\"rain\":0.6,\"renderToggles\":{\"rvt\":true,\"weatherSurface\":true,\"sssProfiles\":true,\"fftBloom\":true,\"eyePhotoreal\":true,\"restirGiPt\":true,\"neuralRadianceCache\":true,\"naniteExt\":true}")
+        let env = w13w_parse_game_env("\"rain\":0.6,\"renderToggles\":{\"rvt\":true,\"weatherSurface\":true,\"sssProfiles\":true,\"fftBloom\":true,\"eyePhotoreal\":true,\"restirGiPt\":true,\"neuralRadianceCache\":true}")
         let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
         assert opts.toggles.rvt && opts.toggles.weather_surface && opts.toggles.sss_profiles
         assert opts.toggles.fft_bloom && opts.toggles.eye_photoreal && opts.toggles.restir_gi_pt
-        assert opts.toggles.neural_radiance_cache && opts.toggles.nanite_ext
+        assert opts.toggles.neural_radiance_cache
 
         let k = pe_render.Keeper.new(w, h, 1u64 << 30u64)
         k.dev.features = feats
@@ -1031,7 +996,6 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Asm+Ski
         let t = pe_render.Painter.new(mut k, p, opts)?
         let atmo = pe_atmosphere_render.AtmospherePresentation {}
         let photo = pe_photoreal.PhotorealRenderState.dormant()
-        let nanite = pe_nanite_ext.NaniteExtRenderState.dormant()
         let ext = pe_plugin.RenderExtensionBundle {
             upscaler: pe_plugin.NoUpscaler {}
             shadow: pe_plugin.NoShadowProvider {}
@@ -1046,71 +1010,21 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Asm+Ski
             pe_math.vec3(0.15f32, 0.05f32, 1.0f32).normalize(), .OceanBlue,
         )
 
-        // Populate both Nanite 2.0 stages (Assemblies + Skinned DQ) via `pe-nanite-ext`!
-        let t_verts = Vec.new<pe_nanite_ext.AssemblyVertGpu>()
-        let t_idxs = Vec.new<u32>()
-        let bmin = pe_math.vec3(-1.0f32, 0.0f32, -3.5f32)
-        let bmax = pe_math.vec3(1.0f32, 2.0f32, -1.5f32)
-        let (ft, tc, vc) = w13w_append_box_verts(mut t_verts, mut t_idxs, bmin, bmax)
-        let parts: [pe_nanite_ext.AssemblyPartDesc; 1] = [
-            pe_nanite_ext.AssemblyPartDesc.make(bmin, bmax, 0.05f32, ft, tc, vc, 10u32),
-        ]
-        let nodes: [pe_nanite_ext.AssemblyNodeInstance; 1] = [
-            pe_nanite_ext.AssemblyNodeInstance.from_mat4(pe_math.Mat4.identity(), 0u32, pe_nanite_ext.ASM_MATERIAL_INHERIT),
-        ]
-        let roots: [pe_nanite_ext.AssemblyRootInstance; 1] = [
-            pe_nanite_ext.AssemblyRootInstance.from_mat4(pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, -2.0f32)), 0u32, 1u32, 0u32),
-        ]
-        nanite.upload_assembly_dag(mut k.dev, parts, nodes, roots, t_verts.view_of(), t_idxs.view_of(), 256u32)?
-
-        let sk_verts = Vec.new<pe_nanite_ext.SkinnedClusterVertGpu>()
-        let sk_idxs = Vec.new<u32>()
-        let sk_lo = pe_math.vec3(-0.4f32, 0.2f32, -2.8f32)
-        let sk_hi = pe_math.vec3(0.4f32, 1.2f32, -2.2f32)
-        let sk_corners: [pe_math.Vec3; 8] = [
-            pe_math.vec3(sk_lo.x, sk_lo.y, sk_lo.z), pe_math.vec3(sk_hi.x, sk_lo.y, sk_lo.z),
-            pe_math.vec3(sk_hi.x, sk_hi.y, sk_lo.z), pe_math.vec3(sk_lo.x, sk_hi.y, sk_lo.z),
-            pe_math.vec3(sk_lo.x, sk_lo.y, sk_hi.z), pe_math.vec3(sk_hi.x, sk_lo.y, sk_hi.z),
-            pe_math.vec3(sk_hi.x, sk_hi.y, sk_hi.z), pe_math.vec3(sk_lo.x, sk_hi.y, sk_hi.z),
-        ]
-        let sk_c = sk_lo.add(sk_hi).scale(0.5f32)
-        for ci in 0u64..8u64 {
-            sk_verts.push(pe_nanite_ext.SkinnedClusterVertGpu.make(
-                sk_corners[ci], sk_corners[ci].sub(sk_c).normalize(), pe_math.Vec2.new(0.0f32, 0.0f32),
-                [0u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32],
-            ))
-        }
-        let sk_box: [u32; 36] = [
-            4u32, 5u32, 6u32, 4u32, 6u32, 7u32, 1u32, 0u32, 3u32, 1u32, 3u32, 2u32,
-            5u32, 1u32, 2u32, 5u32, 2u32, 6u32, 0u32, 4u32, 7u32, 0u32, 7u32, 3u32,
-            7u32, 6u32, 2u32, 7u32, 2u32, 3u32, 0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
-        ]
-        for ii in 0u64..36u64 { sk_idxs.push(sk_box[ii]) }
-        let sk_bounds: [pe_nanite_ext.SkinnedClusterBoundGpu; 1] = [
-            pe_nanite_ext.SkinnedClusterBoundGpu.make(
-                sk_lo, sk_hi, 0.04f32, 1.0f32, [0u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32],
-                0u32, 12u32, 0u32, 0u32, 1u32,
-            ),
-        ]
-        let dq_id = pe_render.SkinDqJointGpu.identity()
-        nanite.upload_skinned_mesh(mut k.dev, sk_bounds, sk_verts.view_of(), sk_idxs.view_of(), [dq_id, dq_id])?
         w13w_send_checked(ctx, mut k.dev, "w13w_all7_open")
 
-        // Frame 1: ALL 7 W13 GPU stages execute simultaneously through `pe_photoreal` + `pe_atmosphere` + `pe_ray_tracing` + `pe_nanite_ext`!
+        // Frame 1: ALL 7 W13 GPU stages execute simultaneously through `pe_photoreal` + `pe_atmosphere` + `pe_ray_tracing`!
         assert atmo.prepare_weather_surface(mut k, t, p, true) is .Ok(())
         assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
-        assert nanite.prepare_from_painter(mut k.dev, t, p) is .Ok(())
         ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
         let f1 = t.draw_with_stages_and_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true },
             { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
                 atmo.encode(st, sctx, mut enc, mut d)
                 photo.encode_stage(st, sctx, mut enc, mut d)
-                nanite.encode_stage(st, sctx, mut enc, mut d)
             },
             { mut _l: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
             mut ext,
         )?
-        assert atmo.check() is .Ok(()) && photo.check() is .Ok(()) && nanite.check() is .Ok(())
+        assert atmo.check() is .Ok(()) && photo.check() is .Ok(())
         w13w_send_checked(ctx, mut k.dev, "w13w_all7_draw1")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
         assert k.dev.complete_fence(f1)
@@ -1122,54 +1036,46 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Asm+Ski
         assert photo.has_eye_photoreal() && photo.uses_eye_photoreal() && photo.eye_photoreal_draws() == 1u64
         assert photo.eye_photoreal_target_image() is .Some(_)
         assert t.uses_ext_lighting() && ext.lighting.has_neural_radiance_cache() && ext.lighting.uses_neural_radiance_cache()
-        assert nanite.has_gpu() && nanite.uses_nanite_ext()
-        assert nanite.last_asm_used && nanite.last_skinned_used
 
         // Live resize + Frame 2 -> zero validation errors, all 7 stages continue seamlessly!
         p.lens.width = 160u32
         p.lens.height = 96u32
         t.resize_targets(mut k, [160u32, 96u32], [160u32, 96u32])?
-        nanite.on_resize(mut k.dev, 160u32, 96u32)
         assert atmo.prepare_weather_surface(mut k, t, p, true) is .Ok(())
         assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
-        assert nanite.prepare_from_painter(mut k.dev, t, p) is .Ok(())
         ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
         let f2 = t.draw_with_stages_and_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
             { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
                 atmo.encode(st, sctx, mut enc, mut d)
                 photo.encode_stage(st, sctx, mut enc, mut d)
-                nanite.encode_stage(st, sctx, mut enc, mut d)
             },
             { mut _l: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
             mut ext,
         )?
-        assert atmo.check() is .Ok(()) && photo.check() is .Ok(()) && nanite.check() is .Ok(())
+        assert atmo.check() is .Ok(()) && photo.check() is .Ok(())
         w13w_send_checked(ctx, mut k.dev, "w13w_all7_draw2_resized")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
         assert k.dev.complete_fence(f2)
         assert photo.eye_photoreal_draws() == 2u64 && ext.bloom.dispatches() == 1u64 && ext.subsurface.dispatches() == 1u64
-        assert nanite.last_asm_used && nanite.last_skinned_used
 
         // Toggle ALL 7 W13 stages OFF -> strictly 0 W13 resources retained!
         let off_toggles = pe_render.RenderToggles.default()
         t.set_render_toggles(mut k, off_toggles)?
         atmo.sync_render_toggles(mut k, t.render_toggles())
         photo.sync_render_toggles(mut k.dev, t.render_toggles())
-        nanite.sync_render_toggles(mut k.dev, t.render_toggles())
         ext.bloom.sync_enabled(mut k.dev, false)
         ext.subsurface.sync_enabled(mut k.dev, false)
         ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
-        assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !nanite.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu() && !ext.lighting.has_any_gpu()
+        assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu() && !ext.lighting.has_any_gpu()
         assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
-        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !nanite.has_gpu() && !ext.lighting.has_neural_radiance_cache()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !ext.lighting.has_neural_radiance_cache()
 
         // Full Painter.leave teardown -> live_count == 0, retired_count == 0, validation_errors == 0!
         atmo.retire_with_keeper(mut k)
         photo.retire(mut k.dev)
-        nanite.retire(mut k.dev)
         pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
         w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_all7")
-        w13w_append_report("W13W_7_ALL_SEVEN_W13 | rvt=ok weather=ok sss=ok fft=ok eye=ok nrc=ok nanite=asm+skin resize=ok toggle_off=0_res leaks=0 val_errors=0")
+        w13w_append_report("W13W_7_ALL_SEVEN_W13 | rvt=ok weather=ok sss=ok fft=ok eye=ok nrc=ok resize=ok toggle_off=0_res leaks=0 val_errors=0")
     }
 }
 
@@ -1236,58 +1142,5 @@ test "W13-WIRE-1-METAL-8: game.json eyePhotoreal:true projects live 5-phenomenon
         let diff = w13w_pixel_diff(px_off.view_of(), px_on.view_of())
         w13w_append_report("W13W_8_EYE_PHOTOREAL | draws=${eye_draws} changed_px=${diff.changed_px} max_abs=${diff.max_abs_rgb} leaks=0")
         assert eye_draws == 1u64 && diff.changed_px > 50u64 && diff.max_abs_rgb >= 16u32
-    }
-}
-
-test "W13-WIRE-1-METAL-9: game.json naniteExt:true auto-extracts Picture meshes & composites live pixel delta with 0 manual uploads & 0 leaks" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, card_turn.Shared } {
-        let (ctx, feats, max_bl) = w13w_open_ctx()
-        defer { WgpuRaw.context_destroy(ctx) }
-        let (w, h) = (192u32, 128u32)
-
-        let px_off = Vec.new<u32>()
-        let px_on = Vec.new<u32>()
-        for mode in 0u32..2u32 {
-            WgpuRaw.clear_resources(ctx)
-            let env = w13w_parse_game_env(if mode == 0u32 {
-                "\"renderToggles\":{\"naniteExt\":false}"
-            } else {
-                "\"renderToggles\":{\"naniteExt\":true}"
-            })
-            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
-            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
-            k.dev.features = feats
-            k.dev.max_bindless_textures = max_bl
-            let baseline = k.dev.leases.live_count()
-            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
-            let t = pe_render.Painter.new(mut k, p, opts)?
-            t.set_radiance_cache_enabled(mut k, false)?
-            let nanite = pe_nanite_ext.NaniteExtRenderState.dormant()
-            // ZERO manual `upload_*` calls! `pe-nanite-ext` MUST auto-extract `p.models` and composite live!
-            w13w_send_checked(ctx, mut k.dev, "w13w_nanite_m${mode}_open")
-            assert nanite.prepare_from_painter(mut k.dev, t, p) is .Ok(())
-            let ff = t.draw_with_stages(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true },
-                { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
-                    nanite.encode_stage(st, sctx, mut enc, mut d)
-                })?
-            assert nanite.check() is .Ok(())
-            w13w_send_checked(ctx, mut k.dev, "w13w_nanite_m${mode}_draw")
-            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
-            assert k.dev.complete_fence(ff)
-            if mode == 0u32 {
-                assert !nanite.has_gpu() && !nanite.uses_nanite_ext()
-                px_off = w13w_read_picture_rgba(ctx, w, h)
-            } else {
-                assert nanite.has_gpu() && nanite.uses_nanite_ext()
-                assert nanite.last_asm_used
-                px_on = w13w_read_picture_rgba(ctx, w, h)
-            }
-            nanite.retire(mut k.dev)
-            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_nanite_m${mode}")
-        }
-
-        let diff = w13w_pixel_diff(px_off.view_of(), px_on.view_of())
-        w13w_append_report("W13W_9_NANITE_AUTO_LIVE | auto_extract=ok changed_px=${diff.changed_px} max_abs=${diff.max_abs_rgb} leaks=0")
-        assert diff.changed_px > 50u64 && diff.max_abs_rgb >= 8u32
     }
 }
