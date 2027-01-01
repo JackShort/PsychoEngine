@@ -2015,6 +2015,7 @@ async function render(data) {
     if(submitWait)await submitWait
   }
   syncArcadeVideosBeforeDraw(pictureTick,data)
+  if(stereo)renderer.armPresentedBitmap?.()
   const submittedFrame=renderer.draw(g,JSON.stringify(opts),batch?ticks:null,frameClock)
   // Only a second accepted tick restores the held state. A skipped
   // surface or a one-tick transition leaves it for the next sample.
