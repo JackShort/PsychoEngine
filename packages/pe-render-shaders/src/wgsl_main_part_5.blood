@@ -2,7 +2,16 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_5: str = r#"   if (flags&256u)==0u{o.rough*=sample.roughness;}
+priv const WGSL_MAIN_PART_5: str = r#"   }
+   if v.props.z>=MODEL_LAYER_END{return o;}
+   let slot=v.props.z-64u;
+   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z,(v.props.x&REAL_RELIEF)!=0u);
+   o.ao=detail.occlusion;o.uv=detail.uv;
+   if surfaces.layer[slot].x<=0.{return o;}
+   let sample=baked_grad(slot,o.uv,ds,dt);
+   o.veil=sample.alpha;o.base*=sample.base;
+   var bump=sample.detail;
+   if (flags&256u)==0u{o.rough*=sample.roughness;}
    if (flags&512u)==0u{o.metal*=sample.metal;}
    if detail.blend>0.{
        let over=baked_grad(detail.layer,o.uv,ds,dt);
@@ -144,9 +153,12 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
 
        let dist=length(toward);
        let V=toward/max(dist,.001);
-       let nv=sat(dot(facing,V));
+
+       let leaning=normalize(state.n+facing*max(0.,.02-dot(state.n,V))/max(.05,dot(facing,V)));
+       let bump=select(facing,leaning,dot(state.n,facing)>0.);
+       let nv=sat(dot(bump,V));
        if layer.rough<.35&&dist<64.{
-           let mirrored=reflect(-V,facing);
+           let mirrored=reflect(-V,bump);
            let ahead=smoothstep(-.15,.35,dot(mirrored,-V));
            if ahead>.01{
 
@@ -163,7 +175,7 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
        }
        var tint=v.albedo.rgb;
        if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(v.props.z-64u){tint*=baked(v.props.z-64u,v.uv,span).base;}
-       let through=refraction(v,layer,extent,curved,tint);
+       let through=refraction(v,layer,extent,curved,tint,bump);
        soft=through.soft;
        away=through.away;
 
