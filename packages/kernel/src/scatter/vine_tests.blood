@@ -1,0 +1,179 @@
+/// What vines promise: that they hold on to their wall, go around its openings and stay where they may.
+namespace kernel.scatter
+
+priv const WALL: str = "{'op':'box','size':[4,3,0.2]}"
+/// The same wall with a window of 1 by 1 metre in its middle.
+priv fn windowed(vine: str) -> Vec<str> { [WALL, "{'op':'box','size':[1,1,1]}", "{'op':'cut','from':0,'tools':[1]}", vine.clone()] }
+priv fn vine_on(over: u64, root: str, growth: str, more: str) -> str { "{'op':'vine','over':$over,'roots':[$root],'growth':{$growth}$more}" }
+/// The same as the last step would be, before its stems and leaves become one solid.
+priv fn grown(over: kernel.Solid, root: DVec3, growth: recipe.VineGrowth, seed: u64) -> Vec<Stem> {
+    let bed = Bed { ground: kernel.coat.Ground.new(over), size: 1.0 }
+    let limits = Limits { on: (try areas_of(growth.on, over, [])).ok() ?? [], bare: [], facing: .None, above: growth.above ?? lowest(over, growth), below: growth.below ?? kernel.INFINITY, near: .None }
+    match try { let net = net_of(bed, limits, [root], growth, seed)?; tree_of(net, growth, seed)? } {
+        .Ok(t) => {
+            let tree = Tree { spots: [s.clone() for s in t.spots], back: [b for b in t.back], next: [n for n in t.next], load: [l for l in t.load] }
+            settle(bed, limits, mut tree)
+            weigh(mut tree)
+            stems_of(bed, tree, growth.width)
+        }
+        .Err(e) => { assert e.display() == ""; [] }
+    }
+}
+priv fn metres(stems: [Stem]) -> f64 {
+    let sum = 0.0
+    for s in stems { for i in 1..s.at.len() { sum += kernel.distance(s.at[i - 1], s.at[i]) } }
+    sum
+}
+priv fn plain(reach: f64, every: f64) -> recipe.VineGrowth { recipe.VineGrowth { reach, every, width: 0.02, toward: .Some([0.0, 1.0, 0.0]), pull: .Some(0.5), wander: .Some(0.5) } }
+
+test "a vine is one solid that holds on to its wall" {
+    let wall = last_shape([WALL])
+    let s = last_shape([WALL, vine_on(0, "[0,-1.5,-0.1]", "'reach':2,'every':0.3,'width':0.02,'toward':[0,1,0],'pull':0.5,'wander':0.5", "")])
+    assert is_right(s) && s.shells().len() == 1
+    let body = kernel.check.Body.new(wall)
+    for p in s.points {
+        let .Some(near) = body.nearest(p, 1.0) else { assert false; continue }
+        // The thickest stem is 20 mm wide, and its middle lies 6 mm off the wall.
+        assert near.signed < 0.0161 && near.signed > -0.0101
+    }
+    let box = s.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ZERO }
+    // It starts at its root and gets about as far as it should.
+    assert box.min.y < -1.49 && box.max.y > -1.5 + 2.0 * 0.7 && box.max.y < -1.5 + 2.0 * 1.15
+    assert box.max.x - box.min.x > 1.0
+}
+
+test "a vine goes around a window and closes again above it" {
+    let steps = windowed(vine_on(2, "[0,-1.5,-0.1]", "'reach':3.2,'every':0.25,'width':0.02,'toward':[0,1,0],'pull':0.5,'on':['front']", ""))
+    let s = last_shape(steps.view_of())
+    let above = false
+    for p in s.points {
+        assert !(std.f64.abs(p.x) < 0.48 && std.f64.abs(p.y) < 0.48)
+        // `on` keeps it to the front, so out of the sides of the window too.
+        assert p.z < -0.08
+        if std.f64.abs(p.x) < 0.3 && p.y > 0.6 { above = true }
+    }
+    assert is_right(s) && above
+}
+
+test "without a name to keep to, a vine winds around a post" {
+    let post = last_shape(["{'op':'box','size':[0.3,2,0.3]}"])
+    let stems = grown(post, DVec3.new(0.0, -1.0, -0.15), plain(2.0, 0.15), 3)
+    let behind = false
+    let body = kernel.check.Body.new(post)
+    for s in stems {
+        for i in 0..s.at.len() {
+            if s.at[i].z > 0.15 && s.at[i].y < 0.9 { behind = true }
+            if i == 0 { continue }
+            // No stem takes a short way through an edge.
+            let .Some(near) = body.nearest((s.at[i - 1] + s.at[i]) * 0.5, 1.0) else { continue }
+            assert near.signed > -s.radius[i] * 1.5
+        }
+    }
+    assert behind
+}
+
+test "a vine does not creep under the wall that it climbs, unless it is told to" {
+    let wall = last_shape([WALL])
+    let root = DVec3.new(0.0, -1.5, -0.1)
+    let behind = |growth: recipe.VineGrowth| -> bool { for s in grown(wall, root, growth, 1) { for p in s.at { if p.z > 0.0 { return true } } }; false }
+    let low = plain(1.0, 0.2)
+    assert !behind(low)
+    low.above = .Some(-2.0)
+    assert behind(low)
+}
+
+test "more reach and less room between shoots make a larger vine" {
+    let wall = last_shape([WALL])
+    let root = DVec3.new(0.0, -1.5, -0.1)
+    let (young, old, dense) = (metres(grown(wall, root, plain(1.0, 0.3), 1)), metres(grown(wall, root, plain(2.0, 0.3), 1)), metres(grown(wall, root, plain(2.0, 0.15), 1)))
+    assert old > young * 2.5
+    assert dense > old * 1.5
+}
+
+test "stems get thinner from fork to fork and the root is as thick as asked" {
+    let stems = grown(last_shape([WALL]), DVec3.new(0.0, -1.5, -0.1), plain(2.0, 0.25), 7)
+    assert stems.len() > 8 && std.f64.abs(stems[0].radius[0] - 0.01) < 1.0e-9
+    // The start of a side shoot lies inside the stem that it leaves, and is a little thinner for that.
+    for s in stems { for i in 2..s.radius.len() { assert s.radius[i] <= s.radius[i - 1] + 1.0e-12 && s.radius[i] >= 0.01 * END - 1.0e-12 } }
+}
+
+test "a vine stays below a height and out of what is bare" {
+    let growth = "'reach':2.5,'every':0.25,'width':0.02,'toward':[0,1,0],'pull':0.5,'below':0.2,'bare':[1]"
+    let s = last_shape([WALL, "{'op':'box','size':[0.6,0.8,1]}", vine_on(0, "[0,-1.5,-0.1]", growth, "")])
+    for p in s.points { assert p.y < 0.23 && !(std.f64.abs(p.x) < 0.28 && std.f64.abs(p.y) < 0.38) }
+    let higher = false
+    for p in s.points { if p.y > 0.0 { higher = true } }
+    assert higher
+}
+
+test "on level ground it spreads to all sides" {
+    let s = last_shape(["{'op':'box','size':[4,0.1,4]}", vine_on(0, "[0,0.05,0]", "'reach':1.2,'every':0.25,'width':0.02,'toward':[0,1,0],'pull':0.5,'on':['top']", "")])
+    let box = s.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ZERO }
+    assert box.min.x < -0.7 && box.max.x > 0.7 && box.min.z < -0.7 && box.max.z > 0.7
+}
+
+/// A flat leaf 60 mm long whose stalk is at its back.
+priv const LEAF: str = "{'op':'box','size':[0.04,0.001,0.06]}"
+test "leaves grow along the shoots, look away from the wall and keep their names" {
+    let growth = "'reach':1.5,'every':0.3,'width':0.02,'toward':[0,1,0],'pull':0.5"
+    let bare = last_shape([WALL, LEAF, vine_on(0, "[0,-1.5,-0.1]", growth, "")])
+    let s = last_shape([WALL, LEAF, vine_on(0, "[0,-1.5,-0.1]", growth, ",'leaves':[1],'foliage':{'every':0.05,'lift':30,'vary':0.2}")])
+    assert is_right(s) && s.triangles.len() > bare.triangles.len() * 2
+    let (stems, blades, away) = (0u64, 0u64, 0u64)
+    for t in 0..s.triangles.len() {
+        let name = s.surfaces[s.owner[t].to_u64()].name.clone()
+        if name == "stem" { stems += 1 }
+        if name == "top" {
+            blades += 1
+            if s.normal(t).z < -0.3 { away += 1 }
+        }
+    }
+    assert stems > 100 && blades > 100
+    // The front of this wall looks to -Z, and so does nearly every leaf.
+    assert away.to_f64() > blades.to_f64() * 0.97
+    let body = kernel.check.Body.new(last_shape([WALL]))
+    for p in s.points { if body.nearest(p, 1.0) is .Some(near) { assert near.signed < 0.1 && near.signed > -0.012 } }
+}
+
+test "nothing of a vine gets below the ground at the foot of its wall" {
+    let growth = "'reach':0.8,'every':0.15,'width':0.01,'toward':[0,1,0],'pull':0.1"
+    let s = last_shape([WALL, LEAF, vine_on(0, "[0,-1.5,-0.1]", growth, ",'leaves':[1],'foliage':{'every':0.03,'lift':30}")])
+    let low = false
+    for t in 0..s.triangles.len() {
+        for p in s.corners(t) {
+            assert p.y > -1.5 - 1.0e-9
+            if s.surfaces[s.owner[t].to_u64()].name == "top" && p.y < -1.45 { low = true }
+        }
+    }
+    assert low && is_right(s)
+    // Every leaf still holds on to its stem. Leaves that cross may close a hollow between them, which is a shell
+    // that is inside out.
+    let pieces = 0u64
+    for shell in s.shells() {
+        let volume = 0.0f64
+        for t in shell { let c = s.corners(t.to_u64()); volume += DVec3.dot(c[0], DVec3.cross(c[1], c[2])) }
+        if volume > 0.0 { pieces += 1 }
+    }
+    assert pieces == 1
+}
+
+test "one seed gives one vine and another seed another" {
+    let digest = |seed: u64| -> [u8; 32] { kernel.eval.solid_digest(last_shape([WALL, LEAF, vine_on(0, "[0,-1.5,-0.1]", "'reach':1,'every':0.3,'width':0.02,'wander':0.5", ",'leaves':[1],'seed':$seed")])) }
+    assert digest(4) == digest(4)
+    assert digest(4) != digest(5)
+}
+
+test "a vine that cannot grow says what to change" {
+    // A root beside the wall starts at the nearest place on it.
+    let beside = fault_of([WALL, vine_on(0, "[0,-1.5,-0.9]", "'reach':2,'every':0.3,'width':0.02", "")])
+    assert beside.code == "it worked"
+    // The nearest place on the front is too far from a root under the back.
+    let wrong = fault_of([WALL, vine_on(0, "[0,-1.5,0.3]", "'reach':2,'every':0.3,'width':0.02,'on':['front']", "")])
+    assert wrong.code == "vine_root" && wrong.display().contains("the nearest place for it is [")
+    let nowhere = fault_of([WALL, vine_on(0, "[0,-1.5,-0.1]", "'reach':2,'every':0.3,'width':0.02,'above':5", "")])
+    assert nowhere.code == "vine_nowhere"
+    let fine = fault_of(["{'op':'box','size':[40,30,0.2]}", vine_on(0, "[0,-15,-0.1]", "'reach':60,'every':0.1,'width':0.01", "")])
+    assert fine.code == "vine_too_fine" && fine.display().contains("every: ")
+    let many = fault_of([WALL, LEAF, vine_on(0, "[0,-1.5,-0.1]", "'reach':2,'every':0.2,'width':0.02", ",'leaves':[1],'foliage':{'every':0.001}")])
+    assert many.code == "copy_count" && many.display().contains("leaf_every: ")
+}

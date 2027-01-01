@@ -1,0 +1,63 @@
+/// Vines that climb a shape: stems that cling to its surface, go around its openings and carry leaves.
+namespace recipe
+
+pub struct VineMore {
+    /// How far its longest shoots get from their root, along the surface. Let a parameter be this, and the
+    /// plant has an age.
+    reach: f64 = 2.0
+    /// About how far apart shoots end. Less makes it denser.
+    every: f64 = 0.3
+    /// The thickness at the root. Shoots thin out to their ends.
+    width: f64 = 0.02
+    seed: u32 = 1
+    /// The way it grows, and how much it keeps to that, from 0 to 1. `DOWN` makes it hang or root.
+    toward: [f64; 3] = UP
+    pull: f64 = 0.5
+    /// From 0 for straight shoots to 1 for crooked ones.
+    wander: f64 = 0.5
+    /// Only there, and not there: `[patch("front")]`, `[patch_inside(shape)]`.
+    on: Vec<CoatRegion> = []
+    bare: Vec<CoatRegion> = []
+    /// Only above and below these heights.
+    above: f64 = UNSET
+    below: f64 = UNSET
+    /// Laid along the shoots, one of them at each place. Each lies on the ground with its front as the tip.
+    leaves: Vec<Shape> = []
+    /// So many metres from one leaf to the next. Without it about half a leaf.
+    leaf_every: f64 = UNSET
+    /// About how many degrees their tips stand off the surface.
+    lift: f64 = 30.0
+    /// The most that leaves differ in size, as a share.
+    vary: f64 = 0.25
+}
+
+/// A vine that climbs a shape or a part from each of `roots`, the points where it comes out of the ground:
+/// `vine(wall, [[-1.0, 0.0, -0.1]], reach: 2.5, on: [patch("front")], leaves: [leaf])`.
+/// Gives the vine alone. Its stems are the surface `stem`, for `paint(bark, on: "stem")`.
+pub fn vine<T: Target>(target: T, roots: Vec<[f64; 3]>, o: VineMore = VineMore {}, @caller site: std.Site) -> Shape needs { Recipe } {
+    let line = line_of("$site")
+    let (goal, near) = solid_target(target, "vine", line)
+    if roots.is_empty() { refuse("missing_argument", "vine() has no root to grow from.", "vine(wall, [[0.0, 0.0, -0.1]], ...)", line) }
+    let (every, width) = (above(o.every, "vine() every", line), above(o.width, "vine() width", line))
+    if width > every / 2.0 { refuse("out_of_range", "vine() width is $width, too thick for shoots that end $every apart.", "width: ${tidy(every / 10.0)}", line) }
+    if given(o.above) && given(o.below) && o.above >= o.below { refuse("out_of_range", "vine() above is ${o.above} and below is ${o.below}, which leaves no height between them.", "", line) }
+    let some = |x: f64| -> Option<f64> { if x == 0.0 { .None } else { .Some(x) } }
+    let pull = some(within(o.pull, 0.0, 1.0, "vine() pull", line))
+    let growth = VineGrowth {
+        reach: above(o.reach, "vine() reach", line), every, width
+        toward: if pull is .Some(_) { .Some(way_of(o.toward, "vine() toward", line)) } else { .None }, pull
+        wander: some(within(o.wander, 0.0, 1.0, "vine() wander", line)), on: o.on.clone(), bare: o.bare.clone()
+        above: if given(o.above) { .Some(sound(o.above, "vine() above", line)) } else { .None }
+        below: if given(o.below) { .Some(sound(o.below, "vine() below", line)) } else { .None }
+    }
+    let foliage = if o.leaves.is_empty() { VineLeaves {} } else {
+        VineLeaves {
+            every: if given(o.leaf_every) { .Some(above(o.leaf_every, "vine() leaf_every", line)) } else { .None }
+            lift: some(within(o.lift, 0.0, 90.0, "vine() lift", line))
+            vary: some(within(o.vary, 0.0, 0.9, "vine() vary", line))
+        }
+    }
+    let leaves: Vec<u32> = if o.leaves.is_empty() { [] } else { nodes_of(wholes(o.leaves, "vine", line)) }
+    let node = emit(.Vine { over: fused(goal, line).node, roots: [sound3(p, "vine() roots", line) for p in roots], growth: move growth, leaves: move leaves, foliage: move foliage, seed: o.seed }, "vine", line)
+    Shape { node, near: if near == NO { goal.near } else { near }, sunk: near != NO || goal.sunk }
+}

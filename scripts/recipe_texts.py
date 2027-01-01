@@ -166,7 +166,7 @@ def recipe_api():
         ("shape", ("shape", "trace"), "Start with solids. Shape methods return new solids. Use .shift, .turn and .center_at for placement. Select edges with names or a typed EdgesMore record."),
         ("soft forms", ("soft",), "Blend a set of overlapping forms to make a continuous surface."),
         ("outlines", ("outline",), "Sweep a profile, loft between sections or extrude a closed outline. A profile transform acts in the two coordinates of that outline."),
-        ("placing", ("place", "scatter"), "A placement is relative to a point or another surface. Use .at to look up a spot, .center_at to move a shape and .on to place its base."),
+        ("placing", ("place", "scatter", "vine"), "A placement is relative to a point or another surface. Use .at to look up a spot, .center_at to move a shape and .on to place its base."),
         ("helpers", ("number", "library"), "Use mm and cm for dimensions, and seeded random for repeatable variation. The same seed yields the same model on a later build."),
     )
     lines = [
