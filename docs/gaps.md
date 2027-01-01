@@ -117,7 +117,7 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 `python3 tests/plugins/plugin_packages.py` plays the example of every plugin and compares a picture with one of the same scene without the plugin. Three of them change no pixel, in the browser and natively. The tree, the sail and the effect are all there in the simulation.
 
 - **Effects made of emitters,** such as the preset `campfire`. `desktop_visible_vfx` in `targets/player-desktop/src/effects_draw.blood` lets only an effect with a particle graph through (`vfx_state_has_niagara`), and the browser player does the same. The mesh and the flipbook that an effect brings along are missing for the same reason.
-- **Cloth from a `cloth.Fabric`,** and a model with `liveCloth`, whose flag hangs still.
+- **Cloth from a `cloth.Fabric`,** and a model with `liveCloth`, whose flag hangs still. `tests/e2e/first_use.py` waits for that flag and fails until it moves.
 - **Trees of a `vegetation.Plot`.**
 
 The shaders are in the folders of the plugins. What is missing is the way from the simulation to them. *Large, each on its own.*
