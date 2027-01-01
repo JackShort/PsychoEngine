@@ -1,0 +1,147 @@
+/// Foliage bend volumes that scripts set, move and remove.
+namespace world
+
+priv const PLANT_GAME: str = r##"{"schema":1,"id":"plants","name":"Plants","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+  "environment":{},"terrain":{"form":"flat"},"play":{"state":{}}}"##
+
+priv const PLANT_SCENE: str = r##"{"schema":1,"scene":"main","entities":[
+  {"id":"pack","name":"Pack","components":{"Transform":{"translation":[2,0,0]},"Driver":{},"Visual":{"kind":"box"},"BendVolume":{"size":[1,0.9,0.7]}}},
+  {"id":"idle","name":"Idle","components":{"Transform":{"translation":[-2,0,0]},"Driver":{},"Visual":{"kind":"box"},"BendVolume":{"size":[1,1,1],"active":false}}},
+  {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,1,0],"fov":45}}}]}"##
+
+priv fn garden() -> Arcade {
+    let project = vm_test_project(PLANT_GAME, PLANT_SCENE, "pub fn step(state: str, input: str) -> Result<str, str> { return .Ok(state) }")
+    let .Ok(a) = Arcade.from_project(project) else {
+        assert false
+        return Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
+    }
+    a
+}
+
+/// One tick in which a script asks for `text`. What went wrong, or an empty text.
+priv fn asked(mut a: Arcade, text: str) -> str {
+    a.plant_wishes.push(text.clone())
+    match a.advance_plant_bends() {
+        .Ok(_) => ""
+        .Err(why) => why
+    }
+}
+
+priv fn waited(mut a: Arcade, ticks: u64) {
+    for _ in 0u64..ticks { assert a.advance_plant_bends() is .Ok(_) }
+}
+
+priv fn plant_level(a: Arcade, id: str) -> f32 {
+    for i in 0u64..a.plant_bends.len() {
+        let t: view PlantTrack = a.plant_bends.at(i)
+        if t.key == plant_key(id) { return t.press.level }
+    }
+    -1.0f32
+}
+
+priv fn plant_x(a: Arcade, id: str) -> f32 {
+    for i in 0u64..a.plant_bends.len() {
+        let t: view PlantTrack = a.plant_bends.at(i)
+        if t.key == plant_key(id) { return t.press.pose.at.x }
+    }
+    -99.0f32
+}
+
+test "plants: a script sets a volume that eases in, and removing it lets the leaves rise and drops it" {
+    let a = garden()
+    assert a.plant_bends.len() == 2u64 && plant_level(a, "pack") == 1.0f32 && plant_level(a, "idle") == 0.0f32
+    std.test.assert_eq("set", asked(mut a, "{\"set\":{\"rug\":{\"translation\":[5,0,1],\"size\":[1,1,1],\"easeIn\":0.1}}}"), "")
+    let first = plant_level(a, "rug")
+    assert first > 0.0f32 && first < 1.0f32 && plant_x(a, "rug") == 5.0f32
+    waited(mut a, 10u64)
+    assert plant_level(a, "rug") == 1.0f32
+    // Saying the same thing again leaves the row as it is
+    let rest = a.clone()
+    std.test.assert_eq("again", asked(mut a, "{\"set\":{\"rug\":{\"translation\":[5,0,1],\"size\":[1,1,1],\"easeIn\":0.1}}}"), "")
+    assert rest.plant_bends.shares_row(a.plant_bends, 2u64)
+    std.test.assert_eq("remove", asked(mut a, "{\"remove\":[\"rug\",\"nobody\"]}"), "")
+    let falling = plant_level(a, "rug")
+    assert falling > 0.0f32 && falling < 1.0f32
+    waited(mut a, 40u64)
+    assert a.plant_bends.len() == 2u64 && plant_level(a, "rug") == -1.0f32 && plant_level(a, "pack") == 1.0f32
+}
+
+test "plants: a script's volume follows its actor, and one without an actor moves with the origin" {
+    let a = garden()
+    std.test.assert_eq("set", asked(mut a, "{\"set\":{\"hem\":{\"attach\":\"pack\",\"translation\":[0.5,0,0],\"size\":[1,1,1]},\"rug\":{\"translation\":[5,0,0],\"size\":[1,1,1]}}}"), "")
+    assert plant_x(a, "hem") == 2.5f32
+    let .Some(who) = a.poses.ref_of("pack") else { assert false; return }
+    let .Some(place) = a.poses.place_of(who) else { assert false; return }
+    let at: Presentation = a.poses.shown_at(place).at
+    at.translation = [2.25f32, 0.0f32, 0.0f32]
+    a.poses.put_at(place, at)
+    waited(mut a, 1u64)
+    assert plant_x(a, "hem") == 2.75f32 && plant_x(a, "rug") == 5.0f32
+    a.runtime.effect_origin = [1.0f32, 0.0f32, 0.0f32]
+    waited(mut a, 1u64)
+    assert plant_x(a, "rug") == 4.0f32
+    // It lies there until it is told to follow something, and lets go of it with null
+    std.test.assert_eq("attach", asked(mut a, "{\"set\":{\"rug\":{\"attach\":\"pack\",\"translation\":[0,0,0]}}}"), "")
+    assert plant_x(a, "rug") == 2.25f32
+    std.test.assert_eq("let go", asked(mut a, "{\"set\":{\"rug\":{\"attach\":null,\"translation\":[9,0,0]}}}"), "")
+    assert plant_x(a, "rug") == 9.0f32
+}
+
+test "plants: a script changes and removes the volumes of the scene by the ID of their entity" {
+    let a = garden()
+    std.test.assert_eq("change", asked(mut a, "{\"set\":{\"pack\":{\"strength\":0.5,\"size\":null},\"idle\":{\"active\":true}}}"), "")
+    assert a.plant_bends.len() == 2u64 && a.plant_bends.at(0u64).volume.strength == 0.5f32 && a.plant_bends.at(0u64).volume.size.y == 0.9f32
+    assert plant_level(a, "pack") == 1.0f32 && plant_x(a, "pack") == 2.0f32 && plant_level(a, "idle") > 0.0f32
+    std.test.assert_eq("clear", asked(mut a, "{\"clear\":true}"), "")
+    waited(mut a, 40u64)
+    // The rows stay, so a cell that loads doesn't bring them back
+    assert a.plant_bends.len() == 2u64 && plant_level(a, "pack") == 0.0f32 && plant_level(a, "idle") == 0.0f32
+    std.test.assert_eq("anew", asked(mut a, "{\"set\":{\"pack\":{\"size\":[2,2,2]}}}"), "")
+    assert a.plant_bends.at(0u64).volume.size.x == 2.0f32 && plant_x(a, "pack") == 0.0f32
+}
+
+test "plants: a wish that can't be carried out says why" {
+    let a = garden()
+    std.test.assert_eq("a list", asked(mut a, "[{\"id\":\"rug\",\"center\":[0,0,0],\"radius\":2}]"),
+        "bends: needs an object with set, remove or clear, as {\"set\":{\"pack\":{\"attach\":\"pack\",\"size\":[1,0.9,0.7]}}}")
+    std.test.assert_eq("no size", asked(mut a, "{\"set\":{\"rug\":{\"translation\":[0,0,0]}}}"), "bends.set.rug.size: is missing, and a new volume needs it")
+    std.test.assert_eq("no actor", asked(mut a, "{\"set\":{\"rug\":{\"size\":[1,1,1],\"attach\":\"ghost\"}}}"), "bends.set.rug.attach: there is no actor \"ghost\"")
+    std.test.assert_eq("too large", asked(mut a, "{\"set\":{\"rug\":{\"size\":[1,99,1]}}}"), "bends.set.rug.size: needs three lengths from 0.05 to 16 metres")
+    assert asked(mut a, "{\"set\":{\"rug\":{\"size\":[1,1,1],\"radius\":2}}}").starts_with("bends.set.rug.radius")
+    assert asked(mut a, "{\"add\":{}}").starts_with("bends.add")
+    let many = "{\"set\":{"
+    for i in 0u64..4095u64 {
+        if i != 0u64 { many.push(",") }
+        many.push("\"b${i}\":{\"size\":[1,1,1]}")
+    }
+    many.push("}}")
+    std.test.assert_eq("too many", asked(mut a, many),
+        "bends: a level holds at most 4096 volumes, authored and scripted together. Remove one before you add another.")
+}
+
+test "plants: the volumes of a script stay when the scene is read again" {
+    let project = vm_test_project(PLANT_GAME, PLANT_SCENE, "pub fn step(state: str, input: str) -> Result<str, str> { return .Ok(state) }")
+    let a = garden()
+    std.test.assert_eq("set", asked(mut a, "{\"set\":{\"rug\":{\"translation\":[5,0,0],\"size\":[1,1,1]},\"pack\":{\"edge\":1}},\"remove\":[\"idle\"]}"), "")
+    assert a.open_plant_bends(project, [0u64, 1u64], true) is .Ok(_)
+    assert a.plant_bends.len() == 3u64 && a.plant_bends.at(0u64).volume.edge == 1.0f32
+    waited(mut a, 40u64)
+    assert plant_level(a, "rug") == 1.0f32 && plant_level(a, "pack") == 1.0f32 && plant_level(a, "idle") == 0.0f32
+}
+
+test "plants: the answer of a script reaches the volumes, and a wrong one stops the tick" {
+    let script = r##"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let tick = std.json.Cursor.new(input).i64_or("tick", 0)
+    if tick == 1 { return .Ok(r#"{"bends":{"set":{"rug":{"translation":[5,0,0],"size":[1,1,1]}}}}"#) }
+    if tick == 3 { return .Ok(r#"{"bends":[{"id":"rug"}]}"#) }
+    return .Ok("{}")
+}
+"##
+    let project = vm_test_project(PLANT_GAME, PLANT_SCENE, script)
+    let .Ok(run) = Run.start(project, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+    let stopped = ""
+    for _ in 0u32..5u32 { if run.step() is .Err(why) { stopped = "${why}"; break } }
+    assert stopped.contains("bends: needs an object with set, remove or clear")
+    assert plant_level(run.state.play, "rug") > 0.0f32 && run.state.tick == 2u32
+}

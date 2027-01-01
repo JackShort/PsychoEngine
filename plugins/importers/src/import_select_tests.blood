@@ -1,0 +1,51 @@
+/// What the settings of an import select in its source file.
+namespace pe_importers
+
+/// Three nodes with one triangle each, of which two are a collision mesh and a baked level, two clips
+/// and a second scene.
+priv const NODES_AND_CLIPS: str = r##"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1,2]},{"nodes":[3]}],"nodes":[{"name":"Box","mesh":0},{"name":"UCX_Box","mesh":0},{"name":"Box_LOD1","mesh":0},{"name":"Other","mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"animations":[{"name":"walk","channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":1,"output":2}]},{"name":"run","channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":1,"output":2}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},{"bufferView":2,"componentType":5126,"count":2,"type":"VEC3"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":8},{"buffer":0,"byteOffset":44,"byteLength":24}],"buffers":[{"byteLength":68,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAA="}]}"##
+
+priv fn triangles_of(count: u64) -> Vec<u8> {
+    let text = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\n"
+    for _ in 0u64..count { text = "${text}f 1 2 3\n" }
+    let out = Vec.new<u8>()
+    push_bytes(mut out, text)
+    move out
+}
+
+priv fn picked(file: str, bytes: [u8], settings: str) -> str {
+    let scene = import_selected_scene(file, bytes, settings, ImportLimits.default()) catch { e => return "refused: ${e.message()}" }
+    let names = Vec.new<str>()
+    for mesh in scene.meshes { if mesh.node_index is .Some(id) { names.push(scene.nodes[id.to_u64()].name.clone()) } }
+    for clip in scene.animations { names.push(clip.name.clone()) }
+    std.text.join(names, " ")
+}
+
+test "an import takes the file, scene, nodes and clips that its settings name" {
+    let one = triangles_of(1u64)
+    let two = triangles_of(2u64)
+    let archive = build_stored_zip([("a/one.obj", one.clone()), ("b/two.obj", two.clone()), ("readme.txt", one.clone())])
+    let whole = import_selected_scene("kit.zip", archive.view_of(), "{\"file\":\"b/two.obj\"}", ImportLimits.default())?
+    assert whole.total_triangles() == 2u64
+    assert picked("kit.zip", archive.view_of(), "{}").contains("a/one.obj, b/two.obj")
+    assert picked("kit.zip", archive.view_of(), "{\"file\":\"c.obj\"}").contains("is not in the ZIP")
+    assert picked("kit.zip", archive.view_of(), "{\"file\":\"readme.txt\"}").contains("is no model")
+    assert picked("one.obj", one.view_of(), "{\"file\":\"two.obj\"}").contains("selects a file in a ZIP")
+    assert picked("one.obj", one.view_of(), "{\"nodes\":[0]}").starts_with("refused")
+
+    let raw = Vec.new<u8>()
+    push_bytes(mut raw, NODES_AND_CLIPS)
+    std.test.assert_eq("usual", picked("a.gltf", raw.view_of(), "{}"), "Box walk run")
+    std.test.assert_eq("all", picked("a.gltf", raw.view_of(), "{\"allNodes\":true}"), "Box UCX_Box Box_LOD1 walk run")
+    std.test.assert_eq("nodes", picked("a.gltf", raw.view_of(), "{\"nodes\":[\"Box\",2],\"clips\":[]}"), "Box Box_LOD1")
+    std.test.assert_eq("without", picked("a.gltf", raw.view_of(), "{\"allNodes\":true,\"excludeNodes\":\"Box\",\"clips\":\"run\"}"), "UCX_Box Box_LOD1 run")
+    std.test.assert_eq("scene", picked("a.gltf", raw.view_of(), "{\"scene\":1,\"clips\":[]}"), "Other")
+    assert picked("a.gltf", raw.view_of(), "{\"scene\":2}").starts_with("refused")
+    assert picked("a.gltf", raw.view_of(), "{\"clips\":[\"jump\"]}").contains("walk, run")
+    assert picked("a.gltf", raw.view_of(), "{\"nodes\":[]}").contains("no mesh")
+
+    // A stored document is read as it was imported the first time
+    let again = import_model_asset("a.gltf", raw.view_of(), "{\"allNodes\":true}")?
+    let first = import_selected_model("a.gltf", raw.view_of(), "{\"allNodes\":true}", ImportLimits.default())?
+    assert again.digest == first.digest
+}

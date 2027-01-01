@@ -57,16 +57,12 @@ pub fn Paint.at(p: Paint, uv: [f64; 2]) -> Vec3 {
     let iris = kernel.single.lerp(kernel.single.clamp3(p.iris * light.to_f32(), 0.0f32, 1.0f32), Vec3.splat(0.004f32), within(p.pupil))
     kernel.single.lerp(p.white, iris, within(1.0))
 }
-/// The bytes of the picture of a material, three for each texel.
-pub fn picture(m: recipe.DocMaterial) -> Vec<u8> {
+/// The picture of a material, as every model file carries it: colour, and how smooth a wet eye is.
+pub fn image(m: recipe.DocMaterial) -> kernel.finish.Image {
     let paint = Paint.of(m)
     let at = |x: u64| -> f64 { (x.to_f64() + 0.5) / EDGE.to_f64() }
-    let bytes: Vec<u8> = Vec.with_capacity(EDGE * EDGE * 3)
-    for i in 0..EDGE * EDGE {
-        let c = paint.at([at(i % EDGE), at(i / EDGE)])
-        for x in c.to_array() { bytes.push(std.f32.round(kernel.preview.encode(x) * 255.0f32).to_u8()) }
-    }
-    bytes
+    let raw = [kernel.finish.Raw { color: paint.at([at(i % EDGE), at(i / EDGE)]), rough: paint.roughness, metal: 0.0f32, height: 0.5f32, sky: 1.0f32, glow: Vec3.ZERO } for i in 0..EDGE * EDGE]
+    kernel.finish.Image.new(EDGE, raw.view_of(), Vec.filled<Vec3>(EDGE * EDGE, Vec3.Z).view_of(), |_i: u64| -> bool { true })
 }
 
 /// For parts with eyes, the place in the picture of every triangle of an eye, found by its corners. Cutting
@@ -79,6 +75,11 @@ pub struct Sighted {
 }
 @inline
 pub fn Sighted.of(s: Sighted, corners: [u32; 3]) -> Option<[[f32; 2]; 3]> { s.places.get_cloned((corners[0], corners[1], corners[2])) }
+/// The eyes of one part, if it has any.
+pub fn Places.on(p: Places, part: u64) -> Option<Sighted> {
+    for s in p.parts { if s.part == part { return .Some(s.clone()) } }
+    .None
+}
 /// Every triangle of an eye by its corners, and its place in the picture.
 pub fn Sighted.sorted(s: Sighted) -> Vec<([u32; 3], [[f32; 2]; 3])> {
     [([k.0, k.1, k.2], uv) for (k, uv) in s.places.entries_cloned()]
@@ -99,32 +100,6 @@ pub fn places(model: kernel.Model) -> Places {
             own.insert((c[0], c[1], c[2]), b.places[k])
         } }
         out.parts.push(Sighted { part: i, places: move own })
-    }
-    out
-}
-/// Gives every eye its picture and layout, next to what the model already wears.
-pub fn dress(model: kernel.Model, move dressing: kernel.glb.Dressing) -> kernel.glb.Dressing {
-    let out = move dressing
-    let all = places(model)
-    let drawn: Map<u32, u64> = Map.new()
-    for own in all.parts {
-        let i = own.part
-        let part = model.parts[i]
-        let uvs = out.uvs.get_cloned(i) ?? [[[0.0f32; 2]; 3] for _ in 0..part.solid.triangles.len()]
-        for t in 0..part.solid.triangles.len() {
-            let .Some(uv) = own.of(part.solid.triangles[t]) else { continue }
-            let .Some(m) = part.paint(part.solid.owner[t].to_u64()) else { continue }
-            uvs[t] = uv
-            let color = drawn.get_cloned(m) ?? out.textures.len()
-            if color == out.textures.len() {
-                out.textures.push(kernel.finish.rgb(EDGE, picture(model.materials[m.to_u64()])))
-                drawn.insert(m, color)
-            }
-            let maps = kernel.glb.Maps.NONE
-            maps.color = .Some(color)
-            out.maps.insert(m, maps)
-        }
-        out.uvs.insert(i, move uvs)
     }
     out
 }

@@ -1,0 +1,96 @@
+/// Paints one material for `material.bake`: compiles its shader, draws it over the square of its texture space and
+/// gives back what the card has made of it. No project and no scene are read.
+namespace pe_player_desktop
+
+/// One material to paint, see `engine.MaterialPaint`
+pub struct MaterialPaintJob {
+    pub edge: u32
+    pub shader: str
+    pub settings: Vec<u8>
+    pub params: Vec<f32>
+    /// Colour and opacity, then normal, roughness and metal of each surface that the material reads
+    pub surfaces: Vec<(Vec<u8>, Vec<u8>)>
+    pub side: u32
+}
+
+priv const PAINT_READBACK: u32 = 97_001u32
+
+/// The three planes, `edge` by `edge` texels of four bytes.
+pub fn paint_material(mut b: NativeGpuBackend, job: MaterialPaintJob) -> Result<Vec<Vec<u8>>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return .Err("This material is written in WGSL, and there is no graphics card here to run that.") }
+    let ctx = b.wgpu_ctx
+    let count = job.surfaces.len()
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
+    let k = b.open_keeper(64u32, 64u32, pe_render.PoolLimits.shared(material_paint_bytes(job.edge, count, job.side)))
+    let painter = MaterialPainter.open(mut k, job.shader, job.settings.view_of(), job.params.view_of(), count.to_u32(), job.side, job.edge) catch {
+        pe_render.KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        pe_render.KeepError.Format { label, format } => return .Err("${label} has an unknown format ${format}")
+        e => return .Err("The material cannot be painted: ${e}")
+    }
+    // The shader is checked here, so what is wrong with it is said before anything is drawn.
+    let _ = paint_step(ctx, mut k, pe_gpu_abi.CommandEncoder.new())?
+    for i in 0u64..count {
+        if (try painter.load_surface(mut k, i.to_u32(), job.surfaces[i].0.view_of(), job.surfaces[i].1.view_of())) is .Err(why) { return .Err("A surface that the material reads does not fit: ${why}") }
+        let _ = paint_step(ctx, mut k, pe_gpu_abi.CommandEncoder.new())?
+    }
+    for band in 0u32..painter.bands() {
+        let e = pe_gpu_abi.CommandEncoder.new()
+        painter.paint(mut e, band)
+        let _ = paint_step(ctx, mut k, e)?
+    }
+    let planes = Vec.with_capacity<Vec<u8>>(PAINTED_PLANES)
+    let (parts, _) = painter.parts()
+    for plane in 0u64..PAINTED_PLANES {
+        let texels = Vec.with_capacity<u8>(job.edge.to_u64() * job.edge.to_u64() * 4u64)
+        for part in 0u32..parts {
+            let e = pe_gpu_abi.CommandEncoder.new()
+            let size = painter.read(mut e, plane, part, PAINT_READBACK)
+            let _ = paint_step(ctx, mut k, e)?
+            painter.tight(gd_take_readback(ctx, PAINT_READBACK, size)?.view_of(), mut texels)
+        }
+        planes.push(move texels)
+    }
+    .Ok(move planes)
+}
+
+priv fn paint_step(ctx: u64, mut k: pe_render.Keeper, e: pe_gpu_abi.CommandEncoder) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if (try k.submit(e)) is .Err(why) { return .Err("The material cannot be painted: ${why}") }
+    let report = send_and_wait(ctx, mut k)?
+    if report.validation_errors > 0u32 { return .Err("The graphics card refused the material: ${last_words(ctx)}") }
+    .Ok(())
+}
+
+/// Answers `op: "material-paint"`. All files are in `folder`.
+fn pwe_handle_material_paint(mut s: PreviewWorkerSession, req: std.json.Value) -> str needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let .Some(folder) = pwe_j_str(req, "folder") else { return pwe_err_json("material-paint requires a folder") }
+    let job = match read_paint_job(folder, req) { .Ok(j) => move j, .Err(why) => return pwe_err_json(why) }
+    match paint_material(mut s.backend, job) {
+        .Ok(planes) => {
+            for i in 0u64..planes.len() {
+                if (try std.sys.Fs.write("${folder}/painted-${i}.bin", planes[i].clone())).is_err() { return pwe_err_json("no room for the painted material in '${folder}'") }
+            }
+            s.requests_handled += 1u32
+            "{\"ok\":true,\"op\":\"material-paint\",\"edge\":${job.edge},\"validationErrors\":0}"
+        }
+        .Err(why) => pwe_err_json(why)
+    }
+}
+
+priv fn read_paint_job(folder: str, req: std.json.Value) -> Result<MaterialPaintJob, str> needs { std.sys.Fs } {
+    let bytes = |name: str| "cannot read '${folder}/${name}' of a material to paint"
+    let (edge, side) = (pwe_j_u32(req, "edge", 0u32), pwe_j_u32(req, "side", 1u32))
+    if edge < 4u32 || edge > 8192u32 || side == 0u32 || side > 8192u32 || (side & (side - 1u32)) != 0u32 { return .Err("a material cannot be painted in this size") }
+    let shader = std.sys.Fs.read_text("${folder}/shader.wgsl") catch { _ => return .Err(bytes("shader.wgsl")) }
+    let settings = std.sys.Fs.read("${folder}/settings.bin") catch { _ => return .Err(bytes("settings.bin")) }
+    let rows = std.sys.Fs.read("${folder}/params.bin") catch { _ => return .Err(bytes("params.bin")) }
+    let params = Vec.with_capacity<f32>(rows.len() / 4u64)
+    for i in 0u64..rows.len() / 4u64 { params.push(std.f32.from_bits(std.bytes.load_u32_le(rows.view_of(), i * 4u64))) }
+    let surfaces = Vec.new<(Vec<u8>, Vec<u8>)>()
+    for i in 0u32..pwe_j_u32(req, "surfaces", 0u32) {
+        let color = std.sys.Fs.read("${folder}/color-${i}.bin") catch { _ => return .Err(bytes("color-${i}.bin")) }
+        let response = std.sys.Fs.read("${folder}/response-${i}.bin") catch { _ => return .Err(bytes("response-${i}.bin")) }
+        surfaces.push((move color, move response))
+    }
+    .Ok(MaterialPaintJob { edge, shader, settings: move settings, params: move params, surfaces: move surfaces, side })
+}

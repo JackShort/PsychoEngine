@@ -132,7 +132,7 @@ impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
                 }
             }
             if cmd == "geometry.scatter" && args_json.contains("\"biomeConfig\"") {
-                let bio_opt = pcg_try_biome_scatter_read(ctx.revision, Terrain.default(), args) catch {
+                let bio_opt = pcg_try_biome_scatter_read(ctx.revision, PcgProject.blank(), args) catch {
                     PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
                 }
                 if bio_opt is .Some(bres) {
@@ -222,8 +222,12 @@ impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
         let hydrated = hydrate_project_from_scene_text(
             game_val, scene_name, scene_txt, asset_records, model_blobs, skip_ent_inst, only_target_recipe,
         )?
+        if ctx.terrain_reader is .Some(reader) { hydrated.project.stand_on(reader, ctx.terrain_documents) }
 
         if editing {
+            if !hydrated.project.unread.is_empty() {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "$cmd cannot read this scene and would lose ${hydrated.project.unread[0u64]}" }
+            }
             hydrated.project.fast_raw_out = true
             let check_terrain = cmd == "geometry.layer"
             let old_terrain: Option<std.json.Value> = if check_terrain {
@@ -274,7 +278,8 @@ impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
             if old_terrain is .Some(ot) {
                 let new_terrain = hydrated.project.terrain.to_json()
                 if !jeq(ot, new_terrain) {
-                    let next_game = jset(hydrated.game_val, "terrain", move new_terrain)
+                    let raw = jget(hydrated.game_val, "terrain") ?? jnull()
+                    let next_game = jset(hydrated.game_val, "terrain", keep_unknown(move new_terrain, ot, raw))
                     ctx.write("game.json", jencode_canonical(next_game))
                 }
             }
@@ -285,7 +290,7 @@ impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
         }
 
         if cmd == "geometry.scatter" && args_json.contains("\"biomeConfig\"") {
-            let bio_opt = pcg_try_biome_scatter_read(ctx.revision, hydrated.project.terrain, args) catch {
+            let bio_opt = pcg_try_biome_scatter_read(ctx.revision, hydrated.project, args) catch {
                 PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
             }
             if bio_opt is .Some(bres) {

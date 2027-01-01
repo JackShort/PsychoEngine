@@ -14,6 +14,7 @@
 //      compacts only depth-winning triangles into `SwTriPacket`s via WGSL
 //      subgroups (`subgroupExclusiveAdd`/`subgroupAdd`) or 2-level tiled
 //      workgroup scan, and replays zero-transform packets for `vis_payload`.
+//      `vis_raster_payload_left` then draws the clusters whose packets found no room.
 //   3. `vis_raster_foliage_voxels` -> `vis_raster_foliage_voxels_payload` ->
 //      `vis_unpack_voxels`: 64-lane 4x4x4 area-preserving micro-voxel foliage
 //      splat kernels for `FOLIAGE_DENSE` sub-pixel clusters, eliminating thin
@@ -67,14 +68,19 @@ struct SwTriPacket {
     uv_z2: vec4u,  // x = bitcast<u32>(z2), y = bitcast<u32>(inv_area), z = pack2x16float(uv0), w = pack2x16float(uv1)
     info: vec4u,   // (payload, inst|tl|cut|flags, pack2x16float(uv2), 0)
 }
-// Dual-stream compacted packet buffer (16B header + 16B-aligned vec4u arena):
+// Dual-stream compacted packet buffer (16B header + marks + 16B-aligned vec4u arena):
 //   - Single-pixel depth winners grow UP from index 0 at 16 bytes each (4 per cache line!).
 //   - Multi-pixel `SwTriPacket`s grow DOWN from the top of `items` at 64 bytes (4 vec4u) each.
+// Each stream has its own room, so every slot below its count was written in this frame. A
+// triangle that finds no room marks its cluster in `left`, and `vis_raster_payload_left` draws
+// those clusters again. Without that its pixels had a depth and no triangle: a hole.
+const SW_LEFT_WORDS: u32 = 256u; // One bit for a cluster, by the low 13 bits of its place in the queue.
 struct SwPacketBuffer {
     single_count: atomic<u32>,
     multi_count: atomic<u32>,
     dispatch_z: u32,
     reserved: u32,
+    left: array<atomic<u32>, 256>,
     items: array<vec4u>,
 }
 
@@ -93,38 +99,14 @@ struct FoliageVoxelQueue {
     items: array<FoliageVoxelBrick>,
 }
 
-// Watertight screen-space micro-triangle emitted by `AdaptiveTessStage` (64 bytes = 1 GPU cache line, std430).
-struct SwMicroTri {
-    p0_z0: vec4f, // (p0.x, p0.y, z0, inv_w0)
-    p1_z1: vec4f, // (p1.x, p1.y, z1, inv_w1)
-    p2_z2: vec4f, // (p2.x, p2.y, z2, inv_w2)
-    tri_meta: vec4u, // (vis_id, instance_mat, normal_oct, flags)
-}
-struct SwMicroTriQueue {
-    dispatch_x: u32,
-    dispatch_y: u32,
-    dispatch_z: u32,
-    count: u32,
-    items: array<SwMicroTri>,
-}
-// Indirect draw args + overflow telemetry for triangles exceeding the 64 px SW bbox threshold (32 bytes, std430).
-struct SwHwIndirectArgs {
-    index_count: atomic<u32>,
-    instance_count: u32,
-    first_index: u32,
-    base_vertex: i32,
-    first_instance: u32,
-    overflow_tris: atomic<u32>,
-    sw_raster_tris: atomic<u32>,
-    culled_tris: atomic<u32>,
-}
-
 // Visibility buffer rasterization & unpack bindings (sw_queue is read-only after pack_cut).
 @group(0) @binding(1) var<storage, read> sw_queue: SwQueue;
 @group(0) @binding(3) var<storage, read> indices: array<u32>;
 @group(0) @binding(4) var<storage, read> model_instances: array<ModelInstance>;
 @group(0) @binding(5) var<storage, read> model_joints: array<ModelJoint>;
 @group(0) @binding(6) var<storage, read_write> vis_depth: array<atomic<u32>>;
+// One word for a pixel, then `SwPacketBuffer.left` and a word that says whether it has any mark:
+// the pass that reads the marks has no storage buffer to spare.
 @group(0) @binding(7) var<storage, read_write> vis_payload: array<atomic<u32>>;
 @group(0) @binding(8) var vis_gbuf0: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(9) var vis_gbuf1: texture_storage_2d<rgba32uint, write>;
@@ -135,10 +117,6 @@ struct SwHwIndirectArgs {
 @group(0) @binding(18) var<storage, read_write> sw_packets: SwPacketBuffer;
 @group(0) @binding(19) var<storage, read> sw_height_alpha: array<u32>;
 @group(0) @binding(20) var<storage, read> foliage_voxels: FoliageVoxelQueue;
-// Adaptive tessellation micro-triangle queue & HW overflow indirect draw args (W13-2).
-@group(0) @binding(21) var<storage, read> sw_micro_tris: SwMicroTriQueue;
-@group(0) @binding(22) var<storage, read_write> sw_hw_indirect: SwHwIndirectArgs;
-
 // GPU skinned cluster bound update bindings (disjoint entry points).
 struct PatchNode {
     lower: vec4f,
@@ -190,14 +168,6 @@ const SW_DISP_HYBRID: u32 = 3u;
 const SW_CFG_ALPHA_MAP: u32 = 1u;
 const SW_CFG_WIND_OVERRIDE: u32 = 2u;
 const SW_CFG_VOXEL_TEMPORAL: u32 = 4u;
-const SW_CFG_BACKFACE_CULL: u32 = 8u;
-const SW_CFG_HIER_TILE_CULL: u32 = 16u;
-const SW_CFG_RASTER_LARGE_SW: u32 = 32u;
-
-const SW_SINGLE_PASS_MAX_BBOX_EDGE: i32 = 64;
-const SW_SUBPIXEL_SCALE: f32 = 256.0;
-const SW_SUBPIXEL_INV: f32 = 1.0 / 256.0;
-/*OE_VIS_PACKED_MODE*/const VIS_SINGLE_PASS_PACKED_DEFAULT: bool = true;/*OE_VIS_PACKED_MODE_END*/
 
 // `SwTriPacket.info.y` bit flags.
 const SW_PKT_SINGLE_PX_BIT: u32 = 1u << 30u;
@@ -417,7 +387,8 @@ var<workgroup> wg_mvp: mat4x4f;
 var<workgroup> wg_joint_base: u32;
 var<workgroup> wg_flags: u32; // bit0=wind, bit1=cutout, bit2=disp, bit3=alpha_map, bit4=rigid_mvp
 var<workgroup> wg_cutoff: f32;
-var<workgroup> wg_pkt_base: array<vec2u, 2>;
+var<workgroup> wg_pkt_base: array<u32, 2>;
+var<workgroup> wg_left: u32;
 
 var<workgroup> sizes: array<u32, 64>;
 var<workgroup> scan_tiles: array<u32, 8>;
@@ -847,6 +818,18 @@ fn vis_raster_payload(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocatio
 //   - Reads ONLY surviving compacted `SwTriPacket`s with ZERO vertex fetches, ZERO
 //     matrix transforms, ZERO skinning/wind/displacement, and writes `vis_payload`.
 
+// Pass 3 (`vis_raster_payload_left`):
+//   - Draws the clusters again of which a triangle found no room for its packet. Usually none.
+
+fn sw_single_room() -> u32 { return arrayLength(&sw_packets.items) / 4u; }
+fn sw_multi_room() -> u32 {
+    let all = arrayLength(&sw_packets.items);
+    return (all - (all / 4u)) / 4u;
+}
+fn sw_leave(cluster_idx: u32) {
+    atomicOr(&sw_packets.left[(cluster_idx >> 5u) % SW_LEFT_WORDS], 1u << (cluster_idx & 31u));
+}
+
 @compute @workgroup_size(64)
 fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32/*OE_SG_PARAMS*/) {
     let total = min(sw_queue.count, arrayLength(&sw_queue.items));
@@ -995,9 +978,10 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
                         // Rare multi-pixel survivor (~6% of micro-tris): emit 64B `SwTriPacket` immediately
                         // so none of its 16 packet registers stay live across `vis_scan64`!
                         let m_slot = atomicAdd(&sw_packets.multi_count, 1u);
-                        let m_need = (m_slot + 1u) * 4u;
-                        if (m_need <= cap_vec4) && ((cap_vec4 - m_need) >= atomicLoad(&sw_packets.single_count)) {
-                            let base_v = cap_vec4 - m_need;
+                        if m_slot >= sw_multi_room() {
+                            sw_leave(cluster_idx);
+                        } else {
+                            let base_v = cap_vec4 - ((m_slot + 1u) * 4u);
                             let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
                             let tl_bits = (select(0u, 1u, tl0) << 19u) | (select(0u, 1u, tl1) << 20u) | (select(0u, 1u, tl2) << 21u);
                             let cut_u8 = cut_u8_raw << 22u;
@@ -1025,19 +1009,15 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
             let parity = (base >> 6u) & 1u;
             if lane == 0u {
                 var sb = 0u;
-                var ok = 0u;
-                if scan.y > 0u {
-                    sb = atomicAdd(&sw_packets.single_count, scan.y);
-                    let m_end4 = atomicLoad(&sw_packets.multi_count) * 4u;
-                    ok = select(0u, 1u, (m_end4 <= cap_vec4) && ((sb + scan.y) <= (cap_vec4 - m_end4)));
-                }
-                wg_pkt_base[parity] = vec2u(sb, ok);
+                if scan.y > 0u { sb = atomicAdd(&sw_packets.single_count, scan.y); }
+                wg_pkt_base[parity] = sb;
             }
             workgroupBarrier();
             if win_single {
-                let bases = wg_pkt_base[parity];
-                if bases.y != 0u {
-                    let s_slot = bases.x + scan.x;
+                let s_slot = wg_pkt_base[parity] + scan.x;
+                if s_slot >= sw_single_room() {
+                    sw_leave(cluster_idx);
+                } else {
                     let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
                     sw_packets.items[s_slot] = vec4u(payload, win_z, win_idx, 0u);
                 }
@@ -1050,11 +1030,8 @@ fn vis_raster_depth_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invo
 @compute @workgroup_size(64)
 fn vis_raster_payload_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
     let cap_vec4 = arrayLength(&sw_packets.items);
-    let raw_single = atomicLoad(&sw_packets.single_count);
-    let raw_multi = atomicLoad(&sw_packets.multi_count);
-    let single_n = min(raw_single, cap_vec4);
-    let max_multi = (cap_vec4 - single_n) >> 2u;
-    let multi_n = min(raw_multi, max_multi);
+    let single_n = min(atomicLoad(&sw_packets.single_count), sw_single_room());
+    let multi_n = min(atomicLoad(&sw_packets.multi_count), sw_multi_room());
     if (wg.x == 0u) && (lane == 0u) {
         let any_sw = min(single_n + multi_n, 1u);
         vis_resolve_args[1] = any_sw;
@@ -1064,6 +1041,14 @@ fn vis_raster_payload_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_in
     }
     let total_lanes = VIS_RASTER_WORKGROUPS * 64u;
     let tid = (wg.x * 64u) + lane;
+    if tid < SW_LEFT_WORDS {
+        let marks = atomicLoad(&sw_packets.left[tid]);
+        if marks != 0u {
+            let first = arrayLength(&vis_payload) - (SW_LEFT_WORDS + 1u);
+            atomicStore(&vis_payload[first + tid], marks);
+            atomicStore(&vis_payload[first + SW_LEFT_WORDS], 1u);
+        }
+    }
 
     // Stream A: densely packed 16-byte single-pixel winners (4 per cache line, zero divergence, zero edge math!).
     for (var i = tid; i < single_n; i += total_lanes) {
@@ -1158,561 +1143,27 @@ fn vis_raster_payload_cached(@builtin(workgroup_id) wg: vec3u, @builtin(local_in
     }
 }
 
-// ---------------------------------------------------------------------------
-// W13-2 Race-Free Portable Atomic SW Micro-Triangle Rasterizer
-// ---------------------------------------------------------------------------
-// 100% Tint-valid portable WebGPU / Apple Metal 32-bit atomics (no 64-bit atomics, no racy CAS loops):
-//   - Single-word packed (`vis_commit_packed_u32`):
-//       Exact 1-instruction race-free `atomicMax(&vis_depth[idx], (d20 << 12u) | slot12)`.
-//   - Full 32-bit depth + 32-bit payload (2-pass race-free depth-then-payload):
-//       Pass 1 (`vis_commit_depth`): `atomicMax(&vis_depth[idx], z_bits)`.
-//       Pass 2 (`vis_commit_payload`): `if atomicLoad(&vis_depth[idx]) == z_bits { atomicMax(&vis_payload[idx], payload); }`.
-//       100% tear-free at ANY contender count and deterministic on exact depth ties!
-
-fn vis_pack_depth20_slot12(z_bits: u32, slot12: u32) -> u32 {
-    let d20 = (z_bits >> 11u) & 0x000fffffu;
-    return (d20 << 12u) | (slot12 & 0x0fffu);
-}
-
-fn vis_commit_packed_u32(idx: u32, z_bits: u32, slot12: u32) {
-    let packed = vis_pack_depth20_slot12(z_bits, slot12);
-    if atomicLoad(&vis_depth[idx]) < packed {
-        atomicMax(&vis_depth[idx], packed);
-    }
-}
-
-fn vis_commit_depth(idx: u32, z_bits: u32) {
-    if atomicLoad(&vis_depth[idx]) < z_bits {
-        atomicMax(&vis_depth[idx], z_bits);
-    }
-}
-
-fn vis_commit_payload(idx: u32, z_bits: u32, payload: u32) {
-    if (z_bits != 0u) && (atomicLoad(&vis_depth[idx]) == z_bits) {
-        atomicMax(&vis_payload[idx], payload);
-    }
-}
-
-struct SwTriRasterSetup {
-    status: u32, // 0u = rasterize, 1u = >64px overflow to HW, 2u = culled
-    p0: vec2f,
-    p1: vec2f,
-    p2: vec2f,
-    z0: f32,
-    z1: f32,
-    z2: f32,
-    inv_area: f32,
-    min_px: vec2i,
-    max_px: vec2i,
-    span: vec2i,
-    tl_mask: u32,
-}
-
-// Shared bit-identical triangle setup for Pass 1 (depth), Pass 2 (payload), and packed u32 paths.
-// When `route_large_to_hw == false`, oversized (> 64 px) triangles are NEVER dropped — they
-// rasterize cleanly up to clipped screen bounds via hierarchical 8x8 tile culling!
-fn prepare_sw_tri_raster(
-    p0_raw: vec2f,
-    p1_raw: vec2f,
-    p2_raw: vec2f,
-    z0_raw: f32,
-    z1_raw: f32,
-    z2_raw: f32,
-    dim_i: vec2i,
-    backface_cull: bool,
-    route_large_to_hw: bool,
-) -> SwTriRasterSetup {
-    var out: SwTriRasterSetup;
-    out.status = 2u;
-    var p0 = round(p0_raw * SW_SUBPIXEL_SCALE) * SW_SUBPIXEL_INV;
-    var p1 = round(p1_raw * SW_SUBPIXEL_SCALE) * SW_SUBPIXEL_INV;
-    var p2 = round(p2_raw * SW_SUBPIXEL_SCALE) * SW_SUBPIXEL_INV;
-    var z0 = z0_raw;
-    var z1 = z1_raw;
-    var z2 = z2_raw;
-    var area = edge_fn(p0, p1, p2);
-    if backface_cull {
-        if area <= 1e-6 { return out; }
-    } else {
-        if abs(area) < 1e-6 { return out; }
-        if area < 0. {
-            let tp = p1; p1 = p2; p2 = tp;
-            let tz = z1; z1 = z2; z2 = tz;
-            area = edge_fn(p0, p1, p2);
-            if area <= 1e-6 { return out; }
-        }
-    }
-    let lo = min(p0, min(p1, p2));
-    let hi = max(p0, max(p1, p2));
-    let min_px = max(vec2i(0), vec2i(ceil(lo - 0.5)));
-    let max_px = min(dim_i - vec2i(1), vec2i(floor(hi - 0.5)));
-    if (min_px.x > max_px.x) || (min_px.y > max_px.y) { return out; }
-    let span = (max_px - min_px) + vec2i(1);
-    if route_large_to_hw && ((span.x > SW_SINGLE_PASS_MAX_BBOX_EDGE) || (span.y > SW_SINGLE_PASS_MAX_BBOX_EDGE)) {
-        out.status = 1u;
-        return out;
-    }
-
-    let tl0 = is_top_left(p1, p2);
-    let tl1 = is_top_left(p2, p0);
-    let tl2 = is_top_left(p0, p1);
-    out.status = 0u;
-    out.p0 = p0;
-    out.p1 = p1;
-    out.p2 = p2;
-    out.z0 = z0;
-    out.z1 = z1;
-    out.z2 = z2;
-    out.inv_area = 1. / area;
-    out.min_px = min_px;
-    out.max_px = max_px;
-    out.span = span;
-    out.tl_mask = select(0u, 1u, tl0) | select(0u, 2u, tl1) | select(0u, 4u, tl2);
-    return out;
-}
-
-// Pass 1 (depth-only) watertight sub-pixel snapped triangle rasterizer with hierarchical 8x8 tile
-// culling. References ONLY `vis_depth` (`atomicMax`), never `vis_payload`.
-fn rasterize_tri_depth_pass(
-    p0_raw: vec2f,
-    p1_raw: vec2f,
-    p2_raw: vec2f,
-    z0_raw: f32,
-    z1_raw: f32,
-    z2_raw: f32,
-    dim_i: vec2i,
-    stride: u32,
-    backface_cull: bool,
-    route_large_to_hw: bool,
-) -> u32 {
-    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull, route_large_to_hw);
-    if s.status != 0u { return s.status; }
-
-    let tl0 = (s.tl_mask & 1u) != 0u;
-    let tl1 = (s.tl_mask & 2u) != 0u;
-    let tl2 = (s.tl_mask & 4u) != 0u;
-    let e0_dx = s.p1.y - s.p2.y; let e0_dy = s.p2.x - s.p1.x;
-    let e1_dx = s.p2.y - s.p0.y; let e1_dy = s.p0.x - s.p2.x;
-    let e2_dx = s.p0.y - s.p1.y; let e2_dy = s.p1.x - s.p0.x;
-
-    // Fast direct path for tiny micro-triangles (<= 4x4 px bbox).
-    if (s.span.x <= 4) && (s.span.y <= 4) {
-        let p_start = vec2f(f32(s.min_px.x) + 0.5, f32(s.min_px.y) + 0.5);
-        var w0_row = edge_fn(s.p1, s.p2, p_start);
-        var w1_row = edge_fn(s.p2, s.p0, p_start);
-        var w2_row = edge_fn(s.p0, s.p1, p_start);
-        for (var py = s.min_px.y; py <= s.max_px.y; py++) {
-            var w0 = w0_row;
-            var w1 = w1_row;
-            var w2 = w2_row;
-            let row_off = u32(py) * stride;
-            for (var px = s.min_px.x; px <= s.max_px.x; px++) {
-                let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
-                if in0 && in1 && in2 {
-                    let l0 = w0 * s.inv_area;
-                    let l1 = w1 * s.inv_area;
-                    let l2 = (1. - l0) - l1;
-                    let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
-                    if (z > 0.) && (z <= 1.) {
-                        vis_commit_depth(row_off + u32(px), bitcast<u32>(z));
-                    }
-                }
-                w0 += e0_dx;
-                w1 += e1_dx;
-                w2 += e2_dx;
-            }
-            w0_row += e0_dy;
-            w1_row += e1_dy;
-            w2_row += e2_dy;
-        }
-        return 0u;
-    }
-
-    // Hierarchical 8x8 tile culling (supports arbitrary screen-clamped triangles including > 64 px).
-    let tx_min = s.min_px.x >> 3u;
-    let ty_min = s.min_px.y >> 3u;
-    let tx_max = s.max_px.x >> 3u;
-    let ty_max = s.max_px.y >> 3u;
-    for (var ty = ty_min; ty <= ty_max; ty++) {
-        let y0 = max(s.min_px.y, ty << 3u);
-        let y1 = min(s.max_px.y, (ty << 3u) + 7);
-        let fy0 = f32(y0) + 0.5;
-        let fy1 = f32(y1) + 0.5;
-        for (var tx = tx_min; tx <= tx_max; tx++) {
-            let x0 = max(s.min_px.x, tx << 3u);
-            let x1 = min(s.max_px.x, (tx << 3u) + 7);
-            let fx0 = f32(x0) + 0.5;
-            let fx1 = f32(x1) + 0.5;
-
-            let r0 = edge_fn(s.p1, s.p2, vec2f(select(fx0, fx1, e0_dx > 0.), select(fy0, fy1, e0_dy > 0.)));
-            if (r0 < 0.) || ((r0 == 0.) && (!tl0)) { continue; }
-            let r1 = edge_fn(s.p2, s.p0, vec2f(select(fx0, fx1, e1_dx > 0.), select(fy0, fy1, e1_dy > 0.)));
-            if (r1 < 0.) || ((r1 == 0.) && (!tl1)) { continue; }
-            let r2 = edge_fn(s.p0, s.p1, vec2f(select(fx0, fx1, e2_dx > 0.), select(fy0, fy1, e2_dy > 0.)));
-            if (r2 < 0.) || ((r2 == 0.) && (!tl2)) { continue; }
-
-            let a0 = edge_fn(s.p1, s.p2, vec2f(select(fx1, fx0, e0_dx > 0.), select(fy1, fy0, e0_dy > 0.)));
-            let a1 = edge_fn(s.p2, s.p0, vec2f(select(fx1, fx0, e1_dx > 0.), select(fy1, fy0, e1_dy > 0.)));
-            let a2 = edge_fn(s.p0, s.p1, vec2f(select(fx1, fx0, e2_dx > 0.), select(fy1, fy0, e2_dy > 0.)));
-            let all_inside = (a0 > 0.) && (a1 > 0.) && (a2 > 0.);
-
-            let t_start = vec2f(fx0, fy0);
-            var w0_row = edge_fn(s.p1, s.p2, t_start);
-            var w1_row = edge_fn(s.p2, s.p0, t_start);
-            var w2_row = edge_fn(s.p0, s.p1, t_start);
-            if all_inside {
-                for (var py = y0; py <= y1; py++) {
-                    var w0 = w0_row;
-                    var w1 = w1_row;
-                    let row_off = u32(py) * stride;
-                    for (var px = x0; px <= x1; px++) {
-                        let l0 = w0 * s.inv_area;
-                        let l1 = w1 * s.inv_area;
-                        let l2 = (1. - l0) - l1;
-                        let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
-                        if (z > 0.) && (z <= 1.) {
-                            vis_commit_depth(row_off + u32(px), bitcast<u32>(z));
-                        }
-                        w0 += e0_dx;
-                        w1 += e1_dx;
-                    }
-                    w0_row += e0_dy;
-                    w1_row += e1_dy;
-                }
-            } else {
-                for (var py = y0; py <= y1; py++) {
-                    var w0 = w0_row;
-                    var w1 = w1_row;
-                    var w2 = w2_row;
-                    let row_off = u32(py) * stride;
-                    for (var px = x0; px <= x1; px++) {
-                        let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                        let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                        let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
-                        if in0 && in1 && in2 {
-                            let l0 = w0 * s.inv_area;
-                            let l1 = w1 * s.inv_area;
-                            let l2 = (1. - l0) - l1;
-                            let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
-                            if (z > 0.) && (z <= 1.) {
-                                vis_commit_depth(row_off + u32(px), bitcast<u32>(z));
-                            }
-                        }
-                        w0 += e0_dx;
-                        w1 += e1_dx;
-                        w2 += e2_dx;
-                    }
-                    w0_row += e0_dy;
-                    w1_row += e1_dy;
-                    w2_row += e2_dy;
-                }
-            }
-        }
-    }
-    return 0u;
-}
-
-// Pass 2 (payload-only) watertight rasterizer matching `rasterize_tri_depth_pass` bit-for-bit.
-// 100% tear-free at any contender count and deterministic on exact depth ties (`atomicMax`).
-fn rasterize_tri_payload_pass(
-    p0_raw: vec2f,
-    p1_raw: vec2f,
-    p2_raw: vec2f,
-    z0_raw: f32,
-    z1_raw: f32,
-    z2_raw: f32,
-    payload: u32,
-    dim_i: vec2i,
-    stride: u32,
-    backface_cull: bool,
-    route_large_to_hw: bool,
-) -> u32 {
-    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull, route_large_to_hw);
-    if s.status != 0u { return s.status; }
-
-    let tl0 = (s.tl_mask & 1u) != 0u;
-    let tl1 = (s.tl_mask & 2u) != 0u;
-    let tl2 = (s.tl_mask & 4u) != 0u;
-    let e0_dx = s.p1.y - s.p2.y; let e0_dy = s.p2.x - s.p1.x;
-    let e1_dx = s.p2.y - s.p0.y; let e1_dy = s.p0.x - s.p2.x;
-    let e2_dx = s.p0.y - s.p1.y; let e2_dy = s.p1.x - s.p0.x;
-
-    if (s.span.x <= 4) && (s.span.y <= 4) {
-        let p_start = vec2f(f32(s.min_px.x) + 0.5, f32(s.min_px.y) + 0.5);
-        var w0_row = edge_fn(s.p1, s.p2, p_start);
-        var w1_row = edge_fn(s.p2, s.p0, p_start);
-        var w2_row = edge_fn(s.p0, s.p1, p_start);
-        for (var py = s.min_px.y; py <= s.max_px.y; py++) {
-            var w0 = w0_row;
-            var w1 = w1_row;
-            var w2 = w2_row;
-            let row_off = u32(py) * stride;
-            for (var px = s.min_px.x; px <= s.max_px.x; px++) {
-                let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
-                if in0 && in1 && in2 {
-                    let l0 = w0 * s.inv_area;
-                    let l1 = w1 * s.inv_area;
-                    let l2 = (1. - l0) - l1;
-                    let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
-                    if (z > 0.) && (z <= 1.) {
-                        vis_commit_payload(row_off + u32(px), bitcast<u32>(z), payload);
-                    }
-                }
-                w0 += e0_dx;
-                w1 += e1_dx;
-                w2 += e2_dx;
-            }
-            w0_row += e0_dy;
-            w1_row += e1_dy;
-            w2_row += e2_dy;
-        }
-        return 0u;
-    }
-
-    let tx_min = s.min_px.x >> 3u;
-    let ty_min = s.min_px.y >> 3u;
-    let tx_max = s.max_px.x >> 3u;
-    let ty_max = s.max_px.y >> 3u;
-    for (var ty = ty_min; ty <= ty_max; ty++) {
-        let y0 = max(s.min_px.y, ty << 3u);
-        let y1 = min(s.max_px.y, (ty << 3u) + 7);
-        let fy0 = f32(y0) + 0.5;
-        let fy1 = f32(y1) + 0.5;
-        for (var tx = tx_min; tx <= tx_max; tx++) {
-            let x0 = max(s.min_px.x, tx << 3u);
-            let x1 = min(s.max_px.x, (tx << 3u) + 7);
-            let fx0 = f32(x0) + 0.5;
-            let fx1 = f32(x1) + 0.5;
-
-            let r0 = edge_fn(s.p1, s.p2, vec2f(select(fx0, fx1, e0_dx > 0.), select(fy0, fy1, e0_dy > 0.)));
-            if (r0 < 0.) || ((r0 == 0.) && (!tl0)) { continue; }
-            let r1 = edge_fn(s.p2, s.p0, vec2f(select(fx0, fx1, e1_dx > 0.), select(fy0, fy1, e1_dy > 0.)));
-            if (r1 < 0.) || ((r1 == 0.) && (!tl1)) { continue; }
-            let r2 = edge_fn(s.p0, s.p1, vec2f(select(fx0, fx1, e2_dx > 0.), select(fy0, fy1, e2_dy > 0.)));
-            if (r2 < 0.) || ((r2 == 0.) && (!tl2)) { continue; }
-
-            let a0 = edge_fn(s.p1, s.p2, vec2f(select(fx1, fx0, e0_dx > 0.), select(fy1, fy0, e0_dy > 0.)));
-            let a1 = edge_fn(s.p2, s.p0, vec2f(select(fx1, fx0, e1_dx > 0.), select(fy1, fy0, e1_dy > 0.)));
-            let a2 = edge_fn(s.p0, s.p1, vec2f(select(fx1, fx0, e2_dx > 0.), select(fy1, fy0, e2_dy > 0.)));
-            let all_inside = (a0 > 0.) && (a1 > 0.) && (a2 > 0.);
-
-            let t_start = vec2f(fx0, fy0);
-            var w0_row = edge_fn(s.p1, s.p2, t_start);
-            var w1_row = edge_fn(s.p2, s.p0, t_start);
-            var w2_row = edge_fn(s.p0, s.p1, t_start);
-            if all_inside {
-                for (var py = y0; py <= y1; py++) {
-                    var w0 = w0_row;
-                    var w1 = w1_row;
-                    let row_off = u32(py) * stride;
-                    for (var px = x0; px <= x1; px++) {
-                        let l0 = w0 * s.inv_area;
-                        let l1 = w1 * s.inv_area;
-                        let l2 = (1. - l0) - l1;
-                        let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
-                        if (z > 0.) && (z <= 1.) {
-                            vis_commit_payload(row_off + u32(px), bitcast<u32>(z), payload);
-                        }
-                        w0 += e0_dx;
-                        w1 += e1_dx;
-                    }
-                    w0_row += e0_dy;
-                    w1_row += e1_dy;
-                }
-            } else {
-                for (var py = y0; py <= y1; py++) {
-                    var w0 = w0_row;
-                    var w1 = w1_row;
-                    var w2 = w2_row;
-                    let row_off = u32(py) * stride;
-                    for (var px = x0; px <= x1; px++) {
-                        let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                        let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                        let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
-                        if in0 && in1 && in2 {
-                            let l0 = w0 * s.inv_area;
-                            let l1 = w1 * s.inv_area;
-                            let l2 = (1. - l0) - l1;
-                            let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
-                            if (z > 0.) && (z <= 1.) {
-                                vis_commit_payload(row_off + u32(px), bitcast<u32>(z), payload);
-                            }
-                        }
-                        w0 += e0_dx;
-                        w1 += e1_dx;
-                        w2 += e2_dx;
-                    }
-                    w0_row += e0_dy;
-                    w1_row += e1_dy;
-                    w2_row += e2_dy;
-                }
-            }
-        }
-    }
-    return 0u;
-}
-
-// Lean packed-u32 single-pass rasterizer core (references ONLY `vis_depth`, never `vis_payload`,
-// keeping `vis_raster_single_pass_packed` <= 8 storage buffers and 100% race-free 1-instruction `atomicMax`).
-fn rasterize_tri_single_pass_packed(
-    p0_raw: vec2f,
-    p1_raw: vec2f,
-    p2_raw: vec2f,
-    z0_raw: f32,
-    z1_raw: f32,
-    z2_raw: f32,
-    slot12: u32,
-    dim_i: vec2i,
-    stride: u32,
-    backface_cull: bool,
-    route_large_to_hw: bool,
-) -> u32 {
-    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull, route_large_to_hw);
-    if s.status != 0u { return s.status; }
-
-    let tl0 = (s.tl_mask & 1u) != 0u;
-    let tl1 = (s.tl_mask & 2u) != 0u;
-    let tl2 = (s.tl_mask & 4u) != 0u;
-    let e0_dx = s.p1.y - s.p2.y; let e0_dy = s.p2.x - s.p1.x;
-    let e1_dx = s.p2.y - s.p0.y; let e1_dy = s.p0.x - s.p2.x;
-    let e2_dx = s.p0.y - s.p1.y; let e2_dy = s.p1.x - s.p0.x;
-
-    if (s.span.x <= 4) && (s.span.y <= 4) {
-        let p_start = vec2f(f32(s.min_px.x) + 0.5, f32(s.min_px.y) + 0.5);
-        var w0_row = edge_fn(s.p1, s.p2, p_start);
-        var w1_row = edge_fn(s.p2, s.p0, p_start);
-        var w2_row = edge_fn(s.p0, s.p1, p_start);
-        for (var py = s.min_px.y; py <= s.max_px.y; py++) {
-            var w0 = w0_row;
-            var w1 = w1_row;
-            var w2 = w2_row;
-            let row_off = u32(py) * stride;
-            for (var px = s.min_px.x; px <= s.max_px.x; px++) {
-                let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
-                if in0 && in1 && in2 {
-                    let l0 = w0 * s.inv_area;
-                    let l1 = w1 * s.inv_area;
-                    let l2 = (1. - l0) - l1;
-                    let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
-                    if (z > 0.) && (z <= 1.) {
-                        vis_commit_packed_u32(row_off + u32(px), bitcast<u32>(z), slot12);
-                    }
-                }
-                w0 += e0_dx;
-                w1 += e1_dx;
-                w2 += e2_dx;
-            }
-            w0_row += e0_dy;
-            w1_row += e1_dy;
-            w2_row += e2_dy;
-        }
-        return 0u;
-    }
-
-    let tx_min = s.min_px.x >> 3u;
-    let ty_min = s.min_px.y >> 3u;
-    let tx_max = s.max_px.x >> 3u;
-    let ty_max = s.max_px.y >> 3u;
-    for (var ty = ty_min; ty <= ty_max; ty++) {
-        let y0 = max(s.min_px.y, ty << 3u);
-        let y1 = min(s.max_px.y, (ty << 3u) + 7);
-        let fy0 = f32(y0) + 0.5;
-        let fy1 = f32(y1) + 0.5;
-        for (var tx = tx_min; tx <= tx_max; tx++) {
-            let x0 = max(s.min_px.x, tx << 3u);
-            let x1 = min(s.max_px.x, (tx << 3u) + 7);
-            let fx0 = f32(x0) + 0.5;
-            let fx1 = f32(x1) + 0.5;
-            let r0 = edge_fn(s.p1, s.p2, vec2f(select(fx0, fx1, e0_dx > 0.), select(fy0, fy1, e0_dy > 0.)));
-            if (r0 < 0.) || ((r0 == 0.) && (!tl0)) { continue; }
-            let r1 = edge_fn(s.p2, s.p0, vec2f(select(fx0, fx1, e1_dx > 0.), select(fy0, fy1, e1_dy > 0.)));
-            if (r1 < 0.) || ((r1 == 0.) && (!tl1)) { continue; }
-            let r2 = edge_fn(s.p0, s.p1, vec2f(select(fx0, fx1, e2_dx > 0.), select(fy0, fy1, e2_dy > 0.)));
-            if (r2 < 0.) || ((r2 == 0.) && (!tl2)) { continue; }
-
-            let a0 = edge_fn(s.p1, s.p2, vec2f(select(fx1, fx0, e0_dx > 0.), select(fy1, fy0, e0_dy > 0.)));
-            let a1 = edge_fn(s.p2, s.p0, vec2f(select(fx1, fx0, e1_dx > 0.), select(fy1, fy0, e1_dy > 0.)));
-            let a2 = edge_fn(s.p0, s.p1, vec2f(select(fx1, fx0, e2_dx > 0.), select(fy1, fy0, e2_dy > 0.)));
-            let all_inside = (a0 > 0.) && (a1 > 0.) && (a2 > 0.);
-
-            let t_start = vec2f(fx0, fy0);
-            var w0_row = edge_fn(s.p1, s.p2, t_start);
-            var w1_row = edge_fn(s.p2, s.p0, t_start);
-            var w2_row = edge_fn(s.p0, s.p1, t_start);
-            if all_inside {
-                for (var py = y0; py <= y1; py++) {
-                    var w0 = w0_row;
-                    var w1 = w1_row;
-                    let row_off = u32(py) * stride;
-                    for (var px = x0; px <= x1; px++) {
-                        let l0 = w0 * s.inv_area;
-                        let l1 = w1 * s.inv_area;
-                        let l2 = (1. - l0) - l1;
-                        let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
-                        if (z > 0.) && (z <= 1.) {
-                            vis_commit_packed_u32(row_off + u32(px), bitcast<u32>(z), slot12);
-                        }
-                        w0 += e0_dx;
-                        w1 += e1_dx;
-                    }
-                    w0_row += e0_dy;
-                    w1_row += e1_dy;
-                }
-            } else {
-                for (var py = y0; py <= y1; py++) {
-                    var w0 = w0_row;
-                    var w1 = w1_row;
-                    var w2 = w2_row;
-                    let row_off = u32(py) * stride;
-                    for (var px = x0; px <= x1; px++) {
-                        let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                        let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                        let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
-                        if in0 && in1 && in2 {
-                            let l0 = w0 * s.inv_area;
-                            let l1 = w1 * s.inv_area;
-                            let l2 = (1. - l0) - l1;
-                            let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
-                            if (z > 0.) && (z <= 1.) {
-                                vis_commit_packed_u32(row_off + u32(px), bitcast<u32>(z), slot12);
-                            }
-                        }
-                        w0 += e0_dx;
-                        w1 += e1_dx;
-                        w2 += e2_dx;
-                    }
-                    w0_row += e0_dy;
-                    w1_row += e1_dy;
-                    w2_row += e2_dy;
-                }
-            }
-        }
-    }
-    return 0u;
-}
-
-// Tiled 8x8 hierarchical 2-pass SW cluster rasterizer (Pass 1: depth, 6 storage buffers <= 8).
-// Rasterizes ALL triangles up to full clipped screen bounds (`route_large_to_hw = false` -> 0 dropped >64px tris!).
+// The clusters of which a triangle found no room for its packet, once more from their vertices.
+// The depth is final by now. Two programs may round the same depth differently in its last bits,
+// so what lies that close to it counts as the surface that was drawn.
+const SW_LEFT_ROUNDING: u32 = 16u;
 @compute @workgroup_size(64)
-fn vis_raster_sw_depth(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) num_wg: vec3u, @builtin(local_invocation_index) lane: u32) {
+fn vis_raster_payload_left(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let first = arrayLength(&vis_payload) - (SW_LEFT_WORDS + 1u);
+    if lane == 0u { wg_left = atomicLoad(&vis_payload[first + SW_LEFT_WORDS]); }
+    if workgroupUniformLoad(&wg_left) == 0u { return; }
     let total = min(sw_queue.count, arrayLength(&sw_queue.items));
-    if wg.x >= total { return; }
-    let wg_stride = max(num_wg.x, 1u);
     let dim = f.screen.xy;
     let dim_i = vec2i(dim);
     let stride = u32(dim_i.x);
-    let near_guard = camera_near() * 0.5;
-    let backface_cull = (sw_cfg.grid_meta.w & SW_CFG_BACKFACE_CULL) != 0u;
+    let cfg_disp = (sw_cfg.params.x != 0.) && (sw_cfg.grid_meta.z != SW_DISP_OFF);
     let cfg_wind_ovr = ((sw_cfg.grid_meta.w & SW_CFG_WIND_OVERRIDE) != 0u) && (sw_cfg.wind_ctrl.x > 0.);
-    for (var cluster_idx = wg.x; cluster_idx < total; cluster_idx += wg_stride) {
+    let cfg_alpha_map = ((sw_cfg.grid_meta.w & SW_CFG_ALPHA_MAP) != 0u) && (sw_cfg.grid_meta.x > 0u) && (sw_cfg.grid_meta.y > 0u);
+    for (var cluster_idx = wg.x; cluster_idx < total; cluster_idx += VIS_RASTER_WORKGROUPS) {
         let cluster = sw_queue.items[cluster_idx];
         if lane == 0u {
+            let marks = atomicLoad(&vis_payload[first + ((cluster_idx >> 5u) % SW_LEFT_WORDS)]);
+            wg_left = (marks >> (cluster_idx & 31u)) & 1u;
             let inst = model_instances[cluster.instance];
             let bm = affine(inst.mx, inst.my, inst.mz);
             wg_inst = inst;
@@ -1722,304 +1173,68 @@ fn vis_raster_sw_depth(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups
             let wind_on = cfg_wind_ovr || (sw_has_instance_wind(inst.refs.z) && ((f.weather.x != 0.) || (f.bend.x != 0u)));
             let cut_thr = sw_alpha_cutoff(inst, sw_cfg.wind_ctrl.w);
             wg_cutoff = cut_thr;
-            wg_flags = select(0u, 1u, wind_on) | select(0u, 2u, cut_thr > 0.);
+            wg_flags = select(0u, 1u, wind_on)
+                | select(0u, 2u, cut_thr > 0.)
+                | select(0u, 4u, cfg_disp)
+                | select(0u, 8u, cfg_alpha_map && (cut_thr > 0.));
         }
-        workgroupBarrier();
+        if workgroupUniformLoad(&wg_left) == 0u { continue; }
         let joint_base = wg_joint_base;
         let has_wind = (wg_flags & 1u) != 0u;
         let has_cutout = (wg_flags & 2u) != 0u;
+        let has_disp = (wg_flags & 4u) != 0u;
+        let has_alpha_map = (wg_flags & 8u) != 0u;
         let cutoff = wg_cutoff;
         let tri_n = triangles(cluster);
         for (var tri = lane; tri < tri_n; tri += 64u) {
-            let corner = corners(cluster, tri);
-            var c0: vec4f;
-            var c1: vec4f;
-            var c2: vec4f;
-            var tri_alpha = 1.0;
-            if (joint_base == 0u) && (!has_wind) && (!has_cutout) {
-                c0 = wg_mvp * vec4f(sw_decode_pos(corner.x), 1.);
-                c1 = wg_mvp * vec4f(sw_decode_pos(corner.y), 1.);
-                c2 = wg_mvp * vec4f(sw_decode_pos(corner.z), 1.);
-            } else {
-                let a = sw_xform_basic(corner.x, joint_base, has_wind, has_cutout);
-                let b = sw_xform_basic(corner.y, joint_base, has_wind, has_cutout);
-                let c = sw_xform_basic(corner.z, joint_base, has_wind, has_cutout);
-                c0 = a.clip; c1 = b.clip; c2 = c.clip;
-                tri_alpha = select(1.0, wg_inst.tint.a * (((a.alpha + b.alpha) + c.alpha) * (1. / 3.)), has_cutout);
-            }
-            if has_cutout && (tri_alpha < cutoff) { continue; }
-            if (c0.w <= near_guard) || (c1.w <= near_guard) || (c2.w <= near_guard) { continue; }
-            let iw0 = 1. / c0.w;
-            let iw1 = 1. / c1.w;
-            let iw2 = 1. / c2.w;
-            let p0 = (((c0.xy * iw0) * vec2f(0.5, -0.5)) + 0.5) * dim;
-            let p1 = (((c1.xy * iw1) * vec2f(0.5, -0.5)) + 0.5) * dim;
-            let p2 = (((c2.xy * iw2) * vec2f(0.5, -0.5)) + 0.5) * dim;
-            let rc = rasterize_tri_depth_pass(
-                p0, p1, p2, c0.z * iw0, c1.z * iw1, c2.z * iw2,
-                dim_i, stride, backface_cull, false,
-            );
-            if rc > 2u { continue; }
-        }
-        workgroupBarrier();
-    }
-}
-
-// Tiled 8x8 hierarchical 2-pass SW cluster rasterizer (Pass 2: payload, 8 storage buffers <= 8).
-// 100% tear-free at any contender count, deterministic on exact depth ties, 0 dropped >64px tris!
-@compute @workgroup_size(64)
-fn vis_raster_sw_payload(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) num_wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let total = min(sw_queue.count, arrayLength(&sw_queue.items));
-    if (wg.x == 0u) && (lane == 0u) {
-        let any_sw = min(total, 1u);
-        vis_resolve_args[1] = any_sw;
-        vis_resolve_args[4] = any_sw * ((u32(f.screen.x) + 7u) / 8u);
-        vis_resolve_args[5] = any_sw * ((u32(f.screen.y) + 7u) / 8u);
-        vis_resolve_args[6] = any_sw;
-    }
-    if wg.x >= total { return; }
-    let wg_stride = max(num_wg.x, 1u);
-    let dim = f.screen.xy;
-    let dim_i = vec2i(dim);
-    let stride = u32(dim_i.x);
-    let near_guard = camera_near() * 0.5;
-    let backface_cull = (sw_cfg.grid_meta.w & SW_CFG_BACKFACE_CULL) != 0u;
-    let cfg_wind_ovr = ((sw_cfg.grid_meta.w & SW_CFG_WIND_OVERRIDE) != 0u) && (sw_cfg.wind_ctrl.x > 0.);
-    for (var cluster_idx = wg.x; cluster_idx < total; cluster_idx += wg_stride) {
-        let cluster = sw_queue.items[cluster_idx];
-        if lane == 0u {
-            let inst = model_instances[cluster.instance];
-            let bm = affine(inst.mx, inst.my, inst.mz);
-            wg_inst = inst;
-            wg_base_m = bm;
-            wg_mvp = f.clip * bm;
-            wg_joint_base = inst.refs.y & JOINT_MASK;
-            let wind_on = cfg_wind_ovr || (sw_has_instance_wind(inst.refs.z) && ((f.weather.x != 0.) || (f.bend.x != 0u)));
-            let cut_thr = sw_alpha_cutoff(inst, sw_cfg.wind_ctrl.w);
-            wg_cutoff = cut_thr;
-            wg_flags = select(0u, 1u, wind_on) | select(0u, 2u, cut_thr > 0.);
-        }
-        workgroupBarrier();
-        let joint_base = wg_joint_base;
-        let has_wind = (wg_flags & 1u) != 0u;
-        let has_cutout = (wg_flags & 2u) != 0u;
-        let cutoff = wg_cutoff;
-        let tri_n = triangles(cluster);
-        for (var tri = lane; tri < tri_n; tri += 64u) {
-            let corner = corners(cluster, tri);
-            var c0: vec4f;
-            var c1: vec4f;
-            var c2: vec4f;
-            var tri_alpha = 1.0;
-            if (joint_base == 0u) && (!has_wind) && (!has_cutout) {
-                c0 = wg_mvp * vec4f(sw_decode_pos(corner.x), 1.);
-                c1 = wg_mvp * vec4f(sw_decode_pos(corner.y), 1.);
-                c2 = wg_mvp * vec4f(sw_decode_pos(corner.z), 1.);
-            } else {
-                let a = sw_xform_basic(corner.x, joint_base, has_wind, has_cutout);
-                let b = sw_xform_basic(corner.y, joint_base, has_wind, has_cutout);
-                let c = sw_xform_basic(corner.z, joint_base, has_wind, has_cutout);
-                c0 = a.clip; c1 = b.clip; c2 = c.clip;
-                tri_alpha = select(1.0, wg_inst.tint.a * (((a.alpha + b.alpha) + c.alpha) * (1. / 3.)), has_cutout);
-            }
-            if has_cutout && (tri_alpha < cutoff) { continue; }
-            if (c0.w <= near_guard) || (c1.w <= near_guard) || (c2.w <= near_guard) { continue; }
-            let iw0 = 1. / c0.w;
-            let iw1 = 1. / c1.w;
-            let iw2 = 1. / c2.w;
-            let p0 = (((c0.xy * iw0) * vec2f(0.5, -0.5)) + 0.5) * dim;
-            let p1 = (((c1.xy * iw1) * vec2f(0.5, -0.5)) + 0.5) * dim;
-            let p2 = (((c2.xy * iw2) * vec2f(0.5, -0.5)) + 0.5) * dim;
+            let t = setup_tri_displaced(cluster, tri, dim, dim_i, joint_base, has_wind, has_cutout, has_disp);
+            if (!t.valid) || (has_cutout && (!has_alpha_map) && (t.tri_alpha < cutoff)) { continue; }
             let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
-            let rc = rasterize_tri_payload_pass(
-                p0, p1, p2, c0.z * iw0, c1.z * iw1, c2.z * iw2,
-                payload, dim_i, stride, backface_cull, false,
-            );
-            if rc > 2u { continue; }
-        }
-        workgroupBarrier();
-    }
-}
-
-// Single-word packed 20-bit Reverse-Z depth + 12-bit slot single-pass SW rasterizer (8 storage buffers).
-// Exact 1-instruction race-free `atomicMax(&vis_depth[idx], (d20 << 12u) | slot12)` on portable WebGPU & Metal;
-// rasterizes all cluster triangles up to clipped screen bounds (`route_large_to_hw = false` -> 0 dropped tris!).
-@compute @workgroup_size(64)
-fn vis_raster_single_pass_packed(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) num_wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let total = min(sw_queue.count, arrayLength(&sw_queue.items));
-    if (wg.x == 0u) && (lane == 0u) {
-        let any_sw = min(total, 1u);
-        vis_resolve_args[1] = any_sw;
-        vis_resolve_args[4] = any_sw * ((u32(f.screen.x) + 7u) / 8u);
-        vis_resolve_args[5] = any_sw * ((u32(f.screen.y) + 7u) / 8u);
-        vis_resolve_args[6] = any_sw;
-    }
-    if wg.x >= total { return; }
-    let wg_stride = max(num_wg.x, 1u);
-    let dim = f.screen.xy;
-    let dim_i = vec2i(dim);
-    let stride = u32(dim_i.x);
-    let near_guard = camera_near() * 0.5;
-    let backface_cull = (sw_cfg.grid_meta.w & SW_CFG_BACKFACE_CULL) != 0u;
-    for (var cluster_idx = wg.x; cluster_idx < total; cluster_idx += wg_stride) {
-        let cluster = sw_queue.items[cluster_idx];
-        if lane == 0u {
-            let inst = model_instances[cluster.instance];
-            let bm = affine(inst.mx, inst.my, inst.mz);
-            wg_inst = inst;
-            wg_base_m = bm;
-            wg_mvp = f.clip * bm;
-            wg_joint_base = inst.refs.y & JOINT_MASK;
-        }
-        workgroupBarrier();
-        let joint_base = wg_joint_base;
-        let tri_n = triangles(cluster);
-        for (var tri = lane; tri < tri_n; tri += 64u) {
-            let corner = corners(cluster, tri);
-            var c0: vec4f;
-            var c1: vec4f;
-            var c2: vec4f;
-            if joint_base == 0u {
-                c0 = wg_mvp * vec4f(sw_decode_pos(corner.x), 1.);
-                c1 = wg_mvp * vec4f(sw_decode_pos(corner.y), 1.);
-                c2 = wg_mvp * vec4f(sw_decode_pos(corner.z), 1.);
-            } else {
-                let a = sw_xform_basic(corner.x, joint_base, false, false);
-                let b = sw_xform_basic(corner.y, joint_base, false, false);
-                let c = sw_xform_basic(corner.z, joint_base, false, false);
-                c0 = a.clip; c1 = b.clip; c2 = c.clip;
-            }
-            if (c0.w <= near_guard) || (c1.w <= near_guard) || (c2.w <= near_guard) { continue; }
-            let iw0 = 1. / c0.w;
-            let iw1 = 1. / c1.w;
-            let iw2 = 1. / c2.w;
-            let p0 = (((c0.xy * iw0) * vec2f(0.5, -0.5)) + 0.5) * dim;
-            let p1 = (((c1.xy * iw1) * vec2f(0.5, -0.5)) + 0.5) * dim;
-            let p2 = (((c2.xy * iw2) * vec2f(0.5, -0.5)) + 0.5) * dim;
-            let slot12 = ((((cluster_idx << 6u) ^ tri) + 1u) & 0x0fffu);
-            let slot_nz = select(slot12, 1u, slot12 == 0u);
-            let rc = rasterize_tri_single_pass_packed(
-                p0, p1, p2, c0.z * iw0, c1.z * iw1, c2.z * iw2,
-                slot_nz, dim_i, stride, backface_cull, false,
-            );
-            if rc == 1u {
-                atomicAdd(&sw_hw_indirect.index_count, 3u);
-                atomicAdd(&sw_hw_indirect.overflow_tris, 1u);
-            } else if rc == 0u {
-                atomicAdd(&sw_hw_indirect.sw_raster_tris, 1u);
-            } else {
-                atomicAdd(&sw_hw_indirect.culled_tris, 1u);
+            let tl0 = is_top_left(t.p1, t.p2);
+            let tl1 = is_top_left(t.p2, t.p0);
+            let tl2 = is_top_left(t.p0, t.p1);
+            let eff_cutoff = f32(u32(round(sat(cutoff / max(t.tri_alpha, 1e-4)) * 255.)) & 255u) * (1. / 255.);
+            let e0_dx = t.p1.y - t.p2.y; let e0_dy = t.p2.x - t.p1.x;
+            let e1_dx = t.p2.y - t.p0.y; let e1_dy = t.p0.x - t.p2.x;
+            let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
+            let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
+            var w0_row = edge_fn(t.p1, t.p2, p_start);
+            var w1_row = edge_fn(t.p2, t.p0, p_start);
+            var w2_row = edge_fn(t.p0, t.p1, p_start);
+            for (var py = t.min_px.y; py <= t.max_px.y; py++) {
+                var w0 = w0_row;
+                var w1 = w1_row;
+                var w2 = w2_row;
+                let row_off = u32(py) * stride;
+                for (var px = t.min_px.x; px <= t.max_px.x; px++) {
+                    let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
+                    let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
+                    let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
+                    if in0 && in1 && in2 {
+                        let l0 = w0 * t.inv_area;
+                        let l1 = w1 * t.inv_area;
+                        let l2 = (1. - l0) - l1;
+                        let z = l0 * t.z0 + l1 * t.z1 + l2 * t.z2;
+                        var keep_px = (z > 0.) && (z <= 1.);
+                        if keep_px && has_alpha_map {
+                            let p_uv = t.uv0 * l0 + t.uv1 * l1 + t.uv2 * l2;
+                            keep_px = sw_sample_height_alpha(p_uv * sw_cfg.params.zw, sw_cfg.grid_meta.x, sw_cfg.grid_meta.y).y >= eff_cutoff;
+                        }
+                        let idx = row_off + u32(px);
+                        if keep_px && ((bitcast<u32>(z) + SW_LEFT_ROUNDING) >= atomicLoad(&vis_depth[idx])) {
+                            atomicMax(&vis_payload[idx], payload);
+                        }
+                    }
+                    w0 += e0_dx;
+                    w1 += e1_dx;
+                    w2 += e2_dx;
+                }
+                w0_row += e0_dy;
+                w1_row += e1_dy;
+                w2_row += e2_dy;
             }
         }
         workgroupBarrier();
-    }
-}
-
-// Race-free 2-pass SW micro-triangle queue rasterizer (Pass 1: depth + HW overflow telemetry, 4 storage buffers).
-// Routes >64px triangles to `sw_hw_indirect` by default, or SW-rasterizes up to screen bounds when `SW_CFG_RASTER_LARGE_SW` is set.
-@compute @workgroup_size(64)
-fn vis_raster_micro_tris_depth(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) num_wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let total = min(sw_micro_tris.count, arrayLength(&sw_micro_tris.items));
-    if (wg.x == 0u) && (lane == 0u) {
-        let any_mt = min(total, 1u);
-        vis_resolve_args[1] = any_mt;
-        vis_resolve_args[4] = any_mt * ((u32(f.screen.x) + 7u) / 8u);
-        vis_resolve_args[5] = any_mt * ((u32(f.screen.y) + 7u) / 8u);
-        vis_resolve_args[6] = any_mt;
-    }
-    let tid = (wg.x * 64u) + lane;
-    let total_lanes = max(num_wg.x, 1u) * 64u;
-    let dim_i = vec2i(f.screen.xy);
-    let stride = u32(dim_i.x);
-    let backface_cull = (sw_cfg.grid_meta.w & SW_CFG_BACKFACE_CULL) != 0u;
-    let route_large = (sw_cfg.grid_meta.w & SW_CFG_RASTER_LARGE_SW) == 0u;
-    for (var i = tid; i < total; i += total_lanes) {
-        let mt = sw_micro_tris.items[i];
-        let payload = mt.tri_meta.x;
-        if payload == 0u { continue; }
-        let rc = rasterize_tri_depth_pass(
-            mt.p0_z0.xy, mt.p1_z1.xy, mt.p2_z2.xy,
-            mt.p0_z0.z, mt.p1_z1.z, mt.p2_z2.z,
-            dim_i, stride, backface_cull, route_large,
-        );
-        if rc == 1u {
-            atomicAdd(&sw_hw_indirect.index_count, 3u);
-            atomicAdd(&sw_hw_indirect.overflow_tris, 1u);
-        } else if rc == 0u {
-            atomicAdd(&sw_hw_indirect.sw_raster_tris, 1u);
-        } else {
-            atomicAdd(&sw_hw_indirect.culled_tris, 1u);
-        }
-    }
-}
-
-// Race-free 2-pass SW micro-triangle queue rasterizer (Pass 2: payload, 4 storage buffers).
-// 100% tear-free at any contender count and deterministic on exact depth ties (`atomicMax(&vis_payload[px], payload)`).
-@compute @workgroup_size(64)
-fn vis_raster_micro_tris_payload(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) num_wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let total = min(sw_micro_tris.count, arrayLength(&sw_micro_tris.items));
-    if (wg.x == 0u) && (lane == 0u) {
-        let any_mt = min(total, 1u);
-        vis_resolve_args[1] = any_mt;
-        vis_resolve_args[4] = any_mt * ((u32(f.screen.x) + 7u) / 8u);
-        vis_resolve_args[5] = any_mt * ((u32(f.screen.y) + 7u) / 8u);
-        vis_resolve_args[6] = any_mt;
-    }
-    let tid = (wg.x * 64u) + lane;
-    let total_lanes = max(num_wg.x, 1u) * 64u;
-    let dim_i = vec2i(f.screen.xy);
-    let stride = u32(dim_i.x);
-    let backface_cull = (sw_cfg.grid_meta.w & SW_CFG_BACKFACE_CULL) != 0u;
-    let route_large = (sw_cfg.grid_meta.w & SW_CFG_RASTER_LARGE_SW) == 0u;
-    for (var i = tid; i < total; i += total_lanes) {
-        let mt = sw_micro_tris.items[i];
-        let payload = mt.tri_meta.x;
-        if payload == 0u { continue; }
-        let rc = rasterize_tri_payload_pass(
-            mt.p0_z0.xy, mt.p1_z1.xy, mt.p2_z2.xy,
-            mt.p0_z0.z, mt.p1_z1.z, mt.p2_z2.z,
-            payload, dim_i, stride, backface_cull, route_large,
-        );
-        if rc > 2u { continue; }
-    }
-}
-
-// Single-word packed 20:12 micro-triangle queue rasterizer (4 storage buffers): 100% race-free 1 atomic/px!
-@compute @workgroup_size(64)
-fn vis_raster_micro_tris_packed(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) num_wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let total = min(sw_micro_tris.count, arrayLength(&sw_micro_tris.items));
-    if (wg.x == 0u) && (lane == 0u) {
-        let any_mt = min(total, 1u);
-        vis_resolve_args[1] = any_mt;
-        vis_resolve_args[4] = any_mt * ((u32(f.screen.x) + 7u) / 8u);
-        vis_resolve_args[5] = any_mt * ((u32(f.screen.y) + 7u) / 8u);
-        vis_resolve_args[6] = any_mt;
-    }
-    let tid = (wg.x * 64u) + lane;
-    let total_lanes = max(num_wg.x, 1u) * 64u;
-    let dim_i = vec2i(f.screen.xy);
-    let stride = u32(dim_i.x);
-    let backface_cull = (sw_cfg.grid_meta.w & SW_CFG_BACKFACE_CULL) != 0u;
-    let route_large = (sw_cfg.grid_meta.w & SW_CFG_RASTER_LARGE_SW) == 0u;
-    for (var i = tid; i < total; i += total_lanes) {
-        let mt = sw_micro_tris.items[i];
-        let payload = mt.tri_meta.x;
-        if payload == 0u { continue; }
-        let slot12 = payload & 0x0fffu;
-        let slot_nz = select(slot12, 1u, slot12 == 0u);
-        let rc = rasterize_tri_single_pass_packed(
-            mt.p0_z0.xy, mt.p1_z1.xy, mt.p2_z2.xy,
-            mt.p0_z0.z, mt.p1_z1.z, mt.p2_z2.z,
-            slot_nz, dim_i, stride, backface_cull, route_large,
-        );
-        if rc == 1u {
-            atomicAdd(&sw_hw_indirect.index_count, 3u);
-            atomicAdd(&sw_hw_indirect.overflow_tris, 1u);
-        } else if rc == 0u {
-            atomicAdd(&sw_hw_indirect.sw_raster_tris, 1u);
-        } else {
-            atomicAdd(&sw_hw_indirect.culled_tris, 1u);
-        }
     }
 }
 

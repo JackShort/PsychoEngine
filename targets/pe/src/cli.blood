@@ -27,22 +27,8 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
             s.kit_generate(cargs)
         } else if cop == "sdk.invoke" {
             s.sdk_invoke_native(cargs)
-        } else if cop == "render.capture" {
-            host_execute_render_capture(mut s, home, cargs)
-        } else if cop == "view.diagnose" {
-            host_execute_view_diagnose(mut s, home, cargs)
-        } else if cop == "render.sweep" {
-            host_execute_render_sweep(mut s, home, cargs)
-        } else if cop == "render.export" {
-            engine.execute_render_export(mut s, cargs)
-        } else if cop == "render.close" {
-            host_close_session_preview_worker(s, cargs)
-            engine.execute_render_close(mut s, cargs)
-        } else if cop == "session.close" {
-            host_close_session_preview_worker(s, cargs)
-            s.run(cop, cargs)
-        } else if cop == "asset.import" {
-            import_model_asset_host(mut s, cargs)
+        } else if host_request(cop) {
+            run_host_request(mut s, home, cop, cargs)
         } else if engine.is_compiled_run_op(cop) {
             run_compiled_op(mut s, home, cop, cargs)
         } else if s.plugins.commands.contains(cop) {
@@ -63,9 +49,11 @@ priv fn dispatch_program(
     mut svc: engine.EngineService, bundle: StockPluginBundle, home: str, op: str, payload: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe.ffi.net_tls.NetTlsRaw } {
     if browser_game_operation(svc, op, payload) {
         execute_host_runtime_op(mut svc, home, op, payload)
+    } else if host_request(op) {
+        run_host_request(mut svc, home, op, payload)
     } else if op == "script.run" {
         execute_host_script(mut svc, bundle, home, payload, run_compiled_op)
     } else if op == "build.verify" {
@@ -89,7 +77,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
     }
 }
 
-priv fn try_mcp_execution_call(
+fn try_mcp_execution_call(
     mcp: engine.McpServer,
     bundle: StockPluginBundle,
     pdir: str,
@@ -99,7 +87,7 @@ priv fn try_mcp_execution_call(
     trimmed: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Option<str>
-needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe.ffi.net_tls.NetTlsRaw } {
     if svc.folder is .None { return .None }
     let .Ok(req) = engine.parse_json_obj(trimmed) else { return .None }
     if (engine.j_opt_str(req, "jsonrpc") ?? "") != "2.0" { return .None }
@@ -137,7 +125,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
     } else if op_name == "run.sweep" {
         let sweep = run_compiled_op(mut svc, home, op_name, eff_args)
         submit_checked_sweep(pdir, mut svc, mut direct_db, home, move sweep)
-    } else if op_name == "script.submit" {
+    } else if op_name == "script.submit" || (host_request(op_name) && asks_for_job(op_name, eff_args)) {
         execute_direct_cli_background_job_unlocked(pdir, mut svc, mut direct_db, home, op_name, eff_args)
     } else if op_name == "job.wait" {
         execute_direct_cli_job_wait_unlocked(pdir, mut svc, mut direct_db, eff_args)
@@ -149,7 +137,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
         dispatch_program(mut svc, bundle, home, op_name, eff_args, run_compiled_op)
     }
     match move outcome {
-        .Ok(val) => .Some(mcp_stdio_tool_reply(id_json, val, false))
+        .Ok(val) => .Some(mcp_stdio_tool_reply_with_thumbs(svc, id_json, val, false))
         .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
     }
 }
@@ -165,9 +153,9 @@ priv fn run_mcp_stdio_with(
 needs {
     std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
     std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock,
-    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
-} {
+    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe.ffi.net_tls.NetTlsRaw } {
     let mcp = engine.McpServer.compact(domains, initial_session, include_output_schema)
+    mcp.notifies = true
     let home = engine.discover_engine_home(.None)
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let pending = std.bytes.Bytes.with_capacity(4096u64)
@@ -243,6 +231,7 @@ needs {
                                             }
                                         }
                                     }
+                                    mcp.note_calls(mut req_svc, trimmed)
                                     req_svc.close_all_compiled_runs()
                                     let save_err = save_changes(db_opt, mut req_svc)
                                     if save_err is .None && db_opt is .Some(_) {
@@ -263,7 +252,11 @@ needs {
                 }
                 .Ok((.None, _)) => match try_mcp_profile_gpu_call(mcp, svc, home, trimmed) {
                     .Some(pr) => .Some(pr)
-                    .None => handle_plain_tools(mut mcp, mut svc, bundle, trimmed)
+                    .None => {
+                        let answer = handle_plain_tools(mut mcp, mut svc, bundle, trimmed)
+                        mcp.note_calls(mut svc, trimmed)
+                        answer
+                    }
                 }
             }
 
@@ -276,6 +269,10 @@ needs {
             if mcp.tools_changed_pending {
                 mcp.tools_changed_pending = false
                 let _ = try std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n")
+            }
+            if mcp.resources_changed_pending {
+                mcp.resources_changed_pending = false
+                let _ = try std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n")
             }
         }
     }
@@ -381,6 +378,13 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
         return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(CLI_HELP), pretty: false }
     }
     let op = args[0u64].clone()
+    // Commands about the network and exports have a page of their own.
+    if args.len() > 1u64 && (args[1u64] == "--help" || args[1u64] == "-h") && !op.starts_with("export")
+        && op != "host" && op != "relay" && op != "mesh" && op != "proxy" {
+        if !op.contains(".") { return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(CLI_HELP), pretty: false } }
+        args = ["describe", op]
+        op = "describe"
+    }
     let serves = op == "serve" || op == "daemon"
 
     if op == "__job" {
@@ -461,11 +465,11 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     }
     if op == "api" { return CliOutcome { exit_code: 0u8, output_json: .Some(cli_api_json(mut svc, reg_summary)), output_text: .None, pretty } }
     if op == "profile.gpu" { return cli_handle_profile_gpu(args.view_of(), home, pretty) }
-    if op == "describe" && args.len() > 1u64 && args[1u64] == "profile.gpu" {
-        return CliOutcome { exit_code: 0u8, output_json: .Some(engine.profile_gpu_describe_json(svc.plugins)), output_text: .None, pretty }
-    }
     if op == "mcp" {
         let domains = parse_mcp_cli_domains(args.view_of(), lead_direct)
+        if engine.check_tool_names(svc, domains.view_of()) is .Err(f) {
+            return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("mcp")), output_text: .None, pretty }
+        }
         let include_output_schema = !lead_no_output_schema && !has_flag(args.view_of(), "--no-output-schema")
         if has_flag(args.view_of(), "--self-test") {
             return match run_mcp_self_test(mut svc, bundle, reg_summary, domains.view_of()) {
@@ -628,7 +632,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     svc.close_all_compiled_runs()
     if direct_db is .Some(db) {
         if direct_res is .Ok(_) {
-            if save_changes(direct_db, mut svc) is .Some(sf) {
+            if save_command(direct_db, mut svc) is .Some(sf) {
                 close_project_database(db, mut svc)
                 return CliOutcome { exit_code: 1u8, output_json: .Some(sf.to_envelope_json(op)), output_text: .None, pretty }
             }
@@ -664,7 +668,7 @@ priv fn execute_direct_network_cli_op(
     payload_json: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
     let state_dir = svc.library.home.clone()
     let ctrl_op = if op == "network.play" { "play" }
         else if op == "network.pause" { "pause" }
@@ -714,15 +718,7 @@ needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Erra
     let out = if op == "network.listen" {
         execute_plugin_job_loop_with(mut svc, bundle, op, payload_json, "", run_compiled_op, new_random_hex()?)?
     } else { run_host_plugin(mut svc, bundle, state_dir, op, payload_json, run_compiled_op)? }
-    if op == "network.listen" || op == "network.standby" {
-        let transport = match engine.parse_json_obj(out) {
-            .Ok(ov) => engine.j_opt_str(ov, "transport") ?? "ws"
-            .Err(_) => "ws"
-        }
-        if transport == "ws" {
-            return cli_nw_spawn_worker(state_dir, op, payload_json, out, svc)
-        }
-    }
+    if op == "network.listen" || op == "network.standby" { return cli_nw_spawn_worker(state_dir, op, payload_json, out, svc) }
     .Ok(out)
 }
 

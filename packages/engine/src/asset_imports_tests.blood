@@ -396,6 +396,49 @@ fn imports_all_asset_kinds() -> Result<(), EngineFault> needs { std.sys.Env, Err
     end_service(mut svc, db)
 }
 
+test "a baked material is a surface of the project, stored with its file" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(bakes_a_material())
+    }
+}
+
+fn bakes_a_material() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("bakes")?
+    assert (try std.sys.Fs.make_dir_all("${db.root}/assets/in")).is_ok()
+    let red = Vec.new<u8>()
+    for _ in 0u64..16u64 { red.push(200u8); red.push(20u8); red.push(20u8); red.push(255u8) }
+    let png = art.png_encode_rgba(red.view_of(), 4u32, 4u32) catch { _ => Vec.new<u8>() }
+    assert (try std.sys.Fs.write("${db.root}/assets/in/red.png", png)).is_ok()
+    let rights = "\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true"
+    let red_in = folder_asks(mut svc, "asset.import", "\"session\":\"${sid}\",\"base\":\"${head_of(svc)}\",\"id\":\"red\",\"path\":\"assets/in/red.png\",${rights},\"settings\":{\"kind\":\"surface\"},\"requestKey\":\"r\"")
+    assert red_in.contains("\"slot\":0")
+    let set = folder_asks(mut svc, "material.set", "\"session\":\"${sid}\",\"base\":\"${head_of(svc)}\",\"id\":\"plain\",\"material\":{\"baseSurface\":\"red\",\"roughness\":0.5,\"emission\":2},\"requestKey\":\"m\"")
+    assert set.contains("\"revision\":")
+    let head = head_of(svc)
+    let ask = "\"session\":\"${sid}\",\"base\":\"${head}\",\"id\":\"baked\",\"material\":\"plain\",\"edge\":512"
+    // What it cannot do says so and changes nothing
+    assert folder_asks(mut svc, "material.bake", "${ask},\"requestKey\":\"b\"".replace("512", "256")).starts_with("invalid_request\nedge must be 512")
+    assert folder_asks(mut svc, "material.bake", "${ask},\"requestKey\":\"b\"".replace("plain", "nothing")).contains("nothing")
+    let shown = folder_asks(mut svc, "material.bake", "${ask},\"dryRun\":true")
+    assert shown.contains("\"dryRun\":true") && head_of(svc) == head
+    let done = folder_asks(mut svc, "material.bake", "${ask},\"requestKey\":\"b\"")
+    assert done.contains("\"revision\":") && done.contains("does not store emission") && head_of(svc) != head
+    let after = svc.store.read_revision(head_of(svc))?
+    let .Some(baked) = after.assets.get_view("baked") else { assert false; return .Ok(()) }
+    assert baked.format == "surface"
+    let kept = std.sys.Fs.read("${db.root}/.engine/blobs/${baked.digest}") catch { _ => Vec.new<u8>() }
+    assert pe_codec.digest(kept.view_of()) == baked.digest
+    let levels = art.parse_material_stream(kept.view_of()) catch { _ => { assert false; return .Ok(()) } }
+    let tile = art.decode_material_tile(kept.view_of(), levels[0u64]) catch { _ => { assert false; return .Ok(()) } }
+    assert tile.color[0u64] > tile.color[1u64] + 60u8
+    // The code of a material runs on a graphics card only
+    assert after.put_record("materials/coded.json", .Some("{\"surface\":\"var o = p; return o;\"}")) is .Ok(_)
+    assert bake_into_project(mut after, "other", "coded", BakeMaterialOptions.default_with(512u32), pe_codec.SortedMap.new<BakeSurfaceInput>()) is .Err(EngineFault { code: "unsupported_material", .. })
+    // The same request again gives the same answer
+    assert folder_asks(mut svc, "material.bake", "${ask},\"requestKey\":\"b\"") == done
+    end_service(mut svc, db)
+}
+
 test "a recording needs a cue, and only a recording has one" {
     let p = Project.blank("cues", "Cues")
     let digest = pe_codec.digest_str("x")
@@ -565,4 +608,68 @@ needs { Errands, AssetCooker, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.c
     assert rep.cooked_models >= 1u64 && rep.cooked_audio == 1u64
     assert (std.sys.Fs.exists("${out_dir}/app-${rep.build_id}/audio/source.wav") catch { _ => false })
     end_service(mut svc, db)
+}
+
+test "an import refuses a setting that nothing reads" {
+    let rows: [(str, str, str)] = [
+        ("glb", "{\"visual\":true,\"triangles\":900,\"file\":\"a.glb\",\"report\":{},\"materials\":{\"Wall\":{\"textureEdge\":1024}}}", ""),
+        ("glb", "{\"nonsense\":true}", "settings.nonsense: a model has no such setting"),
+        ("glb", "{\"vertexColors\":\"rgba\"}", ""),
+        ("glb", "{\"vertexColors\":\"ignore\"}", "settings.vertexColors: a model takes the vertex colors and alpha that its file has"),
+        ("png", "{\"kind\":\"surface\",\"vertexColors\":\"rgba\"}", "a surface has no such setting"),
+        ("glb", "{\"clustered\":{\"pageKiB\":96}}", ""),
+        ("glb", "{\"clustered\":{\"nearSupportKiB\":4}}", "settings.clustered.nearSupportKiB: this engine adds no extra faces"),
+        ("zip", "{\"maps\":{\"color\":\"a.png\"}}", "settings.maps: this engine does not support it"),
+        ("fbx", "{\"materials\":{\"Wall\":{\"normal\":\"a.png\"}}}", "settings.materials.Wall.normal: this engine does not support it"),
+        ("zip", "{\"kind\":\"surface\",\"maps\":{\"color\":\"a.png\"},\"slot\":4}", ""),
+        ("png", "{\"kind\":\"surface\",\"triangles\":4}", "a surface has no such setting"),
+        ("wav", "{\"cue\":\"bell\",\"gain\":0.5}", "settings.gain: needs stream true"),
+        ("wav", "{\"cue\":\"bell\",\"gain\":0.5,\"stream\":true}", ""),
+        ("png", "{\"interface\":true}", ""),
+        ("ttf", "{\"size\":4}", "this kind of file has no such setting"),
+    ]
+    for (ending, text, why) in rows {
+        let told = match check_import_settings(object_value(text), ending) { .Ok(_) => "", .Err(f) => f.message.clone() }
+        assert told.is_empty() == why.is_empty()
+        assert told.contains(why)
+    }
+}
+
+/// The quad on a bone that swings for a second, with a key for each 60th of it.
+priv fn swinging_quad() -> Vec<u8> {
+    let mf = art.ModelFile.read(make_test_vmd1_quad("swing").view_of()) catch { _ => return Vec.new<u8>() }
+    mf.model.pieces[0u64].node = .Some(0u64)
+    mf.model.rig.nodes.push(world.RigNode { name: "root", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+    for k in 0u64..61u64 {
+        let t = k.to_f32() / 60.0f32
+        mf.stream.keys.push(world.RigKey { time: t, value: pe_math.Quat.from_rotation_y(std.f32.sin(t * pe_math.TAU_F32) * 0.7f32).to_array() })
+    }
+    mf.model.rig.clips.push(world.RigClip { name: "swing", length: 1.0f32, channels: [world.RigChannel { node: 0u64, path: .Rotation, curve: .Linear, first: 0u64, count: 61u64 }] })
+    mf.write()
+}
+
+test "a pinned model holds its clips packed, unless its settings keep them exact" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(pins_a_model())
+    }
+}
+
+fn pins_a_model() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("pins")?
+    assert (try std.sys.Fs.make_dir_all("${db.root}/assets/in")).is_ok() && (try std.sys.Fs.write("${db.root}/assets/in/swing.model", swinging_quad())).is_ok()
+    for (id, settings, packed) in [("swing", "{}", true), ("stiff", "{\"clipPrecision\":\"exact\"}", false)] {
+        let made = folder_asks(mut svc, "asset.import", "\"session\":\"${sid}\",\"base\":\"${head_of(svc)}\",\"id\":\"${id}\",\"path\":\"assets/in/swing.model\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":${settings},\"requestKey\":\"in-${id}\"")
+        assert made.contains("\"revision\"")
+        let told = folder_asks(mut svc, "plugin.animation.bind", "\"session\":\"${sid}\",\"base\":\"${head_of(svc)}\",\"asset\":\"${id}\",\"requestKey\":\"pin-${id}\"")
+        let row = value_below(object_value(told), ["details"])
+        assert j_opt_bool(row, "bound", false) && j_opt_bool(row, "packed", !packed) == packed && j_opt_u64(row, "keys", 0u64)? == 61u64
+        let size = value_below(row, ["animation"])
+        assert j_opt_u64(size, "packedClips", 9u64)? == (if packed { 1u64 } else { 0u64 })
+        assert (j_opt_u64(size, "bytes", 0u64)? < j_opt_u64(size, "bytesBefore", 0u64)?) == packed
+        // The simulation reads the pin
+        let p = svc.store.read_revision(head_of(svc))?
+        let .Some(a) = p.assets.get_view(id) else { assert false; return .Ok(()) }
+        assert world.decode_pose_binding(value_below(object_value(a.settings_json), [world.POSE_BINDING_FIELD])) is .Ok(_)
+    }
+    .Ok(())
 }

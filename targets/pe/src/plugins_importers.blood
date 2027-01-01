@@ -46,10 +46,12 @@ pub fn review_live_model_host(
 }
 
 /// Core pure-Venom metered model cooking helper backing `ImportersAssetCooker` and `import_model_asset_host`.
+/// With `imported`, it takes only what the settings select. A stored document is read without it.
 pub fn cook_model_via_importers(
     file: str,
     raw: [u8],
     settings_json: str,
+    imported: bool = false,
 ) -> Result<engine.CookedModelAsset, engine.EngineFault> {
     let limits = pe_importers.ImportLimits.verified_model(raw.len())
     if raw.len() > limits.max_file_bytes {
@@ -62,7 +64,9 @@ pub fn cook_model_via_importers(
     }
     let err_opt: Option<pe_importers.ImportError> = .None
     let metered = std.fuel.run_metered<Option<pe_importers.CookedModelOutput>>(limits.fuel_budget, || {
-        match try pe_importers.import_model_asset_with_limits(file, raw, settings_json, limits) {
+        let made = if imported { try pe_importers.import_selected_model(file, raw, settings_json, limits) }
+            else { try pe_importers.import_model_asset_with_limits(file, raw, settings_json, limits) }
+        match move made {
             .Ok(out) => .Some(move out)
             .Err(e) => { err_opt = .Some(move e); .None }
         }
@@ -266,6 +270,7 @@ priv fn try_import_hair_or_alembic_host(
         .None => std.json.object().finish()
     }
     if !(settings is .Object { .. }) { return .Ok(.None) }
+    engine.check_import_settings(settings, ending)?
     if settings.get_view("stream") is .Some(sv) && !(sv is .Null) { return .Ok(.None) }
     let kind = engine.j_opt_str(settings, "kind") ?? ""
     if kind == "surface" || kind == "profile" { return .Ok(.None) }
@@ -392,7 +397,7 @@ priv fn try_import_hair_or_alembic_host(
 /// BLAKE3 digest + canonical JSON report.
 pub layer ImportersAssetCooker: engine.AssetCooker {
     fn cook_model(file: str, raw: [u8], settings_json: str) -> Result<engine.CookedModelAsset, engine.EngineFault> {
-        cook_model_via_importers(file, raw, settings_json)
+        cook_model_via_importers(file, raw, settings_json, true)
     }
 }
 

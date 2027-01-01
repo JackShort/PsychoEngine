@@ -1,0 +1,90 @@
+/// Which settings `asset.import` takes. A setting that nothing reads is refused, so that a typing
+/// error or a wish that this engine cannot fulfil does not pass as done.
+namespace engine
+
+/// What the engine or a plugin reads from a stored asset of any kind, and what an import writes there.
+/// The latter comes back when somebody imports with the settings of an earlier asset.
+priv const STORED_SETTINGS: str = " kind files startup distribute report importer sourceDigest recipe pcm profile motion poseBinding provenance origins inputs localCredits role liveCloth cloth liveGroom groomSim breakable sockets character deformer skinning skinDeformer dqSkinning mlDeformer ml_deformer microDisplacement displacement displacementScale displacementFrequency heightMap heightmap hybrid scale scaleM bias frequency alphaCutoff uvTile "
+
+priv const MODEL_SETTINGS: str = " visual file scene nodes excludeNodes allNodes clips metresPerUnit up rotation fitWidth fitHeight fitDepth pivot offset morphs triangles coarseTriangles threshold levels lockBorders preserveShells maxCoarseError mergeStatic spatialChunks clustered clipPrecision weldVertices generateTangents materials roughness metallic emission flipGreen gain rootMotion markers locomotion rig animations topology uv measure stream anchoredCloth retarget surface lodAdvice coarseAllocation "
+
+/// What a model takes for all of its materials, or for one in `materials`.
+priv const MATERIAL_SETTINGS: str = " material shading groom relief heightMm wetness virtual foliage textureEdge loadEarly cutoff "
+
+priv const HAIR_SETTINGS: str = " hairGroom hair_groom groom cvsPerStrand cvs_per_strand guideStride guide_stride childStrandsPerGuide child_strands_per_guide "
+
+priv const SURFACE_SETTINGS: str = " maps material file slot flags visual roughness metallic gain flipGreen textureEdge virtual stream "
+
+/// The settings of the older engine that no importer of this one reads, and what to do instead.
+priv fn missing_setting(key: str) -> Option<str> {
+    let instead = match key {
+        "maps" | "color" | "normal" | "orm" | "occlusion" | "alpha" | "emissive" | "roughness" | "metallic" | "emission" =>
+            "Link the pictures in the source file, or import them with settings.kind surface and name that asset in settings.materials.<name>.material"
+        "height" => "Name the height map in the source file, as extras.psychoengine.height"
+        "scattering" | "cavity" | "wrinkles" | "skinMapEdge" => "Skin uses the color, normal and roughness of the file"
+        "layer" => "Make a custom material with material.set, and name it in settings.materials.<name>.material"
+        "lightmap" => "Bake the light of the level with scene.bake"
+        "keepFoliage" => "Raise coarseTriangles, or set levels, to keep more of a crown"
+        "fps" => "Set the sample rate in the program that writes the file"
+        _ => return .None
+    }
+    .Some("this engine does not support it. ${instead}")
+}
+
+priv fn setting_known(lists: [str], key: str) -> bool {
+    for list in lists { if list.contains(" ${key} ") { return true } }
+    false
+}
+
+priv fn setting_error(what: str, why: str) -> EngineFault { EngineFault.new("invalid_request", "settings.${what}: ${why}") }
+
+/// Checks the settings of a request for the import of a file with this ending, in small letters.
+pub fn check_import_settings(settings: std.json.Value, ending: str) -> Result<(), EngineFault> {
+    let .Object { keys, values } = settings else { return .Err(EngineFault.new("invalid_request", "settings must be an object")) }
+    let kind = j_opt_str(settings, "kind") ?? ""
+    let lists = Vec.new<str>()
+    lists.push(STORED_SETTINGS.clone())
+    let streamed = j_opt_bool(settings, "stream", false)
+    let what = if kind == "surface" {
+        lists.push(SURFACE_SETTINGS.clone())
+        "a surface"
+    } else if ending == "wav" || ending == "ogg" || ending == "flac" || ending == "mp3" {
+        lists.push(" cue caption stream ")
+        if streamed { lists.push(" codec start seconds gain mono ") }
+        if streamed { "a streamed recording" } else { "a recording without stream" }
+    } else if kind != "profile" && (ending == "model" || is_model_source_ending(ending)) {
+        lists.push(MODEL_SETTINGS.clone())
+        lists.push(MATERIAL_SETTINGS.clone())
+        lists.push(HAIR_SETTINGS.clone())
+        "a model"
+    } else {
+        lists.push(" interface stream ")
+        "this kind of file"
+    }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if setting_known(lists.view_of(), key) || values[i] is .Null { continue }
+        if key == "vertexColors" && what == "a model" {
+            if values[i].as_str() == .Some("rgba") { continue }
+            return .Err(setting_error(key, "a model takes the vertex colors and alpha that its file has, so \"rgba\" is the only value"))
+        }
+        if missing_setting(key) is .Some(why) { return .Err(setting_error(key, why)) }
+        if key == "codec" || key == "start" || key == "seconds" || key == "gain" || key == "mono" {
+            if what == "a recording without stream" { return .Err(setting_error(key, "needs stream true")) }
+        }
+        return .Err(setting_error(key, "${what} has no such setting"))
+    }
+    if art_cook.waiting_faces_setting(settings) is .Some(key) {
+        return .Err(setting_error("clustered.${key}", art_cook.NO_WAITING_FACES))
+    }
+    if what == "a model" && settings.get_view("materials") is .Some(.Object { keys: names, values: rows }) {
+        for i in 0u64..names.len() {
+            let .Object { keys: fields, .. } = rows[i] else { return .Err(setting_error("materials.${names[i]}", "is an object")) }
+            for k in 0u64..fields.len() {
+                if MATERIAL_SETTINGS.contains(" ${fields[k]} ") { continue }
+                return .Err(setting_error("materials.${names[i]}.${fields[k]}", missing_setting(fields[k]) ?? "a material has no such setting"))
+            }
+        }
+    }
+    .Ok(())
+}

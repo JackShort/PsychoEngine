@@ -1,0 +1,58 @@
+/// What the call for a vine writes down, and what it refuses.
+namespace recipe
+
+test "a vine is one step that keeps its limits and its leaves" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        let wall = part("wall", box(4.0, 3.0, 0.2).cut(box(1.0, 1.0, 1.0)))
+        let leaf = box(0.04, 0.001, 0.06)
+        let around = box(1.2, 1.2, 1.0)
+        let ivy = vine(wall, [[-1.0, -1.5, -0.1], [1.0, -1.5, -0.1]], reach: 2.5, every: 0.2, on: [patch("front")], bare: [patch_inside(around)], below: 1.0, leaves: [leaf, leaf], leaf_every: 0.05, pull: 0.25)
+        part("ivy", ivy)
+        r = report()
+    }
+    let d = sound_doc(r)
+    let found = 0u64
+    for n in d.nodes {
+        if n.op is .Vine { roots, growth, leaves, foliage, seed, .. } {
+            found += 1
+            assert roots.len() == 2u64 && leaves.len() == 2u64 && leaves[0] == leaves[1] && seed == 1u32
+            assert growth.reach == 2.5 && growth.every == 0.2 && growth.width == 0.02 && growth.pull == .Some(0.25) && growth.toward is .Some(_)
+            assert growth.on.len() == 1u64 && growth.bare.len() == 1u64 && growth.below == .Some(1.0) && growth.above is .None
+            assert foliage.every == .Some(0.05) && foliage.lift == .Some(30.0)
+            assert n.op.inputs().len() == 4u64
+            let other = n.op.with_inputs([0u32, 1u32, 2u32, 3u32])
+            assert other.inputs() == [0u32, 1u32, 2u32, 3u32]
+        }
+    }
+    assert found == 1u64
+    // It clings to the wall, so it belongs to it and may touch it.
+    assert d.parts[1].parent == .Some("wall") && holds(d.parts[1].touches, "wall")
+    let text = std.json.encode(d)
+    let back = (try std.json.decode<Doc>(text)).ok() ?? Doc.empty()
+    assert std.json.encode(back) == text
+}
+
+test "a vine without pull grows to all sides and one without leaves says nothing about them" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        part("ivy", vine(box(4.0, 3.0, 0.2), [[0.0, -1.5, -0.1]], pull: 0.0, wander: 0.0))
+        r = report()
+    }
+    let d = sound_doc(r)
+    let bare = [n.op.clone() for n in d.nodes if n.op is .Vine { .. }]
+    assert bare.len() == 1u64 && std.json.encode(bare[0]) == "{\"op\":\"vine\",\"over\":0,\"roots\":[[0.0,-1.5,-0.1]],\"growth\":{\"reach\":2.0,\"every\":0.3,\"width\":0.02},\"foliage\":{},\"seed\":1}"
+}
+
+test "a vine without a root, too thick, or with no height left is refused" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        let wall = box(4.0, 3.0, 0.2)
+        let one = vine(wall, [])
+        let two = vine(wall, [[0.0, -1.5, -0.1]], every: 0.1, width: 0.08)
+        let three = vine(wall, [[0.0, -1.5, -0.1]], above: 1.0, below: 0.5)
+        part("ivy", union([one, two, three]))
+        r = report()
+    }
+    assert codes(r) == "missing_argument out_of_range out_of_range "
+}

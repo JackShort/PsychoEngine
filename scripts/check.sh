@@ -65,6 +65,13 @@ load_workspace() {
     run_venom_slot test load .
     return $?
   fi
+  # After an upgrade of the compiler the store still names the standard library of the old one. A check that names no
+  # folder moves it on, a little faster than a whole load.
+  if grep -q 'store is pinned to another' "$said"; then
+    rm -f "$said"
+    run_venom_slot test check --all-errors
+    return $?
+  fi
   cat "$said" >&2
   rm -f "$said"
   return 1
@@ -125,6 +132,19 @@ run_venom_lint_ro() {
   cat "$said.err" >&2
   rm -f "$said" "$said.err"
   return "$rc"
+}
+
+# Builds the players that the tests listed in $1 need, if they are missing or outdated. scripts/player_tests.txt names
+# those tests. Without one of them this is a single awk over the list: no Python, no digest and no compiler.
+ready_players() {
+  needs=$(awk -F '\t' '
+    NR == FNR { if ($0 !~ /^#/ && NF == 2) kinds[$2] = kinds[$2] " " $1; next }
+    { sub(/ \(depth [0-9]+, [A-Za-z]+\)$/, ""); if ($0 in kinds) want = want kinds[$0] }
+    END { if (want ~ /native/) print "native"; if (want ~ /web/) print "web" }
+  ' "$ROOT/scripts/player_tests.txt" "$1") || return 1
+  [ -n "$needs" ] || return 0
+  # shellcheck disable=SC2086
+  python3 -B "$ROOT/scripts/ready_players.py" $needs
 }
 
 require_venom() {
@@ -227,33 +247,18 @@ run_changed() {
   changed_dir=$(mktemp -d "$ROOT/target/check-changed-XXXXXX")
   plan_json="$changed_dir/plan.json"
   list_out="$changed_dir/list.txt"
-  targets_tmp="$changed_dir/targets.txt"
+  targets_tmp="$changed_dir/target.txt"
   lint_tmp="$changed_dir/lint.txt"
   unit_tmp="$changed_dir/unit.txt"
   trap 'rm -rf "$changed_dir"' EXIT INT TERM
 
+  # It says resolved_base, the counts and what else to check, and writes the lists named above
   if [ -n "$base_ref" ]; then
-    python3 -B "$ROOT/scripts/changed_targets.py" --root "$ROOT" --base "$base_ref" --json > "$plan_json"
+    plan=$(python3 -B "$ROOT/scripts/changed_targets.py" --root "$ROOT" --base "$base_ref" --for-shell "$changed_dir")
   else
-    python3 -B "$ROOT/scripts/changed_targets.py" --root "$ROOT" --json > "$plan_json"
+    plan=$(python3 -B "$ROOT/scripts/changed_targets.py" --root "$ROOT" --for-shell "$changed_dir")
   fi
-
-  resolved_base=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field base)
-  python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field testTargets > "$targets_tmp"
-  python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field lintFiles > "$lint_tmp"
-  python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field unitTests > "$unit_tmp"
-  changed_count=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field changedFiles | wc -l | tr -d ' ')
-  target_count=$(wc -l < "$targets_tmp" | tr -d ' ')
-  lint_count=$(wc -l < "$lint_tmp" | tr -d ' ')
-  unit_count=$(wc -l < "$unit_tmp" | tr -d ' ')
-
-  check_pin=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkPin)
-  toolchain_changed=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field toolchainChanged)
-  check_shaders=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkShaders)
-  check_particle_shaders=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkParticleShaders)
-  check_recipes=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkRecipes)
-  check_projects=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkProjects)
-  check_play=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkPlay)
+  eval "$plan"
 
   skip_soaks=1
   if [ "$all_tags" -eq 1 ] || [ "${PE_INCLUDE_SOAKS:-0}" = "1" ]; then
@@ -302,6 +307,7 @@ run_changed() {
   if [ "$check_play" = "1" ]; then
     python3 -B "$ROOT/scripts/play_texts.py" --check
   fi
+  python3 -B "$ROOT/plugins/vfx/embed_examples.py" --check
 
   if [ "$target_count" -gt 0 ] || [ "$lint_count" -gt 0 ]; then
     require_venom
@@ -323,6 +329,7 @@ run_changed() {
       run_venom_lint_ro test --format=json "$@" > "$changed_dir/lint.json" || lint_rc=$?
       if [ "$lint_rc" -gt 1 ]; then
         echo "error: venom lint failed with exit code $lint_rc" >&2
+        head -c 2000 "$changed_dir/lint.json" >&2
         exit "$lint_rc"
       fi
       strict_lint "$changed_dir/lint.json" show
@@ -361,7 +368,14 @@ run_changed() {
         # A time for a test that is not among them is refused.
         slow="pe.every recipe gives the document that it always gave"
         if grep -qF "$slow" "$list_out"; then set -- --timeout="$slow=400" "$@"; fi
+        players_rc=0
+        ready_players "$list_out" || players_rc=$?
         run_venom_slot test test "--$test_mode" --all-reaching --timeout=300 "$@"
+        # The other tests ran all the same, but without its players the check has not passed.
+        if [ "$players_rc" -ne 0 ]; then
+          echo "error: a player could not be built, see above" >&2
+          exit "$players_rc"
+        fi
       elif [ "$list_rc" -eq 2 ] && grep -q '^refused .*: no matching tests$' "$list_out" && ! grep -q 'unknown test target' "$list_out"; then
         if grep -q '^refused --skip-tag ' "$list_out"; then
           echo "==> [changed] 0 non-soak/gpu-bench Venom tests reached (only tagged soak/gpu-bench tests matched; re-run with --all-tags to include them)"
@@ -414,6 +428,7 @@ run_fast() {
   run_venom_lint_ro test --format=json packages/ plugins/ ffi/ targets/ > "$lint_json" || lint_rc=$?
   if [ "$lint_rc" -gt 1 ]; then
     echo "error: venom lint failed with exit code $lint_rc" >&2
+    head -c 2000 "$lint_json" >&2
     exit "$lint_rc"
   fi
   strict_lint "$lint_json"

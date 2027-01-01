@@ -96,6 +96,9 @@ struct WebEffects {
     fluids: pe_fluids_render.FluidsPresentation = pe_fluids_render.FluidsPresentation {}
     wet: bool = false
     // #endif pe-fluids
+    // #if pe-displacement
+    displacement: pe_displacement.DisplacementState = pe_displacement.DisplacementState.dormant()
+    // #endif pe-displacement
     // #if pe-sdf
     sculpts: pe_sdf.SculptSurfaces = pe_sdf.SculptSurfaces {}
     // #endif pe-sdf
@@ -197,6 +200,9 @@ fn WebEffects.prepare_terrain_with_drain(
 // #endif pe-terrain
 
 fn WebEffects.retire_all(mut fx: WebEffects, mut d: pe_gpu_abi.GpuDevice) {
+    // #if pe-displacement
+    fx.displacement.retire(mut d)
+    // #endif pe-displacement
     // #if pe-atmosphere
     fx.atmosphere.retire_all(mut d)
     // #endif pe-atmosphere
@@ -263,6 +269,9 @@ fn WebEffects.precompile(
         fx.vfx.prepare(mut k.dev, painter.plugin_frame_layout(), sim, vframe, fx.vfx.last_depth_view_id)?
         fx.vfx.active = false
         fx.vfx.niagara_active = false
+    }
+    if !plugins.slots.is_empty() && world.plugin_view(plugins.slots[0u64].vfx) is .Some(sim) && pe_vfx.vfx_state_may_have_rows(sim.vfx) {
+        let _ = fx.vfx.prepare_programs(mut k.dev, painter.plugin_frame_layout())?
     }
     // #endif pe-vfx
     .Ok(())
@@ -383,9 +392,12 @@ fn WebEffects.encode(
     // #endif pe-destruction
     // #if pe-vfx
     if fx.vfx.active {
-        fx.vfx.encode(point, mut e, ctx.frame_group, ctx.pass_ctx, mut d, ctx.path_shown)
+        fx.vfx.encode(point, mut e, ctx.frame_group, ctx.pass_ctx, mut d, ctx.path_shown, .Some(ctx.color_image.id), ctx.motion_view.id)
     }
     // #endif pe-vfx
+    // #if pe-displacement
+    fx.displacement.encode_stage(point, ctx, mut e, mut d)
+    // #endif pe-displacement
 }
 
 fn WebEffects.check(fx: WebEffects) -> Result<(), str> {
@@ -410,6 +422,9 @@ fn WebEffects.check(fx: WebEffects) -> Result<(), str> {
     // #if pe-vfx
     if fx.vfx.active { fx.vfx.check()? }
     // #endif pe-vfx
+    // #if pe-displacement
+    fx.displacement.check()?
+    // #endif pe-displacement
     // #if pe-deformer
     if fx.deformer.fault is .Some(why) { return .Err(why.clone()) }
     // #endif pe-deformer
@@ -621,6 +636,6 @@ fn WebEffects.camera(
 fn web_visible_vfx(plugins: WebPluginSet) -> Option<view pe_vfx.VfxState> {
     if plugins.slots.is_empty() { return .None }
     let .Some(sim) = world.plugin_view(plugins.slots[0u64].vfx) else { return .None }
-    if pe_vfx.vfx_state_has_niagara(sim.vfx) { .Some(sim.vfx) } else { .None }
+    if pe_vfx.vfx_state_has_rows(sim.vfx) || pe_vfx.vfx_state_has_niagara(sim.vfx) { .Some(sim.vfx) } else { .None }
 }
 // #endif pe-vfx

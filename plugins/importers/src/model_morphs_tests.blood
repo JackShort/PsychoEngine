@@ -1165,6 +1165,26 @@ test "model_mesh_pin_domains_and_rigid_fallback" {
     assert mo_json_u64(std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"panel\",\"table\":\"joints\"}")?)?, "total", 99u64) == 0u64
 }
 
+test "models.prepare keeps the wish for clusters where the cooker of a scene looks for it" {
+    let ap = ImportersAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+    let store = TestProjectStore.new()
+    let asked = |s: TestProjectStore, id: str| -> bool {
+        let settings = imp_json_parse(s.get_record("assets/${id}.asset.json") ?? "{}").get_view("settings") ?? std.json.Value.Null
+        art_cook.clusters_are_requested(settings) && art_cook.asset_asks_for_clusters(settings.encode())
+    }
+    let shape = "\"geometry\":{\"kind\":\"plane\",\"size\":[2,1,2]}"
+    let _ = store.run_cmd(ap, reg, "models.prepare", "{\"id\":\"plain\",${shape}}")?
+    let _ = store.run_cmd(ap, reg, "models.prepare", "{\"id\":\"dense\",${shape},\"settings\":{\"clustered\":true}}")?
+    let _ = store.run_cmd(ap, reg, "models.prepare", "{\"id\":\"sized\",${shape},\"settings\":{\"clustered\":{\"pageKiB\":128}}}")?
+    assert !asked(store, "plain") && asked(store, "dense") && asked(store, "sized")
+    // The recipe has the wish as well. Taking it back must win over that.
+    let digest = mo_json_str(imp_json_parse(store.get_record("assets/dense.asset.json") ?? "{}"), "digest", "")
+    let _ = store.run_cmd(ap, reg, "models.refinement", "{\"id\":\"dense\",\"digest\":\"${digest}\",\"mode\":\"auto\"}")?
+    assert !asked(store, "dense")
+}
+
 test "prototype importer stages a real Fab packet and preserves the acquired provenance" {
     let ap = ImportersAuthorPlugin.new()
     let reg = pe_plugin.CommandRegistry.new()

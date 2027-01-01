@@ -10,8 +10,8 @@
                  (`geometry.pcg`), 2-storey interior (`geometry.interior`), and
                  polygon boolean/offset (`geometry.polygon`).
 
-Runs ABBA-interleaved repeats against Rust (`origin/main`) and Venom
-(`origin/venom`), records median latency, diff %, speedup (R/V), peak memory/RSS,
+Runs ABBA-interleaved repeats against Rust (`origin/rust`) and Venom
+(`origin/main`), records median latency, diff %, speedup (R/V), peak memory/RSS,
 and exact deterministic digest parity, and emits canonical `report.json` +
 `report.md` via `tests/bench/common.py`.
 
@@ -2036,7 +2036,7 @@ def render_plugin_scorecard(report: Dict[str, Any]) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Rust (origin/main) vs Venom (origin/venom) differential parity & performance audit for cinema, network, and pcg plugins."
+        description="Rust (origin/rust) vs Venom (origin/main) differential parity & performance audit for cinema, network, and pcg plugins."
     )
     parser.add_argument("--rust-home", type=Path, default=DEFAULT_RUST_HOME, help="Rust baseline home directory")
     parser.add_argument("--rust-engine", type=Path, default=None, help="Explicit Rust engine binary path")

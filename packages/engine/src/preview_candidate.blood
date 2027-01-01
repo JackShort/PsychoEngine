@@ -1,0 +1,182 @@
+/// What a capture or a sweep tries for its own pictures: other scripts, another opening state, exposure or material
+/// values. It works on a copy of the project, as edits of `scene.patch` do, and nothing of it is saved.
+namespace engine
+
+priv const CANDIDATE_FIELDS: str = "scripts, state, exposure, materialInstances, materialParams"
+priv const SERIES_FIELDS: str = "seed, seat, commands, state, samples, label"
+
+priv fn trial_fault(why: str) -> EngineFault { EngineFault.new("invalid_request", why) }
+
+/// The members of `value`, which must be an object.
+priv fn members(value: std.json.Value, at: str) -> Result<Vec<(str, std.json.Value)>, EngineFault> {
+    let .Object { keys, values } = value else { return .Err(trial_fault("${at} needs an object")) }
+    let out: Vec<(str, std.json.Value)> = []
+    for i in 0u64..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+    .Ok(move out)
+}
+
+priv fn doc_of(table: pe_codec.SortedMap<str>, id: str) -> Option<std.json.Value> {
+    match table.get_cloned(id) { .Some(text) => .Some(object_value(text)), .None => .None }
+}
+
+/// The parameters that a material declares, which an instance or a candidate gives other values.
+priv fn check_declared(proj: Project, parent: str, names: [(str, std.json.Value)], at: str) -> Result<(), EngineFault> {
+    let .Some(material) = doc_of(proj.materials, parent) else { return .Err(trial_fault("${at}: there is no material '${parent}'")) }
+    for (name, _) in names {
+        let declared = match material.get_view("params") { .Some(params) => params.get_view(name) is .Some(_), .None => false }
+        if !declared { return .Err(trial_fault("${at}.${name}: the material '${parent}' declares no parameter of this name")) }
+    }
+    .Ok(())
+}
+
+/// Other values for the parameters of an instance, or other defaults of a material.
+priv fn put_params(mut doc: std.json.Value, instance: bool, params: [(str, std.json.Value)]) {
+    let table = take_object(mut doc, "params") ?? empty_object()
+    for (name, value) in params {
+        if !instance {
+            let spec = take_object(mut table, name) ?? empty_object()
+            set_member(mut spec, "default", value.clone())
+            set_member(mut table, name, move spec)
+        } else if value is .Null {
+            let _ = drop_member(mut table, name)
+        } else {
+            set_member(mut table, name, value.clone())
+        }
+    }
+    set_member(mut doc, "params", move table)
+}
+
+priv fn material_op(id: str, instance: bool, move doc: std.json.Value) -> std.json.Value {
+    let op = empty_object()
+    set_member(mut op, "op", text_value(if instance { "material.instance" } else { "material.set" }))
+    set_member(mut op, "id", text_value(id))
+    set_member(mut op, if instance { "instance" } else { "material" }, move doc)
+    move op
+}
+
+/// One row of `materialInstances`: changed fields of an instance or a material, or a new instance with its `parent`.
+priv fn instance_op(proj: Project, id: str, patch: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let at = "candidate.materialInstances.${id}"
+    let fields = members(patch, at)?
+    let named = j_opt_str(patch, "parent")
+    let kept = doc_of(proj.material_instances, id)
+    let master = if kept is .None && named is .None { doc_of(proj.materials, id) } else { Option<std.json.Value>.None }
+    let instance = master is .None
+    if instance && kept is .None && named is .None {
+        return .Err(trial_fault("${at}: there is no such instance. Name its parent to try a new one"))
+    }
+    if kept is .Some(own) && named is .Some(parent) && (j_opt_str(own, "parent") ?? "") != parent {
+        return .Err(trial_fault("${at}: a candidate keeps the parent of an instance"))
+    }
+    let doc = match master { .Some(m) => move m, .None => match kept { .Some(own) => move own, .None => empty_object() } }
+    for (field, value) in fields {
+        if field == "vertex" || field == "surface" || field == "mask" || field == "functions" {
+            return .Err(trial_fault("${at}.${field}: a candidate changes values, not shader code. Use material.set"))
+        }
+        if field == "params" {
+            let params = members(value, "${at}.params")?
+            let parent = if instance { match j_opt_str(doc, "parent") { .Some(kept) => kept, .None => match named { .Some(new) => new.clone(), .None => "" } } } else { id.clone() }
+            check_declared(proj, parent, params, "${at}.params")?
+            put_params(mut doc, instance, params)
+        } else if value is .Null {
+            let _ = drop_member(mut doc, field)
+        } else {
+            set_member(mut doc, field, value.clone())
+        }
+    }
+    .Ok(material_op(id, instance, move doc))
+}
+
+priv fn params_op(proj: Project, id: str, values: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let at = "candidate.materialParams.${id}"
+    let params = members(values, at)?
+    let (instance, doc) = match doc_of(proj.material_instances, id) {
+        .Some(own) => (true, move own)
+        .None => match doc_of(proj.materials, id) {
+            .Some(own) => (false, move own)
+            .None => return .Err(trial_fault("${at}: there is no material or instance '${id}'"))
+        }
+    }
+    check_declared(proj, if instance { j_opt_str(doc, "parent") ?? "" } else { id.clone() }, params, at)?
+    put_params(mut doc, instance, params)
+    .Ok(material_op(id, instance, move doc))
+}
+
+priv fn game_op(field: str, value: std.json.Value) -> std.json.Value {
+    let op = empty_object()
+    set_member(mut op, "op", text_value("game.set"))
+    set_member(mut op, "field", text_value(field))
+    set_member(mut op, "value", value.clone())
+    move op
+}
+
+/// `proj` with the `candidate` of a request in it, or as it is without one.
+fn with_candidate(move proj: Project, args: std.json.Value) -> Result<Project, EngineFault> {
+    let .Some(told) = args.get_view("candidate") else { return .Ok(move proj) }
+    if told is .Null { return .Ok(move proj) }
+    let fields = members(told, "candidate")?
+    if fields.is_empty() { return .Err(trial_fault("name what the candidate changes: ${CANDIDATE_FIELDS}")) }
+    let now = move proj
+    for (field, value) in fields {
+        let ops: Vec<std.json.Value> = []
+        if field == "scripts" {
+            for (id, source) in members(value, "candidate.scripts")? {
+                if !now.scripts.contains(id) { return .Err(trial_fault("candidate.scripts: there is no script '${id}'")) }
+                let op = empty_object()
+                set_member(mut op, "op", text_value("script.set"))
+                set_member(mut op, "id", text_value(id))
+                set_member(mut op, "source", source.clone())
+                ops.push(move op)
+            }
+        } else if field == "state" {
+            ops.push(game_op("play.state", value))
+        } else if field == "exposure" {
+            ops.push(game_op("environment.exposure", value))
+        } else if field == "materialInstances" {
+            for (id, patch) in members(value, "candidate.materialInstances")? { ops.push(instance_op(now, id, patch)?) }
+        } else if field == "materialParams" {
+            for (id, values) in members(value, "candidate.materialParams")? { ops.push(params_op(now, id, values)?) }
+        } else {
+            return .Err(trial_fault("a candidate has no '${field}'. It takes ${CANDIDATE_FIELDS}"))
+        }
+        if ops.is_empty() { continue }
+        let batch = empty_object()
+        set_member(mut batch, "ops", list_value(move ops))
+        let files = now.files.clone()
+        if apply_ops(mut files, batch) is .Err(why) { return .Err(trial_fault("candidate.${field}: ${why.message}")) }
+        now = Project.of_files(move files)?
+    }
+    .Ok(move now)
+}
+
+/// Every row of a sweep may only hold what the player reads.
+fn check_series(args: std.json.Value) -> Result<(), EngineFault> {
+    let .Some(.List { items }) = args.get_view("series") else { return .Ok(()) }
+    for i in 0u64..items.len() {
+        for (field, value) in members(items[i], "series[${i}]")? {
+            let known = false
+            for name in SERIES_FIELDS.split(", ") { if name == field { known = true } }
+            if !known { return .Err(trial_fault("series[${i}] has no '${field}'. It takes ${SERIES_FIELDS}")) }
+            if field == "state" && !value.is_object() { return .Err(trial_fault("series[${i}].state needs an object")) }
+        }
+    }
+    .Ok(())
+}
+
+/// What a request tried, for its answer: the values, and the names of scripts and materials.
+fn candidate_json(args: std.json.Value) -> Option<str> {
+    let .Some(.Object { keys, values }) = args.get_view("candidate") else { return .None }
+    let out = empty_object()
+    for i in 0u64..keys.len() {
+        let names = keys[i] == "scripts" || keys[i].starts_with("material")
+        if names && values[i] is .Object { keys: ids, .. } {
+            let list: Vec<str> = []
+            for k in 0u64..ids.len() { list.push(ids[k].clone()) }
+            set_member(mut out, keys[i], texts_value(list.view_of()))
+        } else {
+            set_member(mut out, keys[i], values[i].clone())
+        }
+    }
+    set_member(mut out, "committed", std.json.Value.Bool { value: false })
+    .Some(std.json.encode<std.json.Value>(out))
+}

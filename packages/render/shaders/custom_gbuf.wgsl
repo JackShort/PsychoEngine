@@ -583,6 +583,7 @@ fn id_wanted(v:Varying)->bool{
 
 // Projected decals & relief link table (shared `clusters` @binding(29) buffer).
 const SHADE_PARALLAX=131072u;
+const REAL_RELIEF=1048576u;
 const SHADE_VERTEX_TANGENTS=8388608u;
 const SHADE_VIEWMODEL=2u;
 // Set in custom_mat.z of a piece no decal may paint. Match visual.rs.

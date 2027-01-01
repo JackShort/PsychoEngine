@@ -246,7 +246,11 @@ test "ws_host_standby_datagram_roster_and_promotion_accepts_original_invitation"
     let _ = room.join("alice", 0u32, Impairment.default(), Interest.default())?
     let hs = room.config.handshake_json()
     let primary_secret = provide { std.sys.Random.Live } { listener_random()? }
-    let primary = RoomHostRuntime.new("net_mig_1", move room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_secret_tok"), primary_secret)
+    let primary = RoomHostRuntime.new("net_mig_1", move room, Lobby.new(true, .Some("MIGRATE-2026"), 3u64, 1u64), .Some("stby_secret_tok"), primary_secret)
+    let _ = primary.lobby.names.insert("alice", "Alice")
+    let _ = primary.lobby.set_ready("alice", true)
+    primary.run_until = 900u32
+    primary.auto_start_ticks = 1200u32
     let alice_key = primary.invitation_of("alice").unwrap_or("")
 
     let cert_h = cert_hash_base64("cert:standby:1")
@@ -271,4 +275,13 @@ test "ws_host_standby_datagram_roster_and_promotion_accepts_original_invitation"
     assert resumed.status == 200u16
     let rtxt = std.text.from_utf8_lossy(resumed.body.view_of())
     assert rtxt.contains("\"client\":\"alice\"") && rtxt.contains("\"network\":\"net_mig_1\"")
+    // The lobby is the one of the old host, and the clock has as far to go
+    assert promoted.lobby.enabled && promoted.lobby.auto_started && promoted.lobby.max_spectators == 3u64
+    assert promoted.lobby.names.get_view("alice") is .Some("Alice")
+    assert promoted.lobby.ready.get_view("alice") == .Some(true)
+    assert promoted.run_until == 900u32 && promoted.auto_start_ticks == 1200u32
+    let by_code = |code: str| -> u16 {
+        promoted.handle_request(.Message { invitation: "", body: ws_str_to_vec("{\"op\":\"lobby_info\",\"code\":\"${code}\"}") }, 16u64).status
+    }
+    assert by_code("WRONG-CODE") == 403u16 && by_code("MIGRATE-2026") == 200u16
 }

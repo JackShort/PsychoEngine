@@ -38,6 +38,10 @@ pub fn parse_mesh_cell_bounds(raw: str) -> Result<pe_network.CellBounds, engine.
     .Ok(cb)
 }
 
+priv fn mesh_bounds_text(b: pe_network.CellBounds) -> str {
+    "${b.min[0u64]},${b.min[1u64]},${b.min[2u64]}:${b.max[0u64]},${b.max[1u64]},${b.max[2u64]}"
+}
+
 priv fn mesh_queue_pm_frame(mut tx: std.bytes.Bytes, payload_json: str) {
     if (try pe_network.encode_mesh_frame(payload_json)) is .Ok(wire) {
         tx.push_bytes(wire.view_of())
@@ -50,7 +54,7 @@ pub struct MeshCoordServerCli {
     pub port: u16
     pub bind_display: str
     pub token: str
-    pub s2s_tls: bool
+    priv s2s: NetTls
     pub once: bool
     pub deadline_ns: Option<u64>
     pub draining: bool
@@ -63,7 +67,9 @@ pub struct MeshCoordServerCli {
 }
 
 pub fn MeshCoordServerCli.start(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>) -> Result<MeshCoordServerCli, engine.EngineFault>
-needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, pe.ffi.net_tls.NetTlsRaw } {
+    net_check_flags(args, "pe mesh coordinator", ["cell-size", "split-seats", "merge-seats", "cooldown-ticks"],
+        ["bind", "token", "s2s-tls-cert", "s2s-tls-key", "s2s-tls-ca"], [])?
     let bind_str = match extract_flag_value(args, "bind") { .Some(b) => b, .None => "127.0.0.1:0" }
     let token = mesh_resolve_token(args)
     let cell_size = net_parse_f32_flag(args, "cell-size", 64.0f32)
@@ -71,7 +77,7 @@ needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     policy.split_seats = net_parse_u64_flag(args, "split-seats", 200u64)
     policy.merge_seats = net_parse_u64_flag(args, "merge-seats", 40u64)
     policy.cooldown_ticks = net_parse_u64_flag(args, "cooldown-ticks", 600u64).to_u32()
-    let s2s_tls = extract_flag_value(args, "s2s-tls-cert") is .Some(_)
+    let s2s = NetTls.between_servers(args, true)?
     let once = has_flag(args, "--once")
     let deadline_ns: Option<u64> = match extract_flag_value(args, "ttl-seconds") {
         .Some(s) => .Some(std.sys.Clock.now() + (std.num.parse_u64(s) catch { _ => 60u64 }) * 1_000_000_000u64)
@@ -89,7 +95,7 @@ needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
         port: actual_port
         bind_display
         token
-        s2s_tls
+        s2s
         once
         deadline_ns
         draining: false
@@ -111,7 +117,7 @@ pub fn MeshCoordServerCli.ready_json(srv: MeshCoordServerCli) -> str {
     jb.push_raw(",\"wsUrl\":null,\"roomsUrl\":null,\"healthzUrl\":null,\"topologyVersion\":")
     jb.push_u64(srv.coord.version)
     jb.push_raw(",\"s2sTls\":")
-    jb.push_bool(srv.s2s_tls)
+    jb.push_bool(srv.s2s.on())
     jb.push_byte(125u8)
     jb.into_str()
 }
@@ -152,6 +158,24 @@ priv fn mesh_coord_dispatch_msg(mut srv: MeshCoordServerCli, authed: bool, raw_j
             .Err(e) => return (true, "{\"type\":\"error\",\"message\":${encode_str_json(e.message)}}", false)
         }
     }
+    if mtype == "shardHealth" {
+        let number = |name: str| -> u64 { match engine.j_opt_u64(v, name, 0u64) { .Ok(n) => n, .Err(_) => 0u64 } }
+        let tick = number("tick").to_u32()
+        srv.coord.record_health(pe_network.ShardHealth {
+            shard: number("shard").to_u16(), tick, seats: number("seats"), owned_entities: number("ownedEntities")
+            ghost_entities: number("ghostEntities"), tick_ms_p95: engine.j_opt_f64(v, "tickMsP95", 0.0f64).to_f32()
+        })
+        let plan = srv.coord.evaluate_rebalance(tick)
+        let change = "null"
+        if plan is .Some(p) {
+            srv.coord.apply_plan(p, tick) catch { e => return (true, "{\"type\":\"error\",\"message\":${encode_str_json(e.message)}}", false) }
+            change = match p {
+                .Split { from_shard, new_shard, .. } => "{\"kind\":\"split\",\"from\":${from_shard},\"to\":${new_shard}}"
+                .Merge { absorbed_shard, into_shard, .. } => "{\"kind\":\"merge\",\"from\":${absorbed_shard},\"to\":${into_shard}}"
+            }
+        }
+        return (true, "{\"type\":\"health\",\"topologyVersion\":${srv.coord.version},\"change\":${change}}", false)
+    }
     if mtype == "topology" {
         let jb = engine.JsonOut.with_capacity(256u64)
         jb.push_raw("{\"type\":\"topology\",\"version\":")
@@ -166,6 +190,8 @@ priv fn mesh_coord_dispatch_msg(mut srv: MeshCoordServerCli, authed: bool, raw_j
             jb.push_u64(sh.shard.to_u64())
             jb.push_raw(",\"address\":")
             jb.push_str(sh.address)
+            jb.push_raw(",\"bounds\":")
+            jb.push_str(mesh_bounds_text(sh.bounds))
             jb.push_raw(",\"epoch\":")
             jb.push_u64(sh.epoch.to_u64())
             jb.push_byte(125u8)
@@ -176,7 +202,7 @@ priv fn mesh_coord_dispatch_msg(mut srv: MeshCoordServerCli, authed: bool, raw_j
     (true, "{\"type\":\"ok\",\"topologyVersion\":${srv.coord.version}}", false)
 }
 
-pub fn MeshCoordServerCli.step(mut srv: MeshCoordServerCli, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn MeshCoordServerCli.step(mut srv: MeshCoordServerCli, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
     let now_ns = std.sys.Clock.now()
     if !srv.draining {
         if srv.deadline_ns is .Some(dl) && now_ns >= dl {
@@ -200,25 +226,16 @@ pub fn MeshCoordServerCli.step(mut srv: MeshCoordServerCli, timeout_ms: u64) -> 
         let tok = ev.token.raw
         if tok == NET_POLL_SIGNAL { srv.draining = true; srv.drain_reason = "drained"; continue }
         if tok == NET_POLL_LISTENER {
-            loop {
-                let lfd = std.os.from_raw(srv.listener_raw)
-                let acc = try std.sys.Net.accept_nonblocking(lfd)
-                let _ = std.os.into_raw(move lfd)
-                match move acc {
-                    .Ok(cfd) => {
-                        let c_raw = std.os.into_raw(move cfd)
-                        let c_tok = srv.next_token
-                        srv.next_token += 1u64
-                        if (try std.sys.Poll.register(mut srv.poller, c_raw, std.sys.Token { raw: c_tok }, std.sys.Interest.of(.Readable))).is_ok() {
-                            srv.conns.push(MeshTcpClient {
-                                token: c_tok, fd_raw: c_raw, authed: false,
-                                rx: std.bytes.Bytes.with_capacity(4096u64),
-                                tx: std.bytes.Bytes.with_capacity(4096u64),
-                                tx_off: 0u64, close_after_tx: false, closed: false,
-                            })
-                        } else { raw_fd_close_quiet(c_raw) }
-                    }
-                    .Err(_) => break
+            while net_accept(mut srv.poller, srv.listener_raw, srv.next_token, srv.s2s, true) is .Some(taken) {
+                let c_tok = srv.next_token
+                srv.next_token += 1u64
+                if taken is .Some(sock) {
+                    srv.conns.push(MeshTcpClient {
+                        token: c_tok, sock: move sock, authed: false,
+                        rx: std.bytes.Bytes.with_capacity(4096u64),
+                        tx: std.bytes.Bytes.with_capacity(4096u64),
+                        tx_off: 0u64, close_after_tx: false, closed: false,
+                    })
                 }
             }
             continue
@@ -228,20 +245,13 @@ pub fn MeshCoordServerCli.step(mut srv: MeshCoordServerCli, timeout_ms: u64) -> 
         let .Some(ci) = idx_opt else { continue }
         if srv.conns[ci].closed { continue }
         if ev.writable && srv.conns[ci].tx_off < srv.conns[ci].tx.len() {
-            net_flush_raw_tx(mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
+            net_flush_tx(mut srv.poller, mut srv.conns[ci].sock, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
             if srv.conns[ci].closed { continue }
         }
         if ev.readable {
             let chunk = std.bytes.Bytes.with_capacity(4096u64)
-            let got_eof = false
-            loop {
-                chunk.clear()
-                match raw_fd_recv(srv.conns[ci].fd_raw, mut chunk, 4096u64) {
-                    .Ok(n) => { if n == 0u64 { got_eof = true; break }; srv.conns[ci].rx.push_bytes(chunk.view_of()) }
-                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
-                    .Err(_) => { got_eof = true; break }
-                }
-            }
+            let got_eof = srv.conns[ci].sock.read_all(mut chunk)
+            srv.conns[ci].rx.push_bytes(chunk.view_of())
             loop {
                 match try pe_network.decode_mesh_frame(srv.conns[ci].rx.view_of()) {
                     .Ok(.Some((msg, consumed))) => {
@@ -256,15 +266,13 @@ pub fn MeshCoordServerCli.step(mut srv: MeshCoordServerCli, timeout_ms: u64) -> 
                     .Err(_) => { srv.conns[ci].close_after_tx = true; break }
                 }
             }
-            net_flush_raw_tx(mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
+            net_flush_tx(mut srv.poller, mut srv.conns[ci].sock, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
             if got_eof && !srv.conns[ci].closed && srv.conns[ci].tx_off >= srv.conns[ci].tx.len() {
-                let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[ci].fd_raw)
-                raw_fd_close_quiet(srv.conns[ci].fd_raw)
-                srv.conns[ci].fd_raw = -1i32
-                srv.conns[ci].closed = true
+                net_drop(mut srv.poller, mut srv.conns[ci].sock, mut srv.conns[ci].closed)
             }
         }
     }
+    srv.conns.retain(|c| !c.closed)
     if srv.once && srv.messages_served > 0u64 && !srv.draining {
         srv.draining = true
         srv.drain_reason = "completed"
@@ -272,13 +280,10 @@ pub fn MeshCoordServerCli.step(mut srv: MeshCoordServerCli, timeout_ms: u64) -> 
     true
 }
 
-pub fn MeshCoordServerCli.finish(mut srv: MeshCoordServerCli) -> str needs { std.sys.Poll, std.sys.Net } {
+pub fn MeshCoordServerCli.finish(mut srv: MeshCoordServerCli) -> str needs { std.sys.Poll, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
     for i in 0u64..srv.conns.len() {
-        if !srv.conns[i].closed && srv.conns[i].fd_raw >= 0i32 {
-            let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[i].fd_raw)
-            raw_fd_close_quiet(srv.conns[i].fd_raw)
-            srv.conns[i].fd_raw = -1i32
-            srv.conns[i].closed = true
+        if !srv.conns[i].closed {
+            net_drop(mut srv.poller, mut srv.conns[i].sock, mut srv.conns[i].closed)
         }
     }
     if srv.listener_raw >= 0i32 {
@@ -287,6 +292,7 @@ pub fn MeshCoordServerCli.finish(mut srv: MeshCoordServerCli) -> str needs { std
         srv.listener_raw = -1i32
     }
     let _ = try std.sys.Poll.close(mut srv.poller)
+    srv.s2s.close()
     "{\"ended\":true,\"role\":\"coordinator\",\"reason\":${encode_str_json(srv.drain_reason)},\"topologyVersion\":${srv.coord.version},\"shards\":${srv.coord.shards.len()}}"
 }
 
@@ -297,7 +303,7 @@ pub struct MeshShardServerCli {
     pub bind_display: str
     pub token: str
     pub standby: bool
-    pub s2s_tls: bool
+    priv s2s: NetTls
     pub once: bool
     pub deadline_ns: Option<u64>
     pub draining: bool
@@ -310,7 +316,12 @@ pub struct MeshShardServerCli {
 }
 
 pub fn MeshShardServerCli.start(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>) -> Result<MeshShardServerCli, engine.EngineFault>
-needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, pe.ffi.net_tls.NetTlsRaw } {
+    if extract_flag_value(args, "project") is .Some(_) {
+        return .Err(engine.EngineFault.new("invalid_request", "pe mesh shard: a shard process holds entities and runs no project. Serve one with pe host"))
+    }
+    net_check_flags(args, "pe mesh shard", ["shard", "cell-size"],
+        ["bounds", "bind", "coordinator", "token", "s2s-tls-cert", "s2s-tls-key", "s2s-tls-ca"], ["standby"])?
     let shard_id = match extract_flag_value(args, "shard") {
         .Some(s) => (std.num.parse_u64(s) catch { _ => return .Err(engine.EngineFault.new("invalid_request", "--shard must be an integer")) }).to_u16()
         .None => return .Err(engine.EngineFault.new("invalid_request", "pe mesh shard requires --shard ID"))
@@ -327,7 +338,7 @@ needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let bind_str = match extract_flag_value(args, "bind") { .Some(b) => b, .None => "127.0.0.1:0" }
     let token = mesh_resolve_token(args)
     let cell_size = net_parse_f32_flag(args, "cell-size", 64.0f32)
-    let s2s_tls = extract_flag_value(args, "s2s-tls-cert") is .Some(_)
+    let s2s = NetTls.between_servers(args, true)?
     let once = has_flag(args, "--once")
     let deadline_ns: Option<u64> = match extract_flag_value(args, "ttl-seconds") {
         .Some(s) => .Some(std.sys.Clock.now() + (std.num.parse_u64(s) catch { _ => 60u64 }) * 1_000_000_000u64)
@@ -342,23 +353,18 @@ needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
 
     // Optionally register with live coordinator over `"PM\x01"` TCP
     if extract_flag_value(args, "coordinator") is .Some(coord_addr) {
-        match try pe_network.MeshTcpConnection.connect(coord_addr, "shard-${shard_id}", .Some(shard_id), token, 3000u64) {
-            .Ok((conn, _welcome)) => {
-                let reg_msg = if standby {
-                    "{\"type\":\"addIdleShard\",\"shard\":${shard_id},\"address\":${encode_str_json(bind_display)}}"
-                } else {
-                    let bstr = "${bounds.min[0u64]},${bounds.min[1u64]},${bounds.min[2u64]}:${bounds.max[0u64]},${bounds.max[1u64]},${bounds.max[2u64]}"
-                    "{\"type\":\"registerShard\",\"shard\":${shard_id},\"bounds\":${encode_str_json(bstr)},\"address\":${encode_str_json(bind_display)}}"
-                }
-                let _ = try conn.send_json(reg_msg, 3000u64)
-                let _ = try conn.recv_json(3000u64)
-                conn.close()
-            }
-            .Err(e) => {
-                let _ = try std.sys.Poll.close(mut poller)
-                raw_fd_close_quiet(listener_raw)
-                return .Err(engine.EngineFault.new("mesh_connect_failed", e.message))
-            }
+        let reg_msg = if standby {
+            "{\"type\":\"addIdleShard\",\"shard\":${shard_id},\"address\":${encode_str_json(bind_display)}}"
+        } else {
+            let bstr = mesh_bounds_text(bounds)
+            "{\"type\":\"registerShard\",\"shard\":${shard_id},\"bounds\":${encode_str_json(bstr)},\"address\":${encode_str_json(bind_display)}}"
+        }
+        let joined = mesh_join(args, coord_addr, "shard-${shard_id}", .Some(shard_id), token, .Some(reg_msg))
+        if joined is .Err(f) {
+            let _ = try std.sys.Poll.close(mut poller)
+            raw_fd_close_quiet(listener_raw)
+            s2s.close()
+            return .Err(f)
         }
     }
 
@@ -369,7 +375,7 @@ needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
         bind_display
         token
         standby
-        s2s_tls
+        s2s
         once
         deadline_ns
         draining: false
@@ -393,7 +399,7 @@ pub fn MeshShardServerCli.ready_json(srv: MeshShardServerCli) -> str {
     jb.push_raw(",\"url\":")
     jb.push_str("tcp://${srv.bind_display}")
     jb.push_raw(",\"wsUrl\":null,\"roomsUrl\":null,\"healthzUrl\":null,\"s2sTls\":")
-    jb.push_bool(srv.s2s_tls)
+    jb.push_bool(srv.s2s.on())
     jb.push_byte(125u8)
     jb.into_str()
 }
@@ -438,7 +444,7 @@ priv fn mesh_shard_dispatch_msg(mut srv: MeshShardServerCli, authed: bool, raw_j
     (true, "{\"type\":\"ok\",\"shard\":${srv.node.shard_id},\"entities\":${srv.node.entities.len()}}", false)
 }
 
-pub fn MeshShardServerCli.step(mut srv: MeshShardServerCli, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn MeshShardServerCli.step(mut srv: MeshShardServerCli, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
     let now_ns = std.sys.Clock.now()
     if !srv.draining {
         if srv.deadline_ns is .Some(dl) && now_ns >= dl { srv.draining = true; srv.drain_reason = "expired" }
@@ -459,25 +465,16 @@ pub fn MeshShardServerCli.step(mut srv: MeshShardServerCli, timeout_ms: u64) -> 
         let tok = ev.token.raw
         if tok == NET_POLL_SIGNAL { srv.draining = true; srv.drain_reason = "drained"; continue }
         if tok == NET_POLL_LISTENER {
-            loop {
-                let lfd = std.os.from_raw(srv.listener_raw)
-                let acc = try std.sys.Net.accept_nonblocking(lfd)
-                let _ = std.os.into_raw(move lfd)
-                match move acc {
-                    .Ok(cfd) => {
-                        let c_raw = std.os.into_raw(move cfd)
-                        let c_tok = srv.next_token
-                        srv.next_token += 1u64
-                        if (try std.sys.Poll.register(mut srv.poller, c_raw, std.sys.Token { raw: c_tok }, std.sys.Interest.of(.Readable))).is_ok() {
-                            srv.conns.push(MeshTcpClient {
-                                token: c_tok, fd_raw: c_raw, authed: false,
-                                rx: std.bytes.Bytes.with_capacity(4096u64),
-                                tx: std.bytes.Bytes.with_capacity(4096u64),
-                                tx_off: 0u64, close_after_tx: false, closed: false,
-                            })
-                        } else { raw_fd_close_quiet(c_raw) }
-                    }
-                    .Err(_) => break
+            while net_accept(mut srv.poller, srv.listener_raw, srv.next_token, srv.s2s, true) is .Some(taken) {
+                let c_tok = srv.next_token
+                srv.next_token += 1u64
+                if taken is .Some(sock) {
+                    srv.conns.push(MeshTcpClient {
+                        token: c_tok, sock: move sock, authed: false,
+                        rx: std.bytes.Bytes.with_capacity(4096u64),
+                        tx: std.bytes.Bytes.with_capacity(4096u64),
+                        tx_off: 0u64, close_after_tx: false, closed: false,
+                    })
                 }
             }
             continue
@@ -487,20 +484,13 @@ pub fn MeshShardServerCli.step(mut srv: MeshShardServerCli, timeout_ms: u64) -> 
         let .Some(ci) = idx_opt else { continue }
         if srv.conns[ci].closed { continue }
         if ev.writable && srv.conns[ci].tx_off < srv.conns[ci].tx.len() {
-            net_flush_raw_tx(mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
+            net_flush_tx(mut srv.poller, mut srv.conns[ci].sock, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
             if srv.conns[ci].closed { continue }
         }
         if ev.readable {
             let chunk = std.bytes.Bytes.with_capacity(4096u64)
-            let got_eof = false
-            loop {
-                chunk.clear()
-                match raw_fd_recv(srv.conns[ci].fd_raw, mut chunk, 4096u64) {
-                    .Ok(n) => { if n == 0u64 { got_eof = true; break }; srv.conns[ci].rx.push_bytes(chunk.view_of()) }
-                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
-                    .Err(_) => { got_eof = true; break }
-                }
-            }
+            let got_eof = srv.conns[ci].sock.read_all(mut chunk)
+            srv.conns[ci].rx.push_bytes(chunk.view_of())
             loop {
                 match try pe_network.decode_mesh_frame(srv.conns[ci].rx.view_of()) {
                     .Ok(.Some((msg, consumed))) => {
@@ -515,15 +505,13 @@ pub fn MeshShardServerCli.step(mut srv: MeshShardServerCli, timeout_ms: u64) -> 
                     .Err(_) => { srv.conns[ci].close_after_tx = true; break }
                 }
             }
-            net_flush_raw_tx(mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
+            net_flush_tx(mut srv.poller, mut srv.conns[ci].sock, srv.conns[ci].token, mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
             if got_eof && !srv.conns[ci].closed && srv.conns[ci].tx_off >= srv.conns[ci].tx.len() {
-                let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[ci].fd_raw)
-                raw_fd_close_quiet(srv.conns[ci].fd_raw)
-                srv.conns[ci].fd_raw = -1i32
-                srv.conns[ci].closed = true
+                net_drop(mut srv.poller, mut srv.conns[ci].sock, mut srv.conns[ci].closed)
             }
         }
     }
+    srv.conns.retain(|c| !c.closed)
     if srv.once && srv.messages_served > 0u64 && !srv.draining {
         srv.draining = true
         srv.drain_reason = "completed"
@@ -531,13 +519,10 @@ pub fn MeshShardServerCli.step(mut srv: MeshShardServerCli, timeout_ms: u64) -> 
     true
 }
 
-pub fn MeshShardServerCli.finish(mut srv: MeshShardServerCli) -> str needs { std.sys.Poll, std.sys.Net } {
+pub fn MeshShardServerCli.finish(mut srv: MeshShardServerCli) -> str needs { std.sys.Poll, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
     for i in 0u64..srv.conns.len() {
-        if !srv.conns[i].closed && srv.conns[i].fd_raw >= 0i32 {
-            let _ = try std.sys.Poll.deregister(mut srv.poller, srv.conns[i].fd_raw)
-            raw_fd_close_quiet(srv.conns[i].fd_raw)
-            srv.conns[i].fd_raw = -1i32
-            srv.conns[i].closed = true
+        if !srv.conns[i].closed {
+            net_drop(mut srv.poller, mut srv.conns[i].sock, mut srv.conns[i].closed)
         }
     }
     if srv.listener_raw >= 0i32 {
@@ -546,5 +531,6 @@ pub fn MeshShardServerCli.finish(mut srv: MeshShardServerCli) -> str needs { std
         srv.listener_raw = -1i32
     }
     let _ = try std.sys.Poll.close(mut srv.poller)
+    srv.s2s.close()
     "{\"ended\":true,\"role\":\"shard\",\"shard\":${srv.node.shard_id},\"reason\":${encode_str_json(srv.drain_reason)},\"entities\":${srv.node.entities.len()}}"
 }

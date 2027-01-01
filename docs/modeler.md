@@ -24,7 +24,7 @@ pub fn model() needs { Recipe } {
 pe --session "$SID" model.build --base "$REV" --id cupboard --path recipes/cupboard.venom --key cupboard-1
 ```
 
-Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model scattering`, `model forms`, `model variants`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
+Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model scattering`, `model vines`, `model forms`, `model lines`, `model variants`, `model morphs`, `model joint sliders`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
 
 ## Build
 
@@ -40,7 +40,7 @@ Read `pe guide model` for the way to work and `pe guide "model api"` for every f
 | `restore` | Bring one part back from an earlier revision. |
 | `place` | Put the model in the scene with working physics. |
 | `variants` | Make this many more models from the recipe, up to 24. An object takes `count`, `seed`, `prefabs` and `body`. `true` makes the stored ones anew. |
-| `morphs` | Sliders for the model: a name for each, with the parameters that it changes. They stay until the next `morphs`. `false` removes them. |
+| `morphs` | Sliders for the model: a name for each, with the parameters that it changes, or with a bone and the parameter that bends the shape there. They stay until the next `morphs`. `false` removes them. |
 | `quality` | `draft`, `standard`, `high` or `ultra`. Limits textures to 512, 1024, 2048 or 4096 pixels and sets how much detail the distant version keeps. |
 | `strict` | Refuse to save a model that has a problem. |
 | `author`, `license`, `distribute` | The asset's rights. A new model belongs to the session's actor and may be distributed. A rebuild keeps what was set. |
@@ -114,15 +114,15 @@ A model stores the version, licence and digest of each library it used, with the
 
 Materials become one shared set of textures for the whole model: colour, normal, roughness and metal, and light where something glows. The size follows from the model: enough to look sharp when it fills a view 700 pixels wide, or 1,400 pixels for `ultra`. It is worked out from the area to cover and the finest decal, never from an earlier build, so the same recipe always gives the same size. `changes.texture` says when an edit moved it. `quality` caps it. `finish(atlas: 2048)` in the recipe asks for a size instead. The answer gives the size as `texture`, and why. `finish(bake: false)` leaves plain colours. The pictures from `model.build` show the same textures that are saved.
 
-On a large model, such as a house, the shared set would be coarse up close. Its large plain faces of brick, wood, plaster, concrete, stone, fabric and the like then repeat an image of their own at full sharpness, in register with their neighbours. Dirt and shade there come from vertex colours, and edges do not wear. Small pieces, signs and bodies with bones stay in the shared set. `finish(repeat: false)` keeps everything in it.
+On a large model, such as a house, the shared set is coarse up close. With `finish(repeat: true)` its large plain faces repeat an image of their own at full sharpness, in register with their neighbours. Edges do not wear there. Small pieces, signs, bodies with bones, and materials with layers, dirt or `brushed` stay in the shared set, which gets sharper because it holds less. Exported masks need every face in one image, so `masks` turns this off.
 
 Every pattern has a real size, which `guide "model materials"` lists in millimetres. When the textures have no room for one, `texture` in the answer says how much larger it is drawn, or that it hardly shows and which `scale` would.
 
-A material can carry up to six layers, such as paint over primer over steel. Each uses a preset or a colour and lies where masks of the finished shape let it: near outer edges or inner corners, in cavities, by height, by slope, or near a named part. The masks are measured on the model, so a changed shape wears in the right places without new numbers. A model uses at most eight different ones. Everything is painted into the shared textures, so layers cost nothing to draw, and materials with layers do not repeat an image of their own on a large model. `finish(masks: true)` also exports the masks as one linear RGBA texture: edges in red, corners and cavities in green, height from the bottom to the top in blue, and up in alpha. The GLB names it in the material's `extras.modeler.masks`. It is off by default, because it costs a texture.
+A material can carry up to six layers, such as paint over primer over steel. Each uses a preset or a colour and lies where masks of the finished shape let it: near outer edges or inner corners, in cavities, by height, by slope, or near a named part. The masks are measured on the model, so a changed shape wears in the right places without new numbers. A model uses at most eight different ones. Everything is painted into the shared textures, so layers cost nothing to draw, and materials with layers do not repeat an image of their own on a large model. `finish(masks: true)` also exports the masks as one linear RGBA texture: edges in red, corners and cavities in green, height from the bottom to the top in blue, and up in alpha. `edges`, `corners` and `cavities` in `finish()` set their widths in metres. Otherwise edges and corners are 2% of the model's size and at most 3 cm, and cavities 10% and at most 40 cm. No band is wider than a quarter of the piece it lies on. The build keeps it as a PNG in `assets/data` and names it as `masks.file` in the answer, and the GLB names it in the material's `extras.modeler.masks`. It is laid out like the model's own textures, so faces with a material of the project have no place in it. It is off by default, because it costs a texture.
 
 `anisotropy` stretches highlights as on brushed metal. The recipe's `rotation` counts from the grain of each piece, or from its longest side. The model keeps the direction in one image for all its materials, so it does not turn where the texture is cut, and dirt and paint over the metal are not brushed. The engine puts it in the relief map that the baked shade already uses.
 
-A recipe can also name one of the project's own materials: `shared_material("hull", "painted_steel")`, with the ID of a [Material or MaterialInstance](custom-materials.md). The build binds that slot through the importer's `settings.materials.hull.material`, so the engine draws the material as it is now, and a change to it needs no new build. The modeler paints nothing for those faces. It lays them out in real size, where one unit is one metre, upright on walls and along a piece's grain where the recipe sets one, and `repeat` in the material counts per metre. Nothing else may stand beside `shared`: looks belong to the project's material or an instance of it, and `wear`, `dirt`, `layers` and decals to a material that the recipe makes. An unknown ID fails with the project's list. If the material is missing later, for example after a merge, the build and `model.inspect` report `shared_material_missing` and the game draws those faces plain white. The quick pictures and `model.export` use its colour, roughness and metallic alone, and say so. `look: "game"` draws the real one.
+A recipe can also name one of the project's own materials: `shared_material("hull", "painted_steel")`, with the ID of a [Material or MaterialInstance](custom-materials.md). The build binds that slot through the importer's `settings.materials.hull.material`, so the engine draws the material as it is now, and a change to it needs no new build. The modeler paints nothing for those faces. It lays them out in real size, where one unit is one metre, upright on walls and along a piece's grain where the recipe sets one. A piece with a grain begins at its own place in the image, so boards side by side do not share one picture. `repeat` in the material counts per metre. Nothing else may stand beside `shared`: looks belong to the project's material or an instance of it, and `wear`, `dirt`, `layers` and decals to a material that the recipe makes. An unknown ID fails with the project's list. If the material is missing later, for example after a merge, the build and `model.inspect` report `shared_material_missing` and the game draws those faces plain white. The quick pictures and `model.export` use its colour, roughness and metallic alone, and say so. `look: "game"` draws the real one.
 
 A decal's `image` is a PNG path inside the project, up to 16 MiB. The bytes are kept with the revision, so rebuilding or restoring an old one shows the old picture even when the file changed or is gone. Passing `source` or `path` reads the files again. Without them the stored pictures stay, and a notice names those that differ. The stored copies are files in `assets/data` like other asset sources, and a game never contains them.
 
@@ -150,6 +150,15 @@ let rivets = scatter_along(plate, "top", rivet, every: 0.06, face: "top", inset:
 
 Slope, height, noise, nearness to another shape and the names of surfaces say where pieces may lie. All of them are cut, joined, unwrapped, checked and exported like any other shape, up to 10,000 in one call. The same recipe gives the same places, and nothing is left to do in the game. `guide "model scattering"` has every option.
 
+Ivy, creepers and roots grow over a shape by themselves with `vine`:
+
+```venom
+let ivy = vine(wall, [[-0.3, 0.0, -0.15]], reach: age, every: 0.28, width: 0.03, on: [patch("front")], leaves: [leaf])
+part("ivy", ivy.paint(bark, on: "stem"), touches: ["wall"])
+```
+
+Stems follow the cheapest ways along the surface from the roots to ends that lie `every` apart ([Xu and Mould 2015](https://doi.org/10.1111/cgf.12744)). Going up costs least, and a way never leaves the surface, so the plant forks, creeps around windows and holds on around corners. Stems get thinner with what they carry, and leaves sit along them, smaller at the ends. With a parameter as `reach` the plant has an age, and variants are older or younger. The result is a solid like any other, made once in the modeler, so a game does no work for it. `guide "model vines"` has every option.
+
 Some forms are easier to say with distances than with edges:
 
 ```venom
@@ -159,6 +168,8 @@ let filter = cylinder(0.05, 0.1).lattice(.Gyroid, 0.03, 0.004)
 ```
 
 `blend` melts shapes into one, with a radius for each, `soften` rounds every edge at once, `inflate` grows or shrinks a shape, `lattice` leaves only curved sheets or bars inside it, and `warp` pushes it softly out of shape. Balls, boxes with or without round edges, cylinders, cones, capsules and rings are measured by formula, so the number of their segments does not show, except for prisms and pyramids with 3 or 4. Everything else is measured from its triangles, with the curves that they stand for. The surface comes from a sparse grid that follows it ([Ju et al. 2002](https://doi.org/10.1145/566654.566586)) and gets even triangles, sharp lines where the shape has them, and the names and materials of what it was made from. Cuts, bevels and unions remain exact and don't go through a grid. `guide "model forms"` has every option.
+
+`carve` cuts a thin line into any surface and `raise` lays one onto it: seams, cracks, panel gaps, veins, weld beads. The mesh is split only beside the line, so a seam of one millimetre is sharp on a body of large triangles and the rest keeps its shape. `pe guide "model lines"` has the details.
 
 ## Variants
 
@@ -183,6 +194,37 @@ The scene gets a prefab for each, with its colliders as one fixed body. `spawnPr
 - On free forms neighbours then even out their moves along the surface, so no triangle shrinks to nothing.
 
 Normals turn as the faces around them do. The result fills the same morph targets as those of `model.mesh`, so levels, export and games need nothing new. `off` and `folded` in the answer measure how well a slider reaches its shape.
+
+### Joint sliders
+
+Bones send every point the straight way between the places that each of them wants it at. Around a bent elbow or knee that pinches the skin like a hose. A joint slider corrects it: one blend shape, found from the same limb sculpted bent at a few angles.
+
+A recipe names the bone, the parameter that bends its shape, and the angles in degrees:
+
+`model.build {id: "leg", morphs: {kneeFlex: {joint: "shin", bend: "bend", angles: [60, 100, 130]}}}`
+
+[`model.morphs`](../plugins/modeler/src/morphs_cmd.blood) does the same for a stored mesh with bones, such as an imported character, from sculpts that are stored models:
+
+```json
+{"name":"model.morphs","args":{"base":"r_…","id":"athlete","requestKey":"knee-1","morphs":{
+  "kneeFlex":{"joint":"knee","bent":{"60":"leg_60","100":"leg_100","130":"leg_130"}}
+}}}
+```
+
+It reads the mesh's own skin weights, keeps its other shapes and textures, and makes its levels again with the slider in them. Optional fields are `pivot`, the place about which the joint bends if its node stands elsewhere, `at`, the same place in the sculpts, `mirror` for sculpts of the other side, `straight`, the unbent sculpt if the mesh has another shape than it, and for both commands `axis`, `reach` and `skin`. `pe guide "model joint sliders"` explains them.
+
+[`bend`](../packages/kernel/src/morph/bend.blood) finds the slider:
+
+- A net of rings around the limb, 64 places in each, is laid along its middle line. Each place is posed as the weights of the skin say. A ray from the posed middle line finds the surface of the sculpt, and undoing the pose gives the move that leads there.
+- One move serves all angles. It is the best one by weighted least squares, in which each place also leans on its neighbours so that the skin stays smooth. A bend up to 60 degrees counts four times as much as one of 130, since the slider is nearly empty there.
+- Skin inside the fold is hidden. The answer says how much and where. It goes along with its neighbours and is held inside every sculpt, so that it does not come out at the side. `out` says how far it still does, in millimetres.
+- Right beside the fold a sculpt has less say. It often has a soft web between both halves of the limb, which two halves that lie on each other cannot have.
+- The move fades out towards both ends of the reach. Points at one place move alike, so a seam between two parts stays closed.
+- [`leans`](../packages/kernel/src/morph/bend_light.blood) finds the normals from the folded surface, and takes them back through the bones.
+
+The model file keeps which joint fills the slider, about which axis, and up to which angle ([`MorphBend`](../packages/world/src/rig_bends.blood)). The engine measures the turn of the joint against its rest about that axis, after clips, IK and everything else that poses the model. With h = cos(angle / 2), the slider is full by (1 − h) / (1.4 · max(0.4, h)), at most 1: 0.11 at 60 degrees, 0.40 at 100 and 0.98 at 130. It stays as it is beyond the widest sculpt. A game that sets the shape itself, in `animation.morphs` or as an expression control, keeps it.
+
+A GLB takes the slider along as an ordinary shape. It has no place for the joint that fills it.
 
 ## Inspect
 

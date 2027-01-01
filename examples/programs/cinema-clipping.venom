@@ -1,21 +1,87 @@
-// Pure-Venom depth-window clipping inspection (`examples/programs/cinema-clipping.venom`, `caps: []`).
-// Inspects film near/far clip planes and subject depth clearance without rendering.
+// Tries a near and a far clipping plane on one frame of a film and says for each subject whether the picture
+// still has it: `inside`, `near` or `far` for a box that is cut, `beforeNear` or `beyondFar` for one that is gone.
+// Nothing is drawn and the sequence stays as it is. Run cinema-arch.venom first, or name your own film:
+// {"sequence":"arch","take":"stroll","shot":"arch","frame":150,"subjects":["face","friend"],"nearMeters":0.5,"farMeters":14}.
 
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
+}
+
+// A field of the input as JSON, or what the stage of cinema-arch.venom needs.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
+
+// Which film to look at. `build` pins a finished build. Without it the project is taken as it is now.
+priv fn source(req: std.json.Value) -> str {
+    let build = match req.get_view("build") { .Some(v) => ",\"build\":${v.encode()}", .None => "" }
+    "\"take\":${pick(req, "take", "\"stroll\"")}${build}"
+}
+
+// A copy of an object with one field set.
+priv fn with(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = object else { return object.clone() }
+    let names: Vec<str> = []
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..keys.len() {
+        if keys[i] != key { names.push(keys[i].clone()); out.push(values[i].clone()) }
+    }
+    names.push(key.clone())
+    out.push(value.clone())
+    std.json.Value.Object { keys: names.items, values: out.items }
+}
+
+// The timeline with another version of one shot.
+priv fn with_shot(timeline: std.json.Value, id: str, shot: std.json.Value) -> std.json.Value {
+    let shots: Vec<std.json.Value> = []
+    if at(timeline, "shots") is .List { items } {
+        for i in 0u64..items.len() {
+            shots.push(if (at(items[i], "id").as_str() ?? "") == id { shot.clone() } else { items[i].clone() })
+        }
+    }
+    with(timeline, "shots", std.json.Value.List { items: shots.items })
+}
+
+priv fn find_shot(timeline: std.json.Value, id: str) -> std.json.Value {
+    if at(timeline, "shots") is .List { items } {
+        for i in 0u64..items.len() { if (at(items[i], "id").as_str() ?? "") == id { return items[i].clone() } }
+    }
+    std.json.Value.Null
+}
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let build = cur.str_or("build", "") catch { _ => "" }
-    let revision = cur.str_or("revision", "") catch { _ => "" }
-    let near_m = (cur.f64_or("nearMeters", 0.08f64) catch { _ => 0.08f64 }).to_f32()
-    let far_m = (cur.f64_or("farMeters", 180.0f64) catch { _ => 180.0f64 }).to_f32()
-    let tick = cur.u64_or("tick", 0u64) catch { _ => 0u64 }
-    let focal_mm = 18.0f32 * 9.0f32 / 16.0f32 / std.f32.tan(24.0f32 * 3.14159265f32 / 180.0f32)
-
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"script\":\"examples/programs/cinema-clipping.venom\",\"pin\":{\"build\":\"${build}\",\"revision\":\"${revision}\"},")
-    out.push_str("\"steps\":[{\"op\":\"film.shot.estimate\",\"tick\":${tick},\"duration\":1,\"camera\":{\"nearMeters\":${near_m},\"farMeters\":${far_m}}},")
-    out.push_str("{\"op\":\"film.schedule\",\"frame\":0,\"limit\":1},")
-    out.push_str("{\"op\":\"sequence.sample\",\"frame\":0,\"measures\":[\"composition\",\"clearance\"],\"sequence\":{\"version\":1,\"aspect\":[16,9],\"shots\":[{\"id\":\"check\",\"range\":[0,24],\"startTick\":${tick},\"tracks\":{\"nearMeters\":${near_m},\"farMeters\":${far_m},\"focalMm\":${focal_mm}}}]}}]}")
-    .Ok(out.into_str_lossy())
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let step = at(req, "step").as_u64() ?? 0u64
+    if step == 0u64 {
+        return .Ok("{\"nextInput\":${input},\"calls\":[{\"op\":\"sequence.read\",\"args\":{\"sequence\":${pick(req, "sequence", "\"arch\"")},\"revision\":\"$$revision\"}}]}")
+    }
+    if step == 2u64 {
+        let view = at(req, "lastResults.0.result.rows.0.views.0")
+        let rows: Vec<str> = []
+        if at(view, "subjects") is .List { items } {
+            for i in 0u64..items.len() {
+                rows.push("{\"id\":${at(items[i], "id").encode()},\"depthMeters\":${at(items[i], "depthMeters").encode()},\"depthClip\":${at(items[i], "depthClip").encode()}}")
+            }
+        }
+        return .Ok("{\"nearMeters\":${at(view, "camera.nearMeters").encode()},\"farMeters\":${at(view, "camera.farMeters").encode()},\"subjects\":[${std.text.join(rows, ",")}],\"clearance\":${at(req, "lastResults.0.result.measures.clearance").encode()}}")
+    }
+    let timeline = at(req, "lastResults.0.result.timeline")
+    let id = match req.get_view("shot") { .Some(v) => v.as_str() ?? "", .None => "arch" }
+    let shot = find_shot(timeline, id)
+    if shot.is_null() { return .Err("The sequence has no shot ${id}") }
+    let near = match req.get_view("nearMeters") { .Some(v) => v.to_owned(), .None => std.json.Value.from_f64(0.5f64) }
+    let far = match req.get_view("farMeters") { .Some(v) => v.to_owned(), .None => std.json.Value.from_f64(14.0f64) }
+    let tracks = with(with(at(shot, "tracks"), "nearMeters", near), "farMeters", far)
+    .Ok("{\"continue\":true,\"calls\":[{\"op\":\"sequence.sample\",\"args\":{
+        \"sequence\":${with_shot(timeline, id, with(shot, "tracks", tracks)).encode()},${source(req)},\"frame\":${pick(req, "frame", "150")},
+        \"width\":640,\"height\":360,\"subjects\":${pick(req, "subjects", "[\"face\",\"friend\"]")},\"measures\":[\"composition\",\"clearance\"]}}]}")
 }

@@ -79,14 +79,6 @@ python3 -B tests/unit/export_assets.py --collection ../outputs/play213 \
 
 The five-game audit ran the static checks and a separate strict check of each original authoring receipt. It covers 128 active assets, 79 distinct listings and 80 source archives. Across six scenes, 443 startup and streamed material packets matched the prepared sources after accounting for slot assignment. Texture comparison follows content through cross-model deduplication. The audit also checks mesh and actor ranges, clip references, prepared font masks, sound payloads and the two unchanged source levels of filtered skies.
 
-### Generated material identity
-
-Core 214 adds a read-only check for texture layers that the cooker derives from a prepared surface. The host verifies the source blob and recomputes eligible variants from its bytes. Unsupported, ineligible and non-surface assets return no candidates. Inspecting a candidate never enables it or changes the project. `asset.inspect` can't do this yet: with `variants:true` it answers `not_ported`.
-
-A version-1 `leafClusters` entry records its source ID, source digest and source slot, generated ID, normalized BLAKE3 digest, material flags and an array of `tiers`. Each tier reports the edge length, byte length and SHA-256 of its packed texel payload. The destination slot is normalized before hashing because different levels can assign different slot numbers. Verify the source digest *and* each used tier, then check the exported geometry stamps and material bindings. A candidate alone only proves the layer can be generated. This check leaves existing source attribution and grants intact.
-
-The export audit uses this inspector to check an earlier five-game collection. One generated layer matched all three tiers. The tests also reject stale source identities, changed texels and broken bindings.
-
 ### Scalar source colors
 
 Seven imported model pieces used source-authored scalar base colors without a named surface override. Another solid-color piece had a project surface on every instance. The audit records these separately. A valid scalar material requires no texture. The counts describe declared assets and in-level bindings. They do not measure what a particular camera sees, shader quality or the visual authenticity of generated geometry.

@@ -10,46 +10,14 @@
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
 namespace pe_network
 
-/// O(nearby + owned) server-projected replication packet builder reusing a per-tick `ProjectionIndex`
-/// across all `1..=1024+` seats (zero O(seats^2) or O(seats * all_entities) scans!).
-pub fn project_for_seat_indexed_with_state(
-    cfg: RoomConfig,
-    rules: NetworkRules,
-    slab: TickSlab,
-    grid: SpatialGrid,
-    pidx: ProjectionIndex,
-    viewer: ViewerContext,
-    mut seat_state: SeatProjectionState,
-    from_tick: u32,
-    is_baseline: bool,
-    rewound: bool,
-    move visible_events: Vec<BinaryEvent>,
-    play_state_json: str,
-    clock_json: Option<str>,
-) -> ProjectedPacket {
-    if is_baseline {
-        seat_state.reset()
-    }
+/// What a viewer may see at this tick, sorted by `net_id`: their own entities and those nearby, as far as
+/// the rules, the teams and the line of sight allow, each with its parents. O(nearby + owned).
+fn relevant_net_ids(
+    cfg: RoomConfig, rules: NetworkRules, slab: TickSlab, grid: SpatialGrid, pidx: ProjectionIndex, viewer: ViewerContext,
+) -> Vec<u32> {
     let rel = cfg.relevancy
     let radius = viewer.radius_override.unwrap_or(rel.radius)
     let viewer_team_id = pidx.lookup_team_id(viewer.team)
-
-    // 0. Filter play.state per viewer visibility rules (`stateVisibility`, `stateOwners`, `stateTeams`).
-    let raw_st = play_state_json.trim()
-    let has_play_state = !raw_st.is_empty() && raw_st != "{}" && raw_st != "null"
-    let filtered_state_str: str = if has_play_state {
-        rules.filter_play_state(raw_st, viewer.seat, viewer.team)
-    } else {
-        ""
-    }
-    let state_hash: Option<u64> = if has_play_state {
-        let sb: [u8] = filtered_state_str
-        let dig = pe_codec.digest_bytes(sb)
-        .Some(u64_from_le_bytes_at(dig, 0u64))
-    } else {
-        .None
-    }
-    let include_state = has_play_state && (is_baseline || seat_state.last_state_hash != state_hash)
 
     // 1 & 2. Query SpatialGrid FIRST (O(nearby)) + union owned entities (O(owned)),
     //        filtering visibility in O(1) via `ProjectionIndex` + optional LOS occlusion.
@@ -144,6 +112,49 @@ pub fn project_for_seat_indexed_with_state(
         clean_relevant.push(promoted[i])
     }
     sort_and_dedup_u32_vec(mut clean_relevant)
+    clean_relevant
+}
+
+/// O(nearby + owned) server-projected replication packet builder reusing a per-tick `ProjectionIndex`
+/// across all `1..=1024+` seats (zero O(seats^2) or O(seats * all_entities) scans!).
+pub fn project_for_seat_indexed_with_state(
+    cfg: RoomConfig,
+    rules: NetworkRules,
+    slab: TickSlab,
+    grid: SpatialGrid,
+    pidx: ProjectionIndex,
+    viewer: ViewerContext,
+    mut seat_state: SeatProjectionState,
+    from_tick: u32,
+    is_baseline: bool,
+    rewound: bool,
+    move visible_events: Vec<BinaryEvent>,
+    play_state_json: str,
+    clock_json: Option<str>,
+) -> ProjectedPacket {
+    if is_baseline {
+        seat_state.reset()
+    }
+    let rel = cfg.relevancy
+
+    // 0. Filter play.state per viewer visibility rules (`stateVisibility`, `stateOwners`, `stateTeams`).
+    let raw_st = play_state_json.trim()
+    let has_play_state = !raw_st.is_empty() && raw_st != "{}" && raw_st != "null"
+    let filtered_state_str: str = if has_play_state {
+        rules.filter_play_state(raw_st, viewer.seat, viewer.team)
+    } else {
+        ""
+    }
+    let state_hash: Option<u64> = if has_play_state {
+        let sb: [u8] = filtered_state_str
+        let dig = pe_codec.digest_bytes(sb)
+        .Some(u64_from_le_bytes_at(dig, 0u64))
+    } else {
+        .None
+    }
+    let include_state = has_play_state && (is_baseline || seat_state.last_state_hash != state_hash)
+
+    let clean_relevant = relevant_net_ids(cfg, rules, slab, grid, pidx, viewer)
 
     // 4. Removals ordered child-before-parent (depth descending, net_id ascending).
     let removed_net_ids = Vec.new<u32>()

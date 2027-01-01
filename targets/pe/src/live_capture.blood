@@ -18,9 +18,8 @@ priv fn live_preview_file(
     .Ok((engine.parse_json_obj(desc.to_json())?, path))
 }
 
-priv fn live_thumbnail(
-    mut svc: engine.EngineService, rev: str, bytes: [u8], preview: str,
-) -> Result<str, engine.EngineFault> {
+/// A picture small enough to go along with an answer.
+fn small_jpeg(bytes: [u8]) -> Result<Vec<u8>, engine.EngineFault> {
     let img = art.png_decode_rgba(bytes) catch { _ => return .Err(live_bad("invalid PNG capture")) }
     let w = img.width
     let h = img.height
@@ -41,13 +40,17 @@ priv fn live_thumbnail(
         let jpg = art.jpeg_encode_baseline(rgb.view_of(), width, height, 3u8, 81u32) catch {
             _ => return .Err(live_bad("could not encode preview thumbnail"))
         }
-        if jpg.len() <= 262144u64 || max_width == 320u32 {
-            let meta = "{\"previewOf\":${encode_str_json(preview)}}"
-            let thumb = svc.retain_evidence(rev, "image/jpeg", jpg.view_of(), meta)?
-            return .Ok(thumb.id)
-        }
+        if jpg.len() <= 262144u64 || max_width == 320u32 { return .Ok(move jpg) }
     }
     .Err(live_bad("could not encode preview thumbnail"))
+}
+
+priv fn live_thumbnail(
+    mut svc: engine.EngineService, rev: str, bytes: [u8], preview: str,
+) -> Result<str, engine.EngineFault> {
+    let jpg = small_jpeg(bytes)?
+    let thumb = svc.retain_evidence(rev, "image/jpeg", jpg.view_of(), "{\"previewOf\":${encode_str_json(preview)}}")?
+    .Ok(thumb.id)
 }
 
 priv fn live_attach_frame(

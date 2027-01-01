@@ -3,7 +3,7 @@
 Reuses the 16x24x16 m masonry building OBJ and `destruction.breakable` recipe
 (`size:[4,4,4], rubble:0.5, pattern:{type:"masonry"}, health:1000`) from
 `tests/plugins/destruction_pause.py`, pairing identical semantic collapse scripts
-for Rust (`origin/main` Psychoscript) and Venom (`origin/venom` Venom).
+for Rust (`origin/rust` Psychoscript) and Venom (`origin/main` Venom).
 """
 from __future__ import annotations
 

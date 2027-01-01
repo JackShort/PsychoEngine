@@ -1,0 +1,91 @@
+namespace pe_player_desktop
+
+priv struct NoJob { why: str }
+
+/// The work for one material: its shader and its values, as `material.bake` prepares them.
+priv fn paint_job(l: world.MaterialLibrary, id: str, edge: u32, base_surface: f32, move surfaces: Vec<(Vec<u8>, Vec<u8>)>, side: u32) -> MaterialPaintJob fails { NoJob } {
+    let .Some(r) = l.resolve(id) else { fail NoJob { why: "no material '${id}'" } }
+    let .Some(m) = l.masters.val_at_view(r.master) else { fail NoJob { why: "no master of '${id}'" } }
+    let shader = l.bake_text(id) catch { e => fail NoJob { why: e.message() } }
+    let names = l.surfaces_of(id)
+    let params = Vec.new<f32>()
+    world.layout_params(m.params).pack(r.params.view_of(), |name: str| -> u32 {
+        for i in 0u64..names.len() { if names[i] == name { return i.to_u32() } }
+        world.NO_SURFACE_LAYER
+    }, mut params)
+    let settings = Vec.new<u8>()
+    let on = base_surface >= 0.0f32
+    for v in [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, if on { 1.0f32 } else { 0.5f32 }, if on { 1.0f32 } else { 0.0f32 }, 1.0f32, base_surface] {
+        pe_render.push_word(mut settings, std.f32.to_bits(v))
+    }
+    MaterialPaintJob { edge, shader, settings: move settings, params: move params, surfaces: move surfaces, side }
+}
+
+priv fn near(a: u8, b: u32) -> bool { a.to_u32() + 2u32 >= b && a.to_u32() <= b + 2u32 }
+
+test "[paint] a card paints the pattern of a material, with its opacity, normal, functions, values and surfaces" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let materials = pe_codec.SortedMap.new<str>()
+        let _ = materials.insert("checks", "{\"blend\":\"translucent\",\"params\":{\"across\":{\"kind\":\"scalar\",\"default\":2},\"tone\":{\"kind\":\"color\",\"default\":\"#ff0000\"}},\"surface\":\"var o=oe_surface(p); o.base=params.tone*step(.5,fract(p.uv.x*params.across)); o.opacity=p.uv.y; o.normal_tangent=normalize(vec3f(.6,0.,.8)); o.roughness=.25; o.ao=.5; o.emission=vec3f(0.,p.uv.x,0.); return o;\"}")
+        let _ = materials.insert("laid", "{\"params\":{\"scan\":{\"kind\":\"surface\",\"default\":\"half\"}},\"surface\":\"var o=oe_surface(p); o.base=oe_sample(params.scan,p.uv).base; return o;\"}")
+        let _ = materials.insert("broken", "{\"surface\":\"var o=oe_surface(p); o.base=no_such_thing; return o;\"}")
+        let instances = pe_codec.SortedMap.new<str>()
+        let _ = instances.insert("green-checks", "{\"parent\":\"checks\",\"params\":{\"across\":1,\"tone\":\"#00ff00\"}}")
+        let issues = Vec.new<world.Issue>()
+        let l = world.MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), materials, instances, mut issues)
+        for i in issues { std.test.assert_eq("${i.path}: ${i.message}", false, true) }
+        let b = NativeGpuBackend.open_headless(64u32, 64u32, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+        let none = Vec.new<(Vec<u8>, Vec<u8>)>()
+        // 1024 needs more than one submission, and 300 has rows that a copy must fill up
+        for edge in [300u32, 1024u32, 2048u32] {
+            for (id, left, right, channel) in [("checks", 0.25f32 - 0.1f32, 0.25f32 + 0.1f32, 0u64), ("green-checks", 0.3f32, 0.7f32, 1u64)] {
+                let job = paint_job(l, id, edge, -1.0f32, none.clone(), 1u32)?
+                let from = std.perf.now_ns()
+                let planes = match paint_material(mut b, job) { .Ok(v) => move v, .Err(why) => { std.test.assert_eq("${id}: ${why}", false, true); return } }
+                std.sys.Stdio.eprintln("[paint] ${id} ${edge}: ${(std.perf.now_ns() - from) / 1000000u64} ms")
+                assert planes.len() == 3u64 && planes[0u64].len() == edge.to_u64() * edge.to_u64() * 4u64
+                let at = |u: f32, v: f32| -> u64 { ((v * edge.to_f32()).to_u64() * edge.to_u64() + (u * edge.to_f32()).to_u64()) * 4u64 }
+                for v in [0.1f32, 0.5f32, 0.9f32] {
+                    let (dark, bright) = (at(left, v), at(right, v))
+                    let color = planes[0u64].view_of()
+                    assert color[dark + channel] == 0u8 && color[bright + channel] == 255u8
+                    assert color[bright + (channel + 1u64) % 3u64] == 0u8
+                    // Opacity grows with v, and v grows downwards
+                    assert near(color[bright + 3u64], (v * 255.0f32).to_u32())
+                    // 0.5 + 0.5 * normal, then roughness and metal
+                    let response = planes[1u64].view_of()
+                    assert near(response[bright], 204u32) && near(response[bright + 1u64], 128u32) && near(response[bright + 2u64], 64u32) && response[bright + 3u64] == 0u8
+                    let light = planes[2u64].view_of()
+                    assert near(light[bright + 3u64], 128u32) && light[bright + 1u64] > light[dark + 1u64] && light[bright] == 0u8
+                }
+            }
+        }
+        // A surface that a parameter names: blue on its left half
+        let (color, response) = (Vec.new<u8>(), Vec.new<u8>())
+        for i in 0u32..64u32 * 64u32 {
+            for c in [0u8, 0u8, if i % 64u32 < 32u32 { 255u8 } else { 0u8 }, 255u8] { color.push(c) }
+            for c in [128u8, 128u8, 200u8, 0u8] { response.push(c) }
+        }
+        let one = Vec.new<(Vec<u8>, Vec<u8>)>()
+        one.push((move color, move response))
+        let laid = paint_job(l, "laid", 128u32, -1.0f32, one, 64u32)?
+        let planes = match paint_material(mut b, laid) { .Ok(v) => move v, .Err(why) => { std.test.assert_eq("laid: ${why}", false, true); return } }
+        let row = 64u64 * 128u64
+        assert planes[0u64][(row + 32u64) * 4u64 + 2u64] > 250u8 && planes[0u64][(row + 96u64) * 4u64 + 2u64] < 5u8
+        // What is wrong with a shader is told in the words of the card
+        let broken = paint_job(l, "broken", 128u32, -1.0f32, none, 1u32)?
+        assert paint_material(mut b, broken) is .Err(why) && why.contains("no_such_thing")
+    }
+}

@@ -108,7 +108,7 @@ priv fn ScriptRun.listen<P>(mut r: ScriptRun<P>, seen: ScriptSeen, reload: bool)
     let owners = r.plan.bindings.len() + 1u64
     let actors = r.plan.actors.len()
     if !reload { r.listen_letters(seen.tick, owners, mut h) }
-    r.listen_kept(owners, mut h)
+    r.listen_kept(seen, owners, mut h)
     r.listen_contacts(seen, mut h)
     for m in seen.markers {
         widen(mut h.markers, actors, m.actor, r.view.notes.len())
@@ -166,18 +166,27 @@ priv fn ScriptRun.listen_letters<P>(mut r: ScriptRun<P>, tick: u32, owners: u64,
     }
 }
 
-/// The timers that still run, and the answers to requests.
-priv fn ScriptRun.listen_kept<P>(mut r: ScriptRun<P>, owners: u64, mut h: Heard) {
+/// The timers that still run, and the answers to requests. The world script also hears those to its queries.
+priv fn ScriptRun.listen_kept<P>(mut r: ScriptRun<P>, seen: ScriptSeen, owners: u64, mut h: Heard) {
     for t in r.store.timers {
         widen(mut h.timers, owners, t.owner, r.view.links.len())
         let w = r.view.words.add(t.key)
         r.view.links.push(w)
     }
-    for k in r.store.results {
+    for x in seen.values {
+        if x.area != pe.VALUE_RESULTS { continue }
+        if for k in r.store.results { if k.owner == OWNER_WORLD && k.key == x.key { break true } } else { false } { continue }
+        widen(mut h.results, owners, OWNER_WORLD, r.view.notes.len())
+        let row = pe.ValueRow { area: x.area, key: r.view.words.add(x.key), data: r.view.keep(x.data) }
+        r.view.notes.push(row)
+    }
+    // The rows of an owner stand together, and those of the world begin above.
+    for world_first in [true, false] { for k in r.store.results {
+        if (k.owner == OWNER_WORLD) != world_first { continue }
         widen(mut h.results, owners, k.owner, r.view.notes.len())
         let row = pe.ValueRow { area: pe.VALUE_RESULTS, key: r.view.words.add(k.key), data: r.view.keep(k.data) }
         r.view.notes.push(row)
-    }
+    } }
 }
 
 priv fn ScriptRun.listen_contacts<P>(mut r: ScriptRun<P>, seen: ScriptSeen, mut h: Heard) {

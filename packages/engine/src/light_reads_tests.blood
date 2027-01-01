@@ -1,0 +1,50 @@
+/// `reflection.inspect` and the questions of `sky.inspect`.
+namespace engine
+
+priv const TWO_PROBES: str = "\"waterY\": -10.0, \"reflectionProbes\": [{\"id\":\"hall\",\"center\":[0,2,0],\"halfExtents\":[4,2,3],\"capture\":[1,2,0],\"fade\":0.5,\"strength\":0.8},{\"id\":\"nook\",\"center\":[3,2,0],\"halfExtents\":[2,2,2]}]"
+
+test "reflection.inspect says which probes reach a point, and what they cost" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("game.json", "\"waterY\": -10.0", TWO_PROBES))
+        let answer = object_value(ask_service(mut svc, "reflection.inspect", sid, ",\"samples\":[{\"point\":[-2,2,0],\"direction\":[0,0,2],\"roughness\":0.1},{\"point\":[3,2,0],\"direction\":[1,0,0],\"roughness\":0},{\"point\":[-2,2,0],\"direction\":[0,0,1],\"roughness\":0.9}]"))
+        assert list_length(answer, "probes") == 2u64
+        // Six faces of 18 by 18 for each probe
+        assert answer.encode().contains("\"captureRays\":3888") && answer.encode().contains("\"textureBytes\":31104")
+        let .Some(.List { items: rows }) = answer.get_view("rows") else { assert false; return }
+        assert rows.len() == 3u64
+        // Only the hall is there. The ray meets the wall 3 m away, seen from the capture 3 m to the side
+        let hall = first_of(rows[0u64].encode(), "local")
+        assert list_length(rows[0u64], "local") == 1u64 && j_opt_str(hall, "id") == .Some("hall") && ms_near(hall, "weight", 0.8)
+        assert ms_near(rows[0u64], "background", 0.2)
+        let way = wr_vec3(value_below(hall, ["direction"])) ?? [0.0f32; 3]
+        assert std.f32.abs(way[0u64] + 0.70710677f32) < 0.0001f32 && std.f32.abs(way[2u64] - 0.70710677f32) < 0.0001f32
+        // Both together have the whole weight and no more. A rough surface has none of it
+        assert list_length(rows[1u64], "local") == 2u64 && ms_near(rows[1u64], "background", 0.0)
+        assert list_length(rows[2u64], "local") == 0u64 && ms_near(rows[2u64], "background", 1.0)
+
+        assert ask_service(mut svc, "reflection.inspect", sid, ",\"profile\":\"compact\"").contains("\"captureRays\":768")
+        for wrong in ["\"profile\":\"best\"", "\"samples\":[]", "\"samples\":[[0,1,0]]", "\"samples\":[{\"point\":[0,1,0],\"direction\":[0,0,0],\"roughness\":0}]", "\"samples\":[{\"point\":[0,1,0],\"direction\":[0,0,1],\"roughness\":2}]"] {
+            assert ask_service(mut svc, "reflection.inspect", sid, ",${wrong}").starts_with("invalid_request")
+        }
+    }
+}
+
+priv fn list_length(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(.List { items }) { items.len() } else { 0u64 } }
+
+test "sky.inspect asks the plugin of the sky, with checked questions" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(changed_game("", "", ""))
+        assert ask_service(mut svc, "sky.inspect", sid, "").contains("needs the plugin pe-atmosphere")
+        svc.plugins.sky_reader = .Some(SkyReader { light: |_env, ground, profile, eye, seconds, ways| {
+            let out = empty_object()
+            set_member(mut out, "told", text_value("${ground} ${profile} ${eye.y} ${seconds} ${ways.len()} ${ways[0u64].x}"))
+            out
+        } })
+        assert part_of(ask_service(mut svc, "sky.inspect", sid, ""), "told") == "true standard 1.7 0.0 6 0.0"
+        let asked = ask_service(mut svc, "sky.inspect", sid, ",\"directions\":[[5,0,0]],\"eye\":[0,9,0],\"seconds\":4,\"profile\":\"compact\",\"roughness\":0.25")
+        assert part_of(asked, "told") == "true compact 9.0 4.0 1 1.0" && asked.contains("\"roughness\":0.25")
+        for wrong in ["\"directions\":[]", "\"directions\":[[0,0,0]]", "\"roughness\":2", "\"seconds\":-1", "\"profile\":\"best\"", "\"eye\":[0,1]"] {
+            assert ask_service(mut svc, "sky.inspect", sid, ",${wrong}").starts_with("invalid_request")
+        }
+    }
+}

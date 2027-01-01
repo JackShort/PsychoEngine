@@ -88,7 +88,7 @@ fn pt_lamp_glow(lamp:PathLamp,p:vec3f,d:vec3f,weight:vec3f){
 // of the ray by the angle it takes up seen from that lamp, so that points
 // near a lamp do not flare (Kulla and Fajardo 2012).
 fn pt_air_lamps(o:vec3f,d:vec3f,least:f32,range:f32,weight:vec3f){
-    let haze=sat((f.aerial.w+.5*f.aerial.x)*510.)>.01;
+    let haze=haze_shafts()>.01;
     if f.counts.z==0u||(!haze&&f.air_counts.x==0u){return;}
     let end=min(range,f32(max(f.air_counts.z,4u)));
     var total=0.;var kept=0u;var chosen=0.;
@@ -119,7 +119,7 @@ fn pt_air_lamps(o:vec3f,d:vec3f,least:f32,range:f32,weight:vec3f){
     let p=o+d*t;
     var sigma=vec3f(0.);var thick=0.;
     if haze{
-        thick=f.aerial.x*exp(-max(0.,p.y-f.aerial.z)/max(.001,f.aerial.y))+f.aerial.w;
+        thick=haze_density(p.y);
         if thick<=.00002{thick=0.;}
         sigma=vec3f(thick*2.6);
     }
@@ -132,11 +132,11 @@ fn pt_air_lamps(o:vec3f,d:vec3f,least:f32,range:f32,weight:vec3f){
 // from the sky are part of the aerial perspective. Strengths and phases are
 // those of inject_medium in air.wgsl.
 fn pt_haze(o:vec3f,d:vec3f,range:f32,weight:vec3f){
-    if f.air_counts.w==0u||sat((f.aerial.w+.5*f.aerial.x)*510.)<=.01{return;}
+    if f.air_counts.w==0u||haze_shafts()<=.01{return;}
     let most=log(1.+min(range,f32(max(f.air_counts.z,4u))));
     let t=exp(pt_coin()*most)-1.;
     let p=o+d*t;
-    let sigma=f.aerial.x*exp(-max(0.,p.y-f.aerial.z)/max(.001,f.aerial.y))+f.aerial.w;
+    let sigma=haze_density(p.y);
     if sigma<=.00002{return;}
     let mu=dot(d,f.sun.xyz);
     let sun=sunlight()*cloud_shadow(p);

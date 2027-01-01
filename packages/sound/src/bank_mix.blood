@@ -44,6 +44,8 @@ pub fn bank_mix_render(mut b: GraphBank, request_json: str) -> Result<BankMixOut
         scene.push(move sc)
     }
     let has_scene = !scene.is_empty()
+    let track = Vec.new<MixRooms>()
+    if MixRooms.read(b.routing.zones.view_of(), sound_part(req, "rooms"))? is .Some(tr) { track.push(move tr) }
 
     // Parse acoustics rows.
     let ac_rows = Vec.new<MixAcousticRow>()
@@ -273,6 +275,12 @@ pub fn bank_mix_render(mut b: GraphBank, request_json: str) -> Result<BankMixOut
     let dsp_stream = Vec.new<BankStream>()
     if has_live {
         let st = BankStream.new(b)
+        let room_samples = Vec.new<u64>()
+        let room_cmds = Vec.new<StreamCmd>()
+        if !track.is_empty() { track[0u64].commands(mut room_samples, mut room_cmds) }
+        for i in 0u64..room_samples.len() {
+            st.push_pending(room_samples[i], std.mem.replace(mut room_cmds[i], StreamCmd.Stop { instance: "" }))
+        }
         for i in 0u64..live_samples.len() {
             let c = std.mem.replace(mut live_cmds[i], StreamCmd.Stop { instance: "" })
             st.push_pending(live_samples[i], move c)
@@ -303,7 +311,6 @@ pub fn bank_mix_render(mut b: GraphBank, request_json: str) -> Result<BankMixOut
     let has_rooms = !rooms.is_empty()
     let irs_v = b.irs.view_of()
     let keys_v = keys.view_of()
-    let scene_v = scene.view_of()
     let rooms_sl = rooms.view_of_mut()
     let room_sl = room.view_of_mut()
     let ambi_buses = Vec.new<AmbisonicsBus>()
@@ -325,6 +332,9 @@ pub fn bank_mix_render(mut b: GraphBank, request_json: str) -> Result<BankMixOut
     let ambi_sl = ambi_buses.view_of_mut()
     let jobs_sl = jobs.view_of_mut()
     let dsp_sl = dsp_stream.view_of_mut()
+    let scene_v = scene.view_of_mut()
+    let track_sl = track.view_of_mut()
+    let has_track = !track_sl.is_empty()
     let zs_buf: [f32; 128] = [0.0f32; 128]
     let stem_idx: u64 = match stem { .Some(sb) => sb.index(), .None => 99u64 }
 
@@ -386,9 +396,13 @@ pub fn bank_mix_render(mut b: GraphBank, request_json: str) -> Result<BankMixOut
             tension += (left.tension - tension) * swell
             let placed: [[f32; 2]; 5] = [[0.0f32; 2]; 5]
 
+            if has_track && track_sl[0u64].advance(b.routing.zones.view_of(), keys_v, now_i) && has_scene {
+                scene_v[0u64].places.follow(track_sl[0u64].places)
+            }
             if has_rooms && (i & (BANK_ACOUSTIC_BLOCK - 1u32)) == 0u32 {
                 let next_blk = ((i / BANK_ACOUSTIC_BLOCK) + 1u32).to_u64() * BANK_ACOUSTIC_BLOCK.to_u64()
-                rooms_sl[0u64].retarget(scene_v[0u64], SpatialKey.at(keys_v, next_blk), (next_blk - now_i).to_u32())
+                let head = if has_track { mix_head_ahead(keys_v, now_i, next_blk) } else { SpatialKey.at(keys_v, next_blk) }
+                rooms_sl[0u64].retarget(scene_v[0u64], head, (next_blk - now_i).to_u32())
             }
 
             let buses: [[f32; 2]; 5] = [[0.0f32; 2]; 5]
@@ -435,9 +449,10 @@ pub fn bank_mix_render(mut b: GraphBank, request_json: str) -> Result<BankMixOut
                 }
                 if has_room {
                     let send = left.send + d_send * a
-                    if per_zone {
+                    if per_zone || has_track {
                         for z in 0u64..nz { zs_buf[z] = left.zone_sends[z] + (right.zone_sends[z] - left.zone_sends[z]) * a }
                     }
+                    if has_track { send = track_sl[0u64].join(b.routing.zones.view_of(), mut zs_buf, send) }
                     room_sl[0u64].process(i, offset, mut buses, send, zs_buf[0u64..nz], irs_v, b.fft_short, b.fft_long)
                 }
                 if has_scene {

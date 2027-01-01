@@ -265,17 +265,15 @@ fn EngineService.dispatch_audio_render(
             svc_sync_compiled_initial_state(mut replay_run, mut guests[0u64])
         }
 
-        let is_wide = !(bank.routing.spatial is .None)
-        let occ_cfg = svc_parse_audio_occ_cfg(audio_val)
+        // Measures walls, portals, corners and the rooms that follow an entity, as live play does
+        let probes = Vec.new<sound.TakeProbe>()
+        if sound.TakeProbe.new(bank) is .Some(probe) { probes.push(move probe) }
         let mapped_events = value_below(audio_val, ["events"])
         let mapped_last = pe_codec.SortedMap.new<u32>()
         let non_graph = pe_codec.SortedMap.new<u64>()
         let active_cursors = Vec.new<SvcCursorRow>()
-        let tracked = Vec.new<SvcTrackedVoice>()
         let out_events = Vec.new<std.json.Value>()
         let out_listeners = Vec.new<std.json.Value>()
-        let out_acoustics = Vec.new<std.json.Value>()
-        let occ_probes: u64 = 0u64
         let ev_cursor: u64 = 0u64
 
         for t in 0u32..=until_tick {
@@ -292,6 +290,7 @@ fn EngineService.dispatch_audio_render(
             // Match `origin/main:crates/world/src/run/levels.rs:89`: at tick 1 the game's camera takes over from the scene's.
             let is_cut = (t == 1u32) || cam_cut
             let tension = svc_audio_ui_tension(replay_run.state.play.ui_json)
+            let heard = Vec.new<std.json.Value>()
 
             // Collect new simulation events on tick `t`.
             while ev_cursor < replay_run.events.len() {
@@ -313,6 +312,9 @@ fn EngineService.dispatch_audio_render(
                             if svc_audio_parse_cursor(ev_tick, cv) is .Some(crow) {
                                 // The world already logged this cursor in the opening frame.
                                 let crow_w = move crow
+                                if !probes.is_empty() && ev_tick >= first_tick && crow_w.playing {
+                                    heard.push(svc_audio_cursor_heard(crow_w, ev_tick - first_tick, eff_stop))
+                                }
                                 let found_ci: Option<u64> = .None
                                 for ci in 0u64..active_cursors.len() {
                                     if active_cursors[ci].instance == crow_w.instance { found_ci = .Some(ci); break }
@@ -329,6 +331,7 @@ fn EngineService.dispatch_audio_render(
                                     }
                                     if ev_tick >= first_tick {
                                         let cur_s = (ev_tick - first_tick).to_u64() * sound.SAMPLES_PER_TICK
+                                        if !probes.is_empty() { probes[0u64].end(prev_row.voice()) }
                                         svc_audio_flush_cursor(prev_row, first_tick, cur_s, eff_stop, bank, mut out_events, mut non_graph)
                                     }
                                     if crow_w.playing {
@@ -420,71 +423,32 @@ fn EngineService.dispatch_audio_render(
                 set_member(mut clean, "id", text_value(ev_id))
                 set_member(mut clean, "tick", std.json.Value.from_u64(rel_tick.to_u64()))
 
-                // Track active positional voices for occlusion probing
-                let at_w_opt = svc_audio_vec3_opt(clean, "at")
-                let vel_arr: [f32; 3] = match svc_audio_vec3_opt(clean, "velocity") {
-                    .Some(vv) => [vv[0u64].to_f32(), vv[1u64].to_f32(), vv[2u64].to_f32()]
-                    .None => [0.0f32, 0.0f32, 0.0f32]
-                }
-                if is_wide && occ_cfg.enabled {
-                    if move_opt is .Some(mid) {
-                        for vi in 0u64..tracked.len() {
-                            if tracked[vi].name == mid && !tracked[vi].replaced {
-                                let dt = (if ev_sample > tracked[vi].epoch { ev_sample - tracked[vi].epoch } else { 0u64 }).to_f32() / 48000.0f32
-                                let cur_p: [f32; 3] = [
-                                    tracked[vi].at[0u64] + tracked[vi].velocity[0u64] * dt,
-                                    tracked[vi].at[1u64] + tracked[vi].velocity[1u64] * dt,
-                                    tracked[vi].at[2u64] + tracked[vi].velocity[2u64] * dt,
-                                ]
-                                tracked[vi].at = match at_w_opt { .Some(a) => [a[0u64].to_f32(), a[1u64].to_f32(), a[2u64].to_f32()], .None => cur_p }
-                                tracked[vi].velocity = vel_arr
-                                tracked[vi].epoch = ev_sample
-                            }
-                        }
-                    } else if stop_opt is .Some(sid_stop) {
-                        for vi in 0u64..tracked.len() {
-                            if tracked[vi].name == sid_stop && !tracked[vi].replaced {
-                                tracked[vi].stopped = true
-                                let rel_end = ev_sample + 48000u64
-                                if rel_end < tracked[vi].end { tracked[vi].end = rel_end }
-                            }
-                        }
-                    } else if cue_opt is .Some(cname) && at_w_opt is .Some(aw) {
-                        let is_c = bank.is_continuous(cname)
-                        let vname = if is_c { j_opt_str(clean, "instance") ?? cname.clone() } else { ev_id.clone() }
-                        if is_c {
-                            for vi in 0u64..tracked.len() {
-                                if tracked[vi].name == vname {
-                                    tracked[vi].replaced = true
-                                    if !tracked[vi].stopped && ev_sample < tracked[vi].end { tracked[vi].end = ev_sample }
-                                }
-                            }
-                        }
-                        let vend: u64 = if is_c {
-                            0x7fff_ffff_ffff_ffffu64
-                        } else {
-                            let dur_s = match bank.find_binding(cname) {
-                                .Some(bi) => match bank.find_plan(bank.bindings[bi].graph) {
-                                    .Some(pi) => bank.plans[pi].samples.to_u64() * 2u64 + 800u64
-                                    .None => 48000u64
-                                }
-                                .None => 48000u64
-                            }
-                            ev_sample + dur_s
-                        }
-                        tracked.push(SvcTrackedVoice {
-                            name: vname.clone(), voice: vname, is_continuous: is_c, replaced: false, stopped: false
-                            start: ev_sample, end: vend, at: [aw[0u64].to_f32(), aw[1u64].to_f32(), aw[2u64].to_f32()]
-                            velocity: vel_arr, epoch: ev_sample
-                        })
-                    }
+                if !probes.is_empty() {
+                    let row = empty_object()
+                    // Continuous sounds go by their instance and the others by the id of their start
+                    if !is_ctrl && !(cue_opt is .Some(cname) && bank.is_continuous(cname)) { set_member(mut row, "voice", text_value(ev_id)) }
+                    set_member(mut row, "tick", std.json.Value.from_u64(rel_tick.to_u64()))
+                    set_member(mut row, "packet", clean.clone())
+                    heard.push(move row)
                 }
                 out_events.push(move clean)
             }
 
             if t < first_tick { continue }
             let rel_t = t - first_tick
-            let tick_sample = rel_t.to_u64() * sound.SAMPLES_PER_TICK
+
+            if !probes.is_empty() {
+                if t == first_tick {
+                    for ci in 0u64..active_cursors.len() {
+                        if active_cursors[ci].tick < first_tick { heard.push(svc_audio_cursor_heard(active_cursors[ci], 0u32, eff_stop)) }
+                    }
+                }
+                let ear: [f32; 3] = [eye_loc[0u64].to_f32(), eye_loc[1u64].to_f32(), eye_loc[2u64].to_f32()]
+                match probes[0u64].tick(bank, replay_run.state.play, rel_t, ear, list_value(move heard)) {
+                    .Ok(jumps) => { is_cut = is_cut || jumps }
+                    .Err(why) => return .Err(EngineFault.new("sim_error", why))
+                }
+            }
 
             // Emit listener key for tick `t`
             let lk = empty_object()
@@ -495,48 +459,6 @@ fn EngineService.dispatch_audio_render(
             set_member(mut lk, "cut", std.json.Value.Bool { value: is_cut })
             set_member(mut lk, "tension", std.json.Value.from_f64(tension))
             out_listeners.push(move lk)
-
-            // Probe occlusion for active tracked positional voices on tick `t`
-            if is_wide && occ_cfg.enabled && !tracked.is_empty() {
-                let next_s = tick_sample + sound.SAMPLES_PER_TICK
-                let eye_loc_v = pe_math.Vec3.new(eye_loc[0u64].to_f32(), eye_loc[1u64].to_f32(), eye_loc[2u64].to_f32())
-                for vi in 0u64..tracked.len() {
-                    let tv = tracked[vi]
-                    let smp = if tick_sample > tv.start { tick_sample } else { tv.start }
-                    if tv.start >= next_s || tv.end <= smp || smp >= eff_stop { continue }
-                    let dt = (if smp > tv.epoch { smp - tv.epoch } else { 0u64 }).to_f32() / 48000.0f32
-                    let src_w = pe_math.Vec3.new(
-                        tv.at[0u64] + tv.velocity[0u64] * dt,
-                        tv.at[1u64] + tv.velocity[1u64] * dt,
-                        tv.at[2u64] + tv.velocity[2u64] * dt,
-                    )
-                    let src_loc = pe_math.Vec3.new(
-                        (src_w.x.to_f64() - shift[0u64]).to_f32(),
-                        (src_w.y.to_f64() - shift[1u64]).to_f32(),
-                        (src_w.z.to_f64() - shift[2u64]).to_f32(),
-                    )
-                    let obs = svc_audio_measure_ray_path(occ_cfg, replay_run.state.play.physics, replay_run.state.play.terrain, eye_loc_v, src_loc)
-                    occ_probes += 1u64
-                    let ar = empty_object()
-                    set_member(mut ar, "voice", text_value(tv.voice))
-                    set_member(mut ar, "sample", std.json.Value.from_u64(smp))
-                    set_member(mut ar, "transmission", std.json.Value.from_f64(obs.transmission.to_f64()))
-                    set_member(mut ar, "lowpass", std.json.Value.from_f64(obs.lowpass.to_f64()))
-                    out_acoustics.push(move ar)
-                }
-                let kept = Vec.with_capacity<SvcTrackedVoice>(tracked.len())
-                for vi in 0u64..tracked.len() {
-                    if tracked[vi].end > tick_sample {
-                        let tv = tracked[vi]
-                        kept.push(SvcTrackedVoice {
-                            name: tv.name.clone(), voice: tv.voice.clone(), is_continuous: tv.is_continuous
-                            replaced: tv.replaced, stopped: tv.stopped, start: tv.start, end: tv.end
-                            at: tv.at, velocity: tv.velocity, epoch: tv.epoch
-                        })
-                    }
-                }
-                tracked = move kept
-            }
         }
 
         // Flush any cursors still playing at the end of the replay window.
@@ -560,8 +482,16 @@ fn EngineService.dispatch_audio_render(
         set_member(mut mix_req_obj, "loopOrigin", std.json.Value.from_u64(eff_loop_origin))
         set_member(mut mix_req_obj, "events", list_value(move out_events))
         set_member(mut mix_req_obj, "listeners", list_value(move out_listeners))
-        if !out_acoustics.is_empty() {
-            set_member(mut mix_req_obj, "acoustics", list_value(move out_acoustics))
+        if (try probes.pop()) is .Ok(probe) {
+            let measures = probe.finish(bank)
+            if measures.report is .Some(report) {
+                set_member(mut mix_req_obj, "acoustics", svc_audio_measured(measures.acoustics)?)
+                set_member(mut source_obj, "acoustics", object_value(report))
+            }
+            if measures.room_keys is .Some(count) {
+                set_member(mut mix_req_obj, "rooms", svc_audio_measured(measures.rooms)?)
+                set_member(mut source_obj, "rooms", std.json.Value.from_u64(count))
+            }
         }
 
         let ng_obj = empty_object()
@@ -581,11 +511,6 @@ fn EngineService.dispatch_audio_render(
         set_member(mut source_obj, "events", std.json.Value.from_u64(eff_events_count))
         set_member(mut source_obj, "streamPreroll", std.json.Value.from_u64(stream_preroll))
         set_member(mut source_obj, "nonGraphCues", move ng_obj)
-        if occ_probes > 0u64 {
-            let ac_rep = empty_object()
-            set_member(mut ac_rep, "probes", std.json.Value.from_u64(occ_probes))
-            set_member(mut source_obj, "acoustics", move ac_rep)
-        }
     } else {
         let _ = j_opt_u64(mix_req_obj, "samples", 48000u64)?
         eff_events_count = match mix_req_obj.get_view("events") { .Some(.List { items }) => items.len(), _ => 0u64 }

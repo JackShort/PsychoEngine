@@ -441,7 +441,9 @@ priv fn open_scene(
         how.indexed_targets = living.posed.index_floor != 0u64
         let groups = [g.copied() for g in catalogue.groups]
         let cuts: Vec<pe_render.SceneCuts> = []
-        let setup = pe_render.CutSetup { budget: options.tier.cut_indices(), native, binding: options.binding }
+        let refine = if options.tier.is_compact() || !catalogue.is_displaced() { Option<pe_render.RefineRoom>.None } else { options.refine }
+        let refined = match refine { .Some(room) => room.indices, .None => [0u32; 2] }
+        let setup = pe_render.CutSetup { budget: options.tier.cut_indices(), native, binding: options.binding, refined }
         if pe_render.SceneCuts.new(mut k, mut lists, move groups, setup)? is .Some(made) { cuts.push(move made) }
         let geometry = project.budgets().geometry
         let pages = pe_render.ScenePages.new(mut k, move catalogue, prefix.clone(), mut visuals, mut cuts, pe_render.ModelPagesSetup {
@@ -451,6 +453,7 @@ priv fn open_scene(
             // #endif pe-mesh-patches
             // The desktop stage uploads the complete trace into this same
             // command stream immediately after the model foundation.
+            refined: match refine { .Some(room) if !cuts.is_empty() => room.blocks[0u64].to_u64() + room.blocks[1u64].to_u64(), _ => 0u64 }
             keep: options.retain_arm, later: pe_render.gas_upload(picture.scenery.gas) +
                 (if native { over.rows * art.RAY_ROW_BYTES } else { 0u64 })
         })?
@@ -459,11 +462,13 @@ priv fn open_scene(
         let t = pe_render.Painter.opened(mut k, picture, how, move over, pages.baked_probes(), move graph, native)?
         let rows = lists.object_room()
         t.follow_models(mut k, move lists, living.geometry(pages.pages.buffers.vertices, pages.pages.buffers.indices), rows)?
-        if !cuts.is_empty() { t.scene[0u64].cuts = move cuts }
+        let cuts_empty = cuts.is_empty()
+        if !cuts_empty { t.scene[0u64].cuts = move cuts }
         // The first picture shows the world as it is, not as the scene was written: a driver can begin hidden.
         living.tick(a.poses)
         t.live(move living)
         t.scene[0u64].books.push(move looks)
+        if refine is .Some(room) && !cuts_empty { t.scene[0u64].refine.push(pe_render.SceneRefine.new(mut k, room, pages.pages.refined)?) }
         t.load_models(move pages)
         t.wear_scene_materials(mut k, move table, library, ground_material, pe_render.MaterialSetup { notes: options.notes, binding: options.binding }, project.scene.entities.view_of())?
         t.admit_opening_surfaces(mut k, programs)?

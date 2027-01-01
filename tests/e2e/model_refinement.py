@@ -19,8 +19,7 @@ def via_mcp(client, request):
     entry = next(t for t in data[1]["tools"] if t["name"] == "models_refinement")
     assert not entry["annotations"]["readOnlyHint"]
     fields = entry["inputSchema"]["properties"]
-    assert fields["settings"]["properties"]["contourSupport"]["type"] == "boolean"
-    assert fields["settings"]["properties"]["nearSupportKiB"]["maximum"] == 32
+    assert fields["settings"]["properties"]["pageKiB"]["maximum"] == 2048
     assert set(fields["mode"]["enum"]) == {"auto", "on", "off"}
     assert not data[2].get("isError"), data[2]
     return data[2]["structuredContent"]
@@ -33,7 +32,7 @@ def check(client, base):
     asset = original["asset"]
     assert not asset["distribute"] and "clustered" not in asset["settings"]
     identity = dict(id="crown", digest=asset["digest"])
-    expected = dict(contourSupport=True, pageKiB=144)
+    expected = dict(pageKiB=96, pixelError=1)
     preview = dict(identity, mode="on", settings=expected, base=base, dryRun=True, requestKey="peek")
     a = client("models.refinement", **preview)
     b = via_mcp(client, dict(preview, requestKey="another-peek"))
@@ -45,7 +44,7 @@ def check(client, base):
             (dict(mode="off"), "require mode on"),
             (dict(settings={"distribute": True}), "distribute"),
             (dict(settings={"pageKiB": 4096}), "pageKiB"),
-            (dict(settings={"nearSupportKiB": 33}), "nearSupportKiB")]):
+            (dict(settings={"nearSupportKiB": 20}), "nearSupportKiB")]):
         request = dict(preview, **changes)
         request.update(requestKey=f"invalid-{k}", dryRun=False)
         reject(client, "models.refinement", reason, **request)
@@ -63,19 +62,14 @@ def check(client, base):
     assert after["users"] == original["users"]
     noop = client("script.run", **dict(job, requestKey="same-policy"))["result"]
     assert not noop["details"]["changed"] and noop["revision"] == result["revision"]
-    program = (root/"docs/near-support.md").read_text().split("```venom\n", 1)[1].split("```", 1)[0]
-    near = client("script.run", source=program, input={"id": "crown"}, requestKey="near")["result"]
-    assert near["details"]["configured"] == dict(expected, nearSupportKiB=20)
-    assert near["details"]["previous"] == expected
-    assert inspect(near["revision"])["sha256"] == original["sha256"]
-    off = via_mcp(client, dict(identity, mode="off", base=near["revision"], requestKey="disable"))
-    assert off["details"]["previous"] == dict(expected, nearSupportKiB=20) and off["details"]["configured"] is False
+    off = via_mcp(client, dict(identity, mode="off", base=result["revision"], requestKey="disable"))
+    assert off["details"]["previous"] == expected and off["details"]["configured"] is False
     restored = client("models.refinement", **identity, mode="auto", base=off["revision"],
                       requestKey="automatic")
     assert restored["details"]["previous"] is False
     assert inspect(restored["revision"])["asset"] == asset
     return {"adapters": ["cli", "mcp", "venom"], "invalid": 5, "restored": True,
-            "asset": asset["digest"], "sha256": original["sha256"], "policy": near["details"]["configured"]}
+            "asset": asset["digest"], "sha256": original["sha256"], "policy": result["details"]["configured"]}
 
 
 if __name__ == "__main__":

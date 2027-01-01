@@ -390,7 +390,14 @@ test "lag_compensation_rewind_fault_repair_and_snapshot_interpolation" {
     room.inject_fault("peer_1", 12u32, "actor_0", 0u64, 5.0f32)?
     let _ = room.advance(4u32, true)?
     assert room.peers[1u64].errors.repairs == 1u32
-    assert room.trace.mismatches == 1u64
+    // The value that was wrong stays known after the repair, and only for the client that had it
+    let (named, often) = room.trace.divergence(.None, 0u32, 100u32)
+    let first = std.json.Value.parse(named ?? "") catch { _ => std.json.Value.Null }
+    assert often == 1u64 && arg_opt_str(first, "client") == .Some("peer_1") && arg_opt_u64(first, "tick") == .Some(12u64)
+    assert arg_opt_str(first, "entity") == .Some("actor_0") && arg_opt_str(first, "component") == .Some("Transform") && arg_opt_str(first, "field") == .Some("translation.x")
+    let off = (arg_opt_f64(first, "actual") ?? 0.0f64) - (arg_opt_f64(first, "expected") ?? 0.0f64)
+    assert approx(off.to_f32(), 5.0f32, 0.01f32)
+    assert room.trace.divergence(.Some("peer_0"), 0u32, 100u32).1 == 0u64 && room.trace.divergence(.None, 0u32, 12u32).1 == 0u64
     assert room.is_converged()
 
     // Snapshot interpolation (alpha = 0.5) & bounded extrapolation (alpha = 2.0)
@@ -617,25 +624,6 @@ test "lobby_watch_pacer_relay_hotpatch_and_local_services" {
     let w = SimWorld.new(1u32, 100u32)
     assert hp_rt.apply_due(mut w, 5u32) == 1u32
     assert approx(w.speed_scale, 12.0f32, 1.0e-5f32)
-
-    // LocalGameServices transactional save conflict detection & resolution
-    let svc = LocalGameServices.new()
-    svc.enqueue(ServiceQueuedOp {
-        operation_id: "op1", kind: "save", status: .Pending, profile: "p1", key: "slot1"
-        value: "{\"lvl\":1}", num_arg: 0i64, base_version: 0u32, choice: .Current
-    })?
-    assert svc.flush("op1")? == .Committed
-    svc.enqueue(ServiceQueuedOp {
-        operation_id: "op2", kind: "save", status: .Pending, profile: "p1", key: "slot1"
-        value: "{\"lvl\":2}", num_arg: 0i64, base_version: 0u32, choice: .Current
-    })?
-    assert svc.flush("op2")? == .Conflict
-    svc.enqueue(ServiceQueuedOp {
-        operation_id: "op3", kind: "resolve", status: .Pending, profile: "p1", key: "op2"
-        value: "", num_arg: 0i64, base_version: 0u32, choice: .Incoming
-    })?
-    assert svc.flush("op3")? == .Committed
-    assert svc.saves.get_view("p1:slot1") is .Some(_)
 }
 
 // ============================================================================
@@ -986,11 +974,23 @@ test "sim_plugin_dormancy_pent_snapshot_restore_and_all_27_author_commands" {
     let r_ver = must_author_cmd(mut store, ap, "network.verify", "{\"network\":\"room-e2e\",\"path\":\"dist/arena-v1\"}")
     mark_cmd_called(mut called, "network.verify")
     assert r_ver.contains("\"verified\":true") && r_ver.contains("\"build\":\"b-101\"")
+    // A channel offers the package, for as long as it is the one that was published
+    let publish = "\"kind\":\"publish\",\"channel\":\"stable\",\"path\":\"dist/arena-v1\""
+    let _ = must_author_cmd(mut store, ap, "network.enqueue", "{\"operation\":\"pub-0\",\"change\":{${publish},\"build\":\"b-other\"}}")
+    assert must_author_cmd(mut store, ap, "network.flush", "{\"operation\":\"pub-0\"}").contains("build_mismatch")
+    let _ = must_author_cmd(mut store, ap, "network.enqueue", "{\"operation\":\"pub-1\",\"change\":{${publish},\"build\":\"b-101\"}}")
+    let r_pub = must_author_cmd(mut store, ap, "network.flush", "{\"operation\":\"pub-1\"}")
+    assert r_pub.contains("\"committed\"") && r_pub.contains("\"version\":1") && r_pub.contains("\"path\":\"dist/arena-v1\"")
+    let _ = must_author_cmd(mut store, ap, "network.enqueue", "{\"operation\":\"pub-2\",\"change\":{${publish},\"build\":\"b-101\"}}")
+    assert must_author_cmd(mut store, ap, "network.flush", "{\"operation\":\"pub-2\"}").contains("channel advanced")
+    let q_channel = "{\"query\":{\"kind\":\"channel\",\"channel\":\"stable\"}}"
+    assert must_author_cmd(mut store, ap, "network.services", q_channel).contains("\"build\":\"b-101\"")
     // Tampering with the stored manifest blob MUST cause network.verify to refuse with digest_mismatch!
     let exp_v = std.json.Value.parse(r_exp) catch { _ => { assert false; return } }
     let kept_dig = json_str_field(exp_v, "manifestDigest").unwrap_or("")
     let tamper_b = Vec.new<u8>(); push_bytes(mut tamper_b, b"{\"tampered\":true}")
     let _ = store.blobs.insert("${kept_dig}:json", move tamper_b)
+    assert must_author_cmd(mut store, ap, "network.services", q_channel).contains("digest_mismatch")
     assert run_author_cmd(mut store, ap, "network.verify", "{\"network\":\"room-e2e\",\"path\":\"dist/arena-v1\"}") is .Err(_)
 
     // 19. network.listen, 20. network.standby, 21. network.play, 22. network.pause, 23. network.close
@@ -1042,7 +1042,7 @@ test "sim_plugin_dormancy_pent_snapshot_restore_and_all_27_author_commands" {
     assert r_can.contains("\"cancelled\"")
 
     // Resolve save conflict and query all LocalGameServices views
-    let _ = must_author_cmd(mut store, ap, "network.enqueue", "{\"space\":\"ranked\",\"operation\":\"op-res\",\"change\":{\"kind\":\"resolve\",\"conflict\":\"op-s2\",\"keep\":\"incoming\"}}")
+    let _ = must_author_cmd(mut store, ap, "network.enqueue", "{\"space\":\"ranked\",\"operation\":\"op-res\",\"change\":{\"kind\":\"resolve\",\"conflict\":\"op-s2\",\"version\":1,\"keep\":\"incoming\"}}")
     let f_res = must_author_cmd(mut store, ap, "network.flush", "{\"space\":\"ranked\",\"operation\":\"op-res\"}")
     assert f_res.contains("\"committed\"")
 

@@ -302,27 +302,13 @@ needs { std.sys.Env, std.sys.Fs } {
     } else if sub == "qualify" {
         match (path_opt, extract_flag_value(args, "reference"), extract_flag_value(args, "candidate")) {
             (.Some(fdir), .Some(ref_id), .Some(cand_id)) => match ForkWorkspace.open(fdir) {
-                .Ok(ws) => {
-                    let data_j = match extract_flag_value(args, "delta") { .Some(s) => s, .None => "{}" }
-                    let trials_j = match extract_flag_value(args, "trials") { .Some(s) => s, .None => "[]" }
-                    let lim_opt: Option<f64> = match extract_flag_value(args, "max-regression") {
-                        .Some(s) => match engine.parse_json_obj("{\"maxRegression\":${s}}") {
-                            .Ok(v) => match parse_max_regression(v) { .Ok(l) => l, .Err(_) => .None }
-                            .Err(_) => .None
-                        }
-                        .None => .None
-                    }
-                    let judged: JudgeTime = match (engine.parse_json_obj(data_j), try std.json.Value.parse(trials_j)) {
-                        (.Ok(dv), .Ok(tv)) => judge_abba_timing(dv, tv, lim_opt)
-                        _ => .Within
-                    }
-                    let within = judged.within_opt()
-                    let eligible = within == .Some(true)
-                    match ws.record_qualification(ref_id, cand_id, eligible, within) {
-                        .Ok(pid) => .Ok("{\"proof\":\"${pid}\",\"eligible\":${if eligible { "true" } else { "false" }}}")
-                        .Err(e) => .Err(e)
-                    }
-                }
+                .Ok(ws) => ws.qualify(
+                    ref_id,
+                    cand_id,
+                    extract_flag_value(args, "max-regression"),
+                    extract_flag_value(args, "delta"),
+                    extract_flag_value(args, "trials"),
+                )
                 .Err(e) => .Err(e)
             }
             _ => .Err(engine.EngineFault.new("invalid_request", "fork qualify requires --path <DIR> --reference <64-hex> --candidate <64-hex>"))
@@ -339,12 +325,11 @@ needs { std.sys.Env, std.sys.Fs } {
             _ => .Err(engine.EngineFault.new("invalid_request", "fork verify requires --path <DIR> --id <64-hex>"))
         }
     } else if sub == "pin" || sub == "rollback" {
-        let gen_val: u64 = match extract_flag_value(args, "generation") {
-            .Some(g) => std.num.parse_u64(g) catch { std.Malformed => 0u64, std.Overflow => 0u64 }
-            .None => 0u64
-        }
-        match path_opt {
-            .Some(fdir) => match ForkWorkspace.open(fdir) {
+        let told_gen = extract_flag_value(args, "generation") ?? "0"
+        let gen_opt: Option<u64> = try std.num.parse_u64(told_gen)
+        match (path_opt, gen_opt) {
+            (_, .None) => .Err(engine.EngineFault.new("invalid_request", "--generation takes the number that fork status shows, not '${told_gen}'"))
+            (.Some(fdir), .Some(gen_val)) => match ForkWorkspace.open(fdir) {
                 .Ok(ws) => match ws.select_pin(
                     gen_val,
                     extract_flag_value(args, "id"),
@@ -356,7 +341,7 @@ needs { std.sys.Env, std.sys.Fs } {
                 }
                 .Err(e) => .Err(e)
             }
-            .None => .Err(engine.EngineFault.new("invalid_request", "fork ${sub} requires --path <DIR>"))
+            (.None, _) => .Err(engine.EngineFault.new("invalid_request", "fork ${sub} requires --path <DIR>"))
         }
     } else if sub == "remap" {
         let cache = match path_opt { .Some(p) => "${p}/cache", .None => "/tmp/pe-fork/cache" }

@@ -195,7 +195,7 @@ priv fn pwh_end_worker(meta_path: str, worker: PwhWorker) needs { std.sys.Fs, st
         if worker.group > 1u64 {
             let _ = pwh_told_by("/bin/sh", ["-c", "kill -s KILL -- \"-$$1\"", "sh", "${worker.group}"])
         } else {
-            let _ = try std.sys.Process.kill(worker.pid, 9i32)
+            end_outliving_process(worker.pid)
         }
         let until = std.perf.now_ns() + PWH_PROCESS_TIMEOUT_NS
         while (try std.sys.Process.kill(worker.pid, 0i32)).is_ok() && std.perf.now_ns() < until {
@@ -206,10 +206,13 @@ priv fn pwh_end_worker(meta_path: str, worker: PwhWorker) needs { std.sys.Fs, st
     if worker.dir.contains("/run-pe-pw-") { let _ = try std.sys.Fs.remove_tree(worker.dir) }
 }
 
+/// Ends a process of `start_outliving_process`. One that cannot be ended has already gone.
+fn end_outliving_process(pid: u64) needs { std.sys.Process } { let _ = try std.sys.Process.kill(pid, 9i32) }
+
 /// Starts `cmd` in a process group of its own that outlives the engine. Returns its number and that of
 /// the group. A child of the engine would stay a zombie after its end for as long as the engine runs,
 /// so a shell in between starts it and ends.
-priv fn pwh_start(cmd: std.sys.Command) -> Option<(u64, u64)> needs { std.sys.Process } {
+fn start_outliving_process(cmd: std.sys.Command) -> Option<(u64, u64)> needs { std.sys.Process } {
     let windows = std.os.target() is .Windows
     let launcher = std.sys.command(if windows { cmd.program.clone() } else { "/bin/sh" })
     if !windows {
@@ -405,7 +408,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
         std.sys.arg(mut scmd, "--graphics-memory")
         std.sys.arg(mut scmd, mb)
     }
-    let .Some((pid, group)) = pwh_start(scmd) else {
+    let .Some((pid, group)) = start_outliving_process(scmd) else {
         let _ = try std.sys.Fs.remove_tree(sock_dir)
         return .Failed
     }

@@ -120,6 +120,10 @@ fn execute_plugin_job_observed(
         let .Some(session) = sess_opt else { return .Err(engine.EngineFault.new("unknown_run", "A run belongs to a project session.")) }
         at = svc.presentation_revision(session, run)?
     }
+    let film_op = op.starts_with("film.") || op.starts_with("sequence.") || op == "view.arm"
+    let built = if film_op { resolve_cinema_build_revision(svc, at, args)? } else { "" }
+    // An arm is planned in the level of its build. A film may bring newer cameras along.
+    if op == "view.arm" { at = built.clone() }
     let grants = match sess_opt { .Some(s) => s.grants, .None => svc.allowed_grants }
     // sequence.validate can be called with read-only grants. It can validate
     // camera tracks and scene references without executing any game program.
@@ -143,11 +147,17 @@ fn execute_plugin_job_observed(
     // Catalog inspection has no project inputs, even for a large active scene.
     let fab_read = fab_catalog_op(op)
     let before: Option<engine.Project> = if fab_read { .None } else { svc.store.author_snapshot(mut ctx, op, args)? }
+    if film_op {
+        let _ = ctx.plugin_configs.insert("cinema.buildRevision", built.clone())
+        if svc.jobs.seals.get_view(engine.j_opt_str(args, "build") ?? "") is .Some(seal) {
+            let _ = ctx.plugin_configs.insert("cinema.manifestSha256", seal.manifest_sha256.clone())
+        }
+    }
     if prepare_fluid {
         let _ = ctx.plugin_configs.insert("fluid.prepare", "yes")
     }
     if op == "network.listen" {
-        if listener_secret.is_empty() { return .Err(engine.EngineFault.new("missing_host", "network.listen requires a live host")) }
+        if listener_secret.is_empty() { return .Err(engine.EngineFault.new("missing_host", "network.listen starts a program of its own and answers with private invitations. Call it directly, not from a script.")) }
         let _ = ctx.plugin_configs.insert("network.listenerSecret", listener_secret.clone())
     }
     if op=="fab.sources" || op=="fab.contents" || op=="fab.import" {
@@ -209,7 +219,7 @@ fn execute_plugin_job_observed(
                     }
                 } else if ask is .Script {library,source,input} && library=="ui.test" && op=="ui.test" {
                     let trial = svc.ui_trial_project(at,input)?
-                    let cooked = engine.cook_project_interface_pui_disk(trial,root,std.sys.Env.var("ENGINE_HOME"),false)?
+                    let cooked = engine.cook_project_interface_pui_disk(trial,root,.Some(engine.discover_engine_home(.None)),false)?
                     pe_plugin.Answer.Text {text:svc.play_ui_trial(at,trial,source,move cooked,args)?}
                 } else if ask is .Script { library, source, input } && library == "fab.catalog" {
                     if !fab_read || !bundle.filter.has(IDX_IMPORTERS) || source != op || input != "{}" {
@@ -256,10 +266,16 @@ fn execute_plugin_job_observed(
                         session.require_grant(.Acquire)?
                         return fab_access(mut svc, session, root, op, args, payload)
                     }
+                } else if ask is .Script { library, source, .. } && library == "cinema.build" && film_op {
+                    match svc.store.read_revision(built)?.record(source) {
+                        .Some(text) => pe_plugin.Answer.Text { text }
+                        .None => return .Err(engine.EngineFault.new("not_found", "the build has no ${source}"))
+                    }
                 } else if ask is .Script { library, source, input } && library == "cinema.gpu_render" {
                     // Each submission verifies its previously completed work, even
-                    // a fresh delivery of an already rendered master.
-                    let recovery = op == "film.resume" || op == "film.render" || op == "film.direct"
+                    // a fresh delivery of an already rendered master. A benchmark has to draw.
+                    let recovery = op == "film.resume" || op == "film.render"
+                        || op == "film.direct" && !engine.j_opt_bool(args, "benchmark", false)
                     match handle_cinema_gpu_render_errand(svc, at, root, source, input, job_folder, recovery, mut transient_blobs) {
                         .Ok(resp_json) => pe_plugin.Answer.Text { text: resp_json }
                         .Err(f) => pe_plugin.Answer.Text { text: cinema_gpu_error_json(f) }
@@ -475,53 +491,6 @@ fn execute_plugin_job_observed(
         return .Ok(final_out)
     }
     .Err(engine.EngineFault.new("plugin_error", "`${op}` asked for more than ${HOST_PLUGIN_MAX_ASKS} things."))
-}
-
-/// Executes a plugin command through `execute_plugin_author_loop` AND wires live OS `pe_network`
-/// listeners (`WsHost` / `RoomHostRuntime` / `RelayClient`) for `network.listen`, `network.standby`,
-/// `network.play`, `network.pause`, and `network.close`.
-pub fn execute_plugin_with_network_host(
-    mut svc: engine.EngineService,
-    mut net: NetworkListenerHost,
-    bundle: StockPluginBundle,
-    op: str,
-    payload: str,
-) -> Result<str, engine.EngineFault>
-needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
-    let out = if op == "network.listen" {
-        execute_plugin_job_loop_with(mut svc, bundle, op, payload, "", source_plugin_replay, new_random_hex()?)?
-    } else { execute_plugin_author_loop(mut svc, bundle, op, payload)? }
-    if op == "network.listen" || op == "network.standby" || op == "network.play" || op == "network.pause" || op == "network.close" {
-        let doc_opt: Option<str> = .None
-        if engine.parse_json_obj(out) is .Ok(ov) {
-            let net_id = match ov.get_view("details") {
-                .Some(dv) => engine.j_opt_str(dv, "network") ?? (engine.j_opt_str(ov, "network") ?? "")
-                .None => engine.j_opt_str(ov, "network") ?? ""
-            }
-            if net_id.is_empty() {
-                if engine.parse_json_obj(payload) is .Ok(av) {
-                    net_id = engine.j_opt_str(av, "network") ?? ""
-                }
-            }
-            if !net_id.is_empty() {
-                let args = engine.parse_json_obj(payload)?
-                let branch = if engine.j_opt_str(args, "session") is .Some(sid) {
-                    let session = svc.store.get_session(svc.actor, sid)?
-                    session.branch.clone()
-                } else { "main" }
-                if svc.store.branch_head(branch) is .Ok(head) {
-                    if svc.store.read_revision(head) is .Ok(proj) {
-                        doc_opt = match proj.record("documents/network-room-${net_id}.json") {
-                            .Some(d) => .Some(d)
-                            .None => proj.record("documents/network-${net_id}.json")
-                        }
-                    }
-                }
-            }
-        }
-        return net.after_network_command_quic(op, payload, out, doc_opt, svc)
-    }
-    .Ok(out)
 }
 
 /// The command of a plugin from the command line, daemon CLI, or script runner:

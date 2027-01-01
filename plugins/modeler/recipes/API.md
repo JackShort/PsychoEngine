@@ -396,6 +396,8 @@ Shape.paint(s: Shape, material: Material, o: PaintMore = PaintMore {}) -> Shape
 Shape.paint_inside<S: Solids>(s: Shape, material: Material, space: S) -> Shape
 Shape.name(s: Shape, name: str, o: NameMore = NameMore {}) -> Shape
 Shape.mark(s: Shape, name: str, point: [f64; 3], normal: [f64; 3]) -> Shape
+Shape.carve(s: Shape, points: Vec<[f64; 3]>, width: f64, depth: f64, o: TraceMore = TraceMore {}) -> Shape
+Shape.raise(s: Shape, points: Vec<[f64; 3]>, width: f64, height: f64, o: TraceMore = TraceMore {}) -> Shape
 
 struct BoxMore { round: f64 = 0.0, segments: u32 = 0 }
 
@@ -509,6 +511,23 @@ struct PaintMore {
 }
 
 struct NameMore { of: str = "" }
+
+struct TraceMore {
+    /// How it looks when it is cut across.
+    across: Across = .Round
+    /// Each end runs out to a point over this share of the length. 0 leaves it blunt.
+    fade: f64 = 0.12
+    /// How far it strays to its sides, and how far apart its turns are. Without `step`, four widths.
+    wander: f64 = 0.0
+    step: f64 = UNSET
+    seed: u32 = 0
+    /// Lead it back to its first point.
+    closed: bool = false
+    /// Straight from point to point, not in a curve through them.
+    straight: bool = false
+    /// A name for the surface of the line, for `paint(..., on: "seam")`.
+    name: str = ""
+}
 ```
 
 ## soft forms
@@ -642,6 +661,7 @@ copy_at(at: [f64; 3], o: CopyMore = CopyMore {}) -> PlaceItem
 scatter<S: Solids>(shapes: S, places: Vec<PlaceItem>, o: ScatterMore = ScatterMore {}) -> Shape
 scatter_on<T: Target, S: Solids>(target: T, pieces: S, o: ScatterOnMore) -> Shape
 scatter_along<T: Target, E: Edges, S: Solids>(target: T, edges: E, pieces: S, o: ScatterAlongMore) -> Shape
+vine<T: Target>(target: T, roots: Vec<[f64; 3]>, o: VineMore = VineMore {}) -> Shape
 
 enum Sought { Own(str), At(Spot) }
 
@@ -753,6 +773,36 @@ struct ScatterAlongMore {
     upright: f64 = 0.0
     /// The most that sizes differ, as a share. 0.3 gives 0.7 to 1.3 times the size.
     vary: f64 = 0.0
+}
+
+struct VineMore {
+    /// How far its longest shoots get from their root, along the surface. Let a parameter be this, and the
+    /// plant has an age.
+    reach: f64 = 2.0
+    /// About how far apart shoots end. Less makes it denser.
+    every: f64 = 0.3
+    /// The thickness at the root. Shoots thin out to their ends.
+    width: f64 = 0.02
+    seed: u32 = 1
+    /// The way it grows, and how much it keeps to that, from 0 to 1. `DOWN` makes it hang or root.
+    toward: [f64; 3] = UP
+    pull: f64 = 0.5
+    /// From 0 for straight shoots to 1 for crooked ones.
+    wander: f64 = 0.5
+    /// Only there, and not there: `[patch("front")]`, `[patch_inside(shape)]`.
+    on: Vec<CoatRegion> = []
+    bare: Vec<CoatRegion> = []
+    /// Only above and below these heights.
+    above: f64 = UNSET
+    below: f64 = UNSET
+    /// Laid along the shoots, one of them at each place. Each lies on the ground with its front as the tip.
+    leaves: Vec<Shape> = []
+    /// So many metres from one leaf to the next. Without it about half a leaf.
+    leaf_every: f64 = UNSET
+    /// About how many degrees their tips stand off the surface.
+    lift: f64 = 30.0
+    /// The most that leaves differ in size, as a share.
+    vary: f64 = 0.25
 }
 ```
 

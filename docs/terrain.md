@@ -102,9 +102,9 @@ For the second command `REV` is the `revision` that the first one returned. The 
 | Command | Effect | Purpose |
 | --- | --- | --- |
 | `terrain.plan` | read | Validate a `TerrainSpec` and return the spatial partition grid, volumetric vs. projected chunk split, BLAKE3 prefix digests, and reusable prefix count without mutating the project. |
-| `terrain.build` | edit | Evaluate the ordered modifier stack (with BLAKE3 prefix caching and warm GPU erosion), cook watertight `VMD1` chunk meshes, deduplicated triplanar `MaterialInstance`s, and static `Shape::Mesh` colliders, and return build + constraint telemetry (`pads`, `roads`, `rivers`, `lakes`). Also works inside `scene.patch`, where the ground is built once after the last operation, on the processor, so its receipt lists no partitions yet. |
+| `terrain.build` | edit | Evaluate the ordered modifier stack (with BLAKE3 prefix caching and warm GPU erosion), cook watertight `VMD1` chunk meshes, deduplicated triplanar `MaterialInstance`s, and static `Shape::Mesh` colliders, and return build + constraint telemetry (`pads`, `roads`, `rivers`, `lakes`). It is an edit of its own and not an operation of `scene.patch`. |
 | `terrain.inspect` | read | Return authored spec, partition lists, constraint reports, automated gameplay audits (pad flatness/flood margin, road grade compliance, river monotonicity, cave vertical headroom, 3D landmark sightlines, slope histogram), cross-section elevation profiles, and optional annotated topographic PNGs (`topo: true`, `topoMode`, `topoSize`, `contourInterval`). Over MCP, the rendered PNG is attached inline. |
-| `terrain.sample3d` | read | Sample up to 256 `[x, z]` world points returning `[x, y, z]`, outward normal, slope, curvature, dominant material, blended layer weights, `roadMask`, matching semantic `regions`, physical erosion `masks`, and multi-surface 3D `hits` arrays inside volumetric caves/arches/overhangs. |
+| `terrain.sample3d` | read | Sample up to 4,096 `[x, z]` world points returning `[x, y, z]`, outward normal, slope, curvature, dominant material, blended layer weights, `roadMask`, matching semantic `regions`, physical erosion `masks`, and multi-surface 3D `hits` arrays inside volumetric caves/arches/overhangs. |
 | `terrain.remove` | edit | Remove an authored terrain document and clean up all of its cooked partition entities, `VMD1` assets, and generated triplanar material instances. |
 
 ---
@@ -149,6 +149,8 @@ Only spatial partitions overlapped by 3D modifiers allocate narrow-band 3D SDF g
 - `surfaceMode`: `"top"` (default), `"all"`, `"caveFloor"`, or `"ceiling"` (downward normals `normal.y < -0.25` for hanging stalactites/vines/lamps)
 - Physical erosion & volumetric filters: `minFlow`/`maxFlow`, `minWear`/`maxWear`, `minSediment`, `minTalus`, `minWetness`/`maxWetness`, `caveInterior`, `overhang`
 - Semantic filters: `terrainMaterial`, `terrainRegion`, and `avoidRoads` (skips `roadMask > 0.25`)
+
+The `gpuPlan` and `higen` of a PCG graph and a `biomeConfig` without its own `terrain` read only the height field. In a game that has terrain meshes and no height field (`terrain.form` is `void`) they are refused.
 
 See [geometry.md](geometry.md) for scatter and PCG graph details.
 

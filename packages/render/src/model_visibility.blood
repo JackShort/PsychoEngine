@@ -22,12 +22,7 @@ pub struct ModelVisibility {
     pub gbuf1: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
     pub raster_depth_cached: pe_gpu_abi.ComputePipeline
     pub raster_payload_cached: pe_gpu_abi.ComputePipeline
-    pub raster_sw_depth: pe_gpu_abi.ComputePipeline
-    pub raster_sw_payload: pe_gpu_abi.ComputePipeline
-    pub raster_single_pass_packed: pe_gpu_abi.ComputePipeline
-    pub raster_micro_tris_depth: pe_gpu_abi.ComputePipeline
-    pub raster_micro_tris_payload: pe_gpu_abi.ComputePipeline
-    pub raster_micro_tris_packed: pe_gpu_abi.ComputePipeline
+    pub raster_payload_left: pe_gpu_abi.ComputePipeline
     pub unpack_displaced: pe_gpu_abi.ComputePipeline
     pub raster_foliage_voxels: pe_gpu_abi.ComputePipeline
     pub raster_foliage_voxels_payload: pe_gpu_abi.ComputePipeline
@@ -37,10 +32,6 @@ pub struct ModelVisibility {
     pub absent: u32
     pub has_mdi: bool
     pub subgroups: bool
-    pub int64_atomic: bool
-    pub use_single_pass: bool = false
-    pub merge: VisMergeStage = VisMergeStage.new_empty()
-    micro_tri_bgs: MicroTriVisBindings = MicroTriVisBindings {}
     groups: Vec<VisibilityBindings> = []
 }
 
@@ -67,12 +58,7 @@ pub fn ModelVisibility.new_with_config(
     }
     let subgroups = k.dev.has_subgroups()
     let has_mdi = k.dev.has_multi_draw_indirect()
-    let int64_atomic = false
-    let raster_src = vis_raster_shader_wgsl_variant(VisRasterVariant {
-        subgroups
-        single_pass_packed: true
-        int64_atomic: device_has_int64_atomic(k.dev)
-    }, k.bend_program)?
+    let raster_src = vis_raster_shader_wgsl_for(subgroups, k.bend_program)?
     let raster = k.dev.create_shader_module("visibility buffer rasterizer", raster_src)?
     // Three vertices for the fullscreen triangle. The payload pass writes
     // the instance count and the unpack dispatch dimensions at word four.
@@ -80,9 +66,10 @@ pub fn ModelVisibility.new_with_config(
     let args = k.filled(.Rest, "visbuffer resolve arguments", gpu.BUF_STORAGE | gpu.BUF_INDIRECT, std.pod.vec_as_bytes<VisibilityArgs>(words))?
     let cfg_rows: Vec<SwMicroDispConfigGpu> = [micro_disp_cfg]
     let sw_cfg = k.filled(.Rest, "visbuffer sw micro-disp cfg", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, std.pod.vec_as_bytes<SwMicroDispConfigGpu>(cfg_rows))?
-    // 16B header + compacted single-pixel (16B) and multi-pixel (64B) packet arena.
+    // Compacted single-pixel (16B) and multi-pixel (64B) packets. What finds no room is drawn
+    // again by `vis_raster_payload_left`.
     let max_pkts = std.num.clamp(texels / 4u64, 16384u64, 65536u64)
-    let sw_packets = k.buffer(.Rest, "visbuffer sw packets", 16u64 + max_pkts * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+    let sw_packets = k.buffer(.Rest, "visbuffer sw packets", SW_PACKET_HEAD_BYTES + max_pkts * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
     // Default 2x2 neutral height=0.5 / alpha=1.0 field (`0xffff_8000u32`), mutable for live texture uploads.
     let init_ha_words: Vec<VisBinWordGpu> = [
         VisBinWordGpu { word: 0xffff_8000u32 }, VisBinWordGpu { word: 0xffff_8000u32 },
@@ -92,7 +79,7 @@ pub fn ModelVisibility.new_with_config(
     let made = ModelVisibility {
         size
         depth: k.buffer(.Rest, "visbuffer depth u32", texels * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
-        payload: k.buffer(.Rest, "visbuffer payload u32", texels * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+        payload: k.buffer(.Rest, "visbuffer payload u32", texels * 4u64 + SW_LEFT_TAIL_BYTES, gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
         gbuf0: k.seen(.Rest, "visbuffer gbuf0", desc, pe_gpu_abi.VIEW_2D)?
         gbuf1: k.seen(.Rest, "visbuffer gbuf1", desc, pe_gpu_abi.VIEW_2D)?
         args, sw_cfg, sw_packets, sw_height_alpha
@@ -101,18 +88,13 @@ pub fn ModelVisibility.new_with_config(
         sw_cfg_dirty: false
         raster_depth_cached: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_depth_cached", false)?
         raster_payload_cached: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_payload_cached", false)?
-        raster_sw_depth: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_sw_depth", false)?
-        raster_sw_payload: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_sw_payload", false)?
-        raster_single_pass_packed: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_single_pass_packed", false)?
-        raster_micro_tris_depth: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_micro_tris_depth", false)?
-        raster_micro_tris_payload: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_micro_tris_payload", false)?
-        raster_micro_tris_packed: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_micro_tris_packed", false)?
+        raster_payload_left: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_payload_left", false)?
         unpack_displaced: k.dev.create_compute_pipeline(0u32, raster, "vis_unpack_displaced", false)?
         raster_foliage_voxels: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_foliage_voxels", false)?
         raster_foliage_voxels_payload: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_foliage_voxels_payload", false)?
         unpack_voxels: k.dev.create_compute_pipeline(0u32, raster, "vis_unpack_voxels", false)?
         resolve: forward_pipeline(mut k.dev, signals, module, "fullscreen", "vis_resolve", .Visibility, absent, [])?
-        module, absent, has_mdi, subgroups, int64_atomic
+        module, absent, has_mdi, subgroups
     }
     k.let_go([raster.lease])
     move made
@@ -214,153 +196,8 @@ pub fn ModelVisibility.upload_height_alpha_rgba8(
     v.upload_height_alpha_u32(mut k, w, h, words.view_of(), scale_m, bias, uv_tile, alpha_cutoff, hybrid)?
 }
 
-/// Exposes `ModelVisibility`'s live `(vis_depth, vis_payload)` storage buffers directly so
-/// `Painter` and optional Nanite extension plugins (`pe-nanite-ext`) can rasterize directly
-/// into the live visibility buffers without duplicating core VisBuffer pipelines.
-pub fn ModelVisibility.vis_buffers(v: view ModelVisibility) -> (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer) {
-    (v.depth, v.payload)
-}
-
-/// Toggles optional packed 20:12 single-pass preference on `ModelVisibility`.
-/// Note: `Painter.record_visibility` always uses the 100% tear-free 2-pass cached path for full
-/// 32-bit depth + 32-bit payload accuracy (never a racy 2-buffer CAS loop).
-pub fn ModelVisibility.set_single_pass(mut v: ModelVisibility, enabled: bool) {
-    v.use_single_pass = enabled
-}
-
-/// Encodes race-free SW rasterization of watertight micro-triangles (`SwMicroTriQueue`)
-/// emitted by optional Nanite tessellation plugins straight into target `(vis_depth, vis_payload)` buffers
-/// (e.g., `ModelVisibility.vis_buffers()`), caching bind groups with strictly zero leaks:
-/// - `packed == true`: 1-instruction race-free packed 20:12 `atomicMax<u32>` into `vis_depth`.
-/// - `packed == false`: 2-pass tear-free full 32+32-bit (`vis_raster_micro_tris_depth` ->
-///   `vis_raster_micro_tris_payload`) into `(vis_depth, vis_payload)`.
-pub fn ModelVisibility.encode_micro_tris_into(
-    mut v: ModelVisibility,
-    mut k: Keeper,
-    mut enc: pe_gpu_abi.CommandEncoder,
-    frame: pe_gpu_abi.Buffer,
-    micro_tris: pe_gpu_abi.Buffer,
-    hw_indirect: pe_gpu_abi.Buffer,
-    vis_depth: pe_gpu_abi.Buffer,
-    vis_payload: pe_gpu_abi.Buffer,
-    workgroups: u32,
-    packed: bool = false,
-) fails { pe_gpu_abi.AbiError } {
-    let wg = std.num.clamp(workgroups, 1u32, VIS_RASTER_WORKGROUPS)
-    if packed {
-        let b = v.micro_tri_bgs
-        if b.packed_bg is .None
-            || b.packed_frame_id != frame.id
-            || b.packed_mt_id != micro_tris.id
-            || b.packed_hw_id != hw_indirect.id
-            || b.packed_depth_id != vis_depth.id {
-            if b.packed_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
-            let bg = k.dev.create_bind_group(v.raster_micro_tris_packed.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-                whole(0u32, frame), whole(6u32, vis_depth), whole(16u32, v.args),
-                whole(17u32, v.sw_cfg), whole(21u32, micro_tris), whole(22u32, hw_indirect),
-            ])?
-            b.packed_bg = .Some(bg)
-            b.packed_frame_id = frame.id
-            b.packed_mt_id = micro_tris.id
-            b.packed_hw_id = hw_indirect.id
-            b.packed_depth_id = vis_depth.id
-        }
-        if b.packed_bg is .Some(pbg) {
-            run_over(mut enc, "visbuffer_micro_tris_packed", v.raster_micro_tris_packed, pbg, wg, 1u32)
-        }
-        v.micro_tri_bgs = b
-        return
-    }
-    let b = v.micro_tri_bgs
-    if b.depth_bg is .None
-        || b.payload_bg is .None
-        || b.frame_id != frame.id
-        || b.mt_id != micro_tris.id
-        || b.hw_id != hw_indirect.id
-        || b.depth_id != vis_depth.id
-        || b.payload_id != vis_payload.id {
-        if b.depth_bg is .Some(old_d) { k.let_go([old_d.lease]) }
-        if b.payload_bg is .Some(old_p) { k.let_go([old_p.lease]) }
-        let dbg = k.dev.create_bind_group(v.raster_micro_tris_depth.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, frame), whole(6u32, vis_depth), whole(16u32, v.args),
-            whole(17u32, v.sw_cfg), whole(21u32, micro_tris), whole(22u32, hw_indirect),
-        ])?
-        let pbg = k.dev.create_bind_group(v.raster_micro_tris_payload.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, frame), whole(6u32, vis_depth), whole(7u32, vis_payload),
-            whole(16u32, v.args), whole(17u32, v.sw_cfg), whole(21u32, micro_tris),
-        ])?
-        b.depth_bg = .Some(dbg)
-        b.payload_bg = .Some(pbg)
-        b.frame_id = frame.id
-        b.mt_id = micro_tris.id
-        b.hw_id = hw_indirect.id
-        b.depth_id = vis_depth.id
-        b.payload_id = vis_payload.id
-    }
-    if b.depth_bg is .Some(dbg) {
-        run_over(mut enc, "visbuffer_micro_tris_depth", v.raster_micro_tris_depth, dbg, wg, 1u32)
-    }
-    if b.payload_bg is .Some(pbg) {
-        run_over(mut enc, "visbuffer_micro_tris_payload", v.raster_micro_tris_payload, pbg, wg, 1u32)
-    }
-    v.micro_tri_bgs = b
-}
-
-/// Convenience wrapper rasterizing `SwMicroTriQueue` straight into `ModelVisibility`'s own
-/// `(v.depth, v.payload)` VisBuffer with cached bind groups (`0` leaks).
-pub fn ModelVisibility.encode_micro_tris_single_pass(
-    mut v: ModelVisibility,
-    mut k: Keeper,
-    mut enc: pe_gpu_abi.CommandEncoder,
-    frame: pe_gpu_abi.Buffer,
-    micro_tris: pe_gpu_abi.Buffer,
-    hw_indirect: pe_gpu_abi.Buffer,
-    workgroups: u32,
-    packed: bool,
-) fails { pe_gpu_abi.AbiError } {
-    let (vd, vp) = v.vis_buffers()
-    v.encode_micro_tris_into(mut k, mut enc, frame, micro_tris, hw_indirect, vd, vp, workgroups, packed)?
-}
-
-/// Composites arbitrary `(vis_depth, vis_payload)` visibility buffers onto live HDR `color_view`
-/// (`FMT_RGBA16FLOAT`) and Reverse-Z `depth_view` (`FMT_DEPTH32FLOAT`, `CMP_GREATER`) with `0` leaks.
-pub fn ModelVisibility.encode_merge_buffers_to_color(
-    mut v: ModelVisibility,
-    mut k: Keeper,
-    mut enc: pe_gpu_abi.CommandEncoder,
-    vis_depth: pe_gpu_abi.Buffer,
-    vis_payload: pe_gpu_abi.Buffer,
-    color_view: pe_gpu_abi.ImageView,
-    depth_view: pe_gpu_abi.ImageView,
-    sun_dir: pe_math.Vec3,
-    sun_intensity: f32,
-    packed: bool = false,
-) fails { KeepError, pe_gpu_abi.AbiError } {
-    v.merge.encode_merge_vis_to_color(
-        mut k, mut enc, v.size[0u64], v.size[1u64],
-        vis_depth, vis_payload, color_view, depth_view, sun_dir, sun_intensity, packed,
-    )?
-}
-
-/// Composites `ModelVisibility`'s own `(v.depth, v.payload)` buffers onto live HDR `color_view`
-/// (`FMT_RGBA16FLOAT`) and Reverse-Z `depth_view` (`FMT_DEPTH32FLOAT`, `CMP_GREATER`) with `0` leaks.
-pub fn ModelVisibility.encode_merge_vis_to_color(
-    mut v: ModelVisibility,
-    mut k: Keeper,
-    mut enc: pe_gpu_abi.CommandEncoder,
-    color_view: pe_gpu_abi.ImageView,
-    depth_view: pe_gpu_abi.ImageView,
-    sun_dir: pe_math.Vec3,
-    sun_intensity: f32,
-    packed: bool = false,
-) fails { KeepError, pe_gpu_abi.AbiError } {
-    let (vd, vp) = v.vis_buffers()
-    v.encode_merge_buffers_to_color(mut k, mut enc, vd, vp, color_view, depth_view, sun_dir, sun_intensity, packed)?
-}
-
 /// Releases all GPU buffers, textures, views, and pipelines owned by `ModelVisibility` (`0` leaks).
 pub fn ModelVisibility.leave(mut v: ModelVisibility, mut k: Keeper) {
-    v.merge.leave(mut k)
     v.unbind(mut k)
     k.release_buffer(.Rest, v.depth)
     k.release_buffer(.Rest, v.payload)
@@ -370,37 +207,13 @@ pub fn ModelVisibility.leave(mut v: ModelVisibility, mut k: Keeper) {
     k.release_buffer(.Rest, v.sw_height_alpha)
     k.let_go([
         v.gbuf0.1.lease, v.gbuf1.1.lease,
-        v.raster_depth_cached.lease, v.raster_payload_cached.lease,
-        v.raster_sw_depth.lease, v.raster_sw_payload.lease, v.raster_single_pass_packed.lease,
-        v.raster_micro_tris_depth.lease, v.raster_micro_tris_payload.lease, v.raster_micro_tris_packed.lease,
+        v.raster_depth_cached.lease, v.raster_payload_cached.lease, v.raster_payload_left.lease,
         v.unpack_displaced.lease,
         v.raster_foliage_voxels.lease, v.raster_foliage_voxels_payload.lease, v.unpack_voxels.lease,
         v.resolve.lease,
     ])
     k.release(.Rest, v.gbuf0.0)
     k.release(.Rest, v.gbuf1.0)
-}
-
-/// Exposes `Painter`'s live `ModelVisibility` `(vis_depth, vis_payload)` buffers if initialized.
-pub fn Painter.vis_buffers(t: view Painter) -> Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)> {
-    if t.visibility.is_empty() { .None } else { .Some(t.visibility[0u64].vis_buffers()) }
-}
-
-/// Merges `Painter`'s live `ModelVisibility` `(vis_depth, vis_payload)` straight onto `t.canvas.color`
-/// and Reverse-Z `t.canvas.depth` (`CMP_GREATER`, `write: true`), returning true if merged.
-pub fn Painter.encode_merge_vis_to_color(
-    mut t: Painter,
-    mut k: Keeper,
-    mut enc: pe_gpu_abi.CommandEncoder,
-    sun_dir: pe_math.Vec3,
-    sun_intensity: f32,
-    packed: bool = false,
-) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
-    if t.visibility.is_empty() { return false }
-    t.visibility[0u64].encode_merge_vis_to_color(
-        mut k, mut enc, t.canvas.color, t.canvas.depth, sun_dir, sun_intensity, packed,
-    )?
-    true
 }
 
 /// Ensures `Painter`'s active `ModelVisibility` exists so authored Nanite 2.0 micro-displacement
@@ -452,14 +265,9 @@ pub fn Painter.upload_vis_height_alpha_rgba8(
 }
 
 priv fn ModelVisibility.unbind(mut v: ModelVisibility, mut k: Keeper) {
-    let mt = v.micro_tri_bgs
-    if mt.depth_bg is .Some(bg) { k.let_go([bg.lease]) }
-    if mt.payload_bg is .Some(bg) { k.let_go([bg.lease]) }
-    if mt.packed_bg is .Some(bg) { k.let_go([bg.lease]) }
-    v.micro_tri_bgs = MicroTriVisBindings {}
     if v.groups.is_empty() { return }
     let g: view VisibilityBindings = v.groups[0u64]
-    k.let_go([g.depth.lease, g.payload.lease, g.sw_depth.lease, g.sw_payload.lease, g.unpack.lease, g.resolve.lease])
+    k.let_go([g.depth.lease, g.payload.lease, g.left.lease, g.unpack.lease, g.resolve.lease])
     if g.voxels is .Some(vb) {
         k.let_go([vb.depth.lease, vb.payload.lease, vb.unpack.lease])
     }
@@ -510,15 +318,10 @@ priv fn ModelVisibility.bind(
         whole(0u32, frame), whole(6u32, v.depth), whole(7u32, v.payload),
         whole(16u32, v.args), whole(17u32, v.sw_cfg), whole(18u32, v.sw_packets), whole(19u32, v.sw_height_alpha),
     ])?
-    let sw_depth = k.dev.create_bind_group(v.raster_sw_depth.id, cs, 0u32, [
+    let left = k.dev.create_bind_group(v.raster_payload_left.id, cs, 0u32, [
         whole(0u32, frame), whole(1u32, cut.sw_queue), whole(3u32, scene.geometry.indices),
-        whole(4u32, instances), whole(5u32, scene.geometry.joints), whole(6u32, v.depth),
-        whole(17u32, v.sw_cfg), whole(60u32, scene.geometry.vertices),
-    ])?
-    let sw_payload = k.dev.create_bind_group(v.raster_sw_payload.id, cs, 0u32, [
-        whole(0u32, frame), whole(1u32, cut.sw_queue), whole(3u32, scene.geometry.indices),
-        whole(4u32, instances), whole(5u32, scene.geometry.joints), whole(6u32, v.depth),
-        whole(7u32, v.payload), whole(16u32, v.args), whole(17u32, v.sw_cfg), whole(60u32, scene.geometry.vertices),
+        whole(4u32, instances), whole(5u32, scene.geometry.joints), whole(6u32, v.depth), whole(7u32, v.payload),
+        whole(17u32, v.sw_cfg), whole(19u32, v.sw_height_alpha), whole(60u32, scene.geometry.vertices),
     ])?
     let unpack = k.dev.create_bind_group(v.unpack_displaced.id, cs, 0u32, [
         whole(0u32, frame), whole(1u32, cut.sw_queue), whole(3u32, scene.geometry.indices),
@@ -550,7 +353,7 @@ priv fn ModelVisibility.bind(
     let resolve = drawing(mut k.dev, v.resolve, 0u32, light.view_of())?
     light.truncate(reads.len())
     let entries = [one for one in source]
-    v.groups.push(VisibilityBindings { depth, payload, sw_depth, sw_payload, unpack, resolve, voxels, sources: move entries, lighting: move light })
+    v.groups.push(VisibilityBindings { depth, payload, left, unpack, resolve, voxels, sources: move entries, lighting: move light })
 }
 
 fn Painter.record_visibility(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
@@ -596,9 +399,8 @@ fn Painter.record_visibility(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.Co
     // 2-pass depth-then-payload Nanite 2.0 1-transform cached SW rasterizer (NEVER a racy 2-buffer CAS loop!).
     e.clear_buffer(v.depth, 0u32, v.depth.size.to_u32())
     e.clear_buffer(v.payload, 0u32, v.payload.size.to_u32())
-    // Clear the 16-byte `SwPacketBuffer` header (single_count, multi_count, dispatch_z, reserved)
-    // before the 1-transform cached SW rasterizer writes compacted survivor packets.
-    e.clear_buffer(v.sw_packets, 0u32, 16u32)
+    // The counts of the packets and the marks of clusters without room for theirs.
+    e.clear_buffer(v.sw_packets, 0u32, SW_PACKET_HEAD_BYTES.to_u32())
     // Pass 1: 1-transform cached SW depth raster + optional micro-voxel foliage depth raster.
     run_over(mut e, "visbuffer raster depth cached", v.raster_depth_cached, v.groups[0u64].depth, groups, 1u32)
     if voxel_count > 0u32 {
@@ -609,6 +411,7 @@ fn Painter.record_visibility(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.Co
     }
     // Pass 2: deterministic tear-free payload commit (`if atomicLoad(&vis_depth[px]) == z_bits { atomicMax(&vis_payload[px], payload); }`).
     run_over(mut e, "visbuffer raster payload cached", v.raster_payload_cached, v.groups[0u64].payload, VIS_RASTER_WORKGROUPS, 1u32)
+    run_over(mut e, "visbuffer raster payload left", v.raster_payload_left, v.groups[0u64].left, groups, 1u32)
     if voxel_count > 0u32 {
         if v.groups[0u64].voxels is .Some(vb) {
             let vox_wg = std.num.min(voxel_count, VIS_RASTER_WORKGROUPS)
@@ -702,8 +505,6 @@ pub fn Painter.write_visibility_report(t: Painter, mut w: std.json.Writer, enabl
         let bytes = v.size[0u64].to_u64() * v.size[1u64].to_u64() * 40u64
         w.field_bool("multiDrawIndirect", v.has_mdi)
         w.field_bool("subgroups", v.subgroups)
-        w.field_bool("singlePass", v.use_single_pass)
-        w.field_bool("int64Atomic", v.int64_atomic)
         w.field_u64("bufferBytes", bytes)
         w.key("targets"); w.begin_object()
         w.key("extent"); w.begin_array(); w.u64(v.size[0u64].to_u64()); w.u64(v.size[1u64].to_u64()); w.end_array()
@@ -711,7 +512,7 @@ pub fn Painter.write_visibility_report(t: Painter, mut w: std.json.Writer, enabl
         w.field_u64("depthBytes", v.depth.size)
         w.field_u64("payloadBytes", v.payload.size)
         w.field_u64("packetBytes", v.sw_packets.size)
-        w.field_u64("gbufBytes", bytes - v.depth.size - v.payload.size)
+        w.field_u64("gbufBytes", v.size[0u64].to_u64() * v.size[1u64].to_u64() * 32u64)
         w.end_object()
     }
     w.key("timing"); w.begin_object()

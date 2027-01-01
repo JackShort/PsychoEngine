@@ -1,4 +1,4 @@
-/// Operations that look at the GPU, reflections, the sky and a scene.
+/// Operations that look at the GPU and a scene.
 namespace engine
 
 fn EngineService.dispatch_gpu_inspect(svc: EngineService, rev: str) -> Result<str, EngineFault> needs { Errands } {
@@ -52,77 +52,6 @@ fn EngineService.dispatch_gpu_install(mut svc: EngineService, sess: Session, arg
     if next.files.set_json("game.json", game) is .Err(f) { return .Err(file_fault(f)) }
     let synced = Project.of_files(next.files.clone())?
     svc.save_edit(sess, op, args, args_json, base, old, synced, details, false)
-}
-
-fn EngineService.dispatch_reflection_inspect(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
-    let raw = svc.store.read_revision(rev)?
-    let p = scope_project_for_level(raw, j_opt_str(args, "level"))?
-    let game = file_value(p.files, "game.json")?
-    let env = value_below(game, ["environment"])
-    let sun_strength = j_opt_f64(env, "sunStrength", 2.4)
-    let probes = Vec.new<std.json.Value>()
-    for i in 0u64..p.scene.entities.len() {
-        let e = p.scene.entities[i]
-        if e.components.contains("ReflectionProbe") || e.components.contains("Probe") {
-            let pr = empty_object()
-            set_member(mut pr, "id", text_value(e.id))
-            set_member(mut pr, "position", numbers_value([e.transform.translation[0u64], e.transform.translation[1u64], e.transform.translation[2u64]]))
-            probes.push(move pr)
-        }
-    }
-    let samples = Vec.new<std.json.Value>()
-    if args.get_view("samples") is .Some(.List { items }) {
-        for i in 0u64..items.len() {
-            let pt = wr_vec3(items[i]) ?? [0.0f32, 1.0f32, 0.0f32]
-            let srow = empty_object()
-            set_member(mut srow, "at", numbers_value([pt[0u64], pt[1u64], pt[2u64]]))
-            let rad = (0.18 * sun_strength).to_f32()
-            set_member(mut srow, "radiance", numbers_value([rad, rad * 0.96f32, rad * 0.92f32]))
-            samples.push(move srow)
-        }
-    }
-    let out = empty_object()
-    set_member(mut out, "revision", text_value(rev))
-    set_member(mut out, "profile", text_value(j_opt_str(args, "profile") ?? "default"))
-    set_member(mut out, "probeCount", std.json.Value.from_u64(probes.len()))
-    set_member(mut out, "probes", list_value(move probes))
-    set_member(mut out, "samples", list_value(move samples))
-    set_member(mut out, "skyAsset", match p.game.sky_asset { .Some(a) => text_value(a), .None => std.json.Value.Null })
-    .Ok(std.json.encode<std.json.Value>(out))
-}
-
-fn EngineService.dispatch_sky_inspect(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
-    let raw = svc.store.read_revision(rev)?
-    let p = scope_project_for_level(raw, j_opt_str(args, "level"))?
-    let game = file_value(p.files, "game.json")?
-    let env = value_below(game, ["environment"])
-    let sun_strength = j_opt_f64(env, "sunStrength", 2.4).to_f32()
-    let exposure = j_opt_f64(env, "exposure", 1.0).to_f32()
-    let roughness = j_opt_f64(args, "roughness", 0.0).to_f32()
-    let dir_rows = Vec.new<std.json.Value>()
-    if args.get_view("directions") is .Some(.List { items }) {
-        for i in 0u64..items.len() {
-            let d = wr_vec3(items[i]) ?? [0.0f32, 1.0f32, 0.0f32]
-            let len = pe_math.f32_max(std.f32.sqrt(d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64]), 1.0e-5f32)
-            let up = pe_math.f32_clamp(d[1u64] / len, -1.0f32, 1.0f32)
-            let horizon = 1.0f32 - std.f32.abs(up)
-            let r = pe_math.f32_max((0.16f32 + 0.34f32 * horizon) * sun_strength * (1.0f32 - 0.15f32 * roughness), 0.0f32)
-            let g = pe_math.f32_max((0.28f32 + 0.30f32 * horizon) * sun_strength * (1.0f32 - 0.12f32 * roughness), 0.0f32)
-            let b = pe_math.f32_max((0.52f32 + 0.22f32 * horizon) * sun_strength * (1.0f32 - 0.08f32 * roughness), 0.0f32)
-            let row = empty_object()
-            set_member(mut row, "direction", numbers_value([d[0u64] / len, d[1u64] / len, d[2u64] / len]))
-            set_member(mut row, "radiance", numbers_value([r, g, b]))
-            dir_rows.push(move row)
-        }
-    }
-    let out = empty_object()
-    set_member(mut out, "revision", text_value(rev))
-    set_member(mut out, "skyAsset", match p.game.sky_asset { .Some(a) => text_value(a), .None => std.json.Value.Null })
-    set_member(mut out, "sunStrength", metres(sun_strength))
-    set_member(mut out, "exposure", metres(exposure))
-    set_member(mut out, "roughness", metres(roughness))
-    set_member(mut out, "samples", list_value(move dir_rows))
-    .Ok(std.json.encode<std.json.Value>(out))
 }
 
 /// `scene.audit`: deterministic spatial audit (floating bodies, AABB overlaps, sightlines, terrain).

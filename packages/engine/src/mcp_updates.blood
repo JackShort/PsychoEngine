@@ -1,0 +1,130 @@
+/// What `pe mcp` tells a client without being asked, its prompts, and the check of `--tools`.
+namespace engine
+
+/// Remembers the list of resources that a client got. `session` is the one that it asked for.
+fn McpServer.note_resources(mut srv: McpServer, session: Option<str>, listed: str) {
+    srv.resources_session = match session { .Some(s) if !s.is_empty() => .Some(s.clone()), _ => .None }
+    srv.listed_resources = .Some(pe_codec.digest_str(listed))
+    srv.resources_changed_pending = false
+}
+
+/// The session whose entries the list of resources has.
+fn McpServer.resource_session(srv: McpServer) -> Option<str> {
+    match srv.resources_session {
+        .Some(s) => .Some(s.clone())
+        .None => match srv.active_session { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+/// Call it after a message was answered. A call that may add or remove a script, or that changes the
+/// session, makes a new list. If that differs, `resources_changed_pending` is set. A client that never
+/// asked for the list costs nothing.
+pub fn McpServer.note_calls(mut srv: McpServer, mut svc: EngineService, raw: str) {
+    let .Some(before) = srv.listed_resources else { return }
+    // What is no JSON called nothing. Its answer said so.
+    let .Ok(parsed) = try std.json.Value.parse(raw) else { return }
+    let changes = match parsed {
+        .List { items } => {
+            let any = false
+            for i in 0u64..items.len() { any = any || may_change_resources(svc, items[i]) }
+            any
+        }
+        _ => may_change_resources(svc, parsed)
+    }
+    if !changes { return }
+    let now = pe_codec.digest_str(mcp_list_resources(mut svc, srv.resource_session()))
+    if now == before { return }
+    srv.listed_resources = .Some(now)
+    srv.resources_changed_pending = true
+}
+
+priv fn may_change_resources(svc: EngineService, message: std.json.Value) -> bool {
+    if j_opt_str(message, "method") != .Some("tools/call") { return false }
+    let params = value_below(message, ["params"])
+    let tool = j_opt_str(params, "name") ?? ""
+    let op = if tool == "call" { j_opt_str(value_below(params, ["arguments"]), "name") ?? "" } else { tool.replace("_", ".") }
+    if op == "session.attach" { return true }
+    if svc.plugins.commands.get_view(op) is .Some(def) { return def.effect is .Edit }
+    let .Some(c) = find_core_command(op) else { return false }
+    for effect in ["edit", "program", "branch", "checkout", "wait", "open", "close"] {
+        if c.effect == effect { return true }
+    }
+    false
+}
+
+priv struct McpPrompt {
+    name: str
+    title: str
+    text: str
+}
+
+priv fn mcp_prompts() -> [McpPrompt; 2] {
+    [
+        McpPrompt {
+            name: "author-scene"
+            title: "Inspect the project and edit it with scene.patch."
+            text: "Edit the scene of the open PsychoEngine project. Read it first with project.inspect and scene.query, and ask what to change if that is not clear yet. Then make the change with one scene.patch on the revision that you read, and check the result with project.validate and render.capture."
+        },
+        McpPrompt {
+            name: "run-qa"
+            title: "Check the open project with qa.check and report each problem with its place."
+            text: "Check the open PsychoEngine project with qa.check and do not change it. Report each problem with its place, its code and the smallest change that would solve it, the most serious ones first."
+        },
+    ]
+}
+
+priv fn mcp_prompts_json() -> str {
+    let rows = Vec.new<std.json.Value>()
+    let prompts = mcp_prompts()
+    for i in 0u64..prompts.len() {
+        let row = empty_object()
+        set_member(mut row, "name", text_value(prompts[i].name))
+        set_member(mut row, "description", text_value(prompts[i].title))
+        rows.push(move row)
+    }
+    let out = empty_object()
+    set_member(mut out, "prompts", list_value(move rows))
+    std.json.encode<std.json.Value>(out)
+}
+
+/// The answer to `prompts/get`, or why there is none.
+priv fn mcp_prompt_json(params: std.json.Value) -> Result<str, str> {
+    let .Some(name) = j_opt_str(params, "name") else { return .Err("expected prompt name") }
+    if params.get_view("arguments") is .Some(.Object { keys, .. }) && keys.len() > 0u64 {
+        return .Err("the prompts take no arguments, not '${keys[0u64]}'")
+    }
+    let prompts = mcp_prompts()
+    for i in 0u64..prompts.len() {
+        if prompts[i].name != name { continue }
+        let content = empty_object()
+        set_member(mut content, "type", text_value("text"))
+        set_member(mut content, "text", text_value(prompts[i].text))
+        let message = empty_object()
+        set_member(mut message, "role", text_value("user"))
+        set_member(mut message, "content", move content)
+        let out = empty_object()
+        set_member(mut out, "description", text_value(prompts[i].title))
+        set_member(mut out, "messages", list_value([move message]))
+        return .Ok(std.json.encode<std.json.Value>(out))
+    }
+    .Err("unknown prompt '${name}', see prompts/list")
+}
+
+/// Refuses a name for `pe mcp --tools` that shows no tool: neither a set of tools, a command nor the
+/// first part of one.
+pub fn check_tool_names(svc: EngineService, names: [str]) -> Result<(), EngineFault> {
+    let commands = all_mcp_builtin_commands()
+    let added = svc.plugins.commands_names()
+    for name in names {
+        let found = false
+        for i in 0u64..commands.len() { found = found || matches_domain_entry(name, commands[i].name, commands[i].domain) }
+        for i in 0u64..added.len() {
+            if found { break }
+            if svc.plugins.commands.get_view(added[i]) is .Some(def) { found = matches_domain_entry(name, def.name, def.domain) }
+        }
+        if !found {
+            return .Err(EngineFault.new("unknown_domain", "no tools are named '${name}'. toolset.list shows the sets, and a command name works too"))
+        }
+    }
+    .Ok(())
+}

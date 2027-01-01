@@ -1,42 +1,45 @@
-// Pure-Venom authoring script converted from `plugins/vfx/examples/repair.psy` (`caps: []`, `@deterministic`).
-// Creates one fault on purpose, finds it, repairs it and checks the repair against measured limits.
-// The project does not change. Every tool returns its results.
+// Finds what is wrong with an effect and checks the repair against measured limits. It makes the fault on purpose: the
+// pool for the spray of the waterfall is too small. The report names the emitter that loses particles, the repair sets
+// the old size, and vfx.check must fail before it and pass after it. Nothing changes in the project.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
+priv const CONDITIONS: str = r##""seconds": 3, "params": {"flow": 2}, "distancesM": [3, 12, 40]"##
+priv const LIMITS: str = r##""thresholds": [{"path": "/emitters/spray/dropped", "maxDelta": 0}]"##
 
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+// The value at a path such as "report.measurement.causes.0", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
     }
+    here
 }
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/vfx/examples/repair.venom\",\"name\":\"repair\",\"opCount\":1,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"vfx.baseline\",\"args\":{\"preset\":\"waterfall\",\"seconds\":3,\"params\":{\"flow\":2},\"distancesM\":[3,12,40]}}]}")
-}
-
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    if at(req, "step").is_null() {
+        let pool = |expected: u64, value: u64| "\"changes\":[{\"path\":\"emitters/spray/capacity\",\"expected\":${expected},\"value\":${value}}]"
+        let file = |i: u64| "{\"json\":\"$$calls.${i}.products.0.json\"}"
+        let measured = "\"baseline\":{\"json\":\"$$calls.0.products.2.json\"}"
+        return .Ok("{\"continue\":true,\"calls\":[
+            {\"op\":\"vfx.baseline\",\"args\":{\"preset\":\"waterfall\",${CONDITIONS}}},
+            {\"op\":\"vfx.patch\",\"args\":{\"expected\":\"$$calls.0.report.digest\",\"files\":{\"source\":${file(0u64)}},${pool(384u64, 64u64)}}},
+            {\"op\":\"vfx.report\",\"args\":{${CONDITIONS},\"files\":{\"source\":${file(1u64)}}}},
+            {\"op\":\"vfx.patch\",\"args\":{\"expected\":\"$$calls.1.report.digest\",\"files\":{\"source\":${file(1u64)}},${pool(64u64, 384u64)}}},
+            {\"op\":\"vfx.check\",\"args\":{${CONDITIONS},${LIMITS},\"files\":{\"source\":${file(1u64)},${measured}}}},
+            {\"op\":\"vfx.check\",\"args\":{${CONDITIONS},${LIMITS},\"files\":{\"source\":${file(3u64)},${measured}}}}
+        ]}")
+    }
+    let report = |i: u64, path: str| at(req, "lastResults.${i}.result.report.${path}")
+    let cause = std.json.Value.Null
+    if report(2u64, "measurement.causes") is .List { items } {
+        for i in 0u64..items.len() { if (at(items[i], "rule").as_str() ?? "") == "capacity.exhausted" { cause = items[i].clone(); break } }
+    }
+    if cause.is_null() { return .Err("The report does not name the pool that is too small") }
+    if (report(4u64, "comparison.pass").as_bool() ?? true) || !(report(5u64, "comparison.pass").as_bool() ?? false) { return .Err("The check must fail before the repair and pass after it") }
+    if report(3u64, "digest") != report(0u64, "digest") { return .Err("The repair is not the effect from before") }
+    .Ok("{\"cause\":${cause.encode()},\"before\":${report(4u64, "comparison").encode()},\"after\":${report(5u64, "comparison").encode()}}")
 }

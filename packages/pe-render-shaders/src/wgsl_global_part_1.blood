@@ -2,7 +2,59 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_GLOBAL_PART_1: str = r#"    let e=u32(ef+15.);
+priv const WGSL_GLOBAL_PART_1: str = r#"}
+fn aerial_perspective(origin:vec3f,p:vec3f,d:f32)->Air{
+    return air_between(origin,p,d,1.);
+}
+
+fn air_between(origin:vec3f,p:vec3f,d:f32,falling:f32)->Air{
+    let y=max(vec2f(0.),vec2f(origin.y,p.y)-f.aerial.z);
+    let fog=d*(f.aerial.x*air_mean(y/max(.001,f.aerial.y))+f.aerial.w*falling*below_base(y));
+    var air=vec3f(0.);
+    var whole=vec3f(1.);
+    if f.clear_air.x>0.{
+        air=d*(AIR_MOLECULES*air_mean(y*f.clear_air.x)+AIR_DUST*(f.clear_air.z*air_mean(y*f.clear_air.y)));
+
+        let rise=(p.y-origin.y)/max(d,.001);
+        whole=1.-exp(-AIR_MOLECULES*air_beyond(f.clear_air.x,y.x,rise)-AIR_DUST*(f.clear_air.z*air_beyond(f.clear_air.y,y.x,rise)));
+    }
+    let depth=air+fog;
+    let through=exp(-depth);
+    return Air(through,min(vec3f(1.),(1.-through)/max(depth,vec3f(1e-6))*(air/max(whole,vec3f(1e-4))+fog)));
+}
+
+fn aerial_transmittance(origin:vec3f,p:vec3f,d:f32)->f32{
+    return aerial_perspective(origin,p,d).through.g;
+}
+
+fn haze_density(y:f32)->f32{
+    let h=max(0.,y-f.aerial.z);
+    return f.aerial.x*exp(-h/max(.001,f.aerial.y))+f.aerial.w*below_base(vec2f(h))+f.clear_air.z*exp(-h*f.clear_air.y);
+}
+
+fn haze_shafts()->f32{
+    return sat((f.aerial.w+f.clear_air.z+f.aerial.x)*510.);
+}
+fn atmosphere(p:vec3f,c:vec3f,dir:vec3f,d:f32)->vec3f{
+    let air=aerial_perspective(f.eye.xyz,p,d);
+    return c*air.through+horizon(dir)*air.share;
+}
+
+
+
+
+
+
+fn pack_hdr20(c_in:vec3f)->u32{
+    let c=clamp(c_in,vec3f(0.),vec3f(65504.));
+    let m=max(c.r,max(c.g,c.b));
+    if m<=1e-5{return 0u;}
+    let ef=clamp(floor(log2(m))+1.,-15.,16.);
+    let scale=exp2(-ef);
+    let r=min(31u,u32(round(c.r*scale*31.)));
+    let g=min(31u,u32(round(c.g*scale*31.)));
+    let b=min(31u,u32(round(c.b*scale*31.)));
+    let e=u32(ef+15.);
     return r|(g<<5u)|(b<<10u)|(e<<15u);
 }
 fn unpack_hdr20(bits:u32)->vec3f{

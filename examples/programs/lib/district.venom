@@ -1,7 +1,7 @@
-// Pure-Venom procedural district generator (`examples/programs/lib/district.venom`, `caps: []`, `@deterministic`).
-// Validates version:1 district recipes (bounds, roads, bridges, junctions, walls/gates, blocks/lots/houses,
-// biomes/species/seasons), computes frames/quaternions/parabolic bridge rises/wall bays/lot subdivisions/
-// tree canopy footprints, renders XZ SVG plans, and emits checked `scene.plan`/`tx.stage`/`scene.patch` calls.
+// Plans a district from a recipe: the lots of its blocks, the bays, posts and gates of its walls and, with "map":true, a
+// drawing of both with the streets. It checks the recipe and places nothing in the scene. Run it with script.run and
+// read `result`. Input: {"map":true,"recipe":{"version":1,"id":"hollow","bounds":[-24,-18,24,18],...}}.
+// docs/district.md has a whole recipe and the commands that build what the plan shows.
 
 priv const PI: f64 = 3.141592653589793
 pub const MAX_OUTPUTS: u64 = 68u64
@@ -138,8 +138,6 @@ pub struct LotSummary {
 pub struct DistrictPlan {
     pub version: u64 = 1u64
     pub id: str = ""
-    pub mode: str = "preview"
-    pub base: str = "rev_0"
     pub seed: u64 = 0u64
     pub season: str = "summer"
     pub bounds: Vec<f64> = []
@@ -147,7 +145,6 @@ pub struct DistrictPlan {
     pub wallPlans: Vec<WallPlan> = []
     pub lots: Vec<LotSummary> = []
     pub svg: Option<str> = .None
-    pub calls: Vec<std.json.Value> = []
 }
 
 priv fn is_finite(n: f64) -> bool {
@@ -357,12 +354,9 @@ priv fn render_svg(recipe: DistrictRecipe, lots: Vec<LotSummary>, walls: Vec<Wal
 }
 
 @deterministic
-pub fn plan_district(recipe: DistrictRecipe, mode: str, base: str, task: str, include_map: bool) -> Result<DistrictPlan, str> {
-    if mode != "preview" && mode != "stage" && mode != "apply" && mode != "inspect" {
-        return .Err("district: mode must be preview, stage, apply or inspect")
-    }
+pub fn plan_district(recipe: DistrictRecipe, include_map: bool) -> Result<DistrictPlan, str> {
     if recipe.version != 1u64 || !valid_short_id(recipe.id) {
-        return .Err("district: supply a version:1 recipe on the first run")
+        return .Err("district: supply a version:1 recipe with a short id")
     }
     if recipe.season != "spring" && recipe.season != "summer" && recipe.season != "autumn" && recipe.season != "winter" {
         return .Err("district: season must be spring, summer, autumn or winter")
@@ -385,19 +379,6 @@ pub fn plan_district(recipe: DistrictRecipe, mode: str, base: str, task: str, in
 
     let root = "district.${recipe.id}."
     let layers: Vec<str> = []
-    let calls: Vec<std.json.Value> = []
-    let push_call = |json: str| {
-        let v = std.json.Value.parse(json) catch { _ => std.json.Value.Null }
-        calls.push(move v)
-    }
-    push_call("{\"op\":\"project.inspect\",\"args\":{\"revision\":${std.json.encode(base)}}}")
-    if mode == "inspect" {
-        return .Ok(DistrictPlan {
-            version: 1u64, id: recipe.id.clone(), mode: mode.clone(), base: base.clone()
-            seed: recipe.seed, season: recipe.season.clone(), bounds: recipe.bounds.clone()
-            layers: [], wallPlans: [], lots: [], svg: .None, calls: move calls
-        })
-    }
 
     let seen_roads: Vec<str> = []
     for r in recipe.roads {
@@ -477,20 +458,10 @@ pub fn plan_district(recipe: DistrictRecipe, mode: str, base: str, task: str, in
         }
     }
 
-    push_call("{\"op\":\"geometry.layers\",\"args\":{\"revision\":${std.json.encode(base)},\"limit\":256}}")
-    push_call("{\"op\":\"scene.plan\",\"args\":{\"base\":${std.json.encode(base)},\"district\":${std.json.encode(recipe.id)}}}")
-    if mode == "stage" {
-        push_call("{\"op\":\"tx.stage\",\"args\":{\"base\":${std.json.encode(base)},\"requestKey\":${std.json.encode("${task}/district-stage")}}}")
-    } else if mode == "apply" {
-        push_call("{\"op\":\"scene.patch\",\"args\":{\"base\":${std.json.encode(base)},\"requestKey\":${std.json.encode("${task}/district")}}}")
-    }
-
     let svg_out: Option<str> = if include_map { .Some(render_svg(recipe, lots, wall_plans)) } else { .None }
     .Ok(DistrictPlan {
         version: 1u64
         id: recipe.id.clone()
-        mode: mode.clone()
-        base: base.clone()
         seed: recipe.seed
         season: recipe.season.clone()
         bounds: recipe.bounds.clone()
@@ -498,28 +469,20 @@ pub fn plan_district(recipe: DistrictRecipe, mode: str, base: str, task: str, in
         wallPlans: move wall_plans
         lots: move lots
         svg: move svg_out
-        calls: move calls
     })
 }
 
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
+pub fn run(_state: str, input: str) -> Result<str, str> {
     let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let mode = match req.get_view("mode") { .Some(v) => v.as_str() ?? "preview", .None => "preview" }
-    let base = match req.get_view("base") {
-        .Some(v) => v.as_str() ?? "rev_0"
-        .None => match req.get_view("revision") { .Some(v) => v.as_str() ?? "rev_0", .None => "rev_0" }
-    }
-    let task = match req.get_view("task") { .Some(v) => v.as_str() ?? "district", .None => "district" }
     let include_map = match req.get_view("map") { .Some(v) => v.as_bool() ?? false, .None => false }
     let recipe = match req.get_view("recipe") {
         .Some(rv) => match try std.json.decode<DistrictRecipe>(std.json.encode(rv.to_owned())) {
             .Ok(r) => move r
             .Err(e) => return .Err("district: invalid recipe: ${e.format()}")
         }
-        .None => return .Err("district: supply a version:1 recipe on the first run")
+        .None => return .Err("district: supply a version:1 recipe as `recipe`")
     }
-    let plan = plan_district(recipe, mode, base, task, include_map)?
+    let plan = plan_district(recipe, include_map)?
     .Ok(std.json.encode(plan))
 }

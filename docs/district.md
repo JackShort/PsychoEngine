@@ -4,17 +4,10 @@
 
 ## Try it on a blank 3D project
 
-`run` in the library also asks for a `scene.plan` without edits, so `script.run` refuses the file as it is. To read only the plan, copy the file to `site-plan.venom` and change the last line of `run`:
-
-```venom
-    .Ok("{\"return\":${std.json.encode(plan)}}")
-```
-
 A small `hollow.json` follows. Coordinates use metres on XZ.
 
 ```json
 {
-  "mode":"preview",
   "map":true,
   "recipe":{
     "version":1, "id":"hollow", "bounds":[-24,-18,24,18], "seed":490, "season":"summer",
@@ -29,7 +22,7 @@ A small `hollow.json` follows. Coordinates use metres on XZ.
 ```
 
 ```sh
-pe --session "$SID" script.run site-plan.venom --input "$(cat hollow.json)" --key plan-hollow
+pe --session "$SID" script.run examples/programs/lib/district.venom --input "$(cat hollow.json)" --key plan-hollow
 ```
 
 Read `result` from the response. The example fits two lots. `lots` has the centre, width and depth of each building, `wallPlans` the walls, and `svg` the map if `map` is true. The planner doesn't read the terrain or the scene.

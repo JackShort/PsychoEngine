@@ -1,0 +1,40 @@
+/// What a compiled game keeps as it changes from one level to the next.
+namespace engine
+
+priv const ROOMS_LEVELS: str = r##","levels":{"version":1,"initial":"shore","shared":["cam","dummy"],"leadTicks":1,"scenes":{
+    "shore":{"roots":["wall"],"state":{"place":"Shore"}},"vault":{"state":{"place":"Vault"}}}}"##
+
+priv const ROOMS_SOURCE: str = r###"@derive(std.Json)
+pub struct State { pub coins: u32 = 0u32, pub pass: bool = false, pub place: str = "", pub rang: u32 = 0u32 }
+
+@derive(std.Json)
+struct Carry { state: Vec<str> = [], worldTimers: bool = false }
+@derive(std.Json)
+struct Travel { to: str, carry: Carry }
+
+pub fn on_timer(mut s: State, mut f: pe.Frame, t: pe.Timer) { s.rang += 1u32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.coins += 1u32
+    if f.tick == 1u32 { s.pass = true; f.schedule("bell", 3u32, 1u32) }
+    if f.tick == 2u32 { f.level_to(Travel { to: "vault", carry: Carry { CARRY } }) }
+}
+"###
+
+priv fn rooms_after(carry: str, ticks: u32) -> str
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, Errands } {
+    read_state("{}", ROOMS_LEVELS, ROOMS_SOURCE.replace("CARRY", carry), ticks)
+}
+
+test "a compiled game begins a level anew, with the fields that it carries" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, Errands.Folderless } {
+        let opening = rooms_after("", 1u32)
+        std.test.assert_eq("opening ${opening}", opening, r##"{"coins":1,"pass":true,"place":"Shore","rang":0}"##)
+        let bare = rooms_after("", 6u32)
+        std.test.assert_eq("nothing carried ${bare}", bare, r##"{"coins":4,"pass":false,"place":"Vault","rang":0}"##)
+        let kept = rooms_after("state: [\"pass\"], worldTimers: true", 6u32)
+        std.test.assert_eq("carried ${kept}", kept, r##"{"coins":4,"pass":true,"place":"Vault","rang":1}"##)
+        let wrong = rooms_after("state: [\"key\"]", 6u32)
+        assert wrong.contains("carry.state names \"key\"")
+    }
+}

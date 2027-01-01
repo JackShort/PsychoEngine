@@ -550,7 +550,7 @@ fn metal_and_glow(y:f32)->u32{
     let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
     let primary_slot=instance_primary_slot(instance);
     let glow_slot=instance_glow_slot(instance);
-    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
+    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u)|((instance.custom_mat.z&ROW_REAL_RELIEF)>>10u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
     // Motion relative to the shadow map, independent of camera travel
     // and procedural wind. Current and previous poses already include skin.
     let travel=rest_p-rest_old;
@@ -1507,6 +1507,9 @@ const NO_DECALS=16777216u;
 // share of its pixels that stay. Match instance_rows.
 const SOLID_FADE=536870912u;
 const STRAIGHT_GLASS=268435456u;
+// The heights of the piece move its surface: a bit of its row, and of props.x.
+const ROW_REAL_RELIEF=1073741824u;
+const REAL_RELIEF=1048576u;
 // The air does not tint this material (`noFog`).
 const NO_FOG=128u;
 // Set in custom_mat.z of glass that draws its far or its near faces only.
@@ -1831,7 +1834,7 @@ fn eval_blend_mask(slab_z:u32,mask_map:f32,h:f32,ny:f32,vertex_r:f32,world_p:vec
 }
 // `gn` is the surface's own normal, `bend_x` and `bend_y` how it turns
 // across the pixel, and `px` the reciprocal clip W.
-fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32,blend_byte:u32,blend_weight_mode:bool,world_p:vec3f,vertex_r:f32,slab_z:u32)->Detail{
+fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32,blend_byte:u32,blend_weight_mode:bool,world_p:vec3f,vertex_r:f32,slab_z:u32,real:bool)->Detail{
     var out=Detail(uv0,1.,1.,vec4f(0.),0.,0.,0.,gn,0.,0u);
     let features=f.shading.x;
     // How u and v change along the surface, in units per metre.
@@ -1887,7 +1890,7 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
     let is_skin=(link.y&0x80000000u)!=0u;
     let height=select(f32(link.y&255u)*HEIGHT_STEP_M,0.,is_skin);
     let nv=dot(V,gn);
-    if height>0.&&nv>0.&&(features&SHADE_PARALLAX)!=0u&&layer.family!=7u{
+    if height>0.&&nv>0.&&!real&&(features&SHADE_PARALLAX)!=0u&&layer.family!=7u{
         // Grazing-angle horizon fade prevents stretching/swimming near silhouettes.
         let horizon_fade=smoothstep(.06,.32,nv);
         let eff_height=height*horizon_fade;
@@ -2243,7 +2246,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,skin:bool,deep:bool,dx:vec3f,
    var veil=1.;
    var detail=Detail(v.uv,1.,1.,vec4f(0.),0.,0.,0.,v.n,0.,0u);
    if deep&&model_slot&&kind<MODEL_LAYER_END{
-       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,blend_byte,blend_weight_mode,v.p,v.blend_v,v.slab.z);
+       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,blend_byte,blend_weight_mode,v.p,v.blend_v,v.slab.z,(v.props.x&REAL_RELIEF)!=0u);
        ao*=detail.occlusion;
    }
    let uv=detail.uv;
@@ -2508,10 +2511,11 @@ fn sun_wrap(n:vec3f,V:vec3f,trans:f32,canopy:bool)->vec3f{
 fn unlit_light(p:vec3f,V:vec3f,dist:f32,pos_w:f32,n:vec3f,base:vec3f,emission:vec3f,rough:f32,metal:f32,ao:f32,no_fog:bool)->vec3f{
    let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
    var c:vec3f;
-   let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel||no_fog);
+   var air=Air(vec3f(1.),vec3f(0.));
+   if !(is_viewmodel||no_fog){air=aerial_perspective(f.eye.xyz,p,dist);}
    c=emission;
    if f.settings.z==0u{
-       c=clamp(mix(horizon(-V),c,through),vec3f(0.),vec3f(65000.));
+       c=clamp(c*air.through+horizon(-V)*air.share,vec3f(0.),vec3f(65000.));
    }else{
        switch f.settings.z{
            case 1u,2u,3u,6u,8u,17u,19u,20u,21u,24u:{c=vec3f(0.);}
@@ -2913,11 +2917,13 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        // Same blend as atmosphere(). The transmittance also scales the share
        // of the final pixel that screen-space ambient occlusion may darken.
        // Viewmodels draw after world composition and skip world aerial fog washout.
-       let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel||s.no_fog);
-       c=mix(horizon(-V),c,through);
+       var air=Air(vec3f(1.),vec3f(0.));
+       if !(is_viewmodel||s.no_fog){air=aerial_perspective(f.eye.xyz,p,dist);}
+       let through=air.through;
+       c=c*through+horizon(-V)*air.share;
        pane_body*=through;
        var ambient_share=1.;
-       if f.settings.z==0u{ambient_share=sat(through*luma(gi/*OE_BAKED_SHARE*/+ambient_spec)/max(1e-6,luma(c)));}
+       if f.settings.z==0u{ambient_share=sat(luma(through*(gi/*OE_BAKED_SHARE*/+ambient_spec))/max(1e-6,luma(c)));}
        switch f.settings.z{
           case 1u:{c=direct;}
           case 2u:{c=gi;}
@@ -3639,7 +3645,7 @@ fn shown_model(v:Varying,facing:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x
    }
    if v.props.z>=MODEL_LAYER_END{return o;}
    let slot=v.props.z-64u;
-   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z);
+   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z,(v.props.x&REAL_RELIEF)!=0u);
    o.ao=detail.occlusion;o.uv=detail.uv;
    if surfaces.layer[slot].x<=0.{return o;}
    let sample=baked_grad(slot,o.uv,ds,dt);

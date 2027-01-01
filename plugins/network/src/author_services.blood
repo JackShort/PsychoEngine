@@ -1,0 +1,268 @@
+/// `network.services`, `network.enqueue`, `network.flush` and `network.cancel`, and where they store their state.
+namespace pe_network
+
+priv fn service_status_str(st: ServiceOpStatus) -> str {
+    match st {
+        .Pending => "pending"
+        .Committed => "committed"
+        .Conflict => "conflict"
+        .Cancelled => "cancelled"
+    }
+}
+
+priv fn service_status_from_str(s: str) -> ServiceOpStatus {
+    if s == "committed" { return .Committed }
+    if s == "conflict" { return .Conflict }
+    if s == "cancelled" { return .Cancelled }
+    .Pending
+}
+
+priv fn services_to_json(svc: LocalGameServices) -> str {
+    let out = Vec.new<u8>()
+    let add = |mut to: Vec<u8>, i: u64, row: str| { if i > 0u64 { to.push(44u8) }; let raw: [u8] = row; push_bytes(mut to, raw) }
+    push_bytes(mut out, b"{\"identities\":{")
+    for i in 0u64..svc.identities.len() {
+        if svc.identities.key_at(i) is .Some(k) && svc.identities.val_at_view(i) is .Some(v) { add(mut out, i, "${json_str_lit(k)}:${json_str_lit(v)}") }
+    }
+    push_bytes(mut out, b"},\"scores\":{")
+    for i in 0u64..svc.scores.len() {
+        if svc.scores.key_at(i) is .Some(k) && svc.scores.val_at_view(i) is .Some(v) { add(mut out, i, "${json_str_lit(k)}:${v}") }
+    }
+    push_bytes(mut out, b"},\"saves\":{")
+    for i in 0u64..svc.saves.len() {
+        if svc.saves.key_at(i) is .Some(k) && svc.saves.val_at_view(i) is .Some(sl) {
+            add(mut out, i, "${json_str_lit(k)}:{\"version\":${sl.version},\"device\":${json_str_lit(sl.device)},\"data\":${sl.data_json}}")
+        }
+    }
+    push_bytes(mut out, b"},\"lobbies\":[")
+    for i in 0u64..svc.lobbies.len() { add(mut out, i, service_lobby_json(svc.lobbies[i])) }
+    push_bytes(mut out, b"],\"releases\":[")
+    for i in 0u64..svc.releases.len() { add(mut out, i, service_release_json(svc.releases[i])) }
+    push_bytes(mut out, b"],\"conflicts\":[")
+    for i in 0u64..svc.conflicts.len() {
+        let c = svc.conflicts[i]
+        add(mut out, i, "{\"id\":${json_str_lit(c.id)},\"profile\":${json_str_lit(c.profile)},\"slot\":${json_str_lit(c.slot)},\"base\":${c.base},\"observed\":${c.observed},\"device\":${json_str_lit(c.device)},\"incoming\":${c.incoming_json},\"resolvedBy\":${json_str_lit(c.resolved_by)}}")
+    }
+    push_bytes(mut out, b"],\"operations\":[")
+    for i in 0u64..svc.operations.len() {
+        let o = svc.operations[i]
+        // What a settled change said is in the state by now
+        let change = if o.status == .Pending { o.change.clone() } else { "" }
+        add(mut out, i, "{\"id\":${json_str_lit(o.operation_id)},\"kind\":${json_str_lit(o.kind)},\"status\":${json_str_lit(service_status_str(o.status))},\"change\":${json_str_lit(change)},\"result\":${o.result}}")
+    }
+    push_bytes(mut out, b"]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn service_rows(val: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let rows = Vec.new<std.json.Value>()
+    if arg_opt_val(val, name) is .Some(.List { items }) { for i in 0u64..items.len() { rows.push(items[i].clone()) } }
+    rows
+}
+
+/// Reads the state, also as earlier versions of the engine wrote it.
+priv fn services_from_json(raw: str) -> LocalGameServices fails { pe_plugin.PluginError } {
+    let svc = LocalGameServices.new()
+    let val = std.json.Value.parse(raw) catch { _ => fail pe_plugin.refused("corrupt_services", "the stored game services cannot be read", "{}") }
+    if arg_opt_val(val, "identities") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { if values[i] is .Str { value } { let _ = svc.identities.insert(keys[i].clone(), value.clone()) } }
+    }
+    if arg_opt_val(val, "scores") is .Some(scores) && scores is .Object { keys, .. } {
+        for i in 0u64..keys.len() { let _ = svc.scores.insert(keys[i].clone(), arg_opt_i64(scores, keys[i]) ?? 0i64) }
+    }
+    if arg_opt_val(val, "saves") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let _ = svc.saves.insert(keys[i].clone(), ServiceSaveSlot {
+                version: (arg_opt_u64(values[i], "version") ?? 1u64).to_u32()
+                device: arg_opt_str(values[i], "device") ?? "device"
+                data_json: json_raw_field(values[i], "data") ?? "{}"
+            })
+        }
+    }
+    let lobbies = service_rows(val, "lobbies")
+    for i in 0u64..lobbies.len() {
+        let row = lobbies[i]
+        let players = Vec.new<str>()
+        let seats = service_rows(row, "players")
+        for k in 0u64..seats.len() { players.push(if seats[k] is .Str { value } { value.clone() } else { "" }) }
+        svc.lobbies.push(ServiceLobby {
+            id: service_text(row, "lobby"), host: service_text(row, "host"), build: service_text(row, "build")
+            players: move players, closed: arg_opt_bool(row, "closed") ?? false
+        })
+    }
+    let releases = service_rows(val, "releases")
+    for i in 0u64..releases.len() {
+        let row = releases[i]
+        svc.releases.push(ServiceRelease {
+            channel: service_text(row, "channel"), version: (arg_opt_u64(row, "version") ?? 1u64).to_u32()
+            build: service_text(row, "build"), path: service_text(row, "path")
+            manifest_sha256: service_text(row, "manifestSha256"), manifest_digest: service_text(row, "manifestDigest")
+        })
+    }
+    let conflicts = service_rows(val, "conflicts")
+    for i in 0u64..conflicts.len() {
+        let row = conflicts[i]
+        let observed = (arg_opt_u64(row, "observed") ?? (arg_opt_u64(row, "currentVersion") ?? 0u64)).to_u32()
+        svc.conflicts.push(ServiceConflict {
+            id: service_text(row, "id"), profile: service_text(row, "profile"), slot: service_text(row, "slot")
+            base: (arg_opt_u64(row, "base") ?? 0u64).to_u32(), observed
+            device: arg_opt_str(row, "device") ?? (arg_opt_str(row, "incomingDevice") ?? "device")
+            incoming_json: json_raw_field(row, "incoming") ?? "{}"
+            resolved_by: arg_opt_str(row, "resolvedBy") ?? (if arg_opt_bool(row, "resolved") ?? false { "earlier" } else { "" })
+        })
+    }
+    let operations = service_rows(val, "operations")
+    for i in 0u64..operations.len() {
+        let row = operations[i]
+        let kind = service_text(row, "kind")
+        // The online kinds always kept their change, under another name
+        let before = if kind.starts_with("online.") { service_text(row, "value") } else { "" }
+        svc.operations.push(ServiceQueuedOp {
+            operation_id: service_text(row, "id"), kind: move kind, status: service_status_from_str(service_text(row, "status"))
+            change: arg_opt_str(row, "change") ?? before, result: json_raw_field(row, "result") ?? "null"
+        })
+    }
+    svc
+}
+
+/// The receipt that `network.export` left for this path, if its manifest is still the one it names.
+priv fn service_package(mut ctx: pe_plugin.AuthorCtx, path: str, build: str) -> ServiceRelease fails { pe_plugin.PluginError } {
+    let .Some(text) = ctx.record(export_record_path(pe_codec.sha256_str(path)))? else {
+        fail pe_plugin.refused("not_found", "no exported multiplayer package found at '${path}'", "{}")
+    }
+    let receipt = parse_args_obj(text)?
+    if service_text(receipt, "build") != build || service_text(receipt, "path") != path {
+        fail pe_plugin.refused("build_mismatch", "the package at '${path}' has another build", "{}")
+    }
+    let sha = arg_req_str(receipt, "manifestSha256")?
+    let digest = arg_req_str(receipt, "manifestDigest")?
+    let .Some(bytes) = ctx.stored(digest, "json")? else { fail pe_plugin.refused("not_found", "missing package manifest in the project", "{}") }
+    if pe_codec.sha256(bytes.view_of()) != sha { fail pe_plugin.refused("digest_mismatch", "exported package manifest digest mismatch", "{}") }
+    ServiceRelease { channel: "", version: 0u32, build: build.clone(), path: path.clone(), manifest_sha256: move sha, manifest_digest: move digest }
+}
+
+priv fn service_operation_json(op: ServiceQueuedOp) -> str {
+    let settled = if op.kind.starts_with("online.") { "{\"applied\":${op.status == .Committed},\"conflict\":${op.status == .Conflict}}" } else { op.result.clone() }
+    "\"operation\":${json_str_lit(op.operation_id)},\"kind\":${json_str_lit(op.kind)},\"status\":${json_str_lit(service_status_str(op.status))},\"result\":${if op.status == .Pending { "null" } else { settled }}"
+}
+
+priv fn service_query(mut ctx: pe_plugin.AuthorCtx, svc: LocalGameServices, space: str, q: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let kind = arg_opt_str(q, "kind") ?? "summary"
+    if kind.starts_with("online.") { return exec_online_query(mut ctx, space, kind, .Some(q.clone()))? }
+    if kind == "summary" {
+        let open = 0u64
+        for i in 0u64..svc.lobbies.len() { if !svc.lobbies[i].closed { open += 1u64 } }
+        let waiting = Vec.new<str>()
+        for i in 0u64..svc.conflicts.len() { if svc.conflicts[i].resolved_by.is_empty() { waiting.push(json_str_lit(svc.conflicts[i].id)) } }
+        return "{\"identities\":${svc.identities.len()},\"lobbies\":${open},\"channels\":${svc.releases.len()},\"scores\":${svc.scores.len()},\"saves\":${svc.saves.len()},\"conflicts\":${svc.conflicts.len()},\"unresolved\":[${std.text.join(waiting, ",")}],\"localOnly\":true}"
+    }
+    if kind == "identity" {
+        let profile = service_text(q, "profile")
+        return match svc.identities.get_view(profile) {
+            .Some(d) => "{\"profile\":${json_str_lit(profile)},\"display\":${json_str_lit(d)}}"
+            .None => "null"
+        }
+    }
+    if kind == "lobbies" { return svc.lobbies_json() }
+    if kind == "lobby" {
+        let name = service_text(q, "lobby")
+        for i in 0u64..svc.lobbies.len() { if svc.lobbies[i].id == name { return service_lobby_json(svc.lobbies[i]) } }
+        return "null"
+    }
+    if kind == "channel" {
+        let name = service_text(q, "channel")
+        for i in 0u64..svc.releases.len() {
+            if svc.releases[i].channel != name { continue }
+            let package = service_package(mut ctx, svc.releases[i].path, svc.releases[i].build)?
+            if package.manifest_sha256 != svc.releases[i].manifest_sha256 {
+                fail pe_plugin.refused("package_changed", "the package at '${svc.releases[i].path}' was exported again since it was published", "{}")
+            }
+            return service_release_json(svc.releases[i])
+        }
+        return "null"
+    }
+    if kind == "leaders" {
+        let limit = arg_opt_u64(q, "limit") ?? 10u64
+        if limit == 0u64 || limit > 100u64 { fail pe_plugin.refused("invalid_limit", "request 1 to 100 scores", "{}") }
+        return svc.leaders_json(service_text(q, "board"), limit)
+    }
+    if kind == "save" {
+        let profile = service_text(q, "profile")
+        let slot = service_text(q, "slot")
+        return match svc.saves.get_view("${profile}:${slot}") {
+            .Some(sl) => "{\"profile\":${json_str_lit(profile)},\"slot\":${json_str_lit(slot)},\"version\":${sl.version},\"device\":${json_str_lit(sl.device)},\"data\":${sl.data_json}}"
+            .None => "null"
+        }
+    }
+    if kind == "conflict" { return svc.conflict_json(service_text(q, "conflict")) ?? "null" }
+    if kind == "pending" {
+        let rows = Vec.new<str>()
+        for i in 0u64..svc.operations.len() {
+            let op = svc.operations[i]
+            if op.status == .Pending { rows.push("{\"operation\":${json_str_lit(op.operation_id)},\"kind\":${json_str_lit(op.kind)}}") }
+        }
+        return "[${std.text.join(rows, ",")}]"
+    }
+    if kind == "operation" {
+        return match svc.operation(service_text(q, "operation")) { .Some(i) => "{${service_operation_json(svc.operations[i])}}", .None => "null" }
+    }
+    fail pe_plugin.refused("unknown_query", "there is no query '${kind}'. Queries are summary, pending, operation, identity, lobby, lobbies, channel, leaders, save and conflict", "{}")
+}
+
+priv fn write_services(mut ctx: pe_plugin.AuthorCtx, path: str, svc: LocalGameServices) fails { pe_plugin.PluginError } {
+    let text = services_to_json(svc)
+    if text.len() > MAX_SERVICE_STATE { fail pe_plugin.refused("services_full", "the game services of one space hold at most 4 MiB", "{}") }
+    ctx.lean = true
+    ctx.write(path, text)
+}
+
+priv fn exec_service_cmd(mut ctx: pe_plugin.AuthorCtx, cmd: str, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let space = arg_opt_str(args, "space") ?? "default"
+    if !valid_id(space) { fail pe_plugin.refused("invalid_space", "invalid service space ID", "{}") }
+    let rec_path = service_record_path(space)
+    let svc = match ctx.record(rec_path)? {
+        .Some(raw) => services_from_json(raw)?
+        .None => LocalGameServices.new()
+    }
+    let head = "{\"space\":${json_str_lit(space)},\"provider\":\"local\","
+    if cmd == "network.services" {
+        let answer = service_query(mut ctx, svc, space, arg_opt_val(args, "query") ?? std.json.Value.Null)?
+        return "${head}\"configured\":true,\"pending\":${svc.pending()},\"total\":${svc.operations.len()},\"result\":${answer}}"
+    }
+    let op_id = arg_req_str(args, "operation")?
+    if cmd == "network.enqueue" {
+        let .Some(ch) = arg_opt_val(args, "change") else {
+            fail pe_plugin.refused("missing_change", "enqueue requires a `change` object", "{}")
+        }
+        let kind = arg_req_str(ch, "kind")?
+        if kind.starts_with("online.") && !is_valid_online_op_kind(kind) {
+            fail pe_plugin.refused("unknown_online_op", "unsupported online operation kind `${kind}`", "{}")
+        }
+        svc.enqueue(op_id, kind, std.json.encode<std.json.Value>(ch)) catch { e => fail net_err_to_plugin(e) }
+        write_services(mut ctx, rec_path, svc)?
+        return "${head}\"operation\":${json_str_lit(op_id)},\"kind\":${json_str_lit(kind)},\"status\":\"pending\"}"
+    }
+    let .Some(idx) = svc.operation(op_id) else { fail pe_plugin.refused("not_found", "unknown operation ID", "{}") }
+    if cmd == "network.cancel" {
+        svc.cancel(op_id) catch { e => fail net_err_to_plugin(e) }
+        write_services(mut ctx, rec_path, svc)?
+        return "${head}\"operation\":${json_str_lit(op_id)},\"kind\":${json_str_lit(svc.operations[idx].kind)},\"status\":\"cancelled\"}"
+    }
+    if cmd != "network.flush" { fail pe_plugin.PluginError.UnknownMethod { plugin: "network", method: cmd.clone() } }
+    if svc.operations[idx].status != .Pending { return "${head}${service_operation_json(svc.operations[idx])}}" }
+    let kind = svc.operations[idx].kind.clone()
+    if kind.starts_with("online.") {
+        let change = svc.operations[idx].change.clone()
+        let (status, answer) = exec_online_flush_op(mut ctx, space, kind, change)?
+        svc.operations[idx].status = status
+        write_services(mut ctx, rec_path, svc)?
+        return "${head}\"operation\":${json_str_lit(op_id)},\"kind\":${json_str_lit(kind)},\"status\":${json_str_lit(service_status_str(status))},\"result\":${answer}}"
+    }
+    let release: Option<ServiceRelease> = .None
+    if kind == "publish" && (try std.json.Value.parse(svc.operations[idx].change)) is .Ok(ch) {
+        release = .Some(service_package(mut ctx, service_text(ch, "path"), service_text(ch, "build"))?)
+    }
+    let _ = svc.flush(op_id, move release) catch { e => fail net_err_to_plugin(e) }
+    write_services(mut ctx, rec_path, svc)?
+    "${head}${service_operation_json(svc.operations[idx])}}"
+}

@@ -276,11 +276,72 @@ priv fn pwe_compose_sweep_sheet_cols(tiles: [Vec<u8>], labels: [str], tw: u32, t
     (out_w, out_h, move out)
 }
 
+/// What one tile was drawn from, so that `view.compare` can say whether two tiles were made under the same conditions.
+struct PweTileInputs {
+    series: u64
+    seed: u32
+    seat: u32
+    digest: str
+    /// Names the opening state and the commands of the series
+    commands: str
+    exposure: f32
+    lens: Option<PweViewLens>
+}
+
+fn PweTileInputs.write(t: PweTileInputs, mut jw: std.json.Writer) {
+    jw.field_u64("series", t.series)
+    jw.field_u64("seed", t.seed.to_u64())
+    jw.field_u64("seat", t.seat.to_u64())
+    jw.field_str("digest", t.digest)
+    jw.field_str("commandDigest", t.commands)
+    jw.key("exposure"); jw.f32(t.exposure)
+    if t.lens is .Some(lens) {
+        jw.key("lens"); jw.begin_object()
+        for (name, at) in [("eye", lens.eye), ("target", lens.target)] {
+            jw.key(name); jw.begin_array(); for part in at { jw.f32(part) }; jw.end_array()
+        }
+        jw.key("fov"); jw.f32(lens.fov)
+        jw.key("roll"); jw.f32(lens.roll_radians)
+        jw.end_object()
+    }
+}
+
+fn pwe_tile_inputs(series: u64, req: std.json.Value, entry: std.json.Value, prep: PwePreparedScene, lenses: [PweViewLens]) -> PweTileInputs {
+    let part = |name: str| match pwe_j_get(entry, name) { .Some(value) => value.encode(), .None => "null" }
+    PweTileInputs {
+        series, seed: pwe_j_u32(req, "seed", prep.proj_raw.game.seed), seat: pwe_j_u32(req, "seat", 0u32), digest: prep.digest.clone()
+        commands: pe_codec.sha256(std.bytes.of_str("[${part("state")},${part("commands")}]"))
+        exposure: prep.pw_cam.exposure, lens: if lenses.is_empty() { .None } else { .Some(lenses[0u64]) }
+    }
+}
+
+/// The request of a sweep as one of its series wants it: with its own seed, seat and opening state.
+fn pwe_series_request(req: std.json.Value, entry: std.json.Value) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    if req is .Object { keys: names, values: all } {
+        for i in 0u64..names.len() {
+            if names[i] == "series" || names[i] == "seed" || names[i] == "seat" || names[i] == "state" { continue }
+            keys.push(names[i].clone())
+            values.push(all[i].clone())
+        }
+    }
+    for name in ["seed", "seat", "state"] {
+        if pwe_j_get(entry, name) is .Some(own) {
+            if own is .Null { continue }
+            keys.push(name.clone())
+            values.push(move own)
+        }
+    }
+    .Object { keys: move keys, values: move values }
+}
+
 fn pwe_handle_sweep(mut s: PreviewWorkerSession, req: std.json.Value) -> str
 needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let (tw, th) = pwe_parse_resolution(req, 320u32, 180u32)
     let req_cols = pwe_j_u32(req, "columns", 0u32)
     let warmup = pwe_j_u32(req, "warmup", 1u32)
+    let jitter = pwe_j_bool(req, "jitter", false)
     let out_dir = pwe_j_str(req, "outDir") ?? s.worker_dir.clone()
     let _ = try std.sys.Fs.make_dir_all(out_dir)
     let out_png = pwe_j_str(req, "outputPng") ?? "${out_dir}/sweep.png"
@@ -291,6 +352,8 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
     let tile_ticks = Vec.new<u32>()
     let tile_shas = Vec.new<str>()
     let tile_files = Vec.new<str>()
+    let notices: Vec<Vec<pe_render.QualityNotice>> = []
+    let inputs: Vec<PweTileInputs> = []
     let waits = Vec.new<Vec<StillTiles>>()
 
     let has_series = false
@@ -302,6 +365,8 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
             }
             for si in 0u64..series_items.len() {
                 let entry = series_items[si]
+                // A series plays the game with its own seed, seat and opening state.
+                let own = pwe_series_request(req, entry)
                 let cmds_opt = pwe_j_get(entry, "commands")
                 let samples_list = match pwe_j_get(entry, "samples") {
                     .Some(.List { items }) => items
@@ -312,12 +377,12 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                     let st = pwe_j_u32(smp, "tick", 0u32)
                     let sl = pwe_j_str(smp, "label") ?? "tick ${st}"
                     let sc = pwe_j_get(smp, "camera")
-                    let prep = match pwe_prepare_scene(proj_root, req, s.backend, mut s.fluid_lead, tw, th, .Some(st), sc, cmds_opt.clone(), false) {
+                    let prep = match pwe_prepare_scene(proj_root, own, s.backend, mut s.fluid_lead, tw, th, .Some(st), sc, cmds_opt.clone(), false) {
                         .Ok(p) => move p
                         .Err(e) => return pwe_err_json(e)
                     }
                     s.last_profile = prep.picture.tier.name()
-                    let seen = match pwe_render_stage_with_retry(mut s, prep, StillOptions { warmup, jitter: false }) {
+                    let seen = match pwe_render_stage_with_retry(mut s, prep, StillOptions { warmup, jitter }) {
                         .Ok(sv) => move sv
                         .Err(e) => return pwe_err_json(e)
                     }
@@ -332,6 +397,8 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                         return pwe_err_json("failed writing sweep tile '${tfile}'")
                     }
                     waits.push(move seen.virtual_tiles)
+                    notices.push(pwe_notices(prep))
+                    inputs.push(pwe_tile_inputs(si, own, entry, prep, seen.lenses.view_of()))
                     tiles.push(move seen.rgba)
                     labels.push(sl)
                     tile_ticks.push(st)
@@ -362,11 +429,13 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                         .Err(e) => return pwe_err_json(e)
                     }
                     s.last_profile = prep.picture.tier.name()
-                    let seen = match pwe_render_stage_with_retry(mut s, prep, StillOptions { warmup, jitter: false }) {
+                    let seen = match pwe_render_stage_with_retry(mut s, prep, StillOptions { warmup, jitter }) {
                         .Ok(sv) => move sv
                         .Err(e) => return pwe_err_json(e)
                     }
                     waits.push(move seen.virtual_tiles)
+                    notices.push(pwe_notices(prep))
+                    inputs.push(pwe_tile_inputs(0u64, req, .Null, prep, seen.lenses.view_of()))
                     move seen.rgba
                 }
                 .None => {
@@ -418,6 +487,8 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
     jw.field_bool("ok", true)
     jw.field_str("op", "sweep")
     jw.field_str("profile", s.last_profile)
+    jw.field_str("backend", s.backend.gpu_backend)
+    jw.field_str("adapter", s.backend.gpu_adapter)
     jw.field_str("image", out_png)
     jw.field_u64("width", sw.to_u64())
     jw.field_u64("height", sh.to_u64())
@@ -435,6 +506,8 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         jw.field_u64("tick", tile_ticks[i].to_u64())
         jw.field_str("file", tile_files[i])
         if i < waits.len() { for row in waits[i] { jw.key("virtualTiles"); row.write(mut jw) } }
+        if i < inputs.len() { inputs[i].write(mut jw) }
+        if i < notices.len() { pwe_write_notices(mut jw, notices[i].view_of()) }
         jw.field_str("sha256", tile_shas[i])
         jw.end_object()
     }

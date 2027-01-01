@@ -1,0 +1,333 @@
+/// The passes of the particles and veils that the simulation packs.
+namespace pe_vfx
+
+/// Uploads the particles and veils of this picture, and what a new effect brings with it.
+fn VfxRenderInst.prepare_rows(
+    mut inst: VfxRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    sim: VfxState,
+    frame: pe_plugin.FrameView,
+) fails { pe_plugin.PluginError } {
+    let sw = pe_math.f32_max(frame.screen.x, 1.0f32)
+    let sh = pe_math.f32_max(frame.screen.y, 1.0f32)
+    let profile_flag: u32 = if frame.compact_profile { 4u32 } else { 0u32 }
+
+    let req_slots_a = if vfx_state_has_niagara(sim) { PLAN_SLOTS.to_u32() } else { sim.effective_slots().to_u32() }
+    let req_slots_b = sim.packed_rows.view().len().to_u32()
+    let req_slots = if req_slots_a > req_slots_b { req_slots_a } else { req_slots_b }
+    let req_inst_a = sim.runtime.instance_len().to_u32()
+    let req_inst = if req_inst_a > VFX_DEFAULT_INSTANCES { req_inst_a } else { VFX_DEFAULT_INSTANCES }
+    inst.ensure_capacities(mut device, req_slots, req_inst)?
+
+    let cap = inst.slot_capacity.to_u64()
+    let live = if sim.packed_rows.view().len() < cap { sim.packed_rows.view().len() } else { cap }
+    inst.live_count = live.to_u32()
+    let max_veils = inst.instance_capacity.to_u64() * PLAN_EMITTERS
+    let vc = if sim.packed_veils.view().len() < max_veils { sim.packed_veils.view().len() } else { max_veils }
+    inst.veil_count = vc.to_u32()
+    inst.has_presentation = !sim.presentation_code.view().is_empty()
+    inst.has_surfaces = !sim.surfaces_table.view().is_empty()
+
+    let sf = [[0.0f32; 4]; 4]
+    for i in 0u64..PLAN_EMITTERS { sf[i / 4u64][i % 4u64] = sim.plan.view().emitters[i].soft_fade_distance }
+
+    if live > 0u64 {
+        let row_bytes = pack_u32x16_bytes(sim.packed_rows.view().view_of()[0u64..live])
+        let ext_bytes = pack_u32x4_bytes(sim.packed_extras.view().view_of()[0u64..live])
+        device.queue_write_buffer(inst.source, 0u32, row_bytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        device.queue_write_buffer(inst.extra, 0u32, ext_bytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        if !inst.has_presentation {
+            device.queue_write_buffer(inst.endpoints, 0u32, ext_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+    }
+    let prev_clamped = if inst.prev_live_count.to_u64() < cap { inst.prev_live_count.to_u64() } else { cap }
+    if live < prev_clamped {
+        let clear_n = prev_clamped - live
+        let zeros = Vec.filled<u8>(clear_n * 64u64, 0u8)
+        device.queue_write_buffer(inst.source, (live * 64u64).to_u32(), zeros.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+    }
+    inst.prev_live_count = live.to_u32()
+
+    if vc > 0u64 {
+        let vbytes = pack_f32x24_bytes(sim.packed_veils.view().view_of()[0u64..vc])
+        device.queue_write_buffer(inst.veils, 0u32, vbytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+    }
+    if !sim.packed_display.view().is_empty() {
+        let dn = if sim.packed_display.view().len() < inst.instance_capacity.to_u64() { sim.packed_display.view().len() } else { inst.instance_capacity.to_u64() }
+        let dbytes = pack_display_bytes(sim.packed_display.view().view_of()[0u64..dn])
+        device.queue_write_buffer(inst.controls, 0u32, dbytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+    }
+    let hash_diff = for i in 0u64..32u64 {
+        if sim.config_hash[i] != inst.uploaded_config_hash[i] { break true }
+    } else {
+        false
+    }
+    if hash_diff {
+        for ni in 0u64..inst.niagara_stages.len() {
+            inst.niagara_stages[ni].burst_emitted = false
+        }
+        inst.uploaded_config_hash = sim.config_hash
+        inst.upload_bank(mut device, sim.bank.view())?
+        if !sim.presentation_code.view().is_empty() {
+            let max_b = VFX_LOOKS_WORDS * 4u64
+            let len = if sim.presentation_code.view().len() < max_b { sim.presentation_code.view().len() } else { max_b }
+            device.queue_write_buffer(inst.looks, 0u32, sim.presentation_code.view().view_of()[0u64..len]) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+        if !sim.surfaces_table.view().is_empty() {
+            let max_b = VFX_SURFACES_VEC4S * 16u64
+            let len = if sim.surfaces_table.view().len() < max_b { sim.surfaces_table.view().len() } else { max_b }
+            device.queue_write_buffer(inst.surfaces, 0u32, sim.surfaces_table.view().view_of()[0u64..len]) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+    }
+
+    // Keep fallback @group(0) core Frame header synchronized (clip, previous, inv_clip, eye, sun, weather, screen)
+    if inst.external_frame_bg is .None {
+        let fh = Vec.with_capacity<u8>(432u64)
+        let push_m4 = |mut dst: Vec<u8>, m: pe_math.Mat4| {
+            for a in [m.x_axis.to_array(), m.y_axis.to_array(), m.z_axis.to_array(), m.w_axis.to_array()] {
+                for c in 0u64..4u64 { push_f32_raw_le(mut dst, a[c]) }
+            }
+        }
+        push_m4(mut fh, frame.clip)
+        push_m4(mut fh, frame.previous_clip)
+        push_m4(mut fh, frame.inverse_clip)
+        push_m4(mut fh, pe_math.Mat4.identity())
+        push_m4(mut fh, pe_math.Mat4.identity())
+        for v in [frame.eye.x, frame.eye.y, frame.eye.z, 1.0f32] { push_f32_raw_le(mut fh, v) }
+        for v in [0.0f32, 0.0f32, -1.0f32, 0.0f32] { push_f32_raw_le(mut fh, v) }
+        for v in [frame.sun_dir.x, frame.sun_dir.y, frame.sun_dir.z, frame.sun_strength] { push_f32_raw_le(mut fh, v) }
+        for v in [frame.weather.x, frame.weather.y, frame.weather.z, frame.weather.w] { push_f32_raw_le(mut fh, v) }
+        for v in [1.0f32, 1.0f32, 1.0f32, 1.0f32] { push_f32_raw_le(mut fh, v) }
+        for v in [sw, sh, 1.0f32 / sw, 1.0f32 / sh] { push_f32_raw_le(mut fh, v) }
+        for v in [0.1f32, 1000.0f32, 1.0f32, 0.0f32] { push_f32_raw_le(mut fh, v) }
+        device.queue_write_buffer(inst.frame_buf, 0u32, fh.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+    }
+
+    let u_alpha = VfxUniformGpu {
+        clock: std.simd.f32x4.from_array([frame.time_seconds, frame.dt, frame.tick.to_f32(), frame.alpha])
+        ids: std.simd.u32x4.from_array([frame.tick, inst.instance_capacity, frame.gpu_frame, profile_flag])
+        params: std.simd.u32x4.from_array([inst.slot_capacity, PLAN_EMITTERS.to_u32(), 0u32, 0u32])
+        eye: std.simd.f32x4.from_array([frame.eye.x, frame.eye.y, frame.eye.z, 1.0f32])
+        screen: std.simd.f32x4.from_array([sw, sh, 1.0f32 / sw, 1.0f32 / sh])
+        clip_c0: std.simd.f32x4.from_array(frame.clip.x_axis.to_array())
+        clip_c1: std.simd.f32x4.from_array(frame.clip.y_axis.to_array())
+        clip_c2: std.simd.f32x4.from_array(frame.clip.z_axis.to_array())
+        clip_c3: std.simd.f32x4.from_array(frame.clip.w_axis.to_array())
+        origin: std.simd.f32x4.from_array([frame.origin.x, frame.origin.y, frame.origin.z, 0.0f32])
+        soft_fade0: std.simd.f32x4.from_array(sf[0u64])
+        soft_fade1: std.simd.f32x4.from_array(sf[1u64])
+        soft_fade2: std.simd.f32x4.from_array(sf[2u64])
+        soft_fade3: std.simd.f32x4.from_array(sf[3u64])
+    }
+    let u_glow = u_alpha
+    u_glow.params = std.simd.u32x4.from_array([inst.slot_capacity, PLAN_EMITTERS.to_u32(), 64u32, 0u32])
+
+    let ua_bytes = pack_vfx_uniform_bytes(u_alpha)
+    let ug_bytes = pack_vfx_uniform_bytes(u_glow)
+    device.queue_write_buffer(inst.uniform_alpha, 0u32, ua_bytes.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    device.queue_write_buffer(inst.uniform_glow, 0u32, ug_bytes.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+/// The same for a picture of any size. The copy of the scene only grows, so a changing resolution makes no new one.
+fn VfxRenderInst.fit_and_prepare(
+    mut inst: VfxRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    sim: VfxState,
+    frame: pe_plugin.FrameView,
+) fails { pe_plugin.PluginError } {
+    let w = frame.screen.x.to_u32()
+    let h = frame.screen.y.to_u32()
+    if w > inst.extent[0u64] || h > inst.extent[1u64] {
+        let wide = if w > inst.extent[0u64] { w } else { inst.extent[0u64] }
+        let high = if h > inst.extent[1u64] { h } else { inst.extent[1u64] }
+        pe_plugin.RenderPlugin.resize(VfxRenderPlugin {}, mut inst, mut device, wide, high)?
+    }
+    inst.prepare_rows(mut device, sim, frame)?
+}
+
+/// Encodes what `prepare_rows` uploaded. `scene` is the picture so far, which soft particles, decals and water read,
+/// and `motion` the view of its motion vectors. Without them it draws over the empty scene of its own.
+fn VfxRenderInst.encode_rows(
+    mut inst: VfxRenderInst,
+    stage: pe_plugin.RenderStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    g0: pe_gpu_abi.BindGroup,
+    ctx: pe_plugin.RenderPassCtx,
+    scene: Option<u32> = .None,
+    motion: u32 = 0u32,
+) {
+    if inst.live_count == 0u32 && inst.veil_count == 0u32 { return }
+    let chunks = (inst.slot_capacity + VFX_BIN_COUNT.to_u32() - 1u32) / VFX_BIN_COUNT.to_u32()
+    let empty_dyn: [u32; 0] = []
+
+    if stage is .PreCompute {
+        enc.begin_compute_pass("vfx_precompute")
+        if inst.has_presentation {
+            enc.set_compute_pipeline(inst.generate_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.generate_bg, empty_dyn)
+            enc.dispatch_workgroups(4u32 * inst.instance_capacity, 1u32, 1u32)
+
+            enc.set_compute_pipeline(inst.display_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.display_bg, empty_dyn)
+            enc.dispatch_workgroups(chunks, 1u32, 1u32)
+        } else {
+            enc.set_compute_pipeline(inst.publish_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.publish_bg, empty_dyn)
+            enc.dispatch_workgroups(chunks, 1u32, 1u32)
+        }
+        enc.end_compute_pass()
+        inst.passes_encoded += 1u64
+    }
+
+    if stage is .Translucent {
+        // 1. Copy opaque HDR scene into scene_copy for soft particles, refraction & decals
+        let cw = if inst.extent[0u64] < ctx.width { inst.extent[0u64] } else { ctx.width }
+        let ch = if inst.extent[1u64] < ctx.height { inst.extent[1u64] } else { ctx.height }
+        let size = [if cw > 1u32 { cw } else { 1u32 }, if ch > 1u32 { ch } else { 1u32 }, 1u32]
+        if scene is .Some(id) {
+            enc.copy_image(
+                .Image { image: id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                .Image { image: inst.scene_copy.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                size,
+            )
+        } else {
+            enc.copy_texture_to_texture(inst.scene_src, 0u32, inst.scene_copy, 0u32, 0u32, 0u32, size[0u64], size[1u64])
+        }
+
+        // 2. Depth binning, light ranking, ribbon topology & even-count ping-pong prefix-sum passes
+        enc.begin_compute_pass("vfx_classify_and_link")
+        let words = (inst.slot_capacity + 31u32) / 32u32
+        let members_len = (VFX_BIN_COUNT.to_u32() * 2u32) * words
+        let trails_len = inst.instance_capacity * words
+        let indices_len = inst.slot_capacity * 2u32
+        let m1 = if members_len > trails_len { members_len } else { trails_len }
+        let m2 = if m1 > indices_len { m1 } else { indices_len }
+        let reset_elems = if m2 > VFX_COUNTER_WORDS.to_u32() { m2 } else { VFX_COUNTER_WORDS.to_u32() }
+        let raw_reset_groups = (reset_elems + 63u32) / 64u32
+        let reset_groups = if raw_reset_groups > VFX_MAX_WORKGROUPS_PER_DIM { VFX_MAX_WORKGROUPS_PER_DIM } else { raw_reset_groups }
+
+        enc.set_compute_pipeline(inst.reset_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.reset_bg, empty_dyn)
+        enc.dispatch_workgroups(reset_groups, 1u32, 1u32)
+
+        enc.set_compute_pipeline(inst.classify_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.classify_bg, empty_dyn)
+        enc.dispatch_workgroups(chunks, 1u32, 1u32)
+
+        enc.set_compute_pipeline(inst.rank_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.rank_bg, empty_dyn)
+        enc.dispatch_workgroups((VFX_BIN_COUNT * 2u64).to_u32(), 1u32, 1u32)
+
+        enc.set_compute_pipeline(inst.link_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.link_bg, empty_dyn)
+        enc.dispatch_workgroups(chunks, 1u32, 1u32)
+
+        enc.set_compute_pipeline(inst.accumulate_pipe)
+        let acc_passes = accumulate_passes(inst.slot_capacity)
+        for step in 0u32..acc_passes {
+            let bg = if (step & 1u32) == 0u32 { inst.accumulate_bg_ab } else { inst.accumulate_bg_ba }
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, empty_dyn)
+            enc.dispatch_workgroups(chunks, 1u32, 1u32)
+        }
+        enc.end_compute_pass()
+
+        // 3. Translucent draw pass (light, mesh, veil, 3-layer sprite/receiver, glow, trail, radiant)
+        if motion != 0u32 {
+            enc.begin_wide_pass("vfx_translucent", [
+                pe_gpu_abi.PassColor { view: ctx.color_view_id, load: pe_gpu_abi.LOAD_KEEP },
+                pe_gpu_abi.PassColor { view: motion, load: pe_gpu_abi.LOAD_KEEP },
+            ], .Some(pe_gpu_abi.PassDepth { view: ctx.depth_view_id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
+        } else {
+            enc.begin_render_pass("vfx_translucent", pe_gpu_abi.RenderPassDesc {
+                color_view: ctx.color_view_id
+                color_load: .Load
+                clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+                depth_view: ctx.depth_view_id
+                depth_load: .Load
+                depth_clear: 0.0f32
+            })
+        }
+
+        let slots = if inst.live_count < inst.slot_capacity { inst.live_count } else { inst.slot_capacity }
+        if slots > 0u32 {
+            // 3a. Screen-space particle lights
+            enc.set_render_pipeline(inst.light_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.light_bg, empty_dyn)
+            enc.draw(6u32, if slots < 16u32 { slots } else { 16u32 }, 0u32, 0u32)
+
+            // 3b. Instanced two-LOD particle geometry
+            enc.set_render_pipeline(inst.mesh_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.mesh_bg, empty_dyn)
+            enc.draw(inst.mesh_vertices, slots, 0u32, 0u32)
+        }
+
+        // 3c. Analytic water veil sheets
+        if inst.veil_count > 0u32 {
+            enc.set_render_pipeline(inst.veil_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.veil_bg, empty_dyn)
+            enc.draw(12u32 * 16u32 * 6u32, inst.veil_count, 0u32, 0u32)
+        }
+
+        if slots > 0u32 {
+            // 3d. Alpha sprites, decals, and distortion (3 layers * slot_capacity)
+            if inst.has_surfaces {
+                enc.set_render_pipeline(inst.receiver_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.receiver_bg, empty_dyn)
+            } else {
+                enc.set_render_pipeline(inst.sprite_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.sheets_alpha_bg, empty_dyn)
+            }
+            for layer in 0u32..3u32 {
+                let first = layer * inst.slot_capacity
+                enc.draw(6u32, slots, 0u32, first)
+            }
+
+            // 3e. Additive glow sprites
+            enc.set_render_pipeline(inst.glow_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.sheets_glow_bg, empty_dyn)
+            enc.draw(6u32, slots, 0u32, 0u32)
+
+            // 3f. Alpha & additive Hermite ribbon trails
+            enc.set_render_pipeline(inst.trail_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.trail_alpha_bg, empty_dyn)
+            enc.draw(18u32, slots, 0u32, 0u32)
+
+            enc.set_render_pipeline(inst.radiant_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+            enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.trail_glow_bg, empty_dyn)
+            enc.draw(18u32, slots, 0u32, 0u32)
+        }
+
+        enc.end_render_pass()
+        inst.passes_encoded += 1u64
+    }
+}

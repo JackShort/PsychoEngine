@@ -8,9 +8,61 @@ namespace pe
 // `MeshShardNode`, `MeshProxy`, `WsFrameParser`, `"PM\x01"`) + `pe.ffi.net_tls` + `std.sys.Poll`.
 // ---------------------------------------------------------------------------
 
-pub const HOST_CLI_USAGE: str = "Usage: pe host [--project DIR] [--rooms N] [--build ID] [--bind 0.0.0.0:7777] [--public-url URL] [--tls-cert FILE --tls-key FILE] [--mode lockstep|projected] [--diagnostics off|sampled|all] [--join-code CODE] [--seats N] [--spectators N] [--min-ready N] [--datagram] [--standby] [--no-page] [--ttl-seconds 3600] [--empty-seconds 60] [--linger-seconds 30] [--interval-ticks 3600] [--drain-seconds 15] [--once]\n"
+pub const HOST_CLI_USAGE: str = "Usage: pe host [--project DIR | --rooms-file FILE] [--rooms N] [--room FILE] [--build ID] [--package DIR | --presentation | --no-page] [--bind 0.0.0.0:7777] [--public-url URL] [--allow-origin ORIGIN] [--tls-cert FILE --tls-key FILE] [--mode lockstep|projected] [--diagnostics off|sampled|all] [--join-code CODE] [--seats N] [--spectators N] [--min-ready N] [--ttl-seconds 3600] [--empty-seconds 60] [--linger-seconds 30] [--interval-ticks 3600] [--drain-seconds 15] [--once]\n"
 pub const RELAY_CLI_USAGE: str = "Usage: pe relay [--bind 0.0.0.0:7777] [--public-url URL] [--token SECRET] [--max-rooms 64] [--max-ttl 3600] [--ttl-seconds N] [--allow-origin ORIGIN] [--once]\n"
-pub const MESH_CLI_USAGE: str = "Usage: pe mesh <coordinator|shard|proxy> [OPTIONS]\n  pe mesh coordinator --bind ADDR [--token SECRET] [--cell-size 64] [--split-seats 200] [--merge-seats 40] [--cooldown-ticks 600] [--s2s-tls-cert F --s2s-tls-key F --s2s-tls-ca F]\n  pe mesh shard --shard ID [--bounds MINX,MINY,MINZ:MAXX,MAXY,MAXZ | --standby] --bind ADDR [--project DIR] [--coordinator ADDR] [--token SECRET] [--cell-size 64] [--s2s-tls-cert F --s2s-tls-key F --s2s-tls-ca F]\n  pe mesh proxy --bind ADDR [--coordinator ADDR] [--token SECRET] [--proxy-id ID] [--radius 128] [--byte-budget 4096] [--max-clients 512] [--tls-cert F --tls-key F] [--s2s-tls-cert F --s2s-tls-key F --s2s-tls-ca F]\n"
+pub const MESH_CLI_USAGE: str = "Usage: pe mesh <coordinator|shard|proxy> [OPTIONS]\n  pe mesh coordinator --bind ADDR [--token SECRET] [--cell-size 64] [--split-seats 200] [--merge-seats 40] [--cooldown-ticks 600] [--s2s-tls-cert F --s2s-tls-key F --s2s-tls-ca F]\n  pe mesh shard --shard ID [--bounds MINX,MINY,MINZ:MAXX,MAXY,MAXZ | --standby] --bind ADDR [--coordinator ADDR] [--token SECRET] [--cell-size 64] [--s2s-tls-cert F --s2s-tls-key F --s2s-tls-ca F]\n  pe mesh proxy --bind ADDR [--coordinator ADDR] [--token SECRET] [--proxy-id ID] [--max-clients 512] [--tls-cert F --tls-key F] [--s2s-tls-cert F --s2s-tls-key F --s2s-tls-ca F]\n"
+
+priv fn net_names(list: [str], name: str) -> bool {
+    for i in 0u64..list.len() { if list[i] == name { return true } }
+    false
+}
+
+/// Refuses an option that a server does not have, one without its value, and a word that belongs to none.
+/// `numbers` and `texts` take a value, `switches` take none.
+fn net_check_flags(args: [str], server: str, numbers: [str], texts: [str], switches: [str]) -> Result<(), engine.EngineFault> {
+    let wrong = |why: str| -> Result<(), engine.EngineFault> { .Err(engine.EngineFault.new("invalid_request", "${server}: ${why}")) }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let word = args[i]
+        i += 1u64
+        if !word.starts_with("--") { return wrong("unexpected '${word}'") }
+        let parts = word.split("=")
+        let name = parts[0u64][2u64..parts[0u64].len()].clone()
+        let inline = word.contains("=")
+        if net_names(["once", "pretty", "json"], name) || net_names(switches, name) {
+            if inline { return wrong("--${name} takes no value") }
+            continue
+        }
+        let number = name == "ttl-seconds" || net_names(numbers, name)
+        if !number && name != "plugins" && !net_names(texts, name) {
+            return wrong("there is no option --${name}. See ${server} --help")
+        }
+        let value = if inline { word[(name.len() + 3u64)..word.len()].clone() } else if i < args.len() { args[i].clone() } else { "" }
+        if !inline { i += 1u64 }
+        if value.is_empty() { return wrong("--${name} needs a value") }
+        if number && (std.num.parse_f64(value) catch { _ => -1.0f64 }) < 0.0f64 { return wrong("--${name} takes a number, not '${value}'") }
+    }
+    .Ok(())
+}
+
+priv fn host_check_flags(args: [str]) -> Result<(), engine.EngineFault> {
+    for name in ["datagram", "standby"] {
+        if has_flag(args, "--${name}") {
+            return .Err(engine.EngineFault.new("invalid_request", "pe host: --${name} is an option of network.listen, for a room that a session opened"))
+        }
+    }
+    net_check_flags(args, "pe host",
+        ["rooms", "seats", "spectators", "min-ready", "empty-seconds", "linger-seconds", "interval-ticks", "drain-seconds"],
+        ["project", "build", "package", "room", "rooms-file", "bind", "public-url", "allow-origin", "mode", "diagnostics", "join-code", "tls-cert", "tls-key"],
+        ["presentation", "no-page"])?
+    if has_flag(args, "--no-page") && (has_flag(args, "--presentation") || extract_flag_value(args, "package") is .Some(_)) {
+        return .Err(engine.EngineFault.new("invalid_request", "pe host: choose either a page (--package, --presentation) or --no-page"))
+    }
+    if extract_flag_value(args, "seats") is .Some(_) && extract_flag_value(args, "project") is .Some(_) {
+        return .Err(engine.EngineFault.new("invalid_request", "pe host: the seats of a project come from its build, or from --room"))
+    }
+    .Ok(())
+}
 
 /// Checks `--tls-cert/--tls-key` and `--s2s-tls-cert/--s2s-tls-key/--s2s-tls-ca` flags for network subcommands
 /// using real OpenSSL `pe.ffi.net_tls.NetTlsRaw` context creation.
@@ -21,29 +73,10 @@ priv fn validate_cli_net_tls_flags(args: [str]) -> Result<(), engine.EngineFault
         return .Ok(())
     }
     if has_flag(args, "--help") || has_flag(args, "-h") { return .Ok(()) }
-    let tls_cert = extract_flag_value(args, "tls-cert")
-    let tls_key = extract_flag_value(args, "tls-key")
-    match (tls_cert, tls_key) {
-        (.Some(c), .Some(k)) => {
-            let _ = verify_net_tls_pem_files(c, k, .None, false)?
-        }
-        (.Some(_), .None) | (.None, .Some(_)) => {
-            return .Err(engine.EngineFault.new("invalid_request", "--tls-cert and --tls-key must be supplied together"))
-        }
-        (.None, .None) => {}
-    }
-    let s2s_cert = extract_flag_value(args, "s2s-tls-cert")
-    let s2s_key = extract_flag_value(args, "s2s-tls-key")
-    let s2s_ca = extract_flag_value(args, "s2s-tls-ca")
-    let any_s2s = (s2s_cert is .Some(_)) || (s2s_key is .Some(_)) || (s2s_ca is .Some(_))
-    if any_s2s {
-        match (s2s_cert, s2s_key, s2s_ca) {
-            (.Some(c), .Some(k), .Some(ca)) => {
-                let _ = verify_net_tls_pem_files(c, k, .Some(ca), true)?
-            }
-            _ => return .Err(engine.EngineFault.new("invalid_request", "--s2s-tls-cert, --s2s-tls-key, and --s2s-tls-ca must all be supplied for mTLS"))
-        }
-    }
+    let public = NetTls.public(args)?
+    public.close()
+    let between = NetTls.between_servers(args, true)?
+    between.close()
     .Ok(())
 }
 
@@ -109,7 +142,7 @@ pub struct HostRoomSlot {
 priv struct HostConn {
     invitation: str = ""
     token: u64
-    fd_raw: i32
+    sock: NetSocket
     upgraded: bool
     room_idx: u64
     rx: std.bytes.Bytes
@@ -133,10 +166,17 @@ pub struct HostServer {
     pub rooms_url: str
     pub healthz_url: str
     pub multi_room: bool
-    pub tls_enabled: bool
+    priv tls: NetTls
+    /// Pages from here may play, besides those of this server.
+    priv allow_origins: Vec<str>
     pub once: bool
     pub deadline_ns: u64
+    /// No new players come in. Those of a running match may finish it, for at most `drain_ns`.
     pub draining: bool
+    priv drain_ns: u64
+    priv drain_until: u64 = 0u64
+    /// The players have been told, and the server ends once they have heard it.
+    priv closing: bool = false
     pub drain_reason: str
     pub drain_ticks: u64
     pub requests_served: u64
@@ -185,6 +225,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     slot.build_id = game.id.clone()
     let viewer = engine.j_opt_bool(spec, "presentation", has_flag(args, "--presentation"))
     slot.media = NetworkMedia.open(game.root, slot.rt.room.config, game.package_path, game.package_seal, viewer)?
+    slot.media.page = !has_flag(args, "--no-page")
     slot.rt.game_module = slot.media.files.get_view("scripts/game.wasm") is .Some(_)
     slot.rt.lobby = pe_network.Lobby.new(true, .Some(slot.join_code.clone()), max_spec, ready)
     let program = match NetworkGame.open(game.project, mut slot.rt.room,
@@ -245,7 +286,7 @@ priv fn project_host(
     args: [str], stop_sig_fd: Option<std.os.BorrowedFd>,
 ) -> Result<HostServer, engine.EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.GameDlRaw, std.Unsafe } {
+    pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.GameDlRaw, std.Unsafe, pe.ffi.net_tls.NetTlsRaw } {
     let full = Vec.with_capacity<str>(args.len() + 2u64)
     for arg in args { full.push(arg.clone()) }
     let specs = Vec.new<std.json.Value>()
@@ -269,7 +310,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, st
     .Ok(move srv)
 }
 
-fn HostServer.tick_games(mut srv: HostServer) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn HostServer.tick_games(mut srv: HostServer) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, pe.ffi.net_tls.NetTlsRaw } {
     let now = std.sys.Clock.now()
     let final_rooms = 0u64
     for i in 0u64..srv.rooms.len() {
@@ -299,7 +340,7 @@ fn HostServer.tick_games(mut srv: HostServer) needs { std.sys.Clock, std.sys.Net
                     if srv.conns[ci].room_idx != i || srv.conns[ci].closed || !srv.conns[ci].upgraded || srv.conns[ci].invitation != push.invitation { continue }
                     if push.binary { net_queue_ws_binary(mut srv.conns[ci].tx, push.payload.view_of()) }
                     else { net_queue_ws_text(mut srv.conns[ci].tx, std.text.from_utf8_lossy(push.payload.view_of())) }
-                    net_flush_raw_tx(mut srv.poller, mut srv.conns[ci].fd_raw, srv.conns[ci].token,
+                    net_flush_tx(mut srv.poller, mut srv.conns[ci].sock, srv.conns[ci].token,
                         mut srv.conns[ci].tx, mut srv.conns[ci].tx_off, srv.conns[ci].close_after_tx, mut srv.conns[ci].closed)
                 }
             }
@@ -320,7 +361,7 @@ fn HostServer.tick_games(mut srv: HostServer) needs { std.sys.Clock, std.sys.Net
 
 priv fn run_project_host_live(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>, pretty: bool) -> CliOutcome
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.GameDlRaw, std.Unsafe } {
+    pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.GameDlRaw, std.Unsafe, pe.ffi.net_tls.NetTlsRaw } {
     let srv = match project_host(args, stop_sig_fd) {
         .Ok(value) => move value
         .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("host")), output_text: .None, pretty }
@@ -334,7 +375,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, st
 
 
 pub fn HostServer.start(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>) -> Result<HostServer, engine.EngineFault>
-needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, pe.ffi.net_tls.NetTlsRaw } {
+    host_check_flags(args)?
+    let drain_secs = net_parse_u64_flag(args, "drain-seconds", 15u64)
+    if drain_secs > 300u64 { return .Err(engine.EngineFault.new("invalid_request", "--drain-seconds must be 0 to 300")) }
     let bind_str = match extract_flag_value(args, "bind") { .Some(b) => b, .None => "0.0.0.0:7777" }
     let build_id = match extract_flag_value(args, "build") { .Some(b) => b, .None => "build-local" }
     let rooms_flag = extract_flag_value(args, "rooms")
@@ -370,7 +414,7 @@ needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let empty_secs = net_parse_u64_flag(args, "empty-seconds", 60u64).to_u32()
     let linger_secs = net_parse_u64_flag(args, "linger-seconds", 30u64).to_u32()
     let explicit_code = extract_flag_value(args, "join-code")
-    let tls_enabled = extract_flag_value(args, "tls-cert") is .Some(_)
+    let tls = NetTls.public(args)?
     let once = has_flag(args, "--once")
 
     let (listener_raw, actual_port) = net_bind_listener(bind_str)?
@@ -380,7 +424,7 @@ needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     }
 
     let bind_display = pe_network.shown_address(bind_str, actual_port)
-    let scheme_http = if tls_enabled { "https" } else { "http" }
+    let scheme_http = if tls.on() { "https" } else { "http" }
     let base_url = match extract_flag_value(args, "public-url") {
         .Some(pu) => net_trim_trailing_slash(pu)
         .None => "${scheme_http}://${bind_display}"
@@ -462,6 +506,8 @@ needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
         })
     }
 
+    let allow_origins = extract_flag_values(args, "allow-origin")
+    if extract_flag_value(args, "public-url") is .Some(pu) { allow_origins.push(pe_network.origin_of(pu)) }
     let now_ns = std.sys.Clock.now()
     let deadline_ns = now_ns + ttl_secs * 1_000_000_000u64
 
@@ -475,10 +521,12 @@ needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
         rooms_url
         healthz_url
         multi_room
-        tls_enabled
+        tls
+        allow_origins: move allow_origins
         once
         deadline_ns
         draining: false
+        drain_ns: drain_secs * 1_000_000_000u64
         drain_reason: "completed"
         drain_ticks: 0u64
         requests_served: 0u64

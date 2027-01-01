@@ -1,0 +1,122 @@
+/// Which pieces a plugin gets for finer triangles, in which order, and what is left behind afterwards.
+/// `gpu_displacement_tests.blood` of the desktop player looks at the triangles on a real card.
+namespace pe_render
+
+priv const RAISED: art.Displacement = art.Displacement { height: 0.1f32, spread: 0.5f32 }
+
+/// One clustered piece ten metres before the eye, with a relief map in layer 9.
+priv fn raised_lists(how: art.Displacement, change: |PiecePaint| -> PiecePaint) -> InstanceLists {
+    let piece = rule_piece(0u32)
+    piece.raised = .Some(how)
+    let paint = change(PiecePaint { texture: .Some(7u32), relief: .Some(9u32) })
+    let l = rule_lists([DrawModel.of([piece])], [rule_actor(1u32, 0u32, pe_math.Vec3.zero(), [paint])])
+    l.groups[0u64].actors[0u64].parts[0u64].jobs = [.Some(5u32)]
+    l.frame.raises = true
+    l
+}
+
+priv fn count_raised(how: art.Displacement, change: |PiecePaint| -> PiecePaint) -> u64 {
+    let l = raised_lists(how, change)
+    l.picture([])
+    l.raised.len()
+}
+
+test "a clustered piece with heights is noted and no longer fakes them" {
+    let same = |p: PiecePaint| -> PiecePaint { p }
+    let l = raised_lists(RAISED, same)
+    l.picture([])
+    assert l.raised.len() == 1u64
+    let one = l.raised[0u64]
+    assert (one.job, one.relief, one.seen) == (5u32, 9u32, true)
+    assert one.size == 1.0f32 && one.near > 8.0f32 && one.near < 10.0f32
+    assert l.groups[0u64].lists.objects[0u64].custom[2u64] & ROW_REAL_RELIEF != 0u32
+    // The next picture begins anew.
+    l.picture([])
+    assert l.raised.len() == 1u64
+    // Nobody draws finer triangles: the lists do not ask.
+    l.frame.raises = false
+    l.picture([])
+    assert l.raised.is_empty() && l.groups[0u64].lists.objects[0u64].custom[2u64] & ROW_REAL_RELIEF == 0u32
+}
+
+test "what cannot have finer triangles keeps those of the cut" {
+    let same = |p: PiecePaint| -> PiecePaint { p }
+    assert count_raised(RAISED, same) == 1u64
+    // Too small to see at ten metres: 0.7 mm fill half a pixel there.
+    assert count_raised(art.Displacement { height: 0.0005f32, spread: 0.5f32 }, same) == 0u64
+    assert count_raised(art.Displacement { height: 0.01f32, spread: 0.5f32 }, same) == 1u64
+    let without = |p: PiecePaint| -> PiecePaint { let q = p; q.relief = .None; q }
+    assert count_raised(RAISED, without) == 0u64
+    let wide = |p: PiecePaint| -> PiecePaint { let q = p; q.repeat = 2.0f32; q }
+    let odd = |p: PiecePaint| -> PiecePaint { let q = p; q.repeat = 1.5f32; q }
+    let wraps = art.Displacement { height: 0.1f32, spread: 0.5f32, wraps: true }
+    assert count_raised(RAISED, odd) == 1u64
+    // Its texture meets itself after whole repeats, so other scales would tear it.
+    assert count_raised(wraps, wide) == 1u64 && count_raised(wraps, odd) == 0u64
+    // A piece that the cut does not draw has no row.
+    let l = raised_lists(RAISED, same)
+    l.groups[0u64].actors[0u64].parts[0u64].jobs = [.None]
+    l.picture([])
+    assert l.raised.is_empty()
+}
+
+test "the grid of finer vertices holds the largest coordinate" {
+    for size in [0.0f32, 0.0003f32, 0.999f32, 1.0f32, 1.5f32, 31.0f32, 4000.0f32] {
+        let step = std.f32.from_bits((refine_grid(size) + 127i32).to_u32() << 23u32)
+        // 24 bits with a sign, and no coarser than that asks for
+        assert step * 8_388_607.0f32 >= size
+        assert size < 0.001f32 || step * 2_097_152.0f32 <= size
+    }
+}
+
+/// A cut with room for finer triangles.
+priv fn raised_cut(mut k: Keeper, refined: [u32; 2]) -> Option<Cuts> fails { CutRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let (lo, hi) = ([-1.0f32; 3], [1.0f32; 3])
+    let group = art.ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.25f32
+        nodes: [cut_node(lo, hi, 0.0f32, [32u32, 0u32, 6u32], [0u32, 0u32])]
+    }
+    let jobs = CutJobs {}
+    for i in 0u32..3000u32 { let _ = jobs.add(0u64, i + 1u32) }
+    Cuts.new(mut k, [move group], jobs, [], CutSetup { budget: 1u64 << 20u64, native: true, binding: 1u64 << 28u64, refined })?
+}
+
+priv fn raised_piece(job: u32, near: f32) -> RaisedPiece {
+    RaisedPiece { job, relief: 3u32, seen: job % 2u32 == 0u32, casts: true, place: pe_math.Mat4.from_scale(pe_math.Vec3.splat(2.0f32)), uv: [1.0f32, 1.0f32, 0.0f32, 0.0f32], how: art.Displacement { height: 0.1f32, centre: 0.25f32, shade: true, unit: 100.0f32, spread: 0.5f32 }, near, size: 1.0f32 }
+}
+
+test "the nearest pieces come first and the rest is counted" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let room = RefineRoom { blocks: [64u32, 32u32], indices: [3000u32, 1500u32] }
+    assert room.bytes() == 96u64 * MODEL_BLOCK + 18_000u64
+    let .Some(plain) = raised_cut(mut k, [0u32, 0u32])? else { assert false; return }
+    let .Some(cut) = raised_cut(mut k, room.indices)? else { assert false; return }
+    // The room lies behind everything that the cut writes itself.
+    assert cut.first_run().0.size == plain.first_run().0.size + 12_000u64
+    let held = k.total()
+    let r = SceneRefine.new(mut k, room, 500u32)?
+    assert k.total() > held
+    let raised: Vec<RaisedPiece> = [raised_piece(i, 3000.0f32 - i.to_f32()) for i in 0u32..3000u32]
+    let sight = Sight { clip: pe_math.Mat4.identity(), inverse: pe_math.Mat4.identity(), direction: pe_math.Vec3.unit_y(), pixels: 700.0f32 }
+    r.take(mut k, raised, cut, sight, pe_math.Vec3.zero())?
+    assert (r.count(), r.left_out) == (REFINE_JOBS, 3000u64 - REFINE_JOBS)
+    assert r.upload[0u64].row == 2999u32 && r.upload[1u64].row == 2998u32
+    // Two triangles are the most that the cut can pick for each.
+    assert r.triangles == 2u32 * REFINE_JOBS.to_u32()
+    let first = r.upload[0u64]
+    // Lengths are in the coordinates of the mesh, where a metre has 100 units here.
+    assert std.f32.abs(first.height - 10.0f32) < 1.0e-4f32 && std.f32.abs(first.reach - 7.5f32) < 1.0e-4f32
+    assert first.stretch == 2.0f32 && first.near == 1.0f32
+    assert (first.flags, r.upload[1u64].flags) == (REFINE_CASTS | REFINE_SHADES, REFINE_SEEN | REFINE_CASTS | REFINE_SHADES)
+    // A picture without any sends nothing.
+    let sent = k.dev.stream.cmds.len()
+    r.take(mut k, [], cut, sight, pe_math.Vec3.zero())?
+    assert (r.count(), r.left_out, r.triangles) == (0u64, 0u64, 0u32) && k.dev.stream.cmds.len() == sent
+    let (seen, cast) = (r.side(0u64, cut.first_run()), r.side(1u64, cut.first_run()))
+    assert (seen.first_block, seen.blocks, cast.first_block, cast.blocks) == (500u32, 64u32, 564u32, 32u32)
+    assert seen.first_index.to_u64() * 4u64 + 12_000u64 == seen.indices.size && seen.index_room == 3000u32
+    r.give_back(mut k)
+    // What was written to leaves with the next picture.
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.total() == held
+}

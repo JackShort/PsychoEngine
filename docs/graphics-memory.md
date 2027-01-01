@@ -42,6 +42,12 @@ The root of every model stays loaded, outside the pool, so a full pool never lea
 
 The shadow pool holds the live sun and local maps at the tier's resolution and one saved copy of each.
 
+### What a web build may use
+
+The sizes above are the most that each pool may take on a card with room for it. They are not what a web build should use. [`profile.measure`](profiling.md) holds the whole renderer, with everything that is only counted, to 384 MiB on Standard and 192 MiB on Compact, and this is the limit that decides. A Standard game that fills its three pools takes 1,016 MiB in them alone, so it plays, but fails `gpuBytes`.
+
+`gpuBudgetMiB` is the setting for this. At 384 the pools together stay within 269 MiB. The frame's own buffers follow the resolution and are not made smaller by it, so read `gpuBytes` in the report as well.
+
 ### The card's share
 
 The three pools together may take 70% of the graphics memory the program can use, or 35% where the graphics share the computer's memory. When the tier asks for more, all three shrink by the same factor. The rest is for the frame, the driver and what is only counted.

@@ -1,0 +1,51 @@
+namespace pe
+
+/// A film is drawn from the game as it was when its build was made. The process that draws it has a copy of
+/// one revision only, which is newer: it also has the plan. So the revision of the build goes along.
+/// Gives the field for the input of the job, or nothing where a film needs none.
+fn film_source_field(svc: engine.EngineService, op: str, revision: str, args: std.json.Value) -> Result<str, engine.EngineFault> {
+    if op != "film.render" && op != "film.resume" && op != "film.direct" { return .Ok("") }
+    let .Some((build, made_from)) = film_source(svc, revision, args)? else { return .Ok("") }
+    let out = engine.JsonOut.with_capacity(512u64)
+    out.push_raw(",\"filmBuild\":{\"build\":"); out.push_str(build)
+    out.push_raw(",\"revision\":"); out.push_str(made_from)
+    out.push_raw(",\"project\":"); out.push_str(svc.store.revision_text(made_from)?)
+    out.push_byte(125u8)
+    .Ok(out.into_str())
+}
+
+/// The build of a film and its revision, or nothing for a film of the newest state
+priv fn film_source(svc: engine.EngineService, revision: str, args: std.json.Value) -> Result<Option<(str, str)>, engine.EngineFault> {
+    let plan = match engine.j_opt_str(args, "plan") {
+        .Some(id) => match svc.store.read_revision(revision)?.record("documents/${id}.json") {
+            .Some(text) => engine.parse_json_obj(text)?
+            // The film itself tells that there is no such plan
+            .None => return .Ok(.None)
+        }
+        .None => args.clone()
+    }
+    let build = engine.j_opt_str(plan, "build") ?? ""
+    if build.is_empty() || build == "workspace" { return .Ok(.None) }
+    match resolve_cinema_build_revision(svc, revision, plan) {
+        .Ok(made_from) => .Ok(.Some((build, made_from)))
+        // The plan knows the revision of a build that was deleted since
+        .Err(fault) => match engine.j_opt_str(plan, "buildRevision") {
+            .Some(made_from) if !made_from.is_empty() => .Ok(.Some((build, made_from)))
+            _ => .Err(fault)
+        }
+    }
+}
+
+/// Takes in what `film_source_field` sent along.
+fn take_film_source(mut svc: engine.EngineService, input: std.json.Value) -> Result<(), engine.EngineFault> {
+    let .Some(sent) = input.get_view("filmBuild") else { return .Ok(()) }
+    let build = engine.j_req_str(sent, "build")?
+    let made_from = engine.j_req_str(sent, "revision")?
+    let text = engine.j_req_str(sent, "project")?
+    if svc.store.revision_text(made_from) is .Err(_) { svc.store.take_revision(svc.store.branch_head("main")?, made_from, text)? }
+    let _ = svc.jobs.sealed_builds.insert(build.clone(), engine.SealedBuildSnapshot {
+        build_id: build, revision: made_from, manifest_json: "", manifest_sha256: "",
+        parts: .None, template: "", originals_only: false, created: 0u64
+    })
+    .Ok(())
+}

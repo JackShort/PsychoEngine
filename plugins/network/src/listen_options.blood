@@ -1,0 +1,93 @@
+/// Which options `network.listen` and `network.standby` take for which transport. An option that would do
+/// nothing is refused, so nobody believes that it works.
+namespace pe_network
+
+priv fn wrong_option(name: str, why: str) -> pe_plugin.PluginError {
+    pe_plugin.refused("invalid_option", "${name}: ${why}", "{\"field\":${json_str_lit(name)}}")
+}
+
+priv fn given(args: std.json.Value, name: str) -> bool {
+    match args.get_view(name) { .Some(.Null) => false, .Some(_) => true, .None => false }
+}
+
+/// A whole number from `low` to `high`, if it is given.
+priv fn check_number(args: std.json.Value, name: str, low: u64, high: u64) fails { pe_plugin.PluginError } {
+    if !given(args, name) { return }
+    let .Some(n) = arg_opt_u64(args, name) else { fail wrong_option(name, "must be a whole number") }
+    if n < low || n > high { fail wrong_option(name, "must be ${low} to ${high}") }
+}
+
+priv fn is_web_address(url: str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://")) && origin_of(url).len() > 8u64
+}
+
+/// How a listener is reached: its address, its public address, or its relay.
+priv fn check_reach(args: std.json.Value, transport: str) fails { pe_plugin.PluginError } {
+    let relayed = transport == "relay"
+    if relayed {
+        let relay = arg_opt_str(args, "relay").unwrap_or("")
+        if relay.is_empty() { fail wrong_option("relay", "transport relay needs the ws:// or wss:// address of a relay") }
+        let _ = WsUrl.parse(relay) catch { e => fail wrong_option("relay", e.message) }
+        if given(args, "bind") { fail wrong_option("bind", "a room on a relay listens nowhere. Leave it out") }
+        if given(args, "allowOrigins") { fail wrong_option("allowOrigins", "the relay checks pages. Give it --allow-origin") }
+    } else {
+        for name in ["relay", "relayToken"] {
+            if given(args, name) { fail wrong_option(name, "only for transport relay") }
+        }
+    }
+    if arg_opt_str(args, "bind") is .Some(bind) {
+        let addr = parse_socket_addr(bind) catch { e => fail wrong_option("bind", e.message) }
+        if transport != "ws" && !addr.text().starts_with("127.") && !addr.text().starts_with("[::1]") {
+            fail wrong_option("bind", "transport ${transport} serves this computer only. Use ws for others")
+        }
+    }
+    if transport == "http" || transport == "tcp-json" {
+        for name in ["publicUrl", "allowOrigins"] {
+            if given(args, name) { fail wrong_option(name, "transport ${transport} serves this computer only. Use ws for others") }
+        }
+    }
+    if arg_opt_str(args, "publicUrl") is .Some(url) && !is_web_address(url) {
+        fail wrong_option("publicUrl", "must be an http:// or https:// address")
+    }
+    if arg_opt_val(args, "allowOrigins") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let good = match items[i] { .Str { value } => is_web_address(value) && origin_of(value) == value, _ => false }
+            if !good { fail wrong_option("allowOrigins", "takes origins such as https://game.example, without a path") }
+        }
+    } else if given(args, "allowOrigins") { fail wrong_option("allowOrigins", "must be a list of origins") }
+}
+
+priv fn check_datagram(args: std.json.Value, transport: str) fails { pe_plugin.PluginError } {
+    let on = arg_opt_bool(args, "datagram").unwrap_or(false)
+    if on && transport != "ws" { fail wrong_option("datagram", "only for transport ws") }
+    check_number(args, "datagramLoss", 0u64, 90u64)?
+    if given(args, "datagramLoss") && !on { fail wrong_option("datagramLoss", "needs datagram: true") }
+}
+
+priv fn check_listen_options(args: std.json.Value, transport: str, lobby: bool, seats: u64) fails { pe_plugin.PluginError } {
+    check_reach(args, transport)?
+    check_datagram(args, transport)?
+    check_number(args, "maxSpectators", 0u64, MAX_SPECTATORS_CAP)?
+    check_number(args, "minReady", 1u64, seats)?
+    check_number(args, "autoStartTicks", 1u64, 3600u64)?
+    if !lobby {
+        for name in ["minReady", "autoStartTicks"] {
+            if given(args, name) { fail wrong_option(name, "players say that they are ready in a lobby. Add lobby: true") }
+        }
+    }
+    if given(args, "minReady") && !given(args, "autoStartTicks") {
+        fail wrong_option("minReady", "says when autoStartTicks begin. Give that too")
+    }
+    if arg_opt_bool(args, "standby").unwrap_or(false) && transport != "ws" && transport != "relay" {
+        fail wrong_option("standby", "only for transport ws or relay")
+    }
+    if transport == "tcp-json" && (given(args, "package") || arg_opt_bool(args, "presentation").unwrap_or(false)) {
+        fail wrong_option("package", "transport tcp-json has no pages")
+    }
+}
+
+priv fn check_standby_options(args: std.json.Value, transport: str) fails { pe_plugin.PluginError } {
+    check_number(args, "ttlSeconds", 5u64, 86_400u64)?
+    check_reach(args, transport)?
+    check_datagram(args, transport)?
+}

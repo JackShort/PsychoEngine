@@ -11,9 +11,9 @@ namespace pe_vfx
 // `VfxPresentation`: Lazy Zero-Allocation-When-Dormant Host for Desktop & Web
 // ============================================================================
 
-/// Lazy, zero-allocation-when-dormant multi-emitter VFX & 1M+ GPU Niagara presentation host.
-/// Allocates `0` GPU resources until an active `VfxState` Niagara emitter is prepared,
-/// binds live Reverse-Z scene `depth_view` for screen-space depth collision bounce, encodes
+/// What a player shows of the effects: the particles and veils that the simulation packs, and the emitters that
+/// live on the card. Allocates nothing on the card until the first of them appears.
+/// For the emitters on the card it binds live Reverse-Z scene `depth_view` for screen-space depth collision bounce, encodes
 /// `.PreCompute` (spawn/sim/sort), `.Opaque` (instanced 3D mesh particles), and `.Translucent`
 /// (sprites + ribbons), and retires every GPU lease in `retire_all` -> `0` leaks.
 pub struct VfxPresentation {
@@ -21,6 +21,8 @@ pub struct VfxPresentation {
     pub niagara_stages: Vec<NiagaraEmitterSlot> = []
     pub active: bool = false
     pub niagara_active: bool = false
+    /// The simulation has particles or veils in this picture. `inst` draws them.
+    pub rows_active: bool = false
     pub draws_encoded: u64 = 0u64
     pub last_depth_view_id: u32 = 0u32
     pub last_gpu_burst_seq: u32 = 0u32
@@ -71,6 +73,45 @@ pub fn VfxPresentation.prepare_niagara_state(
     p.active = ok
 }
 
+/// Has the programs for particles and veils made before the first of them appears. Whether they were missing.
+pub fn VfxPresentation.prepare_programs(
+    mut p: VfxPresentation, mut dev: pe_gpu_abi.GpuDevice, frame_layout: pe_gpu_abi.BindGroupLayout,
+) -> Result<bool, str> {
+    if p.inst is .Some(_) { return .Ok(false) }
+    p.inst = .Some(create_render_inst(mut dev, .Some(frame_layout)) catch { e => return .Err("prepare the programs of particles: ${e}") })
+    .Ok(true)
+}
+
+/// Readies only what the simulation packs, for a single picture of a run. The emitters on the card know no earlier tick.
+pub fn VfxPresentation.prepare_simulated(
+    mut p: VfxPresentation, mut dev: pe_gpu_abi.GpuDevice, frame_layout: pe_gpu_abi.BindGroupLayout,
+    sim: VfxState, frame: pe_plugin.FrameView,
+) -> Result<(), str> {
+    p.prepare_rows(mut dev, frame_layout, sim, frame) catch { e => return .Err("prepare particles: ${e}") }
+    p.active = p.rows_active
+    .Ok(())
+}
+
+/// Readies the particles and veils of the simulation.
+priv fn VfxPresentation.prepare_rows(
+    mut p: VfxPresentation,
+    mut dev: pe_gpu_abi.GpuDevice,
+    frame_layout: pe_gpu_abi.BindGroupLayout,
+    sim: VfxState,
+    frame: pe_plugin.FrameView,
+) fails { pe_plugin.PluginError } {
+    p.rows_active = false
+    if !vfx_state_has_rows(sim) { return }
+    if p.inst is .None { p.inst = .Some(create_render_inst(mut dev, .Some(frame_layout))?) }
+    if std.mem.replace(mut p.inst, Option<VfxRenderInst>.None) is .Some(taken) {
+        let inst = move taken
+        let ready = try inst.fit_and_prepare(mut dev, sim, frame)
+        p.inst = .Some(move inst)
+        if ready is .Err(e) { fail e }
+        p.rows_active = true
+    }
+}
+
 /// Host-friendly `Result<(), str>` prepare entry point for `DesktopEffects` and `WebEffects`.
 pub fn VfxPresentation.prepare(
     mut p: VfxPresentation,
@@ -83,11 +124,14 @@ pub fn VfxPresentation.prepare(
     p.prepare_niagara_state(mut dev, frame_layout, sim, frame, scene_depth_view_id) catch {
         e => return .Err("prepare vfx: ${e}")
     }
+    p.prepare_rows(mut dev, frame_layout, sim, frame) catch { e => return .Err("prepare particles: ${e}") }
+    p.active = p.niagara_active || p.rows_active
     .Ok(())
 }
 
 /// Encodes `.PreCompute` (binding live Reverse-Z `ctx.depth_view_id` before spawn/sim/sort),
 /// `.Opaque` (instanced 3D mesh particles), and `.Translucent` (connected ribbons + sprites).
+/// `scene` and `motion` are the color image and the motion view of the picture.
 pub fn VfxPresentation.encode(
     mut p: VfxPresentation,
     stage: pe_plugin.RenderStage,
@@ -96,8 +140,19 @@ pub fn VfxPresentation.encode(
     ctx: pe_plugin.RenderPassCtx,
     mut dev: pe_gpu_abi.GpuDevice,
     path_shown: bool = false,
+    scene: Option<u32> = .None,
+    motion: u32 = 0u32,
 ) {
-    if !p.niagara_active || p.first_error is .Some(_) { return }
+    if p.first_error is .Some(_) { return }
+    if p.rows_active && !path_shown && (stage is .PreCompute || stage is .Translucent) {
+        if std.mem.replace(mut p.inst, Option<VfxRenderInst>.None) is .Some(taken) {
+            let inst = move taken
+            inst.encode_rows(stage, mut enc, frame_bg, ctx, scene, motion)
+            p.inst = .Some(move inst)
+            if stage is .Translucent { p.draws_encoded += 1u64 }
+        }
+    }
+    if !p.niagara_active { return }
     if stage is .PreCompute {
         if ctx.depth_view_id != 0u32 {
             p.last_depth_view_id = ctx.depth_view_id
@@ -184,6 +239,7 @@ pub fn VfxPresentation.retire_all(mut p: VfxPresentation, mut dev: pe_gpu_abi.Gp
     }
     p.active = false
     p.niagara_active = false
+    p.rows_active = false
     p.last_depth_view_id = 0u32
     p.last_gpu_burst_seq = 0u32
     p.last_gpu_burst_counts = [0u32; 16]

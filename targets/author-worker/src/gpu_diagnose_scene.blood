@@ -324,6 +324,27 @@ priv fn gd_prepare_cells(
     refresh_cell_models(mut running, mut k, play, eye, alpha)
 }
 
+/// The weather of the run, with what the request's camera says otherwise
+priv fn gd_weather(play: world.Arcade, req: std.json.Value) -> world.Weather {
+    let w = play.weather.current()
+    let .Some(cam) = gd_j_get(req, "camera") else { return w }
+    if !cam.is_object() { return w }
+    if gd_j_f32_opt(cam, "rain") is .Some(v) { w.rain = v }
+    if gd_j_f32_opt(cam, "wind") is .Some(v) { w.wind = v }
+    if gd_j_vec3_opt(cam, "sun") is .Some(v) { w.sun = v.to_array() }
+    if gd_j_f32_opt(cam, "strength") is .Some(v) { w.sun_strength = v }
+    if gd_j_f32_opt(cam, "sunStrength") is .Some(v) { w.sun_strength = v }
+    if gd_j_f32_opt(cam, "exposure") is .Some(v) { w.exposure = v }
+    if gd_j_f32_opt(cam, "fog") is .Some(v) { w.fog = v }
+    w
+}
+
+/// Lights the next pictures as a still does, with the sky of the scene's own tier.
+/// The painter keeps its old sky when a table of another size comes.
+priv fn gd_light(mut skin: StillSkin, mut running: pe_stage.RunningScene, play: world.Arcade, w: world.Weather, seconds: f32) {
+    running.resolve_weather_with(mut skin.sky, w, play.water_y, running.picture.lens.eye, seconds)
+}
+
 priv fn gd_draw_step(
     ctx: u64,
     mut skin: StillSkin,
@@ -366,6 +387,15 @@ priv fn gd_draw_step(
         return gd_send_and_hear(ctx, mut k, mut running)
     }
     // #endif pe-deformer
+    // #if pe-displacement
+    if running.painter.has_refine() {
+        let _ = running.painter.next_with_stages(mut k, running.picture, how,
+            { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                skin.finer.encode_stage(stage, ctx, mut e, mut d)
+            })?
+        return gd_send_and_hear(ctx, mut k, mut running)
+    }
+    // #endif pe-displacement
     let _ = running.painter.next(mut k, running.picture, how)?
     gd_send_and_hear(ctx, mut k, mut running)
 }

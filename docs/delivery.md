@@ -137,7 +137,7 @@ Use the same player binary and scripts for a collection. The optional [collectio
   --session SESSION --out target/flight --browser
 ```
 
-That example assumes a session on the local project with its licensed assets available. For the complete collection, set the positional arguments to the five receipt directories in any order and run the following from the engine directory. Set `out` to an unused directory.
+That example assumes a session on the local project with its licensed assets available. The program replaces the entities that its last run made, which have the tag `staged`, and leaves the rest of the project alone. For the complete collection, set the positional arguments to the five receipt directories in any order and run the following from the engine directory. Set `out` to an unused directory.
 
 ```sh
 set -- target/four-banners12 target/periastron16 target/after-hours10 target/witchlight08 target/low-signal06
@@ -155,7 +155,7 @@ python3 scripts/release.py --collection "$out" --browser target/review-launch/de
   --provenance target/review-sources.json --out target/review-tests.json "$@"
 ```
 
-The collection builder checks source build IDs, native and browser route verdicts, capture digests, recorded actions, engine manifests and compressed files. It copies only the current game's versioned paths. The launcher is a static page of links. Each game opens independently and uses its own portable interface. `pe verify` checks the collection index, covers, both manifests for each player, bytes, SHA-256 hashes and decompressed streams. Checksums detect mismatches. They do not establish the identity of a publisher.
+The collection builder checks source build IDs, native and browser route verdicts, capture digests, recorded actions, engine manifests and compressed files. It copies only the current game's versioned paths. The launcher is a static page of links. Each game opens independently and uses its own portable interface. `pe verify` checks the collection index, covers, both manifests for each player, bytes, SHA-256 hashes and decompressed streams. It answers with the report of each game under `games[].player`, and takes `--hosted` with the limits of a host as for one game. Checksums detect mismatches. They do not establish the identity of a publisher.
 
 The delivery test launches the actual CLI server, measures overflow at three viewport sizes, checks keyboard navigation and credits and starts each player. It checks that simulation advances and standalone pages and workers have no development hooks. The shipping check exercises missing resources, unavailable WebGPU, WebGPU device replacement, interrupted persistence, file recovery and incompatible recordings. `scripts/release.py` also compares the original sealed native and browser recordings, receipts, assertions and end states. Keep these private test files outside the public web directory.
 

@@ -23,15 +23,66 @@ priv fn q_seam_end_slices(wedges: [u32], forward: [u32], reverse: [u32], a: u64,
     if end == Q_NONE { wedges[b] } else { end }
 }
 
+/// Add the error of the other wedges where several meet.
+@inline(always)
+@overflow(wrap)
+priv fn q_rank_complex(
+    points: [pe_math.Vec3], attributes: [QForm], gradients: [QRow], samples: [f32], ch: u64,
+    kinds: [u8], wedges: [u32], a: u64, b: u64, both: bool, mut f: f32, mut r: f32,
+) {
+    if kinds[a] == Q_COMPLEX {
+        let v = wedges[a].to_u64()
+        while v != a {
+            f += q_attr_error_slices(points, attributes, gradients, samples, ch, v, b)
+            v = wedges[v].to_u64()
+        }
+    }
+    if both && kinds[b] == Q_COMPLEX {
+        let v = wedges[b].to_u64()
+        while v != b {
+            r += q_attr_error_slices(points, attributes, gradients, samples, ch, v, a)
+            v = wedges[v].to_u64()
+        }
+    }
+}
+
+@inline(always)
+priv fn q_better(a: u64, b: u64, both: bool, f: f32, r: f32) -> QCollapse {
+    if both && r < f {
+        QCollapse { src: b.to_u32(), dst: a.to_u32(), cost: r }
+    } else {
+        QCollapse { src: a.to_u32(), dst: b.to_u32(), cost: if r < f { r } else { f } }
+    }
+}
+
 /// Preserve the original triangle and edge ordering on ties. Reverse a
 /// bidirectional candidate only for a strictly lower combined error.
 @inline(always)
 @overflow(wrap)
 priv fn q_rank_slices(
-    geometry: [QForm], points: [pe_math.Vec3], attributes: [QForm], gradients: [QGradient], samples: [f32], ch: u64,
+    geometry: [QForm], points: [pe_math.Vec3], attributes: [QForm], gradients: [QRow], samples: [f32], ch: u64, lanes: bool,
     roots: [u32], kinds: [u8], wedges: [u32], forward: [u32], reverse: [u32],
     a: u64, b: u64, both: bool,
 ) -> QCollapse {
+    if q_has_lanes() && lanes && ch > 0u64 {
+        // Both directions together.
+        let e = q_edge_errors(
+            geometry[roots[a].to_u64()], geometry[roots[b].to_u64()], points, attributes, gradients, samples, ch, a, b,
+        )
+        let f = e[0u64] + e[2u64]
+        let r = if both { e[1u64] + e[3u64] } else { std.f32.MAX }
+        let ka = kinds[a]
+        if ka == Q_SEAM {
+            let s = wedges[a].to_u64()
+            let t = q_seam_end_slices(wedges, forward, reverse, a, b).to_u64()
+            let other = q_edge_errors(attributes[s], attributes[t], points, attributes, gradients, samples, ch, s, t)
+            f += other[2u64]
+            if both { r += other[3u64] }
+        } else {
+            q_rank_complex(points, attributes, gradients, samples, ch, kinds, wedges, a, b, both, mut f, mut r)
+        }
+        return q_better(a, b, both, f, r)
+    }
     let f = geometry[roots[a].to_u64()].distance(points[b])
     let r = if both { geometry[roots[b].to_u64()].distance(points[a]) } else { std.f32.MAX }
     if ch > 0u64 {
@@ -44,27 +95,10 @@ priv fn q_rank_slices(
             f += q_attr_error_slices(points, attributes, gradients, samples, ch, s, e)
             if both { r += q_attr_error_slices(points, attributes, gradients, samples, ch, e, s) }
         } else {
-            if ka == Q_COMPLEX {
-                let v = wedges[a].to_u64()
-                while v != a {
-                    f += q_attr_error_slices(points, attributes, gradients, samples, ch, v, b)
-                    v = wedges[v].to_u64()
-                }
-            }
-            if both && kinds[b] == Q_COMPLEX {
-                let v = wedges[b].to_u64()
-                while v != b {
-                    r += q_attr_error_slices(points, attributes, gradients, samples, ch, v, a)
-                    v = wedges[v].to_u64()
-                }
-            }
+            q_rank_complex(points, attributes, gradients, samples, ch, kinds, wedges, a, b, both, mut f, mut r)
         }
     }
-    if both && r < f {
-        QCollapse { src: b.to_u32(), dst: a.to_u32(), cost: r }
-    } else {
-        QCollapse { src: a.to_u32(), dst: b.to_u32(), cost: if r < f { r } else { f } }
-    }
+    q_better(a, b, both, f, r)
 }
 
 @overflow(wrap)
@@ -86,7 +120,7 @@ priv fn q_bound(adj: QAdjacency, t: QTopology, count: u64) -> u64 {
 priv fn q_pick_edge(
     mut candidates: Vec<QCollapse>,
     a: u64, b: u64,
-    geometry: [QForm], points: [pe_math.Vec3], attributes: [QForm], gradients: [QGradient], samples: [f32], ch: u64,
+    geometry: [QForm], points: [pe_math.Vec3], attributes: [QForm], gradients: [QRow], samples: [f32], ch: u64, lanes: bool,
     roots: [u32], kinds: [u8], wedges: [u32], forward: [u32], reverse: [u32],
 ) {
     let ra = roots[a]
@@ -101,9 +135,9 @@ priv fn q_pick_edge(
     if q_rim(ka) && kb != Q_MANIFOLD && forward[a].to_u64() != b { return }
     if q_rim(kb) && ka != Q_MANIFOLD && reverse[b].to_u64() != a { return }
     candidates.push(if ab {
-        q_rank_slices(geometry, points, attributes, gradients, samples, ch, roots, kinds, wedges, forward, reverse, a, b, ba)
+        q_rank_slices(geometry, points, attributes, gradients, samples, ch, lanes, roots, kinds, wedges, forward, reverse, a, b, ba)
     } else {
-        q_rank_slices(geometry, points, attributes, gradients, samples, ch, roots, kinds, wedges, forward, reverse, b, a, false)
+        q_rank_slices(geometry, points, attributes, gradients, samples, ch, lanes, roots, kinds, wedges, forward, reverse, b, a, false)
     })
 }
 
@@ -111,7 +145,7 @@ priv fn q_pick_edge(
 priv fn q_pick_range_uncapped(
     mut candidates: Vec<QCollapse>, tri_start: u64, tri_end: u64,
     ids: [u32],
-    geometry: [QForm], points: [pe_math.Vec3], attributes: [QForm], gradients: [QGradient], samples: [f32], ch: u64,
+    geometry: [QForm], points: [pe_math.Vec3], attributes: [QForm], gradients: [QRow], samples: [f32], ch: u64, lanes: bool,
     roots: [u32], kinds: [u8], wedges: [u32], forward: [u32], reverse: [u32],
 ) {
     for i in tri_start..tri_end {
@@ -119,9 +153,9 @@ priv fn q_pick_range_uncapped(
         let v0 = ids[base].to_u64()
         let v1 = ids[base + 1u64].to_u64()
         let v2 = ids[base + 2u64].to_u64()
-        q_pick_edge(mut candidates, v0, v1, geometry, points, attributes, gradients, samples, ch, roots, kinds, wedges, forward, reverse)
-        q_pick_edge(mut candidates, v1, v2, geometry, points, attributes, gradients, samples, ch, roots, kinds, wedges, forward, reverse)
-        q_pick_edge(mut candidates, v2, v0, geometry, points, attributes, gradients, samples, ch, roots, kinds, wedges, forward, reverse)
+        q_pick_edge(mut candidates, v0, v1, geometry, points, attributes, gradients, samples, ch, lanes, roots, kinds, wedges, forward, reverse)
+        q_pick_edge(mut candidates, v1, v2, geometry, points, attributes, gradients, samples, ch, lanes, roots, kinds, wedges, forward, reverse)
+        q_pick_edge(mut candidates, v2, v0, geometry, points, attributes, gradients, samples, ch, lanes, roots, kinds, wedges, forward, reverse)
     }
 }
 
@@ -129,7 +163,7 @@ priv fn q_pick_range_uncapped(
 priv fn q_pick_range_capped(
     mut candidates: Vec<QCollapse>, cap: u64, tri_start: u64, tri_end: u64,
     ids: [u32],
-    geometry: [QForm], points: [pe_math.Vec3], attributes: [QForm], gradients: [QGradient], samples: [f32], ch: u64,
+    geometry: [QForm], points: [pe_math.Vec3], attributes: [QForm], gradients: [QRow], samples: [f32], ch: u64, lanes: bool,
     roots: [u32], kinds: [u8], wedges: [u32], forward: [u32], reverse: [u32],
 ) {
     for i in tri_start..tri_end {
@@ -140,9 +174,9 @@ priv fn q_pick_range_capped(
         let v0 = ids[base].to_u64()
         let v1 = ids[base + 1u64].to_u64()
         let v2 = ids[base + 2u64].to_u64()
-        q_pick_edge(mut candidates, v0, v1, geometry, points, attributes, gradients, samples, ch, roots, kinds, wedges, forward, reverse)
-        q_pick_edge(mut candidates, v1, v2, geometry, points, attributes, gradients, samples, ch, roots, kinds, wedges, forward, reverse)
-        q_pick_edge(mut candidates, v2, v0, geometry, points, attributes, gradients, samples, ch, roots, kinds, wedges, forward, reverse)
+        q_pick_edge(mut candidates, v0, v1, geometry, points, attributes, gradients, samples, ch, lanes, roots, kinds, wedges, forward, reverse)
+        q_pick_edge(mut candidates, v1, v2, geometry, points, attributes, gradients, samples, ch, lanes, roots, kinds, wedges, forward, reverse)
+        q_pick_edge(mut candidates, v2, v0, geometry, points, attributes, gradients, samples, ch, lanes, roots, kinds, wedges, forward, reverse)
     }
 }
 
@@ -151,7 +185,7 @@ priv fn q_pick(mut candidates: Vec<QCollapse>, cap: u64, ids: [u32], t: QTopolog
     candidates.clear()
     q_pick_range_capped(
         mut candidates, cap, 0u64, ids.len() / 3u64, ids,
-        m.geometry.view_of(), m.points.view_of(), m.attributes.view_of(), m.gradients.view_of(), m.samples.view_of(), m.channels,
+        m.geometry.view_of(), m.points.view_of(), m.attributes.view_of(), m.gradients.view_of(), m.samples.view_of(), m.channels, m.lanes,
         t.root.view_of(), t.kind.view_of(), t.wedge.view_of(), t.forward.view_of(), t.reverse.view_of(),
     )
 }
@@ -178,6 +212,7 @@ priv fn q_pick_parallel(
     let grads = m.gradients.view_of()
     let samps = m.samples.view_of()
     let ch = m.channels
+    let lanes = m.lanes
     let roots = t.root.view_of()
     let kinds = t.kind.view_of()
     let wedges = t.wedge.view_of()
@@ -190,7 +225,7 @@ priv fn q_pick_parallel(
         let tri_end = min_u64(tri_start + tris_per_chunk, ntris)
         q_pick_range_uncapped(
             mut slot[0u64], tri_start, tri_end, ids,
-            geo, pts, attrs, grads, samps, ch,
+            geo, pts, attrs, grads, samps, ch, lanes,
             roots, kinds, wedges, fwd, rev,
         )
     })
@@ -202,7 +237,7 @@ priv fn q_pick_parallel(
             let tri_start = ci * tris_per_chunk
             q_pick_range_capped(
                 mut candidates, cap, tri_start, ntris, ids,
-                geo, pts, attrs, grads, samps, ch,
+                geo, pts, attrs, grads, samps, ch, lanes,
                 roots, kinds, wedges, fwd, rev,
             )
             break
@@ -242,6 +277,7 @@ priv fn q_order(mut order: Vec<u32>, candidates: [QCollapse]) {
 priv fn q_flips_slices(
     starts: [u32], edges: [QEdge], points: [pe_math.Vec3], changes: [u32], src: u64, dst: u64,
 ) -> bool {
+    if q_has_lanes() { return q_flips_lanes(starts, edges, points, changes, src, dst) }
     let p_src = points[src]
     let p_dst = points[dst]
     let start = starts[src].to_u64()
@@ -253,23 +289,29 @@ priv fn q_flips_slices(
         if a == b || a == dst || b == dst { continue }
         let origin = points[a]
         let axis = points[b].sub(origin)
-        let before = q_cross(axis, p_src.sub(origin))
-        let after = q_cross(axis, p_dst.sub(origin))
-        let d = q_dot(before, after)
-        if d <= 0.0f32 { return true }
-        if d <= 0.25f32 * std.f32.sqrt(q_dot(before, before) * q_dot(after, after)) {
-            return true
-        }
+        if q_turned(axis, p_src.sub(origin), p_dst.sub(origin)) { return true }
     }
     false
 }
 
+@inline(always)
+priv fn q_turned(axis: pe_math.Vec3, s: pe_math.Vec3, d: pe_math.Vec3) -> bool {
+    let before = q_cross(axis, s)
+    let after = q_cross(axis, d)
+    let dot = q_dot(before, after)
+    dot <= 0.0f32 || dot <= 0.25f32 * std.f32.sqrt(q_dot(before, before) * q_dot(after, after))
+}
+
 @overflow(wrap)
 priv fn q_commit(
-    mut changes: Vec<u32>, mut locked: Vec<bool>, mut worst: f32,
+    mut changes: Vec<u32>, mut locked: Vec<bool>, mut worst: f32, mut off: f32,
     candidates: [QCollapse], order: [u32], t: QTopology,
-    points: [pe_math.Vec3], adj: QAdjacency, goal: u64, limit: f32,
+    m: QMetric, adj: QAdjacency, goal: u64, limit: f32,
 ) -> bool {
+    let points = m.points.view_of()
+    let geometry = m.geometry.view_of()
+    let surface = m.surface.view_of()
+    let held = !surface.is_empty()
     let n = changes.len()
     let changes_m = changes.items.slice_mut(0u64, n)
     let locked_m = locked.items.slice_mut(0u64, n)
@@ -308,6 +350,11 @@ priv fn q_commit(
         locked_m[v] = true
         removed += if ka == Q_BORDER { 1u64 } else { 2u64 }
         if worst < c.cost { worst = c.cost }
+        // The same move, priced without what holds the vertex along the surface.
+        let paid = if held {
+            pe_math.f32_max(c.cost - geometry[u].distance(points[b]), 0.0f32) + surface[u].distance(points[b])
+        } else { c.cost }
+        if off < paid { off = paid }
     }
     removed != 0u64
 }
@@ -454,12 +501,12 @@ priv fn QComponents.remove(mut c: QComponents, mut ids: Vec<u32>, limit: f32) {
 }
 
 priv fn q_invalid() -> (Vec<u32>, MeshoptSimplifyResult) {
-    (Vec.new<u32>(), MeshoptSimplifyResult { out_index_count: 0u32, result_error: 0.0f32, status: -1i32 })
+    (Vec.new<u32>(), MeshoptSimplifyResult { out_index_count: 0u32, result_error: 0.0f32, surface_error: 0.0f32, status: -1i32 })
 }
 
-priv fn q_result(move ids: Vec<u32>, result_error: f32) -> (Vec<u32>, MeshoptSimplifyResult) {
+priv fn q_result(move ids: Vec<u32>, result_error: f32, surface_error: f32) -> (Vec<u32>, MeshoptSimplifyResult) {
     let out_index_count = ids.len().to_u32()
-    (move ids, MeshoptSimplifyResult { out_index_count, result_error, status: 0i32 })
+    (move ids, MeshoptSimplifyResult { out_index_count, result_error, surface_error, status: 0i32 })
 }
 
 priv struct QSimplifyState {
@@ -511,7 +558,7 @@ priv fn q_simplify_prepare(
         return .Some(QSimplifyState {
             ids: move ids, source: [], adj: QAdjacency { starts: [], edges: [] },
             top: QTopology { root: [], wedge: [], kind: [], forward: [], reverse: [] },
-            metric: QMetric { points: [], geometry: [], channels: 0u64, samples: [], attributes: [], gradients: [] },
+            metric: QMetric { points: [], geometry: [], surface: [], channels: 0u64, samples: [], attributes: [], gradients: [], lanes: false },
             components: QComponents { groups: [], radius: [], next: std.f32.MAX },
             capacity: 0u64, target, limit: 0.0f32, error_scale: 1.0f32, prune: false, channels: 0u64, n: 0u64,
         })
@@ -569,8 +616,9 @@ priv fn q_simplify_prepare(
 }
 
 @overflow(wrap)
-priv fn q_simplify_finish(move st: QSimplifyState, worst_in: f32) -> (Vec<u32>, MeshoptSimplifyResult) {
+priv fn q_simplify_finish(move st: QSimplifyState, worst_in: f32, off_in: f32) -> (Vec<u32>, MeshoptSimplifyResult) {
     let worst = worst_in
+    let off = off_in
     // An entire connected component can disappear during an edge pass,
     // so the cached minimum radius may require one refresh.
     let stale = true
@@ -583,25 +631,27 @@ priv fn q_simplify_finish(move st: QSimplifyState, worst_in: f32) -> (Vec<u32>, 
         if prior == st.ids.len() && !stale { break }
         stale = false
         if largest > worst { worst = largest }
+        if largest > off { off = largest }
     }
     if !st.source.is_empty() {
         let src_s = st.source.view_of()
         let ids_m = st.ids.items.slice_mut(0u64, st.ids.len())
         for i in 0u64..ids_m.len() { ids_m[i] = src_s[ids_m[i].to_u64()] }
     }
-    q_result(move st.ids, std.f32.sqrt(worst) * st.error_scale)
+    q_result(move st.ids, std.f32.sqrt(worst) * st.error_scale, std.f32.sqrt(off) * st.error_scale)
 }
 
 fn mesh_simplify(
     idx: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: MeshoptSimplifySpec,
 ) -> (Vec<u32>, MeshoptSimplifyResult) {
     let .Some(st) = q_simplify_prepare(idx, pos, attr, weights, locks, spec) else { return q_invalid() }
-    if st.ids.len() <= st.target { return q_result(move st.ids, 0.0f32) }
+    if st.ids.len() <= st.target { return q_result(move st.ids, 0.0f32, 0.0f32) }
     let candidates = Vec.with_capacity<QCollapse>(st.capacity)
     let order = Vec.filled<u32>(st.capacity, 0u32)
     let changes = Vec.filled<u32>(st.n, 0u32)
     let locked = Vec.filled<bool>(st.n, false)
     let worst = 0.0f32
+    let off = 0.0f32
     let geometric_error = 0.0f32
     while st.ids.len() > st.target {
         st.adj.rebuild(st.ids.view_of(), st.top.root.view_of())
@@ -609,8 +659,8 @@ fn mesh_simplify(
         if candidates.is_empty() { break }
         q_order(mut order, candidates.view_of())
         let goal = (st.ids.len() - st.target) / 3u64
-        if !q_commit(mut changes, mut locked, mut worst, candidates.view_of(), order.view_of(), st.top,
-            st.metric.points.view_of(), st.adj, goal, st.limit) { break }
+        if !q_commit(mut changes, mut locked, mut worst, mut off, candidates.view_of(), order.view_of(), st.top,
+            st.metric, st.adj, goal, st.limit) { break }
         st.metric.merge(st.top, changes.view_of(), mut geometric_error)
         if st.channels == 0u64 { geometric_error = worst }
         q_update_rim(mut st.top.forward, changes.view_of())
@@ -618,9 +668,10 @@ fn mesh_simplify(
         q_remove_faces(mut st.ids, changes.view_of(), st.top.root.view_of())
         if st.prune && st.ids.len() > st.target && st.components.next <= geometric_error {
             st.components.remove(mut st.ids, geometric_error)
+            if off < geometric_error { off = geometric_error }
         }
     }
-    q_simplify_finish(move st, worst)
+    q_simplify_finish(move st, worst, off)
 }
 
 /// Bit-exact `SimPool`-parallel variant of `mesh_simplify` for non-layer callers.
@@ -630,7 +681,7 @@ pub fn mesh_simplify_parallel(
     idx: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: MeshoptSimplifySpec,
 ) -> (Vec<u32>, MeshoptSimplifyResult) {
     let .Some(st) = q_simplify_prepare(idx, pos, attr, weights, locks, spec) else { return q_invalid() }
-    if st.ids.len() <= st.target { return q_result(move st.ids, 0.0f32) }
+    if st.ids.len() <= st.target { return q_result(move st.ids, 0.0f32, 0.0f32) }
     let threads = std.sync.SimPool.configured_threads()
     let candidates = Vec.with_capacity<QCollapse>(st.capacity)
     let order = Vec.filled<u32>(st.capacity, 0u32)
@@ -638,6 +689,7 @@ pub fn mesh_simplify_parallel(
     let locked = Vec.filled<bool>(st.n, false)
     let chunks: Vec<Vec<QCollapse>> = []
     let worst = 0.0f32
+    let off = 0.0f32
     let geometric_error = 0.0f32
     while st.ids.len() > st.target {
         st.adj.rebuild(st.ids.view_of(), st.top.root.view_of())
@@ -645,8 +697,8 @@ pub fn mesh_simplify_parallel(
         if candidates.is_empty() { break }
         q_order(mut order, candidates.view_of())
         let goal = (st.ids.len() - st.target) / 3u64
-        if !q_commit(mut changes, mut locked, mut worst, candidates.view_of(), order.view_of(), st.top,
-            st.metric.points.view_of(), st.adj, goal, st.limit) { break }
+        if !q_commit(mut changes, mut locked, mut worst, mut off, candidates.view_of(), order.view_of(), st.top,
+            st.metric, st.adj, goal, st.limit) { break }
         st.metric.merge(st.top, changes.view_of(), mut geometric_error)
         if st.channels == 0u64 { geometric_error = worst }
         q_update_rim(mut st.top.forward, changes.view_of())
@@ -654,9 +706,10 @@ pub fn mesh_simplify_parallel(
         q_remove_faces(mut st.ids, changes.view_of(), st.top.root.view_of())
         if st.prune && st.ids.len() > st.target && st.components.next <= geometric_error {
             st.components.remove(mut st.ids, geometric_error)
+            if off < geometric_error { off = geometric_error }
         }
     }
-    q_simplify_finish(move st, worst)
+    q_simplify_finish(move st, worst, off)
 }
 
 test "mesh optimizer rounds products once even when binary64 rounds onto a midpoint" {

@@ -18,8 +18,8 @@
                     `navigation.prove`, and `navigation.path` (`Collider` obstacle
                     + default 0.42 m radius).
 
-Runs ABBA-interleaved repeats against Rust (`origin/main`) and Venom
-(`origin/venom`), records median latency, diff %, speedup (R/V), peak RSS, and
+Runs ABBA-interleaved repeats against Rust (`origin/rust`) and Venom
+(`origin/main`), records median latency, diff %, speedup (R/V), peak RSS, and
 exact schema + numerical parity digests, and emits `report.json` + `report.md`
 via `tests/bench/common.py`.
 
@@ -1005,7 +1005,7 @@ def _default_venom_home() -> Path:
 def main(argv: Optional[List[str]] = None) -> int:
     v_default = _default_venom_home()
     parser = argparse.ArgumentParser(
-        description="Rust (origin/main) vs Venom (origin/venom) differential parity & perf audit for importers, modeler, and navigation plugins."
+        description="Rust (origin/rust) vs Venom (origin/main) differential parity & perf audit for importers, modeler, and navigation plugins."
     )
     parser.add_argument("--rust-home", type=Path, default=DEFAULT_RUST_HOME, help="Rust baseline home directory")
     parser.add_argument("--rust-engine", type=Path, default=None, help="Explicit Rust engine binary path")

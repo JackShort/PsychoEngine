@@ -1,0 +1,49 @@
+/// The programs that draw the ground and its props. Only a scene that has some makes them: the program that
+/// lights the ground is as long as that of all models, and the first picture would wait for it.
+namespace pe_render
+
+/// How the ground is lit.
+fn ground_surface(
+    mut d: pe_gpu_abi.GpuDevice, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32, reads: [pe_gpu_abi.BindGroupEntry],
+) -> (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup) fails { pe_gpu_abi.AbiError } {
+    let made = forward_pipeline(mut d, signals, module, "scenery", "surface", .Surface, absent, scenery_layout())?
+    (made, drawing(mut d, made, 0u32, reads)?)
+}
+
+/// The depth of the ground. `worn` is what `worn_of` gives.
+fn ground_coverage(
+    mut d: pe_gpu_abi.GpuDevice, signals: Signals, module: pe_gpu_abi.ShaderModule, light: Light,
+    frame: pe_gpu_abi.Buffer, worn: [pe_gpu_abi.BindGroupEntry],
+) -> (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup) fails { pe_gpu_abi.AbiError } {
+    let coverage = forward_pipeline(mut d, signals, module, "scenery", "coverage", .Depth, 0u32, scenery_layout())?
+    let entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
+    for i in 0u64..worn.len() { entries.push(worn[i]) }
+    if signals.feedback { entries.push(whole(29u32, light.lamps.cells)) }
+    (coverage, drawing(mut d, coverage, 0u32, entries.view_of())?)
+}
+
+/// The ground in shadow maps, for near and for far ones.
+fn ground_casters(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule) -> [pe_gpu_abi.RenderPipeline; 2] fails { pe_gpu_abi.AbiError } {
+    [
+        caster_pipeline(mut d, module, "terrain_near", "cutout", scenery_layout())?
+        caster_pipeline(mut d, module, "terrain_far", "cutout", scenery_layout())?
+    ]
+}
+
+/// Binds other materials in the depth of the ground.
+fn Painter.wear_ground(mut t: Painter, mut k: Keeper, worn: [pe_gpu_abi.BindGroupEntry]) fails { pe_gpu_abi.AbiError } {
+    let .Some((ground, group)) = t.coverage else { return }
+    k.let_go([group.lease])
+    t.coverage = .Some((ground, drawing(mut k.dev, ground, 0u32, worn)?))
+}
+
+/// Makes the programs of the ground, for a scene that had none until now.
+fn Painter.raise_ground(mut t: Painter, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    if t.scenery.stands { return }
+    t.scenery.stands = true
+    let worn = worn_of(t.reads.view_of())
+    t.surfaces.scenery = .Some(ground_surface(mut k.dev, t.signals, t.module, t.surfaces.absent, t.reads.view_of())?)
+    t.coverage = .Some(ground_coverage(mut k.dev, t.signals, t.module, t.light, t.frame, worn.view_of())?)
+    t.casters.scenery = .Some(ground_casters(mut k.dev, t.module)?)
+    t.casters.wear(mut k, t.light, t.frame, t.crowd, worn.view_of())?
+}

@@ -1,0 +1,226 @@
+/// Masks of the shape: each finds its place on real pieces, and a model without them pays nothing and keeps its bytes.
+namespace pe_modeler
+
+/// Shapes to measure, all of one part `a` on the ground, and masks to lay over them.
+priv fn mask_case(shape: str, mask: str) -> recipe.Report {
+    let rep = recipe.Report {}
+    provide { recipe.Recipe.Live(recipe.params_of("{}")) } {
+        let near = |name: str| -> bool { mask == name }
+        let (on, except): (Vec<recipe.Mask>, Vec<recipe.Mask>) = ([], [])
+        if near("edges") { on = [recipe.on_edges(0.02)] }
+        if near("not edges") { except = [recipe.on_edges(0.02)] }
+        if near("corners") { on = [recipe.on_corners(0.02)] }
+        if near("cavities") { on = [recipe.on_cavities(0.2)] }
+        if near("top") { on = [recipe.on_slope(recipe.UP)] }
+        if near("front") { on = [recipe.on_slope(recipe.FRONT)] }
+        if near("below") { on = [recipe.on_below(0.1, recipe.MaskMore { width: 0.04 })] }
+        if near("above") { on = [recipe.on_above(0.3, recipe.MaskMore { width: 0.04 })] }
+        if near("near") { on = [recipe.on_near("post", recipe.MaskMore { width: 0.06 })] }
+        let layers: Vec<recipe.Layer> = []
+        if !on.is_empty() || !except.is_empty() { layers.push(recipe.layer("white", recipe.LayerMore { color: "#ffffff", soft: 1.0, uneven: 0.0, on: move on, except: move except })) }
+        // The share of an edge that paint leaves bare, in hundredths.
+        for part in [0u32, 25u32, 50u32, 75u32, 100u32] {
+            if near("bare $part") { layers.push(recipe.layer("paint", recipe.LayerMore { preset: .Paint, color: "#c03020", except: [recipe.on_edges(0.016, recipe.MaskMore { strength: part.to_f64() / 100.0 })] })) }
+        }
+        let steel = mask.starts_with("bare")
+        let look = recipe.MaterialMore { color: if steel { "#c0c0c0" } else if layers.is_empty() { "#806040" } else { "#000000" }, layers: move layers }
+        if near("worn") { look.wear = 0.7 }
+        if near("soiled") { look.dirt = 0.8 }
+        let m = recipe.material("m", if steel { .Steel } else { .Plain }, look)
+        let cube = || -> recipe.Shape { recipe.box(0.4, 0.4, 0.4).shift([0.0, 0.2, 0.0]) }
+        if shape == "cube" { recipe.part("a", cube(), recipe.PartMore { material: m }) }
+        // Two pieces in one part, far from the bounds of the whole: the box in the middle has edges of its own.
+        if shape == "step" { recipe.part("a", recipe.union([recipe.box(0.6, 0.1, 0.6).shift([0.0, 0.05, 0.0]), recipe.box(0.2, 0.3, 0.2).shift([0.0, 0.25, 0.0])]), recipe.PartMore { material: m }) }
+        if shape == "well" { recipe.part("a", recipe.box(0.6, 0.4, 0.6).shift([0.0, 0.2, 0.0]).cut(recipe.box(0.1, 0.35, 0.1).shift([0.0, 0.275, 0.0])), recipe.PartMore { material: m }) }
+        if shape == "post" {
+            recipe.part("a", recipe.box(0.6, 0.1, 0.6).shift([0.0, 0.05, 0.0]), recipe.PartMore { material: m })
+            recipe.part("post", recipe.cylinder(0.05, 0.3).shift([0.0, 0.25, 0.0]))
+        }
+        // A roof over half of a slab.
+        if shape == "roof" {
+            recipe.part("a", recipe.box(1.0, 0.1, 1.0).shift([0.0, 0.6, 0.0]), recipe.PartMore { material: m })
+            recipe.part("roof", recipe.box(0.5, 0.05, 1.0).shift([0.25, 0.75, 0.0]))
+            recipe.part("ground", recipe.box(0.2, 0.1, 0.2).shift([-0.8, 0.05, 0.0]))
+        }
+        // A beam that ends inside a wall: the edges within the wall are none.
+        if shape == "beam" {
+            recipe.part("a", recipe.box(1.0, 0.1, 0.1).shift([0.0, 0.5, 0.0]), recipe.PartMore { material: m })
+            recipe.part("wall", recipe.box(0.4, 1.0, 1.0).shift([0.5, 0.5, 0.0]), recipe.PartMore { parent: "a" })
+        }
+        if mask == "pack" { recipe.finish(recipe.FinishMore { atlas: 512u32, edges: 0.02, corners: 0.02, cavities: 0.02 }) }
+        else if mask == "aged by finish" { recipe.finish(recipe.FinishMore { atlas: 512u32, wear: 0.7 }) }
+        else { recipe.finish(recipe.FinishMore { atlas: 512u32 }) }
+        rep = recipe.report()
+    }
+    rep
+}
+priv fn mask_model(shape: str, mask: str, only: Option<kernel.finish.Only> = .None) -> Option<kernel.Model> {
+    let .Some(doc) = mask_case(shape, mask).document else { return .None }
+    let cache = kernel.eval.Cache.new()
+    let .Ok((model, _)) = (try kernel.eval.evaluate(doc, mut cache)) else { return .None }
+    let made = move model
+    if (try finish_model(mut made, doc.finish, 1024u32, std.BTreeMap.new(), only)) is .Err(_) { return .None }
+    .Some(move made)
+}
+/// Where the point of part 0 that is nearest to `p` lies in the texture.
+priv fn mask_place(m: kernel.Model, p: [f64; 3]) -> [f32; 2] {
+    let .Some(f) = m.finish else { return [0.0f32; 2] }
+    let solid = m.parts[0].solid
+    let at = kernel.single.of(DVec3.from_array(p) - m.rest()[0].translation)
+    let list: Vec<[Vec3; 3]> = [[kernel.single.of(solid.corners(t)[0]), kernel.single.of(solid.corners(t)[1]), kernel.single.of(solid.corners(t)[2])] for t in 0..solid.triangles.len()]
+    let .Some(c) = kernel.finish.Scene.new(list).closest(at, 100.0f32) else { return [0.0f32; 2] }
+    let (t, uv) = (list[c.triangle.to_u64()], f.uvs[0][c.triangle.to_u64()])
+    let (a, b, d) = (t[1] - t[0], t[2] - t[0], c.point - t[0])
+    let (aa, ab, bb, da, db) = (a.dot(a), a.dot(b), b.dot(b), d.dot(a), d.dot(b))
+    let under = aa * bb - ab * ab
+    let (v, w) = ((bb * da - ab * db) / under, (aa * db - ab * da) / under)
+    [uv[0][0] * (1.0f32 - v - w) + uv[1][0] * v + uv[2][0] * w, uv[0][1] * (1.0f32 - v - w) + uv[1][1] * v + uv[2][1] * w]
+}
+priv fn mask_look(m: kernel.Model, p: [f64; 3]) -> kernel.finish.Sample {
+    let .Some(f) = m.finish else { return kernel.finish.Sample { color: Vec3.splat(-1.0f32), rough: 0.0f32, metal: 0.0f32, occlusion: 0.0f32, normal: Vec3.Z, glow: Vec3.ZERO } }
+    f.sample(mask_place(m, p), 0.0f32)
+}
+/// How bright a white layer on black is at points of part 0.
+priv fn white(shape: str, mask: str, points: [[f64; 3]]) -> Vec<f32> {
+    let .Some(m) = mask_model(shape, mask) else { return [-1.0f32 for _ in points] }
+    [mask_look(m, p).color.y for p in points]
+}
+
+test "edges are where faces meet and not where the model ends" {
+    let v = white("cube", "edges", [[0.0, 0.397, -0.2], [0.0, 0.2, -0.2], [0.0, 0.35, -0.2], [0.197, 0.2, -0.2]])
+    assert v[0] > 0.8f32 && v[1] < 0.01f32 && v[2] < 0.01f32 && v[3] > 0.8f32
+    let v = white("cube", "not edges", [[0.0, 0.397, -0.2], [0.0, 0.2, -0.2]])
+    assert v[0] < 0.2f32 && v[1] > 0.9f32
+    // The upper box is nowhere near the sides of the whole. Its own edges count, and those of the lower one too.
+    let v = white("step", "edges", [[0.0, 0.397, -0.1], [0.097, 0.3, -0.1], [0.0, 0.25, -0.1], [0.0, 0.097, -0.3], [0.0, 0.1, -0.2]])
+    assert v[0] > 0.8f32 && v[1] > 0.8f32 && v[2] < 0.01f32 && v[3] > 0.8f32 && v[4] < 0.01f32
+}
+
+test "corners and cavities are where the shape closes in and not where it is low" {
+    let v = white("step", "corners", [[0.0, 0.1, -0.103], [0.0, 0.1, -0.2], [0.0, 0.103, -0.1], [0.0, 0.397, -0.1], [0.0, 0.01, -0.3]])
+    assert v[0] > 0.8f32 && v[1] < 0.01f32 && v[2] > 0.8f32 && v[3] < 0.01f32 && v[4] < 0.01f32
+    let v = white("well", "cavities", [[0.0, 0.1, 0.0], [0.2, 0.4, 0.0], [0.0, 0.05, -0.3]])
+    assert v[0] > 0.7f32 && v[1] < 0.05f32 && v[2] < 0.05f32
+}
+
+test "slope, height and nearness follow their numbers" {
+    let v = white("cube", "top", [[0.0, 0.4, 0.0], [0.0, 0.2, -0.2]])
+    assert v[0] > 0.9f32 && v[1] < 0.01f32
+    let v = white("cube", "front", [[0.0, 0.4, 0.0], [0.0, 0.2, -0.2], [0.0, 0.2, 0.2]])
+    assert v[0] < 0.01f32 && v[1] > 0.9f32 && v[2] < 0.01f32
+    let v = white("cube", "below", [[0.0, 0.05, -0.2], [0.0, 0.1, -0.2], [0.0, 0.2, -0.2]])
+    assert v[0] > 0.9f32 && v[1] > 0.1f32 && v[1] < 0.9f32 && v[2] < 0.01f32
+    let v = white("cube", "above", [[0.0, 0.36, -0.2], [0.0, 0.2, -0.2]])
+    assert v[0] > 0.9f32 && v[1] < 0.01f32
+    let v = white("post", "near", [[0.0, 0.1, -0.06], [0.0, 0.1, -0.095], [0.0, 0.1, -0.2]])
+    assert v[0] > 0.9f32 && v[1] > 0.1f32 && v[1] < 0.9f32 && v[2] < 0.01f32
+}
+
+test "strength is the share of an edge that is bare" {
+    let last = -1.0f32
+    for part in [0u32, 25u32, 50u32, 75u32, 100u32] {
+        let .Some(m) = mask_model("cube", "bare $part") else { assert false; return }
+        let sum = 0.0f32
+        for i in 0..180u64 { sum += mask_look(m, [-0.18 + 0.002 * i.to_f64(), 0.396, -0.2]).metal }
+        let (share, want) = (sum / 180.0f32, part.to_f32() / 100.0f32)
+        assert std.f32.abs(share - want) < 0.2f32
+        assert share > last
+        last = share
+    }
+}
+
+test "wear takes edges and leaves faces, and an edge inside a wall is none" {
+    let change = |m: kernel.Model, clean: kernel.Model, from: [f64; 3], step: [f64; 3]| -> f32 {
+        let sum = 0.0f32
+        for i in 0..100u64 {
+            let p = [from[0] + step[0] * i.to_f64(), from[1] + step[1] * i.to_f64(), from[2] + step[2] * i.to_f64()]
+            sum += (mask_look(m, p).color - mask_look(clean, p).color).length()
+        }
+        sum / 100.0f32
+    }
+    let .Some(worn) = mask_model("cube", "worn") else { assert false; return }
+    let .Some(soiled) = mask_model("cube", "soiled") else { assert false; return }
+    let .Some(clean) = mask_model("cube", "none") else { assert false; return }
+    let bright = |m: kernel.Model, y: f64| -> f32 {
+        let sum = 0.0f32
+        for i in 0..100u64 { sum += mask_look(m, [-0.15 + 0.003 * i.to_f64(), y, -0.2]).color.y }
+        sum / 100.0f32
+    }
+    assert bright(worn, 0.398) > bright(worn, 0.25) * 1.05f32
+    // The middle of a face is the same, worn or not.
+    assert change(worn, clean, [-0.15, 0.2, -0.2], [0.003, 0.0, 0.0]) == 0.0f32
+    // Dirt lies low, where the ground splashes.
+    assert change(soiled, clean, [-0.15, 0.02, -0.2], [0.003, 0.0, 0.0]) > change(soiled, clean, [-0.15, 0.36, -0.2], [0.003, 0.0, 0.0]) * 1.5f32
+    let v = white("beam", "edges", [[-0.2, 0.548, -0.05], [0.4, 0.548, -0.05], [0.2, 0.5, -0.05]])
+    assert v[0] > 0.8f32 && v[1] < 0.05f32 && v[2] < 0.05f32
+}
+
+test "dirt gathers under a roof and not beside it" {
+    let .Some(m) = mask_model("roof", "soiled") else { assert false; return }
+    let .Some(f) = m.finish else { assert false; return }
+    let sky = |x: f64| -> f32 { f.sample(mask_place(m, [x, 0.65, 0.0]), 0.0f32).occlusion }
+    assert sky(0.3) < 0.75f32 && sky(-0.35) > 0.85f32
+}
+
+test "the packed masks are a picture that can be read back, and only when asked for" {
+    let .Some(plain) = mask_model("step", "none") else { assert false; return }
+    let .Some(bare) = plain.finish else { assert false; return }
+    assert bare.masks is .None && bare.masks_png() is .None
+    let .Some(m) = mask_model("step", "pack") else { assert false; return }
+    let .Some(f) = m.finish else { assert false; return }
+    // The surface itself is the same with and without them.
+    assert f.image.png(.Color) == bare.image.png(.Color) && f.uvs == bare.uvs
+    let .Some(png) = f.masks_png() else { assert false; return }
+    let .Ok(im) = (try art.png_decode_rgba(png.view_of())) else { assert false; return }
+    assert im.width == 512u32 && im.height == 512u32
+    let read = |p: [f64; 3]| -> [f32; 4] {
+        let uv = mask_place(m, p)
+        let (x, y) = (std.num.min((uv[0] * 512.0f32).to_u64(), 511), std.num.min((uv[1] * 512.0f32).to_u64(), 511))
+        let i = (y * 512 + x) * 4
+        [im.rgba[i].to_f32() / 255.0f32, im.rgba[i + 1].to_f32() / 255.0f32, im.rgba[i + 2].to_f32() / 255.0f32, im.rgba[i + 3].to_f32() / 255.0f32]
+    }
+    // Edges, corners and cavities, height, up.
+    let c = read([0.0, 0.397, -0.1])
+    assert c[0] > 0.8f32 && c[1] < 0.1f32 && std.f32.abs(c[2] - 0.99f32) < 0.03f32 && c[3] < 0.05f32
+    let c = read([0.0, 0.1, -0.104])
+    assert c[0] < 0.1f32 && c[1] > 0.8f32 && std.f32.abs(c[2] - 0.25f32) < 0.03f32 && c[3] > 0.95f32
+}
+
+test "finish() ages materials that say nothing, and a mask of the shape can be looked at alone" {
+    let .Some(aged) = mask_model("cube", "aged by finish") else { assert false; return }
+    let .Some(new) = mask_model("cube", "none") else { assert false; return }
+    let at = |m: kernel.Model| -> f32 {
+        let sum = 0.0f32
+        for i in 0..100u64 { sum += mask_look(m, [-0.15 + 0.003 * i.to_f64(), 0.398, -0.2]).color.y }
+        sum
+    }
+    assert at(aged) > at(new) + 0.5f32
+    let .Some(edges) = mask_model("step", "none", .Some(.Mask("edges"))) else { assert false; return }
+    assert mask_look(edges, [0.0, 0.398, -0.1]).color.y > 0.5f32 && mask_look(edges, [0.0, 0.25, -0.1]).color.y < 0.03f32
+    assert mask_model("cube", "none", .Some(.Mask("dust"))) is .None
+}
+
+/// Two triangles that cover a patch of the texture.
+priv fn patch(chart: u32, wide: f32, tall: f32) -> [AtlasTri; 2] {
+    let half = |x: f32, y: f32| -> AtlasTri {
+        AtlasTri {
+            c0: DVec3.ZERO, c1: DVec3.ZERO, c2: DVec3.ZERO, n_local: DVec3.Z, w: kernel.Affine.IDENTITY, part_idx: 0, mat_idx: 0, t: 0, chart
+            x0: 0.0f32, y0: 0.0f32, x1: wide, y1: tall, x2: x, y2: y, denom: wide * tall, right: Vec3.ZERO, up: Vec3.ZERO, texel: 0.1f32
+            min_x: 0, max_x: (wide - 1.0f32).to_u64(), min_y: 0, max_y: (tall - 1.0f32).to_u64()
+        }
+    }
+    [half(wide, 0.0f32), half(0.0f32, tall)]
+}
+test "narrow patches are looked at more closely, unless they are few" {
+    let cell = |list: [[AtlasTri; 2]]| -> u64 {
+        let all: Vec<AtlasTri> = []
+        for two in list { for t in two { all.push(t.clone()) } }
+        look_cell(all, [1u32], 0u32, 4)
+    }
+    let (board, shingle, nail) = (patch(0u32, 40.0f32, 200.0f32), [patch(k.to_u32() + 1, 1.5f32, 5.0f32) for k in 0..30u64], patch(1u32, 3.0f32, 3.0f32))
+    assert cell([board.clone()]) == 4 && cell([board, nail]) == 4
+    assert cell(shingle) == 1 && cell([patch(0u32, 3.0f32, 60.0f32)]) == 2 && cell([patch(0u32, 6.0f32, 60.0f32)]) == 4
+    // Parts that no mask asks about do not count.
+    let bare = patch(0u32, 1.5f32, 60.0f32)
+    assert look_cell(bare, [0u32], 0u32, 4) == 4 && look_cell(bare, [0u32], 1u32, 4) == 1
+}

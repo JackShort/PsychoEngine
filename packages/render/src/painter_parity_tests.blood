@@ -548,6 +548,43 @@ priv fn forward_test_picture() -> Picture {
     parity_picture(64u32, 32u32, Models { meshes: [parity_box_mesh()], placed: [box] })
 }
 
+/// One triangle of ground, which casts a shadow.
+priv fn some_ground() -> art.Geometry {
+    let g = art.Geometry.new()
+    let v = |x: f32, z: f32| art.Vertex { pos: [x, 0.0f32, z], normal: [0i8, 127i8, 0i8, 0i8], color: [255u8; 4], finish: [0u8; 4], uv: [0u16; 2], tag: 0u32 }
+    g.mesh.verts.append_copy([v(-1.0f32, -1.0f32), v(-1.0f32, 1.0f32), v(1.0f32, 1.0f32)])
+    g.mesh.indices.append_copy([0u32, 1u32, 2u32])
+    g.clusters.push(art.Cluster { sphere: [0.0f32, 0.0f32, 0.0f32, 1.0f32], coarse: [0u32, 3u32, 1u32, 0u32], fine: [0u32, 3u32, art.SCENE_CAST, 0u32] })
+    g
+}
+
+test "only a scene with ground makes the programs of the ground" {
+    let p = forward_test_picture()
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let bare = Painter.new(mut k, p, PainterOptions {})?
+    assert bare.surfaces.scenery is .None && bare.coverage is .None && bare.casters.scenery is .None
+    assert bare.casters.sun[0u64].scenery is .None
+    let _ = bare.draw(mut k, p, Onset { cut: true, jitter: false })?
+    // A new module does not bring them either, and props that come later do.
+    bare.rebuild_forward_module(mut k)?
+    assert bare.surfaces.scenery is .None && bare.coverage is .None && bare.casters.scenery is .None
+    let ground = art.Geometry.new()
+    ground.clusters.push(art.Cluster { sphere: [0.0f32, 0.0f32, 0.0f32, 1.0f32], coarse: [0u32, 36u32, 1u32, 0u32], fine: [0u32, 0u32, art.SCENE_INSTANCE, 0u32] })
+    let props: Vec<art.Placement> = [art.Placement.place(pe_math.Mat4.identity(), pe_math.Vec3.one(), 1u32, true)]
+    let proto = art.Prototype { id: 1u32, name: "house", role: "prop", scatter: false, instances: move props }
+    bare.place_scenery(mut k, ground, [move proto], [], [], CutSetup { budget: 1u64 << 20u64, native: true, binding: 1u64 << 28u64 })?
+    assert bare.surfaces.scenery is .Some(_) && bare.coverage is .Some(_) && bare.casters.scenery is .Some(_)
+    for groups in bare.casters.sun { assert groups.scenery is .Some(_) }
+    // It still stands where a target hides all of it.
+    p.scenery = some_ground()
+    let k2 = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k2, p, PainterOptions {})?
+    assert t.surfaces.scenery is .Some(_) && t.coverage is .Some(_) && t.casters.scenery is .Some(_)
+    t.scenery.runs.clear()
+    t.rebuild_forward_module(mut k2)?
+    assert t.surfaces.scenery is .Some(_) && t.coverage is .Some(_) && t.casters.scenery is .Some(_)
+}
+
 priv fn surface_graph(with_material: bool) -> world.ScreenGraph {
     let graph = world.ScreenGraph {
         version: 1u32
@@ -608,6 +645,7 @@ test "replacing a material graph with a graph without overrides restores the sta
 
 test "repeated forward module changes release superseded pipeline and binding leases" {
     let p = forward_test_picture()
+    p.scenery = some_ground()
     let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
     let t = Painter.new(mut k, p, PainterOptions {})?
     t.let_models_move(mut k, p.models)?
@@ -616,8 +654,9 @@ test "repeated forward module changes release superseded pipeline and binding le
     for n in 1u64..7u64 {
         let old = t.module
         let depth = t.scene[0u64].pierced
-        let cast = t.casters.scenery[0u64]
-        let ground = t.surfaces.scenery
+        let .Some(casts) = t.casters.scenery else { assert false; return }
+        let .Some((ground, _)) = t.surfaces.scenery else { assert false; return }
+        let cast = casts[0u64]
         t.rebuild_forward_module(mut k)?
         let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
         k.sent(n)
@@ -809,6 +848,7 @@ priv fn group_has_binding(d: pe_gpu_abi.GpuDevice, group: pe_gpu_abi.BindGroup, 
 test "forward shader renewal preserves tiled depth bindings and the feedback target" {
     let p = forward_test_picture()
     p.tier = .Standard
+    p.scenery = some_ground()
     let layer = art.MaterialLayer.default_slot(0u32, "wall", art.MAT_FLAG_MODEL)
     layer.virtual_edge = .Some(4096u32)
     p.textures = Textures { format: .Bc7, all: [Texture {
@@ -820,7 +860,8 @@ test "forward shader renewal preserves tiled depth bindings and the feedback tar
     for i in 0u32..3u32 {
         if i == 1u32 { t.set_screen_graph(mut k, surface_graph(true))? }
         if i == 2u32 { t.clear_screen_graph(mut k)? }
-        assert group_has_binding(k.dev, t.coverage.1, 29u32)
+        let .Some((_, coverage)) = t.coverage else { assert false; return }
+        assert group_has_binding(k.dev, coverage, 29u32)
         assert group_has_binding(k.dev, t.solid.1, 29u32)
         assert group_has_binding(k.dev, t.solid.1, 42u32)
         assert t.feedback_view is .Some(_)
@@ -962,7 +1003,7 @@ test "painter parity: Overlay receives resolved particles before transfer and an
     }
 }
 
-test "painter parity: draw_with_stages fires all 9 RenderStages in order with live PluginFrame and Water target" {
+test "painter parity: draw_with_stages fires every RenderStage but MeshRefine in order with live PluginFrame and Water target" {
     let p = parity_picture(64u32, 32u32, Models.none())
     let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
     let painter = Painter.new(mut k, p, PainterOptions {})?
@@ -988,8 +1029,9 @@ test "painter parity: draw_with_stages fires all 9 RenderStages in order with li
             water_encoded = true
         }
     })?
-    assert seen_stages == [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
-    assert painter.last_stage_mask() == 0x1ffu32
+    // No piece has heights that move its surface.
+    assert seen_stages == [0u32, 1u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32]
+    assert painter.last_stage_mask() == 0x3fbu32
     assert water_encoded
     let s = inspect_stream(k.dev)
     assert has_str(s.render_passes.view_of(), "plugin ocean water")
@@ -1442,14 +1484,14 @@ test "opening shared rows retains one shadow atlas and one set of caster program
     let t = Painter.new(mut k, p, PainterOptions { adaptive_lamps: true, opening_lamp_faces: faces })?
     let atlas = t.light.lamps.shadows.atlas.id
     let copy = t.light.lamps.shadows.export.id
-    let terrain = t.casters.scenery[0u64].id
+    let terrain = t.casters.scenery
     let models = t.casters.models[1u64].id
     assert t.light.lamps.shadows.plan.faces == faces
     assert t.light.lamps.shadows.plan.edge == LampBudget.new(.Compact).atlas(0u64, 0u64)
     t.attach_lamps(mut k, move lamps, [], .Compact, true)?
     assert t.light.lamps.shadows.atlas.id == atlas
     assert t.light.lamps.shadows.export.id == copy
-    assert t.casters.scenery[0u64].id == terrain
+    assert t.casters.scenery is .None && terrain is .None
     assert t.casters.models[1u64].id == models
     assert t.casters.lamps.len() == t.light.lamps.shadows.plan.slots()
     assert t.air.inputs.atlas.id == atlas
