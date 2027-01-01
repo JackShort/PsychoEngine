@@ -39,6 +39,39 @@ priv fn SubstepIsland.retire(mut g: SubstepIsland) {
 
 /// Threads share the groups if all of them have this many points and rows of joints.
 priv const SHARED_WEIGHT: u64 = 128u64
+/// A group with this many joints may hold several skeletons, which the threads can share.
+priv const SPREAD_LINKS: u64 = 32u64
+
+/// Puts the groups that are more than the share of one thread to the front: first those whose skeletons the threads
+/// can share, then those that one thread has to begin early. Returns how many there are of the first kind. `moved`
+/// gets the places that were swapped.
+@deterministic
+priv fn lead_heavy(mut groups: [SubstepIsland], move weights: Vec<u64>, share: u64, mut moved: Vec<(u64, u64)>) -> u64 {
+    let front = 0u64
+    let spread = 0u64
+    for shareable in [true, false] {
+        for k in front..groups.len() {
+            let links = groups[k].range.l_hi - groups[k].range.l_lo
+            if weights[k] <= share || (links >= SPREAD_LINKS) != shareable { continue }
+            groups.swap(front, k)
+            weights.swap(front, k)
+            moved.push((front, k))
+            front += 1u64
+        }
+        if shareable { spread = front }
+    }
+    spread
+}
+
+/// Puts them back, as the results of a substep are taken in the order of the groups.
+@deterministic
+priv fn back_in_order(mut groups: [SubstepIsland], moved: [(u64, u64)]) {
+    let i = moved.len()
+    while i > 0u64 {
+        i -= 1u64
+        groups.swap(moved[i].0, moved[i].1)
+    }
+}
 
 /// Where all bodies are now, by their index. Empty if nobody rides.
 @deterministic
@@ -168,6 +201,7 @@ priv fn begin_island(
     // #endif pe-contact-witnesses
     rules: TickRules,
     first: bool,
+    spread: bool,
 ) {
     prepare_small_island(
         mut g.sc, g.range, bodies, links, patches, touches, cached_manifolds,
@@ -180,8 +214,8 @@ priv fn begin_island(
     }
     // #endif pe-contact-witnesses
     let _ = divide_assemblies(g.sc.joint_states.view_of(), g.sc.moving.view_of(), 1000000000u64, mut g.assemblies)
-    start_small_solve(mut g.sc, mut g.assemblies, joints, links, rules.h, rules.tick_dt, first)
-    solve_small_bias(mut g.sc, mut g.assemblies, 1.0 / rules.h, rules.bias_iters, rules.joint_passes)
+    start_small_solve(mut g.sc, mut g.assemblies, joints, links, rules.h, rules.tick_dt, first, spread)
+    solve_small_bias(mut g.sc, mut g.assemblies, 1.0 / rules.h, rules.bias_iters, rules.joint_passes, spread)
 }
 
 /// The part of a substep after all bodies have moved. What it finds out is in `g.out`.
@@ -194,6 +228,7 @@ priv fn end_island(
     cached_manifolds: [std.Cow<CachedManifold>],
     island_touches: [u32],
     rules: TickRules,
+    spread: bool,
 ) {
     for i in 0u64..g.sc.moving.len() {
         let b = g.sc.moving[i].global.to_u64()
@@ -212,9 +247,22 @@ priv fn end_island(
         let p = g.sc.contacts[c].pair
         g.sc.contacts[c].refresh_jacobians_at(g.sc.moving.view_of(), p.a.to_u64(), p.b.to_u64())
     }
-    relax_small_island(mut g.sc, mut g.assemblies, 1.0 / rules.h, rules.joint_passes)
+    relax_small_island(mut g.sc, mut g.assemblies, 1.0 / rules.h, rules.joint_passes, spread)
     keep_small_joints(mut g.sc, g.assemblies)
     export_small_contacts(g.sc, g.range, entries, bodies, touches, cached_manifolds, island_touches, mut g.out)
+}
+
+/// Takes a step with every group. All threads work on each of the first `spread` of them, one after the other. They
+/// share out the rest if `shared`. Groups share no moving body, so nothing depends on the order.
+@deterministic
+priv fn each_group(mut groups: [SubstepIsland], spread: u64, shared: bool, step: |mut SubstepIsland, bool| -> () from {}) {
+    let n = groups.len()
+    for k in 0u64..spread { step(mut groups[k], true) }
+    if shared {
+        std.sync.SimPool.par_chunks_mut(mut groups[spread..n], 1u64, |_i, mut chunk| { step(mut chunk[0u64], false) })
+    } else {
+        for k in spread..n { step(mut groups[k], false) }
+    }
 }
 
 /// The speeds that the solve gave to the bodies of a group.
@@ -345,18 +393,14 @@ priv fn run_substep_after_kick(
 
     let ng = 0u64
     let weight = 0u64
-    let heaviest = 0u64
-    let lead = 0u64
+    let weights = Vec.with_capacity<u64>(n_islands)
     for k in 0u64..n_islands {
         let range = all.islands[k]
         if range.dormant { continue }
-        let before = weight
-        for ti in range.t_lo..range.t_hi { weight += touches[all.island_touches[ti].to_u64()].rows.to_u64() }
-        weight += 9u64 * (range.l_hi - range.l_lo)
-        if sp.threads > 1u64 && weight - before > heaviest {
-            heaviest = weight - before
-            lead = ng
-        }
+        let own = 9u64 * (range.l_hi - range.l_lo)
+        for ti in range.t_lo..range.t_hi { own += touches[all.island_touches[ti].to_u64()].rows.to_u64() }
+        weight += own
+        weights.push(own)
         if ng == groups.len() {
             groups.push(SubstepIsland.of(range))
         } else {
@@ -364,13 +408,11 @@ priv fn run_substep_after_kick(
         }
         ng += 1u64
     }
-    let shared = sp.threads > 1u64 && ng > 1u64 && weight >= SHARED_WEIGHT
-    // Start one unusually heavy group early without sorting or allocating.
-    // Restore its exact slot before either pass publishes any results.
-    let promote = shared && lead >= sp.threads && heaviest > 2u64 * (weight / ng)
+    let shared = sp.threads > 1u64 && weight >= SHARED_WEIGHT
+    let moved = Vec.new<(u64, u64)>()
+    let n_spread = if shared { lead_heavy(mut groups.slice_mut(0u64, ng), move weights, weight / sp.threads, mut moved) } else { 0u64 }
 
-    if shared {
-        if promote { groups.swap(0u64, lead) }
+    {
         let b_ro = bodies.view_of()
         let p_ro = patches.view_of()
         let t_ro = touches.view_of()
@@ -378,31 +420,18 @@ priv fn run_substep_after_kick(
         let push_ro = impulses_push.view_of()
         let twist_ro = impulses_twist.view_of()
         let j_ro = w.config.joints.view_of()
-        let gs = groups.slice_mut(0u64, ng)
-        std.sync.SimPool.par_chunks_mut(mut gs, 1u64, |_gi, mut chunk| {
+        each_group(mut groups.slice_mut(0u64, ng), n_spread, shared, |mut g, spread| {
             begin_island(
-                mut chunk[0u64], b_ro, j_ro, links, p_ro, t_ro, c_ro, all, push_ro, twist_ro,
+                mut g, b_ro, j_ro, links, p_ro, t_ro, c_ro, all, push_ro, twist_ro,
                 sp.hertz, sp.damping_ratio, sp.contact_speed,
-                    // #if pe-contact-witnesses
-                    sp.witness_layers,
-                    // #endif pe-contact-witnesses
-                    sp.rules, s == 0u64,
+                // #if pe-contact-witnesses
+                sp.witness_layers,
+                // #endif pe-contact-witnesses
+                sp.rules, s == 0u64, spread,
             )
         })
-        if promote { groups.swap(0u64, lead) }
-    } else {
-        for k in 0u64..ng {
-            begin_island(
-                mut groups[k], bodies.view_of(), w.config.joints.view_of(), links, patches.view_of(), touches.view_of(),
-                cache.view_of(), all, impulses_push.view_of(), impulses_twist.view_of(),
-                sp.hertz, sp.damping_ratio, sp.contact_speed,
-                    // #if pe-contact-witnesses
-                    sp.witness_layers,
-                    // #endif pe-contact-witnesses
-                    sp.rules, s == 0u64,
-            )
-        }
     }
+    back_in_order(mut groups.slice_mut(0u64, ng), moved.view_of())
     for k in 0u64..ng { take_speeds(groups[k], mut bodies.slice_mut(0u64, nb_all)) }
     w.tally.islands += ng
 
@@ -421,26 +450,18 @@ priv fn run_substep_after_kick(
         drift_substep(w.entries.view_of(), sp.rules, mut bodies.slice_mut(0u64, nb_all))?
     }
 
-    if shared {
-        if promote { groups.swap(0u64, lead) }
+    for i in 0u64..moved.len() { groups.swap(moved[i].0, moved[i].1) }
+    {
         let e_ro = w.entries.view_of()
         let b_ro = bodies.view_of()
         let t_ro = touches.view_of()
         let c_ro = cache.view_of()
         let it_ro = all.island_touches.view_of()
-        let gs = groups.slice_mut(0u64, ng)
-        std.sync.SimPool.par_chunks_mut(mut gs, 1u64, |_gi, mut chunk| {
-            end_island(mut chunk[0u64], e_ro, b_ro, t_ro, c_ro, it_ro, sp.rules)
+        each_group(mut groups.slice_mut(0u64, ng), n_spread, shared, |mut g, spread| {
+            end_island(mut g, e_ro, b_ro, t_ro, c_ro, it_ro, sp.rules, spread)
         })
-        if promote { groups.swap(0u64, lead) }
-    } else {
-        for k in 0u64..ng {
-            end_island(
-                mut groups[k], w.entries.view_of(), bodies.view_of(), touches.view_of(), cache.view_of(),
-                all.island_touches.view_of(), sp.rules,
-            )
-        }
     }
+    back_in_order(mut groups.slice_mut(0u64, ng), moved.view_of())
 
     let marks = Vec.new<SupportMark>()
     for k in 0u64..ng {

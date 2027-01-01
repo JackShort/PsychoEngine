@@ -112,6 +112,25 @@ priv fn assembly_push_bodies(a: view JointAssembly, mut moving: [SolverBody]) {
     }
 }
 
+/// Takes a step with every assembly of a group and hands its speeds on. No two of them move the same body, so they
+/// come to the same one by one and, with `spread`, on several threads.
+@deterministic
+priv fn each_assembly(
+    mut all: Vec<JointAssembly>, mut moving: Vec<SolverBody>, spread: bool, step: |mut JointAssembly, [SolverBody]| -> () from {},
+) {
+    let na = all.len()
+    let nm = moving.len()
+    if spread {
+        let before = moving.view_of()
+        let every = all.slice_mut(0u64, na)
+        std.sync.SimPool.par_chunks_mut(mut every, 1u64, |_i, mut chunk| { step(mut chunk[0u64], before) })
+    }
+    for ai in 0u64..na {
+        if !spread { step(mut all[ai], moving.view_of()) }
+        assembly_push_bodies(all[ai], mut moving.slice_mut(0u64, nm))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Zero-Alloc Reusable Small-Island Scratch & Batched Parallel Output
 // ---------------------------------------------------------------------------
@@ -351,37 +370,17 @@ fn start_small_solve(
     h: f64,
     tick_dt: f64,
     first: bool,
+    spread: bool,
 ) {
     let nc = sc.contacts.len()
     let nm = sc.moving.len()
-    let na = assemblies.len()
-    if na == 1u64 {
-        assemblies[0u64].ws.begin(sc.moving.view_of())
-        assemblies[0u64].ws.rows.reserve(assemblies[0u64].states.len() * JOINT_ROWS_MOST)
-        for si in 0u64..assemblies[0u64].states.len() {
-            let pair = assemblies[0u64].states[si].pair
-            let a: view SolverBody = sc.moving[pair.a.to_u64()]
-            let b: view SolverBody = sc.moving[pair.b.to_u64()]
-            let j_idx = links[assemblies[0u64].states[si].joint_index.to_u64()].joint_idx
-            build_substep_rows(joints[j_idx], mut assemblies[0u64].states[si], a, b, h, tick_dt, first, mut assemblies[0u64].ws.rows)
-        }
+    if assemblies.len() == 1u64 {
+        build_single_assembly_rows(mut assemblies[0u64], sc.moving.view_of(), joints, links, h, tick_dt, first)
         warm_start_joint_rows(assemblies[0u64].ws.rows.view_of(), mut sc.moving.slice_mut(0u64, nm))
-    } else if na > 1u64 {
-        for ai in 0u64..na {
-            assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
-            let nb_a = assemblies[ai].bodies.len()
-            assemblies[ai].ws.begin(assemblies[ai].bodies.view_of())
-            assemblies[ai].ws.rows.reserve(assemblies[ai].states.len() * JOINT_ROWS_MOST)
-            for si in 0u64..assemblies[ai].states.len() {
-                let pair = assemblies[ai].states[si].pair
-                let a: view SolverBody = assemblies[ai].bodies[pair.a.to_u64()]
-                let b: view SolverBody = assemblies[ai].bodies[pair.b.to_u64()]
-                let j_idx = links[assemblies[ai].states[si].joint_index.to_u64()].joint_idx
-                build_substep_rows(joints[j_idx], mut assemblies[ai].states[si], a, b, h, tick_dt, first, mut assemblies[ai].ws.rows)
-            }
-            warm_start_joint_rows(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].bodies.slice_mut(0u64, nb_a))
-            assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-        }
+    } else {
+        each_assembly(mut assemblies, mut sc.moving, spread, |mut a, moving| {
+            assembly_begin_substep(mut a, moving, joints, links, h, tick_dt, first)
+        })
     }
     for c in 0u64..nc {
         let p = sc.contacts[c].pair
@@ -389,9 +388,17 @@ fn start_small_solve(
     }
 }
 
+@deterministic
+priv fn any_unsettled(assemblies: Vec<JointAssembly>) -> bool {
+    for ai in 0u64..assemblies.len() { if !assemblies[ai].ws.settled { return true } }
+    false
+}
+
 /// The passes before the bodies of a small group move.
 @deterministic
-fn solve_small_bias(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, bias_iters: u64, joint_passes: JointPasses) {
+fn solve_small_bias(
+    mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, bias_iters: u64, joint_passes: JointPasses, spread: bool,
+) {
     let nc = sc.contacts.len()
     let nm = sc.moving.len()
     let na = assemblies.len()
@@ -399,13 +406,8 @@ fn solve_small_bias(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembl
     for pass in 0u64..bias_iters {
         if na == 1u64 {
             assemblies[0u64].ws.solve_there(mut sc.moving.slice_mut(0u64, nm), inv_h, free)
-        } else if na > 1u64 {
-            for ai in 0u64..na {
-                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
-                let nb_a = assemblies[ai].bodies.len()
-                assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
-                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-            }
+        } else if any_unsettled(assemblies) {
+            each_assembly(mut assemblies, mut sc.moving, spread, |mut a, moving| { assembly_solve_there_step(mut a, moving, inv_h, free) })
         }
         if nc > 0u64 {
             solve_contacts_symm_bias(mut sc.contacts.slice_mut(0u64, nc), mut sc.moving.slice_mut(0u64, nm), inv_h)
@@ -424,25 +426,10 @@ fn solve_small_bias(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembl
                     assemblies[0u64].ws.gradient.interrupt()
                 }
             }
-        } else if na > 1u64 {
-            for ai in 0u64..na {
-                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
-                let nb_a = assemblies[ai].bodies.len()
-                let ch = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, pass, joint_passes, free)
-                let settled = joint_passes.is_settled(ch)
-                assemblies[ai].busy = !settled && joint_passes.bias > bias_iters
-                if assemblies[ai].busy && pass + 1u64 == bias_iters {
-                    if !assemblies[ai].ws.settle(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, bias_iters, joint_passes) {
-                        assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
-                    } else if free {
-                        assemblies[ai].busy = false
-                    } else {
-                        assemblies[ai].ws.guided = false
-                        assemblies[ai].ws.gradient.interrupt()
-                    }
-                }
-                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-            }
+        } else {
+            each_assembly(mut assemblies, mut sc.moving, spread, |mut a, moving| {
+                assembly_solve_back_step(mut a, moving, inv_h, pass, bias_iters, joint_passes, free)
+            })
         }
     }
     let any_busy = false
@@ -459,37 +446,26 @@ fn solve_small_bias(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembl
                 let _ = solve_rows_dir(mut assemblies[0u64].ws.rows.slice_mut(0u64, nr), mut sc.moving.slice_mut(0u64, nm), inv_h, true, false, false)
             }
         } else {
-            for ai in 0u64..na {
-                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
-                let nb_a = assemblies[ai].bodies.len()
-                if assemblies[ai].busy {
-                    let _ = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes.bias - 1u64, joint_passes, free)
-                } else {
-                    let nr = assemblies[ai].ws.rows.len()
-                    let _ = solve_rows_dir(mut assemblies[ai].ws.rows.slice_mut(0u64, nr), mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, true, false, false)
-                }
-                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-            }
+            each_assembly(mut assemblies, mut sc.moving, spread, |mut a, moving| {
+                assembly_solve_busy_step(mut a, moving, inv_h, joint_passes, free)
+            })
         }
     }
 }
 
 /// The passes after they have moved. Adds up the forces of the substep.
 @deterministic
-fn relax_small_island(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, joint_passes: JointPasses) {
+fn relax_small_island(
+    mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, joint_passes: JointPasses, spread: bool,
+) {
     let nc = sc.contacts.len()
     let nm = sc.moving.len()
     let na = assemblies.len()
     // Bias-free velocity relaxation
     if na == 1u64 {
         assemblies[0u64].ws.relax(mut sc.moving.slice_mut(0u64, nm), inv_h, joint_passes, true)
-    } else if na > 1u64 {
-        for ai in 0u64..na {
-            assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
-            let nb_a = assemblies[ai].bodies.len()
-            assemblies[ai].ws.relax(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes, true)
-            assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-        }
+    } else {
+        each_assembly(mut assemblies, mut sc.moving, spread, |mut a, moving| { assembly_relax_step(mut a, moving, inv_h, joint_passes) })
     }
     if nc > 0u64 {
         let mov_sl = sc.moving.slice_mut(0u64, nm)
@@ -602,8 +578,8 @@ priv fn prepare_and_solve_small_island(
             }
         }
         // 3 and 4. Joint rows, warm start and bias passes
-        start_small_solve(mut sc, mut assemblies, joints, links, h, tick_dt, s == 0u64)
-        solve_small_bias(mut sc, mut assemblies, inv_h, bias_iters, joint_passes)
+        start_small_solve(mut sc, mut assemblies, joints, links, h, tick_dt, s == 0u64, false)
+        solve_small_bias(mut sc, mut assemblies, inv_h, bias_iters, joint_passes, false)
 
         // 5. Integrate positions & orientations
         for i in dc..nm {
@@ -633,7 +609,7 @@ priv fn prepare_and_solve_small_island(
         }
 
         // 7 to 9. Bias-free relaxation, restitution and the forces of the substep
-        relax_small_island(mut sc, mut assemblies, inv_h, joint_passes)
+        relax_small_island(mut sc, mut assemblies, inv_h, joint_passes, false)
     }
 
     keep_small_joints(mut sc, assemblies)
