@@ -192,3 +192,33 @@ test "blocks that disagree about a node still give a closed surface" {
         for p in kept { assert std.f64.abs(kernel.max(kernel.max(std.f64.abs(p.x), std.f64.abs(p.y)), std.f64.abs(p.z)) - half * cell) < 0.1 * cell }
     }
 }
+
+/// A box that is seen only near one of its ends.
+priv struct Hidden { half: f64, cell: f64 }
+impl Distance for Hidden {
+    @deterministic
+    fn at(f: Self, p: DVec3, items: [u32], mut scratch: Scratch) -> Value { Distance.at(Doubt { half: f.half, cell: f.cell }, p, items, mut scratch) }
+    @deterministic
+    fn relevant(f: Self, p: DVec3, reach: f64, _items: [Item]) -> Option<Vec<Item>> {
+        if p.x - reach > 3.0 * f.cell - f.half { return .None }
+        .Some([Item { source: 0, hint: NONE }])
+    }
+    @deterministic
+    fn everything(_f: Self) -> Vec<u32> { [0, 1] }
+    @deterministic
+    fn bulge(_f: Self) -> f64 { 0.0 }
+    @deterministic
+    fn loose(_f: Self, _items: [u32]) -> f64 { 1.0e-6 }
+}
+test "a surface is followed to its end, however much of it was not seen" {
+    let cell = 0.01f64
+    let f = Hidden { half: 30.3 * cell, cell }
+    let b = DVec3.splat(f.half)
+    let grid = Grid.new<Hidden>(f, kernel.Bounds { min: -b, max: b }, cell)
+    let (points, triangles) = Contour.new<Hidden>(f, grid).mesh(grid)
+    let .Some(web) = Web.new(move points, move triangles) else { assert false; return }
+    let (kept, _) = web.finish()
+    let far = -kernel.INFINITY
+    for p in kept { far = kernel.max(far, p.x) }
+    assert std.f64.abs(far - f.half) < 0.1 * cell
+}
