@@ -218,6 +218,44 @@ class CachePrunerTests(unittest.TestCase):
                     skipped = release_env.prune_blood_cache(cache, max_gb=0.000001, auto=True)
                     self.assertEqual(skipped["skipped"], "recent")
 
+    def test_the_limit_of_the_cache_follows_the_room_on_the_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for free, limit in ((0, 12), (10, 17), (30, 27), (500, 40)):
+                with mock.patch.object(release_env.shutil, "disk_usage", return_value=mock.Mock(free=free << 30)):
+                    self.assertEqual(release_env.cache_max_gb(tmp, {}), limit)
+            self.assertEqual(release_env.cache_max_gb(tmp, {"PE_CACHE_MAX_GB": "3"}), 3)
+            self.assertEqual(release_env.cache_max_gb(tmp, {"BLOOD_CACHE_MAX_GB": "off"}), 0)
+            (Path(tmp) / "a").write_bytes(b"x" * 64)
+            kept = release_env.prune_blood_cache(tmp, env={"BLOOD_CACHE_MAX_GB": "0"})
+            self.assertEqual((kept["skipped"], kept["freedBytes"]), ("disabled", 0))
+
+    @unittest.skipIf(os.name == "nt", "with-env needs a shell")
+    def test_both_rules_for_the_limit_of_the_cache_agree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def said(**more):
+                env = {"HOME": tmp, "PATH": os.environ["PATH"], "BLOOD_CACHE_DIR": tmp + "/cache", **more}
+                run = subprocess.run([ROOT / "scripts/with-env", "printenv", "BLOOD_CACHE_MAX_GB"],
+                                     env=env, capture_output=True, text=True, check=True)
+                return int(run.stdout)
+            # Something else may write to the disk in between.
+            self.assertAlmostEqual(said(), release_env.cache_max_gb(tmp, {}), delta=1)
+            self.assertEqual(said(PE_CACHE_MAX_GB="7"), 7)
+            self.assertEqual(said(BLOOD_CACHE_MAX_GB="9", PE_CACHE_MAX_GB="7"), 9)
+
+    def test_caches_of_threaded_players_go_a_week_after_their_last_use(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("atomic-old", "atomic-new", "objs"):
+                (Path(tmp) / name / "objs").mkdir(parents=True)
+                (Path(tmp) / name / "objs/o.o").write_bytes(b"x" * 64)
+            past = time.time() - 8 * 86400
+            for folder in ("atomic-old/objs", "atomic-old", "objs/objs", "objs"):
+                os.utime(Path(tmp) / folder, (past, past))
+            for dry_run in (True, False):
+                done = release_env.prune_blood_cache(tmp, max_gb=1, dry_run=dry_run)
+                self.assertEqual((done["freedBytes"], done["method"]), (64, ["unused-atomic"]))
+                self.assertEqual((Path(tmp) / "atomic-old").exists(), dry_run)
+            self.assertTrue((Path(tmp) / "atomic-new/objs/o.o").is_file() and (Path(tmp) / "objs/objs/o.o").is_file())
+
 
 class WasmSpeedupTests(unittest.TestCase):
     def _make_minimal_repo(self, base):
