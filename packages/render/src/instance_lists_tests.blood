@@ -477,7 +477,7 @@ priv fn list_pictures(run: ListRun, frames: u32) -> Vec<[u64; 7]> {
         l.look_from(run, t, eye, look, sun)
         l.frame.lamps.clear()
         if run.reach {
-            for s in spheres { l.frame.lamps.add(s.truncate().add(shift), s.w) }
+            for s in spheres { l.frame.lamps.add(s.truncate().add(shift), s.w, 0.0f32) }
             l.frame.lamps.sort()
         }
         if run.anew { l.forget() }
@@ -1040,7 +1040,7 @@ test "fixed props follow visibility, lamps, detail, forget_model, origin shifts 
             l.frame.keyed = frame % 3u32 == 0u32
             l.frame.lamps_known = true
             l.frame.lamps.clear()
-            l.frame.lamps.add(pe_math.Vec3.zero(), 8.0f32)
+            l.frame.lamps.add(pe_math.Vec3.zero(), 8.0f32, 0.0f32)
             l.frame.lamps.sort()
             let f0 = OrthoFrustum.from_clip(clip)
             let f1 = OrthoFrustum.between(clip, 1u32)
@@ -1621,6 +1621,50 @@ test "levels over the same vertices follow the texels of each sun map and never 
     let (far, coarse) = drawn(40.0f32)
     assert far == (12u32, 6u32)
     assert coarse == [(12u32, 6u32), (18u32, 3u32), (12u32, 6u32), (12u32, 6u32), (12u32, 6u32)]
+}
+
+test "levels over the same vertices follow the lamp that samples them most finely" {
+    let unit = PieceBounds { lo: pe_math.vec3(-1.0f32, -1.0f32, -1.0f32), hi: pe_math.vec3(1.0f32, 1.0f32, 1.0f32) }
+    // What lamps and sun draw, with these lamps at their distance from the box and the eye this far away.
+    let drawn = |away: f32, lamps: [(f32, f32)]| -> ((u32, u32), (u32, u32), u64) {
+        let model = DrawModel {
+            pieces: [ModelPiece { first: 0u32, count: 12u32, rest: unit }], glass: [], base: .Some(0u32)
+            steps: [ModelStep { below: 100.0f32, ranges: [[12u32, 6u32]] }, ModelStep { below: 30.0f32, ranges: [[18u32, 3u32]] }]
+        }
+        let plan = InstanceLists.new([move model], [SceneActor { tag: 1u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])] }])
+        let eye = pe_math.vec3(0.0f32, 0.0f32, away)
+        let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+            .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+        plan.frame.sight.look([ListView { eye, clip, px: 500.0f32, compact: false }])
+        plan.frame.sun = .Some([OrthoFrustum.from_clip(clip); 5])
+        plan.frame.lamps_known = true
+        plan.frame.keyed = true
+        for (gap, sharp) in lamps { plan.frame.lamps.add(pe_math.vec3(1.0f32 + gap, 0.0f32, 0.0f32), 8.0f32, sharp) }
+        plan.frame.lamps.sort()
+        plan.frame.reset = true
+        plan.frame.picture = 1u32
+        plan.prepare([], [])
+        plan.commit([.Full, .Full, .Full, .Full, .Full], [], [], [.None, .None])
+        assert plan.keys.len() == 1u64
+        let (lamp, sun) = (plan.shadow.draws[0u64], plan.sun_static[0u64].draws[0u64])
+        ((lamp.first, lamp.count), (sun.first, sun.count), plan.keys[0u64].stamp)
+    }
+    // It is 3.5 m across. The maps of the sun do not say how finely they sample.
+    let (fine, sun, fine_stamp) = drawn(10.0f32, [(2.0f32, 64.0f32)])
+    assert fine == (0u32, 12u32)
+    assert sun == (0u32, 12u32)
+    let (half, sun, half_stamp) = drawn(10.0f32, [(4.0f32, 64.0f32)])
+    assert half == (12u32, 6u32)
+    assert sun == (0u32, 12u32)
+    assert half_stamp != fine_stamp
+    assert drawn(10.0f32, [(7.0f32, 32.0f32)]).0 == (18u32, 3u32)
+    assert drawn(10.0f32, [(7.0f32, 32.0f32), (2.0f32, 64.0f32)]).0 == (0u32, 12u32)
+    assert drawn(10.0f32, [(7.0f32, 0.0f32)]).0 == (0u32, 12u32)
+    // What the camera draws may change without touching the depth that a lamp has kept.
+    let (again, sun, again_stamp) = drawn(40.0f32, [(4.0f32, 64.0f32)])
+    assert again == half
+    assert sun == (12u32, 6u32)
+    assert again_stamp == half_stamp
 }
 
 test "what a simulation moves takes the detail of its shadows where no camera sees it" {
