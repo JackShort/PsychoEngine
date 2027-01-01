@@ -261,7 +261,7 @@ struct Chase { to: [f32; 3], feet: Vec<[f32; 3]>, lookAhead: f32, profile: str }
 struct Step { next: [f32; 3], remaining: f32, status: u32 }
 
 pub fn step(mut s: State, mut f: pe.Frame) {
-    let ask = Chase { to: s.player, feet: s.feet, lookAhead: 3.0f32, profile: "walk" }
+    let ask = Chase { to: s.player, feet: s.feet.clone(), lookAhead: 3.0f32, profile: "walk" }
     let steps = f.plugin("navigation").rows<Chase, Step>(mut f, "flow", ask)
     for i in 0u64..steps.len() {
         if steps[i].status == 0u32 { s.walk_towards(i, steps[i].next, steps[i].remaining) }
