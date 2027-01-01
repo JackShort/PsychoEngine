@@ -29,6 +29,7 @@ priv fn measure(path: str, ticks: u64, rounds: u64) -> Result<str, str> needs { 
     let taken: Vec<u64> = []
     let deep = 0.0
     let deepest = 0.0
+    let (touching, over, far_over) = (0u64, 0u64, 0u64)
     let who = ""
     for round in 0u64..rounds {
         if round > 0u64 { moment.physics = saved.clone_physics() }
@@ -37,9 +38,15 @@ priv fn measure(path: str, ticks: u64, rounds: u64) -> Result<str, str> needs { 
             moment.step()?
             taken.push(std.sys.Clock.now() - start)
             if round > 0u64 { continue }
-            let (mean, worst, pair) = moment.overlaps()
-            deep += mean / ticks.to_f64()
-            if worst > deepest { deepest = worst; who = " ($pair)" }
+            for e in moment.physics.events.view_of() {
+                if e.sensor || e.phase is .End { continue }
+                let in_it = e.penetration.to_f64()
+                touching += 1u64
+                deep += in_it
+                if in_it > 0.01 { over += 1u64 }
+                if in_it > 0.03 { far_over += 1u64 }
+                if in_it > deepest { deepest = in_it; who = " (${e.a} and ${e.b})" }
+            }
         }
     }
     let count = taken.len()
@@ -48,7 +55,7 @@ priv fn measure(path: str, ticks: u64, rounds: u64) -> Result<str, str> needs { 
     let all = 0u64
     for t in taken.view_of() { all += t }
     taken.sort()
-    .Ok("${moment.physics.entries.len()} bodies, ${ticks} ticks on ${std.sync.SimPool.configured_threads()} threads: mean ${ms(all / count)} ms, median ${ms(taken[count / 2u64])}, longest ${ms(taken[count - 1u64])}, first ${ms(first)}; end ${moment.physics.fingerprint()}\njoints apart by ${um(gap)} mm, at most ${um(widest)} mm\nbodies in each other by ${um(deep)} mm, at most ${um(deepest)} mm${who}\n${tally(moment.physics.tally)}")
+    .Ok("${moment.physics.entries.len()} bodies, ${ticks} ticks on ${std.sync.SimPool.configured_threads()} threads: mean ${ms(all / count)} ms, median ${ms(taken[count / 2u64])}, longest ${ms(taken[count - 1u64])}, first ${ms(first)}; end ${moment.physics.fingerprint()}\njoints apart by ${um(gap)} mm, at most ${um(widest)} mm\nbodies in each other by ${um(deep / std.num.max(touching, 1u64).to_f64())} mm, at most ${um(deepest)} mm${who}, a tick ${ms(over * 1_000_000u64 / ticks)} by more than 10 mm and ${ms(far_over * 1_000_000u64 / ticks)} by more than 30 mm\n${tally(moment.physics.tally)}")
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
