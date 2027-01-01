@@ -293,6 +293,17 @@ test "latest_previous_build finds newest verified build for job incremental reus
             .Some((found_id, found_dir)) => assert found_id == b2 && found_dir == "${root}/.engine/builds/${b2}"
             .None => assert false
         }
+        // A picture of one revision never shows the build of another
+        assert q.latest_build_of(root, "r_0") is .Some((of_first, _)) && of_first == b1
+        assert q.latest_build_of(root, "r_1") is .Some((of_second, _)) && of_second == b2
+        assert q.latest_build_of(root, "r_2") is .None
+        // Another revision with the same content has the same build, which only its job says
+        let _ = q.store_job(JobRecord {
+            id: "j", actor: "a", session_id: "s", revision: "r_2", operation: "build.create", args_json: "{}",
+            state: .Succeeded, created: 0u64, updated: 0u64, attempts: 1u32, progress_json: .None,
+            result_json: .Some("{\"build\":\"${b1}\"}"), error_json: .None,
+        })
+        assert q.latest_build_of(root, "r_2") is .Some((of_third, _)) && of_third == b1
 
         // Tamper b2 manifest -> falls back cleanly to verified b1!
         assert (try std.sys.Fs.write("${root}/.engine/builds/${b2}/manifest.json", std.bytes.of_str("{\"build\":\"${b2}\",\"wire\":\"tampered\"}"))).is_ok()
@@ -302,33 +313,6 @@ test "latest_previous_build finds newest verified build for job incremental reus
         }
         assert find_latest_build_dir_on_disk(root) is .Some((disk_id, _)) && disk_id == b1
     }
-}
-
-test "a revision has the build of its own content, not the newest one" {
-    let all = pe_plugin.GrantSet.all()
-    let svc = EngineService.with_actor_and_grants("maker", all, "/projects/builds", Project.blank("builds", "Builds"))
-    let st = move svc.store
-    let Result.Ok((sess, _)) = st.open_session("maker", .Some("main"), "main", all, all) else { assert false; return }
-    let .Ok(first) = st.branch_head("main") else { assert false; return }
-    let .Ok(next) = st.read_revision(first) else { assert false; return }
-    let .Ok(ops) = parse_json_obj(r#"{"ops":[{"op":"create","id":"one","at":[1,2,3]}]}"#) else { assert false; return }
-    assert apply_patch_batch(mut next, ops) is .Ok(_)
-    let .Ok(second) = st.commit_tree(sess, first, .None, next, "second") else { assert false; return }
-    let q = JobQueue.new("prev")
-    assert q.build_of(st, first) is .None
-    assert q.pin_build_seal("b1", first, "m1", "{}") is .Ok(_)
-    std.test.assert_eq("its own", q.build_of(st, first) ?? "", "b1")
-    assert q.build_of(st, second.id) is .None
-    // A build that came out the same as the first has no seal of its own.
-    let .Ok(job) = q.enqueue("maker", sess.id, second.id, "build.create", "{}") else { assert false; return }
-    job.state = .Succeeded
-    job.result_json = .Some("{\"build\":\"b1\"}")
-    let _ = q.store_job(move job)
-    std.test.assert_eq("by its job", q.build_of(st, second.id) ?? "", "b1")
-    assert q.pin_build_seal("b2", second.id, "m2", "{}") is .Ok(_)
-    std.test.assert_eq("newer", q.build_of(st, second.id) ?? "", "b2")
-    std.test.assert_eq("still its own", q.build_of(st, first) ?? "", "b1")
-    assert q.build_of(st, "r_unknown") is .None
 }
 
 test "Venom worker traps count distinct attempts and ignore quiet interruptions" {

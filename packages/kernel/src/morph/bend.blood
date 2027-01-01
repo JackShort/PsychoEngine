@@ -1,0 +1,538 @@
+/// The slider of a joint. Bones pinch the skin where it bends: every point goes the straight way between the places
+/// that its bones send it to. From a straight shape, and the same shape sculpted bent at some angles, this finds one
+/// move of the skin, made before the bones turn it, that brings it onto the bent shapes.
+///
+/// The skin is read on a net around the limb, in rings along its middle line. Each place of the net is turned by the
+/// joint as the model's own weights say. A ray from the middle line, turned along with it, finds where the bent shape
+/// has its surface. Undoing the turn gives the move that leads there. One move has to serve all angles, more or less
+/// full, so it is the best one for all of them together, and as smooth as it can be. Skin deep inside the fold cannot be
+/// seen from there. It goes along with its neighbours, and stays inside the bent shapes.
+namespace kernel.morph
+
+/// Places around the limb.
+priv const AROUND: u64 = 64
+/// Rings on the longer side of the joint.
+priv const RINGS: u64 = 34
+/// Where a slider begins to end, as a part of its reach.
+pub const ENDS: f64 = 0.76
+/// Skin with a share between these folds into itself on the inner side of the bend.
+priv const FOLDS: [f64; 2] = [0.02, 0.98]
+/// How much hidden skin draws in to the middle, so that it cannot show at the side of the fold.
+priv const DRAWN: f64 = 0.25
+/// What a bend that hides a place has to say there, next to 1 for one that shows it.
+priv const HIDDEN: f64 = 0.02
+/// How much each place leans on its neighbours.
+priv const SMOOTH: f64 = 0.5
+priv const ROUNDS: u64 = 300
+/// A bend says the less about a place the nearer that is to the fold, over so many places. A sculpt has a soft web there,
+/// which two halves that lie on each other cannot have.
+priv const WEB: u32 = 4
+/// How often hidden skin is put back inside, and by how much of a ring.
+priv const HOLDS: u64 = 8
+priv const MARGIN: f64 = 0.4
+/// What a place that was put back has to say there.
+priv const PINNED: f64 = 10.0
+
+/// Where a joint bends, and about what. A positive angle turns what hangs on it by the right hand rule.
+@derive(Copy)
+pub struct Hinge {
+    pub at: DVec3
+    /// As long as 1.
+    pub axis: DVec3
+}
+/// Where the bones send a point that follows the joint by `share`, when it bends by `angle` radians.
+@deterministic
+pub fn Hinge.pose(h: Hinge, p: DVec3, share: f64, angle: f64) -> DVec3 { h.at + h.turn(p - h.at, share, angle) }
+/// The same for a way instead of a place.
+@deterministic
+pub fn Hinge.turn(h: Hinge, v: DVec3, share: f64, angle: f64) -> DVec3 {
+    let (a, b) = (1.0 - share + share * kernel.cos(angle), share * kernel.sin(angle))
+    let (along, flat) = h.split(v)
+    along + flat * a + DVec3.cross(h.axis, flat) * b
+}
+/// The way that `turn` sends to `v`.
+@deterministic
+pub fn Hinge.unturn(h: Hinge, v: DVec3, share: f64, angle: f64) -> DVec3 {
+    let (a, b) = (1.0 - share + share * kernel.cos(angle), share * kernel.sin(angle))
+    let (along, flat) = h.split(v)
+    along + (flat * a - DVec3.cross(h.axis, flat) * b) * (1.0 / kernel.max(a * a + b * b, 1.0e-9))
+}
+priv fn Hinge.split(h: Hinge, v: DVec3) -> (DVec3, DVec3) {
+    let along = h.axis * DVec3.dot(v, h.axis)
+    (along, v - along)
+}
+
+/// One of the bends that a slider is made from.
+@derive(Copy)
+pub struct Bend {
+    /// Radians.
+    pub angle: f64
+    /// How full the slider is there.
+    pub value: f64
+}
+/// Small bends are seen most, and a slider is nearly empty there, so they count more.
+@deterministic
+pub fn Bend.counts(b: Bend) -> f64 {
+    let d = kernel.degrees(b.angle)
+    if d <= 60.0 { 4.0 } else if d <= 100.0 { 4.0 - (d - 60.0) / 40.0 } else { kernel.max(3.0 - (d - 100.0) / 15.0, 1.0) }
+}
+
+/// Skin at rest, with what moves it.
+pub struct Skin {
+    pub points: Vec<DVec3>
+    pub triangles: Vec<[u32; 3]>
+    /// How far each point follows the joint, from 0 to 1.
+    pub share: Vec<f64>
+}
+/// A body of triangles that need not share their points. Those at one place become one, so that it knows inside from
+/// outside at its edges. Its triangles keep their numbers.
+@deterministic
+pub fn loose_body(points: [DVec3], triangles: [[u32; 3]]) -> kernel.check.Body {
+    let s = kernel.Solid.empty()
+    let one = s.surface(kernel.Surface.new("skin", unwrap.SurfaceKind.Free))
+    let (seen, own) = (Map.new<Mark, u32>(), Vec.with_capacity<u32>(points.len()))
+    for p in points {
+        let key = Mark.of(p)
+        if seen.get_cloned(key) is .Some(i) { own.push(i); continue }
+        own.push(s.points.len().to_u32())
+        seen.insert(key, s.point(p))
+    }
+    for t in triangles { s.triangle([own[t[0].to_u64()], own[t[1].to_u64()], own[t[2].to_u64()]], one) }
+    kernel.check.Body.new(s)
+}
+
+/// A place of the net on the skin of the model.
+@derive(Copy)
+priv struct Spot {
+    triangle: u32
+    /// How much it has of the corners of its triangle.
+    of: [f64; 3]
+    share: f64
+    /// How much further out it lies than the straight shape.
+    wide: f64
+}
+/// How well the skin meets the sculpt at one bend, in metres.
+@derive(Copy, Show)
+pub struct Fit {
+    pub middle: f64
+    /// Nine of ten places are closer than this.
+    pub nine: f64
+    pub most: f64
+    /// Where the furthest one is: along the limb from the joint, and around it from the inner side, in radians.
+    pub at: [f64; 2]
+}
+pub struct Seen {
+    pub bend: Bend
+    pub before: Fit
+    pub after: Fit
+    /// Places that the sculpt shows, folds away, and has no surface for.
+    pub shown: u64
+    pub folded: u64
+    pub missing: u64
+    /// From where to where along the limb the folded ones are, and how far around from the inner side.
+    pub fold: [f64; 3]
+    /// How far hidden skin sticks out of the sculpt at most, without the slider and with it.
+    pub pokes: [f64; 2] = [0.0, 0.0]
+}
+
+/// The net around a joint with the move of each of its places.
+pub struct Joint {
+    pub hinge: Hinge
+    /// Along the limb to the side that stays, out of the inner side of the bend, and across.
+    pub along: DVec3
+    inner: DVec3
+    side: DVec3
+    /// The first ring, and the step to the next.
+    from: f64
+    step: f64
+    /// For each ring.
+    pub middle: Vec<DVec3>
+    keep: Vec<f64>
+    /// For each place.
+    radius: Vec<f64>
+    by: Vec<DVec3>
+    pub bends: Vec<Bend>
+    pub seen: Vec<Seen>
+    /// Places that no bend shows.
+    pub shut: u64
+}
+
+@deterministic
+priv fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = kernel.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+/// The way out of the middle line at a place of a ring.
+@deterministic
+priv fn Joint.out(j: Joint, i: u64) -> DVec3 {
+    let a = kernel.TAU * i.to_f64() / AROUND.to_f64()
+    j.inner * kernel.cos(a) + j.side * kernel.sin(a)
+}
+pub fn Joint.reach(j: Joint) -> [f64; 2] { [-j.from, j.from + j.step * (j.middle.len() - 1).to_f64()] }
+
+/// Find the middle line of a limb: in each ring, the place from where opposite sides are as far away as each other.
+@deterministic
+priv fn Joint.centre(mut j: Joint, body: kernel.check.Body, thin: f64, far: f64) -> Vec<bool> {
+    let rings = j.middle.len()
+    let found = kernel.check.each<(DVec3, bool)>(rings, 1, |r: u64| -> (DVec3, bool) {
+        let at = j.middle[r]
+        let whole = false
+        for _ in 0u64..4 {
+            let hits = [body.ray(at, j.out(i), thin, far) for i in 0..AROUND]
+            let shift = DVec3.ZERO
+            let pairs = 0u64
+            for i in 0..AROUND / 2 {
+                if hits[i] is .Some(a) { if hits[i + AROUND / 2] is .Some(b) {
+                    shift = shift + j.out(i) * (a.distance - b.distance)
+                    pairs += 1
+                } }
+            }
+            whole = pairs * 8 >= AROUND * 3
+            if !whole { break }
+            at = at + shift * (1.0 / pairs.to_f64())
+        }
+        (at, whole)
+    })
+    for r in 0..rings { if found[r].1 { j.middle[r] = found[r].0 } }
+    [f.1 for f in found]
+}
+
+/// What is known of a joint before its slider: where it bends, which way the limb goes, and how far the slider reaches
+/// to the side that bends and to the one that stays.
+pub struct Limb {
+    pub hinge: Hinge
+    /// From the joint to the one that it hangs on.
+    pub up: DVec3
+    pub reach: [f64; 2]
+}
+
+/// Measure the sculpts and find the slider. `straight` is the unbent sculpt, if the skin is not that shape itself.
+@deterministic
+pub fn bend(skin: Skin, limb: Limb, straight: Option<kernel.check.Body>, sculpts: [(Bend, kernel.check.Body)]) -> Joint fails { kernel.Fault } {
+    let body = loose_body(skin.points, skin.triangles)
+    let j = lay_net(body, limb, straight)?
+    let rings = j.middle.len()
+    let n = rings * AROUND
+    let first = if straight is .Some(s) { s } else { body }
+    let thin = thinnest(j)
+    let far = 4.0 * kernel.max(limb.reach[0], limb.reach[1])
+    // Every place on the straight shape and on the model.
+    let spots = kernel.check.each<Option<(f64, Spot)>>(n, 32, |k: u64| -> Option<(f64, Spot)> {
+        let (r, i) = (k / AROUND, k % AROUND)
+        let (from, out) = (j.middle[r], j.out(i))
+        let .Some(own) = body.ray(from, out, thin, far) else { return .None }
+        let wide = if straight is .Some(s) {
+            let .Some(there) = s.ray(from, out, thin, far) else { return .None }
+            there.distance
+        } else { own.distance }
+        let c = body.corners(own.triangle)
+        let of = shares_of(from + out * own.distance, c)
+        let t = skin.triangles[own.triangle.to_u64()]
+        let share = 0.0
+        for e in 0u64..3 { share += of[e] * skin.share[t[e].to_u64()] }
+        .Some((wide, Spot { triangle: own.triangle, of, share: kernel.clamp(share, 0.0, 1.0), wide: own.distance / kernel.max(wide, 1.0e-9) }))
+    })
+    for k in 0..n { j.radius.push(if spots[k] is .Some(s) { s.0 } else { 0.0 }) }
+    even_gaps(mut j.radius, rings)
+    // What each sculpt shows of them.
+    let found: Vec<Vec<Look>> = []
+    for (b, sculpt) in sculpts {
+        j.bends.push(b)
+        found.push(kernel.check.each<Look>(n, 32, |k: u64| -> Look {
+            let .Some((_, spot)) = spots[k] else { return .Missing }
+            look(j, sculpt, k, spot.share, b.angle, thin, far)
+        }))
+    }
+    let share = [if s is .Some(x) { x.1.share } else { 0.0 } for s in spots]
+    // Hidden skin has to stay inside each sculpt. Where it does not, it is held to the surface there.
+    let held: Vec<Vec<Option<DVec3>>> = [Vec.filled(n, .None) for _ in sculpts]
+    let says = [beside_fold(x, rings) for x in found]
+    for round in 0u64..HOLDS {
+        j.shut = solve(mut j, share, found, says, held)
+        if round + 1 == HOLDS { break }
+        for b in 0..sculpts.len() {
+            let out = poking(j, sculpts[b].1, share, found[b], j.bends[b], 1.0)
+            for k in 0..n {
+                let .Some(p) = out[k] else { continue }
+                held[b][k] = .Some(p.point + (p.point - p.from) * (MARGIN * j.step / p.far))
+            }
+        }
+    }
+    // How close it comes, on the model's own triangles.
+    let moved = [j.at(p) for p in skin.points]
+    for b in 0..sculpts.len() {
+        let seen = judge(j, skin, moved, spots, found[b], j.bends[b])
+        for (i, full) in [(0u64, 0.0f64), (1, 1.0)] {
+            for p in poking(j, sculpts[b].1, share, found[b], j.bends[b], full) { if p is .Some(x) { seen.pokes[i] = kernel.max(seen.pokes[i], x.far) } }
+        }
+        j.seen.push(move seen)
+    }
+    move j
+}
+
+/// A ray starts this far from the middle line, so that it does not meet the fold of the middle line itself.
+@deterministic
+priv fn thinnest(j: Joint) -> f64 { 0.02 * (j.from.abs() + j.step) }
+
+@deterministic
+priv fn lay_net(body: kernel.check.Body, limb: Limb, straight: Option<kernel.check.Body>) -> Joint fails { kernel.Fault } {
+    let bad = |message: str, fix: str| -> kernel.Fault { kernel.Fault.new("bad_joint", message).with_fix(fix) }
+    let (low, high) = (limb.reach[0], limb.reach[1])
+    let step = kernel.max(low, high) / RINGS.to_f64()
+    if !(low > 0.0 && high > 0.0 && step > 1.0e-7) { fail bad("The slider has no reach.", "reach: 0.15") }
+    let axis = limb.hinge.axis
+    let along = limb.up
+    let (below, above) = ((low / step + 1.0e-6).to_u64(), (high / step + 1.0e-6).to_u64())
+    let j = Joint {
+        hinge: limb.hinge, along, inner: DVec3.ZERO, side: DVec3.ZERO, from: -step * below.to_f64(), step
+        middle: [], keep: [], radius: [], by: [], bends: [], seen: [], shut: 0
+    }
+    let first = if straight is .Some(s) { s } else { body }
+    let (thin, far) = (0.02 * low, 4.0 * kernel.max(low, high))
+    let whole: Vec<bool> = []
+    for round in 0u64..3 {
+        j.inner = DVec3.cross(along, axis)
+        if DVec3.length(j.inner) < 0.5 { fail bad("The joint turns about the limb itself, which does not fold any skin.", "axis: [1, 0, 0]") }
+        j.along = along
+        j.inner = DVec3.normalize_or_zero(j.inner)
+        j.side = DVec3.cross(j.inner, j.along)
+        // Later rounds start on the line that the last one found.
+        let old = j.middle.clone()
+        j.middle = [limb.hinge.at + along * (j.from + step * r.to_f64()) for r in 0..below + above + 1]
+        if round > 0 { for r in 0..old.len() { if whole[r] {
+            let off = old[r] - j.middle[r]
+            j.middle[r] = j.middle[r] + off - along * DVec3.dot(off, along)
+        } } }
+        whole = j.centre(first, thin, far)
+        if !whole[below] { fail bad("There is no closed skin around the joint, so nothing shows where its middle is.", "Name the parts of the limb with `skin`, and check where the joint stands.") }
+        if round == 2 { break }
+        // The line through the middles is the way of the limb.
+        let (sum, n) = (DVec3.ZERO, 0.0f64)
+        for r in 0..whole.len() { if whole[r] { sum = sum + j.middle[r]; n += 1.0 } }
+        let mean = sum * (1.0 / n)
+        let way = DVec3.ZERO
+        for r in 0..whole.len() { if whole[r] { way = way + (j.middle[r] - mean) * (j.from + step * r.to_f64()) } }
+        along = kernel.normalize_or(way - axis * DVec3.dot(way, axis), along)
+    }
+    // Only the rings that hang together with the joint.
+    let (a, b) = (below, below)
+    while a > 0 && whole[a - 1] { a -= 1 }
+    while b + 1 < whole.len() && whole[b + 1] { b += 1 }
+    if below - a < 6 || b - below < 6 { fail bad("The skin ends right at the joint, so there is nothing to bend on one side of it.", "Name both parts of the limb with `skin`.") }
+    j.middle = [j.middle[r] for r in a..b + 1]
+    j.from = -step * (below - a).to_f64()
+    for _ in 0u64..3 {
+        let old = j.middle.clone()
+        for r in 1..old.len() - 1 { j.middle[r] = old[r] * 0.5 + (old[r - 1] + old[r + 1]) * 0.25 }
+    }
+    let (down, up) = (-j.from, step * (b - below).to_f64())
+    for r in 0..j.middle.len() {
+        let h = j.from + step * r.to_f64()
+        j.keep.push(1.0 - smooth(ENDS, 0.99, if h < 0.0 { -h / down } else { h / up }))
+    }
+    move j
+}
+
+/// What one sculpt shows of one place of the net: where its surface is.
+@derive(Copy)
+priv enum Look { Shown { at: DVec3 }, Folded, Missing }
+
+@deterministic
+priv fn look(j: Joint, sculpt: kernel.check.Body, k: u64, share: f64, angle: f64, thin: f64, far: f64) -> Look {
+    let (r, i) = (k / AROUND, k % AROUND)
+    let h = j.hinge
+    let from = h.pose(j.middle[r], share, angle)
+    let out = kernel.Mat3.from_axis_angle(h.axis, share * angle).vec(j.out(i))
+    let inside = DVec3.dot(j.out(i), j.inner) > 0.2
+    if inside && share > FOLDS[0] && share < FOLDS[1] { return .Folded }
+    let .Some(hit) = sculpt.ray(from, out, thin, far) else { return .Missing }
+    // The halves meet in the plane through the joint that lies halfway, on the inner side. Skin beyond it is the other half's.
+    let half = kernel.Mat3.from_axis_angle(h.axis, 0.5 * angle)
+    let at = from + out * hit.distance
+    let (over, deep) = (DVec3.dot(at - h.at, half.vec(j.along)), DVec3.dot(at - h.at, half.vec(j.inner)))
+    if deep > 0.0 && (if share < 0.5 { over < 0.0 } else { over > 0.0 }) { return .Folded }
+    .Shown { at }
+}
+
+/// What a bend has to say about each place that it shows: 1, and less beside the fold.
+@deterministic
+priv fn beside_fold(found: [Look], rings: u64) -> Vec<f64> {
+    let far = [if x is .Folded { 0u32 } else { WEB } for x in found]
+    for step in 1u32..WEB {
+        let last = far.clone()
+        for k in 0..far.len() {
+            if last[k] <= step { continue }
+            let (r, i) = (k / AROUND, k % AROUND)
+            let near = [if r > 0 { k - AROUND } else { k }, if r + 1 < rings { k + AROUND } else { k }, r * AROUND + (i + 1) % AROUND, r * AROUND + (i + AROUND - 1) % AROUND]
+            if near.any({ n => last[n] + 1 == step }) { far[k] = step }
+        }
+    }
+    [(x.to_f64() / WEB.to_f64()) * (x.to_f64() / WEB.to_f64()) for x in far]
+}
+
+/// A hidden place that is not hidden: where it is, the surface nearest to it, and how far that is.
+@derive(Copy)
+priv struct Poke { from: DVec3, point: DVec3, far: f64 }
+@deterministic
+priv fn poking(j: Joint, sculpt: kernel.check.Body, share: [f64], found: [Look], b: Bend, full: f64) -> Vec<Option<Poke>> {
+    kernel.check.each<Option<Poke>>(found.len(), 32, |k: u64| -> Option<Poke> {
+        let r = k / AROUND
+        if found[k] is .Shown { .. } || j.keep[r] <= 0.0 { return .None }
+        let from = j.hinge.pose(j.middle[r] + j.out(k % AROUND) * j.radius[k] + j.by[k] * (b.value * full), share[k], b.angle)
+        let .Some(near) = sculpt.nearest(from, kernel.INFINITY) else { return .None }
+        if near.signed > 1.0e-6 { .Some(Poke { from, point: near.point, far: near.signed }) } else { .None }
+    })
+}
+
+/// The best move of each place over all bends, and as smooth as it can be: each place also wants to go where its
+/// neighbours go. One that every bend shows hardly gives way, and hidden skin does little else. Returns how many places
+/// no bend shows.
+@deterministic
+priv fn solve(mut j: Joint, share: [f64], found: [Vec<Look>], says: [Vec<f64>], held: [Vec<Option<DVec3>>]) -> u64 {
+    let rings = j.middle.len()
+    let n = rings * AROUND
+    let axis = j.hinge.axis
+    let shut = 0u64
+    // For the way along the axis and the way in the plane of the turn: what the bends want, and how much.
+    let (along, flat) = (Vec.filled(n, 0.0f64), Vec.filled(n, DVec3.ZERO))
+    let (much, wide) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    for k in 0..n {
+        let out = j.out(k % AROUND) * j.radius[k]
+        let place = j.middle[k / AROUND] + out
+        let any = false
+        for b in 0..found.len() {
+            let Bend { angle, value } = j.bends[b]
+            let goal: Option<DVec3> = if found[b][k] is .Shown { at } { any = true; .Some(at) } else { held[b][k] }
+            let .Some(at) = goal else {
+                // Hidden skin draws in a little.
+                along[k] += HIDDEN * value * -DRAWN * DVec3.dot(out, axis)
+                much[k] += HIDDEN * value * value
+                wide[k] += HIDDEN * value * value
+                continue
+            }
+            let w = share[k]
+            let way = j.hinge.at + j.hinge.unturn(at - j.hinge.at, w, angle) - place
+            // Halfway round, bones draw the skin together, and a move shows that much less.
+            let (c, s) = (1.0 - w + w * kernel.cos(angle), w * kernel.sin(angle))
+            let counts = j.bends[b].counts() * (if found[b][k] is .Shown { .. } { says[b][k] } else { PINNED })
+            let less = counts * (c * c + s * s)
+            let a = DVec3.dot(way, axis)
+            along[k] += counts * value * a
+            much[k] += counts * value * value
+            flat[k] = flat[k] + (way - axis * a) * (less * value)
+            wide[k] += less * value * value
+        }
+        if !any { shut += 1 }
+        let first = axis * (along[k] / much[k]) + flat[k] * (1.0 / wide[k])
+        if j.by.len() < n { j.by.push(first) } else { j.by[k] = first }
+    }
+    for _ in 0u64..ROUNDS {
+        for k in 0..n {
+            let (r, i) = (k / AROUND, k % AROUND)
+            let (below, above) = (if r > 0 { k - AROUND } else { k }, if r + 1 < rings { k + AROUND } else { k })
+            let even = (j.by[below] + j.by[above] + j.by[r * AROUND + (i + 1) % AROUND] + j.by[r * AROUND + (i + AROUND - 1) % AROUND]) * (0.25 * SMOOTH)
+            let a = DVec3.dot(even, axis)
+            j.by[k] = axis * ((along[k] + a) / (much[k] + SMOOTH)) + (flat[k] + even - axis * a) * (1.0 / (wide[k] + SMOOTH))
+        }
+    }
+    for k in 0..n { j.by[k] = j.by[k] * j.keep[k / AROUND] }
+    shut
+}
+
+/// Places that the ray missed take the width of their ring.
+@deterministic
+priv fn even_gaps(mut radius: Vec<f64>, rings: u64) {
+    for r in 0..rings {
+        let (sum, n) = (0.0f64, 0.0f64)
+        for i in 0..AROUND { if radius[r * AROUND + i] > 0.0 { sum += radius[r * AROUND + i]; n += 1.0 } }
+        for i in 0..AROUND { if radius[r * AROUND + i] <= 0.0 { radius[r * AROUND + i] = sum / kernel.max(n, 1.0) } }
+    }
+}
+@deterministic
+priv fn shares_of(p: DVec3, c: [DVec3; 3]) -> [f64; 3] {
+    let n = DVec3.cross(c[1] - c[0], c[2] - c[0])
+    let all = DVec3.dot(n, n)
+    if all <= 0.0 { return [1.0, 0.0, 0.0] }
+    let a = DVec3.dot(DVec3.cross(c[2] - c[1], p - c[1]), n) / all
+    let b = DVec3.dot(DVec3.cross(c[0] - c[2], p - c[2]), n) / all
+    [a, b, 1.0 - a - b]
+}
+
+/// The place of a point in the net: its ring and its column, whole and broken, and how far out it is.
+@deterministic
+priv fn Joint.place(j: Joint, p: DVec3) -> Option<(f64, f64, f64)> {
+    let v = (DVec3.dot(p - j.hinge.at, j.along) - j.from) / j.step
+    if !(v > 0.0 && v < (j.middle.len() - 1).to_f64()) { return .None }
+    let r = v.to_u64()
+    let off = p - kernel.lerp(j.middle[r], j.middle[r + 1], v - r.to_f64())
+    let (x, z) = (DVec3.dot(off, j.side), DVec3.dot(off, j.inner))
+    let turn = pe_math.libm_atan2(x, z) / kernel.TAU
+    .Some((v, (if turn < 0.0 { turn + 1.0 } else { turn }) * AROUND.to_f64(), std.f64.sqrt(x * x + z * z)))
+}
+/// How a place at rest moves when the slider is full.
+@deterministic
+pub fn Joint.at(j: Joint, p: DVec3) -> DVec3 {
+    let .Some((v, u, out)) = j.place(p) else { return DVec3.ZERO }
+    let (r, i) = (v.to_u64(), std.num.min(u.to_u64(), AROUND - 1))
+    let (e, f) = (v - r.to_f64(), u - i.to_f64())
+    let (i2, low, high) = ((i + 1) % AROUND, r * AROUND, (r + 1) * AROUND)
+    let way = kernel.lerp(kernel.lerp(j.by[low + i], j.by[low + i2], f), kernel.lerp(j.by[high + i], j.by[high + i2], f), e)
+    let wide = (j.radius[low + i] * (1.0 - f) + j.radius[low + i2] * f) * (1.0 - e) + (j.radius[high + i] * (1.0 - f) + j.radius[high + i2] * f) * e
+    // A thicker limb or a sleeve folds farther out. Another limb at the same height does not take part.
+    let much = out / kernel.max(wide, 1.0e-6)
+    way * (kernel.clamp(much, 0.75, 1.5) * (1.0 - smooth(1.8, 2.6, much)))
+}
+/// How much of the slider is left at a place, from 0 beyond its ends to 1.
+@deterministic
+pub fn Joint.kept(j: Joint, p: DVec3) -> f64 {
+    let .Some((v, _, _)) = j.place(p) else { return 0.0 }
+    let r = v.to_u64()
+    j.keep[r] + (j.keep[r + 1] - j.keep[r]) * (v - r.to_f64())
+}
+
+/// How far the skin of the model is from a sculpt, without and with the slider.
+@deterministic
+priv fn judge(j: Joint, skin: Skin, moved: [DVec3], spots: [Option<(f64, Spot)>], found: [Look], b: Bend) -> Seen {
+    let out = Seen { bend: b, before: Fit.none(), after: Fit.none(), shown: 0, folded: 0, missing: 0, fold: [0.0; 3] }
+    let (bare, full): (Vec<(f64, u64)>, Vec<(f64, u64)>) = ([], [])
+    for k in 0..found.len() {
+        let r = k / AROUND
+        let h = j.from + j.step * r.to_f64()
+        if j.keep[r] < 0.999 { continue }
+        let .Shown { at } = found[k] else {
+            if found[k] is .Missing { out.missing += 1; continue }
+            out.folded += 1
+            let i = k % AROUND
+            out.fold[0] = kernel.min(out.fold[0], h)
+            out.fold[1] = kernel.max(out.fold[1], h)
+            out.fold[2] = kernel.max(out.fold[2], kernel.TAU * std.num.min(i, AROUND - i).to_f64() / AROUND.to_f64())
+            continue
+        }
+        let .Some((_, spot)) = spots[k] else { continue }
+        out.shown += 1
+        let middle = j.hinge.pose(j.middle[r], spot.share, b.angle)
+        let goal = middle + (at - middle) * spot.wide
+        let t = skin.triangles[spot.triangle.to_u64()]
+        let (p, q) = (DVec3.ZERO, DVec3.ZERO)
+        for e in 0u64..3 {
+            let v = t[e].to_u64()
+            p = p + j.hinge.pose(skin.points[v], skin.share[v], b.angle) * spot.of[e]
+            q = q + j.hinge.pose(skin.points[v] + moved[v] * b.value, skin.share[v], b.angle) * spot.of[e]
+        }
+        bare.push((kernel.distance(p, goal), k))
+        full.push((kernel.distance(q, goal), k))
+    }
+    out.before = Fit.of(j, move bare)
+    out.after = Fit.of(j, move full)
+    out
+}
+fn Fit.none() -> Fit { Fit { middle: 0.0, nine: 0.0, most: 0.0, at: [0.0, 0.0] } }
+@deterministic
+priv fn Fit.of(j: Joint, move all: Vec<(f64, u64)>) -> Fit {
+    if all.is_empty() { return Fit.none() }
+    all.sort_by_key { e => e }
+    let n = all.len()
+    let (most, k) = all[n - 1]
+    let turn = kernel.TAU * (k % AROUND).to_f64() / AROUND.to_f64()
+    Fit { middle: all[n / 2].0, nine: all[std.num.min(n * 9 / 10, n - 1)].0, most, at: [j.from + j.step * (k / AROUND).to_f64(), if turn > kernel.PI { turn - kernel.TAU } else { turn }] }
+}

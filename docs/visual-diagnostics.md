@@ -140,47 +140,18 @@ Budget accounting includes the merged byte ranges actually read back. If the des
 
 `material.measure` gives display RGB, luma, linear light, contrast, color cast and clipping for any region of a retained PNG or of one in the project. `measurements.context.tone` and `measurements.isolated.tone` use visible subject pixels in the color previews. For linear physical references, query `albedo` and `material` buffers.
 
-This `script.run` source shows a subject under two lights. Its input is `build`, `run`, `entity` and the camera's `eye` and `target`. The sheet has a row for each light. The `frames` have to agree in their digest, tick and recording.
-
-```venom
-@deterministic
-pub fn run(_s: str, _i: str) -> Result<str, str> {
-    .Ok(r#"{"calls":[
-  {"op":"view.diagnose","args":{
-    "build":"$input.build","run":"$input.run","entity":"$input.entity",
-    "camera":{"eye":"$input.eye","target":"$input.target","sun":[-0.7,1,0.9],"strength":3.5},
-    "passes":["color","direct","indirect","specular","material"],"overlays":[],"requestKey":"$task/morning"}},
-  {"op":"view.diagnose","args":{
-    "build":"$input.build","run":"$input.run","entity":"$input.entity",
-    "camera":{"eye":"$input.eye","target":"$input.target","sun":[0.8,0.4,-0.6],"strength":5,
-      "lights":[{"pos_radius":[-1.5,1.7,1,5],"color_watts":[1,0.21,0.06,30]}]},
-    "passes":["color","direct","indirect","specular","material"],"overlays":[],"requestKey":"$task/rim"}},
-  {"op":"view.buffer","args":{"artifact":"$calls.0.buffers.isolated.material","selection":"subject"}},
-  {"op":"view.sheet","args":{"columns":4,"tiles":[
-    {"label":"Morning color","artifact":"$calls.0.captures.isolated-color"},
-    {"label":"Morning direct","artifact":"$calls.0.captures.isolated-direct"},
-    {"label":"Morning indirect","artifact":"$calls.0.captures.isolated-indirect"},
-    {"label":"Morning specular","artifact":"$calls.0.captures.isolated-specular"},
-    {"label":"Rim color","artifact":"$calls.1.captures.isolated-color"},
-    {"label":"Rim direct","artifact":"$calls.1.captures.isolated-direct"},
-    {"label":"Rim indirect","artifact":"$calls.1.captures.isolated-indirect"},
-    {"label":"Rim specular","artifact":"$calls.1.captures.isolated-specular"}],
-    "requestKey":"$task/sheet"}}
-],"return":{
-  "verdict":"$calls.0.verdict","sheet":"$calls.3.image",
-  "buffers":{"material":{"artifact":"$calls.0.buffers.isolated.material","stats":"$calls.2.stats"}},
-  "frames":["$calls.0.frameStamp","$calls.1.frameStamp"]
-}}"#)
-}
-```
-
-The [diagnostics library](../examples/programs/lib/diagnostics.venom) holds the measured buffers against a reference. Run it with `script.run` as it is. Pass the `verdict` and the `buffers` of the result above, and your own reference values and tolerances:
+The program [light-study.venom](../examples/programs/light-study.venom) shows a subject under up to six lights and holds its buffers against a reference. The sheet has a row for each light, with the finished picture, the direct, the indirect and the specular light. The program stops if the world changed between the lights. `rules` hold your own reference values and tolerances:
 
 ```json
 {
-  "op": "checkMaterialReference",
-  "verdict": "pass",
-  "buffers": {"material": {"artifact": "ARTIFACT", "stats": {}}},
+  "entity": "pilot",
+  "tick": 42,
+  "camera": {"eye": [0.85, 1.61, 4.34], "target": [0, 1.078, 0], "fov": 32},
+  "lights": [
+    {"label": "Morning", "sun": [-0.7, 1, 0.9], "strength": 3.5},
+    {"label": "Rim", "sun": [0.8, 0.4, -0.6], "strength": 5,
+      "lights": [{"pos_radius": [-1.5, 1.7, 1, 5], "color_watts": [1, 0.21, 0.06, 30]}]}
+  ],
   "rules": [
     {"buffer": "material", "channel": "roughness", "minimum": 0.15, "maximum": 0.5},
     {"buffer": "material", "channel": "metallic", "target": 0.2, "tolerance": 0.08}
@@ -188,7 +159,7 @@ The [diagnostics library](../examples/programs/lib/diagnostics.venom) holds the 
 }
 ```
 
-It answers `pass` and one row in `checks` for each rule. A channel that `stats` lacks is an error.
+It answers `pass`, the `sheet` and one row in `checks` for each rule and light. A channel that the buffer lacks is an error. With `build` and `run` it looks at a run instead of the project's revision.
 
 `view.sheet` accepts up to 256 `{artifact,label}` PNG tiles and preserves source handles, frame keys and rectangles. `view.compare` compares same-sized PNGs, optionally within a region. The default threshold is two display codes per channel. It reports mismatch fields for camera, replay, pose, input, hardware, build, profile and sample conditions. Isolation is an intentional paired scope difference. A paired result can have matched conditions and different pixels. Diagnostic comparisons include alpha in the changed count and report separate RGB and alpha means. Changing the light setup deliberately changes capture conditions.
 
@@ -211,7 +182,7 @@ Keep the `image` artifact ID of each `render.sweep` tile. Pass two of them to `v
 
 `material.measure` gives the same tone numbers for one picture. `film.compare` adds `summary`, `psnr`, `ssim` and the others to each display frame that is not equal.
 
-Require `conditionsMatch` before you apply a tolerance. For sweep tiles it covers the profile, device, browser, jitter, resolution, exposure, tick, lens, seed, seat and commands. `sweep` in the reply gives the build, candidate, simulation digest and frame of each side, so you can check yourself which inputs were meant to differ. Old tiles without this metadata count as incompatible. Compare the tiles, not only the contact sheet.
+Require `conditionsMatch` before you apply a tolerance. For sweep tiles it covers the profile, device, browser, jitter, resolution, exposure, tick, lens, seed, seat, opening state and commands. `sweep` in the reply gives the build, candidate and simulation digest of each side, so you can check yourself which inputs were meant to differ. Old tiles without this metadata count as incompatible. Compare the tiles, not only the contact sheet.
 
 ## Reproduce the check
 

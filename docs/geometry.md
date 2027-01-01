@@ -32,7 +32,7 @@ The three levels have 128, 64 and 32 triangles. The middle of the physical surfa
 
 * Send 1–128 `items` to a read operation. The response includes ordered `rows`, `total`, `offset`, `truncated`, `cursor` and `revision`. `limit` defaults to 64 items per page. Resume with the same revision, request and output options. Pages stop at 960 KiB of rows.
 * Mesh summaries contain `levels` with bounds, counts, surface area, signed volume, buffer bytes and a digest. Volume is meaningful on a closed, consistently wound mesh. Set `buffers:true` for complete small meshes up to 8,000 vertices across levels. For larger buffers request `slice:{level:0,vertexOffset:0,triangleOffset:0,limit:1024}`. Each offset has its own continuation. Slice indices refer to the original vertex buffer. Limits are 1–4,096.
-* Supply `base`, `id` and a unique `requestKey` on edits. Preview with `dryRun:true`. Regenerate an existing `geometry.generate`, `geometry.instance` or `geometry.fit` by omitting `recipe`. `scene.patch` can combine `geometry.layer`, `geometry.generate`, `geometry.instance` and `geometry.remove`. `geometry.fit` is a standalone edit because it can read immutable local model data.
+* Supply `base`, `id` and a unique `requestKey` on edits. Preview with `dryRun:true`. Regenerate an existing `geometry.generate`, `geometry.instance` or `geometry.fit` by omitting `recipe`. Each of these is an edit of its own and not an operation of `scene.patch`. Call several of them from one `script.run` when they must succeed or fail together.
 
 ## Curves, sweeps and junctions
 

@@ -1,150 +1,34 @@
-// Pure-Venom scene authoring library (`examples/programs/lib/scene.venom`, `caps: []`, `@deterministic`).
-// Provides quaternion helpers (`turn`, `tilt`, `bank`), cylinder segment alignment (`segment_transform`),
-// static collider half-extents, circle profiles, Catmull-Rom curve sampling, and `SceneBuilder` ops emission.
+// Shared by the scene programs beside it. A program that says `@use scene` gets this file from scripts/author.py.
+// The tag `staged` marks the entities that a program has made. Each run removes them and makes them anew, and leaves
+// everything else in the project alone.
 
-@derive(Copy, Eq, Show)
-pub struct SegmentTransform {
-    pub translation: Vec3
-    pub rotation: Quat
-    pub length: f32
+/// What to build with. `ask` is the answer to give back as long as pages of old entities are missing.
+struct Restage { ask: Option<str>, staged: Vec<str>, gameplay: str, modules: std.Map<str, str>, also: std.json.Value }
+
+priv fn below(value: std.json.Value, key: str) -> std.json.Value {
+    match value.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
 }
 
-/// Yaw rotation about +Y (`turn(angle)`).
-@deterministic
-pub fn turn(angle: f32) -> Quat {
-    Quat.from_rotation_y(angle)
-}
-
-/// Pitch rotation about +X (`tilt(angle)`).
-@deterministic
-pub fn tilt(angle: f32) -> Quat {
-    Quat.from_rotation_x(angle)
-}
-
-/// Roll rotation about +Z (`bank(angle)`).
-@deterministic
-pub fn bank(angle: f32) -> Quat {
-    Quat.from_rotation_z(angle)
-}
-
-/// Half-extents of a static box collider from full `size`.
-@deterministic
-pub fn static_box_half_extents(size: Vec3) -> Vec3 {
-    size * 0.5f32
-}
-
-/// Aligns a +Y cylinder from `a` to `b` for compound models sharing one pick ID.
-@deterministic
-pub fn segment_transform(a: Vec3, b: Vec3) -> Result<SegmentTransform, str> {
-    let d = b - a
-    let len = d.length()
-    if len < 0.00001f32 {
-        return .Err("A segment needs two distinct points")
+/// Lists the entities of the last run, 128 at a time. `extra` is another call to make beside each page, or empty.
+/// Its last result is in `also`.
+fn restage(input: str, extra: str) -> Result<Restage, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let out = Restage { ask: .None, staged: [], gameplay: "$$input.gameplay", modules: std.Map.new<str, str>(), also: .Null }
+    // The first call has the sources and the later ones the names. script.run fills in the text of each source.
+    let names: Vec<str> = []
+    if below(req, "modules") is .Object { keys, .. } { for i in 0u64..keys.len() { names.push(keys[i].clone()) } }
+    if below(req, "names") is .List { items } { for i in 0u64..items.len() { names.push(items[i].as_str() ?? "") } }
+    for name in names { let _ = out.modules.insert(name.clone(), "$$input.modules.${name}") }
+    if below(req, "staged") is .List { items } { for i in 0u64..items.len() { out.staged.push(items[i].as_str() ?? "") } }
+    let next = ""
+    if below(req, "lastResults") is .List { items } {
+        let page = below(items[0u64], "result")
+        if below(page, "rows") is .List { items: rows } { for i in 0u64..rows.len() { out.staged.push(below(rows[i], "id").as_str() ?? "") } }
+        if items.len() > 1u64 { out.also = below(items[1u64], "result") }
+        let .Some(cursor) = below(page, "cursor").as_str() else { return .Ok(move out) }
+        next = ",\"cursor\":${std.json.encode(cursor)}"
     }
-    let denom_sq = 2.0f32 * len * (len + d.y)
-    let rot = if denom_sq < 0.0000000001f32 {
-        Quat.new(1.0f32, 0.0f32, 0.0f32, 0.0f32)
-    } else {
-        let f = std.f32.sqrt(denom_sq)
-        Quat.new(d.z / f, 0.0f32, -d.x / f, (len + d.y) / f)
-    }
-    .Ok(SegmentTransform {
-        translation: (a + b) * 0.5f32
-        rotation: rot
-        length: len
-    })
-}
-
-/// Generates `n` evenly spaced 2D points around a circle of radius `r`.
-@deterministic
-pub fn circle_profile(r: f32, n: u64) -> Vec<Vec2> {
-    let pts = Vec.with_capacity<Vec2>(n)
-    if n == 0u64 { return pts }
-    let step_a = 6.283185307f32 / n.to_f32()
-    for i in 0u64..n {
-        let a = step_a * i.to_f32()
-        let (sa, ca) = std.f32.sin_cos(a)
-        pts.push(Vec2.new(r * ca, r * sa))
-    }
-    pts
-}
-
-pub struct SceneBuilder {
-    pub ops: Vec<str>
-    pub entity_count: u64
-}
-
-pub fn SceneBuilder.new() -> SceneBuilder {
-    SceneBuilder { ops: [], entity_count: 0u64 }
-}
-
-pub fn SceneBuilder.remove_staged(mut b: SceneBuilder, ids: Vec<str>) {
-    for id in ids {
-        b.ops.push("{\"op\":\"remove\",\"entity\":${std.json.encode(id)}}")
-    }
-}
-
-pub fn SceneBuilder.begin(
-    mut b: SceneBuilder,
-    name: str,
-    description: str,
-    environment_json: str,
-    play_json: str,
-    eye: Vec3,
-    target: Vec3,
-    fov: f32,
-    terrain_json: str,
-    gameplay: str,
-) {
-    b.ops.push("{\"op\":\"game.set\",\"field\":\"name\",\"value\":${std.json.encode(name)}}")
-    b.ops.push("{\"op\":\"game.set\",\"field\":\"description\",\"value\":${std.json.encode(description)}}")
-    b.ops.push("{\"op\":\"game.set\",\"field\":\"environment\",\"value\":${environment_json}}")
-    b.ops.push("{\"op\":\"game.set\",\"field\":\"play\",\"value\":${play_json}}")
-    b.ops.push("{\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"game\"}")
-    b.ops.push("{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[${eye.x},${eye.y},${eye.z}]}")
-    b.ops.push("{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"target\",\"value\":[${target.x},${target.y},${target.z}]}")
-    b.ops.push("{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"fov\",\"value\":${fov}}")
-    b.ops.push("{\"op\":\"terrain.configure\",\"value\":${terrain_json}}")
-    b.ops.push("{\"op\":\"script.set\",\"id\":\"game\",\"source\":${std.json.encode(gameplay)}}")
-}
-
-pub fn SceneBuilder.entity(mut b: SceneBuilder, id: str, at: Vec3, components_json: str, parent: Option<str>) {
-    let p_part = match parent {
-        .Some(pid) => ",\"parent\":${std.json.encode(pid)}"
-        .None => ""
-    }
-    b.ops.push("{\"op\":\"create\",\"id\":${std.json.encode(id)},\"tags\":[\"staged\"]${p_part},\"at\":[${at.x},${at.y},${at.z}],\"components\":${components_json}}")
-    b.entity_count += 1u64
-}
-
-pub fn SceneBuilder.light(mut b: SceneBuilder, id: str, at: Vec3, color: str, lumens: f32, radius: f32, parent: Option<str>) {
-    b.entity(id, at, "{\"Light\":{\"color\":${std.json.encode(color)},\"lumens\":${lumens},\"radius\":${radius}}}", parent)
-}
-
-pub fn SceneBuilder.route(mut b: SceneBuilder, id: str, ticks: u64, commands_json: str, expect_json: str) {
-    b.ops.push("{\"op\":\"route.set\",\"id\":${std.json.encode(id)},\"route\":{\"ticks\":${ticks},\"seat\":0,\"commands\":${commands_json},\"expect\":${expect_json}}}")
-}
-
-pub fn SceneBuilder.to_patch_json(b: SceneBuilder, base: str, request_key: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(b.ops.len() * 128u64 + 128u64)
-    out.push_str("{\"base\":${std.json.encode(base)},\"requestKey\":${std.json.encode(request_key)},\"ops\":[")
-    for i in 0u64..b.ops.len() {
-        if i > 0u64 { out.push_byte(44u8) }
-        out.push_str(b.ops[i])
-    }
-    out.push_str("]}")
-    out.into_str_lossy()
-}
-
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => std.json.Value.Null }
-    let r = match req.get_view("radius") { .Some(v) => (v.as_f64() ?? 0.5).to_f32(), .None => 0.5f32 }
-    let n = match req.get_view("segments") { .Some(v) => v.as_u64() ?? 8u64, .None => 8u64 }
-    let seg = segment_transform(Vec3.ZERO, Vec3.new(0.0f32, 2.0f32, 0.0f32))?
-    let prof = circle_profile(r, n)
-    let sb = SceneBuilder.new()
-    sb.light("key", Vec3.new(0.0f32, 4.0f32, 2.0f32), "#ffffff", 240.0f32, 8.0f32, .None)
-    .Ok("{\"library\":\"scene\",\"tag\":\"staged\",\"segmentLength\":${seg.length},\"profilePoints\":${prof.len()},\"samplePatch\":${sb.to_patch_json("rev_0", "scene/sample")}}")
+    let more = if extra.is_empty() { "" } else { ",${extra}" }
+    out.ask = .Some("{\"continue\":true,\"nextInput\":{\"names\":${std.json.encode(names)},\"staged\":${std.json.encode(out.staged)}},\"calls\":[{\"op\":\"scene.query\",\"args\":{\"tag\":\"staged\",\"fields\":[\"id\"],\"limit\":128${next}}}${more}]}")
+    .Ok(move out)
 }

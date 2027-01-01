@@ -1,45 +1,93 @@
-// Pure-Venom authoring script converted from `plugins/vfx/examples/compare.psy` (`caps: []`, `@deterministic`).
-// Draws two effects with the same clock and cameras and compares the pictures. Both are undone again.
-// Pass input.left and input.right, input.capture for the settings of both, and input.limits for what may differ.
+// Draws two effects with the same clock and cameras and compares the pictures. Both are undone again. It needs the
+// authoring player. Without input it compares two seeds of the campfire: {"left":{"preset":"campfire"},
+// "right":{"preset":"campfire","seed":3},"limits":{"threshold":0,"maxMean":0,"maxFraction":0}}. `left` and `right` take the
+// arguments of vfx.sheet, but `seconds` and `distancesM` must be the same. `limits` says how much may differ for `pass`.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
+// Starts the effect with the values that each series of the sheet puts into `launch`.
+priv const GAME: str = r##"@derive(std.Json)
+pub struct State { pub launch: std.json.Value = std.json.Value.Null }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if f.tick != 1u32 { return }
+    let whole = s.launch.get_view("effect") is .Some(_)
+    f.plugin("vfx").call(mut f, "launched", if whole { "startSet" } else { "playSet" }, s.launch.clone())
+}
+"##
+
+/// Puts an effect and the script that starts it into the project, draws the sheet and takes both edits back.
+priv fn draw(plan: std.json.Value, want: std.json.Value, name: str, first: u64) -> str {
+    let value = match want.get_view("effect") { .Some(v) => "{\"effect\":${v.encode()}}", .None => "{\"preset\":${at(want, "preset").encode()}}" }
+    let shots = plan.encode()
+    "{\"op\":\"vfx.configure\",\"args\":{\"base\":\"$$head\",\"value\":${value},\"requestKey\":\"$$task/${name}/effect\"}},
+    {\"op\":\"scene.patch\",\"args\":{\"base\":\"$$head\",\"requestKey\":\"$$task/${name}/game\",\"ops\":[
+        {\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"game\"},{\"op\":\"script.set\",\"id\":\"game\",\"source\":${std.json.encode(GAME)}}]}},
+    {\"op\":\"render.sweep\",\"args\":{\"revision\":\"$$head\",\"requestKey\":\"$$task/${name}/sheet\",${shots[1u64..shots.len()]}},
+    {\"op\":\"revision.revert\",\"args\":{\"base\":\"$$head\",\"revision\":\"$$calls.${first + 1u64}.revision\",\"requestKey\":\"$$task/${name}/undo-game\"}},
+    {\"op\":\"revision.revert\",\"args\":{\"base\":\"$$head\",\"revision\":\"$$calls.${first}.revision\",\"requestKey\":\"$$task/${name}/undo-effect\"}}"
 }
 
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+// The value at a path such as "report.measurement.causes.0", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
     }
+    here
+}
+priv fn side(req: std.json.Value, name: str, other: str) -> std.json.Value {
+    match req.get_view(name) { .Some(v) => v.to_owned(), .None => std.json.Value.parse(other) catch { _ => std.json.Value.Null } }
 }
 
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/vfx/examples/compare.venom\",\"name\":\"compare\",\"opCount\":3,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"vfx.sheet\",\"args\":{\"seconds\":[0.5,1.5],\"distancesM\":[4],\"preset\":\"campfire\"}},{\"op\":\"vfx.configure\",")
-    out.push_str("\"args\":{\"base\":\"rev_0\",\"value\":{\"preset\":\"campfire\"},\"requestKey\":\"compare/plugin/left\"}},{\"op\":\"scene.patch\",\"args\":{\"base\":\"rev_2\",\"requestKey\":\"compare/scene/left\",\"ops\":[{\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"game")
-    out.push_str("\"},{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"@deterministic\\npub fn step(state: str, input: str) -> Result<str, str> {\\n    let _ = input\\n    // Pure-Venom fixed-step callback (plugins: vfx; methods: startSet, playSet)\\n")
-    out.push_str("    .Ok(state.clone())\\n}\"}]}}]}")
+priv fn sheet(want: std.json.Value) -> str {
+    let args = want.encode()
+    let more = ""
+    if want.get_view("seconds") is .None { more = "\"seconds\":[0.5,1.5]," }
+    if want.get_view("distancesM") is .None { more = "${more}\"distancesM\":[4]," }
+    "{\"op\":\"vfx.sheet\",\"args\":{${more}${args[1u64..args.len()]}}"
 }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let kept = std.json.Value.parse(state) catch { _ => return .Err("Expected the state of the last step") }
+    let step = at(req, "step").as_u64() ?? 0u64
+    let asked = if step == 0u64 { req.clone() } else { at(kept, "asked") }
+    let left = side(asked, "left", r##"{"preset":"campfire"}"##)
+    let right = side(asked, "right", r##"{"preset":"campfire","seed":3}"##)
+    let next = "\"continue\":true,\"asked\":${asked.encode()}"
+    if step == 0u64 { return .Ok("{${next},\"calls\":[${sheet(left)},${sheet(right)}]}") }
+    if step == 1u64 {
+        let plan = |i: u64| at(req, "lastResults.${i}.result.report.preview")
+        return .Ok("{${next},\"calls\":[${draw(plan(0u64), left, "left", 0u64)},${draw(plan(1u64), right, "right", 5u64)}]}")
+    }
+    let threshold = at(asked, "limits.threshold").as_f64() ?? 0.0f64
+    if step == 2u64 {
+        let .List { items: a } = at(req, "lastResults.2.result.tiles") else { return .Err("The left sheet has no tiles") }
+        let .List { items: b } = at(req, "lastResults.7.result.tiles") else { return .Err("The right sheet has no tiles") }
+        if a.len() != b.len() { return .Err("Both sides need the same number of pictures") }
+        let calls: Vec<str> = []
+        let labels: Vec<std.json.Value> = []
+        for i in 0u64..a.len() {
+            if at(a[i], "tick") != at(b[i], "tick") { return .Err("Both sides need the same times") }
+            labels.push(at(a[i], "label"))
+            calls.push("{\"op\":\"view.compare\",\"args\":{\"left\":${at(a[i], "image").encode()},\"right\":${at(b[i], "image").encode()},\"threshold\":${threshold}}}")
+        }
+        let sheets = "[${at(req, "lastResults.2.result.image").encode()},${at(req, "lastResults.7.result.image").encode()}]"
+        return .Ok("{${next},\"labels\":${std.json.encode(labels)},\"sheets\":${sheets},\"calls\":[${std.text.join(calls, ",")}]}")
+    }
+    let .List { items: pairs } = at(req, "lastResults") else { return .Err("Expected the comparisons") }
+    let rows: Vec<str> = []
+    let all = true
+    for i in 0u64..pairs.len() {
+        let difference = at(pairs[i], "result.difference")
+        let pass = (at(difference, "meanAbsolute").as_f64() ?? 1.0f64) <= (at(asked, "limits.maxMean").as_f64() ?? 0.0f64)
+            && (at(difference, "fraction").as_f64() ?? 1.0f64) <= (at(asked, "limits.maxFraction").as_f64() ?? 0.0f64)
+        all = all && pass
+        rows.push("{\"label\":${at(kept, "labels.${i}").encode()},\"pass\":${pass},\"difference\":${difference.encode()}}")
+    }
+    .Ok("{\"revision\":\"$$revision\",\"pass\":${all},\"sheets\":${at(kept, "sheets").encode()},\"pairs\":[${std.text.join(rows, ",")}]}")
 }

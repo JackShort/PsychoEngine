@@ -220,6 +220,10 @@ priv fn build_browser_capture_response_json(
         out_jb.push_raw(",\"streamedCells\":")
         out_jb.push_raw(sc_raw)
     }
+    if j_field_json(ra.br, "notices") is .Some(told) {
+        out_jb.push_raw(",\"notices\":")
+        out_jb.push_raw(told)
+    }
     if ra.br_audio_report_opt is .Some(ar_raw) {
         out_jb.push_raw(",\"audioReport\":")
         out_jb.push_raw(ar_raw)
@@ -371,18 +375,11 @@ priv fn prepare_render_capture(
 
     let head_rev = svc.store.branch_head(sess.branch)?
     let explicit_build = j_opt_str(args, "build")
-    let selected_rev = match j_opt_str(args, "revision") {
-        .Some(r) => r
-        .None => match explicit_build {
-            .Some(bid) => match preview_resolve_build_revision(svc, bid) {
-                .Some(rev) => rev
-                .None => return .Err(EngineFault.new("unknown_build", "unknown build '${bid}'"))
-            }
-            .None => head_rev.clone()
-        }
-    }
+    let selected_rev = preview_revision(svc, args, head_rev)?
     let settings = RenderCaptureSettings.parse("render.capture", args, env_backend)?
+    let tries = match args.get_view("candidate") { .Some(.Null) | .None => false, .Some(_) => true }
     if !settings.has_path_trace && settings.source == "replay" && is_preview_frame_capture("render.capture", args) {
+        if tries { return .Err(EngineFault.new("invalid_request", "a candidate draws the finished picture, so leave out passes, run and views of a mesh")) }
         let eff_browser_rt: Option<BrowserPreviewRuntime> = match browser_rt_opt {
             .Some(rt) => .Some(move rt)
             .None => match lazy_browser_repo_root {
@@ -397,7 +394,7 @@ priv fn prepare_render_capture(
             eff_browser_rt: move eff_browser_rt, req_key_opt: move req_key_opt, rhash: move rhash,
         })
     }
-    let proj = svc.store.read_revision(selected_rev)?
+    let proj = with_candidate(svc.store.read_revision(selected_rev)?, args)?
     settings.profile = preview_profile(proj, settings.profile, settings.has_path_trace)?
     let resolved = resolve_preview_backend(settings.backend_req, local_player_bin)?
     let audio_samples = if settings.audio && settings.frames > 1u32 {
@@ -407,6 +404,7 @@ priv fn prepare_render_capture(
     }
 
     if resolved.backend is .Browser {
+        if tries { return .Err(EngineFault.new("invalid_request", "the browser draws a finished build, which a candidate cannot change. Use backend native")) }
         let eff_browser_rt: Option<BrowserPreviewRuntime> = match browser_rt_opt {
             .Some(rt) => .Some(move rt)
             .None => match lazy_browser_repo_root {

@@ -78,6 +78,30 @@ A multiplayer authority can provide the same film source. Ask `network.recording
 
 Sound, video encoding and changes in how much a scene shows are not in it. Nothing that a benchmark draws is kept.
 
+## Example programs
+
+Each program in `examples/programs` runs with `script.run` and returns its result. Start with `cinema-arch.venom` in a blank project. It builds an arch and two people who walk through it, saves the take `stroll` and films it in the sequence `arch`. The others work on that film, or on yours if you name it in the input. They need no build and no player unless the table says so.
+
+```sh
+pe --session "$SID" script.run examples/programs/cinema-arch.venom --key arch
+pe --session "$SID" script.run examples/programs/cinema-focus.venom --input '{"shot":"arch","frame":150,"limitPx":0.2}' --key focus
+```
+
+| Program | What it does |
+| --- | --- |
+| [cinema-arch](../examples/programs/cinema-arch.venom) | Builds the stage, the take and a timeline of four shots, and compares a frame before and after a jump. |
+| [cinema-review](../examples/programs/cinema-review.venom) | Fits two people into a safe frame with a free and a locked camera, and sends a camera into the arch to see the collision. |
+| [cinema-focus](../examples/programs/cinema-focus.venom) | Finds one focus and f-number for several subjects. See [Focus in output pixels](cinema-focus.md). |
+| [cinema-lighting](../examples/programs/cinema-lighting.venom) | Adds a portrait light that follows somebody. See [Lighting a shot](cinema-lighting.md). |
+| [cinema-clipping](../examples/programs/cinema-clipping.venom) | Tries a near and a far plane and says which subjects they cut. See [Camera clipping planes](cinema-clipping.md). |
+| [cinema-motion](../examples/programs/cinema-motion.venom) | Flies straight over a point without a flip of the horizon. See [Turning an overhead camera](cinema-motion.md). |
+| [cinema-attach](../examples/programs/cinema-attach.venom) | Mounts a camera on an actor or on a joint. See [Actor direction](cinema-actors.md#direct-a-prepared-rig). |
+| [cinema-contact](../examples/programs/cinema-contact.venom) | Measures the distance between two points on actors and fails if it is off. |
+| [cinema-sampling](../examples/programs/cinema-sampling.venom) | Shows that one `samplingSeed` gives two recordings the same camera samples. |
+| [cinema-render](../examples/programs/cinema-render.venom) | Plans the delivery with all outputs. `"queue":true` renders it and needs the authoring player. |
+| [cinema-cues](../examples/programs/cinema-cues.venom), [cinema-monitor](../examples/programs/cinema-monitor.venom) | Check the sound and the measurements of a rendered plan. |
+| [cinema-levels](../examples/programs/cinema-levels.venom), [cinema-check](../examples/programs/cinema-check.venom) | Run in the projects `examples/witchlight` and `examples/periastron`. |
+
 ## Time and tracks
 
 A running game can play sequences of the same format as [cutscenes](cutscenes.md).
@@ -283,7 +307,7 @@ pe --session "$SID" film.metrics --plan "$PREVIEW" --subject oak-rider --shot ra
 
 A test accepts `lt`, `le`, `gt`, `ge`, `eq` or `ne`. `matches.ranges` lists the first 128 half-open intervals where the test passed, with `more` if truncated. Statistics count each distinct frame once in time order. Paged rows preserve the request order and duplicates. Use the returned `next` as `offset` or set `limit: 0` for the summary alone. Receipt scans check metadata. Use `film.verify` to detect deleted or changed media.
 
-Run `examples/programs/cinema-monitor.venom` with `input.plan` and optionally `input.shot` or `input.range`. Its `summary` has the first, minimum, maximum and last measured frames. It defaults to `lightChangeStops`. Supply `input.field` to measure another signal. Pass `input.subject` to default to `visibleFraction` and optionally `input.viewShot` to pick a contributing shot. Give the frames to `film.inspect` for an inspection sheet, and with `lightChangeStops` also the frame before each one to see both sides of the change.
+Run [cinema-monitor.venom](../examples/programs/cinema-monitor.venom) with `{"plan":"film_..."}`. It returns the first, lowest, highest and last frame of one signal, `lightChangeStops` unless `field` names another. With a `subject` it is `visibleFraction`. `shot`, `viewShot`, `range` and `frames` choose the frames. `"images":true` adds an inspection sheet of these frames, and for a change also of the frame before each one.
 
 Run `film.verify` with `plan`. Its counts and issues are meaningful for partial runs too. By default it checks up to three frames in parallel and reports issues in frame order. Use the host variable `ENGINE_CINEMA_VERIFY_THREADS` from 1 through 8 to set a different cap. A single frame can never start more than one checker. Then inspect committed files using `film.inspect` with `plan`, a selection of up to 64 frames, optional `channels` and `tileWidth`. Choose `png`, `beauty` or a pass name. The tool reads back actual files and validates channel storage, extent and color metadata. It emits a contact sheet and per-channel statistics, including linear luminance, extrema, coverage and integer ID counts where applicable. Use smaller groups when a sheet would exceed 8192 pixels per side or 16 megapixels.
 
@@ -363,11 +387,11 @@ A checkpoint belongs to one build of the engine, one version of the game, one se
 
 Set a local free-space reserve in whole GiB with `ENGINE_CINEMA_RESERVE_GIB`, default 1. At UHD keep additional room for the readback buffer, temporary writes and platform swap. For timing tests `ENGINE_CINEMA_DELAY_MS` can add up to 250 milliseconds per sample without changing frame times. Resolution, geometry, take length, GPU limits and readback all affect throughput.
 
-For a short check, run `examples/programs/cinema-check.venom` through `script.run` with `input.build` in a session of the Periastron project. It validates a four-frame timeline at a rational frame rate and samples its cameras on the CPU. Set `input.preview: true` to render the frames as well.
+For a short check, run [cinema-check.venom](../examples/programs/cinema-check.venom) through `script.run` in a session on `examples/periastron`. It validates a four-frame timeline at a rational frame rate, samples its cameras on the CPU and compares a frame before and after a jump. `{"preview":true}` renders the frames as well.
 
 An interruption test, since removed, cancelled a private four-frame job during the third pass, checked its first two staged passes through MCP and damaged one staged image without changing its size. Resume kept the intact beauty files and PCM without rewriting them, and a changed renderer was identified before launch.
 
-The programs of the Four Banners acceptance film are in `examples/programs`: `cinema-arch.venom` has its timeline, `cinema-sheet.venom` the ordered cut samples, `cinema-review.venom` the visibility, collision and fit tests, and `cinema-render.venom` the full 24-second UHD plan. They are written for the Four Banners project, which is not in the repository.
+The Four Banners project of this film is not in the repository. The [example programs](#example-programs) show the same steps on a small stage.
 
 The master is resource intensive. At 3840 × 2160 it renders 576 full frames, each with 32 subframe samples per integrated pass, plus independent frames for comparison. Budget hours of GPU time and tens of GiB of free storage in addition to the worker reserve and system swap.
 
@@ -377,7 +401,7 @@ The master is resource intensive. At 3840 × 2160 it renders 576 full frames, ea
 
 | Check | Observed result |
 | --- | --- |
-| Direction | The [programs](../examples/programs/cinema-arch.venom) ran through the public CLI. The MCP retry returned the original job and receipt. Two evaluations of frame 364 around a seek to frame 143 returned the same pose. All eight preview samples matched the master's pose and clock, including both sides of each cut. The preview queued zero master jobs. |
+| Direction | The authoring programs ran through the public CLI. The MCP retry returned the original job and receipt. Two evaluations of frame 364 around a seek to frame 143 returned the same pose. All eight preview samples matched the master's pose and clock, including both sides of each cut. The preview queued zero master jobs. |
 | Separate camera revision | Both riders fit the requested 5% safe rectangle at 50 mm for all 192 frames at 640 × 360. Constraining the rail produced 192 infeasible frames. The worker decoded 400 paired masks. A green standard reduced the companion's visible silhouette to 11.6% at frame 185. Framing alone does not guarantee visibility. |
 | Deliberate obstruction | The masks showed that `tree_8` obscured part or all of the rider in 336, 347). It was the dominant occluder in [336, 346). A separate camera collision test reported contact with the arch proxy near frame 336.35. The final master used the original camera revision. |
 | Images | 576 PNGs at 3840 × 2160 and 24 fps. Each frame also has linear half-float beauty, direct and indirect EXRs. The two diffuse passes precede atmospheric and display effects. The verifier checked 2,889 files totaling 48,153,069,925 bytes. |

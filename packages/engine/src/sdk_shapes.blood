@@ -1,0 +1,126 @@
+/// Operations and the methods of plugins in one line each, with the shape of the JSON that they take and give.
+namespace engine
+
+const SHAPES_ABOUT: str = "// `?` marks what can be left out. `Value` is any JSON, and in a script std.json.Value."
+
+/// 0 without a limit
+priv fn items_limit(schema: std.json.Value, name: str) -> u64 {
+    match schema.get_view(name) { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+}
+
+priv fn shape_of_kind(schema: std.json.Value, kind: str) -> str {
+    match kind {
+        "string" => "str"
+        "integer" => "i64"
+        "number" => "f64"
+        "boolean" => "bool"
+        "f32" | "f64" | "i32" | "u32" | "bool" | "null" => kind.clone()
+        "vec2" => "[f32; 2]"
+        "vec3" => "[f32; 3]"
+        "vec4" | "quat" => "[f32; 4]"
+        "entity" => "str | null"
+        "array" => {
+            let item = match schema.get_view("items") { .Some(v) => json_shape(v, false), .None => "Value" }
+            let lo = items_limit(schema, "minItems")
+            let hi = items_limit(schema, "maxItems")
+            if lo > 0u64 && lo <= 16u64 && lo == hi { "[${item}; ${lo}]" } else { "[${item}]" }
+        }
+        "object" | "" => {
+            let parts = Vec.new<str>()
+            if schema.get_view("properties") is .Some(.Object { keys, values }) {
+                let required = j_opt_str_list(schema, "required")
+                for i in 0u64..keys.len() {
+                    let mark = if required.contains(keys[i]) { "" } else { "?" }
+                    parts.push("${json_str_literal(keys[i])}${mark}: ${json_shape(values[i], false)}")
+                }
+            }
+            if !parts.is_empty() { "{${std.text.join(parts, ", ")}}" } else if kind == "object" { "{}" } else { "Value" }
+        }
+        _ => "Value"
+    }
+}
+
+/// The shape that a JSON schema describes. `plain` leaves out the session, which the engine gives to a program.
+fn json_shape(schema: std.json.Value, plain: bool) -> str {
+    let base = ""
+    for key in ["enum", "oneOf", "anyOf", "type"] {
+        // The `anyOf` of an object says which fields go together, and is no choice of shapes.
+        if key == "anyOf" && schema.get_view("properties") is .Some(_) { continue }
+        let .Some(.List { items }) = schema.get_view(key) else { continue }
+        let choices = Vec.new<str>()
+        for i in 0u64..items.len() {
+            choices.push(match key {
+                "enum" => items[i].encode()
+                "type" => shape_of_kind(schema, items[i].as_str() ?? "")
+                _ => json_shape(items[i], false)
+            })
+        }
+        if !choices.is_empty() { base = std.text.join(choices, " | "); break }
+    }
+    if base.is_empty() { base = shape_of_kind(schema, j_opt_str(schema, "type") ?? "") }
+    if plain { base = base.replace("\"session\": str, ", "").replace(", \"session\": str", "").replace("\"session\": str", "") }
+    if j_opt_bool(schema, "nullable", false) && !base.contains("null") { "${base} | null" } else { base }
+}
+
+/// `scene.query {"tag"?: str} -> {"rows": [Value]}`
+fn append_operation(mut out: std.bytes.Bytes, name: str, takes: std.json.Value, gives: std.json.Value) {
+    if command_allows_script(name) { out.push_str("${name} ${json_shape(takes, true)} -> ${json_shape(gives, false)}\n") }
+}
+
+fn operation_lines(host: EnginePluginHost) -> str {
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    out.push_str("// The operations that an authoring program can call, as {\"op\":\"scene.query\",\"args\":{\"component\":\"Visual\"}}.\n")
+    out.push_str("// `pe describe NAME` explains one of them.\n${SHAPES_ABOUT}\n\n")
+    for spec in command_catalog(host) {
+        append_operation(mut out, spec.name, object_value(public_input_schema(host, spec)), object_value(public_output_schema(host, spec.name, spec.result)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn shape_note(mut out: std.bytes.Bytes, about: str) {
+    let text = about.trim()
+    if !text.is_empty() { out.push_str("\n/// ${text.replace("\n", " ")}\n") }
+}
+
+/// What the simulation plugins of the engine offer to a game script. A project enables them one by one.
+fn plugin_lines(host: EnginePluginHost) -> str {
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    out.push_str("// The plugins that a game script can use once the project enables them, with their components and methods.\n")
+    out.push_str("//\n//     let ocean = f.plugin(\"ocean\")\n")
+    out.push_str("//     let answer = ocean.query<Args, Answer>(f, \"sample\", args)    // at once, for a `query`\n")
+    out.push_str("//     ocean.call(f, \"key\", \"wake\", args)                          // f.result<Answer>(\"key\") in the next tick, for a `call`\n")
+    out.push_str("//\n// Args and Answer are structs of the script with @derive(std.Json) and the fields that it needs.\n${SHAPES_ABOUT}\n")
+    let .Some(hooks) = host.world_hooks else { return out.into_str_lossy() }
+    let methods = hooks.catalog_methods
+    let components = host.schemas.names()
+    for entry in methods(hooks.filter_bits) {
+        if entry.methods.is_empty() && entry.components.is_empty() { continue }
+        out.push_str("\n// --- ${entry.plugin}\n")
+        for c in entry.components {
+            shape_note(mut out, c.about)
+            out.push_str("component ${c.name} ${json_shape(object_value(c.schema_json), false)}\n")
+        }
+        if entry.components.is_empty() {
+            for name in components {
+                let .Some(def) = host.schemas.get_view(name) else { continue }
+                if def.plugin.raw != entry.plugin { continue }
+                shape_note(mut out, def.summary)
+                out.push_str("component ${def.name} ${json_shape(object_value(def.schema_json), false)}\n")
+            }
+        }
+        for m in entry.methods {
+            shape_note(mut out, m.about)
+            let how = if m.command { "call" } else { "query" }
+            out.push_str("${how} ${json_str_literal(m.name)} ${json_shape(object_value(m.args_json), false)} -> ${json_shape(object_value(m.result_json), false)}\n")
+        }
+    }
+    out.into_str_lossy()
+}
+
+test "a shape keeps names, choices, lengths and what may be missing" {
+    let schema = object_value(r#"{"type":"object","properties":{"why-now":{"type":"array","minItems":2,"maxItems":2,"items":{"type":["integer","null"]}},"z":{"enum":["yes",false]},"x":{"type":"entity"},"rows":{"type":"array"},"any":{}},"required":["z"]}"#)
+    std.test.assert_eq("object", json_shape(schema, false), "{\"why-now\"?: [i64 | null; 2], \"z\": \"yes\" | false, \"x\"?: str | null, \"rows\"?: [Value], \"any\"?: Value}")
+    std.test.assert_eq("union", json_shape(object_value(r#"{"oneOf":[{"type":"quat"},{"type":"bool"}],"nullable":true}"#), false), "[f32; 4] | bool | null")
+    let call = object_value(r#"{"type":"object","properties":{"base":{"type":"string"},"session":{"type":"string"}},"required":["base","session"],"anyOf":[{"required":["base"]}]}"#)
+    std.test.assert_eq("call", json_shape(call, true), "{\"base\": str}")
+}

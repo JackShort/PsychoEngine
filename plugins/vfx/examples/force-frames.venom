@@ -1,42 +1,36 @@
-// Pure-Venom authoring script converted from `plugins/vfx/examples/force-frames.psy` (`caps: []`, `@deterministic`).
-// Lets the forces of an effect turn with its instance. The project does not change.
-// Gravity stays in the world unless you select it.
+// Lets the forces of the portal turn with the actor that carries it. Orbit, vortex, attract and repel act in the frame of
+// the world unless the module says otherwise. The program changes this in a copy and shows the frame of each force.
+// Nothing changes in the project. Pass `effect` to vfx.configure to use it.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
-
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+// The value at a path such as "report.measurement.causes.0", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
     }
+    here
 }
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/vfx/examples/force-frames.venom\",\"name\":\"force-frames\",\"opCount\":1,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"vfx.read\",\"args\":{\"preset\":\"portal\"}}]}")
-}
-
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    if at(req, "step").is_null() { return .Ok(r##"{"continue":true,"calls":[{"op":"vfx.read","args":{"preset":"portal"}}]}"##) }
+    let effect = at(req, "lastResults.0.result.report")
+    let changes: Vec<str> = []
+    if at(effect, "source.emitters") is .List { items: emitters } {
+        for i in 0u64..emitters.len() {
+            let .List { items: updates } = at(emitters[i], "update") else { continue }
+            for j in 0u64..updates.len() {
+                let kind = at(updates[j], "type").as_str() ?? ""
+                if kind != "orbit" && kind != "vortex" && kind != "attract" && kind != "repel" { continue }
+                let path = "emitters/${at(emitters[i], "id").as_str() ?? ""}/update/${at(updates[j], "id").as_str() ?? ""}/frame"
+                changes.push("{\"path\":${std.json.encode(path)},\"value\":\"instance\"}")
+            }
+        }
+    }
+    .Ok("{\"calls\":[{\"op\":\"vfx.read\",\"args\":{\"preset\":\"portal\",\"expected\":${at(effect, "digest").encode()},\"changes\":[${std.text.join(changes, ",")}]}}],
+        \"return\":{\"before\":${at(effect, "digest").encode()},\"digest\":\"$$last.report.digest\",\"emitters\":\"$$last.report.emitters\",\"effect\":\"$$last.report.source\"}}")
 }

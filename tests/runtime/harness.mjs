@@ -267,7 +267,7 @@ export async function initFixture(page,config){
   await page.evaluate(installTiles)
   await page.evaluate(installInterface)
   // A fixture page has only the renderer's files, so it gets the function's text.
-  return page.evaluate(async({batchSource,compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options,previewRanges=false,wholeTextures=false,orders='orders.venom'})=>{
+  return page.evaluate(async({batchSource,compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options,previewRanges=false,wholeTextures=false,orders='orders.venom',gameWasm,navigation})=>{
     const canvas=document.querySelector('canvas')
     const adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'})
     if(!adapter)throw Error('No WebGPU adapter')
@@ -298,17 +298,17 @@ export async function initFixture(page,config){
       .map(name=>fetchItem(prefix+'scenery/'+name+'.mesh'))).then(async files=>new Uint8Array(await new Blob(files).arrayBuffer()))
     const start=performance.now()
     const list=fetchItem('scenery.json',true)
-    const [{default:init,Game,Renderer,instantiateGameWasm,prepare_background,prepare_virtual_page},world,code,meta,base]=await Promise.all([
+    const [{default:init,Game,Renderer,instantiateGameWasm,prepare_background,prepare_virtual_page},world,code,meta,base,guest,walk]=await Promise.all([
        import('./'+client+'/player.js'),fetchItem('world.json',true),fetchItem(orders),
-       list,list.then(text=>fetchFoundation('',JSON.parse(text).pages))
+       list,list.then(text=>fetchFoundation('',JSON.parse(text).pages)),
+       // The compiled game script and the ground to walk on, which an export has as files of their own.
+       gameWasm&&fetchItem(gameWasm),navigation&&fetchItem(navigation)
     ])
     const wasm=await init()
-    // As the page of a game does: without its compiled script, none of the game's rules run.
-    const manifest=await fetchItem('manifest.json',true).then(JSON.parse,()=>null)
-    const rules=manifest?.gameWasm?await instantiateGameWasm(await fetchItem(manifest.gameWasm)):null
-    window.openGame=(text,bytes)=>{
-      const game=new Game(text,bytes)
-      if(rules)game.attachGameWasm(rules)
+    const program=guest&&await instantiateGameWasm(guest)
+    const openGame=(world,code)=>{
+      const game=walk?Game.with_navigation(world,code,walk):new Game(world,code)
+      if(program)game.attachGameWasm(program)
       return game
     }
     const g=openGame(world,code)
@@ -424,8 +424,14 @@ export async function initFixture(page,config){
     async function follow(camera,lens,start,bare=false){
       const g=window.g,tick=g.tick(),before=way
       way=null
-      // The player of an older build can't.
-      if(!r.filmHistoryStep)return
+      // This player can't, so the picture says what it leaves out.
+      if(!r.filmHistoryStep){
+        const fluids=!bare&&!!window.world.game.pluginConfigs?.fluids,models=r.filmSimulates?.()
+        if(tick>0&&(fluids||models))window.stillNotices=[{kind:'past_left_out',
+          message:`The browser does not play up to the moment of a picture what runs on the graphics card, so ${[fluids&&'fire and smoke',models&&'live cloth and hair'].filter(Boolean).join(' and ')} there look as if the game had just begun.`,
+          hint:fluids?'Take the picture with backend native.':'Look at it in a running player.'}]
+        return
+      }
       const plugins=!bare&&r.filmHistory(g),models=r.filmSimulates()
       if(!plugins&&!models)return
       const from=Math.max(start??before?.from??restBefore(tick),levelAt().entered)
@@ -474,7 +480,7 @@ export async function initFixture(page,config){
         return intervals
     }
     const {serveTiles,settleTiles}=tileStream(r,prepare_virtual_page,fetchItem)
-    Object.assign(window,{r,g,wasm,fetchItem,fetchFoundation,draw,drawStill,along,follow,restBefore,leavePast,pastRun,load,loadBackground,serveTiles,settleTiles,showPages,fillPages,settlePages,meta:JSON.parse(meta),world:JSON.parse(world)})
+    Object.assign(window,{r,g,openGame,wasm,fetchItem,fetchFoundation,draw,drawStill,along,follow,restBefore,leavePast,pastRun,load,loadBackground,serveTiles,settleTiles,showPages,fillPages,settlePages,meta:JSON.parse(meta),world:JSON.parse(world)})
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
   },{...config,batchSource:pipelineBatch.toString()})
 }
@@ -495,9 +501,11 @@ export function authored(name){
     if(done.status!==0)throw Error(`${name} was not exported: ${done.error??done.stdout+done.stderr}`)
   }
   const {build,project}=JSON.parse(fs.readFileSync(path.join(out,'author.json'),'utf8'))
-  return {root:path.join(project,'dist/web','app-'+build),client:'.',content:'.'}
+  const root=path.join(project,'dist/web','app-'+build)
+  const {gameWasm,files}=JSON.parse(fs.readFileSync(path.join(root,'manifest.json'),'utf8'))
+  return {root,client:'.',content:'.',gameWasm,navigation:files['navigation.tiles']&&'navigation.tiles'}
 }
-export async function fixture(callback,{width=1200,height=760,compact=false,scale=1,fixedProducts=false,root='target',content='demo',client='client',options}={}){
+export async function fixture(callback,{width=1200,height=760,compact=false,scale=1,fixedProducts=false,root='target',content='demo',client='client',options,gameWasm,navigation}={}){
  const server=await serve(root,{fixture:true})
  const browser=await openGPU()
  try{
@@ -505,7 +513,7 @@ export async function fixture(callback,{width=1200,height=760,compact=false,scal
    const errors=observe(page)
    await page.goto(server.url)
    console.log('browser',browser.version(),{width,height,compact,scale})
-   const info=await initFixture(page,{compact,width,height,scale,fixedProducts,client,content,options})
+   const info=await initFixture(page,{compact,width,height,scale,fixedProducts,client,content,options,gameWasm,navigation})
    console.log('renderer',info)
    await callback(page,errors)
    if(errors.length)throw Error(errors.join('\n').slice(0,2048))

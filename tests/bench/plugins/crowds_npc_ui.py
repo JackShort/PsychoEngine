@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """W7-P3 Differential Functional & Performance Parity Suite: crowds, npc, ui.
 
-Drives BOTH Rust (`origin/main`) and Venom (`origin/venom`) engines head-to-head
+Drives BOTH Rust (`origin/rust`) and Venom (`origin/main`) engines head-to-head
 in alternating ABBA order on identical deterministic workloads for the three
 plugins `crowds`, `npc`, and `ui`, emitting canonical JSON + Markdown reports
 using `tests/bench/common.py`.

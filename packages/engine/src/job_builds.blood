@@ -141,12 +141,37 @@ pub fn JobQueue.list_builds_ids(q: JobQueue) -> Vec<str> {
 /// Returns `(build_id, build_dir)` for the newest verified sealed build under `<root>/.engine/builds/`
 /// matching `WIRE_FORMAT`, for incremental build reuse (`origin/main:crates/engine/src/jobs.rs::previous_build`).
 pub fn JobQueue.latest_previous_build(q: JobQueue, root: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    q.newest_build(root, .None)
+}
+
+/// The same among the builds of one revision.
+pub fn JobQueue.latest_build_of(q: JobQueue, root: str, revision: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    q.newest_build(root, .Some(revision.clone()))
+}
+
+/// A seal names the first revision that led to its build. Another one with the same content has the
+/// same build, which only its job says.
+priv fn JobQueue.builds_from_jobs(q: JobQueue, revision: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..q.jobs.len() {
+        let j = q.jobs.val(i)
+        if j.operation != "build.create" || j.revision != revision { continue }
+        let .Some(text) = j.result_json else { continue }
+        let .Ok(result) = parse_json_obj(text) else { continue }
+        if j_opt_str(result, "build") is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+priv fn JobQueue.newest_build(q: JobQueue, root: str, of: Option<str>) -> Option<(str, str)> needs { std.sys.Fs } {
     if root.is_empty() { return .None }
+    let made = match of { .Some(revision) => q.builds_from_jobs(revision), .None => Vec.new<str>() }
     let i = q.seal_order.len()
     while i > 0u64 {
         i -= 1u64
         let id = q.seal_order[i]
         let .Some(seal) = q.seals.get_view(id) else { continue }
+        if of is .Some(revision) && seal.revision != revision && !made.contains(id) { continue }
         let place = build_place(root, id)
         let manifest = std.sys.Fs.read_text("${place}/manifest.json") catch { _ => continue }
         if pe_codec.sha256_str(manifest) != seal.manifest_sha256 { continue }
@@ -154,26 +179,6 @@ pub fn JobQueue.latest_previous_build(q: JobQueue, root: str) -> Option<(str, st
         if j_opt_str(mv, "build") != .Some(id.clone()) { continue }
         if j_opt_str(mv, "wire") != .Some(WIRE_FORMAT) { continue }
         return .Some((id.clone(), place))
-    }
-    .None
-}
-
-/// The newest finished build of what `revision` holds: of itself, or of another revision with the same content.
-pub fn JobQueue.build_of(q: JobQueue, st: ProjectStore, revision: str) -> Option<str> {
-    let .Some(asked) = st.revisions.get_view(revision) else { return .None }
-    let same = |other: str| other == revision || (match st.revisions.get_view(other) { .Some(r) => r.tree == asked.tree, .None => false })
-    let i = q.seal_order.len()
-    while i > 0u64 {
-        i -= 1u64
-        if q.seals.get_view(q.seal_order[i]) is .Some(seal) && same(seal.revision) { return .Some(seal.build_id.clone()) }
-    }
-    // A build that came out the same as an earlier one keeps its seal. Only the job says whose it is as well.
-    i = q.order.len()
-    while i > 0u64 {
-        i -= 1u64
-        let .Some(job) = q.jobs.get_view(q.order[i]) else { continue }
-        if job.operation != "build.create" || !(job.state is .Succeeded) || !same(job.revision) { continue }
-        if job.result_json is .Some(text) && parse_json_obj(text) is .Ok(result) && j_opt_str(result, "build") is .Some(id) { return .Some(id) }
     }
     .None
 }

@@ -14,6 +14,8 @@ const {operation,args,route,recording,recordingText}=JSON.parse(fs.readFileSync(
 const manifest=JSON.parse(fs.readFileSync(path.join(root,'manifest.json')))
 if(args.build!==manifest.build)throw Error('Build pin does not match manifest')
 const folder='app-'+manifest.build
+// Files that only some games have: the compiled script and the ground to walk on.
+const parts={gameWasm:manifest.gameWasm,navigation:manifest.files['navigation.tiles']&&'navigation.tiles'}
 // export.play asks whether a finished export starts and runs, export.opening what it reads for its first picture.
 // Both take the way of a measurement, on a line without limits.
 const opens=operation==='export.opening', starts=opens||operation==='export.play', release=starts||operation==='profile.measure', cost=operation==='gi.cost', forward=operation==='profile.forward'
@@ -57,12 +59,20 @@ async function camera(){
 }
 async function trial(){
   await page.exposeFunction('routeMoved',()=>moved('route'))
-  const result=await page.evaluate(async({route,folder})=>{
-    const [{default:init,Game},world,code]=await Promise.all([
+  const result=await page.evaluate(async({route,folder,parts})=>{
+    const part=async name=>{
+      if(!name)return
+      const answer=await fetch(folder+'/'+name)
+      if(!answer.ok)throw Error('Missing '+name)
+      return new Uint8Array(await answer.arrayBuffer())
+    }
+    const [{default:init,Game,instantiateGameWasm},world,code,guest,walk]=await Promise.all([
         import('./'+folder+'/player.js'),fetch(folder+'/world.json').then(r=>r.text()),
-        fetch(folder+'/orders.venom').then(r=>{if(!r.ok)throw Error('Missing orders.venom');return r.arrayBuffer()})])
+        fetch(folder+'/orders.venom').then(r=>{if(!r.ok)throw Error('Missing orders.venom');return r.arrayBuffer()}),
+        part(parts.gameWasm),part(parts.navigation)])
     const wasm=await init()
-    const game=new Game(world,new Uint8Array(code))
+    const game=walk?Game.with_navigation(world,new Uint8Array(code),walk):new Game(world,new Uint8Array(code))
+    if(guest)game.attachGameWasm(await instantiateGameWasm(guest))
     const config=JSON.parse(world).game
     const t0=performance.now()
     game.reset(route.seed??config.seed,route.seat??255)
@@ -86,7 +96,7 @@ async function trial(){
     game.free()
     return {status,recording,receipts,ms,checkpoints,restored,memory:wasm.memory.buffer.byteLength,
         verdict:restored&&checkpoints.every(c=>c.match)?'pass':'fail'}
-  },{route,folder})
+  },{route,folder,parts})
   Object.assign(report,result,{route:route.id??'inline'})
 }
 async function capture(){
@@ -135,7 +145,7 @@ try{
     moved(operation)
     if(operation==='route.play')await trial()
     else{
-      const info=await initFixture(page,{width,height,client:folder,content:folder,compact,scale:(cost||forward)?(args.scale??1):1,
+      const info=await initFixture(page,{width,height,client:folder,content:folder,...parts,compact,scale:(cost||forward)?(args.scale??1):1,
         wholeTextures:operation==='view.capture'||operation==='view.diagnose'})
       Object.assign(report,{adapter:info.adapter,startup:info})
       if(cost){

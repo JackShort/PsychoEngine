@@ -40,7 +40,7 @@ async function loadScene(q){
   if(active?.key===key && !active.page.isClosed())return {warm,loaded:false}
   const manifest=fs.readFileSync(path.join(q.dir,'manifest.json'))
   if(hash(manifest)!==seal)throw Error('Manifest changed during preview')
-  const {files}=JSON.parse(manifest)
+  const {files,gameWasm}=JSON.parse(manifest)
   const ordersName = 'orders.venom'
   const candidate=new Map()
   if(q.candidate){
@@ -127,7 +127,8 @@ async function loadScene(q){
     await page.evaluate(installLevels,!!q.compact)
     await page.evaluate('window.lensOf='+lensOf)
     const app='app-'+build
-    await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true,wholeTextures:true,options:{tier:levelOf(q)}})
+    await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true,wholeTextures:true,options:{tier:levelOf(q)},
+      gameWasm,navigation:files['navigation.tiles']&&'navigation.tiles'})
     await page.evaluate(async app=>{
       if(world.game.play?.levels?.cells?.stream)window.finishCells=(await import('./'+app+'/levels.mjs')).finishCellFrame
       await fillPages()
@@ -510,7 +511,7 @@ async function capture(q){
   if(q.pathTrace)throw Error('Only the native preview worker traces pictures')
   const status=await loadScene(q),page=current=active.page
   // The warm renderer is reused. Set the presentation-only debug pass for this request alone.
-  await page.evaluate(on=>{r.set_debug_draw?.(on);r.interface_close?.()},q.debugDraw===true)
+  await page.evaluate(on=>{window.stillNotices=null;r.set_debug_draw?.(on);r.interface_close?.()},q.debugDraw===true)
   if(q.op==='diagnose'||q.mode==='diagnose')return runDiagnose(q,status,page)
   if(q.series)return sweep(q,status,page)
   const digest=await page.evaluate(pose,{tick,recording:q.recording})
@@ -567,7 +568,8 @@ async function capture(q){
   },{images,width,height})
   fs.writeFileSync(path.join(work,'image.png'),sheet??images[0],'base64')
   fs.writeFileSync(path.join(work,'thumb.jpg'),thumb,'base64')
-  return {...status,frames,fps,tick,digest,warmup,lenses,resolution:[width,height],...(virtualTiles.length&&{virtualTiles}),...(streamedCells.length&&{streamedCells}),...(audioReport?{audioReport}:{})}
+  const notices=await page.evaluate(()=>window.stillNotices)
+  return {...status,...(notices&&{notices}),frames,fps,tick,digest,warmup,lenses,resolution:[width,height],...(virtualTiles.length&&{virtualTiles}),...(streamedCells.length&&{streamedCells}),...(audioReport?{audioReport}:{})}
 }
 async function shutdown(){
   if(closing)return

@@ -307,6 +307,7 @@ run_changed() {
   if [ "$check_play" = "1" ]; then
     python3 -B "$ROOT/scripts/play_texts.py" --check
   fi
+  python3 -B "$ROOT/plugins/vfx/embed_examples.py" --check
 
   if [ "$target_count" -gt 0 ] || [ "$lint_count" -gt 0 ]; then
     require_venom

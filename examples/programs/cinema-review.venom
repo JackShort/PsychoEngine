@@ -1,78 +1,107 @@
-// Pure-Venom camera-only framing, collision & occlusion review (`examples/programs/cinema-review.venom`, `caps: []`, `@deterministic`).
-// Audits feasible vs infeasible two-subject framing on Under the Arch (192 frames), verifies arch sweep collision,
-// optional obstruction masks & 192-frame rail preview, master-queue isolation, and revision revert.
+// Reviews the cameras of a film before anything is drawn. It asks for two people inside a safe frame during one shot,
+// once with a camera that may move and once with one that may not, and sends a camera through the arch to see that
+// the engine reports the collision. The sequence stays as it is, unless "keep":true saves the framing that fits.
+// It works on the film of cinema-arch.venom, so run that first. {"shot":"rail"} is another shot to frame, and
+// "render":true draws it, which needs the authoring player.
 
-@deterministic
-pub fn verify_framing_pair(
-    yes_exhaustive: bool,
-    yes_count: u64,
-    yes_violations: u64,
-    no_violations: u64,
-    no_comp_violations: u64,
-    same_take: bool,
-    same_hash: bool,
-) -> Result<bool, str> {
-    if !yes_exhaustive
-        || yes_count != 192u64
-        || yes_violations > 0u64
-        || no_violations == 0u64
-        || no_comp_violations != 192u64
-        || !same_take
-        || !same_hash
-    {
-        return .Err("Framing check failed")
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
     }
-    .Ok(true)
+    here
+}
+
+// A field of the input as JSON, or what the stage of cinema-arch.venom needs.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
+
+// Which film to look at. `build` pins a finished build. Without it the project is taken as it is now.
+priv fn source(req: std.json.Value) -> str {
+    let build = match req.get_view("build") { .Some(v) => ",\"build\":${v.encode()}", .None => "" }
+    "\"take\":${pick(req, "take", "\"stroll\"")}${build}"
+}
+
+// A copy of an object with one field set.
+priv fn with(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = object else { return object.clone() }
+    let names: Vec<str> = []
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..keys.len() {
+        if keys[i] != key { names.push(keys[i].clone()); out.push(values[i].clone()) }
+    }
+    names.push(key.clone())
+    out.push(value.clone())
+    std.json.Value.Object { keys: names.items, values: out.items }
+}
+
+// The timeline with another version of one shot.
+priv fn with_shot(timeline: std.json.Value, id: str, shot: std.json.Value) -> std.json.Value {
+    let shots: Vec<std.json.Value> = []
+    if at(timeline, "shots") is .List { items } {
+        for i in 0u64..items.len() {
+            shots.push(if (at(items[i], "id").as_str() ?? "") == id { shot.clone() } else { items[i].clone() })
+        }
+    }
+    with(timeline, "shots", std.json.Value.List { items: shots.items })
+}
+
+priv fn find_shot(timeline: std.json.Value, id: str) -> std.json.Value {
+    if at(timeline, "shots") is .List { items } {
+        for i in 0u64..items.len() { if (at(items[i], "id").as_str() ?? "") == id { return items[i].clone() } }
+    }
+    std.json.Value.Null
+}
+priv fn framing(subjects: str, offsets: str, locks: str) -> std.json.Value {
+    std.json.Value.parse("{\"subjects\":${subjects},\"safe\":[0.3,0.3,0.7,0.7],\"offsets\":${offsets},\"lensMm\":[36,80],\"locks\":${locks},\"dampingFrames\":5}") catch { _ => std.json.Value.Null }
 }
 
 @deterministic
-pub fn verify_arch_sweep(collision: bool, blocker: str, penetrating: bool, contact_frame: f64) -> Result<bool, str> {
-    if !collision || blocker != "arch" || !penetrating || !(contact_frame > 336.0 && contact_frame < 337.0) {
-        return .Err("Camera sweep did not resolve the arch")
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let step = at(req, "step").as_u64() ?? 0u64
+    let name = pick(req, "sequence", "\"arch\"")
+    let subjects = pick(req, "subjects", "[\"face\",\"friend\"]")
+    if step == 0u64 {
+        return .Ok("{\"nextInput\":${input},\"calls\":[{\"op\":\"sequence.read\",\"args\":{\"sequence\":${name},\"revision\":\"$$revision\"}}]}")
     }
-    .Ok(true)
-}
-
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let base = match req.get_view("revision") { .Some(v) => v.as_str() ?? "rev_0", .None => "rev_0" }
-    let task = match req.get_view("task") { .Some(v) => v.as_str() ?? "cinema-review", .None => "cinema-review" }
-    let want_masks = match req.get_view("masks") { .Some(v) => v.as_bool() ?? false, .None => false }
-    let render_rail = match req.get_view("renderRail") { .Some(v) => v.as_bool() ?? false, .None => false }
-
-    let (src_rev, src_seq, src_build, src_take) = match req.get_view("source") {
-        .Some(sv) => (
-            match sv.get_view("revision") { .Some(v) => v.as_str() ?? base.clone(), .None => base.clone() },
-            match sv.get_view("sequence") { .Some(v) => v.as_str() ?? "valley", .None => "valley" },
-            match sv.get_view("build") { .Some(v) => v.as_str() ?? "", .None => "" },
-            match sv.get_view("take") { .Some(v) => v.as_str() ?? "oak-run", .None => "oak-run" },
-        )
-        .None => (base.clone(), "valley", "", "oak-run")
+    if step == 2u64 {
+        let rows = at(req, "lastResults")
+        let fits = at(rows, "0.result.measures.composition")
+        let fixed = at(rows, "1.result.measures.composition")
+        let hit = at(rows, "2.result.rows.0.views.0.clearance")
+        if (at(fits, "violationFrames").as_u64() ?? 1u64) > 0u64 { return .Err("The two do not fit: ${fits.encode()}") }
+        if (at(fixed, "violationFrames").as_u64() ?? 0u64) == 0u64 { return .Err("The camera did not have to move, so this shot tests nothing") }
+        if (at(hit, "blocker").as_str() ?? "") != "arch" { return .Err("The camera went through the arch unseen: ${hit.encode()}") }
+        return .Ok("{\"free\":${fits.encode()},\"locked\":${fixed.encode()},\"wall\":${hit.encode()},\"revision\":\"$$revision\"}")
     }
-
-    let subjects = "[\"oak-rider\",\"oak-companion\"]"
-    let fit = "{\"subjects\":${subjects},\"safe\":[0.05,0.05,0.95,0.95],\"offsets\":[4,3,13],\"lensMm\":[36,80],\"locks\":[\"lens\"],\"dampingFrames\":5}"
-    let limited = "{\"subjects\":${subjects},\"safe\":[0.05,0.05,0.95,0.95],\"offsets\":[0,0,0],\"lensMm\":[36,80],\"locks\":[\"lens\",\"eye\"],\"dampingFrames\":5}"
-    let measures = "[\"trajectory\",\"screenBounds\",\"composition\",\"clearance\"]"
-    let src = "\"sequence\":${std.json.encode(src_seq)},\"take\":${std.json.encode(src_take)},\"build\":${std.json.encode(src_build)}"
-
-    let calls = std.bytes.Bytes.with_capacity(4096u64)
-    calls.push_str("[{\"op\":\"sequence.read\",\"args\":{\"revision\":${std.json.encode(src_rev)},\"sequence\":${std.json.encode(src_seq)}}}")
-    calls.push_str(",{\"op\":\"job.list\",\"args\":{}}")
-    calls.push_str(",{\"op\":\"sequence.patch\",\"args\":{\"base\":${std.json.encode(base)},\"sequence\":${std.json.encode(src_seq)},\"railFraming\":${fit},\"railTracks\":{\"eye\":[3.7,2.2,5.5],\"target\":[-0.95,-0.69,0]},\"requestKey\":${std.json.encode("${task}/two")}}}")
-    calls.push_str(",{\"op\":\"sequence.sample\",\"args\":{${src},\"revision\":\"$$edit.revision\",\"width\":640,\"height\":360,\"range\":[144,336],\"stride\":1,\"subjects\":${subjects},\"measures\":${measures}}}")
-    calls.push_str(",{\"op\":\"sequence.sample\",\"args\":{${src},\"revision\":${std.json.encode(src_rev)},\"limitedFraming\":${limited},\"width\":640,\"height\":360,\"range\":[144,336],\"stride\":1,\"subjects\":${subjects},\"measures\":${measures}}}")
-    calls.push_str(",{\"op\":\"sequence.sample\",\"args\":{${src},\"revision\":${std.json.encode(src_rev)},\"collisionEye\":[{\"frame\":336,\"value\":[-23.8,5.3,-19.68]},{\"frame\":337,\"value\":[-26.1,5.3,-19.68]}],\"width\":640,\"height\":360,\"frame\":337,\"measures\":[\"clearance\"]}}")
-    if want_masks {
-        calls.push_str(",{\"op\":\"film.preview\",\"args\":{${src},\"revision\":${std.json.encode(src_rev)},\"width\":640,\"height\":360,\"subjects\":[\"oak-rider\"],\"range\":[336,352],\"measures\":[\"visibility\",\"clearance\",\"obstruction\"],\"contactSheet\":{\"columns\":4,\"width\":256,\"labels\":[\"frame\"]},\"requestKey\":${std.json.encode("${task}/occlusion")}}}")
+    let timeline = at(req, "lastResults.0.result.timeline")
+    let id = match req.get_view("shot") { .Some(v) => v.as_str() ?? "", .None => "rail" }
+    let shot = find_shot(timeline, id)
+    if shot.is_null() { return .Err("The sequence has no shot ${id}") }
+    let free = with_shot(timeline, id, with(shot, "framing", framing(subjects, "[4,3,13]", "[\"lens\"]"))).encode()
+    let locked = with_shot(timeline, id, with(shot, "framing", framing(subjects, "[0,0,0]", "[\"lens\",\"eye\"]"))).encode()
+    let look = "${source(req)},\"width\":640,\"height\":360"
+    let whole = "${look},\"shot\":${std.json.encode(id)},\"stride\":1,\"subjects\":${subjects},\"safe\":[0.3,0.3,0.7,0.7],\"measures\":[\"trajectory\",\"screenBounds\",\"composition\",\"clearance\"]"
+    // One frame in which the camera flies from one side of the arch to the other, through its lintel.
+    let through = "{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"through\",\"range\":[0,2],\"tracks\":{\"focalMm\":35,\"target\":[0,3.5,-20],
+        \"eye\":{\"keys\":[{\"frame\":0,\"value\":[0,3.5,3]},{\"frame\":1,\"value\":[0,3.5,-3]}]}}}]}"
+    let more = ""
+    if at(req, "keep").as_bool() ?? false {
+        more = "${more},{\"op\":\"sequence.patch\",\"args\":{\"base\":\"$$revision\",\"sequence\":${name},\"timeline\":${free},\"requestKey\":\"$$task/framing\"}}"
     }
-    if render_rail {
-        calls.push_str(",{\"op\":\"film.preview\",\"args\":{${src},\"revision\":\"$$edit.revision\",\"width\":640,\"height\":360,\"range\":[144,336],\"stride\":1,\"subjects\":${subjects},\"measures\":[\"trajectory\",\"screenBounds\",\"composition\",\"clearance\",\"visibility\"],\"contactSheet\":{\"columns\":4,\"width\":344,\"labels\":[\"shot\",\"frame\",\"timecode\"],\"overlays\":[\"safe\",\"bounds\",\"anchors\"],\"frames\":[144,164,187,208,234,259,278,295,306,317,325,335]},\"requestKey\":${std.json.encode("${task}/rail")}}}")
+    if at(req, "render").as_bool() ?? false {
+        more = "${more},{\"op\":\"film.preview\",\"args\":{\"sequence\":${free},${whole},\"contactSheet\":{\"columns\":4,\"width\":320,\"labels\":[\"shot\",\"frame\"],\"overlays\":[\"safe\",\"bounds\"]},\"requestKey\":\"$$task/preview\"}}"
     }
-    calls.push_str(",{\"op\":\"job.list\",\"args\":{}}")
-    calls.push_str(",{\"op\":\"revision.revert\",\"args\":{\"base\":\"$$edit.revision\",\"revision\":\"$$edit.revision\",\"requestKey\":${std.json.encode("${task}/restore")}}}]")
-
-    .Ok("{\"script\":\"examples/programs/cinema-review.venom\",\"sequence\":${std.json.encode(src_seq)},\"masks\":${want_masks},\"renderRail\":${render_rail},\"calls\":${calls.into_str_lossy()}}")
+    .Ok("{\"continue\":true,\"calls\":[
+        {\"op\":\"sequence.sample\",\"args\":{\"sequence\":${free},${whole}}},
+        {\"op\":\"sequence.sample\",\"args\":{\"sequence\":${locked},${whole}}},
+        {\"op\":\"sequence.sample\",\"args\":{\"sequence\":${through},${look},\"frame\":1,\"measures\":[\"clearance\"]}}${more}
+    ]}")
 }

@@ -58,6 +58,8 @@ take trial-1/a2
 
 `PREVIEW` is `preview.preview` in the reply of the `preview` action. Go on only if the first take is `complete`. Restore the cue even if the second take fails.
 
+The program [audio-graph-ab.venom](../examples/programs/audio-graph-ab.venom) takes these five steps for a cue that plays a graph and compares the three takes.
+
 Use fresh keys per comparison. Set the duration to include both repetitions and the release. Compare the same pose, channel layout and bus selection. Capturing while the listener moves is valid, but the change in pose can influence the result. Stamps give the observed eye, target, roll, tick, displayed frame, sample and voice count over the measurement interval.
 
 For graph revisions, supply `graph` instead of `asset`. The existing cue must already address a graph. Parameters on a continuous replacement need compatible declarations. Omitted graph inputs keep the running build's original source bytes. To audition [repaired loops](audio-loops.md) or new WAVs on the running cue, explicitly bind the revised samples as shown below.
