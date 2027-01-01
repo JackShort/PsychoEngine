@@ -2,9 +2,8 @@
 /// one clip to the next. The world owns all clocks, a picture only samples them
 /// (`crates/world/src/visual/animation.rs`, `visual/fades.rs`, `visual/film.rs`).
 ///
-/// Not here yet, since nothing in the world sets them: fades without a second clip (`fadeMode`,
-/// `inertialize`), `fbik`, `constraints`, `expressions`, `locomotion`, `graph` and `ragdoll`. The text
-/// of the state leaves them out on `main` too as long as they are not set.
+/// An animation graph chooses the clip in place of the script (`anim_graph_step.blood`), and a ragdoll lays the
+/// pose of bodies over all (`ragdoll_blend.blood`). The text of the state leaves out what is not set.
 namespace world
 
 /// A clip on top of the others
@@ -91,7 +90,7 @@ pub struct FabrikTarget {
     pub iterations: u32 = 8u32
 }
 
-/// Named scalar weight entry (graph parameter or facial expression weight) deriving `Eq` and `Show`.
+/// The weight of a facial expression by its name
 @derive(Eq, Show)
 pub struct NamedWeight {
     pub name: str
@@ -114,10 +113,10 @@ pub struct Animation {
     /// Fade mode (`"crossfade"` or `"inertialize"`). Omitted from JSON when `.None`.
     pub fade_mode: Option<str> = .None
     pub inertialize: Vec<InertialCut> = []
-    /// Active animation graph ID / state name.
-    pub graph: Option<str> = .None
-    /// Scalar graph parameters (e.g. `speed`, `crouch`, `aimYaw`), sorted by name.
-    pub graph_params: Vec<NamedWeight> = []
+    /// The animation graph that plays, and where it stands
+    pub graph: Option<std.Cow<GraphMachine>> = .None
+    /// The pose of its bodies over all the others
+    pub ragdoll: Option<std.Cow<RagdollBlend>> = .None
     /// Runtime motion-matching locomotion and support-relative foot-plant state.
     pub locomotion: Option<Locomotion> = .None
     /// Active rig constraints (cone clamps, aim constraints, coupled joints).
@@ -131,24 +130,6 @@ pub struct Animation {
 @inline(never)
 fn sort_named_weights(mut list: Vec<NamedWeight>) {
     pe_codec.sort_by_indexed(mut list, |a: NamedWeight, b: NamedWeight| -> Ordering { pe_codec.cmp_str_bytes(a.name, b.name) })
-}
-
-priv fn set_named_weight(mut list: Vec<NamedWeight>, name: str, value: f32) {
-    for i in 0u64..list.len() {
-        if list[i].name == name {
-            list[i].value = value
-            return
-        }
-    }
-    list.push(NamedWeight { name: name.clone(), value })
-    sort_named_weights(mut list)
-}
-
-pub fn Animation.graph_param(a: Animation, name: str) -> Option<f32> {
-    for i in 0u64..a.graph_params.len() {
-        if a.graph_params[i].name == name { return .Some(a.graph_params[i].value) }
-    }
-    .None
 }
 
 pub fn Animation.expression_weight(a: Animation, name: str) -> Option<f32> {
@@ -285,12 +266,15 @@ priv fn Animation.trim(mut a: Animation) {
 
 /// Whether a tick changes it, beside the clock of the clip
 fn Animation.runs(a: Animation) -> bool {
-    !a.layers.is_empty() || !(a.transition is .None) || !a.history.is_empty() || !(a.locomotion is .None)
+    !a.layers.is_empty() || !(a.transition is .None) || !a.history.is_empty() || !(a.locomotion is .None) || a.moves_ragdoll()
 }
+
+/// One that waits for a hit costs nothing.
+priv fn Animation.moves_ragdoll(a: Animation) -> bool { a.ragdoll is .Some(r) && !(r.view().phase is .Armed) }
 
 /// All clocks one tick on. The clock of the clip itself stands in the pose.
 fn Animation.advance(mut a: Animation) {
-    a.advance_cut()
+    step_cut(mut a.inertialize)
     let ended = false
     if a.transition is .Some(now) {
         let next = now.clone()
@@ -313,12 +297,18 @@ fn Animation.advance(mut a: Animation) {
             a.locomotion = .Some(move next_loc)
         }
     }
+    if a.moves_ragdoll() && a.ragdoll.take() is .Some(r) {
+        let own = move r
+        let stays = { let s = own.edit(); s[0u64].step() }
+        if stays { a.ragdoll = .Some(move own) }
+    }
 }
 
 /// Whether the next tick changes it. One that rests stays shared with the ticks before.
 fn Animation.goes_on(a: Animation) -> bool {
     if a.transition is .Some(_) || !a.history.is_empty() || !a.inertialize.is_empty() { return true }
     if a.locomotion is .Some(loc) && loc.jumped { return true }
+    if a.moves_ragdoll() { return true }
     for i in 0u64..a.layers.len() { if a.layers[i].speed != 0.0f32 { return true } }
     false
 }
@@ -456,7 +446,7 @@ fn Animation.between(p: ActorLook, old: ActorLook, old_seconds: f32, t: f32) -> 
     if t < 1.0f32 { a.fade_between(p, old, old_seconds, t) }
     if old.animation is .Some(last_b) {
         let last = last_b.view()
-        a.cut_between(last, t)
+        cuts_between(mut a.inertialize, last.inertialize.view_of(), t)
         mix_layers(last.layers.view_of(), mut a.layers, t)
         mix_morphs(last.morphs.view_of(), mut a.morphs, t)
         mix_expressions(last.expressions.view_of(), mut a.expressions, t)
@@ -467,6 +457,18 @@ fn Animation.between(p: ActorLook, old: ActorLook, old_seconds: f32, t: f32) -> 
             next_loc.interpolate(prev_loc, t)
             a.locomotion = .Some(move next_loc)
         }
+    }
+    if a.graph is .Some(now) {
+        let machine = now.get()
+        let before: Option<view std.Cow<GraphMachine>> = match old.animation { .Some(last) => match last.view().graph { .Some(m) => .Some(m), .None => .None }, .None => .None }
+        machine.between(match before { .Some(m) => .Some(m.view()), .None => .None }, t)
+        a.graph = .Some(std.Cow.new(move machine))
+    }
+    if a.moves_ragdoll() && a.ragdoll is .Some(now) {
+        let doll = now.get()
+        let before: Option<view std.Cow<RagdollBlend>> = match old.animation { .Some(last) => match last.view().ragdoll { .Some(r) => .Some(r), .None => .None }, .None => .None }
+        doll.between(match before { .Some(r) => .Some(r.view()), .None => .None }, t)
+        a.ragdoll = .Some(std.Cow.new(move doll))
     }
     .Some(move a)
 }

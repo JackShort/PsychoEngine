@@ -92,6 +92,7 @@ Save it as `bronze.venom` and run it with `pe --session "$SID" script.run bronze
 | `shading` | `Shading` object | none | Optional surface family (`standard`, `clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`) and composable `coat`/`sheen`/`blendMask` slabs. |
 | `baseSurface` | `"surface"` asset ID | none | Optional imported `"surface"` asset sampled as incoming `p.base`, `p.normal`, `p.roughness`, `p.metallic`, `p.opacity`. |
 | `color` | `#RRGGBB` | none | Base albedo color multiplier. |
+| `bounceColor` | `#RRGGBB` | none | The colour that bounced light and traced reflections take from the surface. They can't run `surface` code, and otherwise take the mean of its pictures times the vertex colours. Give it when the code makes a colour of its own, and always when it reads vertex colours as data: a wall of veins whose green channel holds their thickness lights the floor green without it. The tint of the actor still counts. |
 | `roughness` | `f32` in `[0, 1]` | none | Base roughness factor. |
 | `metallic` | `f32` in `[0, 1]` | none | Base metallic factor. |
 | `opacity` | `f32` in `[0, 1]` | none | Base opacity / coverage factor. |
@@ -108,7 +109,7 @@ Save it as `bronze.venom` and run it with `pe --session "$SID" script.run bronze
 | `maxDisplacementMeters` | `f32` in `[0, 1000]` | none | Maximum WPO displacement radius in metres. Clamps `length(o.offset)` on the GPU and inflates CPU frustum/shadow culling bounds. Overridable on `MaterialInstance` and preview candidates. |
 | `description` | `string` | none | Human-readable summary. |
 
-**`MaterialInstance` fields** (`materialInstances.<id>`): requires `parent` (a Master `Material` ID) plus any optional subset of `blend`, `cutoff`, `twoSided`, `unlit`, `shading`, `baseSurface`, `color`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `maxDisplacementMeters` (`f32` in `[0, 1000]`), `params` (map of `<name>: value` validated against the parent's `ParamSpec`), and `description`.
+**`MaterialInstance` fields** (`materialInstances.<id>`): requires `parent` (a Master `Material` ID) plus any optional subset of `blend`, `cutoff`, `twoSided`, `unlit`, `shading`, `baseSurface`, `color`, `bounceColor`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `maxDisplacementMeters` (`f32` in `[0, 1000]`), `params` (map of `<name>: value` validated against the parent's `ParamSpec`), and `description`.
 
 **`MaterialFunction` fields** (`materialFunctions.<id>`): `params` (array of up to 16 `{ name, type }` entries where `type` is `"f32" | "vec2f" | "vec3f" | "vec4f" | "u32" | "bool"`), `returns` (same WGSL type set), `body` (ASCII WGSL up to `262,144` bytes), and optional `description`. Project validation reports `vertexSafe: true` when the function (and its transitive callees) uses only pure vertex-safe helpers and zero screen-space derivatives.
 

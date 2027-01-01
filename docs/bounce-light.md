@@ -30,6 +30,15 @@ A probe inside or right beside a small object, such as a person, a post or a she
 
 First-order harmonics know from which side the light comes, but not whether it comes from the horizon or from above and below. They give light from near the horizon too much weight on level ground and too little on walls. The full second order would mend that with five more numbers for each colour. Outdoors one of them carries nearly all of it, because sky and ground change most with height. So each probe keeps that one, as a share of its light and the same for all colours. It takes 12 bits that the count of rays and the age had left over, and the record stays at 64 bytes.
 
+The share for the horizon is one number, so it fits only light whose colours all come from the same sides. In a hall with fires and moonlight they do not: the red comes from a few places, the rest from everywhere. A wall that turned away from a fire then lost more red than had ever reached it and went green, in a hall without a green lamp. So the sum now looks at how far each colour leans to one side. A quarter of what a colour leans more than the whole goes back to it, and no colour of a surface keeps less than 45 percent of its part in the light from all sides. The brightness of the surface stays as it was. Against exact sums over 2,500 random fields made of fire, moonlight and stone:
+
+| | before | now |
+| --- | --- | --- |
+| Error of the colour, sides that face the light | 1.0% | 0.9% |
+| Error of the colour, sides that turn away | 7.2% | 5.9% |
+| The worst twentieth | 18.7% | 15.6% |
+| Green where no light is green | 0.7% | 0.2% |
+
 A traced ray used to end after 80 m on [mesh terrain](terrain.md) too. A hill or a valley floor farther away then shone like the sky at the horizon. Both together, against the [path-traced reference](mesh-tracing.md#path-traced-reference). The first number is the difference of the mean, the second the error per pixel, of which 7 to 8 percent on Standard and 9 to 12 on Compact is the reference's own noise:
 
 | View | Standard before | now | Compact before | now |

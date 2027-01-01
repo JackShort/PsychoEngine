@@ -766,7 +766,7 @@ test "controls_presentation_fallback_rebindings_and_rich_inputs" {
 }
 
 // ---------------------------------------------------------------------------
-// Test 8: Animation Graph Machine, Locomotion & Audio EventBank / Parameters
+// Test 8: Animation graph & Audio EventBank / Parameters
 // ---------------------------------------------------------------------------
 
 test "animation_graph_transitions_and_audio_events_in_live_tick" {
@@ -774,22 +774,23 @@ test "animation_graph_transitions_and_audio_events_in_live_tick" {
     let pose = ActorPose.new(Presentation.default())
     pose.look.clip = .Some("idle")
     pose.look.set_animation(.Some(Animation {
-        graph: .Some("idle")
-        graph_params: [NamedWeight { name: "speed", value: 3.5f32 }]
-        locomotion: .Some(Locomotion { velocity: [2.8f32, 0.0f32, 0.0f32], scale: 1.0f32, ..Locomotion.default() })
+        graph: .Some(std.Cow.new(GraphMachine { id: "runner", params: [GraphParam { name: "speed", value: .Number { value: 1.0f32 } }] }))
     }))
     arc.poses.set("runner", move pose)
 
-    // Attach an `AnimGraphMachine` that transitions idle -> run when speed > 2.0
-    let gm = AnimGraphMachine.new("idle")
-    gm.states.push(AnimGraphState { name: "idle", clip: "idle", looping: true, speed: 1.0f32 })
-    gm.states.push(AnimGraphState { name: "run", clip: "run", looping: true, speed: 1.2f32 })
-    gm.edges.push(AnimGraphEdge {
-        from_state: "idle", to_state: "run"
-        conditions: [AnimCondition { param: "speed", op: .Gt, rhs: .Float(2.0f32) }]
-        fade_duration: 0.25f32, priority: 1i32
+    // A graph that goes from idle to run when speed > 2.0
+    let wrong = Vec.new<Issue>()
+    arc.timelines.graphs = read_graphs(
+        r##"{"graphs":{"runner":{"parameters":{"speed":{"type":"float"}},"entry":"idle","states":{"idle":{"clip":"idle"},"run":{"clip":"run","speed":1.2}},"transitions":[{"from":"idle","to":"run","blend":0.25,"when":[{"parameter":"speed","op":">","value":2}]}]}}}"##,
+        "play.animation", mut wrong,
+    )
+    assert wrong.is_empty()
+    let clips = pe_codec.SortedMap.new<MotionClip>()
+    for name in ["idle", "run"] { let _ = clips.insert(name.clone(), MotionClip { seconds: 1.0f32, markers: [], root: [], locomotion: .None }) }
+    let _ = arc.timelines.clips.insert("person", move clips)
+    let _ = arc.timelines.actors.insert("runner", ActorMotionBinding {
+        asset: "person", offset: [0.0f32; 3], scale: [1.0f32; 3], rotation: IDENTITY_QUAT, speed: 1.0f32, looping: true
     })
-    let _ = arc.runtime.anim_graphs.insert("runner", move gm)
 
     // Configure soundEvents + audio parameters
     arc.runtime.sound_rt = SoundRuntime.from_audio_json(
@@ -809,13 +810,19 @@ test "animation_graph_transitions_and_audio_events_in_live_tick" {
 
     // Step animation clocks + graph transition!
     arc.poses.begin_tick()
-    arc.runtime.step_animation_subsystems(mut arc.poses)
+    assert arc.timelines.drive_graphs(mut arc.poses, 1u32, .None) is .Ok(_)
+    let .Some(who) = arc.poses.ref_of("runner") else { assert false; return }
+    let _ = arc.poses.edit(who, |mut look: ActorLook| -> () {
+        assert look.apply_animation_json("{\"graph\":{\"set\":{\"speed\":3.5}}}") is .Ok(_)
+    })
+    arc.poses.begin_tick()
+    assert arc.timelines.drive_graphs(mut arc.poses, 2u32, .None) is .Ok(_)
     let .Some(after) = arc.poses.get_view("runner") else { assert false; return }
     assert after.look.clip is .Some(shown) && shown == "run"
     let .Some(an_b) = after.look.animation else { assert false; return }
     let an = an_b.view()
-    assert an.transition is .Some(tr) && tr.duration == 0.25f32
-    assert an.locomotion is .Some(loc) && loc.velocity[0u64] > 0.0f32
+    assert an.transition is .None
+    assert an.graph is .Some(gm) && gm.view().state == "run" && gm.view().fades.len() == 1u64 && gm.view().fades[0u64].duration == 0.25f32
 }
 
 // ---------------------------------------------------------------------------

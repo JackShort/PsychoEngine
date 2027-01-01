@@ -358,7 +358,8 @@ priv fn Arcade.step_post_scripts_pre_physics(
     if !st.physics_locked && a.movers is .Some(_) {
         a.step_movers(st.physics_at.dt, tick)?
     }
-    if !st.animation_locked { a.runtime.step_animation_subsystems(mut a.poses) }
+    if !st.animation_locked { a.timelines.drive_graphs(mut a.poses, tick, a.runtime.locks)? }
+    if !st.physics_locked { a.dolls.switch_bodies(mut a.physics, a.poses, a.animated_catalog, a.runtime.locks)? }
     a.metrics.cut("cpu.actorChanges")
     .Ok(())
 }
@@ -389,6 +390,10 @@ priv fn Arcade.step_post_scripts_after_physics(
     }
     if !a.runtime.frozen("scripts") && (!a.runtime.sequences.staged_actors.is_empty() || !cutscene_staged.is_empty()) {
         a.apply_cutscene_staged(cutscene_staged)
+    }
+    if !st.physics_locked {
+        if !st.animation_locked { a.dolls.feel_hits(mut a.physics, mut a.poses, a.animated_catalog, tick, a.runtime.locks, mut events)? }
+        a.dolls.hand_bones(a.physics, mut a.poses, a.runtime.locks)?
     }
     a.metrics.cut("cpu.follow")
     if st.run_queries {
@@ -423,8 +428,8 @@ priv fn Arcade.step_post_scripts_finish_before_plants(
 }
 
 /// Shared post-script pipeline (plugin calls -> camera -> audio/events -> clocks -> actor wishes
-/// + hierarchy -> animation graphs -> PrePhysics -> Physics -> follow & hierarchy sync ->
-/// cutscene actor staging -> optional pending queries -> contacts -> Animation -> PostPhysics -> end_tick).
+/// + hierarchy -> animation graphs -> bodies of ragdolls -> PrePhysics -> Physics -> follow & hierarchy sync ->
+/// cutscene actor staging -> hits & bones of ragdolls -> optional pending queries -> contacts -> Animation -> PostPhysics -> end_tick).
 fn Arcade.step_post_scripts<P: PluginSet>(
     mut a: Arcade,
     mut plugins: P,

@@ -19,6 +19,11 @@ import tempfile
 
 from native_libraries import ROOT, archive, digest, here
 
+if os.name == "nt":
+    from windows_build import temporary_directory
+else:
+    temporary_directory = tempfile.TemporaryDirectory
+
 REVISION = "2dbf4a96a139011949c7c57d096c4302482131f5"
 RELEASE = "v20261225.195847"
 BASE_URL = f"https://github.com/google/dawn/releases/download/{RELEASE}"
@@ -291,14 +296,14 @@ def discover_msvc(env=None):
         raise ValueError(
             "Windows WebGPU build requires Visual Studio C++ x64 build tools (cl.exe and lib.exe)"
         )
+    # With /u the list comes as UTF-16, else in a code page that has not every letter of a name or a folder.
     raw = subprocess.check_output(
-        f'cmd /s /c ""{vcvars}" >nul 2>&1 && set"',
+        f'cmd /u /s /c ""{vcvars}" >nul 2>&1 && set"',
         shell=True,
-        text=True,
         env=base,
     )
     vc_env = {}
-    for line in raw.splitlines():
+    for line in raw.decode("utf-16-le", "surrogatepass").splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
             vc_env[k] = v
@@ -513,7 +518,7 @@ def build(target=None, *, root=ROOT, source=None, output_dir=None, artifact=None
     archive_path = kit(target, entry)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix=".dawn-", dir=output_dir) as temp:
+    with temporary_directory(prefix=".dawn-", dir=output_dir) as temp:
         work = Path(temp)
         extract(archive_path, work, entry["name"], entry["dawn_lib"])
         sdk = work / entry["name"]

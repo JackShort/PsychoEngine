@@ -1,0 +1,422 @@
+/// `animation.ragdoll` and the bodies of a linked ragdoll in scripted runs: a character falls where its model
+/// stands and gets up again, springs hold it, a hard hit throws it, and its clothes come along. The orders and
+/// the numbers are those of the Rust engine (`physics/ragdoll_tests.rs`, `physics/ragdoll.rs`).
+namespace world
+
+/// A T-pose that looks along +Z, 1.78 m tall, with the usual bones. `turned` turns each bone out of the frame of
+/// its body, so the way from one to the other counts.
+priv fn doll_skeleton(turned: f32) -> Vec<Bone> {
+    let bones: Vec<Bone> = []
+    let add = |mut bones: Vec<Bone>, name: str, parent: str, at: [f32; 3]| -> () {
+        let above = for i in 0u64..bones.len() { if bones[i].name == "mixamorig:${parent}" { break Option<u64>.Some(i) } } else { Option<u64>.None }
+        bones.push(Bone { name: "mixamorig:${name}", parent: above, translation: at, rotation: pe_math.Quat.from_rotation_y(turned).to_array() })
+    }
+    add(mut bones, "Hips", "", [0.0f32, 1.0f32, 0.0f32])
+    add(mut bones, "Spine", "Hips", [0.0f32, 1.1f32, 0.0f32])
+    add(mut bones, "Spine1", "Spine", [0.0f32, 1.22f32, 0.0f32])
+    add(mut bones, "Spine2", "Spine1", [0.0f32, 1.34f32, 0.0f32])
+    add(mut bones, "Neck", "Spine2", [0.0f32, 1.5f32, 0.0f32])
+    add(mut bones, "Head", "Neck", [0.0f32, 1.58f32, 0.0f32])
+    add(mut bones, "HeadTop_End", "Head", [0.0f32, 1.78f32, 0.0f32])
+    for (side, x) in [("Left", 1.0f32), ("Right", -1.0f32)] {
+        add(mut bones, "${side}Shoulder", "Spine2", [0.06f32 * x, 1.46f32, 0.0f32])
+        add(mut bones, "${side}Arm", "${side}Shoulder", [0.18f32 * x, 1.46f32, 0.0f32])
+        add(mut bones, "${side}ForeArm", "${side}Arm", [0.46f32 * x, 1.46f32, 0.0f32])
+        add(mut bones, "${side}Hand", "${side}ForeArm", [0.72f32 * x, 1.46f32, 0.0f32])
+        add(mut bones, "${side}HandMiddle1", "${side}Hand", [0.81f32 * x, 1.46f32, 0.0f32])
+        add(mut bones, "${side}UpLeg", "Hips", [0.09f32 * x, 0.93f32, 0.0f32])
+        add(mut bones, "${side}Leg", "${side}UpLeg", [0.09f32 * x, 0.5f32, 0.0f32])
+        add(mut bones, "${side}Foot", "${side}Leg", [0.09f32 * x, 0.08f32, 0.0f32])
+        add(mut bones, "${side}ToeBase", "${side}Foot", [0.09f32 * x, 0.0f32, 0.14f32])
+    }
+    bones
+}
+
+priv fn doll_of_skeleton(bones: [Bone]) -> Result<Ragdoll, str> { Ragdoll.assemble(bones, RagdollOptions { prefix: "hero", ..RagdollOptions.default() }) }
+
+/// What a test of a linked ragdoll starts from
+priv struct LinkedGame {
+    script: str
+    /// Where the actor stands
+    at: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    turn: pe_math.Quat = pe_math.Quat.identity()
+    /// The `Ragdoll` of the actor, with a comma before it
+    component: str = ""
+    /// Further entities, each with a comma behind it
+    more: str = ""
+    skins: Vec<str> = []
+    /// The simulation knows the model: its skeleton with arms that hang
+    bound: bool = false
+}
+
+/// The skeleton as a rig whose arms hang 1.2 rad below the T-pose of the ragdoll, for the model of the actor
+priv fn hanging_rig() -> Rig {
+    let bones = doll_skeleton(0.3f32)
+    let rig = Rig.none()
+    for b in bones {
+        let (t, q) = (pe_math.Vec3.from_array(b.translation), pe_math.Quat.from_array(b.rotation))
+        if b.name.ends_with("LeftArm") || b.name.ends_with("RightArm") {
+            q = pe_math.Quat.from_rotation_z(if b.name.ends_with("LeftArm") { -1.2f32 } else { 1.2f32 }).mul_quat(q)
+        }
+        if b.parent is .Some(up) {
+            let back = pe_math.Quat.from_array(bones[up].rotation).conjugate()
+            t = back.mul_vec3(t.sub(pe_math.Vec3.from_array(bones[up].translation)))
+            q = back.mul_quat(q)
+        }
+        rig.nodes.push(RigNode { name: b.name.clone(), parent: b.parent, rest: BoneTrs { translation: t.to_array(), rotation: q.normalize().to_array(), ..BoneTrs.identity() }, matrix: .None })
+    }
+    rig
+}
+
+/// The actor of `graph_game` with a kinematic body in the group of its ragdoll, which waits switched off ten
+/// metres away.
+priv fn linked_game(g: LinkedGame, doll: Ragdoll) -> ProjectTexts {
+    let more = g.more.clone()
+    for part in doll.parts {
+        let body = part.body.clone()
+        body.enabled = false
+        let jb = JsonBuf.with_capacity(512u64)
+        jb.push_raw("{\"id\":")
+        jb.push_str(part.id)
+        jb.push_raw(",\"name\":")
+        jb.push_str(part.name)
+        jb.push_raw(",\"components\":{\"Transform\":{\"translation\":")
+        jb.push_f32_3([part.translation[0u64] + 11.0f32, part.translation[1u64], part.translation[2u64] + 2.0f32])
+        jb.push_raw(",\"rotation\":")
+        jb.push_f32_4(part.rotation)
+        jb.push_raw("},\"Body\":")
+        push_body_json(mut jb, body)
+        jb.push_raw("}},")
+        more.push(jb.into_str())
+    }
+    let link = doll.link("actor")
+    for s in g.skins { link.skins.push(s.clone()) }
+    let physics = PhysicsConfig { joints: std.Cow.new<Vec<Joint>>([j.clone_joint() for j in doll.joints]), ragdolls: std.Cow.new<Vec<RagdollLink>>([move link]), ..PhysicsConfig.default() }
+    let parts = ",\"Body\":{\"kind\":\"kinematic\",\"group\":1,\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":1.1}}${g.component}"
+    let texts = graph_game("\"hero\":${hero_graph_text()}", g.script, parts, more, ",\"physics\":${physics.settings_json()}")
+    let (at, q) = (g.at, g.turn)
+    let scene = (texts.scenes.get_view("main") ?? "").to_owned()
+    let _ = texts.scenes.insert("main", scene.replace("\"Transform\":{\"translation\":[0,0,0]},\"Visual\"", "\"Transform\":{\"translation\":[${at[0u64]},${at[1u64]},${at[2u64]}],\"rotation\":[${q.x},${q.y},${q.z},${q.w}]},\"Visual\""))
+    if g.bound {
+        let digest = pe_codec.digest_str("doll")
+        let pin = match encode_pose_binding_json(digest, digest, .None, hanging_rig(), [], [], .None) { .Ok(p) => move p, .Err(why) => why.clone() }
+        let asset = (texts.assets.get_view("rig") ?? "").to_owned()
+        let _ = texts.assets.insert("rig", asset.replace("\"settings\":{", "\"settings\":{\"poseBinding\":${pin},"))
+        let now = (texts.scenes.get_view("main") ?? "").to_owned()
+        let _ = texts.scenes.insert("main", now.replace(",\"clip\":\"idle\"", ""))
+    }
+    texts
+}
+
+priv fn Run.stands(r: Run<VenomScriptModule, NoPlugins>, id: str) -> bool { match r.state.play.physics.pose(id) { .Some(p) => p.enabled, .None => false } }
+
+/// Starts a ragdoll on tick 20 and lets go on tick 140.
+priv const LINKED_BODY: str = r###"    let doll = ""
+    if tick >= 20i64 && tick < 140i64 { doll = ",\"ragdoll\":{\"active\":true,\"blendIn\":0.1}" }
+    if tick >= 140i64 { doll = ",\"ragdoll\":{\"active\":false,\"blendOut\":0.2,\"getUp\":{\"node\":\"mixamorig:Hips\",\"up\":\"jump\",\"down\":\"walk\"}}" }
+    .Ok("{\"state\":{},\"actors\":{\"actor\":{\"animation\":{\"graph\":{\"id\":\"hero\"}${doll}}}}}")
+}"###
+
+test "a character switches into its linked ragdoll and back" {
+    let bones = doll_skeleton(0.3f32)
+    let .Ok(doll) = doll_of_skeleton(bones.view_of()) else { assert false; return }
+    let texts = linked_game(LinkedGame { script: graph_script(LINKED_BODY), at: [1.0f32, 0.0f32, 2.0f32] }, doll)
+    let started = start_game(texts)
+    if started is .Err(why) { std.test.assert_eq("start", why, "") }
+    let .Ok(run) = started else { assert false; return }
+    std.test.assert_eq("to 19", run.play_on(19u32), "")
+    assert !run.stands(doll.parts[0u64].id) && run.stands("actor") && run.doll_of("actor") is .None
+
+    // Tick 20 switches the bodies on below the actor, which keeps its own body and is still seen. The physics then
+    // says where the bones are, the first with a place.
+    std.test.assert_eq("to 20", run.play_on(1u32), "")
+    for part in doll.parts { assert run.stands(part.id) }
+    assert run.stands("actor") && run.state.play.poses.get_view("actor") is .Some(seen) && seen.look.visible
+    let .Some(live) = run.doll_of("actor") else { assert false; return }
+    assert live.phase is .Simulated && live.weight == 0.0f32 && live.bones.view().len() == doll.parts.len() && live.bones.view()[0u64].node == "mixamorig:Hips"
+    let hips = live.bones.view()[0u64].translation ?? [0.0f32, 0.0f32, 0.0f32]
+    assert pe_math.Vec3.from_array(hips).sub(pe_math.Vec3.new(1.0f32, 1.0f32, 2.0f32)).length() < 0.01f32
+    for i in 1u64..live.bones.view().len() { assert live.bones.view()[i].translation is .None }
+
+    // The limp body falls, and the bones follow it.
+    std.test.assert_eq("to 139", run.play_on(119u32), "")
+    let saved = run.recording_text()
+    let .Some(lying) = run.doll_of("actor") else { assert false; return }
+    let down = lying.bones.view()[0u64].translation ?? [0.0f32, 9.0f32, 0.0f32]
+    assert lying.weight == 1.0f32 && down[1u64] < 0.5f32
+    let .Some(body) = run.state.play.physics.pose(doll.parts[0u64].id) else { assert false; return }
+    assert pe_math.Vec3.from_array(body.translation).sub(pe_math.Vec3.from_array(down)).length() < 0.3f32
+
+    // Tick 140 lets go: the bodies are off, and the last pose is held.
+    std.test.assert_eq("to 140", run.play_on(1u32), "")
+    assert run.doll_of("actor") is .Some(held) && held.phase is .Recovering && held.bones.view() == lying.bones.view()
+    for part in doll.parts { assert !run.stands(part.id) }
+    assert run.stands("actor")
+    std.test.assert_eq("to 170", run.play_on(30u32), "")
+    assert run.doll_of("actor") is .None && run.state.play.dolls.held.is_empty()
+
+    let digest = run.digest()
+    std.test.assert_eq("seek", run.goes_the_same_way(60u32), "")
+    std.test.assert_eq("restore", digest_after_restore(texts, saved, 170u32), digest)
+}
+
+/// Walks along +X at 1.2 m/s, 0.3 m up so that no foot starts in the ground, and falls on tick 20.
+priv const WALKING_FALL: str = r###"    let doll = if tick >= 20i64 { ",\"ragdoll\":{\"active\":true}" } else { "" }
+    let along = 1.0f64 + 0.02f64 * tick.to_f64()
+    let place = if tick <= 20i64 { "\"translation\":[${along},0.3,2]," } else { "" }
+    .Ok("{\"state\":{},\"actors\":{\"actor\":{${place}\"animation\":{\"graph\":{\"id\":\"hero\"}${doll}}}}}")
+}"###
+
+test "a character with a model that is known starts its ragdoll on the bones that are seen" {
+    let bones = doll_skeleton(0.3f32)
+    let .Ok(doll) = doll_of_skeleton(bones.view_of()) else { assert false; return }
+    let turn = pe_math.Quat.from_rotation_y(1.57079632679f32)
+    let game = LinkedGame { script: graph_script(WALKING_FALL), at: [1.0f32, 0.0f32, 2.0f32], turn, bound: true }
+    let texts = linked_game(game, doll)
+    let started = start_game(texts)
+    if started is .Err(why) { std.test.assert_eq("start", why, "") }
+    let .Ok(run) = started else { assert false; return }
+    assert run.state.play.animated_catalog.actors.contains("actor")
+    std.test.assert_eq("to 20", run.play_on(20u32), "")
+
+    // Where the model shows each bone in tick 20
+    let rig = hanging_rig()
+    let pose = rig.pose(RigTracks { exact: [] }, .None, 0.0f32, true)
+    let model = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32), turn, pe_math.Vec3.new(1.4f32, 0.3f32, 2.0f32))
+    let link = doll.link("actor")
+    for part in link.parts {
+        let .Some(body) = run.state.play.physics.pose(part.body) else { assert false; return }
+        let q = pe_math.Quat.from_array(body.rotation)
+        let at = pe_math.Vec3.from_array(body.translation).add(q.mul_vec3(pe_math.Vec3.from_array(part.offset)))
+        let (_, want_turn, want) = model.mul_mat4(pose.nodes[rig.node(part.node) ?? 0u64]).to_scale_rotation_translation()
+        // One tick after the switch each is within the 2 cm that the walk takes it, turned as it was, and as fast.
+        if at.sub(want).length() >= 0.03f32 { std.test.assert_eq(part.node, "${at.sub(want).length()} m away", "") }
+        assert std.f32.abs(q.mul_quat(pe_math.Quat.from_array(part.node_rotation)).dot(want_turn)) > 0.999f32
+        if std.f32.abs(body.velocity[0u64] - 1.2f32) >= 0.15f32 || std.f32.abs(body.velocity[2u64]) >= 0.15f32 {
+            std.test.assert_eq(part.node, "goes at ${body.velocity[0u64]}, ${body.velocity[2u64]}", "")
+        }
+        // The arms hang as the model shows them, and do not stand out as in the T-pose.
+        if part.node.ends_with("LeftForeArm") { assert at.y < 1.55f32 }
+    }
+    std.test.assert_eq("to 60", run.play_on(40u32), "")
+    std.test.assert_eq("seek", run.goes_the_same_way(10u32), "")
+
+    // A node that the model does not have is named with its actor.
+    let game_text = texts.game.clone()
+    texts.game = game_text.replace("\"node\":\"mixamorig:Spine2\"", "\"node\":\"nowhere\"")
+    assert texts.game != game_text
+    let .Ok(lost) = start_game(texts) else { assert false; return }
+    let why = lost.play_on(20u32)
+    assert why.contains("ragdolls.actor") && why.contains("no node nowhere")
+}
+
+/// Springs hold the body but for the left and right forearm, the legs stay with the clip, and tick 25 pushes.
+priv const POWERED_BODY: str = r###"    let doll = ""
+    if tick >= 5i64 { doll = ",\"ragdoll\":{\"active\":true,\"drive\":{\"frequency\":8,\"dampingRatio\":1,\"maxAcceleration\":200,\"regions\":{\"forearm\":{\"frequency\":0,\"dampingRatio\":0}}},\"weights\":{\"default\":1,\"regions\":{\"thigh\":0,\"shin\":0,\"foot\":0}}}" }
+    let push = if tick == 25i64 { ",\"hero.mixamorig_Spine2\":{\"impulse\":[0,0,15]}" } else { "" }
+    .Ok("{\"state\":{},\"actors\":{\"actor\":{\"animation\":{\"graph\":{\"id\":\"hero\"}${doll}}}${push}}}")
+}"###
+
+/// How stiff the joint of this part is
+priv fn Run.stiffness(r: Run<VenomScriptModule, NoPlugins>, joint: str) -> f32 {
+    for j in r.state.play.physics.config.joints.view() {
+        if !(j.id is .Some(name) && name == joint) { continue }
+        return match j.kind { .Hinge { spring: .Some(s), .. } => s.stiffness, .ConeTwist { spring: .Some(s), .. } => s.stiffness, _ => -1.0f32 }
+    }
+    -2.0f32
+}
+
+/// How far the head is above the hips
+priv fn Run.head_height(r: Run<VenomScriptModule, NoPlugins>) -> f32 {
+    let (.Some(head), .Some(hips)) = (r.state.play.physics.pose("hero.mixamorig_Head"), r.state.play.physics.pose("hero.mixamorig_Hips")) else { return -9.0f32 }
+    pe_math.Vec3.from_array(head.translation).sub(pe_math.Vec3.from_array(hips.translation)).length()
+}
+
+test "springs hold a ragdoll to the clip, by region and by bone" {
+    let bones = doll_skeleton(0.0f32)
+    let .Ok(doll) = doll_of_skeleton(bones.view_of()) else { assert false; return }
+    let texts = linked_game(LinkedGame { script: graph_script(POWERED_BODY) }, doll)
+    let started = start_game(texts)
+    if started is .Err(why) { std.test.assert_eq("start", why, "") }
+    let .Ok(run) = started else { assert false; return }
+    std.test.assert_eq("to 10", run.play_on(10u32), "")
+    assert run.stiffness("hero.mixamorig_Spine2.joint") > 10.0f32 && run.stiffness("hero.mixamorig_LeftForeArm.joint") == 0.0f32
+    let saved = run.recording_text()
+    std.test.assert_eq("to 60", run.play_on(50u32), "")
+    let .Some(live) = run.doll_of("actor") else { assert false; return }
+    assert live.phase is .Simulated && live.bones.view().len() == doll.parts.len()
+    for b in live.bones.view() {
+        let leg = b.body_region == .Some(.Thigh) || b.body_region == .Some(.Shin) || b.body_region == .Some(.Foot)
+        assert b.share == (if leg { 0.0f32 } else { 1.0f32 })
+    }
+    let digest = run.digest()
+    std.test.assert_eq("seek", run.goes_the_same_way(8u32), "")
+    std.test.assert_eq("restore", digest_after_restore(texts, saved, 60u32), digest)
+
+    // Without the springs the same push bends it further.
+    let .Ok(limp) = start_game(linked_game(LinkedGame { script: graph_script(POWERED_BODY.replace("\\\"frequency\\\":8", "\\\"frequency\\\":0")) }, doll)) else { assert false; return }
+    std.test.assert_eq("limp", limp.play_on(60u32), "")
+    assert limp.stiffness("hero.mixamorig_Spine2.joint") == 0.0f32
+    assert run.head_height() > limp.head_height()
+}
+
+priv const WAITS_FOR_HIT: str = ",\"Ragdoll\":{\"impactTrigger\":{\"impulse\":30,\"regions\":[\"chest\",\"spine\",\"head\"],\"blendIn\":0,\"drive\":{\"frequency\":4,\"dampingRatio\":0.9},\"weights\":{\"default\":1,\"regions\":{\"thigh\":0,\"shin\":0,\"foot\":0}}}}"
+
+/// A ball of 15 kg that flies at the chest from behind
+priv fn flying_ball(speed: f32) -> str {
+    "{\"id\":\"ball\",\"name\":\"Ball\",\"components\":{\"Transform\":{\"translation\":[0,1.25,-1.2]},\"Body\":{\"kind\":\"dynamic\",\"mass\":15,\"gravityScale\":0,\"velocity\":[0,0,${speed}],\"shape\":{\"type\":\"sphere\",\"radius\":0.25}}}},"
+}
+
+priv const ONLY_GRAPH: str = r###"    .Ok("{\"state\":{},\"actors\":{\"actor\":{\"animation\":{\"graph\":{\"id\":\"hero\"}}}}}")
+}"###
+
+priv fn hits_in(events: Vec<SimEvent>) -> Vec<str> { [e.detail.clone() for e in events if e.kind == "ragdoll.impact"] }
+
+test "a hard hit throws an actor that waits for one, and a soft one does not" {
+    let bones = doll_skeleton(0.0f32)
+    let .Ok(doll) = doll_of_skeleton(bones.view_of()) else { assert false; return }
+    let .Ok(soft) = start_game(linked_game(LinkedGame { script: graph_script(ONLY_GRAPH), component: WAITS_FOR_HIT, more: flying_ball(0.5f32) }, doll)) else { assert false; return }
+    std.test.assert_eq("soft", soft.play_on(100u32), "")
+    assert soft.doll_of("actor") is .Some(still) && still.phase is .Armed && hits_in(soft.events).is_empty()
+    for part in doll.parts { assert !soft.stands(part.id) }
+
+    let texts = linked_game(LinkedGame { script: graph_script(ONLY_GRAPH), component: WAITS_FOR_HIT, more: flying_ball(12.0f32) }, doll)
+    let .Ok(run) = start_game(texts) else { assert false; return }
+    std.test.assert_eq("to 2", run.play_on(2u32), "")
+    let saved = run.recording_text()
+    std.test.assert_eq("to 32", run.play_on(30u32), "")
+    let hits = hits_in(run.events)
+    std.test.assert_eq("hits", hits.len(), 1u64)
+    let .Ok(hit) = json_parse(hits[0u64]) else { assert false; return }
+    let text = |name: str| -> str { match hit.get_view(name) { .Some(v) => (v.as_str() ?? "").clone(), .None => "" } }
+    assert text("actor") == "actor" && text("other") == "ball"
+    assert hit.get_view("impulse") is .Some(n) && (n.as_f64() ?? 0.0) >= 30.0
+    assert hit.get_view("region") is .Some(_) && hit.get_view("node") is .Some(_)
+    let .Some(live) = run.doll_of("actor") else { assert false; return }
+    assert live.phase is .Simulated && live.bones.view().len() == doll.parts.len() && live.impact is .Some(from) && from.other == "ball"
+    assert live.settings.view().drive is .Some(d) && d.base.frequency == 4.0f32
+    for part in doll.parts { assert run.stands(part.id) }
+    // The part that was met flies on in the way of the ball.
+    let .Some(chest) = run.state.play.physics.pose("hero.mixamorig_Spine2") else { assert false; return }
+    assert chest.translation[2u64] > 0.05f32
+
+    let digest = run.digest()
+    std.test.assert_eq("seek", run.goes_the_same_way(1u32), "")
+    std.test.assert_eq("hits after the seek", hits_in(run.events).len(), 1u64)
+    std.test.assert_eq("restore", digest_after_restore(texts, saved, 32u32), digest)
+}
+
+test "the skins of a link fall with their actor and get up with it" {
+    let bones = doll_skeleton(0.3f32)
+    let .Ok(doll) = doll_of_skeleton(bones.view_of()) else { assert false; return }
+    let coat = "{\"id\":\"coat\",\"name\":\"Coat\",\"components\":{\"Driver\":{\"receive\":false},\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"model\",\"asset\":\"rig\",\"clip\":\"idle\"}}},"
+    let texts = linked_game(LinkedGame { script: graph_script(LINKED_BODY), at: [1.0f32, 0.0f32, 2.0f32], more: coat, skins: ["coat"] }, doll)
+    let started = start_game(texts)
+    if started is .Err(why) { std.test.assert_eq("start", why, "") }
+    let .Ok(run) = started else { assert false; return }
+    std.test.assert_eq("to 19", run.play_on(19u32), "")
+    assert run.doll_of("coat") is .None
+    std.test.assert_eq("to 60", run.play_on(41u32), "")
+    let (.Some(owner), .Some(skin)) = (run.doll_of("actor"), run.doll_of("coat")) else { assert false; return }
+    // Every bone has a place, on the actor too, or the coat would not lie on its shoulders.
+    assert skin.phase is .Simulated && skin.weight == owner.weight && skin.bones.view() == owner.bones.view()
+    for b in skin.bones.view() { assert b.translation is .Some(_) }
+    std.test.assert_eq("to 146", run.play_on(86u32), "")
+    assert run.doll_of("coat") is .Some(rising) && rising.phase is .Recovering && rising.weight == 0.5f32
+    std.test.assert_eq("to 156", run.play_on(10u32), "")
+    assert run.doll_of("actor") is .None && run.doll_of("coat") is .None
+    std.test.assert_eq("seek", run.goes_the_same_way(30u32), "")
+}
+
+/// Falls in tick 5, and is gone in tick 20.
+priv const DESTROYED_BODY: str = r###"    let doll = if tick == 5i64 { ",\"ragdoll\":{\"active\":true}" } else { "" }
+    let gone = if tick == 20i64 { ",\"destroy\":[\"actor\"]" } else { "" }
+    let act = if tick < 20i64 { "\"actor\":{\"animation\":{\"graph\":{\"id\":\"hero\"}${doll}}}" } else { "" }
+    .Ok("{\"state\":{},\"actors\":{${act}}${gone}}")
+}"###
+
+test "an actor that is destroyed takes its ragdoll along" {
+    let bones = doll_skeleton(0.0f32)
+    let .Ok(doll) = doll_of_skeleton(bones.view_of()) else { assert false; return }
+    let .Ok(run) = start_game(linked_game(LinkedGame { script: graph_script(DESTROYED_BODY) }, doll)) else { assert false; return }
+    std.test.assert_eq("to 19", run.play_on(19u32), "")
+    assert run.stands(doll.parts[0u64].id)
+    std.test.assert_eq("to 21", run.play_on(2u32), "")
+    for part in doll.parts { assert !run.stands(part.id) }
+    assert run.doll_of("actor") is .None
+}
+
+// --- What those pay who have neither
+
+priv fn crowd_of(n: u64) -> Poses {
+    let names = Vec.with_capacity<str>(n)
+    let poses = Vec.with_capacity<Option<ActorPose>>(n)
+    for i in 0u64..n {
+        names.push("unit_${10000u64 + i}")
+        let p = ActorPose.new(Presentation { translation: [i.to_f32() * 2.0f32, 0.0f32, 0.0f32], ..Presentation.default() })
+        p.look.clip = .Some("idle")
+        poses.push(.Some(move p))
+    }
+    Poses.of(move names, move poses)
+}
+
+/// The steps of a tick that know of graphs and ragdolls
+priv fn drive_all(graphs: Timelines, mut dolls: LinkedRagdolls, mut physics: Physics, mut poses: Poses, catalog: AnimatedCatalog, tick: u32, mut events: Vec<SimEvent>) -> bool {
+    graphs.drive_graphs(mut poses, tick, .None) is .Ok(_) && dolls.switch_bodies(mut physics, poses, catalog, .None) is .Ok(_)
+        && dolls.feel_hits(mut physics, mut poses, catalog, tick, .None, mut events) is .Ok(_) && dolls.hand_bones(physics, mut poses, .None) is .Ok(_)
+}
+
+test "a thousand actors without a graph and a ragdoll pay nothing for them" {
+    let bones = doll_skeleton(0.0f32)
+    let .Ok(doll) = doll_of_skeleton(bones.view_of()) else { assert false; return }
+    let texts = linked_game(LinkedGame { script: graph_script(ONLY_GRAPH) }, doll)
+    let set = Timelines.from_project(read_project_playable(texts).project)
+    let .Some(binding) = set.actors.get_view("actor") else { assert false; return }
+    let _ = set.actors.insert("unit_10500", binding.clone_binding())
+    let .Ok(run) = start_game(texts) else { assert false; return }
+    let catalog = AnimatedCatalog.empty()
+    let physics = run.state.play.physics.clone()
+    let dolls = LinkedRagdolls.of([doll.link("unit_10500")])
+    let events: Vec<SimEvent> = []
+    let poses = crowd_of(1000u64)
+    assert poses.graph_count() == 0u64 && poses.ragdoll_count() == 0u64
+    let (copies, allocs) = (poses.copies(), std.perf.heap_allocs())
+    for tick in 1u32..61u32 { assert drive_all(set, mut dolls, mut physics, mut poses, catalog, tick, mut events) }
+    std.test.assert_eq("allocations of 60 ticks", std.perf.heap_allocs() - allocs, 0u64)
+    std.test.assert_eq("copies of 60 ticks", poses.copies() - copies, 0u64)
+
+    // One hero has both. The others keep their rows, and what was kept of the crowd does not change.
+    let kept = poses.clone()
+    let .Some(hero) = poses.ref_of("unit_10500") else { assert false; return }
+    assert poses.edit(hero, |mut look: ActorLook| -> () {
+        assert look.apply_animation_json("{\"graph\":{\"id\":\"hero\",\"set\":{\"speed\":1}},\"ragdoll\":{\"active\":true}}") is .Ok(_)
+    })
+    assert poses.graph_count() == 1u64 && poses.ragdoll_count() == 1u64
+    assert drive_all(set, mut dolls, mut physics, mut poses, catalog, 61u32, mut events)
+    assert physics.pose(doll.parts[0u64].id) is .Some(on) && on.enabled && dolls.held.contains("unit_10500")
+    assert poses.copies() <= copies + 4u64
+    for i in 0u64..1000u64 { if i != 500u64 { assert poses.look_at(i).animation is .None } }
+    assert kept.graph_count() == 0u64 && kept.ragdoll_count() == 0u64 && kept.look_at(500u64).animation is .None
+
+    // It lets go, and nobody pays any more.
+    assert poses.edit(hero, |mut look: ActorLook| -> () { look.set_animation(.None) })
+    assert drive_all(set, mut dolls, mut physics, mut poses, catalog, 62u32, mut events)
+    assert physics.pose(doll.parts[0u64].id) is .Some(off) && !off.enabled && dolls.held.is_empty()
+    allocs = std.perf.heap_allocs()
+    for tick in 63u32..123u32 { assert drive_all(set, mut dolls, mut physics, mut poses, catalog, tick, mut events) }
+    std.test.assert_eq("allocations after the hero", std.perf.heap_allocs() - allocs, 0u64)
+}
+
+test "ten thousand actors without them cost a tick as little as ten" {
+    let none = Timelines.empty()
+    let (catalog, dolls) = (AnimatedCatalog.empty(), LinkedRagdolls.of([]))
+    let physics = Physics.default()
+    let events: Vec<SimEvent> = []
+    // Work is counted and not timed: no row is copied and nothing is taken from the heap, however many there are.
+    for n in [10u64, 10000u64] {
+        let poses = crowd_of(n)
+        let (copies, allocs) = (poses.copies(), std.perf.heap_allocs())
+        for tick in 1u32..11u32 { assert drive_all(none, mut dolls, mut physics, mut poses, catalog, tick, mut events) }
+        assert poses.copies() == copies && std.perf.heap_allocs() == allocs
+    }
+}
