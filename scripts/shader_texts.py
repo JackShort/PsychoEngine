@@ -244,6 +244,7 @@ NAMED_PLUGINS = {
     "cloth": lambda stem: "WGSL_CLOTH_" + stem.removeprefix("CLOTH_"),
     "crowds": lambda stem: stem + "_WGSL",
     "vegetation": lambda stem: "RAW_WGSL_" + stem,
+    "pcg": lambda stem: "WGSL_" + stem,
 }
 
 
