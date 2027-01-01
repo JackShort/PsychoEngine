@@ -83,3 +83,89 @@ test "a compiled assembly transfers its bodies and falls in the game solver" {
     assert at[1u64] < 1.0f32
     assert r.physics.pose("lintel.piece6") is .Some(body) && body.translation == at
 }
+
+/// What stands where the loose piece belongs is a small box on a layer of its own.
+priv const VISITOR_LAYER: u32 = 4u32
+priv const VISITOR_HALF: [f32; 3] = [0.1f32, 0.1f32, 0.1f32]
+priv const VISITOR_AT: [f32; 3] = [0.5f32, 1.9f32, 0.0f32]
+priv const PIECE_LAYER: u32 = 16u32
+
+/// The setting of the collection, the one of the visitor, and whether the piece can return.
+priv const RETURNS: [(u32, u32, bool); 6] = [
+    (0u32, 0u32, false),
+    (VISITOR_LAYER, 0u32, true),
+    (12u32, 0u32, true),
+    (8u32, 0u32, false),
+    (0u32, PIECE_LAYER, true),
+    (0u32, 8u32, false),
+]
+
+/// The stock lintel, whose collection passes through these layers. At 0 the setting is left out.
+priv fn lintel_through(layers: u32) -> std.json.Value fails { DestructionError } {
+    let text = jencode_canonical(cook_handle("compile", parse_json_str(r#"{"preset":"lintel"}"#)?)?)
+    if layers == 0u32 { return parse_json_str(text)? }
+    parse_json_str(text.replace(r#""impactFloor":"#, "\"overlaps\":$layers,\"impactFloor\":"))?
+}
+
+test "a piece returns past the layers that its collection passes through, in the game's solver and in the plugin's own" {
+    let ask = r#"{"target":"lintel","group":6}"#
+    for (own, its, clear) in RETURNS {
+        let r = Ruin.of(release_project(lintel_through(own)?)?, DRY)?
+        assert assembly_in(r.state.game.collections, "lintel") is .Some(read) && read.collection.overlaps == own
+        assert jget_bool(parse_json_str(r.ask("clearance", ask)?)?, "clear") == .Some(true)
+
+        let guest = world.Body.default()
+        guest.kind = .Kinematic
+        guest.shape = .Box { half_extents: VISITOR_HALF }
+        guest.layer = VISITOR_LAYER
+        guest.overlaps = its
+        assert r.physics.insert("visitor", guest, VISITOR_AT, DEFAULT_QUAT) is .Ok(_)
+        let answer = parse_json_str(r.ask("clearance", ask)?)?
+        assert jget_bool(answer, "clear") == .Some(clear)
+        assert jget_u32(answer, "code") == .Some(if clear { 0u32 } else { BLOCKED })
+
+        let def = BodyDef.default()
+        def.kind = .Kinematic
+        def.shape = .Box { half_extents: VISITOR_HALF }
+        def.layer = VISITOR_LAYER
+        def.overlaps = its
+        let pose = BodyPose.default()
+        pose.translation = VISITOR_AT
+        r.state.game.physics.insert("visitor", move def, pose)
+        let alone = r.state.game.script_query("clearance", parse_json_str(ask)?)?
+        assert jget_bool(alone, "clear") == .Some(clear)
+    }
+}
+
+test "a saved collection keeps the layers that it passes through, and takes no room for them without the setting" {
+    let plain = Ruin.of(release_project(lintel_through(0u32)?)?, DRY)?
+    assert !plain.state.game.collections.is_empty()
+    let without = plain.state.game.snapshot_assemblies()
+    let version = |bytes: Vec<u8>| -> u8 { bytes[4u64] }
+    assert version(without) == SNAPSHOT_VERSION_V1.to_u8()
+    for split in [false, true] {
+        let same = Vec.new<Vec<u8>>()
+        for layers in [0u32, VISITOR_LAYER, 0xffff_ffffu32] {
+            let state = plain.state.game.clone()
+            let rows = state.collections.edit_vals()
+            let own = rows[0u64].edit()
+            own[0u64].collection.split = split
+            own[0u64].collection.overlaps = layers
+            let saved = state.snapshot_assemblies()
+            let back = DestructionState.default()
+            back.restore_assemblies(saved.view_of())?
+            assert assembly_in(back.collections, "lintel") is .Some(c)
+                && c.collection.overlaps == layers && c.collection.split == split
+            assert back.snapshot_assemblies() == saved
+            if assembly_in(state.collections, "lintel") is .Some(rt) {
+                let told = rt.collection.settings_json()
+                assert jhas(told, "overlaps") == (layers != 0u32)
+                assert CollectionComponent.read_record(told)?.overlaps == layers
+            }
+            same.push(move saved)
+        }
+        if !split { assert same[0u64] == without }
+        // Four bytes more than the same record without the setting
+        if split { assert same[1u64].len() == same[0u64].len() + 4u64 && same[1u64] != same[2u64] }
+    }
+}

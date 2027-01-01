@@ -501,6 +501,13 @@ priv fn classify_bone_region(name: str) -> Option<str> {
     .None
 }
 
+/// An option that holds the bits or the number of a `Body` field, or what the body has without it.
+priv fn ragdoll_bits(options: std.json.Value, key: str, without: u32) -> u32 fails { PcgError } {
+    if !jhas(options, key) { return without }
+    if jget_u64(options, key) is .Some(n) && n <= 0xffff_ffffu64 { return n.to_u32() }
+    fail pcg_err("Ragdoll $key must be a whole number from 0 to 4294967295")
+}
+
 @deterministic
 pub fn assemble_ragdoll_json(item: std.json.Value) -> std.json.Value fails { PcgError } {
     let .Some(bv) = jget(item, "bones") else { fail pcg_err("geometry.ragdoll requires bones") }
@@ -522,6 +529,13 @@ pub fn assemble_ragdoll_json(item: std.json.Value) -> std.json.Value fails { Pcg
         .Some(ov) => jget_f32(ov, "mass") ?? 70.0f32
         .None => 70.0f32
     }
+    let like = Body.default()
+    if jget(item, "options") is .Some(ov) {
+        like.layer = ragdoll_bits(ov, "layer", like.layer)?
+        like.mask = ragdoll_bits(ov, "mask", like.mask)?
+        like.overlaps = ragdoll_bits(ov, "overlaps", 0u32)?
+        like.group = ragdoll_bits(ov, "group", 0u32)?
+    }
     let part_indices = Vec.new<u64>()
     let part_regions = Vec.new<str>()
     for i in 0u64..bones.len() {
@@ -542,7 +556,7 @@ pub fn assemble_ragdoll_json(item: std.json.Value) -> std.json.Value fails { Pcg
         let b = bones[bi]
         let reg = part_regions[pi]
         let pid = "$prefix.${b.name}"
-        let body = Body.default()
+        let body = like.clone_body()
         body.shape = .Capsule { radius: 0.08f32, half_height: 0.14f32 }
         body.mass = per_mass
         let po = JObj.new()

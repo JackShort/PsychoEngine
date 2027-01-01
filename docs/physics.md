@@ -342,7 +342,9 @@ Behaviors use the same functions. A write needs Body write permission and one co
 | Wrist | `coneTwist` | Swing 0.8, twist ±0.3 |
 | Ankle | `coneTwist` | Swing 0.5, twist ±0.2 |
 
-Masses follow common body-segment proportions of the total, 75 kg by default. Every joint has a light damper so a limp body settles. The parts share one collision `group`.
+Masses follow common body-segment proportions of the total, 75 kg by default. Every joint has a light damper so a limp body settles.
+
+The options `layer`, `mask`, `overlaps` and `group` set the [field of the same name](#pass-through-some-layers) in the body of every part. Left out, they are what a body has without them. Give the character and the parts one `group` so that they pass through each other, and name in `overlaps` the layers that a limp body falls through, such as curtains.
 
 ```json
 {

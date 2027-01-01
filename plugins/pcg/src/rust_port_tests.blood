@@ -1048,6 +1048,39 @@ test "rust_tests_ragdoll_rows_assemble_bodies_and_joints_from_bones" {
     assert (try inspect_at(p, "r", "geometry.ragdoll", bad)).is_err()
 }
 
+/// The bodies of a ragdoll of two bones, made with these options.
+priv fn ragdoll_bodies(options: str) -> Vec<std.json.Value> fails { PcgError } {
+    let args = parse_json_str("{\"items\":[{\"bones\":[{\"name\":\"Hips\",\"translation\":[0,1,0]},{\"name\":\"Spine\",\"parent\":0,\"translation\":[0,1.15,0]}],\"options\":{$options}}]}")?
+    let rep = inspect_at(PcgProject.blank(), "r", "geometry.ragdoll", args)?
+    let out = Vec.new<std.json.Value>()
+    let .Some(.List { items }) = jget(rep, "rows") else { fail pcg_err("no rows") }
+    let .Some(.List { items: parts }) = jget(items[0u64], "parts") else { fail pcg_err("no parts") }
+    for i in 0u64..parts.len() { if jget(parts[i], "body") is .Some(body) { out.push(jclone(body)) } }
+    out
+}
+
+test "every part of a ragdoll gets the layers and the group of the options" {
+    for body in ragdoll_bodies("")? {
+        assert jget_u64(body, "layer") == .Some(1u64) && jget_u64(body, "mask") == .Some(0xffff_ffffu64)
+        assert !jhas(body, "overlaps") && !jhas(body, "group")
+    }
+    let same = ragdoll_bodies("\"layer\":1,\"mask\":4294967295,\"overlaps\":0,\"group\":0")?
+    let plain = ragdoll_bodies("")?
+    assert same.len() == 2u64 && plain.len() == 2u64
+    for i in 0u64..2u64 { assert jencode_canonical(same[i]) == jencode_canonical(plain[i]) }
+    for body in ragdoll_bodies("\"layer\":8,\"mask\":13,\"overlaps\":4,\"group\":7")? {
+        assert jget_u64(body, "layer") == .Some(8u64) && jget_u64(body, "mask") == .Some(13u64)
+        assert jget_u64(body, "overlaps") == .Some(4u64) && jget_u64(body, "group") == .Some(7u64)
+        // A prefab or an instance made from this body keeps both
+        let kept = Body.from_json(body)?
+        assert kept.overlaps == 4u32 && kept.clone_body().overlaps == 4u32 && kept.clone_body().group == 7u32
+        assert jencode_canonical(kept.to_json()) == jencode_canonical(body)
+    }
+    for wrong in ["\"overlaps\":-1", "\"overlaps\":4294967296", "\"layer\":1.5", "\"mask\":null", "\"group\":\"a\""] {
+        assert (try ragdoll_bodies(wrong)).is_err()
+    }
+}
+
 test "rust_tests_pcg_graph_scatters_nested_prefabs_with_filters_overrides_and_tombstones" {
     let p = PcgProject.blank()
     let tree_j = parse_json_str(
