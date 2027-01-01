@@ -162,9 +162,8 @@ fn LinkedRagdolls.switch_bodies(d: LinkedRagdolls, mut physics: Physics, poses: 
         let .Some(actor) = poses.key_at(place) else { continue }
         if locks is .Some(l) && l.actor(actor) { continue }
         let .Some(link) = d.links.get_view(actor) else { continue }
-        let .Some(shared) = poses.look_at(place).animation else { continue }
-        let .Some(doll) = shared.view().ragdoll else { continue }
-        if d.switch_one(link, doll.view(), mut physics, poses, catalog, place) is .Err(why) { return .Err("ragdolls.${actor}: ${why}") }
+        let .Some(doll) = poses.look_at(place).doll() else { continue }
+        if d.switch_one(link, doll, mut physics, poses, catalog, place) is .Err(why) { return .Err("ragdolls.${actor}: ${why}") }
     }
     .Ok(())
 }
@@ -189,11 +188,10 @@ priv struct HardHit {
 /// The impulse at which the ragdoll of the actor at this place starts. None if it does not wait for one.
 priv fn Poses.waits_for_hit(poses: Poses, place: u64) -> Option<f32> {
     if !poses.has_ragdoll_at(place) { return .None }
-    let .Some(shared) = poses.look_at(place).animation else { return .None }
-    let .Some(doll) = shared.view().ragdoll else { return .None }
-    let r = doll.view()
+    let .Some(r) = poses.look_at(place).doll() else { return .None }
     if r.phase is .Simulated { return .None }
-    match r.settings.view().trigger { .Some(t) => .Some(t.impulse), .None => .None }
+    let settings: view RagdollSettings = r.settings.view()
+    match settings.trigger { .Some(t) => .Some(t.impulse), .None => .None }
 }
 
 /// The part that a contact at `point` met: the one of this body, or for the actor itself the nearest bone.
@@ -288,9 +286,9 @@ fn LinkedRagdolls.feel_hits(d: LinkedRagdolls, mut physics: Physics, mut poses: 
 
 priv fn LinkedRagdolls.start_by_hit(d: LinkedRagdolls, mut physics: Physics, mut poses: Poses, catalog: AnimatedCatalog, tick: u32, actor: str, place: u64, hits: [FeltHit], mut events: Vec<SimEvent>) -> Result<(), str> {
     let trigger: RagdollTrigger = {
-        let .Some(shared) = poses.look_at(place).animation else { return .Ok(()) }
-        let .Some(doll) = shared.view().ragdoll else { return .Ok(()) }
-        match doll.view().settings.view().trigger { .Some(t) => t.clone(), .None => return .Ok(()) }
+        let .Some(doll) = poses.look_at(place).doll() else { return .Ok(()) }
+        let settings: view RagdollSettings = doll.settings.view()
+        match settings.trigger { .Some(t) => t.clone(), .None => return .Ok(()) }
     }
     let link = d.links.get_view(actor)
     let now: Option<Vec<([f32; 3], [f32; 4])>> = match link { .Some(l) => catalog.link_pose(l, poses.shown_at(place), poses.seconds_at(place))?, .None => .None }
@@ -301,7 +299,7 @@ priv fn LinkedRagdolls.start_by_hit(d: LinkedRagdolls, mut physics: Physics, mut
     }
     let .Some(hard) = hardest_hit(physics, trigger, hits, link, bones.view_of(), tick) else { return .Ok(()) }
     let hit = hard.impact.clone()
-    poses.edit_clock_at(place, |mut look: ActorLook, mut clock: f32| -> () {
+    poses.edit_clock_at(place, |mut look: ActorLook, mut _clock: f32| -> () {
         look.edit_ragdoll(|mut r: RagdollBlend| -> () { r.start_by_impact(hit.clone()) })
     })
     if link is .Some(l) {
@@ -310,10 +308,7 @@ priv fn LinkedRagdolls.start_by_hit(d: LinkedRagdolls, mut physics: Physics, mut
             let push = pe_math.f32_min(hit.impulse * trigger.impulse_scale, 1.0e5f32)
             physics.apply(l.parts[i].body, .Impulse { v: [hit.normal[0u64] * push, hit.normal[1u64] * push, hit.normal[2u64] * push] })?
         }
-        let motors: Option<RagdollMotors> = match poses.look_at(place).animation {
-            .Some(shared) => match shared.view().ragdoll { .Some(r) => r.view().motors(), .None => .None }
-            .None => .None
-        }
+        let motors: Option<RagdollMotors> = match poses.look_at(place).doll() { .Some(r) => r.motors(), .None => .None }
         if motors is .Some(m) { l.pull(mut physics, at, now, m)? }
     }
     events.push(SimEvent.new(tick, "ragdoll.impact", push_hit_event(actor, hit)))
@@ -386,10 +381,10 @@ priv fn RagdollLink.dress(link: RagdollLink, physics: Physics, mut poses: Poses,
         }
         if doll.phase is .Simulated {
             doll.set_bones(link.bones(physics, .Some(skin))?)
-        } else if poses.look_at(place).animation is .Some(shared) && shared.view().ragdoll is .Some(last) {
-            doll.bones = last.view().bones.clone()
+        } else if poses.look_at(place).doll() is .Some(last) {
+            doll.bones = last.bones.clone()
         }
-        poses.edit_clock_at(place, |mut look: ActorLook, mut clock: f32| -> () {
+        poses.edit_clock_at(place, |mut look: ActorLook, mut _clock: f32| -> () {
             let animation = match look.animation.take() { .Some(a) => move a, .None => std.Cow.new(Animation {}) }
             let a = animation.edit()
             a[0u64].ragdoll = .Some(std.Cow.new(doll.clone()))
@@ -411,9 +406,8 @@ fn LinkedRagdolls.hand_bones(mut d: LinkedRagdolls, physics: Physics, mut poses:
         remaining -= 1u64
         let .Some(actor) = poses.key_at(place) else { continue }
         if !d.links.contains(actor) { continue }
-        let .Some(shared) = poses.look_at(place).animation else { continue }
-        let .Some(doll) = shared.view().ragdoll else { continue }
-        if doll.view().phase is .Armed { continue }
+        let .Some(doll) = poses.look_at(place).doll() else { continue }
+        if doll.phase is .Armed { continue }
         let _ = moving.insert(actor.to_owned(), true)
         if locks is .Some(l) && l.actor(actor) { continue }
         places.push(place)
@@ -428,7 +422,7 @@ fn LinkedRagdolls.hand_bones(mut d: LinkedRagdolls, physics: Physics, mut poses:
         let .Some(link) = d.links.get_view(actor) else { continue }
         for skin in link.skins {
             let .Some(place) = poses.find(skin) else { continue }
-            if poses.has_ragdoll_at(place) { poses.edit_clock_at(place, |mut look: ActorLook, mut clock: f32| -> () { look.drop_ragdoll() }) }
+            if poses.has_ragdoll_at(place) { poses.edit_clock_at(place, |mut look: ActorLook, mut _clock: f32| -> () { look.drop_ragdoll() }) }
         }
     }
     if d.held.keys_view() != moving.keys_view() { d.held = move moving }
@@ -436,21 +430,15 @@ fn LinkedRagdolls.hand_bones(mut d: LinkedRagdolls, physics: Physics, mut poses:
 }
 
 priv fn RagdollLink.hand_over(link: RagdollLink, physics: Physics, mut poses: Poses, place: u64, locks: Option<ExperimentLocks>) -> Result<(), str> {
-    let simulated = match poses.look_at(place).animation {
-        .Some(shared) => match shared.view().ragdoll { .Some(r) => r.view().phase is .Simulated, .None => false }
-        .None => false
-    }
+    let simulated = match poses.look_at(place).doll() { .Some(r) => r.phase is .Simulated, .None => false }
     if simulated && link.live(physics)? {
         let bones = link.bones(physics, .None)?
-        poses.edit_clock_at(place, |mut look: ActorLook, mut clock: f32| -> () {
+        poses.edit_clock_at(place, |mut look: ActorLook, mut _clock: f32| -> () {
             look.edit_ragdoll(|mut r: RagdollBlend| -> () { r.set_bones(bones.clone()) })
         })
     }
     if link.skins.is_empty() { return .Ok(()) }
-    let owner: Option<RagdollBlend> = match poses.look_at(place).animation {
-        .Some(shared) => match shared.view().ragdoll { .Some(r) => .Some(r.get()), .None => .None }
-        .None => .None
-    }
+    let owner: Option<RagdollBlend> = match poses.look_at(place).doll() { .Some(r) => .Some(r.to_owned()), .None => .None }
     if owner is .Some(r) { link.dress(physics, mut poses, r, locks)? }
     .Ok(())
 }
@@ -460,7 +448,7 @@ fn Arcade.calm_ragdoll(mut a: Arcade, actor: u64) {
     if a.poses.ragdoll_count() == 0u64 { return }
     let .Some(place) = a.poses.place_of_number(actor.to_u32()) else { return }
     if !a.poses.has_ragdoll_at(place) { return }
-    a.poses.edit_clock_at(place, |mut look: ActorLook, mut clock: f32| -> () {
+    a.poses.edit_clock_at(place, |mut look: ActorLook, mut _clock: f32| -> () {
         let waits = false
         look.edit_ragdoll(|mut r: RagdollBlend| -> () { waits = r.rest() })
         if !waits { look.drop_ragdoll() }
