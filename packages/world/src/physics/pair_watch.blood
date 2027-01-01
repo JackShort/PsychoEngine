@@ -214,13 +214,26 @@ priv fn WatchedPair.sight(p: WatchedPair, a: WatchedBody, b: WatchedBody) -> Sta
 @inline
 priv fn WatchedPair.is_sensed(p: WatchedPair) -> bool { p.senses && p.known && p.carried != NONE_U32 }
 
-/// What is to be done for a pair of the substep.
-@derive(Copy)
-priv struct PairLook {
+/// What was measured of the pair at this place among the watched ones
+priv struct HeldPatch {
     at: u32
-    margin: f64
-    /// Its contacts are carried along
-    carry: bool
+    patch: CarriedPatch
+}
+
+/// What one thread found out about its share of the pairs, in their order.
+priv struct PairFinds {
+    piece: u64
+    near: Vec<BodyPair>
+    toi: Vec<BodyPair>
+    patches: Vec<WitnessedPatch>
+    held: Vec<HeldPatch>
+    load: u64
+    carried: u64
+    measured: u64
+}
+
+priv fn PairFinds.new(piece: u64) -> PairFinds {
+    PairFinds { piece, near: [], toi: [], patches: [], held: [], load: 0u64, carried: 0u64, measured: 0u64 }
 }
 
 struct PairWatch {
@@ -237,6 +250,8 @@ struct PairWatch {
     /// In order
     pairs: Vec<WatchedPair>
     carried: Vec<CarriedPatch>
+    /// What it took to measure them in the substep before
+    load: u64
     /// Over the rooms, by place
     mobile_tree: QueryBvh
     /// Over the fixed bodies of a tick that is not over all bodies
@@ -249,7 +264,7 @@ fn PairWatch.new() -> PairWatch {
     PairWatch {
         planar: false, ahead: 0.0
         bodies: Vec.new<WatchedBody>(), rooms: Vec.new<BroadInterval>(), seats: Vec.new<u32>()
-        pairs: Vec.new<WatchedPair>(), carried: Vec.new<CarriedPatch>()
+        pairs: Vec.new<WatchedPair>(), carried: Vec.new<CarriedPatch>(), load: 0u64
         mobile_tree: QueryBvh.empty(), fixed_tree: QueryBvh.empty(), crews: .None
     }
 }
@@ -300,6 +315,7 @@ fn PairWatch.begin(mut t: PairWatch, mut w: Physics, rules: TickRules, terrain: 
         let p = t.pair_of(w.entries.view_of(), bodies, found[k])
         t.pairs.push(p)
     }
+    t.load = t.pairs.len()
     true
 }
 
@@ -509,61 +525,118 @@ priv fn PairWatch.moved(t: PairWatch, p: WatchedPair) -> (f64, f64) {
 
 /// The contacts of the substep, in the order of the pairs. `near` gets the pairs whose boxes meet, `toi` those
 /// that are too fast for the solver, if somebody asks for sweeps. Their contacts count only where they touch.
+/// Every pair looks only at itself, so threads share the pairs if the substep before was worth it.
 fn PairWatch.measure(
     mut t: PairWatch, entries: [std.Cow<BodyEntry>], bodies: [Rigid], rules: TickRules, terrain: Terrain,
     sweeps: bool, mut near: Vec<BodyPair>, mut toi: Vec<BodyPair>, mut tally: PhysicsTally,
 ) -> Vec<WitnessedPatch> {
-    let looks = Vec.new<PairLook>()
+    let pairs = std.mem.take(mut t.pairs)
+    let count = pairs.len()
+    let threads = std.sync.SimPool.configured_threads()
+    let all = Vec.new<PairFinds>()
+    if t.load >= PAIRS_SHARED_LOAD && count >= 4u64 && threads > 1u64 {
+        let share = std.num.max((count + threads * 8u64 - 1u64) / (threads * 8u64), 4u64)
+        let done = std.sync.Mutex.new<Vec<PairFinds>>([])
+        std.sync.SimPool.par_chunks_mut(mut pairs, share, |piece, mut chunk| {
+            let found = PairFinds.new(piece)
+            t.look_through(entries, bodies, rules, terrain, sweeps, mut chunk, piece * share, mut found)
+            std.sync.Mutex.with<Vec<PairFinds>, ()>(done, |mut list| list.push(move found))
+        })
+        all = std.sync.Mutex.into_inner<Vec<PairFinds>>(move done)
+        all.sort_by_key(|f: PairFinds| -> u64 { f.piece })
+    } else {
+        let found = PairFinds.new(0u64)
+        t.look_through(entries, bodies, rules, terrain, sweeps, mut pairs.slice_mut(0u64, count), 0u64, mut found)
+        all.push(move found)
+    }
+
     let patches = Vec.new<WitnessedPatch>()
-    let load = 0u64
-    for k in 0u64..t.pairs.len() {
-        let far = pe_math.f64_max(rules.spec, t.pairs[k].bears)
-        if !t.comes_near(t.pairs[k], terrain, far) { continue }
+    t.load = 0u64
+    for found in move all {
+        for pair in found.near { near.push(pair) }
+        for pair in found.toi { toi.push(pair) }
+        t.load += found.load
+        tally.carried += found.carried
+        tally.measured += found.measured
+        for patch in move found.patches { patches.push(move patch) }
+        // Everybody remembers what was measured.
+        for held in move found.held {
+            let at = held.at.to_u64()
+            if pairs[at].carried == NONE_U32 {
+                pairs[at].carried = t.carried.len().to_u32()
+                t.carried.push(move held.patch)
+            } else {
+                t.carried[pairs[at].carried.to_u64()] = move held.patch
+            }
+        }
+    }
+    t.pairs = move pairs
+    patches
+}
+
+/// Goes through some of the pairs, the first of which is at `from` among all.
+@deterministic
+priv fn PairWatch.look_through(
+    t: PairWatch, entries: [std.Cow<BodyEntry>], bodies: [Rigid], rules: TickRules, terrain: Terrain,
+    sweeps: bool, mut pairs: [WatchedPair], from: u64, mut f: PairFinds,
+) {
+    for k in 0u64..pairs.len() {
+        let far = pe_math.f64_max(rules.spec, pairs[k].bears)
+        if !t.comes_near(pairs[k], terrain, far) { continue }
         // As far as their thickness allows, the solver looks as far ahead as the two can go.
-        let way = if sweeps && t.pairs[k].ccd { t.way(t.pairs[k], rules) } else { 0.0 }
+        let way = if sweeps && pairs[k].ccd { t.way(pairs[k], rules) } else { 0.0 }
         let reach = rules.spec
-        let swept = way > rules.spec_cfg && way * QUICKER > t.pairs[k].bears
+        let swept = way > rules.spec_cfg && way * QUICKER > pairs[k].bears
         if way > rules.spec_cfg && !swept { reach = pe_math.f64_max(reach, way * QUICKER) }
-        t.pairs[k].looked = if way > rules.spec_cfg && !swept { reach } else { rules.spec_cfg }
-        if reach < far && !t.comes_near(t.pairs[k], terrain, reach) { continue }
-        let p: view WatchedPair = t.pairs[k]
-        let pair = t.pairs[k].pair
-        near.push(pair)
+        pairs[k].looked = if way > rules.spec_cfg && !swept { reach } else { rules.spec_cfg }
+        if reach < far && !t.comes_near(pairs[k], terrain, reach) { continue }
+        let pair = pairs[k].pair
+        f.near.push(pair)
         let carry = false
         let shift = 0.0
-        if p.known && !t.planar {
-            let (way, turn) = t.moved(p)
+        if pairs[k].known && !t.planar {
+            let (way, turn) = t.moved(pairs[k])
             shift = way
-            if p.apart - way > reach + APART_SLACK { continue }
-            carry = p.carried != NONE_U32 && way <= CARRIED_SHIFT && turn <= CARRIED_TURN
+            if pairs[k].apart - way > reach + APART_SLACK { continue }
+            carry = pairs[k].carried != NONE_U32 && way <= CARRIED_SHIFT && turn <= CARRIED_TURN
         }
-        if swept { toi.push(pair) }
-        let margin = if swept || p.senses { PHYS_MARGIN } else { reach }
-        if p.known && !t.planar && p.apart - shift > margin + APART_SLACK { continue }
-        carry = carry && p.margin >= margin
-        looks.push(PairLook { at: k.to_u32(), margin, carry })
-        patches.push(WitnessedPatch { pair, patch: Patch.empty(), swept })
-        load += if carry { 1u64 } else { pair_load(entries, bodies, pair) }
-    }
-
-    let count = looks.len()
-    t.look_all(entries, bodies, terrain, looks.view_of(), load >= PAIRS_SHARED_LOAD, mut patches.slice_mut(0u64, count))
-
-    // What touches stays, and everybody remembers what was measured.
-    let kept = 0u64
-    for k in 0u64..count {
-        let look = looks[k]
-        if look.carry { tally.carried += 1u64 } else {
-            tally.measured += 1u64
-            let patch = patches[k].patch
-            t.remember(look, patch)
+        if swept { f.toi.push(pair) }
+        let margin = if swept || pairs[k].senses { PHYS_MARGIN } else { reach }
+        if pairs[k].known && !t.planar && pairs[k].apart - shift > margin + APART_SLACK { continue }
+        if carry && pairs[k].margin >= margin {
+            f.carried += 1u64
+            f.load += 1u64
+            let patch = t.carry_on(pairs[k], margin)
+            if patch.count > 0u64 { f.patches.push(WitnessedPatch { pair, patch, swept }) }
+            continue
         }
-        if patches[k].patch.count == 0u64 { continue }
-        if kept != k { patches[kept] = patches[k] }
-        kept += 1u64
+        f.measured += 1u64
+        f.load += pair_load(entries, bodies, pair)
+        let patch = patch_at_pair(entries, bodies, terrain, pair.a, pair.b, margin)
+        if patch.count > 0u64 { f.patches.push(WitnessedPatch { pair, patch, swept }) }
+        if pairs[k].b != NONE_U32 {
+            let a: view WatchedBody = t.bodies[pairs[k].a.to_u64()]
+            let b: view WatchedBody = t.bodies[pairs[k].b.to_u64()]
+            pairs[k].known = true
+            pairs[k].margin = margin
+            pairs[k].apart = if patch.count == 0u64 { patch.apart } else { 0.0 }
+            pairs[k].seen = pairs[k].sight(a, b)
+            if patch.count == 0u64 { pairs[k].carried = NONE_U32 } else {
+                f.held.push(HeldPatch { at: (from + k).to_u32(), patch: CarriedPatch.take(patch, a.now, b.now) })
+            }
+        }
     }
-    patches.truncate(kept)
-    patches
+}
+
+/// The contacts of a pair that hardly moved since they were measured.
+@deterministic
+priv fn PairWatch.carry_on(t: PairWatch, p: WatchedPair, margin: f64) -> Patch {
+    let patch = t.carried[p.carried.to_u64()].put(t.bodies[p.a.to_u64()].now, t.bodies[p.b.to_u64()].now)
+    if p.margin <= margin { return patch }
+    // Found with a longer look ahead than it gets now
+    let some = Patch.empty()
+    for i in 0u64..patch.count { if patch.data[i].gap <= margin { some.add_feature(patch.data[i], patch.features[i]) } }
+    some
 }
 
 /// Whether the boxes of a pair are within `far`.
@@ -573,61 +646,6 @@ priv fn PairWatch.comes_near(t: PairWatch, p: WatchedPair, terrain: Terrain, far
     let box = t.bodies[p.a.to_u64()].here.grow(far)
     if p.b == NONE_U32 { return !terrain.is_flat_plane() || box.min.y <= terrain.elevation.to_f64() + PHYS_MARGIN }
     box.intersects(t.bodies[p.b.to_u64()].here)
-}
-
-/// Threads share the work if it is worth it.
-priv fn PairWatch.look_all(
-    t: PairWatch, entries: [std.Cow<BodyEntry>], bodies: [Rigid], terrain: Terrain,
-    looks: [PairLook], shared: bool, mut patches: [WitnessedPatch],
-) {
-    let count = looks.len()
-    let threads = std.sync.SimPool.configured_threads()
-    if shared && count >= 4u64 && threads > 1u64 {
-        let share = std.num.max((count + threads * 4u64 - 1u64) / (threads * 4u64), 4u64)
-        std.sync.SimPool.par_chunks_mut(mut patches, share, |ci, mut chunk| {
-            for k in 0u64..chunk.len() { chunk[k].patch = t.look(entries, bodies, terrain, looks[ci * share + k]) }
-        })
-    } else {
-        for k in 0u64..count { patches[k].patch = t.look(entries, bodies, terrain, looks[k]) }
-    }
-}
-
-@deterministic
-priv fn PairWatch.look(t: PairWatch, entries: [std.Cow<BodyEntry>], bodies: [Rigid], terrain: Terrain, look: PairLook) -> Patch {
-    let p: view WatchedPair = t.pairs[look.at.to_u64()]
-    if !look.carry { return patch_at_pair(entries, bodies, terrain, p.pair.a, p.pair.b, look.margin) }
-    let patch = t.carried[p.carried.to_u64()].put(t.bodies[p.a.to_u64()].now, t.bodies[p.b.to_u64()].now)
-    if p.margin > look.margin {
-        // Found with a longer look ahead than it gets now
-        let some = Patch.empty()
-        for i in 0u64..patch.count { if patch.data[i].gap <= look.margin { some.add_feature(patch.data[i], patch.features[i]) } }
-        return some
-    }
-    patch
-}
-
-@deterministic
-priv fn PairWatch.remember(mut t: PairWatch, look: PairLook, patch: Patch) {
-    let p = t.pairs[look.at.to_u64()]
-    if p.b == NONE_U32 { return }
-    let a = t.bodies[p.a.to_u64()]
-    let b = t.bodies[p.b.to_u64()]
-    p.known = true
-    p.margin = look.margin
-    p.apart = if patch.count == 0u64 { patch.apart } else { 0.0 }
-    p.seen = p.sight(a, b)
-    if patch.count == 0u64 {
-        p.carried = NONE_U32
-    } else {
-        let held = CarriedPatch.take(patch, a.now, b.now)
-        if p.carried == NONE_U32 {
-            p.carried = t.carried.len().to_u32()
-            t.carried.push(held)
-        } else {
-            t.carried[p.carried.to_u64()] = held
-        }
-    }
-    t.pairs[look.at.to_u64()] = p
 }
 
 /// The pairs that may meet within the substep and have a body that asks for sweeps, in order. `casts` gets the
