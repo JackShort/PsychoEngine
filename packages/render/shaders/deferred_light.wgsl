@@ -1589,7 +1589,8 @@ fn df_lamp_sample_mapped(index: u32, p: vec3f, n: vec3f, side: vec3f, shape_mode
     let spot = light.cone.x > 0.0;
     let v = lamp_view(index, select(oe_shadow_face(ray), 0u, spot));
     if ((v == 0u) || ((v > 512u) && (f.shadow_book.y == 0u))) { return result; }
-    let view = lamp_unpack(lamp_entry_at(v - 1u));
+    let face = lamp_entry_at(v - 1u);
+    let view = lamp_unpack(face);
     let direction = ray * inverseSqrt(max(1e-8, dot(ray, ray)));
     let axial = select(max(abs(ray.x), max(abs(ray.y), abs(ray.z))), dot(ray, light.direction.xyz), spot);
     let metre = 2.0 * max(0.0, axial) * view.lens.w / view.lens.x;
@@ -1609,13 +1610,15 @@ fn df_lamp_sample_mapped(index: u32, p: vec3f, n: vec3f, side: vec3f, shape_mode
         return result;
     }
     let radius = lamp_source_radius(light);
-    if ((known > 0.0) || ((radius > 0.0) && ((f.shading.x & LOCAL_SOFT_BIT) != 0u) && !oe_compact() && (dot(sh_side, sh_side) > 0.5))) {
+    let wide = (radius > 0.0) && ((f.shading.x & LOCAL_SOFT_BIT) != 0u) && !oe_compact() && (dot(sh_side, sh_side) > 0.5);
+    if ((known > 0.0) || wide) {
         transmittance *= lamp_soft(index, v - 1u, view, q, sh_side, origin, ndc, pos.w, radius, spot, known);
     } else {
         transmittance *= lamp_pcf(view, view.rect.xy + (ndc * vec2f(0.5, -0.5) + 0.5) * view.rect.zw, pos.z / pos.w);
     }
     if (transmittance <= 0.0) { return result; }
     result.radiance = flux * transmittance;
+    if ((face.tile & TILE_GLAZED) != 0u) { result.radiance *= lamp_glass(index, v, q, select(0.0, radius, wide), spot); }
     result.wi = wi;
     result.cosine = select(facing, ndl, plain);
     result.kind = kind;
@@ -2138,6 +2141,7 @@ fn df_hit_lamps(p: vec3f, n: vec3f) -> vec3f {
         let entry = oe_face_entries(index);
         let mapping = lamp_entry_mode(entry);
         var tr = 1.0;
+        var tint = vec3f(1.0);
         if ((mapping != 2u) || lamp_enclosed(entry)) {
             let proxy_path = (mapping == 0u) || (mapping == 3u);
             if (!(proxy_path && (irrad < 0.004))) {
@@ -2152,7 +2156,8 @@ fn df_hit_lamps(p: vec3f, n: vec3f) -> vec3f {
                     let spot = light.cone.x > 0.0;
                     let v = lamp_view(index, select(oe_shadow_face(ray), 0u, spot));
                     if ((v != 0u) && ((v <= 512u) || (f.shadow_book.y != 0u))) {
-                        let view = lamp_unpack(lamp_entry_at(v - 1u));
+                        let face = lamp_entry_at(v - 1u);
+                        let view = lamp_unpack(face);
                         let direction = ray * inverseSqrt(max(1e-8, dot(ray, ray)));
                         let axial = select(max(abs(ray.x), max(abs(ray.y), abs(ray.z))), dot(ray, light.direction.xyz), spot);
                         let metre = 2.0 * max(0.0, axial) * view.lens.w / view.lens.x;
@@ -2163,6 +2168,7 @@ fn df_hit_lamps(p: vec3f, n: vec3f) -> vec3f {
                         if ((pos.w > 0.0) && (pos.z >= 0.0) && (pos.z <= pos.w) && all(abs(ndc) <= vec2f(select(1.1, 1.0, spot)))) {
                             map_hit = true;
                             tr *= lamp_pcf(view, view.rect.xy + (ndc * vec2f(0.5, -0.5) + 0.5) * view.rect.zw, pos.z / pos.w);
+                            if ((face.tile & TILE_GLAZED) != 0u) { tint = lamp_glass(index, v, q, 0.0, spot); }
                         }
                     }
                 }
@@ -2173,7 +2179,7 @@ fn df_hit_lamps(p: vec3f, n: vec3f) -> vec3f {
                 }
             }
         }
-        if (tr > 0.0) { total += flux * (tr * ndl); }
+        if (tr > 0.0) { total += flux * tint * (tr * ndl); }
     }
     return total;
 }
@@ -2181,7 +2187,7 @@ fn df_hit_lamps(p: vec3f, n: vec3f) -> vec3f {
 fn df_traced_hit_radiance(p: vec3f, n: vec3f, albedo: vec3f, emission: f32, emissive_rgb: vec3f) -> vec3f {
     let ndl = sat(dot(f.sun.xyz, n));
     var sun = vec3f(0.0);
-    if (ndl > 0.0) { sun = sunlight() * (ndl * df_hit_umbra(p, n) * cloud_shadow(p)); }
+    if (ndl > 0.0) { sun = sunlight() * sun_glass_near(sun_pair, p) * (ndl * df_hit_umbra(p, n) * cloud_shadow(p)); }
     var incident = (sun + df_hit_lamps(p, n)) * 0.31831;
     if (f.settings.w != 3u) { incident += min(vec3f(3.1), indirect(p + n * 0.05, n)); }
     return min(vec3f(16.0), incident * min(albedo, vec3f(0.88)) + albedo * emission + emissive_rgb);
@@ -2482,7 +2488,7 @@ fn deferred_gi_ibl(q: Quad) -> DfPixel {
         let hair_through = select(vec3f(1.0), unpack_rgb9e5(sun_vis_raw), is_hair);
         let shades = select(unpack2x16unorm(sun_vis_raw), vec2f(dot(hair_through, vec3f(1.0 / 3.0)), 0.0), is_hair);
         let shade = shades.x;
-        let sun = df_scene_sun(p);
+        let sun = df_scene_sun(p) * sun_glass(p);
         let ndl = dot(n, f.sun.xyz);
         let sun_active = any(sun > vec3f(0.0));
 

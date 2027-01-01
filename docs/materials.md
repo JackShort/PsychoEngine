@@ -80,7 +80,7 @@ All numeric override fields interpolate smoothly between simulation ticks and ro
 |---|---|
 | `standard` | Base PBR surface, direct and indirect lighting and reflections |
 | `clearcoat` | Dielectric reflection, local light and sky with attenuation below the coat |
-| `glass` | Transparent pane or solid with angle-dependent opacity, refraction, highlights, fractional GI and [shadows that follow the tint](lighting-depth.md#shadows-of-glass) |
+| `glass` | Transparent pane or solid with angle-dependent opacity, refraction, highlights, fractional GI and [shadows and light that follow the tint](lighting-depth.md#shadows-of-glass) |
 | `skin` | [Diffuse light spread under the surface](#skin), two highlight lobes, pore relief and light through thin parts |
 | `hair` | [Fibre reflection, transmission and coloured glints](#hair) along a root-to-tip direction, for every light |
 | `fabric` | Pigment-tinted grazing sheen and a softer diffuse edge |

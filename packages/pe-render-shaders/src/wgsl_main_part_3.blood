@@ -2,7 +2,34 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_3: str = r#"           let t=axis_uv(dy,v.n)*rate;
+priv const WGSL_MAIN_PART_3: str = r#"       let coverage_mix=smoothstep(.19,.815,broad_noise.a*.68+broad_noise.b*.32+dry.base.r*.48);
+       let soil=max(1.-smoothstep(.06,1.13,path+(broad_noise.r-.5)*.8+(meadow.base.g-.14)*1.312),ring*.53*f.land.w);
+       let broad=mix(vec3f(.71,.68,.54),vec3f(1.37,1.24,1.02),broad_noise.b);
+       let blend=mix(meadow.base,dry.base,coverage_mix*.68);
+       let turf=blend*mix(vec3f(1.024,1.037,1.05),base*2.92,vec3f(.203));
+       let trodden=trail.base*vec3f(1.09,1.034,.982);
+       base=mix(turf,trodden,soil)*broad*1.19;
+       let low=1.-smoothstep(f.weather.w+.12,f.weather.w+.66,v.p.y);
+       base=mix(base,trail.base*vec3f(.69,.734,.61),low*.83);
+       let perturb=mix(mix(meadow.detail,vec2f(dry.detail.y,-dry.detail.x),coverage_mix*.61),trail.detail,soil);
+       n=normalize(v.n+vec3f(perturb.x,.0,-perturb.y)*.895);
+       rough=max(.66,mix(meadow.roughness,trail.roughness,soil));
+       ao*=.9+broad_noise.b*.166;
+   }else if built==28u&&loaded(9u){
+       let leather=baked(9u,v.uv*.46,max(length(ds),length(dt))*.46);
+       base*=.334+3.28*leather.base;
+       n=cotangent(v.n,clamp(leather.detail*3.2,vec2f(-.42),vec2f(.42)),dx,dy,ds,dt);
+       rough=clamp(.43+2.68*(leather.roughness-.677),.28,.8);
+   }else if built==4u||built==5u||built==16u||built==27u{
+       var layer=2u;
+       var rate=.332;
+       if built==5u{layer=3u;rate=.423;}
+       if built==27u{layer=6u;rate=.211;}
+       if built==16u{layer=select(4u,5u,base.r>base.b*1.47);rate=.51;}
+       if loaded(layer){
+           let coord=axis_uv(v.p,v.n)*rate;
+           let s=axis_uv(dx,v.n)*rate;
+           let t=axis_uv(dy,v.n)*rate;
            let tile=baked(layer,coord,max(length(s),length(t)));
            let weight=select(.865,.913,built==4u);
            var tone=mix(vec3f(.56),v.albedo.rgb*1.38,.55);
@@ -399,7 +426,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        }
        let hair=strands&&layer.family==4u;
        let ndl=dot(n,f.sun.xyz);
-       let sun=scene_sun(p);
+       let sun=scene_sun(p)*sun_glass(p);
        let shadow_n=select(macro_n,n*clamp(ndl*5.,-1.,1.),canopy||hair);
        var skin:Flesh;
        var near=0.;
@@ -695,31 +722,4 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
            let beneath=(1.-coat_w*coat_f)*mix(vec3f(1.),coat_tint,coat_w);
            var sky_coat=far_env;
            if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
-           sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
-           var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat_f0));
-           var coat_ess=ggx_ess(coat_nv,coat_r);
-           if f.sky.w>.5{
-               let cab=environment_brdf_ab(coat_nv,coat_r);
-               coat_weight=vec3f(coat_f0)*cab.x+cab.y;
-               coat_ess=clamp(cab.x+cab.y,.05,1.);
-           }
-           coat_weight=min(vec3f(1.),coat_weight*multiscatter_gain(vec3f(coat_f0),coat_ess));
-           var highlight=vec3f(0.);
-           if shade>0.&&sun_active&&dot(coat_n,f.sun.xyz)>0.{
-               highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat_f0),coat_r)*sun*shade;
-           }
-           let coat_env_spec=coat_w*sky_coat*coat_weight*ao;
-           direct*=beneath;
-           gi*=beneath;
-           diffuse_tint*=beneath;
-           spec=spec*beneath+coat_w*(highlight+coat_lamps)+coat_env_spec;
-           ambient_spec=ambient_spec*beneath+coat_env_spec;
-           spec_weight=spec_weight*beneath+coat_w*coat_weight*ao;
-       }
-       if s.rtt_screen&&!TOLD{
-           direct=vec3f(0.);
-           gi=vec3f(0.);
-       }
-       c=direct+gi+spec+glow;
-       let dist=length(p-f.eye.xyz);
 "#

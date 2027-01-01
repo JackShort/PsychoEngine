@@ -32,9 +32,18 @@ pub struct ModelPiece {
     pub low_alpha: bool = false
     /// Of glass. Without a depth it goes by its box.
     pub depth: Option<GlassDepth> = .None
+    /// The same of a piece that only its scene makes glass, or a material that colours light: whether what
+    /// enters it has to leave it again.
+    pub back: Option<GlassDepth> = .None
     pub panes: Option<GlassPanes> = .None
     /// Which of the model's glass parts are its own, from the first to the end.
     pub parts: [u32; 2] = [0u32; 2]
+}
+
+/// Whether what enters it at this place has to leave it again.
+fn ModelPiece.backed(p: ModelPiece, place: pe_math.Mat4) -> bool {
+    let scale = pe_math.vec3(place.x_axis.truncate().length(), place.y_axis.truncate().length(), place.z_axis.truncate().length())
+    (match p.back { .Some(d) => d.at(scale), .None => p.rest.hi.sub(p.rest.lo).mul(scale).min_element() }) > 1.0e-5f32
 }
 
 /// Finer triangles of a model, which are loaded when it is large on the screen.
@@ -214,15 +223,21 @@ pub fn PiecePaint.of_look(l: Look) -> PiecePaint {
     }
 }
 
+/// Of glass with this colour: the share of the light that its depth lets through.
+priv fn PiecePaint.passed(p: PiecePaint, color: pe_math.Vec3) -> pe_math.Vec3 {
+    let depth = 0.18f32 + (0.43f32 - 0.18f32) * p.weight
+    let c = color.mul(p.seen).mul(p.mean)
+    pe_math.vec3(
+        std.f32.pow(pe_math.f32_clamp(c.x, 0.05f32, 0.995f32), depth)
+        std.f32.pow(pe_math.f32_clamp(c.y, 0.05f32, 0.995f32), depth)
+        std.f32.pow(pe_math.f32_clamp(c.z, 0.05f32, 0.995f32), depth)
+    )
+}
+
 /// Of a piece with this colour: the share of the light that stops at it.
 fn PiecePaint.blocked(p: PiecePaint, color: pe_math.Vec3) -> f32 {
     if p.transmission <= 0.0f32 { return 1.0f32 }
-    let depth = 0.18f32 + (0.43f32 - 0.18f32) * p.weight
-    let c = color.mul(p.seen).mul(p.mean)
-    let r = std.f32.pow(pe_math.f32_clamp(c.x, 0.05f32, 0.995f32), depth)
-    let g = std.f32.pow(pe_math.f32_clamp(c.y, 0.05f32, 0.995f32), depth)
-    let b = std.f32.pow(pe_math.f32_clamp(c.z, 0.05f32, 0.995f32), depth)
-    1.0f32 - p.transmission * (0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b)
+    1.0f32 - p.transmission * p.passed(color).dot(pe_math.vec3(0.2126f32, 0.7152f32, 0.0722f32))
 }
 
 /// How much of a shadow a piece casts. Glass that lets four fifths of the light through casts none:
@@ -230,6 +245,18 @@ fn PiecePaint.blocked(p: PiecePaint, color: pe_math.Vec3) -> f32 {
 fn PiecePaint.shade(p: PiecePaint, color: pe_math.Vec3) -> f32 {
     if p.shadowless { return 0.0f32 }
     pe_math.f32_max(1.0f32 - (1.0f32 - p.blocked(color)) / 0.8f32, 0.0f32)
+}
+
+/// Whether the light of a lamp takes the colour of a piece with this one. A material says so, and glass
+/// does where it has a shadow or a colour. Clear glass has neither.
+fn PiecePaint.tints(p: PiecePaint, color: pe_math.Vec3) -> bool {
+    if p.shadowless { return false }
+    if p.custom[0u64] != 0u32 && p.custom[2u64] & PROGRAM_TINTS != 0u32 { return true }
+    if p.transmission <= 0.0f32 { return false }
+    // Nobody knows the colour that code gives it.
+    if p.custom[0u64] != 0u32 { return true }
+    let kept = p.passed(color)
+    p.blocked(color) > 0.2f32 || kept.min_element() < 0.9f32 * kept.max_element()
 }
 
 /// Its opacity under an actor with this one.
@@ -428,6 +455,8 @@ struct MadePiece {
     roughness: f32
     /// How much of a shadow it casts.
     shade: f32
+    /// Whether the light of lamps takes its colour
+    tints: bool
     glow_map: u32
     texture: Option<u32>
     emissive: Option<u32>

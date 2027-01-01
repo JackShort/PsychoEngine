@@ -176,6 +176,74 @@ struct Quad {
 
 
 
+fn glass_depth(weight:f32)->f32{return mix(.18,.43,weight);}
+
+
+fn glass_slant(c:f32,reflectance:f32)->f32{
+    let root=sqrt(reflectance);
+    return inverseSqrt(max(.04,1.-(1.-c*c)*sq((1.-root)/(1.+root))));
+}
+
+
+
+
+fn glass_passes(tone:vec3f,weight:f32,reflectance:f32,c:f32,across:f32,closed:bool,into:bool)->vec3f{
+    let kept=pow(clamp(tone,vec3f(.05),vec3f(.995)),vec3f(glass_depth(weight)*across));
+    let fresnel=reflectance+(1.-reflectance)*pow(1.-c,5.);
+    return kept*(select(weight,1.,closed&&!into)*(1.-fresnel)/select(1.+fresnel,1.,closed));
+}
+
+
+const CLOSED_PIECE:u32=1073741824u;
+
+
+fn pane_reach(p:vec3f)->f32{
+    let at=f.sun_near*vec4f(p,1.);
+    return select(at.w*f.sun.w,at.z,f.sun.w==0.);
+}
+
+
+
+fn sun_pane_unpack(depth:f32)->vec4f{
+    let bits=bitcast<u32>(depth)-0x800000u;
+    if bits>=0x3f000000u{return vec4f(1.,1.,1.,8.);}
+    let c=vec3f(f32((bits>>24u)&31u),f32((bits>>18u)&63u),f32((bits>>13u)&31u))/vec3f(31.,63.,31.);
+    return vec4f(c*c,f32(bits&8191u)*(1./8191.));
+}
+
+
+
+fn sun_glass_near(map:texture_depth_2d_array,p:vec3f)->vec3f{
+    if textureNumLayers(map)<3u{return vec3f(1.);}
+    let at=f.sun_near*vec4f(p,1.);
+    let uv=at.xy*vec2f(.5,-.5)+.5;
+    if any(uv<vec2f(.008))||any(uv>vec2f(.992)){return vec3f(1.);}
+    let texel=uv*f32(textureDimensions(map).x)-.5;
+    let corner=floor(texel);
+    let w=texel-corner;
+    var sum=vec3f(0.);
+    for(var k=0u;k<4u;k++){
+        let c=vec2f(f32(k&1u),f32(k>>1u));
+        let pane=sun_pane_unpack(textureLoad(map,vec2i(corner+c),2,0));
+        let share=mix(1.-w,w,c);
+        sum+=share.x*share.y*select(vec3f(1.),pane.rgb,at.z>pane.a);
+    }
+    return sum;
+}
+
+fn pane_passes(p:vec3f,normal:vec3f,tone:vec3f,opacity:f32,weight:f32,reflectance:f32,closed:bool)->vec3f{
+    let n=normalize(normal+vec3f(1e-15));
+    let facing=dot(n,normalize(f.eye.xyz-p+vec3f(1e-15)));
+    let c=max(abs(facing),.05);
+    let slant=glass_slant(c,reflectance);
+
+    let round_by=max(length(dpdx(n)),length(dpdy(n)))/max(max(length(dpdx(p)),length(dpdy(p))),1e-6);
+    let across=select(slant,.5*mix(slant,1.,smoothstep(.05,.4,round_by)),closed);
+    return mix(vec3f(1.),glass_passes(tone,weight,reflectance,c,across,closed,facing>0.),opacity);
+}
+
+
+
 
 @group(0) @binding(60) var<storage,read> model_words:array<u32>;
 struct ModelVertex{

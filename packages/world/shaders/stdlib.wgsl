@@ -32,6 +32,7 @@ struct MaterialOutput {
     coat_roughness: f32,
     sheen_weight: f32,
     sheen_roughness: f32,
+    transmission: vec3f,
 }
 
 struct OETexSample {
@@ -56,6 +57,7 @@ fn oe_surface(p: MaterialInput) -> MaterialOutput {
         -1.0,
         -1.0,
         -1.0,
+        vec3f(-1.0),
     );
 }
 

@@ -2,11 +2,17 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_DEFERRED_LIGHT_PART_3: str = r#"                        let pos = view.clip * vec4f(q, 1.0);
+priv const WGSL_DEFERRED_LIGHT_PART_3: str = r#"                        let direction = ray * inverseSqrt(max(1e-8, dot(ray, ray)));
+                        let axial = select(max(abs(ray.x), max(abs(ray.y), abs(ray.z))), dot(ray, light.direction.xyz), spot);
+                        let metre = 2.0 * max(0.0, axial) * view.lens.w / view.lens.x;
+                        let slope = sqrt(max(0.0, 1.0 - oe_lamp_square(clamp(dot(n, -direction), 0.0, 1.0))));
+                        let q = p + n * (0.002 + metre * f.shadow_pitch.y * slope) - direction * (0.001 + metre * f.shadow_pitch.z);
+                        let pos = view.clip * vec4f(q, 1.0);
                         let ndc = pos.xy / max(pos.w, 0.000001);
                         if ((pos.w > 0.0) && (pos.z >= 0.0) && (pos.z <= pos.w) && all(abs(ndc) <= vec2f(select(1.1, 1.0, spot)))) {
                             map_hit = true;
                             tr *= lamp_pcf(view, view.rect.xy + (ndc * vec2f(0.5, -0.5) + 0.5) * view.rect.zw, pos.z / pos.w);
+                            if ((face.tile & TILE_GLAZED) != 0u) { tint = lamp_glass(index, v, q, 0.0, spot); }
                         }
                     }
                 }
@@ -17,7 +23,7 @@ priv const WGSL_DEFERRED_LIGHT_PART_3: str = r#"                        let pos 
                 }
             }
         }
-        if (tr > 0.0) { total += flux * (tr * ndl); }
+        if (tr > 0.0) { total += flux * tint * (tr * ndl); }
     }
     return total;
 }
@@ -25,7 +31,7 @@ priv const WGSL_DEFERRED_LIGHT_PART_3: str = r#"                        let pos 
 fn df_traced_hit_radiance(p: vec3f, n: vec3f, albedo: vec3f, emission: f32, emissive_rgb: vec3f) -> vec3f {
     let ndl = sat(dot(f.sun.xyz, n));
     var sun = vec3f(0.0);
-    if (ndl > 0.0) { sun = sunlight() * (ndl * df_hit_umbra(p, n) * cloud_shadow(p)); }
+    if (ndl > 0.0) { sun = sunlight() * sun_glass_near(sun_pair, p) * (ndl * df_hit_umbra(p, n) * cloud_shadow(p)); }
     var incident = (sun + df_hit_lamps(p, n)) * 0.31831;
     if (f.settings.w != 3u) { incident += min(vec3f(3.1), indirect(p + n * 0.05, n)); }
     return min(vec3f(16.0), incident * min(albedo, vec3f(0.88)) + albedo * emission + emissive_rgb);
@@ -326,7 +332,7 @@ fn deferred_gi_ibl(q: Quad) -> DfPixel {
         let hair_through = select(vec3f(1.0), unpack_rgb9e5(sun_vis_raw), is_hair);
         let shades = select(unpack2x16unorm(sun_vis_raw), vec2f(dot(hair_through, vec3f(1.0 / 3.0)), 0.0), is_hair);
         let shade = shades.x;
-        let sun = df_scene_sun(p);
+        let sun = df_scene_sun(p) * sun_glass(p);
         let ndl = dot(n, f.sun.xyz);
         let sun_active = any(sun > vec3f(0.0));
 

@@ -33,6 +33,10 @@ pub struct InstanceLists {
     /// Casters for the lamps, and by map of the sun those that it keeps and those that it draws every
     /// time.
     pub shadow: PieceBatch
+    /// What colours the light of the lamps whose faces draw it
+    pub panes: PieceBatch
+    /// The same for the sun, if its map draws it
+    pub sun_panes: PieceBatch
     pub sun_static: Vec<PieceBatch>
     pub sun_moving: Vec<PieceBatch>
     /// The boxes of the solid pieces in view, in the order of their rows.
@@ -110,7 +114,7 @@ pub fn InstanceLists.new(move models: Vec<DrawModel>, move actors: Vec<SceneActo
         frame: ListFrame.new(), models: move models, groups: [], instances: []
         solid: PieceBatch.new(false, true), clear_ones: PieceBatch.new(true, false), surface_layers: PieceBatch.new(false, false)
         hand_solid: PieceBatch.new(false, false), hand_clear: PieceBatch.new(false, false), haze: PieceBatch.new(false, false)
-        shadow: PieceBatch.new(true, false)
+        shadow: PieceBatch.new(true, false), panes: PieceBatch.new(true, false), sun_panes: PieceBatch.new(true, false)
         sun_static: [PieceBatch.new(false, false) for _ in 0u64..SUN_CASCADES]
         sun_moving: [PieceBatch.new(false, false) for _ in 0u64..SUN_CASCADES]
         boxes: [], sums: SunState {}, casters: [SunCasters { stills: [], movers: [] }, SunCasters { stills: [], movers: [] }]
@@ -406,7 +410,10 @@ priv fn InstanceLists.gather(mut l: InstanceLists) {
     l.hand_solid.compile_solid_indexed(l.groups, mut l.draw_ids, mut no_boxes, [], false)
     l.hand_clear.compile_clear_indexed(l.groups, mut l.instances, mut l.dirty_blocks, mut l.draw_ids)
     // Those of lamps wait until it is known which of them draw.
-    if l.frame.sun is .None { l.shadow.compile_solid_indexed(l.groups, mut l.draw_ids, mut no_boxes, [], false) }
+    if l.frame.sun is .None {
+        l.shadow.compile_solid_indexed(l.groups, mut l.draw_ids, mut no_boxes, [], false)
+        l.list_panes(.None)
+    }
 }
 
 priv fn InstanceLists.join(mut l: InstanceLists) {
@@ -419,6 +426,8 @@ priv fn InstanceLists.join(mut l: InstanceLists) {
     l.hand_clear.clear()
     l.haze.clear()
     l.shadow.clear()
+    l.panes.clear()
+    l.sun_panes.clear()
     for k in 0u64..SUN_CASCADES {
         l.sun_static[k].clear()
         l.sun_moving[k].clear()
@@ -563,6 +572,8 @@ fn SunState.add(mut s: SunState, o: view SunState) {
         s.wind_hashes[k] = s.wind_hashes[k].wrapping_add(o.wind_hashes[k])
         s.non_wind_hashes[k] = s.non_wind_hashes[k].wrapping_add(o.non_wind_hashes[k])
     }
+    s.panes += o.panes
+    s.pane_hash = s.pane_hash.wrapping_add(o.pane_hash)
 }
 
 /// Casters that are not actors, for `InstanceLists.sun_state`.
@@ -640,10 +651,27 @@ priv fn faces_want(still: [LampDraw], moving: [LampDraw], reach: pe_math.Vec4, h
     false
 }
 
+/// The panes before these faces, or all of them.
+priv fn InstanceLists.list_panes(mut l: InstanceLists, faces: Option<[LampDraw]>) {
+    l.panes.clear()
+    if faces is .Some(f) && f.is_empty() { return }
+    for g in 0u64..l.groups.len() {
+        let rows: [ListedPiece] = l.groups[g].lists.panes
+        for i in 0u64..rows.len() {
+            if faces is .Some(f) && !faces_want(f, [], rows[i].reach, rows[i].half) { continue }
+            l.panes.pending.push(rows[i])
+        }
+    }
+    if l.panes.pending.is_empty() { return }
+    let no_boxes: Vec<PieceBounds> = []
+    l.panes.compile_solid_indexed(l.groups, mut l.draw_ids, mut no_boxes, [], false)
+}
+
 /// Adds the rows of the casters that the maps draw in this picture. `still` are the faces of lamps that
 /// draw what holds still, `moving` those that draw what moves over it, and `tiles` the parts that a
-/// wide map draws, or `None` for all of it.
-pub fn InstanceLists.commit(mut l: InstanceLists, actions: [CascadeAction; 5], still: [LampDraw], moving: [LampDraw], tiles: [Option<SunTiles>; 2]) {
+/// wide map draws, or `None` for all of it. `panes` are the faces that draw what colours their light, and
+/// `sun_panes` says whether the sun does.
+pub fn InstanceLists.commit(mut l: InstanceLists, actions: [CascadeAction; 5], still: [LampDraw], moving: [LampDraw], tiles: [Option<SunTiles>; 2], panes: [LampDraw] = [], sun_panes: bool = false) {
     let .Some(maps) = l.frame.sun else { return }
     let maps_v: view [OrthoFrustum; 5] = maps
     l.sun_parts = [0u32; 5]
@@ -725,6 +753,12 @@ pub fn InstanceLists.commit(mut l: InstanceLists, actions: [CascadeAction; 5], s
         }
     }
     l.shadow.compile_solid_indexed(l.groups, mut l.draw_ids, mut no_boxes, [], false)
+    l.list_panes(.Some(panes))
+    l.sun_panes.clear()
+    if sun_panes {
+        for g in 0u64..l.groups.len() { l.sun_panes.pending.append_copy(l.groups[g].lists.sun_panes) }
+        l.sun_panes.compile_solid_indexed(l.groups, mut l.draw_ids, mut no_boxes, [], false)
+    }
     // One row and one cut serve every shadow map that a caster is in.
     l.cut_casts.clear()
     l.lamp_cuts.clear()

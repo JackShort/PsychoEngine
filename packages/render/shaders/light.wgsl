@@ -128,6 +128,7 @@ fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)
     let mapping=lamp_entry_mode(entry);
     let force_mesh=(mode&32u)!=0u;
     var transmittance=1.;
+    var tint=vec3f(1.);
     if mapping!=2u||lamp_enclosed(entry){
         // Skip expensive proxy/triangle tracing for dim edge-of-radius
         // contributions that cannot visibly change the shaded pixel, and
@@ -141,9 +142,10 @@ fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)
             let allow_mesh=(mode&16u)==0u&&(force_mesh||mapping!=3u)&&irrad>=mesh_floor;
             transmittance=lamp_visibility(index,light,p,select(side,-side,shape==1u&&facing<0.),(mode&8u)==0u,allow_mesh);
             if transmittance<=0.{return result;}
+            tint=lamp_tint;
         }
     }
-    return Incident(wi,flux*transmittance,select(facing,ndl,plain),kind);
+    return Incident(wi,flux*transmittance*tint,select(facing,ndl,plain),kind);
 }
 fn ris_pcg(v:u32)->u32{
     let s=v*747796405u+2891336453u;
@@ -433,7 +435,58 @@ fn sun_edge(i:u32,p:vec3f)->f32{
 // into the next one across its border. Beyond the last cascade the sun is
 // open. One call reads every cascade: the lookup is large, and each call is
 // compiled in again.
-fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{return umbra_on(p,n,n,wide,px);}
+//
+// Tinted glass before the sun makes it darker by what it keeps of all colours
+// together. Who wants the colours asks umbra_on and sun_glass.
+fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
+   return umbra_on(p,n,n,wide,px)*dot(sun_glass_near(sun_pair,p),vec3f(.2126,.7152,.0722));
+}
+// The colour that the sun has at `p` behind tinted glass, blurred with the
+// distance from it by the disk of sun_soft. The near map alone holds colours:
+// the maps beyond show such glass in grey, and its border fades to them.
+fn sun_glass(p:vec3f)->vec3f{
+   if textureNumLayers(sun_pair)<3u{return vec3f(1.);}
+   let edge=sun_edge(0u,p);
+   if edge>=.985{return vec3f(1.);}
+   var through=vec3f(0.);
+   let at=f.sun_near*vec4f(p,1.);
+   let uv=at.xy*vec2f(.5,-.5)+.5;
+   let side=f32(textureDimensions(sun_pair).x);
+   let metres=f.cascade_pitch[0];
+   var disk=0.;
+   let most=min(f.soft.y,24.*metres*max(1.,side*(1./2048.)));
+   let s=f.clip*vec4f(p,1.);
+   let px=(s.xy/max(s.w,1e-6)*vec2f(.5,-.5)+.5)*f.screen.xy;
+   let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+   let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
+   let start=vec2f(cos(spin),sin(spin));
+   var turn=start;
+   if f.cascade.z>0u{
+      // How far the glass is that the disk sees from here.
+      var near=0.;var found=0.;
+      for(var k=0u;k<8u;k++){
+         let pane=sun_pane(uv+turn*(disk_reach(k,.125)*most/(metres*side)),side);
+         turn=golden_turn(turn);
+         if at.z>pane.a{near+=pane.a;found+=1.;}
+      }
+      if found>0.{disk=min(most,(at.z-near/found)*f.cascade_depth.x*f.soft.x);}
+   }
+   if disk>metres{
+      let taps=soft_taps(u32(f32(max(f.cascade.z,12u))*clamp(disk/(8.*metres),1.,2.)),soft_share(most,p));
+      let per=1./f32(taps);
+      turn=start;
+      for(var k=0u;k<taps;k++){
+         let pane=sun_pane(uv+turn*(disk_reach(k,per)*disk/(metres*side)),side);
+         turn=golden_turn(turn);
+         through+=select(vec3f(1.),pane.rgb,at.z>pane.a);
+      }
+      through*=per;
+   }else{through=sun_glass_near(sun_pair,p);}
+   return mix(through,vec3f(1.),smoothstep(.88,.985,edge));
+}
+fn sun_pane(uv:vec2f,side:f32)->vec4f{
+   return sun_pane_unpack(textureLoad(sun_pair,vec2i(clamp(uv,vec2f(0.),vec2f(1.))*(side-1.)),2,0));
+}
 // The same for a surface whose normal `n` holds a relief that its own plane,
 // with the normal `plane`, does not have.
 fn umbra_on(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{

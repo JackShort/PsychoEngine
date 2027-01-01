@@ -1,0 +1,240 @@
+/// Light of a lamp takes the colour of tinted glass that it goes through. Each face of a lamp with
+/// such panes before it has a second tile in the atlas of the lamps, and `lamp_glass` in
+/// `sources.wgsl` reads from it what share of each colour passes and how far the nearest pane is.
+///
+/// A depth image cannot multiply the colours of several panes, so they are drawn into a picture with
+/// colours first and packed from there into the bits of a depth. Nothing of all this is there until
+/// the first pane stands before a lamp.
+namespace pe_render
+
+/// Pictures without a pane to draw after which the memory for them goes
+priv const PANES_REST: u32 = 240u32
+
+/// What all panes of a pixel let through, and how far the nearest of them is.
+const PANE_TARGET: pe_gpu_abi.Target = pe_gpu_abi.Target {
+    format: pe_gpu_abi.FMT_RGBA16FLOAT
+    blend: .Some(pe_gpu_abi.Blend {
+        color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_SRC, op: pe_gpu_abi.BLEND_ADD }
+        alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE, op: pe_gpu_abi.BLEND_MIN }
+    })
+}
+
+/// Where the panes of several faces are drawn with their colours.
+@derive(Copy)
+priv struct PaneSheet {
+    edge: u32
+    image: pe_gpu_abi.Image
+    onto: pe_gpu_abi.ImageView
+    group: pe_gpu_abi.BindGroup
+}
+
+/// One of `LampPlan.pane_draws` on the sheet.
+@derive(Copy)
+priv struct PanePlace { draw: u64, at: LampTile, round: u32 }
+
+pub struct LampPanes {
+    /// What packs the colours
+    fragment: str = "pack_panes"
+    /// The frame that each draw sees the scene with
+    pub poses: Vec<pe_gpu_abi.Buffer> = []
+    mirrors: Vec<SentMirror> = []
+    sheet: Option<PaneSheet> = .None
+    pack: Option<pe_gpu_abi.RenderPipeline> = .None
+    /// Of this picture, by the round that draws them
+    places: Vec<PanePlace> = []
+    rest: u32 = 0u32
+}
+
+/// The edge of a sheet that has room for these tiles at once, if it may be that large.
+priv fn sheet_edge(draws: [LampDraw], most: u32) -> u32 {
+    let (largest, area) = (0u32, 0u64)
+    for d in draws {
+        largest = std.num.max(largest, d.tile.size)
+        area += d.tile.size.to_u64() * d.tile.size.to_u64()
+    }
+    let side = next_pow2_u32(std.f64.ceil(std.f64.sqrt(area.to_f64())).to_u32())
+    std.num.max(largest, std.num.min(side, most))
+}
+
+/// Finds each of them a place, the largest first, and another round where the sheet is full.
+priv fn LampPanes.arrange(mut s: LampPanes, draws: [LampDraw], edge: u32) {
+    s.places.clear()
+    let order = [i for i in 0u64..draws.len()]
+    order.sort_by { a, b => draws[b].tile.size.cmp(draws[a].tile.size) }
+    let levels = trailing_zeros_u32(edge) + 1u32
+    let free = LampTiles.new(0u32, edge, levels)
+    let round = 0u32
+    for i in order {
+        let level = trailing_zeros_u32(edge / draws[i].tile.size)
+        let found = free.take(level)
+        if found is .None {
+            if !s.places.is_empty() { round += 1u32 }
+            free = LampTiles.new(edge, edge, levels)
+            found = free.take(level)
+        }
+        if found is .Some(at) { s.places.push(PanePlace { draw: i, at, round }) }
+    }
+}
+
+/// Makes ready what the draws of this picture need. `f` is its frame.
+fn LampPanes.prepare(mut s: LampPanes, mut k: Keeper, f: FrameBlock, draws: [LampDraw], most: u32) fails { KeepError, pe_gpu_abi.AbiError } {
+    s.places.clear()
+    if draws.is_empty() {
+        if s.sheet is .Some(old) {
+            s.rest += 1u32
+            if s.rest > PANES_REST { s.drop_sheet(mut k, old) }
+        }
+        return
+    }
+    s.rest = 0u32
+    if s.pack is .None {
+        let module = k.dev.create_shader_module("local shadow copies", WGSL_LOCAL_BLIT)?
+        s.pack = .Some(blit_pipeline(mut k.dev, module, s.fragment)?)
+        k.let_go([module.lease])
+    }
+    let want = sheet_edge(draws, most)
+    if s.sheet is .Some(old) { if old.edge < want { s.drop_sheet(mut k, old) } }
+    if s.sheet is .None { s.sheet = s.new_sheet(mut k, want)? }
+    if s.sheet is .Some(sheet) { s.arrange(draws, sheet.edge) }
+    let frame_bytes = k.frame_bytes()
+    while s.poses.len() < draws.len() {
+        s.poses.push(k.buffer(.Shadows, "glass before lamps pose", frame_bytes, gpu.BUF_UNIFORM)?)
+        s.mirrors.push(SentMirror.new(256u64))
+    }
+    let own = FrameBlock { bytes: f.bytes.clone() }
+    let seconds = f.row_at(OFF_FRAME_EYE).w
+    for i in 0u64..draws.len() {
+        let d = draws[i]
+        own.matrix(OFF_FRAME_SUN_NEAR, d.clip)
+        own.row(OFF_FRAME_SUN, d.axis.neg().extend(1.0f32 / std.num.max(d.range, 1.0e-3f32)))
+        own.row(OFF_FRAME_EYE, d.origin.extend(seconds))
+        s.mirrors[i].send(mut k.dev, s.poses[i], own.bytes.view_of())?
+    }
+}
+
+priv fn LampPanes.new_sheet(s: LampPanes, mut k: Keeper, edge: u32) -> Option<PaneSheet> fails { KeepError, pe_gpu_abi.AbiError } {
+    let .Some(pack) = s.pack else { return .None }
+    let desc = pe_gpu_abi.ImageDesc { width: edge, height: edge, format: PANE_TARGET.format, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED }
+    let (image, onto) = k.seen(.Shadows, "glass before lamps", desc, pe_gpu_abi.VIEW_2D)?
+    .Some(PaneSheet { edge, image, onto, group: k.dev.create_bind_group(pack.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [view(4u32, onto)])? })
+}
+
+priv fn LampPanes.drop_sheet(mut s: LampPanes, mut k: Keeper, old: PaneSheet) {
+    k.release(.Shadows, old.image)
+    k.let_go([old.onto.lease, old.group.lease])
+    s.sheet = .None
+    s.rest = 0u32
+}
+
+/// How many bytes of the card hold their colours now.
+fn LampPanes.bytes(s: LampPanes) -> u64 { if s.sheet is .Some(t) { t.edge.to_u64() * t.edge.to_u64() * 8u64 } else { 0u64 } }
+
+/// How often the sheet is filled in this picture.
+fn LampPanes.rounds(s: LampPanes) -> u32 { if s.places.is_empty() { 0u32 } else { s.places[s.places.len() - 1u64].round + 1u32 } }
+
+/// Draws the colours of the panes of one round. `panes` puts those before one face into the open pass.
+fn LampPanes.paint(s: LampPanes, mut e: pe_gpu_abi.CommandEncoder, draws: [LampDraw], round: u32, panes: |mut pe_gpu_abi.CommandEncoder, LampDraw| -> ()) {
+    let .Some(sheet) = s.sheet else { return }
+    e.begin_wide_pass("glass before lamps", [pe_gpu_abi.PassColor { view: sheet.onto.id, clear: [1.0f32, 1.0f32, 1.0f32, 1.0f32] }], .None, pe_gpu_abi.PassExtra {})
+    for p in s.places {
+        if p.round != round { continue }
+        on_tile(mut e, p.at)
+        panes(mut e, draws[p.draw])
+    }
+    e.end_render_pass()
+}
+
+/// Brings them to their tiles of the atlas, which the open pass draws into.
+fn LampPanes.stow(s: LampPanes, mut e: pe_gpu_abi.CommandEncoder, draws: [LampDraw], round: u32) {
+    let (Some(sheet), Some(pack)) = (s.sheet, s.pack) else { return }
+    e.set_render_pipeline(pack)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sheet.group, [])
+    for p in s.places {
+        if p.round != round { continue }
+        let to = draws[p.draw].tile
+        on_tile(mut e, to)
+        // From there back to the sheet in units of 16 texels, 16 bits each.
+        let back = |from: u32, at: u32| -> u32 { ((from + 0x10_0000u32 - at) >> 4u32) & 0xffffu32 }
+        e.draw(3u32, 1u32, 0u32, back(p.at.x, to.x) | (back(p.at.y, to.y) << 16u32))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The models among them
+// ---------------------------------------------------------------------------
+
+/// What draws models that colour the light of lamps.
+struct PaneModels {
+    pipeline: pe_gpu_abi.RenderPipeline
+    /// By the pose of the draw
+    groups: Vec<pe_gpu_abi.BindGroup>
+    sun: Vec<pe_gpu_abi.BindGroup> = []
+}
+
+/// Makes what the panes of this picture need, after `send`. `reads` is what all surfaces read.
+fn SceneModels.bind_panes(mut m: SceneModels, mut k: Keeper, module: pe_gpu_abi.ShaderModule, light: Light, reads: [pe_gpu_abi.BindGroupEntry]) fails { pe_gpu_abi.AbiError } {
+    if m.lists.panes.builtin_end == 0u64 && m.lists.sun_panes.builtin_end == 0u64 { return }
+    if m.panes.is_empty() {
+        let pipeline = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "visual_pane pane_tint", vertex: module, vertex_entry: "visual_pane", buffers: crowd_layout()
+            fragment: .Some(module), fragment_entry: "pane_tint", targets: [PANE_TARGET]
+        })?
+        m.panes.push(PaneModels { pipeline, groups: [] })
+    }
+    let (lamps, suns) = (light.lamps.shadows.panes.poses.view_of(), light.sun.glass.panes.poses.view_of())
+    if m.panes[0u64].groups.len() >= lamps.len() && m.panes[0u64].sun.len() >= suns.len() { return }
+    let surface = worn_of(reads)
+    for i in m.panes[0u64].groups.len()..lamps.len() {
+        let group = drawing(mut k.dev, m.panes[0u64].pipeline, 0u32, m.covered(lamps[i], surface).view_of())?
+        m.panes[0u64].groups.push(group)
+    }
+    for i in m.panes[0u64].sun.len()..suns.len() {
+        let group = drawing(mut k.dev, m.panes[0u64].pipeline, 0u32, m.covered(suns[i], surface).view_of())?
+        m.panes[0u64].sun.push(group)
+    }
+}
+
+/// Lets go of what names buffers and images of the scene, and with `all` of the program too.
+fn SceneModels.unbind_panes(mut m: SceneModels, mut k: Keeper, all: bool) {
+    for i in 0u64..m.panes.len() {
+        k.let_go([g.lease for g in m.panes[i].groups].view_of())
+        k.let_go([g.lease for g in m.panes[i].sun].view_of())
+        m.panes[i].groups.clear()
+        m.panes[i].sun.clear()
+        if all { k.let_go([m.panes[i].pipeline.lease]) }
+    }
+    if all { m.panes.clear() }
+}
+
+/// Everything that colours the light of one face of a lamp.
+fn SceneModels.cast_panes(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, face: LampDraw) {
+    m.draw_panes(mut e, m.lists.panes, face.slot, false, .Some(face.volume))
+}
+
+/// The same for the sun.
+fn SceneModels.cast_sun_panes(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder) { m.draw_panes(mut e, m.lists.sun_panes, 0u64, true, .None) }
+
+priv fn SceneModels.draw_panes(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, b: PieceBatch, slot: u64, sun: bool, volume: Option<LampVolume>) {
+    let runs = Vec.new<[u32; 2]>()
+    let draw = |mut e: pe_gpu_abi.CommandEncoder, from: u64, to: u64, mut runs: Vec<[u32; 2]>| -> () {
+        e.set_vertex_buffer(0u32, m.rows.draw_ids.buffer, 0u32, 0u32)
+        e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
+        for i in from..to {
+            let d = b.draws[i]
+            runs.clear()
+            if volume is .Some(v) { b.near(d, v, false, mut runs) } else { runs.push([d.from, d.to]) }
+            for run in runs { e.draw_indexed(d.count, run[1u64] - run[0u64], d.first, 0i32, run[0u64]) }
+        }
+    }
+    if b.builtin_end > 0u64 && !m.panes.is_empty() {
+        e.set_render_pipeline(m.panes[0u64].pipeline)
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, if sun { m.panes[0u64].sun[slot] } else { m.panes[0u64].groups[slot] }, [])
+        draw(mut e, 0u64, b.builtin_end, mut runs)
+    }
+    if m.wear.is_empty() { return }
+    let w: view SceneMaterials = m.wear[0u64]
+    for r in b.ranges {
+        let own: view MaterialGroups = if sun { w.sun_panes[slot] } else { w.panes[slot] }
+        if own.bind(mut e, w.programs, r.master, .Pane) { draw(mut e, r.from, r.to, mut runs) }
+    }
+}

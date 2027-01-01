@@ -103,6 +103,21 @@ fn ListFrame.lamp_sees(f: ListFrame, b: PieceBounds, center: pe_math.Vec3, radiu
     f.sight.distance(center) <= 140.0f32 + radius || (f.pair > 0.0f32 && center.distance(f.focus) <= f.pair + radius)
 }
 
+/// Which maps see a piece that gives this much shade. What colours light is in the maps that take its
+/// colour even if it gives none.
+@inline
+fn PartNow.casts_with(now: view PartNow, f: ListFrame, b: PieceBounds, reach: PieceBounds, still: bool, haze: bool, shade: f32, tints: bool) -> PieceHits {
+    if shade <= 0.0f32 && !tints { return PieceHits {} }
+    let hits = now.casts(f, b, reach, still, haze)
+    if !tints { return hits }
+    if haze { hits.near = now.shadow && f.lamp_sees(b, b.center(), b.radius()) }
+    if shade <= 0.0f32 {
+        hits.sun &= TINTED_MAPS
+        hits.haze = false
+    }
+    hits
+}
+
 /// Which maps see the shadow of a piece. `still` is one that surely does not move.
 fn PartNow.casts(now: view PartNow, f: ListFrame, b: PieceBounds, reach: PieceBounds, still: bool, haze: bool) -> PieceHits {
     let hits = PieceHits {}
@@ -349,7 +364,7 @@ fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner, mut 
             let moving = rigid && ((!part.casts && !part.shadow_only) || (haze && shade == 1.0f32))
             let sent = PieceSent { hits: PieceHits {}, place, old, bounds: part.pieces[i].bounds, reach: part.pieces[i].reach }
             // The cards stay as the body of the hair and go on casting its shadow.
-            if hair != .Strands && shade > 0.0f32 { sent.hits = now.casts(f, sent.bounds, sent.reach, false, haze) }
+            if hair != .Strands { sent.hits = now.casts_with(f, sent.bounds, sent.reach, false, haze, shade, paint.tints(color)) }
             sent.hits.visible = now.in_view(f, part, sent.reach)
             // Even a first appearance outside the frustum prepares the rigid
             // template. Its allocation-free material and geometry can be reused
@@ -468,7 +483,7 @@ fn MadePiece.none() -> MadePiece {
     MadePiece {
         row: ObjectRow.none(), light: 0u32, start: 0u32, count: 0u32, program: 0u32, masked: false, deferred: false
         clear: false, haze: false, flat: false, foliage: false, strand: false, wind: false, bulges: false, custom_masked: false
-        shadow_masked: false, shadow_master: 0u32, family: 0u64, weight: 0.0f32, roughness: 0.0f32, shade: 0.0f32
+        shadow_masked: false, shadow_master: 0u32, family: 0u64, weight: 0.0f32, roughness: 0.0f32, shade: 0.0f32, tints: false
         glow_map: NO_TEXTURE, texture: .None, emissive: .None, relief: .None, second: .None, place: 0u64, stamp: 0u64
     }
 }
@@ -522,6 +537,8 @@ priv fn make_piece_into(info: MakePartInfo, baked_at: [pe_math.Mat4], paint: vie
     // The see-through pass would light every layer of its inside, and drop its depth.
     let grain = paint.solid_fade && opacity < 0.9999f32 && !strand && !paint.blend && paint.transmission <= 0.0f32
     if grain { custom[2u64] |= ROW_SOLID_FADE }
+    let tints = paint.tints(color)
+    if tints && piece.backed(place) { custom[2u64] |= ROW_BACKED }
     let wear = paint.worn(state.wear)
     let rows = if hoist_skin {
         match skin_rows {
@@ -582,7 +599,12 @@ priv fn make_piece_into(info: MakePartInfo, baked_at: [pe_math.Mat4], paint: vie
         h.float(out.row.response[3u64])
         if custom[0u64] != 0u32 {
             for k in 0u64..4u64 { h.half_word(custom[k]) }
-            if paint.bulges || paint.custom_masked { h.word(paint.params) }
+            if paint.bulges || paint.custom_masked || tints { h.word(paint.params) }
+        }
+        if tints {
+            h.float(color.x)
+            h.float(color.y)
+            h.float(color.z)
         }
         kept_place = h.value
         h.triangles(start, count, model.came[if level.0 { 1u64 } else { 0u64 }])
@@ -611,6 +633,7 @@ priv fn make_piece_into(info: MakePartInfo, baked_at: [pe_math.Mat4], paint: vie
     out.weight = paint.weight
     out.roughness = paint.lobe
     out.shade = shade
+    out.tints = tints
     out.glow_map = paint.glow_map
     out.texture = paint.texture
     out.emissive = if !paint.screen && glow.max_element() > 0.0f32 { paint.emissive } else { .None }

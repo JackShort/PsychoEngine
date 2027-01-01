@@ -2,7 +2,60 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_LIGHT_PART_1: str = r#"   }
+priv const WGSL_LIGHT_PART_1: str = r#"      let sh1=field[idx].sh1;
+      let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
+      if w>0.{
+         let sh0=field[idx].sh0;
+         let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
+         let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
+         let y0=unpack2x16float(sh1.x);let y1=unpack2x16float(sh1.y);
+         let bal=probe_balance(pos_u.w);
+         let en=vec3f(r0,r1.x)*(1.+dot(bal*n,n));
+         let cx=vec3f(x0,x1.x);let cy=vec3f(y0,y1.x);let cz=vec3f(r1.y,x1.y,y1.y);
+         let sn=n*abs(n);
+         sa+=vec4f((en+n.x*cx+n.y*cy+n.z*cz)*w,w);
+         sl+=(en+sn.x*cx+sn.y*cy+sn.z*cz)*w;
+      }
+   }
+   return vec4f(max(vec3f(0.),max(sa.xyz,PROBE_LEAST*sl))/max(.0001,sa.w),sa.w);
+}
+
+
+
+
+struct LightPair{n:vec3f,r:vec3f,weight:f32}
+
+
+
+
+
+fn probe_kernel(t:f32,amount:f32)->vec3f{
+   let tent=vec3f(max(0.,.5-t),1.-abs(t-.5),max(0.,t-.5));
+   let quadratic=vec3f(.5*sq(1.-t),.75-sq(t-.5),.5*sq(t));
+   let d=.8*sq(t*(1.-t));
+   return mix(tent,quadratic+vec3f(d,-2.*d,d),amount);
+}
+fn grid_near_pair(v:GridView,biased:vec3f,n:vec3f,r:vec3f,amount:f32)->LightPair{
+   let coord=(biased-v.origin)/v.spacing+vec3f(.5);
+   let low=vec3u(floor(coord))-1u;
+   let t=fract(coord);
+   let wx=probe_kernel(t.x,amount);
+   let wy=probe_kernel(t.y,amount);
+   let wz=probe_kernel(t.z,amount);
+   var sum:ProbeLight;var total=0.;
+   for(var j=0u;j<27u;j++){
+      let rel=vec3u(j%3u,j/9u,(j/3u)%3u);
+      let part=wx[rel.x]*wy[rel.y]*wz[rel.z];
+      if part<=0.{continue;}
+      let idx=grid_at(v,grid_wrap(low+rel,v.shift,v.dims));
+      let pos_u=field[idx].pos;
+      let sp=part*probe_there(pos_u.w);
+      if sp<=0.{continue;}
+      grid_held+=sp;
+      let sh1=field[idx].sh1;
+      let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
+      if w>0.{add_probe(&sum,pos_u.w,field[idx].sh0,sh1.xy,n,r,w);total+=w;}
+   }
    let inv=1./max(.0001,total);
    return LightPair(probe_light(sum.n,sum,n)*inv,probe_light(sum.r,sum,r)*inv,total);
 }

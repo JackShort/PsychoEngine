@@ -83,6 +83,8 @@ pub struct LampShadows {
     pub profiles: pe_gpu_abi.ImageView
     /// The frame that each draw slot sees the scene with, as if it were the near map of the sun
     pub poses: Vec<pe_gpu_abi.Buffer>
+    /// What colours the light on its way
+    pub panes: LampPanes = LampPanes {}
     book_mirror: SentMirror = SentMirror.new(256u64)
     more_faces_mirror: SentMirror = SentMirror.new(256u64)
     more_views_mirror: SentMirror = SentMirror.new(256u64)
@@ -99,11 +101,11 @@ pub struct LampShadows {
 /// The live depth atlas plus any backing atlas for its static casters.
 fn LampShadows.depth_bytes(s: LampShadows) -> u64 {
     let edge = s.plan.edge.to_u64()
-    edge * edge * 4u64 * (if s.still is .Some(_) { 2u64 } else { 1u64 })
+    edge * edge * 4u64 * (if s.still is .Some(_) { 2u64 } else { 1u64 }) + s.panes.bytes()
 }
 
 /// A program that covers a tile with depth.
-priv fn blit_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, fragment: str) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+fn blit_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, fragment: str) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
     d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
         label: fragment.clone(), vertex: module, vertex_entry: "cover", buffers: [], fragment: .Some(module), fragment_entry: fragment.clone(),
         depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS }),
@@ -201,7 +203,7 @@ fn LampShadows.first_maps(mut s: LampShadows, mut k: Keeper) fails { KeepError, 
 /// Lifts the limits of live play on the faces of one picture. Tells whether there are new poses,
 /// for which the caller needs groups.
 pub fn LampShadows.film(mut s: LampShadows, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
-    s.plan.film()
+    s.plan.film(s.plan.pane_views > 0u64)
     let before = s.poses.len()
     let frame_bytes = k.frame_bytes()
     while s.poses.len() < s.plan.slots() { s.poses.push(k.buffer(.Shadows, "local shadow pose", frame_bytes, gpu.BUF_UNIFORM)?) }
@@ -249,6 +251,7 @@ pub fn LampShadows.prepare(mut s: LampShadows, mut k: Keeper, mut f: FrameBlock,
     let own = FrameBlock { bytes: f.bytes.clone() }
     for i in 0u64..s.plan.updates.len() { s.pose(mut k, mut own, mut written, s.plan.updates[i])? }
     for i in 0u64..s.plan.compositions.len() { s.pose(mut k, mut own, mut written, s.plan.compositions[i])? }
+    s.panes.prepare(mut k, f, s.plan.pane_draws.view_of(), s.plan.budget.largest)?
     if !s.plan.exports.is_empty() {
         let from = Vec.filled<u32>(4u64 * LAMP_LEGACY, 0u32)
         for i in 0u64..s.plan.exports.len() {
@@ -313,7 +316,7 @@ priv fn LampShadows.carry_over(s: LampShadows, mut k: Keeper, mut e: pe_gpu_abi.
         for i in first..std.num.min(first + CARRIED_AT_ONCE, moves.len()) {
             let m = moves[i]
             let scale = (m.from.size / m.to.size).to_f32()
-            put_floats(mut bytes, [m.from.x.to_f32() - m.to.x.to_f32() * scale, m.from.y.to_f32() - m.to.y.to_f32() * scale, scale, 0.0f32])
+            put_floats(mut bytes, [m.from.x.to_f32() - m.to.x.to_f32() * scale, m.from.y.to_f32() - m.to.y.to_f32() * scale, scale, if m.pane { 1.0f32 } else { 0.0f32 }])
         }
         // The shader's table is always whole.
         while bytes.len() < CARRIED_AT_ONCE * 16u64 { bytes.push(0u8) }
@@ -337,19 +340,29 @@ priv fn LampShadows.carry_over(s: LampShadows, mut k: Keeper, mut e: pe_gpu_abi.
 }
 
 /// Holds all that follows within a tile.
-priv fn on_tile(mut e: pe_gpu_abi.CommandEncoder, t: LampTile) {
+fn on_tile(mut e: pe_gpu_abi.CommandEncoder, t: LampTile) {
     e.set_viewport(t.x.to_f32(), t.y.to_f32(), t.size.to_f32(), t.size.to_f32(), 0.0f32, 1.0f32)
     if gpu.DeviceBox.new(t.x, t.y, t.x + t.size, t.y + t.size) is .Some(area) { e.set_scissor_rect(area) }
 }
 
 /// Whether this picture draws or copies any depth of a lamp.
-pub fn LampShadows.busy(s: LampShadows) -> bool { !s.plan.updates.is_empty() || !s.plan.compositions.is_empty() || !s.plan.exports.is_empty() }
+pub fn LampShadows.busy(s: LampShadows) -> bool { !s.plan.updates.is_empty() || !s.plan.compositions.is_empty() || !s.plan.pane_draws.is_empty() || !s.plan.exports.is_empty() }
 
 /// Draws what the plan found due. `casters` puts those near one face into the pass that is open,
 /// with pipelines of `caster_depth` and the frame in `poses[face.slot]`. `LampVolume.touches` tells
-/// which are near.
-pub fn LampShadows.record(s: LampShadows, mut e: pe_gpu_abi.CommandEncoder, casters: |mut pe_gpu_abi.CommandEncoder, LampDraw, SunDraw| -> ()) {
-    let plan = s.plan
+/// which are near. `panes` does the same for what colours the light of a face, into a picture without
+/// depth of `PANE_TARGET` and with the frame in `panes.poses[face.slot]`.
+pub fn LampShadows.record(
+    s: LampShadows, mut e: pe_gpu_abi.CommandEncoder, casters: |mut pe_gpu_abi.CommandEncoder, LampDraw, SunDraw| -> (),
+    panes: |mut pe_gpu_abi.CommandEncoder, LampDraw| -> (),
+) {
+    let plan: view LampPlan = s.plan
+    let glass: [LampDraw] = plan.pane_draws
+    let rounds = s.panes.rounds()
+    if rounds > 0u32 { s.panes.paint(mut e, glass, 0u32, panes) }
+    // To open the whole atlas once more takes its time, so a pass that does it anyway takes them along.
+    let composes = !(s.still is .None) && !plan.compositions.is_empty()
+    let (first, last) = (rounds > 0u32 && !plan.cache && !plan.updates.is_empty() && !composes, rounds > 0u32 && composes)
     if !plan.updates.is_empty() {
         let onto = if plan.cache && s.still is .Some(kept) { kept.tiles.onto } else { s.live.onto }
         begin_map(mut e, "local shadow static depth", onto, false)
@@ -359,6 +372,7 @@ pub fn LampShadows.record(s: LampShadows, mut e: pe_gpu_abi.CommandEncoder, cast
             e.draw(3u32, 1u32, 0u32, 0u32)
             casters(mut e, plan.updates[i], .Still)
         }
+        if first { s.panes.stow(mut e, glass, 0u32) }
         e.end_render_pass()
     }
     if s.still is .Some(kept) && !plan.compositions.is_empty() {
@@ -370,6 +384,13 @@ pub fn LampShadows.record(s: LampShadows, mut e: pe_gpu_abi.CommandEncoder, cast
             e.draw(3u32, 1u32, 0u32, 0u32)
             casters(mut e, plan.compositions[i], .Moving)
         }
+        if last { s.panes.stow(mut e, glass, 0u32) }
+        e.end_render_pass()
+    }
+    for round in (if first || last { 1u32 } else { 0u32 })..rounds {
+        if round > 0u32 { s.panes.paint(mut e, glass, round, panes) }
+        begin_map(mut e, "glass colours", s.live.onto, false)
+        s.panes.stow(mut e, glass, round)
         e.end_render_pass()
     }
     if s.copy is .Some(group) {

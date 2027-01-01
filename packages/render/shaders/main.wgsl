@@ -486,7 +486,14 @@ fn metal_and_glow(y:f32)->u32{
     let live=y>1.5;
     return u32(round(sat(y-select(0.,2.,live))*255.))|select(0u,256u,live);
 }
-@vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
+@vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{return visual_point(inst,corner);}
+// The same in the view of a lamp, for what it shines through. See pane_tint.
+@vertex fn visual_pane(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
+    var v=visual_point(inst,corner);
+    v.pos=f.sun_near*vec4f(v.p,1.);
+    return v;
+}
+fn visual_point(inst:u32,corner:u32)->Varying{
     let instance=model_instances[inst];
     let v=model_decode(corner,true,true,true,(instance.refs.y&JOINT_MASK)!=0u);
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
@@ -1437,6 +1444,26 @@ fn id_wanted(v:Varying)->bool{
    if f.settings.z!=4u||f.mask.x==0u{return true;}
    let tag=u32(v.data.x);
    return tag>=f.mask.x&&tag<=f.mask.y&&(f.mask.z!=1u||v.props.z==9u||v.props.z==25u);
+}
+// What a built-in surface lets through of the light of a lamp, and how far along
+// the axis of the lamp's view it lies, as a share of the range. See lamp_panes.blood:
+// the frame of this pass has the lamp in `f.eye`, its view in `f.sun_near` and one
+// over its range in `f.sun.w`, or the sun far away and zero.
+@fragment fn pane_tint(v:Varying)->@location(0) vec4f{
+    let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+    let coverage=model_alpha(v.props.z,v.uv,ds,dt)*oe_mask_alpha(v.vertex_mask);
+    var tone=v.albedo.rgb;
+    let slot=v.props.z-64u;
+    if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(slot)&&!glass_pane(v.data.y){
+        let config=surfaces.layer[slot];
+        tone*=rgb(surface_color(slot,v.uv,max(config.y,log2(max(.001,max(length(ds),length(dt))*config.w))-.36)).rgb);
+    }
+    let opacity=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+    let layer=coating(v.props.w);
+    var passed=vec3f(1.-opacity);
+    if layer.family==2u{passed=pane_passes(v.p,v.n,tone,opacity,layer.weight,layer.reflectance,(v.custom_mat.z&CLOSED_PIECE)!=0u);}
+    if coverage<v.dye.w{discard;}
+    return vec4f(passed,pane_reach(v.p));
 }
 // A discarded fragment that has exactly the same depth as another object must
 // never inherit its ID. Resolve the diagnostic ID inside the visibility pass.
@@ -2555,7 +2582,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        }
        let hair=strands&&layer.family==4u;
        let ndl=dot(n,f.sun.xyz);
-       let sun=scene_sun(p);
+       let sun=scene_sun(p)*sun_glass(p);
        let shadow_n=select(macro_n,n*clamp(ndl*5.,-1.,1.),canopy||hair);
        var skin:Flesh;
        var near=0.;
@@ -3234,7 +3261,7 @@ fn thin_lit(q:Quad)->bool{
    let wraps=CGBUF_CANOPY|CGBUF_ORGANIC|CGBUF_FABRIC|CGBUF_HAS_COAT|CGBUF_HAS_SHEEN;
    if ndl<=0.&&(t.flags&wraps)==0u&&f.settings.z==0u{return vec4f(0.);}
    let n=select(t.n,t.n*clamp(ndl*5.,-1.,1.),(t.flags&CGBUF_CANOPY)!=0u);
-   return vec4f(umbra(t.p,n,true,q.pos.xy));
+   return vec4f(umbra_on(t.p,n,n,true,q.pos.xy));
 }
 struct BounceOut{@location(0) n:u32,@location(1) r:u32}
 @fragment fn custom_bounce(q:Quad)->BounceOut{

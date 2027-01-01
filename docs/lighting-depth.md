@@ -177,9 +177,30 @@ The penumbra follows the mean blocker distance, so where a near and a distant ca
 
 ## Shadows of glass
 
-A pane of the `glass` [family](materials.md#setting-a-layer) shades what is behind it by the light that it keeps, for the sun and for lamps with a shadow map. Clear glass, smooth or frosted, casts no shadow and is left out of the shadow maps. So is any glass that lets at least four fifths of the light through, which includes a faint tint. A deeper tint, or a lower layer `weight`, casts a deeper shadow. The shadow is grey, also behind coloured glass, and has the same depth from every direction.
+A pane of the `glass` [family](materials.md#setting-a-layer) shades what is behind it by the light that it keeps, for the sun and for lamps with a shadow map. Their light also takes its colour.
 
-A shadow map holds one depth per texel, so tinted glass is drawn into a share of the texels. They are spread evenly over each block of 4 × 4, and the soft filter turns them into an even shade. The four fixed taps of the compact profile would show them as a grid. There, glass that casts less than half a shadow casts none, and any other casts a full one.
+### Coloured light behind glass
+
+The sun and a lamp with `shadow: "map"` light what stands behind tinted glass in the colour of the glass, so a stained window lays its picture on the floor. This covers all surfaces, skin and hair, and the beam in fog and mist. What stands before the pane keeps the colour of the light. Several panes one behind the other multiply. The sun, and a lamp with a [`source`](local-shadows.md#light-sources) of some size, blur the picture with the distance from the glass, by the same disk as the edge of a shadow.
+
+There is nothing to switch on. The colour of a piece is that of its view through the glass: its `color`, texture and vertex colours, by the layer `weight`, and deeper at a slant. A [material of your own](custom-materials.md#light-that-passes) can set the share of each colour in its code. A piece that casts no shadow, with `castsShadow: false` or as clear glass, leaves the light as it is.
+
+Each face of a lamp that such glass stands before gets a second tile in the [shadow atlas](local-shadows.md#shadow-atlas), as large as its own. It holds the share of red, green and blue that passes, each in 64 steps by its root, and the distance of the nearest pane in 2,048 steps of the lamp's range. It is drawn again when a pane before the face changes or moves, and kept otherwise. Without tinted glass before a mapped lamp there is no tile, no pass and no image for it.
+
+The sun has the colours in the view of its [near cascade](#sun-shadow-cascades), in a third layer of the same size, with one step in two less for red and blue and 8,192 steps of the map's depth for the distance. The layer is there once tinted glass has stood in that view. It is drawn when the view or a pane in it moves. Beyond the near cascade such glass casts the grey shadow described below, and the border fades from one to the other.
+
+These still have no colour:
+
+- Lamps without a shadow map, and the shadow maps that [render plugins](../PLUGINS.md) read.
+- Bounced light, and light that a pane reflects or scatters.
+- What stands between two panes before one lamp takes the colour of both.
+- Code with a pattern that moves by `p.seconds` alone keeps the picture that it had when its tile was drawn. Move it with a parameter.
+
+### In shadow maps
+
+Clear glass, smooth or frosted, casts no shadow and is left out of the shadow maps. So is any glass that lets at least four fifths of the light through, which includes a faint tint. A deeper tint, or a lower layer `weight`, casts a deeper shadow.
+
+A shadow map holds one depth per texel, so where the sun's light takes no colour, beyond its near cascade, tinted glass is drawn into a share of the texels. That shadow is grey, also behind coloured glass, and has the same depth from every direction. They are spread evenly over each block of 4 × 4, and the soft filter turns them into an even shade. The four fixed taps of the compact profile would show them as a grid. There, glass that casts less than half a shadow casts none, and any other casts a full one.
 
 Shadows used to follow the angle between a pane and the sun, for lamps too, and random texels made them. A closed car with a seat behind clear panes showed the difference. The first two rows give the light on the seat, compared with panes that cast no shadow. The last two give how far a pixel of the panes stands out from its neighbours on average, for panes with a layer weight of 0.65:
 

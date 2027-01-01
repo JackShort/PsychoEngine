@@ -4,6 +4,33 @@ namespace pe_render_shaders
 
 priv const WGSL_MAIN_PART_2: str = r#"
 
+fn id_wanted(v:Varying)->bool{
+   if f.settings.z!=4u||f.mask.x==0u{return true;}
+   let tag=u32(v.data.x);
+   return tag>=f.mask.x&&tag<=f.mask.y&&(f.mask.z!=1u||v.props.z==9u||v.props.z==25u);
+}
+
+
+
+
+@fragment fn pane_tint(v:Varying)->@location(0) vec4f{
+    let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+    let coverage=model_alpha(v.props.z,v.uv,ds,dt)*oe_mask_alpha(v.vertex_mask);
+    var tone=v.albedo.rgb;
+    let slot=v.props.z-64u;
+    if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(slot)&&!glass_pane(v.data.y){
+        let config=surfaces.layer[slot];
+        tone*=rgb(surface_color(slot,v.uv,max(config.y,log2(max(.001,max(length(ds),length(dt))*config.w))-.36)).rgb);
+    }
+    let opacity=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+    let layer=coating(v.props.w);
+    var passed=vec3f(1.-opacity);
+    if layer.family==2u{passed=pane_passes(v.p,v.n,tone,opacity,layer.weight,layer.reflectance,(v.custom_mat.z&CLOSED_PIECE)!=0u);}
+    if coverage<v.dye.w{discard;}
+    return vec4f(passed,pane_reach(v.p));
+}
+
+
 @fragment fn id_coverage(v:Varying)->Pixel{
    coverage_test(v);
    if !id_wanted(v){discard;}
@@ -695,31 +722,4 @@ fn eval_surface_material(v:Varying,model_slot:bool,skin:bool,deep:bool,dx:vec3f,
        let meadow=baked(0u,p*.34+warp,footprint*.34);
        let trail=baked(1u,p*.274+warp,footprint*.274);
        let dry=baked(select(0u,7u,loaded(7u)),vec2f(p.y,-p.x)*.201+warp*.71,footprint*.201);
-       let coverage_mix=smoothstep(.19,.815,broad_noise.a*.68+broad_noise.b*.32+dry.base.r*.48);
-       let soil=max(1.-smoothstep(.06,1.13,path+(broad_noise.r-.5)*.8+(meadow.base.g-.14)*1.312),ring*.53*f.land.w);
-       let broad=mix(vec3f(.71,.68,.54),vec3f(1.37,1.24,1.02),broad_noise.b);
-       let blend=mix(meadow.base,dry.base,coverage_mix*.68);
-       let turf=blend*mix(vec3f(1.024,1.037,1.05),base*2.92,vec3f(.203));
-       let trodden=trail.base*vec3f(1.09,1.034,.982);
-       base=mix(turf,trodden,soil)*broad*1.19;
-       let low=1.-smoothstep(f.weather.w+.12,f.weather.w+.66,v.p.y);
-       base=mix(base,trail.base*vec3f(.69,.734,.61),low*.83);
-       let perturb=mix(mix(meadow.detail,vec2f(dry.detail.y,-dry.detail.x),coverage_mix*.61),trail.detail,soil);
-       n=normalize(v.n+vec3f(perturb.x,.0,-perturb.y)*.895);
-       rough=max(.66,mix(meadow.roughness,trail.roughness,soil));
-       ao*=.9+broad_noise.b*.166;
-   }else if built==28u&&loaded(9u){
-       let leather=baked(9u,v.uv*.46,max(length(ds),length(dt))*.46);
-       base*=.334+3.28*leather.base;
-       n=cotangent(v.n,clamp(leather.detail*3.2,vec2f(-.42),vec2f(.42)),dx,dy,ds,dt);
-       rough=clamp(.43+2.68*(leather.roughness-.677),.28,.8);
-   }else if built==4u||built==5u||built==16u||built==27u{
-       var layer=2u;
-       var rate=.332;
-       if built==5u{layer=3u;rate=.423;}
-       if built==27u{layer=6u;rate=.211;}
-       if built==16u{layer=select(4u,5u,base.r>base.b*1.47);rate=.51;}
-       if loaded(layer){
-           let coord=axis_uv(v.p,v.n)*rate;
-           let s=axis_uv(dx,v.n)*rate;
 "#
