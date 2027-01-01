@@ -1,0 +1,193 @@
+/// The knock at the door of a datagram port (RFC 8489 STUN, RFC 8445 ICE-lite).
+///
+/// A browser opens a data channel only to an address that answers its signed check, and the desktop player
+/// does the same. Both sides take the name and the password from the hash of the port's certificate, which
+/// the offer carries, so nothing has to be exchanged beforehand. A stranger gets no answer at all, and nobody
+/// can make the port send to an address that is not theirs.
+namespace pe_network
+
+priv const STUN_COOKIE: u32 = 0x2112A442u32
+priv const STUN_ASK: u32 = 0x0001u32
+priv const STUN_YES: u32 = 0x0101u32
+priv const STUN_USER: u32 = 0x0006u32
+priv const STUN_SIGNED: u32 = 0x0008u32
+priv const STUN_SEEN_AT: u32 = 0x0020u32
+priv const STUN_CHECKSUM: u32 = 0x8028u32
+
+/// The desktop player's name. No browser can have it: theirs are letters, digits, `+` and `/`.
+pub const PLAYER_KNOCK: str = "pe-player"
+
+/// What the offer calls the port: DTLS, in which a browser opens a data channel.
+pub const PORT_PROTOCOL: str = "pe-dtls"
+
+pub struct PortDoor {
+    user: str
+    password: str
+}
+
+/// The door of the port whose certificate has this SHA-256 hash.
+@deterministic
+pub fn PortDoor.of(pin: [u8]) -> PortDoor {
+    let hex = pe_codec.hex_encode(pin)
+    if hex.len() != 64u64 { return PortDoor { user: "", password: "" } }
+    PortDoor { user: hex[0u64..8u64].clone(), password: hex[8u64..40u64].clone() }
+}
+
+/// True for what belongs to this file, and not to an encrypted connection (RFC 7983).
+@deterministic
+pub fn is_knock(packet: [u8]) -> bool { packet.len() >= 20u64 && packet[0u64] < 4u8 && read_be32(packet, 4u64) == STUN_COOKIE }
+
+/// The name of who knocks, or nothing for a stranger.
+@deterministic
+pub fn PortDoor.caller(d: PortDoor, packet: [u8]) -> Option<str> {
+    if !is_knock(packet) || read_be16(packet, 0u64) != STUN_ASK || d.user.is_empty() { return .None }
+    if !d.signed(packet) { return .None }
+    let .Some((from, size)) = stun_part(packet, STUN_USER) else { return .None }
+    let name = std.text.from_utf8_lossy(packet[from..from + size])
+    let ours = "${d.user}:"
+    if !name.starts_with(ours) { return .None }
+    .Some(str_slice_from(name, ours.len()))
+}
+
+/// The answer to a knock from this address of 4 or 16 bytes.
+@deterministic
+pub fn PortDoor.answer(d: PortDoor, packet: [u8], ip: [u8], port: u16) -> Vec<u8> {
+    let out = stun_head(STUN_YES, packet[8u64..20u64])
+    // The address is mixed with the head, so that no router on the way rewrites it
+    push_be16(mut out, STUN_SEEN_AT)
+    push_be16(mut out, ip.len().to_u32() + 4u32)
+    push_be16(mut out, if ip.len() == 4u64 { 1u32 } else { 2u32 })
+    push_be16(mut out, port.to_u32() ^ (STUN_COOKIE >> 16u32))
+    for i in 0u64..ip.len() { out.push(ip[i] ^ out[4u64 + i]) }
+    d.sign(mut out)
+    out
+}
+
+/// The desktop player's knock. `id` has 12 bytes and comes back in the answer.
+@deterministic
+pub fn PortDoor.knock(d: PortDoor, id: [u8]) -> Vec<u8> {
+    let out = stun_head(STUN_ASK, id)
+    let name: str = "${d.user}:${PLAYER_KNOCK}"
+    let bytes: [u8] = name
+    push_be16(mut out, STUN_USER)
+    push_be16(mut out, bytes.len().to_u32())
+    out.push_bytes(bytes)
+    while out.len() % 4u64 != 0u64 { out.push(0u8) }
+    d.sign(mut out)
+    out
+}
+
+/// Whether this is the port's answer to the knock with this `id`.
+@deterministic
+pub fn PortDoor.opened(d: PortDoor, packet: [u8], id: [u8]) -> bool {
+    is_knock(packet) && read_be16(packet, 0u64) == STUN_YES && packet[8u64..20u64] == id && d.signed(packet)
+}
+
+priv fn stun_head(kind: u32, id: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(112u64)
+    push_be16(mut out, kind)
+    push_be16(mut out, 0u32)
+    push_be32(mut out, STUN_COOKIE)
+    for i in 0u64..12u64 { out.push(if i < id.len() { id[i] } else { 0u8 }) }
+    out
+}
+
+/// Signs what is there, and ends the message with its checksum.
+priv fn PortDoor.sign(d: PortDoor, mut out: Vec<u8>) {
+    stun_length(mut out, 24u64)
+    let key: [u8] = d.password
+    let proof = hmac_sha1(key, out.view_of())
+    push_be16(mut out, STUN_SIGNED)
+    push_be16(mut out, 20u32)
+    out.push_bytes(proof)
+    stun_length(mut out, 8u64)
+    let sum = crc32_of(out.view_of(), 0xEDB88320u32) ^ 0x5354554Eu32
+    push_be16(mut out, STUN_CHECKSUM)
+    push_be16(mut out, 4u32)
+    push_be32(mut out, sum)
+}
+
+priv fn PortDoor.signed(d: PortDoor, packet: [u8]) -> bool {
+    let .Some((from, size)) = stun_part(packet, STUN_SIGNED) else { return false }
+    if size != 20u64 || packet.len() != 20u64 + read_be16(packet, 2u64).to_u64() { return false }
+    // Signed is what stands before, with the length as it was when the signature was the last part
+    let upto = from - 4u64
+    let text = Vec.with_capacity<u8>(upto)
+    text.push_bytes(packet[0u64..upto])
+    stun_length(mut text, 24u64)
+    let key: [u8] = d.password
+    let proof = hmac_sha1(key, text.view_of())
+    let wrong = 0u8
+    for i in 0u64..20u64 { wrong = wrong | (proof[i] ^ packet[from + i]) }
+    wrong == 0u8
+}
+
+/// Writes the length that the message has with `more` bytes.
+priv fn stun_length(mut out: Vec<u8>, more: u64) {
+    let n = out.len() - 20u64 + more
+    out[2u64] = ((n >> 8u64) & 255u64).to_u8()
+    out[3u64] = (n & 255u64).to_u8()
+}
+
+/// Where the value of a part begins, and its size. Nothing that stands behind the signature counts.
+priv fn stun_part(packet: [u8], kind: u32) -> Option<(u64, u64)> {
+    let at = 20u64
+    while at + 4u64 <= packet.len() {
+        let this = read_be16(packet, at)
+        let size = read_be16(packet, at + 2u64).to_u64()
+        if at + 4u64 + size > packet.len() { return .None }
+        if this == kind { return .Some((at + 4u64, size)) }
+        if this == STUN_SIGNED { return .None }
+        at += 4u64 + (size + 3u64) / 4u64 * 4u64
+    }
+    .None
+}
+
+/// RFC 2104 with SHA-1, which these checks prescribe.
+@deterministic
+fn hmac_sha1(key: [u8], text: [u8]) -> [u8; 20] {
+    let k: [u8; 64] = [0u8; 64]
+    if key.len() > 64u64 {
+        let short = sha1_bytes(key)
+        for i in 0u64..20u64 { k[i] = short[i] }
+    } else {
+        for i in 0u64..key.len() { k[i] = key[i] }
+    }
+    let inner = Vec.with_capacity<u8>(64u64 + text.len())
+    for i in 0u64..64u64 { inner.push(k[i] ^ 0x36u8) }
+    inner.push_bytes(text)
+    let hash = sha1_bytes(inner.view_of())
+    let outer = Vec.with_capacity<u8>(84u64)
+    for i in 0u64..64u64 { outer.push(k[i] ^ 0x5Cu8) }
+    outer.push_bytes(hash)
+    sha1_bytes(outer.view_of())
+}
+
+/// The reflected CRC-32 with this polynomial, half a byte at a time.
+@deterministic
+fn crc32_of(data: [u8], polynomial: u32) -> u32 {
+    let table: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 {
+        let c = i.to_u32()
+        for _ in 0u32..4u32 { c = if c & 1u32 != 0u32 { (c >> 1u32) ^ polynomial } else { c >> 1u32 } }
+        table[i] = c
+    }
+    let sum = 0xFFFF_FFFFu32
+    for i in 0u64..data.len() {
+        sum = sum ^ data[i].to_u32()
+        sum = (sum >> 4u32) ^ table[(sum & 15u32).to_u64()]
+        sum = (sum >> 4u32) ^ table[(sum & 15u32).to_u64()]
+    }
+    sum ^ 0xFFFF_FFFFu32
+}
+
+fn push_be16(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+fn push_be32(mut out: Vec<u8>, v: u32) {
+    push_be16(mut out, v >> 16u32)
+    push_be16(mut out, v & 0xFFFFu32)
+}
+fn read_be16(raw: [u8], at: u64) -> u32 { (raw[at].to_u32() << 8u32) | raw[at + 1u64].to_u32() }
+fn read_be32(raw: [u8], at: u64) -> u32 { (read_be16(raw, at) << 16u32) | read_be16(raw, at + 2u64) }
