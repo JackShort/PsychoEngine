@@ -434,12 +434,20 @@ fn QueryBvh.next_near(b: QueryBvh, space: Bounds, mut at: BvhWalk) -> Option<u64
     b.next_near_probe(QueryProbe.box_only(space), mut at)
 }
 
+/// A body of the world's fixed tree.
+fn BodyEntry.stays(e: BodyEntry) -> bool { (e.body.view().kind is .Static) && (e.target is .None) }
+
+/// A body of the world's tree of those at rest.
+fn BodyEntry.sleeps(e: BodyEntry) -> bool {
+    (e.body.view().kind is .Dynamic) && e.pose.sleeping && (e.target is .None) && (e.controller is .None) && (e.pose.frame is .None)
+}
+
 pub fn build_fixed_query_bvh(entries: [std.Cow<BodyEntry>], plane: Option<Plane>) -> QueryBvh {
     let items = Vec.new<QueryBvhItem>()
     for i in 0u64..entries.len() {
         let e: view BodyEntry = entries[i].view()
         let b_def: view Body = e.body.view()
-        if e.pose.enabled && (b_def.kind is .Static) && (e.target is .None) {
+        if e.pose.enabled && e.stays() {
             let bt: view Built = e.built.view()
             let b = shape_bounds_in(
                 b_def.shape, bt,
@@ -618,9 +626,7 @@ pub fn build_resting_query_bvh(entries: [std.Cow<BodyEntry>], plane: Option<Plan
     for i in 0u64..entries.len() {
         let e: view BodyEntry = entries[i].view()
         let b_def: view Body = e.body.view()
-        if e.pose.enabled && (b_def.kind is .Dynamic) && e.pose.sleeping
-            && (e.target is .None) && (e.controller is .None) && (e.pose.frame is .None)
-        {
+        if e.pose.enabled && e.sleeps() {
             let bt: view Built = e.built.view()
             let b = shape_bounds_in(
                 b_def.shape, bt,
@@ -639,12 +645,7 @@ pub fn build_moving_query_bvh(entries: [std.Cow<BodyEntry>], plane: Option<Plane
         let e: view BodyEntry = entries[i].view()
         if !e.pose.enabled { continue }
         let b_def: view Body = e.body.view()
-        if (b_def.kind is .Static) && (e.target is .None) { continue }
-        if (b_def.kind is .Dynamic) && e.pose.sleeping
-            && (e.target is .None) && (e.controller is .None) && (e.pose.frame is .None)
-        {
-            continue
-        }
+        if e.stays() || e.sleeps() { continue }
         let bt: view Built = e.built.view()
         let b = shape_bounds_in(
             b_def.shape, bt,
