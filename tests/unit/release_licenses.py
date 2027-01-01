@@ -181,10 +181,12 @@ class VenomWorkspaceAndCatalog(unittest.TestCase):
             # Linux x64 ELF64
             elf = bytearray(128)
             elf[:6] = b"\x7fELF\x02\x01"
+            elf[18:20] = b"\x3e\0"
             path.write_bytes(elf)
             self.assertEqual(release.binary_pin(path, "linux-x64")["bytes"], 128)
-            with self.assertRaises(release.InventoryError):
-                release.binary_pin(path, "windows-x64")
+            for other in ("windows-x64", "linux-arm64"):
+                with self.assertRaises(release.InventoryError):
+                    release.binary_pin(path, other)
 
             # Windows PE32+
             pe = bytearray(128)
@@ -233,6 +235,17 @@ class Reviews(unittest.TestCase):
             raw = release.encoded(raw)
         (self.folder / name).write_bytes(raw)
         return {"file": name, "sha256": release.digest(raw)}
+
+    def test_a_binary_for_another_target_is_refused(self):
+        book = build_synthetic_venom_book("aarch64-apple-darwin")
+        program = self.base / "program"
+        with mock.patch.object(release, "collect", return_value=book):
+            for cpu, code in ((0x0100000c, 0), (0x01000007, 1)):
+                program.write_bytes(struct.pack("<IIII", 0xfeedfacf, cpu, 0, 2) + bytes(64))
+                rc, report = run("--binary", program, self.base / ("notices%d" % code))
+                self.assertEqual(rc, code)
+                if rc == 0:
+                    self.assertEqual(report["binary"]["sha256"], release.digest(program.read_bytes()))
 
     def test_worklist_and_pinned_supplement_resolution(self):
         book = self.blocked_book()

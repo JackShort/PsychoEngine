@@ -481,12 +481,10 @@ fn far_horizon(v: vec3f) -> vec3f {
     let uv = (.5 + sqrt(clamp(t, vec2f(0.), vec2f(1.))) * (size - 1.)) / size;
     return textureSampleLevel(far_sky, far_wrap, uv, 0.).rgb;
 }
-// Match aerial_transmittance in global.wgsl.
-fn far_air(p: vec3f, d: f32) -> f32 {
-    let h = max(vec2f(0.), vec2f(u.eye.y, p.y) - u.aerial.z) / max(.001, u.aerial.y);
-    let span = abs(h.y - h.x);
-    let density = exp(-min(h.x, h.y)) * select(1. - span * .5, (1. - exp(-span)) / max(.0001, span), span > .001);
-    return exp(-d * (u.aerial.x * density + u.aerial.w));
+// What the eye sees of a distant surface through the air, as `atmosphere` in global.wgsl.
+fn far_air(c: vec3f, p: vec3f, dir: vec3f, d: f32) -> vec3f {
+    let air = aerial_perspective(u.eye.xyz, p, d);
+    return c * air.through + far_horizon(dir) * air.share;
 }
 // The light around a distant model as it mirrors it. The part of the lobe is after Karis 2014.
 fn far_mirror(fill: Fill, n: vec3f, eye: vec3f, f0: vec3f, rough: f32) -> vec3f {
@@ -633,7 +631,7 @@ fn light(v: V, m: Matter) -> Pixel {
     var c = direct_diff + direct_spec + backlit + ambient_term + emissive_term;
     c += far_lamps(v.p, n, normalize(select(vec3f(0., 1., 0.), v.n, dot(v.n, v.n) > 1e-6)), Vdir, albedo * (1.0 - metallic), f0, a2);
 
-    return pixel(v, mix(far_horizon(-Vdir), c, far_air(v.p, d)));
+    return pixel(v, far_air(c, v.p, -Vdir, d));
 }
 fn pixel(v: V, c: vec3f) -> Pixel {
     var o: Pixel;

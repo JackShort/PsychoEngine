@@ -28,7 +28,7 @@ test "stock_22_plugins_register_zero_collisions_and_exact_totals" {
         }
     }
 
-    assert summary.total_plugins == 26u64
+    assert summary.total_plugins == 27u64
     assert summary.collisions == 0u64
     assert summary.total_commands == host.commands.len()
     assert summary.total_schemas == host.schemas.len()
@@ -72,9 +72,9 @@ test "stock_22_plugins_register_zero_collisions_and_exact_totals" {
     assert host.commands.contains("physics.cvd.diff")
     assert host.commands.contains("insights.trace.panel")
 
-    // Verify plugin summary JSON serializes cleanly and reports all 26 plugins
+    // Verify plugin summary JSON serializes cleanly and reports all 27 plugins
     let json = summary.to_json(false)
-    assert json.contains("\"totalPlugins\":26")
+    assert json.contains("\"totalPlugins\":27")
     assert json.contains("\"collisions\":0")
     assert json.contains("\"reservedSlots\":[]")
 }
@@ -224,13 +224,13 @@ test "mcp_jsonrpc_dispatches_all_22_plugins_and_enforces_grants" {
         }
         let bundle = StockPluginBundle.new(filter)
 
-        // Run full MCP self-test (initialize + tools/list verifying ALL 26 plugins / 271 cmds + live dispatches + Grant check)
+        // Run full MCP self-test (initialize + tools/list verifying ALL 27 plugins / 271 cmds + live dispatches + Grant check)
         let report = match run_mcp_self_test(mut svc, bundle, reg, []) {
             .Ok(r) => r
             .Err(_) => { assert false; return }
         }
         assert report.contains("\"ok\":true")
-        assert report.contains("\"pluginsRegistered\":26")
+        assert report.contains("\"pluginsRegistered\":27")
         assert report.contains("\"pluginCommandsRegistered\":271")
         assert report.contains("\"allPluginCommandsExposed\":true")
         assert report.contains("\"missingCommands\":0")
@@ -317,13 +317,13 @@ test "fork_pin_rollback_qualify_and_remap" {
         }
         let delta_ok = match engine.parse_json_obj("{\"deltaPct\":{\"gpuMedian\":2.0}}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
         let delta_over = match engine.parse_json_obj("{\"deltaPct\":{\"gpuMedian\":8.5}}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
-        assert judge_abba_timing(delta_ok, trials_stable, .Some(5.0)) is .Within
-        assert judge_abba_timing(delta_over, trials_stable, .Some(5.0)) is .Over
+        assert judge_abba_timing(delta_ok, trials_stable, 5.0) is .Within
+        assert judge_abba_timing(delta_over, trials_stable, 5.0) is .Over
 
         let trials_noisy = match (try std.json.Value.parse("[{\"source\":\"a\",\"gpu\":[10.0,10.0]},{\"source\":\"b\",\"gpu\":[10.0,10.0]},{\"source\":\"b\",\"gpu\":[10.0,10.0]},{\"source\":\"a\",\"gpu\":[12.0,12.0]}]")) {
             .Ok(v) => move v, .Err(_) => { assert false; return }
         }
-        assert judge_abba_timing(delta_ok, trials_noisy, .Some(5.0)) is .Undecided { .. }
+        assert judge_abba_timing(delta_ok, trials_noisy, 5.0) is .Undecided { .. }
 
         // 3. Full ForkWorkspace init -> status -> record revisions -> qualify -> pin -> rollback!
         let up_src = "${tmp}/upstream_src"
@@ -370,6 +370,23 @@ test "fork_pin_rollback_qualify_and_remap" {
         let proof_cand = match ws.record_qualification(rev_up, rev_ed, true, .Some(true)) { .Ok(p) => p, .Err(_) => { assert false; return } }
         let pin2 = match ws.select_pin(1u64, .Some(rev_ed.clone()), .Some(proof_cand), false) { .Ok(p) => move p, .Err(_) => { assert false; return } }
         assert pin2.generation == 2u64 && pin2.active == .Some(rev_ed.clone()) && pin2.history.len() == 1u64
+
+        // A comparison without measurements qualifies only a revision against itself, and what cannot be read is refused.
+        let trials: Option<str> = .Some("[{\"source\":\"a\",\"gpu\":[10.0]},{\"source\":\"b\",\"gpu\":[10.2]},{\"source\":\"b\",\"gpu\":[10.2]},{\"source\":\"a\",\"gpu\":[10.0]}]")
+        let change: Option<str> = .Some("{\"deltaPct\":{\"gpuMedian\":2.0}}")
+        let .Ok(itself) = ws.qualify(rev_up, rev_up, .None, .None, .None) else { assert false; return }
+        assert itself.contains("\"eligible\":true,\"withinBudget\":null}")
+        let .Ok(unmeasured) = ws.qualify(rev_up, rev_ed, .None, .None, .None) else { assert false; return }
+        assert unmeasured.contains("\"eligible\":false,\"withinBudget\":null,\"undecided\":\"nothing was compared")
+        let .Ok(within) = ws.qualify(rev_up, rev_ed, .Some("5"), change, trials) else { assert false; return }
+        assert within.contains("\"eligible\":true,\"withinBudget\":true}")
+        let .Ok(over) = ws.qualify(rev_up, rev_ed, .Some("1.5"), change, trials) else { assert false; return }
+        assert over.contains("\"eligible\":false,\"withinBudget\":false}")
+        for ceiling in ["ten", "-1", ""] { assert ws.qualify(rev_up, rev_ed, .Some(ceiling.clone()), change, trials) is .Err(_) }
+        assert ws.qualify(rev_up, rev_ed, .Some("5"), .Some("{"), trials) is .Err(_)
+        assert ws.qualify(rev_up, rev_ed, .Some("5"), change, .Some("[")) is .Err(_)
+        assert ws.qualify(rev_up, rev_ed, .None, change, trials) is .Err(_)
+        assert ws.qualify(rev_up, "0".repeat(64u64), .None, .None, .None) is .Err(engine.EngineFault { code: "not_found", .. })
 
         // Rollback restores exact upstream revision (generation 2 -> 3)
         let pin3 = match ws.select_pin(2u64, .None, .None, true) { .Ok(p) => move p, .Err(_) => { assert false; return } }
@@ -535,6 +552,8 @@ test "unix_daemon_socket_privacy_stale_cleanup_pid_and_stay_offer" {
         std.sys.Poll.Live,
     } {
         let dir = test_folder.fresh("unix-daemon")
+        // A service on Windows answers over a named pipe, and pipe_channel_tests cover it
+        if std.os.target() is .Windows { return }
 
         // Relative socket path MUST be refused
         match bind_unix_daemon_socket("relative.sock") {
@@ -1240,12 +1259,18 @@ test "direct_cli_and_resident_wait_for_transient_jobs_lock_without_project_in_us
 
             // Non-waiting `open_project_database` sees the active holder immediately (`hold.ours == false`)
             let svc_nowait = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("hl", "HL"))
-            let db_nw = match open_project_database(root, mut svc_nowait) {
-                .Ok(d) => move d
+            let db_nw: Option<engine.SqliteProjectStore> = match open_project_database(root, mut svc_nowait) {
+                .Ok(d) => .Some(move d)
                 .Err(_) => { child.abort(); assert false; return }
             }
             assert !svc_nowait.jobs.hold.ours
-            close_project_database(db_nw, mut svc_nowait)
+
+            // A single command may still read. But a session of its would end with it, so it must not hand out the ID.
+            assert save_command(db_nw, mut svc_nowait) is .None
+            assert svc_nowait.run("session.open", "{\"requestKey\":\"hl-lost\"}") is .Ok(_)
+            assert save_changes(db_nw, mut svc_nowait) is .None
+            assert save_command(db_nw, mut svc_nowait) is .Some(engine.EngineFault { code: "project_in_use", .. })
+            if db_nw is .Some(d) { close_project_database(d, mut svc_nowait) }
 
             // Waiting `open_project_database_waiting` waits cleanly for the 180ms holder to release & acquires `hold.ours == true`!
             let svc_wait = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("hl", "HL"))
@@ -1267,13 +1292,13 @@ test "direct_cli_and_resident_wait_for_transient_jobs_lock_without_project_in_us
         let bundle = StockPluginBundle.new(filter)
         let warm = StayWarmCache.new()
         let schema = engine.registry_schema_digest()
-        let state_dir = user_state_folder(home)
+        let state_dir = std.json.encode<str>(user_state_folder(home))
 
-        let rt_req = "{\"api\":1,\"id\":\"r1\",\"schema\":\"${schema}\",\"op\":\"runtime.apply\",\"args\":{\"session\":\"${sid}\"},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let rt_req = "{\"api\":1,\"id\":\"r1\",\"schema\":\"${schema}\",\"op\":\"runtime.apply\",\"args\":{\"session\":\"${sid}\"},\"actor\":\"local\",\"state\":${state_dir}}"
         let (rt_rep, rt_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, rt_req, "/tmp/test-res.sock", home, bundle, reg_sum, 1u64, mut warm)
         assert !rt_stop && rt_rep.contains("\"invalid_request\"")
 
-        let patch_req = "{\"api\":1,\"id\":\"r2\",\"schema\":\"${schema}\",\"op\":\"scene.patch\",\"args\":{\"session\":\"${sid}\",\"base\":\"${rev0}\",\"requestKey\":\"hl-p1\",\"ops\":[{\"op\":\"create\",\"id\":\"desk-1\",\"name\":\"Desk 1\"}]},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let patch_req = "{\"api\":1,\"id\":\"r2\",\"schema\":\"${schema}\",\"op\":\"scene.patch\",\"args\":{\"session\":\"${sid}\",\"base\":\"${rev0}\",\"requestKey\":\"hl-p1\",\"ops\":[{\"op\":\"create\",\"id\":\"desk-1\",\"name\":\"Desk 1\"}]},\"actor\":\"local\",\"state\":${state_dir}}"
         let (p_rep, p_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, patch_req, "/tmp/test-res.sock", home, bundle, reg_sum, 2u64, mut warm)
         assert !p_stop && p_rep.contains("\"result\":") && p_rep.contains("\"revision\":")
 
@@ -1381,13 +1406,13 @@ test "verify_accepts_json_positional_flags_and_resident_dispatch" {
         let bundle = StockPluginBundle.new(filter)
         let warm = StayWarmCache.new()
         let schema = engine.registry_schema_digest()
-        let state_dir = user_state_folder(home)
+        let state_dir = std.json.encode<str>(user_state_folder(home))
 
-        let direct_req = "{\"api\":1,\"id\":\"v1\",\"schema\":\"${schema}\",\"op\":\"verify\",\"args\":{\"path\":\"${dist_dir}\"},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let direct_req = "{\"api\":1,\"id\":\"v1\",\"schema\":\"${schema}\",\"op\":\"verify\",\"args\":{\"path\":\"${dist_dir}\"},\"actor\":\"local\",\"state\":${state_dir}}"
         let (d_rep, d_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, direct_req, "/tmp/test-verify-res.sock", home, bundle, reg_sum, 1u64, mut warm)
         assert !d_stop && d_rep.contains("\"result\":") && d_rep.contains("\"build\":\"${bid}\"")
 
-        let cli_req = "{\"api\":1,\"id\":\"v2\",\"schema\":\"${schema}\",\"op\":\"daemon.cli\",\"args\":{\"argv\":[\"verify\",\"{\\\"path\\\":\\\"${dist_dir}\\\"}\"]},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let cli_req = "{\"api\":1,\"id\":\"v2\",\"schema\":\"${schema}\",\"op\":\"daemon.cli\",\"args\":{\"argv\":[\"verify\",\"{\\\"path\\\":\\\"${dist_dir}\\\"}\"]},\"actor\":\"local\",\"state\":${state_dir}}"
         let (c_rep, c_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, cli_req, "/tmp/test-verify-res.sock", home, bundle, reg_sum, 2u64, mut warm)
         assert !c_stop && c_rep.contains("\"exitCode\":0") && c_rep.contains("\"build\":\"${bid}\"")
         warm.close_all()

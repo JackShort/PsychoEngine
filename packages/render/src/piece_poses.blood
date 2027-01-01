@@ -213,9 +213,6 @@ pub struct PiecePoses {
     pub shapes: Vec<[u32; 4]>
     pub slab_room: u64
     pub room: u64
-    wide_spans: bool = false
-    /// First borrowed row in the unoccupied tail of the shape table.
-    pub index_floor: u64 = 0u64
     /// Poses everyone for every picture, as a film needs it
     pub every_picture: bool = false
     /// The parts that kept their pose in this picture, how many poses were evaluated anew,
@@ -302,10 +299,7 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
             let own: view art.Model = models[part.model.to_u64()].model
             for n in 0u64..m.shapes.len() {
                 // Each level of its detail has rows of its own.
-                if m.shapes[n].span is .Some(s) {
-                    p.room += 2u64 * (1u64 + s.scales.len())
-                    if s.scales.len() >= 15u64 && !s.ends.is_empty() { p.wide_spans = true }
-                }
+                if m.shapes[n].span is .Some(s) { p.room += 2u64 * (1u64 + s.scales.len()) }
             }
             let joints = 0u64
             for s in own.rig.skins { joints += s.joints.len() }
@@ -468,6 +462,27 @@ fn PiecePoses.rubble_of(p: PiecePoses, part: u64) -> Option<view Rubble> {
 @inline
 fn PiecePoses.held_at(p: PiecePoses, part: u64) -> Option<pe_math.Mat4> { if p.parts[part].drift is .None { .None } else { p.parts[part].held } }
 
+/// The rows of a piece whose shapes have these weights now and had others in the last picture, as
+/// `refs[3]` holds them, or 0 if nothing moves it. `slab` is what its paint has there.
+fn PiecePoses.shape_rows(mut p: PiecePoses, s: art.MorphSpan, now: [f32], old: [f32], wrinkle: u32, slab: u32) -> u32 {
+    let at = p.shapes.len()
+    for t in 0u64..now.len() {
+        if now[t] == 0.0f32 && old[t] == 0.0f32 { continue }
+        let (first, end) = shape_block(s, t)
+        if first == end && wrinkle == 0u32 { continue }
+        if p.shapes.len() == at { p.shapes.push([s.vertex, 0u32, s.vertices, wrinkle]) }
+        if first == end { continue }
+        p.shapes[at][1u64] += 1u32
+        let word = ((p.room * SHAPE_ROW_BYTES + first * SHAPE_STEP_BYTES) / 4u64).to_u32()
+        let sparse = if end - first < s.vertices.to_u64() { 0x8000_0000u32 } else { 0u32 }
+        p.shapes.push([word | sparse, std.f32.to_bits(s.scales[t]), std.f32.to_bits(now[t]), std.f32.to_bits(old[t])])
+    }
+    if p.shapes.len() == at { return 0u32 }
+    // With both, the shapes name the row of the shading.
+    if slab != 0u32 { p.shapes[at][2u64] = 0x8000_0000u32 | ((slab >> 8u32) + 1u32) }
+    (p.slab_room + at + 1u64).to_u32() << 8u32
+}
+
 /// Begins the tables of a picture.
 fn PiecePoses.open(mut p: PiecePoses) {
     p.motion_hits.clear()
@@ -538,7 +553,7 @@ priv fn PiecePoses.shape_up(mut p: PiecePoses, s: PoseShape, now: world.RigPose,
     if ask.detail {
         if s.detail is .Some(span) { return p.shape_rows(span, now.weights[w], old.weights[w], wrinkle, ask.slab) }
     } else {
-        if s.span is .Some(span) { return p.shape_rows(span, now.weights[w], old.weights[w], wrinkle, ask.slab, s.indexed_at) }
+        if s.span is .Some(span) { return p.shape_rows(span, now.weights[w], old.weights[w], wrinkle, ask.slab) }
     }
     0u32
 }

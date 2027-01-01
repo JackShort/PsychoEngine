@@ -1,12 +1,6 @@
 /// The process that serves a network game on its own.
 namespace pe
 
-// ---------------------------------------------------------------------------
-// Standalone Background `pe __network <dir>` Worker Process Runtime
-// (Placed inside `HostNetworkListener..NetworkListenerHost.close_all` so
-//  custom `pe` builds pruning `pe-network` strip it automatically!)
-// ---------------------------------------------------------------------------
-
 priv const NW_TOK_WS_LISTENER: u64   = 1u64
 priv const NW_TOK_CTRL_LISTENER: u64 = 2u64
 priv const NW_TOK_SIGNAL: u64        = 3u64
@@ -15,7 +9,11 @@ priv const NW_TICK_INTERVAL_NS: u64  = 16_666_667u64
 
 priv struct NwWsConn {
     token: u64
+    /// -1 for a player on a relay: what they get goes through `NwRelay`.
     fd_raw: i32
+    /// The number of a player on a relay, 0 for one that is connected here.
+    cid: u32 = 0u32
+    mask: u32 = 0u32
     upgraded: bool
     invitation: str
     rx: std.bytes.Bytes
@@ -126,15 +124,28 @@ priv fn nw_consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
     buf = move tail
 }
 
-priv fn nw_queue_ws_text(mut tx: std.bytes.Bytes, text: str) {
-    let tb: [u8] = text
-    let frame = pe_network.ws_write_frame(.Text, tb, false, [0u8, 0u8, 0u8, 0u8])
-    tx.push_bytes(frame.view_of())
+/// Queues a JSON object for a player. For one on a relay it carries their number, which the relay takes off.
+priv fn nw_queue_ws_text(mut conn: NwWsConn, text: str) {
+    if conn.cid == 0u32 {
+        let tb: [u8] = text
+        conn.tx.push_bytes(pe_network.ws_write_frame(.Text, tb, false, [0u8, 0u8, 0u8, 0u8]).view_of())
+        return
+    }
+    let tb: [u8] = "{\"cid\":${conn.cid},${text[1u64..text.len()]}"
+    let key = net_mask_key(mut conn.mask)
+    conn.tx.push_bytes(pe_network.ws_write_frame(.Text, tb, true, key).view_of())
 }
 
-priv fn nw_queue_ws_binary(mut tx: std.bytes.Bytes, data: [u8]) {
-    let frame = pe_network.ws_write_frame(.Binary, data, false, [0u8, 0u8, 0u8, 0u8])
-    tx.push_bytes(frame.view_of())
+priv fn nw_queue_ws_binary(mut conn: NwWsConn, data: [u8]) {
+    if conn.cid == 0u32 {
+        conn.tx.push_bytes(pe_network.ws_write_frame(.Binary, data, false, [0u8, 0u8, 0u8, 0u8]).view_of())
+        return
+    }
+    let tagged = Vec.with_capacity<u8>(data.len() + 4u64)
+    for shift in [24u32, 16u32, 8u32, 0u32] { tagged.push(((conn.cid >> shift) & 255u32).to_u8()) }
+    tagged.push_bytes(data)
+    let key = net_mask_key(mut conn.mask)
+    conn.tx.push_bytes(pe_network.ws_write_frame(.Binary, tagged.view_of(), true, key).view_of())
 }
 
 priv fn nw_queue_ws_close(mut tx: std.bytes.Bytes, code: u16) {
@@ -151,6 +162,7 @@ priv fn nw_flush_tx(
     close_after_tx: bool,
     mut closed: bool,
 ) needs { std.sys.Poll, std.sys.Net } {
+    if fd_raw < 0i32 { return }
     while !closed && tx_off < tx.len() {
         let fd = std.os.from_raw(fd_raw)
         let res = try std.sys.Net.send_from(fd, tx, tx_off)
@@ -203,6 +215,46 @@ priv fn nw_close_raw(mut poller: std.sys.Poller, mut fd_raw: i32, mut closed: bo
     closed = true
 }
 
+priv fn nw_number(v: std.json.Value, name: str, otherwise: u64) -> u64 {
+    match engine.j_opt_u64(v, name, otherwise) { .Ok(n) => n, .Err(_) => otherwise }
+}
+
+/// A datagram socket on this port, or on any if that one is taken.
+priv fn nw_bind_datagrams(host: str, port: u16, loss: u32) -> Result<pe_network.OsUdpDatagramPeer, pe_network.NetworkError> needs { std.sys.Net } {
+    let at = pe_network.parse_socket_addr("${host}:${port}") catch { e => return .Err(move e) }
+    match try pe_network.OsUdpDatagramPeer.bind(at, loss) {
+        .Ok(peer) => return .Ok(move peer)
+        .Err(e) => if port == 0u16 { return .Err(move e) }
+    }
+    let any = pe_network.parse_socket_addr("${host}:0") catch { e => return .Err(move e) }
+    try pe_network.OsUdpDatagramPeer.bind(any, loss)
+}
+
+/// The host in the address of a listener or of a page, without the port.
+priv fn nw_host_of(address: str) -> str {
+    let parts = address.split("//")
+    let place = parts[parts.len() - 1u64].split("/")[0u64].clone()
+    let bytes: [u8] = place
+    let end = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] != 58u8 && bytes[end - 1u64] != 93u8 { end -= 1u64 }
+    if end > 0u64 && bytes[end - 1u64] == 58u8 { place[0u64..(end - 1u64)].clone() } else { place }
+}
+
+/// Where others reach a listener: under its public address if it has one. One that listens on every address
+/// gives that of this computer in its network.
+priv fn nw_base_address(public_url: str, bind: str, port: u16) -> str needs { std.sys.Net } {
+    if !public_url.is_empty() { return net_trim_trailing_slash(public_url) }
+    let place = bind.trim()
+    if place.starts_with("0.0.0.0:") || place.starts_with("[::]:") {
+        let own = std.sys.Net.local_addrs() catch { _ => Vec.new<std.sys.Ipv4Addr>() }
+        for i in 0u64..own.len() {
+            let text = own[i].text()
+            if !text.starts_with("127.") && !text.starts_with("169.254.") { return "http://${text}:${port}" }
+        }
+    }
+    "http://${pe_network.shown_address(bind, port)}"
+}
+
 priv fn nw_bind_tcp_raw(bind_str: str) -> Result<(i32, u16), str> needs { std.sys.Net } {
     let addr = pe_network.parse_socket_addr(bind_str) catch {
         e => return .Err(e.message)
@@ -231,9 +283,9 @@ priv fn nw_deliver_pushes(
             if ws_conns[ci].closed || !ws_conns[ci].upgraded { continue }
             if ws_conns[ci].invitation != p.invitation { continue }
             if p.binary {
-                nw_queue_ws_binary(mut ws_conns[ci].tx, p.payload.view_of())
+                nw_queue_ws_binary(mut ws_conns[ci], p.payload.view_of())
             } else {
-                nw_queue_ws_text(mut ws_conns[ci].tx, std.text.from_utf8_lossy(p.payload.view_of()))
+                nw_queue_ws_text(mut ws_conns[ci], std.text.from_utf8_lossy(p.payload.view_of()))
             }
             nw_flush_tx(
                 mut poller, mut ws_conns[ci].fd_raw, ws_conns[ci].token,
@@ -254,7 +306,7 @@ priv fn nw_broadcast_roster(
     for ci in 0u64..ws_conns.len() {
         if ws_conns[ci].closed || !ws_conns[ci].upgraded { continue }
         if ws_conns[ci].token == exclude_token || ws_conns[ci].invitation.is_empty() { continue }
-        nw_queue_ws_text(mut ws_conns[ci].tx, msg)
+        nw_queue_ws_text(mut ws_conns[ci], msg)
         nw_flush_tx(
             mut poller, mut ws_conns[ci].fd_raw, ws_conns[ci].token,
             mut ws_conns[ci].tx, mut ws_conns[ci].tx_off,
@@ -273,29 +325,57 @@ priv fn nw_subscribed_keys(ws_conns: [NwWsConn]) -> Vec<str> {
     out
 }
 
-/// Runs one standalone detached `pe __network <worker_dir>` multiplayer listener / standby
-/// follower process with real RFC 6455 WebSockets, `0xB1` binary deltas, 60 Hz Pure-Venom
-/// script stepping, live hot-patch broadcast/application, RFC 9221 QUIC/WebTransport + UDP `0xD1`
-/// fallback datagrams, and automatic standby failover.
-pub fn run_network_worker_process(
-    args: [str],
-    stop_sig_fd: Option<std.os.BorrowedFd>,
-    compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
-) -> u8
-needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe_script.ScriptDlRaw } {
-    run_network_worker_core(
-        args,
-        stop_sig_fd,
-        compile,
-        || -> Option<pe.ffi.net_tls.QuicEndpoint> { .None },
-        |_qep: pe.ffi.net_tls.QuicEndpoint, mut _rt: pe_network.RoomHostRuntime, mut _conns: Vec<u64>, _now_sec: u64| -> () {},
-        |mut _qep: pe.ffi.net_tls.QuicEndpoint| -> () {},
-    )
+/// Answers what came in on a room's port for datagrams, and passes voice on to the other players there.
+/// Reads until nothing is left, but no more than about `most`, so that the sockets have their turn too.
+fn answer_quic_port(
+    qep: pe.ffi.net_tls.QuicEndpoint, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams, most: u64, now_sec: u64,
+) -> u64 needs { pe.ffi.net_tls.NetTlsRaw } {
+    let answered = 0u64
+    let heard = 0u64
+    while heard < most {
+        let before = heard
+        let _ = qep.poll(16u32)
+        while qep.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+            heard += 1u64
+            if port.loss.drops() { continue }
+            let from = "quic:${rx.conn_id}"
+            let raw = rx.data.view_of()
+            if raw.len() >= 4u64 && raw[0u64..4u64] == b"VOIP" {
+                let .Some((packet, others)) = port.voice(rt, from, raw, now_sec) else { continue }
+                for i in 0u64..others.len() {
+                    if !port.loss.drops() { let _ = qep.send_datagram_wt(others[i], rx.quarter_stream_id, packet.view_of()) }
+                }
+                answered += 1u64
+            } else if port.answer(mut rt, from, rx.conn_id, "quic-wt", raw, now_sec) is .Some(reply) {
+                let text: [u8] = reply
+                if !port.loss.drops() { let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, text) }
+                answered += 1u64
+            }
+        }
+        if heard == before { break }
+    }
+    answered
 }
 
-/// Live `pe __network <worker_dir>` worker entrypoint with real RFC 9221 QUIC/WebTransport
-/// (`NetTlsRaw.quic_endpoint_open`, `quic_recv_datagram_ex`, `quic_send_datagram_wt`) + VOIP relay!
-pub fn run_network_worker_process_quic(
+/// `answer_quic_port` for the plain UDP port beside it.
+fn answer_udp_port(
+    mut up: pe_network.OsUdpDatagramPeer, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams, most: u64, now_sec: u64,
+) -> u64 needs { std.sys.Net } {
+    let answered = 0u64
+    for _ in 0u64..most {
+        let .Some((from, frame)) = up.try_recv_frame() else { break }
+        if port.answer(mut rt, pe_network.format_socket_addr(from), 0u64, "udp-d1", frame.view_of(), now_sec) is .Some(reply) {
+            let text: [u8] = reply
+            let _ = up.send_frame(from, text)
+            answered += 1u64
+        }
+    }
+    answered
+}
+
+/// Runs `pe __network <worker_dir>`, the process that serves one room: its page, WebSockets, the port for
+/// datagrams and the game at 60 ticks a second. A standby follows its host here and takes over from it.
+fn run_network_worker_process(
     args: [str],
     stop_sig_fd: Option<std.os.BorrowedFd>,
     compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
@@ -305,9 +385,9 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         args,
         stop_sig_fd,
         compile,
-        || -> Option<pe.ffi.net_tls.QuicEndpoint> {
+        |at: pe.ffi.net_tls.PeNetAddr| -> Option<pe.ffi.net_tls.QuicEndpoint> {
             match pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
-                pe.ffi.net_tls.loopback_v4(0u16),
+                at,
                 "localhost",
                 "h3",
                 pe_network.DATAGRAM_MAX_FRAME.to_u32(),
@@ -317,39 +397,8 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
                 .Err(_) => .None
             }
         },
-        |qep: pe.ffi.net_tls.QuicEndpoint, mut rt: pe_network.RoomHostRuntime, mut worker_quic_conns: Vec<u64>, now_sec: u64| -> () {
-            let _ = qep.poll(16u32)
-            for _ in 0u64..16u64 {
-                let rx_opt: Option<pe.ffi.net_tls.QuicDatagramRx> = match qep.try_recv_datagram_ex() { .Ok(v) => move v, .Err(_) => .None }
-                let .Some(rx) = move rx_opt else { break }
-                let seen_c = false
-                for ci in 0u64..worker_quic_conns.len() {
-                    if worker_quic_conns[ci] == rx.conn_id { seen_c = true; break }
-                }
-                if !seen_c && rx.conn_id != 0u64 { worker_quic_conns.push(rx.conn_id) }
-                if rx.data.len() >= pe_network.VOIP_HEADER_BYTES
-                    && rx.data[0u64] == pe_network.VOIP_MAGIC_0
-                    && rx.data[1u64] == pe_network.VOIP_MAGIC_1
-                    && rx.data[2u64] == pe_network.VOIP_MAGIC_2
-                    && rx.data[3u64] == pe_network.VOIP_MAGIC_3
-                {
-                    let relayed: u64 = 0u64
-                    for ci in 0u64..worker_quic_conns.len() {
-                        if worker_quic_conns[ci] != rx.conn_id {
-                            let _ = qep.send_datagram_wt(worker_quic_conns[ci], rx.quarter_stream_id, rx.data.view_of())
-                            relayed += 1u64
-                        }
-                    }
-                    if relayed == 0u64 {
-                        let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, rx.data.view_of())
-                    }
-                    continue
-                }
-                if dispatch_host_datagram_payload(mut rt, rt.network_id, "quic-wt", rx.data.view_of(), now_sec) is .Some(rep) {
-                    let rb: [u8] = rep
-                    let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, rb)
-                }
-            }
+        |qep: pe.ffi.net_tls.QuicEndpoint, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams, now_sec: u64| -> () {
+            let _ = answer_quic_port(qep, mut rt, mut port, 512u64, now_sec)
         },
         |mut qep: pe.ffi.net_tls.QuicEndpoint| -> () {
             qep.close()

@@ -1,0 +1,132 @@
+/// Lines have the width and depth that were asked for, whatever the triangles under them, and nothing else on
+/// the shape moves.
+namespace kernel.organic
+
+priv fn stroke_of(points: Vec<[f64; 3]>, width: f64, by: f64, across: recipe.Across) -> Stroke {
+    Stroke { points: points.clone(), width, by, across, fade: 0.0, wander: 0.0, step: .None, seed: 1, closed: false, straight: true, label: .None }
+}
+/// The code of the fault, or nothing where the line was drawn.
+priv fn refused(solid: kernel.Solid, s: Stroke) -> str { match try trace(solid, s) { .Ok(_) => "", .Err(e) => e.code.clone() } }
+/// The lowest and highest point of a solid within `reach` of a place, seen from above.
+priv fn heights(s: kernel.Solid, x: f64, z: f64, reach: f64) -> (f64, f64) {
+    let (low, high) = (kernel.INFINITY, -kernel.INFINITY)
+    for p in s.points {
+        if p.y < 0.0 || std.f64.abs(p.x - x) > reach || std.f64.abs(p.z - z) > reach { continue }
+        low = kernel.min(low, p.y)
+        high = kernel.max(high, p.y)
+    }
+    (low, high)
+}
+
+test "a carved line is as deep and wide as asked on two large triangles" {
+    // The top of this slab is two triangles, each a hundred times as long as the line is wide.
+    let slab = shape_of("{'op':'box','size':[0.4,0.05,0.3]}")
+    for across in [recipe.Across.Round, recipe.Across.Vee, recipe.Across.Flat, recipe.Across.Soft] {
+        let cut = solid_from(try trace(slab, stroke_of([[-0.12, 0.025, 0.02], [0.13, 0.025, -0.05]], 0.003, -0.0012, across)))
+        assert cut.closure().is_closed()
+        let (low, high) = heights(cut, 0.005, -0.015, 0.02)
+        assert std.f64.abs(low - (0.025 - 0.0012)) < 0.00002
+        assert std.f64.abs(high - 0.025) < 1.0e-9
+        // Its border is a straight line at half the width.
+        let run = DVec3.new(0.25, 0.0, -0.07)
+        let way = kernel.unit_or_zero(run)
+        for p in cut.points {
+            // The walls of the slab got points too, where the triangles grow away from the line.
+            if p.y > 0.0249 || p.y < 0.0 || std.f64.abs(p.x) > 0.19 || std.f64.abs(p.z) > 0.14 { continue }
+            let v = p - DVec3.new(-0.12, p.y, 0.02)
+            assert (v - way * v.dot(way)).length() < 0.00153
+        }
+        let gone = slab.volume() - cut.volume()
+        let share = match across { .Round => 0.785, .Vee => 0.5, .Flat => 0.86, .Soft => 0.533 }
+        let expected = 0.003 * 0.0012 * run.length() * share
+        assert std.f64.abs(gone / expected - 1.0) < 0.12
+    }
+}
+test "a raised line stands on a round shape" {
+    let ball = shape_of("{'op':'sphere','radius':0.1}")
+    let s = stroke_of([[0.0, 0.1, 0.0], [0.07, 0.07, 0.0], [0.1, 0.0, 0.0]], 0.004, 0.002, .Round)
+    s.straight = false
+    s.fade = 0.2
+    let grown = solid_from(try trace(ball, s))
+    assert grown.closure().is_closed()
+    assert grown.volume() > ball.volume()
+    let most = 0.0f64
+    for p in grown.points { most = kernel.max(most, p.length()) }
+    assert most > 0.1015 && most < 0.1022
+    // The other side is as it was, point for point.
+    let (before, after) = (0u64, 0u64)
+    for p in ball.points { if p.x < -0.03 { before += 1 } }
+    for p in grown.points { if p.x < -0.03 { after += 1 } }
+    assert before == after
+}
+test "the back of a thin plate stays flat" {
+    let plate = shape_of("{'op':'box','size':[0.2,0.003,0.2]}")
+    let cut = solid_from(try trace(plate, stroke_of([[-0.06, 0.0015, 0.0], [0.06, 0.0015, 0.0]], 0.006, -0.001, .Round)))
+    assert cut.closure().is_closed()
+    let bottom = 0u64
+    for p in cut.points {
+        if std.f64.abs(p.x) > 0.09 || std.f64.abs(p.z) > 0.09 { continue }
+        // Below the groove there is no point at all: the back is still its two triangles.
+        assert p.y > 0.00049
+        if p.y < 0.00051 { bottom += 1 }
+    }
+    assert bottom > 10
+    assert refused(plate, stroke_of([[-0.06, 0.0015, 0.0], [0.06, 0.0015, 0.0]], 0.006, -0.0035, .Round)) == "trace_too_deep"
+}
+test "a line strays, closes and has a name" {
+    let slab = shape_of("{'op':'box','size':[0.4,0.05,0.4]}")
+    let s = stroke_of([[0.1, 0.025, 0.0], [0.0, 0.025, 0.1], [-0.1, 0.025, 0.0], [0.0, 0.025, -0.1]], 0.002, -0.001, .Vee)
+    s.straight = false
+    s.closed = true
+    s.wander = 0.004
+    s.step = .Some(0.012)
+    s.label = .Some("seam")
+    let cut = solid_from(try trace(slab, s))
+    assert cut.closure().is_closed()
+    let named = 0u64
+    for t in 0..cut.triangles.len() {
+        if cut.surfaces[cut.owner[t].to_u64()].name != "seam" { continue }
+        named += 1
+        let c = cut.corners(t)
+        let far = kernel.over(c[0] + c[1] + c[2], 3.0)
+        let radius = std.f64.sqrt(far.x * far.x + far.z * far.z)
+        assert radius > 0.085 && radius < 0.115
+    }
+    assert named > 500
+    assert cut.triangles.len() < 40_000
+    // The same line again gives the same bits.
+    let again = solid_from(try trace(slab, s))
+    assert again.points.len() == cut.points.len()
+    for i in 0..cut.points.len() { assert cut.points[i] == again.points[i] }
+}
+test "a wrong line says what to change" {
+    let slab = shape_of("{'op':'box','size':[0.4,0.05,0.4]}")
+    assert refused(slab, stroke_of([[0.0, 0.025, 0.0], [0.0, 0.025, 0.0]], 0.002, -0.001, .Vee)) == "trace_points"
+    assert refused(slab, stroke_of([[0.0, 0.025, 0.0], [0.1, 0.025, 0.0]], 0.0, -0.001, .Vee)) == "trace_size"
+    assert refused(slab, stroke_of([[0.0, 0.025, 0.0], [0.1, 0.025, 0.0]], 0.002, 0.05, .Vee)) == "trace_steep"
+}
+test "a line costs a few triangles for each width of its length" {
+    let slab = shape_of("{'op':'box','size':[0.4,0.05,0.3]}")
+    for across in [recipe.Across.Round, recipe.Across.Vee, recipe.Across.Flat, recipe.Across.Soft] {
+        let made = solid_from(try trace(slab, stroke_of([[-0.12, 0.025, 0.02], [0.13, 0.025, -0.05]], 0.003, -0.0012, across)))
+        let (mean, _, thin) = quality(made, 5.0)
+        assert (made.triangles.len() - slab.triangles.len()).to_f64() / (0.26 / 0.003) < 42.0
+        assert mean > 30.0 && thin * 200 < made.triangles.len()
+    }
+}
+test "points beside a line on a coarse pipe stand on the circle" {
+    let pipe = shape_of("{'op':'cylinder','radius':0.05,'height':0.3,'segments':12}")
+    let s = stroke_of([[0.05, 0.15, 0.0], [0.0, 0.15, 0.05], [-0.05, 0.15, 0.0], [0.0, 0.15, -0.05]], 0.006, 0.002, .Round)
+    s.closed = true
+    s.straight = false
+    let made = solid_from(try trace(pipe, s))
+    let (inside, near) = (0u64, 0u64)
+    for p in made.points {
+        let r = std.f64.sqrt(p.x * p.x + p.z * p.z)
+        if std.f64.abs(p.y - 0.15) > 0.0045 && std.f64.abs(p.y - 0.15) < 0.02 {
+            near += 1
+            if r < 0.0496 { inside += 1 }
+        }
+    }
+    assert near > 200 && inside * 20 < near
+}

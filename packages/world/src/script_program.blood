@@ -78,16 +78,7 @@ impl<P: PluginSet> ScriptWorld for CompiledArcadeWorld<P> {
             }
             return ""
         }
-        if name == "Animation" {
-            if w.arcade.poses.get_view(id) is .Some(p) {
-                if p.look.animation is .Some(ab) {
-                    let jb = JsonBuf.with_capacity(192u64)
-                    push_animation_json(mut jb, ab.view())
-                    return jb.into_str()
-                }
-            }
-            return ""
-        }
+        if name == "Animation" { return w.arcade.animation_json(id, w.tick) }
         if name == "Driver" { return "{\"pool\":${std.json.encode(plan.actors[idx].pool)}}" }
         if name == "Npc" { return w.arcade.runtime.policies.get_cloned(id) ?? "" }
         if name == "Level" {
@@ -109,6 +100,7 @@ impl<P: PluginSet> ScriptWorld for CompiledArcadeWorld<P> {
     }
 
     fn plugin_query(mut w: CompiledArcadeWorld<P>, plugin: str, method: str, args: str) -> Result<str, str> {
+        if w.arcade.follower_answer(plugin, method, args) is .Some(text) { return .Ok(move text) }
         PluginSet.query(w.plugins, plugin, method, args, w.plugin_tick(), w.arcade.terrain, w.arcade.physics, w.arcade.poses)
     }
 
@@ -380,6 +372,7 @@ fn CompiledProgramModule.advance_compiled<S: pe.Program, P: PluginSet + std.Stor
     tick: u32, seat: u32, seed: u32, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
 ) -> Result<(), str> {
     if !m.run.spoiled.is_empty() { return .Err(m.run.spoiled.clone()) }
+    if a.enters_level() { m.seen_committed = false }
     let intents = m.run.json_world_turn(mut a, tick, seat, seed)?
     m.run.measure_calls = a.metrics.enabled
     let adjacent = m.seen_committed
@@ -402,6 +395,7 @@ fn CompiledProgramModule.advance_compiled<S: pe.Program, P: PluginSet + std.Stor
     a.apply_script_changes_full(m.run.plan, changes, tick, mut events, mut finish_out)?
     if m.run.measure_calls { m.run.record_tick_costs(mut a, tick, m.seen, [before, ready, checked, profile_clock_ns()]) }
     let (root, next_saved) = m.run.sync_step_for_play(mut a, adjacent, m.saved_json, m.saved_root_len)?
+    a.check_level_request(tick, root)?
     m.saved_root_len = root.len()
     if next_saved != m.saved_json { m.saved_json = move next_saved }
     a.last_steps_used = m.run.last_steps_used()
@@ -495,6 +489,10 @@ fn json_has_sdk_envelope(text: str) -> bool {
 impl<S: pe.Program + ProgramFork> GameplayModule for CompiledProgramModule<S> {
     fn abi_tag(m: CompiledProgramModule<S>) -> ScriptAbiTag { m.abi }
     fn module_id(m: CompiledProgramModule<S>) -> str { m.id.clone() }
+
+    /// The program does both in its own step, where it can take a state apart.
+    fn enter_level(mut _m: CompiledProgramModule<S>, mut _a: Arcade) -> Result<(), str> { .Ok(()) }
+    fn check_level_request(_m: CompiledProgramModule<S>, _a: Arcade, _tick: u32) -> Result<(), str> { .Ok(()) }
 
     fn clone_module(m: CompiledProgramModule<S>) -> CompiledProgramModule<S> {
         CompiledProgramModule {

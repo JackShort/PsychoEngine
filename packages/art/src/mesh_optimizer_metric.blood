@@ -28,68 +28,93 @@ pub fn q_madd(a: pe_math.Vec3, scale: f32, b: pe_math.Vec3) -> pe_math.Vec3 {
     pe_math.Vec3.new(q_fma(a.x, scale, b.x), q_fma(a.y, scale, b.y), q_fma(a.z, scale, b.z))
 }
 
-/// Upper triangle of a symmetric 4x4 form, grouped by diagonal,
-/// mixed terms xy/xz/yz, linear terms and constant.
+/// The browser player is one program for every processor, and does the sums one at a time. Others do four at once,
+/// see [[q_step]].
+@inline(always)
+priv fn q_has_lanes() -> bool { !(std.os.target() is .Wasm) }
+
+/// Four numbers that lie side by side, so that they can be read at once. In a gradient, `end` is the offset.
 @derive(Copy)
-struct QForm {
-    diagonal: pe_math.Vec3
-    mixed: pe_math.Vec3
-    linear: pe_math.Vec3
-    constant: f32
-    weight: f32
+struct QRow {
+    dir: pe_math.Vec3
+    end: f32
 }
 
+/// Upper triangle of a symmetric 4x4 form.
 @derive(Copy)
-priv struct QGradient {
-    dir: pe_math.Vec3
-    offset: f32
+struct QForm {
+    /// xx, yy, zz and the constant.
+    square: QRow
+    /// xy, yz, xz and the weight.
+    mixed: QRow
+    /// The linear terms and zero.
+    linear: QRow
+}
+
+/// The gradient of channel k, of the `ch` channels that start at `base`.
+/// Where channels are worked out four at a time, four gradients are stored by
+/// column: x of all four, then y, z and offset. Those left over are not.
+@inline(always)
+@overflow(wrap)
+priv fn q_gradient(gradients: [QRow], base: u64, ch: u64, k: u64) -> QRow {
+    if !q_has_lanes() || k >= (ch & ~3u64) { return gradients[base + k] }
+    let at = base + (k & ~3u64)
+    let columns = q_columns(gradients[at..at + 4u64])
+    let c = std.simd.f32x4.to_array(columns[k & 3u64])
+    QRow { dir: pe_math.Vec3.new(c[0u64], c[1u64], c[2u64]), end: c[3u64] }
 }
 
 @inline(always)
-fn QForm.zero() -> QForm {
-    let v = pe_math.Vec3.zero()
-    QForm { diagonal: v, mixed: v, linear: v, constant: 0.0f32, weight: 0.0f32 }
-}
+fn QRow.zero() -> QRow { QRow { dir: pe_math.Vec3.zero(), end: 0.0f32 } }
+
+@inline(always)
+fn QForm.zero() -> QForm { QForm { square: QRow.zero(), mixed: QRow.zero(), linear: QRow.zero() } }
 
 @inline(always)
 fn QForm.add(mut q: QForm, r: view QForm) {
-    q.diagonal = q.diagonal.add(r.diagonal)
-    q.mixed = q.mixed.add(r.mixed)
-    q.linear = q.linear.add(r.linear)
-    q.constant += r.constant
-    q.weight += r.weight
+    q.square.add(r.square)
+    q.mixed.add(r.mixed)
+    q.linear.dir = q.linear.dir.add(r.linear.dir)
 }
 
 @inline(always)
-priv fn QGradient.add(mut g: QGradient, r: view QGradient) {
+fn QRow.add(mut g: QRow, r: view QRow) {
     g.dir = g.dir.add(r.dir)
-    g.offset += r.offset
+    g.end += r.end
 }
 
 @inline(always)
-priv fn QForm.eval(q: view QForm, v: pe_math.Vec3) -> f32 {
-    let x = q_fma(q.diagonal.x, v.x, q_fma(q.mixed.x, v.y, q.linear.x) * 2.0f32)
-    let y = q_fma(q.diagonal.y, v.y, q_fma(q.mixed.z, v.z, q.linear.y) * 2.0f32)
-    let z = q_fma(q.diagonal.z, v.z, q_fma(q.mixed.y, v.x, q.linear.z) * 2.0f32)
-    q_fma(z, v.z, q_fma(y, v.y, q_fma(x, v.x, q.constant)))
+fn QForm.eval(q: view QForm, v: pe_math.Vec3) -> f32 {
+    let x = q_fma(q.square.dir.x, v.x, q_fma(q.mixed.dir.x, v.y, q.linear.dir.x) * 2.0f32)
+    let y = q_fma(q.square.dir.y, v.y, q_fma(q.mixed.dir.y, v.z, q.linear.dir.y) * 2.0f32)
+    let z = q_fma(q.square.dir.z, v.z, q_fma(q.mixed.dir.z, v.x, q.linear.dir.z) * 2.0f32)
+    q_fma(z, v.z, q_fma(y, v.y, q_fma(x, v.x, q.square.end)))
 }
 
 @inline(always)
 fn QForm.distance(q: view QForm, v: pe_math.Vec3) -> f32 {
-    let scale = if q.weight == 0.0f32 { 0.0f32 } else { 1.0f32 / q.weight }
+    let scale = if q.mixed.end == 0.0f32 { 0.0f32 } else { 1.0f32 / q.mixed.end }
     std.f32.abs(q.eval(v)) * scale
 }
 
 @inline(always)
-priv fn QForm.plane(normal: pe_math.Vec3, d: f32, w: f32) -> QForm {
+fn QForm.plane(normal: pe_math.Vec3, d: f32, w: f32) -> QForm {
     let v = normal.scale(w)
     let dw = d * w
     QForm {
-        diagonal: normal.mul(v),
-        mixed: pe_math.Vec3.new(normal.x * v.y, normal.x * v.z, normal.y * v.z),
-        linear: normal.scale(dw),
-        constant: d * dw,
-        weight: w,
+        square: QRow { dir: normal.mul(v), end: d * dw },
+        mixed: QRow { dir: pe_math.Vec3.new(normal.x * v.y, normal.y * v.z, normal.x * v.z), end: w },
+        linear: QRow { dir: normal.scale(dw), end: 0.0f32 },
+    }
+}
+
+/// The squared distance to one point.
+@inline(always)
+fn QForm.point(v: pe_math.Vec3, w: f32) -> QForm {
+    QForm {
+        square: QRow { dir: pe_math.Vec3.splat(w), end: q_dot(v, v) * w },
+        mixed: QRow { dir: pe_math.Vec3.zero(), end: w },
+        linear: QRow { dir: v.scale(-w), end: 0.0f32 },
     }
 }
 
@@ -111,18 +136,23 @@ priv fn QForm.edge(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, w: f32) ->
     if size > 0.0f32 { normal = normal.div(pe_math.Vec3.splat(size)) }
     let q = QForm.plane(normal, -q_dot(normal, a), std.f32.sqrt(sq) * w)
     let face = QForm.triangle(a, b, c, w)
-    face.weight = 0.0f32
+    face.mixed.end = 0.0f32
     q.add(face)
     q
 }
 
 priv struct QMetric {
     points: Vec<pe_math.Vec3>
+    /// With `MESHOPT_OPT_REGULARIZE` these also hold vertices in place along the surface.
     geometry: Vec<QForm>
+    /// The same without that hold: the distance to the source. Empty if nothing is held.
+    surface: Vec<QForm>
     channels: u64
     samples: Vec<f32>
     attributes: Vec<QForm>
-    gradients: Vec<QGradient>
+    gradients: Vec<QRow>
+    /// Whether the numbers are small enough for four sums at once.
+    lanes: bool
 }
 
 @inline(always)
@@ -142,7 +172,14 @@ fn QMetric.new(
     let geo = Vec.filled<QForm>(n, QForm.zero())
     let geo_m = geo.items.slice_mut(0u64, n)
     let ntris = ids.len() / 3u64
-    for i in 0u64..ntris {
+    let attrs = Vec.filled<QForm>(if channels == 0u64 { 0u64 } else { n }, QForm.zero())
+    let grads = Vec.filled<QRow>(n * channels, QRow.zero())
+    let attrs_m = attrs.items.slice_mut(0u64, attrs.len())
+    let grads_m = grads.items.slice_mut(0u64, n * channels)
+    let samps = samples.view_of()
+    let lanes = q_has_lanes() && q_fits_lanes(pts, samps)
+    if lanes { q_add_faces(pts, ids, roots, samps, channels, mut geo_m, mut attrs_m, mut grads_m) }
+    for i in 0u64..(if lanes { 0u64 } else { ntris }) {
         let j = i * 3u64
         let a = ids[j].to_u64()
         let b = ids[j + 1u64].to_u64()
@@ -152,18 +189,14 @@ fn QMetric.new(
         geo_m[roots[b].to_u64()].add(q)
         geo_m[roots[c].to_u64()].add(q)
     }
+    let held = if regularize { n } else { 0u64 }
+    let real = Vec.filled<QForm>(held, QForm.zero())
+    let real_m = real.items.slice_mut(0u64, held)
     let factor = if regularize { 0.1f32 } else { 1e-7f32 }
     for i in 0u64..n {
         if roots[i].to_u64() != i { continue }
-        let v = pts[i]
-        let w = geo_m[i].weight * factor
-        let reg = QForm {
-            diagonal: pe_math.Vec3.splat(w),
-            mixed: pe_math.Vec3.zero(),
-            linear: v.scale(-w),
-            constant: q_dot(v, v) * w,
-            weight: w,
-        }
+        if regularize { real_m[i] = geo_m[i]; real_m[i].add(QForm.point(pts[i], geo_m[i].mixed.end * 1e-7f32)) }
+        let reg = QForm.point(pts[i], geo_m[i].mixed.end * factor)
         geo_m[i].add(reg)
     }
     for i in 0u64..ntris {
@@ -185,14 +218,10 @@ fn QMetric.new(
             let q = QForm.edge(pts[a], pts[b], pts[c], w)
             geo_m[roots[a].to_u64()].add(q)
             geo_m[roots[b].to_u64()].add(q)
+            if regularize { real_m[roots[a].to_u64()].add(q); real_m[roots[b].to_u64()].add(q) }
         }
     }
-    let attrs = Vec.filled<QForm>(if channels == 0u64 { 0u64 } else { n }, QForm.zero())
-    let grads = Vec.filled<QGradient>(n * channels, QGradient { dir: pe_math.Vec3.zero(), offset: 0.0f32 })
-    if channels > 0u64 {
-        let samps = samples.view_of()
-        let attrs_m = attrs.items.slice_mut(0u64, n)
-        let grads_m = grads.items.slice_mut(0u64, n * channels)
+    if !lanes && channels > 0u64 {
         let split = channels & ~3u64
         for i in 0u64..ntris {
             let j = i * 3u64
@@ -203,14 +232,39 @@ fn QMetric.new(
             )
         }
     }
+    if lanes { lanes = q_forms_fit(geo_m) && q_forms_fit(attrs_m) }
     QMetric {
         points: move points,
         geometry: move geo,
+        surface: move real,
         channels,
         samples: move samples,
         attributes: move attrs,
         gradients: move grads,
+        lanes,
     }
+}
+
+/// See [[q_gradient]].
+@inline(always)
+@overflow(wrap)
+priv fn q_gradient_add(mut grads: [QRow], base: u64, ch: u64, k: u64, g: view QRow) {
+    if !q_has_lanes() || k >= (ch & ~3u64) {
+        grads[base + k].add(g)
+        return
+    }
+    let at = base + (k & ~3u64)
+    let i = k & 3u64
+    q_put(mut grads[at], i, g.dir.x)
+    q_put(mut grads[at + 1u64], i, g.dir.y)
+    q_put(mut grads[at + 2u64], i, g.dir.z)
+    q_put(mut grads[at + 3u64], i, g.end)
+}
+
+/// Add to one of the four values.
+@inline(always)
+priv fn q_put(mut g: QRow, i: u64, x: f32) {
+    match i { 0u64 => { g.dir.x += x }, 1u64 => { g.dir.y += x }, 2u64 => { g.dir.z += x }, _ => { g.end += x } }
 }
 
 /// Fit each weighted channel over a triangle. The geometric terms are
@@ -220,54 +274,54 @@ fn QMetric.new(
 @overflow(wrap)
 priv fn q_add_attr_chan_add(
     p: pe_math.Vec3, gu: pe_math.Vec3, gv: pe_math.Vec3, w: f32,
-    samps: [f32], mut q: QForm, mut grads: [QGradient],
-    ia: u64, ib: u64, ic: u64,
+    samps: [f32], mut q: QForm, mut grads: [QRow],
+    ch: u64, k: u64, ba: u64, bb: u64, bc: u64,
 ) {
-    let x = samps[ia]
-    let g = q_madd(gu, samps[ib] - x, gv.scale(samps[ic] - x))
+    let x = samps[ba + k]
+    let g = q_madd(gu, samps[bb + k] - x, gv.scale(samps[bc + k] - x))
     let h = q_fma(-p.z, g.z, q_fma(-p.y, g.y, q_fma(-p.x, g.x, x)))
-    let terms = pe_math.Vec3.new(g.y * g.x, g.z * g.x, g.z * g.y)
-    q.diagonal = q.diagonal.add(g.mul(g).scale(w))
-    q.mixed = q.mixed.add(terms.scale(w))
-    q.linear = q.linear.add(g.scale(h).scale(w))
-    q.constant += w * (h * h)
-    let gradient = QGradient { dir: g.scale(w), offset: w * h }
-    grads[ia].add(gradient)
-    grads[ib].add(gradient)
-    grads[ic].add(gradient)
+    let terms = pe_math.Vec3.new(g.y * g.x, g.z * g.y, g.z * g.x)
+    q.square.dir = q.square.dir.add(g.mul(g).scale(w))
+    q.mixed.dir = q.mixed.dir.add(terms.scale(w))
+    q.linear.dir = q.linear.dir.add(g.scale(h).scale(w))
+    q.square.end += w * (h * h)
+    let gradient = QRow { dir: g.scale(w), end: w * h }
+    q_gradient_add(mut grads, ba, ch, k, gradient)
+    q_gradient_add(mut grads, bb, ch, k, gradient)
+    q_gradient_add(mut grads, bc, ch, k, gradient)
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn q_add_attr_chan_fma(
     p: pe_math.Vec3, gu: pe_math.Vec3, gv: pe_math.Vec3, w: f32,
-    samps: [f32], mut q: QForm, mut grads: [QGradient],
-    ia: u64, ib: u64, ic: u64,
+    samps: [f32], mut q: QForm, mut grads: [QRow],
+    ch: u64, k: u64, ba: u64, bb: u64, bc: u64,
 ) {
-    let x = samps[ia]
-    let g = q_madd(gu, samps[ib] - x, gv.scale(samps[ic] - x))
+    let x = samps[ba + k]
+    let g = q_madd(gu, samps[bb + k] - x, gv.scale(samps[bc + k] - x))
     let h = q_fma(-p.z, g.z, q_fma(-p.y, g.y, q_fma(-p.x, g.x, x)))
-    let terms = pe_math.Vec3.new(g.y * g.x, g.z * g.x, g.z * g.y)
-    q.diagonal = q_madd(g.mul(g), w, q.diagonal)
-    q.mixed = q_madd(terms, w, q.mixed)
-    q.linear = q_madd(g.scale(h), w, q.linear)
-    q.constant = q_fma(w, h * h, q.constant)
-    let gradient = QGradient { dir: g.scale(w), offset: w * h }
-    grads[ia].add(gradient)
-    grads[ib].add(gradient)
-    grads[ic].add(gradient)
+    let terms = pe_math.Vec3.new(g.y * g.x, g.z * g.y, g.z * g.x)
+    q.square.dir = q_madd(g.mul(g), w, q.square.dir)
+    q.mixed.dir = q_madd(terms, w, q.mixed.dir)
+    q.linear.dir = q_madd(g.scale(h), w, q.linear.dir)
+    q.square.end = q_fma(w, h * h, q.square.end)
+    let gradient = QRow { dir: g.scale(w), end: w * h }
+    q_gradient_add(mut grads, ba, ch, k, gradient)
+    q_gradient_add(mut grads, bb, ch, k, gradient)
+    q_gradient_add(mut grads, bc, ch, k, gradient)
+}
+
+/// How far a point of a triangle moves along the sides u and v for a step in x, y and z, and half the area.
+@derive(Copy)
+struct QSlopes {
+    gu: pe_math.Vec3
+    gv: pe_math.Vec3
+    weight: f32
 }
 
 @inline(always)
-@overflow(wrap)
-priv fn q_add_attributes_slices(
-    pts: [pe_math.Vec3], samps: [f32], ch: u64, split: u64,
-    mut attrs: [QForm], mut grads: [QGradient],
-    a: u64, b: u64, c: u64,
-) {
-    let p = pts[a]
-    let u = pts[b].sub(p)
-    let v = pts[c].sub(p)
+priv fn q_slopes(u: pe_math.Vec3, v: pe_math.Vec3) -> QSlopes {
     let w = q_length(q_cross(u, v)) * 0.5f32
     let uu = q_dot(u, u)
     let uv = q_dot(u, v)
@@ -276,23 +330,40 @@ priv fn q_add_attributes_slices(
     let scale = if d == 0.0f32 { 0.0f32 } else { 1.0f32 / d }
     let gu = q_madd(u, vv, v.scale(-uv)).scale(scale)
     let gv = q_madd(v, uu, u.scale(-uv)).scale(scale)
+    QSlopes { gu, gv, weight: w }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_add_attributes_slices(
+    pts: [pe_math.Vec3], samps: [f32], ch: u64, split: u64,
+    mut attrs: [QForm], mut grads: [QRow],
+    a: u64, b: u64, c: u64,
+) {
+    let p = pts[a]
+    let u = pts[b].sub(p)
+    let v = pts[c].sub(p)
+    let s = q_slopes(u, v)
+    let gu = s.gu
+    let gv = s.gv
+    let w = s.weight
     let q = QForm.zero()
-    q.weight = w
+    q.mixed.end = w
     let ba = a * ch
     let bb = b * ch
     let bc = c * ch
     if ch == 5u64 {
-        q_add_attr_chan_add(p, gu, gv, w, samps, mut q, mut grads, ba, bb, bc)
-        q_add_attr_chan_add(p, gu, gv, w, samps, mut q, mut grads, ba + 1u64, bb + 1u64, bc + 1u64)
-        q_add_attr_chan_add(p, gu, gv, w, samps, mut q, mut grads, ba + 2u64, bb + 2u64, bc + 2u64)
-        q_add_attr_chan_add(p, gu, gv, w, samps, mut q, mut grads, ba + 3u64, bb + 3u64, bc + 3u64)
-        q_add_attr_chan_fma(p, gu, gv, w, samps, mut q, mut grads, ba + 4u64, bb + 4u64, bc + 4u64)
+        q_add_attr_chan_add(p, gu, gv, w, samps, mut q, mut grads, ch, 0u64, ba, bb, bc)
+        q_add_attr_chan_add(p, gu, gv, w, samps, mut q, mut grads, ch, 1u64, ba, bb, bc)
+        q_add_attr_chan_add(p, gu, gv, w, samps, mut q, mut grads, ch, 2u64, ba, bb, bc)
+        q_add_attr_chan_add(p, gu, gv, w, samps, mut q, mut grads, ch, 3u64, ba, bb, bc)
+        q_add_attr_chan_fma(p, gu, gv, w, samps, mut q, mut grads, ch, 4u64, ba, bb, bc)
     } else {
         for k in 0u64..split {
-            q_add_attr_chan_add(p, gu, gv, w, samps, mut q, mut grads, ba + k, bb + k, bc + k)
+            q_add_attr_chan_add(p, gu, gv, w, samps, mut q, mut grads, ch, k, ba, bb, bc)
         }
         for k in split..ch {
-            q_add_attr_chan_fma(p, gu, gv, w, samps, mut q, mut grads, ba + k, bb + k, bc + k)
+            q_add_attr_chan_fma(p, gu, gv, w, samps, mut q, mut grads, ch, k, ba, bb, bc)
         }
     }
     attrs[a].add(q)
@@ -302,16 +373,16 @@ priv fn q_add_attributes_slices(
 
 @inline(always)
 @overflow(wrap)
-priv fn q_attr_step_add(r: f32, p: pe_math.Vec3, qw: f32, g: view QGradient, x: f32) -> f32 {
-    let y = q_dot(p, g.dir) + g.offset
+priv fn q_attr_step_add(r: f32, p: pe_math.Vec3, qw: f32, g: view QRow, x: f32) -> f32 {
+    let y = q_dot(p, g.dir) + g.end
     let factor = q_fma(x, qw, -2.0f32 * y)
     r + x * factor
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn q_attr_step_fma(r: f32, p: pe_math.Vec3, qw: f32, g: view QGradient, x: f32) -> f32 {
-    let y = q_dot(p, g.dir) + g.offset
+priv fn q_attr_step_fma(r: f32, p: pe_math.Vec3, qw: f32, g: view QRow, x: f32) -> f32 {
+    let y = q_dot(p, g.dir) + g.end
     let factor = q_fma(x, qw, -2.0f32 * y)
     q_fma(x, factor, r)
 }
@@ -321,41 +392,41 @@ priv fn q_attr_step_fma(r: f32, p: pe_math.Vec3, qw: f32, g: view QGradient, x: 
 // the triangle loop and makes Wasm register stackification expensive.
 @overflow(wrap)
 priv fn q_attr_error_slices(
-    points: [pe_math.Vec3], attributes: [QForm], gradients: [QGradient], samples: [f32], ch: u64,
+    points: [pe_math.Vec3], attributes: [QForm], gradients: [QRow], samples: [f32], ch: u64,
     a: u64, b: u64,
 ) -> f32 {
     let q: view QForm = attributes[a]
     let p = points[b]
     let r = q.eval(p)
-    let qw = q.weight
+    let qw = q.mixed.end
     let ba = a * ch
     let bb = b * ch
     if ch == 5u64 {
-        r = q_attr_step_add(r, p, qw, gradients[ba], samples[bb])
-        r = q_attr_step_add(r, p, qw, gradients[ba + 1u64], samples[bb + 1u64])
-        r = q_attr_step_add(r, p, qw, gradients[ba + 2u64], samples[bb + 2u64])
-        r = q_attr_step_add(r, p, qw, gradients[ba + 3u64], samples[bb + 3u64])
-        r = q_attr_step_fma(r, p, qw, gradients[ba + 4u64], samples[bb + 4u64])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 0u64), samples[bb])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 1u64), samples[bb + 1u64])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 2u64), samples[bb + 2u64])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 3u64), samples[bb + 3u64])
+        r = q_attr_step_fma(r, p, qw, q_gradient(gradients, ba, ch, 4u64), samples[bb + 4u64])
         return std.f32.abs(r)
     }
     if ch == 9u64 {
-        r = q_attr_step_add(r, p, qw, gradients[ba], samples[bb])
-        r = q_attr_step_add(r, p, qw, gradients[ba + 1u64], samples[bb + 1u64])
-        r = q_attr_step_add(r, p, qw, gradients[ba + 2u64], samples[bb + 2u64])
-        r = q_attr_step_add(r, p, qw, gradients[ba + 3u64], samples[bb + 3u64])
-        r = q_attr_step_add(r, p, qw, gradients[ba + 4u64], samples[bb + 4u64])
-        r = q_attr_step_add(r, p, qw, gradients[ba + 5u64], samples[bb + 5u64])
-        r = q_attr_step_add(r, p, qw, gradients[ba + 6u64], samples[bb + 6u64])
-        r = q_attr_step_add(r, p, qw, gradients[ba + 7u64], samples[bb + 7u64])
-        r = q_attr_step_fma(r, p, qw, gradients[ba + 8u64], samples[bb + 8u64])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 0u64), samples[bb])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 1u64), samples[bb + 1u64])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 2u64), samples[bb + 2u64])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 3u64), samples[bb + 3u64])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 4u64), samples[bb + 4u64])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 5u64), samples[bb + 5u64])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 6u64), samples[bb + 6u64])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, 7u64), samples[bb + 7u64])
+        r = q_attr_step_fma(r, p, qw, q_gradient(gradients, ba, ch, 8u64), samples[bb + 8u64])
         return std.f32.abs(r)
     }
     let split = ch & ~3u64
     for k in 0u64..split {
-        r = q_attr_step_add(r, p, qw, gradients[ba + k], samples[bb + k])
+        r = q_attr_step_add(r, p, qw, q_gradient(gradients, ba, ch, k), samples[bb + k])
     }
     for k in split..ch {
-        r = q_attr_step_fma(r, p, qw, gradients[ba + k], samples[bb + k])
+        r = q_attr_step_fma(r, p, qw, q_gradient(gradients, ba, ch, k), samples[bb + k])
     }
     std.f32.abs(r)
 }
@@ -364,6 +435,15 @@ priv fn q_attr_error_slices(
 fn QMetric.merge(mut m: QMetric, t: QTopology, changes: [u32], mut geometric_error: f32) {
     let n = changes.len()
     let roots = t.root.view_of()
+    if !m.surface.is_empty() {
+        let real_m = m.surface.items.slice_mut(0u64, n)
+        for i in 0u64..n {
+            let j = changes[i].to_u64()
+            if i == j || roots[i].to_u64() != i { continue }
+            let old = real_m[i]
+            real_m[roots[j].to_u64()].add(old)
+        }
+    }
     let pts = m.points.view_of()
     let geo_m = m.geometry.items.slice_mut(0u64, n)
     let ch = m.channels

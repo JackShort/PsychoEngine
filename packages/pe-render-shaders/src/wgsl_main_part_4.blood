@@ -2,30 +2,7 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_4: str = r#"           var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat_f0));
-           var coat_ess=ggx_ess(coat_nv,coat_r);
-           if f.sky.w>.5{
-               let cab=environment_brdf_ab(coat_nv,coat_r);
-               coat_weight=vec3f(coat_f0)*cab.x+cab.y;
-               coat_ess=clamp(cab.x+cab.y,.05,1.);
-           }
-           coat_weight=min(vec3f(1.),coat_weight*multiscatter_gain(vec3f(coat_f0),coat_ess));
-           var highlight=vec3f(0.);
-           if shade>0.&&sun_active&&dot(coat_n,f.sun.xyz)>0.{
-               highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat_f0),coat_r)*sun*shade;
-           }
-           let coat_env_spec=coat_w*sky_coat*coat_weight*ao;
-           direct*=beneath;
-           gi*=beneath;
-           diffuse_tint*=beneath;
-           spec=spec*beneath+coat_w*(highlight+coat_lamps)+coat_env_spec;
-           ambient_spec=ambient_spec*beneath+coat_env_spec;
-           spec_weight=spec_weight*beneath+coat_w*coat_weight*ao;
-       }
-       if s.rtt_screen&&!TOLD{
-           direct=vec3f(0.);
-           gi=vec3f(0.);
-       }
+priv const WGSL_MAIN_PART_4: str = r#"       }
        c=direct+gi+spec+glow;
        let dist=length(p-f.eye.xyz);
        if body{
@@ -37,11 +14,13 @@ priv const WGSL_MAIN_PART_4: str = r#"           var coat_weight=lobe_albedo(coa
 
 
 
-       let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel||s.no_fog);
-       c=mix(horizon(-V),c,through);
+       var air=Air(vec3f(1.),vec3f(0.));
+       if !(is_viewmodel||s.no_fog){air=aerial_perspective(f.eye.xyz,p,dist);}
+       let through=air.through;
+       c=c*through+horizon(-V)*air.share;
        pane_body*=through;
        var ambient_share=1.;
-       if f.settings.z==0u{ambient_share=sat(through*luma(gi/*OE_BAKED_SHARE*/+ambient_spec)/max(1e-6,luma(c)));}
+       if f.settings.z==0u{ambient_share=sat(luma(through*(gi/*OE_BAKED_SHARE*/+ambient_spec))/max(1e-6,luma(c)));}
        switch f.settings.z{
           case 1u:{c=direct;}
           case 2u:{c=gi;}
@@ -707,19 +686,40 @@ struct Held{
 
 @fragment fn transparent_plain(v:Varying)->Veiled{return see_through(v,false);}
 @fragment fn transparent_held(v:Varying)->Held{let o=see_through(v,true);return Held(o.color,o.motion);}
+const MOST_BEND=.15;
+
+fn bent_view(v:Varying,bend:vec2f)->vec3f{
+   let size=vec2f(textureDimensions(scene_color));
+   let here=v.pos.xy/size;
 
 
+   let turn=bend*v.pos.w;
+   let held=turn/sqrt(1.+dot(turn,turn)/(MOST_BEND*MOST_BEND));
+   let uv=here+vec2f(held.x,-held.y)*f.lens.x/size;
+   let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
+   let bent=mix(here,uv,smoothstep(0.,.03,border));
+   let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
 
+   return select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
+}
 
-@fragment fn transparent_fade(v:Varying)->Veiled{
-   let ux=dpdx(v.uv);let uy=dpdy(v.uv);
-   let facing=normalize(v.n+vec3f(1e-15));
-   let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
-   let lpx=dpdx(v.local_p);let lpy=dpdy(v.local_p);
-
-
-   var coverage=1.;
-   if v.dye.w!=0.||v.data.y>.5{
-       coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
+struct Shown{base:vec3f,n:vec3f,uv:vec2f,V:vec3f,dist:f32,rough:f32,metal:f32,ao:f32,veil:f32,wetness:f32}
+fn shown_model(v:Varying,facing:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f)->Shown{
+   let away=v.p-f.eye.xyz;let dist=length(away);
+   let flags=v.props.x>>8u;
+   var o=Shown(v.albedo.rgb,facing,v.uv,-away/max(.001,dist),dist,1.-f32(v.props.x&255u)/255.,f32(v.props.y&255u)/255.,1.,1.,
+       select(f.storm.z*v.data.z,v.data.z,(flags&1024u)!=0u));
+   vertex_frame=vec4f(0.);
+   if abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
+       let along=v.tangent.xyz-facing*dot(facing,v.tangent.xyz);
+       if dot(along,along)>1e-12{vertex_frame=vec4f(normalize(along),sign(v.tangent.w));}
    }
+   if v.props.z>=MODEL_LAYER_END{return o;}
+   let slot=v.props.z-64u;
+   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z,(v.props.x&REAL_RELIEF)!=0u);
+   o.ao=detail.occlusion;o.uv=detail.uv;
+   if surfaces.layer[slot].x<=0.{return o;}
+   let sample=baked_grad(slot,o.uv,ds,dt);
+   o.veil=sample.alpha;o.base*=sample.base;
+   var bump=sample.detail;
 "#

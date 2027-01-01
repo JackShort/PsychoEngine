@@ -40,39 +40,23 @@ fn area_edge(a:vec3f,b:vec3f)->vec3f{
     let s=length(c);
     return select(vec3f(0.),c*(atan2(s,dot(a,b))/s),s>1e-12);
 }
-// Integrate vertices in clipping order. Only the first and the most recent
-// vertex are needed to close the loop, so no pixel needs a scratch array of
-// clipped vertices or a variable remainder to look up the following vertex.
-struct AreaChain { first:vec3f, last:vec3f, sum:vec3f, started:bool }
-fn area_append(chain:ptr<function,AreaChain>,p:vec3f){
-    if (*chain).started{
-        (*chain).sum+=area_edge((*chain).last,p);
-    }else{
-        (*chain).first=p;
-        (*chain).started=true;
-    }
-    (*chain).last=p;
-}
-fn area_clip_edge(chain:ptr<function,AreaChain>,a:vec3f,b:vec3f,da:f32,db:f32){
-    if da>=0.{area_append(chain,a);}
-    if (da>=0.)!=(db>=0.){area_append(chain,a+(b-a)*(da/(da-db)));}
-}
-// With `clip` the polygon loses what lies below the plane normal to `n`.
-// Its dot product with `n` is the exact irradiance there.
+// Vector irradiance per unit radiance at the origin of the polygon with
+// corners `corners`. With `clip` the polygon first loses what lies below
+// the plane normal to `n`, so its dot product with `n` is the exact
+// irradiance there.
 fn area_poly(corners:array<vec3f,4>,n:vec3f,clip:bool)->vec3f{
-    let a=corners[0];let b=corners[1];let c=corners[2];let d=corners[3];
-    let h=select(vec4f(1.),vec4f(dot(a,n),dot(b,n),dot(c,n),dot(d,n)),clip);
-    let above=h>=vec4f(0.);
-    if all(above){
-        return .5*(area_edge(a,b)+area_edge(b,c)+area_edge(c,d)+area_edge(d,a));
+    var v=corners;
+    var w:array<vec3f,5>;
+    var count=0u;
+    for(var i=0u;i<4u;i++){
+        let e=v[i];let g=v[(i+1u)%4u];
+        let de=select(1.,dot(e,n),clip);let dg=select(1.,dot(g,n),clip);
+        if de>=0.{w[count]=e;count+=1u;}
+        if (de>=0.)!=(dg>=0.){w[count]=e+(g-e)*(de/(de-dg));count+=1u;}
     }
-    if !any(above){return vec3f(0.);}
-    var chain:AreaChain;
-    area_clip_edge(&chain,a,b,h.x,h.y);
-    area_clip_edge(&chain,b,c,h.y,h.z);
-    area_clip_edge(&chain,c,d,h.z,h.w);
-    area_clip_edge(&chain,d,a,h.w,h.x);
-    return .5*(chain.sum+area_edge(chain.last,chain.first));
+    var sum=vec3f(0.);
+    for(var i=0u;i<count;i++){sum+=area_edge(w[i],w[(i+1u)%count]);}
+    return .5*sum;
 }
 // The power per metre of a tube stays constant when the horizon cuts
 // through it. Both the irradiance and the highlight see the same segment.
@@ -175,10 +159,6 @@ fn area_lobe(rough:f32,nv:f32)->AreaLobe{
     }
     return AreaLobe(m,e.x,e.y,e.z);
 }
-fn area_transform(p:vec3f,t1:vec3f,t2:vec3f,n:vec3f,m:vec4f)->vec3f{
-    let c=vec3f(dot(p,t1),dot(p,t2),dot(p,n));
-    return vec3f(m.x*c.x+m.z*c.z,c.y,m.y*c.x+m.w*c.z);
-}
 // The highlight of a rectangle or tube per unit of the radiance lamp_sample
 // returns for it: the lobe integrated over the source's corners as a
 // transformed cosine, over the irradiance the same corners give, so the
@@ -201,10 +181,7 @@ fn area_gloss(light:OESceneLamp,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32,axis:
         let t=axis.xyz-n*dot(axis.xyz,n);
         let across=normalize(t-r*dot(t,r)+vec3f(1e-12,0.,0.));
         let squeeze=alpha/mix(alpha,1.,axis.w*axis.w)-1.;
-        corners[0]+=across*(squeeze*dot(across,corners[0]));
-        corners[1]+=across*(squeeze*dot(across,corners[1]));
-        corners[2]+=across*(squeeze*dot(across,corners[2]));
-        corners[3]+=across*(squeeze*dot(across,corners[3]));
+        for(var i=0u;i<4u;i++){corners[i]+=across*(squeeze*dot(across,corners[i]));}
     }
     // A frame of the normal and the view's part across it.
     var tv=v-n*dot(n,v);
@@ -212,10 +189,10 @@ fn area_gloss(light:OESceneLamp,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32,axis:
     let t1=normalize(tv);let t2=cross(n,t1);
     let lobe=area_lobe(rough,dot(n,v));
     let m=lobe.inv;
-    corners[0]=area_transform(corners[0],t1,t2,n,m);
-    corners[1]=area_transform(corners[1],t1,t2,n,m);
-    corners[2]=area_transform(corners[2],t1,t2,n,m);
-    corners[3]=area_transform(corners[3],t1,t2,n,m);
+    for(var i=0u;i<4u;i++){
+        let c=vec3f(dot(corners[i],t1),dot(corners[i],t2),dot(corners[i],n));
+        corners[i]=vec3f(m.x*c.x+m.z*c.z,c.y,m.y*c.x+m.w*c.z);
+    }
     let vector=area_poly(corners,vec3f(0.,0.,1.),true);
     let share=abs(vector.z)/PI;
     if share<=0.||lobe.reflectance<=0.{return vec3f(0.);}

@@ -1,6 +1,6 @@
 # Custom programmable materials
 
-PsychoEngine provides first-class **Master Materials** (`Material`), zero-compile **Material Instances** (`MaterialInstance`), and reusable WGSL **Material Functions** (`MaterialFunction`) stored directly in the project (`materials`, `materialInstances`, `materialFunctions`). Authored materials participate natively in PBR shading (opaque and masked Masters via a decoupled 32 B/sample thin G-buffer + unified lighting pass; translucent, `Deep`/`Living`/`Hair`, and specialized surfaces via lazy forward shading), World Position Offset (`vertex`) displacement, clearcoat/sheen slabs, shadows, alpha cutouts, translucency, virtual textures, and deterministic 60 Hz gameplay overrides — and static procedural materials can be baked directly into standard texture assets with `material.bake`.
+PsychoEngine provides first-class **Master Materials** (`Material`), zero-compile **Material Instances** (`MaterialInstance`), and reusable WGSL **Material Functions** (`MaterialFunction`) stored directly in the project (`materials`, `materialInstances`, `materialFunctions`). Authored materials participate natively in PBR shading (opaque and masked Masters via a decoupled 32 B/sample thin G-buffer + unified lighting pass; translucent, `Deep`/`Living`/`Hair`, and specialized surfaces via lazy forward shading), World Position Offset (`vertex`) displacement, clearcoat/sheen slabs, shadows, alpha cutouts, translucency, virtual textures, and deterministic 60 Hz gameplay overrides — and materials that hold still can be stored as texture assets with `material.bake`.
 
 Run `pe guide materials` for a quick interactive summary, or `pe describe material.<op>` for exact JSON schemas. For built-in PBR surface families (`clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`), relief maps, and per-actor overrides, see [Surface response](materials.md). For full-screen compute and linear post-processing chains, see [Author a WebGPU pass](graphics.md).
 
@@ -28,7 +28,7 @@ All material authoring operations are available through `pe`, MCP (`material_*`)
 | `material.instance` | Create or replace a data-only `MaterialInstance` in `materialInstances` inheriting from `parent` (zero shader compile). |
 | `material.function` | Create or replace a reusable WGSL `MaterialFunction` in `materialFunctions`. |
 | `material.presets` | List or install the starter library of 4 `MaterialFunction`s and 9 programmable `Material`s (including 3 WPO presets: `wind_flag`, `magma_wave`, `breathing_membrane`). |
-| `material.bake` | Render a `Material` or `MaterialInstance` offscreen in `[0, 1]^2` UV space and cook the output into a standard project `"surface"` texture asset (`512`, `1024`, `2048`, or `4096`, optional `virtual: true` and cutout flags). |
+| `material.bake` | Store a `Material` or `MaterialInstance` as a project `"surface"` texture asset (`512`, `1024`, `2048`, `4096` or `8192`, optional `virtual: true` and cutout flags). One with `surface` or `mask` code needs the native player and a graphics card. |
 | `material.inspect` | Inspect stored `materials`, `materialInstances`, and `materialFunctions`, including resolved parameter values, packed `paramLayout`, references, and static op costs. |
 | `material.remove` | Remove a `Material`, `MaterialInstance`, or `MaterialFunction`. Rejects removal if another material, instance, terrain layer, or entity still references it unless updated together in `scene.patch`. |
 
@@ -95,7 +95,7 @@ Save it as `bronze.venom` and run it with `pe --session "$SID" script.run bronze
 | `roughness` | `f32` in `[0, 1]` | none | Base roughness factor. |
 | `metallic` | `f32` in `[0, 1]` | none | Base metallic factor. |
 | `opacity` | `f32` in `[0, 1]` | none | Base opacity / coverage factor. |
-| `emission` | `f32` in `[0, 128]` | none | Base emissive strength multiplier. |
+| `emission` | `f32` in `[0, 100000]` | none | Base emissive strength multiplier. |
 | `wetness` | `f32` in `[0, 1]` | none | Rain wetness response multiplier (`0` stays dry in rain). |
 | `repeat` | `f32` in `[0.001, 1024]` | none | UV tiling multiplier. |
 | `params` | map of `ParamSpec` (up to 16) | `{}` | Declared typed parameters exposed as `params.<name>` in WGSL and overridable on instances or at 60 Hz. |
@@ -114,28 +114,27 @@ Save it as `bronze.venom` and run it with `pe --session "$SID" script.run bronze
 
 ## Saving a material as textures (`material.bake`)
 
-`material.bake` evaluates a `Material` or `MaterialInstance` offscreen across `[0, 1]^2` UV space and cooks the result into a standard immutable `"surface"` texture asset in `assets`:
+`material.bake` stores a `Material` or `MaterialInstance` as a `"surface"` texture asset in `assets`, in one revision with its file:
 
-- **Outputs baked:** sRGB base color + alpha coverage, tangent-space normal XY + roughness + metallic, and emission + ambient occlusion (blending `baseSurface` and `normal_tangent` / `normal_world`).
-- **Resolution & virtual streaming:** Supports an `edge` of `512` (default), `1024`, `2048`, or `4096`. Pass `virtual: true` with `1024` or `2048` to stream bordered tiles through the [virtual texture cache](virtual-texturing.md); `4096` always streams as virtual tiles.
-- **Cutouts:** Baking a `blend: "masked"` material automatically sets cutout surface flags and generates coverage-preserving alpha mips at the resolved `cutoff`, making the baked surface immediately usable on foliage cards and terrain `cover`.
+- **What it takes:** `color`, `roughness`, `metallic`, `opacity`, and the pictures of `baseSurface` with their normals. Without a `roughness` or `metallic` of its own, the material keeps those of the pictures. `tileScale` repeats those pictures. `wetness` says how wet the scene is, 0 if left out, and the material's own `wetness` scales it as it does in rain.
+- **Shader code:** the native player (`./scripts/native.sh`) paints a material with `surface` or `mask` code on the graphics card. It compiles this one shader and draws no scene. Params, `MaterialFunction`s, `surface` params, `oe_*` helpers and derivatives (`dpdx`, `dpdy`, `fwidth`) work as in a scene, and `o.opacity` becomes the alpha. `p.seconds` is 0, `p.position` is `(u, 0, v)` and `p.vertex_color` is white. `o.ao` darkens the color, as it does for an imported surface.
+- **Without a player or a card:** a material with code is refused with `missing_player` or `no_graphics_card`, and nothing is stored. The other materials need neither.
+- **Directions:** `p.uv` is `(0, 0)` in the upper left corner of the texture, `u` grows to the right and `v` downwards. On a [decal](lighting-depth.md#decals) `u` grows along the box's +X and `v` along its +Z, so on a wall that the box's −Z points up, `v = 0` is at the top.
+- **What it leaves out:** emission, and the shape from `vertex` code. The answer says `unavailable` if the material glows. Set `emission` on the material that uses the baked surface.
+- **Resolution and virtual streaming:** `edge` is `512` (default), `1024`, `2048`, `4096` or `8192`. Pass `virtual: true` with `1024` or `2048` to stream bordered tiles through the [virtual texture cache](virtual-texturing.md). `4096` and `8192` always stream as virtual tiles.
+- **Cutouts:** a `blend: "masked"` material gets the cutout flag with its `cutoff`, and smaller levels that keep its coverage. The baked surface then works on foliage cards and terrain `cover`.
 
-### When to bake vs keep live
-
-| Bake with `material.bake` | Keep live as a programmable `Material` |
-| --- | --- |
-| Static UV-space procedural textures (bricks, stone masonry, wood planks, fabric weaves, painted tiles, leaf cutout cards). | Animated materials reading `p.seconds` or WPO `vertex` hooks (`v.seconds`, `v.wind`) for ripples, flags, magma heave, or pulsing meshes (`material.bake` evaluates fragment `surface`/`mask` in UV space only). |
-| You want zero runtime ALU overhead, Mobile/Compact parity, or 4K virtual-texture tile streaming. | View-dependent effects reading `p.view_dir` (Fresnel energy rims, iridescence, grazing sheen shifts). |
-| You want to reduce per-Master shader count or first-launch compile cost once look-dev is finalized. | World-space / triplanar materials reading `p.position`, `p.geo_normal`, or `p.vertex_color` (slope moss, height grime, seamless world-scale rock). |
-| The baked surface will be shared across terrain layers, decals, and static meshes as a standard `"surface"` asset. | Materials driven dynamically at 60 Hz from gameplay via `f.material_params` or the `materials` field of an actor. |
+Bake when a look has to serve as a `"surface"` asset, such as for terrain layers and decals, when its code costs too much in each frame, or when you want 4K tile streaming. Keep a material live when it moves, changes from gameplay, or depends on the view or on its place in the world.
 
 ```sh
-# Bake a customized MaterialInstance into a 2K virtually streamed surface asset
-pe --session "$SID" material.bake --base "$REV" --id courtyard_brick_tex --material dark_brick_inst \
-  --edge 2048 --virtual true --key bake-courtyard-brick-1
+# Store a darker, wet version of an imported brick surface as a 2K virtual surface
+pe --session "$SID" material.set --base "$REV" --id wet_brick \
+  --material '{"baseSurface":"brick","color":"#8a8a8a","roughness":0.7,"wetness":0.6}' --key wet-brick-1
+pe --session "$SID" material.bake --base "$REV2" --id wet_brick_tex --material wet_brick \
+  --edge 2048 --virtual true --wetness 1 --key bake-wet-brick-1
 ```
 
-Once baked, assign `"courtyard_brick_tex"` anywhere a `"surface"` asset is accepted — `Visual.material`, `Terrain.surfaces`, decals, or another material's `baseSurface` / `surface` parameter.
+Once baked, assign `"wet_brick_tex"` anywhere a `"surface"` asset is accepted — `Visual.material`, `Terrain.surfaces`, decals, or another material's `baseSurface` / `surface` parameter.
 
 ## Binding materials everywhere
 
@@ -335,6 +334,8 @@ struct OETexSample {
     metallic: f32,         // metallic in [0, 1]
 }
 ```
+
+`p` holds the surface as the engine would shade it. Where the model or `baseSurface` has maps of its own, their colour, roughness and normal map are in `p` already, and `normal_tangent` is laid on top of `p.normal`. A program that samples the same normal map and returns it there counts it twice, and the relief looks too strong. Leave `normal_tangent` alone in that case, or give the model no surface if the program must sample the maps itself, such as at a place that it has moved.
 
 A [streamed world](streaming.md) moves its origin with the player. `position` and `object_origin` leave that out, so a pattern made from them stays on its wall: they count from where the level opened. To keep their millimetres they start over every 16,384 m, so choose a period that divides it if a pattern must continue there. Don't compare them with a place that a script passes in a parameter, which is in the frame of its tick.
 
@@ -565,7 +566,7 @@ All 4 starter functions are pure (`vertexSafe: true`) and usable in both fragmen
 
 | Name | Blend / Flags | Imported functions | Key parameters | Best used as |
 | --- | --- | --- | --- | --- |
-| `procedural_brick` | `opaque` | — | `brick_color`, `mortar_color`, `tiling`, `mortar_width`, `bump_strength`, `color_variation` | Static tileable clay brick with mortar recess bump & AO — ideal for `material.bake`. |
+| `procedural_brick` | `opaque` | — | `brick_color`, `mortar_color`, `tiling`, `mortar_width`, `bump_strength`, `color_variation` | Static tileable clay brick with mortar recess bump & AO. |
 | `mossy_rock` | `opaque` | `slope_mask`, `height_blend` | `rock_color`, `moss_color`, `moss_amount`, `slope_bias`, `noise_scale`, `bump_strength` | Live world-space stone with slope/crevice moss and velvety sheen (`sheen_weight`). |
 | `triplanar_weathered` | `opaque` | `slope_mask`, `height_blend` | `albedo_surface`, `grime_color`, `scale`, `sharpness`, `grime_amount`, `bump_strength` | Live triplanar-projected surface with world-space grime streaks and RNM detail bump. |
 | `animated_puddles` | `opaque` | `slope_mask`, `rain_ripples` | `puddle_level`, `ripple_scale`, `ripple_strength`, `puddle_tint` | Live dynamic puddles with animated raindrop ripples and glossy clearcoat (`coat_weight`). |

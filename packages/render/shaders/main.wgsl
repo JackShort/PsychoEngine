@@ -298,9 +298,7 @@ fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
     let vertex=index-model_deltas[head];
     let count=model_deltas[head+1u];
     result.wrinkle=model_deltas[head+3u];
-    /*OE_TARGET_GROUP*/
     for(var i=0u;i<count;i++){
-        /*OE_TARGET_NEXT*/
         let base=head+(i+1u)*4u;
         let first=morph_address(model_deltas[base],vertex);
         if first==0u {continue;}
@@ -329,9 +327,7 @@ fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
     let head=(row-1u)*4u;
     let vertex=index-model_deltas[head];
     let count=model_deltas[head+1u];
-    /*OE_TARGET_GROUP*/
     for(var i=0u;i<count;i++){
-        /*OE_TARGET_NEXT*/
         let base=head+(i+1u)*4u;
         // The row can be active solely for the preceding pose.
         let weight=bitcast<f32>(model_deltas[base+2u]);
@@ -550,7 +546,7 @@ fn metal_and_glow(y:f32)->u32{
     let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
     let primary_slot=instance_primary_slot(instance);
     let glow_slot=instance_glow_slot(instance);
-    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
+    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u)|((instance.custom_mat.z&ROW_REAL_RELIEF)>>10u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
     // Motion relative to the shadow map, independent of camera travel
     // and procedural wind. Current and previous poses already include skin.
     let travel=rest_p-rest_old;
@@ -1507,6 +1503,9 @@ const NO_DECALS=16777216u;
 // share of its pixels that stay. Match instance_rows.
 const SOLID_FADE=536870912u;
 const STRAIGHT_GLASS=268435456u;
+// The heights of the piece move its surface: a bit of its row, and of props.x.
+const ROW_REAL_RELIEF=1073741824u;
+const REAL_RELIEF=1048576u;
 // The air does not tint this material (`noFog`).
 const NO_FOG=128u;
 // Set in custom_mat.z of glass that draws its far or its near faces only.
@@ -1514,19 +1513,6 @@ const FAR_FACES=33554432u;
 const NEAR_FACES=67108864u;
 // Projected decals. Rows and their grid follow the light clusters in the
 // same buffer. See decals.rs for the layout.
-// One bit per candidate in scene order. The same twenty exclusion masks
-// contain indices for the bind and world spaces. Their domains are
-// disjoint because a free projector can never carry a recipient.
-fn decal_selection(at:u32,c:vec2u,tag:u32,p:vec3f,local_p:vec3f)->u32{
-    let child=c&vec2u(7u);
-    let ground=decal_world_bins(p)+vec3u(16u,24u,28u);
-    let skin=decal_bind_bins(local_p)+vec3u(16u,22u,30u);
-    let reach=clusters[at+child.x]&clusters[at+8u+child.y];
-    let match_tag=clusters[at+36u+((tag+(tag>>5u))&31u)];
-    let miss_ground=clusters[at+ground.x]|clusters[at+ground.y]|clusters[at+ground.z];
-    let miss_skin=clusters[at+skin.x]|clusters[at+skin.y]|clusters[at+skin.z];
-    return (reach&~miss_ground)|(match_tag&~miss_skin);
-}
 fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
 fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
 // Bit 26 only has meaning in a packed shape. The old float 1 (disc)
@@ -1565,34 +1551,24 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     let g=f.decal_grid[level];
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
     var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
-    var world_only=false;
-    var groups_start=0u;
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x1fffffffu)>>DECAL_COUNT_BITS);
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DECAL_COUNT_BITS);
         let owners=clusters[paint_start];
         if (cell&0x40000000u)!=0u{
             let rel=frag_tag-owners;
             cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
         }else{
             let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
-            if possible&&(cell&0x20000000u)!=0u{groups_start=f.decal.y+clusters[paint_start+3u];}
             cell=clusters[paint_start+select(1u,2u,possible)];
         }
-        world_only=cell==clusters[paint_start+1u];
     }
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
-    let excluded=decal_bin_bits(p,local_p,world_only);
+    let local_bin=vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
+    let local_bits=(1u<<(12u+local_bin.x))|(1u<<(18u+local_bin.y))|(1u<<(26u+local_bin.z));
     // Scene order: a later decal paints over an earlier one.
-    var candidates=0u;
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
-        if groups_start!=0u{
-            if (k&31u)==0u{candidates=decal_selection(groups_start+68u*(k>>5u),c,frag_tag,p,local_p);}
-            if candidates==0u{k|=31u;continue;}
-            k=(k&~31u)+firstTrailingBit(candidates);
-            candidates&=candidates-1u;
-        }
         let owner_word=clusters[first+k];
-        if (owner_word&excluded)!=0u{continue;}
+        if (owner_word&local_bits)!=0u{continue;}
         let row=f.decal.z+(owner_word&4095u)*DECAL_ROW_WORDS;
         let raw_shape=clusters[row+16u];
         let tagged=(raw_shape&0x80000000u)!=0u;
@@ -1831,7 +1807,7 @@ fn eval_blend_mask(slab_z:u32,mask_map:f32,h:f32,ny:f32,vertex_r:f32,world_p:vec
 }
 // `gn` is the surface's own normal, `bend_x` and `bend_y` how it turns
 // across the pixel, and `px` the reciprocal clip W.
-fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32,blend_byte:u32,blend_weight_mode:bool,world_p:vec3f,vertex_r:f32,slab_z:u32)->Detail{
+fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32,blend_byte:u32,blend_weight_mode:bool,world_p:vec3f,vertex_r:f32,slab_z:u32,real:bool)->Detail{
     var out=Detail(uv0,1.,1.,vec4f(0.),0.,0.,0.,gn,0.,0u);
     let features=f.shading.x;
     // How u and v change along the surface, in units per metre.
@@ -1887,7 +1863,7 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
     let is_skin=(link.y&0x80000000u)!=0u;
     let height=select(f32(link.y&255u)*HEIGHT_STEP_M,0.,is_skin);
     let nv=dot(V,gn);
-    if height>0.&&nv>0.&&(features&SHADE_PARALLAX)!=0u&&layer.family!=7u{
+    if height>0.&&nv>0.&&!real&&(features&SHADE_PARALLAX)!=0u&&layer.family!=7u{
         // Grazing-angle horizon fade prevents stretching/swimming near silhouettes.
         let horizon_fade=smoothstep(.06,.32,nv);
         let eff_height=height*horizon_fade;
@@ -2243,7 +2219,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,skin:bool,deep:bool,dx:vec3f,
    var veil=1.;
    var detail=Detail(v.uv,1.,1.,vec4f(0.),0.,0.,0.,v.n,0.,0u);
    if deep&&model_slot&&kind<MODEL_LAYER_END{
-       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,blend_byte,blend_weight_mode,v.p,v.blend_v,v.slab.z);
+       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,blend_byte,blend_weight_mode,v.p,v.blend_v,v.slab.z,(v.props.x&REAL_RELIEF)!=0u);
        ao*=detail.occlusion;
    }
    let uv=detail.uv;
@@ -2508,10 +2484,11 @@ fn sun_wrap(n:vec3f,V:vec3f,trans:f32,canopy:bool)->vec3f{
 fn unlit_light(p:vec3f,V:vec3f,dist:f32,pos_w:f32,n:vec3f,base:vec3f,emission:vec3f,rough:f32,metal:f32,ao:f32,no_fog:bool)->vec3f{
    let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
    var c:vec3f;
-   let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel||no_fog);
+   var air=Air(vec3f(1.),vec3f(0.));
+   if !(is_viewmodel||no_fog){air=aerial_perspective(f.eye.xyz,p,dist);}
    c=emission;
    if f.settings.z==0u{
-       c=clamp(mix(horizon(-V),c,through),vec3f(0.),vec3f(65000.));
+       c=clamp(c*air.through+horizon(-V)*air.share,vec3f(0.),vec3f(65000.));
    }else{
        switch f.settings.z{
            case 1u,2u,3u,6u,8u,17u,19u,20u,21u,24u:{c=vec3f(0.);}
@@ -2913,11 +2890,13 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        // Same blend as atmosphere(). The transmittance also scales the share
        // of the final pixel that screen-space ambient occlusion may darken.
        // Viewmodels draw after world composition and skip world aerial fog washout.
-       let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel||s.no_fog);
-       c=mix(horizon(-V),c,through);
+       var air=Air(vec3f(1.),vec3f(0.));
+       if !(is_viewmodel||s.no_fog){air=aerial_perspective(f.eye.xyz,p,dist);}
+       let through=air.through;
+       c=c*through+horizon(-V)*air.share;
        pane_body*=through;
        var ambient_share=1.;
-       if f.settings.z==0u{ambient_share=sat(through*luma(gi/*OE_BAKED_SHARE*/+ambient_spec)/max(1e-6,luma(c)));}
+       if f.settings.z==0u{ambient_share=sat(luma(through*(gi/*OE_BAKED_SHARE*/+ambient_spec))/max(1e-6,luma(c)));}
        switch f.settings.z{
           case 1u:{c=direct;}
           case 2u:{c=gi;}
@@ -3583,32 +3562,6 @@ struct Held{
 // material of a game can still give its surface a coat of its own.
 @fragment fn transparent_plain(v:Varying)->Veiled{return see_through(v,false);}
 @fragment fn transparent_held(v:Varying)->Held{let o=see_through(v,true);return Held(o.color,o.motion);}
-
-// Ordinary built-in surfaces fading in front of an opaque scene never bend
-// it. Keep the full material, lights and atmospheric veil while omitting the
-// scene-copy reads, glass ray march and refraction state from this pipeline.
-@fragment fn transparent_fade(v:Varying)->Veiled{
-   let ux=dpdx(v.uv);let uy=dpdy(v.uv);
-   let facing=normalize(v.n+vec3f(1e-15));
-   let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
-   let lpx=dpdx(v.local_p);let lpy=dpdy(v.local_p);
-   // With no cutout and no blend flag the mask is one, the texture
-   // cannot reject the fragment and the vertex already carries opacity.
-   var coverage=1.;
-   if v.dye.w!=0.||v.data.y>.5{
-       coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
-   }
-   on_glass=false;
-   let state=eval_surface_material(v,true,false,false,px,py,ux,uy,nx,ny,lpx,lpy);
-   let dndu=dpdx(state.n);
-   let dndv=dpdy(state.n);
-   let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
-   if state.custom_alpha>=0.{alpha=sat(state.custom_alpha);}
-   if coverage<v.dye.w||alpha<.005{discard;return Veiled();}
-   let out=finish_surface_lighting(v,state,true,false,false,PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
-   return Veiled(vec4f(out.color.rgb,alpha),vec4f(out.motion.xy,.93,alpha),vec4f(length(f.eye.xyz-v.p),1.,0.,alpha));
-}
 const MOST_BEND=.15; // tangent of the largest angle by which a surface shifts what is behind it
 // The scene behind a surface that shifts it by `bend` metres.
 fn bent_view(v:Varying,bend:vec2f)->vec3f{
@@ -3639,7 +3592,7 @@ fn shown_model(v:Varying,facing:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x
    }
    if v.props.z>=MODEL_LAYER_END{return o;}
    let slot=v.props.z-64u;
-   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z);
+   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z,(v.props.x&REAL_RELIEF)!=0u);
    o.ao=detail.occlusion;o.uv=detail.uv;
    if surfaces.layer[slot].x<=0.{return o;}
    let sample=baked_grad(slot,o.uv,ds,dt);
@@ -3696,13 +3649,11 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
    // A closed piece of glass comes twice, first with the faces that look away
    // from the eye and then with those over them.
    let faces=v.custom_mat.z&(FAR_FACES|NEAR_FACES);
-   let skip_face=faces!=0u&&(dot(facing,f.eye.xyz-v.p)>0.)!=(faces==NEAR_FACES);
-   if skip_face{discard;}
+   if faces!=0u&&(dot(facing,f.eye.xyz-v.p)>0.)!=(faces==NEAR_FACES){discard;}
    // Both broad sides of a thin pane get the same light, since the normal of
    // the far one is turned to the eye. Where the view passes through both, the
    // near one draws both. Where it passes the rim, each side draws itself.
    var thin=oe_has(oe_lit)&&glass_pane(v.data.y);
-   var skip_pane=false;
    if thin{
        let away=v.p-f.eye.xyz;
        let far_side=dot(away,v.n)>0.;
@@ -3712,8 +3663,7 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
        let plane=cross(px,py);let area=max(dot(plane,plane),1e-30);
        let other=v.uv+ux*(dot(cross(step,py),plane)/area)+uy*(dot(cross(px,step),plane)/area);
        thin=all(abs(other)<vec2f(1.));
-       skip_pane=thin&&far_side;
-       if skip_pane{discard;}
+       if thin&&far_side{discard;}
    }
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
    /*OE_CUSTOM_BLEND_MASK*/
@@ -3730,10 +3680,7 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   // A discarded fragment can continue executing as a helper. Keep its
-   // contribution to the normal derivatives, then leave before lighting,
-   // mesh tracing and refraction. Coverage accounts for the back of glass.
-   if skip_face||skip_pane{return Veiled();}
+   var out=finish_surface_lighting(v,state,true,any_kind&&lit,any_kind,any_kind||PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
    // What brings its light with it is no pane of glass.
    let layer=coating(select(0u,v.props.w,lit));
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
@@ -3743,7 +3690,7 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
    // it has caught its light and held back the scene on the way in, so that
    // side only reflects.
    var other_alpha=alpha;
-   var back_side=false;
+   var other_light=out.color.rgb;
    if layer.family==2u{
        let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
        let nov=abs(dot(facing,eye));
@@ -3753,19 +3700,14 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
        other_alpha=alpha;
        if f.settings.z==0u{
            other_alpha=open*pane_alpha(Coating(2u,1.,layer.rough,layer.reflectance),nov);
-           back_side=!thin&&glass_extent(v.data.y)>0.&&dot(facing,f.eye.xyz-v.p)<=0.;
+           other_light=max(vec3f(0.),other_light-pane_body)*(alpha/max(other_alpha,1e-6));
+           if !thin&&glass_extent(v.data.y)>0.&&dot(facing,f.eye.xyz-v.p)<=0.{
+               alpha=other_alpha;
+               out.color=vec4f(other_light,out.color.a);
+           }
        }
    }
-   if coverage<v.dye.w||(select(alpha,other_alpha,back_side)<.005&&!bends){discard;return Veiled();}
-   var out=finish_surface_lighting(v,state,true,any_kind&&lit,any_kind,any_kind||PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
-   var other_light=out.color.rgb;
-   if layer.family==2u&&f.settings.z==0u{
-       other_light=max(vec3f(0.),other_light-pane_body)*(alpha/max(other_alpha,1e-6));
-       if back_side{
-           alpha=other_alpha;
-           out.color=vec4f(other_light,out.color.a);
-       }
-   }
+   if coverage<v.dye.w||(alpha<.005&&!bends){discard;}
    // Only the face toward the eye bends the view. The far side of a solid
    // would add the same difference a second time. Debug views show the
    // surface alone.

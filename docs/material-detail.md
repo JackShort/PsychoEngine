@@ -145,6 +145,8 @@ first-frame timing and peak memory on the intended device.
 
 ## Sharper scattering and cavity on skin
 
+> This engine does not import scattering and cavity maps. `asset.import` refuses `skinMapEdge`, `scattering` and `cavity`.
+
 Skin's `scattering` and `cavity` maps share a relief map beside its colour map, and `textureEdge` does not raise it: it stops at 512 however sharp the colour is. Set `skinMapEdge` to 1024 or 2048 to add one more packet to that relief map. The default is 512, which cooks exactly the bytes it did before. It works at the top level or per named material, like `textureEdge`, and other materials ignore a top-level value.
 
 ```json

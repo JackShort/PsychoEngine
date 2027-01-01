@@ -76,6 +76,12 @@ fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
     }
     return light;
 }
+// What the eye sees of the light `glow` of a piece of mist that hides the share `hides` of what
+// is behind it: the air in front of it fades it as it fades everything else.
+fn medium_seen(glow:vec3f,hides:f32,p:vec3f,d:f32,sky:vec3f)->vec3f{
+    let air=aerial_perspective(f.eye.xyz,p,d);
+    return glow*air.through+sky*(hides*air.share);
+}
 fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
     // Sort entry and exit planes to integrate overlaps once. Each interval
     // has a fixed set of active media (64-bit mask across two u32 lanes),
@@ -111,6 +117,7 @@ fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
     let illumination=sunlight()*(phase+.068);
     let ambient=sky_ambient()*(.68+.48*sat(ray.y+.35))
         +vec3f(.66,.81,1.29)*f.storm.y;
+    let sky=horizon(ray);
     var throughput=1.;
     var radiance=vec3f(0.);
     var media=vec2u(0u,0u);
@@ -153,7 +160,7 @@ fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
                 scatter+=weight*air_lamps(p,ray,extinction);
             }
             let trans=exp(-stride*extinction);
-            radiance+=throughput*(1.-trans)*scatter/max(extinction,.00001);
+            radiance+=throughput*medium_seen((1.-trans)*scatter/max(extinction,.00001),1.-trans,p,distance_along,sky);
             throughput*=trans;
             if throughput<.009{return radiance+throughput*base;}
         }
@@ -298,10 +305,9 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     }
     // Global height-exponential volumetric fog: injects true 3D CSM-shadowed
     // sun shafts and local-lamp haze cones without double-counting analytical fog.
-    let haze=sat((f.aerial.w+.5*f.aerial.x)*510.);
+    let haze=haze_shafts();
     if haze>.01{
-        let h_above=max(0.,p.y-f.aerial.z)/max(.001,f.aerial.y);
-        let sigma_fog=f.aerial.x*exp(-h_above)+f.aerial.w;
+        let sigma_fog=haze_density(p.y);
         if sigma_fog>.00002{
             let shaft_phase=mix(medium_phase(mu,.72),medium_phase(mu,-.22),.18);
             let shaft_gain=smoothstep(.08,.68,mu)*.52+.065;
@@ -345,23 +351,23 @@ fn integrate_medium(@builtin(global_invocation_id) id:vec3u){
     // Integrate only the part of each interval behind the camera's near
     // plane. The cached volume itself stays in uncut world coordinates.
     var first=0.;
-    if clip_directed(){
-        let uv=(vec2f(id.xy)+.5)/vec2f(size.xy);
-        first=near_along(normalize(camera_ray(uv)));
-    }
+    let ray=normalize(camera_ray((vec2f(id.xy)+.5)/vec2f(size.xy)));
+    if clip_directed(){first=near_along(ray);}
+    let sky=horizon(ray);
     textureStore(medium_grid,vec3u(id.xy,0u),vec4f(0.,0.,0.,1.));
     for(var z=1u;z<size.z;z++){
         let hi=start*exp2(f32(z)*step)-1.;
         let stride=max(0.,hi-max(lo,first));
+        let middle=.5*(max(lo,first)+hi);
         lo=hi;
         let cell=textureLoad(medium_prev,vec3i(vec2i(id.xy),i32(z)),0);
         let sigma=max(0.,cell.a);
         if sigma>1e-5&&throughput>.001{
             let trans=exp(-stride*sigma);
-            radiance+=throughput*(1.-trans)*cell.rgb/sigma;
+            radiance+=throughput*medium_seen((1.-trans)*cell.rgb/sigma,1.-trans,f.eye.xyz+ray*middle,middle,sky);
             throughput*=trans;
-        }else if throughput>.001{
-            radiance+=throughput*cell.rgb*stride;
+        }else if throughput>.001&&any(cell.rgb>vec3f(0.)){
+            radiance+=throughput*medium_seen(cell.rgb*stride,0.,f.eye.xyz+ray*middle,middle,sky);
         }
         textureStore(medium_grid,vec3u(id.xy,z),vec4f(min(radiance,vec3f(64.)),throughput));
         // Nobody looks up what comes after.
@@ -440,9 +446,9 @@ fn integrate_medium_megalights(@builtin(global_invocation_id) id:vec3u){
     var radiance=vec3f(0.);
     var lo=f.air_reach.x;
     var first=0.;
-    if clip_directed(){
-        first=near_along(normalize(camera_ray(uv)));
-    }
+    let ray=normalize(camera_ray(uv));
+    if clip_directed(){first=near_along(ray);}
+    let sky=horizon(ray);
     let has_base=mega_froxel_dims.w!=0u;
     let fog_sigma=max(mega_froxel_params.z,0.);
     let mega_gain=max(mega_froxel_params.w,0.);
@@ -464,10 +470,10 @@ fn integrate_medium_megalights(@builtin(global_invocation_id) id:vec3u){
         }
         if sigma>1e-5&&throughput>.001{
             let trans=exp(-stride*sigma);
-            radiance+=throughput*(1.-trans)*scatter/sigma;
+            radiance+=throughput*medium_seen((1.-trans)*scatter/sigma,1.-trans,f.eye.xyz+ray*mid_d,mid_d,sky);
             throughput*=trans;
-        }else if throughput>.001{
-            radiance+=throughput*scatter*stride;
+        }else if throughput>.001&&any(scatter>vec3f(0.)){
+            radiance+=throughput*medium_seen(scatter*stride,0.,f.eye.xyz+ray*mid_d,mid_d,sky);
         }
         textureStore(medium_grid,vec3u(id.xy,z),vec4f(min(radiance,vec3f(64.)),throughput));
         if unseen{break;}

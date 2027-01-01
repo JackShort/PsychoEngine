@@ -96,9 +96,15 @@ fn ActorGroup.fill_direct(mut g: ActorGroup, f: ListFrame, models: [DrawModel], 
 
 priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, models: [DrawModel], states: [ActorState], posed: [PosedPiece], parts: [PosedPart], sections: [SkinSections] = []) {
     a.audit_drawn = 0u32
-    if a.hidden && a.retain_hidden_parent(states) {
-        l.stats.hidden += 1u32
-        return
+    // A dormant driven root still updates the parent used by decals and
+    // inspection. Material, billboard and skin data are irrelevant until it wakes.
+    if a.hidden && a.state is .Some(row) {
+        let old: view ActorState = states[row.to_u64()]
+        if old.known && !old.visible {
+            a.last_parent = pe_math.Mat4.from_scale_rotation_translation(old.scale, old.rotation.normalize(), old.translation).mul_mat4(a.relative)
+            l.stats.hidden += 1u32
+            return
+        }
     }
     let fallback_state = ActorState { visible: a.visible }
     let billboard_state = ActorState { visible: a.visible }
@@ -144,22 +150,22 @@ priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: Lis
     let lost = a.roams && !driven
     if lost || !state.visible || (!a.direct && !a.visible) || state.opacity <= 0.0f32 {
         l.stats.hidden += 1u32
-        a.look = .None
         if a.hidden { return }
         a.hidden = true
+        a.look = .None
         for k in 0u64..a.parts.len() { a.parts[k].withdraw() }
         return
     }
     a.hidden = false
-    let look: ActorLookCache = .None
+    let look: Option<ActorLook> = .None
     if !state.animated {
-        look = .Shown(ActorLook {
+        look = .Some(ActorLook {
             parent, tint: state.tint, emission: state.emission, opacity: state.opacity
             sections: if driven { .Some(state.sections) } else { .None }
             wear: state.wear, pieces: state.pieces
         })
     }
-    let rests = look is .Shown(_) && a.look == look
+    let rests = look is .Some(_) && a.look == look
     if rests && f.preview_changed {
         for k in 0u64..a.parts.len() { if a.parts[k].held { rests = false; break } }
     }
@@ -175,10 +181,10 @@ priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: Lis
     let who = PieceOwner { group, tag: a.tag, driven: a.wanders(), sort_offset: state.sort_offset }
     let before = l.stats.submitted
     let reuse = false
-    if movable && a.look is .Shown(old) && !a.parts[0u64].moving.is_empty() {
+    if movable && a.look is .Some(old) && !a.parts[0u64].moving.is_empty() {
         let previous = old
         previous.parent = parent
-        reuse = look == .Shown(previous) && a.matches_moving_group(who, state, models, f.haze is .Some(_))
+        reuse = look == .Some(previous) && a.matches_moving_group(who, state, models, f.haze is .Some(_))
     }
     a.look = look
     if reuse && f.boxes is .Some(boxes) {
@@ -513,9 +519,6 @@ fn PiecePoses.prepare_skins(mut p: PiecePoses, lists: InstanceLists, states: [Ac
             jobs[i].rows.clear()
             jobs[i].light_ready = false
             let row: view PosedPart = parts[first + i]
-            // Sleeping parts have no projection. Reject them before fetching
-            // their beat, actor group and instance from three other arrays.
-            if (row.need != .Anew && row.need != .Kept) || !(row.rubble is .None) { continue }
             let root = beats[row.beat.to_u64()].actor.to_u64()
             let (g, a) = (root / ACTORS_PER_GROUP, root % ACTORS_PER_GROUP)
             if g >= lists.groups.len() || a >= lists.groups[g].actors.len() { continue }

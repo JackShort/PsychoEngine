@@ -74,8 +74,7 @@ def build_assets(root, folder, version, native, player, binaries, private, *, fi
         notices = as_json(
             root, "release_licenses.py", licenses,
             "--target", effective_triple,
-            "--binary", binary.resolve(),
-            *([] if fixture else ["--strict"]),
+            *([] if fixture else ["--binary", binary.resolve(), "--strict"]),
         )
         desktop_bin = desktop_players.get(target) if desktop_players else None
         built = package_product(

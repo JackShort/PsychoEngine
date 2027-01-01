@@ -198,19 +198,6 @@ pub fn Replay.advance_n<M: GameplayModule + std.Storable, P: PluginSet + std.Sto
     rp.advance(|now: u32| -> bool { now - start >= max_ticks })
 }
 
-/// Give a synchronous host a slice of the private replay. The host owns the
-/// program and work budget. The replay keeps the run, recording and final
-/// verification, so the host needs no extra world to swap between slices.
-pub fn Replay.advance_host<M: GameplayModule, P: PluginSet>(
-    mut rp: Replay<M, P>, step: |mut Run<M, P>| -> Result<bool, str>,
-) -> Result<bool, str> {
-    if rp.failed is .Some(err) { return .Err(err.clone()) }
-    if rp.spared { return .Ok(true) }
-    let result = step(mut rp.run)
-    if result is .Err(err) { rp.failed = .Some(err.clone()) }
-    move result
-}
-
 /// A freestanding script host can suspend an unfinished tick and complete it
 /// after a guest invocation. Swap back before exposing progress or finishing.
 /// The recording, expected digest and verification remain in the replay.
@@ -339,19 +326,13 @@ pub fn Run.restore_text<M: GameplayModule + std.Storable, P: PluginSet + std.Sto
 
 /// Linked games retain typed state in the playback session, never in the
 /// recording. The normal Replay.finish still verifies the resulting digest.
-/// Only pass discard_on_error for isolated candidates whose world and
-/// private program are both discarded on failure.
 pub fn Replay.advance_recorded<M: GameplayModule + std.Storable, P: PluginSet + std.Storable, S: pe.Program + ProgramFork>(
     mut rp: Replay<M, P>, mut module: CompiledProgramModule<S>, max_ticks: u32,
-    discard_on_error: bool = false,
 ) -> Result<bool, str> {
     if rp.failed is .Some(err) { return .Err(err.clone()) }
     for _ in 0u32..max_ticks {
         if rp.advance_n(0u32)? { return .Ok(true) }
-        let step = if discard_on_error {
-            rp.run.step_recorded_candidate(mut module)
-        } else { rp.run.step_recorded(mut module) }
-        if step is .Err(why) {
+        if rp.run.step_recorded(mut module) is .Err(why) {
             rp.failed = .Some(why.clone())
             return .Err(why)
         }

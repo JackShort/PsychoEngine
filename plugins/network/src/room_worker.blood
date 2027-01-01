@@ -319,22 +319,7 @@ priv fn RoomHostRuntime.collect_committed_pushes(
             rt.invitations[i].synced_tick = end
             continue
         }
-        let seat = inv.seat
-        let team: Option<str> = if seat.to_u64() < rt.room.config.seats.len() {
-            match rt.room.config.seats[seat.to_u64()].team { .Some(t) => .Some(t.clone()), .None => .None }
-        } else { .None }
-        let anchor: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
-        let anchor_id: Option<str> = .None
-        if seat.to_u64() < rt.room.config.seats.len() && !rt.room.config.seats[seat.to_u64()].entities.is_empty() {
-            let aid = rt.room.config.seats[seat.to_u64()].entities[0u64]
-            if rt.room.server.world.pose_of(aid) is .Some(ap) {
-                anchor = ap.at
-                anchor_id = .Some(aid.clone())
-            }
-        }
-        let viewer = ViewerContext.for_seat(inv.client, seat, team, anchor, [1.0f32, 0.0f32, 0.0f32])
-        viewer.anchor_id = move anchor_id
-        viewer.generation = inv.generation
+        let viewer = rt.room.viewer_of(inv.client, inv.seat, inv.generation)
         let vis_evs = Vec.with_capacity<BinaryEvent>(tick_evs.len())
         for ei in 0u64..tick_evs.len() { vis_evs.push(tick_evs[ei].duplicate()) }
         let tmp = match peer_idx {
@@ -572,6 +557,12 @@ pub fn RoomHostRuntime.promote_from_standby_reply(reply_json: str, listener_key:
             }
         }
     }
-    let lobby = Lobby.new(false, .None, 4u64, 0u64)
-    RoomHostRuntime.promote_from_standby(net_id, move room, move lobby, adopted.view_of(), listener_key)
+    let lobby = match ws_json_obj_field(val, "lobby") {
+        .Some(sent) => Lobby.of_transfer(sent)
+        .None => Lobby.new(false, .None, 4u64, 0u64)
+    }
+    let rt = RoomHostRuntime.promote_from_standby(net_id, move room, move lobby, adopted.view_of(), listener_key)
+    rt.run_until = ws_json_u64_field(val, "runUntil").unwrap_or(0u64).to_u32()
+    rt.auto_start_ticks = ws_json_u64_field(val, "autoStartTicks").unwrap_or(0u64).to_u32()
+    rt
 }

@@ -13,20 +13,6 @@ const oe_traced:u32=128u;
 const oe_lit:u32=256u;
 const oe_standard:u32=512u;
 fn oe_has(flag:u32)->bool{return (oe_forward_absent&flag)==0u;}
-// Only a world list can carry the wrapping half-metre mask. All other
-// lists use the original mesh position for their skinned assignments.
-fn decal_bind_bins(local_p:vec3f)->vec3u{
-    return vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
-}
-fn decal_world_bins(p:vec3f)->vec3u{
-    return bitcast<vec3u>(vec3i(floor(p*vec3f(16.,8.,16.))))&vec3u(7u,3u,7u);
-}
-fn decal_bin_bits(p:vec3f,local_p:vec3f,world_only:bool)->u32{
-    let local_bin=decal_bind_bins(local_p);
-    let world_bin=decal_world_bins(p);
-    let bit=select(local_bin+vec3u(12u,18u,26u),world_bin+vec3u(12u,20u,24u),world_only);
-    return (1u<<bit.x)|(1u<<bit.y)|(1u<<bit.z);
-}
 // Linear light in metres, world Y up. Textures are top left, Reverse-Z clip Z in [0,1] (near=1, far=0).
 struct AirCell {
     center:vec4f,     // moving centre and noise scale
@@ -139,6 +125,7 @@ struct Frame {
                          // w: how far away the ground of a streamed world is drawn, 0 in other worlds
     shadow_book:vec4u,   // overflow local shadow book in clusters: faces offset, views offset, active views, tables of enclosed lamps
     air_reach:vec4f,     // where the grid of the air begins, now and in the frame before, in metres from the eye. It ends at air_counts.z
+    clear_air:vec4f,     // the air itself: one over the scale heights of its molecules and its dust, what a metre of dust takes at sea level, and the radius of the planet
 }/*OE_FRAME_GEOMETRY*/
 @group(0) @binding(0) var<uniform> f: Frame;
 /*OE_GEOMETRY_ACCESS*/
@@ -693,15 +680,66 @@ fn horizon(v:vec3f)->vec3f{
     if cloud_sky_coupled(){return cloud_sky_panorama(v);}
     return integrated_sky(v);
 }
-fn aerial_transmittance(origin:vec3f,target_p:vec3f,d:f32)->f32{
-    let h=max(vec2f(0.),vec2f(origin.y,target_p.y)-f.aerial.z)/max(.001,f.aerial.y);
+// Air has two parts, and both thin with height. Its molecules take blue first and reach far up, its
+// dust takes all colours nearly alike and stays low. They are those of the sky (`SkySpectrum`), so a
+// mountain fades into the sky behind it. Fog lies near the ground, and rain and snow fill the air below the clouds.
+const AIR_MOLECULES=vec3f(6.7666e-6,1.32e-5,2.9456e-5);
+const AIR_DUST=vec3f(.84615,1.,1.22222);
+struct Air{
+    through:vec3f, // what is left of the light from behind
+    share:vec3f,   // how much of the sky behind it the air shows
+}
+// The mean density of a layer between two heights, in units of its scale height.
+fn air_mean(h:vec2f)->f32{
     let span=abs(h.y-h.x);
-    let density=exp(-min(h.x,h.y))*select(1.-span*.5,(1.-exp(-span))/max(.0001,span),span>.001);
-    return exp(-d*(f.aerial.x*density+f.aerial.w));
+    return exp(-min(h.x,h.y))*select(1.-span*.5,(1.-exp(-span))/max(.0001,span),span>.001);
+}
+// Metres of air as at sea level from a height to space, on a round planet (after Schueler 2012).
+fn air_beyond(per_metre:f32,height:f32,rise:f32)->f32{
+    let level=sqrt(1.5707963*f.clear_air.w*per_metre);
+    return exp(-height*per_metre)/per_metre*level/((level-1.)*max(rise,0.)+1.);
+}
+// Rain and snow fall from the clouds: the share of a way between two heights that is below their base.
+fn below_base(y:vec2f)->f32{
+    let base=select(1500.,f.cloud_shell.y-f.aerial.z,f.cloud_shell.z>0.);
+    let low=min(y.x,y.y);
+    return sat((base-low)/max(max(y.x,y.y)-low,1.));
+}
+fn aerial_perspective(origin:vec3f,p:vec3f,d:f32)->Air{
+    return air_between(origin,p,d,1.);
+}
+// `falling` is 0 to leave out rain and snow.
+fn air_between(origin:vec3f,p:vec3f,d:f32,falling:f32)->Air{
+    let y=max(vec2f(0.),vec2f(origin.y,p.y)-f.aerial.z);
+    let fog=d*(f.aerial.x*air_mean(y/max(.001,f.aerial.y))+f.aerial.w*falling*below_base(y));
+    var air=vec3f(0.);
+    var whole=vec3f(1.);
+    if f.clear_air.x>0.{
+        air=d*(AIR_MOLECULES*air_mean(y*f.clear_air.x)+AIR_DUST*(f.clear_air.z*air_mean(y*f.clear_air.y)));
+        // The sky holds the light of all the air behind it. What lies in front of `p` is a part of that.
+        let rise=(p.y-origin.y)/max(d,.001);
+        whole=1.-exp(-AIR_MOLECULES*air_beyond(f.clear_air.x,y.x,rise)-AIR_DUST*(f.clear_air.z*air_beyond(f.clear_air.y,y.x,rise)));
+    }
+    let depth=air+fog;
+    let through=exp(-depth);
+    return Air(through,min(vec3f(1.),(1.-through)/max(depth,vec3f(1e-6))*(air/max(whole,vec3f(1e-4))+fog)));
+}
+// The same as one number, for green light.
+fn aerial_transmittance(origin:vec3f,p:vec3f,d:f32)->f32{
+    return aerial_perspective(origin,p,d).through.g;
+}
+// How much a metre of fog and dust scatters at a height, for shafts of light.
+fn haze_density(y:f32)->f32{
+    let h=max(0.,y-f.aerial.z);
+    return f.aerial.x*exp(-h/max(.001,f.aerial.y))+f.aerial.w*below_base(vec2f(h))+f.clear_air.z*exp(-h*f.clear_air.y);
+}
+// Whether there is enough in the air for shafts of light, from 0 to 1.
+fn haze_shafts()->f32{
+    return sat((f.aerial.w+f.clear_air.z+f.aerial.x)*510.);
 }
 fn atmosphere(p:vec3f,c:vec3f,dir:vec3f,d:f32)->vec3f{
-    let through=aerial_transmittance(f.eye.xyz,p,d);
-    return mix(horizon(dir),c,through);
+    let air=aerial_perspective(f.eye.xyz,p,d);
+    return c*air.through+horizon(dir)*air.share;
 }
 // Shared-exponent HDR linear RGB packing (9-bit R, 9-bit G, 8-bit B, 6-bit
 // exponent biased by 32 -> [2^-32, 2^31], ~0.2-0.4% precision) used to carry
@@ -882,38 +920,6 @@ fn model_coordinate(word:u32,data:u32,at:u32)->f32{
   if n==0u{return f32(least);}
   return f32(least+bitcast<i32>(model_bits(data,at,n)));
 }
-// Most packed positions fit two aligned words, with Y crossing their
-// boundary. Align once, then split the channels in registers. The last
-// physical load stays in the record even at the very end of a page.
-fn model_xyz(words:vec3u,width:vec3u,data:u32,at:u32)->vec3f{
-  let xy=width.x+width.y;
-  let total=xy+width.z;
-  if xy>=32u&&total>32u&&total<=64u{
-    let k=data+(at>>5u);
-    let s=at&31u;
-    let a=model_words[k];
-    let b=model_words[k+1u];
-    let c=model_words[k+select(1u,2u,s+total>64u)];
-    let aligned=(vec2u(a,b)>>vec2u(s))|
-      select(vec2u(0u),vec2u(b,c)<<vec2u((32u-s)&31u),s!=0u);
-    let yhi=xy-32u;
-    let x=extractBits(aligned.x,0u,width.x);
-    let y=(aligned.x>>width.x)|(extractBits(aligned.y,0u,yhi)<<(32u-width.x));
-    let z=extractBits(aligned.y,yhi,width.z);
-    let least=extractBits(bitcast<vec3i>(words),0u,24u);
-    return vec3f(least+bitcast<vec3i>(vec3u(x,y,z)));
-  }
-  return vec3f(model_coordinate(words.x,data,at),model_coordinate(words.y,data,at+width.x),
-               model_coordinate(words.z,data,at+xy));
-}
-fn model_uv(words:vec2u,width:vec2u,data:u32,at:u32)->vec2f{
-  let total=width.x+width.y;
-  if total>32u{return vec2f(model_coordinate(words.x,data,at),model_coordinate(words.y,data,at+width.x));}
-  let least=extractBits(bitcast<vec2i>(words),0u,24u);
-  if total==0u{return vec2f(least);}
-  let packed=model_bits(data,at,total);
-  return vec2f(least+bitcast<vec2i>(vec2u(extractBits(packed,0u,width.x),packed>>width.x)));
-}
 // Up to four bytes at once: their least values, and widths of four bits each.
 fn model_bytes(least:u32,widths:u32,data:u32,at:u32)->vec4u{
   let w=(vec4u(widths)>>vec4u(0u,4u,8u,12u))&vec4u(15u);
@@ -960,53 +966,26 @@ fn model_decode(index:u32,uv_color:bool,normal:bool,tangent:bool,skinned:bool)->
   let nx=(px>>24u)&31u;
   let ny=(py>>24u)&31u;
   let nz=(pz>>24u)&31u;
-  v.pos=model_xyz(vec3u(px,py,pz),vec3u(nx,ny,nz),data,at)*unit;
-  // PackHead guarantees a stride equal to the sum of all channel widths.
-  // Count back from the record end so skinned depth and caster vertices
-  // need no UV, color, normal or tangent headers to find their weights.
-  if skinned{
-    let skin=model_words[head+13u];
-    let j=(vec4u(skin)>>vec4u(0u,5u,10u,15u))&vec4u(31u);
-    let j01=model_words[head+11u];
-    let j23=model_words[head+12u];
-    v.joints=vec4u(j01&65535u,j01>>16u,j23&65535u,j23>>16u);
-    let w=(vec3u(skin)>>vec3u(20u,24u,28u))&vec3u(15u);
-    let l=model_words[head+14u];
-    var share=vec3u(l&255u,(l>>8u)&255u,(l>>16u)&255u);
-    if skin!=0u{
-      let end=at+(format>>16u);
-      // On rigidly articulated parts only the first joint varies.
-      if skin<32u{
-        v.joints.x+=model_bits(data,end-j.x,j.x);
-      }else{
-        let weights=end-(w.x+w.y+w.z);
-        let joints=weights-(j.x+j.y+j.z+j.w);
-        v.joints+=model_channels(data,joints,j);
-        share+=model_channels(data,weights,vec4u(w,0u)).xyz;
-      }
-    }
-    v.weights=vec4f(vec3f(share),255.-f32(share.x+share.y+share.z))/255.;
-  }
-  if !uv_color&&!normal&&(!tangent||!skinned){return v;}
+  v.pos=vec3f(model_coordinate(px,data,at),model_coordinate(py,data,at+nx),model_coordinate(pz,data,at+nx+ny))*unit;
+  if !uv_color&&!normal&&!skinned{return v;}
   at+=nx+ny+nz;
   let tx=model_words[head+5u];
   let ty=model_words[head+6u];
   let nu=(tx>>24u)&31u;
-  let nv=(ty>>24u)&31u;
   if uv_color{
-    v.uv=model_uv(vec2u(tx,ty),vec2u(nu,nv),data,at)*bitcast<f32>((((format>>8u)&255u)-1u)<<23u);
+    v.uv=vec2f(model_coordinate(tx,data,at),model_coordinate(ty,data,at+nu))*bitcast<f32>((((format>>8u)&255u)-1u)<<23u);
   }
-  at+=nu+nv;
+  at+=nu+((ty>>24u)&31u);
   let widths=model_words[head+9u];
   if uv_color{v.color=vec4f(model_bytes(model_words[head+7u],widths,data,at))/255.;}
-  if !normal&&(!tangent||!skinned){return v;}
+  if !normal&&!skinned{return v;}
   at+=nibbles(widths);
   var turned:vec4i;
   if normal{
     turned=vec4i(model_bytes(model_words[head+8u],widths>>16u,data,at))-vec4i(128);
     v.norm=max(vec4f(turned)/127.,vec4f(-1.));
   }
-  if !tangent{return v;}
+  if !tangent&&!skinned{return v;}
   at+=nibbles(widths>>16u);
   let side=model_words[head+10u];
   let ns=(side>>16u)&15u;
@@ -1026,6 +1005,27 @@ fn model_decode(index:u32,uv_color:bool,normal:bool,tangent:bool,skinned:bool)->
       v.tangent=vec4f(vec3f(1.+s*n.x*n.x*a,s*b,-s*n.x)*cos(angle)+vec3f(b,s+n.y*n.y*a,-n.y)*sin(angle),select(1.,-1.,((turn-1u)&1u)!=0u));
     }
   }
+  if !skinned{return v;}
+  at+=ns;
+  let skin=model_words[head+13u];
+  let j=(vec4u(skin)>>vec4u(0u,5u,10u,15u))&vec4u(31u);
+  let j01=model_words[head+11u];
+  let j23=model_words[head+12u];
+  v.joints=vec4u(j01&65535u,j01>>16u,j23&65535u,j23>>16u);
+  let w=(vec3u(skin)>>vec3u(20u,24u,28u))&vec3u(15u);
+  let l=model_words[head+14u];
+  var share=vec3u(l&255u,(l>>8u)&255u,(l>>16u)&255u);
+  if skin!=0u{
+    // On rigidly articulated parts only the first joint varies.
+    if skin<32u{
+      v.joints.x+=model_bits(data,at,j.x);
+    }else{
+      v.joints+=model_channels(data,at,j);
+      at+=j.x+j.y+j.z+j.w;
+      share+=model_channels(data,at,vec4u(w,0u)).xyz;
+    }
+  }
+  v.weights=vec4f(vec3f(share),255.-f32(share.x+share.y+share.z))/255.;
   return v;
 }
 fn model_vertex(index:u32)->ModelVertex{

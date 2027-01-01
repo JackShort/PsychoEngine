@@ -1,0 +1,753 @@
+/// The simplifier's sums four at a time, for processors with vector registers.
+///
+/// Every result has the bits that [[q_fma]] gives: a product plus a number, rounded once to binary32. The product
+/// of two binary32 values is exact in binary64, so the sum is rounded to binary64 first and to binary32 after. That
+/// differs from one rounding only where the first was inexact and landed in the middle between two binary32
+/// values. Such a lane is put in `doubt`, and the caller does the whole step again with [[q_fma]].
+///
+/// Sums stay in binary64 registers as 2^-896 times their value. Then the exponent is the one that binary32 has for
+/// the value, and rounding takes away the 29 lowest bits, for subnormal results too. It does not see an
+/// overflow, so large numbers, infinity and NaN have to be kept out: they are in `doubt` as well.
+namespace art
+
+/// No sample or slope may be larger. Products and sums of a few such numbers stay in the binary32 range.
+priv const Q_MOST: f32 = 1e9f32
+
+@inline(always)
+priv fn q4(x: f32, y: f32, z: f32, w: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([x, y, z, w]) }
+
+@inline(always)
+@overflow(wrap)
+priv fn q_scaled_bits(x: u32) -> u64 { (x.to_i32().to_i64() << 29i64).to_u64() & 0x8fff_ffff_ffff_ffffu64 }
+
+/// Finite values, times 2^-896.
+@inline(always)
+priv fn q_scaled(v: simd<f32, 4>) -> simd<f64, 4> {
+    let b = std.simd.u32x4.to_array(std.simd.f32x4.to_bits(v))
+    std.simd.f64x4.from_bits(std.simd.u64x4.from_array([
+        q_scaled_bits(b[0u64]), q_scaled_bits(b[1u64]), q_scaled_bits(b[2u64]), q_scaled_bits(b[3u64]),
+    ]))
+}
+
+/// Finite values as they are.
+@inline(always)
+priv fn q_plain(v: simd<f32, 4>) -> simd<f64, 4> {
+    q_scaled(v) * std.simd.f64x4.splat(std.f64.from_bits(0x77f0_0000_0000_0000u64))
+}
+
+/// Scaled values below 2^128 that have been rounded, as binary32.
+@inline(always)
+@overflow(wrap)
+priv fn q_single(v: simd<f64, 4>) -> simd<f32, 4> {
+    let b = std.simd.u64x4.to_array(std.simd.f64x4.to_bits(v))
+    let size = std.simd.u32x4.from_array([
+        ((b[0u64] >> 29u64) & 0xffff_ffffu64).to_u32(), ((b[1u64] >> 29u64) & 0xffff_ffffu64).to_u32(),
+        ((b[2u64] >> 29u64) & 0xffff_ffffu64).to_u32(), ((b[3u64] >> 29u64) & 0xffff_ffffu64).to_u32(),
+    ])
+    let sign = std.simd.u32x4.from_array([
+        (b[0u64] >> 32u64).to_u32(), (b[1u64] >> 32u64).to_u32(), (b[2u64] >> 32u64).to_u32(), (b[3u64] >> 32u64).to_u32(),
+    ])
+    std.simd.f32x4.from_bits((size & std.simd.u32x4.splat(0x7fff_ffffu32)) | (sign & std.simd.u32x4.splat(0x8000_0000u32)))
+}
+
+/// product + addend, rounded to binary32. Both are scaled, and so is the result.
+///
+/// Models with simple coordinates have many sums that lie in the middle and are exact. A `careful` step gives those
+/// their even neighbour, and doubts only the inexact ones.
+@inline(always)
+@overflow(wrap)
+priv fn q_step(product: simd<f64, 4>, addend: simd<f64, 4>, careful: bool, mut doubt: simd<bool, 4>) -> simd<f64, 4> {
+    let sum = product + addend
+    let up = std.simd.f64x4.to_bits(sum) + std.simd.u64x4.splat(0x1000_0000u64)
+    let cut = up & std.simd.u64x4.splat(0xffff_ffff_e000_0000u64)
+    let middle = cut == up
+    if !careful {
+        doubt = doubt | middle
+        return std.simd.f64x4.from_bits(cut)
+    }
+    let even = up & std.simd.u64x4.splat(0xffff_ffff_c000_0000u64)
+    // Below 2^-974 a scaled product has lost bits.
+    let inexact = ((sum - product) != addend) | ((sum - addend) != product)
+        | (std.simd.f64x4.abs(product) < std.simd.f64x4.splat(std.f64.from_bits(0x0310_0000_0000_0000u64)))
+    doubt = doubt | (middle & inexact)
+    std.simd.f64x4.from_bits(std.simd.u64x4.select(middle, even, cut))
+}
+
+/// Turn four rows into columns.
+@inline(always)
+priv fn q_turn(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>) -> [simd<f32, 4>; 4] {
+    let p = std.simd.f32x4.to_array(a)
+    let q = std.simd.f32x4.to_array(b)
+    let r = std.simd.f32x4.to_array(c)
+    let s = std.simd.f32x4.to_array(d)
+    [
+        q4(p[0u64], q[0u64], r[0u64], s[0u64]), q4(p[1u64], q[1u64], r[1u64], s[1u64]),
+        q4(p[2u64], q[2u64], r[2u64], s[2u64]), q4(p[3u64], q[3u64], r[3u64], s[3u64]),
+    ]
+}
+
+@inline(always)
+priv fn q_row(g: view QRow) -> simd<f32, 4> { q4(g.dir.x, g.dir.y, g.dir.z, g.end) }
+
+@inline(always)
+priv fn q_columns(rows: [QRow]) -> [simd<f32, 4>; 4] {
+    q_turn(q_row(rows[0u64]), q_row(rows[1u64]), q_row(rows[2u64]), q_row(rows[3u64]))
+}
+
+/// Four channels that lie side by side, stored by column. See [[q_gradient]].
+@inline(always)
+@overflow(wrap)
+priv fn q_four(gradients: [QRow], at: u64) -> [simd<f32, 4>; 4] {
+    let rows = gradients[at..at + 4u64]
+    [q_row(rows[0u64]), q_row(rows[1u64]), q_row(rows[2u64]), q_row(rows[3u64])]
+}
+
+/// Put a row back.
+@inline(always)
+priv fn q_unrow(v: simd<f32, 4>) -> QRow {
+    let r = std.simd.f32x4.to_array(v)
+    QRow { dir: pe_math.Vec3.new(r[0u64], r[1u64], r[2u64]), end: r[3u64] }
+}
+
+@inline(always)
+priv fn q_none() -> simd<bool, 4> { std.simd.boolx4.splat(false) }
+
+@inline(always)
+priv fn q_large(v: simd<f32, 4>) -> simd<bool, 4> { !(std.simd.f32x4.abs(v) <= std.simd.f32x4.splat(Q_MOST)) }
+
+/// Whether the sums of a mesh can be done here. Positions are scaled to lie between 0 and 1. If one is not below 2,
+/// something went out of range.
+@overflow(wrap)
+fn q_fits_lanes(points: [pe_math.Vec3], samples: [f32]) -> bool {
+    let all = 0u32
+    for p in points { all = all | std.f32.to_bits(p.x) | std.f32.to_bits(p.y) | std.f32.to_bits(p.z) }
+    let most = 0.0f32
+    for x in samples { if std.f32.abs(x) > most { most = std.f32.abs(x) } }
+    all & 0xc000_0000u32 == 0u32 && most <= Q_MOST
+}
+
+/// Whether one of three coordinates has few digits, like 0.5 or 0.75. Many products with it end in the middle, so the
+/// sums start careful. Zero does no harm.
+@inline(always)
+priv fn q_short(x: f32, y: f32, z: f32) -> bool {
+    let b = std.simd.u32x4.from_array([std.f32.to_bits(x), std.f32.to_bits(y), std.f32.to_bits(z), 0u32])
+    let zero = std.simd.u32x4.splat(0u32)
+    std.simd.boolx4.any(((b & std.simd.u32x4.splat(0xffffu32)) == zero) & (b != zero))
+}
+
+/// Collapses only add forms up, and their squares are never negative. So no form of the mesh will ever have a term
+/// above the sum of all.
+fn q_forms_fit(forms: [QForm]) -> bool {
+    let sum = std.simd.f32x4.splat(0.0f32)
+    for q in forms { sum = sum + q_row(q.square) }
+    let s = std.simd.f32x4.to_array(sum)
+    s[0u64] <= 1e30f32 && s[1u64] <= 1e30f32 && s[2u64] <= 1e30f32 && s[3u64] <= 1e30f32
+}
+
+/// The value of a form at four points at once is made of three sums along its rows, then one down the constants.
+/// This gives the terms of the last one: x, y and z of `at` times their rows, then the constant.
+@inline(always)
+priv fn q_terms(
+    q: view QForm, at: simd<f64, 4>, turned: simd<f64, 4>, careful: bool, mut doubt: simd<bool, 4>,
+) -> simd<f64, 4> {
+    let half = q_step(q_scaled(q_row(q.mixed)) * turned, q_scaled(q_row(q.linear)), careful, mut doubt)
+    q_step(q_scaled(q_row(q.square)) * at, half + half, careful, mut doubt) * at
+}
+
+/// Forms `ga` and `fa` at pb, `gb` and `fb` at pa, in the order ga, gb, fa, fb.
+@inline(always)
+priv fn q_eval_lanes(
+    ga: view QForm, gb: view QForm, fa: view QForm, fb: view QForm, pa: pe_math.Vec3, pb: pe_math.Vec3,
+    careful_a: bool, careful_b: bool, mut doubt: simd<bool, 4>,
+) -> [f32; 4] {
+    let ata = q_plain(q4(pa.x, pa.y, pa.z, 1.0f32))
+    let atb = q_plain(q4(pb.x, pb.y, pb.z, 1.0f32))
+    let turna = q_plain(q4(pa.y, pa.z, pa.x, 0.0f32))
+    let turnb = q_plain(q4(pb.y, pb.z, pb.x, 0.0f32))
+    let t0 = std.simd.f64x4.to_array(q_terms(ga, atb, turnb, careful_b, mut doubt))
+    let t1 = std.simd.f64x4.to_array(q_terms(gb, ata, turna, careful_a, mut doubt))
+    let t2 = std.simd.f64x4.to_array(q_terms(fa, atb, turnb, careful_b, mut doubt))
+    let t3 = std.simd.f64x4.to_array(q_terms(fb, ata, turna, careful_a, mut doubt))
+    let careful = careful_a || careful_b
+    let sum = q_step(
+        std.simd.f64x4.from_array([t0[0u64], t1[0u64], t2[0u64], t3[0u64]]),
+        std.simd.f64x4.from_array([t0[3u64], t1[3u64], t2[3u64], t3[3u64]]), careful, mut doubt,
+    )
+    sum = q_step(std.simd.f64x4.from_array([t0[1u64], t1[1u64], t2[1u64], t3[1u64]]), sum, careful, mut doubt)
+    sum = q_step(std.simd.f64x4.from_array([t0[2u64], t1[2u64], t2[2u64], t3[2u64]]), sum, careful, mut doubt)
+    std.simd.f32x4.to_array(q_single(sum))
+}
+
+@inline(always)
+priv fn q_evals(
+    ga: view QForm, gb: view QForm, fa: view QForm, fb: view QForm, pa: pe_math.Vec3, pb: pe_math.Vec3,
+    short_a: bool, short_b: bool,
+) -> [f32; 4] {
+    if short_a || short_b { return q_eval_careful(ga, gb, fa, fb, pa, pb, short_a, short_b) }
+    let doubt = q_none()
+    let e = q_eval_lanes(ga, gb, fa, fb, pa, pb, false, false, mut doubt)
+    if std.simd.boolx4.any(doubt) { q_eval_careful(ga, gb, fa, fb, pa, pb, true, true) } else { e }
+}
+
+/// Careful for one of the positions, or for both.
+@inline(never)
+priv fn q_eval_careful(
+    ga: view QForm, gb: view QForm, fa: view QForm, fb: view QForm, pa: pe_math.Vec3, pb: pe_math.Vec3,
+    careful_a: bool, careful_b: bool,
+) -> [f32; 4] {
+    let doubt = q_none()
+    if !careful_a || !careful_b {
+        let e = if careful_a {
+            q_eval_lanes(ga, gb, fa, fb, pa, pb, true, false, mut doubt)
+        } else {
+            q_eval_lanes(ga, gb, fa, fb, pa, pb, false, true, mut doubt)
+        }
+        if !std.simd.boolx4.any(doubt) { return e }
+        doubt = q_none()
+    }
+    let e = q_eval_lanes(ga, gb, fa, fb, pa, pb, true, true, mut doubt)
+    if std.simd.boolx4.any(doubt) { [ga.eval(pb), gb.eval(pa), fa.eval(pb), fb.eval(pa)] } else { e }
+}
+
+/// sample * weight - 2 * (position . gradient + offset) for four channels.
+@inline(always)
+priv fn q_factors_lanes(
+    p: pe_math.Vec3, weight: f32, g: [simd<f32, 4>; 4], sample: simd<f32, 4>, careful: bool, mut doubt: simd<bool, 4>,
+) -> simd<f32, 4> {
+    let first = q_step(
+        q_plain(std.simd.f32x4.splat(p.x)) * q_scaled(g[0u64]), q_scaled(std.simd.f32x4.splat(p.y) * g[1u64]),
+        careful, mut doubt,
+    )
+    let dot = q_step(q_plain(std.simd.f32x4.splat(p.z)) * q_scaled(g[2u64]), first, careful, mut doubt)
+    // A sum of two binary32 values needs no care, and is often in the middle.
+    let at = q_single(dot) + g[3u64]
+    q_single(q_step(
+        q_scaled(sample) * q_plain(std.simd.f32x4.splat(weight)), q_scaled(std.simd.f32x4.splat(-2.0f32) * at),
+        careful, mut doubt,
+    ))
+}
+
+@inline(always)
+priv fn q_factors(p: pe_math.Vec3, short: bool, weight: f32, g: [simd<f32, 4>; 4], sample: simd<f32, 4>) -> simd<f32, 4> {
+    if !short {
+        let doubt = q_none()
+        let out = q_factors_lanes(p, weight, g, sample, false, mut doubt)
+        if !std.simd.boolx4.any(doubt) { return out }
+    }
+    q_factors_careful(p, weight, g, sample)
+}
+
+@inline(never)
+priv fn q_factors_careful(p: pe_math.Vec3, weight: f32, g: [simd<f32, 4>; 4], sample: simd<f32, 4>) -> simd<f32, 4> {
+    let doubt = q_none()
+    let out = q_factors_lanes(p, weight, g, sample, true, mut doubt)
+    if !std.simd.boolx4.any(doubt) { return out }
+    let r = std.simd.f32x4.to_array(out)
+    for i in 0u64..4u64 {
+        let at = q_dot(p, pe_math.Vec3.new(g[0u64].lane(i), g[1u64].lane(i), g[2u64].lane(i))) + g[3u64].lane(i)
+        r[i] = q_fma(sample.lane(i), weight, -2.0f32 * at)
+    }
+    std.simd.f32x4.from_array(r)
+}
+
+/// The channels left over, at most three. These add their product to the error in one rounding.
+@inline(never)
+@overflow(wrap)
+priv fn q_rest_careful(
+    error: f32, p: pe_math.Vec3, weight: f32, gradients: [QRow], g: u64, samples: [f32], s: u64, count: u64,
+) -> f32 {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let columns = q_turn(
+        q_row(gradients[g]), if count > 1u64 { q_row(gradients[g + 1u64]) } else { zero },
+        if count > 2u64 { q_row(gradients[g + 2u64]) } else { zero }, zero,
+    )
+    let x = q_rest(samples, s, count)
+    let t = q_factors_careful(p, weight, columns, x)
+    let r = error
+    for i in 0u64..count { r = q_fma(x.lane(i), t.lane(i), r) }
+    r
+}
+
+/// Two numbers, scaled.
+@inline(always)
+priv fn q_scaled2(x: f32, y: f32) -> simd<f64, 2> {
+    std.simd.f64x2.from_bits(std.simd.u64x2.from_array([q_scaled_bits(std.f32.to_bits(x)), q_scaled_bits(std.f32.to_bits(y))]))
+}
+
+/// [[q_step]] for two.
+@inline(always)
+@overflow(wrap)
+priv fn q_step2(product: simd<f64, 2>, addend: simd<f64, 2>, mut doubt: simd<bool, 2>) -> simd<f64, 2> {
+    let up = std.simd.f64x2.to_bits(product + addend) + std.simd.u64x2.splat(0x1000_0000u64)
+    let cut = up & std.simd.u64x2.splat(0xffff_ffff_e000_0000u64)
+    doubt = doubt | (cut == up)
+    std.simd.f64x2.from_bits(cut)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_single2(v: simd<f64, 2>) -> [f32; 2] {
+    let b = std.simd.u64x2.to_array(std.simd.f64x2.to_bits(v))
+    [
+        std.f32.from_bits((((b[0u64] >> 29u64) & 0x7fff_ffffu64) | ((b[0u64] >> 32u64) & 0x8000_0000u64)).to_u32()),
+        std.f32.from_bits((((b[1u64] >> 29u64) & 0x7fff_ffffu64) | ((b[1u64] >> 32u64) & 0x8000_0000u64)).to_u32()),
+    ]
+}
+
+/// The distance of point b from form `ga` and of point a from `gb`, then the attribute error of collapsing a into b
+/// and of b into a.
+@overflow(wrap)
+fn q_edge_errors(
+    ga: view QForm, gb: view QForm,
+    points: [pe_math.Vec3], attributes: [QForm], gradients: [QRow], samples: [f32], ch: u64,
+    a: u64, b: u64,
+) -> [f32; 4] {
+    let pa = points[a]
+    let pb = points[b]
+    let short_a = q_short(pa.x, pa.y, pa.z)
+    let short_b = q_short(pb.x, pb.y, pb.z)
+    let fa: view QForm = attributes[a]
+    let fb: view QForm = attributes[b]
+    let e = q_evals(ga, gb, fa, fb, pa, pb, short_a, short_b)
+    // The product with y is rounded before it is added.
+    short_a = q_short(pa.x, pa.z, 0.0f32)
+    short_b = q_short(pb.x, pb.z, 0.0f32)
+    let da = std.f32.abs(e[0u64]) * (if ga.mixed.end == 0.0f32 { 0.0f32 } else { 1.0f32 / ga.mixed.end })
+    let db = std.f32.abs(e[1u64]) * (if gb.mixed.end == 0.0f32 { 0.0f32 } else { 1.0f32 / gb.mixed.end })
+    let ra = e[2u64]
+    let rb = e[3u64]
+    let ba = a * ch
+    let bb = b * ch
+    let split = ch & ~3u64
+    let k = 0u64
+    while k < split {
+        let sa = std.simd.f32x4.load_slice(samples, bb + k)
+        let sb = std.simd.f32x4.load_slice(samples, ba + k)
+        let ta = q_factors(pb, short_b, fa.mixed.end, q_four(gradients, ba + k), sa)
+        let tb = q_factors(pa, short_a, fb.mixed.end, q_four(gradients, bb + k), sb)
+        let ea = std.simd.f32x4.to_array(sa * ta)
+        let eb = std.simd.f32x4.to_array(sb * tb)
+        ra = ra + ea[0u64] + ea[1u64] + ea[2u64] + ea[3u64]
+        rb = rb + eb[0u64] + eb[1u64] + eb[2u64] + eb[3u64]
+        k += 4u64
+    }
+    if k < ch {
+        // The channels left over, one at a time in both directions. These add their product in one rounding.
+        if !short_a && !short_b {
+            let more = std.simd.f64x2.splat(std.f64.from_bits(0x77f0_0000_0000_0000u64))
+            let x = q_scaled2(pb.x, pa.x) * more
+            let z = q_scaled2(pb.z, pa.z) * more
+            let w = q_scaled2(fa.mixed.end, fb.mixed.end) * more
+            let r = q_scaled2(ra, rb)
+            let doubt2 = std.simd.boolx2.splat(false)
+            for i in k..ch {
+                let ha: view QRow = gradients[ba + i]
+                let hb: view QRow = gradients[bb + i]
+                let s = q_scaled2(samples[bb + i], samples[ba + i])
+                let first = q_step2(x * q_scaled2(ha.dir.x, hb.dir.x), q_scaled2(pb.y * ha.dir.y, pa.y * hb.dir.y), mut doubt2)
+                let dot = q_single2(q_step2(z * q_scaled2(ha.dir.z, hb.dir.z), first, mut doubt2))
+                let t = q_step2(
+                    s * w, q_scaled2(-2.0f32 * (dot[0u64] + ha.end), -2.0f32 * (dot[1u64] + hb.end)), mut doubt2,
+                )
+                r = q_step2(s * more * t, r, mut doubt2)
+            }
+            let out = q_single2(r)
+            if !std.simd.boolx2.any(doubt2) { return [da, db, std.f32.abs(out[0u64]), std.f32.abs(out[1u64])] }
+        }
+        ra = q_rest_careful(ra, pb, fa.mixed.end, gradients, ba + k, samples, bb + k, ch - k)
+        rb = q_rest_careful(rb, pa, fb.mixed.end, gradients, bb + k, samples, ba + k, ch - k)
+    }
+    [da, db, std.f32.abs(ra), std.f32.abs(rb)]
+}
+
+/// Three vectors of four.
+@derive(Copy)
+struct QThree { x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4> }
+
+@inline(always)
+priv fn QThree.sub(a: QThree, b: QThree) -> QThree { QThree { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+@inline(always)
+priv fn QThree.splat(p: pe_math.Vec3) -> QThree {
+    QThree { x: std.simd.f32x4.splat(p.x), y: std.simd.f32x4.splat(p.y), z: std.simd.f32x4.splat(p.z) }
+}
+
+@inline(always)
+priv fn QThree.at(a: QThree, i: u64) -> pe_math.Vec3 { pe_math.Vec3.new(a.x.lane(i), a.y.lane(i), a.z.lane(i)) }
+
+@inline(always)
+priv fn QThree.large(a: QThree) -> simd<bool, 4> { q_large(a.x) | q_large(a.y) | q_large(a.z) }
+
+/// Four points.
+@inline(always)
+priv fn QThree.of(points: [pe_math.Vec3], at: [u32; 4]) -> QThree {
+    let a = points[at[0u64].to_u64()]
+    let b = points[at[1u64].to_u64()]
+    let c = points[at[2u64].to_u64()]
+    let d = points[at[3u64].to_u64()]
+    QThree { x: q4(a.x, b.x, c.x, d.x), y: q4(a.y, b.y, c.y, d.y), z: q4(a.z, b.z, c.z, d.z) }
+}
+
+/// Like [[q_cross]] and [[q_dot]] and [[q_madd]], four at once.
+@inline(always)
+priv fn QThree.cross(a: QThree, b: QThree, careful: bool, mut doubt: simd<bool, 4>) -> QThree {
+    QThree {
+        x: q_single(q_step(q_scaled(a.y) * q_plain(b.z), q_scaled(-a.z * b.y), careful, mut doubt)),
+        y: q_single(q_step(q_scaled(a.z) * q_plain(b.x), q_scaled(-a.x * b.z), careful, mut doubt)),
+        z: q_single(q_step(q_scaled(a.x) * q_plain(b.y), q_scaled(-a.y * b.x), careful, mut doubt)),
+    }
+}
+
+@inline(always)
+priv fn QThree.dot(a: QThree, b: QThree, careful: bool, mut doubt: simd<bool, 4>) -> simd<f32, 4> {
+    let first = q_step(q_scaled(a.x) * q_plain(b.x), q_scaled(a.y * b.y), careful, mut doubt)
+    q_single(q_step(q_scaled(a.z) * q_plain(b.z), first, careful, mut doubt))
+}
+
+/// (a * s - b * t) * scale
+@inline(always)
+priv fn QThree.slope(
+    a: QThree, s: simd<f32, 4>, b: QThree, t: simd<f32, 4>, scale: simd<f32, 4>, careful: bool, mut doubt: simd<bool, 4>,
+) -> QThree {
+    let wide = q_plain(s)
+    let less = -t
+    QThree {
+        x: q_single(q_step(q_scaled(a.x) * wide, q_scaled(b.x * less), careful, mut doubt)) * scale,
+        y: q_single(q_step(q_scaled(a.y) * wide, q_scaled(b.y * less), careful, mut doubt)) * scale,
+        z: q_single(q_step(q_scaled(a.z) * wide, q_scaled(b.z * less), careful, mut doubt)) * scale,
+    }
+}
+
+/// The forms of four triangles by row, and their slopes, see [[QSlopes]].
+struct QFaces {
+    square: [simd<f32, 4>; 4]
+    mixed: [simd<f32, 4>; 4]
+    linear: [simd<f32, 4>; 4]
+    gu: QThree
+    gv: QThree
+    weight: simd<f32, 4>
+}
+
+/// [[QForm.triangle]] with a weight of 1, and [[q_slopes]] when `slopes` is set.
+@inline(always)
+priv fn q_faces_lanes(a: QThree, b: QThree, c: QThree, slopes: bool, careful: bool, mut doubt: simd<bool, 4>) -> QFaces {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let u = b.sub(a)
+    let v = c.sub(a)
+    let n = u.cross(v, careful, mut doubt)
+    let area = std.simd.f32x4.sqrt(n.dot(n, careful, mut doubt))
+    let some = area > zero
+    let unit = QThree {
+        x: std.simd.f32x4.select(some, n.x / area, n.x),
+        y: std.simd.f32x4.select(some, n.y / area, n.y),
+        z: std.simd.f32x4.select(some, n.z / area, n.z),
+    }
+    let d = -unit.dot(a, careful, mut doubt)
+    let w = std.simd.f32x4.sqrt(area)
+    let vx = unit.x * w
+    let vy = unit.y * w
+    let vz = unit.z * w
+    let dw = d * w
+    let none = QThree { x: zero, y: zero, z: zero }
+    let out = QFaces {
+        square: q_turn(unit.x * vx, unit.y * vy, unit.z * vz, d * dw),
+        mixed: q_turn(unit.x * vy, unit.y * vz, unit.x * vz, w),
+        linear: q_turn(unit.x * dw, unit.y * dw, unit.z * dw, zero),
+        gu: none, gv: none, weight: area * std.simd.f32x4.splat(0.5f32),
+    }
+    if slopes {
+        let uu = u.dot(u, careful, mut doubt)
+        let uv = u.dot(v, careful, mut doubt)
+        let vv = v.dot(v, careful, mut doubt)
+        let det = q_single(q_step(q_scaled(uu) * q_plain(vv), q_scaled(-uv * uv), careful, mut doubt))
+        let scale = std.simd.f32x4.select(det == zero, zero, std.simd.f32x4.splat(1.0f32) / det)
+        out.gu = u.slope(vv, v, uv, scale, careful, mut doubt)
+        out.gv = v.slope(uu, u, uv, scale, careful, mut doubt)
+    }
+    out
+}
+
+@inline(never)
+priv fn q_faces_careful(a: QThree, b: QThree, c: QThree, slopes: bool) -> QFaces {
+    let doubt = q_none()
+    let out = q_faces_lanes(a, b, c, slopes, true, mut doubt)
+    if !std.simd.boolx4.any(doubt) { return out }
+    let gu = [std.simd.f32x4.splat(0.0f32); 4]
+    let gv = gu
+    for i in 0u64..4u64 {
+        let p = a.at(i)
+        let form = QForm.triangle(p, b.at(i), c.at(i), 1.0f32)
+        out.square[i] = q_row(form.square)
+        out.mixed[i] = q_row(form.mixed)
+        out.linear[i] = q_row(form.linear)
+        if slopes {
+            let s = q_slopes(b.at(i).sub(p), c.at(i).sub(p))
+            gu[i] = q4(s.gu.x, s.gu.y, s.gu.z, s.weight)
+            gv[i] = q4(s.gv.x, s.gv.y, s.gv.z, s.weight)
+        }
+    }
+    if slopes {
+        let u = q_turn(gu[0u64], gu[1u64], gu[2u64], gu[3u64])
+        let v = q_turn(gv[0u64], gv[1u64], gv[2u64], gv[3u64])
+        out.gu = QThree { x: u[0u64], y: u[1u64], z: u[2u64] }
+        out.gv = QThree { x: v[0u64], y: v[1u64], z: v[2u64] }
+        out.weight = u[3u64]
+    }
+    out
+}
+
+/// Add rows to a form.
+@inline(always)
+priv fn QForm.add_rows(mut q: QForm, square: simd<f32, 4>, mixed: simd<f32, 4>, linear: simd<f32, 4>) {
+    q = QForm {
+        square: q_unrow(q_row(q.square) + square), mixed: q_unrow(q_row(q.mixed) + mixed),
+        linear: q_unrow(q_row(q.linear) + linear),
+    }
+}
+
+/// Add the forms of all triangles to their corners, and what they say about the attributes.
+@overflow(wrap)
+fn q_add_faces(
+    points: [pe_math.Vec3], ids: [u32], roots: [u32], samples: [f32], ch: u64,
+    mut geometry: [QForm], mut attributes: [QForm], mut gradients: [QRow],
+) {
+    let count = ids.len() / 3u64
+    let split = ch & ~3u64
+    let i = 0u64
+    while i < count {
+        let a = [0u32; 4]
+        let b = [0u32; 4]
+        let c = [0u32; 4]
+        for k in 0u64..4u64 {
+            let j = min_u64(i + k, count - 1u64) * 3u64
+            a[k] = ids[j]
+            b[k] = ids[j + 1u64]
+            c[k] = ids[j + 2u64]
+        }
+        let pa = QThree.of(points, a)
+        let pb = QThree.of(points, b)
+        let pc = QThree.of(points, c)
+        let doubt = q_none()
+        let f = q_faces_lanes(pa, pb, pc, ch > 0u64, false, mut doubt)
+        if std.simd.boolx4.any(doubt) { f = q_faces_careful(pa, pb, pc, ch > 0u64) }
+        // The channels left over, for all four triangles.
+        let rest = [[std.simd.f32x4.splat(0.0f32); 4]; 3]
+        for k in split..ch {
+            let x = q_gather(samples, a, ch, k)
+            let g = q_planes(pa, f.gu, f.gv, x, q_gather(samples, b, ch, k) - x, q_gather(samples, c, ch, k) - x)
+            rest[k - split] = q_turn(g[0u64], g[1u64], g[2u64], g[3u64])
+        }
+        for k in 0u64..min_u64(count - i, 4u64) {
+            let at = [a[k].to_u64(), b[k].to_u64(), c[k].to_u64()]
+            for v in at { geometry[roots[v].to_u64()].add_rows(f.square[k], f.mixed[k], f.linear[k]) }
+            if ch == 0u64 { continue }
+            let q = q_add_channels(pa.at(k), f.gu.at(k), f.gv.at(k), f.weight.lane(k), samples, ch, mut gradients, at)
+            for j in split..ch { q_add_rest(mut q, rest[j - split][k], mut gradients, at, ch, j) }
+            for v in at { attributes[v].add(q) }
+        }
+        i += 4u64
+    }
+}
+
+/// One channel of four vertices.
+@inline(always)
+@overflow(wrap)
+priv fn q_gather(samples: [f32], at: [u32; 4], ch: u64, k: u64) -> simd<f32, 4> {
+    q4(
+        samples[at[0u64].to_u64() * ch + k], samples[at[1u64].to_u64() * ch + k],
+        samples[at[2u64].to_u64() * ch + k], samples[at[3u64].to_u64() * ch + k],
+    )
+}
+
+/// x, y and z of the slope of a channel, and its value at the origin. `x` is the value at p, `du` and `dv` are the
+/// differences along the sides.
+@inline(always)
+priv fn q_planes_lanes(
+    p: QThree, gu: QThree, gv: QThree, x: simd<f32, 4>, du: simd<f32, 4>, dv: simd<f32, 4>,
+    careful: bool, mut doubt: simd<bool, 4>,
+) -> [simd<f32, 4>; 4] {
+    doubt = doubt | gu.large() | gv.large()
+    let side = q_scaled(du)
+    let gx = q_step(side * q_plain(gu.x), q_scaled(gv.x * dv), careful, mut doubt)
+    let gy = q_step(side * q_plain(gu.y), q_scaled(gv.y * dv), careful, mut doubt)
+    let gz = q_step(side * q_plain(gu.z), q_scaled(gv.z * dv), careful, mut doubt)
+    let h = q_step(gx * q_plain(-p.x), q_scaled(x), careful, mut doubt)
+    h = q_step(gy * q_plain(-p.y), h, careful, mut doubt)
+    h = q_step(gz * q_plain(-p.z), h, careful, mut doubt)
+    [q_single(gx), q_single(gy), q_single(gz), q_single(h)]
+}
+
+@inline(always)
+priv fn q_planes(
+    p: QThree, gu: QThree, gv: QThree, x: simd<f32, 4>, du: simd<f32, 4>, dv: simd<f32, 4>,
+) -> [simd<f32, 4>; 4] {
+    let doubt = q_none()
+    let out = q_planes_lanes(p, gu, gv, x, du, dv, false, mut doubt)
+    if std.simd.boolx4.any(doubt) { q_planes_careful(p, gu, gv, x, du, dv) } else { out }
+}
+
+@inline(never)
+priv fn q_planes_careful(
+    p: QThree, gu: QThree, gv: QThree, x: simd<f32, 4>, du: simd<f32, 4>, dv: simd<f32, 4>,
+) -> [simd<f32, 4>; 4] {
+    let doubt = q_none()
+    let out = q_planes_lanes(p, gu, gv, x, du, dv, true, mut doubt)
+    if !std.simd.boolx4.any(doubt) { return out }
+    let rows = [std.simd.f32x4.splat(0.0f32); 4]
+    for i in 0u64..4u64 {
+        let v = p.at(i)
+        let g = q_madd(gu.at(i), du.lane(i), gv.at(i).scale(dv.lane(i)))
+        let h = q_fma(-v.z, g.z, q_fma(-v.y, g.y, q_fma(-v.x, g.x, x.lane(i))))
+        rows[i] = q4(g.x, g.y, g.z, h)
+    }
+    q_turn(rows[0u64], rows[1u64], rows[2u64], rows[3u64])
+}
+
+/// Up to three samples.
+@inline(always)
+@overflow(wrap)
+priv fn q_rest(samples: [f32], at: u64, count: u64) -> simd<f32, 4> {
+    q4(
+        samples[at], if count > 1u64 { samples[at + 1u64] } else { 0.0f32 },
+        if count > 2u64 { samples[at + 2u64] } else { 0.0f32 }, 0.0f32,
+    )
+}
+
+/// The channels of one triangle that make a whole four, see [[q_add_attributes_slices]]. `p` is its first corner.
+@inline(always)
+@overflow(wrap)
+priv fn q_add_channels(
+    p: pe_math.Vec3, gu: pe_math.Vec3, gv: pe_math.Vec3, weight: f32, samples: [f32], ch: u64,
+    mut gradients: [QRow], at: [u64; 3],
+) -> QForm {
+    let w = std.simd.f32x4.splat(weight)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let square = zero
+    let mixed = zero
+    let linear = zero
+    let k = 0u64
+    while k + 4u64 <= ch {
+        let x = std.simd.f32x4.load_slice(samples, at[0u64] * ch + k)
+        let du = std.simd.f32x4.load_slice(samples, at[1u64] * ch + k) - x
+        let dv = std.simd.f32x4.load_slice(samples, at[2u64] * ch + k) - x
+        let g = q_planes(QThree.splat(p), QThree.splat(gu), QThree.splat(gv), x, du, dv)
+        let gx = g[0u64]
+        let gy = g[1u64]
+        let gz = g[2u64]
+        let h = g[3u64]
+        let sq = q_turn(gx * gx * w, gy * gy * w, gz * gz * w, w * (h * h))
+        let mx = q_turn(gy * gx * w, gz * gy * w, gz * gx * w, zero)
+        let ln = q_turn(gx * h * w, gy * h * w, gz * h * w, zero)
+        square = square + sq[0u64] + sq[1u64] + sq[2u64] + sq[3u64]
+        mixed = mixed + mx[0u64] + mx[1u64] + mx[2u64] + mx[3u64]
+        linear = linear + ln[0u64] + ln[1u64] + ln[2u64] + ln[3u64]
+        let terms = [gx * w, gy * w, gz * w, w * h]
+        for v in at {
+            for i in 0u64..4u64 { gradients[v * ch + k + i] = q_unrow(q_row(gradients[v * ch + k + i]) + terms[i]) }
+        }
+        k += 4u64
+    }
+    QForm { square: q_unrow(square), mixed: q_unrow(mixed + q4(0.0f32, 0.0f32, 0.0f32, weight)), linear: q_unrow(linear) }
+}
+
+/// Add channel k, one of those left over. `g` is its slope and its value at the origin.
+@inline(always)
+@overflow(wrap)
+priv fn q_add_rest(mut q: QForm, g: simd<f32, 4>, mut gradients: [QRow], at: [u64; 3], ch: u64, k: u64) {
+    let weight = q.mixed.end
+    let w = std.simd.f32x4.splat(weight)
+    let t = std.simd.f32x4.to_array(g)
+    let sq = g * g
+    let mx = g * q4(t[1u64], t[2u64], t[0u64], 0.0f32)
+    let ln = q4(t[0u64], t[1u64], t[2u64], 0.0f32) * std.simd.f32x4.splat(t[3u64])
+    let old = q_row(q.square)
+    let doubt = q_large(g) | !(old <= std.simd.f32x4.splat(1e30f32))
+    let wide = q_plain(w)
+    let out = QForm {
+        square: q_unrow(q_single(q_step(q_scaled(sq) * wide, q_scaled(old), false, mut doubt))),
+        // The weight stays as it is: the last value of `mx` is zero.
+        mixed: q_unrow(q_single(q_step(q_scaled(mx) * wide, q_scaled(q_row(q.mixed)), false, mut doubt))),
+        linear: q_unrow(q_single(q_step(q_scaled(ln) * wide, q_scaled(q_row(q.linear)), false, mut doubt))),
+    }
+    if std.simd.boolx4.any(doubt) { q_add_exact(mut q, sq, mx, ln) } else { q = out }
+    let term = g * w
+    for v in at { gradients[v * ch + k] = q_unrow(q_row(gradients[v * ch + k]) + term) }
+}
+
+@inline(never)
+priv fn q_add_exact(mut q: QForm, square: simd<f32, 4>, mixed: simd<f32, 4>, linear: simd<f32, 4>) {
+    let w = q.mixed.end
+    let s = q_unrow(square)
+    q.square = QRow { dir: q_madd(s.dir, w, q.square.dir), end: q_fma(w, s.end, q.square.end) }
+    q.mixed.dir = q_madd(q_unrow(mixed).dir, w, q.mixed.dir)
+    q.linear.dir = q_madd(q_unrow(linear).dir, w, q.linear.dir)
+}
+
+/// Whether [[q_turned]] is true for one of the edges around `src`, which moves to `dst`. Four edges at once, and in
+/// ordinary binary32: that is enough where the answer is not close.
+///
+/// With M = |axis|^2 |s| |d| and u = 2^-24, each of the two dots and the product of the lengths has an error below
+/// 14 u M in this way of rounding and in the other, so a difference above 64 u M has the right sign.
+@overflow(wrap)
+fn q_flips_lanes(
+    starts: [u32], edges: [QEdge], points: [pe_math.Vec3], changes: [u32], src: u64, dst: u64,
+) -> bool {
+    let p_src = points[src]
+    let p_dst = points[dst]
+    let start = starts[src].to_u64()
+    let end = starts[src + 1u64].to_u64()
+    let from = QThree.splat(p_src)
+    let to = QThree.splat(p_dst)
+    let i = start
+    while i < end {
+        let a = [0u32; 4]
+        let b = [0u32; 4]
+        for k in 0u64..4u64 {
+            let e = edges[min_u64(i + k, end - 1u64)]
+            a[k] = changes[e.next.to_u64()]
+            b[k] = changes[e.prev.to_u64()]
+        }
+        let ids_a = std.simd.u32x4.from_array(a)
+        let ids_b = std.simd.u32x4.from_array(b)
+        let gone = std.simd.u32x4.splat(dst.to_u32())
+        let live = !((ids_a == ids_b) | (ids_a == gone) | (ids_b == gone))
+        let origin = QThree.of(points, a)
+        let axis = QThree.of(points, b).sub(origin)
+        let s = from.sub(origin)
+        let d = to.sub(origin)
+        let before = axis.cross_near(s)
+        let after = axis.cross_near(d)
+        let size = axis.dot_near(axis) * (s.dot_near(s) + d.dot_near(d))
+        let over = before.dot_near(after)
+            - std.simd.f32x4.splat(0.25f32) * std.simd.f32x4.sqrt(before.dot_near(before) * after.dot_near(after))
+        let margin = size * std.simd.f32x4.splat(2e-6f32)
+        // Below this, squares lose bits.
+        let sure = size > std.simd.f32x4.splat(1e-16f32)
+        if std.simd.boolx4.any(live & !(sure & (over > margin))) {
+            if std.simd.boolx4.any(live & sure & (over < -margin)) { return true }
+            if q_flips_exact(points, a, b, dst.to_u32(), p_src, p_dst) { return true }
+        }
+        i += 4u64
+    }
+    false
+}
+
+@inline(never)
+priv fn q_flips_exact(
+    points: [pe_math.Vec3], a: [u32; 4], b: [u32; 4], gone: u32, src: pe_math.Vec3, dst: pe_math.Vec3,
+) -> bool {
+    for k in 0u64..4u64 {
+        if a[k] == b[k] || a[k] == gone || b[k] == gone { continue }
+        let origin = points[a[k].to_u64()]
+        if q_turned(points[b[k].to_u64()].sub(origin), src.sub(origin), dst.sub(origin)) { return true }
+    }
+    false
+}
+
+@inline(always)
+priv fn QThree.cross_near(a: QThree, b: QThree) -> QThree {
+    QThree { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@inline(always)
+priv fn QThree.dot_near(a: QThree, b: QThree) -> simd<f32, 4> { a.x * b.x + a.y * b.y + a.z * b.z }

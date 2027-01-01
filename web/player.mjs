@@ -3449,7 +3449,6 @@ export function createGpuDriver(device, options = {}) {
     hasTimestamps: () => hasTimestamps,
     lastDrawTiming: () => ({ wasmPrepareMs: lastWasmPrepareMs, decodeMs: lastDecodeMs, submitMs: lastSubmitMs }),
     latestGpuPassTimings: () => executor.latestGpuPassTimings(),
-    capturePassIntervals: on => e.pe_gpu_timing_capture?.(meter, on),
     drainGpuTimings: () => drainTimings(e.pe_gpu_timing_rows, Float32Array),
     drainGpuSpans: () => drainTimings(e.pe_gpu_timing_spans, Float64Array),
     latestPresentTiming: () => safeJsonParse(readStringExport('pe_gpu_timing_present', [meter]), null),
@@ -4913,7 +4912,6 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
     hasTimestamps: () => hasTimestamps,
     lastDrawTiming: () => null,
     latestGpuPassTimings: () => null,
-    capturePassIntervals: on => e.pe_gpu_timing_capture?.(meter, on),
     drainGpuTimings: () => drainTimings(e.pe_gpu_timing_rows, Float32Array),
     drainGpuSpans: () => drainTimings(e.pe_gpu_timing_spans, Float64Array),
     latestPresentTiming: () => safeJsonParse(readStringExport('pe_gpu_timing_present', [meter]), null),
@@ -5915,12 +5913,6 @@ export class Renderer {
     return this._driver?.latestGpuPassTimings?.() ?? null
   }
 
-  capturePassIntervals(on) {
-    if (Boolean(this._capturePassIntervals) === on) return
-    this._driver.capturePassIntervals?.(on)
-    this._capturePassIntervals = on
-  }
-
   drawAll36Demo() {
     const { exports: e } = requireWasm()
     const res = this._driver.executeSessionFrame(this._handle, (h, ptr, words) => e.pe_gpu_frame_all36(h, ptr, words), { isDraw: true })
@@ -6110,7 +6102,6 @@ export class Renderer {
     this._driver.applyGpuTimings(report)
     if (!measured) report.memoryEstimate = e.memory.buffer.byteLength
     report.timing = {
-      ...report.timing,
       cpuMs: this._lastDrawMs,
       draws: this._lastHeader?.drawCalls ?? 0,
       dispatches: this._lastHeader?.computeDispatches ?? 0,

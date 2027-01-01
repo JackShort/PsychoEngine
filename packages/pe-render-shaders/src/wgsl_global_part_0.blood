@@ -18,20 +18,6 @@ const oe_lit:u32=256u;
 const oe_standard:u32=512u;
 fn oe_has(flag:u32)->bool{return (oe_forward_absent&flag)==0u;}
 
-
-fn decal_bind_bins(local_p:vec3f)->vec3u{
-    return vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
-}
-fn decal_world_bins(p:vec3f)->vec3u{
-    return bitcast<vec3u>(vec3i(floor(p*vec3f(16.,8.,16.))))&vec3u(7u,3u,7u);
-}
-fn decal_bin_bits(p:vec3f,local_p:vec3f,world_only:bool)->u32{
-    let local_bin=decal_bind_bins(local_p);
-    let world_bin=decal_world_bins(p);
-    let bit=select(local_bin+vec3u(12u,18u,26u),world_bin+vec3u(12u,20u,24u),world_only);
-    return (1u<<bit.x)|(1u<<bit.y)|(1u<<bit.z);
-}
-
 struct AirCell {
     center:vec4f,
     radius:vec4f,
@@ -143,6 +129,7 @@ struct Frame {
 
     shadow_book:vec4u,
     air_reach:vec4f,
+    clear_air:vec4f,
 }/*OE_FRAME_GEOMETRY*/
 @group(0) @binding(0) var<uniform> f: Frame;
 /*OE_GEOMETRY_ACCESS*/
@@ -697,29 +684,42 @@ fn horizon(v:vec3f)->vec3f{
     if cloud_sky_coupled(){return cloud_sky_panorama(v);}
     return integrated_sky(v);
 }
-fn aerial_transmittance(origin:vec3f,target_p:vec3f,d:f32)->f32{
-    let h=max(vec2f(0.),vec2f(origin.y,target_p.y)-f.aerial.z)/max(.001,f.aerial.y);
+
+
+
+const AIR_MOLECULES=vec3f(6.7666e-6,1.32e-5,2.9456e-5);
+const AIR_DUST=vec3f(.84615,1.,1.22222);
+struct Air{
+    through:vec3f,
+    share:vec3f,
+}
+
+fn air_mean(h:vec2f)->f32{
     let span=abs(h.y-h.x);
-    let density=exp(-min(h.x,h.y))*select(1.-span*.5,(1.-exp(-span))/max(.0001,span),span>.001);
-    return exp(-d*(f.aerial.x*density+f.aerial.w));
-}
-fn atmosphere(p:vec3f,c:vec3f,dir:vec3f,d:f32)->vec3f{
-    let through=aerial_transmittance(f.eye.xyz,p,d);
-    return mix(horizon(dir),c,through);
+    return exp(-min(h.x,h.y))*select(1.-span*.5,(1.-exp(-span))/max(.0001,span),span>.001);
 }
 
+fn air_beyond(per_metre:f32,height:f32,rise:f32)->f32{
+    let level=sqrt(1.5707963*f.clear_air.w*per_metre);
+    return exp(-height*per_metre)/per_metre*level/((level-1.)*max(rise,0.)+1.);
+}
 
+fn below_base(y:vec2f)->f32{
+    let base=select(1500.,f.cloud_shell.y-f.aerial.z,f.cloud_shell.z>0.);
+    let low=min(y.x,y.y);
+    return sat((base-low)/max(max(y.x,y.y)-low,1.));
+}
+fn aerial_perspective(origin:vec3f,p:vec3f,d:f32)->Air{
+    return air_between(origin,p,d,1.);
+}
 
+fn air_between(origin:vec3f,p:vec3f,d:f32,falling:f32)->Air{
+    let y=max(vec2f(0.),vec2f(origin.y,p.y)-f.aerial.z);
+    let fog=d*(f.aerial.x*air_mean(y/max(.001,f.aerial.y))+f.aerial.w*falling*below_base(y));
+    var air=vec3f(0.);
+    var whole=vec3f(1.);
+    if f.clear_air.x>0.{
+        air=d*(AIR_MOLECULES*air_mean(y*f.clear_air.x)+AIR_DUST*(f.clear_air.z*air_mean(y*f.clear_air.y)));
 
-
-
-fn pack_hdr20(c_in:vec3f)->u32{
-    let c=clamp(c_in,vec3f(0.),vec3f(65504.));
-    let m=max(c.r,max(c.g,c.b));
-    if m<=1e-5{return 0u;}
-    let ef=clamp(floor(log2(m))+1.,-15.,16.);
-    let scale=exp2(-ef);
-    let r=min(31u,u32(round(c.r*scale*31.)));
-    let g=min(31u,u32(round(c.g*scale*31.)));
-    let b=min(31u,u32(round(c.b*scale*31.)));
+        let rise=(p.y-origin.y)/max(d,.001);
 "#

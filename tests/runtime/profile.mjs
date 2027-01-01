@@ -5,9 +5,7 @@ import {readFileSync} from 'node:fs'
 
 const columns={
  frames:['frame','stamp','tick','interval','simulation','encode','streaming','pose','instances','lightingCpu','worker','receipt','hud','wasm','scale','speed','interpolation','sequence','targetHz','displayMs','busyCallbacks','heldCallbacks','submitDelay','resumeDelay'],
- // Game._collectTicks measures through stamp 3, then 3→4, 4→5, 5→6.
- // vm (1→2) is already part of prePhysics.
- cpu:['tick','simulationTick','vm','prePhysics','physics','commit','trail'],
+ cpu:['tick','simulationTick','vm','orders','steering','crowd','resolution'],
  gpu:['frame','gpu','culling','shadowNear','shadowFar','giUpdate','forward','pyramid','atmosphere','reconstruct','bloom','transfer']
 }
 function dist(values){
@@ -87,26 +85,14 @@ export function passOverlapSummary(gpu,buffers=[]){
     normalizedMs:dist(normByPass[name]),
   })).filter(p=>p.raw.n>0).sort((a,b)=>(b.meanNormalizedMs??0)-(a.meanNormalizedMs??0))
   // Aggregate exact sweep-line interval attribution from renderer.report().timing when present.
-  // Readbacks can trail the picture that triggered a report. Count a batch
-  // once, and only when its frame is in this measurement window.
-  const eligible=new Set(gpu.map(row=>row[0]))
-  const timedSnapshots=buffers.map(b=>b?.timing).filter(t=>t&&Array.isArray(t.passes)&&Number.isFinite(t.totalMs)&&t.totalMs>0&&
-    (t.frame==null||eligible.delete(t.frame)))
+  const timedSnapshots=buffers.map(b=>b?.timing).filter(t=>t&&Array.isArray(t.passes)&&Number.isFinite(t.totalMs)&&t.totalMs>0)
   let intervals=null
   if(timedSnapshots.length){
     const byPass=new Map()
     for(const snap of timedSnapshots){
-      // Several views or dispatches can share a label within a frame.
-      const frameTotals=new Map()
       for(const p of snap.passes){
         const passName=p.name??p.label
         if(!passName)continue
-        if(!frameTotals.has(passName))frameTotals.set(passName,{...p})
-        else for(const key of ['rawMs','exclusiveMs','attributedMs','attributedShare','watermarkDeltaMs']){
-          frameTotals.get(passName)[key]+=p[key]
-        }
-      }
-      for(const [passName,p] of frameTotals){
         let entry=byPass.get(passName)
         if(!entry){entry={raw:[],exclusive:[],attributed:[],share:[],watermark:[]};byPass.set(passName,entry)}
         entry.raw.push(p.rawMs);entry.exclusive.push(p.exclusiveMs);entry.attributed.push(p.attributedMs)
@@ -477,11 +463,6 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
      columns[key].forEach((name,i)=>{quantiles[name]=dist(data.map(r=>r[i]))})
   }
   quantiles.vmActive=dist(cpu.map(r=>r[2]).filter(n=>n>0))
-  // Keep old summary lookups valid when comparing existing captures.
-  quantiles.orders=quantiles.prePhysics
-  quantiles.steering=quantiles.physics
-  quantiles.crowd=quantiles.commit
-  quantiles.resolution=quantiles.trail
   const {interval,simulationTick,vmActive}=quantiles
   const peaks=raw.buffers.filter(s=>s.frame>=frames[0][0]&&s.frame<=frames.at(-1)[0]+(fixed?0:31))
   const gpuBytes=peaks.length?Math.max(...peaks.map(s=>s.bytes)):null

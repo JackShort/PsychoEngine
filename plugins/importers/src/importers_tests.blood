@@ -969,8 +969,9 @@ test "models_refinement_schema_enrichment_and_full_lifecycle_parity" {
     let base_schema = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"base\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"digest\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"},\"settings\":{\"type\":\"object\"}},\"required\":[\"base\",\"id\",\"digest\",\"mode\"]}")?
     let enriched = pe_plugin.AuthorPlugin.enrich_input_schema(plug, "models.refinement", base_schema)
     let enc_schema = std.json.encode<std.json.Value>(enriched)
-    assert enc_schema.contains("\"contourSupport\":{\"type\":\"boolean\"")
-    assert enc_schema.contains("\"nearSupportKiB\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":32")
+    assert enc_schema.contains("\"pageKiB\":{\"type\":\"integer\",\"minimum\":32,\"maximum\":2048")
+    // The cooker adds no extra faces, so nobody can ask for them
+    assert !enc_schema.contains("contourSupport") && !enc_schema.contains("upportKiB")
     assert enc_schema.contains("\"enum\":[\"auto\",\"on\",\"off\"]")
 
     // Prepare immutable model bytes & asset record matching `model_refinement.py`
@@ -986,15 +987,16 @@ test "models_refinement_schema_enrichment_and_full_lifecycle_parity" {
     let blobs = pe_codec.SortedMap.new<Vec<u8>>()
     let _ = blobs.insert(digest.clone(), move raw_bytes)
 
-    // 1. All 5 invalid requests from `tests/e2e/model_refinement.py` must be rejected with expected messages!
-    let bad_cases: [(str, str); 5] = [
-        ("{\"id\":\"crown\",\"digest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"mode\":\"on\",\"settings\":{\"contourSupport\":true,\"pageKiB\":144}}", "digest changed"),
-        ("{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"off\",\"settings\":{\"contourSupport\":true,\"pageKiB\":144}}", "require mode on"),
+    // 1. All 6 invalid requests from `tests/e2e/model_refinement.py` must be rejected with expected messages!
+    let bad_cases: [(str, str); 6] = [
+        ("{\"id\":\"crown\",\"digest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"mode\":\"on\",\"settings\":{\"pageKiB\":144,\"pixelError\":2}}", "digest changed"),
+        ("{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"off\",\"settings\":{\"pageKiB\":144,\"pixelError\":2}}", "require mode on"),
         ("{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"distribute\":true}}", "distribute"),
         ("{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"pageKiB\":4096}}", "pageKiB"),
-        ("{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"nearSupportKiB\":33}}", "nearSupportKiB"),
+        ("{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"nearSupportKiB\":20}}", "settings.clustered.nearSupportKiB: this engine adds no extra faces"),
+        ("{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"contourSupport\":true}}", "contourSupport"),
     ]
-    for ci in 0u64..5u64 {
+    for ci in 0u64..6u64 {
         let (req, want_reason) = bad_cases[ci]
         match run_importers_with_store(mut records, blobs, "models.refinement", req) {
             .Ok(_) => assert false
@@ -1003,12 +1005,12 @@ test "models_refinement_schema_enrichment_and_full_lifecycle_parity" {
         }
     }
 
-    // 2. mode="on" with {contourSupport:true, pageKiB:144} updates only settings.clustered, keeps bytes immutable!
+    // 2. mode="on" with {pageKiB:144, pixelError:2} updates only settings.clustered, keeps bytes immutable!
     let (out1, ctx1) = match run_importers_with_store(
         mut records,
         blobs,
         "models.refinement",
-        "{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"contourSupport\":true,\"pageKiB\":144}}",
+        "{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"pageKiB\":144,\"pixelError\":2}}",
     ) {
         .Ok(r) => move r
         .Err(_) => { assert false; return }
@@ -1019,7 +1021,7 @@ test "models_refinement_schema_enrichment_and_full_lifecycle_parity" {
     assert mo_json_str(v1, "sha256", "") == expected_sha
     assert mo_json_bool(v1, "changed", false)
     assert v1.get_view("previous") is .Some(.Null)
-    assert out1.contains("\"configured\":{\"contourSupport\":true,\"pageKiB\":144}")
+    assert out1.contains("\"configured\":{\"pageKiB\":144,\"pixelError\":2}")
     assert out1.contains("\"appliesAt\":\"build\"")
 
     // 3. Re-applying exact same policy yields changed:false while still emitting a record write for save_edit!
@@ -1027,7 +1029,7 @@ test "models_refinement_schema_enrichment_and_full_lifecycle_parity" {
         mut records,
         blobs,
         "models.refinement",
-        "{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"contourSupport\":true,\"pageKiB\":144}}",
+        "{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"pageKiB\":144,\"pixelError\":2}}",
     ) {
         .Ok(r) => move r
         .Err(_) => { assert false; return }
@@ -1036,18 +1038,18 @@ test "models_refinement_schema_enrichment_and_full_lifecycle_parity" {
     let v_noop = std.json.Value.parse(out_noop)?
     assert !mo_json_bool(v_noop, "changed", true)
 
-    // 4. Add nearSupportKiB:20 -> previous is prior policy, configured has nearSupportKiB:20
+    // 4. Add leafTriangles:128 -> previous is prior policy, configured has leafTriangles:128
     let (out2, _) = match run_importers_with_store(
         mut records,
         blobs,
         "models.refinement",
-        "{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"contourSupport\":true,\"nearSupportKiB\":20,\"pageKiB\":144}}",
+        "{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"leafTriangles\":128,\"pageKiB\":144,\"pixelError\":2}}",
     ) {
         .Ok(r) => move r
         .Err(_) => { assert false; return }
     }
-    assert out2.contains("\"previous\":{\"contourSupport\":true,\"pageKiB\":144}")
-    assert out2.contains("\"configured\":{\"contourSupport\":true,\"nearSupportKiB\":20,\"pageKiB\":144}")
+    assert out2.contains("\"previous\":{\"pageKiB\":144,\"pixelError\":2}")
+    assert out2.contains("\"configured\":{\"leafTriangles\":128,\"pageKiB\":144,\"pixelError\":2}")
 
     // 5. mode="off" -> previous is prior policy, configured is false, resolved is null
     let (out3, _) = match run_importers_with_store(

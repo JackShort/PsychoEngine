@@ -1,0 +1,149 @@
+/// The sums four at a time against the sums one at a time, bit for bit.
+namespace art
+
+@derive(Copy)
+priv struct LanesDice { state: u64 }
+
+@overflow(wrap)
+priv fn LanesDice.next(mut d: LanesDice) -> u64 {
+    d.state = d.state * 6364136223846793005u64 + 1442695040888963407u64
+    d.state >> 33u64
+}
+
+/// From 0 up to 1.
+priv fn LanesDice.unit(mut d: LanesDice) -> f32 { (d.next() & 0xff_ffffu64).to_f32() / 16777216.0f32 }
+
+/// Coordinates between 0 and 1: any, with few digits, close together, or on a line.
+priv fn LanesDice.place(mut d: LanesDice, style: u64) -> f32 {
+    match style {
+        0u64 => d.unit(),
+        1u64 => (d.next() % 17u64).to_f32() * 0.0625f32,
+        2u64 => 0.75f32 + d.unit() * 1e-5f32,
+        3u64 => if d.next() % 3u64 == 0u64 { 0.5f32 } else { d.unit() },
+        _ => (d.next() % 3u64).to_f32() * 0.1f32,
+    }
+}
+
+priv fn LanesDice.sample(mut d: LanesDice, style: u64) -> f32 {
+    match style {
+        0u64 => d.unit() * 2.0f32 - 1.0f32,
+        1u64 => (d.next() % 9u64).to_f32() * 0.125f32 - 0.5f32,
+        2u64 => (d.unit() - 0.5f32) * 1e8f32,
+        3u64 => (d.unit() - 0.5f32) * 1e-22f32,
+        4u64 => (d.unit() - 0.5f32) * 1e-37f32,
+        _ => 0.0f32,
+    }
+}
+
+priv fn lanes_same(a: f32, b: f32) -> bool { std.f32.to_bits(a) == std.f32.to_bits(b) }
+
+priv fn lanes_same_row(a: view QRow, b: view QRow) -> bool {
+    lanes_same(a.dir.x, b.dir.x) && lanes_same(a.dir.y, b.dir.y) && lanes_same(a.dir.z, b.dir.z) && lanes_same(a.end, b.end)
+}
+
+priv fn lanes_same_form(a: view QForm, b: view QForm) -> bool {
+    lanes_same_row(a.square, b.square) && lanes_same_row(a.mixed, b.mixed) && lanes_same_row(a.linear, b.linear)
+}
+
+test "mesh optimizer sums four at a time have the bits of the sums one at a time" {
+    let d = LanesDice { state: 7u64 }
+    let n = 24u64
+    let compared = 0u64
+    for round in 0u64..330u64 {
+        let ch = round % 33u64
+        let place = round % 5u64
+        let style = (round / 5u64) % 6u64
+        let points: Vec<pe_math.Vec3> = []
+        for _ in 0u64..n { points.push(pe_math.Vec3.new(d.place(place), d.place(place), d.place(place))) }
+        let samples: Vec<f32> = []
+        for _ in 0u64..n * ch { samples.push(d.sample(style)) }
+        let ids: Vec<u32> = []
+        // Not a multiple of four triangles, and some of them have no area.
+        for _ in 0u64..(30u64 + round % 4u64) * 3u64 { ids.push((d.next() % n).to_u32()) }
+        let roots: Vec<u32> = []
+        for i in 0u64..n { roots.push(i.to_u32()) }
+        assert q_fits_lanes(points.view_of(), samples.view_of())
+
+        let geometry = Vec.filled<QForm>(n, QForm.zero())
+        let forms = Vec.filled<QForm>(n, QForm.zero())
+        let gradients = Vec.filled<QRow>(n * ch, QRow.zero())
+        q_add_faces(
+            points.view_of(), ids.view_of(), roots.view_of(), samples.view_of(), ch,
+            mut geometry.items.slice_mut(0u64, n), mut forms.items.slice_mut(0u64, n),
+            mut gradients.items.slice_mut(0u64, n * ch),
+        )
+        let geometry_one = Vec.filled<QForm>(n, QForm.zero())
+        let forms_one = Vec.filled<QForm>(n, QForm.zero())
+        let gradients_one = Vec.filled<QRow>(n * ch, QRow.zero())
+        for i in 0u64..ids.len() / 3u64 {
+            let a = ids[i * 3u64].to_u64()
+            let b = ids[i * 3u64 + 1u64].to_u64()
+            let c = ids[i * 3u64 + 2u64].to_u64()
+            let form = QForm.triangle(points[a], points[b], points[c], 1.0f32)
+            for v in [a, b, c] { geometry_one[v].add(form) }
+            if ch > 0u64 {
+                q_add_attributes_slices(
+                    points.view_of(), samples.view_of(), ch, ch & ~3u64,
+                    mut forms_one.items.slice_mut(0u64, n), mut gradients_one.items.slice_mut(0u64, n * ch), a, b, c,
+                )
+            }
+        }
+        for i in 0u64..n { assert lanes_same_form(geometry[i], geometry_one[i]) && lanes_same_form(forms[i], forms_one[i]) }
+        for i in 0u64..n * ch { assert lanes_same_row(gradients[i], gradients_one[i]) }
+        if ch == 0u64 || !q_forms_fit(geometry.view_of()) || !q_forms_fit(forms.view_of()) { continue }
+
+        for a in 0u64..n {
+            for b in 0u64..n {
+                let e = q_edge_errors(
+                    geometry[a], geometry[b], points.view_of(), forms.view_of(), gradients.view_of(), samples.view_of(),
+                    ch, a, b,
+                )
+                assert lanes_same(e[0u64], geometry[a].distance(points[b])) && lanes_same(e[1u64], geometry[b].distance(points[a]))
+                assert lanes_same(e[2u64], q_attr_error_slices(
+                    points.view_of(), forms.view_of(), gradients.view_of(), samples.view_of(), ch, a, b,
+                ))
+                assert lanes_same(e[3u64], q_attr_error_slices(
+                    points.view_of(), forms.view_of(), gradients.view_of(), samples.view_of(), ch, b, a,
+                ))
+                compared += 1u64
+            }
+        }
+    }
+    assert compared > 100000u64
+}
+
+test "mesh optimizer flip test for four edges agrees with the test for one" {
+    let d = LanesDice { state: 11u64 }
+    let n = 16u64
+    let flips = 0u64
+    let rounds = 20000u64
+    for round in 0u64..rounds {
+        let place = round % 5u64
+        let points: Vec<pe_math.Vec3> = []
+        // The last ones went out of range when they were scaled.
+        let odd = if round % 50u64 == 0u64 { std.f32.INFINITY } else if round % 50u64 == 1u64 { std.f32.NAN } else { 1.0f32 }
+        for i in 0u64..n {
+            let flat = if round % 2u64 == 0u64 { d.place(place) * 1e-3f32 } else { d.place(place) }
+            points.push(pe_math.Vec3.new(d.place(place), d.place(place), if i == 5u64 { flat * odd } else { flat }))
+        }
+        let changes: Vec<u32> = []
+        for i in 0u64..n { changes.push(if d.next() % 4u64 == 0u64 { (d.next() % n).to_u32() } else { i.to_u32() }) }
+        let edges: Vec<QEdge> = []
+        for _ in 0u64..round % 7u64 {
+            edges.push(QEdge { next: (d.next() % n).to_u32(), prev: (d.next() % n).to_u32() })
+        }
+        let starts = [0u32, edges.len().to_u32()]
+        let dst = 1u64 + d.next() % (n - 1u64)
+        let expected = false
+        for e in edges {
+            let a = changes[e.next.to_u64()].to_u64()
+            let b = changes[e.prev.to_u64()].to_u64()
+            if a == b || a == dst || b == dst { continue }
+            let origin = points[a]
+            if q_turned(points[b].sub(origin), points[0u64].sub(origin), points[dst].sub(origin)) { expected = true }
+        }
+        assert q_flips_lanes(starts, edges.view_of(), points.view_of(), changes.view_of(), 0u64, dst) == expected
+        if expected { flips += 1u64 }
+    }
+    assert flips > rounds / 10u64 && flips < rounds
+}

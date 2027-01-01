@@ -170,20 +170,6 @@ fn Painter.draw_phase_begin(
     }
 }
 
-/// Virtual texture feedback asks about the foremost streamed decal on every
-/// fourth pixel. If no paint uses a streamed layer, the answer is always
-/// zero. Check the final merged rows once, retaining their full shading.
-priv fn decals_in_array(g: view GroundDecals, layers: [Option<VtEntry>]) -> bool {
-    if g.textured == 0u64 { return true }
-    for i in 0u64..g.rows.len() {
-        let texture = g.rows[i].texture
-        if texture < 1.0f32 { continue }
-        let slot = texture.to_u64() - 1u64
-        if slot >= layers.len() || layers[slot] is .Some(_) { return false }
-    }
-    true
-}
-
 @inline(never)
 fn Painter.draw_phase_prepare(
     mut t: Painter,
@@ -278,6 +264,7 @@ fn Painter.draw_phase_prepare(
         if !t.scene[0u64].living.is_empty() { t.scene[0u64].living[0u64].light.set_model_bias(room, bias) }
         t.scene[0u64].lists.frame.haze = .Some(haze_view.frustum)
         t.scene[0u64].lists.frame.strands = !t.is_hair_tying() && q.has(SHADE_STRANDS)
+        t.scene[0u64].lists.frame.raises = !t.scene[0u64].refine.is_empty() && q.has(SHADE_DISPLACEMENT)
         if t.signals.baked { t.follow_bake(mut k, p.sky)? }
         t.light.lamps.shadows.plan.detail = t.scene[0u64].turn(mut k, p, p.lens.sight().clip, !t.smooth.is_temporal())?
         t.scene[0u64].look(mut k, p, p.lens.sight_beside(aside), views.frustums, q.cascades,
@@ -356,11 +343,6 @@ fn Painter.draw_phase_prepare(
     if !secondary {
         t.air.decals.commit(mut k, mut ds.f, repainted, t.light.lamps.cells, t.wear.links.view_of())?
         t.apply_extra_decals(mut k, mut ds.f, p, q)?
-        if t.air.decals.active > 0u64 && t.wear.has_tiles() && decals_in_array(t.air.decals, t.wear.tiles.state.entries.view_of()) {
-            // Bit 3 of shading.y is read only by tile feedback.
-            let at = OFF_FRAME_SHADING + 4u64
-            ds.f.word(at, frame_word_at(ds.f, at) | 8u32)
-        }
         if lamp_ask is .Some(_) { finish_frame_lamps(mut t.light.lamps, mut t.extras.lamps, mut k, mut ds.f, q, lamp_rows.view_of())? }
     }
     let absent = p.lacking() & ~lamp_feats
@@ -369,7 +351,7 @@ fn Painter.draw_phase_prepare(
     if !toggles.fog { absent |= FWD_ABSENT_AIR_CELLS }
     if t.sky_model == .Hillaire && p.air.own is .None { absent &= ~FWD_ABSENT_SKY_IMAGE }
     if t.surfaces.absent & ~absent != 0u32 {
-        let next = Surfaces.new(mut k.dev, t.signals, t.module, t.surfaces.absent & absent, t.reads.view_of(), t.crowd)?
+        let next = Surfaces.new(mut k.dev, t.signals, t.module, t.surfaces.absent & absent, t.reads.view_of(), t.crowd, t.scenery.stands)?
         t.surfaces.give_back(mut k)
         t.surfaces = move next
     }
@@ -470,11 +452,6 @@ fn Painter.draw_phase_after_precompute(
         } else {
             t.extras.spine.record_skipped(.PreCompute, "hair_groom_sim_dsm", if ds.toggles.hair_groom { "no_provider" } else { "toggle_off" }, "toggle", "hair_groom", ds.toggles.hair_groom)
         }
-        if ds.toggles.nanite_tessellation && pre_disp > 0u32 {
-            t.extras.spine.record_executed(.PreCompute, "nanite_tessellation", "plugin", "nanite_tessellation", true, pre_lease_delta, pre_disp, 0u32)
-        } else {
-            t.extras.spine.record_skipped(.PreCompute, "nanite_tessellation", if ds.toggles.nanite_tessellation { "no_provider" } else { "toggle_off" }, "toggle", "nanite_tessellation", ds.toggles.nanite_tessellation)
-        }
     }
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.VertexDeform.ordinal()
 }
@@ -485,6 +462,7 @@ fn Painter.draw_phase_pre_shadow(
     mut k: Keeper,
     mut ds: DrawFrameState,
     p: Picture,
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Option<gpu.Fence> fails { KeepError, pe_gpu_abi.AbiError } {
     if !ds.secondary {
         if ds.toggles.clouds {
@@ -503,7 +481,16 @@ fn Painter.draw_phase_pre_shadow(
         return .Some(k.submit(ds.e)?)
     }
     let before_cull = ds.e.stream.compute_dispatches
-    if ds.moves { t.scene[0u64].cull(mut k, mut ds.e, t.frame, t.air.hidden(), false, !ds.ids && p.cluster_depth)? }
+    if ds.moves {
+        t.scene[0u64].cull(mut k, mut ds.e, t.frame, t.air.hidden(), false, !ds.ids && p.cluster_depth)?
+        if t.scene[0u64].refines() {
+            let ctx = t.make_stage_ctx(.MeshRefine, t.canvas.painted, t.canvas.color, t.drawn, ds.turn)
+            ctx.refine = t.scene[0u64].refine_work(mut ds.e, t.reads, p.tier)
+            on_stage(.MeshRefine, ctx, mut ds.e, mut k.dev)
+            t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.MeshRefine.ordinal()
+            t.scene[0u64].name_refined(mut k, mut ds.e, false)?
+        }
+    }
     if !t.scenery.order.is_empty() { t.scenery.order[0u64].encode(mut k, mut ds.e, t.frame, t.air.pyramid.fine)? }
     t.scenery.refine(mut k, mut ds.e, t.frame, t.air.hidden(), false, !ds.ids && p.cluster_depth)?
     if ds.e.stream.compute_dispatches != before_cull { t.journal.add(.Visibility) }

@@ -73,7 +73,6 @@ pub struct CustomBuildPlan {
     pub entry_blood: str
     pub venom_command: Vec<str>
     pub manifest_sha256: str
-    pub contact_witnesses: bool = false
     /// The packages whose plugins are linked into the target world / tool
     pub in_world: Vec<str>
     /// Presentation providers without a simulation tick.
@@ -103,26 +102,7 @@ pub fn is_plugin_config_enabled(val: std.json.Value) -> bool {
 
 /// Auto-detects enabled plugin IDs from a `game.json` document string.
 pub fn detect_plugins_from_game_json(game_json: str) -> Result<Vec<str>, engine.EngineFault> {
-    let ignored = false
-    detect_project_features(game_json, mut ignored)
-}
-
-priv fn detect_project_features(game_json: str, mut contact_witnesses: bool) -> Result<Vec<str>, engine.EngineFault> {
-    // Reuse the project decode. No entity, scene, package or asset scan.
     let v = engine.parse_json_obj(game_json)?
-    if v.get_view("play") is .Some(play) {
-        if play.get_view("physics") is .Some(physics) {
-            if physics.get_view("contactWitnessLayers") is .Some(value) {
-                let .Some(mask) = value.as_u64() else {
-                    return .Err(engine.EngineFault.new("invalid_request", "contactWitnessLayers needs a u32 layer mask"))
-                }
-                if mask > 4294967295u64 {
-                    return .Err(engine.EngineFault.new("invalid_request", "contactWitnessLayers exceeds a u32 layer mask"))
-                }
-                contact_witnesses = mask != 0u64
-            }
-        }
-    }
     let out = Vec.new<str>()
     if v.get_view("pluginConfigs") is .Some(.Object { keys, values }) {
         for i in 0u64..keys.len() {
@@ -320,7 +300,6 @@ pub fn CustomBuildPlan.to_json(plan: CustomBuildPlan, output_dir: str, compiled:
     jb.push_str(plan.limit())
     jb.push_raw(",\"venomCommand\":")
     jb.push_str_list(plan.venom_command.view_of())
-    if plan.contact_witnesses { jb.push_raw(",\"contactWitnesses\":true") }
     jb.push_raw(",\"manifestSha256\":")
     jb.push_str(plan.manifest_sha256)
     jb.push_raw(",\"compiled\":")
@@ -388,7 +367,7 @@ priv fn custom_player_sources(engine_root: str) -> PlayerMarks needs { std.sys.E
     if !(std.sys.Fs.exists(script) catch { _ => false }) {
         return PlayerMarks { native: world.player_sources(), web: world.web_player_sources() }
     }
-    let cmd = std.sys.command("python3")
+    let cmd = std.sys.command(engine.python_program())
     std.sys.arg(mut cmd, "-B")
     std.sys.arg(mut cmd, script)
     let done = std.sys.Process.run_status(cmd) catch { _ => return PlayerMarks {} }
@@ -413,7 +392,6 @@ priv fn write_custom_build(req: CustomBuildRequest, sources: PlayerMarks) -> Res
         return .Err(engine.EngineFault.new("invalid_request", "--output <DIR> is required"))
     }
 
-    let witnesses = false
     let detected: Option<Vec<str>> = match req.project_dir {
         .Some(pdir) => {
             let norm_p = normalize_path(pdir)
@@ -423,7 +401,7 @@ priv fn write_custom_build(req: CustomBuildRequest, sources: PlayerMarks) -> Res
                 let raw = std.sys.Fs.read_text(gj_path) catch {
                     _ => return .Err(engine.EngineFault.new("io_error", "failed to read '${gj_path}'"))
                 }
-                .Some(detect_project_features(raw, mut witnesses)?)
+                .Some(detect_plugins_from_game_json(raw)?)
             } else {
                 return .Err(engine.EngineFault.new("not_a_project", "'${pdir}' holds no game.json"))
             }
@@ -439,12 +417,11 @@ priv fn write_custom_build(req: CustomBuildRequest, sources: PlayerMarks) -> Res
     }
 
     let workspace = match req.target {
-        .Desktop => PlayerFiles.gather_runtime(.Desktop, req.engine_root, chosen.view_of(), req.third_party.view_of(), req.output_dir, witnesses)?
-        .Web => PlayerFiles.gather_web(req.engine_root, chosen.view_of(), req.third_party.view_of(), req.output_dir, witnesses)?
+        .Desktop => PlayerFiles.gather_runtime(.Desktop, req.engine_root, chosen.view_of(), req.third_party.view_of(), req.output_dir)?
+        .Web => PlayerFiles.gather_web(req.engine_root, chosen.view_of(), req.third_party.view_of(), req.output_dir)?
         .Pe => PlayerFiles.gather_pe(req.engine_root, plan.enabled, req.third_party.view_of(), req.output_dir)?
     }
 
-    plan.contact_witnesses = workspace.contact_witnesses
     workspace.mark_sources(sources)
     workspace.write_to(req.output_dir, req.engine_root, req.third_party.view_of(), req.force)?
     plan.describe_workspace(workspace, req.release)

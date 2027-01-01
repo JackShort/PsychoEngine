@@ -1,0 +1,165 @@
+/// How far the clip of an actor got in the last tick, for the scripts: the time on the clip, its markers
+/// that the clock passed, and how far its root went. It is read from the poses of the last two ticks, so
+/// a saved or repeated tick tells the same again.
+namespace world
+
+/// A clip that runs very fast passes no more markers than this in one tick.
+const MAX_PASSED_MARKERS: u64 = 512u64
+
+pub struct ClipProgress {
+    /// On the clip, in its own seconds: from 0 to `duration`
+    pub time: f32
+    pub duration: f32
+    /// It does not repeat and holds its last frame
+    pub ended: bool
+    /// In the axes of the world, if the model has a root motion for this clip
+    pub root: Option<[f32; 3]>
+    /// By name, in the order in which they were passed
+    pub markers: Vec<str>
+}
+
+/// The clock of a clip in the last tick, in its seconds and not wrapped
+@derive(Copy)
+priv struct ClipSpan {
+    from: f32
+    to: f32
+    /// It began or was set in this tick, so there is no way from `from` to `to`
+    entered: bool
+}
+
+/// The names of the markers that lie on the way. The end of the way belongs to it and its start does not,
+/// so none is told twice.
+priv fn MotionClip.passed(c: MotionClip, span: ClipSpan, looping: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.markers.is_empty() || !(c.seconds > 1.0e-6f32) { return out }
+    let length = c.seconds.to_f64()
+    let (from, to) = (span.from.to_f64(), span.to.to_f64())
+    if span.entered {
+        let at = if looping { to - std.f64.floor(to / length) * length } else { to }
+        for m in c.markers { if m.time.to_f64() == at { out.push(m.name.clone()) } }
+        return out
+    }
+    if from == to { return out }
+    let first = if looping { std.f64.floor(std.f64.min(from, to) / length) - 1.0 } else { 0.0 }
+    let rounds = if looping { std.f64.floor(std.f64.max(from, to) / length) - first + 1.0 } else { 1.0 }
+    let count = std.f64.min(rounds, MAX_PASSED_MARKERS.to_f64()).to_u64()
+    for i in 0u64..count {
+        for j in 0u64..c.markers.len() {
+            let round = if to > from { first + i.to_f64() } else { first + rounds - 1.0 - i.to_f64() }
+            let m = c.markers[if to > from { j } else { c.markers.len() - 1u64 - j }]
+            let at = round * length + m.time.to_f64()
+            if !(if to > from { at > from && at <= to } else { at < from && at >= to }) { continue }
+            if out.len() == MAX_PASSED_MARKERS { return out }
+            out.push(m.name.clone())
+        }
+    }
+    out
+}
+
+/// Of an actor that walks by itself: whether it jumped to another sample in this tick, and whether its
+/// clip repeats
+priv fn gait_of(look: ActorLook) -> Option<(bool, bool)> {
+    let .Some(shared) = look.animation else { return .None }
+    let animation: view Animation = shared.view()
+    match animation.locomotion { .Some(gait) => .Some((gait.jumped, gait.looping)), .None => .None }
+}
+
+priv fn Arcade.clip_span(a: Arcade, place: u64, look: ActorLook, delay: f32, speed: f32, first_tick: bool) -> ClipSpan {
+    let now = a.poses.seconds_at(place)
+    let before = a.poses.seconds_before(place)
+    let entered = match a.poses.before_at(place) {
+        .Some(old) => {
+            if old.look.clip != look.clip { true }
+            else if gait_of(look) is .Some((jumped, _)) { jumped }
+            else if now == before { first_tick }
+            else { now != advance_seconds(before, Pace.of(old.look).rate) }
+        }
+        .None => true
+    }
+    ClipSpan { from: delay + before * speed, to: delay + now * speed, entered }
+}
+
+/// What the clip of the actor at this place of the poses did. None if it plays none, or a model without
+/// the times of its clips.
+fn Arcade.clip_progress_at(a: Arcade, place: u64, first_tick: bool) -> Option<ClipProgress> {
+    if a.timelines.clips.is_empty() { return .None }
+    let shown = a.poses.val_at_view(place) ?? return .None
+    let .Some(name) = shown.look.clip else { return .None }
+    let id = a.poses.key_at(place) ?? return .None
+    let binding = a.timelines.actors.get_view(id) ?? return .None
+    let clips = a.timelines.clips.get_view(binding.asset) ?? return .None
+    let clip = clips.get_view(name) ?? return .None
+    let looping = binding.looping
+    if gait_of(shown.look) is .Some((_, repeats)) { looping = repeats }
+    let speed = binding.speed
+    // Backwards, a clip that does not repeat starts at its end
+    let delay = if speed < 0.0f32 && !looping { clip.seconds } else { 0.0f32 }
+    let span = a.clip_span(place, shown.look, delay, speed, first_tick)
+    let time = pe_math.f32_clamp(span.to, 0.0f32, clip.seconds)
+    if looping && clip.seconds > 0.0f32 { time = span.to - std.f32.floor(span.to / clip.seconds) * clip.seconds }
+    let root: Option<[f32; 3]> = .None
+    let moved = a.timelines.sample_clip_root_delta(binding.asset, name, if span.entered { span.to } else { span.from }, span.to, looping)
+    if moved.valid {
+        let own = pe_math.Vec3.from_array(moved.translation).mul(pe_math.Vec3.from_array(binding.scale))
+        let on_actor = pe_math.Quat.from_array(binding.rotation).mul_vec3(own).mul(pe_math.Vec3.from_array(shown.at.scale))
+        root = .Some(pe_math.Quat.from_array(shown.at.rotation).normalize().mul_vec3(on_actor).to_array())
+    }
+    .Some(ClipProgress {
+        time, duration: clip.seconds, root
+        ended: !looping && (if speed < 0.0f32 { span.to <= 0.0f32 } else { span.to >= clip.seconds })
+        markers: clip.passed(span, looping)
+    })
+}
+
+/// As fields that follow others in an object
+fn push_clip_progress(mut jb: JsonBuf, p: ClipProgress) {
+    jb.push_raw(",\"clipTime\":")
+    jb.push_f32(p.time)
+    jb.push_raw(",\"clipDuration\":")
+    jb.push_f32(p.duration)
+    jb.push_raw(",\"clipEnded\":")
+    jb.push_bool(p.ended)
+    if p.root is .Some(v) {
+        jb.push_raw(",\"rootDelta\":")
+        jb.push_f32_3(v)
+    }
+    if p.markers.is_empty() { return }
+    jb.push_raw(",\"markers\":")
+    jb.push_raw(std.json.encode(p.markers))
+}
+
+/// The component `Animation` of an actor, or nothing if it has neither controls nor a clip with times.
+fn Arcade.animation_json(a: Arcade, id: str, tick: u32) -> str {
+    let place = a.poses.find(id) ?? return ""
+    let shown = a.poses.val_at_view(place) ?? return ""
+    let progress = a.clip_progress_at(place, tick <= 1u32)
+    if shown.look.animation is .None && progress is .None { return "" }
+    let controls = JsonBuf.with_capacity(192u64)
+    match shown.look.animation { .Some(shared) => push_animation_json(mut controls, shared.view(), true), .None => controls.push_raw("{}") }
+    let .Some(p) = progress else { return controls.into_str() }
+    let text = controls.into_str()
+    let out = JsonBuf.with_capacity(text.len() + 160u64)
+    out.push_raw("{\"clip\":")
+    out.push_str(shown.look.clip ?? "")
+    push_clip_progress(mut out, p)
+    if text.len() > 2u64 {
+        out.push_byte(44u8)
+        out.push_raw(text[1u64..text.len()])
+    } else {
+        out.push_byte(125u8)
+    }
+    out.into_str()
+}
+
+/// The markers that actors with scripts passed. A world whose models have none asks once.
+fn Arcade.see_markers(a: Arcade, plan: ScriptPlan, numbers: [u32], tick: u32, mut seen: ScriptSeen) {
+    seen.markers.clear()
+    if !a.timelines.has_markers || plan.bindings.is_empty() { return }
+    for place in 0u64..a.poses.len() {
+        if place >= numbers.len() { break }
+        let actor = numbers[place]
+        if actor == pe.NONE || plan.own[actor.to_u64()].len() == 0u32 { continue }
+        let .Some(p) = a.clip_progress_at(place, tick <= 1u32) else { continue }
+        for name in p.markers { seen.markers.push(SeenRow { actor, data: std.json.encode(name) }) }
+    }
+}

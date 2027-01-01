@@ -41,8 +41,6 @@ struct GpuTiming {
     last_end: u64
     closing: [u32; 3] = [0u32; 3]
     stamps: Vec<u64> = []
-    // Fixed-step profiles retain only one fresh batch, at the normal query cadence.
-    intervals: GpuIntervals = GpuIntervals {}
 }
 
 fn GpuTiming.new() -> GpuTiming {
@@ -170,17 +168,16 @@ priv fn gpu_pass_index(name: str, custom: std.json.Value) -> u64 {
     GPU_SPAN_WIDTH
 }
 
-fn GpuTiming.note(mut t: GpuTiming, name: str, pass: GpuPassTime) -> u64 {
-    if name.is_empty() { return t.names.len() }
+fn GpuTiming.note(mut t: GpuTiming, name: str, pass: GpuPassTime) {
+    if name.is_empty() { return }
     for i in 0u64..t.names.len() {
         if t.names[i] == name {
             if t.latest[i].frame <= pass.frame { t.latest[i] = pass }
-            return i
+            return
         }
     }
     t.names.push(name.clone())
     t.latest.push(pass)
-    t.names.len() - 1u64
 }
 
 fn GpuTiming.sample(t: GpuTiming, name: str) -> Option<GpuPassTime> {
@@ -237,7 +234,6 @@ fn GpuTiming.admit(mut t: GpuTiming, frame: u32, raw: [u64], metadata: str, trac
     let marks = [0u64; 17]
     let depth = 0u64
     let depth_end = 0u64
-    let capture = t.intervals.enabled && frame > t.intervals.frame
     for i in 0u64..items.len() {
         let at = prior + i * 2u64
         let a = raw[at]
@@ -251,15 +247,7 @@ fn GpuTiming.admit(mut t: GpuTiming, frame: u32, raw: [u64], metadata: str, trac
         let ms = (b - a).to_f64() * 1.0e-6
         let .Some(label) = items[i].as_str() else { continue }
         let pass = GpuPassTime { frame, ms }
-        let index = t.note(label, pass)
-        if capture && b > a && !label.is_empty() {
-            if t.intervals.frame != frame {
-                t.intervals.frame = frame
-                t.intervals.spans.clear()
-                t.intervals.spans.reserve(items.len())
-            }
-            t.intervals.spans.push(GpuSpan { index, begin: a, end: b })
-        }
+        t.note(label, pass)
         let bucket = gpu_pass_index(label, info)
         // Slot 5 includes the current view's depth pass through the last
         // visibility refinement, including intervening work. Preserve the
@@ -339,7 +327,6 @@ pub fn pe_gpu_timing_reset(handle: u64, traces_only: bool) -> bool {
     let t = b.view_of_mut()
     if traces_only { t[0].spans.clear() } else {
         let fresh = GpuTiming.new()
-        fresh.intervals.enabled = t[0].intervals.enabled
         std.mem.swap(mut fresh.programs, mut t[0].programs)
         // Resetting the report leaves the browser's query sets alive.
         std.mem.swap(mut fresh.stamps, mut t[0].stamps)

@@ -1,0 +1,82 @@
+/// What a film plays: the sounds of the game, mixed by the player of the game.
+namespace pe_cinema
+
+/// The loudest sample of a WAV file with 16 bits a sample.
+priv fn loudest(wav: Option<view Vec<u8>>) -> i32 {
+    let .Some(data) = wav else { return -1i32 }
+    let most = 0i32
+    for i in 22u64..data.len() / 2u64 {
+        let v = (data[i * 2u64].to_u16() | (data[i * 2u64 + 1u64].to_u16() << 8u16)).to_i16().to_i32()
+        most = std.num.max(most, if v < 0i32 { -v } else { v })
+    }
+    most
+}
+
+/// A tenth of a second in which the game's `audio` plays `events`.
+priv fn film_mix(audio: str, events: str, stems: [str]) -> FilmAudio fails { CinemaError } {
+    let scene = CinemaScene.blank()
+    scene.play_audio_json = audio.clone()
+    let schedule = parse_json_str("{\"samples\":4800,\"offset\":0,\"listenerHash\":\"h\",\"listeners\":[{\"sample\":0,\"eye\":[0,0,5],\"target\":[0,0,0]}],\"events\":${events}}")?
+    mix_film_audio("plan", FilmSounds.new(scene), schedule, stems)?
+}
+
+priv const TWO_BUSES: str = r#"{"reverb":0,"graphs":{"hum":{"duration":0.1,"bus":"effects","nodes":[{"id":"o","type":"oscillator","hz":440}]},"line":{"duration":0.1,"bus":"dialogue","nodes":[{"id":"o","type":"oscillator","hz":300}]}}}"#
+
+test "a stem has the sounds of its bus, by the game's name of it and by the older one" {
+    let heard = match try film_mix(TWO_BUSES, "[{\"id\":\"a\",\"cue\":\"hum\",\"sample\":0}]", ["effects", "sfx", "dialogue", "voice", "music"]) {
+        .Ok(x) => move x
+        .Err(e) => { std.test.assert_eq(e.message, false, true); return }
+    }
+    assert loudest(.Some(heard.master_wav)) > 1000i32
+    for (stem, plays) in [("effects", true), ("sfx", true), ("dialogue", false), ("voice", false), ("music", false)] {
+        std.test.assert_eq(stem, loudest(heard.stem_wavs.get_view(stem)) > 1000i32, plays)
+    }
+}
+
+test "a cue that the game does not have stops the film with its name" {
+    let told = match try film_mix(TWO_BUSES, "[{\"id\":\"a\",\"cue\":\"nothing\",\"sample\":0}]", []) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    std.test.assert_eq(told, told.contains("unresolved cue nothing at sample 0"), true)
+}
+
+/// The peak that `film.audio` reads in a stem, in 16 bits.
+priv fn film_peak(mut host: TestCinemaHost, plugin: CinemaAuthorPlugin, reg: pe_plugin.CommandRegistry, plan: str, stem: str) -> i32 {
+    let said = host.call(plugin, reg, "film.audio", "{\"plan\":\"${plan}\",\"view\":\"frames\",\"stem\":\"${stem}\"}") catch { _ => return -1i32 }
+    let seen = parse_json_str(said) catch { _ => jnull() }
+    let pcm = jget(jget(seen, "selection") ?? jnull(), "pcm") ?? jnull()
+    ((jread_f64(pcm, "peak", -1.0, "pcm") catch { _ => -1.0 }) * 32768.0).to_i32()
+}
+
+/// Films four frames of the sample project in which a door slams, and answers its loudness in the mix
+/// and in `stem`.
+priv fn door_film(tracks: str, stem: str) -> (i32, i32) needs { std.test.Asserts } {
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return (0i32, 0i32) } }
+    let host = TestCinemaHost.with_sample_project()
+    let slam = Vec.with_capacity<[f32; 2]>(4800u64)
+    for i in 0u64..4800u64 { let v = if i % 96u64 < 48u64 { 0.5f32 } else { -0.5f32 }; slam.push([v, v]) }
+    let wav = wav_encode_pcm16(slam.view_of()) catch { _ => { assert false; return (0i32, 0i32) } }
+    let digest = pe_codec.digest(wav.view_of())
+    let _ = host.records.insert("assets/slam.asset.json", "{\"id\":\"slam\",\"format\":\"wav\",\"digest\":\"${digest}\",\"bytes\":${wav.len()}}")
+    let _ = host.blobs.insert(digest, move wav)
+    let _ = host.records.insert("game.json", "{\"name\":\"door\",\"scene\":\"main\",\"seed\":7,\"play\":{\"audio\":{\"reverb\":0,\"cues\":{\"door\":{\"file\":\"slam\"}}}}}")
+    let line = "{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"wide\",\"range\":[0,4],\"camera\":\"camera\",\"lookAt\":\"hero\",\"tracks\":{\"eye\":{\"keys\":[{\"frame\":0,\"value\":[0,2,8]}]}${tracks}}}],\"cues\":[{\"cue\":\"door\",\"frame\":0,\"bus\":\"effects\"}]}"
+    let plan = host.call(plugin, reg, "film.plan", "{\"sequence\":${line},\"preset\":\"review\",\"width\":64,\"height\":64,\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\",\"wav\"],\"stems\":[\"${stem}\"]}") catch {
+        e => { std.test.assert_eq("film.plan $e", false, true); return (0i32, 0i32) }
+    }
+    let id = jread_str(parse_json_str(plan) catch { _ => jnull() }, "id", "", "plan") catch { _ => "" }
+    let done = host.call(plugin, reg, "film.render", "{\"plan\":\"${id}\",\"requestKey\":\"r\"}") catch {
+        e => { std.test.assert_eq("film.render $e", false, true); return (0i32, 0i32) }
+    }
+    assert done.contains("succeeded")
+    (film_peak(mut host, plugin, reg, id, "master"), film_peak(mut host, plugin, reg, id, stem))
+}
+
+test "a film plays the recordings of the project, and its gain tracks reach them" {
+    let (mix, stem) = door_film("", "effects")
+    assert mix > 3000i32 && stem > 3000i32
+    for name in ["gain.effects", "gain.sfx"] {
+        let (soft, _) = door_film(",\"${name}\":0.25", "effects")
+        std.test.assert_eq(name, soft > mix / 8i32 && soft < mix / 2i32, true)
+    }
+}

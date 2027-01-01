@@ -8,6 +8,26 @@ priv struct RenderAudioOut {
     reused: bool
 }
 
+/// The sounds of the game with the recordings that they play, from the project.
+priv fn film_sounds(mut ctx: pe_plugin.AuthorCtx, scene: CinemaScene) -> FilmSounds fails { pe_plugin.PluginError } {
+    let sounds = FilmSounds.new(scene)
+    sounds.nodes = ctx.dsp_library
+    let ids = sounds.needs() catch { e => fail to_plugin_err(e) }
+    for id in ids {
+        let .Some(text) = ctx.record("assets/${id}.asset.json")? else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "the game's sounds use ${id}, which is not an asset of the project" }
+        }
+        let asset = parse_json_str(text) catch { e => fail to_plugin_err(e) }
+        let digest = jread_req_str(asset, "digest", id) catch { e => fail to_plugin_err(e) }
+        let format = jread_str(asset, "format", "wav", id) catch { e => fail to_plugin_err(e) }
+        let .Some(bytes) = ctx.stored(digest, format)? else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "the file of the sound ${id} is missing" }
+        }
+        let _ = sounds.recordings.insert(id.clone(), move bytes)
+    }
+    sounds
+}
+
 priv fn render_plan_audio(
     mut ctx: pe_plugin.AuthorCtx,
     plan: PlanRecord,
@@ -23,6 +43,8 @@ priv fn render_plan_audio(
     if !cfg.has("wav") {
         return RenderAudioOut { receipt: jnull(), mix_ledger: jnull(), reused: false }
     }
+    // Each recording that is not here yet starts the command again, so ask before the work.
+    let sounds: Option<FilmSounds> = if resume_mode { .None } else { .Some(film_sounds(mut ctx, scene)?) }
     let sched = d.audio_full(cfg) catch { e => fail to_plugin_err(e) }
     let expected_in = jfingerprint(sched)
     if resume_mode {
@@ -46,7 +68,8 @@ priv fn render_plan_audio(
             }
         }
     }
-    let synth = synthesize_film_audio(plan.id, scene, sched, cfg.stems.view_of()) catch { e => fail to_plugin_err(e) }
+    let heard = match move sounds { .Some(s) => move s, .None => film_sounds(mut ctx, scene)? }
+    let synth = mix_film_audio(plan.id, heard, sched, cfg.stems.view_of()) catch { e => fail to_plugin_err(e) }
     let wav_copy = Vec.with_capacity<u8>(synth.master_wav.len())
     for k in 0u64..synth.master_wav.len() { wav_copy.push(synth.master_wav[k]) }
     let wav_dig = ctx.keep("wav", move wav_copy)
@@ -505,6 +528,7 @@ fn execute_render_in_ctx(
         height: plan.settings.height
     }
     let inspector = Inspector.new(mut d, plan.settings.review) catch { e => fail to_plugin_err(e) }
+    if plan.settings.review.has("meshClearance") { inspector.clearance.use_survey(survey_scene(mut ctx, scene, .None)?) }
     let summary_acc = InspectionSummary.new()
     let cfg = plan.settings
     let planes = cfg.planes()
@@ -556,7 +580,7 @@ fn execute_render_in_ctx(
     let frame_receipts_obj = JObj.new()
     let stats = RenderGpuStats {
         readback_bytes: 0u64, browser_batches: 0u64, player_restarts: 0u64,
-        gpu_peak: 0u64, wasm_peak: 0u64, seconds: 0.0,
+        gpu_peak: 0u64, wasm_peak: 0u64, seconds: 0.0, first_seconds: 0.0,
         backend: "", adapter: "", tier: "",
         rendered_frames: 0u64, reused_frames: 0u64, rendered_passes: 0u64, reused_passes: 0u64,
     }
@@ -626,6 +650,7 @@ fn execute_render_in_ctx(
             stats.gpu_peak = jread_u64(gp, "peakGpuBytesEstimate", 0u64, "gpu.profile") catch { _ => 0u64 }
             stats.player_restarts = jread_u64(gp, "playerRestarts", 0u64, "gpu.profile") catch { _ => 0u64 }
             stats.seconds = jread_f64(gp, "seconds", 0.0, "gpu.profile") catch { _ => 0.0 }
+            stats.first_seconds = jread_f64(gp, "firstFrameSeconds", 0.0, "gpu.profile") catch { e => fail to_plugin_err(e) }
         }
         let gpu_frames = match jget(gpu_resp, "frames") {
             .Some(fv) => if fv.is_object() { move fv } else { fail pe_plugin.PluginError.ValidationFailed { reason: "cinema.gpu_render missing frames object" } }

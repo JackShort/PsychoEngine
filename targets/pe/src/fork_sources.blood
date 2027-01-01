@@ -260,29 +260,20 @@ pub fn JudgeTime.within_opt(t: JudgeTime) -> Option<bool> {
     }
 }
 
-pub fn parse_max_regression(args: std.json.Value) -> Result<Option<f64>, engine.EngineFault> {
-    match args.get_view("maxRegression") {
-        .None | .Some(.Null) => .Ok(.None)
-        .Some(.Str { value }) => {
-            let parsed = std.num.parse_f64(value) catch {
-                _ => return .Err(engine.EngineFault.new("invalid_request", "expected a maxRegression percentage"))
-            }
-            if !std.f64.is_finite(parsed) || parsed < 0.0 {
-                return .Err(engine.EngineFault.new("invalid_request", "maxRegression must be a nonnegative percentage"))
-            }
-            .Ok(.Some(parsed))
-        }
-        .Some(.Number { value }) => {
-            let parsed = std.num.parse_f64(value.text) catch {
-                _ => return .Err(engine.EngineFault.new("invalid_request", "expected a maxRegression percentage"))
-            }
-            if !std.f64.is_finite(parsed) || parsed < 0.0 {
-                return .Err(engine.EngineFault.new("invalid_request", "maxRegression must be a nonnegative percentage"))
-            }
-            .Ok(.Some(parsed))
-        }
-        _ => .Err(engine.EngineFault.new("invalid_request", "expected a maxRegression percentage"))
+/// Reads the ceiling in percent, as text from the command line or as a number.
+pub fn parse_max_regression(told: std.json.Value) -> Result<f64, engine.EngineFault> {
+    let text = match told {
+        .Str { value } => value.clone()
+        .Number { value } => value.text.clone()
+        _ => ""
     }
+    let ceiling = std.num.parse_f64(text) catch {
+        _ => return .Err(engine.EngineFault.new("invalid_request", "expected a percentage in --max-regression, not '${text}'"))
+    }
+    if !std.f64.is_finite(ceiling) || ceiling < 0.0 {
+        return .Err(engine.EngineFault.new("invalid_request", "--max-regression must be a percentage of 0 or more"))
+    }
+    .Ok(ceiling)
 }
 
 priv fn median_positive_f64(xs: [f64]) -> Option<f64> {
@@ -322,8 +313,7 @@ priv fn extract_f64_list(v: std.json.Value, key: str) -> Vec<f64> {
 
 /// Judges candidate vs reference GPU median (or frame interval median) under an ABBA 2-trial
 /// repeatability test (`crates/pe/src/fork/qualify.rs::judge`).
-pub fn judge_abba_timing(data: std.json.Value, trials: std.json.Value, limit_opt: Option<f64>) -> JudgeTime {
-    let .Some(limit) = limit_opt else { return .Within }
+pub fn judge_abba_timing(data: std.json.Value, trials: std.json.Value, limit: f64) -> JudgeTime {
     let gpu_delta: Option<f64> = match data.get_view("deltaPct") {
         .Some(dp) => match dp.get_view("gpuMedian") {
             .Some(.Number { value }) => match (try std.num.parse_f64(value.text)) { .Ok(x) => .Some(x), .Err(_) => .None }

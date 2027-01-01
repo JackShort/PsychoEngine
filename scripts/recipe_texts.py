@@ -163,7 +163,7 @@ def recipe_api():
     groups = (
         ("model", ("settings", "part", "pose"), "Declare parameters once. A moving part names a parent and a joint. Give each socket, part, bone and clip a stable name so revisions can refer to it."),
         ("materials", ("material",), "Paint a solid with a Material or set material on a part. A shared material resolves inside the current project. A layer changes the finish in regions selected by its masks."),
-        ("shape", ("shape",), "Start with solids. Shape methods return new solids. Use .shift, .turn and .center_at for placement. Select edges with names or a typed EdgesMore record."),
+        ("shape", ("shape", "trace"), "Start with solids. Shape methods return new solids. Use .shift, .turn and .center_at for placement. Select edges with names or a typed EdgesMore record."),
         ("soft forms", ("soft",), "Blend a set of overlapping forms to make a continuous surface."),
         ("outlines", ("outline",), "Sweep a profile, loft between sections or extrude a closed outline. A profile transform acts in the two coordinates of that outline."),
         ("placing", ("place", "scatter"), "A placement is relative to a point or another surface. Use .at to look up a spot, .center_at to move a shape and .on to place its base."),

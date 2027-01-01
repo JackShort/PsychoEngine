@@ -1,6 +1,6 @@
 # MCP resources and prompts
 
-`pe mcp` answers five methods besides the tool methods: `resources/list`, `resources/read`, `resources/templates/list`, `prompts/list` and `prompts/get`. `initialize` advertises them as `resources: {listChanged: true}` and `prompts: {}`.
+`pe mcp` answers five methods besides the tool methods: `resources/list`, `resources/read`, `resources/templates/list`, `prompts/list` and `prompts/get`. `initialize` advertises them as `resources: {listChanged: true}` and `prompts: {}`. Over a socket or HTTP there is no way to tell a client something that it did not ask for, so there `listChanged` is `false`, for the tools too.
 
 A resource is a second way to address a registry read. It adds no new access. Every resource read is one registry operation sent through the same client the tools use, in process or over the [daemon](daemon.md), so the same checks decide the answer:
 
@@ -45,6 +45,8 @@ An artifact comes as the reply of `artifact.read` with its default slice. Read a
 
 The session entries come from `project.inspect`. If the caller cannot read the session, the list contains no entry for it and names no script. The answer has all entries on one page.
 
+A client that asked for the list gets `notifications/resources/list_changed` when a call opens, attaches or closes the session, or adds or removes a script. An edit that leaves the list as it was sends nothing.
+
 `resources/templates/list` returns the templates of `guide`, `project` and `script`. The answer is fixed and contains no project data.
 
 ## Prompts
@@ -54,7 +56,7 @@ The session entries come from `project.inspect`. If the caller cannot read the s
 | `author-scene` | Inspect the project and edit it with `scene.patch` |
 | `run-qa` | Check the open project with `qa.check` and report each problem with its place |
 
-`prompts/get` takes the `name` and returns one user text message that asks for this workflow. A request without a name returns `-32602`. `prompts/list` is fixed and contains no project data.
+`prompts/get` takes the `name` and returns one user text message that asks for this workflow. A request without a name, with a name that is not in the list, or with arguments returns `-32602`, since the prompts take none. `prompts/list` is fixed and contains no project data.
 
 ## Errors
 

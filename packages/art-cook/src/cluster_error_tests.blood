@@ -1,0 +1,88 @@
+/// The cut compares the error of a cluster with pixels, so it must be how far the cluster lies off the source.
+namespace art_cook
+
+priv const CE_SIDE: u64 = 96u64
+priv const CE_STEP: f32 = 0.05f32
+
+/// How high the sheet is at a corner of its grid: waves of 5 cm, or nothing.
+priv fn ce_height(i: u64, j: u64, wave: f32) -> f32 {
+    wave * std.f32.sin(i.to_f32() * 0.23f32) * std.f32.cos(j.to_f32() * 0.31f32)
+}
+
+/// A sheet over x and z with one colour, one normal and an even UV, so nothing but its shape can cost anything.
+priv fn ce_sheet(wave: f32) -> (Vec<art.ModelVertex>, Vec<u32>) {
+    let row = CE_SIDE + 1u64
+    let vertices = Vec.with_capacity<art.ModelVertex>(row * row)
+    for j in 0u64..row {
+        for i in 0u64..row {
+            let at = pe_math.Vec3.new(i.to_f32() * CE_STEP, ce_height(i, j, wave), j.to_f32() * CE_STEP)
+            let uv = pe_math.Vec2.new(i.to_f32() / CE_SIDE.to_f32(), j.to_f32() / CE_SIDE.to_f32())
+            vertices.push(art.ModelVertex.new(at, pe_math.Vec3.unit_y(), uv))
+        }
+    }
+    let indices = Vec.with_capacity<u32>(CE_SIDE * CE_SIDE * 6u64)
+    for j in 0u64..CE_SIDE {
+        for i in 0u64..CE_SIDE {
+            let a = (j * row + i).to_u32()
+            let down = a + row.to_u32()
+            for k in [a, down, a + 1u32, a + 1u32, down, down + 1u32] { indices.push(k) }
+        }
+    }
+    (move vertices, move indices)
+}
+
+/// The largest distance along y between these triangles and the corners of the grid that they cover.
+priv fn ce_off(vertices: [art.ModelVertex], indices: [u32], wave: f32) -> f32 {
+    let most = 0.0f32
+    for t in 0u64..(indices.len() / 3u64) {
+        let a = vertices[indices[t * 3u64].to_u64()].pos
+        let b = vertices[indices[t * 3u64 + 1u64].to_u64()].pos
+        let c = vertices[indices[t * 3u64 + 2u64].to_u64()].pos
+        let area = (b[0u64] - a[0u64]) * (c[2u64] - a[2u64]) - (b[2u64] - a[2u64]) * (c[0u64] - a[0u64])
+        if std.f32.abs(area) < 1e-9f32 { continue }
+        let cell = |x: f32| -> u64 { std.f32.round(x / CE_STEP).to_u64() }
+        let first = [cell(std.num.min(a[0u64], std.num.min(b[0u64], c[0u64]))), cell(std.num.min(a[2u64], std.num.min(b[2u64], c[2u64])))]
+        let last = [cell(std.num.max(a[0u64], std.num.max(b[0u64], c[0u64]))), cell(std.num.max(a[2u64], std.num.max(b[2u64], c[2u64])))]
+        for j in first[1u64]..(last[1u64] + 1u64) {
+            for i in first[0u64]..(last[0u64] + 1u64) {
+                let x = i.to_f32() * CE_STEP
+                let z = j.to_f32() * CE_STEP
+                let v = ((x - a[0u64]) * (c[2u64] - a[2u64]) - (z - a[2u64]) * (c[0u64] - a[0u64])) / area
+                let w = ((b[0u64] - a[0u64]) * (z - a[2u64]) - (b[2u64] - a[2u64]) * (x - a[0u64])) / area
+                if v < 0.0f32 || w < 0.0f32 || v + w > 1.0f32 { continue }
+                let here = a[1u64] + (b[1u64] - a[1u64]) * v + (c[1u64] - a[1u64]) * w
+                most = std.num.max(most, std.f32.abs(here - ce_height(i, j, wave)))
+            }
+        }
+    }
+    most
+}
+
+test "a cluster says how far it lies from the source and nothing more" {
+    // A flat sheet loses triangles and no shape at all, although even triangles have a price.
+    let (flat, faces) = ce_sheet(0.0f32)
+    let .Some(level) = build_cluster_draft_on(1u64, flat.view_of(), faces.view_of(), 200u64, ClusterSettings {}, 0u32, 0u32) else { assert false; return }
+    let coarser = 0u64
+    for node in level.group.nodes {
+        if node.children[1u64] == 0u32 { continue }
+        coarser += 1u64
+        assert node.error < 0.001f32
+    }
+    assert coarser > 20u64
+
+    // Of a wavy one the claim is an average over what each vertex stood for. It stays near the largest distance.
+    let wave = 0.05f32
+    let (sheet, more) = ce_sheet(wave)
+    let .Some(draft) = build_cluster_draft_on(1u64, sheet.view_of(), more.view_of(), 200u64, ClusterSettings {}, 0u32, 0u32) else { assert false; return }
+    for i in 0u64..draft.group.nodes.len() {
+        let node = draft.group.nodes[i]
+        if node.children[1u64] == 0u32 { continue }
+        let real = ce_off(sheet.view_of(), draft.indices[i].view_of(), wave)
+        assert node.error < 2.0f32 * real && real < 2.0f32 * node.error
+    }
+    assert draft.apex.len() > 3u64
+    for (indices, error) in draft.apex {
+        let real = ce_off(sheet.view_of(), indices.view_of(), wave)
+        assert error < 2.0f32 * real && real < 2.0f32 * error
+    }
+}

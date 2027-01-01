@@ -1,18 +1,13 @@
-/// Deterministic film audio scheduling, sustained voice carry-in, sound cursor
-/// retiming, 48 kHz stereo PCM DSP mixdown & stem synthesis, committed audio
-/// receipt verification, frame/cue inspection, and cross-correlation waveform
-/// alignment verification.
+/// The sound of a film: 48 kHz stereo WAV files of the whole mix and of each stem, the cue ledger
+/// (`mix.json`) and the sealed `audio.receipt.json`. The player of the game mixes the schedule of the
+/// cut, so a film has the recordings, graphs, scores, reverb and limiter of play.
 ///
 /// 1:1 pure-Blood port of `plugins/cinema/src/{sound,sustained,audio}.rs` and
 /// `crates/engine/src/clip/audio_match.rs` (`origin/main`).
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
 namespace pe_cinema
 
-// ============================================================================
-// Pure-Blood 48 kHz Stereo PCM DSP Synthesizer (Master + Stems + Receipt)
-// ============================================================================
-
-pub struct SynthesizedAudio {
+pub struct FilmAudio {
     pub master_wav: Vec<u8>
     pub stem_wavs: pe_codec.SortedMap<Vec<u8>>
     pub mix_json: std.json.Value
@@ -20,283 +15,102 @@ pub struct SynthesizedAudio {
     pub report_json: std.json.Value
 }
 
-priv fn cue_freq_from_name(name: str, pitch: f64) -> f64 {
-    let h = pe_codec.digest_str(name)
-    let prefix = parse_hex_u32_prefix(h) catch { _ => 440u32 }
-    let base = if name == "click" || name == "tap" { 1000.0 }
-        else if name == "bass" || name == "thud" { 110.0 }
-        else if name == "bell" || name == "chime" { 880.0 }
-        else { 220.0 + (prefix % 660u32).to_f64() }
-    pe_math.f64_clamp(base * pitch, 40.0, 12000.0)
+/// What a game brings to the sound of its film.
+pub struct FilmSounds {
+    /// `play.audio` as JSON, with the changes of the interface.
+    pub audio: str
+    /// The recordings that it plays, by the ID of their asset.
+    pub recordings: pe_codec.SortedMap<Vec<u8>>
+    /// The sound nodes of the plugins.
+    pub nodes: Option<pe_plugin.DspLibraryProvider> = .None
 }
 
-priv fn spatial_pan_gain(
-    src_pos: Option<[f32; 3]>,
-    eye: pe_math.DVec3,
-    target: pe_math.DVec3,
-    up_hint: pe_math.DVec3,
-) -> (f32, f32) {
-    let .Some(sp) = src_pos else { return (0.70710678f32, 0.70710678f32) }
-    let delta = pe_math.Vec3.from_array(sp).as_dvec3().sub(eye)
-    let dist = delta.length()
-    let atten = 1.0 / (1.0 + 0.08 * dist * dist)
-    let fwd = target.sub(eye)
-    let right = match dvec3_try_normalize(fwd.cross(up_hint)) {
-        .Some(r) => r
-        .None => pe_math.DVec3.unit_x()
+pub fn FilmSounds.new(scene: CinemaScene) -> FilmSounds {
+    FilmSounds { audio: scene.play_audio_json.clone(), recordings: pe_codec.SortedMap.new<Vec<u8>>() }
+}
+
+/// A silent second for an empty `film`, to learn what the game's sounds need.
+priv const NO_FILM: str = "{\"samples\":48000,\"offset\":0,\"listeners\":[{\"sample\":0}],\"events\":[]}"
+
+priv fn FilmSounds.player(s: FilmSounds, film: str) -> sound.Playback fails { CinemaError } {
+    let audio = if s.audio.is_empty() { "null" } else { s.audio.clone() }
+    match move sound.Playback.open_with_provider("{\"rate\":48000,\"base\":${audio},\"film\":${film}}", s.nodes) {
+        .Ok(player) => move player
+        .Err(why) => fail cin_err("film sound: ${why}")
     }
-    let pan = if dist > 1e-6 { pe_math.f64_clamp(delta.scale(1.0 / dist).dot(right), -1.0, 1.0) } else { 0.0 }
-    let angle = (pan + 1.0) * 0.25 * pe_math.PI_F64
-    ((std.f64.cos(angle) * atten).to_f32(), (std.f64.sin(angle) * atten).to_f32())
 }
 
-/// Pure-Blood deterministic 48 kHz stereo audio synthesizer producing real RIFF/WAVE
-/// master + per-bus stem masters, cue ledger (`mix.json`), and sealed `audio.receipt.json`.
-pub fn synthesize_film_audio(
+/// The IDs of the recordings that the game's sounds play.
+pub fn FilmSounds.needs(s: FilmSounds) -> Vec<str> fails { CinemaError } {
+    let ids = Vec.new<str>()
+    if parse_json_str(s.player(NO_FILM)?.requests_json())? is .List { items } {
+        for i in 0u64..items.len() { ids.push(jread_req_str(items[i], "id", "film sound")?) }
+    }
+    ids
+}
+
+/// Plays the schedule from its first sample and keeps the part that the film shows. `stem` names one
+/// bus, or `"mix"` for all of them. The second value is what the player says of it.
+priv fn FilmSounds.play(s: FilmSounds, schedule: std.json.Value, stem: str) -> (Vec<[f32; 2]>, std.json.Value) fails { CinemaError } {
+    let film = JObj.new()
+    for key in ["samples", "offset", "listeners", "events"] {
+        if jget(schedule, key) is .Some(v) { film.put(key, move v) }
+    }
+    film.put("stem", jstr(stem))
+    let player = s.player(jencode_canonical(film.build()))?
+    let ids = s.recordings.keys_cloned()
+    for id in ids {
+        let .Some(bytes) = s.recordings.get_view(id) else { continue }
+        if player.bind(id, bytes.view_of()) is .Err(why) { fail cin_err("film sound ${id}: ${why}") }
+    }
+    if player.begin() is .Err(why) { fail cin_err("film sound: ${why}") }
+    let samples = jread_u64(schedule, "samples", 0u64, "mix")?
+    let first = AUDIO_GUARD_SAMPLES + jread_u64(schedule, "offset", 0u64, "mix")?
+    let end = first + samples
+    let out = Vec.with_capacity<[f32; 2]>(samples)
+    let packet = Vec.filled<f32>(AUDIO_PACKET * 2u64, 0.0f32)
+    let done = 0u64
+    while done < end {
+        let count = if end - done < AUDIO_PACKET { end - done } else { AUDIO_PACKET }
+        if player.render(count.to_u32(), mut packet.items.slice_mut(0u64, count * 2u64)) is .Err(why) {
+            fail cin_err("film sound: ${why}")
+        }
+        for i in 0u64..count {
+            if done + i >= first { out.push([packet[i * 2u64], packet[i * 2u64 + 1u64]]) }
+        }
+        done += count
+    }
+    let said = parse_json_str(player.inspect())?
+    let film_said = jget(said, "film") ?? jobj_empty()
+    let report = JObj.new()
+    for key in ["samples", "channels", "rate", "clipped", "maxDriftSamples", "voices", "peak", "rms"] {
+        if jget(film_said, key) is .Some(v) { report.put(key, move v) }
+    }
+    (move out, report.build())
+}
+
+/// Mixes `schedule`, which `Director.audio_full` made, and one more time for each of `stems`.
+pub fn mix_film_audio(
     plan_id: str,
-    scene: CinemaScene,
+    sounds: FilmSounds,
     schedule: std.json.Value,
     stems: [str],
-) -> SynthesizedAudio fails { CinemaError } {
+) -> FilmAudio fails { CinemaError } {
     let origin = jread_u64(schedule, "offset", 0u64, "mix")?
     let total = jread_u64(schedule, "samples", 0u64, "mix")?
     let lhash = jread_str(schedule, "listenerHash", "", "mix")?
-    let bank = if !scene.play_audio_json.is_empty() && scene.play_audio_json != "null" {
-        let parsed = parse_json_str(scene.play_audio_json) catch { _ => jobj_empty() }
-        SustainedBank.from_json(parsed)?
-    } else { SustainedBank.empty() }
-    let master = Vec.with_capacity<[f32; 2]>(total)
-    for _ in 0u64..total { master.push([0.0f32, 0.0f32]) }
-    let stem_bufs = Vec.with_capacity<Vec<[f32; 2]>>(stems.len())
-    for _ in 0u64..stems.len() {
-        let sb = Vec.with_capacity<[f32; 2]>(total)
-        for _ in 0u64..total { sb.push([0.0f32, 0.0f32]) }
-        stem_bufs.push(move sb)
-    }
-
-    // Parse listener keyframes for spatial panning & ambient tension glide
-    let l_samples = Vec.new<u64>()
-    let l_eyes = Vec.new<pe_math.DVec3>()
-    let l_targets = Vec.new<pe_math.DVec3>()
-    let l_ups = Vec.new<pe_math.DVec3>()
-    let l_tensions = Vec.new<f64>()
-    if jget(schedule, "listeners") is .Some(.List { items: ls }) {
-        for i in 0u64..ls.len() {
-            let lv = ls[i]
-            l_samples.push(jread_u64(lv, "sample", 0u64, "listener")?)
-            l_eyes.push(pe_math.DVec3.from_array(jread_vec3_f64(lv, "eye", [0.0, 0.0, 5.0], "listener")?))
-            l_targets.push(pe_math.DVec3.from_array(jread_vec3_f64(lv, "target", [0.0, 0.0, 0.0], "listener")?))
-            l_ups.push(pe_math.DVec3.from_array(jread_vec3_f64(lv, "up", [0.0, 1.0, 0.0], "listener")?))
-            l_tensions.push(pe_math.f64_clamp(jread_f64(lv, "tension", 0.0, "listener")?, 0.0, 1.0))
-        }
-    }
-
-    // Synthesize continuous ambient beds with exact 0.31 s exponential tension glide
-    // (starts immediately at first tick's tension level, seamless across split ranges!)
-    if !bank.ambient.is_empty() && total > 0u64 {
-        let bed_stems = Vec.with_capacity<i64>(bank.ambient.len())
-        for bi in 0u64..bank.ambient.len() {
-            let sidx: i64 = -1i64
-            for si in 0u64..stems.len() {
-                if stems[si] == bank.ambient[bi].bus { sidx = si.to_i64(); break }
-            }
-            bed_stems.push(sidx)
-        }
-        let alpha = std.f64.exp(-1.0 / (48000.0 * 0.31))
-        let start_sim: u64 = if !l_samples.is_empty() && l_samples[0u64] < origin { l_samples[0u64] } else { origin }
-        let li: u64 = 0u64
-        while li + 1u64 < l_samples.len() && l_samples[li + 1u64] <= start_sim { li += 1u64 }
-        let smoothed_tension: f64 = if li < l_tensions.len() { l_tensions[li] } else { 0.0 }
-        let end_abs = origin + total
-        for abs_s in start_sim..end_abs {
-            while li + 1u64 < l_samples.len() && l_samples[li + 1u64] <= abs_s { li += 1u64 }
-            let target_t: f64 = if li < l_tensions.len() { l_tensions[li] } else { 0.0 }
-            if abs_s > start_sim {
-                smoothed_tension = target_t + (smoothed_tension - target_t) * alpha
-            }
-            if abs_s >= origin {
-                let out_i = abs_s - origin
-                let su = abs_s.to_u32()
-                for bi in 0u64..bank.ambient.len() {
-                    let bed = bank.ambient[bi]
-                    let bed_gain = bed.gain.to_f64() * (1.0 + smoothed_tension * bed.rise.to_f64())
-                    let tag = bi.to_u32() ^ 0x517cc1b7u32
-                    let nl = (pe_math.mix(su ^ tag).to_f64() / 4_294_967_296.0) * 2.0 - 1.0
-                    let nr = (pe_math.mix((su ^ 0xa341316cu32) ^ tag).to_f64() / 4_294_967_296.0) * 2.0 - 1.0
-                    let l_v = (nl * 0.35 * bed_gain).to_f32()
-                    let r_v = (nr * 0.35 * bed_gain).to_f32()
-                    master[out_i][0u64] = master[out_i][0u64] + l_v
-                    master[out_i][1u64] = master[out_i][1u64] + r_v
-                    let sidx = bed_stems[bi]
-                    if sidx >= 0i64 {
-                        let sbi = sidx.to_u64()
-                        stem_bufs[sbi][out_i][0u64] = stem_bufs[sbi][out_i][0u64] + l_v
-                        stem_bufs[sbi][out_i][1u64] = stem_bufs[sbi][out_i][1u64] + r_v
-                    }
-                }
-            }
-        }
-    }
-
-    let events = match jget(schedule, "events") {
-        .Some(.List { items }) => move items
-        _ => Vec.new<std.json.Value>().items
-    }
-    // Track sustained voice spans so continuous oscillators synthesize with exact phase continuity!
-    let active_start = pe_codec.SortedMap.new<u64>()
-    let active_elapsed = pe_codec.SortedMap.new<u64>()
-    let active_hz = pe_codec.SortedMap.new<f64>()
-    let active_gain = pe_codec.SortedMap.new<f64>()
-    let active_bus = pe_codec.SortedMap.new<str>()
-    let active_noise = pe_codec.SortedMap.new<u8>()
-
-    for ei in 0u64..events.len() {
-        let ev = events[ei]
-        let ev_sample = jread_u64(ev, "sample", 0u64, "event")?
-        if jget(ev, "stop") is .Some(.Str { value: sid }) {
-            if active_start.remove(sid) is .Some(st_s) {
-                let el = active_elapsed.remove(sid).unwrap_or(0u64)
-                let hz = active_hz.remove(sid).unwrap_or(220.0)
-                let gn = active_gain.remove(sid).unwrap_or(0.35)
-                let bus = active_bus.remove(sid).unwrap_or("sfx")
-                let is_n = active_noise.remove(sid).unwrap_or(0u8) != 0u8
-                let end_s = if ev_sample > st_s { ev_sample } else { st_s }
-                render_continuous_span(st_s, end_s, origin, total, el, hz, gn, is_n, bus, stems, mut master, mut stem_bufs)
-            }
-            continue
-        }
-        if jhas(ev, "parameter") || jhas(ev, "move") { continue }
-        let cue = jread_str(ev, "cue", "", "event")?
-        if cue.is_empty() { continue }
-        if bank.is_continuous(cue) {
-            let inst = jread_str(ev, "instance", cue, "event")?
-            // Flush any replaced previous instance
-            if active_start.remove(inst) is .Some(st_s) {
-                let el = active_elapsed.remove(inst).unwrap_or(0u64)
-                let hz = active_hz.remove(inst).unwrap_or(220.0)
-                let gn = active_gain.remove(inst).unwrap_or(0.35)
-                let bus = active_bus.remove(inst).unwrap_or("sfx")
-                let is_n = active_noise.remove(inst).unwrap_or(0u8) != 0u8
-                render_continuous_span(st_s, ev_sample, origin, total, el, hz, gn, is_n, bus, stems, mut master, mut stem_bufs)
-            }
-            let gname = match bank.cues.get_view(cue) {
-                .Some(cs) => if !cs.graph.is_empty() { cs.graph.clone() } else { cue.clone() }
-                .None => cue.clone()
-            }
-            let (hz, gn, bus, is_n): (f64, f64, str, bool) = match bank.graphs.get_view(gname) {
-                .Some(gs) => (gs.osc_hz.to_f64(), gs.gain.to_f64(), gs.bus.clone(), gs.is_noise)
-                .None => (220.0, 0.35, "sfx", false)
-            }
-            let el = jread_u64(ev, "sourceElapsed", 0u64, "event")?
-            let _ = active_start.insert(inst.clone(), ev_sample)
-            let _ = active_elapsed.insert(inst.clone(), el)
-            let _ = active_hz.insert(inst.clone(), hz)
-            let _ = active_gain.insert(inst.clone(), gn)
-            let _ = active_bus.insert(inst.clone(), bus)
-            let _ = active_noise.insert(inst, if is_n { 1u8 } else { 0u8 })
-            continue
-        }
-        // Discrete cue synthesis (checks both `bank.cues` and `bank.graphs`, supporting oscillator & seeded noise!)
-        let has_ev_gain = jhas(ev, "gain") && !(jget(ev, "gain") is .Some(.Null))
-        let ev_gain = if has_ev_gain { pe_math.f64_clamp(jread_f64(ev, "gain", 1.0, "event")?, 0.0, 2.0) } else { 1.0 }
-        let pitch = pe_math.f64_clamp(jread_f64(ev, "pitch", 1.0, "event")?, 0.25, 4.0)
-        let gname = match bank.cues.get_view(cue) {
-            .Some(cs) => if !cs.graph.is_empty() { cs.graph.clone() } else { cue.clone() }
-            .None => cue.clone()
-        }
-        let is_noise_cue = false
-        let noise_seed: u32 = 1u32
-        let spec_gain: f64 = if has_ev_gain { 1.0 } else { 0.5 }
-        let bus: str = "sfx"
-        let hz: f64 = cue_freq_from_name(cue, pitch)
-        let dur_sec: f64 = if cue == "click" || cue == "tap" { 0.04 } else { 0.12 }
-        if bank.graphs.get_view(gname) is .Some(gs) {
-            is_noise_cue = gs.is_noise
-            noise_seed = gs.noise_seed
-            spec_gain = gs.gain.to_f64()
-            bus = gs.bus.clone()
-            hz = pe_math.f64_clamp(gs.osc_hz.to_f64() * pitch, 40.0, 12000.0)
-            dur_sec = pe_math.f64_clamp(gs.duration_sec.to_f64(), 0.005, 4.0)
-        } else if bank.cues.get_view(cue) is .Some(cs) {
-            spec_gain = cs.gain.to_f64()
-            bus = cs.bus.clone()
-            hz = pe_math.f64_clamp(cs.hz.to_f64() * pitch, 40.0, 12000.0)
-            dur_sec = pe_math.f64_clamp(cs.duration_sec.to_f64(), 0.005, 4.0)
-        }
-        if jread_opt_str(ev, "bus", "event")? is .Some(eb) {
-            bus = eb
-        }
-        let gain = pe_math.f64_clamp(ev_gain * spec_gain, 0.0, 1.5)
-        let dur_samples = std.f64.round(dur_sec * 48000.0).to_u64()
-        let src_pos: Option<[f32; 3]> = if jhas(ev, "at") && !(jget(ev, "at") is .Some(.Null)) {
-            let a = jread_vec3_f64(ev, "at", [0.0, 0.0, 0.0], "event")?
-            .Some([a[0u64].to_f32(), a[1u64].to_f32(), a[2u64].to_f32()])
-        } else { .None }
-        // Find active listener pose at ev_sample
-        let l_idx: u64 = 0u64
-        for li in 0u64..l_samples.len() {
-            if l_samples[li] <= ev_sample { l_idx = li }
-        }
-        let (gl, gr) = if l_idx < l_eyes.len() {
-            spatial_pan_gain(src_pos, l_eyes[l_idx], l_targets[l_idx], l_ups[l_idx])
-        } else { (0.70710678f32, 0.70710678f32) }
-        let stem_idx: i64 = -1i64
-        for si in 0u64..stems.len() {
-            if stems[si] == bus { stem_idx = si.to_i64(); break }
-        }
-        for k in 0u64..dur_samples {
-            let abs_s = ev_sample + k
-            if abs_s < origin || abs_s >= origin + total { continue }
-            let out_i = abs_s - origin
-            let t = k.to_f64() / 48000.0
-            let val: f32 = if is_noise_cue {
-                let attack = pe_math.f64_min(k.to_f64() / 16.0, 1.0)
-                let decay = std.f64.exp(-t / dur_sec * 2.5)
-                let n = (pe_math.mix(noise_seed ^ pe_math.mix(k.to_u32())).to_f64() / 4_294_967_296.0) * 2.0 - 1.0
-                (n * gain * attack * decay).to_f32()
-            } else {
-                let attack = pe_math.f64_min(k.to_f64() / 32.0, 1.0)
-                let decay = std.f64.exp(-t * 24.0 / dur_sec * 0.12)
-                let wave = (std.f64.sin(pe_math.TAU_F64 * hz * t) + 0.35 * std.f64.sin(pe_math.TAU_F64 * hz * 2.0 * t)) * 0.65
-                (wave * gain * attack * decay).to_f32()
-            }
-            let l_v = val * gl
-            let r_v = val * gr
-            master[out_i][0u64] = master[out_i][0u64] + l_v
-            master[out_i][1u64] = master[out_i][1u64] + r_v
-            if stem_idx >= 0i64 {
-                let sbi = stem_idx.to_u64()
-                stem_bufs[sbi][out_i][0u64] = stem_bufs[sbi][out_i][0u64] + l_v
-                stem_bufs[sbi][out_i][1u64] = stem_bufs[sbi][out_i][1u64] + r_v
-            }
-        }
-    }
-    // Flush any sustained voices still playing at end of range
-    let stop_abs = origin + total
-    for ai in 0u64..active_start.len() {
-        if active_start.key_at(ai) is .Some(inst) && active_start.val_at_view(ai) is .Some(st_s) {
-            let el = match active_elapsed.get_view(inst) { .Some(v) => v, .None => 0u64 }
-            let hz = match active_hz.get_view(inst) { .Some(v) => v, .None => 220.0 }
-            let gn = match active_gain.get_view(inst) { .Some(v) => v, .None => 0.35 }
-            let bus = match active_bus.get_view(inst) { .Some(v) => v.to_owned(), .None => "sfx" }
-            let is_n = match active_noise.get_view(inst) { .Some(v) => v != 0u8, .None => false }
-            render_continuous_span(st_s, stop_abs, origin, total, el, hz, gn, is_n, bus, stems, mut master, mut stem_bufs)
-        }
-    }
-
-    // Count clipping and encode WAVs
-    let master_clipped = count_clipped_samples(master.view_of())
+    let (master, master_report) = sounds.play(schedule, "mix")?
     let master_wav = wav_encode_pcm16(master.view_of())?
     let stem_wavs = pe_codec.SortedMap.new<Vec<u8>>()
     let report = JObj.new()
-    report.put("master", build_mix_stem_report(total, master_clipped))
+    report.put("master", move master_report)
     let files = JObj.new()
     files.put("mix.wav", audio_file_entry(master_wav.view_of()))
     for si in 0u64..stems.len() {
         let sname = stems[si]
-        let sclip = count_clipped_samples(stem_bufs[si].view_of())
-        let swav = wav_encode_pcm16(stem_bufs[si].view_of())?
-        report.put(sname.clone(), build_mix_stem_report(total, sclip))
+        let (samples, said) = sounds.play(schedule, bus_name(sname))?
+        let swav = wav_encode_pcm16(samples.view_of())?
+        report.put(sname.clone(), move said)
         files.put("stems/${sname}.wav", audio_file_entry(swav.view_of()))
         let _ = stem_wavs.insert(sname.clone(), move swav)
     }
@@ -322,73 +136,13 @@ pub fn synthesize_film_audio(
     rec.put("seal", jstr(seal))
     let receipt_val = rec.build()
 
-    SynthesizedAudio {
+    FilmAudio {
         master_wav: move master_wav
         stem_wavs: move stem_wavs
         mix_json: move mix_val
         receipt_json: move receipt_val
         report_json: move report_val
     }
-}
-
-priv fn render_continuous_span(
-    start_abs: u64,
-    end_abs: u64,
-    origin: u64,
-    total: u64,
-    source_elapsed: u64,
-    hz: f64,
-    gain: f64,
-    is_noise: bool,
-    bus: str,
-    stems: [str],
-    mut master: Vec<[f32; 2]>,
-    mut stem_bufs: Vec<Vec<[f32; 2]>>,
-) {
-    if end_abs <= start_abs { return }
-    let lo = if start_abs > origin { start_abs } else { origin }
-    let hi = if end_abs < origin + total { end_abs } else { origin + total }
-    if hi <= lo { return }
-    let stem_idx: i64 = -1i64
-    for si in 0u64..stems.len() {
-        if stems[si] == bus { stem_idx = si.to_i64(); break }
-    }
-    for abs_s in lo..hi {
-        let out_i = abs_s - origin
-        let phase_idx = source_elapsed + (abs_s - start_abs)
-        let sample_val: f32 = if is_noise {
-            let n = (pe_math.mix(phase_idx.to_u32()).to_f64() / 4_294_967_296.0) * 2.0 - 1.0
-            (n * gain).to_f32()
-        } else {
-            (std.f64.sin(pe_math.TAU_F64 * hz * (phase_idx.to_f64() / 48000.0)) * gain).to_f32()
-        }
-        master[out_i][0u64] = master[out_i][0u64] + sample_val
-        master[out_i][1u64] = master[out_i][1u64] + sample_val
-        if stem_idx >= 0i64 {
-            let sbi = stem_idx.to_u64()
-            stem_bufs[sbi][out_i][0u64] = stem_bufs[sbi][out_i][0u64] + sample_val
-            stem_bufs[sbi][out_i][1u64] = stem_bufs[sbi][out_i][1u64] + sample_val
-        }
-    }
-}
-
-priv fn count_clipped_samples(buf: [[f32; 2]]) -> u64 {
-    let c: u64 = 0u64
-    for i in 0u64..buf.len() {
-        if std.f32.abs(buf[i][0u64]) > 1.0f32 { c += 1u64 }
-        if std.f32.abs(buf[i][1u64]) > 1.0f32 { c += 1u64 }
-    }
-    c
-}
-
-priv fn build_mix_stem_report(samples: u64, clipped: u64) -> std.json.Value {
-    let o = JObj.new()
-    o.put("samples", ju64(samples))
-    o.put("channels", ju32(2u32))
-    o.put("rate", ju32(48000u32))
-    o.put("clipped", ju64(clipped))
-    o.put("maxDriftSamples", jf64(0.0))
-    o.build()
 }
 
 priv fn audio_file_entry(data: [u8]) -> std.json.Value {

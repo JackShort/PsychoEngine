@@ -1,0 +1,150 @@
+/// What stands around a point of the surface: how much of the sky it sees, whether an edge is free, and where
+/// two pieces touch. Everything fixed to the same moving part is one shadow caster, in the space of the model at
+/// rest, and so is everything that never moves, whether or not its parts have a parent. Glass casts none.
+namespace kernel.finish
+
+/// Distances that one look can ask for, and masks that a model can hold.
+pub const ROOM: u64 = 12
+
+/// A triangle of a scene: a corner, its normal, and the piece it belongs to.
+@derive(Copy)
+priv struct Wall {
+    corner: Vec3
+    normal: Vec3
+    piece: u32
+    closed: bool
+}
+pub struct Sky {
+    scenes: Vec<Scene>
+    walls: Vec<Vec<Wall>>
+    /// The scene of each part.
+    group: Vec<u64>
+    /// The number of the first piece of each part.
+    first: Vec<u32>
+    /// Things further away than this close nothing in.
+    pub far: f32
+    size: f32
+    lift: f32
+}
+/// `forms` has those that were measured. Parts without one count as a single closed piece.
+pub fn Sky.new(model: kernel.Model, world: [Vec3], clear: [bool], forms: [Option<Form>]) -> Sky {
+    let (group, first): (Vec<u64>, Vec<u32>) = ([], [])
+    let lists: Vec<Vec<[Vec3; 3]>> = []
+    let walls: Vec<Vec<Wall>> = []
+    let count = 0u32
+    let base: Option<u64> = .None
+    for i in 0..model.parts.len() {
+        let p = model.parts[i]
+        let fixed = p.joint is .None && p.reach is .None
+        let known: Option<u64> = if !fixed { .None } else if p.parent is .Some(up) { .Some(group[up]) } else { base }
+        let g = known ?? lists.len()
+        if known is .None {
+            lists.push([])
+            walls.push([])
+            if fixed { base = .Some(g) }
+        }
+        group.push(g)
+        first.push(count)
+        let (of, closed): ([u32], bool) = if forms[i] is .Some(f) { (f.of, f.closed) } else { ([], true) }
+        for t in 0..p.solid.triangles.len() {
+            if p.paint(p.solid.owner[t].to_u64()) is .Some(m) { if m.to_u64() < clear.len() && clear[m.to_u64()] { continue } }
+            let c = p.solid.corners(t)
+            lists[g].push([kernel.single.of(c[0]) + world[i], kernel.single.of(c[1]) + world[i], kernel.single.of(c[2]) + world[i]])
+            walls[g].push(Wall { corner: kernel.single.of(c[0]) + world[i], normal: kernel.single.of(p.solid.normal(t)), piece: count + (if of.is_empty() { 0u32 } else { of[t] }), closed })
+        }
+        let pieces = 0u32
+        for k in of { pieces = std.num.max(pieces, k) }
+        count += pieces + 1
+    }
+    let size = if model.bounds() is .Some(b) { kernel.max_element(b.size()).to_f32() } else { 1.0f32 }
+    let scenes = kernel.check.each<Scene>(lists.len(), 1, |g: u64| -> Scene { Scene.new(lists[g]) })
+    Sky { scenes: move scenes, walls: move walls, group: move group, first: move first, far: size * 0.3f32, size, lift: size * 2.0e-5f32 }
+}
+
+/// Ways evenly spread over the hemisphere around z, more of them near the middle, as light falls on a surface.
+pub fn ways(count: u64) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    for i in 0..count {
+        let r = std.f32.sqrt((i.to_f32() + 0.5f32) / count.to_f32())
+        let (s, c) = pe_math.libm_sin_cos_f32(i.to_f32() * 2.3999632f32)
+        out.push(Vec3.new(r * c, r * s, std.f32.sqrt(kernel.single.max(1.0f32 - r * r, 0.0f32))))
+    }
+    out
+}
+/// How open a place of a part is, once for each of up to `ROOM` distances: 1 when nothing nearer than that closes it
+/// in. `turn` from 0 to 1 spins the rays, so that neighbours do not all miss the same thing.
+@deterministic
+pub fn Sky.open(s: Sky, part: u64, p: Vec3, n: Vec3, turn: f32, ways: [Vec3], fars: [f32]) -> [f32; 12] {
+    let most = 0.0f32
+    for f in fars { most = kernel.single.max(most, f) }
+    let (a, b) = kernel.any_orthonormal_pair(kernel.single.wide(n))
+    let (sin, cos) = pe_math.libm_sin_cos_f32(turn * 6.2831855f32)
+    let (u, v) = (kernel.single.of(a) * cos + kernel.single.of(b) * sin, kernel.single.of(b) * cos - kernel.single.of(a) * sin)
+    let from = p + n * s.lift
+    let shut = [0.0f32; 12]
+    for w in ways {
+        let hit = s.scenes[s.group[part]].reach(from, u * w.x + v * w.y + n * kernel.single.max(w.z, 0.02f32), most)
+        for k in 0..fars.len() { if hit < fars[k] { shut[k] += std.f32.sqrt(1.0f32 - hit / fars[k]) } }
+    }
+    for k in 0..ROOM { shut[k] = kernel.single.share(1.0f32 - shut[k] / ways.len().to_f32()) }
+    shut
+}
+/// How clear the way out of an edge is, from 0 inside or against something to 1 when `reach` is free.
+@deterministic
+pub fn Sky.free(s: Sky, part: u64, p: Vec3, out: Vec3, reach: f32) -> f32 {
+    let g = s.group[part]
+    let .Some(h) = s.scenes[g].first(p + out * s.lift, out, s.size, |_t: u32, _front: bool| -> bool { true }) else { return 1.0f32 }
+    // The back of a closed thing means that the edge is inside of it.
+    if !h.front && s.walls[g][h.triangle.to_u64()].closed { return 0.0f32 }
+    kernel.single.share(h.distance / reach)
+}
+/// How near another piece stands in front of a point, from 0 at `reach` to 1 where they touch: the line of grime
+/// along a board on a wall, whether or not the two were cut into one shape.
+@deterministic
+pub fn Sky.touch(s: Sky, part: u64, piece: u32, p: Vec3, n: Vec3, reach: f32) -> f32 {
+    let g = s.group[part]
+    let own = s.first[part] + piece
+    let walls = s.walls[g].view_of()
+    let edge = reach * 0.01f32
+    let .Some(c) = s.scenes[g].closest_where(p, reach, |t: u32| -> bool {
+        let w = walls[t.to_u64()]
+        w.piece != own && (p - w.corner).dot(w.normal) > edge
+    }) else { return 0.0f32 }
+    // What lies behind the face, such as the wall under a thin lath, closes nothing in.
+    if (c.point - p).dot(n) < c.distance * -0.3f32 { return 0.0f32 }
+    1.0f32 - c.distance / reach
+}
+/// Whether two places are equally open on average and nowhere far apart.
+pub fn alike(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    let sum = 0.0f32
+    for i in 0..a.len() {
+        let off = std.f32.abs(a[i] - b[i])
+        if off > 0.17f32 { return false }
+        sum += off
+    }
+    sum <= 0.035f32 * a.len().to_f32()
+}
+/// How open a part is at places spread evenly over it, to compare it with an equal part elsewhere.
+pub fn Sky.stamp(s: Sky, part: u64, solid: kernel.Solid, at: Vec3) -> Vec<f32> {
+    let sums: Vec<f64> = []
+    let sum = 0.0
+    for t in 0..solid.triangles.len() {
+        sum += DVec3.length(solid.cross(t))
+        sums.push(sum)
+    }
+    if sum <= 0.0 { return [] }
+    let way = ways(24)
+    [s.stamp_at(part, solid, at, sums, way, k) for k in 0u64..96u64]
+}
+priv fn Sky.stamp_at(s: Sky, part: u64, solid: kernel.Solid, at: Vec3, sums: [f64], way: [Vec3], k: u64) -> f32 {
+    // Off the round numbers, where rounding would pick the triangle.
+    let share = (k.to_f64() + 0.4387) / 96.0 * sums[sums.len() - 1]
+    let t = std.num.min(std.slice.partition_point(sums, |x: f64| -> bool { x < share }), sums.len() - 1)
+    let part_of = |x: f64| -> f64 { x - std.f64.floor(x) }
+    let (u, v) = (part_of(k.to_f64() * 0.754877666 + 0.5), part_of(k.to_f64() * 0.569840291 + 0.5))
+    if u + v > 1.0 { u = 1.0 - u; v = 1.0 - v }
+    let c = solid.corners(t)
+    let p = kernel.single.of(c[0] + (c[1] - c[0]) * u + (c[2] - c[0]) * v) + at
+    s.open(part, p, kernel.single.of(solid.normal(t)), 0.0f32, way, [s.far])[0]
+}

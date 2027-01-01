@@ -140,7 +140,7 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 - **Occlusion with `replaceBody: true`**: When `replaceBody` is `true`, a ray/sweep/overlap with `filter.hitRegions: true` skips the actor's coarse movement capsule so shots pass cleanly through gaps between limbs and strike exact animated head/torso/limb volumes — while static walls, terrain, props, and other actors' bodies still occlude normally.
 - **Ignoring self**: `filter.ignore` excludes both an actor's physics body and all of its hit regions.
 - **Visibility & enabled state**: Disabled physics bodies (`enabled: false`) and hidden actors (`visible: false`) are excluded from hit-region queries.
-- **All query entry points**: `filter.hitRegions: true` works in synchronous `f.scene`, deferred `f.request`, `f.queries` of the world script, and CLI/MCP `physics.query`.
+- **All query entry points**: `filter.hitRegions: true` works in synchronous `f.scene`, `f.ray` and `f.ray_first` with `hit_regions: true`, deferred `f.request`, `f.queries` of the world script, and CLI/MCP `physics.query`.
 
 ## Direct bone and hit-region queries
 

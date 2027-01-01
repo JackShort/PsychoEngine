@@ -1,0 +1,132 @@
+/// A WebSocket that this process opens to another server, `ws://` or `wss://`.
+namespace pe
+
+struct NetWs {
+    sock: NetSocket
+    parser: pe_network.WsFrameParser
+    mask: u32
+}
+
+/// The next key to mask a frame with, as every client has to.
+fn net_mask_key(mut state: u32) -> [u8; 4] {
+    state = state ^ (state << 13u32)
+    state = state ^ (state >> 17u32)
+    state = state ^ (state << 5u32)
+    [(state & 255u32).to_u8(), ((state >> 8u32) & 255u32).to_u8(), ((state >> 16u32) & 255u32).to_u8(), ((state >> 24u32) & 255u32).to_u8()]
+}
+
+/// A connection to the first of these addresses that answers. Each gets an even share of the time left.
+priv fn net_connect_any(places: [std.sys.SocketAddr], end_ns: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    for i in 0u64..places.len() {
+        let now = std.sys.Clock.now()
+        if now >= end_ns { break }
+        let share = (end_ns - now) / (places.len() - i)
+        let wait = std.os.Timespec { sec: (share / 1_000_000_000u64).to_i64(), nsec: (share % 1_000_000_000u64).to_i64() }
+        if (try std.sys.Net.connect(places[i], .Some(wait))) is .Ok(fd) { return .Some(move fd) }
+    }
+    .None
+}
+
+/// Opens it. A name is looked up, and a `wss://` server needs a certificate that is good for its name.
+fn NetWs.open(url: str, max_frame: u64, timeout_ms: u64) -> Result<NetWs, str>
+needs { std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.net_tls.NetTlsRaw } {
+    let at = pe_network.WsUrl.parse(url) catch { e => return .Err(e.message) }
+    let places = pe.ffi.net_tls.resolve_host(at.host, at.port)
+    if places.is_empty() { return .Err("cannot find the host '${at.host}'") }
+    let random = std.sys.Random.bytes(20u64) catch { _ => return .Err("the system gives no random bytes") }
+    let end = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let .Some(fd) = net_connect_any(places, end) else { return .Err("cannot connect to ${at.host}:${at.port}") }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("cannot connect to ${at.host}:${at.port}")
+    }
+    let tls = NetTls {}
+    if at.tls {
+        match NetTls.of_client() {
+            .Ok(made) => tls = made
+            .Err(f) => { std.sys.Net.close_quiet(move fd); return .Err(f.message) }
+        }
+    }
+    // The connection holds on to what it needs of this
+    let wrapped = NetSocket.wrap(std.os.into_raw(move fd), tls, false, at.host)
+    tls.close()
+    let .Some(sock) = wrapped else { return .Err("TLS did not start with ${at.host}") }
+
+    let key = pe_codec.base64_encode(random.view_of()[0u64..16u64])
+    let named = if at.host.contains(":") { "[${at.host}]" } else { at.host.clone() }
+    let host = if at.port == (if at.tls { 443u16 } else { 80u16 }) { named } else { "${named}:${at.port}" }
+    let tx = std.bytes.Bytes.from_vec(std.bytes.of_str(
+        "GET ${at.path} HTTP/1.1\r\nHost: ${host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+    let mask = (random[16u64].to_u32() << 24u32) | (random[17u64].to_u32() << 16u32) | (random[18u64].to_u32() << 8u32) | random[19u64].to_u32() | 1u32
+    let ws = NetWs { sock: move sock, parser: pe_network.WsFrameParser.new(max_frame, false), mask }
+    let why = "${at.host}:${at.port} did not answer"
+    let sent: u64 = 0u64
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    while std.sys.Clock.now() < end {
+        let gone = !ws.sock.send_some(tx, mut sent)
+        if sent >= tx.len() && !gone { gone = ws.sock.read_all(mut rx) }
+        if pe_network.find_crlf_crlf(rx.view_of()) is .Some(stop) {
+            let head = std.text.from_utf8_lossy(rx.view_of()[0u64..stop])
+            if head.starts_with("HTTP/1.1 101") && head.contains(pe_network.ws_accept_key(key)) {
+                ws.parser.push(rx.view_of()[(stop + 4u64)..rx.len()])
+                return .Ok(move ws)
+            }
+            why = "${at.host}:${at.port} has no room at ${at.path}: ${head.split("\r\n")[0u64]}"
+            break
+        }
+        if gone {
+            why = if at.tls { "${at.host}:${at.port} closed the connection, or its certificate is not good for this name" } else { "${at.host}:${at.port} closed the connection" }
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    ws.close()
+    .Err(why)
+}
+
+fn NetWs.wire(mut w: NetWs, opcode: pe_network.WsOpcode, payload: [u8]) -> Vec<u8> {
+    let key = net_mask_key(mut w.mask)
+    pe_network.ws_write_frame(opcode, payload, true, key)
+}
+
+/// Sends one text and waits until it is on its way.
+fn NetWs.say(mut w: NetWs, text: str, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let body: [u8] = text
+    let tx = std.bytes.Bytes.from_vec(w.wire(.Text, body))
+    let sent: u64 = 0u64
+    let end = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < end {
+        if !w.sock.send_some(tx, mut sent) { return false }
+        if sent >= tx.len() { return true }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    false
+}
+
+/// The next text of the other side. `.None` once it is gone or has said nothing for this long.
+fn NetWs.hear(mut w: NetWs, timeout_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let end = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let gone = false
+    loop {
+        match try w.parser.next_frame() {
+            .Ok(.Some(frame)) => {
+                if frame.opcode == .Text { return .Some(std.text.from_utf8_lossy(frame.payload.view_of())) }
+                if frame.opcode == .Close { return .None }
+                if frame.opcode == .Ping {
+                    let sent: u64 = 0u64
+                    let pong = std.bytes.Bytes.from_vec(w.wire(.Pong, frame.payload.view_of()))
+                    let _ = w.sock.send_some(pong, mut sent)
+                }
+                continue
+            }
+            .Ok(.None) => {}
+            .Err(_) => return .None
+        }
+        if gone || std.sys.Clock.now() >= end { return .None }
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        gone = w.sock.read_all(mut chunk)
+        if chunk.len() > 0u64 { w.parser.push(chunk.view_of()) } else { std.sys.Clock.sleep(std.time.millis(1i64)) }
+    }
+}
+
+fn NetWs.close(mut w: NetWs) needs { std.sys.Net, pe.ffi.net_tls.NetTlsRaw } { w.sock.close() }

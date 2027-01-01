@@ -37,11 +37,20 @@ pub fn import_model_asset_with_limits(
 
 /// Parallel `PreparePool` variant of `import_model_asset_with_limits` for non-layer host callers
 /// (e.g. `import_model_asset_host`), accelerating multi-piece, chunked, and multi-LOD imports.
+/// It takes only what `settings` selects, like `import_selected_model`.
 pub fn import_model_asset_with_limits_parallel(
     file: str, bytes: [u8], settings_json: str, limits: ImportLimits,
 ) -> CookedModelOutput fails { ImportError } {
-    let scene = import_scene_auto(file, bytes, .None, limits, PureFallbackCodecSeam {})?
+    let scene = import_selected_scene(file, bytes, settings_json, limits)?
     cook_scene_to_model_file_with<ParExec>(ParExec {}, move scene, settings_json)?
+}
+
+/// Imports the file of a ZIP, the scene, the meshes and the clips that `settings` selects.
+pub fn import_selected_model(
+    file: str, bytes: [u8], settings_json: str, limits: ImportLimits,
+) -> CookedModelOutput fails { ImportError } {
+    let scene = import_selected_scene(file, bytes, settings_json, limits)?
+    cook_scene_to_model_file_with<SeqExec>(SeqExec {}, move scene, settings_json)?
 }
 
 // ============================================================================
@@ -228,6 +237,12 @@ pub fn MoJson.finish_obj(mut j: MoJson, f: art.Finish) {
     j.raw(",\"emissiveMap\":"); j.opt_u32_val(f.emissive_map)
     if f.relief_map is .Some(rm) { j.raw(",\"reliefMap\":"); j.u64_val(rm.to_u64()) }
     if f.height != 0.0f32 { j.raw(",\"height\":"); j.f32_val(f.height) }
+    if f.displacement is .Some(d) {
+        j.raw(",\"displacement\":{\"height\":"); j.f32_val(d.height)
+        if d.centre != 0.0f32 { j.raw(",\"centre\":"); j.f32_val(d.centre) }
+        if d.shade { j.raw(",\"shade\":true") }
+        j.byte(125u8)
+    }
     if f.layer_map is .Some(lm) { j.raw(",\"layerMap\":"); j.u64_val(lm.to_u64()) }
     if f.layer_edge != [0.0f32; 2] { j.raw(",\"layerEdge\":"); j.f32_slice(f.layer_edge) }
     if f.stretched_map is .Some(sm) { j.raw(",\"stretchedMap\":"); j.u64_val(sm.to_u64()) }

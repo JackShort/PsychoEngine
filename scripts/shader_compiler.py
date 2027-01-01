@@ -21,9 +21,7 @@ import shutil
 import struct
 import subprocess
 import sys
-import urllib.request
 import uuid
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RECORD = ROOT / "licenses/shader-compiler.json"
@@ -108,22 +106,10 @@ def usable(path):
     return version is not None and supports_dawn(version)
 
 
-def tools_beside_checkout():
-    try:
-        git = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        return ROOT.parent / "PsychoEngine-tools"
-    return Path(git).parent.parent / "PsychoEngine-tools"
-
-
 def unpack_archive(zip_path, dest_dir, arch, expected_sha=None):
     """Verify and unpack dxcompiler.dll + upstream license files from a DXC release zip."""
+    import zipfile
+
     member, member_sha = ARCHIVE["files"][arch]
     if expected_sha is None:
         member_sha = None
@@ -163,6 +149,8 @@ def unpack_archive(zip_path, dest_dir, arch, expected_sha=None):
 
 def cached_release(arch, offline=False, cache_root=None):
     """Resolve the pinned self-signing DXC release from local cache or download it into ffi/.archives."""
+    import native_libraries
+
     env_cache = os.environ.get("PSYCHOENGINE_DXC_CACHE")
     if cache_root is None and env_cache:
         cache_root = Path(env_cache)
@@ -174,7 +162,7 @@ def cached_release(arch, offline=False, cache_root=None):
         search_dirs = [cache_root]
     else:
         lib_dir = os.environ.get("PSYCHOENGINE_LIBRARIES")
-        search_dirs = ([Path(lib_dir)] if lib_dir else []) + [tools_beside_checkout(), kept]
+        search_dirs = ([Path(lib_dir)] if lib_dir else []) + native_libraries.archive_folders()
 
     zip_path = None
     for folder in search_dirs:
@@ -191,16 +179,7 @@ def cached_release(arch, offline=False, cache_root=None):
     if zip_path is None:
         if offline:
             return None
-        kept.mkdir(parents=True, exist_ok=True)
-        print(f"downloading {ARCHIVE['url']}", file=sys.stderr)
-        part = kept / (name + ".part")
-        with urllib.request.urlopen(ARCHIVE["url"], timeout=120) as answer, open(part, "wb") as file:
-            shutil.copyfileobj(answer, file)
-        if sha256_file(part) != expected:
-            part.unlink(missing_ok=True)
-            raise Refused(f"{name} from the net has another SHA-256 than pinned DXC {RELEASE}")
-        zip_path = kept / name
-        part.replace(zip_path)
+        zip_path = native_libraries.download(ARCHIVE, kept, name, timeout=120)
 
     return unpack_archive(zip_path, kept / f"dxc-{RELEASE}", arch, expected_sha=expected)
 

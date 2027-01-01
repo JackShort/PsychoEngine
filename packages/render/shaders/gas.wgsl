@@ -78,9 +78,9 @@ fn gas_lamps(p:vec3f,ray:vec3f)->vec3f {
 // A premultiplied foreground at distance t, over a picture that already has air.
 // The front part of the air replaces only the opacity hidden by the new volume.
 fn gas_haze(source:vec3f,opacity:f32,p:vec3f,ray:vec3f,uv:vec2f,t:f32)->vec3f {
-    let tr=aerial_transmittance(f.eye.xyz,p,t);
-    var c=source*tr;
-    if tr<1.{c+=horizon(ray)*(opacity*(1.-tr));}
+    let air=aerial_perspective(f.eye.xyz,p,t);
+    var c=source*air.through;
+    if any(air.share>vec3f(0.)){c+=horizon(ray)*(opacity*air.share);}
     if f.air_counts.w!=0u{
         let n=f32(textureDimensions(gas_air).z);
         let start=1.+f.air_reach.x;

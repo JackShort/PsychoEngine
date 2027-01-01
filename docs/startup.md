@@ -61,6 +61,8 @@ A browser and a driver read a whole shader module for every program made from it
 * A pipeline that takes its layout from the shader keeps every binding of the undecided program.
 * Programs with the same text share a module.
 
+The renderer asks for the programs of the ground and its props only when the scene has some. Lighting the ground takes a program as long as the one for all models. In a scene made of models alone, the four programs took 6.9 s to compile in Chromium 151 on Direct3D 12 and nothing drew with them.
+
 The device makes no module before a pipeline needs one, so a mistake in a function that no entry point reaches goes unnoticed. `GpuDevice.create_whole_module` hands a text over as it is, and `GpuDevice.whole_programs = true` does so for all texts that follow. A text that the reader does not understand goes to the card whole, and so does one with two declarations of the same name or with an unknown entry point. The card then reports the mistake.
 
 The opening of a match with 210 pipelines from 69 texts, made in Chrome 159 on an M3 Max with a warm cache:

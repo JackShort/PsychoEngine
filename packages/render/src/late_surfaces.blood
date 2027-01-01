@@ -4,19 +4,12 @@
 /// immediately while a background compile is pending.
 namespace pe_render
 
+@derive(Copy)
 pub struct PreparedSurface {
     pub kind: u32
     module: pe_gpu_abi.ShaderModule
     absent: u32
     pub pipeline: pe_gpu_abi.RenderPipeline
-    /// Both plain transparent entries travel through the same Sheer request.
-    fade: Option<pe_gpu_abi.RenderPipeline> = .None
-}
-
-/// A deferred compile owns both variants until the painter accepts it.
-pub fn PreparedSurface.give_back(p: PreparedSurface, mut k: Keeper) {
-    k.let_go([p.pipeline.lease])
-    if p.fade is .Some(fade) { k.let_go([fade.lease]) }
 }
 
 fn SceneModels.active_surface_programs(m: SceneModels) -> SurfaceKindSet {
@@ -65,9 +58,6 @@ pub fn Painter.prepare_surface_modules(
                 visual = true
             }
             k.dev.prepare_auto_entry(t.module, CLEAR_ENTRIES[idx - 5u64], constants)?
-            if idx == SurfaceKind.Sheer.index() && t.scene[0u64].clear[CLEAR_FADE] is .None {
-                k.dev.prepare_auto_entry(t.module, CLEAR_ENTRIES[CLEAR_FADE], constants)?
-            }
         } else {
             if !lit {
                 k.dev.prepare_auto_entry(t.module, t.signals.lit_vertex(), [])?
@@ -90,14 +80,7 @@ pub fn Painter.prepare_surface_program(t: Painter, mut k: Keeper, kind: u32) -> 
     } else {
         clear_pipeline(mut k.dev, t.module, CLEAR_ENTRIES[which - 5u64], absent)?
     }
-    let fade: Option<pe_gpu_abi.RenderPipeline> = .None
-    if which == SurfaceKind.Sheer.index() && t.scene[0u64].clear[CLEAR_FADE] is .None {
-        let made = clear_pipeline(mut k.dev, t.module, CLEAR_ENTRIES[CLEAR_FADE], absent) catch {
-            e => { k.let_go([pipeline.lease]); fail e }
-        }
-        fade = .Some(made)
-    }
-    .Some(PreparedSurface { kind, module: t.module, absent, pipeline, fade })
+    .Some(PreparedSurface { kind, module: t.module, absent, pipeline })
 }
 
 /// Recheck shader ownership and specialization after any intervening edit.
@@ -105,7 +88,7 @@ pub fn Painter.admit_surface_program(mut t: Painter, mut k: Keeper, pending: Pre
     let i = pending.kind.to_u64()
     if t.scene.is_empty() || pending.module != t.module || pending.absent & ~t.surfaces.absent != 0u32
         || t.scene[0u64].active_surface_programs().has(SURFACE_KIND_ALL[i]) {
-        pending.give_back(mut k)
+        k.let_go([pending.pipeline.lease])
         return
     }
     if i < 5u64 {
@@ -114,13 +97,6 @@ pub fn Painter.admit_surface_program(mut t: Painter, mut k: Keeper, pending: Pre
         })
     } else {
         t.scene[0u64].clear[i - 5u64] = .Some(ClearProgram { absent: pending.absent, pipeline: pending.pipeline })
-        if pending.fade is .Some(fade) {
-            if t.scene[0u64].clear[CLEAR_FADE] is .Some(_) {
-                k.let_go([fade.lease])
-            } else {
-                t.scene[0u64].clear[CLEAR_FADE] = .Some(ClearProgram { absent: pending.absent, pipeline: fade })
-            }
-        }
     }
 }
 
@@ -244,12 +220,7 @@ pub fn Painter.admit_opening_surfaces(mut t: Painter, mut k: Keeper, wanted: Sur
     }
     if t.scene.is_empty() { return }
     let full_absent = t.surfaces.absent
-    // Keep ordinary alpha transitions off the foreground compile path.
-    if wanted.has(.Sheer) && t.scene[0u64].clear[CLEAR_FADE] is .None {
-        let pipeline = clear_pipeline(mut k.dev, t.module, CLEAR_ENTRIES[CLEAR_FADE], full_absent)?
-        t.scene[0u64].clear[CLEAR_FADE] = .Some(ClearProgram { absent: full_absent, pipeline })
-    }
-    for idx in 0u64..t.scene[0u64].clear.len() {
+    for idx in 0u64..2u64 {
         let .Some(c) = t.scene[0u64].clear[idx] else { continue }
         if (c.absent & ~full_absent) != 0u32 {
             let left = c.absent & full_absent
@@ -263,7 +234,7 @@ pub fn Painter.admit_opening_surfaces(mut t: Painter, mut k: Keeper, wanted: Sur
             t.scene[0u64].entries(mut all)
             c.group = .Some(k.dev.create_bind_group(c.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, all.view_of())?)
         }
-        if idx != CLEAR_FADE && c.behind is .None {
+        if c.behind is .None {
             if t.extras.clear.copy is .Some(copy) {
                 if t.extras.clear.filter is .Some(filter) {
                     c.behind = .Some(k.dev.create_bind_group(c.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [view(0u32, copy.seen), view(1u32, t.canvas.depth), sampler(2u32, filter)])?)

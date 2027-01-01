@@ -1,0 +1,129 @@
+/// The options of `pe host`, `pe relay`, `pe mesh` and `pe proxy`: each one does what it says or is refused.
+namespace pe
+
+/// Sends a request to a server that this test steps, and returns the whole answer.
+priv fn host_test_ask(port: u16, line: str, headers: str, body: str, step: || -> bool) -> str needs { std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    let sock = tls_test_dial(port, NetTls {})
+    let length = if body.is_empty() { "" } else { "Content-Length: ${body.len()}\r\n" }
+    let answer = tls_test_ask(sock, "${line} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${headers}${length}\r\n${body}", "", step)
+    sock.close()
+    answer
+}
+
+const HOST_TEST_UPGRADE: str = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+
+test "a host lets in the pages it was told to, and answers messages without a WebSocket" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
+        std.sys.Poll.Live, std.sys.Random.Live, pe.ffi.net_tls.NetTlsRaw,
+    } {
+        let host = match HostServer.start([
+            "host", "--rooms", "2", "--bind", "127.0.0.1:0", "--no-page",
+            "--allow-origin", "https://game.example", "--public-url", "https://play.example/arena/",
+        ], .None) {
+            .Ok(s) => move s
+            .Err(f) => { std.test.assert_eq("start", f.message, ""); return }
+        }
+        let port = host.port
+        let code = host.rooms[0u64].join_code.clone()
+        let step = || -> bool { host.step(1u64) }
+        let joins = |origin: str| -> str {
+            let from = if origin.is_empty() { "" } else { "Origin: ${origin}\r\n" }
+            let sock = tls_test_dial(port, NetTls {})
+            let head = tls_test_ask(sock, "GET /room-1/ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${from}${HOST_TEST_UPGRADE}\r\n", "\r\n\r\n", step)
+            sock.close()
+            head.split("\r\n")[0u64].clone()
+        }
+        for row in [
+            ("", "101"), ("https://game.example", "101"), ("https://play.example", "101"), ("http://127.0.0.1:${port}", "101"),
+            ("https://other.example", "403"), ("https://game.example.other", "403"),
+        ] {
+            let (origin, status) = row
+            let first = joins(origin)
+            std.test.assert_eq("'${origin}': ${first}", if first.contains(" ${status} ") { status } else { first }, status)
+        }
+
+        assert host_test_ask(port, "GET /room-1/", "", "", step).contains(" 404 ")
+        let plan = host_test_ask(port, "GET /room-1/transport.json", "", "", step)
+        assert plan.contains(" 200 ") && plan.contains("\"transport\":\"ws\"") && plan.contains("\"wsPath\":\"./ws\"")
+
+        let json = "Content-Type: application/json\r\n"
+        let info = "{\"op\":\"lobby_info\",\"code\":\"${code}\"}"
+        let post = |headers: str| -> str { host_test_ask(port, "POST /room-1/messages", headers, info, step) }
+        assert post(json).contains(" 401 ")
+        assert post("Authorization: Bearer peer_nobody\r\n").contains(" 415 ")
+        assert post("${json}Authorization: Bearer peer_nobody\r\nOrigin: https://other.example\r\n").contains(" 403 ")
+        let answered = post("${json}Authorization: Bearer peer_nobody\r\nOrigin: https://game.example\r\n")
+        std.test.assert_eq("answer ${answered}", if answered.contains(" 200 ") && answered.contains("Access-Control-Allow-Origin: https://game.example") && answered.contains("\"roster\"") { "ok" } else { answered }, "ok")
+
+        // Nobody plays, so there is nothing to wait for
+        host.trigger_drain("drained")
+        let steps = 0u32
+        while steps < 200u32 && host.step(1u64) { steps += 1u32 }
+        assert steps < 200u32
+        assert host.finish().contains("\"reason\":\"drained\"")
+    }
+}
+
+test "a server refuses options that it does not have" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live,
+        std.sys.Poll.Live, std.sys.Random.Live, pe.ffi.net_tls.NetTlsRaw,
+    } {
+        // A row is the server, its arguments and a part of the answer
+        for row in [
+            ("host", "--room-count 2", "no option --room-count"),
+            ("host", "--rooms two", "--rooms takes a number"),
+            ("host", "--rooms", "--rooms needs a value"),
+            ("host", "arena", "unexpected 'arena'"),
+            ("host", "--no-page=1", "takes no value"),
+            ("host", "--no-page --package dist/arena", "either a page"),
+            ("host", "--datagram", "network.listen"),
+            ("host", "--standby", "network.listen"),
+            ("host", "--drain-seconds 301", "0 to 300"),
+            ("relay", "--tls-cert a.pem", "no TLS itself"),
+            ("relay", "--rooms 2", "no option --rooms"),
+            ("coordinator", "--shards 2", "no option --shards"),
+            ("shard", "--shard 1 --bounds 0,0,0:1,0,1 --project arena", "runs no project"),
+            ("proxy", "--radius 128", "no option --radius"),
+            ("proxy", "--byte-budget 4096", "no option --byte-budget"),
+        ] {
+            let (server, options, want) = row
+            let args = [server.clone()].to_vec()
+            let words = options.split(" ")
+            for i in 0u64..words.len() { args.push(words[i].clone()) }
+            let given = args.view_of()
+            let said = if server == "host" {
+                match HostServer.start(given, .None) { .Ok(s) => { let _ = s.finish(); "started" }, .Err(f) => f.message }
+            } else if server == "relay" {
+                match RelayServerCli.start(given, .None) { .Ok(s) => { let _ = s.finish(); "started" }, .Err(f) => f.message }
+            } else if server == "coordinator" {
+                match MeshCoordServerCli.start(given, .None) { .Ok(s) => { let _ = s.finish(); "started" }, .Err(f) => f.message }
+            } else if server == "shard" {
+                match MeshShardServerCli.start(given, .None) { .Ok(s) => { let _ = s.finish(); "started" }, .Err(f) => f.message }
+            } else {
+                match MeshProxyServerCli.start(given, .None) { .Ok(s) => { let _ = s.finish(); "started" }, .Err(f) => f.message }
+            }
+            std.test.assert_eq("${server} ${options}: ${said}", if said.contains(want) { "refused" } else { said }, "refused")
+        }
+    }
+}
+
+test "a proxy takes no more connections than it was told" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, pe.ffi.net_tls.NetTlsRaw } {
+        let proxy = match MeshProxyServerCli.start(["proxy", "--bind", "127.0.0.1:0", "--max-clients", "1"], .None) {
+            .Ok(s) => move s
+            .Err(f) => { std.test.assert_eq("start", f.message, ""); return }
+        }
+        let first = tls_test_dial(proxy.port, NetTls {})
+        for _ in 0u32..5u32 { let _ = proxy.step(1u64) }
+        let second = host_test_ask(proxy.port, "GET /healthz", "", "", || -> bool { proxy.step(1u64) })
+        assert second.is_empty()
+        assert tls_test_ask(first, TLS_TEST_HEALTH, "", || -> bool { proxy.step(1u64) }).contains(" 200 ")
+        first.close()
+        for _ in 0u32..5u32 { let _ = proxy.step(1u64) }
+        // The place of the one that left is free again
+        assert host_test_ask(proxy.port, "GET /healthz", "", "", || -> bool { proxy.step(1u64) }).contains(" 200 ")
+        let _ = proxy.finish()
+    }
+}

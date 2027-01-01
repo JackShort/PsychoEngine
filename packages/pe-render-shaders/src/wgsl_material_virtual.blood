@@ -111,7 +111,7 @@ fn virtual_color_level(slot:u32,p:vec2f,level:u32,span:f32)->vec4f{
 
 
 fn virtual_shift(v:Varying,height:f32,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->vec2f{
-    if height<=0.||(f.shading.x&SHADE_PARALLAX)==0u{ return vec2f(0.); }
+    if height<=0.||(v.props.x&REAL_RELIEF)!=0u||(f.shading.x&SHADE_PARALLAX)==0u{ return vec2f(0.); }
     let gn=normalize(v.n+vec3f(1e-15));
     let V=normalize(f.eye.xyz-v.p);
     let nv=dot(V,gn);
@@ -126,6 +126,7 @@ fn virtual_shift(v:Varying,height:f32,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->vec2
 
 
 fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,ldx:vec3f,ldy:vec3f,frag_tag:u32)->u32{
+    if f.decal.w==0u{ return 0u; }
     var level=0u;
     for(;level+1u<f.decal.x;level++){
         let g=f.decal_grid[level];
@@ -134,34 +135,24 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,l
     let g=f.decal_grid[level];
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
     var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
-    var world_only=false;
-    var groups_start=0u;
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x1fffffffu)>>DECAL_COUNT_BITS);
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DECAL_COUNT_BITS);
         let owners=clusters[paint_start];
         if (cell&0x40000000u)!=0u{
             let rel=frag_tag-owners;
             cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
         }else{
             let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
-            if possible&&(cell&0x20000000u)!=0u{groups_start=f.decal.y+clusters[paint_start+3u];}
             cell=clusters[paint_start+select(1u,2u,possible)];
         }
-        world_only=cell==clusters[paint_start+1u];
     }
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
-    let excluded=decal_bin_bits(p,local_p,world_only);
+    let local_bin=vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
+    let local_bits=(1u<<(12u+local_bin.x))|(1u<<(18u+local_bin.y))|(1u<<(26u+local_bin.z));
     var code=0u;
-    var candidates=0u;
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
-        if groups_start!=0u{
-            if (k&31u)==0u{candidates=decal_selection(groups_start+68u*(k>>5u),c,frag_tag,p,local_p);}
-            if candidates==0u{k|=31u;continue;}
-            k=(k&~31u)+firstTrailingBit(candidates);
-            candidates&=candidates-1u;
-        }
         let owner_word=clusters[first+k];
-        if (owner_word&excluded)!=0u{continue;}
+        if (owner_word&local_bits)!=0u{continue;}
         let row=f.decal.z+(owner_word&4095u)*DECAL_ROW_WORDS;
         let raw_shape=clusters[row+16u];
         let tagged=(raw_shape&0x80000000u)!=0u;
@@ -243,10 +234,7 @@ fn virtual_ground(v:Varying,role:u32,dx:vec3f,dy:vec3f)->u32{
 
 fn virtual_request_grad_local(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,ldx:vec3f,ldy:vec3f)->u32{
     let role=(u32(v.pos.x)&1u)|((u32(v.pos.y)&1u)<<1u);
-
-
-    let stream_paint=select(f.decal.w,0u,(f.shading.y&8u)!=0u);
-    if role==2u&&stream_paint!=0u{
+    if role==2u&&f.decal.w!=0u{
 
         let family=select(0u,coating(v.props.w).family,v.props.z>=64u);
         let sheet=family==5u||family==6u||(family==4u&&v.dye.w>=0.)||v.props.z==20u

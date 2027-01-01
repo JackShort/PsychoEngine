@@ -62,6 +62,8 @@ struct CutCasters {
     compacted: pe_gpu_abi.Buffer
     /// Indices of levels in front of it. See `CutKept`.
     front: u64
+    /// Indices behind it, see `CutSetup.refined`
+    tail: u64
     valve: CutValve
     /// The frame of the last cut
     made: u64 = 0u64
@@ -78,7 +80,7 @@ struct CutCasters {
 }
 
 /// What fits into one binding.
-priv fn casters_most(c: Cuts) -> u64 { c.bounds.binding / 4u64 - c.kept.room }
+priv fn casters_most(c: Cuts) -> u64 { c.bounds.binding / 4u64 - c.kept.room - c.tail[1u64] }
 
 /// Indices that the output should hold.
 priv fn casters_want(c: Cuts) -> u64 {
@@ -93,14 +95,14 @@ fn CutCasters.new(mut k: Keeper, c: Cuts, valve: CutValve) -> CutCasters fails {
         feedback: k.buffer(.Geometry, "caster demand", c.feedback.size, CUT_TABLE)?
         commands: k.buffer(.Geometry, "caster indexed indirect", c.commands.size, gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_SRC)?
         // More than that, since cells of a large world come and go, and houses break.
-        compacted: k.buffer(.Geometry, "caster cluster indices", (c.kept.room + roomy(casters_want(c), 1u64 << 16u64, casters_most(c))) * 4u64, gpu.BUF_STORAGE | gpu.BUF_INDEX | gpu.BUF_COPY_SRC)?
-        front: c.kept.room, valve, sieve: CutSieve.new(mut k, c.kept.room)?
+        compacted: k.buffer(.Geometry, "caster cluster indices", (c.kept.room + roomy(casters_want(c), 1u64 << 16u64, casters_most(c)) + c.tail[1u64]) * 4u64, gpu.BUF_STORAGE | gpu.BUF_INDEX | gpu.BUF_COPY_SRC)?
+        front: c.kept.room, tail: c.tail[1u64], valve, sieve: CutSieve.new(mut k, c.kept.room)?
     }
 }
 
 /// Indices that a cut may draw.
 @inline
-priv fn CutCasters.holds(s: CutCasters, cap: u64, floors: u64) -> u64 { std.num.min(2u64 * cap + floors, s.compacted.size / 4u64 - s.front) }
+priv fn CutCasters.holds(s: CutCasters, cap: u64, floors: u64) -> u64 { std.num.min(2u64 * cap + floors, s.compacted.size / 4u64 - s.front - s.tail) }
 
 /// What all casters in reach want of that room, by the last cut read back.
 fn CutCasters.fills(s: CutCasters, read: Vec<u32>, cap: u64, sizing: CutSizing) -> f32 {
@@ -111,7 +113,7 @@ fn CutCasters.fills(s: CutCasters, read: Vec<u32>, cap: u64, sizing: CutSizing) 
 
 priv fn CutCasters.fits(s: CutCasters, c: Cuts) -> bool {
     s.status.size == c.status.size && s.placements.size == c.placements.size && s.commands.size == c.commands.size && s.feedback.size == c.feedback.size
-        && s.front == c.kept.room && s.compacted.size / 4u64 - s.front >= casters_want(c)
+        && s.front == c.kept.room && s.tail == c.tail[1u64] && s.compacted.size / 4u64 - s.front - s.tail >= casters_want(c)
 }
 
 fn CutCasters.bytes(s: CutCasters) -> u64 {
@@ -324,7 +326,7 @@ pub fn Cuts.encode_casters(mut c: Cuts, mut k: Keeper, mut e: pe_gpu_abi.Command
         run_program(mut e, p.allocate, b.allocate)
         e.dispatch_workgroups(1u32, 1u32, 1u32)
         run_program(mut e, p.levels, b.levels)
-        dispatch_copies(mut e, c.native, s.sieve.copies, s.compacted.size / 4u64 - s.front)
+        dispatch_copies(mut e, c.native, s.sieve.copies, s.compacted.size / 4u64 - s.front - s.tail)
         run_program(mut e, p.compact, b.compact)
         dispatch_walk(mut e, c.native, walk, direct)
         e.end_compute_pass()
@@ -350,6 +352,9 @@ pub fn Cuts.draw_casters(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, ids: pe_gpu_
         }
     }
 }
+
+/// The indices of the casters' cut, and its draws.
+fn Cuts.caster_pair(c: Cuts) -> Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)> { if c.casters is .Some(own) { .Some((own.compacted, own.commands)) } else { .None } }
 
 /// Triangles of the last cut that was read back.
 pub fn Cuts.caster_triangles(c: Cuts) -> u64 { if c.reading.casters.len() > 10u64 { c.reading.casters[10u64].to_u64() / 3u64 } else { 0u64 } }

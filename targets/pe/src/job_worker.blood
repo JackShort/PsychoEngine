@@ -176,7 +176,7 @@ priv fn tell_service(line: str) -> Result<(), engine.EngineFault> needs { std.sy
     .Ok(())
 }
 
-priv fn tell_progress_in(folder: str, phase: str, done: u64, total: u64, extra: str) -> Result<(), engine.EngineFault>
+fn tell_progress_in(folder: str, phase: str, done: u64, total: u64, extra: str) -> Result<(), engine.EngineFault>
 needs { std.sys.Fs, std.sys.Stdio } {
     let inner = engine.JsonOut.with_capacity(144u64)
     inner.push_raw("{\"phase\":")
@@ -224,7 +224,7 @@ needs {
         | .FilmRender | .FilmResume | .FilmDirect | .FilmEncode
         | .ModelInspect | .ModelCompare | .ModelBuild => work_plugin_job(folder, operation, input, run_compiled_op)
         .RunSweep => work_run_sweep(folder, input, run_compiled_op)
-        .QaPlaytest => work_qa_playtest(folder, input)
+        .QaPlaytest => work_qa_playtest(folder, input, run_compiled_op)
         .ScriptSubmit => work_script_submit(folder, input, run_compiled_op)
     }
 }
@@ -233,14 +233,14 @@ needs {
 // Input Resolution Helpers
 // ---------------------------------------------------------------------------
 
-priv fn input_request_obj(input: std.json.Value) -> std.json.Value {
+fn input_request_obj(input: std.json.Value) -> std.json.Value {
     match input.get_view("request") {
         .Some(v) if v.is_object() => v.to_owned()
         _ => std.json.object().finish()
     }
 }
 
-priv fn resolve_worker_project_root(folder: str, input: std.json.Value) -> str {
+fn resolve_worker_project_root(folder: str, input: std.json.Value) -> str {
     if engine.j_opt_str(input, "projectRoot") is .Some(r) && !r.is_empty() {
         return r
     }
@@ -252,7 +252,7 @@ priv fn resolve_worker_project_root(folder: str, input: std.json.Value) -> str {
     "."
 }
 
-priv fn resolve_worker_engine_home(input: std.json.Value, request: std.json.Value) -> str
+fn resolve_worker_engine_home(input: std.json.Value, request: std.json.Value) -> str
 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let explicit: Option<str> = match engine.j_opt_str(input, "engineHome") {
         .Some(h) if !h.is_empty() => .Some(h)
@@ -281,7 +281,7 @@ needs { std.sys.Fs } {
         }
     }
     if engine.j_opt_str(request, "previous") is .Some(pr) && !pr.is_empty() {
-        let candidate = if pr.starts_with("/") { pr } else { "${project_root}/${pr}" }
+        let candidate = if std.path.is_abs_in(std.path.host_flavor(), pr) { pr } else { "${project_root}/${pr}" }
         if std.sys.Fs.exists("${candidate}/manifest.json") catch { _ => false } {
             return .Some(candidate)
         }
@@ -293,7 +293,7 @@ needs { std.sys.Fs } {
 }
 
 /// Rewrites a JSON object replacing/inserting keys and optionally removing specified keys.
-priv fn rewrite_request_json(
+fn rewrite_request_json(
     req: std.json.Value,
     drop_keys: [str],
     set_str: [(str, str)],
@@ -329,7 +329,7 @@ priv fn rewrite_request_json(
 
 /// Builds an isolated `EngineService` loaded at the job's revision + project root, with all stock
 /// compiled plugins registered and an active session ready for execution.
-priv fn worker_service_for(
+fn worker_service_for(
     project_root: str,
     input: std.json.Value,
 ) -> Result<(engine.EngineService, StockPluginBundle, str, str, engine.Project), engine.EngineFault> {
@@ -393,6 +393,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
     let project_root = resolve_worker_project_root(folder, input)
     let request = input_request_obj(input)
     let (svc, bundle, sid, head_rev, _) = worker_service_for(project_root, input)?
+    take_film_source(mut svc, input)?
     let job_id = engine.j_opt_str(input, "job") ?? "plugin"
     let is_edit = match svc.plugins.commands.get_view(op) {
         .Some(def) => def.effect is .Edit
@@ -481,8 +482,11 @@ needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
     .Ok(result)
 }
 
-priv fn work_qa_playtest(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
-needs { std.sys.Fs, std.sys.Stdio } {
+priv fn work_qa_playtest(
+    folder: str, input: std.json.Value,
+    run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
+) -> Result<str, engine.EngineFault>
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let project_root = resolve_worker_project_root(folder, input)
     let request = input_request_obj(input)
     let (svc, _, sid, head_rev, _) = worker_service_for(project_root, input)?
@@ -495,7 +499,7 @@ needs { std.sys.Fs, std.sys.Stdio } {
         [("background", false)],
     )
     tell_progress_in(folder, "playtest", 1u64, 2u64, "")?
-    let out = svc.call("qa.playtest", req_json)?
+    let out = run_compiled_op(mut svc, resolve_worker_engine_home(input, request), "qa.playtest", req_json)?
     tell_progress_in(folder, "done", 2u64, 2u64, "")?
     .Ok(out)
 }

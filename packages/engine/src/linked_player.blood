@@ -65,9 +65,8 @@ needs { std.sys.Env, std.sys.Fs } {
         .Some(l) => match l.path_to_name() { .Some(path) => .Some(path), .None => place.named.clone() }
         .None => .None
     }
-    let product = world.linked_product(binding, p.game.player_features)
     for candidate in [folder.clone(), stock] {
-        if kind.fits(candidate, product, own) {
+        if kind.fits(candidate, binding, own) {
             return .Ok(.Some(LinkedPlayer { kind: kind.clone(), binding, folder: candidate.clone(), ready: true, packages }))
         }
     }
@@ -120,10 +119,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         .Desktop => "PE_PLAYER_OUT=\"$$2\" exec sh scripts/native.sh --game-only"
     }
     let cmd = std.sys.command("sh")
-    // The stored revision selects its capabilities even with an external manifest.
-    let launch = "PE_LINK_GAME=\"$$1\" _PE_LINK_FEATURES=\"$$3\" ${started}"
-    for word in ["-c", launch, script, linked, out] { std.sys.arg(mut cmd, word) }
-    std.sys.arg(mut cmd, p.game.player_features)
+    // The shell sets the two values, so this is the same on every system
+    for word in ["-c", "PE_LINK_GAME=\"$$1\" ${started}", script, linked, out] { std.sys.arg(mut cmd, word) }
     std.sys.in_dir(mut cmd, home)
     let done = std.sys.Process.run_status(cmd) catch {
         e => return .Err(EngineFault.new("missing_player", "the build of the ${which} player did not start: ${e.kind.message()}"))
@@ -131,7 +128,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !(done.status is std.sys.Exit.Code { code: 0u8 }) {
         return .Err(EngineFault.new("compile_failed", "The ${which} player of '${p.game.id}' does not build:\n${last_lines(done.stderr, 60u64)}"))
     }
-    if !l.kind.fits(l.folder, world.linked_product(l.binding, p.game.player_features), own) {
+    if !l.kind.fits(l.folder, l.binding, own) {
         return .Err(EngineFault.new("invalid_player", "The ${which} player in '${l.folder}' was built, but it does not hold '${p.game.id}' as its packages are now. If they changed during the build, export again"))
     }
     .Ok(l.folder.clone())
@@ -150,8 +147,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 }
 
 /// Whether a player built now would belong to this engine. Asked before the minutes of a build are spent.
-priv fn LinkedKind.sources_unchanged(kind: LinkedKind, home: str, own: str) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command("python3")
+priv fn LinkedKind.sources_unchanged(kind: LinkedKind, home: str, own: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(python_program())
     for word in ["-B", "scripts/player_sources.py"] { std.sys.arg(mut cmd, word) }
     std.sys.in_dir(mut cmd, home)
     let said = std.sys.Process.run_status(cmd) catch { _ => return true }

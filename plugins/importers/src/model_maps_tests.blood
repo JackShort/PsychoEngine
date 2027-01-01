@@ -384,3 +384,50 @@ test "import_model_shell_glass_transmission_and_clearcoat_shading" {
     let cleared = import_model_asset("shell.glb", shell_glb.view_of(), "{\"materials\":{\"shell\":{\"shading\":null}}}")?
     assert cleared.model_file.model.pieces[0u64].material.shading is .None
 }
+
+test "a displacement setting moves the surface of a model with a height map" {
+    let glb = mmt_make_panels_glb(256u32)
+    let of = |settings: str| -> Result<Option<art.Displacement>, ImportError> {
+        match try import_model_asset("panels.glb", glb.view_of(), settings) {
+            .Ok(made) => {
+                assert made.model_file.model.pieces[1u64].material.displacement is .None
+                .Ok(made.model_file.model.pieces[0u64].material.displacement)
+            }
+            .Err(why) => .Err(move why)
+        }
+    }
+    // The panels' file says how deep its heights are.
+    assert of("{\"visual\":true,\"textureEdge\":512}")? is .None
+    let .Some(plain) = of("{\"visual\":true,\"textureEdge\":512,\"displacement\":true}")? else { assert false; return }
+    assert std.f32.abs(plain.height - 0.02f32) < 1.0e-5f32 && plain.centre == 0.0f32 && plain.spread == 0.0f32
+    let .Some(own) = of("{\"visual\":true,\"textureEdge\":512,\"materials\":{\"bricks\":{\"displacement\":{\"heightMm\":60,\"centre\":0.25}}}}")? else { assert false; return }
+    assert std.f32.abs(own.height - 0.06f32) < 1.0e-6f32 && own.centre == 0.25f32
+    assert of("{\"visual\":true,\"textureEdge\":512,\"displacement\":true,\"materials\":{\"bricks\":{\"displacement\":false}}}")? is .None
+    for wrong in ["{\"heightMm\":5000}", "{\"heightMm\":-1}", "{\"centre\":2}", "{\"depth\":3}", "7"] {
+        assert of("{\"visual\":true,\"textureEdge\":512,\"displacement\":${wrong}}") is .Err(_)
+    }
+    // Asked of one material by name, it needs heights.
+    assert of("{\"visual\":true,\"textureEdge\":512,\"materials\":{\"leaves\":{\"displacement\":true}}}") is .Err(_)
+}
+
+test "a displaced model is cooked with clusters, a scale and its texture's spread" {
+    let made = import_model_asset("panels.glb", mmt_make_panels_glb(256u32).view_of(), "{\"visual\":true,\"textureEdge\":512,\"displacement\":{\"heightMm\":40}}")?
+    let scenes = pe_codec.SortedMap.new<str>()
+    let _ = scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"p\",\"name\":\"P\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"panels\"}}}]}")
+    let assets = pe_codec.SortedMap.new<str>()
+    let _ = assets.insert("panels", "{\"schema\":1,\"id\":\"panels\",\"format\":\"model\",\"source\":\"panels.model\",\"digest\":\"${made.digest}\",\"bytes\":${made.vmd1_bytes.len()}}")
+    let empty_m = pe_codec.SortedMap.new<str>()
+    let proj = world.read_project(world.ProjectTexts {
+        scripts: empty_m.clone(), material_functions: empty_m.clone(), materials: empty_m.clone(), material_instances: move empty_m
+        ui: "", game: "{\"schema\":1,\"id\":\"d\",\"name\":\"D\",\"scene\":\"main\"}"
+        scenes: move scenes, assets: move assets
+    }).project
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = sources.insert("panels", .Ok(move made.vmd1_bytes))
+    let cooked = art_cook.cook_scene(proj, sources) catch { _ => { assert false; return } }
+    assert cooked.faults.is_empty()
+    let .Some(text) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let words = std.text.from_utf8_lossy(text.view_of())
+    std.test.assert_eq("the cooked model keeps its displacement: ${words.len()}", words.contains("\"displacement\""), true)
+    std.test.assert_eq("with a spread", words.contains("\"spread\""), true)
+}

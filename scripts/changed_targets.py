@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 from typing import Iterable
@@ -238,31 +239,36 @@ def plan_changed_targets(
     }
 
 
+def write_for_shell(plan: dict, folder: Path) -> None:
+    """check.sh reads everything from here at once, because each start of Python costs it a tenth of a second."""
+    def write(name: str, text: str) -> None:
+        (folder / name).write_text(text, encoding="utf-8", newline="\n")
+
+    write("plan.json", json.dumps(plan, indent=2) + "\n")
+    print(f"resolved_base={shlex.quote(plan['base'] or '')}")
+    print(f"changed_count={len(plan['changedFiles'])}")
+    for short, name in (("target", "testTargets"), ("lint", "lintFiles"), ("unit", "unitTests")):
+        write(short + ".txt", "".join(item + "\n" for item in plan[name]))
+        print(f"{short}_count={len(plan[name])}")
+    for name, value in plan.items():
+        if isinstance(value, bool):
+            print(re.sub("([A-Z])", r"_\1", name).lower() + "=" + str(int(value)))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root")
     parser.add_argument("--base", default=None, help="Git base ref (default: origin/main -> main -> HEAD)")
     parser.add_argument("--json", action="store_true", help="Print plan as JSON")
-    parser.add_argument("--read-plan", type=Path, default=None, help="Read a previously written plan JSON")
-    parser.add_argument("--field", default=None, help="Print one field from the plan (1 line per list entry, 0/1 for bool)")
+    parser.add_argument("--for-shell", type=Path, default=None, metavar="FOLDER", help="Write the plan and its lists into the folder and print the rest as shell variables")
     args = parser.parse_args(argv)
 
-    if args.read_plan is not None:
-        plan = json.loads(args.read_plan.read_text(encoding="utf-8"))
-    else:
-        root = args.root.resolve()
-        base_ref, merge_base, changed = collect_changed_paths(root, args.base)
-        plan = plan_changed_targets(root, changed, base_ref=base_ref, merge_base=merge_base)
+    root = args.root.resolve()
+    base_ref, merge_base, changed = collect_changed_paths(root, args.base)
+    plan = plan_changed_targets(root, changed, base_ref=base_ref, merge_base=merge_base)
 
-    if args.field is not None:
-        val = plan.get(args.field)
-        if isinstance(val, bool):
-            print("1" if val else "0")
-        elif isinstance(val, list):
-            for item in val:
-                print(item)
-        elif val is not None:
-            print(val)
+    if args.for_shell is not None:
+        write_for_shell(plan, args.for_shell)
         return 0
 
     if args.json:
@@ -278,4 +284,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # A shell reads the answers, and keeps the other half of a Windows line end in every word
+    sys.stdout.reconfigure(newline="\n")
     raise SystemExit(main())

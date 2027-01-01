@@ -1,0 +1,225 @@
+/// `sky.inspect` and `reflection.inspect`: the light that surfaces mirror, without a renderer.
+namespace engine
+
+/// How the host works out a sky that is no picture. The plugin of the sky hands this over.
+@derive(Copy)
+pub struct SkyReader {
+    /// The environment, whether there is ground, the profile, the eye, the seconds and the directions
+    pub light: fn(world.Environment, bool, str, pe_math.Vec3, f32, [pe_math.Vec3]) -> std.json.Value
+}
+
+/// The most directions or points of one question.
+priv const MOST_SAMPLES: u64 = 128u64
+
+priv fn light_error(why: str) -> EngineFault { EngineFault.new("invalid_request", why) }
+
+fn vector_json(v: pe_math.Vec3) -> std.json.Value { numbers_value(v.to_array()) }
+
+/// A vector of length 1, if it is one at all.
+priv fn read_direction(v: std.json.Value) -> Option<pe_math.Vec3> {
+    let .Some(d) = wr_vec3(v) else { return .None }
+    let at = pe_math.Vec3.from_array(d)
+    let length = at.length()
+    if !std.f32.is_finite(length) || !(length > 1.0e-6f32) { return .None }
+    .Some(at.div(pe_math.Vec3.splat(length)))
+}
+
+/// A number of the arguments between two others.
+priv fn number_within(args: std.json.Value, key: str, usual: f64, lo: f64, hi: f64) -> Result<f32, EngineFault> {
+    let n = match args.get_view(key) {
+        .Some(v) if !(v is .Null) => match v.as_f64() { .Some(n) => n, .None => return .Err(light_error("${key} is a number")) }
+        _ => usual
+    }
+    if !(n >= lo && n <= hi) { return .Err(light_error("${key} is ${lo} to ${hi}")) }
+    .Ok(n.to_f32())
+}
+
+/// The environment of a level, and whether there is ground.
+priv fn light_scene(svc: EngineService, rev: str, args: std.json.Value) -> Result<(Project, world.Environment, bool), EngineFault> {
+    let p = scope_project_for_level(svc.store.read_revision(rev)?, j_opt_str(args, "level"))?
+    let read = PlayedProject.of_playable(p).reading
+    for i in 0u64..read.issues.len() {
+        if read.issues[i].path.contains("environment") { return .Err(EngineFault.new("invalid_project", "${read.issues[i].path}: ${read.issues[i].message}")) }
+    }
+    let ground = match read.project.ground_for_level("") { .Ok(t) => !(t.form is .Void), .Err(why) => return .Err(EngineFault.new("invalid_project", why)) }
+    .Ok((move p, read.project.game.environment.clone_env(), ground))
+}
+
+/// `sky.inspect`: the light of the sky from some directions.
+fn EngineService.dispatch_sky_inspect(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> needs { Errands } {
+    let ways: Vec<pe_math.Vec3> = Vec.new<pe_math.Vec3>()
+    match args.get_view("directions") {
+        .Some(.List { items }) if items.len() > 0u64 && items.len() <= MOST_SAMPLES => {
+            for i in 0u64..items.len() {
+                let .Some(d) = read_direction(items[i]) else { return .Err(light_error("directions[${i}] is no direction. Give three numbers that are not all 0")) }
+                ways.push(d)
+            }
+        }
+        .Some(_) => return .Err(light_error("directions is a list of 1 to ${MOST_SAMPLES} directions"))
+        .None => {
+            for d in [[0.0f32, 1.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32], [-1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, -1.0f32], [0.0f32, -1.0f32, 0.0f32]] {
+                ways.push(pe_math.Vec3.from_array(d))
+            }
+        }
+    }
+    let roughness = number_within(args, "roughness", 0.5, 0.0, 1.0)?
+    let seconds = number_within(args, "seconds", 0.0, 0.0, 1000000.0)?
+    let profile = j_opt_str(args, "profile") ?? "standard"
+    if !is_one_of(profile, ["compact", "standard", "offline"]) { return .Err(light_error("profile is compact, standard or offline")) }
+    let eye = match args.get_view("eye") {
+        .Some(v) if !(v is .Null) => match wr_vec3(v) { .Some(at) => pe_math.Vec3.from_array(at), .None => return .Err(light_error("eye is three numbers, in metres")) }
+        _ => pe_math.Vec3.new(0.0f32, 1.7f32, 0.0f32)
+    }
+    if !(eye.length() <= 100000.0f32) { return .Err(light_error("eye is at most 100 km from the origin")) }
+
+    let (p, env, ground) = light_scene(svc, rev, args)?
+    let sky = match env.sky { .Some(s) => s.clone_sky(), .None => world.Sky.default() }
+    if sky.asset is .Some(id) {
+        return .Ok(sky_answer(picture_light(svc.store.root_label, p, id, sky, ways.view_of(), roughness)?, rev, roughness))
+    }
+    let .Some(reader) = svc.plugins.sky_reader else {
+        return .Err(EngineFault.new("unsupported", "This host works out only skies that are pictures. A sky without one needs the plugin pe-atmosphere"))
+    }
+    .Ok(sky_answer((reader.light)(env, ground, profile, eye, seconds, ways.view_of()).clone(), rev, roughness))
+}
+
+priv fn sky_answer(move out: std.json.Value, rev: str, roughness: f32) -> str {
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "roughness", metres(roughness))
+    out.encode()
+}
+
+priv fn picture_light(root: str, p: Project, id: str, sky: world.Sky, ways: [pe_math.Vec3], roughness: f32) -> Result<std.json.Value, EngineFault> needs { Errands } {
+    let .Some(asset) = p.assets.get_view(id) else { return .Err(EngineFault.new("not_found", "the sky names no asset of this project: ${id}")) }
+    let raw = Errands.bring(root, asset.source, asset.bytes)?
+    if pe_codec.digest(raw.view_of()) != asset.digest { return .Err(EngineFault.new("integrity_error", "the file of '${id}' is not the imported one")) }
+    let made = art_cook.package_sky(raw.view_of(), sky.filter is .Some(.Box)) catch { e => return .Err(art_fault(e)) }
+    let base = made.base.view_of()
+    let turned = [art.sky_rotated(ways[i], sky.yaw) for i in 0u64..ways.len()]
+    let (light, spans) = match try art_cook.read_sky_light(base, turned.view_of(), roughness) {
+        .Ok(read) => match try art.read_sky(base) { .Ok(s) => (move read, s), .Err(e) => return .Err(art_fault(e)) }
+        .Err(e) => return .Err(art_fault(e))
+    }
+    let smooth = !(spans.brdf is .None)
+    let tint = art.linear(art.to_rgb(sky.tint)).scale(sky.brightness * sky.ambient)
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..ways.len() {
+        let row = empty_object()
+        set_member(mut row, "direction", vector_json(ways[i]))
+        set_member(mut row, "radiance", vector_json(light.radiance[i].mul(tint)))
+        set_member(mut row, "diffuse", if smooth { vector_json(light.diffuse[i].mul(tint)) } else { std.json.Value.Null })
+        rows.push(move row)
+    }
+    let levels = Vec.new<std.json.Value>()
+    for i in 0u64..art.SKY_LEVELS {
+        let level = empty_object()
+        set_member(mut level, "width", std.json.Value.from_u64(art.SKY_TOP >> i))
+        set_member(mut level, "bytes", std.json.Value.from_u64(spans.levels[i].end - spans.levels[i].start))
+        set_member(mut level, "roughness", metres(if smooth { art.sky_roughness(i) } else { pe_math.f32_min(std.f32.sqrt(i.to_f32() / 5.8f32), 1.0f32) }))
+        levels.push(move level)
+    }
+    let out = empty_object()
+    set_member(mut out, "mode", text_value(if smooth { "ggx" } else { "box" }))
+    set_member(mut out, "asset", text_value(id))
+    set_member(mut out, "sourceDigest", text_value(asset.digest))
+    set_member(mut out, "packageSha256", text_value(pe_codec.sha256(base)))
+    set_member(mut out, "bytes", std.json.Value.from_u64(base.len()))
+    set_member(mut out, "backgroundDetail", if made.finer.is_empty() { std.json.Value.Null } else {
+        let fine = empty_object()
+        set_member(mut fine, "bytes", std.json.Value.from_u64(made.finer.len()))
+        set_member(mut fine, "sha256", text_value(pe_codec.sha256(made.finer.view_of())))
+        set_member(mut fine, "scope", text_value("The background of the Standard profile. Light and the Compact profile use the levels."))
+        fine
+    })
+    set_member(mut out, "yaw", metres(sky.yaw))
+    set_member(mut out, "brightness", metres(sky.brightness))
+    set_member(mut out, "ambient", metres(sky.ambient))
+    set_member(mut out, "tint", text_value(sky.tint))
+    set_member(mut out, "mip", metres(light.level))
+    set_member(mut out, "levels", list_value(move levels))
+    set_member(mut out, "rows", list_value(move rows))
+    set_member(mut out, "units", text_value("Linear RGB, before exposure. Diffuse is irradiance divided by pi."))
+    let missing: Vec<str> = ["Shadows, direct light and clouds need a rendered frame."]
+    if !smooth { missing.push("A sky with the box filter has no diffuse light of its own.") }
+    set_member(mut out, "unavailable", texts_value(missing.view_of()))
+    .Ok(move out)
+}
+
+/// `reflection.inspect`: which local reflections reach a point, and what they cost.
+fn EngineService.dispatch_reflection_inspect(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let profile = j_opt_str(args, "profile") ?? "standard"
+    let tier: world.RenderTier = match profile {
+        "compact" => .Compact
+        "standard" => .Standard
+        "high" => .High
+        "ultra" => .Ultra
+        _ => return .Err(light_error("profile is compact, standard, high or ultra"))
+    }
+    let (_, env, _) = light_scene(svc, rev, args)?
+    let probes = env.reflection_probes.view_of()
+    let shown = Vec.new<std.json.Value>()
+    for i in 0u64..probes.len() {
+        let one = empty_object()
+        set_member(mut one, "id", text_value(probes[i].id))
+        set_member(mut one, "center", numbers_value(probes[i].center))
+        set_member(mut one, "halfExtents", numbers_value(probes[i].half_extents))
+        set_member(mut one, "capture", vector_json(probes[i].origin()))
+        set_member(mut one, "fade", metres(probes[i].feather()))
+        set_member(mut one, "strength", metres(probes[i].strength))
+        shown.push(move one)
+    }
+    let rows = Vec.new<std.json.Value>()
+    match args.get_view("samples") {
+        .Some(.List { items }) if items.len() > 0u64 && items.len() <= MOST_SAMPLES => {
+            for i in 0u64..items.len() { rows.push(reflected_at(probes, items[i], i)?) }
+        }
+        .Some(_) => return .Err(light_error("samples is a list of 1 to ${MOST_SAMPLES} {point,direction,roughness}"))
+        .None => {}
+    }
+    let side = world.reflection_resolution_for_tier(tier).to_u64()
+    let active = std.num.min(probes.len(), world.REFLECTION_MAX_PROBES)
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "profile", text_value(profile))
+    set_member(mut out, "probes", list_value(move shown))
+    set_member(mut out, "rows", list_value(move rows))
+    set_member(mut out, "resolution", std.json.Value.from_u64(if active == 0u64 { 0u64 } else { side }))
+    set_member(mut out, "maxActiveProbes", std.json.Value.from_u64(world.REFLECTION_MAX_PROBES))
+    set_member(mut out, "viewDimension", text_value("cube-array"))
+    set_member(mut out, "facesPerProbe", std.json.Value.from_u64(6u64))
+    set_member(mut out, "captureRays", std.json.Value.from_u64(active * 6u64 * side * side))
+    set_member(mut out, "textureBytes", std.json.Value.from_u64(std.num.max(active * 6u64 * side * side, 6u64) * 8u64))
+    set_member(mut out, "units", text_value("Metres in the world. Weights are geometric, before anything stands in the way."))
+    set_member(mut out, "unavailable", texts_value(["What stands in the way and the light itself need a rendered frame. A ray that hits nothing gives its weight to the background."]))
+    .Ok(out.encode())
+}
+
+/// The probes at one point. Together they have no more than the whole weight, and less of it on a rough surface.
+priv fn reflected_at(probes: [world.ReflectionProbe], sample: std.json.Value, i: u64) -> Result<std.json.Value, EngineFault> {
+    let point: Option<[f32; 3]> = match sample.get_view("point") { .Some(v) => wr_vec3(v), .None => .None }
+    let way: Option<pe_math.Vec3> = match sample.get_view("direction") { .Some(v) => read_direction(v), .None => .None }
+    let rough = j_opt_f64(sample, "roughness", -1.0).to_f32()
+    let (.Some(at), .Some(direction)) = (point, way) else {
+        return .Err(light_error("samples[${i}] needs a point and a direction, of three numbers each. The direction is not 0"))
+    }
+    if !(rough >= 0.0f32 && rough <= 1.0f32) { return .Err(light_error("samples[${i}] needs a roughness from 0 to 1")) }
+    let from = pe_math.Vec3.from_array(at)
+    let sum = 0.0f32
+    for k in 0u64..probes.len() { sum += probes[k].influence(from) }
+    let share = (1.0f32 - world.sky_smooth(0.32f32, 0.68f32, rough)) / pe_math.f32_max(sum, 1.0f32)
+    let near = Vec.new<std.json.Value>()
+    for k in 0u64..probes.len() {
+        let weight = probes[k].influence(from) * share
+        if !(weight > 0.0f32) { continue }
+        let one = empty_object()
+        set_member(mut one, "id", text_value(probes[k].id))
+        set_member(mut one, "weight", metres(weight))
+        set_member(mut one, "direction", vector_json(probes[k].project(from, direction)))
+        near.push(move one)
+    }
+    let row = empty_object()
+    set_member(mut row, "sample", sample.clone())
+    set_member(mut row, "local", list_value(move near))
+    set_member(mut row, "background", metres(pe_math.f32_max(1.0f32 - sum * share, 0.0f32)))
+    .Ok(move row)
+}

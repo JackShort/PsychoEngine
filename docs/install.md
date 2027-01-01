@@ -97,6 +97,8 @@ Each version of the engine compiles a game's scripts in a form of its own, and n
 
 Find the selected version's files in the `home` field of `pe doctor`. When running `./pe` from a source checkout instead of an installed release, `pe doctor` also reports a `checkout` section with `binaryStale`, `playerStale` and `nativePlayerStale`. The first goes by dates, the other two by the sources that each player was built from. Run `./scripts/build.sh` when `binaryStale` is true. It builds the engine, the web player and all plugins. Run `./scripts/wasm.sh web` when only `playerStale` is true: the web player is missing, or was built from other sources than this engine. Run `./scripts/native.sh` when `nativePlayerStale` is true. It builds the desktop player. The `examples/programs/lib` directory contains reusable Venom functions for scene creation, movement, characters, diagnostics and districts plus a JSX and CSS example. Copy only the helpers you need into your project.
 
+`player.ready` tells whether the files of the web player are there, and `nativePlayer.ready` whether there is a desktop player and where. Neither is needed for the engine itself, so `ready` can be true without them.
+
 See `pe api` for complete schemas, [the plugin guide](../PLUGINS.md) for the compiled plugins and [Fab](fab.md) for the consent and license workflow. Reference games and their acquired assets are separate from the engine.
 
 ## Manage versions

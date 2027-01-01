@@ -10,6 +10,12 @@ pub struct JointRow {
     pub previous: [f32; 16]
 }
 
+/// Vertices that one word of a sparse shape tells of
+priv const SHAPE_GROUP: u64 = 64u64
+/// Bytes of a row and of a displacement
+priv const SHAPE_ROW_BYTES: u64 = 16u64
+priv const SHAPE_STEP_BYTES: u64 = 12u64
+
 /// What has to be known of a piece to pose it.
 pub struct PoseShape {
     node: Option<u64>
@@ -19,8 +25,6 @@ pub struct PoseShape {
     bones: Vec<(u32, PieceBounds)>
     /// A triangle that crosses a joint boundary can remain partially visible.
     pub crosses_joints: bool = false
-    /// One-based row in the resident sparse-target index, zero for ordinary spans.
-    indexed_at: u32 = 0u32
     /// Which weights of a pose are for its shapes, and where these are, also those of its detail
     weights: Option<u64>
     span: Option<art.MorphSpan>
@@ -29,6 +33,22 @@ pub struct PoseShape {
     reach: Vec<PieceBounds>
     /// How far each shape stretches or compresses the wrinkle regions. Empty without any.
     wrinkles: Vec<[f32; 4]>
+}
+
+/// The displacements of a shape in the stream: from the first to the end. A shape that moves nothing has none.
+priv fn shape_block(s: art.MorphSpan, t: u64) -> (u64, u64) {
+    let block = t
+    if !s.blocks.is_empty() {
+        let .Some(own) = s.blocks[t] else { return (0u64, 0u64) }
+        block = own.to_u64()
+    }
+    let base = s.first.to_u64()
+    if s.ends.is_empty() {
+        let first = base + block * s.vertices.to_u64()
+        return (first, first + s.vertices.to_u64())
+    }
+    let start = if block == 0u64 { 0u64 } else { s.ends[block - 1u64].to_u64() }
+    (base + start, base + s.ends[block].to_u64())
 }
 
 /// `vertices` and `deltas` say where the stream of the piece begins in the whole buffers.

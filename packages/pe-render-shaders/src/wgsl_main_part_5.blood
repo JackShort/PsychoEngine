@@ -2,54 +2,7 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_5: str = r#"   on_glass=false;
-   let state=eval_surface_material(v,true,false,false,px,py,ux,uy,nx,ny,lpx,lpy);
-   let dndu=dpdx(state.n);
-   let dndv=dpdy(state.n);
-   let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
-   if state.custom_alpha>=0.{alpha=sat(state.custom_alpha);}
-   if coverage<v.dye.w||alpha<.005{discard;return Veiled();}
-   let out=finish_surface_lighting(v,state,true,false,false,PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
-   return Veiled(vec4f(out.color.rgb,alpha),vec4f(out.motion.xy,.93,alpha),vec4f(length(f.eye.xyz-v.p),1.,0.,alpha));
-}
-const MOST_BEND=.15;
-
-fn bent_view(v:Varying,bend:vec2f)->vec3f{
-   let size=vec2f(textureDimensions(scene_color));
-   let here=v.pos.xy/size;
-
-
-   let turn=bend*v.pos.w;
-   let held=turn/sqrt(1.+dot(turn,turn)/(MOST_BEND*MOST_BEND));
-   let uv=here+vec2f(held.x,-held.y)*f.lens.x/size;
-   let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
-   let bent=mix(here,uv,smoothstep(0.,.03,border));
-   let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
-
-   return select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
-}
-
-struct Shown{base:vec3f,n:vec3f,uv:vec2f,V:vec3f,dist:f32,rough:f32,metal:f32,ao:f32,veil:f32,wetness:f32}
-fn shown_model(v:Varying,facing:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f)->Shown{
-   let away=v.p-f.eye.xyz;let dist=length(away);
-   let flags=v.props.x>>8u;
-   var o=Shown(v.albedo.rgb,facing,v.uv,-away/max(.001,dist),dist,1.-f32(v.props.x&255u)/255.,f32(v.props.y&255u)/255.,1.,1.,
-       select(f.storm.z*v.data.z,v.data.z,(flags&1024u)!=0u));
-   vertex_frame=vec4f(0.);
-   if abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
-       let along=v.tangent.xyz-facing*dot(facing,v.tangent.xyz);
-       if dot(along,along)>1e-12{vertex_frame=vec4f(normalize(along),sign(v.tangent.w));}
-   }
-   if v.props.z>=MODEL_LAYER_END{return o;}
-   let slot=v.props.z-64u;
-   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z);
-   o.ao=detail.occlusion;o.uv=detail.uv;
-   if surfaces.layer[slot].x<=0.{return o;}
-   let sample=baked_grad(slot,o.uv,ds,dt);
-   o.veil=sample.alpha;o.base*=sample.base;
-   var bump=sample.detail;
-   if (flags&256u)==0u{o.rough*=sample.roughness;}
+priv const WGSL_MAIN_PART_5: str = r#"   if (flags&256u)==0u{o.rough*=sample.roughness;}
    if (flags&512u)==0u{o.metal*=sample.metal;}
    if detail.blend>0.{
        let over=baked_grad(detail.layer,o.uv,ds,dt);
@@ -100,13 +53,11 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
 
 
    let faces=v.custom_mat.z&(FAR_FACES|NEAR_FACES);
-   let skip_face=faces!=0u&&(dot(facing,f.eye.xyz-v.p)>0.)!=(faces==NEAR_FACES);
-   if skip_face{discard;}
+   if faces!=0u&&(dot(facing,f.eye.xyz-v.p)>0.)!=(faces==NEAR_FACES){discard;}
 
 
 
    var thin=oe_has(oe_lit)&&glass_pane(v.data.y);
-   var skip_pane=false;
    if thin{
        let away=v.p-f.eye.xyz;
        let far_side=dot(away,v.n)>0.;
@@ -116,8 +67,7 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
        let plane=cross(px,py);let area=max(dot(plane,plane),1e-30);
        let other=v.uv+ux*(dot(cross(step,py),plane)/area)+uy*(dot(cross(px,step),plane)/area);
        thin=all(abs(other)<vec2f(1.));
-       skip_pane=thin&&far_side;
-       if skip_pane{discard;}
+       if thin&&far_side{discard;}
    }
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
    /*OE_CUSTOM_BLEND_MASK*/
@@ -134,10 +84,7 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-
-
-
-   if skip_face||skip_pane{return Veiled();}
+   var out=finish_surface_lighting(v,state,true,any_kind&&lit,any_kind,any_kind||PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
 
    let layer=coating(select(0u,v.props.w,lit));
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
@@ -147,7 +94,7 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
 
 
    var other_alpha=alpha;
-   var back_side=false;
+   var other_light=out.color.rgb;
    if layer.family==2u{
        let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
        let nov=abs(dot(facing,eye));
@@ -157,19 +104,14 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
        other_alpha=alpha;
        if f.settings.z==0u{
            other_alpha=open*pane_alpha(Coating(2u,1.,layer.rough,layer.reflectance),nov);
-           back_side=!thin&&glass_extent(v.data.y)>0.&&dot(facing,f.eye.xyz-v.p)<=0.;
+           other_light=max(vec3f(0.),other_light-pane_body)*(alpha/max(other_alpha,1e-6));
+           if !thin&&glass_extent(v.data.y)>0.&&dot(facing,f.eye.xyz-v.p)<=0.{
+               alpha=other_alpha;
+               out.color=vec4f(other_light,out.color.a);
+           }
        }
    }
-   if coverage<v.dye.w||(select(alpha,other_alpha,back_side)<.005&&!bends){discard;return Veiled();}
-   var out=finish_surface_lighting(v,state,true,any_kind&&lit,any_kind,any_kind||PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
-   var other_light=out.color.rgb;
-   if layer.family==2u&&f.settings.z==0u{
-       other_light=max(vec3f(0.),other_light-pane_body)*(alpha/max(other_alpha,1e-6));
-       if back_side{
-           alpha=other_alpha;
-           out.color=vec4f(other_light,out.color.a);
-       }
-   }
+   if coverage<v.dye.w||(alpha<.005&&!bends){discard;}
 
 
 

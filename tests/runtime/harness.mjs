@@ -109,7 +109,10 @@ export async function openGPU({headless=true,args=[],browserName='chromium'}={})
      ...(process.platform==='darwin'?['--use-angle=metal']:
          process.platform==='linux'?['--enable-features=Vulkan','--use-gl=angle','--use-angle=vulkan']:[]),
      '--ignore-gpu-blocklist']:[]
-  const browser=await pw[browserName].launch({headless,executablePath:browserName==='chromium'?process.env.CHROMIUM:undefined,args:[...timing,...flags,...args]})
+  // Programs that a packaged Windows app starts see its private files under %LOCALAPPDATA%. The loader of
+  // Windows does not, and refuses a browser that is named by such a path.
+  const chromium=process.platform==='win32'&&process.env.CHROMIUM&&fs.existsSync(process.env.CHROMIUM)?fs.realpathSync.native(process.env.CHROMIUM):process.env.CHROMIUM
+  const browser=await pw[browserName].launch({headless,executablePath:browserName==='chromium'?chromium:undefined,args:[...timing,...flags,...args]})
   return browser
 }
 export function observe(page){

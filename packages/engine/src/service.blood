@@ -158,17 +158,15 @@ pub fn ProjectStore.author_snapshot(st: ProjectStore, mut ctx: pe_plugin.AuthorC
     if op.starts_with("model.") || op == "models.prepare" || character {
         let p = st.read_revision(ctx.revision)?
         if character { ctx.asset_records = p.asset_records() }
-        if ctx.terrain_reader is .Some(_) && (op == "model.inspect" || op == "model.build") {
-            for key in p.documents.keys_view() {
-                if key.starts_with("terrain.mesh.") && p.documents.get_cloned(key) is .Some(doc) {
-                    let _ = ctx.terrain_documents.insert(key.clone(), move doc)
-                }
-            }
-        }
+        if op == "model.inspect" || op == "model.build" { p.bring_terrain(mut ctx) }
         ctx.plugin_configs = p.game.plugin_configs.clone_map()
         ctx.material_masters = p.materials.clone_map()
         ctx.material_instances = p.material_instances.clone_map()
         return .Ok(.Some(move p))
+    }
+    if op == "geometry.scatter" || op == "geometry.instance" || op == "geometry.pcg" {
+        if ctx.terrain_reader is .Some(_) { st.read_revision(ctx.revision)?.bring_terrain(mut ctx) }
+        return .Ok(.None)
     }
     if !(op.starts_with("water.") || op.starts_with("destruction.") || op.starts_with("navigation.")
         || plugin_config_op_target(op) is .Some(_) || op.ends_with(".inspect") || op.ends_with(".status")) {
@@ -180,6 +178,16 @@ pub fn ProjectStore.author_snapshot(st: ProjectStore, mut ctx: pe_plugin.AuthorC
     }
     ctx.plugin_configs = p.game.plugin_configs.clone_map()
     .Ok(.Some(move p))
+}
+
+/// Gives a command that places things the documents of the terrain meshes.
+priv fn Project.bring_terrain(p: Project, mut ctx: pe_plugin.AuthorCtx) {
+    if ctx.terrain_reader is .None { return }
+    for key in p.documents.keys_view() {
+        if key.starts_with("terrain.mesh.") && p.documents.get_cloned(key) is .Some(doc) {
+            let _ = ctx.terrain_documents.insert(key.clone(), move doc)
+        }
+    }
 }
 
 /// Some author plugins update only their own configuration. Write the same
@@ -215,10 +223,11 @@ priv fn EngineService.prepare_plugin_run(
     ctx.actor = svc.actor.clone()
     ctx.model_reader = svc.plugins.model_reader
     ctx.terrain_reader = svc.plugins.terrain_reader
+    ctx.dsp_library = svc.plugins.dsp_library
     let before = svc.store.author_snapshot(mut ctx, op, args)?
-    // 512 candidate models, a coating per candidate and body region,
-    // the body itself and its project budget.
-    let max_reads = if op == "models.character" || op == "models.assemble" { 2052u64 } else { MOST_ASKS }
+    // 512 candidate models, a coating per candidate and body region, the body itself and its project
+    // budget. A film reads every recording of the game.
+    let max_reads = if op == "models.character" || op == "models.assemble" || op.starts_with("film.") { 2052u64 } else { MOST_ASKS }
     .Ok((move revision, move ctx, move before, max_reads))
 }
 
@@ -563,6 +572,7 @@ fn EngineService.call_checked(
             }
             if op == "route.play" { return svc.svc_dispatch_route_play(selected_rev, args, args_json) }
             if op == "sdk.invoke" { return svc.dispatch_sdk_invoke(selected_rev, args) }
+            if op == "sky.inspect" { return svc.dispatch_sky_inspect(selected_rev, args) }
             if op == "gpu.inspect" { return svc.dispatch_gpu_inspect(selected_rev) }
             if op == "gpu.install" { return svc.dispatch_gpu_install(sess, args, args_json) }
             if op == "plugin.animation.bind" { return svc.bind_pose_with_errands(args_json) }
@@ -755,7 +765,7 @@ priv fn EngineService.call_checked_core(
     if op == "project.validate" || op == "branch.merge" || op == "revision.revert" || op == "tx.commit"
         || op == "scene.plan" || op == "scene.patch" || op == "tx.stage" || is_edit_step(op)
         || op == "build.plan" || op == "route.play" || op == "sdk.invoke"
-        || op == "gpu.inspect" || op == "gpu.install" || op == "plugin.animation.bind"
+        || op == "gpu.inspect" || op == "sky.inspect" || op == "gpu.install" || op == "plugin.animation.bind"
     {
         return .Ok(.NeedsErrands { sess: move sess, args: move args, head_rev: move head_rev, selected_rev: move selected_rev })
     }

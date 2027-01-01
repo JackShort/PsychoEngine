@@ -12,6 +12,7 @@ struct DesktopOpening {
     item: pe_stage.SavedGame
     ticks: u32
     verifier: world.Replay<world.VenomScriptModule,pe_stock.DesktopPluginSet>
+    candidate: world.Run<world.VenomScriptModule,pe_stock.DesktopPluginSet>
     bridge: Vec<DesktopCompiledBridge>
 }
 
@@ -41,7 +42,7 @@ fn PlaySession.archive_guest(mut s: PlaySession) {
 fn DesktopCompiledBridge.reopen(
     b: DesktopCompiledBridge, candidate: world.Run<world.VenomScriptModule,pe_stock.DesktopPluginSet>,
 ) -> Result<DesktopCompiledBridge,str> {
-    let .Some(project) = candidate.template else { return .Err("No project for the guest recording") }
+    let .Some(project) = candidate.template() else { return .Err("No project for the guest recording") }
     let methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(candidate.plugins)
     let program = b.module.run.program.worker_program()?
     let module = world.CompiledProgramModule.start<DesktopProgram>(project,move program,move methods,candidate.state.seed)?
@@ -84,7 +85,7 @@ fn PlaySession.opening_value(s: PlaySession) -> std.json.Value {
     let out=std.json.object()
     out.push("kind",interface.j_str(if pending.playback { "replay" } else { "load" }))
     out.push("slot",interface.j_str(pending.slot))
-    out.push("tick",interface.j_u64(pending.verifier.progress()[0u64].to_u64()))
+    out.push("tick",interface.j_u64(pending.candidate.state.tick.to_u64()))
     out.push("ticks",interface.j_u64(pending.ticks.to_u64()))
     out.finish()
 }
@@ -174,10 +175,12 @@ fn PlaySession.begin_opening(
         }
     }
     let ticks=verify.progress()[1]
-    let bridge=s.replay_code(verify.run())?
+    let candidate=current.fork_empty()?
+    verify.swap_execution(mut candidate)
+    let bridge=s.replay_code(candidate)?
     s.opening.push(DesktopOpening {
         asked:asked.clone(),slot:slot.clone(),playback,external:imported,item:move item,ticks,
-        verifier:move verify,bridge:move bridge
+        verifier:move verify,candidate:move candidate,bridge:move bridge
     })
     .Ok(())
 }
@@ -192,11 +195,7 @@ priv fn PlaySession.advance_copy(
     while target.state.tick<ticks && (target.state.result is .None) {
         if bridge.is_empty() { target.step()? }
         else {
-            if bridge[0u64].module.run.program.is_built_in() && target.simulation==bridge[0u64].simulation {
-                target.step_recorded_candidate(mut bridge[0u64].module)?
-            } else {
-                step_desktop_compiled_tick(mut target,mut bridge[0u64])?
-            }
+            step_desktop_compiled_tick(mut target,mut bridge[0u64])?
             if bridge[0u64].simulation!=target.simulation {
                 let next=replay_guest(s.compiled.view_of(),s.old_guests.view_of(),target)?
                 bridge[0u64].close()
@@ -213,22 +212,11 @@ priv fn PlaySession.state_beside(s: PlaySession, slot: str, item: pe_stage.Saved
     s.saving.saves({ mut v => unpack_sidecar_state(v.state(slot,item).view_of(),v.build,v.simulation) })
 }
 
-// Borrow the two fields separately so capturing the bridge in advance_host
-// never aliases the opening or copies a compiled guest.
-priv fn PlaySession.advance_opening(
-    s: PlaySession, mut verifier: world.Replay<world.VenomScriptModule,pe_stock.DesktopPluginSet>,
-    mut bridge: Vec<DesktopCompiledBridge>, ticks: u32, budget_ns: u64,
-) -> Result<bool,str> {
-    verifier.advance_host({ mut target =>
-        s.advance_copy(mut target,mut bridge,ticks,budget_ns)
-    })
-}
-
 fn PlaySession.finish_opening(
     mut s: PlaySession, mut speaker: SoundOutput, now_ns:u64, budget_ns:u64,
 ) -> Result<Option<LoadedSlot>,str> needs { std.sys.Fs,pe.ffi.sdl3.Sdl3Raw } {
     let o = s.opening.pop() catch { _ => return .Ok(.None) }
-    match s.advance_opening(mut o.verifier,mut o.bridge,o.ticks,budget_ns) {
+    match s.advance_copy(mut o.candidate,mut o.bridge,o.ticks,budget_ns) {
         .Ok(false) => { s.opening.push(move o); return .Ok(.None) }
         .Err(why) => {
             close_desktop_guests(mut o.bridge)
@@ -237,6 +225,7 @@ fn PlaySession.finish_opening(
         }
         .Ok(true) => {}
     }
+    o.verifier.swap_execution(mut o.candidate)
     let run = match o.verifier.finish() {
         .Ok(loaded) => move loaded
         .Err(why) => {

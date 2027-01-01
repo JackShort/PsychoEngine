@@ -902,7 +902,7 @@ fn df_decals_scenery(p: vec3f, n: vec3f, mapped: vec3f, base: vec3f, rough: f32,
     let c = vec2u(clamp(floor((p.xz - g.xy + g.w) / g.z), vec2f(0.0), vec2f(f32(DF_DECAL_SIDE - 1u))));
     var cell=clusters[f.decal.y+(level*DF_DECAL_SIDE+c.y)*DF_DECAL_SIDE+c.x];
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x1fffffffu)>>DF_DECAL_COUNT_BITS);
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DF_DECAL_COUNT_BITS);
         let owners=clusters[paint_start];
         if (cell&0x40000000u)!=0u{
             let rel=frag_tag-owners;
@@ -2455,8 +2455,9 @@ fn deferred_gi_ibl(q: Quad) -> DfPixel {
     var glossy_note = 0u;
 
     if (unlit) {
-        let through = select(aerial_transmittance(f.eye.xyz, p, dist), 1.0, is_viewmodel || no_fog);
-        c = clamp(mix(horizon(-V), emission, through), vec3f(0.0), vec3f(65000.0));
+        var air = Air(vec3f(1.),vec3f(0.));
+        if (!(is_viewmodel || no_fog)) { air = aerial_perspective(f.eye.xyz, p, dist); }
+        c = clamp(emission * air.through + horizon(-V) * air.share, vec3f(0.0), vec3f(65000.0));
         color_alpha = select(0.0, -max(0.001, dist), is_viewmodel);
     } else {
         // 1. 3-level DDGI probe irradiance & glossy probe radiance OR UV2 static lightmap (zero double-lighting!)
@@ -2704,12 +2705,14 @@ fn deferred_gi_ibl(q: Quad) -> DfPixel {
         }
 
         // 10. Aerial fog & transmittance (exact `main.wgsl` blend)
-        let through = select(aerial_transmittance(f.eye.xyz, p, dist), 1.0, is_viewmodel || no_fog);
-        c = mix(horizon(-V), c, through);
+        var air = Air(vec3f(1.),vec3f(0.));
+        if (!(is_viewmodel || no_fog)) { air = aerial_perspective(f.eye.xyz, p, dist); }
+        let through = air.through;
+        c = c * through + horizon(-V) * air.share;
 
         var ambient_share = 1.0;
         if (f.settings.z == 0u) {
-            ambient_share = sat(through * luma(gi + ambient_spec) / max(1e-6, luma(c)));
+            ambient_share = sat(luma(through * (gi + ambient_spec)) / max(1e-6, luma(c)));
         }
         if (f.settings.z != 0u) {
             switch f.settings.z {

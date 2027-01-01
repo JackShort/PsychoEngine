@@ -1,0 +1,165 @@
+/// Painting a material whose look is written in WGSL, for `material.bake`. This service only prepares the work:
+/// the shader of that one material, its values, and the surfaces that it reads. A graphics card does it, in the
+/// native player, without a scene. The planes come back as `MaterialPaint` says.
+namespace engine
+
+/// What a card has painted: `edge` by `edge` texels of four bytes in each plane
+pub struct PaintedPlanes {
+    /// Colour and opacity
+    pub color: Vec<u8>
+    /// Normal, roughness and metal
+    pub response: Vec<u8>
+    /// Emission and occlusion
+    pub light: Vec<u8>
+}
+
+/// What a card needs to paint one material over the square of its texture space.
+pub struct MaterialPaint {
+    /// Width and height of the planes. v grows downwards.
+    pub edge: u32
+    pub shader: str
+    /// `OEBakeUniform` of the shader
+    pub settings: Vec<u8>
+    /// Rows of four numbers, as `world.ParamLayout.pack` writes them
+    pub params: Vec<f32>
+    /// The surfaces that the material reads, by the numbers in `settings` and `params`, all `side` wide
+    pub surfaces: Vec<BakeSurfaceInput>
+    pub side: u32
+}
+
+/// The host of this service has nothing that could run a shader.
+fn no_painter() -> EngineFault {
+    EngineFault.new("no_graphics_card", "This material is written in WGSL, which only a graphics card can run, and this host has none. Send material.bake to the `pe` program or to its daemon, on a computer with a graphics card.")
+}
+
+/// The materials of a project as the renderer sees them
+fn painted_library(p: Project) -> world.MaterialLibrary {
+    let issues = Vec.new<world.Issue>()
+    world.MaterialLibrary.from_texts(p.material_functions, p.materials, p.material_instances, mut issues)
+}
+
+/// The planes of a material with shader code, painted by the graphics card of this service's host. `read` holds
+/// every surface that `world.MaterialLibrary.surfaces_of` names.
+fn painted_material_planes(root: str, p: Project, id: str, read: pe_codec.SortedMap<BakeSurfaceInput>, opts: BakeMaterialOptions) -> Result<BakedSurfacePlanes, EngineFault> needs { Errands } {
+    check_bake_options(opts)?
+    let library = painted_library(p)
+    let job = MaterialPaint.of(library, id, read, opts)?
+    painted_planes(library, id, Errands.paint(root, job)?, opts.edge)
+}
+
+/// `read` holds every surface that `world.MaterialLibrary.surfaces_of` names.
+fn MaterialPaint.of(l: world.MaterialLibrary, id: str, read: pe_codec.SortedMap<BakeSurfaceInput>, opts: BakeMaterialOptions) -> Result<MaterialPaint, EngineFault> {
+    let unknown = || EngineFault.new("not_found", "unknown material or materialInstance '${id}'")
+    let .Some(r) = l.resolve(id) else { return .Err(unknown()) }
+    let .Some(m) = l.masters.val_at_view(r.master) else { return .Err(unknown()) }
+    let shader = l.bake_text(id) catch { e => return .Err(EngineFault.new("invalid_request", e.message())) }
+    let names = l.surfaces_of(id)
+    let side = 1u32
+    for name in names {
+        let .Some(s) = read.get_view(name) else { return .Err(EngineFault.new("missing_surface", "missing referenced surface asset '${name}'")) }
+        side = std.num.max(side, std.num.max(s.width, s.height))
+    }
+    let surfaces = Vec.with_capacity<BakeSurfaceInput>(names.len())
+    for name in names {
+        let .Some(s) = read.get_view(name) else { continue }
+        surfaces.push(BakeSurfaceInput {
+            width: side, height: side
+            color: art.vt_resize_rgba_triangle(s.color.view_of(), s.width, s.height, side, side)
+            response: art.vt_resize_rgba_triangle(s.response.view_of(), s.width, s.height, side, side)
+        })
+    }
+    let number_of = |name: str| -> u32 {
+        for i in 0u64..names.len() { if names[i] == name { return i.to_u32() } }
+        world.NO_SURFACE_LAYER
+    }
+    let base = match r.base_surface { .Some(s) => if s.is_empty() { world.NO_SURFACE_LAYER } else { number_of(s) }, .None => world.NO_SURFACE_LAYER }
+    let on_surface = base != world.NO_SURFACE_LAYER
+    let color = [1.0f32; 3]
+    if r.color is .Some(hex) {
+        match world.parse_hex_color_linear(hex) { .Ok(c) => { color = c }, .Err(why) => return .Err(EngineFault.new("invalid_request", why)) }
+    }
+    let settings = Vec.with_capacity<u8>(48u64)
+    let numbers = [
+        opts.tile_scale * (r.repeat ?? 1.0f32), 0.0f32, pe_math.f32_clamp(opts.wetness * (r.wetness ?? 1.0f32), 0.0f32, 1.0f32), 0.0f32
+        color[0u64], color[1u64], color[2u64], 1.0f32
+        r.roughness ?? usual_roughness(on_surface), r.metallic ?? usual_metal(on_surface), r.opacity ?? 1.0f32, if on_surface { base.to_f32() } else { -1.0f32 }
+    ]
+    for v in numbers { art.push_f32_le(mut settings, v) }
+    let params = Vec.new<f32>()
+    world.layout_params(m.params).pack(r.params.view_of(), number_of, mut params)
+    .Ok(MaterialPaint { edge: opts.edge, shader, settings: move settings, params: move params, surfaces: move surfaces, side })
+}
+
+/// The planes of a surface from what the card has painted, with the occlusion in the colour as an imported surface
+/// has it. A surface has no room for emission, so of that only stays whether there is any.
+fn painted_planes(l: world.MaterialLibrary, id: str, move painted: PaintedPlanes, edge: u32) -> Result<BakedSurfacePlanes, EngineFault> {
+    let bytes = edge.to_u64() * edge.to_u64() * 4u64
+    let PaintedPlanes { color, response, light } = move painted
+    if color.len() != bytes || response.len() != bytes || light.len() != bytes {
+        return .Err(EngineFault.new("preview_failed", "the graphics card gave no whole picture of material '${id}'"))
+    }
+    let .Some(r) = l.resolve(id) else { return .Err(EngineFault.new("not_found", "unknown material or materialInstance '${id}'")) }
+    let shades = Vec.with_capacity<f32>(256u64)
+    for occ in 0u32..256u32 { shades.push(occlusion_shade(occ.to_u8())) }
+    let glows = false
+    let least = 255u8
+    for i in 0u64..bytes / 4u64 {
+        let at = i * 4u64
+        if light[at] > 0u8 || light[at + 1u64] > 0u8 || light[at + 2u64] > 0u8 { glows = true }
+        if light[at + 3u64] < 255u8 {
+            let shade = shades[light[at + 3u64].to_u64()]
+            for c in 0u64..3u64 { color[at + c] = std.f32.round(color[at + c].to_f32() * shade).to_u8() }
+        }
+        if color[at + 3u64] < least { least = color[at + 3u64] }
+    }
+    let blend = match r.blend { .Opaque => "opaque", .Masked => "masked", .Translucent => "translucent" }
+    let has_alpha = least < 254u8 || r.blend != .Opaque
+    .Ok(BakedSurfacePlanes {
+        edge, color: move color, response: move response, ao: Vec.new<u8>(), has_alpha, has_emission: glows
+        default_flags: baked_surface_flags(blend, r.cutoff, has_alpha), blend, cutoff: r.cutoff
+    })
+}
+
+/// How much of the light a surface keeps in its colour where `occ` of 255 reaches it
+fn occlusion_shade(occ: u8) -> f32 { std.f32.sqrt(0.37f32 + 0.63f32 * occ.to_f32() / 255.0f32) }
+
+// ---------------------------------------------------------------------------
+// In the native player
+// ---------------------------------------------------------------------------
+
+/// Paints in a player that is started for this. It compiles the one shader and draws nothing else.
+fn paint_in_player(root: str, job: MaterialPaint) -> Result<PaintedPlanes, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(player) = discover_native_player_bin(discover_engine_home(.None)) else {
+        return .Err(EngineFault.new("missing_player", "This material is written in WGSL, and the native player runs that on the graphics card. No psychoengine-player was found: build it with ./scripts/native.sh or set PSYCHOENGINE_PLAYER_BIN"))
+    }
+    let whole = pe_codec.digest(std.bytes.of_str("${std.sys.Process.pid()} ${std.perf.now_ns()} ${job.shader}").view_of())
+    let token: [u8] = whole
+    let folder = work_folder(if root.is_empty() { .None } else { .Some(root.clone()) }, "paint_${std.text.from_utf8_lossy(token[0u64..16u64])}")
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
+    let failed = || EngineFault.new("io_error", "failed writing the work of material.bake to '${folder}'")
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { return .Err(failed()) }
+    let params = Vec.with_capacity<u8>(job.params.len() * 4u64)
+    for v in job.params { art.push_f32_le(mut params, v) }
+    if (try std.sys.Fs.write("${folder}/shader.wgsl", std.bytes.of_str(job.shader))).is_err() { return .Err(failed()) }
+    if (try std.sys.Fs.write("${folder}/settings.bin", job.settings)).is_err() { return .Err(failed()) }
+    if (try std.sys.Fs.write("${folder}/params.bin", params)).is_err() { return .Err(failed()) }
+    for i in 0u64..job.surfaces.len() {
+        if (try std.sys.Fs.write("${folder}/color-${i}.bin", job.surfaces[i].color)).is_err() { return .Err(failed()) }
+        if (try std.sys.Fs.write("${folder}/response-${i}.bin", job.surfaces[i].response)).is_err() { return .Err(failed()) }
+    }
+    let ask = JsonOut.with_capacity(256u64)
+    ask.push_raw("{\"op\":\"material-paint\",\"folder\":")
+    ask.push_str(folder)
+    ask.push_raw(",\"edge\":${job.edge},\"surfaces\":${job.surfaces.len()},\"side\":${job.side}}")
+    let (answer, _) = provide { PreviewWorkers.Once } {
+        run_authoring_preview_worker(player, folder, 64u32, 64u32, .None, ask.into_str(), PreviewWorkerPatience.once())?
+    }
+    if answer is .None { return .Err(EngineFault.new("missing_player", "'${player}' is a player for a finished game, which paints no materials. Build the one for authoring with ./scripts/native.sh")) }
+    let plane = |i: u32| -> Result<Vec<u8>, EngineFault> {
+        match try std.sys.Fs.read("${folder}/painted-${i}.bin") {
+            .Ok(bytes) => .Ok(move bytes)
+            .Err(e) => .Err(EngineFault.new("preview_failed", "cannot read what the player has painted: ${e}"))
+        }
+    }
+    .Ok(PaintedPlanes { color: plane(0u32)?, response: plane(1u32)?, light: plane(2u32)? })
+}

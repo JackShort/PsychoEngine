@@ -44,7 +44,7 @@ RUNTIME = (
 DOCUMENTS = """
 animation-bindings atmosphere audio-loops audio blender-lightmaps browser-runtime camera-arm camera-collision
 cell-collision cells characters cinema-actors cinema-clipping cinema-focus
-cinema-levels cinema-lighting cinema-motion cinema cloth clustered-geometry near-support
+cinema-levels cinema-lighting cinema-motion cinema cloth clustered-geometry
 compound continuous-audio convex delivery
 dependencies district embed environment fab foliage forward-lighting gameplay-recording
 geometry grading graphics install instrumentation kits
@@ -531,10 +531,10 @@ def package(
     require(build["fixture"] or not license_data["blockers"], "License review required before release")
     verify_cmd = [
         sys.executable, "-B", source / "scripts/release_licenses.py",
-        "--verify", "--target", effective_triple, "--binary", binary.resolve(),
+        "--verify", "--target", effective_triple,
     ]
     if not build["fixture"]:
-        verify_cmd.append("--check-browser")
+        verify_cmd += ["--binary", binary.resolve(), "--check-browser"]
     verify_cmd.append(licenses)
     subprocess.run(verify_cmd, stdout=subprocess.DEVNULL, check=True)
     require(binary.is_file() and not binary.is_symlink(), "Missing CLI or unexpected link")

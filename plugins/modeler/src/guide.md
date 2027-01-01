@@ -173,6 +173,8 @@ finish(levels: [far(6000), far(800, error: mm(8.0)), far(300, maps: 512)])
 
 Lists are flat or nested. `normals`, `uvs` and `colors` have an entry for each vertex or for each corner. Without normals, edges that turn by more than `crease`, 40 degrees, are hard, or the pairs in `hard`. `materials` has a number for each triangle, `joints` and `weights` any number of influences, of which the four strongest stay.
 
+`"thin":0.0005` lets the finest mesh itself move by half a millimetre, so that it needs far fewer triangles. Use it for evenly spaced grids from a script or a sculpt: flat skin gives up most of them, creases keep theirs. It differs from a level in what it protects, as it is seen close up. A fold that only a morph makes counts as if it were bent already. Open edges stay point by point, so parts that meet there still meet. Loose sheets such as stitches all stay. Skin weights and morphs are read at the new place. `trianglesBefore` tells what it came from. An entry of `pieces` can have its own `thin`, or `false` for hair and the like. Measure anything that counts vertices, such as cut tables, on the full mesh. Cloth with `anchoredCloth` keeps all its points.
+
 Add `"wind":{"amplitude":0.034,"flutter":0.006,"frequency":1.5,"rootHeight":0.002,"tipHeight":0.34,"exponent":1.55}` to a standard or foliage material in `model.mesh`. The two amplitudes are metres at unit `weather.wind`. Weight rises from zero at `rootHeight` (default 0) to one at `tipHeight` (default highest Y on the material). An `exponent` above one keeps lower stems stiffer. A `BendVolume` on a moving actor presses the same flexible vertices in calm air.
 
 Add `morphs` to a mesh to shape it by name. For example, `"morphs":[{"name":"raise","indices":[2],"positions":[[0,0.02,0]]}]` raises vertex 2 by two centimetres at weight 1. Give one local displacement in metres per original vertex, or list distinct zero-based `indices` and give just those displacements in that order. Optional `normals` are changes to the unit normals in the same order. Omit them for no change. Each shape starts at `weight` 0 unless specified. Names are unique within a mesh. One shape moves every copy of a vertex across seams and materials.
@@ -364,9 +366,42 @@ pub fn model() needs { Recipe } {
 - **`soften(radius)`** rounds every edge, those that stand out and those that go in. `inner: 0.0` leaves the ones that go in sharp, `soften(0.0, inner: 0.01)` rounds only those. The radius must stay under half the thinnest wall and half the narrowest gap, or the build says what fits. `fills: true` lets the second kind close narrow gaps instead, as skin does over two muscles.
 - **`inflate(by)`** grows the shape by that much on every side, or shrinks it by a number below 0. Outer corners get round when it grows. For padding, snow or a glove: `hand.inflate(0.004)`. For a sheet around something, cut the original out of it.
 - **`lattice(kind, size, wall)`** leaves only a lattice inside the shape, one repeat every `size`. `.Gyroid`, `.Diamond` and `.Bubbles` are curved sheets, `.Bars` and `.Braces` round bars. For bone, sponge, coral, foam and printed parts. Keep `wall` between a twentieth and a fifth of `size`. Its surface is called `lattice`, and the outer faces keep their names. It is by far the heaviest of these: a repeat takes some thousand triangles, so give it large repeats and `reduce` it. For a solid core, fill only a shell and add the core.
+- Seams, cracks, veins, weld beads and other lines thinner than all of these are `carve` and `raise`, in `guide "model lines"`.
 - **`warp(by, size, seed:)`** pushes a shape softly to every side, up to `by` and about `size` from one push to the next. For driftwood, old stone, hand-made pots, tentacles. `by` stays under a quarter of `size`. It bends what is there and adds no bumps, which `displace` does. Names and flat faces survive, but the faces are no longer flat.
 - `cell` is the smallest detail that is kept. Leave it out first. A smaller one costs time and triangles with its square.
 - Plain boxes, balls, cylinders, cones, capsules and rings are measured by formula here, so their number of segments does not matter from 5 on. With 3 or 4 they are prisms and pyramids and stay so. After a `cut`, a `bevel` or a `union` their triangles count, so give round things enough segments first.
+
+## lines
+
+`carve` cuts a thin line into a surface and `raise` lays one onto it. Both take points on or near the surface, a width, and a depth or height. The mesh is split only beside the line, so a seam of one millimetre stays sharp on a shape with large triangles, and everything away from it stays as it is.
+
+```venom
+pub fn model() needs { Recipe } {
+    let bone = material("bone", .Plain, color: "#c9b48c", roughness: 0.75)
+    let dark = material("dark", .Plain, color: "#4a3522", roughness: 0.95)
+    // A seam that winds like those of a skull, with its own colour.
+    let dome = ellipsoid(0.15, 0.14, 0.19)
+        .carve([[-0.07, 0.02, -0.03], [0.0, 0.07, -0.04], [0.07, 0.02, -0.03]], mm(1.2), mm(0.8), wander: mm(2.0), step: mm(6.0), seed: 3, name: "seam")
+        .paint(bone)
+        .paint(dark, on: "seam")
+    part("dome", dome.on(ground()))
+    let steel = material("steel", .Steel)
+    // A weld around a pipe, and a vein down a limb.
+    let ring: Vec<[f64; 3]> = [[0.03, 0.1, 0.0], [0.0, 0.1, 0.03], [-0.03, 0.1, 0.0], [0.0, 0.1, -0.03]]
+    let pipe = cylinder(0.03, 0.2).on(ground()).raise(ring, mm(5.0), mm(2.0), closed: true)
+    part("pipe", pipe.shift([0.2, 0.0, 0.0]).paint(steel))
+    let limb = capsule(0.04, 0.3).on(ground()).raise([[0.0, 0.25, -0.04], [0.012, 0.18, -0.04], [-0.004, 0.08, -0.04]], mm(5.0), mm(1.5), across: .Soft, fade: 0.4)
+    part("limb", limb.shift([-0.2, 0.0, 0.0]).paint(bone))
+}
+```
+
+- **Order**: after `blend`, `reduce` and `displace`, which build the surface anew and would lose a line. Then `paint`.
+- **Points** drop onto the nearest place of the surface, so roughly right is enough. The line runs through them in a curve, or with `straight: true` from one to the next. `closed: true` leads it back to the first. Where the surface bends a lot between two points, add one.
+- **`across`** is its shape: `.Round` for a tool mark or a weld bead, `.Vee` for a crack or a sharp ridge, `.Flat` for a panel gap or a strap, `.Soft` for a vein under skin, without a rim.
+- **`fade`** is the share of the length over which each end runs out to a point, 0.12 by itself. `fade: 0.0` leaves the ends blunt.
+- **`wander`** strays that far to both sides and `step` is the distance between turns, for cracks and seams. Another `seed` gives another line. Keep `wander` under half of `step`, or the line runs into itself.
+- **`name`** names the triangles of the line, for `paint(…, on: "seam")`.
+- **Triangles**: about 35 for each stretch as long as the line is wide. A seam of 1 mm that is 300 mm long takes ten thousand, so give game models wider lines, or `model.bake` the fine model onto a light one. A depth of up to twice the width works. It must stay inside the wall.
 
 ## variants
 
@@ -459,7 +494,7 @@ pub fn model() needs { Recipe } {
 - `on_edges(mm(8.0))`, `on_corners` and `on_cavities` take a width. Edges are outer ones, corners inner ones, and cavities are places that see little of the sky. `strength` is the share that is covered: `on_edges(mm(8.0), strength: 0.5)` leaves half of each edge bare.
 - `on_below(0.1)` and `on_above(0.6)` count from the model's lowest point, and `width` is how softly they end. `on_slope(UP)` takes faces that look up, `on_slope(FRONT, angle: 30.0)` those within 30 degrees of a side. `on_near("pipe", width: cm(3.0))` follows another part.
 - `amount` thins the whole layer. `soft: 1.0` fades where 0 breaks off in chips, `uneven: 0.0` removes the noise and `thick: mm(1.0)` raises it.
-- On a large model such as a house, wide walls and floors repeat a sharp image of their own. A material with layers or `brushed` can not, and turns blurry there. Give wide faces a plain material, where `dirt` still gathers but edges do not wear, and small parts the layered one. The build says when this happens.
+- On a large model such as a house, `finish(repeat: true)` lets wide walls and floors repeat a sharp image of their own. A material with layers, `dirt` or `brushed` can not, and turns blurry there. Give wide faces a plain material, whose edges do not wear there, and small parts the layered one. The build says when this happens. `masks` needs every face in one image and turns it off.
 - To let an under-layer show around the bare metal, give it the narrower `on_edges`.
 
 Look before you tune: `model.inspect {id, mask: "coat"}` draws in white where a layer lies, `{id, layer: "coat"}` what it looks like alone, and `{id, mask: "edges"}` a mask of the shape. A layer that shows nowhere is reported by the build.
@@ -468,7 +503,7 @@ Old brick needs no layer. `material("hearth", .Brick, mortar: "#6b6258", wear: 0
 
 Brushed metal: `brushed: 0.7` stretches highlights along the grain, on every face alike. The previews do not draw it. The game does.
 
-`finish(masks: true)` adds one more texture to the model for a shader of your own: edges in red, corners and cavities in green, height in blue, up in alpha. It costs a texture, so leave it out unless something reads it.
+`finish(masks: true)` adds one more texture to the model for a shader of your own: edges in red, corners and cavities in green, height in blue, up in alpha. `edges`, `corners` and `cavities` in `finish()` set how wide they are. Otherwise edges and corners are two hundredths of the model's size and 3 cm at most, and cavities a tenth and 40 cm at most. The answer names the picture as `masks.file`, and an exported file carries it as well. It lies like the model's other textures, so a shader reads it at `p.uv`. Faces with a `shared_material` have no place in it. It costs a texture, so leave it out unless something reads it.
 
 ## shared
 

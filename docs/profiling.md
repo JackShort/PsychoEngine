@@ -1,16 +1,5 @@
 # WebGPU measurements
 
-The browser report lists the fields in `columns.cpu`. A row covers one simulation tick. Use its tick number to compare it with a desktop profile. The four consecutive spans below sum to `simulationTick` in milliseconds. The separate `vm` time falls inside `prePhysics`.
-
-| CPU field | Portion of a tick | Older column name |
-| --- | --- | --- |
-| `prePhysics` | Start through script execution, navigation and pre-physics hooks | `orders` |
-| `physics` | Physics step, including contact and joint solving | `steering` |
-| `commit` | Post-physics work up to the start of publishing the step | `crowd` |
-| `trail` | Publishing, bookkeeping and accepting the result | `resolution` |
-
-The older names remain available under `quantiles`. For render scale use `quantiles.scale`. To estimate how often a player sees a late frame in a fixed replay, use the intervals between frame receipts. Several ticks can arrive with one image.
-
 The `wire` metric counts response bodies on the cold navigation. On a warm profile the first navigation primes the cache and supplies this measurement. `coldTransfer` records bytes received for startup files, direct `.br` requests, repeated transfers and allowances for declared startup items without a request by the menu. Each observed representation is charged at its own size, including retries. Unrequested assets use the negotiated host policy. Wire cost is at least the observed total for the first load. Missing entry or manifest data yields `null`. `observedBytes` measures traffic up to the ready menu on the measured navigation itself. Headers and transport overhead are outside these body counts. See [startup delivery](startup.md) for fallback tests.
 
 `profile.measure` drives a sealed, independent web player over loopback. It clicks a real enabled control from the portable interface, waits for active play, issues declared actions and observes game timing marks. It does not attach development tools, read images or replace the renderer. Each request launches a fresh browser. Set `warm: true` to prime its cache and navigate again before measuring. The test server limits all response streams against one shared wire budget. Standard uses a 1920 × 1080 viewport, 20 Mbit/s and 50 ms latency. Compact uses 1280 × 720, 10 Mbit/s and 80 ms. Report the real viewport, compressed startup bytes, observed bytes through first play and the first accepted input separately.
@@ -92,15 +81,31 @@ A first response contains the metrics, checks and `evidence` ID. Use `artifact.r
 
 `profile.compare` takes `left` and `right` `evidence` IDs. It checks the browser, platform, adapter, profile, viewport, harness and workload before subtracting measured scalar metrics. `changes` reports build, module, manifest and revision differences. These are useful when comparing a change on the same workload. The caller interprets the difference, sample variance and significance. For an in-progress instance use `runtime.window` and `runtime.trace` with a profiling subscription. That separate instrumented path includes detailed custom spans, counters and GPU lanes.
 
-## Automated perf triage & spike root-cause analysis (`profile.triage`)
+## Find where the time went (`profile.triage`)
 
-`profile.triage` plays the session's current revision from the start for 60 ticks and counts the work. It judges nothing: to find what a slow tick spent its time on, use [`run.profile`](instrumentation.md).
+`profile.triage` reads timings that exist already. Name one source:
+
+| Source | Argument | Steps | What it can tell apart |
+| --- | --- | --- | --- |
+| A run of this session | `run` | Ticks, on this computer | The phases of a tick and each script module |
+| The report of `profile.measure` | `evidence` | Frames, in the browser | On the CPU `simulation`, `encode` and `streaming`. On the GPU each pass |
+| A recording of `runtime.trace` | `evidence` | Frames, in the browser | The stages of the worker, the scripts and each GPU pass |
+
+`target` takes either. A run is played again with clocks, so its times differ a little from one call to the next. Times of a run and of a browser do not compare.
 
 ```sh
-./pe --session "$SID" profile.triage
+./pe --session "$SID" profile.triage --run "$RUN" --budgetMs 4
+./pe --session "$SID" profile.triage --evidence "$AFTER" --baseline "$BEFORE" --top 5
 ```
 
-The response has the `revision`, the number of `ticks`, the `finalDigest`, `eventsEmitted` and `fuelStepsCharged`.
+- `summary` has a row for each lane, `cpu` and `gpu`: the first and last step, the mean, the 50th, 95th and 99th percentile, the maximum, and how many steps took longer than `budgetMs`. The budget is a sixtieth of a second unless you give one. `status` is `over_budget` if any step did.
+- `callTree` nests the parts by the time in which they ran. `ms` is the mean of a step, `selfMs` what is left without the parts inside. GPU passes can overlap, so their times may add up to more than the frame.
+- `flamegraph` has the same as folded stacks with microseconds over all steps. Flame graph viewers read these lines.
+- `bottlenecks` ranks the parts by `selfMs`. `slowMs` is the same mean over the slowest twentieth of the steps. A part whose `slowMs` is much larger than its `selfMs` makes the spikes.
+- `spikes` lists the slowest steps over the budget, or over twice the median, and up to three parts that took longer in them than usual.
+- `regression` is there with `baseline`, which is an earlier source of the same kind. `verdict` is `slower` or `faster` if the mean of a lane changed by more than a twentieth, and `changes` ranks the parts by the difference.
+
+`center` and `radius` keep only the steps around one tick or frame, and `spike` those around the longest call of a part, such as `physics`. `top` limits the ranked lists, 8 by default. The answer gives no advice on how to fix what it finds.
 
 For the submitted pass order, logical texture lifetimes, physical slots and an image-equivalence check, see [WebGPU passes](graphics.md#allocation-and-measurement).
 

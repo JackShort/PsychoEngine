@@ -1,0 +1,83 @@
+/// Wide faces repeat a sharp picture of their own when the recipe asks for it.
+namespace pe_modeler
+
+/// A wall of brick with a knob of the same material. `dirt` needs a place in the shared picture.
+priv fn repeat_model(repeat: bool, dirt: f64 = 0.0, masks: bool = false) -> Option<kernel.Model> {
+    let rep = recipe.Report {}
+    provide { recipe.Recipe.Live(recipe.params_of("{}")) } {
+        let look = recipe.MaterialMore { color: "#9a5a44" }
+        if dirt > 0.0 { look.dirt = dirt }
+        let brick = recipe.material("brick", .Brick, look)
+        recipe.part("wall", recipe.box(3.0, 2.0, 0.2).shift([0.0, 1.0, 0.0]), recipe.PartMore { material: brick })
+        recipe.part("knob", recipe.box(0.06, 0.06, 0.06).shift([0.0, 1.0, -0.2]), recipe.PartMore { material: brick })
+        recipe.finish(recipe.FinishMore { atlas: 512u32, repeat, masks })
+        rep = recipe.report()
+    }
+    let .Some(doc) = rep.document else { return .None }
+    let cache = kernel.eval.Cache.new()
+    let .Ok((model, _)) = (try kernel.eval.evaluate(doc, mut cache)) else { return .None }
+    let made = move model
+    if (try finish_model(mut made, doc.finish, 1024u32, std.BTreeMap.new(), .None)) is .Err(_) { return .None }
+    .Some(move made)
+}
+
+test "wide faces repeat a picture in metres and small ones keep the shared one" {
+    let .Some(m) = repeat_model(true) else { assert false; return }
+    let .Some(f) = m.finish else { assert false; return }
+    assert f.tiles.len() == 1 && f.repeating.len() == 1 && f.held is .None
+    let wall = f.coats[0].of
+    assert wall.len() == m.parts[0].solid.triangles.len()
+    for k in wall { assert k == 1u16 }
+    for k in f.coats[1].of { assert k == 0u16 }
+    // The picture covers as many metres as the tile says, whatever the size of the wall.
+    let solid = m.parts[0].solid
+    for t in 0..solid.triangles.len() {
+        let c = solid.corners(t)
+        let uv = f.uvs[0][t]
+        for (a, b) in [(0u64, 1u64), (1u64, 2u64), (2u64, 0u64)] {
+            let (u, v) = ((uv[a][0] - uv[b][0]) * f.tiles[0].size[0], (uv[a][1] - uv[b][1]) * f.tiles[0].size[1])
+            assert std.f32.abs(std.f32.sqrt(u * u + v * v) - DVec3.length(c[a] - c[b]).to_f32()) < 0.001f32
+        }
+    }
+    // Each of the two pictures has a slot of its own.
+    let set = portable_recipe_mesh(m)
+    let slots: Vec<(u32, u32)> = []
+    for p in set.pieces { if p.finish is .Some(own) { if own.texture is .Some(slot) { slots.push((p.tile, slot)) } } }
+    assert slots.contains((1u32, 1u32)) && slots.contains((0u32, 0u32)) && slots.len() == 2
+}
+
+test "a picture that repeats has no seam" {
+    let .Some(m) = repeat_model(true) else { assert false; return }
+    let .Some(f) = m.finish else { assert false; return }
+    let image = f.repeating[0]
+    let edge = image.size().to_f32()
+    let apart = |a: [f32; 2], b: [f32; 2]| -> f32 { (image.again(a, 1.0f32).color - image.again(b, 1.0f32).color).length() }
+    let (over, within) = ([0.0f32; 2], [0.0f32; 2])
+    for i in 0..256u64 {
+        let k = (i.to_f32() + 0.5f32) / 256.0f32
+        let one = 1.0f32 / edge
+        over[0] += apart([0.5f32 * one, k], [1.0f32 - 0.5f32 * one, k])
+        within[0] += apart([0.5f32 + 0.5f32 * one, k], [0.5f32 - 0.5f32 * one, k])
+        over[1] += apart([k, 0.5f32 * one], [k, 1.0f32 - 0.5f32 * one])
+        within[1] += apart([k, 0.5f32 + 0.5f32 * one], [k, 0.5f32 - 0.5f32 * one])
+    }
+    // Bricks and rows begin at the rim and in the middle alike, so the last column goes over into the first one
+    // just as two columns do there.
+    for a in 0..2u64 { assert over[a] < within[a] * 1.5f32 + 0.5f32 }
+}
+
+test "nothing repeats unless asked, and dirt and masks say why it does not" {
+    let .Some(plain) = repeat_model(false) else { assert false; return }
+    let .Some(f) = plain.finish else { assert false; return }
+    assert f.tiles.is_empty() && f.repeating.is_empty() && f.held is .None
+    let .Some(dirty) = repeat_model(true, 0.5) else { assert false; return }
+    let .Some(f) = dirty.finish else { assert false; return }
+    assert f.tiles.is_empty()
+    let .Some(why) = f.held else { assert false; return }
+    assert why.contains("brick")
+    let .Some(masked) = repeat_model(true, 0.0, true) else { assert false; return }
+    let .Some(f) = masked.finish else { assert false; return }
+    assert f.tiles.is_empty() && f.masks is .Some(_)
+    let .Some(why) = f.held else { assert false; return }
+    assert why.contains("masks")
+}
