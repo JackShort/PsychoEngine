@@ -1,0 +1,217 @@
+/// The floor of a profile as a shared field reads it: a row for each cell, with the eight cells round it. The
+/// rows come from the mesh when a search first gets near them, a page at a time, and stay until a repair
+/// changes them.
+namespace pe_walk
+
+/// No cell
+const NO_CELL: u32 = 0xffff_ffffu32
+const FIELD_PAGE: u64 = 64u64
+/// Two floors whose heights differ by less lie level, so the way between them needs no root
+const FIELD_LEVEL: f32 = 0.01f32
+
+/// The ways out of a cell in order round it. The even ones run along an axis, the odd ones across a corner.
+const WAY_X: [i32; 8] = [1i32, 1i32, 0i32, -1i32, -1i32, -1i32, 0i32, 1i32]
+const WAY_Z: [i32; 8] = [0i32, 1i32, 1i32, 1i32, 0i32, -1i32, -1i32, -1i32]
+/// The way by its step in x and z, each one higher: `3 * (z + 1) + x + 1`
+const WAY_BY_STEP: [u32; 9] = [5u32, 6u32, 7u32, 4u32, 8u32, 0u32, 3u32, 2u32, 1u32]
+
+@derive(Copy, Eq)
+struct FieldCell {
+    /// The cell in each way, or `NO_CELL`
+    near: [u32; 8]
+    at: [f32; 3]
+    /// A bit for each way: in the lowest byte those that lead out of the cell, in the next those that lead into
+    /// it, and in the third those to a floor of the same height
+    ways: u32
+}
+
+@deterministic @inline fn FieldCell.leads_out(c: FieldCell, way: u32) -> bool { (c.ways >> way) & 1u32 == 1u32 }
+@deterministic @inline fn FieldCell.leads_in(c: FieldCell, way: u32) -> bool { (c.ways >> (way + 8u32)) & 1u32 == 1u32 }
+@deterministic @inline fn FieldCell.level(c: FieldCell, way: u32) -> bool { (c.ways >> (way + 16u32)) & 1u32 == 1u32 }
+
+struct FieldGround {
+    /// The mesh that the rows are of
+    revision: str
+    grid: NavGrid
+    /// The length of a level step along x, along z and across a corner
+    steps: [f32; 3]
+    /// A page that no search came near is empty
+    pages: Vec<std.Cow<Vec<FieldCell>>>
+}
+
+@deterministic
+fn FieldGround.of(mesh: NavMesh, layer: NavLayer) -> FieldGround {
+    let x = layer.grid.spacing[0u64]
+    let z = layer.grid.spacing[1u64]
+    FieldGround {
+        revision: mesh.revision.clone()
+        grid: layer.grid
+        steps: [x, z, std.f32.sqrt(x * x + z * z)]
+        pages: Vec.from_fn<std.Cow<Vec<FieldCell>>>((layer.len() + FIELD_PAGE - 1u64) / FIELD_PAGE, |_i| std.Cow.new(Vec.new<FieldCell>()))
+    }
+}
+
+@deterministic @inline
+fn FieldGround.has(g: FieldGround, cell: u32) -> bool {
+    let page = cell.to_u64() / FIELD_PAGE
+    page < g.pages.len() && !g.pages[page].view().is_empty()
+}
+
+/// The row of a cell on a page that is there
+@deterministic @inline
+fn FieldGround.cell(g: FieldGround, cell: u32) -> view FieldCell from { g } {
+    let page: view std.Cow<Vec<FieldCell>> = g.pages[cell.to_u64() / FIELD_PAGE]
+    let rows: view Vec<FieldCell> = page.view()
+    rows[cell.to_u64() % FIELD_PAGE]
+}
+
+/// The length of the way between two cells
+@deterministic @inline
+fn FieldGround.length(g: FieldGround, from: FieldCell, way: u32, to: FieldCell) -> f32 {
+    let plan = g.steps[if way & 1u32 == 1u32 { 2u64 } else { (way / 2u32 % 2u32).to_u64() }]
+    if from.level(way) { return plan }
+    let rise = to.at[1u64] - from.at[1u64]
+    std.f32.sqrt(plan * plan + rise * rise)
+}
+
+/// The way from one column to one beside it
+@deterministic @inline
+fn FieldGround.way(g: FieldGround, from: u64, to: u64) -> u32 {
+    let w = g.grid.width
+    let x = (to % w).to_i64() - (from % w).to_i64() + 1i64
+    let z = (to / w).to_i64() - (from / w).to_i64() + 1i64
+    if x < 0i64 || x > 2i64 || z < 0i64 || z > 2i64 { return 8u32 }
+    WAY_BY_STEP[(3i64 * z + x).to_u64()]
+}
+
+@deterministic
+fn leads_to(layer: NavLayer, from: u32, to: u32) -> bool {
+    for e in layer.edges(from) { if e.to == to && e.link is .None { return true } }
+    false
+}
+
+/// The row of a cell from the mesh. Links are left out. A body is taller than two steps, so at most one floor
+/// of a column beside the cell can be walked to; of two, the one nearer in height counts.
+@deterministic
+fn FieldGround.read(g: FieldGround, layer: NavLayer, id: u32) -> FieldCell {
+    let span = layer.spans.at(id.to_u64())
+    let row = FieldCell { near: [NO_CELL; 8], at: span.at, ways: 0u32 }
+    if span.dead() { return row }
+    for e in span.edges {
+        if e.link is .Some(_) { continue }
+        let other = layer.spans.at(e.to.to_u64())
+        let way = g.way(span.column, other.column)
+        if way > 7u32 { continue }
+        row.join(layer, way, e.to)
+        // A passage across a corner is open both ways or not at all
+        let back = if way & 1u32 == 1u32 { 0x101u32 } else if leads_to(layer, e.to, id) { 0x101u32 } else { 1u32 }
+        if row.near[way.to_u64()] == e.to { row.ways |= back << way }
+    }
+    for way in [0u32, 2u32, 4u32, 6u32] {
+        if row.leads_out(way) { continue }
+        let .Some(column) = g.grid.offset(span.column, WAY_X[way.to_u64()], WAY_Z[way.to_u64()]) else { continue }
+        for other in layer.columns.at(column) {
+            if !leads_to(layer, other, id) { continue }
+            row.join(layer, way, other)
+            if row.near[way.to_u64()] == other { row.ways |= 0x100u32 << way }
+        }
+    }
+    row
+}
+
+@deterministic
+fn FieldCell.join(mut c: FieldCell, layer: NavLayer, way: u32, to: u32) {
+    let rise = std.f32.abs(layer.at(to)[1u64] - c.at[1u64])
+    let old = c.near[way.to_u64()]
+    if old != NO_CELL {
+        if std.f32.abs(layer.at(old)[1u64] - c.at[1u64]) <= rise { return }
+        c.ways &= ~(0x10101u32 << way)
+    }
+    c.near[way.to_u64()] = to
+    if rise < FIELD_LEVEL { c.ways |= 0x10000u32 << way }
+}
+
+@deterministic
+fn FieldGround.fill(mut g: FieldGround, layer: NavLayer, page: u64) {
+    let from = page * FIELD_PAGE
+    let to = std.num.min(from + FIELD_PAGE, layer.len())
+    let rows = Vec.with_capacity<FieldCell>(FIELD_PAGE)
+    for id in from..to { rows.push(g.read(layer, id.to_u32())) }
+    g.pages[page] = std.Cow.new(move rows)
+}
+
+/// The change that leads on from the mesh that these rows are of, or the count of changes if none does
+@deterministic
+fn FieldGround.behind(g: FieldGround, mesh: NavMesh) -> u64 {
+    for i in 0u64..mesh.changes.len() { if mesh.changes[i].before == g.revision { return i } }
+    mesh.changes.len()
+}
+
+/// Reads the rows again that a repair of the mesh touched, and those beside them
+@deterministic
+fn FieldGround.renew(mut g: FieldGround, mesh: NavMesh, layer: NavLayer, touched: [u32]) {
+    while g.pages.len() * FIELD_PAGE < layer.len() { g.pages.push(std.Cow.new(Vec.new<FieldCell>())) }
+    let stale: Vec<u32> = []
+    for id in touched {
+        stale.push(id)
+        if g.has(id) && id.to_u64() % FIELD_PAGE < g.pages[id.to_u64() / FIELD_PAGE].view().len() {
+            for n in g.cell(id).near { if n != NO_CELL { stale.push(n) } }
+        }
+        for e in layer.edges(id) { if e.link is .None { stale.push(e.to) } }
+    }
+    stale.sort_unstable()
+    stale.dedup()
+    for id in stale {
+        if !g.has(id) { continue }
+        let row = g.read(layer, id)
+        let page = g.pages[id.to_u64() / FIELD_PAGE].edit()
+        // The last page was filled when the layer had fewer cells
+        while page[0u64].len() <= id.to_u64() % FIELD_PAGE { page[0u64].push(row) }
+        page[0u64][id.to_u64() % FIELD_PAGE] = row
+    }
+    g.revision = mesh.revision.clone()
+}
+
+/// The floor that a foot stands on or is a little beside: the cell, and the place on it nearest to the foot. A
+/// foot in the air belongs to the floor under it, up to half the height of the body.
+@deterministic
+fn NavLayer.footing(l: NavLayer, foot: [f32; 3], reach: f32) -> Option<(u32, [f32; 2])> {
+    let under = l.height_tolerance()
+    let over = pe_math.f32_max(under, l.profile.height * 0.5f32)
+    let best = (NO_CELL, [0.0f32, 0.0f32])
+    let best_gap = reach * reach
+    let best_rise = 0.0f32
+    if l.grid.column(foot) is .Some(column) {
+        for id in l.columns.at(column) {
+            let rise = foot[1u64] - l.at(id)[1u64]
+            if rise < -under || rise > over { continue }
+            if best.0 == NO_CELL || std.f32.abs(rise) < best_rise { best = (id, [foot[0u64], foot[2u64]]); best_rise = std.f32.abs(rise) }
+        }
+        if best.0 != NO_CELL { return .Some(best) }
+    }
+    let g = l.grid
+    let half: [f32; 2] = [g.spacing[0u64] * 0.5f32, g.spacing[1u64] * 0.5f32]
+    let x0 = (foot[0u64] - reach - g.bounds[0u64]) / g.spacing[0u64]
+    let x1 = (foot[0u64] + reach - g.bounds[0u64]) / g.spacing[0u64]
+    let z0 = (foot[2u64] - reach - g.bounds[1u64]) / g.spacing[1u64]
+    let z1 = (foot[2u64] + reach - g.bounds[1u64]) / g.spacing[1u64]
+    if x1 < 0.0f32 || z1 < 0.0f32 || x0 >= g.width.to_f32() || z0 >= g.height.to_f32() { return .None }
+    for row in pe_math.f32_max(z0, 0.0f32).to_u64()..=std.num.min(z1.to_u64(), g.height - 1u64) {
+        for col in pe_math.f32_max(x0, 0.0f32).to_u64()..=std.num.min(x1.to_u64(), g.width - 1u64) {
+            for id in l.columns.at(row * g.width + col) {
+                let at = l.at(id)
+                let rise = foot[1u64] - at[1u64]
+                if rise < -under || rise > over { continue }
+                let x = pe_math.f32_clamp(foot[0u64], at[0u64] - half[0u64], at[0u64] + half[0u64])
+                let z = pe_math.f32_clamp(foot[2u64], at[2u64] - half[1u64], at[2u64] + half[1u64])
+                let gap = (x - foot[0u64]) * (x - foot[0u64]) + (z - foot[2u64]) * (z - foot[2u64])
+                if gap < best_gap || (gap == best_gap && (best.0 == NO_CELL || std.f32.abs(rise) < best_rise)) {
+                    best = (id, [x, z])
+                    best_gap = gap
+                    best_rise = std.f32.abs(rise)
+                }
+            }
+        }
+    }
+    if best.0 == NO_CELL { .None } else { .Some(best) }
+}

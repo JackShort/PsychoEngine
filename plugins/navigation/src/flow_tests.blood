@@ -1,0 +1,76 @@
+/// `navigation.flow` in the state of the plugin: what it answers, and what a copy and a saved game keep of it.
+namespace pe_navigation
+
+priv fn pier_state() -> Option<(SimState, world.Run<world.StillModule, OneNav>)> needs { std.test.Asserts } {
+    let game = r#"{"schema":1,"id":"pier","name":"Pier","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{},"navigation":{"bounds":[-12,-12,12,12],"cell":0.5}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"pier","name":"pier","components":{"Transform":{"translation":[0,1,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1.0,1.0,1.0]}}}}
+    ]}"#
+    let .Ok(run) = world.Run.start_with(mk_world_project(game, scene), "", world.StillModule.new(), OneNav.new(), 17u32) else { return .None }
+    let .Some(state) = run.plugins.nav.take() else { return .None }
+    .Some((move state, move run))
+}
+
+/// What a script hears: the field works, and then it answers
+priv fn flow(mut s: SimState, run: world.Run<world.StillModule, OneNav>, args: str, tick: u32) -> Result<str, str> {
+    let at = world.PluginTick.at(tick, 17u32, -2.0f32)
+    let game = run.state.play.clone()
+    let .Ok(asked) = try std.json.Value.parse(args) else { return .Err("no JSON") }
+    let none = OneNav.new()
+    linked_route(mut s, "flow", asked, at, none, mut game)?
+    let plugin: Sim<OneNav> = Sim {}
+    world.ask_plugin(plugin, s, "flow", args, at, game.terrain, none, game.physics, game.poses)
+}
+
+test "navigation.flow answers in text, in rows and with reasons" {
+    let .Some((s, run)) = pier_state() else { assert false; return }
+    let args = r#"{"to":[4.25,0,0.25],"feet":[[3,0,0.25],[-4.25,0,0.25],[0,0,0],[40,0,0]],"lookAhead":2,"budget":100000}"#
+    let .Ok(text) = flow(mut s, run, args, 1u32) else { assert false; return }
+    std.test.assert_eq(text, text.starts_with(r#"{"steps":[{"status":"ready","next":[4.25,0.0,0.25],"remaining":1.25},{"status":"ready","next":["#), true)
+    assert text.ends_with(r#"},{"status":"offMesh"},{"status":"offMesh"}]}"#)
+    let plugin: Sim<OneNav> = Sim {}
+    let at = world.PluginTick.at(1u32, 17u32, -2.0f32)
+    let play = run.state.play
+    let .Ok(rows) = world.ask_plugin_rows(plugin, s, "flow", args, at, play.terrain, OneNav.new(), play.physics, play.poses) else { assert false; return }
+    let bytes = rows.bytes_view()
+    assert bytes.len() == 4u64 + 4u64 * 20u64 && bytes[0u64] == 20u8
+    let .Ok(first) = std.pod.from_bytes<pe_walk.FieldStep>(bytes[4u64..24u64]) else { assert false; return }
+    assert first.next == [4.25f32, 0.0f32, 0.25f32] && first.remaining == 1.25f32 && first.status == 0u32
+    for (wrong, why) in [
+        (r#"{"feet":[]}"#, "needs to: [x,y,z]"),
+        (r#"{"to":[0,0,3],"feet":4}"#, "needs a list"),
+        (r#"{"to":[0,0,3],"foot":[]}"#, "does not know foot"),
+        (r#"{"to":[0,0,3],"feet":[],"profile":"crawl"}"#, "unknown navigation profile crawl"),
+        (r#"{"to":[0,0,3],"feet":[],"budget":0}"#, "budget"),
+    ] {
+        let .Err(said) = flow(mut s, run, wrong, 1u32) else { assert false; return }
+        std.test.assert_eq(said, said.contains(why), true)
+    }
+}
+
+test "a copy and a saved game keep a field that is under way" {
+    let .Some((s, run)) = pier_state() else { assert false; return }
+    let plain = pe_plugin.PluginState.snapshot(s)
+    let feet = r#""feet":[[-11,0,-11],[11,0,-11],[-4.25,0,0.25]],"budget":150}"#
+    for tick in 1u32..5u32 { assert flow(mut s, run, "{\"to\":[4.25,0,${tick}.25],${feet}", tick) is .Ok(_) }
+    let bytes = pe_plugin.PluginState.snapshot(s)
+    assert bytes.len() > plain.len()
+    let copy = s.clone()
+    let .Some((loaded, _other)) = pier_state() else { assert false; return }
+    pe_plugin.PluginState.restore(mut loaded, bytes.view_of())?
+    assert pe_plugin.PluginState.snapshot(loaded) == bytes
+    for tick in 5u32..60u32 {
+        let args = "{\"to\":[4.25,0,${tick % 11u32}.25],${feet}"
+        let .Ok(said) = flow(mut s, run, args, tick) else { assert false; return }
+        assert flow(mut loaded, run, args, tick) == .Ok(said)
+    }
+    // The copy still is where it was, and goes the same way
+    assert pe_plugin.PluginState.snapshot(copy) == bytes
+    for tick in 5u32..60u32 { assert flow(mut copy, run, "{\"to\":[4.25,0,${tick % 11u32}.25],${feet}", tick) is .Ok(_) }
+    assert pe_plugin.PluginState.snapshot(copy) == pe_plugin.PluginState.snapshot(s)
+    // One without a field is as it always was, and a broken one is refused
+    pe_plugin.PluginState.restore(mut s, plain.view_of())?
+    assert pe_plugin.PluginState.snapshot(s) == plain && s.fields is .None
+    assert (try pe_plugin.PluginState.restore(mut s, bytes.slice(40u64, bytes.len()).view_of())) is .Err(_)
+}

@@ -1,6 +1,6 @@
 # PsychoEngine Third-Party Notices
 
-Native target `x86_64-pc-windows-msvc` (`windows-x64`) and pure-Venom WebGPU player `wasm32-unknown-unknown`.
+Native target `aarch64-apple-darwin` (`macos-arm64`) and pure-Venom WebGPU player `wasm32-unknown-unknown`.
 PsychoEngine, its core packages (`packages/*`, except the ported ones listed below), its 22 compiled plugins (`plugins/*`), its first-party C23 FFI shims (`ffi/*/c/*`), and its browser host scripts (`web/*.mjs`) use the [MIT License](LICENSE).
 Each third-party component retains its own license terms and copyright notices.
 The [manifest](manifest.json) pins the Venom workspace digest, curated C-FFI manifest, and SHA-256 of every notice file.
@@ -65,8 +65,6 @@ For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader c
 | [Dawn and Tint v20261225.195847](https://github.com/google/dawn/releases/tag/v20261225.195847) | `pe.ffi.wgpu` | Required | native, desktop | BSD-3-Clause AND Apache-2.0 | [dawn.txt](ffi/dawn.txt) · [dawn-dependencies.txt](ffi/dawn-dependencies.txt) |
 | [OpenSSL 3.x](https://github.com/openssl/openssl) | `pe.ffi.net-tls` | Required | native, desktop | Apache-2.0 | [openssl-apache-2.0.txt](ffi/openssl-apache-2.0.txt) |
 | [BoringSSL optional-tls-alternative](https://boringssl.googlesource.com/boringssl) | `pe.ffi.net-tls` | Optional | native, desktop | ISC AND OpenSSL AND MIT | [boringssl-license.txt](ffi/boringssl-license.txt) |
-| [MsQuic optional](https://github.com/microsoft/msquic) | `pe.ffi.net-tls` | Optional | native, desktop | MIT | [msquic-mit.txt](ffi/msquic-mit.txt) |
-| [quiche optional](https://github.com/cloudflare/quiche) | `pe.ffi.net-tls` | Optional | native, desktop | BSD-2-Clause | [quiche-bsd-2-clause.txt](ffi/quiche-bsd-2-clause.txt) |
 | [libbrotli 1.1.0](https://github.com/google/brotli) | `pe.ffi.codecs` | Optional | native, desktop | MIT | [brotli-mit.txt](ffi/brotli-mit.txt) |
 | [meshoptimizer 0.22](https://github.com/zeux/meshoptimizer) | `pe.ffi.codecs` | Optional | native, desktop | MIT | [meshoptimizer-mit.txt](ffi/meshoptimizer-mit.txt) |
 | [ufbx 0.16.0](https://github.com/ufbx/ufbx) | `pe.ffi.codecs` | Optional | native, desktop | MIT OR Unlicense | [ufbx-license.txt](ffi/ufbx-license.txt) |

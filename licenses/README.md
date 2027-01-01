@@ -24,7 +24,7 @@ PsychoEngine is built from the 51-package Venom workspace in `workspace.blood` (
 - **Native CLI (`targets/pe`) and desktop player (`targets/player-desktop`):** Link only Venom's vendored `pkg/*` (`anomalyco/blood`, MIT) and six isolated native C-FFI boundaries under `ffi/{sdl3,wgpu,crash,codecs,net-tls,sqlite}`:
   - `SDL3` 3.4 (Zlib, `ffi/sdl3`)
   - WebGPU and WGSL use [Dawn and Tint](ffi/dawn.txt) with the [WebGPU headers, Abseil and Chromium components](ffi/dawn-dependencies.txt) from the pinned Dawn release archive on macOS, Linux, and Windows
-  - `OpenSSL` 3.x (Apache-2.0) or optional `BoringSSL` (ISC AND OpenSSL AND MIT), plus optional `MsQuic` (MIT) / `quiche` (BSD-2-Clause) (`ffi/net-tls`)
+  - `OpenSSL` 3.x (Apache-2.0) or optional `BoringSSL` (ISC AND OpenSSL AND MIT) (`ffi/net-tls`)
   - Optional author-only codecs (`ffi/codecs`): `libbrotli` (MIT), `meshoptimizer` (MIT), `ufbx` (MIT OR Unlicense), `miniaudio` (MIT-0 OR Unlicense)
   - First-party MIT OS crash and dynamic-loader shims (`ffi/crash`, `ffi/pipe`, `ffi/sqlite`, `packages/pe-script`) over platform OS system libraries and frameworks. `ffi/sqlite` loads the SQLite of the operating system and ships none.
   - Canonical native notice: [`licenses/native/NATIVE-THIRD-PARTY-NOTICES.txt`](native/NATIVE-THIRD-PARTY-NOTICES.txt).
