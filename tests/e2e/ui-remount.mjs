@@ -1,7 +1,7 @@
 // Keep a real glyph atlas live while replacing the world and its render targets.
-// scripts/with-env node tests/e2e/ui-remount.mjs --content=bench-courtyard
+// scripts/with-env node tests/e2e/ui-remount.mjs
 import assert from 'node:assert/strict'
-import {fixture} from '../runtime/harness.mjs'
+import {authored,fixture} from '../runtime/harness.mjs'
 
 const opts=Object.fromEntries(process.argv.slice(2).map(s=>s.replace(/^--/,'').split('=')))
 const width=320,height=192
@@ -88,4 +88,4 @@ await fixture(async(page,errors)=>{
     assert.ok(check.visible>100,check.name+' lost its glyphs')
     assert.equal(check.mismatch,0,check.name+' changed text pixels')
   }
-},{content:'bench-courtyard',...opts,width,height})
+},{...authored('bench-courtyard'),...opts,width,height})

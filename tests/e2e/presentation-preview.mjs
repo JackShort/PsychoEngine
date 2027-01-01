@@ -1,8 +1,8 @@
 // The courtyard fixture has a driven box named runner. Move it into the
 // near field of both tracked eyes, without ticking or moving the simulation.
-// node tests/e2e/presentation-preview.mjs --content=bench-courtyard
+// node tests/e2e/presentation-preview.mjs
 import assert from 'node:assert/strict'
-import {fixture} from '../runtime/harness.mjs'
+import {authored,fixture} from '../runtime/harness.mjs'
 
 const opts=Object.fromEntries(process.argv.slice(2).map(a=>a.replace(/^--/,'').split('=')))
 const width=960,height=480
@@ -66,4 +66,4 @@ await fixture(async page=>{
   }
   assert.match(result.invalid[0]??'',/lookPreview/)
   assert.match(result.invalid[1]??'',/xrHands/)
-},{width,height,content:opts.content??'bench-courtyard',client:opts.client??'client'})
+},{width,height,...authored('bench-courtyard'),...opts})

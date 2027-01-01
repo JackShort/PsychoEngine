@@ -1,7 +1,8 @@
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
-import {randomBytes} from 'node:crypto'
+import {spawnSync} from 'node:child_process'
+import {createHash,randomBytes} from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import {pipelineBatch} from '../../web/pipelines.mjs'
@@ -476,6 +477,25 @@ export async function initFixture(page,config){
     Object.assign(window,{r,g,wasm,fetchItem,fetchFoundation,draw,drawStill,along,follow,restBefore,leavePast,pastRun,load,loadBackground,serveTiles,settleTiles,showPages,fillPages,settlePages,meta:JSON.parse(meta),world:JSON.parse(world)})
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
   },{...config,batchSource:pipelineBatch.toString()})
+}
+// Where a fixture page finds the game of `tests/fixtures/<name>.venom`. Exports it once for each engine,
+// player and script, for all tests.
+export function authored(name){
+  const scenes=path.join('target','scenes'),script=`tests/fixtures/${name}.venom`
+  const key=createHash('sha256')
+  for(const file of [script,script.replace(/\.venom$/,'.game.venom')])if(fs.existsSync(file))key.update(fs.readFileSync(file))
+  for(const file of [engineFile(process.cwd()),'target/release/engine',...fs.readdirSync('target/client').sort().map(f=>'target/client/'+f)])
+    if(fs.existsSync(file)){const {size,mtimeMs}=fs.statSync(file);key.update(`${file} ${size} ${mtimeMs}\n`)}
+  const start=`${name}-${key.digest('hex').slice(0,16)}-`
+  fs.mkdirSync(scenes,{recursive:true})
+  const made=fs.readdirSync(scenes).find(dir=>dir.startsWith(start)&&fs.existsSync(path.join(scenes,dir,'author.json')))
+  const out=made?path.join(scenes,made):fs.mkdtempSync(path.join(scenes,start))
+  if(!made){
+    const done=spawnSync(process.env.PYTHON||'python3',['-B','scripts/author.py',script,'--out',out],{encoding:'utf8'})
+    if(done.status!==0)throw Error(`${name} was not exported: ${done.error??done.stdout+done.stderr}`)
+  }
+  const {build,project}=JSON.parse(fs.readFileSync(path.join(out,'author.json'),'utf8'))
+  return {root:path.join(project,'dist/web','app-'+build),client:'.',content:'.'}
 }
 export async function fixture(callback,{width=1200,height=760,compact=false,scale=1,fixedProducts=false,root='target',content='demo',client='client',options}={}){
  const server=await serve(root,{fixture:true})
