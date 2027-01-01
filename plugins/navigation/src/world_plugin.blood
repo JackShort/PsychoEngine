@@ -5,7 +5,7 @@
 ///   (flat, hills, island, valley, brushes, heightfield, water) and `world.Physics` (zero full body copy)
 /// - Live sibling `PluginServices` (`walkable`, `floor`, `has_profile`, `travel`)
 /// - Plugin water coupling (`others.water(...)`) and optional `"ocean"` dependency ordering
-/// - Script queries (`walkable`, `floor`, `snap`, `route`, `check`, `inspect`, `regions`, `status`, `agent`)
+/// - Script queries (`walkable`, `floor`, `snap`, `route`, `flow`, `check`, `inspect`, `regions`, `status`, `agent`)
 ///   and commands (`navigate`, `stop`, `clear`, `repair`)
 /// - Canonical `PENV` v1 binary `pe_plugin.PluginState` snapshot/restore + `@world_coord` `shift_frame`.
 /// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
@@ -20,6 +20,8 @@ pub struct SimState {
     /// Live navigation followers driven by script `navigate` commands.
     pub agents: pe_walk.NavAgents
     pub goals: pe_codec.SortedMap<pe_walk.Goal>
+    /// The fields that `flow` shares between many walkers, once somebody asked for one
+    fields: Option<std.Cow<pe_walk.FieldBook>>
     /// Cached `world.BodyRef` handles for `nav.blocker_ids` (populated in `refresh`, zero per-tick lookups).
     pub blocker_refs: Vec<Option<world.BodyRef>>
     /// Real `world.Terrain` for non-flat / brushed / heightfield terrain-only walkability queries.
@@ -111,6 +113,7 @@ priv fn make_initial_state(
         keeper: move keeper
         agents: pe_walk.NavAgents.new()
         goals: pe_codec.SortedMap.new<pe_walk.Goal>()
+        fields: .None
         blocker_refs: Vec.new<Option<world.BodyRef>>()
         world_terrain: .Some(terrain.clone_terrain())
         profile_name: prof_name
@@ -147,63 +150,9 @@ priv fn nav_refused(e: pe_walk.NavError) -> pe_plugin.PluginError {
     .ValidationFailed { reason: e.message.clone() }
 }
 
-/// The gameplay query and movement batch debit the same per-tick budget.
-/// Restore the independent plugin follower state even on a refused query.
-pub fn linked_route<O: world.PluginServices>(
-    mut state: SimState, method: str, query: std.json.Value,
-    at: world.PluginTick, others: O, mut game: world.Arcade,
-) -> Result<str, str> {
-    let .Some(agents) = game.navigation.take() else { return .Err("route queries need play.navigation") }
-    std.mem.swap(mut state.agents, mut agents)
-    let result = scene_route(mut state, method, query, at, others, game)
-    std.mem.swap(mut state.agents, mut agents)
-    game.navigation = .Some(move agents)
-    result
-}
-
-/// Searches and followers share the live mesh and one expansion allowance.
-/// Keep the repair frontier when multiple queries happen in one tick.
-pub fn scene_route<O: world.PluginServices>(
-    mut state: SimState, method: str, query: std.json.Value,
-    at: world.PluginTick, others: O, game: world.Arcade,
-) -> Result<str, str> {
-    let .Some(k) = state.keeper.take() else { return .Err("route queries need play.navigation") }
-    let water: world.WalkWater<O> = world.WalkWater { services: others, water_y: at.water_y, supplied: world.PluginServices.has_water(others) }
-    let result = try run_scene_route(mut k, mut state, method, query, at.tick, water, game)
-    state.keeper = .Some(move k)
-    match result {
-        .Ok(text) => .Ok(move text)
-        .Err(.ValidationFailed { reason }) => .Err(move reason)
-        .Err(.InvalidCommand { reason }) => .Err(move reason)
-        .Err(e) => .Err("navigation: ${e}")
-    }
-}
-
-priv fn run_scene_route<O: world.PluginServices>(
-    mut k: pe_walk.MeshKeeper, mut state: SimState, method: str, query: std.json.Value,
-    tick: u32, water: world.WalkWater<O>, game: world.Arcade,
-) -> str fails { pe_plugin.PluginError } {
-    state.agents.begin(tick)
-    let prior = k.repair.epoch
-    k.step(game.terrain, game.physics, water, tick) catch { e => fail nav_refused(e) }
-    if k.repair.epoch != prior {
-        let mesh = k.mesh()
-        let grid = WalkabilityGrid.from_mesh(mesh, game.terrain, game.physics, state.profile_name) catch { e => fail nav_refused(e) }
-        state.nav.grid = .Some(std.Cow.new(move grid))
-        state.nav.mesh_revision = .Some(mesh.revision.clone())
-    }
-    state.agents.queries += 1u64
-    if method == "check" { return scene_check_json(k.mesh(), game.terrain, game.physics, query)? }
-    let available = k.mesh().config.expansions_per_tick.saturating_sub(state.agents.spent)
-    let frame = if query.get_view("toLevel") is .Some(_) { game.navigation_frame() } else { pe_walk.LevelFrame.empty() }
-    let (response, expanded) = scene_route_json(k.mesh(), game.terrain, game.physics, query, state.profile_name, available, frame)?
-    state.agents.spent += expanded
-    move response
-}
-
 /// Script methods exposed by `pe-navigation` (`WorldPlugin.methods`).
 pub fn navigation_methods() -> Vec<world.PluginMethod> {
-    let out = Vec.with_capacity<world.PluginMethod>(13u64)
+    let out = Vec.with_capacity<world.PluginMethod>(14u64)
     out.push(world.PluginMethod {
         name: "walkable", command: false
         about: "Test whether a world-space foot point [x,y,z] is currently walkable."
@@ -228,6 +177,7 @@ pub fn navigation_methods() -> Vec<world.PluginMethod> {
         args_json: "{\"type\":\"object\",\"required\":[\"to\"],\"properties\":{\"profile\":{\"type\":\"string\"},\"actor\":{\"type\":\"string\"},\"from\":{\"type\":\"array\"},\"to\":{\"type\":\"array\"},\"budget\":{\"type\":\"integer\"},\"polygons\":{\"type\":\"boolean\"}}}"
         result_json: "{\"type\":\"object\"}"
     })
+    out.push(flow_method())
     out.push(world.PluginMethod {
         name: "check", command: false
         about: "Verify a navigation route ticket against the live mesh and dynamic obstacles."
@@ -291,11 +241,15 @@ pub fn navigation_methods() -> Vec<world.PluginMethod> {
 
 impl pe_plugin.PluginState for SimState {
     fn snapshot(s: SimState) -> Vec<u8> {
-        pe_plugin.PluginState.snapshot(s.nav)
+        let out = pe_plugin.PluginState.snapshot(s.nav)
+        put_fields(mut out, s.fields)
+        out
     }
 
     fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
-        pe_plugin.PluginState.restore(mut s.nav, bytes)?
+        let (end, fields) = cut_fields(bytes)?
+        pe_plugin.PluginState.restore(mut s.nav, bytes[0u64..end])?
+        s.fields = move fields
         s.blocker_refs.clear()
         s.agents = pe_walk.NavAgents.new()
         s.goals.clear()
@@ -619,6 +573,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 .None => "{\"point\":null}"
             }
         }
+        if method == "flow" { return flow_json(state.flow_steps(args)?.view_of()) }
         if method == "route" {
             return nav_route_response_json(mesh, terrain, physics, args, "live", "", at.tick, state.profile_name)?
         }
@@ -645,6 +600,14 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             return nav_regions_to_json(rep, "live", "", at.tick, actor, from, offset, next_off, .None)
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: pe_walk.NAV_PLUGIN_ID, method: method.clone() }
+    }
+
+    fn query_rows(
+        _p: Sim<O>, state: SimState, method: str, args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _others: O, _physics: world.Physics, _poses: world.Poses,
+    ) -> world.PluginRows fails { pe_plugin.PluginError } {
+        if method != "flow" { fail pe_plugin.PluginError.UnknownMethod { plugin: pe_walk.NAV_PLUGIN_ID, method: method.clone() } }
+        world.PluginRows.of<pe_walk.FieldStep>(state.flow_steps(parse_json_args(args_json)?)?.view_of())
     }
 
     fn command(

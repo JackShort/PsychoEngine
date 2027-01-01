@@ -1,0 +1,104 @@
+/// `navigation.flow`: the way to one goal for many feet at once, from one search that all of them share
+/// (`pe_walk.FieldBook`). A script asks in one call. The world first lets the field work, within its budget for
+/// the tick, and then reads the answers, as text or as plain rows of `pe_walk.FieldStep`.
+namespace pe_navigation
+
+/// At the end of a snapshot behind what the fields need to be made again. As a number it is none, so no snapshot
+/// without fields ends like this.
+const FIELDS_MARK: u32 = 0x7fc4_454cu32
+
+fn flow_method() -> world.PluginMethod {
+    world.PluginMethod {
+        name: "flow", command: false
+        about: "Where each of many feet walks next towards one goal, from a search that they share. No body is needed."
+        args_json: "{\"type\":\"object\",\"required\":[\"to\",\"feet\"],\"properties\":{\"to\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":3},\"feet\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":3}},\"profile\":{\"type\":\"string\"},\"lookAhead\":{\"type\":\"number\"},\"budget\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}}}"
+        result_json: "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"status\":{\"enum\":[\"ready\",\"planning\",\"disconnected\",\"offMesh\"]},\"next\":{\"type\":\"array\"},\"remaining\":{\"type\":\"number\"}}}}}}"
+    }
+}
+
+priv fn flow_refused(why: str) -> pe_plugin.PluginError { .InvalidCommand { reason: why.clone() } }
+
+fn flow_ask(args: std.json.Value, profile: str) -> pe_walk.FieldAsk fails { pe_plugin.PluginError } {
+    let .Object { keys, values } = args else { fail flow_refused("navigation.flow needs an object") }
+    let ask = pe_walk.FieldAsk { profile: profile.clone(), name: "", to: [0.0f32; 3], feet: Vec.new<[f32; 3]>() }
+    let has_goal = false
+    for i in 0u64..keys.len() {
+        let v: view std.json.Value = values[i]
+        match keys[i] {
+            "to" => { ask.to = pe_walk.parse_f32_array3(v) catch { e => fail nav_refused(e) }; has_goal = true }
+            "feet" => {
+                let .List { items } = v else { fail flow_refused("navigation.flow.feet needs a list of [x,y,z]") }
+                ask.feet = Vec.with_capacity<[f32; 3]>(items.len())
+                for k in 0u64..items.len() { ask.feet.push(pe_walk.parse_f32_array3(items[k]) catch { e => fail nav_refused(e) }) }
+            }
+            "profile" => { if v is .Str { value } { ask.profile = value.clone() } else if !(v is .Null) { fail flow_refused("navigation.flow.profile needs a text") } }
+            "name" => { if v is .Str { value } { ask.name = value.clone() } else if !(v is .Null) { fail flow_refused("navigation.flow.name needs a text") } }
+            "lookAhead" => { ask.look_ahead = json_opt_f32_field(args, "lookAhead")? ?? ask.look_ahead }
+            "budget" => { ask.budget = json_opt_u64_field(args, "budget")? ?? ask.budget }
+            _ => fail flow_refused("navigation.flow does not know ${keys[i]}")
+        }
+    }
+    if !has_goal { fail flow_refused("navigation.flow needs to: [x,y,z]") }
+    ask
+}
+
+/// Lets the field that a question is for work in this tick
+fn SimState.attend_flow(mut s: SimState, args: std.json.Value, tick: u32) fails { pe_plugin.PluginError } {
+    let .Some(k) = s.keeper else { fail flow_refused("navigation.flow requires a baked play.navigation mesh") }
+    let ask = flow_ask(args, s.profile_name)?
+    let book = s.fields.take() ?? std.Cow.new(pe_walk.FieldBook.new())
+    let own = book.edit()
+    let done = try own[0u64].attend(k.mesh(), ask, tick)
+    s.fields = .Some(move book)
+    if done is .Err(e) { fail nav_refused(e) }
+}
+
+/// The steps of all feet. Before the first question of a script every one of them waits.
+fn SimState.flow_steps(s: SimState, args: std.json.Value) -> Vec<pe_walk.FieldStep> fails { pe_plugin.PluginError } {
+    let .Some(k) = s.keeper else { fail flow_refused("navigation.flow requires a baked play.navigation mesh") }
+    let ask = flow_ask(args, s.profile_name)?
+    let none = pe_walk.FieldBook.new()
+    let book: view pe_walk.FieldBook = match s.fields { .Some(shared) => shared.view(), .None => none }
+    book.answer(k.mesh(), ask) catch { e => fail nav_refused(e) }
+}
+
+fn flow_json(steps: [pe_walk.FieldStep]) -> str {
+    let b = world.JsonBuf.with_capacity(16u64 + 80u64 * steps.len())
+    b.push_raw("{\"steps\":[")
+    for i in 0u64..steps.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let s = steps[i]
+        b.push_raw(match s.status {
+            0u32 => "{\"status\":\"ready\",\"next\":"
+            1u32 => "{\"status\":\"planning\"}"
+            2u32 => "{\"status\":\"disconnected\"}"
+            _ => "{\"status\":\"offMesh\"}"
+        })
+        if s.status != pe_walk.FIELD_READY { continue }
+        b.push_f32_3(s.next)
+        b.push_raw(",\"remaining\":")
+        b.push_f32(s.remaining)
+        b.push_byte(125u8)
+    }
+    b.push_raw("]}")
+    b.into_str()
+}
+
+/// The fields at the end of a snapshot, if somebody asked for one
+fn put_fields(mut bytes: Vec<u8>, fields: Option<std.Cow<pe_walk.FieldBook>>) {
+    let .Some(shared) = fields else { return }
+    let book: view std.Cow<pe_walk.FieldBook> = shared
+    let saved = book.view().save()
+    bytes.append_copy(saved)
+    for n in [saved.len().to_u32(), FIELDS_MARK] { for shift in [0u32, 8u32, 16u32, 24u32] { bytes.push(((n >> shift) & 255u32).to_u8()) } }
+}
+
+/// Splits a snapshot into what was there before and the fields
+fn cut_fields(bytes: [u8]) -> (u64, Option<std.Cow<pe_walk.FieldBook>>) fails { pe_plugin.PluginError } {
+    let n = bytes.len()
+    if n < 8u64 || std.bytes.load_u32_le(bytes, n - 4u64) != FIELDS_MARK { return (n, .None) }
+    let size = std.bytes.load_u32_le(bytes, n - 8u64).to_u64()
+    if size > n - 8u64 { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated fields in PENV snapshot" } }
+    let book = pe_walk.FieldBook.load(bytes[n - 8u64 - size..n - 8u64]) catch { e => fail pe_plugin.PluginError.RestoreFailed { reason: e.message } }
+    (n - 8u64 - size, .Some(std.Cow.new(move book)))
+}
