@@ -1,9 +1,10 @@
 // Opens a room for a game that several people play and makes it ready to join: it adds the players, exports the package
-// for their browsers, checks it and opens the address. Then start the clock with network.play. Input:
+// for their browsers and checks it. `listen` in the answer is the call that opens the address. Make it yourself, because
+// it starts a program that stays and answers with a private invitation for each player. Then network.play starts the
+// clock. Input:
 // {"build":"...","path":"dist/local-flight","seats":[{"axes":["moveX","moveY"],"entities":["flight"]},{"axes":["fire"]}],
 //  "players":[{"client":"pilot"},{"client":"systems"}]}. `build` is the id of a finished browser build. A player takes the
 // seat of their place in the list unless `seat` names one, and may have a `link` and an `interest`.
-// Keep the answer private: `host` has an invitation for each player.
 
 // The value at a path such as "rows.0.views", or null.
 priv fn at(value: std.json.Value, path: str) -> std.json.Value {
@@ -36,19 +37,20 @@ pub fn run(_state: str, input: str) -> Result<str, str> {
         let .List { items: players } = at(req, "players") else { return .Err("players is a list") }
         if players.len() == 0u64 { return .Err("Give one or more players") }
         let calls: Vec<str> = ["{\"op\":\"network.open\",\"args\":{\"build\":${at(req, "build").encode()}${also(req, ["seed", "seats", "graceTicks", "snapshotTicks"])},\"requestKey\":\"$$task/room\"}}"]
-        let names: Vec<str> = []
         for i in 0u64..players.len() {
-            names.push(at(players[i], "client").encode())
-            calls.push("{\"op\":\"network.join\",\"args\":{\"network\":\"$$calls.0.network\",\"handshake\":\"$$calls.0.handshake\",\"client\":${names[i]},\"seat\":${pick(players[i], "seat", "${i}")}${also(players[i], ["link", "interest"])},\"requestKey\":\"$$task/player${i}\"}}")
+            calls.push("{\"op\":\"network.join\",\"args\":{\"network\":\"$$calls.0.network\",\"handshake\":\"$$calls.0.handshake\",\"client\":${at(players[i], "client").encode()},\"seat\":${pick(players[i], "seat", "${i}")}${also(players[i], ["link", "interest"])},\"requestKey\":\"$$task/player${i}\"}}")
         }
         calls.push("{\"op\":\"network.export\",\"args\":{\"network\":\"$$calls.0.network\",\"path\":${at(req, "path").encode()}${also(req, ["effects", "seatMenus"])},\"requestKey\":\"$$task/export\"}}")
         calls.push("{\"op\":\"network.verify\",\"args\":{\"network\":\"$$calls.0.network\",\"path\":\"$$last.path\"}}")
-        calls.push("{\"op\":\"network.listen\",\"args\":{\"network\":\"$$calls.0.network\",\"clients\":[${std.text.join(names, ",")}],\"package\":${at(req, "path").encode()},\"ttlSeconds\":${pick(req, "ttlSeconds", "300")},\"requestKey\":\"$$task/listen\"}}")
         return .Ok("{\"continue\":true,\"calls\":[${std.text.join(calls, ",")}]}")
     }
     let .List { items } = at(req, "lastResults") else { return .Err("Expected the results of the last step") }
     let n = items.len()
-    let checked = at(items[n - 2u64], "result")
-    if !(at(checked, "verified").as_bool() ?? false) || at(checked, "manifestSha256") != at(items[n - 3u64], "result.manifestSha256") { return .Err("The package is not whole") }
-    .Ok("{\"network\":${at(items[0u64], "result.network").encode()},\"build\":${at(items[0u64], "result.build").encode()},\"game\":${checked.encode()},\"host\":${at(items[n - 1u64], "result").encode()}}")
+    let checked = at(items[n - 1u64], "result")
+    if !(at(checked, "verified").as_bool() ?? false) || at(checked, "manifestSha256") != at(items[n - 2u64], "result.manifestSha256") { return .Err("The package is not whole") }
+    let names: Vec<str> = []
+    for i in 1u64..n - 2u64 { names.push(at(items[i], "result.client").encode()) }
+    let room = at(items[0u64], "result.network").encode()
+    .Ok("{\"network\":${room},\"build\":${at(items[0u64], "result.build").encode()},\"game\":${checked.encode()},
+        \"listen\":{\"network\":${room},\"clients\":[${std.text.join(names, ",")}],\"package\":${at(items[n - 2u64], "result.path").encode()},\"ttlSeconds\":300}}")
 }
