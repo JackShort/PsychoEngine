@@ -130,3 +130,47 @@ test "points beside a line on a coarse pipe stand on the circle" {
     }
     assert near > 200 && inside * 20 < near
 }
+
+/// A lump with many small triangles and a second part that stands close to it, as an arm stands beside ribs.
+priv fn crowd() -> kernel.Solid {
+    let (body, arm) = (shape_of("{'op':'sphere','radius':0.1}"), shape_of("{'op':'sphere','radius':0.03}"))
+    let fine = solid_from(try displace(body, rough_of(0.0008, 0.010, .Soft, 3)))
+    let more = solid_from(try displace(arm, rough_of(0.0004, 0.008, .Soft, 4)))
+    let first = fine.points.len().to_u32()
+    for p in more.points { fine.points.push(p + DVec3.new(0.14, 0.0, 0.0)) }
+    for t in 0..more.triangles.len() {
+        let c = more.triangles[t]
+        fine.triangles.push([c[0] + first, c[1] + first, c[2] + first])
+        fine.owner.push(0)
+    }
+    fine
+}
+test "a line on a part gives what the whole shape gives" {
+    let lump = crowd()
+    assert lump.triangles.len() > WORTH_A_PATCH
+    for (by, closed, label) in [(-0.0008f64, false, Option.None<str>), (0.001, false, .Some("vein")), (0.0008, true, .None)] {
+        let s = stroke_of([[0.02, 0.09, 0.03], [0.07, 0.06, 0.02], [0.09, 0.0, 0.03], [0.06, 0.0, 0.08]], 0.0022, by, .Round)
+        s.straight = false
+        s.wander = 0.0008
+        s.fade = 0.3
+        s.closed = closed
+        s.label = label.clone()
+        let .Some(near) = trace_near(lump, s) else { assert false; return }
+        let whole = solid_from(try trace_whole(lump, s))
+        assert near.closure().is_closed()
+        assert near.points.len() == whole.points.len() && near.triangles.len() == whole.triangles.len() && near.triangles.len() > lump.triangles.len()
+        for i in 0..whole.points.len() { assert kernel.distance(near.points[i], whole.points[i]) < 1.0e-3 * s.width }
+        for t in 0..whole.triangles.len() {
+            for k in 0u64..3u64 { assert near.triangles[t][k] == whole.triangles[t][k] }
+            assert near.surfaces[near.owner[t].to_u64()].name == whole.surfaces[whole.owner[t].to_u64()].name
+        }
+    }
+}
+test "a line does not show on another part that faces the same way" {
+    // The line lies between the two, and the far side of the small one looks where it looks.
+    let lump = crowd()
+    let cut = solid_from(try trace(lump, stroke_of([[0.1, -0.02, 0.0], [0.1, 0.02, 0.0]], 0.003, -0.001, .Round)))
+    let (before, after) = ([p for p in lump.points if p.x > 0.15], [p for p in cut.points if p.x > 0.15])
+    assert before.len() > 1000 && before.len() == after.len()
+    for i in 0..before.len() { assert before[i] == after[i] }
+}

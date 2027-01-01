@@ -1,0 +1,204 @@
+/// A fine line on a large shape changes only what is near it. So the part of the mesh around the line is taken
+/// out, the line is drawn on that, and the part goes back in its place. A shape with many lines then costs
+/// about as much as its lines, and not as much as all of it once for every line.
+///
+/// The part is taken wide enough that nothing at its border can change, and every triangle and point keeps its
+/// order, so the whole shape would have given the same triangles. Its points differ by far less than a thousandth
+/// of the width: a place on an edge may be looked for from either triangle, and the search ends when it is close
+/// enough. Where that is not sure, the whole shape is used.
+namespace kernel.organic
+
+/// Triangles from which the way through a part pays.
+priv const WORTH_A_PATCH: u64 = 6_000
+/// In widths of the line: how far from it triangles are turned or merged at most, with a little to spare.
+priv const TOUCHED: f64 = 6.0
+
+/// A part of a mesh, closed by a cone over each of its borders.
+priv struct Patch {
+    /// The part alone, open.
+    solid: kernel.Solid
+    /// What its triangles and points are in the whole.
+    triangles: Vec<u32>
+    points: Vec<u32>
+    /// Whether a point lies on the border.
+    rim: Vec<bool>
+    cones: Vec<[u32; 3]>
+    tips: u64
+}
+
+/// The line drawn on the part around it, or nothing where the whole has to be looked at.
+@deterministic
+priv fn trace_near(solid: kernel.Solid, s: Stroke) -> Option<kernel.Solid> {
+    if s.points.len() < 2 { return .None }
+    let apart = 0.0f64
+    for i in 1..s.points.len() { apart = kernel.max(apart, kernel.distance(DVec3.from_array(s.points[i - 1]), DVec3.from_array(s.points[i]))) }
+    if !std.f64.is_finite(apart) { return .None }
+    let gaps = Vec.filled<f64>(solid.triangles.len(), 0.0)
+    each(mut gaps, 1024, |t: u64, mut _c: Scratch| -> f64 {
+        let c = solid.corners(t)
+        kernel.min(kernel.min(off_line(s, c[0]), off_line(s, c[1])), off_line(s, c[2])) - 3.5 * longest_side(c)
+    })
+    // A first guess of how far the surface bulges between the points, and then what was measured.
+    let bulge = 0.12 * apart + 2.0 * s.wander
+    for _ in 0..2 {
+        let reach = bulge + TOUCHED * s.width
+        let .Some(patch) = Patch.around(solid, [g < reach for g in gaps]) else { return .None }
+        let source = Source.new(patch.solid)
+        let .Ok((track, far)) = try laid(source, s) else { return .None }
+        if far <= bulge && patch.is_clear(track, s.width) { return drawn_on(solid, patch, source, track, s) }
+        bulge = 2.0 * far + 2.0 * s.width
+    }
+    .None
+}
+@deterministic
+priv fn drawn_on(solid: kernel.Solid, patch: Patch, source: Source, track: Track, s: Stroke) -> Option<kernel.Solid> {
+    if s.by < 0.0 { if (try reach_in(source, track, -s.by)) is .Err(_) { return .None } }
+    let (n, held) = (patch.solid.points.len(), patch.solid.triangles.len())
+    let (points, triangles) = (patch.solid.points.clone(), patch.solid.triangles.clone())
+    // The tips are so far off that no measure takes them for a part of the shape.
+    for i in 0..patch.tips { points.push(DVec3.new(0.0, 1.0e4 + i.to_f64(), 0.0)) }
+    for c in patch.cones { triangles.push(c) }
+    let caps = [held.to_u32(), triangles.len().to_u32()]
+    let .Some(web) = Web.new(move points, move triangles) else { return .None }
+    let ways = web_normals(web)
+    let most = MOST_TRACED - kernel.min(MOST_TRACED.to_f64(), (solid.triangles.len() - held).to_f64()).to_u64() + patch.cones.len()
+    if (try line_up(mut web, mut ways, track, source, s, most, caps)) is .Err(_) { return .None }
+    // Nothing at the border may have changed, or the whole could look different.
+    for t in 0..web.triangles.len() {
+        if !web.is_live(t.to_u32()) {
+            if t < held && !patch.at_rim(patch.solid.triangles[t]) { continue }
+            if t < held { return .None }
+            continue
+        }
+        let c = web.triangles[t]
+        if t < held {
+            let old = patch.solid.triangles[t]
+            if (patch.at_rim(c) || patch.at_rim(old)) && (c[0] != old[0] || c[1] != old[1] || c[2] != old[2]) { return .None }
+        } else if t < caps[1].to_u64() {
+            let old = patch.cones[t - held]
+            if c[0] != old[0] || c[1] != old[1] || c[2] != old[2] { return .None }
+        } else if patch.at_rim(c) { return .None }
+    }
+    for i in 0..n { if patch.rim[i] && web.points[i] != patch.solid.points[i] { return .None } }
+    let own = Vec.filled<u32>(web.triangles.len(), 0u32)
+    each(mut own, 64, |t: u64, mut c: Scratch| -> u32 {
+        if !web.is_live(t.to_u32()) || t >= held && t < caps[1].to_u64() { 0u32 } else { surface_by(source, track, s, solid, web.center(t.to_u32()), mut c) }
+    })
+    let moved = lifted(web, track, s)
+    // Back into the whole. Removed triangles leave no gap in the order, and new ones come after all others.
+    let out = kernel.Solid { points: solid.points.clone(), triangles: solid.triangles.clone(), owner: solid.owner.clone(), surfaces: named_twice(solid, s) }
+    for i in 0..n { out.points[patch.points[i].to_u64()] = moved[i] }
+    let (first_new, before) = (n + patch.tips, out.points.len())
+    for i in first_new..moved.len() { out.points.push(moved[i]) }
+    let place = |v: u32| -> u32 { if v.to_u64() < n { patch.points[v.to_u64()] } else { (before + v.to_u64() - first_new).to_u32() } }
+    let gone = Vec.filled<bool>(out.triangles.len(), false)
+    for t in 0..web.triangles.len() {
+        if t >= held && t < caps[1].to_u64() { continue }
+        let (live, c) = (web.is_live(t.to_u32()), web.triangles[t])
+        if t < held {
+            let at = patch.triangles[t].to_u64()
+            if live {
+                out.triangles[at] = [place(c[0]), place(c[1]), place(c[2])]
+                out.owner[at] = own[t]
+            } else { gone[at] = true }
+        } else if live {
+            out.triangles.push([place(c[0]), place(c[1]), place(c[2])])
+            out.owner.push(own[t])
+            gone.push(false)
+        }
+    }
+    out.retain(|t: u64, _c: [u32; 3]| -> bool { !gone[t] })
+    .Some(move out)
+}
+
+@inline @deterministic
+priv fn Patch.at_rim(p: Patch, c: [u32; 3]) -> bool {
+    for v in c { if v.to_u64() < p.rim.len() && p.rim[v.to_u64()] { return true } }
+    false
+}
+/// Whether the border lies so far from the line that nothing there is split, turned or merged.
+@deterministic
+priv fn Patch.is_clear(p: Patch, track: Track, width: f64) -> bool {
+    let near = Vec.filled<bool>(p.solid.triangles.len(), false)
+    each(mut near, 64, |t: u64, mut _c: Scratch| -> bool {
+        if !p.at_rim(p.solid.triangles[t]) { return false }
+        let c = p.solid.corners(t)
+        // An edge is split when it is longer than about half its distance from the line.
+        let need = kernel.max(TOUCHED * width, 2.2 * longest_side(c))
+        for q in c { if track.gap(q) < need { return true } }
+        false
+    })
+    for x in near { if x { return false } }
+    true
+}
+/// The chosen triangles and those that touch them, or nothing if that is most of the shape, if more than one
+/// paint is in it, or if its border crosses itself.
+@deterministic
+priv fn Patch.around(solid: kernel.Solid, chosen: Vec<bool>) -> Option<Patch> {
+    let marked = Vec.filled<bool>(solid.points.len(), false)
+    for t in 0..chosen.len() { if chosen[t] { for v in solid.triangles[t] { marked[v.to_u64()] = true } } }
+    for _ in 0..4 {
+        let triangles: Vec<u32> = []
+        for t in 0..solid.triangles.len() {
+            let c = solid.triangles[t]
+            if marked[c[0].to_u64()] || marked[c[1].to_u64()] || marked[c[2].to_u64()] { triangles.push(t.to_u32()) }
+        }
+        if triangles.is_empty() || triangles.len() * 2 > solid.triangles.len() { return .None }
+        let paint = paint_of(solid.surfaces[solid.owner[triangles[0].to_u64()].to_u64()].material)
+        for t in triangles { if paint_of(solid.surfaces[solid.owner[t.to_u64()].to_u64()].material) != paint { return .None } }
+        // Points keep their order.
+        let number = Vec.filled<u32>(solid.points.len(), NONE)
+        for t in triangles { for v in solid.triangles[t.to_u64()] { number[v.to_u64()] = 0 } }
+        let points: Vec<u32> = []
+        for v in 0..number.len() {
+            if number[v] == NONE { continue }
+            number[v] = points.len().to_u32()
+            points.push(v.to_u32())
+        }
+        let part = kernel.Solid {
+            points: [solid.points[v.to_u64()] for v in points], owner: [solid.owner[t.to_u64()] for t in triangles], surfaces: solid.surfaces.clone()
+            triangles: [[number[solid.triangles[t.to_u64()][0].to_u64()], number[solid.triangles[t.to_u64()][1].to_u64()], number[solid.triangles[t.to_u64()][2].to_u64()]] for t in triangles]
+        }
+        // Where the border goes from each of its points.
+        let follow = Vec.filled<u32>(points.len(), NONE)
+        let crossed = false
+        let edges = kernel.solid_edges(part.triangles.view_of())
+        let i = 0u64
+        while i < edges.len() {
+            if i + 1 < edges.len() && edges[i + 1].lo == edges[i].lo && edges[i + 1].hi == edges[i].hi {
+                i += 2
+                continue
+            }
+            let h = edges[i].half_edge.to_u64()
+            let (a, b) = (part.triangles[h / 3][h % 3], part.triangles[h / 3][(h % 3 + 1) % 3])
+            if follow[a.to_u64()] != NONE {
+                // Two stretches of the border meet here. With all triangles around the point they do not.
+                crossed = true
+                marked[points[a.to_u64()].to_u64()] = true
+            }
+            follow[a.to_u64()] = b
+            i += 1
+        }
+        if crossed { continue }
+        let rim = [f != NONE for f in follow]
+        let cones: Vec<[u32; 3]> = []
+        let tips = 0u64
+        let seen = Vec.filled<bool>(points.len(), false)
+        for v in 0..follow.len() {
+            if seen[v] || follow[v] == NONE { continue }
+            let tip = (points.len() + tips).to_u32()
+            let at = v.to_u32()
+            while !seen[at.to_u64()] {
+                seen[at.to_u64()] = true
+                let to = follow[at.to_u64()]
+                if to == NONE { return .None }
+                cones.push([to, at, tip])
+                at = to
+            }
+            if at != v.to_u32() { return .None }
+            tips += 1
+        }
+        return .Some(Patch { solid: move part, triangles: move triangles, points: move points, rim: move rim, cones: move cones, tips })
+    }
+    .None
+}
