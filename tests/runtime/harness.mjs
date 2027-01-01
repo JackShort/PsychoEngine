@@ -103,16 +103,17 @@ export async function openGPU({headless=true,args=[],browserName='chromium'}={})
   if(/^(1|true|yes|on)$/i.test(process.env.HEADLESS||''))headless=true
   const defaultGpu=/^(1|true|yes|on)$/i.test(process.env.DEFAULT_GPU||'')
   // Chromium rounds GPU times to 100 us, which a fast card's passes stay under.
-  const timing=browserName==='chromium'?['--disable-dawn-features=timestamp_quantization']:[]
+  // Chromium 147 refuses every indirect dispatch without the second flag, and with it all commands of that
+  // submission ("ImmediateAddressSpace feature is not enabled"), so nothing is culled on the card.
+  const always=browserName==='chromium'?['--disable-dawn-features=timestamp_quantization','--enable-unsafe-webgpu']:[]
   const flags=browserName==='chromium'&&!defaultGpu&&(process.env.CHROMIUM||process.platform==='linux')?
-    ['--enable-unsafe-webgpu',
-     ...(process.platform==='darwin'?['--use-angle=metal']:
+    [...(process.platform==='darwin'?['--use-angle=metal']:
          process.platform==='linux'?['--enable-features=Vulkan','--use-gl=angle','--use-angle=vulkan']:[]),
      '--ignore-gpu-blocklist']:[]
   // Programs that a packaged Windows app starts see its private files under %LOCALAPPDATA%. The loader of
   // Windows does not, and refuses a browser that is named by such a path.
   const chromium=process.platform==='win32'&&process.env.CHROMIUM&&fs.existsSync(process.env.CHROMIUM)?fs.realpathSync.native(process.env.CHROMIUM):process.env.CHROMIUM
-  const browser=await pw[browserName].launch({headless,executablePath:browserName==='chromium'?chromium:undefined,args:[...timing,...flags,...args]})
+  const browser=await pw[browserName].launch({headless,executablePath:browserName==='chromium'?chromium:undefined,args:[...always,...flags,...args]})
   return browser
 }
 export function observe(page){
