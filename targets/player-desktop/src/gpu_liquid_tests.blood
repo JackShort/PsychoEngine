@@ -1,0 +1,94 @@
+/// Liquid emitters on the real card, from the births to the finished picture.
+namespace pe_player_desktop
+
+priv fn jet(id: str, at: [f32; 3], color: str, liquid: bool) -> world.Entity {
+    let e = world.Entity.new(id, id)
+    e.transform.translation = at
+    // Only an actor takes a new rate from the game.
+    e.driver = .Some(world.Driver {})
+    e.emitter = .Some(world.Emitter { kind: "embers", rate: 1200.0f32, color: color.clone(), simulation: .Some(world.EmitterConfig {
+        space: .World, gpu_sim: true, capacity: 1024u32, lifetime: 0.7f32, velocity: [0.0f32, 4.0f32, 0.0f32], spread: [0.5f32, 0.3f32, 0.5f32], volume: [0.03f32, 0.0f32, 0.03f32]
+        acceleration: [0.0f32, -9.8f32, 0.0f32], wind: 0.0f32, radius: [0.03f32, 0.025f32], liquid: if liquid { .Some(world.Liquid {}) } else { .None }
+    }) })
+    e
+}
+
+/// Pixels between two columns that are far more red than green and blue, and the rows with any.
+priv fn reds(rgba: Vec<u8>, w: u64, from: u64, to: u64) -> (u64, u64) {
+    let (n, rows) = (0u64, 0u64)
+    for y in 0u64..rgba.len() / (4u64 * w) {
+        let before = n
+        for x in from..to {
+            let i = (y * w + x) * 4u64
+            let (r, g, b) = (rgba[i].to_i32(), rgba[i + 1u64].to_i32(), rgba[i + 2u64].to_i32())
+            if r > 40i32 && r > 2i32 * g && r > 2i32 * b { n += 1u64 }
+        }
+        if n > before { rows += 1u64 }
+    }
+    (n, rows)
+}
+
+test "native liquid stands in the scene, hides behind walls and costs nothing once it is dry" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let (w, h) = (256u32, 144u32)
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+        let game = world.Game.default("liquid", "Liquid")
+        let ground = world.Terrain.default()
+        ground.form = .Flat
+        ground.water = .Dry
+        game.terrain = .Some(move ground)
+        game.environment.vegetation = 0.0f32
+        let p = world.Project.new(move game, world.SceneData.new("main"))
+        p.scene.entities.push(jet("hidden", [-1.0f32, 1.0f32, 0.0f32], "#a01018", true))
+        p.scene.entities.push(jet("open", [1.0f32, 1.0f32, 0.0f32], "#a01018", true))
+        let (pic, _) = project_picture(p, pe_render.Library.none(), w, h)
+        let wall = art.Mesh.new()
+        wall.cuboid(pe_math.Vec3.new(-1.0f32, 1.5f32, 1.0f32), pe_math.Vec3.new(1.6f32, 3.0f32, 0.1f32), art.surface_mat(0x4b4b4bu32, art.MAT_BASE))
+        pic.scenery.add(wall, 100u32, 0u32, art.SCENE_CAST, 0u32)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 1.5f32, 3.0f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 1.5f32, 0.0f32)
+        pic.lens.fov = 45.0f32
+        let (_, limits) = b.level(p)
+        let k = pe_render.Keeper.within(w, h, limits)
+        let painter = match gpu_pt_open_and_prime_painter(b.wgpu_ctx, mut k, pic, pe_render.FirstAir.of(p, b.largest_binding(), false), .Some(StillOptions {})) {
+            .Ok(t) => move t
+            .Err(why) => { std.test.assert_eq("open", why, ""); return }
+        }
+        let air = pe_render.FirstAir.of(p, b.largest_binding(), false)
+        let mounts: Vec<world.EmitterMount> = []
+        for i in 0u64..air.book.len() {
+            let place = air.book.place(i)
+            let pose = world.EmitterPose { translation: place.position }
+            mounts.push(world.EmitterMount { pose: .Some(pose), before: .Some(pose) })
+        }
+        for tick in 0u32..121u32 {
+            for i in 0u64..mounts.len() {
+                let pose = mounts[i].pose ?? world.EmitterPose {}
+                pose.setting = .Some(world.EmitterSetting { rate: if tick < 50u32 { 1200.0f32 } else { 0.0f32 }, color: world.emitter_color("#a01018") })
+                mounts[i] = world.EmitterMount { pose: .Some(pose), before: .Some(pose) }
+            }
+            air.book.record(tick, mounts)
+            let poses = [Option<pe_render.FlightPose>.Some(pe_render.FlightPose { pose: m.pose ?? world.EmitterPose {}, direct: true }) for m in mounts]
+            pic.lens.seconds = tick.to_f32() / 60.0f32
+            let asked = tick == 45u32 || tick == 120u32
+            painter.fly(pic, air.book, poses, air.tops, pe_render.Airborne { world: 2u32, fresh: tick == 0u32, tick })
+            if painter.next(mut k, pic, pe_render.Onset { cut: tick == 0u32, read: asked }) is .Err(why) { std.test.assert_eq("draw", why, ""); return }
+            if send_and_wait(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("send", why, ""); return }
+            if !asked { continue }
+            let .Ok(rgba) = picture_rows(b.wgpu_ctx, [w, h]) else { assert false; return }
+            let ((behind, _), (free, tall)) = (reds(rgba, w.to_u64(), 0u64, 128u64), reds(rgba, w.to_u64(), 128u64, 256u64))
+            std.sys.Stdio.eprintln("liquid at ${tick}: ${behind} behind the wall, ${free} in the open on ${tall} rows")
+            // The jet rises 0.8 m, and a metre is 58 rows.
+            if tick == 45u32 { assert behind == 0u64 && free > 90u64 && tall > 30u64 } else { assert behind == 0u64 && free == 0u64 }
+        }
+        painter.give_back(mut k)
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+        if send_and_wait(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("give back", why, ""); return }
+        let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+        hear_from_card(b.wgpu_ctx, mut k)
+        assert k.dev.leases.live_count() == 0u64
+    }
+}

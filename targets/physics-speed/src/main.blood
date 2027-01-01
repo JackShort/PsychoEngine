@@ -1,0 +1,74 @@
+/// Steps the bodies of a saved moment and prints the time of a tick and where they end:
+/// `physics-speed MOMENT.json [ticks] [threads] [rounds]`, each round from the start again. A route with `"physicsAt": [440]` writes the moment.
+/// The same end before and after a change shows that the change only made it faster.
+namespace physics_speed
+
+priv fn number(args: [str], at: u64, other: u64) -> u64 {
+    if at < args.len() { (try std.num.parse_u64(args[at])).ok() ?? other } else { other }
+}
+
+priv fn ms(ns: u64) -> str {
+    let out = "${ns / 1_000_000u64}."
+    std.text.push_u64_pad_start(mut out, ns / 10_000u64 % 100u64, 2u64, std.text.Char(48u32))
+    out
+}
+
+/// Metres in thousandths, with three places.
+priv fn um(m: f64) -> str { ms((m * 1.0e9).to_u64()) }
+
+priv fn tally(t: world.PhysicsTally) -> str {
+    let out = "last tick:"
+    for (name, count) in t.named() { out.push(" $name $count") }
+    out
+}
+
+priv fn measure(path: str, ticks: u64, rounds: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .Err("cannot read ${path}") }
+    let moment = world.PhysicsMoment.read(text)?
+    let saved = moment.physics.clone_physics()
+    let taken: Vec<u64> = []
+    let deep = 0.0
+    let deepest = 0.0
+    let (touching, over, far_over) = (0u64, 0u64, 0u64)
+    let who = ""
+    for round in 0u64..rounds {
+        if round > 0u64 { moment.physics = saved.clone_physics() }
+        for _ in 0u64..ticks {
+            let start = std.sys.Clock.now()
+            moment.step()?
+            taken.push(std.sys.Clock.now() - start)
+            if round > 0u64 { continue }
+            for e in moment.physics.events.view_of() {
+                if e.sensor || e.phase is .End { continue }
+                let in_it = e.penetration.to_f64()
+                touching += 1u64
+                deep += in_it
+                if in_it > 0.01 { over += 1u64 }
+                if in_it > 0.03 { far_over += 1u64 }
+                if in_it > deepest { deepest = in_it; who = " (${e.a} and ${e.b})" }
+            }
+        }
+    }
+    let count = taken.len()
+    let (gap, widest) = moment.joint_gaps()
+    let first = taken[0]
+    let all = 0u64
+    for t in taken.view_of() { all += t }
+    taken.sort()
+    .Ok("${moment.physics.entries.len()} bodies, ${ticks} ticks on ${std.sync.SimPool.configured_threads()} threads: mean ${ms(all / count)} ms, median ${ms(taken[count / 2u64])}, longest ${ms(taken[count - 1u64])}, first ${ms(first)}; end ${moment.physics.fingerprint()}\njoints apart by ${um(gap)} mm, at most ${um(widest)} mm\nbodies in each other by ${um(deep / std.num.max(touching, 1u64).to_f64())} mm, at most ${um(deepest)} mm${who}, a tick ${ms(over * 1_000_000u64 / ticks)} by more than 10 mm and ${ms(far_over * 1_000_000u64 / ticks)} by more than 30 mm\n${tally(moment.physics.tally)}")
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("physics-speed MOMENT.json [ticks] [threads] [rounds]")
+        return
+    }
+    std.sync.SimPool.set_threads(number(args.view_of(), 2u64, 0u64))
+    match measure(
+        args[0], std.num.max(number(args.view_of(), 1u64, 30u64), 1u64), std.num.max(number(args.view_of(), 3u64, 1u64), 1u64),
+    ) {
+        .Ok(line) => { let _ = try std.sys.Stdio.write_out("${line}\n") }
+        .Err(why) => std.sys.Stdio.eprintln(why)
+    }
+}

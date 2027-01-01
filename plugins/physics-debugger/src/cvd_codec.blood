@@ -2,7 +2,7 @@
 /// `decode_archive`, `cvd_frame_digest`).
 ///
 /// Wire format (`CVD1`, little-endian):
-/// - Header: magic `"CVD1"` (4 B), version `1u32`, `keyframe_interval: u32`, `frame_count: u32`
+/// - Header: magic `"CVD1"` (4 B), version `2u32`, `keyframe_interval: u32`, `frame_count: u32`
 /// - Deduplicated UTF-8 string table: `count: u32`, followed by `(len: u32, utf8 bytes)` entries
 /// - Sequence of `frame_count` frames, each with:
 ///   - `frame_flags: u8` (`KEYFRAME`, `GRAVITY`, `FIELDS`, `CONTACTS`, `JOINTS`, `QUERIES`)
@@ -15,10 +15,15 @@
 ///   - active physics fields (keyframe or on change)
 ///   - scene query traces (ray/sweep/overlap origin, dir/end, distance, hit, point, normal, fraction, hit body)
 ///   - per-frame FNV-1a 64-bit integrity digest (`u64`) verified on decode and seek.
+///
+/// Version 1 has only the `layer` of a body where version 2 has `layer`, `mask`, `overlaps` and `group`. An archive keeps
+/// the version that it was read with, so an old recording can still be read, and is written back byte for byte.
 namespace pe_physics_debugger
 
 pub const CVD_MAGIC: [u8; 4] = [67u8, 86u8, 68u8, 49u8] // "CVD1"
-pub const CVD_VERSION: u32 = 1u32
+pub const CVD_VERSION: u32 = 2u32
+/// The first version that says all of what a body collides with, and not only its layer
+pub const CVD_COLLISION_VERSION: u32 = 2u32
 pub const CVD_DEFAULT_KEYFRAME_INTERVAL: u32 = 30u32
 priv const CVD_NO_STRING: u32 = 4294967295u32
 
@@ -30,7 +35,7 @@ priv const FRAME_FLAG_JOINTS: u8 = 16u8
 priv const FRAME_FLAG_QUERIES: u8 = 32u8
 
 pub const BODY_DELTA_FLAGS: u16 = 1u16
-pub const BODY_DELTA_LAYER: u16 = 2u16
+pub const BODY_DELTA_COLLISION: u16 = 2u16
 pub const BODY_DELTA_MASS: u16 = 4u16
 pub const BODY_DELTA_TRANSLATION: u16 = 8u16
 pub const BODY_DELTA_ROTATION: u16 = 16u16
@@ -220,10 +225,11 @@ priv fn fnv_field(h_in: u64, f: world.PhysicsField) -> u64 {
     h
 }
 
-/// Computes the canonical deterministic FNV-1a 64-bit integrity digest of a `PhysicsDebugFrame`.
+/// Computes the canonical deterministic FNV-1a 64-bit integrity digest of a `PhysicsDebugFrame`, over what a recording
+/// of `version` holds of it.
 @overflow(wrap)
 @deterministic
-pub fn cvd_frame_digest(fr: world.PhysicsDebugFrame) -> u64 {
+pub fn cvd_frame_digest(fr: world.PhysicsDebugFrame, version: u32 = CVD_VERSION) -> u64 {
     let h = FNV64_OFFSET
     h = fnv_u64(h, fr.tick)
     h = fnv_f32_3(h, fr.gravity)
@@ -234,7 +240,12 @@ pub fn cvd_frame_digest(fr: world.PhysicsDebugFrame) -> u64 {
         h = fnv_str(h, b.id)
         h = fnv_u32(h, b.index)
         h = fnv_byte(h, pack_body_flags(b.kind, b.enabled, b.sleeping, b.grounded))
-        h = fnv_u32(h, b.layer)
+        h = fnv_u32(h, b.bits.layer)
+        if version >= CVD_COLLISION_VERSION {
+            h = fnv_u32(h, b.bits.mask)
+            h = fnv_u32(h, b.bits.overlaps)
+            h = fnv_u32(h, b.bits.group)
+        }
         h = fnv_f32(h, b.mass)
         h = fnv_f32_3(h, b.translation)
         h = fnv_f32_4(h, b.rotation)
@@ -298,6 +309,14 @@ pub fn cvd_frame_digest(fr: world.PhysicsDebugFrame) -> u64 {
 // Delta Representation & Keyframe+Delta Archive
 // ============================================================================
 
+/// The bits of a body of which a recording knows only the layer. The others are those of a body that says nothing of them.
+@deterministic
+fn layer_alone(layer: u32) -> pe_plugin.CollisionBits {
+    let bits = pe_plugin.CollisionBits.default()
+    bits.layer = layer
+    bits
+}
+
 /// Compact delta record for a single body relative to the prior tick.
 @derive(Eq, Show)
 pub struct CvdBodyDelta {
@@ -308,7 +327,7 @@ pub struct CvdBodyDelta {
     pub enabled: bool
     pub sleeping: bool
     pub grounded: bool
-    pub layer: u32
+    pub bits: pe_plugin.CollisionBits
     pub mass: f32
     pub translation: [f32; 3]
     pub rotation: [f32; 4]
@@ -325,7 +344,7 @@ pub fn CvdBodyDelta.clone_delta(d: CvdBodyDelta) -> CvdBodyDelta {
         enabled: d.enabled
         sleeping: d.sleeping
         grounded: d.grounded
-        layer: d.layer
+        bits: d.bits
         mass: d.mass
         translation: d.translation
         rotation: d.rotation
@@ -430,7 +449,7 @@ fn compute_body_deltas(prev: [world.PhysicsDebugBody], cur: [world.PhysicsDebugB
                 {
                     mask = mask | BODY_DELTA_FLAGS
                 }
-                if pb.layer != cb.layer { mask = mask | BODY_DELTA_LAYER }
+                if pb.bits != cb.bits { mask = mask | BODY_DELTA_COLLISION }
                 if !f32_bits_eq(pb.mass, cb.mass) { mask = mask | BODY_DELTA_MASS }
                 if !f32_3_bits_eq(pb.translation, cb.translation) { mask = mask | BODY_DELTA_TRANSLATION }
                 if !f32_4_bits_eq(pb.rotation, cb.rotation) { mask = mask | BODY_DELTA_ROTATION }
@@ -446,7 +465,7 @@ fn compute_body_deltas(prev: [world.PhysicsDebugBody], cur: [world.PhysicsDebugB
                         enabled: cb.enabled
                         sleeping: cb.sleeping
                         grounded: cb.grounded
-                        layer: cb.layer
+                        bits: cb.bits
                         mass: cb.mass
                         translation: cb.translation
                         rotation: cb.rotation
@@ -464,7 +483,7 @@ fn compute_body_deltas(prev: [world.PhysicsDebugBody], cur: [world.PhysicsDebugB
                     enabled: cb.enabled
                     sleeping: cb.sleeping
                     grounded: cb.grounded
-                    layer: cb.layer
+                    bits: cb.bits
                     mass: cb.mass
                     translation: cb.translation
                     rotation: cb.rotation
@@ -485,7 +504,7 @@ fn compute_body_deltas(prev: [world.PhysicsDebugBody], cur: [world.PhysicsDebugB
                 enabled: false
                 sleeping: false
                 grounded: false
-                layer: 0u32
+                bits: layer_alone(0u32)
                 mass: 0.0f32
                 translation: [0.0f32, 0.0f32, 0.0f32]
                 rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
@@ -553,11 +572,12 @@ pub fn build_archive(frames: [world.PhysicsDebugFrame], keyframe_interval: u32) 
     }
 }
 
-/// Applies one `CvdStoredFrame` onto `prev` (for deltas) or extracts directly (for keyframes),
-/// verifying the per-frame FNV-1a integrity digest.
+/// Applies one `CvdStoredFrame` of an archive of `version` onto `prev` (for deltas) or extracts directly (for
+/// keyframes), verifying the per-frame FNV-1a integrity digest.
 pub fn reconstruct_step(
     prev: Option<world.PhysicsDebugFrame>,
     sf: CvdStoredFrame,
+    version: u32,
 ) -> Result<world.PhysicsDebugFrame, str> {
     if sf.is_keyframe {
         let fr = world.PhysicsDebugFrame {
@@ -572,7 +592,7 @@ pub fn reconstruct_step(
             }
             queries: clone_queries_vec(sf.queries.view_of())
         }
-        let actual = cvd_frame_digest(fr)
+        let actual = cvd_frame_digest(fr, version)
         if actual != sf.digest {
             return .Err("CVD1 keyframe digest mismatch at tick ${sf.tick}: expected ${sf.digest}, got ${actual}")
         }
@@ -604,7 +624,7 @@ pub fn reconstruct_step(
                 enabled: d.enabled
                 sleeping: d.sleeping
                 grounded: d.grounded
-                layer: d.layer
+                bits: d.bits
                 mass: d.mass
                 translation: d.translation
                 rotation: d.rotation
@@ -621,7 +641,7 @@ pub fn reconstruct_step(
                 bodies[slot].sleeping = d.sleeping
                 bodies[slot].grounded = d.grounded
             }
-            if (d.mask & BODY_DELTA_LAYER) != 0u16 { bodies[slot].layer = d.layer }
+            if (d.mask & BODY_DELTA_COLLISION) != 0u16 { bodies[slot].bits = d.bits }
             if (d.mask & BODY_DELTA_MASS) != 0u16 { bodies[slot].mass = d.mass }
             if (d.mask & BODY_DELTA_TRANSLATION) != 0u16 { bodies[slot].translation = d.translation }
             if (d.mask & BODY_DELTA_ROTATION) != 0u16 { bodies[slot].rotation = d.rotation }
@@ -666,7 +686,7 @@ pub fn reconstruct_step(
         }
         queries: clone_queries_vec(sf.queries.view_of())
     }
-    let actual = cvd_frame_digest(fr)
+    let actual = cvd_frame_digest(fr, version)
     if actual != sf.digest {
         return .Err("CVD1 delta frame digest mismatch at tick ${sf.tick}: expected ${sf.digest}, got ${actual}")
     }
@@ -682,10 +702,10 @@ pub fn CvdArchive.reconstruct_at(a: CvdArchive, idx: u64) -> Result<world.Physic
     if kf_idx > idx || !a.frames[kf_idx].is_keyframe {
         return .Err("CVD1 invalid keyframe pointer ${kf_idx} for frame ${idx}")
     }
-    let cur = reconstruct_step(.None, a.frames[kf_idx])?
+    let cur = reconstruct_step(.None, a.frames[kf_idx], a.version)?
     let k = kf_idx + 1u64
     while k <= idx {
-        cur = reconstruct_step(.Some(move cur), a.frames[k])?
+        cur = reconstruct_step(.Some(move cur), a.frames[k], a.version)?
         k += 1u64
     }
     .Ok(move cur)

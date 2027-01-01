@@ -1,5 +1,11 @@
-/// Solves the first impact of an island, and moves it on in time.
+/// Solves impacts one after another, each with the crews that it moves.
 namespace world
+
+/// How far a blow is handed on to others within one impact, from crew to crew.
+priv const MAX_CREW_RINGS: u64 = 4u64
+/// An impact looks ahead for what its crews would hit next, this much farther than they go with the speeds
+/// that they had before it, since a blow makes some of them faster.
+priv const LOOK_ON: f64 = 2.0
 
 // Joint relaxation, friction or another point can bring a solved
 // contact back together. Project only the inward normal residual that
@@ -33,72 +39,6 @@ priv fn ccd_finish_normals(
     changed
 }
 
-@deterministic
-priv fn ccd_sweep_index(fixed: [BroadInterval], mobile: [BroadInterval], affected: [bool]) -> QueryBvh {
-    // Only an actual impact can reach here. The small direct walk costs less
-    // than building a tree in a small scene or for a lone moving projectile.
-    let n = fixed.len() + mobile.len()
-    if n < 192u64 { return QueryBvh.empty() }
-    let count = 0u64
-    for i in 0u64..affected.len() {
-        if affected[i] { count += 1u64 }
-        if count >= 16u64 { break }
-    }
-    if count < 16u64 { return QueryBvh.empty() }
-    let items = Vec.with_capacity<QueryBvhItem>(n)
-    for i in 0u64..fixed.len() {
-        items.push(QueryBvhItem { bounds: fixed[i].bounds, entry_idx: fixed[i].index.to_u32() })
-    }
-    for i in 0u64..mobile.len() {
-        items.push(QueryBvhItem { bounds: mobile[i].bounds, entry_idx: mobile[i].index.to_u32() })
-    }
-    QueryBvh.build(move items)
-}
-
-/// Every island and retry can query the same immutable boxes. Never use this
-/// index for current members, whose bounds change after each impact. Both
-/// callers sort and deduplicate before evaluating a single contact or cast.
-@deterministic
-priv fn ccd_outside_pairs(
-    index: QueryBvh, mobile_index: QueryBvh, fixed: [BroadInterval], mobile: [BroadInterval],
-    base: [Rigid], body_island: [u32], island_id: u32, excluded: [BodyPair],
-    m: u64, r: Rigid, box: Bounds, casting: bool, mut pairs: Vec<BodyPair>,
-) {
-    if !mobile_index.is_empty() {
-        // The refitted tree stores ordinals into the time-zero mobile
-        // intervals, which can have gaps in their body numbers.
-        let walk = BvhWalk.new()
-        while mobile_index.next_near(box, mut walk) is .Some(ordinal) {
-            let other = mobile[ordinal].index
-            if body_island[other] == island_id || (casting && !r.ccd && !base[other].ccd) { continue }
-            let pair = ccd_canon(m, other)
-            if ccd_pairs_collide(r, base[other], pair, excluded) { pairs.push(pair) }
-        }
-    }
-    if !index.is_empty() {
-        let walk = BvhWalk.new()
-        while index.next_near(box, mut walk) is .Some(other) {
-            if body_island[other] == island_id || (casting && !r.ccd && !base[other].ccd) { continue }
-            let pair = ccd_canon(m, other)
-            if ccd_pairs_collide(r, base[other], pair, excluded) { pairs.push(pair) }
-        }
-    }
-    if !mobile_index.is_empty() || !index.is_empty() { return }
-    for i in 0u64..fixed.len() {
-        let other = fixed[i].index
-        if !box.intersects(fixed[i].bounds) || (casting && !r.ccd && !base[other].ccd) { continue }
-        let pair = ccd_canon(m, other)
-        if ccd_pairs_collide(r, base[other], pair, excluded) { pairs.push(pair) }
-    }
-    for i in 0u64..mobile.len() {
-        let other = mobile[i].index
-        if body_island[other] == island_id || !box.intersects(mobile[i].bounds) { continue }
-        if casting && !r.ccd && !base[other].ccd { continue }
-        let pair = ccd_canon(m, other)
-        if ccd_pairs_collide(r, base[other], pair, excluded) { pairs.push(pair) }
-    }
-}
-
 /// Use the widest spread of box starts. Ties keep the lower-numbered
 /// local member first. Only the indices move, never the solver bodies.
 @deterministic
@@ -122,27 +62,23 @@ priv fn ccd_sort_boxes(boxes: [Bounds], mut order: [u32]) -> u64 {
     axis
 }
 
-/// Rebounds change the trajectories of members, so their new boxes
-/// cannot use the outside tree. Sweep large merged islands locally.
-/// Keep the exact 3D overlap and policy tests on every possible pair.
+/// The pairs among the bodies of an impact: body `places[i]` of the run, with the number `ids[i]` and the box
+/// `boxes[i]`. Many bodies are swept along one axis.
 @deterministic
 priv fn ccd_inside_pairs(
-    members: [u64], local: [Rigid], boxes: [Bounds], excluded: [BodyPair], casting: bool,
-    mut pairs: Vec<BodyPair>, mut order: Vec<u32>,
+    bodies: [Rigid], places: [u64], ids: [u64], boxes: [Bounds], excluded: [BodyPair], mut pairs: Vec<BodyPair>,
 ) {
-    let n = members.len()
+    let n = places.len()
     let sorted = n >= 128u64
+    let order = Vec.new<u32>()
     let axis = 0u64
     if sorted {
-        if order.is_empty() {
-            order.reserve(n)
-            for _ in 0u64..n { order.push(0u32) }
-        }
+        order = Vec.filled<u32>(n, 0u32)
         axis = ccd_sort_boxes(boxes, mut order.slice_mut(0u64, n))
     }
     for i in 0u64..n {
         let li = if sorted { order[i].to_u64() } else { i }
-        let a: view Rigid = local[li]
+        let a: view Rigid = bodies[places[li]]
         if !a.enabled { continue }
         let box = boxes[li]
         let end = dvec3_get(box.max, axis)
@@ -150,10 +86,9 @@ priv fn ccd_inside_pairs(
             let lj = if sorted { order[j].to_u64() } else { j }
             if sorted && dvec3_get(boxes[lj].min, axis) > end { break }
             if !box.intersects(boxes[lj]) { continue }
-            let b: view Rigid = local[lj]
-            if !b.enabled || (casting && !a.ccd && !b.ccd) { continue }
-            let pair = ccd_canon(members[li], members[lj])
-            if ccd_pairs_collide(a, b, pair, excluded) { pairs.push(pair) }
+            let b: view Rigid = bodies[places[lj]]
+            let pair = ccd_canon(ids[li], ids[lj])
+            if b.enabled && ccd_pairs_collide(a, b, pair, excluded) { pairs.push(pair) }
         }
     }
 }
@@ -186,245 +121,324 @@ priv fn ccd_previous_contact(obs: [ObsRec], start: u64, split: u64, pair: BodyPa
     .None
 }
 
+/// The bodies of an impact as the solver sees them.
+priv struct ImpactCast {
+    /// The clocks of the crews that the impact moves, and where the bodies of each start
+    team: Vec<u64>
+    starts: Vec<u64>
+    places: Vec<u64>
+    ids: Vec<u64>
+    /// By the place in the team: the place among `moving`
+    seats: Vec<u32>
+    moving: Vec<SolverBody>
+}
+
+/// Puts a body of a contact or joint among the moving ones, once. Whoever stands beside the team takes its
+/// part of the blow as a loose body. What another island or a stopped crew owns gives no way.
 @deterministic
-priv fn solve_local_impact(
-    config: PhysicsConfig,
-    entries: [std.Cow<BodyEntry>],
-    terrain: Terrain,
-    rules: TickRules,
-    links: [LinkItem],
-    excluded: [BodyPair],
-    fixed_bounds: [BroadInterval],
-    base_bodies: [Rigid],
-    body_island: [u32],
-    mobile_t0_bounds: [BroadInterval],
-    sweep_index: QueryBvh,
-    mobile_index: QueryBvh,
-    island_id: u32,
-    island: CcdIsland,
-    mut local_members: [Rigid],
-    t_elapsed: f64, left: f64, winner: Option<(BodyPair, Feature)>,
-    allow_escalate: bool,
-    mut local_obs: Vec<ObsRec>,
-    // #if pe-contact-witnesses
-    mut local_witnesses: Vec<ContactWitness>,
-    // #endif pe-contact-witnesses
-    mut local_supports: Vec<(u64, u64, f64)>,
-    mut member_bounds: Vec<Bounds>,
-    mut impact_pairs: Vec<BodyPair>,
-    mut slots: Vec<u32>,
-    mut contact_start: u64,
-) -> Result<Option<BodyPair>, str> {
-    let terrain_idx = base_bodies.len() - 1u64
-    let flat = terrain.is_flat_plane()
-    let elev = terrain.elevation.to_f64()
-    let nm = local_members.len()
-    member_bounds.clear()
-    member_bounds.reserve(nm)
-    for li in 0u64..nm { member_bounds.push(rigid_bounds(entries, local_members[li]).grow(PHYS_MARGIN)) }
-
-    impact_pairs.clear()
-    for li in 0u64..nm {
-        let m = island.members[li]
-        let rm = local_members[li]
-        if !rm.enabled { continue }
-        let bm = member_bounds[li]
-        if ccd_ground_ok(rm, terrain, config) && (!flat || bm.min.y <= elev + PHYS_MARGIN) {
-            impact_pairs.push(BodyPair { a: m, b: terrain_idx })
+priv fn ImpactCast.seat(mut c: ImpactCast, run: ImpactRun, f: ImpactField, body: u64, t: f64) -> u32 {
+    let slot = run.slot_of(f, body) ?? NO_PLACE
+    for i in 0u64..c.team.len() {
+        if c.team[i] != slot { continue }
+        let at = c.starts[i] + f.crews.seat[body].to_u64()
+        if c.seats[at] == NONE_U32 {
+            c.seats[at] = c.moving.len().to_u32()
+            c.moving.push(run.bodies[c.places[at]].to_solver_body(body))
         }
-        ccd_outside_pairs(
-            sweep_index, mobile_index, fixed_bounds, mobile_t0_bounds, base_bodies, body_island,
-            island_id, excluded, m, rm, bm, false, mut impact_pairs,
-        )
+        return c.seats[at]
     }
-    ccd_inside_pairs(
-        island.members.view_of(), local_members, member_bounds.view_of(), excluded, false, mut impact_pairs, mut slots,
-    )
-    if impact_pairs.is_empty() { return .Ok(.None) }
-    dedup_body_pairs(mut impact_pairs)
+    for s in 0u64..c.moving.len() { if c.moving[s].global == body.to_u32() { return s.to_u32() } }
+    let r = run.body_at(f, body, t)
+    let fixed = r.is_dynamic() && (f.islands[body] != run.island || (slot != NO_PLACE && run.clocks[slot].stopped))
+    c.moving.push(if fixed { r.to_immovable_solver_body(body) } else { r.to_solver_body(body) })
+    (c.moving.len() - 1u64).to_u32()
+}
 
-    let cache = NonMemberCache.new(t_elapsed)
-    for k in 0u64..impact_pairs.len() {
-        let pair = impact_pairs[k]
-        if body_island[pair.a] != island_id { cache.ensure(entries, base_bodies, pair.a)? }
-        if pair.b != terrain_idx && body_island[pair.b] != island_id { cache.ensure(entries, base_bodies, pair.b)? }
-    }
+/// How far a change of speed carries a body off its path within `left`.
+@deterministic
+priv fn ccd_strays(f: ImpactField, r: Rigid, v: pe_math.DVec3, w: pe_math.DVec3, left: f64) -> f64 {
+    let turn = r.w.sub(w)
+    (r.v.sub(v).length() + if dvec3_is_zero(turn) { 0.0 } else { turn.length() * ccd_angular_reach(f.entries, r) }) * left
+}
 
-    let active_patches = Vec.new<WitnessedPatch>()
-    for k in 0u64..impact_pairs.len() {
-        let pair = impact_pairs[k]
-        let is_terrain = pair.b == terrain_idx
-        let a: view Rigid = ccd_lookup(pair.a, island_id, body_island, island.members.view_of(), local_members, base_bodies, cache)
-        let b: view Rigid = ccd_lookup(pair.b, island_id, body_island, island.members.view_of(), local_members, base_bodies, cache)
-        let witness: Option<Feature> = .None
-        if winner is .Some((cast_pair, feat)) && pair == cast_pair { witness = .Some(feat) }
-        let patch = ccd_patch_pair(entries, a, b, is_terrain, terrain, PHYS_MARGIN, config.plane, witness)
-        let .Some((c, feat)) = patch.deepest_feature() else { continue }
-        let sensor = a.sensor || b.sensor
-        if sensor {
-            let (vn, vt) = relative_speeds(a, b, c)
-            local_obs.push(ObsRec { pair, contact: c, feature: feat, sensor: true, impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt })
-            continue
-        }
-        if !a.is_dynamic() && !b.is_dynamic() {
-            let (vn, vt) = relative_speeds(a, b, c)
-            local_obs.push(ObsRec { pair, contact: c, feature: feat, sensor: false, impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt })
-            continue
-        }
-        let i_out = body_island[pair.a] != island_id && a.is_dynamic()
-        let j_out = !is_terrain && body_island[pair.b] != island_id && b.is_dynamic()
-        if (i_out || j_out) && allow_escalate {
-            return .Ok(.Some(pair))
-        }
-        active_patches.push(WitnessedPatch { pair, patch })
-    }
-    // Deduplicated impact order gives one run of sensor or immovable
-    // observations followed by the dynamic subset in that same order.
-    contact_start = local_obs.len()
-    if active_patches.is_empty() { return .Ok(.None) }
+/// Whether a change of speed carries a body so far off its path that what it meets has to be swept again.
+@deterministic
+priv fn ccd_is_off(f: ImpactField, body: u64, r: Rigid, v: pe_math.DVec3, w: pe_math.DVec3, left: f64) -> bool {
+    ccd_strays(f, r, v, w, left) > f.watch.give(body)
+}
 
-    for k in 0u64..island.links.len() {
-        let lk = links[island.links[k]]
-        if body_island[lk.a] != island_id { cache.ensure(entries, base_bodies, lk.a)? }
-        if body_island[lk.b] != island_id { cache.ensure(entries, base_bodies, lk.b)? }
-    }
+/// How far two bodies go against each other within `dt`, at most. What rides on a frame is not known that way.
+@deterministic
+priv fn ccd_way(f: ImpactField, a: Rigid, b: Rigid, ground: bool, dt: f64) -> f64 {
+    if (a.frame is .Some(_)) || (b.frame is .Some(_)) { return 0.0 }
+    let m = ccd_mover(f.entries, a)
+    if ground { (m.v.length() + m.w.length() * m.reach) * dt } else { m.travel(ccd_mover(f.entries, b), dt) }
+}
 
-    let moving = Vec.with_capacity<SolverBody>(nm + 4u64)
-    // Reuse the expired sweep permutation as a member-to-solver-slot
-    // table. Preserve first-insertion order for contacts and then links.
-    for i in 0u64..slots.len() { slots[i] = NONE_U32 }
-    let ensure_sb = |idx: u64, mut mv: Vec<SolverBody>, mut lookup: Vec<u32>| -> u32 {
-        let li = if !lookup.is_empty() && body_island[idx] == island_id {
-            ccd_find_member(island.members.view_of(), idx)
-        } else { nm }
-        if li < nm {
-            if lookup[li] != NONE_U32 { return lookup[li] }
-            lookup[li] = mv.len().to_u32()
-        } else {
-            for s in 0u64..mv.len() {
-                if mv[s].global == idx.to_u32() { return s.to_u32() }
-            }
-        }
-        let r: view Rigid = if li < nm { local_members[li] } else {
-            ccd_lookup(idx, island_id, body_island, island.members.view_of(), local_members, base_bodies, cache)
-        }
-        let sb = if body_island[idx] != island_id && r.is_dynamic() {
-            r.to_immovable_solver_body(idx)
-        } else {
-            r.to_solver_body(idx)
-        }
-        mv.push(sb)
-        (mv.len() - 1u64).to_u32()
-    }
-
-    let empty_pts: [CachedPoint; 0] = []
-    let contacts = Vec.with_capacity<ContactConstraint>(active_patches.len())
-    for idx in 0u64..active_patches.len() {
-        let wp: view WitnessedPatch = active_patches[idx]
-        let la = ensure_sb(wp.pair.a, mut moving, mut slots)
-        let lb = ensure_sb(wp.pair.b, mut moving, mut slots)
-        let a_rig = base_bodies[wp.pair.a]
-        let b_rig = base_bodies[wp.pair.b]
-        let friction = std.f64.sqrt(a_rig.friction.to_f64() * b_rig.friction.to_f64())
-        let rest_f = if a_rig.restitution > b_rig.restitution { a_rig.restitution } else { b_rig.restitution }
-        contacts.push(ContactConstraint.prepare(
-            LocalPair { a: la, b: lb }, wp.pair.a, wp.pair.b, idx.to_u32(),
-            moving[la.to_u64()], moving[lb.to_u64()], wp.patch,
-            friction, rest_f.to_f64(), 0.0, 0.0, config.contact_speed.to_f64(), PHYS_SLOP, 0.0,
-            .None, empty_pts,
+/// Pushes at every contact once, and lets a gap close in `1 / rush`. Returns how much that changed the speeds, as
+/// a pass over joints does.
+@deterministic
+priv fn push_contacts(mut contacts: [ContactConstraint], mut moving: [SolverBody], rush: f64) -> f64 {
+    let change = 0.0
+    for ci in 0u64..contacts.len() {
+        let (a, b) = (contacts[ci].pair.a.to_u64(), contacts[ci].pair.b.to_u64())
+        let (av, aw, bv, bw) = (moving[a].v, moving[a].w, moving[b].v, moving[b].w)
+        contacts[ci].solve_at(mut moving, a, b, rush, true)
+        change = pe_math.f64_max(change, pe_math.f64_max(
+            vel_change_size(moving[a].v.sub(av), moving[a].w.sub(aw)), vel_change_size(moving[b].v.sub(bv), moving[b].w.sub(bw)),
         ))
     }
+    change
+}
 
-    // #if pe-contact-witnesses
-    if config.contact_witness_layers != 0u32 {
-        capture_contact_witnesses(config.contact_witness_layers, base_bodies, moving.view_of(), mut contacts, mut local_witnesses)
-    }
-    // #endif pe-contact-witnesses
-
-    let joint_ws = JointWorkspace.new()
-    let spans = Vec.with_capacity<JointSpan>(island.links.len())
-    for k in 0u64..island.links.len() {
-        let l_idx = island.links[k]
-        let lk = links[l_idx]
-        let la = ensure_sb(lk.a, mut moving, mut slots)
-        let lb = ensure_sb(lk.b, mut moving, mut slots)
-        spans.push(JointSpan { pair: LocalPair { a: la, b: lb }, first: 0u64, end: 0u64, pin: .None })
-    }
-    if !spans.is_empty() {
-        // begin clears the previous rows. Build this impact's constraints
-        // after that reset so the impulse travels through connected bodies.
-        joint_ws.begin(moving.view_of())
-        for k in 0u64..spans.len() {
-            let li = island.links[k]
-            let pair = spans[k].pair
-            let st = JointState.from_impulses(pair, li.to_u32(), pe_math.DVec3.zero(), pe_math.DVec3.zero())
-            let first = joint_ws.rows.len()
-            let a: view SolverBody = moving[pair.a.to_u64()]
-            let b: view SolverBody = moving[pair.b.to_u64()]
-            build_substep_rows(
-                config.joints[links[li].joint_idx], mut st, a, b,
-                0.0, 0.0, false, mut joint_ws.rows,
-            )
-            spans[k] = joint_span(pair, first, joint_ws.rows.len(), joint_ws.rows.view_of(), moving.view_of())
-        }
-        joint_ws.spans = move spans
-    }
-
-    let iters = if rules.bias_iters > 4u64 { rules.bias_iters } else { 4u64 }
-    let j_iters = if joint_ws.rows.is_empty() { 0u64 } else { rules.joint_passes.bias }
-    let passes = if iters > j_iters { iters } else { j_iters }
-    let n_mv = moving.len()
+/// Solves the contacts and joints of an impact together, so that a blow goes through a whole crew at once.
+@deterministic
+priv fn solve_impact_rows(
+    f: ImpactField, left: f64, mut moving: Vec<SolverBody>, mut contacts: Vec<ContactConstraint>, mut joints: JointWorkspace,
+) {
+    let jointed = !joints.rows.is_empty()
+    let iters = if f.rules.bias_iters > 4u64 { f.rules.bias_iters } else { 4u64 }
+    let passes = if jointed { std.num.max(iters, f.rules.joint_passes.bias) } else { iters }
+    let n = moving.len()
+    let nc = contacts.len()
+    let rush = if left > 1.0e-12 { 1.0 / left } else { 0.0 }
+    // The joints of a skeleton answer each push for good, so that both agree after a few rounds.
+    let exact = jointed && joints.settle_exactly(mut moving.slice_mut(0u64, n), 0.0, false)
     for p in 0u64..passes {
-        if !joint_ws.rows.is_empty() {
-            let _ = joint_ws.solve_pass(mut moving.slice_mut(0u64, n_mv), 0.0, false, true, false)
+        if exact {
+            if p == iters || f.rules.joint_passes.is_settled(push_contacts(mut contacts.slice_mut(0u64, nc), mut moving.slice_mut(0u64, n), rush)) { break }
+            let _ = joints.settle_exactly(mut moving.slice_mut(0u64, n), 0.0, false)
+            continue
         }
-        if p < iters || (!joint_ws.rows.is_empty() && p + 1u64 == passes) {
-            for ci in 0u64..contacts.len() {
-                let pr = contacts[ci].pair
-                contacts[ci].solve_at(mut moving.slice_mut(0u64, n_mv), pr.a.to_u64(), pr.b.to_u64(), 0.0, true)
-            }
+        if jointed { let _ = joints.solve_pass(mut moving.slice_mut(0u64, n), 0.0, false, true, false) }
+        if p < iters || (jointed && p + 1u64 == passes) {
+            let _ = push_contacts(mut contacts.slice_mut(0u64, nc), mut moving.slice_mut(0u64, n), rush)
         }
-        if !joint_ws.rows.is_empty() {
-            let _ = joint_ws.solve_pass(mut moving.slice_mut(0u64, n_mv), 0.0, false, false, false)
-        }
+        if jointed { let _ = joints.solve_pass(mut moving.slice_mut(0u64, n), 0.0, false, false, false) }
     }
-    for ci in 0u64..contacts.len() {
+    let springy = false
+    for ci in 0u64..nc {
         let pr = contacts[ci].pair
-        contacts[ci].apply_restitution_at(mut moving.slice_mut(0u64, n_mv), pr.a.to_u64(), pr.b.to_u64())
+        springy = springy || contacts[ci].restitution > 0.0
+        contacts[ci].apply_restitution_at(mut moving.slice_mut(0u64, n), pr.a.to_u64(), pr.b.to_u64())
     }
-    if !joint_ws.rows.is_empty() {
-        joint_ws.relax(mut moving.slice_mut(0u64, n_mv), 0.0, rules.joint_passes, contacts.is_empty())
-    }
-    if config.plane is .None {
+    if jointed && (springy || !exact) { joints.relax(mut moving.slice_mut(0u64, n), 0.0, f.rules.joint_passes, contacts.is_empty()) }
+    if f.config.plane is .None {
         // Couple any correction back into the existing joint rows, but
         // never finish an impact with a joint-only pass into the surface.
-        let nc = contacts.len()
-        let nr = joint_ws.rows.len()
         for pass in 0u64..iters {
-            if !ccd_finish_normals(mut contacts.slice_mut(0u64, nc), mut moving.slice_mut(0u64, n_mv), base_bodies, left) { break }
-            if nr > 0u64 && pass + 1u64 < iters {
-                let _ = joint_ws.solve_pass(mut moving.slice_mut(0u64, n_mv), 0.0, false, true, false)
-                let _ = joint_ws.solve_pass(mut moving.slice_mut(0u64, n_mv), 0.0, false, false, false)
+            if !ccd_finish_normals(mut contacts.slice_mut(0u64, nc), mut moving.slice_mut(0u64, n), f.bodies, left) { break }
+            if exact {
+                if pass + 1u64 < iters { let _ = joints.settle_exactly(mut moving.slice_mut(0u64, n), 0.0, false) }
+            } else if jointed && pass + 1u64 < iters {
+                let _ = joints.solve_pass(mut moving.slice_mut(0u64, n), 0.0, false, true, false)
+                let _ = joints.solve_pass(mut moving.slice_mut(0u64, n), 0.0, false, false, false)
             }
         }
     }
     for ci in 0u64..contacts.len() { contacts[ci].record_substep_impulse() }
+}
 
-    for s in 0u64..moving.len() {
-        let sb = moving[s]
-        let g = sb.global.to_u64()
-        if body_island[g] != island_id { continue }
-        let li = ccd_find_member(island.members.view_of(), g)
-        local_members[li].v = sb.v
-        local_members[li].w = sb.w
-        if sb.woken { local_members[li].wake() }
+/// Solves one impact with the crews that meet in it, and with others as far as the blow goes. Returns a pair
+/// with a crew of another island if the two have to be solved as one.
+@deterministic
+priv fn ImpactRun.solve(mut run: ImpactRun, f: ImpactField, next: AwaitedHit, hit: CastHit) -> Result<Option<BodyPair>, str> {
+    let t = next.t
+    let left = f.dt - t
+    let end = f.bodies.len() - 1u64
+    let flat = f.terrain.is_flat_plane()
+    let elev = f.terrain.elevation.to_f64()
+    let cast = ImpactCast {
+        team: Vec.new<u64>(), starts: Vec.new<u64>(), places: Vec.new<u64>(), ids: Vec.new<u64>()
+        seats: Vec.new<u32>(), moving: Vec.new<SolverBody>()
     }
+    for body in [next.pair.a, next.pair.b] {
+        if f.islands[body] != run.island { continue }
+        let slot = run.reach(f, body)
+        if !run.clocks[slot].stopped && !holds_slot(cast.team.view_of(), slot) { cast.team.push(slot) }
+    }
+    if cast.team.is_empty() { return .Ok(.None) }
+    let hit_crews = cast.team.len()
+    let joints = std.mem.replace(mut run.joints, JointWorkspace.new())
+    let first_seen = run.observations.len()
+    let split = first_seen
+    run.later_ids.clear()
+    run.later.clear()
 
+    for ring in 0u64..(MAX_CREW_RINGS + 1u64) {
+        run.observations.truncate(first_seen)
+        run.pairs.clear()
+        run.looked.clear()
+        cast.starts.clear(); cast.places.clear(); cast.ids.clear(); cast.seats.clear(); cast.moving.clear()
+        let boxes = Vec.new<Bounds>()
+        for i in 0u64..cast.team.len() {
+            run.bring(f, cast.team[i], t)?
+            let clock = run.clocks[cast.team[i]]
+            cast.starts.push(cast.places.len())
+            for k in clock.at..(clock.at + clock.count) {
+                cast.places.push(k)
+                cast.ids.push(run.ids[k])
+                cast.seats.push(NONE_U32)
+                boxes.push(rigid_bounds(f.entries, run.bodies[k]).union_b(ccd_box_ahead(f, run.bodies[k], LOOK_ON * left)).grow(PHYS_MARGIN))
+            }
+        }
+        for i in 0u64..cast.places.len() {
+            let r = run.bodies[cast.places[i]].clone_rigid()
+            if !r.enabled { continue }
+            if ccd_ground_ok(r, f.terrain, f.config) && (!flat || boxes[i].min.y <= elev + PHYS_MARGIN) {
+                run.pairs.push(BodyPair { a: cast.ids[i], b: end })
+            }
+            run.near(f, cast.ids[i], r, boxes[i], false, cast.team.view_of())
+        }
+        ccd_inside_pairs(run.bodies.view_of(), cast.places.view_of(), cast.ids.view_of(), boxes.view_of(), f.excluded, mut run.pairs)
+        dedup_body_pairs(mut run.pairs)
+
+        let patches = Vec.new<WitnessedPatch>()
+        for p in 0u64..run.pairs.len() {
+            let pair = run.pairs[p]
+            run.expect(f, pair.a, t)?
+            run.expect(f, pair.b, t)?
+            run.sweeps += 1u64
+    let a = run.body_at(f, pair.a, t)
+            let b = run.body_at(f, pair.b, t)
+            let witness: Option<Feature> = if pair == next.pair { .Some(hit.feature) } else { .None }
+            let sensor = a.senses(b)
+            let (da, db) = (a.is_dynamic(), b.is_dynamic())
+            // What the crews hit next is solved with this impact, as far as the solver may look ahead for it.
+            // A pair that is too fast for that is swept after it.
+            let look = LookedPair { pair, reach: PHYS_MARGIN }
+            if !sensor && (da || db) {
+                let bears = f.watch.bears_for(pair)
+                let way = ccd_way(f, a, b, pair.b == end, left)
+                if way * QUICKER <= bears { look.reach = pe_math.f64_clamp(way * LOOK_ON, PHYS_MARGIN, pe_math.f64_max(bears, PHYS_MARGIN)) }
+            }
+            let patch = ccd_patch_pair(f.entries, a, b, pair.b == end, f.terrain, look.reach, f.config.plane, witness)
+            let .Some((c, feature)) = patch.deepest_feature() else {
+                if !sensor { run.looked.push(look) }
+                continue
+            }
+            if sensor || (!da && !db) {
+                let (vn, vt) = relative_speeds(a, b, c)
+                run.observations.push(ObsRec {
+                    pair, contact: c, feature, sensor, impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt,
+                })
+                continue
+            }
+            let strange = (da && f.islands[pair.a] != run.island) || (pair.b != end && db && f.islands[pair.b] != run.island)
+            // Whoever is not there yet may still take another way.
+            if strange && c.gap > PHYS_MARGIN { continue }
+            if strange && f.may_join { return .Ok(.Some(pair)) }
+            run.looked.push(look)
+            patches.push(WitnessedPatch { pair, patch })
+        }
+        split = run.observations.len()
+
+        let contacts = Vec.with_capacity<ContactConstraint>(patches.len())
+        let no_points: [CachedPoint; 0] = []
+        for p in 0u64..patches.len() {
+            let wp: view WitnessedPatch = patches[p]
+            let la = cast.seat(run, f, wp.pair.a, t)
+            let lb = cast.seat(run, f, wp.pair.b, t)
+            let a: view Rigid = f.bodies[wp.pair.a]
+            let b: view Rigid = f.bodies[wp.pair.b]
+            let friction = std.f64.sqrt(a.friction.to_f64() * b.friction.to_f64())
+            let bounce = if a.restitution > b.restitution { a.restitution } else { b.restitution }
+            contacts.push(ContactConstraint.prepare(
+                LocalPair { a: la, b: lb }, wp.pair.a, wp.pair.b, p.to_u32(),
+                cast.moving[la.to_u64()], cast.moving[lb.to_u64()], wp.patch,
+                friction, bounce.to_f64(), 0.0, 0.0, f.config.contact_speed.to_f64(), PHYS_SLOP, 0.0,
+                .None, no_points,
+            ))
+        }
+        // #if pe-contact-witnesses
+        let first_witness = run.witnesses.len()
+        if f.config.contact_witness_layers != 0u32 {
+            capture_contact_witnesses(f.config.contact_witness_layers, f.bodies, cast.moving.view_of(), mut contacts, mut run.witnesses)
+        }
+        // #endif pe-contact-witnesses
+        joints.clear()
+        let bars = Vec.new<(u32, LocalPair)>()
+        for i in 0u64..cast.team.len() {
+            for li in f.crews.links_of(run.clocks[cast.team[i]].crew) {
+                let lk = f.links[li.to_u64()]
+                run.expect(f, lk.a, t)?
+                run.expect(f, lk.b, t)?
+                bars.push((li, LocalPair { a: cast.seat(run, f, lk.a, t), b: cast.seat(run, f, lk.b, t) }))
+            }
+        }
+        if !bars.is_empty() {
+            // begin clears the previous rows. Build this impact's constraints
+            // after that reset so the impulse travels through connected bodies.
+            joints.begin(cast.moving.view_of())
+            joints.rows.reserve(bars.len() * JOINT_ROWS_MOST)
+            let spans = Vec.with_capacity<JointSpan>(bars.len())
+            for k in 0u64..bars.len() {
+                let (li, pair) = bars[k]
+                let st = JointState.from_impulses(pair, li, pe_math.DVec3.zero(), pe_math.DVec3.zero())
+                let first = joints.rows.len()
+                build_substep_rows(
+                    f.config.joints.view()[f.links[li.to_u64()].joint_idx], mut st, cast.moving[pair.a.to_u64()], cast.moving[pair.b.to_u64()],
+                    0.0, 0.0, false, mut joints.rows,
+                )
+                spans.push(joint_span(pair, first, joints.rows.len(), joints.rows.view_of(), cast.moving.view_of()))
+            }
+            joints.spans = move spans
+        }
+        solve_impact_rows(f, left, mut cast.moving, mut contacts, mut joints)
+
+        // Whoever the blow moves beyond what the solver can take back hands it on to its own crew and to
+        // those that it touches. They join, and the impact is solved again with them.
+        if ring < MAX_CREW_RINGS {
+            let joined = false
+            for s in 0u64..cast.moving.len() {
+                let sb: view SolverBody = cast.moving[s]
+                let body = sb.global.to_u64()
+                if !sb.dynamic || (run.slot_of(f, body) is .Some(slot) && holds_slot(cast.team.view_of(), slot)) { continue }
+                if !ccd_is_off(f, body, run.body_at(f, body, t), sb.v, sb.w, left) { continue }
+                let slot = run.reach(f, body)
+                if !holds_slot(cast.team.view_of(), slot) { cast.team.push(slot); joined = true }
+            }
+            if joined {
+                // #if pe-contact-witnesses
+                run.witnesses.truncate(first_witness)
+                // #endif pe-contact-witnesses
+                continue
+            }
+        }
+        run.keep(f, cast, contacts.view_of(), t)?
+        break
+    }
+    run.joints = move joints
+
+    for i in 0u64..hit_crews {
+        let slot = cast.team[i]
+        run.clocks[slot].impacts += 1u64
+        if run.clocks[slot].impacts > MAX_ISLAND_IMPACTS { run.stop(slot) }
+    }
+    run.sweep_on(f, next.pair, cast.team.view_of(), t, first_seen, split)?
+    .Ok(.None)
+}
+
+/// Writes down what an impact did: speeds, events and who stands on whom.
+@deterministic
+priv fn ImpactRun.keep(mut run: ImpactRun, f: ImpactField, cast: ImpactCast, contacts: [ContactConstraint], t: f64) -> Result<(), str> {
+    for s in 0u64..cast.moving.len() {
+        let sb: view SolverBody = cast.moving[s]
+        let body = sb.global.to_u64()
+        if !sb.dynamic { continue }
+        if !sb.woken && ccd_keeps_speed(run.body_at(f, body, t), sb.v, sb.w) { continue }
+        let slot = run.reach(f, body)
+        run.bring(f, slot, t)?
+        let k = run.clocks[slot].at + f.crews.seat[body].to_u64()
+        run.bodies[k].v = sb.v
+        run.bodies[k].w = sb.w
+        if sb.woken { run.bodies[k].wake() }
+    }
     for ci in 0u64..contacts.len() {
         let cc: view ContactConstraint = contacts[ci]
         if !cc.any_touched() { continue }
-        let ba: view SolverBody = moving[cc.pair.a.to_u64()]
-        let bb: view SolverBody = moving[cc.pair.b.to_u64()]
+        let ba: view SolverBody = cast.moving[cc.pair.a.to_u64()]
+        let bb: view SolverBody = cast.moving[cc.pair.b.to_u64()]
         // #if pe-contact-witnesses
         let witness = 0u32
         // #endif pe-contact-witnesses
@@ -433,7 +447,7 @@ priv fn solve_local_impact(
             mut witness,
             // #endif pe-contact-witnesses
         ) is .Some((contact, feature, vn, vt)) {
-            local_obs.push(ObsRec {
+            run.observations.push(ObsRec {
                 pair: BodyPair { a: cc.global_a, b: cc.global_b }
                 contact, feature, sensor: false,
                 // #if pe-contact-witnesses
@@ -447,284 +461,237 @@ priv fn solve_local_impact(
             let cp: view ContactPoint = cc.points[pi]
             if !cp.touched { continue }
             if cp.normal_speed(ba, bb) <= SUPPORT_MAX_VN {
-                local_supports.push((cc.global_a, cc.global_b, cp.n.dot(ba.up)))
-                local_supports.push((cc.global_b, cc.global_a, cp.n.neg().dot(bb.up)))
+                run.supports.push((cc.global_a, cc.global_b, cp.n.dot(ba.up)))
+                run.supports.push((cc.global_b, cc.global_a, cp.n.neg().dot(bb.up)))
             }
         }
     }
-    .Ok(.None)
+    .Ok(())
 }
 
+/// Stop just this crew at the last resolved time of impact. Advancing the remaining time without a cast could
+/// tunnel through the collider. It keeps its speeds for the next substep, and all others go on around it.
 @deterministic
-priv fn finish_island_done(
-    entries: [std.Cow<BodyEntry>],
-    island: CcdIsland,
-    local_members: [Rigid],
-    member_swept_opt: [Option<Bounds>],
-    move local_obs: Vec<ObsRec>,
-    // #if pe-contact-witnesses
-    move local_witnesses: Vec<ContactWitness>,
-    // #endif pe-contact-witnesses
-    move local_supports: Vec<(u64, u64, f64)>,
-) -> IslandDone {
-    let nm = local_members.len()
-    let mswept = Vec.with_capacity<Bounds>(nm)
-    for li in 0u64..nm {
-        mswept.push(match member_swept_opt[li] {
-            .Some(b) => b
-            .None => rigid_bounds(entries, local_members[li]).grow(PHYS_MARGIN)
-        })
+priv fn ImpactRun.stop(mut run: ImpactRun, slot: u64) {
+    let clock = run.clocks[slot]
+    for k in clock.at..(clock.at + clock.count) {
+        run.held.push((k, run.bodies[k].v, run.bodies[k].w))
+        run.bodies[k].v = pe_math.DVec3.zero()
+        run.bodies[k].w = pe_math.DVec3.zero()
     }
-    let total_b = mswept[0u64]
-    for li in 1u64..nm { total_b = total_b.union_b(mswept[li]) }
-    let members = Vec.with_capacity<MemberState>(nm)
-    for li in 0u64..nm {
-        let r = local_members[li]
-        members.push(MemberState {
-            index: island.members[li]
-            p: r.p, q: r.q, v: r.v, w: r.w, inverse: r.inverse,
-            sleeping: r.sleeping, quiet: r.quiet, up: r.up,
-        })
-    }
-    IslandDone {
-        members: move members, member_swept: move mswept, swept_bounds: total_b,
-        observations: move local_obs,
-        // #if pe-contact-witnesses
-        witnesses: move local_witnesses,
-        // #endif pe-contact-witnesses
-        supports: move local_supports,
-    }
+    run.clocks[slot].stopped = true
 }
 
+/// Sweeps every body that an impact has put on another path, from `t` to the end. Of the pair that met, both
+/// are swept again in any case.
 @deterministic
-priv fn advance_island(
-    config: PhysicsConfig,
-    entries: [std.Cow<BodyEntry>],
-    terrain: Terrain,
-    rules: TickRules,
-    links: [LinkItem],
-    excluded: [BodyPair],
-    fixed_bounds: [BroadInterval],
-    base_bodies: [Rigid],
-    body_island: [u32],
-    mobile_t0_bounds: [BroadInterval],
-    sweep_index: QueryBvh,
-    mobile_index: QueryBvh,
-    island_id: u32,
-    island: CcdIsland,
-    dt: f64,
-    allow_escalate: bool,
-) -> Result<IslandOutcome, str> {
-    let terrain_idx = base_bodies.len() - 1u64
-    let flat = terrain.is_flat_plane()
-    let elev = terrain.elevation.to_f64()
-    let nm = island.members.len()
-    let local_members = Vec.with_capacity<Rigid>(nm)
-    let member_swept = Vec.with_capacity<Option<Bounds>>(nm)
-    for li in 0u64..nm {
-        local_members.push(base_bodies[island.members[li]].clone_rigid())
-        member_swept.push(.None)
+priv fn ImpactRun.sweep_on(
+    mut run: ImpactRun, f: ImpactField, met: BodyPair, team: [u64], t: f64, first_seen: u64, split: u64,
+) -> Result<(), str> {
+    let left = f.dt - t
+    let end = f.bodies.len() - 1u64
+    let flat = f.terrain.is_flat_plane()
+    let elev = f.terrain.elevation.to_f64()
+    run.pairs.clear()
+    let changed = Vec.new<u64>()
+    for s in 0u64..run.clocks.len() {
+        let clock = run.clocks[s]
+        if clock.t != t && !holds_slot(team, s) { continue }
+        let any = false
+        for k in clock.at..(clock.at + clock.count) {
+            let (v, w) = run.seen[k]
+            let off = ccd_is_off(f, run.ids[k], run.bodies[k], v, w, left)
+            if !off && run.ids[k] != met.a && run.ids[k] != met.b { continue }
+            run.seen[k] = (run.bodies[k].v, run.bodies[k].w)
+            run.stamps[k] += 1u32
+            run.ahead[k] = ccd_box_ahead(f, run.bodies[k], left)
+            changed.push(k)
+            any = true
+        }
+        if any { run.clocks[s].box = union_of(run.ahead[clock.at..(clock.at + clock.count)]) }
     }
-    let local_obs = Vec.new<ObsRec>()
-    // #if pe-contact-witnesses
-    let local_witnesses = Vec.new<ContactWitness>()
-    // #endif pe-contact-witnesses
-    let last_solve = 0u64
-    let contact_start = 0u64
-    let local_supports = Vec.new<(u64, u64, f64)>()
-    let t_elapsed = 0.0
-    let left = dt
-    // Recasts and impact solves alternate. Neither retains references to
-    // these boxes or pairs, so both can reuse the same island scratch.
-    let mb_list = Vec.new<Bounds>()
-    let local_cands = Vec.new<BodyPair>()
-    let slots = Vec.new<u32>()
-    let local_pt = Vec.new<(BodyPair, CastHit, bool)>()
-
-    for impact_iter in 0u64..(MAX_ISLAND_IMPACTS + 1u64) {
-        let local_fraction = 1.0
-        let winner: Option<(BodyPair, Feature)> = .None
-        if impact_iter == 0u64 {
-            local_fraction = island.init_fraction
-            winner = island.init_witness
-            for k in 0u64..island.init_passthroughs.len() {
-                let (pair, hit, sensor) = island.init_passthroughs[k]
-                if hit.fraction <= local_fraction + 1.0e-10 {
-                    let (vn, vt) = relative_speeds(base_bodies[pair.a], base_bodies[pair.b], hit.contact)
-                    local_obs.push(ObsRec {
-                        pair, contact: hit.contact, feature: hit.feature, sensor,
-                        impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt,
-                    })
-                }
-            }
-        } else {
-            mb_list.clear()
-            mb_list.reserve(nm)
-            for li in 0u64..nm {
-                let r = local_members[li]
-                let m = rigid_motion(r, left)
-                mb_list.push(rigid_swept_bounds(entries, r, m.travel, m.spin).grow(PHYS_MARGIN))
-            }
-            local_cands.clear()
-            for li in 0u64..nm {
-                let m = island.members[li]
-                let rm = local_members[li]
-                if !rm.enabled { continue }
-                let bm = mb_list[li]
-                if ccd_ground_ok(rm, terrain, config) && rm.ccd && (!flat || bm.min.y <= elev + PHYS_MARGIN) {
-                    local_cands.push(BodyPair { a: m, b: terrain_idx })
-                }
-                ccd_outside_pairs(
-                    sweep_index, mobile_index, fixed_bounds, mobile_t0_bounds, base_bodies, body_island,
-                    island_id, excluded, m, rm, bm, true, mut local_cands,
-                )
-            }
-            ccd_inside_pairs(
-                island.members.view_of(), local_members.view_of(), mb_list.view_of(), excluded, true, mut local_cands, mut slots,
-            )
-            if !local_cands.is_empty() {
-                dedup_body_pairs(mut local_cands)
-                let cache = NonMemberCache.new(t_elapsed)
-                for k in 0u64..local_cands.len() {
-                    let pair = local_cands[k]
-                    if body_island[pair.a] != island_id { cache.ensure(entries, base_bodies, pair.a)? }
-                    if pair.b != terrain_idx && body_island[pair.b] != island_id { cache.ensure(entries, base_bodies, pair.b)? }
-                }
-                let (order, _) = if config.plane is .None {
-                    ccd_schedule(entries, base_bodies, local_cands.view_of())
-                } else { (Vec.new<u64>(), local_cands.len()) }
-                let first_ordinal = 0u64
-                local_pt.clear()
-                let has_out = false
-                let best_out_frac = 2.0
-                let best_out_pair = BodyPair { a: 0u64, b: 0u64 }
-                for k in 0u64..local_cands.len() {
-                    let ordinal = if order.is_empty() { k } else { order[k] }
-                    let pair = local_cands[ordinal]
-                    let is_terrain = pair.b == terrain_idx
-                    let a: view Rigid = ccd_lookup(pair.a, island_id, body_island, island.members.view_of(), local_members.view_of(), base_bodies, cache)
-                    let b: view Rigid = ccd_lookup(pair.b, island_id, body_island, island.members.view_of(), local_members.view_of(), base_bodies, cache)
-                    if dvec3_eq(a.v, b.v) && dvec3_is_zero(a.w) && dvec3_is_zero(b.w) { continue }
-                    if !is_terrain {
-                        // Both members were tested against these exact bounds
-                        // above. Only an outside body needs a fresh sweep at
-                        // t_elapsed instead of the broad phase's time zero.
-                        if body_island[pair.a] != island_id {
-                            let ma = rigid_motion(a, left)
-                            let ba_b = rigid_swept_bounds(entries, a, ma.travel, ma.spin).grow(PHYS_MARGIN)
-                            if !ba_b.intersects(mb_list[ccd_find_member(island.members.view_of(), pair.b)]) { continue }
-                        } else if body_island[pair.b] != island_id {
-                            let mb = rigid_motion(b, left)
-                            let bb_b = rigid_swept_bounds(entries, b, mb.travel, mb.spin).grow(PHYS_MARGIN)
-                            if !mb_list[ccd_find_member(island.members.view_of(), pair.a)].intersects(bb_b) { continue }
-                        }
-                    }
-                    let solved: Option<Feature> = .None
-                    if ccd_previous_contact(local_obs.view_of(), last_solve, contact_start, pair) is .Some(j) {
-                        // Use the actual manifold point. A separation
-                        // query outside CAST_EPS may only have an axis
-                        // and a gap, with a placeholder point at zero.
-                        let witness = local_obs[j].contact
-                        let va = a.v.add(a.w.cross(witness.p.sub(a.p)))
-                        let vb = b.v.add(b.w.cross(witness.p.sub(b.p)))
-                        if std.f64.abs(va.sub(vb).dot(witness.n)) * left <= PHYS_SLOP {
-                            solved = .Some(local_obs[j].feature)
-                        }
-                    }
-                    // Later hits cannot affect the island. Include the same
-                    // tie interval used for sensors and escalation below.
-                    let limit = pe_math.f64_min(1.0, local_fraction + 1.0e-10)
-                    let .Some(hit) = ccd_cast_pair(entries, a, b, is_terrain, terrain, left, config.plane, solved, limit) else { continue }
-                    if hit.fraction <= 1.0e-10 { continue }
-                    let sensor = a.sensor || b.sensor
-                    let passthrough = sensor || (!a.is_dynamic() && !b.is_dynamic())
-                    if passthrough {
-                        local_pt.push((pair, hit, sensor))
-                    } else {
-                        let outside_dyn = (body_island[pair.a] != island_id && a.is_dynamic())
-                            || (!is_terrain && body_island[pair.b] != island_id && b.is_dynamic())
-                        if outside_dyn && allow_escalate {
-                            if !has_out || hit.fraction < best_out_frac {
-                                has_out = true
-                                best_out_frac = hit.fraction
-                                best_out_pair = pair
-                            }
-                        } else if ccd_precedes(hit.fraction, ordinal, local_fraction, first_ordinal) {
-                            local_fraction = hit.fraction
-                            first_ordinal = ordinal
-                            winner = .Some((pair, hit.feature))
-                        }
-                    }
-                }
-                if has_out && best_out_frac <= local_fraction + 1.0e-10 {
-                    return .Ok(.Escalate { pair: best_out_pair })
-                }
-                for k in 0u64..local_pt.len() {
-                    let (pair, hit, sensor) = local_pt[k]
-                    if hit.fraction <= local_fraction + 1.0e-10 {
-                        let (vn, vt) = relative_speeds(base_bodies[pair.a], base_bodies[pair.b], hit.contact)
-                        local_obs.push(ObsRec {
-                            pair, contact: hit.contact, feature: hit.feature, sensor,
-                            impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt,
-                        })
-                    }
-                }
-            }
-        }
-
-        let step_dt = left * local_fraction
-        drift_island_members(
-            entries, base_bodies, body_island, island_id, island,
-            mut local_members.slice_mut(0u64, nm), mut member_swept.slice_mut(0u64, nm),
-            t_elapsed, step_dt,
-        )?
-        t_elapsed += step_dt
-
-        if local_fraction >= 1.0 {
-            return .Ok(.Done {
-                done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs,
-                    // #if pe-contact-witnesses
-                    move local_witnesses,
-                    // #endif pe-contact-witnesses
-                    move local_supports)
-            })
-        }
-
-        left *= 1.0 - local_fraction
-        last_solve = local_obs.len()
-        contact_start = last_solve
-        if solve_local_impact(
-            config, entries, terrain, rules, links, excluded, fixed_bounds, base_bodies, body_island,
-            mobile_t0_bounds, sweep_index, mobile_index, island_id, island, mut local_members.slice_mut(0u64, nm),
-            t_elapsed, left, winner, allow_escalate, mut local_obs,
-                // #if pe-contact-witnesses
-                mut local_witnesses,
-                // #endif pe-contact-witnesses
-                mut local_supports,
-            mut mb_list, mut local_cands, mut slots, mut contact_start,
-        )? is .Some(esc_pair) {
-            return .Ok(.Escalate { pair: esc_pair })
-        }
-
-        if left < 1.0e-12 {
-            return .Ok(.Done {
-                done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs,
-                    // #if pe-contact-witnesses
-                    move local_witnesses,
-                    // #endif pe-contact-witnesses
-                    move local_supports)
-            })
-        }
+    if left < 1.0e-12 { return .Ok(()) }
+    // What was still to come between two bodies may be solved with this impact.
+    let h = 0u64
+    while h < run.awaited.len() {
+        let pair = run.awaited[h].pair
+        if !run.awaited[h].passthrough && run.is_held(f, pair, run.latest(f, pair.a), run.latest(f, pair.b), left) {
+            drop_awaited(mut run.awaited, h)
+        } else { h += 1u64 }
     }
-    // Stop just this island at the last resolved time of impact. Advancing
-    // the remaining time without a cast could tunnel through the collider.
-    // Keep the post-impact velocities, contact events and swept bounds so
-    // other islands can finish and the next substep can resume normally.
-    .Ok(.Done {
-        done: finish_island_done(entries, island, local_members.view_of(), member_swept.view_of(), move local_obs,
-            // #if pe-contact-witnesses
-            move local_witnesses,
-            // #endif pe-contact-witnesses
-            move local_supports)
+    for k in changed {
+        let r = run.bodies[k].clone_rigid()
+        if !r.enabled { continue }
+        let box = run.ahead[k]
+        if ccd_ground_ok(r, f.terrain, f.config) && r.ccd && (!flat || box.min.y <= elev + PHYS_MARGIN) {
+            run.pairs.push(BodyPair { a: run.ids[k], b: end })
+        }
+        run.near(f, run.ids[k], r, box, true, [])
+    }
+    dedup_body_pairs(mut run.pairs)
+    for p in 0u64..run.pairs.len() {
+        let pair = run.pairs[p]
+        run.expect(f, pair.a, t)?
+        run.expect(f, pair.b, t)?
+        let solved: Option<Feature> = .None
+        if ccd_previous_contact(run.observations.view_of(), first_seen, split, pair) is .Some(j) {
+            // Use the actual manifold point. A separation query outside CAST_EPS may only have an axis
+            // and a gap, with a placeholder point at zero.
+            let c = run.observations[j].contact
+            let a = run.body_at(f, pair.a, t)
+            let b = run.body_at(f, pair.b, t)
+            let va = a.v.add(a.w.cross(c.p.sub(a.p)))
+            let vb = b.v.add(b.w.cross(c.p.sub(b.p)))
+            if std.f64.abs(va.sub(vb).dot(c.n)) * left <= PHYS_SLOP { solved = .Some(run.observations[j].feature) }
+        }
+        run.sweep_pair(f, pair, t, solved)
+    }
+    .Ok(())
+}
+
+/// Whether the impact in hand looked as far ahead for a pair as the two go in what is left of the substep.
+@deterministic
+priv fn ImpactRun.is_held(run: ImpactRun, f: ImpactField, pair: BodyPair, a: Rigid, b: Rigid, left: f64) -> bool {
+    let lo = 0u64
+    let hi = run.looked.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let p = run.looked[mid].pair
+        if p.a == pair.a && p.b == pair.b {
+            return !ccd_pair_outruns(f.entries, a, b, pair.b + 1u64 == f.bodies.len(), left, run.looked[mid].reach)
+        }
+        if p.a < pair.a || (p.a == pair.a && p.b < pair.b) { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+/// Sweeps one pair from `t` to the end, and waits for the hit if there is one.
+@deterministic
+priv fn ImpactRun.sweep_pair(mut run: ImpactRun, f: ImpactField, pair: BodyPair, t: f64, solved: Option<Feature>) {
+    let left = f.dt - t
+    let ground = pair.b + 1u64 == f.bodies.len()
+    let a = run.body_at(f, pair.a, t)
+    let b = run.body_at(f, pair.b, t)
+    if dvec3_eq(a.v, b.v) && dvec3_is_zero(a.w) && dvec3_is_zero(b.w) { return }
+    if run.is_held(f, pair, a, b, left) { return }
+    // What the solver looked ahead for holds as long as both bodies stay near the paths that it gave them.
+    let ahead = if !holds_body_pair(f.toi, pair)
+        && !ccd_is_off(f, pair.a, a, f.bodies[pair.a].v, f.bodies[pair.a].w, left)
+        && !ccd_is_off(f, pair.b, b, f.bodies[pair.b].v, f.bodies[pair.b].w, left) { f.watch.looked(pair) }
+        else { f.watch.pair_gives(pair.a, pair.b) }
+    if !ccd_pair_outruns(f.entries, a, b, ground, left, ahead) { return }
+    let sensor = a.senses(b)
+    if sensor && f.watch.is_sensed(pair) { return }
+    if !ground && !ccd_box_ahead(f, a, left).intersects(ccd_box_ahead(f, b, left)) { return }
+    let .Some(hit) = ccd_cast_pair(f.entries, a, b, ground, f.terrain, left, f.config.plane, f.watch.pair_gives(pair.a, pair.b), solved) else { return }
+    if hit.fraction <= 1.0e-10 { return }
+    let passthrough = sensor || (!a.is_dynamic() && !b.is_dynamic())
+    run.awaited.push(AwaitedHit {
+        t: t + left * hit.fraction, pair, stamp_a: run.stamp_of(f, pair.a), stamp_b: run.stamp_of(f, pair.b)
+        hit: .Some(hit), sensor, passthrough,
     })
+}
+
+@deterministic
+priv fn drop_awaited(mut awaited: Vec<AwaitedHit>, k: u64) {
+    let last = awaited.len() - 1u64
+    awaited[k] = awaited[last]
+    awaited.truncate(last)
+}
+
+/// The next hit, if it still counts. Whatever no longer does is dropped on the way.
+@deterministic
+priv fn ImpactRun.take_next(mut run: ImpactRun, f: ImpactField) -> Option<AwaitedHit> {
+    let best = NO_PLACE
+    let k = 0u64
+    while k < run.awaited.len() {
+        let h = run.awaited[k]
+        if h.stamp_a != run.stamp_of(f, h.pair.a) || (h.pair.b + 1u64 != f.bodies.len() && h.stamp_b != run.stamp_of(f, h.pair.b)) {
+            drop_awaited(mut run.awaited, k)
+            continue
+        }
+        if best == NO_PLACE || h.before(run.awaited[best]) { best = k }
+        k += 1u64
+    }
+    if best == NO_PLACE { return .None }
+    let next = run.awaited[best]
+    drop_awaited(mut run.awaited, best)
+    .Some(next)
+}
+
+/// Notes that two bodies met which do not hold each other up.
+@deterministic
+priv fn ImpactRun.pass(mut run: ImpactRun, f: ImpactField, next: AwaitedHit, hit: CastHit) {
+    let (vn, vt) = relative_speeds(run.latest(f, next.pair.a), run.latest(f, next.pair.b), hit.contact)
+    run.observations.push(ObsRec {
+        pair: next.pair, contact: hit.contact, feature: hit.feature, sensor: next.sensor,
+        impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt,
+    })
+}
+
+/// Takes the crews of an island through the substep, from impact to impact.
+@deterministic
+priv fn advance_island(f: ImpactField, island: CcdIsland, id: u32) -> Result<IslandOutcome, str> {
+    let run = ImpactRun.new(island, id)
+    while run.take_next(f) is .Some(next) {
+        let .Some(hit) = next.hit else {
+            run.later_ids.clear()
+            run.later.clear()
+            run.looked.clear()
+            run.expect(f, next.pair.a, next.t)?
+            run.expect(f, next.pair.b, next.t)?
+            run.sweep_pair(f, next.pair, next.t, .None)
+            continue
+        }
+        if next.passthrough { run.pass(f, next, hit); continue }
+        for body in [next.pair.a, next.pair.b] {
+            if f.may_join && f.islands[body] != run.island && f.bodies[body].is_dynamic() {
+                return .Ok(.Escalate { pair: next.pair })
+            }
+        }
+        if run.solve(f, next, hit)? is .Some(pair) { return .Ok(.Escalate { pair }) }
+    }
+    for s in 0u64..run.clocks.len() { run.bring(f, s, f.dt)? }
+    for i in 0u64..run.held.len() {
+        let (k, v, w) = run.held[i]
+        run.bodies[k].v = v
+        run.bodies[k].w = w
+    }
+    .Ok(.Done { done: ImpactRun.finish(move run, f, island.crews.clone()) })
+}
+
+/// What an island hands back once all its impacts are solved.
+@deterministic
+priv fn ImpactRun.finish(move run: ImpactRun, f: ImpactField, move crews: Vec<u32>) -> IslandDone {
+    let bodies = move run.bodies
+    let ids = move run.ids
+    let swept = move run.swept
+    let count = bodies.len()
+    let member_swept = Vec.with_capacity<Bounds>(count)
+    for k in 0u64..count {
+        member_swept.push(match swept[k] {
+            .Some(b) => b
+            .None => rigid_bounds(f.entries, bodies[k]).grow(PHYS_MARGIN)
+        })
+    }
+    let members = Vec.with_capacity<MemberState>(count)
+    for k in 0u64..count {
+        let r = bodies[k]
+        members.push(MemberState {
+            index: ids[k], p: r.p, q: r.q, v: r.v, w: r.w, inverse: r.inverse, sleeping: r.sleeping, quiet: r.quiet, up: r.up,
+        })
+    }
+    let none = Bounds { min: pe_math.DVec3.zero(), max: pe_math.DVec3.zero() }
+    let swept_bounds = if count == 0u64 { none } else { union_of(member_swept.view_of()) }
+    let impacts = 0u64
+    for c in 0u64..run.clocks.len() { impacts += run.clocks[c].impacts }
+    let sweeps = run.sweeps
+    IslandDone {
+        crews: move crews, members: move members, swept_bounds, member_swept: move member_swept
+        observations: move run.observations
+        // #if pe-contact-witnesses
+        witnesses: move run.witnesses
+        // #endif pe-contact-witnesses
+        supports: move run.supports, impacts, sweeps
+    }
 }

@@ -312,7 +312,7 @@ pe --session "$SID" scene.patch --base "$REV" --key tag-1 --ops '[
 
 | Field | Range | Default | Meaning |
 | --- | --- | --- | --- |
-| `size` | 0.01 to 64 m per axis | required | Width, depth along the projection, and length of the box, before the transform's scale |
+| `size` | 0.001 to 64 m per axis | required | Width, depth along the projection, and length of the box, before the transform's scale |
 | `color` | sRGB hex triplet | required | Base colour painted inside the footprint |
 | `opacity` | 0 to 1 | 1 | Share of the surface colour that the decal replaces |
 | `shape` | `box` or `disc` | `box` | `disc` fills the ellipse inside the footprint and leaves its corners |
@@ -344,7 +344,7 @@ pe --session "$SID" scene.patch --base "$REV" --key sign-1 --ops '[
 
 Decals follow their entities. A running game moves, hides and fades a decal with the presented pose of its entity, parents included, and its `opacity` multiplies the entity's own. Where decals overlap, a later one in scene order paints over an earlier one.
 
-**Runtime attached, bone-tracked, and skinned decals.** Gameplay scripts can spawn and update up to 2,048 deterministic runtime decals via `decals: { spawn, set, remove, clear }`. When `attach` names an entity, three optional flags control surface-locked projection:
+**Runtime attached, bone-tracked, and skinned decals.** Gameplay scripts can spawn and update up to 2,048 deterministic runtime decals via `decals: { spawn, set, remove, clear }`. Marks that stay for good go in [`stain`](#lasting-paint). When `attach` names an entity, three optional flags control surface-locked projection:
 
 - `bone`: names an animated rig bone or socket (`1–128` bytes) on `attach` so the decal follows that bone's interpolated world transform.
 - `targetOnly`: restricts projection strictly to fragments belonging to the attached entity (zero spillover onto adjacent floors, walls, props, or colliding characters).
@@ -360,13 +360,31 @@ Send `{"set":{"ink":{"oneSided":false}}}` to restore two-sided projection. Omitt
 
 When an outfit changes its skin weights but keeps its original bind coordinates, pass a `remount` list in the same decal batch. For example, `{"remount":[{"attach":"coat","oldBone":"leftThigh","bone":"pelvis"}]}` redirects the lookup for live local marks on that actor and bone. The batch resolves each original mount once, after spawn and set. The projector in mesh coordinates, paint order, birth time and fade stay unchanged. An expired mark stays gone. Each source pair must be unique within the batch.
 
-A frame draws up to 4096 decals: the scene's, of which the nearest to the camera focus stay when there are more, and up to 2048 that a running game spawned. The scene's come first: the spawned ones get the rows that are left, and the newest stay. A scene with 4096 visible decals of its own leaves none. Validation reports `decal.bounds` for a field out of range.
+A frame draws up to 4096 decals: the scene's, of which the nearest to the camera focus stay when there are more, and the ones that a running game spawned. The scene's come first and the spawned ones get the rows that are left. When there are too many, those in view stay before those out of view, and the larger ones before the smaller. A scene with 4096 visible decals of its own leaves none.
+
+A running game keeps 2048 spawned decals, and the oldest make room for new ones. `game.budgets.world.decals` in the project changes that number, for example `"budgets":{"world":{"decals":8192}}`. A higher number costs memory and time on the processor for each decal, but the limit of a frame stays. One batch may change 4096 decals, or as many as the game keeps if that is more. Validation reports `decal.bounds` for a field out of range.
 
 Decals are found in two nested 64 × 64 grids of 4 m and 16 m columns around the camera focus. Each column lists the decals whose footprint, seen from above, reaches it, in scene order and then by age. The wider level saturates to its edge columns, so a decal more than 512 m from the focus is still found beside it. All lists share one pool of 65,536 entries, so a crowded spot takes what it needs: one column can list 4095 decals, or 32 in the compact profile, where that bounds the loop. When a column or the pool is full, the scene's decals stay and the oldest spawned ones leave the list first. The grid and decal rows, 24 words each, follow the [light clusters](#light-clusters) in the same storage buffer, with two words per material slot after them that tell the forward program where a material's [relief map](materials.md#relief-maps) is. Together they take 688 KiB of GPU memory. Only the part in use is written, and only when a decal moves or fades, the grid moves a column, a draw switches decals or their maps on or off, or the material table changes.
 
 `renderer.report().shading.decals` gives the count of decals in the scene, how many are `active` this frame and how many of those are `textured`, `cellLimit`, `cellSizesM`, the `largestCell`, `assignments`, the entries in use of the `poolLimit`, `overflow`, the entries left out because a column or the pool was full, and `missingSurfaces`. `shading.decalMaps` says whether textures are used and lists the channels a texture supplies.
 
 Decals add no pass. Each shaded pixel looks up its column and tests every decal listed there, so the cost is inside the forward pass and grows with the decals that share a column. To measure it, draw the same frame with `shading: {decals: false}` and compare `forwardMs` in `shading.decals.timing`. On an integrated Radeon 890M at 1280 × 720, the fixture's decal view, with at most three decals in a cell, took 0.08 to 0.11 ms longer in a forward pass of 1.8 to 2.1 ms, in either profile. A floor under sixteen overlapping decals took 0.6 to 0.9 ms longer in the standard profile on a 2.6 ms forward pass, and eight of them 0.3 ms longer in the compact profile on 2.1 ms. The figures are medians of paired differences between alternating blocks of frames, since this GPU lowers its clock under CPU load and then every figure grows about 2.5 times. A textured decal costs a little more than a flat one: on an Apple M3 Max at 1280 × 720, the fixture's sign, over about an eighth of the frame, took 0.11 ms longer than the same decal with `decalMaps: false` in the standard profile and 0.07 ms longer in the compact profile, medians of twelve paired blocks of 48 frames, against a forward pass of 2.2 to 2.6 ms. Textured decals are on in every profile; the Mobile profile draws them as Compact does. `tests/e2e/material-depth-timing.mjs --shots decals --paired` repeats the measurement.
+
+#### Lasting paint
+
+Blood, soot, tracks and other marks that no rule changes or takes away again go in the `stain` list of the same batch. The game keeps them in a log, which costs a tick nothing. The renderer paints each one once into squares of the plane it lies on, so a picture costs the same with fifty stains or fifty thousand, and stains that overlap join into one film with one clean edge: more paint in a spot makes it thicker, darker, smoother and better at hiding what is below. The project sets graphics memory aside first, and without that a batch with `stain` is refused:
+
+```json
+"budgets": {"world": {"stainMiB": 48}}
+```
+
+```json
+{"stain":[{"translation":[2.1,0,4.3],"size":[0.3,0.06,0.24],"texture":"splat","color":"#5c080b","opacity":0.95,"roughness":0.4}]}
+```
+
+A stain takes `translation`, `rotation`, `size`, `color`, `opacity`, `shape`, `edge`, `roughness` and `texture`. It paints what faces its local +Y, on everything there that takes decals, and stays in place for good. `clear` wipes all of them. Anything that fades, moves with an actor or is changed later is a `spawn`. Of a texture only the color and the alpha count. The film makes its own relief.
+
+Each square has 128 texels a side and takes 66 KiB. Texels are 4 mm up to 14 m from the eye, 16 mm up to 56 m and 64 mm up to 224 m. Squares go to the nearest paint first, and what has no fine square shows the next larger texels, so a small budget softens the far paint and drops none. A picture paints only the parts of the squares that got new stains, in up to 256 squares, and no more in all than 24 whole squares hold. It takes up at most 4096 stains. Both go nearest first, so a level that opens with many of them fills in over the first pictures.
 
 ### Limits
 

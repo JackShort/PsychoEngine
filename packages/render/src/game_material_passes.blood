@@ -312,6 +312,7 @@ priv struct FadeUse {
     animated: bool = false
     shadow_only: bool = false
     held: bool = false
+    solid: bool = false
     opacity: f32 = 1.0f32
 }
 
@@ -329,6 +330,13 @@ priv fn plan_fading_slot(mut plans: Vec<MaterialPlan>, l: world.MaterialLibrary,
         return
     }
     if r.blend == .Translucent || (plans[i].need & NEED_LAYER) != 0u32 { return }
+    if used.solid {
+        // It thins out as a piece with holes, in the same passes that draw it whole.
+        plans[i].need |= NEED_HOLES
+        if (plans[i].need & NEED_MODEL) != 0u32 { plans[i].need |= NEED_MODEL_HOLES }
+        if plans[i].shader.has_vertex { plans[i].need |= NEED_SHADOW_HOLES }
+        return
+    }
     // It fades in the solid passes, and its programs for that are planned with it.
     if l.masters.val_at_view(r.master) is .Some(m) && m.solid_fade { return }
     plans[i].need |= if used.held { NEED_HELD } else { MaterialPass.blend_of(solid_program(r.shading), r.unlit).need() }
@@ -339,9 +347,9 @@ priv fn plan_fading_visual(mut plans: Vec<MaterialPlan>, l: world.MaterialLibrar
     let used = FadeUse {
         shadow_only: parent.shadow_only || v.shadow_only
         driven: parent.driven, animated: parent.animated || (parent.driven && !(v.clip is .None))
-        held: parent.held || v.viewmodel, opacity: parent.opacity * v.opacity
+        held: parent.held || v.viewmodel, solid: parent.solid || v.solid_fade, opacity: parent.opacity * v.opacity
     }
-    if used.shadow_only || used.animated || used.opacity < 0.9999f32 {
+    if used.shadow_only || used.animated || used.solid || used.opacity < 0.9999f32 {
         if v.material is .Some(id) { plan_fading_slot(mut plans, l, id, used) }
         for i in 0u64..v.materials.len() {
             if v.materials.val_at_view(i) is .Some(id) { plan_fading_slot(mut plans, l, id, used) }

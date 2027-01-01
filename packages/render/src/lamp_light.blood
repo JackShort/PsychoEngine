@@ -37,6 +37,8 @@ pub struct LampLight {
     pub lists: LightClusters
     pub shadows: LampShadows
     pub layout: ClusterLayout
+    /// Lasting paint, last of all
+    stains: StainRoom = StainRoom {}
     /// Rows that the last picture filled
     filled: u64 = 0u64
     /// Last successful upload. Keep exact rows so changing a light in place
@@ -49,7 +51,7 @@ pub struct LampLight {
 
 /// Makes room for the lamps of a project. `still` is for a picture that stands alone: all maps are
 /// drawn at once, in an atlas that has room for them from the start.
-pub fn LampLight.new(mut k: Keeper, lamps: [Lamp], profiles: [LightProfile], tier: QualityTier, still: bool, opening_faces: u64 = 0u64) -> LampLight fails { KeepError, pe_gpu_abi.AbiError } {
+pub fn LampLight.new(mut k: Keeper, lamps: [Lamp], profiles: [LightProfile], tier: QualityTier, still: bool, opening_faces: u64 = 0u64, stains: StainRoom = StainRoom {}) -> LampLight fails { KeepError, pe_gpu_abi.AbiError } {
     let sources: Vec<LampSource> = []
     let faces = 0u64
     for i in 0u64..lamps.len() {
@@ -64,11 +66,16 @@ pub fn LampLight.new(mut k: Keeper, lamps: [Lamp], profiles: [LightProfile], tie
     let layout = ClusterLayout.new(tier.is_compact(), true)
     LampLight {
         rows: k.buffer(.Rest, "local lights", CLUSTER_MAX_LAMPS * art.RADIANCE_BYTES, gpu.BUF_STORAGE)?
-        cells: k.buffer(.Rest, "light clusters", (if tier.is_compact() { STANDS_FIRST + STANDS_WORDS } else { FLOOR_WORDS_OFFSET.to_u64() + RELIEF_WORDS }) * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        cells: k.buffer(.Rest, "light clusters", stains.end(LampLight.words(tier)) * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
         lists: LightClusters.new()
         shadows: LampShadows.new(mut k, move plan, profiles, tier)?
-        layout
+        layout, stains
     }
+}
+
+/// Words of the tables that the light clusters share a buffer with, without lasting paint.
+fn LampLight.words(tier: QualityTier) -> u64 {
+    if tier.is_compact() { STANDS_FIRST + STANDS_WORDS } else { FLOOR_WORDS_OFFSET.to_u64() + RELIEF_WORDS }
 }
 
 /// Sorts the lamps into the cells around `focus`, and sends both to the card.

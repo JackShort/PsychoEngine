@@ -1,0 +1,329 @@
+/// What the feet of a character stand on and whether it has room to get up, next to what its bodies collide with.
+/// All is asked both from the bodies of a world and from the plugin's own small physics.
+namespace pe_animation
+
+priv const SELF: u32 = 2u32
+priv const LOOSE: u32 = 4u32
+priv const SOLID: u32 = 8u32
+priv const ALL: u32 = 0xffff_ffffu32
+
+priv struct Thing {
+    id: str
+    bits: pe_plugin.CollisionBits
+    at: [f32; 3]
+    half: [f32; 3]
+    fixed: bool
+}
+
+priv fn bits(layer: u32, mask: u32, overlaps: u32, group: u32) -> pe_plugin.CollisionBits {
+    pe_plugin.CollisionBits { layer, mask, overlaps, group }
+}
+
+/// A ball of the character
+priv fn limb(id: str, on: pe_plugin.CollisionBits, at: [f32; 3]) -> Thing {
+    Thing { id: id.clone(), bits: on, at, half: [0.05f32, 0.05f32, 0.05f32], fixed: false }
+}
+
+priv fn block(id: str, on: pe_plugin.CollisionBits, at: [f32; 3], half: [f32; 3]) -> Thing {
+    Thing { id: id.clone(), bits: on, at, half, fixed: true }
+}
+
+priv fn world_of(things: [Thing]) -> world.Physics needs { std.test.Asserts } {
+    let w = world.Physics.default()
+    for i in 0u64..things.len() {
+        let b = world.Body.default()
+        b.kind = if things[i].fixed { .Static } else { .Dynamic }
+        b.shape = if things[i].fixed { .Box { half_extents: things[i].half } } else { .Sphere { radius: things[i].half[0u64] } }
+        b.set_bits(things[i].bits)
+        assert w.insert(things[i].id, b, things[i].at, IDENTITY) is .Ok(_)
+    }
+    w
+}
+
+priv fn small_of(w: world.Physics) -> AnimPhysics {
+    let small = AnimPhysics.from_world(w)
+    small.world_physics = .None
+    small
+}
+
+priv fn puppet_of(bodies: [str]) -> PuppetComponent {
+    let p = PuppetComponent.default()
+    p.count = bodies.len().to_u32()
+    for i in 0u64..bodies.len() { p.bodies.push(.Some(bodies[i].clone())) }
+    p.clearance = [0.2f32, 0.4f32, 0.9f32]
+    p.world_mask = ALL
+    p.recovery_clips = [11u32, 12u32]
+    p
+}
+
+priv fn hero_pose() -> pe_codec.SortedMap<AnimPresentation> {
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses.insert("hero", AnimPresentation.at(ZERO_V3))
+    poses
+}
+
+// ---------------------------------------------------------------------------
+// Feet that are planted
+// ---------------------------------------------------------------------------
+
+priv fn planted_by<T, P: AnimPhysicsApi<T>>(physics: P, terrain: T, limbs: [str], mask: u32) -> str fails { AnimError } {
+    let st = AnimationState.with_config(7u32, AnimationConfig.default())?
+    let _ = st.rigs.insert("rig", make_canonical_rig())
+    let post = PostureComponent.default()
+    post.rig = .Some("rig")
+    post.plant_mask = 1u32
+    post.ground_mask = mask
+    let _ = st.postures.insert("hero", move post)
+    let puppets = pe_codec.SortedMap.new<PuppetComponent>()
+    if limbs.len() > 0u64 { let _ = puppets.insert("hero", puppet_of(limbs)) }
+    st.body_room.update_api<T, P, pe_codec.SortedMap<AnimPresentation>>(
+        1u32, DT_60HZ, [0.0f32, -9.81f32, 0.0f32], st.rigs, mut st.postures, physics, terrain, hero_pose(),
+        mut st.adaptations, st.movers, st.motion_details, puppets,
+    )?
+    let .Some(body) = st.body_room.actors.get_view("hero") else { return "no body" }
+    if body.goals[0u64].id == 0u32 { return "nothing" }
+    match body.goals[0u64].owner { .Some(id) => id.clone(), .None => GROUND_ID.clone() }
+}
+
+/// What the left foot is planted on
+priv fn planted(things: [Thing], limbs: [str], mask: u32) -> str needs { std.test.Asserts } fails { AnimError } {
+    let w = world_of(things)
+    let on = planted_by<world.Terrain, world.Physics>(w, world.Terrain.flat(0.0f32), limbs, mask)?
+    std.test.assert_eq("the small physics", planted_by<AnimTerrain, AnimPhysics>(small_of(w), AnimTerrain.flat(0.0f32), limbs, mask)?, on)
+    on
+}
+
+// ---------------------------------------------------------------------------
+// Feet on a slope
+// ---------------------------------------------------------------------------
+
+priv fn leveled_by<T, P: AnimPhysicsApi<T>>(physics: P, terrain: T, limbs: [str], mask: u32) -> [f32; 2] fails { AnimError } {
+    let st = AnimationState.with_config(7u32, AnimationConfig.default())?
+    let pw = PoseWarpActorState.humanoid_22()
+    pw.ground_mask = mask
+    pw.enable_slope = true
+    st.attach_pose_warp("hero", move pw)
+    if limbs.len() > 0u64 { let _ = st.puppets.insert("hero", puppet_of(limbs)) }
+    st.step_w14_runtime_api<T, P, pe_codec.SortedMap<AnimPresentation>>(1u32, DT_60HZ, physics, terrain, hero_pose())
+    if st.w14 is .Some(rt) {
+        if rt.view().pose_warps.get_view("hero") is .Some(warp) {
+            let feet = warp.slope_state.foot_y_springs.view_of()
+            if feet.len() == 2u64 { return [feet[0u64].value, feet[1u64].value] }
+        }
+    }
+    fail anim_err("no slope was solved")
+}
+
+/// How much higher than under the middle of the character the ground is under each foot, in centimetres
+priv fn leveled(things: [Thing], limbs: [str], mask: u32) -> [i32; 2] needs { std.test.Asserts } fails { AnimError } {
+    let w = world_of(things)
+    let a = leveled_by<world.Terrain, world.Physics>(w, world.Terrain.flat(0.0f32), limbs, mask)?
+    let b = leveled_by<AnimTerrain, AnimPhysics>(small_of(w), AnimTerrain.flat(0.0f32), limbs, mask)?
+    for i in 0u64..2u64 { assert std.f32.abs(a[i] - b[i]) < 1.0e-3f32 }
+    [(a[0u64] * 100.0f32).round().to_i32(), (a[1u64] * 100.0f32).round().to_i32()]
+}
+
+priv struct Pair { what: str, hero: pe_plugin.CollisionBits, step: pe_plugin.CollisionBits }
+
+/// Characters with a group or a layer that they pass through, and what may lie under them
+priv fn pairs() -> Vec<Pair> {
+    [
+        Pair { what: "a layer that it passes through", hero: bits(SELF, ALL, LOOSE, 0u32), step: bits(LOOSE, ALL, 0u32, 0u32) }
+        Pair { what: "another layer", hero: bits(SELF, ALL, LOOSE, 0u32), step: bits(SOLID, ALL, 0u32, 0u32) }
+        Pair { what: "a body that passes through it", hero: bits(SELF, ALL, LOOSE, 0u32), step: bits(SOLID, ALL, SELF, 0u32) }
+        Pair { what: "its own group", hero: bits(SELF, ALL, 0u32, 7u32), step: bits(SOLID, ALL, 0u32, 7u32) }
+        Pair { what: "another group", hero: bits(SELF, ALL, 0u32, 7u32), step: bits(SOLID, ALL, 0u32, 8u32) }
+        Pair { what: "no group", hero: bits(SELF, ALL, 0u32, 7u32), step: bits(SOLID, ALL, 0u32, 0u32) }
+        Pair { what: "a layer that its mask leaves out", hero: bits(SELF, ALL ^ SOLID, 0u32, 7u32), step: bits(SOLID, ALL, 0u32, 0u32) }
+        Pair { what: "a body whose mask leaves it out", hero: bits(SELF, ALL, 0u32, 7u32), step: bits(SOLID, ALL ^ SELF, 0u32, 0u32) }
+    ]
+}
+
+/// The hero with a body of its own and a step as high as 0.2
+priv fn on_step(hero: pe_plugin.CollisionBits, step: pe_plugin.CollisionBits, x: f32) -> Vec<Thing> {
+    [limb("hero", hero, ZERO_V3), block("step", step, [x, 0.1f32, 0.0f32], [0.06f32, 0.1f32, 0.3f32])]
+}
+
+test "a planted foot stands on what the character collides with and on nothing else" {
+    for p in pairs() {
+        let want = if p.hero.meets(p.step) { "step" } else { GROUND_ID }
+        std.test.assert_eq(p.what, planted(on_step(p.hero, p.step, 0.14f32).view_of(), [], ALL)?, want)
+    }
+    // The ground stays ground for a character that passes through the layer of it
+    std.test.assert_eq("ground", planted([limb("hero", bits(SELF, ALL, 1u32, 7u32), ZERO_V3)], [], ALL)?, GROUND_ID)
+    // And the mask of the component still says what is ground
+    let hero = bits(SELF, ALL, LOOSE, 0u32)
+    std.test.assert_eq("mask", planted(on_step(hero, bits(SOLID, ALL, 0u32, 0u32), 0.14f32).view_of(), [], 1u32)?, GROUND_ID)
+}
+
+test "feet on a slope go by what the character collides with and by nothing else" {
+    for p in pairs() {
+        let high = if p.hero.meets(p.step) { 20i32 } else { 0i32 }
+        // Under the left foot, then under the middle
+        std.test.assert_eq(p.what, leveled(on_step(p.hero, p.step, -0.11f32).view_of(), [], ALL)?, [high, 0i32])
+        std.test.assert_eq(p.what, leveled(on_step(p.hero, p.step, 0.0f32).view_of(), [], ALL)?, [0i32 - high, 0i32 - high])
+    }
+}
+
+test "feet look past the bodies of the character itself and find what lies under them" {
+    // No body of its own: its hips ask. They pass through a layer that is not that of the limbs.
+    let own = bits(SELF, ALL, LOOSE, 0u32)
+    let things: Vec<Thing> = [
+        limb("hips", own, [0.0f32, 0.9f32, 0.5f32])
+        limb("planted-limb", own, [0.14f32, 0.3f32, 0.07f32])
+        limb("slope-limb", own, [-0.1f32, 0.3f32, 0.0f32])
+        block("floor", bits(SOLID, ALL, 0u32, 0u32), [0.0f32, 0.05f32, 0.0f32], [2.0f32, 0.05f32, 2.0f32])
+    ]
+    let limbs: [str; 3] = ["hips", "planted-limb", "slope-limb"]
+    std.test.assert_eq("planted", planted(things.view_of(), limbs, ALL)?, "floor")
+    std.test.assert_eq("slope", leveled(things.view_of(), limbs, ALL)?, [0i32, 0i32])
+    // To anybody else they are bodies like all others
+    std.test.assert_eq("a stranger's limb", planted(things.view_of(), [], ALL)?, "planted-limb")
+    std.test.assert_eq("a stranger's limb on a slope", leveled(things.view_of(), [], ALL)?, [25i32, 0i32])
+}
+
+test "characters without a group or overlaps find the same as ever, but for what passes through them" {
+    let plain = bits(SELF, ALL, 0u32, 0u32)
+    // Their own mask and that of the step are not asked
+    for step in [bits(SOLID, ALL, 0u32, 7u32), bits(SOLID, ALL ^ SELF, 0u32, 0u32)] {
+        std.test.assert_eq("step", planted(on_step(plain, step, 0.14f32).view_of(), [], ALL)?, "step")
+        std.test.assert_eq("slope", leveled(on_step(plain, step, -0.11f32).view_of(), [], ALL)?, [20i32, 0i32])
+    }
+    let ghost = bits(SOLID, ALL, SELF, 0u32)
+    std.test.assert_eq("ghost", planted(on_step(plain, ghost, 0.14f32).view_of(), [], ALL)?, GROUND_ID)
+    std.test.assert_eq("ghost on a slope", leveled(on_step(plain, ghost, -0.11f32).view_of(), [], ALL)?, [0i32, 0i32])
+}
+
+// ---------------------------------------------------------------------------
+// A foot that lands
+// ---------------------------------------------------------------------------
+
+/// How high over the ground the left foot of a stride comes down, in metres. It carries no weight yet, and the stride
+/// alone would hold it at 0.05.
+priv fn landed_by<T, P: AnimPhysicsApi<T>>(physics: P, terrain: T, limbs: [str], mask: u32) -> f32 fails { AnimError } {
+    let st = AnimationState.with_config(7u32, AnimationConfig.default())?
+    let rig = make_canonical_rig()
+    let rest = rig.bind_vec()
+    let ankle = rig.chains_vec()[0u64][2u64].to_u64()
+    let _ = st.rigs.insert("rig", move rig)
+    let post = PostureComponent.default()
+    post.rig = .Some("rig")
+    post.ground_mask = mask
+    let _ = st.postures.insert("hero", move post)
+    let mover = MoverComponent.default()
+    mover.state[0u64][0u64] = 1.0f32
+    let _ = st.movers.insert("hero", move mover)
+    let stride = MotionDetailsComponent.default()
+    stride.pose = clone_vec_v4(rest.view_of())
+    stride.pose[ankle][1u64] = rest[ankle][1u64] + 0.05f32
+    stride.correction[1u64][0u64] = 1.0f32
+    let _ = st.motion_details.insert("hero", move stride)
+    let adapted = AdaptationComponent.default()
+    adapted.landmarks = [ankle.to_u32() + 1u32]
+    adapted.owned = 1u32
+    adapted.apply_contacts = true
+    let _ = st.adaptations.insert("hero", move adapted)
+    let puppets = pe_codec.SortedMap.new<PuppetComponent>()
+    if limbs.len() > 0u64 { let _ = puppets.insert("hero", puppet_of(limbs)) }
+    st.body_room.update_api<T, P, pe_codec.SortedMap<AnimPresentation>>(
+        1u32, DT_60HZ, [0.0f32, -9.81f32, 0.0f32], st.rigs, mut st.postures, physics, terrain, hero_pose(),
+        mut st.adaptations, st.movers, st.motion_details, puppets,
+    )?
+    let .Some(solved) = st.postures.get_view("hero") else { fail anim_err("no posture was solved") }
+    solved.achieved[ankle][1u64] - rest[ankle][1u64]
+}
+
+/// The same in centimetres
+priv fn landed(things: [Thing], limbs: [str], mask: u32) -> i32 needs { std.test.Asserts } fails { AnimError } {
+    let w = world_of(things)
+    let a = landed_by<world.Terrain, world.Physics>(w, world.Terrain.flat(0.0f32), limbs, mask)?
+    let b = landed_by<AnimTerrain, AnimPhysics>(small_of(w), AnimTerrain.flat(0.0f32), limbs, mask)?
+    std.test.assert_eq("the small physics: $b, not $a", std.f32.abs(a - b) < 1.0e-3f32, true)
+    (a * 100.0f32).round().to_i32()
+}
+
+test "a foot lands on what the character collides with and on nothing else" {
+    for p in pairs() {
+        let high = if p.hero.meets(p.step) { 20i32 } else { 5i32 }
+        let on = landed(on_step(p.hero, p.step, 0.14f32).view_of(), [], ALL)?
+        std.test.assert_eq("${p.what}: $on", on, high)
+    }
+    // The mask of the component still says what is ground
+    let hero = bits(SELF, ALL, LOOSE, 0u32)
+    let step = bits(SOLID, ALL, 0u32, 0u32)
+    std.test.assert_eq("mask", landed(on_step(hero, step, 0.14f32).view_of(), [], 1u32)?, 5i32)
+    // Without a group or overlaps the masks of the two bodies are not asked
+    let plain = bits(SELF, ALL ^ SOLID, 0u32, 0u32)
+    std.test.assert_eq("plain", landed(on_step(plain, step, 0.14f32).view_of(), [], ALL)?, 20i32)
+}
+
+test "a foot does not land on the character itself" {
+    let own = bits(SELF, ALL, LOOSE, 0u32)
+    let things = on_step(own, bits(SOLID, ALL, 0u32, 0u32), 0.14f32)
+    things.push(limb("shin", own, [0.14f32, 0.3f32, 0.07f32]))
+    std.test.assert_eq("its shin", landed(things.view_of(), ["hero", "shin"], ALL)?, 20i32)
+    std.test.assert_eq("a stranger's shin", landed(things.view_of(), [], ALL)? > 30i32, true)
+}
+
+// ---------------------------------------------------------------------------
+// A fallen puppet
+// ---------------------------------------------------------------------------
+
+/// Why it does not get up, or 0
+priv fn blocked_by<T, P: AnimPhysicsApi<T>>(physics: P, terrain: T, limbs: [str]) -> u32 fails { AnimError } {
+    let puppets = pe_codec.SortedMap.new<PuppetComponent>()
+    let drives = pe_codec.SortedMap.new<DriveComponent>()
+    let fallen = puppet_of(limbs)
+    fallen.mode = 3u32
+    let _ = puppets.insert("hero", move fallen)
+    for i in 0u64..limbs.len() {
+        let d = DriveComponent.default()
+        d.puppet = .Some("hero")
+        d.joint = i.to_u32()
+        let _ = drives.insert(limbs[i].clone(), move d)
+    }
+    physical_update_post_physics_api<T, P, pe_codec.SortedMap<AnimPresentation>>(
+        1u32, mut puppets, mut drives, physics, terrain, hero_pose(),
+    )?
+    let .Some(after) = puppets.get_view("hero") else { return 99u32 }
+    after.blocked
+}
+
+priv fn blocked(things: [Thing], limbs: [str]) -> u32 needs { std.test.Asserts } fails { AnimError } {
+    let w = world_of(things)
+    let why = blocked_by<world.Terrain, world.Physics>(w, world.Terrain.flat(0.0f32), limbs)?
+    std.test.assert_eq("the small physics", blocked_by<AnimTerrain, AnimPhysics>(small_of(w), AnimTerrain.flat(0.0f32), limbs)?, why)
+    why
+}
+
+/// It lies on its back with an arm and a leg across its hips, where the ray to the ground starts
+priv fn fallen(own: pe_plugin.CollisionBits) -> Vec<Thing> {
+    [
+        limb("hips", own, [0.0f32, 0.1f32, 0.0f32])
+        limb("arm", own, [0.0f32, 0.21f32, 0.0f32])
+        limb("leg", own, [0.1f32, 0.3f32, 0.0f32])
+    ]
+}
+
+priv const LIMBS: [str; 3] = ["hips", "arm", "leg"]
+
+test "a puppet whose own limbs lie above its hips gets up" {
+    std.test.assert_eq("one group", blocked(fallen(bits(1u32, ALL, 0u32, 1u32)).view_of(), LIMBS)?, 0u32)
+    std.test.assert_eq("limbs that pass each other", blocked(fallen(bits(SELF, ALL, SELF, 0u32)).view_of(), LIMBS)?, 0u32)
+    std.test.assert_eq("limbs that collide", blocked(fallen(bits(SELF, ALL, LOOSE, 0u32)).view_of(), LIMBS)?, 0u32)
+    // A limb on its own may be the one with the group
+    let mixed = fallen(bits(SELF, ALL, 0u32, 0u32))
+    mixed[2u64].bits.group = 3u32
+    std.test.assert_eq("only a leg has a group", blocked(mixed.view_of(), LIMBS)?, 0u32)
+}
+
+test "a puppet does not get up into what it collides with, and does through all else" {
+    for p in pairs() {
+        let things = fallen(p.hero)
+        // Right above it, as wide as a table
+        things.push(block("table", p.step, [0.0f32, 0.7f32, 0.0f32], [0.5f32, 0.05f32, 0.5f32]))
+        std.test.assert_eq(p.what, blocked(things.view_of(), LIMBS)?, if p.hero.meets(p.step) { 2u32 } else { 0u32 })
+    }
+    // Without a group or overlaps it is in its own way, as it always was
+    std.test.assert_eq("plain", blocked(fallen(bits(SELF, ALL, 0u32, 0u32)).view_of(), LIMBS)?, 2u32)
+}

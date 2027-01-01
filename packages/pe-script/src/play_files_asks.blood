@@ -95,7 +95,8 @@ pub fn Frame.ray(mut f: Frame, ray: Ray, @caller site: std.Site) -> Vec<RayHit> 
         origin: ray.origin, distance: ray.distance, direction: ray.direction, subtick: ray.subtick ?? 1.0f32
         layer: ray.layer, mask: ray.mask, ignore, flags, limit: ray.limit, spare: [0u32, 0u32, 0u32]
     }
-    f.rows_of<RayHit>(site, ASK_CAST, std.pod.to_bytes(row).view_of())
+    let most = std.num.min(4096u64, 4u64 + ray.limit.to_u64() * std.mem.size_of<RayHit>())
+    f.rows_of<RayHit>(site, ASK_CAST, std.pod.to_bytes(row).view_of(), most)
 }
 
 /// The nearest thing that a ray hits.
@@ -107,9 +108,10 @@ pub fn Frame.ray_first(mut f: Frame, ray: Ray, @caller site: std.Site) -> Option
 }
 
 /// Plain rows as the answer. The rows start with their size, so a wrong type does not go unseen.
-fn Frame.rows_of<T: std.Pod + std.Copy>(mut f: Frame, site: std.Site, kind: u32, question: [u8]) -> Vec<T> {
+/// `most` is how many bytes are likely to come. More take a second question.
+fn Frame.rows_of<T: std.Pod + std.Copy>(mut f: Frame, site: std.Site, kind: u32, question: [u8], most: u64) -> Vec<T> {
     let ask = f.l.ask
-    let room = Vec.filled<u8>(4096u64, 0u8)
+    let room = Vec.filled<u8>(most, 0u8)
     let n = ask(f.l.desk, kind, question, mut room.view_of_mut())
     let size = if n < 0i64 { (-(n + 1i64)).to_u64() } else { n.to_u64() }
     if size > room.len() {
@@ -170,7 +172,7 @@ pub fn Plugin.query<A: std.Json, T: std.Json>(p: Plugin, mut f: Frame, method: s
 pub fn Plugin.rows<A: std.Json, T: std.Pod + std.Copy>(p: Plugin, mut f: Frame, method: str, args: A, @caller site: std.Site) -> Vec<T> {
     if p.name == NONE { return [] }
     let question = call_text(f.l.text(p.name), method, std.json.encode(args))
-    f.rows_of<T>(site, ASK_ROWS, question)
+    f.rows_of<T>(site, ASK_ROWS, question, 4096u64)
 }
 
 /// Tell a plugin to do something. It does so when the tick is over, and its answer is there in the next

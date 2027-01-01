@@ -2,8 +2,84 @@
 /// payloads. The serial is part of the simulation even after the last expiry.
 namespace world
 
-pub const MAX_RUNTIME_DECALS: u64 = 2048u64
+/// Changes of one tick. A project that keeps more marks may also change as many.
 pub const MAX_DECAL_OPS_PER_TICK: u64 = 4096u64
+
+priv const FREE_PLACE: u32 = 0u32
+priv const LEFT_PLACE: u32 = 0xffff_ffffu32
+
+priv fn decal_hash(id: str) -> u32 {
+    let bytes: [u8] = id
+    let h = 0x811c_9dc5u32
+    for b in bytes { h = (h ^ b.to_u32()).wrapping_mul(0x0100_0193u32) }
+    h ^ (h >> 15u32)
+}
+
+/// Finds marks by name while the changes of a tick are applied. Without it every change would read
+/// the name of every mark. Nothing of it outlives the tick.
+priv struct DecalNames {
+    /// The place in the list plus one, for the hash of a name
+    table: Vec<u32>
+    /// Hashes of the names in the order of the list
+    hashes: Vec<u32>
+    taken: u64 = 0u64
+}
+
+priv fn DecalNames.of(decals: Vec<std.Cow<RuntimeDecal>>, more: u64) -> DecalNames {
+    let room = 16u64
+    while room < (decals.len() + more) * 2u64 { room *= 2u64 }
+    let n = DecalNames { table: Vec.filled<u32>(room, FREE_PLACE), hashes: Vec.with_capacity<u32>(decals.len() + more) }
+    for d in decals { n.append(decal_hash(d.view().id)) }
+    move n
+}
+
+priv fn DecalNames.append(mut n: DecalNames, hash: u32) {
+    n.hashes.push(hash)
+    n.put(hash, n.hashes.len().to_u32())
+}
+
+priv fn DecalNames.put(mut n: DecalNames, hash: u32, place: u32) {
+    let mask = n.table.len() - 1u64
+    let at = hash.to_u64() & mask
+    while n.table[at] != FREE_PLACE && n.table[at] != LEFT_PLACE { at = (at + 1u64) & mask }
+    if n.table[at] == FREE_PLACE { n.taken += 1u64 }
+    n.table[at] = place
+}
+
+/// Where the table holds the mark at `place`.
+priv fn DecalNames.entry(n: DecalNames, hash: u32, place: u32) -> u64 {
+    let mask = n.table.len() - 1u64
+    let at = hash.to_u64() & mask
+    while n.table[at] != place { at = (at + 1u64) & mask }
+    at
+}
+
+priv fn DecalNames.find(n: DecalNames, decals: Vec<std.Cow<RuntimeDecal>>, id: str) -> Option<u64> {
+    let hash = decal_hash(id)
+    let mask = n.table.len() - 1u64
+    let at = hash.to_u64() & mask
+    while n.table[at] != FREE_PLACE {
+        let place = n.table[at]
+        if place != LEFT_PLACE {
+            let i = place.to_u64() - 1u64
+            if n.hashes[i] == hash && decals[i].view().id == id { return .Some(i) }
+        }
+        at = (at + 1u64) & mask
+    }
+    .None
+}
+
+/// The last mark of the list takes the place of the one at `i`.
+priv fn DecalNames.drop_at(mut n: DecalNames, i: u64) {
+    let last = n.hashes.len() - 1u64
+    n.table[n.entry(n.hashes[i], (i + 1u64).to_u32())] = LEFT_PLACE
+    if i != last {
+        let moved = n.hashes[last]
+        n.table[n.entry(moved, (last + 1u64).to_u32())] = (i + 1u64).to_u32()
+        n.hashes[i] = moved
+    }
+    n.hashes.truncate(last)
+}
 
 fn RuntimeDecal.write_decal(d: RuntimeDecal, mut jb: JsonBuf) {
     jb.push_raw("{\"translation\":")
@@ -96,6 +172,10 @@ pub fn ArcadeRuntime.expire_decals(mut rt: ArcadeRuntime, tick: u32) {
 }
 
 pub fn ArcadeRuntime.shift_decals(mut rt: ArcadeRuntime, delta: [f32; 3]) {
+    if rt.stains.view().count != 0u64 {
+        let log = rt.stains.edit()
+        for k in 0u64..3u64 { log[0u64].shift[k] += delta[k] }
+    }
     let free = false
     {
         let decals = rt.decals.view()
@@ -180,7 +260,7 @@ fn RuntimeDecal.validate_decal(d: RuntimeDecal) -> Result<(), str> {
         if !(d.position[k] >= -100000.0f32 && d.position[k] <= 100000.0f32) {
             return .Err("decals: translation out of bounds (±100000 m)")
         }
-        if !(d.size[k] >= 0.01f32 && d.size[k] <= 64.0f32) { return .Err("decals: size axes must be within 0.01..=64 m") }
+        if !(d.size[k] >= 0.001f32 && d.size[k] <= 64.0f32) { return .Err("decals: size axes must be within 0.001..=64 m") }
         if !(d.color[k] >= 0.0f32 && d.color[k] <= 1.0f32) { return .Err("decals: color channels must be finite within 0..=1") }
     }
     if !(d.opacity >= 0.0f32 && d.opacity <= 1.0f32) { return .Err("decals: opacity must be within 0..=1") }
@@ -265,35 +345,60 @@ fn RuntimeDecal.change_decal(mut d: RuntimeDecal, spec: std.json.Value, spawn: b
     d.validate_decal()
 }
 
-fn ArcadeRuntime.decal_at(rt: ArcadeRuntime, id: str) -> Option<u64> {
-    let decals: view Vec<std.Cow<RuntimeDecal>> = rt.decals.view()
-    for i in 0u64..decals.len() {
-        let d = decals[i].view()
-        if d.id == id { return .Some(i) }
-    }
-    .None
-}
-
-fn ArcadeRuntime.delete_decal(mut rt: ArcadeRuntime, i: u64) {
+fn ArcadeRuntime.delete_decal(mut rt: ArcadeRuntime, mut names: DecalNames, i: u64) {
+    names.drop_at(i)
     let own = rt.decals.edit()
     let last = own[0u64].len() - 1u64
     if i != last { own[0u64].swap(i, last) }
     own[0u64].truncate(last)
 }
 
-fn ArcadeRuntime.store_decal(mut rt: ArcadeRuntime, move d: RuntimeDecal) {
-    let place = rt.decal_at(d.id)
+fn ArcadeRuntime.store_decal(mut rt: ArcadeRuntime, mut names: DecalNames, move d: RuntimeDecal) {
+    let place = names.find(rt.decals.view(), d.id)
     let own = rt.decals.edit()
     if place is .Some(i) { own[0u64][i] = std.Cow.new(move d); return }
+    names.append(decal_hash(d.id))
     own[0u64].push(std.Cow.new(move d))
-    if own[0u64].len() <= MAX_RUNTIME_DECALS { return }
-    let oldest = 0u64
-    for i in 1u64..own[0u64].len() {
-        let (tick, serial) = (own[0u64][i].view().born_tick, own[0u64][i].view().serial)
-        let (first, least) = (own[0u64][oldest].view().born_tick, own[0u64][oldest].view().serial)
-        if tick < first || (tick == first && serial < least) { oldest = i }
+}
+
+/// The value that has `k` smaller ones in `v`, which it reorders.
+priv fn nth_least(mut v: Vec<u64>, k: u64) -> u64 {
+    let lo = 0u64
+    let hi = v.len() - 1u64
+    while lo < hi {
+        let pivot = v[lo + (hi - lo) / 2u64]
+        let i = lo
+        let j = hi
+        loop {
+            while v[i] < pivot { i += 1u64 }
+            while v[j] > pivot { j -= 1u64 }
+            if i >= j { break }
+            v.swap(i, j)
+            i += 1u64
+            j -= 1u64
+        }
+        if k <= j { hi = j } else { lo = j + 1u64 }
     }
-    rt.delete_decal(oldest)
+    v[k]
+}
+
+/// Of too many marks the oldest go. One pass for all that a tick adds comes to the same as one
+/// pass for each, since a mark never leaves before an older one.
+fn ArcadeRuntime.evict_decals(mut rt: ArcadeRuntime, mut names: DecalNames) {
+    let n = rt.decals.view().len()
+    if n <= rt.decal_limit { return }
+    let ages = [(d.view().born_tick.to_u64() << 32u64) | d.view().serial.to_u64() for d in rt.decals.view()]
+    let sorted = ages.clone()
+    let least = nth_least(mut sorted, n - rt.decal_limit)
+    let own = rt.decals.edit()
+    let kept = 0u64
+    for i in 0u64..n {
+        if ages[i] < least { continue }
+        if kept != i { own[0u64].swap(kept, i) }
+        kept += 1u64
+    }
+    own[0u64].truncate(kept)
+    names = DecalNames.of(rt.decals.view(), 0u64)
 }
 
 fn ArcadeRuntime.next_decal_serial(mut rt: ArcadeRuntime) -> Result<u32, str> {
@@ -303,14 +408,14 @@ fn ArcadeRuntime.next_decal_serial(mut rt: ArcadeRuntime) -> Result<u32, str> {
     .Ok(serial)
 }
 
-fn ArcadeRuntime.spawn_decal(mut rt: ArcadeRuntime, spec: std.json.Value, tick: u32, poses: Poses) -> Result<(), str> {
+fn ArcadeRuntime.spawn_decal(mut rt: ArcadeRuntime, mut names: DecalNames, spec: std.json.Value, tick: u32, poses: Poses) -> Result<(), str> {
     let id = ""
     if spec.get_view("id") is .Some(v) && !(v is .Null) {
         id = decal_string(v)?
         if !valid_decal_id(id) { return .Err("decals.spawn: invalid id ${id}") }
     } else {
         id = "_d${rt.decal_serial}"
-        while rt.decal_at(id) is .Some(_) {
+        while names.find(rt.decals.view(), id) is .Some(_) {
             let _ = rt.next_decal_serial()?
             id = "_d${rt.decal_serial}"
         }
@@ -320,17 +425,17 @@ fn ArcadeRuntime.spawn_decal(mut rt: ArcadeRuntime, spec: std.json.Value, tick: 
         material: "", opacity: 1.0f32, remaining_ticks: 0u32, born_tick: tick, serial: rt.next_decal_serial()?
     }
     if d.change_decal(spec, true, poses) is .Err(e) { return .Err("decals.${d.id}: ${e}") }
-    rt.store_decal(move d)
+    rt.store_decal(mut names, move d)
     .Ok(())
 }
 
-fn ArcadeRuntime.legacy_decal(mut rt: ArcadeRuntime, dv: std.json.Value, tick: u32, di: u64) -> Result<(), str> {
+fn ArcadeRuntime.legacy_decal(mut rt: ArcadeRuntime, mut names: DecalNames, dv: std.json.Value, tick: u32, di: u64) -> Result<(), str> {
     let did = if dv.get_view("id") is .Some(x) { x.as_str() ?? "decal_${tick}_${di}" } else { "decal_${tick}_${di}" }
     let mat = if dv.get_view("material") is .Some(x) { x.as_str() ?? "default" } else { "default" }
     let op = if dv.get_view("opacity") is .Some(x) { (x.as_f64() ?? 1.0).to_f32() } else { 1.0f32 }
     let rem = if dv.get_view("ticks") is .Some(x) { (x.as_f64() ?? 0.0).to_u32() } else { 0u32 }
     let serial = rt.next_decal_serial()?
-    rt.store_decal(RuntimeDecal {
+    rt.store_decal(mut names, RuntimeDecal {
         id: move did
         position: seq_json_f32_3(dv, "position", [0.0f32; 3])
         normal: seq_json_f32_3(dv, "normal", [0.0f32, 1.0f32, 0.0f32])
@@ -386,8 +491,10 @@ priv fn ArcadeRuntime.remount_decals(mut rt: ArcadeRuntime, items: [std.json.Val
 pub fn ArcadeRuntime.apply_decal_json(mut rt: ArcadeRuntime, text: str, tick: u32, poses: Poses) -> Result<(), str> {
     let serial = rt.decal_serial
     let before = rt.decals.clone()
+    let stains = rt.stains.clone()
     let done = rt.change_decals(text, tick, poses)
     if done is .Err(_) {
+        rt.stains = move stains
         rt.decal_serial = serial
         rt.decals = move before
     }
@@ -396,9 +503,12 @@ pub fn ArcadeRuntime.apply_decal_json(mut rt: ArcadeRuntime, text: str, tick: u3
 
 fn ArcadeRuntime.change_decals(mut rt: ArcadeRuntime, text: str, tick: u32, poses: Poses) -> Result<(), str> {
     let changes = json_parse(text)?
+    let most = std.num.max(MAX_DECAL_OPS_PER_TICK, rt.decal_limit)
     if changes is .List { items } {
-        if items.len() > MAX_DECAL_OPS_PER_TICK { return .Err("decals: at most 4096 decal operations per tick") }
-        for i in 0u64..items.len() { rt.legacy_decal(items[i], tick, i)? }
+        if items.len() > most { return .Err("decals: at most ${most} decal operations per tick") }
+        let names = DecalNames.of(rt.decals.view(), items.len())
+        for i in 0u64..items.len() { rt.legacy_decal(mut names, items[i], tick, i)? }
+        rt.evict_decals(mut names)
         return .Ok(())
     }
     let .Object { keys, values } = changes else { return .Err("decals: expected changes object") }
@@ -408,33 +518,45 @@ fn ArcadeRuntime.change_decals(mut rt: ArcadeRuntime, text: str, tick: u32, pose
         if keys[k] == "clear" {
             clear = decal_bool(values[k])?
             if clear { count += 1u64 }
-        } else if keys[k] == "remove" || keys[k] == "spawn" || keys[k] == "remount" {
-            let .List { items } = values[k] else { return .Err("decals: spawn, remove and remount expect a list") }
+        } else if keys[k] == "remove" || keys[k] == "spawn" || keys[k] == "remount" || keys[k] == "stain" {
+            let .List { items } = values[k] else { return .Err("decals: spawn, remove, remount and stain expect a list") }
             count += items.len()
         } else if keys[k] == "set" {
             let .Object { keys: names, values: patches } = values[k] else { return .Err("decals: set expects an object") }
             count += names.len()
         } else { return .Err("decals: unknown field ${keys[k]}") }
     }
-    if count > MAX_DECAL_OPS_PER_TICK { return .Err("decals: at most 4096 decal operations per tick (got ${count})") }
-    if clear { rt.decals = std.Cow.new(Vec.new<std.Cow<RuntimeDecal>>()) }
+    if count > most { return .Err("decals: at most ${most} decal operations per tick (got ${count})") }
+    if clear {
+        rt.decals = std.Cow.new(Vec.new<std.Cow<RuntimeDecal>>())
+        if rt.stains.view().count != 0u64 { let log = rt.stains.edit(); log[0u64].wipe() }
+    }
+    if changes.get_view("stain") is .Some(.List { items }) && items.len() != 0u64 {
+        if !rt.takes_stains { return .Err("decals.stain: set game.budgets.world.stainMiB to the graphics memory that lasting paint may take") }
+        let log = rt.stains.edit()
+        for i in 0u64..items.len() {
+            if log[0u64].put(items[i], poses) is .Err(e) { return .Err("decals.stain[$i]: ${e}") }
+        }
+    }
+    let names = DecalNames.of(rt.decals.view(), count)
     if changes.get_view("remove") is .Some(.List { items }) {
         for i in 0u64..items.len() {
             let id = decal_string(items[i])?
             if !valid_decal_id(id) { return .Err("decals.remove: invalid id ${id}") }
-            if rt.decal_at(id) is .Some(at) { rt.delete_decal(at) }
+            if names.find(rt.decals.view(), id) is .Some(at) { rt.delete_decal(mut names, at) }
         }
     }
     if changes.get_view("spawn") is .Some(.List { items }) {
-        for i in 0u64..items.len() { rt.spawn_decal(items[i], tick, poses)? }
+        for i in 0u64..items.len() { rt.spawn_decal(mut names, items[i], tick, poses)? }
+        rt.evict_decals(mut names)
     }
-    if changes.get_view("set") is .Some(.Object { keys: names, values: patches }) {
-        let order = [i for i in 0u64..names.len()]
-        pe_codec.sort_u64_by(mut order, |a: u64, b: u64| -> Ordering { pe_codec.cmp_str_bytes(names[a], names[b]) })
+    if changes.get_view("set") is .Some(.Object { keys: ids, values: patches }) {
+        let order = [i for i in 0u64..ids.len()]
+        pe_codec.sort_u64_by(mut order, |a: u64, b: u64| -> Ordering { pe_codec.cmp_str_bytes(ids[a], ids[b]) })
         for j in 0u64..order.len() {
             let i = order[j]
-            let id = names[i]
-            let .Some(at) = rt.decal_at(id) else { return .Err("decals.set.${id}: unknown runtime decal") }
+            let id = ids[i]
+            let .Some(at) = names.find(rt.decals.view(), id) else { return .Err("decals.set.${id}: unknown runtime decal") }
             let own = rt.decals.edit()
             let mark = own[0u64][at].edit()
             if mark[0u64].change_decal(patches[i], false, poses) is .Err(e) { return .Err("decals.set.${id}: ${e}") }

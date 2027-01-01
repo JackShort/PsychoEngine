@@ -1,0 +1,379 @@
+/// Particles that one wet surface joins, as blood from a wound or water from a pipe.
+///
+/// The particles fly like all others that keep a state (`particle_flights.blood`). Here they are
+/// drawn: `shape` makes pieces of strands and drops of them, counts both and asks the probes for the
+/// light around them, `front` finds the nearest surface, `body` gathers what touches there, and `wet`
+/// lights the sum once per pixel, with its own depth and movement. What the passes cost follows from the pixels that the liquid covers. A scene
+/// without such an emitter has none of this, and a picture without liquid in the air records nothing.
+namespace pe_render
+
+/// An emitter as the shaders see it. `Liquid` in liquid_table.wgsl. One of sprites has no lanes.
+@pod
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+pub struct LiquidRow {
+    /// First state, states, lanes that hold a strand, all lanes
+    pub ring: [u32; 4]
+    /// Radius at birth and at the end, reach of a strand in radii, longest gap in a strand in seconds
+    pub size: [f32; 4]
+    /// Lifetime, how soon strands tear, seconds that a drop's streak lasts, ripples
+    pub life: [f32; 4]
+    /// Colour of a deep layer, and roughness
+    pub dye: [f32; 4]
+    /// Scale of the thickness, seconds of this picture's step, births per lump of a strand
+    pub film: [f32; 4]
+    /// Where the opening is, and whether liquid leaves it
+    pub mouth: [f32; 4]
+}
+
+/// States next to each other that may hold something to draw.
+@pod
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+pub struct LiquidRun {
+    pub first: u32
+    pub count: u32
+}
+
+/// States that one group of `shape` looks at.
+pub const LIQUID_BATCH: u32 = 64u32
+/// `Strand`, `Drop` and `Air` of liquid_table.wgsl, in bytes.
+priv const STRAND_BYTES: u64 = 96u64
+priv const DROP_BYTES: u64 = 32u64
+priv const AIR_BYTES: u64 = 32u64
+/// States that share the light around them: one turn of the lanes.
+priv const AIR_SHARED: u32 = 8u32
+/// Room for drops, for each state. A piece leaves up to four, and few do so at once.
+priv const DROPS_EACH: u64 = 3u64
+
+/// How soon strands tear at a `tear` of 1, as a share of what the shader calls 1. Chosen by eye
+/// against pictures of fountains and splashes.
+priv const TEARS: f32 = 1.6f32
+
+/// A drop is as long as its way in this time.
+priv const DROP_STREAK: f32 = 0.0025f32
+
+fn LiquidRow.none() -> LiquidRow {
+    LiquidRow { ring: [0u32; 4], size: [0.0f32; 4], life: [1.0f32, 0.0f32, 0.0f32, 0.0f32], dye: [0.0f32; 4], film: [0.0f32; 4], mouth: [0.0f32; 4] }
+}
+
+/// What no frame changes of it.
+fn LiquidRow.of(c: world.EmitterConfig, l: world.Liquid, first: u32) -> LiquidRow {
+    let speed = pe_math.Vec3.from_array(c.velocity).length() + c.outward
+    let turn = LIQUID_LANES.to_f32() * c.lifetime / c.capacity.to_f32()
+    // A jet breaks into lumps about nine radii long.
+    let lump = 9.0f32 * std.num.max(c.radius[0u64], 0.0004f32) / std.num.max(speed * turn, 0.0005f32)
+    let births = if lump >= 3.0f32 { 4.0f32 } else if lump >= 1.5f32 { 2.0f32 } else { 1.0f32 }
+    LiquidRow {
+        ring: [first, c.capacity, LIQUID_STRANDS, LIQUID_LANES]
+        size: [c.radius[0u64], c.radius[1u64], 1.0f32 + l.join, std.num.clamp(turn * 4.0f32, 0.024f32, 0.1f32)]
+        life: [c.lifetime, l.tear * TEARS, DROP_STREAK, 0.3f32]
+        dye: [0.0f32, 0.0f32, 0.0f32, l.roughness]
+        film: [l.thickness, 0.0f32, births, 0.0f32]
+        mouth: [0.0f32; 4]
+    }
+}
+
+/// The states of a ring that live: the `live` ones before `cursor`.
+fn push_ring(mut runs: Vec<LiquidRun>, first: u32, capacity: u32, cursor: u32, live: u32) {
+    if live == 0u32 { return }
+    let count = std.num.min(live, capacity)
+    let from = (cursor + capacity - count) % capacity
+    let ahead = std.num.min(count, capacity - from)
+    runs.push(LiquidRun { first: first + from, count: ahead })
+    if count > ahead { runs.push(LiquidRun { first, count: count - ahead }) }
+}
+
+/// Cuts the runs into what one group each looks at.
+fn cut_batches(runs: Vec<LiquidRun>, mut out: Vec<LiquidRun>) {
+    out.clear()
+    for run in runs {
+        let at = 0u32
+        while at < run.count {
+            out.push(LiquidRun { first: run.first + at, count: std.num.min(run.count - at, LIQUID_BATCH) })
+            at += LIQUID_BATCH
+        }
+    }
+}
+
+/// The shader that makes the pieces and finds their light.
+pub fn liquid_shape_text() -> str fails { ShaderError } { linked_text(join_text([WGSL_LIQUID_TABLE, WGSL_LIQUID_SHAPE]), TextOptions { lighting: true })? }
+
+/// The shader that gathers them.
+pub fn liquid_body_text() -> str fails { ShaderError } { linked_text(join_text([WGSL_LIQUID_TABLE, WGSL_LIQUID_BODY]), TextOptions {})? }
+
+/// The shader that lights them.
+pub fn liquid_surface_text() -> str fails { ShaderError } { linked_text(join_text([WGSL_LIQUID_TABLE, WGSL_LIQUID_SURFACE]), TextOptions { lighting: true })? }
+
+/// A pipeline for the pieces of strands, and one for the drops.
+@derive(Copy)
+struct LiquidPair { strands: pe_gpu_abi.RenderPipeline, drops: pe_gpu_abi.RenderPipeline }
+
+struct LiquidPrograms {
+    /// What `shape` reads of the frame. The group of the other passes holds more buffers than a
+    /// browser lets one step see.
+    air: pe_gpu_abi.BindGroupLayout
+    /// What it reads and writes of its own
+    makes: pe_gpu_abi.BindGroupLayout
+    /// What `front` and `body` read, without the depth that `front` writes and with it
+    first: pe_gpu_abi.BindGroupLayout
+    second: pe_gpu_abi.BindGroupLayout
+    last: pe_gpu_abi.BindGroupLayout
+    shape: pe_gpu_abi.ComputePipeline
+    front: LiquidPair
+    body: LiquidPair
+    wet: pe_gpu_abi.RenderPipeline
+}
+
+fn LiquidPrograms.new(mut k: Keeper, frame: pe_gpu_abi.BindGroupLayout) -> LiquidPrograms fails { ShaderError, pe_gpu_abi.AbiError } {
+    LiquidPrograms.of(mut k, frame, liquid_shape_text()?, liquid_body_text()?, liquid_surface_text()?)?
+}
+
+fn LiquidPrograms.of(mut k: Keeper, frame: pe_gpu_abi.BindGroupLayout, shape: str, body: str, surface: str) -> LiquidPrograms fails { pe_gpu_abi.AbiError } {
+    let (v, f, c) = (pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.STAGE_COMPUTE)
+    let (rows, sums, flat) = (pe_gpu_abi.BIND_READ_STORAGE, pe_gpu_abi.BIND_STORAGE, pe_gpu_abi.VIEW_2D)
+    let air = k.dev.create_layout([pe_gpu_abi.Slot.buffer(0u32, c, pe_gpu_abi.BIND_UNIFORM), pe_gpu_abi.Slot.buffer(6u32, c, rows)])?
+    let makes = k.dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, c, rows), pe_gpu_abi.Slot.buffer(4u32, c, rows), pe_gpu_abi.Slot.buffer(5u32, c, rows)
+        pe_gpu_abi.Slot.buffer(6u32, c, sums), pe_gpu_abi.Slot.buffer(7u32, c, sums), pe_gpu_abi.Slot.buffer(8u32, c, sums)
+        pe_gpu_abi.Slot.buffer(11u32, c, sums)
+    ])?
+    let opaque = pe_gpu_abi.Slot.texture(1u32, f, pe_gpu_abi.SAMPLE_DEPTH, flat)
+    let (liquids, strands, drops) = (pe_gpu_abi.Slot.buffer(4u32, v | f, rows), pe_gpu_abi.Slot.buffer(9u32, v | f, rows), pe_gpu_abi.Slot.buffer(10u32, v | f, rows))
+    let first = k.dev.create_layout([opaque, liquids, strands, drops])?
+    let second = k.dev.create_layout([opaque, pe_gpu_abi.Slot.texture(2u32, f, pe_gpu_abi.SAMPLE_DEPTH, flat), liquids, strands, drops])?
+    let last = k.dev.create_layout([
+        pe_gpu_abi.Slot.texture(0u32, f, pe_gpu_abi.SAMPLE_UNFILTERABLE, flat), pe_gpu_abi.Slot.texture(1u32, f, pe_gpu_abi.SAMPLE_UNFILTERABLE, flat)
+        pe_gpu_abi.Slot.texture(2u32, f, pe_gpu_abi.SAMPLE_DEPTH, flat), pe_gpu_abi.Slot.texture(3u32, f, pe_gpu_abi.SAMPLE_UINT, flat)
+        pe_gpu_abi.Slot.buffer(4u32, f, rows), pe_gpu_abi.Slot.texture(5u32, f, pe_gpu_abi.SAMPLE_UNFILTERABLE, flat), pe_gpu_abi.Slot.buffer(6u32, f, rows)
+    ])?
+    let maker = k.dev.create_shader_module("liquid shape", shape)?
+    let pieces = k.dev.create_shader_module("liquid pieces", body)?
+    let light = k.dev.create_shader_module("liquid surface", surface)?
+    let one = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE }
+    let sum = pe_gpu_abi.Target { format: HDR, blend: .Some(pe_gpu_abi.Blend { color: one, alpha: one }) }
+    let nearest = k.dev.create_pipeline_layout([frame, first])?.id
+    let gathered = k.dev.create_pipeline_layout([frame, second])?.id
+    let near: Vec<pe_gpu_abi.Target> = [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_R32UINT }]
+    let depth = Option.Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_GREATER })
+    LiquidPrograms {
+        air, makes, first, second, last
+        shape: k.dev.create_wide_compute("liquid_shape", k.dev.create_pipeline_layout([air, makes])?.id, maker, "shape", [])?
+        front: LiquidPair {
+            strands: k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+                label: "liquid_strand_front", layout: nearest, vertex: pieces, vertex_entry: "strand_seat"
+                fragment: .Some(pieces), fragment_entry: "strand_front", targets: near.clone(), depth
+            })?
+            drops: k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+                label: "liquid_drop_front", layout: nearest, vertex: pieces, vertex_entry: "drop_seat"
+                fragment: .Some(pieces), fragment_entry: "drop_front", targets: near, depth
+            })?
+        }
+        body: LiquidPair {
+            strands: k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+                label: "liquid_strand_body", layout: gathered, vertex: pieces, vertex_entry: "strand_seat"
+                fragment: .Some(pieces), fragment_entry: "strand_body", targets: [sum, sum]
+            })?
+            drops: k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+                label: "liquid_drop_body", layout: gathered, vertex: pieces, vertex_entry: "drop_seat"
+                fragment: .Some(pieces), fragment_entry: "drop_body", targets: [sum, sum]
+            })?
+        }
+        wet: k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "liquid_surface", layout: k.dev.create_pipeline_layout([frame, last])?.id
+            vertex: light, vertex_entry: "whole", fragment: .Some(light), fragment_entry: "wet"
+            targets: [pe_gpu_abi.Target { format: HDR }, pe_gpu_abi.Target { format: HDR }]
+            depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_GREATER_EQUAL })
+        })?
+    }
+}
+
+fn LiquidPrograms.leave(p: LiquidPrograms, mut k: Keeper) {
+    k.let_go([
+        p.shape.lease, p.front.strands.lease, p.front.drops.lease, p.body.strands.lease, p.body.drops.lease, p.wet.lease
+        p.air.lease, p.makes.lease, p.first.lease, p.second.lease, p.last.lease
+    ])
+}
+
+/// What the passes read and write of the picture.
+@derive(Copy, Eq)
+struct LiquidView {
+    frame: pe_gpu_abi.BindGroup
+    /// The two of its buffers that `shape` reads
+    uniform: pe_gpu_abi.Buffer
+    probes: pe_gpu_abi.Buffer
+    color: pe_gpu_abi.Image
+    composed: pe_gpu_abi.ImageView
+    motion: pe_gpu_abi.ImageView
+    depth: pe_gpu_abi.ImageView
+    size: [u32; 2]
+}
+
+/// The images of one size of picture, and what reads them.
+struct LiquidTargets {
+    size: [u32; 2]
+    /// Nearest surface, whose it is, the two sums, the picture without the liquid
+    images: [pe_gpu_abi.Image; 5]
+    views: [pe_gpu_abi.ImageView; 5]
+    /// The depth of the scene that the groups read
+    depth: pe_gpu_abi.ImageView
+    first: pe_gpu_abi.BindGroup
+    second: pe_gpu_abi.BindGroup
+    last: pe_gpu_abi.BindGroup
+}
+
+fn LiquidTargets.leave(l: LiquidTargets, mut k: Keeper) {
+    for i in 0u64..5u64 { k.release(.Rest, l.images[i]) }
+    k.let_go([l.views[0u64].lease, l.views[1u64].lease, l.views[2u64].lease, l.views[3u64].lease, l.views[4u64].lease])
+    k.let_go([l.first.lease, l.second.lease, l.last.lease])
+}
+
+/// Everything that a scene with liquid emitters has for them.
+struct SceneLiquid {
+    programs: LiquidPrograms
+    rows: Mirror
+    /// The states to look at, `LIQUID_BATCH` at a time
+    batches: Mirror
+    cut: Vec<LiquidRun> = []
+    strands: pe_gpu_abi.Buffer
+    drops: pe_gpu_abi.Buffer
+    /// What one indexed draw of each takes
+    counts: pe_gpu_abi.Buffer
+    /// The light around each turn of the lanes
+    airs: pe_gpu_abi.Buffer
+    /// The frame as `shape` reads it, and the two buffers that it was made of
+    lit: Vec<pe_gpu_abi.BindGroup> = []
+    lit_by: [u32; 2] = [0u32; 2]
+    /// For either buffer of states
+    makes: [pe_gpu_abi.BindGroup; 2]
+    targets: Vec<LiquidTargets> = []
+}
+
+fn SceneLiquid.new(mut k: Keeper, frame: pe_gpu_abi.BindGroupLayout, f: Flights, states: [pe_gpu_abi.Buffer; 2]) -> SceneLiquid fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let places = 0u64
+    for row in f.liquids { places += row.ring[1u64].to_u64() }
+    // A ring that wraps and the splashes each begin a batch of their own.
+    let most = (places + f.spark_slots.to_u64()) / LIQUID_BATCH.to_u64() + 3u64 * f.liquids.len() + 1u64
+    places += f.spark_slots.to_u64()
+    let programs = LiquidPrograms.new(mut k, frame)?
+    let rows = Mirror.new(mut k, "liquid emitters", f.liquids.len() * std.mem.size_of<LiquidRow>(), gpu.BUF_STORAGE)?
+    let batches = Mirror.new(mut k, "liquid batches", most * std.mem.size_of<LiquidRun>(), gpu.BUF_STORAGE)?
+    let strands = k.buffer(.Rest, "liquid strands", places * STRAND_BYTES, gpu.BUF_STORAGE)?
+    let drops = k.buffer(.Rest, "liquid drops", places * DROPS_EACH * DROP_BYTES, gpu.BUF_STORAGE)?
+    let counts = k.buffer(.Rest, "liquid draws", 40u64, gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST)?
+    let airs = k.buffer(.Rest, "liquid light", most * (LIQUID_BATCH / AIR_SHARED).to_u64() * AIR_BYTES, gpu.BUF_STORAGE)?
+    let makes: Vec<pe_gpu_abi.BindGroup> = []
+    for i in 0u64..2u64 {
+        makes.push(k.dev.create_bind_group(programs.makes.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 1u32, [
+            whole(0u32, states[i]), whole(4u32, rows.buffer), whole(5u32, batches.buffer), whole(6u32, strands), whole(7u32, drops), whole(8u32, counts), whole(11u32, airs)
+        ])?)
+    }
+    SceneLiquid { programs, rows, batches, strands, drops, counts, airs, makes: [makes[0u64], makes[1u64]] }
+}
+
+/// Gives back the images, for another size of the picture.
+fn SceneLiquid.leave_targets(mut l: SceneLiquid, mut k: Keeper) {
+    while !l.targets.is_empty() {
+        if (try l.targets.pop()) is .Ok(old) { old.leave(mut k) } else { break }
+    }
+}
+
+fn SceneLiquid.leave(mut l: SceneLiquid, mut k: Keeper) {
+    l.leave_targets(mut k)
+    for buffer in [l.rows.buffer, l.batches.buffer, l.strands, l.drops, l.counts, l.airs] { k.release_buffer(.Rest, buffer) }
+    for group in l.lit { k.let_go([group.lease]) }
+    k.let_go([l.makes[0u64].lease, l.makes[1u64].lease])
+    l.programs.leave(mut k)
+}
+
+/// The images for `v`. Views of several sizes take turns, each with its own.
+priv fn SceneLiquid.seat(mut l: SceneLiquid, mut k: Keeper, v: LiquidView) -> u64 fails { KeepError, pe_gpu_abi.AbiError } {
+    for i in 0u64..l.targets.len() { if l.targets[i].size == v.size && l.targets[i].depth == v.depth { return i } }
+    if l.targets.len() >= 4u64 { l.leave_targets(mut k) }
+    let of = |format: u32, usage: u32| pe_gpu_abi.ImageDesc { width: v.size[0u64], height: v.size[1u64], format, usage }
+    let flat = pe_gpu_abi.VIEW_2D
+    let (a, nearest) = k.seen(.Rest, "liquid front", of(pe_gpu_abi.FMT_DEPTH32FLOAT, DRAWN), flat)?
+    let (b, owners) = k.seen(.Rest, "liquid owners", of(pe_gpu_abi.FMT_R32UINT, DRAWN), flat)?
+    let (g, gathered) = k.seen(.Rest, "liquid surface", of(HDR, DRAWN), flat)?
+    let (h, inside) = k.seen(.Rest, "liquid thickness", of(HDR, DRAWN), flat)?
+    let (o, behind) = k.seen(.Rest, "behind liquid", of(HDR, gpu.TEX_SAMPLED | gpu.TEX_COPY_DST), flat)?
+    let p: view LiquidPrograms = l.programs
+    let explicit = pe_gpu_abi.BG_LAYOUT_EXPLICIT
+    let (table, strands, drops) = (whole(4u32, l.rows.buffer), whole(9u32, l.strands), whole(10u32, l.drops))
+    let first = k.dev.create_bind_group(p.first.id, explicit, 1u32, [view(1u32, v.depth), table, strands, drops])?
+    let second = k.dev.create_bind_group(p.second.id, explicit, 1u32, [view(1u32, v.depth), view(2u32, nearest), table, strands, drops])?
+    l.targets.push(LiquidTargets {
+        size: v.size, images: [a, b, g, h, o], views: [nearest, owners, gathered, inside, behind], depth: v.depth, first, second
+        last: k.dev.create_bind_group(p.last.id, explicit, 1u32, [
+            view(0u32, gathered), view(1u32, inside), view(2u32, nearest), view(3u32, owners), table, view(5u32, behind), whole(6u32, l.airs)
+        ])?
+    })
+    l.targets.len() - 1u64
+}
+
+/// Draws the liquid of `f` over the picture in `v`.
+fn SceneLiquid.draw(mut l: SceneLiquid, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, c: ParticleCard, f: Flights, v: LiquidView) fails { KeepError, pe_gpu_abi.AbiError } {
+    l.rows.send(mut k, 0u64, std.pod.vec_as_bytes<LiquidRow>(f.liquids))?
+    cut_batches(f.liquid_runs, mut l.cut)
+    l.batches.send(mut k, 0u64, std.pod.vec_as_bytes<LiquidRun>(l.cut))?
+    let seat = l.seat(mut k, v)?
+    if l.lit.is_empty() || l.lit_by != [v.uniform.id, v.probes.id] {
+        for old in l.lit { k.let_go([old.lease]) }
+        l.lit.clear()
+        l.lit.push(k.dev.create_bind_group(l.programs.air.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [whole(0u32, v.uniform), whole(6u32, v.probes)])?)
+        l.lit_by = [v.uniform.id, v.probes.id]
+    }
+    let t: view LiquidTargets = l.targets[seat]
+    let p: view LiquidPrograms = l.programs
+    let seen = t.views
+    e.clear_buffer(l.counts, 0u32, 40u32)
+    e.begin_compute_pass("liquid shape")
+    e.set_compute_pipeline(p.shape)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, l.lit[0u64], [])
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, l.makes[c.now], [])
+    e.dispatch_workgroups(l.cut.len().to_u32(), 1u32, 1u32)
+    e.end_compute_pass()
+    e.begin_wide_pass("liquid front", [pe_gpu_abi.PassColor { view: seen[1u64].id }], .Some(pe_gpu_abi.PassDepth { view: seen[0u64].id }), pe_gpu_abi.PassExtra {})
+    l.draw_pieces(mut e, p.front, v.frame, t.first, c.quad)
+    e.end_render_pass()
+    e.begin_wide_pass("liquid body", [pe_gpu_abi.PassColor { view: seen[2u64].id }, pe_gpu_abi.PassColor { view: seen[3u64].id }], .None, pe_gpu_abi.PassExtra {})
+    l.draw_pieces(mut e, p.body, v.frame, t.second, c.quad)
+    e.end_render_pass()
+    let corner = [0u32, 0u32, 0u32]
+    e.copy_image(.Image { image: v.color.id, mip: 0u32, origin: corner }, .Image { image: t.images[4u64].id, mip: 0u32, origin: corner }, [v.size[0u64], v.size[1u64], 1u32])
+    let keep = pe_gpu_abi.LOAD_KEEP
+    e.begin_wide_pass(
+        "liquid surface", [pe_gpu_abi.PassColor { view: v.composed.id, load: keep }, pe_gpu_abi.PassColor { view: v.motion.id, load: keep }]
+        .Some(pe_gpu_abi.PassDepth { view: v.depth.id, load: keep }), pe_gpu_abi.PassExtra {},
+    )
+    e.set_render_pipeline(p.wet)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, v.frame, [])
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, t.last, [])
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+}
+
+priv fn SceneLiquid.draw_pieces(l: SceneLiquid, mut e: pe_gpu_abi.CommandEncoder, pipes: LiquidPair, frame: pe_gpu_abi.BindGroup, group: pe_gpu_abi.BindGroup, quad: pe_gpu_abi.Buffer) {
+    e.set_render_pipeline(pipes.strands)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, frame, [])
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, group, [])
+    e.set_index_buffer(quad, .U16, 0u32, 0u32)
+    e.draw_indexed_indirect(l.counts, 0u32)
+    e.set_render_pipeline(pipes.drops)
+    e.draw_indexed_indirect(l.counts, 20u32)
+}
+
+/// Draws the liquid in the air over the finished scene, before what gathers pictures over time.
+fn Painter.draw_liquid(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.particles.is_empty() || t.particles[0u64].flights.liquid_runs.is_empty() { return }
+    let v = LiquidView {
+        frame: t.extras.plugin_group, uniform: t.frame, probes: t.light.bounced.card.probes
+        color: t.canvas.composed_image, composed: t.canvas.composed, motion: t.canvas.motion, depth: t.canvas.depth, size: t.drawn
+    }
+    t.particles[0u64].draw_liquid(mut k, mut e, v)?
+}
+
+/// Gives back what the scene before had for its liquids.
+fn Painter.leave_liquid(mut t: Painter, mut k: Keeper) {
+    if !t.particles.is_empty() && !t.particles[0u64].liquid.is_empty() { t.particles[0u64].liquid[0u64].leave(mut k) }
+}

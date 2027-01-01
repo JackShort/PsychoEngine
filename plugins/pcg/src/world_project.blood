@@ -15,6 +15,8 @@ pub struct PrefabNode {
     pub overrides: pe_codec.SortedMap<std.json.Value>
     pub components: Option<Components>
     pub children: pe_codec.SortedMap<PrefabNode>
+    /// Fields of the node that pcg does not know
+    pub kept: Kept
 }
 
 pub fn PrefabNode.default() -> PrefabNode {
@@ -28,6 +30,7 @@ pub fn PrefabNode.default() -> PrefabNode {
         overrides: pe_codec.SortedMap.new<std.json.Value>()
         components: .None
         children: pe_codec.SortedMap.new<PrefabNode>()
+        kept: Kept.none()
     }
 }
 
@@ -58,11 +61,18 @@ pub fn PrefabNode.clone_node(n: PrefabNode) -> PrefabNode {
         overrides: move ovs
         components: match n.components { .Some(c) => .Some(c.clone_components()), .None => .None }
         children: move kids
+        kept: n.kept.clone_kept()
     }
 }
 
+priv const NODE_FIELDS: [str; 9] = [
+    "name", "prefab", "at", "rotation", "scale", "tags", "overrides", "components", "children",
+]
+
+/// A node of a prefab in a scene.
 pub fn PrefabNode.from_json(v: std.json.Value) -> PrefabNode fails { PcgError } {
     let n = PrefabNode.default()
+    n.kept = Kept.beside(v, NODE_FIELDS)
     n.name = jget_str(v, "name")
     n.prefab = jget_str(v, "prefab")
     if jget(v, "at") is .Some(av) { n.at = j_as_vec3_f32(av) }
@@ -81,7 +91,7 @@ pub fn PrefabNode.from_json(v: std.json.Value) -> PrefabNode fails { PcgError } 
         }
     }
     if jget(v, "components") is .Some(cv) {
-        if !(cv is .Null) { n.components = .Some(Components.from_json(cv)?) }
+        if !(cv is .Null) { n.components = .Some(Components.from_scene(cv)?) }
     }
     if jget(v, "children") is .Some(chv) {
         match chv {
@@ -102,6 +112,8 @@ pub struct PrefabTree {
     pub tags: Vec<str>
     pub components: Option<Components>
     pub children: pe_codec.SortedMap<PrefabNode>
+    /// What else the root has: fields that pcg does not know, and those that only other nodes need here
+    pub kept: Kept
 }
 
 pub fn PrefabTree.default() -> PrefabTree {
@@ -110,6 +122,7 @@ pub fn PrefabTree.default() -> PrefabTree {
         tags: Vec.new<str>()
         components: .None
         children: pe_codec.SortedMap.new<PrefabNode>()
+        kept: Kept.none()
     }
 }
 
@@ -128,6 +141,7 @@ pub fn PrefabTree.clone_tree(t: PrefabTree) -> PrefabTree {
         tags: move tags
         components: match t.components { .Some(c) => .Some(c.clone_components()), .None => .None }
         children: move kids
+        kept: t.kept.clone_kept()
     }
 }
 
@@ -156,10 +170,12 @@ pub fn PrefabNode.to_json(n: PrefabNode) -> std.json.Value {
         }
         o.put("children", ch.build())
     }
+    n.kept.write_into(mut o)
     o.build()
 }
 
 pub fn push_prefab_node_canonical(mut out: std.bytes.Bytes, n: PrefabNode) {
+    if !n.kept.is_empty() { push_json_canonical(mut out, n.to_json()); return }
     out.push_byte(123u8)
     let first = true
     if n.at is .Some(a) {
@@ -219,6 +235,7 @@ pub fn push_prefab_node_canonical(mut out: std.bytes.Bytes, n: PrefabNode) {
 }
 
 pub fn push_prefab_tree_canonical(mut out: std.bytes.Bytes, t: PrefabTree) {
+    if !t.kept.is_empty() { push_json_canonical(mut out, t.to_scene_json()); return }
     out.push_str("{\"tree\":{")
     let first = true
     if !t.children.is_empty() {
@@ -261,6 +278,7 @@ pub fn PrefabTree.to_scene_json(t: PrefabTree) -> std.json.Value {
         }
         inner.put("children", ch.build())
     }
+    t.kept.write_into(mut inner)
     let wrap = JObj.new()
     wrap.put("tree", inner.build())
     wrap.build()
@@ -269,165 +287,14 @@ pub fn PrefabTree.to_scene_json(t: PrefabTree) -> std.json.Value {
 pub fn PrefabTree.from_scene_json(v: std.json.Value) -> Option<PrefabTree> fails { PcgError } {
     let .Some(tv) = jget(v, "tree") else { return .None }
     let node = PrefabNode.from_json(tv)?
+    let kept = Kept.beside(tv, ["name", "tags", "components", "children"])
     .Some(PrefabTree {
         name: move node.name
         tags: move node.tags
         components: move node.components
         children: move node.children
+        kept: move kept
     })
-}
-
-pub struct ExpandedPrefabNode {
-    pub path: str
-    pub parent: Option<str>
-    pub name: str
-    pub tags: Vec<str>
-    pub components: Components
-}
-
-pub struct InstanceRecord {
-    pub prefab: str
-    pub node_ids: pe_codec.SortedMap<str>
-    pub original: Option<std.json.Value> = .None
-    pub originals: pe_codec.SortedMap<std.json.Value> = pe_codec.SortedMap.new<std.json.Value>()
-    pub overrides: pe_codec.SortedMap<std.json.Value> = pe_codec.SortedMap.new<std.json.Value>()
-    pub original_raw: Option<str> = .None
-    pub originals_raw: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
-}
-
-pub fn push_instance_record_canonical(mut out: std.bytes.Bytes, r: InstanceRecord) {
-    out.push_str("{\"nodes\":{")
-    for i in 0u64..r.node_ids.len() {
-        if i > 0u64 { out.push_byte(44u8) }
-        if r.node_ids.key_at(i) is .Some(nk) && r.node_ids.val_at_view(i) is .Some(eid) {
-            push_jstr_canonical(mut out, nk.to_owned())
-            out.push_byte(58u8)
-            push_jstr_canonical(mut out, eid.to_owned())
-        }
-    }
-    out.push_str("},\"original\":")
-    if r.original_raw is .Some(raw) {
-        out.push_str(raw)
-    } else if r.original is .Some(orig) {
-        push_json_canonical(mut out, orig)
-    } else {
-        out.push_str("{}")
-    }
-    if !r.originals_raw.is_empty() {
-        out.push_str(",\"originals\":{")
-        for i in 0u64..r.originals_raw.len() {
-            if i > 0u64 { out.push_byte(44u8) }
-            if r.originals_raw.key_at(i) is .Some(ok) && r.originals_raw.val_at_view(i) is .Some(ov) {
-                push_jstr_canonical(mut out, ok.to_owned())
-                out.push_byte(58u8)
-                out.push_str(ov.to_owned())
-            }
-        }
-        out.push_byte(125u8)
-    } else if !r.originals.is_empty() {
-        out.push_str(",\"originals\":{")
-        for i in 0u64..r.originals.len() {
-            if i > 0u64 { out.push_byte(44u8) }
-            if r.originals.key_at(i) is .Some(ok) && r.originals.val_at_view(i) is .Some(ov) {
-                push_jstr_canonical(mut out, ok.to_owned())
-                out.push_byte(58u8)
-                push_json_canonical(mut out, ov)
-            }
-        }
-        out.push_byte(125u8)
-    }
-    if !r.overrides.is_empty() {
-        out.push_str(",\"overrides\":{")
-        for i in 0u64..r.overrides.len() {
-            if i > 0u64 { out.push_byte(44u8) }
-            if r.overrides.key_at(i) is .Some(ok) && r.overrides.val_at_view(i) is .Some(ov) {
-                push_jstr_canonical(mut out, ok.to_owned())
-                out.push_byte(58u8)
-                push_json_canonical(mut out, ov)
-            }
-        }
-        out.push_byte(125u8)
-    }
-    out.push_str(",\"prefab\":")
-    push_jstr_canonical(mut out, r.prefab)
-    out.push_byte(125u8)
-}
-
-pub fn InstanceRecord.to_scene_json(r: InstanceRecord) -> std.json.Value {
-    let o = JObj.with_capacity(5u64)
-    let ns = JObj.with_capacity(r.node_ids.len())
-    for i in 0u64..r.node_ids.len() {
-        if r.node_ids.key_at(i) is .Some(nk) && r.node_ids.val_at_view(i) is .Some(eid) {
-            ns.push_unique(nk.to_owned(), jstr(eid.to_owned()))
-        }
-    }
-    o.push_unique("nodes", ns.build())
-    if r.original_raw is .Some(raw) {
-        let parsed = match try parse_json_str(raw) { .Ok(v) => v, .Err(_) => jobj_empty() }
-        o.push_unique("original", move parsed)
-    } else if r.original is .Some(orig) {
-        o.push_unique("original", jclone(orig))
-    } else {
-        o.push_unique("original", jobj_empty())
-    }
-    if !r.originals_raw.is_empty() {
-        let os = JObj.with_capacity(r.originals_raw.len())
-        for i in 0u64..r.originals_raw.len() {
-            if r.originals_raw.key_at(i) is .Some(ok) && r.originals_raw.val_at_view(i) is .Some(ov) {
-                let parsed = match try parse_json_str(ov.to_owned()) { .Ok(v) => v, .Err(_) => jobj_empty() }
-                os.push_unique(ok.to_owned(), move parsed)
-            }
-        }
-        o.push_unique("originals", os.build())
-    } else if !r.originals.is_empty() {
-        let os = JObj.with_capacity(r.originals.len())
-        for i in 0u64..r.originals.len() {
-            if r.originals.key_at(i) is .Some(ok) && r.originals.val_at_view(i) is .Some(ov) {
-                os.push_unique(ok.to_owned(), jclone(ov))
-            }
-        }
-        o.push_unique("originals", os.build())
-    }
-    if !r.overrides.is_empty() {
-        let ovs = JObj.with_capacity(r.overrides.len())
-        for i in 0u64..r.overrides.len() {
-            if r.overrides.key_at(i) is .Some(ok) && r.overrides.val_at_view(i) is .Some(ov) {
-                ovs.push_unique(ok.to_owned(), jclone(ov))
-            }
-        }
-        o.push_unique("overrides", ovs.build())
-    }
-    o.push_unique("prefab", jstr(r.prefab))
-    o.build()
-}
-
-pub fn InstanceRecord.from_scene_json(v: std.json.Value) -> InstanceRecord fails { PcgError } {
-    let prefab = jget_str(v, "prefab") ?? ""
-    let node_ids = pe_codec.SortedMap.new<str>()
-    if jget(v, "nodes") is .Some(.Object { keys, values }) {
-        let n = min_u64(keys.len(), values.len())
-        for i in 0u64..n {
-            if values[i] is .Str { value } {
-                let _ = node_ids.insert(keys[i].clone(), value.clone())
-            }
-        }
-    }
-    let original = jget(v, "original")
-    let originals = pe_codec.SortedMap.new<std.json.Value>()
-    if jget(v, "originals") is .Some(.Object { keys, values }) {
-        let n = min_u64(keys.len(), values.len())
-        for i in 0u64..n {
-            let _ = originals.insert(keys[i].clone(), jclone(values[i]))
-        }
-    }
-    let overrides = pe_codec.SortedMap.new<std.json.Value>()
-    if jget(v, "overrides") is .Some(.Object { keys, values }) {
-        let n = min_u64(keys.len(), values.len())
-        for i in 0u64..n {
-            let _ = overrides.insert(keys[i].clone(), jclone(values[i]))
-        }
-    }
-    InstanceRecord { prefab: move prefab, node_ids: move node_ids, original: move original, originals: move originals, overrides: move overrides }
 }
 
 @derive(Eq)
@@ -578,6 +445,7 @@ pub fn PcgProject.clone_project(p: PcgProject) -> PcgProject {
                 overrides: pe_codec.SortedMap.from_sorted(move vks, move vvs),
                 original_raw: move orig_raw_c,
                 originals_raw: pe_codec.SortedMap.from_sorted(move orks, move orvs),
+                kept: ir.kept.clone_kept(),
             })
         }
     }
@@ -677,90 +545,6 @@ pub fn PcgProject.entity_matrix(p: PcgProject, e: Entity) -> pe_math.Mat4 {
 pub fn PcgProject.entity_world_pos(p: PcgProject, e: Entity) -> [f32; 3] {
     let m = p.entity_matrix(e)
     m.transform_point3(pe_math.Vec3.zero()).to_array()
-}
-
-priv fn expand_node_rec(
-    p: PcgProject,
-    node: PrefabNode,
-    path: str,
-    move parent: Option<str>,
-    depth: u64,
-    mut out: Vec<ExpandedPrefabNode>,
-) fails { PcgError } {
-    if depth > 16u64 { fail pcg_err("Prefab nesting depth exceeded") }
-    let comps = match node.components {
-        .Some(c) => c.clone_components()
-        .None => Components.default()
-    }
-    if node.at is .Some(a) { comps.transform.translation = a }
-    if node.rotation is .Some(r) { comps.transform.rotation = r }
-    if node.scale is .Some(s) { comps.transform.scale = s }
-    let tags = Vec.with_capacity<str>(node.tags.len())
-    for i in 0u64..node.tags.len() { tags.push(node.tags[i].clone()) }
-    let nm = match node.name { .Some(s) => s.clone(), .None => path.clone() }
-    out.push(ExpandedPrefabNode {
-        path: path.clone()
-        parent: move parent
-        name: move nm
-        tags: move tags
-        components: move comps
-    })
-    let ckeys = node.children.keys_cloned()
-    for i in 0u64..ckeys.len() {
-        let ck = ckeys[i].clone()
-        let ch_opt: Option<PrefabNode> = match node.children.get_view(ck) {
-            .Some(ch) => .Some(ch.clone_node())
-            .None => .None
-        }
-        let .Some(ch_owned) = ch_opt else { continue }
-        let child_path = if path.is_empty() { ck.clone() } else { "$path/$ck" }
-        let par_opt: Option<str> = .Some(path.clone())
-        expand_node_rec(p, ch_owned, child_path, move par_opt, depth + 1u64, mut out)?
-    }
-}
-
-pub fn PcgProject.expand_prefab(p: PcgProject, name: str) -> Vec<ExpandedPrefabNode> fails { PcgError } {
-    if p.prefab_trees.get_view(name) is .Some(tree) {
-        let out = Vec.new<ExpandedPrefabNode>()
-        let root_comps = match tree.components {
-            .Some(c) => c.clone_components()
-            .None => Components.default()
-        }
-        let tags = Vec.with_capacity<str>(tree.tags.len())
-        for i in 0u64..tree.tags.len() { tags.push(tree.tags[i].clone()) }
-        let nm = match tree.name { .Some(s) => s.clone(), .None => name.clone() }
-        out.push(ExpandedPrefabNode {
-            path: ""
-            parent: .None
-            name: move nm
-            tags: move tags
-            components: move root_comps
-        })
-        let ckeys = tree.children.keys_cloned()
-        for i in 0u64..ckeys.len() {
-            let ck = ckeys[i].clone()
-            let ch_opt: Option<PrefabNode> = match tree.children.get_view(ck) {
-                .Some(ch) => .Some(ch.clone_node())
-                .None => .None
-            }
-            let .Some(ch_owned) = ch_opt else { continue }
-            let par_opt: Option<str> = .Some("")
-            expand_node_rec(p, ch_owned, ck, move par_opt, 1u64, mut out)?
-        }
-        return out
-    }
-    if p.prefabs.get_view(name) is .Some(comps) {
-        let out = Vec.with_capacity<ExpandedPrefabNode>(1u64)
-        out.push(ExpandedPrefabNode {
-            path: ""
-            parent: .None
-            name: name.clone()
-            tags: Vec.new<str>()
-            components: comps.clone_components()
-        })
-        return out
-    }
-    fail pcg_err("Unknown prefab $name")
 }
 
 pub fn PcgProject.define_prefab_tree(mut p: PcgProject, name: str, move tree: PrefabTree) -> std.json.Value fails { PcgError } {

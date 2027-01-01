@@ -93,7 +93,7 @@ A player with another digest, or none, is not used for previews, films, light ba
 
 The web player has a digest of its own sources in the same way, and the engine that of both players. It is read from the file:
 
-- **Before a build.** `build.create`, `build.plan` and `export.web` refuse a player in `target/client` from other sources and name `./scripts/wasm.sh web`. With `PE_WEB_THREADS=1` they look at the player with threads and name its command. A game in packages has a player of its own, which the export builds again by itself.
+- **Before a build.** `build.create`, `build.plan` and `export.web` refuse a player in `target/client` from other sources and name `./scripts/wasm.sh web`. With `PE_WEB_THREADS=1` they look at the player with threads and name its command. A game in packages has a player of its own, which the export builds again by itself. That player belongs to the engine that makes the export: if the sources in the checkout changed since `./scripts/build.sh`, the export is refused, even when a finished player is there. Otherwise two exports before and after a change would hold the same player.
 - **Before a build is played or drawn.** A finished build keeps the player it was made with. Games in the browser, browser previews, browser routes, measurements and multiplayer rooms refuse a build with a player from other sources, and `build.create` makes a new one of the same revision. `export.web` with `build` still copies the older build, and a page on a web server never asks.
 
 - A build of unchanged sources has the same digest, on every computer. Tests, documents and code that only the engine uses are not part of it.
@@ -403,11 +403,13 @@ Stack of the main thread, innermost call first
 
 **What is left out.** The text holds neither the player's name nor the PC's. Of each path only the last part stays, or its place under a label such as `<game data>`. The dump holds the addresses on the threads' stacks and the names of the loaded libraries. Its other values, folders and text are filtered out. It still is a piece of the game's memory, so ask for it only when the text is not enough.
 
-**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. `scripts/native.sh` keeps them beside the player, in `psychoengine_player.pdb` on Windows and, with `--symbols`, in `psychoengine-player.symbols` on a Mac. A release build always keeps them. That file is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses the file of another build:
+**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. `scripts/native.sh` keeps them beside the player, in `psychoengine_player.pdb` on Windows and, with `--symbols`, in `psychoengine-player.symbols` on a Mac. A release build always keeps them. That file is not exported. Keep it for each version you ship. On a Mac those of the last eight builds with names also stay in `target/symbols`, and without `--symbols` the report's own one is found there. With it, this prints the report with function names, and refuses the file of another build:
 
 ```sh
 ./scripts/with-env python3 -B scripts/crash_symbols.py REPORT.txt --symbols psychoengine-player.symbols
 ```
+
+The same command reads a profile of a running game on a Mac. Build the player with `./scripts/native.sh --symbols`, run `sample PID 5 -file REPORT.txt` while the game plays, and it lists the functions by the time each spent, how busy each thread was and the calls with their names. For a long authoring command, build with `./scripts/build.sh --symbols`, sample the `engine` process and name `target/release/engine.raw` as the symbols.
 
 A PDB can only be read on Windows, the file for a Mac on any computer. The dump opens in Visual Studio or WinDbg with the same PDB. In a report from a Mac the second line can name the function that failed once more, because a processor register still held an address in it. Calls into macOS have their names already.
 
@@ -579,7 +581,7 @@ The same thing by hand, for an exported game:
 ./game/dist/native/<project-id> --route ./game/routes/walk.json --report report.json
 ```
 
-`report.json` holds `digest`, `tick`, `status`, `receipts`, `recording`, `checkpoints`, `restored` and `verdict`.
+`report.json` holds `digest`, `tick`, `status`, `receipts`, `recording`, `checkpoints`, `restored` and `verdict`. The checks after the route play it about five times more. For a recording or a timing of a long route, set `"checks": false` in its file: the verdict is then `unchecked`. `pace` lists the median, 95th percentile and longest tick of every 600 ticks, or of as many as `"paceTicks"` says. A game that fills up slowly is judged by its last rows. `physics` in each row says what the bodies did in a tick of it, on average: the pairs that were near, touched, were measured or only carried along, what was too fast for the solver and had to be swept, and the impacts that came of it. `"threads": 1` computes the game on one thread. The digest stays the same, and the times then show the whole work of a tick. `"physicsAt": [440]` writes the bodies of tick 440 beside the report, as its scripts leave them to the physics. `physics-speed` steps them on without the game, so its first tick does what the game did, blow for blow. It prints the time of a tick and a fingerprint of where they end, so a change to the solver is measured in the crowd of a real fight within seconds: `scripts/with-env venom build targets/physics-speed --release`, then `physics-speed MOMENT.json 1 1 20` for the first tick, 20 times on one thread.
 
 **A played session.** In a scripted window run, a `record` step writes the inputs so far with the digest they led to. Feeding that recording back as an inline route, with `expect.digest` set to the window's digest, shows that a headless run given only the window's inputs reaches the same state.
 
@@ -630,7 +632,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 ### Scripted runs
 
-`--script FILE` takes a JSON array of steps and exits after the last one. The test window uses ordinary stacking. The player ignores physical keyboard, mouse, focus and visibility changes during the run. It simulates cursor capture without hiding or locking the system pointer. If the graphics backend reports a fully covered window, scripted frames and captures continue into a texture at the same size. Interactive play still pauses when hidden. On macOS the run also holds a process activity, so App Nap cannot slow it. Each step runs when its `wait` is satisfied, and is echoed to standard error with the tick and phase. A step that waits longer than two minutes fails the run.
+`--script FILE` takes a JSON array of steps and exits after the last one. It ends at once with the reason if the build's scene does not open. `errors` in an inspection names everything that is missing in the picture. The test window uses ordinary stacking. The player ignores physical keyboard, mouse, focus and visibility changes during the run. It simulates cursor capture without hiding or locking the system pointer. If the graphics backend reports a fully covered window, scripted frames and captures continue into a texture at the same size. Interactive play still pauses when hidden. On macOS the run also holds a process activity, so App Nap cannot slow it. Each step runs when its `wait` is satisfied, and is echoed to standard error with the tick and phase. A step that waits longer than two minutes fails the run.
 
 | Step | Effect |
 | --- | --- |

@@ -63,10 +63,10 @@ test "a prefab that cannot be made is refused" {
         assert define_tree(mut p, "b", "{\"children\":{\"leaf\":{}}}") == "" && define_tree(mut p, "a", "{\"children\":{\"b\":{\"prefab\":\"b\"}}}") == ""
         assert define_tree(mut p, "b", "{\"children\":{\"a\":{\"prefab\":\"a\"}}}").contains("cycle")
         assert define_tree(mut p, "c", "{\"children\":{\"x\":{\"prefab\":\"nothing\"}}}").contains("unknown prefab 'nothing'")
-        assert define_tree(mut p, "c", "{\"children\":{\"x\":{\"scale\":[2,1,1],\"children\":{\"y\":{}}}}}").contains("its scale needs to be [1,1,1]")
+        assert define_tree(mut p, "c", "{\"children\":{\"x\":{\"scale\":[2,1,1],\"children\":{\"y\":{}}}}}").contains("prefab 'c': prefab c node \"x\": parent node must have unit scale [1,1,1]")
         assert define_tree(mut p, "c", "{\"children\":{\"x\":{\"scale\":[0,1,1]}}}").contains("a scale above 0")
         assert define_tree(mut p, "c", "{\"childs\":{}}").contains("has no field 'childs'")
-        assert define_tree(mut p, "c", "{\"overrides\":{\"x\":{\"at\":[0,0,0]}}}").contains("no such part")
+        assert define_tree(mut p, "c", "{\"overrides\":{\"x\":{\"at\":[0,0,0]}}}").contains("prefab 'c': unknown prefab override target x")
         assert run_ops(mut p, "[{\"op\":\"prefab.instantiate\",\"prefab\":\"a\",\"id\":\"one\",\"overrides\":{\"b/no\":{}}}]").contains("has no part 'b/no'")
 
         // 64 prefabs in each other are allowed, and one more is not
@@ -76,11 +76,42 @@ test "a prefab that cannot be made is refused" {
             ops = "${ops},${next}"
         }
         assert run_ops(mut p, "[${ops}]") == ""
-        assert define_tree(mut p, "p65", "{\"prefab\":\"p64\"}").contains("more than 64 prefabs in each other")
+        assert define_tree(mut p, "p65", "{\"prefab\":\"p64\"}").contains("prefab nesting depth exceeds maximum 64")
 
         // What is in use stays
         assert run_ops(mut p, "[{\"op\":\"prefab.remove\",\"prefab\":\"b\"}]").contains("prefab 'a' still has 'b' in it")
         assert run_ops(mut p, "[{\"op\":\"prefab.instantiate\",\"prefab\":\"a\",\"id\":\"one\"},{\"op\":\"prefab.remove\",\"prefab\":\"a\"}]").contains("'one' is still a copy of 'a'")
+    }
+}
+
+test "a copy has what a game gets from the same prefab" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        // The colour of a look has an older name too, and a node adds to what plugins keep
+        let bulb = r##"{"op":"prefab.define","prefab":"bulb","components":{"Visual":{"kind":"sphere","tint":"#ffcc88"},"Light":{"color":"#ffffff","radius":4,"lumens":100},"PluginData":{"glow.one":{"a":1}},"Custom":{"hp":3,"set":{"a":1,"b":2}}}}"##
+        let lamp = tree_op("lamp", r##"{"children":{"bulb":{"prefab":"bulb","at":[0,2,0],"components":{"PluginData":{"glow.two":{"b":2}},"Custom":{"watt":40}}}},"overrides":{"bulb":{"Visual":{"color":"#405060"},"Light":null,"Custom":{"hp":null,"set":{"a":null}}}}}"##)
+        assert run_ops(mut p, "[$bulb,$lamp,{\"op\":\"prefab.instantiate\",\"prefab\":\"lamp\",\"id\":\"one\"}]") == ""
+        std.test.assert_eq("look", in_scene(p, "one--bulb", "Visual"), r##"{"kind":"sphere","color":"#405060"}"##)
+        std.test.assert_eq("plugins", in_scene(p, "one--bulb", "PluginData"), r##"{"glow.one":{"a":1},"glow.two":{"b":2}}"##)
+        std.test.assert_eq("own", in_scene(p, "one--bulb", "Custom"), r##"{"set":{"b":2},"watt":40}"##)
+        assert in_scene(p, "one--bulb", "Light") == ""
+        assert in_scene(p, "one--bulb", "Transform") == r##"{"translation":[0.0,2.0,0.0],"rotation":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0]}"##
+    }
+}
+
+test "a copy gets a colour of its own, whichever name its look has for it" {
+    provide { std.sys.SystemFs } {
+        let bulb = |look: str| -> str { "{\"op\":\"prefab.define\",\"prefab\":\"bulb\",\"components\":{\"Visual\":{\"kind\":\"sphere\",$look}}}" }
+        let look = |name: str, color: str| -> str { "\"$name\":\"$color\"" }
+        for (old, new) in [("tint", "color"), ("color", "tint"), ("tint", "tint"), ("color", "color")] {
+            let .Some(p) = yard() else { assert false; return }
+            let own = "{\"Visual\":{${look(new, "#405060")}}}"
+            let copies = "{\"op\":\"prefab.instantiate\",\"prefab\":\"bulb\",\"id\":\"one\",\"overrides\":{\"\":$own}},{\"op\":\"prefab.instantiate\",\"prefab\":\"bulb\",\"id\":\"two\",\"components\":$own}"
+            std.test.assert_eq("$new over $old", run_ops(mut p, "[${bulb(look(old, "#ffcc88"))},$copies]"), "")
+            // And it stays when the prefab gets another one
+            std.test.assert_eq("$old again", run_ops(mut p, "[${bulb(look(old, "#112233"))}]"), "")
+            for id in ["one", "two"] { std.test.assert_eq("$new over $old in $id", in_scene(p, id, "Visual"), "{\"kind\":\"sphere\",${look(new, "#405060")}}") }
+        }
     }
 }
 

@@ -135,6 +135,7 @@ priv fn BodyRuntime.solve_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     mut adaptations: pe_codec.SortedMap<AdaptationComponent>,
     movers: pe_codec.SortedMap<MoverComponent>,
     details: pe_codec.SortedMap<MotionDetailsComponent>,
+    puppets: pe_codec.SortedMap<PuppetComponent>,
 ) fails { AnimError } {
     let n = rig.joints.to_u64()
     let m = rig.count.to_u64()
@@ -215,7 +216,8 @@ priv fn BodyRuntime.solve_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
             if teleport { g = BodyGoal.default() }
             if want && g.id == 0u32 {
                 let sole = add3(p[l.c], rot3(q[l.c], tip))
-                g.acquire_api<T, P, S>(actor_id, i, ground_mask, sole, q[l.c], root, tick, physics, terrain, poses)
+                let seen = filter_of_feet<T, P>(physics, puppets, actor_id, ground_mask)
+                g.acquire_api<T, P, S>(seen, i, sole, q[l.c], root, tick, physics, terrain, poses)
             } else if want && g.desired == 0.0f32 {
                 g.fade(tick, 3u32, 1.0f32)
             } else if !want && g.desired > 0.0f32 {
@@ -307,7 +309,8 @@ priv fn BodyRuntime.solve_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     for i in 0u64..m {
         let l = limbs[i]
         if landing[i][3u64] >= 0.0f32 && !br.goals[i].manual && l.weight < 0.999f32 {
-            let free = body_transfer_api<T, P>(l, landing[i], q[l.c], root, actor_id, ground_mask, physics, terrain)
+            let seen = filter_of_feet<T, P>(physics, puppets, actor_id, ground_mask)
+            let free = body_transfer_api<T, P>(l, landing[i], q[l.c], root, seen, physics, terrain)
             br.goals[i].limit = free.fit(mut p.items.slice_mut(0u64, n), mut q.items.slice_mut(0u64, n), bind.view_of())
             controlled[l.a] = true; controlled[l.b] = true; controlled[l.c] = true
         }
@@ -453,6 +456,7 @@ pub fn ControlRoom.update_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     mut adaptations: pe_codec.SortedMap<AdaptationComponent>,
     movers: pe_codec.SortedMap<MoverComponent>,
     details: pe_codec.SortedMap<MotionDetailsComponent>,
+    puppets: pe_codec.SortedMap<PuppetComponent>,
 ) fails { AnimError } {
     let has_stale = for i in 0u64..c.actors.len() {
         if c.actors.key_at(i) is .Some(ak) && !postures.contains(ak) { break true }
@@ -480,7 +484,7 @@ pub fn ControlRoom.update_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
             postures.with_val_mut(i, |mut posture: PostureComponent| -> Result<(), AnimError> {
                 try runtime.solve_api<T, P, S>(
                     actor_id, mut posture, rig, tick, dt, gravity, physics, terrain, poses,
-                    mut adaptations, movers, details,
+                    mut adaptations, movers, details, puppets,
                 )
             })
         })
@@ -502,9 +506,10 @@ pub fn ControlRoom.update(
     mut adaptations: pe_codec.SortedMap<AdaptationComponent>,
     movers: pe_codec.SortedMap<MoverComponent>,
     details: pe_codec.SortedMap<MotionDetailsComponent>,
+    puppets: pe_codec.SortedMap<PuppetComponent>,
 ) fails { AnimError } {
     c.update_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
-        tick, dt, gravity, rigs, mut postures, physics, terrain, poses, mut adaptations, movers, details,
+        tick, dt, gravity, rigs, mut postures, physics, terrain, poses, mut adaptations, movers, details, puppets,
     )?
 }
 

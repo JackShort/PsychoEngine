@@ -43,6 +43,14 @@ Use world coordinates for space 0, character coordinates for 1, moving owner coo
 
 Opt into `controlFeet` only for plugin-owned feet.
 
+### What counts as ground
+
+Planted feet, `PoseWarp` and `recover` look for bodies and terrain on the layers of `Posture.groundMask`, `PoseWarp.groundMask` and `Puppet.worldMask`. Sensors never count.
+
+If a body of the character has a [`group` or `overlaps`](../../docs/physics.md#pass-through-some-layers), the character finds only what it collides with, and never its own bodies. The body of the character asks, or the root body of its `Puppet` if it has none. Its own `layer`, `mask`, `overlaps` and `group` decide, like in the simulation. To stand on terrain, its `mask` therefore needs the `terrainLayer`.
+
+Without a group or overlaps, the masks above decide alone, except that a body whose `overlaps` names the layer of the character never counts. The character leaves out only the body that asks. Give the bodies of a puppet a `group` in common, so that its limbs are not in its own way when it gets up.
+
 ## Select, adapt and measure motion
 
 Provide explicit feature names, support names, a fallback clip and tagged clip descriptors. Store the returned entities once. A library can contain 128 pages of 16 samples each. A page stays within one source clip, so short clips and partial pages reduce useful capacity. Each sample includes up to eight fitted landmarks with velocities, a 12-bit support mask, travel, trajectory and optional signed distance section. The index groups pages by velocity and tags. Set `Mover.library` to the shared entity. Add `MotionDetails` for pose history, smoothing and diagnostics.
@@ -124,7 +132,7 @@ The pre-physics hook derives velocity from successive animation samples and adds
 
 A ball joint uses three perpendicular pairs of tension-only links. At least one lever has a projection perpendicular to the rotation axis of at least √(2/3) times the lever length. Its chord limits the rotation. The opposite link also resists anchor drift. A hinge needs one perpendicular pair. These conservative stops can tighten the usable cone, especially along a principal axis. Constraint iteration counts and impact speed still affect the result. Profile the additional constraints on your target.
 
-Call `recover` to request a support ray and controller clearance sweep. Blocked recovery keeps physical ownership, reports a failure and requires an explicit retry. A clear route captures the last rigid pose, selects the matching face-up or face-down clip and blends to the authored rig.
+Call `recover` to request a support ray and controller clearance sweep. Blocked recovery keeps physical ownership, reports a failure and requires an explicit retry. What its root body does not collide with, and the puppet's own bodies, are [not in the way](#what-counts-as-ground) if one of its bodies has a `group` or `overlaps`. A clear route captures the last rigid pose, selects the matching face-up or face-down clip and blends to the authored rig.
 
 ## Bind speech and facial controls
 

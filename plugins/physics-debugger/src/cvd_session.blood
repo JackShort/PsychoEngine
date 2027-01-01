@@ -308,13 +308,13 @@ pub fn CvdSession.step_forward(mut s: CvdSession) -> Option<world.PhysicsDebugFr
     if n == 0u64 || s.cursor + 1u64 >= n { return .None }
     let next_idx = s.cursor + 1u64
     let next_frame: Option<world.PhysicsDebugFrame> = if s.archive.frames[next_idx].is_keyframe {
-        match reconstruct_step(.None, s.archive.frames[next_idx]) {
+        match reconstruct_step(.None, s.archive.frames[next_idx], s.archive.version) {
             .Ok(fr) => .Some(move fr)
             .Err(_) => .None
         }
     } else {
         match s.cached_frame {
-            .Some(prev) => match reconstruct_step(.Some(prev.clone_frame()), s.archive.frames[next_idx]) {
+            .Some(prev) => match reconstruct_step(.Some(prev.clone_frame()), s.archive.frames[next_idx], s.archive.version) {
                 .Ok(fr) => .Some(move fr)
                 .Err(_) => .None
             }
@@ -419,7 +419,7 @@ pub fn CvdSession.query_body_trajectory(
     for i in kf_idx..n {
         let tick = s.archive.frames[i].tick
         if tick > end_tick { break }
-        let step_res = reconstruct_step(running, s.archive.frames[i])
+        let step_res = reconstruct_step(running, s.archive.frames[i], s.archive.version)
         let .Ok(fr) = move step_res else { break }
         if tick >= start_tick && tick <= end_tick {
             if extract_trajectory_sample(fr, body_id) is .Some(samp) {
@@ -429,6 +429,17 @@ pub fn CvdSession.query_body_trajectory(
         running = .Some(move fr)
     }
     out
+}
+
+/// Whether the layers, masks, overlaps and groups of two bodies let them collide at `tick`. `.None` if one of them was not
+/// there, and for a recording that is too old to say: one of version 1 has only their layers.
+pub fn CvdSession.could_collide(s: CvdSession, tick: u64, a: str, b: str) -> Option<bool> {
+    if s.archive.version < CVD_COLLISION_VERSION { return .None }
+    let index = s.find_tick_index(tick)?
+    let .Ok(frame) = s.archive.reconstruct_at(index) else { return .None }
+    let one = find_debug_body(frame.bodies.view_of(), a)?
+    let other = find_debug_body(frame.bodies.view_of(), b)?
+    .Some(frame.bodies[one].bits.meets(frame.bodies[other].bits))
 }
 
 /// Finds all contacts across the entire session whose `normal_impulse >= min_impulse`.

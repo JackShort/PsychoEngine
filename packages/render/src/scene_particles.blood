@@ -63,6 +63,8 @@ pub struct SceneParticles {
     water: Mirror
     programs: ParticlePrograms
     groups: SpriteGroups
+    /// What draws liquid emitters, if the scene has any
+    liquid: Vec<SceneLiquid>
 }
 
 /// The entry of `from` at one binding, moved to another.
@@ -114,8 +116,11 @@ pub fn Painter.bring(mut t: Painter, mut k: Keeper, move plan: ParticlePlan, boo
     let water = Mirror.new(mut k, "particle water records", NO_WATER, gpu.BUF_STORAGE)?
     card.read_from(mut k, programs, FlightReads { frame: t.frame, water: water.buffer, boxes: t.light.bounced.card.rows, depth: t.canvas.depth })?
     let groups = t.sprite_groups(mut k, card, programs, look)?
+    let liquid: Vec<SceneLiquid> = []
+    if flights.has_liquid() { liquid.push(SceneLiquid.new(mut k, t.extras.plugin_layout, flights, card.states)?) }
+    t.leave_liquid(mut k)
     t.particles.clear()
-    t.particles.push(SceneParticles { sources: move sources, limits, flights: move flights, air: move air, card: move card, water: move water, programs: move programs, groups })
+    t.particles.push(SceneParticles { sources: move sources, limits, flights: move flights, air: move air, card: move card, water: move water, programs: move programs, groups, liquid: move liquid })
 }
 
 /// Bind the exact ocean packet used for bounded water, including moving
@@ -149,6 +154,7 @@ priv fn SceneParticles.set_water(mut s: SceneParticles, mut k: Keeper, rows: Vec
 /// Rebinds collision depth after a change in view size.
 fn SceneParticles.resize(mut s: SceneParticles, mut k: Keeper, frame: pe_gpu_abi.Buffer, boxes: pe_gpu_abi.Buffer, depth: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
     s.card.read_from(mut k, s.programs, FlightReads { frame, water: s.water.buffer, boxes, depth })?
+    if !s.liquid.is_empty() { s.liquid[0u64].leave_targets(mut k) }
 }
 
 priv fn Painter.sprite_groups(t: Painter, mut k: Keeper, card: ParticleCard, programs: ParticlePrograms, look: SpriteLook) -> SpriteGroups fails { ShaderError, pe_gpu_abi.AbiError } {
@@ -237,6 +243,11 @@ fn SceneParticles.move_all(mut s: SceneParticles, mut k: Keeper, mut e: pe_gpu_a
     s.card.move_on(mut e, s.programs, mut s.flights, true)
     s.card.sort(mut e, s.programs)
     s.readings.encode(mut e, s.card, s.flights)
+}
+
+/// Draws the liquid in the air, if there is any.
+fn SceneParticles.draw_liquid(mut s: SceneParticles, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, v: LiquidView) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !s.liquid.is_empty() { s.liquid[0u64].draw(mut k, mut e, s.card, s.flights, v)? }
 }
 
 /// Draws them into the open pass, for a picture that nothing gathers from.

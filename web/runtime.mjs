@@ -1362,6 +1362,7 @@ async function start(data) {
   resolveHeight = data.resolveHeight
   quality = data.quality
   rendererOptions = data.renderer
+  simulationThreads = data.simulationThreads
   antiAliasing = data.antiAliasing??'tsr'
   scale = data.scale
   // The required world response also detects gzip-only static hosting.
@@ -2452,19 +2453,18 @@ async function runGpuWorker(boot){
   const queued=gpuInbox.splice(0)
   for(const msg of queued)gpuHost.handleMessage(msg)
 }
-let ticks,tickRuntime,tickWorker,pageWorker,discardWorker
+let ticks,tickRuntime,tickWorker,pageWorker,discardWorker,simulationThreads
 let ticksRetired=false
 let queuedThrough=0
-const drawWorkers=[]
-function startDrawWorkers(bindings,module,memory,count){
-  if(!bindings.pe_prepare_run || drawWorkers.length)return
+const helpers=[]
+function startHelpers(bindings,module,memory,count,op,role,name){
   for(let i=0;i<count;i++){
     let worker
     try{
-      worker=new Worker(new URL('./runtime.mjs?prepare',import.meta.url),{type:'module',name:'PsychoEngine draw lists '+(i+1)})
-      worker.onerror=worker.onmessageerror=()=>console.warn('Draw-list worker unavailable')
-      worker.postMessage({op:'prepare-worker',module,memory,thread:bindings.pe_thread_stack?.(2)})
-      drawWorkers.push(worker)
+      worker=new Worker(new URL('./runtime.mjs?'+op,import.meta.url),{type:'module',name:`PsychoEngine ${name} ${i+1}`})
+      worker.onerror=worker.onmessageerror=()=>console.warn(`Worker for ${name} unavailable`)
+      worker.postMessage({op:op+'-worker',module,memory,thread:bindings.pe_thread_stack?.(role)})
+      helpers.push(worker)
     }catch{
       worker?.terminate()
       break
@@ -2487,7 +2487,8 @@ function startTicks(bindings,module,memory){
     tickWorker.postMessage({op:'tick-worker',module,memory,thread:bindings.pe_thread_stack?.(1)})
     tickRuntime=bindings
     ticks=new bindings.PendingTick()
-    startDrawWorkers(bindings,module,memory,plan>>>3)
+    if(bindings.pe_prepare_run)startHelpers(bindings,module,memory,plan>>>3&7,'prepare',2,'draw lists')
+    if(bindings.pe_crew_run)startHelpers(bindings,module,memory,simulationThreads?simulationThreads-1:plan>>>6,'crew',5,'physics')
     if(bindings.pe_discard_run && (plan&2))startDiscard(module,memory)
     if(bindings.pe_page_run && (plan&4))startPages(module,memory)
   }catch{
@@ -2521,6 +2522,7 @@ async function runTicks({module,memory,op,thread}){
     // callback has stopped. Never retire a live worker on a timeout.
     try{
       if(op==='prepare-worker')bindings.pe_prepare_run()
+      else if(op==='crew-worker')bindings.pe_crew_run()
       else bindings.pe_cpu_run()
     }catch(error){
       bindings.pe_prepare_stopped?.()
@@ -2549,7 +2551,7 @@ self.onmessage=e=>{
     }
     return
   }
-  if(e.data.op==='tick-worker'||e.data.op==='page-worker'||e.data.op==='prepare-worker'||e.data.op==='discard-worker'){
+  if(e.data.op==='tick-worker'||e.data.op==='page-worker'||e.data.op==='prepare-worker'||e.data.op==='crew-worker'||e.data.op==='discard-worker'){
     runTicks(e.data).catch(reason=>{setTimeout(()=>{throw reason})})
     return
   }

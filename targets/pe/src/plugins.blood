@@ -495,25 +495,31 @@ impl pe_plugin.AuthorPlugin for StockPluginBundle {
 
 /// Feed the geometry fitter the same scene and asset metadata used when
 /// cooking the fit. No mesh decode is needed for this provenance check.
-pub fn live_fit_rows(doc: std.json.Value) -> std.json.Value {
+pub fn live_fit_rows(doc: std.json.Value) -> LiveFits {
+    let fits = LiveFits {}
     let p = pe_pcg.PcgProject.blank()
-    if doc.get_view("game") is .Some(g) && g.get_view("terrain") is .Some(tv) {
-        if world.Terrain.from_text(live_encoded(tv)) is .Ok(t) {
-            p.terrain = pe_pcg.Terrain.from_world(t)
-        }
-    }
-    if doc.get_view("scene") is .Some(scene) {
-        if scene.get_view("recipes") is .Some(.Object { keys, values }) {
-            for i in 0u64..keys.len() {
-                if engine.j_opt_str(values[i], "kind") == .Some("collision") {
-                    let _ = p.recipes.insert(keys[i].clone(), values[i].clone())
-                }
+    let .Some(scene) = doc.get_view("scene") else { return fits }
+    if scene.get_view("recipes") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if engine.j_opt_str(values[i], "kind") == .Some("collision") {
+                let _ = p.recipes.insert(keys[i].clone(), values[i].clone())
             }
         }
-        if p.recipes.is_empty() { return cli_list_value(Vec.new<std.json.Value>()) }
-        if scene.get_view("entities") is .Some(.List { items }) {
-            for i in 0u64..items.len() {
-                if (try pe_pcg.Entity.from_json(items[i])) is .Ok(e) { p.entities.push(move e) }
+    }
+    if p.recipes.is_empty() { return fits }
+    if doc.get_view("game") is .Some(g) && g.get_view("terrain") is .Some(ground) && ground.is_object() {
+        match try pe_pcg.Terrain.from_game(ground) {
+            .Ok(t) => { p.terrain = move t }
+            .Err(pe_pcg.PcgError { message }) => fits.faults.push(LiveFitFault { id: .None, why: move message })
+        }
+    }
+    if scene.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            match try pe_pcg.Entity.from_scene(items[i], i) {
+                .Ok(e) => p.entities.push(move e)
+                .Err(pe_pcg.PcgError { message }) => {
+                    fits.faults.push(LiveFitFault { id: engine.j_opt_str(items[i], "id"), why: move message })
+                }
             }
         }
     }
@@ -529,5 +535,6 @@ pub fn live_fit_rows(doc: std.json.Value) -> std.json.Value {
             })
         }
     }
-    pe_pcg.stale_fits(p)
+    if pe_pcg.stale_fits(p) is .List { items } { fits.rows = [items[i].clone() for i in 0u64..items.len()] }
+    fits
 }

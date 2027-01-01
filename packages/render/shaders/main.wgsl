@@ -1611,6 +1611,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     }
     return out;
 }
+/*OE_STAIN_DECL*/
 // Material features in shading.x. Match quality.rs.
 const SHADE_OCCLUSION_MAPS=65536u;
 const SHADE_PARALLAX=131072u;
@@ -2297,6 +2298,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,skin:bool,deep:bool,dx:vec3f,
        base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
        n=paint.normal;painted_glow=paint.glow;
    }
+   /*OE_STAINS*/
    if takes_light{
        base*=1.-.19*wetness;
        rough=mix(rough,max(.118,rough*.384),wetness);

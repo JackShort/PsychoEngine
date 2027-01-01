@@ -260,9 +260,11 @@ fn VirtualTiles.show_film(mut t: VirtualTiles, mut k: Keeper) fails { KeepError,
     t.write_pages(mut k)?
 }
 
-/// Dispatches `virtual_gather.wgsl` over the `R32Uint` feedback attachment and schedules async readback.
+/// Dispatches `virtual_gather.wgsl` over the `R32Uint` feedback attachment. The answer comes a few pictures
+/// later, so a live picture never stands still for it. A film, which is made once and has all its time,
+/// may `wait` for it.
 pub fn VirtualTiles.encode(mut t: VirtualTiles, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, feedback: pe_gpu_abi.ImageView, size: [u32; 2],
-    stride: u32 = VT_STRIDE, first: bool = true, last: bool = true,
+    stride: u32 = VT_STRIDE, first: bool = true, last: bool = true, wait: bool = false,
 ) fails { pe_gpu_abi.AbiError } {
     if !t.active() { return }
     let .Some(g) = t.gpu else { return }
@@ -296,7 +298,9 @@ pub fn VirtualTiles.encode(mut t: VirtualTiles, mut k: Keeper, mut e: pe_gpu_abi
     t.slot_frame[slot] = t.state.frame
     let bytes = t.state.words * 4u32
     e.copy_buffer_to_buffer(g.bits, 0u32, g.ring[slot], 0u32, bytes)
-    e.request_readback(VT_FEEDBACK_READBACK + slot.to_u32(), g.ring[slot], 0u32, bytes)
+    let request = VT_FEEDBACK_READBACK + slot.to_u32()
+    if wait { e.request_readback(request, g.ring[slot], 0u32, bytes) }
+    else { e.read_later(request, g.ring[slot], 0u32, bytes) }
 }
 
 /// Active virtual-feedback readbacks waiting on the GPU.

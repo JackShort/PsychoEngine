@@ -372,38 +372,20 @@ priv fn Arcade.step_post_scripts_after_physics(
     mut events: Vec<SimEvent>,
 ) -> Result<(), str> {
     a.metrics.stamp(4u64)
-    let (tb, ta, ts, tst) = a.physics.body_counts()
+    a.physics.count_rows()
+    let (tb, ta, ts, tst) = a.physics.counted_rows()
     a.telemetry.bodies = tb
     a.telemetry.bodies_active = ta
     a.telemetry.bodies_sleeping = ts
     a.telemetry.bodies_static = tst
-    for pi in 0u64..a.physics.entries.len() {
-        if st.physics_locked { break }
-        let pe = a.physics.entries[pi].view()
-        if !(pe.body.view().kind is .Static) && physics_at_edge(pe.pose.translation) {
-            a.telemetry.bodies_at_edge.push(pe.id.clone())
-        }
-    }
-
     if !st.physics_locked {
-        a.poses.follow(a.physics)
-        a.sync_hierarchy_after_physics()?
+        a.physics.name_rows_at_edge(mut a.telemetry.bodies_at_edge)
+        a.follow_bodies()?
         if a.physics.softbodies is .Some(_) {
             a.sync_softbody_poses()
         }
-    }
-    for i in 0u64..a.physics.entries.len() {
-        if st.physics_locked { break }
-        let body = a.physics.entries[i].view()
-        if body.body.view().kind is .Static || !body.pose.enabled { continue }
-        let .Some(hint) = a.poses.actor_of_body(i) else { continue }
-        let hint_ok = if hint < a.sdk.actor_count() {
-            let act = a.sdk.actor(hint)
-            act.id == body.id
-        } else { false }
-        let ai = if hint_ok { hint }
-            else if a.sdk.find_actor(body.id) is .Some(row) { row } else { continue }
-        a.sdk.follow_body(ai, body.pose.translation, body.pose.rotation)
+        a.follow_spots()
+        a.physics.settle_rows()
     }
     if !a.runtime.frozen("scripts") && (!a.runtime.sequences.staged_actors.is_empty() || !cutscene_staged.is_empty()) {
         a.apply_cutscene_staged(cutscene_staged)
@@ -469,6 +451,7 @@ fn Arcade.step_post_scripts<P: PluginSet>(
         PluginSet.run(mut plugins, .PrePhysics, st.physics_at, a.terrain, mut a.physics, mut a.poses)?
         a.telemetry.bodies_at_edge.clear()
         a.metrics.stamp(3u64)
+        if a.moment_at == tick { a.moment = a.physics_moment() }
         a.physics.step_locked(plugins, a.terrain, a.water_y, tick, a.runtime.locks)?
     } else {
         a.metrics.stamp(3u64)

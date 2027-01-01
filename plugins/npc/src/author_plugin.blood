@@ -42,8 +42,15 @@ priv fn parse_scene_body(v: std.json.Value) -> Option<NpcBody> {
         _ => NpcBodyKind.Dynamic
     }
     let sensor = match json_get_field(v, "sensor") { .Some(.Bool { value }) => value, _ => false }
-    let layer = match json_get_field(v, "layer") { .Some(lv) => (json_as_u32(lv, "layer") catch { _ => 1u32 }), _ => 1u32 }
-    let mask = match json_get_field(v, "mask") { .Some(mv) => (json_as_u32(mv, "mask") catch { _ => 0xffff_ffffu32 }), _ => 0xffff_ffffu32 }
+    let count = |name: str, usual: u32| -> u32 {
+        let .Some(given) = json_get_field(v, name) else { return usual }
+        match (try json_as_u32(given, name)) { .Ok(n) => n, .Err(_) => usual }
+    }
+    let usual = pe_plugin.CollisionBits.default()
+    let bits = pe_plugin.CollisionBits {
+        layer: count("layer", usual.layer), mask: count("mask", usual.mask)
+        overlaps: count("overlaps", usual.overlaps), group: count("group", usual.group)
+    }
     let shape: NpcShape = match json_get_field(v, "shape") {
         .Some(sv) => {
             let stype = match json_get_field(sv, "type") { .Some(.Str { value }) => value, _ => "" }
@@ -64,7 +71,7 @@ priv fn parse_scene_body(v: std.json.Value) -> Option<NpcBody> {
         }
         _ => .Sphere { radius: 0.5f32 }
     }
-    .Some(NpcBody { kind, shape, sensor, layer, mask })
+    .Some(NpcBody { kind, shape, sensor, bits })
 }
 
 priv fn parse_scene_entities(scene_text: str) -> Vec<NpcEntity> {
@@ -268,8 +275,7 @@ priv fn build_authored_world_for_spots(
             .Capsule { radius, half_height } => .Capsule { radius, half_height }
         }
         wb.sensor = nb.sensor
-        wb.layer = nb.layer
-        wb.mask = nb.mask
+        wb.set_bits(nb.bits)
         let _ = phys.insert(e.id, wb, wp.translation, wp.rotation)
     }
     let nav_val_opt: Option<std.json.Value> = match json_get_field(game_val, "play") {

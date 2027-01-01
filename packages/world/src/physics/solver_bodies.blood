@@ -67,6 +67,7 @@ pub struct Rigid {
     pub sensor: bool
     pub layer: u32
     pub mask: u32
+    pub overlaps: u32
     pub group: u32
     pub terrain_on: bool
     pub friction: f32
@@ -108,7 +109,7 @@ pub fn Rigid.clone_rigid(r: Rigid) -> Rigid {
     Rigid {
         id: r.id.clone(), entry_idx: r.entry_idx, kind: r.kind,
         shape: r.shape.clone_shape(),
-        sensor: r.sensor, layer: r.layer, mask: r.mask, group: r.group, terrain_on: r.terrain_on,
+        sensor: r.sensor, layer: r.layer, mask: r.mask, overlaps: r.overlaps, group: r.group, terrain_on: r.terrain_on,
         friction: r.friction, restitution: r.restitution, gravity_scale: r.gravity_scale,
         linear_damping: r.linear_damping, angular_damping: r.angular_damping,
         lock_rotation: r.lock_rotation, can_sleep: r.can_sleep, buoyancy: r.buoyancy,
@@ -121,6 +122,17 @@ pub fn Rigid.clone_rigid(r: Rigid) -> Rigid {
         supported_up: r.supported_up, frame: r.frame, up: r.up, plane: r.plane, ccd: r.ccd,
     }
 }
+
+/// Whether one of the two names the layer of the other among those that it passes through.
+@deterministic
+@inline(always)
+fn Rigid.overlaps_layer(a: Rigid, b: Rigid) -> bool { ((a.overlaps & b.layer) | (b.overlaps & a.layer)) != 0u32 }
+
+/// Whether the two are only reported when they touch, and nothing holds them apart. Every place that
+/// tells solid pairs from others asks here. Whether they meet at all is for the filters.
+@deterministic
+@inline(always)
+fn Rigid.senses(a: Rigid, b: Rigid) -> bool { a.sensor || b.sensor || a.overlaps_layer(b) }
 
 @deterministic
 @inline(always)
@@ -360,6 +372,8 @@ fn Rigid.drift_in_frame(mut r: Rigid, entries: [std.Cow<BodyEntry>], fm: FrameSt
 struct WitnessedPatch {
     pub pair: BodyPair
     pub patch: Patch
+    /// Whether a sweep has to find the contact, because the pair is too fast for a look ahead
+    pub swept: bool = false
 }
 
 @derive(Copy)
@@ -678,7 +692,7 @@ priv fn allows_extended_margin(shape: Shape) -> bool {
 priv fn patch_tick_pair(entries: [std.Cow<BodyEntry>], bodies: [Rigid], terrain: Terrain, gravity: pe_math.DVec3, spec_cfg: f64, tick_dt: f64, i: u64, j: u64) -> Patch {
     let a: view Rigid = bodies[i]
     let b: view Rigid = bodies[j]
-    if a.sensor || b.sensor {
+    if a.senses(b) {
         return patch_at_pair(entries, bodies, terrain, i, j, PHYS_MARGIN)
     }
     let spec = if spec_cfg > 0.0 { pe_math.f64_max(spec_cfg, PHYS_MARGIN) } else { PHYS_MARGIN }

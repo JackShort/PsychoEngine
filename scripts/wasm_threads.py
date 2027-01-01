@@ -3,7 +3,8 @@
 
 The compiler still emits and checks every function. The opt-in build supplies
 the missing WebAssembly thread primitives for the two scoped worker leaves and
-coordinates the freestanding allocator. Native and ordinary WebAssembly builds
+for the two functions through which all of `std.sync.SimPool` reaches its
+threads, and coordinates the freestanding allocator. Native and ordinary WebAssembly builds
 do not use this adapter.
 """
 import os
@@ -266,12 +267,42 @@ declare hidden i8 @pe_thread_settle()
 """
 
 
+# What `std.sync.SimPool` asks for threads. Everything else of it, such as handing out the pieces,
+# is ordinary code above these two, which on wasm32 answer that there is one thread.
+POOL = (
+    ("std.rt.sim_pool_configured_threads", r"fastcc noundef i64 @[^(]+\(\)",
+     "i64", "pe_pool_count()", "pe_pool_count()"),
+    ("std.sync.SimPool.run_scoped", r"fastcc i8 @[^(]+\(i64 noundef %arg_0, ptr [^%]*dereferenceable\(8\) %arg_1\)",
+     "i8", "pe_pool_run(ptr %arg_1, i64 %arg_0)", "pe_pool_run(ptr, i64)"),
+)
+
+
+def man_pool(ir):
+    for name, shape, kind, call, declared in POOL:
+        items = list(re.finditer(rf"^define [^\n]+\${re.escape(name)}\$[a-f0-9]+\([^\n]*\n.*?^\}}", ir, re.M | re.S))
+        if not items:
+            continue
+        header = re.match(rf"define (?:hidden|internal) {shape}", items[0].group())
+        if len(items) != 1 or not header:
+            raise ValueError(f"unexpected Venom WebAssembly ABI for {name}")
+        ir = ir[:items[0].start()] + f"""{header.group()} #0 {{
+  %result = call {kind} @{call}
+  ret {kind} %result
+}}
+declare hidden {kind} @{declared}
+""" + ir[items[0].end():]
+    return ir
+
+
 def lower(ir):
     ir = ir.replace('"target-features"="+simd128', '"target-features"="+atomics,+simd128')
     ir = lock_per_thread(ir)
     if "define private noalias ptr @__blood_wasm_alloc(" in ir:
+        for name, *_ in POOL:
+            if f"${name}$" in ir:
+                raise ValueError(f"{name} shares a unit with the heap and would stay on one thread")
         return lock_runtime(ir)
-    ir = scoped_batches(ir)
+    ir = man_pool(scoped_batches(ir))
     for name, kind, args, call in (
         ("pe_scoped_tick_count", "i64", "", "pe_tick_count()"),
         ("pe_scoped_worker_count", "i64", "", "pe_thread_count()"),
@@ -353,6 +384,7 @@ def link(args):
                 "--import-memory", "--export=__stack_pointer",
                 "--export=pe_thread_control", "--export=pe_thread_lane",
                 "--export=pe_prepare_help", "--export=pe_prepare_stopped",
+                "--export=pe_crew_help",
                 "--export=__wasm_init_tls", "--export=__tls_base",
                 "--export=__tls_size", "--export=__tls_align"])
 

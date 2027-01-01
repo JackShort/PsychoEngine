@@ -1,0 +1,427 @@
+/// Coarser levels that keep the vertices of a model and only draw fewer triangles of them. Joints, blend
+/// shapes, fitted cloth and all else that moves a vertex hold for every level, no page has to arrive when
+/// the level changes, and each costs three indices for a triangle.
+///
+/// A piece counts by itself, since the pieces of a model are often styles of which one shows at a time.
+/// What a removed vertex was off by is measured at rest, in bent poses and with the blend shapes.
+namespace pe_modeler
+
+/// Pixels across the whole model at which each level looks the same, unless levels are asked for.
+priv const SHARED_LADDER:[f64;8]=[5000.0,2200.0,1000.0,450.0,200.0,90.0,40.0,18.0]
+/// How much further off each version of a piece may be than the one before
+priv const SHARED_RUNG:f64=1.3
+priv const SHARED_POSES:u64=3
+priv const SHARED_SHAPES:u64=4
+/// A level that saves less than this share of the triangles of the one before is left out.
+priv const SHARED_LEAST_SAVING:f64=0.2
+priv const SHARED_SAMPLES:u64=4000
+/// How far off a level may be as a share of the whole model. A pixel is next to nothing on a wall, but a
+/// drop of eight pixels that loses one on each side gets smaller as it flies away.
+priv const SHARED_MOST_OFF:f64=0.03
+
+/// The vertices of one piece, numbered from zero.
+priv struct SharedPiece {
+    ids:Vec<u32>
+    indices:Vec<u32>
+    positions:Vec<f32>
+    attributes:Vec<f32>
+    weights:Vec<f32>
+    locks:Vec<u8>
+    /// From corner to corner, in its own space and as it stands in the model
+    own:f64
+    stands:f64
+}
+
+priv struct SharedCut {
+    indices:Vec<u32>
+    error:f64
+    good_to:u64
+    verdict:str
+}
+
+priv fn shared_box(positions:[f32])->DVec3 {
+    let lo=[std.f64.INFINITY;3]
+    let hi=[-std.f64.INFINITY;3]
+    for i in 0..positions.len() {
+        let x=positions[i].to_f64()
+        lo[i%3]=kernel.min(lo[i%3],x)
+        hi[i%3]=kernel.max(hi[i%3],x)
+    }
+    if positions.is_empty() {return DVec3.ZERO}
+    DVec3.new(hi[0]-lo[0],hi[1]-lo[1],hi[2]-lo[2])
+}
+
+/// Matrices of the joints of a skin with each node turned by up to 50 degrees, the same every time.
+priv fn shared_pose(rig:world.Rig,skin:u64,number:u64)->Vec<pe_math.Mat4> {
+    let state=0x5eedu64.wrapping_add(number.wrapping_mul(0x9e37_79b9_7f4a_7c15u64))
+    let nodes=Vec.with_capacity<pe_math.Mat4>(rig.nodes.len())
+    for n in rig.nodes {
+        let axis=pe_math.Vec3.new((compare_random(mut state)-0.5).to_f32(),(compare_random(mut state)-0.5).to_f32(),(compare_random(mut state)-0.5).to_f32())
+        let turn=pe_math.Quat.from_axis_angle(art.vec3_normalize_or(axis,pe_math.Vec3.unit_y()),(0.9*(2.0*compare_random(mut state)-1.0)).to_f32())
+        let own=(n.matrix ?? n.rest.to_mat4()).mul_mat4(pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(),turn,pe_math.Vec3.zero()))
+        nodes.push(match n.parent {.Some(p)=>nodes[p].mul_mat4(own),.None=>own})
+    }
+    let s=rig.skins[skin]
+    [nodes[s.joints[j]].mul_mat4(s.inverse[j]) for j in 0..s.joints.len()]
+}
+
+priv fn shared_place(v:art.ModelVertex,joints:[pe_math.Mat4])->pe_math.Vec3 {
+    let p=pe_math.Vec3.from_array(v.pos)
+    let out=pe_math.Vec3.zero()
+    for k in 0..4 {
+        let j=v.joints[k].to_u64()
+        if v.weights[k]==0u8 || j>=joints.len() {continue}
+        out=out.add(joints[j].transform_point3(p).scale(v.weights[k].to_f32()/255.0f32))
+    }
+    out
+}
+
+/// Metres on the surface for one step of the texture, or zero without a layout.
+priv fn shared_texel(s:art.VisualStream,indices:[u32])->f64 {
+    let there=0.0
+    let laid=0.0
+    for t in 0..indices.len()/3 {
+        let a=s.vertices[indices[3*t].to_u64()]
+        let b=s.vertices[indices[3*t+1].to_u64()]
+        let c=s.vertices[indices[3*t+2].to_u64()]
+        let o=pe_math.Vec3.from_array(a.pos)
+        there+=pe_math.Vec3.from_array(b.pos).sub(o).cross(pe_math.Vec3.from_array(c.pos).sub(o)).length().to_f64()
+        let u=[(b.uv[0]-a.uv[0]).to_f64(),(b.uv[1]-a.uv[1]).to_f64(),(c.uv[0]-a.uv[0]).to_f64(),(c.uv[1]-a.uv[1]).to_f64()]
+        laid+=std.f64.abs(u[0]*u[3]-u[1]*u[2])
+    }
+    if laid<=1.0e-12 {0.0} else {std.f64.sqrt(there/laid)}
+}
+
+/// The places on open borders of a piece. Two triangles meet elsewhere.
+priv fn shared_rim(positions:[DVec3],indices:[u32])->Vec<u32> {
+    let same=mesh_point_ids(positions)
+    let edges=Map.new<(u32,u32),u32>()
+    for i in 0..indices.len() {
+        let a=same[indices[i].to_u64()]
+        let b=same[indices[if i%3==2 {i-2} else {i+1}].to_u64()]
+        let key=(std.num.min(a,b),std.num.max(a,b))
+        edges.insert(key,(edges.get_cloned(key) ?? 0u32)+1u32)
+    }
+    let open=Vec.filled<bool>(positions.len(),false)
+    for (key,count) in edges.entries() {
+        if count!=1u32 {continue}
+        open[key.0.to_u64()]=true
+        open[key.1.to_u64()]=true
+    }
+    [i.to_u32() for i in 0..positions.len() if open[same[i].to_u64()]]
+}
+
+priv fn shared_piece(file:art.ModelFile,piece:u64,size:f64,stands:f64,poses:[Vec<pe_math.Mat4>])->SharedPiece {
+    let p: view art.Piece=file.model.pieces[piece]
+    let s: view art.VisualStream=file.stream
+    let whole=s.indices.view_of()[p.first.to_u64()..p.first.to_u64()+p.count.to_u64()]
+    let lookup=Map.new<u32,u32>()
+    let ids=Vec.new<u32>()
+    let indices=Vec.with_capacity<u32>(whole.len())
+    for id in whole {
+        let own=match lookup.get_cloned(id) {
+            .Some(n)=>n
+            .None=>{
+                let n=ids.len().to_u32()
+                lookup.insert(id,n)
+                ids.push(id)
+                n
+            }
+        }
+        indices.push(own)
+    }
+    let positions=Vec.with_capacity<f32>(3*ids.len())
+    for id in ids {for x in s.vertices[id.to_u64()].pos {positions.push(x)}}
+    let across=shared_box(positions)
+    let side=kernel.max(across.x,kernel.max(across.y,across.z))
+    let own=across.length()
+    // The reducer measures in sides of the box around the piece.
+    let metre=(1.0/kernel.max(side,1.0e-12)).to_f32()
+    let model=(size*own/kernel.max(stands,1.0e-12)).to_f32()*metre
+    let weights:Vec<f32> = [0.01f32*model,0.01f32*model,0.01f32*model]
+    let texel=shared_texel(s,whole).to_f32()*0.5f32*metre
+    if texel>0.0f32 {weights.push(texel);weights.push(texel)}
+    let first=s.vertices[ids[0].to_u64()].color
+    let painted=for id in ids {if s.vertices[id.to_u64()].color!=first {break true}} else {false}
+    if painted {for _ in 0..4 {weights.push(0.03f32*model)}}
+    let windy=p.material.wind is .Some(_)
+    if windy {weights.push(0.06f32*model)}
+    let bends=if p.skin is .Some(_) {poses.len()} else {0u64}
+    for _ in 0..3*bends {weights.push(metre)}
+    let shapes=match p.morph {.Some(span)=>span.scales.len(),.None=>0u64}
+    let mixes=std.num.min(shapes,SHARED_SHAPES)
+    for _ in 0..3*mixes {weights.push(metre)}
+    let attributes=Vec.with_capacity<f32>(ids.len()*weights.len())
+    for id in ids {
+        let v=s.vertices[id.to_u64()]
+        for k in 0..3 {attributes.push(v.normal[k].to_f32()/127.0f32)}
+        if texel>0.0f32 {attributes.push(v.uv[0]);attributes.push(v.uv[1])}
+        if painted {for k in 0..4 {attributes.push(v.color[k].to_f32()/255.0f32)}}
+        if windy {attributes.push(pe_math.f32_max(v.normal[3].to_f32()/127.0f32,0.0f32))}
+        for b in 0..bends {for x in shared_place(v,poses[b]).to_array() {attributes.push(x)}}
+        if p.morph is .Some(span) {
+            // More shapes than there is room for are mixed with fixed signs, so what one of them is off
+            // by shows in all the mixes.
+            let sums=[pe_math.Vec3.zero();4]
+            for k in 0..shapes {
+                let d=span.delta_at(s,k,id).displacement(span.scales[k])
+                if shapes<=SHARED_SHAPES {sums[k]=d;continue}
+                for m in 0..mixes {
+                    let flip=(k.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)>>(40u64+m))&1u64
+                    sums[m]=if flip==1 {sums[m].sub(d)} else {sums[m].add(d)}
+                }
+            }
+            for m in 0..mixes {for x in sums[m].to_array() {attributes.push(x)}}
+        }
+    }
+    SharedPiece{ids:move ids,indices:move indices,positions:move positions,attributes:move attributes,weights:move weights,locks:[],own,stands}
+}
+
+/// Where the border of a piece meets that of another, both keep their vertices, so no level opens a gap.
+priv fn shared_locks(mut pieces:Vec<SharedPiece>) {
+    let points=Vec.new<DVec3>()
+    let owner=Vec.new<(u64,u32)>()
+    for i in 0..pieces.len() {
+        let p: view SharedPiece=pieces[i]
+        let places=[DVec3.new(p.positions[3*k].to_f64(),p.positions[3*k+1].to_f64(),p.positions[3*k+2].to_f64()) for k in 0..p.ids.len()]
+        for v in shared_rim(places,p.indices) {
+            points.push(places[v.to_u64()])
+            owner.push((i,v))
+        }
+    }
+    let same=mesh_point_ids(points)
+    let met=Vec.filled<bool>(points.len(),false)
+    for i in 0..same.len() {if owner[i].0!=owner[same[i].to_u64()].0 {met[same[i].to_u64()]=true}}
+    for i in 0..same.len() {
+        if !met[same[i].to_u64()] {continue}
+        let (piece,v)=owner[i]
+        if pieces[piece].locks.is_empty() {pieces[piece].locks=Vec.filled<u8>(pieces[piece].ids.len(),0u8)}
+        pieces[piece].locks[v.to_u64()]=1u8
+    }
+}
+
+priv fn shared_whole(p:SharedPiece)->SharedCut {SharedCut{indices:p.indices.clone(),error:0.0,good_to:8192,verdict:""}}
+
+priv fn shared_spec(p:SharedPiece,triangles:u64,error:f64)->art.MeshoptSimplifySpec {
+    art.MeshoptSimplifySpec{
+        target_index_count:(3*triangles).to_u32(),target_error:error.to_f32(),reach:error.to_f32()
+        options:art.MESHOPT_OPT_ERROR_ABSOLUTE|art.MESHOPT_OPT_REGULARIZE
+        vertex_stride:12u32,vertex_count:p.ids.len().to_u32(),attribute_count:p.weights.len().to_u32()
+    }
+}
+
+/// What came out of comparing some versions of a piece, from fine to coarse, with the whole of it.
+priv struct SharedTries {
+    rungs:Vec<art.MeshRung>
+    cuts:Vec<Option<SharedCut>>
+}
+
+priv fn SharedTries.passes(t:SharedTries,k:u64,pixels:f64)->Option<bool> {
+    match t.cuts[k] {.Some(c)=>.Some(c.good_to.to_f64()>=pixels),.None=>.None}
+}
+
+/// The coarsest version known to look the same up to this many pixels, by what is known so far.
+priv fn SharedTries.best(t:SharedTries,pixels:f64)->Option<u64> {
+    let k=t.cuts.len()
+    while k>0 {
+        k-=1
+        if t.passes(k,pixels) is .Some(true) {return .Some(k)}
+    }
+    .None
+}
+
+/// The version worth comparing next for a level, or nothing once the coarsest one that passes is known.
+/// `first` is how far off it is likely to be.
+priv fn SharedTries.next(t:SharedTries,first:f64,pixels:f64)->Option<u64> {
+    let count=t.cuts.len()
+    if count==0 {return .None}
+    let good=t.best(pixels)
+    let from=match good {.Some(g)=>g+1,.None=>0}
+    let to=for k in from..count {if t.passes(k,pixels) is .Some(false) {break k}} else {count}
+    if from==to {return .None}
+    if to<count {return .Some(from+(to-from-1)/2)}
+    // Nothing coarser was seen to fail. One that is good for far more pixels lets us go further at once.
+    let aim=match good {
+        .Some(g)=>t.rungs[g].limit.to_f64()*(match t.cuts[g] {.Some(c)=>kernel.min(0.8*c.good_to.to_f64()/pixels,4.0),.None=>1.0})
+        .None=>first
+    }
+    let k=from
+    while k+1<count && t.rungs[k+1].limit.to_f64()<=aim {k+=1}
+    .Some(k)
+}
+
+/// The coarsest version of every piece for each number of pixels across the whole model that looks the
+/// same. One run of the reducer makes all versions of a piece, and what a comparison tells holds for
+/// every level.
+priv fn shared_search(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudge],ladder:[f64],size:f64)->Vec<Vec<SharedCut>> {
+    let first=|i:u64,pixels:f64|->f64 {size/pixels*pieces[i].own/kernel.max(pieces[i].stands,1.0e-12)}
+    let known=kernel.check.each(pieces.len(),1,|i:u64|->SharedTries {
+        let limits=Vec.new<f32>()
+        let last=kernel.min(4.0*first(i,ladder[ladder.len()-1]),first(i,1.0/SHARED_MOST_OFF))
+        let limit=0.3*first(i,ladder[0])
+        while limit<last {
+            limits.push(limit.to_f32())
+            limit*=SHARED_RUNG
+        }
+        let p: view SharedPiece=pieces[i]
+        let rungs=art.mesh_simplify_rungs(p.indices,p.positions,p.attributes,p.weights,p.locks,shared_spec(p,1,last),limits,0.97f32)
+        let cuts:Vec<Option<SharedCut>> = [.None for _ in 0..rungs.len()]
+        SharedTries{rungs:move rungs,cuts:move cuts}
+    })
+    while true {
+        let jobs=Vec.new<(u64,u64)>()
+        for i in 0..pieces.len() {
+            let own=jobs.len()
+            for pixels in ladder {
+                let .Some(k)=known[i].next(first(i,pixels),pixels) else {continue}
+                let there=for j in own..jobs.len() {if jobs[j].1==k {break true}} else {false}
+                if !there {jobs.push((i,k))}
+            }
+        }
+        if jobs.is_empty() {break}
+        let made=kernel.check.each(jobs.len(),1,|j:u64|->SharedCut {
+            let (i,k)=jobs[j]
+            let rung: view art.MeshRung=known[i].rungs[k]
+            shared_cut(file,pieces[i],judges[i],i,rung.indices,rung.error.to_f64(),size)
+        })
+        made.reverse()
+        for (i,k) in jobs {known[i].cuts[k]=.Some(made.pop() ?? shared_whole(pieces[i]))}
+    }
+    let out=Vec.with_capacity<Vec<SharedCut>>(pieces.len())
+    for i in 0..pieces.len() {
+        let own=Vec.with_capacity<SharedCut>(ladder.len())
+        for pixels in ladder {
+            own.push(match known[i].best(pixels) {
+                .Some(b)=>match known[i].cuts[b] {
+                    .Some(c)=>SharedCut{indices:c.indices.clone(),error:c.error,good_to:c.good_to,verdict:c.verdict.clone()}
+                    .None=>shared_whole(pieces[i])
+                }
+                .None=>shared_whole(pieces[i])
+            })
+        }
+        out.push(move own)
+    }
+    out
+}
+
+/// What was asked for, one level after the other.
+priv fn shared_wanted(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudge],wants:[LevelWant],total:u64,size:f64)->Vec<Vec<SharedCut>> {
+    let made=kernel.check.each(pieces.len()*wants.len(),1,|k:u64|->SharedCut {
+        let (i,w)=(k/wants.len(),wants[k%wants.len()])
+        let p: view SharedPiece=pieces[i]
+        let error=match w.error {.Some(e)=>e*p.own/kernel.max(p.stands,1.0e-12),.None=>std.f32.MAX.to_f64()}
+        let triangles=match w.triangles {.Some(n)=>std.num.max(n*(p.indices.len()/3)/total,1),.None=>0}
+        let spec=shared_spec(p,triangles,error)
+        let (kept,result)=art.MeshoptSeam.simplify_with_attributes(art.PureQemMeshopt{},p.indices,p.positions,p.attributes,p.weights,p.locks,spec)
+        if kept.is_empty() || kept.len()>=p.indices.len() {return shared_whole(p)}
+        shared_cut(file,p,judges[i],i,kept,result.result_error.to_f64(),size)
+    })
+    made.reverse()
+    let out=Vec.with_capacity<Vec<SharedCut>>(pieces.len())
+    for i in 0..pieces.len() {
+        let own=Vec.with_capacity<SharedCut>(wants.len())
+        for _ in 0..wants.len() {own.push(made.pop() ?? shared_whole(pieces[i]))}
+        out.push(move own)
+    }
+    out
+}
+
+/// Replaces the levels of a model by ones that share its vertices, and says what each is good for.
+priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant])->Vec<LodRow> fails {pe_plugin.PluginError} {
+    if file.model.detail is .Some(_) {
+        fail pe_plugin.refused("levels_shared","These levels need the finest mesh to be the one that is always in memory. Make the model without levels first.","{\"fix\":\"levels: []\"}")
+    }
+    for w in wants {
+        if w.maps is .Some(_) || w.shell is .Some(_) || w.inherited {
+            fail pe_plugin.refused("levels_shared","A level that shares the vertices takes triangles and error only.","{}")
+        }
+    }
+    file.model.steps.clear()
+    let total=0u64
+    for p in file.model.pieces {total+=p.count.to_u64()/3}
+    file.stream.indices.truncate(file.model.own_end())
+    let set=mesh_rest(mesh_set_from_model_file(file,0,true))
+    let count=file.model.pieces.len()
+    let size=if set.bounds() is .Some(b) {b.size().length()} else {0.0}
+    if !(size>0.0) {return []}
+    let stand=Vec.with_capacity<f64>(count)
+    for p in set.pieces {
+        let b=kernel.Bounds.of(p.positions) ?? kernel.Bounds{min:DVec3.ZERO,max:DVec3.ZERO}
+        stand.push(b.size().length())
+    }
+    let poses=[[shared_pose(file.model.rig,skin,k) for k in 0..SHARED_POSES] for skin in 0..file.model.rig.skins.len()]
+    let none:Vec<Vec<pe_math.Mat4>> = []
+    let pieces=kernel.check.each(count,1,|i:u64|->SharedPiece {
+        shared_piece(file,i,size,stand[i],if file.model.pieces[i].skin is .Some(skin) {poses[skin].view_of()} else {none.view_of()})
+    })
+    shared_locks(mut pieces)
+    let levels=if wants.is_empty() {SHARED_LADDER.len()} else {wants.len()}
+    let judges=kernel.check.each(count,1,|i:u64|->SharedJudge {
+        shared_judge(file,i,pieces[i],if file.model.pieces[i].skin is .Some(skin) {poses[skin].view_of()} else {none.view_of()})
+    })
+    let cuts=if wants.is_empty() {shared_search(file,pieces,judges,SHARED_LADDER,size)} else {shared_wanted(file,pieces,judges,wants,total,size)}
+    // What the whole model is good for is what its worst piece is.
+    let rows=Vec.new<LodRow>()
+    for level in 0..levels {
+        let row=LodRow{level:0,triangles:0,vertices:0,bytes:0,verdict:"",way:"shared",error:0.0,good_to:8192}
+        for i in 0..count {
+            let cut: view SharedCut=cuts[i][level]
+            row.triangles+=cut.indices.len()/3
+            row.error=kernel.max(row.error,cut.error)
+            if cut.good_to<row.good_to {
+                row.good_to=cut.good_to
+                row.verdict="Piece $i: ${cut.verdict}"
+            }
+        }
+        row.bytes=row.triangles*12
+        row.error=kernel.round(row.error*100000.0)/100000.0
+        rows.push(move row)
+    }
+    let kept=Vec.new<u64>()
+    let before=total
+    for level in 0..levels {
+        if rows[level].good_to<1 {continue}
+        if rows[level].triangles.to_f64()>before.to_f64()*(1.0-SHARED_LEAST_SAVING) {continue}
+        // A coarser one that is good for as many pixels does all that this one could.
+        let beaten=for k in level+1..levels {
+            if rows[k].good_to>=rows[level].good_to && rows[k].triangles<=rows[level].triangles {break true}
+        } else {false}
+        if beaten {continue}
+        before=rows[level].triangles
+        kept.push(level)
+    }
+    let made=Vec.new<LodRow>()
+    for n in 0..kept.len() {
+        let row=rows[kept[n]].clone()
+        row.level=n+1
+        made.push(move row)
+    }
+    let pixels=level_pixels(made)
+    for n in 0..kept.len() {
+        let ranges=Vec.with_capacity<[u32;2]>(count)
+        let ordered=kernel.check.each(count,1,|i:u64|->Vec<u32> {
+            art.MeshoptSeam.optimize_vertex_cache(art.PureQemMeshopt{},cuts[i][kept[n]].indices,pieces[i].ids.len())
+        })
+        for i in 0..count {
+            ranges.push([file.stream.indices.len().to_u32(),ordered[i].len().to_u32()])
+            for v in ordered[i] {file.stream.indices.push(pieces[i].ids[v.to_u64()])}
+        }
+        file.model.steps.push(art.ModelStep{below:pixels[n],ranges:move ranges})
+    }
+    made
+}
+
+/// Writes the levels into a cooked model and names it anew.
+priv fn shared_cook(move cooked:CookedModel,wants:[LevelWant])->CookedModel fails {pe_plugin.PluginError} {
+    let start=std.perf.now_ns()
+    let CookedModel{file,notices,..}=move cooked
+    let rows=shared_levels(mut file,wants)?
+    let (mesh_id,_)=art.model_mesh_ids(file)
+    file.model.mesh_id=move mesh_id
+    let bytes=file.write()
+    let _verified=art.ModelFile.read(bytes) catch {
+        e=>fail pe_plugin.refused("cook_failed","Cooked VMD1 failed validation: ${e}","{}")
+    }
+    let digest=pe_codec.digest(bytes)
+    CookedModel{file:move file,bytes:move bytes,digest,levels:move rows,notices:move notices,levels_ns:std.perf.now_ns()-start}
+}

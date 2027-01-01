@@ -182,7 +182,7 @@ SWALLOWED_ERRORS_BY_PKG: dict[str, int] = {
     "plugins/modeler": 11,
     "plugins/navigation": 1,
     "plugins/network": 64,
-    "plugins/npc": 30,
+    "plugins/npc": 28,
     "plugins/ocean": 3,
     "plugins/path-tracer": 14,
     "plugins/pcg": 2,

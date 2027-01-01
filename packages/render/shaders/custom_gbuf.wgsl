@@ -624,6 +624,7 @@ fn relief_link(slot:u32)->vec2u{
     return vec2u(clusters[base],clusters[base+1u]);
 }
 struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
+/*OE_STAIN_DECL*/
 fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,ldx:vec3f,ldy:vec3f,frag_tag:u32)->Paint{
     var out=Paint(base,rough,0.,mapped,0.,vec3f(0.));
     // Accumulate the optional fluid layer in one order-independent pass.
@@ -881,6 +882,7 @@ fn told_surface(v:Varying,by:Slopes)->Told{
         base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
         n=paint.normal;painted_glow=paint.glow;
     }
+    /*OE_STAINS*/
     if !custom_unlit{
         base*=1.-.19*wetness;
         rough=mix(rough,max(.118,rough*.384),wetness);

@@ -52,7 +52,7 @@
 @pe_shelves = private global [146 x [16 x i64]] zeroinitializer, align 128
 @pe_shelf_bytes = private global i32 0, align 128
 @pe_cache = private thread_local global [98 x %PeCache] zeroinitializer, align 16
-@pe_cpu = private global [192 x i32] zeroinitializer, align 128
+@pe_cpu = private global [224 x i32] zeroinitializer, align 128
 @pe_lane = private thread_local global i32 0, align 4
 @pe_inside = private thread_local global i32 0, align 4
 @pe_owned = private thread_local global ptr null, align 4
@@ -1073,6 +1073,21 @@ define void @pe_thread_lane(i32 %role) "wasm-export-name"="pe_thread_lane" {
 ; 0 = wake counter, 1 = active helpers, 2 = shutdown. 4/5 count real draws
 ; and tick batches completed by dedicated helpers. 16 and 32 start the two
 ; job lanes. Each holds a gate, next index, job count, closure and trap flag.
+;
+; The simulation has a crew of its own (role 5), so that its long jobs keep no
+; helper from a draw: 192 = wake counter, 193 = active crew, 194 = most threads
+; of the simulation, itself included, where 0 sets no limit, 195 = how many of
+; the crew are parked. 37 counts the jobs that they completed.
+define private i32 @pe_crew_size() nounwind {
+  %there = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 193) acquire, align 4
+  %most = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 194) monotonic, align 4
+  %beside = sub i32 %most, 1
+  %fewer = icmp ult i32 %beside, %there
+  %n = select i1 %fewer, i32 %beside, i32 %there
+  ret i32 %n
+}
+
+; Threads for short jobs. Without a crew the simulation borrows idle draw helpers.
 define hidden i64 @pe_thread_count() nounwind {
   %role = load i32, ptr @pe_lane
   %owner = icmp ult i32 %role, 2
@@ -1080,10 +1095,48 @@ define hidden i64 @pe_thread_count() nounwind {
   %outside = icmp eq i32 %inside, 0
   %allowed = and i1 %owner, %outside
   %workers = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 1) acquire, align 4
-  %helpers = select i1 %allowed, i32 %workers, i32 0
+  %crew = call i32 @pe_crew_size()
+  %tick = icmp eq i32 %role, 1
+  %manned = icmp ne i32 %crew, 0
+  %own = and i1 %tick, %manned
+  %mine = select i1 %own, i32 %crew, i32 %workers
+  %helpers = select i1 %allowed, i32 %mine, i32 0
   %total = add i32 %helpers, 1
   %n = zext i32 %total to i64
   ret i64 %n
+}
+
+; Threads for SimPool of Venom, whose jobs can take as long as a tick. So the
+; simulation counts only its crew.
+define hidden i64 @pe_pool_count() nounwind {
+  %role = load i32, ptr @pe_lane
+  %tick = icmp eq i32 %role, 1
+  %crew = call i32 @pe_crew_size()
+  %none = icmp eq i32 %crew, 0
+  %alone = and i1 %tick, %none
+  %n = call i64 @pe_thread_count()
+  %threads = select i1 %alone, i64 1, i64 %n
+  ret i64 %threads
+}
+
+; SimPool.run_scoped of Venom. The job itself claims its pieces of work, so a
+; seat that a thread takes late finds nothing left and costs nothing.
+define hidden i8 @pe_pool_run(ptr %job, i64 %seats) nounwind {
+entry:
+  %threads = call i64 @pe_pool_count()
+  %helped = icmp ugt i64 %threads, 1
+  %wide = icmp ugt i64 %seats, 1
+  %use = and i1 %helped, %wide
+  br i1 %use, label %lend, label %here
+lend:
+  %done = call i8 @pe_thread_dispatch(ptr %job, i64 %seats)
+  ret i8 0
+here:
+  %code = load ptr, ptr %job
+  %capture = getelementptr ptr, ptr %job, i32 1
+  %env = load ptr, ptr %capture
+  %ignored = call fastcc i8 %code(i64 0, ptr %env)
+  ret i8 0
 }
 
 define hidden i64 @pe_tick_count() nounwind {
@@ -1096,8 +1149,12 @@ define hidden i64 @pe_tick_count() nounwind {
 
 ; The job descriptor is a Venom scoped closure {code, environment}. Job
 ; indices are claimed exactly once. No reference escapes the join below.
+; As the runtime's own job runner does, a helper sets its scratch memory back
+; to where the job found it.
 define private void @pe_drain(ptr %base, i1 %helper) nounwind {
 entry:
+  %scratch = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)
+  %clean = load i64, ptr %scratch, align 8
   %next = getelementptr i32, ptr %base, i32 1
   %limit = getelementptr i32, ptr %base, i32 2
   %count = load i32, ptr %limit
@@ -1107,8 +1164,13 @@ entry:
   %capture = getelementptr ptr, ptr %descriptor, i32 1
   %env = load ptr, ptr %capture
   %tick = icmp eq ptr %base, getelementptr (i32, ptr @pe_cpu, i32 32)
-  %yielding = and i1 %tick, %helper
-  %metric = select i1 %tick, ptr getelementptr (i32, ptr @pe_cpu, i32 5), ptr getelementptr (i32, ptr @pe_cpu, i32 4)
+  %role = load i32, ptr @pe_lane
+  %crew = icmp eq i32 %role, 5
+  %lent = xor i1 %crew, true
+  %guest = and i1 %helper, %lent
+  %yielding = and i1 %tick, %guest
+  %theirs = select i1 %tick, ptr getelementptr (i32, ptr @pe_cpu, i32 5), ptr getelementptr (i32, ptr @pe_cpu, i32 4)
+  %metric = select i1 %crew, ptr getelementptr (i32, ptr @pe_cpu, i32 37), ptr %theirs
   br label %check
 check:
   br i1 %yielding, label %priority, label %claim
@@ -1125,6 +1187,7 @@ call:
   %ignored = call fastcc i8 %code(i64 %i, ptr %env)
   br i1 %helper, label %record, label %check
 record:
+  call void @__blood_arena_restore(i64 %clean)
   %served = atomicrmw add ptr %metric, i32 1 monotonic
   br label %check
 done:
@@ -1166,13 +1229,35 @@ publish:
   %fault = getelementptr i32, ptr %base, i32 4
   %count = trunc i64 %jobs to i32
   store atomic i32 0, ptr %next monotonic, align 4
-  store i32 %count, ptr %limit
+  store atomic i32 %count, ptr %limit monotonic, align 4
   store ptr %descriptor, ptr %slot
   store atomic i32 0, ptr %fault monotonic, align 4
   store ptr %base, ptr @pe_owned
-  store atomic i32 1, ptr %base release, align 4
+  store atomic i32 1, ptr %base seq_cst, align 4
+  %crew = call i32 @pe_crew_size()
+  %manned = icmp ne i32 %crew, 0
+  %own = and i1 %tick, %manned
+  br i1 %own, label %crewed, label %borrowed
+crewed:
+  ; Who still watches needs no call. So the phases of a tick after the first wake nobody.
+  %signal = atomicrmw add ptr getelementptr (i32, ptr @pe_cpu, i32 192), i32 1 seq_cst
+  %asleep = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 195) seq_cst, align 4
+  %there = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 193) monotonic, align 4
+  %awake = sub i32 %there, %asleep
+  %others = sub i32 %count, 1
+  %few = icmp ult i32 %others, %crew
+  %wanted = select i1 %few, i32 %others, i32 %crew
+  %missing = sub i32 %wanted, %awake
+  %short = icmp sgt i32 %missing, 0
+  br i1 %short, label %rouse, label %work
+rouse:
+  %up = call i32 @llvm.wasm.memory.atomic.notify(ptr getelementptr (i32, ptr @pe_cpu, i32 192), i32 %missing)
+  br label %work
+borrowed:
   %pulse = atomicrmw add ptr @pe_cpu, i32 1 release
   %woke = call i32 @llvm.wasm.memory.atomic.notify(ptr @pe_cpu, i32 16)
+  br label %work
+work:
   call void @pe_drain(ptr %base, i1 false)
   call void @pe_finish(ptr %base)
   store ptr null, ptr @pe_owned
@@ -1356,8 +1441,74 @@ retry:
   ret i32 1
 }
 
+; Takes a seat in the lane of the simulation if one is free. Returns 0 if there is none.
+define private i32 @pe_crew_join() nounwind {
+entry:
+  %lane = getelementptr i32, ptr @pe_cpu, i32 32
+  br label %look
+look:
+  %state = load atomic i32, ptr %lane acquire, align 4
+  %open = trunc i32 %state to i1
+  br i1 %open, label %seats, label %no
+seats:
+  %next = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 33) monotonic, align 4
+  %limit = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 34) monotonic, align 4
+  %left = icmp ult i32 %next, %limit
+  br i1 %left, label %room, label %no
+room:
+  %joined = lshr i32 %state, 1
+  %most = call i32 @pe_crew_size()
+  %free = icmp ult i32 %joined, %most
+  br i1 %free, label %join, label %no
+join:
+  %taken = add i32 %state, 2
+  %pair = cmpxchg ptr %lane, i32 %state, i32 %taken acq_rel acquire
+  %yes = extractvalue { i32, i1 } %pair, 1
+  br i1 %yes, label %work, label %look
+work:
+  store ptr %lane, ptr @pe_claimed
+  call void @pe_drain(ptr %lane, i1 true)
+  call void @pe_leave(ptr %lane)
+  ret i32 1
+no:
+  ret i32 0
+}
+
+; One of the crew works as long as there is work and then watches for more. The phases of a
+; tick follow each other closely, and waking a parked thread takes longer than most of them
+; are apart. Returns when it is time to park.
+define void @pe_crew_help() "wasm-export-name"="pe_crew_help" {
+entry:
+  br label %look
+look:
+  %budget = phi i32 [ 0, %entry ], [ 40000, %look ], [ %left, %news ]
+  %seen = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 192) acquire, align 4
+  %did = call i32 @pe_crew_join()
+  %worked = icmp ne i32 %did, 0
+  br i1 %worked, label %look, label %watch
+watch:
+  %left = phi i32 [ %budget, %look ], [ %less, %wait ]
+  %now = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 192) monotonic, align 4
+  %same = icmp eq i32 %now, %seen
+  br i1 %same, label %idle, label %news
+news:
+  %stop = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 2) monotonic, align 4
+  %stopping = icmp ne i32 %stop, 0
+  br i1 %stopping, label %done, label %look
+idle:
+  %cold = icmp eq i32 %left, 0
+  br i1 %cold, label %done, label %wait
+wait:
+  %less = sub i32 %left, 1
+  br label %watch
+done:
+  ret void
+}
+
 define i32 @pe_prepare_help() "wasm-export-name"="pe_prepare_help" {
 entry:
+  %crew = call i32 @pe_crew_size()
+  %manned = icmp ne i32 %crew, 0
   br label %try_lanes
 try_lanes:
   %beside = call i32 @pe_side_join(ptr @pe_side)
@@ -1370,7 +1521,9 @@ lanes:
 spare:
   %tick_beside = call i32 @pe_side_join(ptr getelementptr (i32, ptr @pe_side, i32 16))
   %unasked = icmp eq i32 %tick_beside, 0
-  br i1 %unasked, label %last, label %yes
+  br i1 %unasked, label %spare_tick, label %yes
+spare_tick:
+  br i1 %manned, label %check_warm, label %last
 last:
   %tick = call i32 @pe_join(ptr getelementptr (i32, ptr @pe_cpu, i32 32))
   %did_tick = icmp ne i32 %tick, 0
@@ -1392,8 +1545,9 @@ warm_check:
   %w1 = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 16) monotonic, align 4
   %w2 = load atomic i32, ptr getelementptr (i32, ptr @pe_side, i32 16) monotonic, align 4
   %w3 = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 32) monotonic, align 4
+  %asked = select i1 %manned, i32 0, i32 %w3
   %o01 = or i32 %w0, %w1
-  %o23 = or i32 %w2, %w3
+  %o23 = or i32 %w2, %asked
   %oall = or i32 %o01, %o23
   %any_open = and i32 %oall, 1
   %has_work = icmp ne i32 %any_open, 0

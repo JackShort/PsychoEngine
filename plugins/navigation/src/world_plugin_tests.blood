@@ -409,6 +409,34 @@ test "author host: configure, inspect all 6 tables, route, real check invalidati
     assert post_clr.contains("\"configured\":false")
 }
 
+test "an inspection counts as blockers what the body of the actor collides with, as its route does" {
+    for (bits, count) in [("", 2u64), (",\"overlaps\":4", 1u64), (",\"group\":7", 1u64), (",\"overlaps\":4,\"group\":9", 1u64), (",\"group\":9", 2u64)] {
+        let scene = r#"{"schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"cam","components":{"Transform":{"translation":[0,5,9]},"Camera":{"target":[0,0,0],"fov":50}}},
+            {"id":"walker","name":"walker","components":{"Transform":{"translation":[-4.25,0.9,0.25]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}BITS}}},
+            {"id":"limb","name":"limb","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Body":{"kind":"kinematic","layer":4,"group":7,"shape":{"type":"box","halfExtents":[0.2,1.0,4.0]}}}},
+            {"id":"crate","name":"crate","components":{"Transform":{"translation":[0,1,3.0]},"Driver":{},"Body":{"kind":"kinematic","mask":5,"overlaps":2,"shape":{"type":"box","halfExtents":[0.5,1.0,0.7]}}}}
+        ]}"#.replace("BITS", bits)
+        let game = r#"{"schema":1,"id":"author_nav","name":"AuthorNav","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{}}}"#
+        let host = MockAuthorHost.new(game, scene)
+        let .Ok(_) = host.call("navigation.configure", r#"{"value":{"bounds":[-6,-4,6,4],"cell":0.5,"profiles":{"walk":{"overlaps":0}}}}"#) else { assert false; return }
+        let .Ok(text) = host.call("navigation.inspect", "{\"actor\":\"walker\"}") else { assert false; return }
+        let seen = std.json.Value.parse(text) catch { _ => { assert false; return } }
+        assert seen.get_view("blockerCount") == .Some(std.json.Value.from_u64(count))
+        let .Ok(rows) = host.call("navigation.inspect", "{\"actor\":\"walker\",\"table\":\"blockers\",\"limit\":16}") else { assert false; return }
+        assert rows.contains("\"id\":\"limb\"") == (count == 2u64) && rows.contains("\"id\":\"crate\"")
+        // Each row says why the body is in the way
+        assert rows.contains("\"layer\":1,\"mask\":5,\"overlaps\":2,\"group\":0}")
+        assert rows.contains("\"layer\":4,\"mask\":4294967295,\"overlaps\":0,\"group\":7}") == (count == 2u64)
+        let .Ok(cells) = host.call("navigation.inspect", "{\"actor\":\"walker\",\"table\":\"cells\",\"limit\":256}") else { assert false; return }
+        assert cells.contains("\"body\":\"limb\"") == (count == 2u64)
+        let .Ok(route) = host.call("navigation.route", "{\"actor\":\"walker\",\"to\":[4.25,0,0.25]}") else { assert false; return }
+        let way = std.json.Value.parse(route) catch { _ => { assert false; return } }
+        assert way.get_view("status") == .Some(std.json.Value.Str { value: if count == 2u64 { "blocked" } else { "ready" } })
+        assert way.get_view("navigationRevision") == seen.get_view("navigationRevision")
+    }
+}
+
 test "navigation mesh repair epoch rewinds with the world, including the initial state" {
     let game = r#"{"schema":1,"id":"mesh_rewind","name":"Mesh rewind","scene":"main","seed":1,"tickLimit":240,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-2},"play":{"state":{},"controls":{},"navigation":{"bounds":[-4,-4,4,4],"cell":1}}}"#
     let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,5,8]},"Camera":{"target":[0,0,0],"fov":55}}}]}"#

@@ -444,10 +444,78 @@ priv fn alike_prints(a: Vec<Footprint>, b: Vec<Footprint>) -> bool {
     true
 }
 
+/// A cone around everything that a picture shows. It decides which marks get a row when there are
+/// more marks than rows.
+@derive(Copy)
+pub struct DecalSight {
+    pub eye: pe_math.Vec3
+    pub along: pe_math.Vec3
+    /// Tangent of the angle between the middle and the corners of the picture
+    pub spread: f32
+}
+
+pub fn DecalSight.of(lens: Lens) -> Option<DecalSight> {
+    let along = lens.target.sub(lens.eye)
+    if !along.is_finite() || along.length_squared() < 0.00000001f32 { return .None }
+    let up = std.f32.tan(pe_math.f32_clamp(lens.fov, 1.0f32, 170.0f32) * 0.5f32 * 0.017453292f32)
+    let wide = std.num.max(lens.width, 1u32).to_f32() / std.num.max(lens.height, 1u32).to_f32()
+    if lens.reference_aspect is .Some(least) { wide = pe_math.f32_max(wide, least) }
+    .Some(DecalSight { eye: lens.eye, along: along.normalize(), spread: up * std.f32.sqrt(1.0f32 + wide * wide) * 1.1f32 })
+}
+
+/// More for a mark that matters more: first those in sight, then by how large they look.
+priv fn DecalSight.rank(s: DecalSight, at: Projected) -> u32 {
+    if at.opacity <= 0.0f32 { return 0u32 }
+    let m = at.found
+    let radius = at.travel + std.f32.sqrt(m.x_axis.truncate().length_squared() + m.y_axis.truncate().length_squared() + m.z_axis.truncate().length_squared())
+    let d = m.w_axis.truncate().sub(s.eye)
+    let size = radius / pe_math.f32_max(d.length(), 0.01f32)
+    if !std.f32.is_finite(size) { return 0u32 }
+    let ahead = d.dot(s.along)
+    let beside = d.sub(s.along.scale(ahead)).length()
+    let inside = ahead > -radius && beside <= pe_math.f32_max(ahead, 0.0f32) * s.spread + radius * std.f32.sqrt(1.0f32 + s.spread * s.spread)
+    std.f32.to_bits(size) | (if inside { 0x8000_0000u32 } else { 0u32 })
+}
+
+/// Where a mark of the game lies now, and the way back into its box.
+priv fn GroundDecals.place(mut g: GroundDecals, d: GameDecal, bearers: [DecalBearer], tick: f32) -> (Projected, pe_math.Mat4, pe_math.Mat4) {
+    let kept: Option<DecalProjection> = if d.bearer is .None || d.local_space { .Some(g.project_mark(d)) } else { .None }
+    let local = match kept { .Some(still) => still.local, .None => d.local() }
+    let b = Projected { box: local, found: local, opacity: 1.0f32, tag: 0u32 }
+    if d.bearer is .Some(i) { b = if i.to_u64() < bearers.len() { stuck(d, local, bearers[i.to_u64()]) } else { hidden_box(local, 0u32) } }
+    b.opacity = pe_math.f32_clamp(d.paint.opacity, 0.0f32, 1.0f32) * mark_left(d, tick) * b.opacity
+    (b, local, match kept { .Some(still) => still.inverse, .None => box_inverse(b.box) })
+}
+
+/// Leaves `room` of the marks in `order`, still from the oldest to the newest.
+priv fn GroundDecals.choose(mut g: GroundDecals, room: u64, marks: [GameDecal], bearers: [DecalBearer], tick: f32, sight: Option<DecalSight>) {
+    let n = g.order.len()
+    if n <= room { return }
+    g.culled += n - room
+    let .Some(from) = sight else {
+        // Without a view the newest stay.
+        for k in 0u64..room { g.order[k] = g.order[n - room + k] }
+        g.order.truncate(room)
+        return
+    }
+    let ranks = Vec.with_capacity<u64>(n)
+    for k in 0u64..n {
+        let (at, _, _) = g.place(marks[g.order[k] & 0xffff_ffffu64], bearers, tick)
+        // Of two that look alike the newer one stays.
+        ranks.push((from.rank(at).to_u64() << 32u64) | k)
+    }
+    ranks.sort_unstable()
+    let chosen = [ranks[i] & 0xffff_ffffu64 for i in n - room..n]
+    chosen.sort_unstable()
+    for k in 0u64..room { g.order[k] = g.order[chosen[k]] }
+    g.order.truncate(room)
+}
+
 /// Packs the decals of the scene and of the game where they are shown at `tick`. Returns whether
 /// `write` has something new to write. With `maps` off a decal paints its colour alone.
 pub fn GroundDecals.update(
     mut g: GroundDecals, enabled: bool, maps: bool, focus: [f32; 2], scene: [SceneDecal], marks: [GameDecal], bearers: [DecalBearer], tick: f32,
+    sight: Option<DecalSight> = .None,
 ) -> bool {
     g.new_rows.clear()
     g.new_spheres.clear()
@@ -489,19 +557,11 @@ pub fn GroundDecals.update(
     }
     for i in 0u64..marks.len() { g.order.push((marks[i].serial.to_u64() << 32u64) | i) }
     g.order.sort_unstable()
-    // Of too many marks the newest stay.
-    let room = DECAL_ROWS - fixed
-    let first = if g.order.len() > room { g.order.len() - room } else { 0u64 }
-    g.culled += first
-    g.placed = g.order.len() - first
-    for k in first..g.order.len() {
+    g.choose(DECAL_ROWS - fixed, marks, bearers, tick, sight)
+    g.placed = g.order.len()
+    for k in 0u64..g.order.len() {
         let d = marks[g.order[k] & 0xffff_ffffu64]
-        let kept: Option<DecalProjection> = if d.bearer is .None || d.local_space { .Some(g.project_mark(d)) } else { .None }
-        let local = match kept { .Some(still) => still.local, .None => d.local() }
-        let b = Projected { box: local, found: local, opacity: 1.0f32, tag: 0u32 }
-        if d.bearer is .Some(i) { b = if i.to_u64() < bearers.len() { stuck(d, local, bearers[i.to_u64()]) } else { hidden_box(local, 0u32) } }
-        b.opacity = pe_math.f32_clamp(d.paint.opacity, 0.0f32, 1.0f32) * mark_left(d, tick) * b.opacity
-        let inverse = match kept { .Some(still) => still.inverse, .None => box_inverse(b.box) }
+        let (b, local, inverse) = g.place(d, bearers, tick)
         let shown = enabled && b.opacity > 0.0f32 && all_finite(inverse) && all_finite(b.found)
         let shape = pack_decal_shape_word(d.paint.disc, d.local_space, b.tag, d.paint.one_sided, d.paint.pooled)
         g.pack(d.paint, b, shown, shape, inverse, maps)

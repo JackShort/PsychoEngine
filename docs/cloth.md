@@ -109,6 +109,7 @@ Existing emitters stay on the stateless analytic `emit_particles` kernel unless 
 | `attractor` | Point/vortex force center (`center`, `strength`, `radial`, `swirl`, `axis`, `radius`, `local`). |
 | `ribbon` | Velocity-stretched sparks (`segments: 1`) or connected multi-segment 3D world-space ribbons (`segments: 2..16`, `width`) rendered in the shared `particles.wgsl` pass. Their length follows time at any frame rate: a ribbon spans the last `segments` ticks of 1/60 s, and a spark the flight of one tick times `stretch`. |
 | `subEmitter` | Secondary impact bursts (`burstCount`, `spread`, `speed`, `color`, `lifetime`, `radius`, `onCollision`, `onWater`) allocated via an atomic sub-spawn ring cursor on collision or water entry. |
+| `liquid` | All particles of the emitter [form one wet surface](liquid-particles.md) that gushes, tears and drips, lit by the scene, instead of sprites. |
 
 Sparks and ribbons have their own brightness, so they glow in the dark. For blood, soil or debris set `sceneLight: true` in the emitter's `simulation`. It works on both kinds of emitter, analytic and stateful, and covers every sprite the emitter draws: billboards, ribbons of any length and `subEmitter` bursts. They then return the sun, sky and lamps as plain dust returns the sun and sky, and lose the hot core.
 

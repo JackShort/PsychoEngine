@@ -109,6 +109,7 @@ A building breaks the same way in the browser and in the desktop player, so a re
 
 - A building that was never struck takes no time, no GPU debris packets, no active broken TLAS nodes, and nothing in a save.
 - A loose lump uses a single convex hull for 1-part fragments or a multi-convex compound collider (`Shape::Compound`, up to 128 parts) for multi-part chunks so concave arches and L-walls keep their openings while falling. `looseBodies` in `game.pluginConfigs.destruction` caps active rigid bodies (`160` by default); overflow lumps fall analytically against the ground.
+- Loose lumps and what is left standing keep the `layer`, `mask`, `overlaps` and `surface` of the entity's own body. A `repair` field puts no piece back where a body stands that the entity collides with.
 - What came to rest becomes part of the building's static body and costs no more than a wall. When its support goes, it falls again (or optionally crumbles into rubble after `removeAfterTicks`).
 - Navigation automatically detects in-place static shape replacement (`replace_own`) and incrementally rebakes breached walls and collapsed rubble into the walkable NavMesh under `rebakePerTick`.
 - Mesh tracing (`traced`) pre-builds shared per-piece BLASes with inactive TLAS slots while intact, then withdraws the whole hull and refits only moved rigid pieces dynamically in the TLAS per frame (emitting zero updates at rest).

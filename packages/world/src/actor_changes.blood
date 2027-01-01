@@ -58,6 +58,8 @@ pub struct ActorChange {
     pub inertia_orientation: Option<[f32; 4]> = .None
     pub center_of_mass: Option<[f32; 3]> = .None
     pub mass_properties: Option<MassProperties> = .None
+    /// The collision layers that its body passes through.
+    pub overlaps: Option<u32> = .None
     pub actions: Vec<BodyAction> = Vec.new<BodyAction>()
     pub flight_json: Option<str> = .None
     pub navigate_json: Option<str> = .None
@@ -115,6 +117,7 @@ pub fn ActorChange.take_over(mut c: ActorChange, move later: ActorChange) {
     if later.inertia_orientation is .Some(v) { c.inertia_orientation = .Some(v) }
     if later.center_of_mass is .Some(v) { c.center_of_mass = .Some(v) }
     if later.mass_properties is .Some(v) { c.mass_properties = .Some(v) }
+    if later.overlaps is .Some(v) { c.overlaps = .Some(v) }
     for i in 0u64..later.actions.len() { c.actions.push(later.actions[i].clone()) }
     if later.flight_json is .Some(v) { c.flight_json = .Some(v.clone()) }
     if later.navigate_json is .Some(v) { c.navigate_json = .Some(v.clone()) }
@@ -144,7 +147,7 @@ pub fn ActorChange.clone_change(c: ActorChange) -> ActorChange {
         param_rows: c.param_rows
         materials_json: clone_opt_text(c.materials_json)
         mass: c.mass, inertia: c.inertia, inertia_orientation: c.inertia_orientation
-        center_of_mass: c.center_of_mass, mass_properties: c.mass_properties
+        center_of_mass: c.center_of_mass, mass_properties: c.mass_properties, overlaps: c.overlaps
         actions: c.actions.clone()
         flight_json: clone_opt_text(c.flight_json)
         navigate_json: clone_opt_text(c.navigate_json)
@@ -299,121 +302,6 @@ priv fn Arcade.apply_actor_motion(mut a: Arcade, tick: u32) -> Result<(), str> {
     .Ok(())
 }
 
-/// Who hangs on whom from now on, parents before their children
-fn Arcade.set_links(mut a: Arcade, move links: Vec<HierarchyLink>) {
-    let children = Vec.new<bool>()
-    if !links.is_empty() {
-        children = Vec.filled<bool>(a.poses.actor_count(), false)
-        for i in 0u64..links.len() {
-            if a.poses.id_of(links[i].child) is .Some(who) { children[who.index.to_u64()] = true }
-        }
-    }
-    a.hierarchy = std.Cow.new(move links)
-    a.parented = std.Cow.new(move children)
-}
-
-/// Whether the actor with this number has a parent in `a.hierarchy`
-priv fn Arcade.has_parent(a: Arcade, number: u32) -> bool {
-    let children: view Vec<bool> = a.parented.view()
-    number.to_u64() < children.len() && children[number.to_u64()]
-}
-
-/// Propagates parent poses through `a.locals` into children in topological order
-/// (`origin/main:crates/world/src/arcade.rs::propagate_transforms`).
-pub fn Arcade.propagate_transforms(mut a: Arcade, snapped: std.Set<str>) -> Result<(), str> {
-    if a.hierarchy.view().is_empty() { return .Ok(()) }
-    let eff_snap = std.Set.new<str>()
-    let links: view Vec<HierarchyLink> = a.hierarchy.view()
-    for i in 0u64..links.len() {
-        let link: view HierarchyLink = links[i]
-        if snapped.contains(link.parent) { let _ = eff_snap.insert(link.parent.clone()) }
-        if snapped.contains(link.child) { let _ = eff_snap.insert(link.child.clone()) }
-    }
-    let n = a.hierarchy.view().len()
-    for i in 0u64..n {
-        let (cid, pid) = {
-            let hlinks: view Vec<HierarchyLink> = a.hierarchy.view()
-            (hlinks[i].child.clone(), hlinks[i].parent.clone())
-        }
-        if eff_snap.contains(pid) { let _ = eff_snap.insert(cid.clone()) }
-        let parent_at: Option<Presentation> = match a.poses.get_view(pid) { .Some(p) => .Some(p.at), .None => .None }
-        let .Some(pp) = parent_at else { continue }
-        let local = match a.locals.get_view(cid) {
-            .Some(lt) => Transform { translation: lt.translation, rotation: lt.rotation, scale: lt.scale }
-            .None => Transform.default()
-        }
-        let (wt, wq, ws) = compose_world_pose(pp, local)
-        let is_snap = eff_snap.contains(cid)
-        let moved = false
-        let next = Presentation { translation: wt, rotation: wq, scale: ws }
-        if a.poses.find(cid) is .Some(place) {
-            moved = a.poses.shown_at(place).at != next
-            if !next.is_valid() { return .Err("actors.${cid}: invalid propagated transform") }
-            a.poses.put_at(place, next)
-        }
-        if a.actor_index(cid) is .Some(ai) {
-            let own = a.sdk.edit_spot(ai)
-            own[0u64].put(next)
-        }
-        let (has_body, bplace) = a.physics.find_body(cid)
-        if has_body {
-            match a.physics.entries[bplace].view().body.view().kind {
-                .Kinematic => {
-                    if is_snap { a.physics.apply(cid, .Teleport { translation: wt, rotation: wq })? }
-                    else if moved {
-                        let action = a.physics.lead(cid, wt, wq)
-                        a.physics.apply(cid, action)?
-                    }
-                }
-                .Static => {
-                    if is_snap || moved { a.physics.apply(cid, .Teleport { translation: wt, rotation: wq })? }
-                }
-                .Dynamic => {
-                    if is_snap { a.physics.apply(cid, .Teleport { translation: wt, rotation: wq })? }
-                }
-            }
-        }
-        if is_snap { a.poses.jump(cid) }
-    }
-    .Ok(())
-}
-
-/// Syncs parent-child transforms after physics (`origin/main:crates/world/src/arcade.rs::sync_hierarchy_after_physics`).
-pub fn Arcade.sync_hierarchy_after_physics(mut a: Arcade) -> Result<(), str> {
-    if a.hierarchy.view().is_empty() { return .Ok(()) }
-    let n = a.hierarchy.view().len()
-    for i in 0u64..n {
-        let (cid, pid) = {
-            let hlinks: view Vec<HierarchyLink> = a.hierarchy.view()
-            (hlinks[i].child.clone(), hlinks[i].parent.clone())
-        }
-        let parent_at: Option<Presentation> = match a.poses.get_view(pid) { .Some(p) => .Some(p.at), .None => .None }
-        let .Some(pp) = parent_at else { continue }
-        let (has_body, bplace) = a.physics.find_body(cid)
-        let is_dyn = has_body && (a.physics.entries[bplace].view().body.view().kind is .Dynamic)
-        if is_dyn {
-            if a.poses.get_view(cid) is .Some(cp) {
-                let loc = world_to_local_transform(pp, cp.at.translation, cp.at.rotation, cp.at.scale)
-                let _ = a.locals.insert(cid.clone(), move loc)
-                a.locals_revision += 1u64
-            }
-        } else if a.locals.get_view(cid) is .Some(lt) {
-            let local = Transform { translation: lt.translation, rotation: lt.rotation, scale: lt.scale }
-            let (wt, wq, ws) = compose_world_pose(pp, local)
-            let next = Presentation { translation: wt, rotation: wq, scale: ws }
-            if a.poses.find(cid) is .Some(place) && a.poses.shown_at(place).at != next {
-                if !next.is_valid() { return .Err("actors.${cid}: invalid hierarchy transform") }
-                a.poses.put_at(place, next)
-            }
-            if a.actor_index(cid) is .Some(ai) {
-                let own = a.sdk.edit_spot(ai)
-                own[0u64].put(next)
-            }
-        }
-    }
-    .Ok(())
-}
-
 /// One actor: first how it looks (and local transform if parented), then its body.
 fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange, expressions: [NamedWeight] = []) -> Result<(), str> {
     let id = {
@@ -448,8 +336,7 @@ priv fn Arcade.change_placed(
             if !within3(v, 0.0001f32, 1000.0f32) { return .Err("invalid local scale") }
             loc.scale = v
         }
-        let _ = a.locals.insert(id.clone(), move loc)
-        a.locals_revision += 1u64
+        if a.put_local(id, loc) { a.poses.stir(row, FOR_LINKS) }
     }
 
     let shown = a.poses.shown_at(row)
@@ -475,38 +362,46 @@ priv fn Arcade.change_placed(
     let own = a.sdk.edit_spot(actor)
     own[0u64] = ActorSpot.of(at, visible)
 
-    // Build optional mass properties patch
-    let has_mass_edit = !(c.mass_properties is .None) || !(c.mass is .None) || !(c.inertia is .None)
-        || !(c.inertia_orientation is .None) || !(c.center_of_mass is .None)
-    if has_mass_edit {
+    let moved = !parented && (c.translation is .Some(_) || c.rotation is .Some(_))
+    if moved || c.changes_body() { a.change_body(id, c, moved, at)? }
+    if !parented && c.snap { a.poses.jump_at(row) }
+    .Ok(())
+}
+
+/// What a change asks of the body of an actor, which is looked up once for all of it.
+priv fn Arcade.change_body(mut a: Arcade, id: str, c: ActorChange, moved: bool, at: Presentation) -> Result<(), str> {
+    let .Some(place) = a.physics.find_body_present(id) else {
+        // Without a body, an actor only moves
+        return if c.changes_body() { .Err("Unknown body ${id}") } else { .Ok(()) }
+    }
+    if c.changes_mass() {
         let patch = c.mass_properties ?? MassProperties.default()
         if c.mass is .Some(m) { patch.mass = .Some(m) }
         if c.inertia is .Some(iv) { patch.inertia = .Some(iv) }
         if c.inertia_orientation is .Some(iq) { patch.inertia_orientation = .Some(iq) }
         if c.center_of_mass is .Some(cm) { patch.center_of_mass = .Some(cm) }
-        a.physics.apply(id, .MassProperties { patch })?
+        a.physics.apply_at(place, .MassProperties { patch })?
     }
-    if c.frame is .Some(f) { a.physics.apply(id, .Frame { frame: clone_opt_text(f) })? }
-    if !parented && (c.translation is .Some(_) || c.rotation is .Some(_))
-        && a.physics.find_body_present(id) is .Some(place) {
+    if c.frame is .Some(f) { a.physics.apply_at(place, .Frame { frame: clone_opt_text(f) })? }
+    if moved {
         if a.physics.entries[place].view().body.view().kind is .Kinematic && !c.snap {
             let action = a.physics.lead(id, at.translation, at.rotation)
-            a.physics.apply(id, action)?
+            a.physics.apply_at(place, action)?
         } else if c.translation is .None {
-            a.physics.apply(id, .Rotation { rotation: at.rotation })?
+            a.physics.apply_at(place, .Rotation { rotation: at.rotation })?
         } else {
-            a.physics.apply(id, .Teleport { translation: at.translation, rotation: at.rotation })?
+            a.physics.apply_at(place, .Teleport { translation: at.translation, rotation: at.rotation })?
         }
     }
     for ai in 0u64..c.actions.len() {
-        a.physics.apply(id, c.actions[ai].clone())?
+        a.physics.apply_at(place, c.actions[ai].clone())?
     }
-    if c.enabled is .Some(on) { a.physics.apply(id, .Enabled { enabled: on })? }
-    if c.velocity is .Some(v) { a.physics.apply(id, .Velocity { v: v })? }
-    if c.angular_velocity is .Some(v) { a.physics.apply(id, .AngularVelocity { w: v })? }
-    if c.impulse is .Some(v) { a.physics.apply(id, .Impulse { v: v })? }
-    if c.force is .Some(v) { a.physics.apply(id, .Force { v: v })? }
-    if c.torque is .Some(v) { a.physics.apply(id, .Torque { w: v })? }
-    if !parented && c.snap { a.poses.jump_at(row) }
+    if c.enabled is .Some(on) { a.physics.apply_at(place, .Enabled { enabled: on })? }
+    if c.overlaps is .Some(layers) { a.physics.apply_at(place, .Overlaps { layers })? }
+    if c.velocity is .Some(v) { a.physics.apply_at(place, .Velocity { v: v })? }
+    if c.angular_velocity is .Some(v) { a.physics.apply_at(place, .AngularVelocity { w: v })? }
+    if c.impulse is .Some(v) { a.physics.apply_at(place, .Impulse { v: v })? }
+    if c.force is .Some(v) { a.physics.apply_at(place, .Force { v: v })? }
+    if c.torque is .Some(v) { a.physics.apply_at(place, .Torque { w: v })? }
     .Ok(())
 }

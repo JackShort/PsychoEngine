@@ -55,13 +55,19 @@ pub fn WaterKind.from_name(s: str) -> WaterKind fails { PcgError } {
     fail pcg_err("Unknown water kind $s")
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq)
 pub struct Brush {
     pub center: [f32; 2]
     pub radius: f32
     pub core: f32
     pub add: f32
     pub level: Option<f32>
+    /// Fields of the core's brush that pcg does not know
+    pub kept: Kept = Kept.none()
+}
+
+pub fn Brush.clone_brush(b: Brush) -> Brush {
+    Brush { center: b.center, radius: b.radius, core: b.core, add: b.add, level: b.level, kept: b.kept.clone_kept() }
 }
 
 pub fn Brush.to_json(b: Brush) -> std.json.Value {
@@ -71,11 +77,14 @@ pub fn Brush.to_json(b: Brush) -> std.json.Value {
     o.put("core", jf32(b.core))
     o.put("add", jf32(b.add))
     if b.level is .Some(lv) { o.put("level", jf32(lv)) }
+    b.kept.write_into(mut o)
     o.build()
 }
 
+priv const BRUSH_FIELDS: [str; 5] = ["center", "radius", "core", "add", "level"]
+
 pub fn Brush.from_json(v: std.json.Value) -> Brush fails { PcgError } {
-    jcheck_fields(v, ["center", "radius", "core", "add", "level"], "Brush")?
+    jcheck_fields(v, BRUSH_FIELDS, "Brush")?
     let .Some(cv) = jget(v, "center") else { fail pcg_err("Brush requires center") }
     let .Some(center) = j_as_vec2_f32(cv) else { fail pcg_err("Invalid Brush.center") }
     let .Some(radius) = jget_f32(v, "radius") else { fail pcg_err("Brush requires radius") }
@@ -89,12 +98,14 @@ pub fn Brush.from_json(v: std.json.Value) -> Brush fails { PcgError } {
 pub struct Trail {
     pub points: Vec<[f32; 2]>
     pub width: f32
+    /// Fields of the core's path that pcg does not know
+    pub kept: Kept = Kept.none()
 }
 
 pub fn Trail.clone_trail(t: Trail) -> Trail {
     let pts = Vec.with_capacity<[f32; 2]>(t.points.len())
     for i in 0u64..t.points.len() { pts.push(t.points[i]) }
-    Trail { points: move pts, width: t.width }
+    Trail { points: move pts, width: t.width, kept: t.kept.clone_kept() }
 }
 
 pub fn Trail.to_json(t: Trail) -> std.json.Value {
@@ -103,11 +114,14 @@ pub fn Trail.to_json(t: Trail) -> std.json.Value {
     for i in 0u64..t.points.len() { items.push(jvec2(t.points[i])) }
     o.put("points", jlist(move items))
     o.put("width", jf32(t.width))
+    t.kept.write_into(mut o)
     o.build()
 }
 
+priv const TRAIL_FIELDS: [str; 2] = ["points", "width"]
+
 pub fn Trail.from_json(v: std.json.Value) -> Trail fails { PcgError } {
-    jcheck_fields(v, ["points", "width"], "Trail")?
+    jcheck_fields(v, TRAIL_FIELDS, "Trail")?
     let .Some(pv) = jget(v, "points") else { fail pcg_err("Trail requires points") }
     let pts = Vec.new<[f32; 2]>()
     match pv {
@@ -130,12 +144,14 @@ pub struct HeightField {
     pub columns: u64
     pub rows: u64
     pub cm: Vec<i16>
+    /// Fields of the core's height field that pcg does not know
+    pub kept: Kept = Kept.none()
 }
 
 pub fn HeightField.clone_field(f: HeightField) -> HeightField {
     let cm = Vec.with_capacity<i16>(f.cm.len())
     for i in 0u64..f.cm.len() { cm.push(f.cm[i]) }
-    HeightField { origin: f.origin, spacing: f.spacing, columns: f.columns, rows: f.rows, cm: move cm }
+    HeightField { origin: f.origin, spacing: f.spacing, columns: f.columns, rows: f.rows, cm: move cm, kept: f.kept.clone_kept() }
 }
 
 pub fn HeightField.to_json(f: HeightField) -> std.json.Value {
@@ -147,11 +163,14 @@ pub fn HeightField.to_json(f: HeightField) -> std.json.Value {
     let items = Vec.with_capacity<std.json.Value>(f.cm.len())
     for i in 0u64..f.cm.len() { items.push(ji64(f.cm[i].to_i64())) }
     o.put("cm", jlist(move items))
+    f.kept.write_into(mut o)
     o.build()
 }
 
+priv const FIELD_FIELDS: [str; 5] = ["origin", "spacing", "columns", "rows", "cm"]
+
 pub fn HeightField.from_json(v: std.json.Value) -> HeightField fails { PcgError } {
-    jcheck_fields(v, ["origin", "spacing", "columns", "rows", "cm"], "HeightField")?
+    jcheck_fields(v, FIELD_FIELDS, "HeightField")?
     let .Some(ov) = jget(v, "origin") else { fail pcg_err("HeightField requires origin") }
     let .Some(origin) = j_as_vec2_f32(ov) else { fail pcg_err("Invalid HeightField.origin") }
     let .Some(spacing) = jget_f32(v, "spacing") else { fail pcg_err("HeightField requires spacing") }
@@ -192,6 +211,8 @@ pub struct Terrain {
     pub paths: Vec<Trail>
     pub brushes: Vec<Brush>
     pub field: Option<HeightField>
+    /// Fields of the core's terrain that pcg has no use for, like its `surfaces`
+    pub kept: Kept = Kept.none()
 }
 
 pub fn Terrain.default() -> Terrain {
@@ -228,7 +249,7 @@ pub fn Terrain.clone_terrain(t: Terrain) -> Terrain {
     let paths = Vec.with_capacity<Trail>(t.paths.len())
     for i in 0u64..t.paths.len() { paths.push(t.paths[i].clone_trail()) }
     let brushes = Vec.with_capacity<Brush>(t.brushes.len())
-    for i in 0u64..t.brushes.len() { brushes.push(t.brushes[i]) }
+    for i in 0u64..t.brushes.len() { brushes.push(t.brushes[i].clone_brush()) }
     let field: Option<HeightField> = match t.field {
         .Some(f) => .Some(f.clone_field())
         .None => .None
@@ -252,6 +273,7 @@ pub fn Terrain.clone_terrain(t: Terrain) -> Terrain {
         paths: move paths
         brushes: move brushes
         field: move field
+        kept: t.kept.clone_kept()
     }
 }
 
@@ -641,11 +663,49 @@ pub fn Terrain.to_json(t: Terrain) -> std.json.Value {
     for i in 0u64..t.brushes.len() { bs.push(t.brushes[i].to_json()) }
     o.put("brushes", jlist(move bs))
     if t.field is .Some(f) { o.put("field", f.to_json()) }
+    t.kept.write_into(mut o)
     o.build()
+}
+
+priv const TERRAIN_FIELDS: [str; 18] = [
+    "form", "water", "seed", "elevation", "relief", "wavelength", "center", "radius", "shore", "maxGrade", "wadeDepth",
+    "turf", "beach", "trail", "waterColor", "paths", "brushes", "field",
+]
+
+/// Keeps what the terrain `v` holds besides the fields of these types. `t` has to be read from it.
+pub fn Terrain.keep_rest(mut t: Terrain, v: std.json.Value) {
+    t.kept = Kept.beside(v, TERRAIN_FIELDS)
+    if jget(v, "paths") is .Some(.List { items }) {
+        for i in 0u64..min_u64(items.len(), t.paths.len()) { t.paths[i].kept = Kept.beside(items[i], TRAIL_FIELDS) }
+    }
+    if jget(v, "brushes") is .Some(.List { items }) {
+        for i in 0u64..min_u64(items.len(), t.brushes.len()) { t.brushes[i].kept = Kept.beside(items[i], BRUSH_FIELDS) }
+    }
+    if jget(v, "field") is .Some(rest) && t.field is .Some(f) {
+        let own = f.clone_field()
+        own.kept = Kept.beside(rest, FIELD_FIELDS)
+        t.field = .Some(move own)
+    }
+}
+
+/// The terrain of a game. The core reads it, and the fields that only the core knows stay with it.
+pub fn Terrain.from_game(v: std.json.Value) -> Terrain fails { PcgError } {
+    match world.Terrain.from_text(jencode_canonical(v)) {
+        .Ok(read) => {
+            let t = Terrain.from_world(read)
+            t.keep_rest(v)
+            t
+        }
+        .Err(issues) => {
+            let first = if issues.is_empty() { "" } else { "${issues[0u64].path} ${issues[0u64].message}" }
+            fail pcg_err("The terrain of game.json is not right: $first")
+        }
+    }
 }
 
 pub fn Terrain.from_json(v: std.json.Value) -> Terrain fails { PcgError } {
     let t = Terrain.default()
+    t.kept = Kept.beside(v, TERRAIN_FIELDS)
     if jget_str(v, "form") is .Some(s) { t.form = Landform.from_name(s)? }
     if jget_str(v, "water") is .Some(s) { t.water = WaterKind.from_name(s)? }
     if jget_u64(v, "seed") is .Some(x) { t.seed = x.to_u32() }

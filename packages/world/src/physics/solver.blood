@@ -190,7 +190,10 @@ priv fn Physics.prepare_impulses(mut w: Physics) {
 
 @inline(never)
 priv fn finish_held_step(mut w: Physics, move scratch: Physics, keep: [u64]) {
-    for i in keep { std.mem.swap(mut scratch.entries[i], mut w.entries[i]) }
+    for i in keep {
+        std.mem.swap(mut scratch.entries[i], mut w.entries[i])
+        scratch.mark_row(i)
+    }
 
     // Static pairs disappear from the solver. Retain their old warm starts
     // and their contact phase without publishing another impact.
@@ -238,6 +241,7 @@ priv fn step_in<W: pe_plugin.WaterField>(
     field: W,
 ) -> Result<(), str> {
     w.prepare_impulses()
+    w.tally = PhysicsTally {}
     if w.held_pieces.is_empty() {
         if w.fields is .Some(_) {
             let field_state = w.apply_fields_pre_step()?
@@ -389,17 +393,16 @@ priv fn solve_tick(
 
     let frames = FramePaths.plan(bodies.view_of(), substeps, h)
     let candidates = Vec.new<BodyPair>()
-    let mobile_tree = QueryBvh.empty()
-    if !find_pairs(mut w, rules, terrain, is_partial, bodies.view_of(), excluded, true, rules.spec, mut candidates, mut mobile_tree)? {
+    if !find_pairs(mut w, rules, terrain, is_partial, bodies.view_of(), excluded, mut candidates)? {
         return .Ok(false)
     }
-    let patches = examine_pairs(w.entries.view_of(), bodies.view_of(), rules, terrain, true, false, rules.spec, candidates.view_of())
+    let patches = examine_pairs(w.entries.view_of(), bodies.view_of(), rules, terrain, candidates.view_of())
     let Touches { touches, unseen, has_resting_support, pending_sensors, pending_kinematic } = collect_touches(
         w.entries.view_of(), mut bodies.slice_mut(0u64, nb_all), patches.view_of(),
         w.contact_impulses.view_of(), w.sleep_groups.view().active_manifolds.view_of(), is_partial, true,
     )
     wake_sleepers(
-        w.entries.view_of(), w.config.joints.view_of(), links, rules, mut bodies.slice_mut(0u64, nb_all),
+        w.entries.view_of(), w.config.joints.view().view_of(), links, rules, mut bodies.slice_mut(0u64, nb_all),
         patches.view_of(), touches.view_of(), has_resting_support.view_of(),
     )
     let Islands { islands, slot, island_bodies, island_touches, island_links } = build_islands(
@@ -455,7 +458,7 @@ priv fn solve_tick(
     // Rust-matching `TASK_WEIGHT = 64` + LPT heaviest-first parallel `prepare + solve + export`!
     let n_small = small_indices.len()
     let ev_solve = w.entries.view_of()
-    let j_ro = w.config.joints.view_of()
+    let j_ro = w.config.joints.view().view_of()
     let l_ro = links
     let p_ro = patches.view_of()
     let t_ro = touches.view_of()
@@ -724,6 +727,6 @@ priv fn solve_tick(
     }
     sort_manifolds(mut next_manifolds)
     finds.next_manifolds = move next_manifolds
-    finds.patches = move patches
+    finds.near = move candidates
     .Ok(true)
 }

@@ -1,0 +1,92 @@
+/// What a character finds when it looks for ground under its feet or for room to get up.
+namespace world
+
+/// The filter for these questions. It follows the rule by which the solver lets two bodies collide, and leaves
+/// out the whole character: the body that asks and the others that belong to it, such as those of a ragdoll.
+///
+/// A character none of whose bodies has a `group` or `overlaps` looks by the mask that it names for the question,
+/// whatever its own `layer` and `mask` say, and leaves out nothing but the body that asks: where physics does not
+/// move an actor, its body often only tells what may hit it.
+pub struct CharacterFilter {
+    pub query: QueryFilter
+    /// Bodies of the character that `query` alone would find
+    own: Vec<str>
+    /// The bits of the body that asks, and whether any body of the character has a group or passes through a layer
+    bits: Option<pe_plugin.CollisionBits>
+    marked: bool
+    mask: u32
+    rest: Vec<(str, pe_plugin.CollisionBits)>
+}
+
+/// For the body `asks`, or for a character without one if there are no `bits`. It answers with the nearest thing.
+@deterministic
+pub fn CharacterFilter.new(asks: str, bits: Option<pe_plugin.CollisionBits>, mask: u32) -> CharacterFilter {
+    let marked = match bits { .Some(b) => b.group != 0u32 || b.overlaps != 0u32, .None => false }
+    let f = CharacterFilter { query: QueryFilter.default(), own: Vec.new<str>(), bits, marked, mask, rest: [] }
+    f.query.ignore = .Some(asks.clone())
+    f.ask_for(1u64)
+    f
+}
+
+/// Counts a body to the character. Call `ask_for` after the last one.
+@deterministic
+pub fn CharacterFilter.add_own(mut f: CharacterFilter, id: str, bits: pe_plugin.CollisionBits) {
+    if f.query.ignore is .Some(asks) && asks == id { return }
+    f.marked = f.marked || bits.group != 0u32 || bits.overlaps != 0u32
+    f.rest.push((id.clone(), bits))
+}
+
+/// Asks for so many answers that `count` are left without the character's own bodies
+@deterministic
+pub fn CharacterFilter.ask_for(mut f: CharacterFilter, count: u64) {
+    let query = QueryFilter.default()
+    if f.bits is .Some(b) { if f.marked { query = QueryFilter.of_bits(b) } else { query.own_layer = b.layer } }
+    query.mask = query.mask & f.mask
+    query.ignore = f.query.ignore.clone()
+    f.own.clear()
+    if f.marked { for one in f.rest { if query.finds(one.1) { f.own.push(one.0.clone()) } } }
+    query.limit = f.own.len() + count
+    f.query = move query
+}
+
+/// Whether the body is one of the character itself, which an answer may still name
+@deterministic
+pub fn CharacterFilter.owns(f: CharacterFilter, id: str) -> bool {
+    for i in 0u64..f.own.len() { if f.own[i] == id { return true } }
+    false
+}
+
+/// Whether a solid body with these bits counts
+@deterministic
+pub fn CharacterFilter.finds(f: CharacterFilter, id: str, bits: pe_plugin.CollisionBits) -> bool {
+    if f.query.ignore is .Some(asks) && asks == id { return false }
+    f.query.finds(bits) && !f.owns(id)
+}
+
+/// The bits of a body of this world
+@deterministic
+pub fn Physics.bits_of(w: Physics, id: str) -> Option<pe_plugin.CollisionBits> {
+    let (known, place) = w.find_body(id)
+    if known { .Some(w.entries[place].view().body.view().bits()) } else { .None }
+}
+
+/// For the feet of `actor`. Its own body asks, or the root of its ragdoll if it has none. `link` is the place of
+/// that ragdoll in `config.ragdolls`.
+@deterministic
+fn Physics.feet_of(w: Physics, actor: str, link: Option<u64>, count: u64) -> CharacterFilter {
+    let bits = w.bits_of(actor)
+    let parts: [RagdollLinkPart] = match link { .Some(i) => w.config.ragdolls.view()[i].parts.view_of(), .None => [] }
+    if bits is .None {
+        for i in 0u64..parts.len() {
+            if parts[i].parent is .None { bits = w.bits_of(parts[i].body); break }
+        }
+    }
+    let f = CharacterFilter.new(actor, bits, 0xffff_ffffu32)
+    for i in 0u64..parts.len() {
+        if w.bits_of(parts[i].body) is .Some(own) { f.add_own(parts[i].body, own) }
+    }
+    f.ask_for(count)
+    // So many at most can be found
+    f.query.limit = std.num.min(f.query.limit, w.max_bodies() + 1u64)
+    f
+}

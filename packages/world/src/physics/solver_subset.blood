@@ -42,7 +42,7 @@ priv fn prepare_step_subset(
         let nj_p = w.sleep_groups.view().active_joints.len()
         for k in 0u64..nj_p {
             let ji = w.sleep_groups.view().active_joints[k]
-            if w.config.joints[ji.to_u64()].enabled {
+            if w.config.joints.view()[ji.to_u64()].enabled {
                 active_joints.push(ji)
             }
         }
@@ -50,8 +50,8 @@ priv fn prepare_step_subset(
         for i in 0u64..n_entries {
             list.push(i.to_u32())
         }
-        for ji in 0u64..w.config.joints.len() {
-            if w.config.joints[ji].enabled {
+        for ji in 0u64..w.config.joints.view().len() {
+            if w.config.joints.view()[ji].enabled {
                 active_joints.push(ji.to_u32())
             }
         }
@@ -137,7 +137,7 @@ priv fn prepare_step_subset(
             kind: b_def.kind
             shape: move light_shape
             sensor: b_def.sensor
-            layer: b_def.layer, mask: b_def.mask, group: b_def.group
+            layer: b_def.layer, mask: b_def.mask, overlaps: b_def.overlaps, group: b_def.group
             terrain_on: b_def.terrain
             friction: b_def.friction, restitution: b_def.restitution
             gravity_scale: b_def.gravity_scale
@@ -160,7 +160,8 @@ priv fn prepare_step_subset(
         entry_idx: NONE_U32
         kind: .Static
         shape: .Sphere { radius: 0.5f32 }
-        sensor: false, layer: 1u32, mask: 0xffffffffu32, group: 0u32, terrain_on: true
+        // Without a layer, since no body passes through the ground
+        sensor: false, layer: 0u32, mask: 0xffffffffu32, overlaps: 0u32, group: 0u32, terrain_on: true
         friction: w.config.terrain_friction, restitution: w.config.terrain_restitution
         gravity_scale: 1.0f32, linear_damping: 0.0f32, angular_damping: 0.0f32
         lock_rotation: false, can_sleep: true, buoyancy: 0.0f32
@@ -220,10 +221,10 @@ priv fn prepare_step_subset(
     }
 
     // 3. Resolve enabled active joints & contact exclusions (using cached global body indices)
-    if !w.joint_body_cache_valid && !w.config.joints.is_empty() {
+    if !w.joint_body_cache_valid && !w.config.joints.view().is_empty() {
         w.joint_body_cache.clear()
-        for ji in 0u64..w.config.joints.len() {
-            let j = w.config.joints[ji]
+        for ji in 0u64..w.config.joints.view().len() {
+            let j = w.config.joints.view()[ji]
             let (fa, ga) = w.find_body(j.a)
             let (fb, gb) = w.find_body(j.b)
             w.joint_body_cache.push((if fa { ga.to_u32() } else { NONE_U32 }, if fb { gb.to_u32() } else { NONE_U32 }))
@@ -234,7 +235,7 @@ priv fn prepare_step_subset(
     let excluded = Vec.new<BodyPair>()
     for ak in 0u64..active_joints.len() {
         let ji = active_joints[ak].to_u64()
-        let j = w.config.joints[ji]
+        let j = w.config.joints.view()[ji]
         let (ga_u, gb_u) = w.joint_body_cache[ji]
         if ga_u == NONE_U32 || gb_u == NONE_U32 { return .Err("missing joint body") }
         let ga = ga_u.to_u64()
@@ -277,7 +278,7 @@ priv fn prepare_step_subset(
 
     // 4 to 10. Move the bodies
     let finds = TickFinds {
-        patches: Vec.new<WitnessedPatch>(), seen: Vec.new<ObsRec>(), next_manifolds: Vec.new<std.Cow<CachedManifold>>(),
+        near: Vec.new<BodyPair>(), seen: Vec.new<ObsRec>(), next_manifolds: Vec.new<std.Cow<CachedManifold>>(),
     }
     let deck_pushed = false
     for i in 0u64..end {
@@ -298,7 +299,7 @@ priv fn prepare_step_subset(
         && (is_planar
             || in_water
             || deck_pushed
-            || needs_bullet_toi(w.entries.view_of(), w.config.joints.view_of(), links.view_of(), excluded.view_of(), rules, bodies.view_of())))
+            || needs_bullet_toi(w.entries.view_of(), w.config.joints.view().view_of(), links.view_of(), excluded.view_of(), rules, bodies.view_of())))
         || (is_partial && w.sleep_groups.view().has_ccd && (is_planar || in_water || deck_pushed))
     let use_substeps = needs_ccd_toi || deck_pushed || in_water || is_planar
     .Ok(SubsetStage {

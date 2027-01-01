@@ -2,64 +2,13 @@
 /// conservative advancement casts, and tick-level fast-mover classification
 /// (`crates/world/src/physics/ccd.rs`, `geometry.rs::cast_in`, `solid.rs::advance`, `surface.rs::cast`).
 ///
-/// Independent dynamic CCD sub-islands advance in parallel via `SimPool` (serial fallback on `wasm32`)
-/// with per-island `MAX_ISLAND_IMPACTS = 32`, local sensor occlusion, joint-coupled impact resolution,
-/// and bounded deterministic escalation (`MAX_ESCALATION_ROUNDS = 4`).
+/// Crews that may meet within the substep form an island, and islands advance in parallel via `SimPool` (serial
+/// fallback on `wasm32`). Inside an island each impact is solved with the crews that it moves, see
+/// `ccd_crews.blood`, with at most `MAX_ISLAND_IMPACTS = 32` for each crew, local sensor occlusion,
+/// joint-coupled impact resolution, and bounded deterministic escalation (`MAX_ESCALATION_ROUNDS = 4`).
 namespace world
 
-priv fn ccd_propagate(base_bodies: [Rigid], mut parent: [u64], mut in_ccd: [bool]) {
-    let n = base_bodies.len()
-    let active_root = Vec.with_capacity<bool>(n)
-    for _ in 0u64..n { active_root.push(false) }
-    for i in 0u64..n {
-        if in_ccd[i] { active_root[uf_root(mut parent, i)] = true }
-    }
-    for i in 0u64..n {
-        if base_bodies[i].is_dynamic() && active_root[uf_root(mut parent, i)] {
-            in_ccd[i] = true
-        }
-    }
-}
-
-priv fn ccd_unite_dyn(mut parent: [u64], i: u64, j: u64) {
-    let a = uf_root(mut parent, i)
-    let b = uf_root(mut parent, j)
-    if a < b { parent[b] = a } else { parent[a] = b }
-}
-
-/// Dynamic connectivity is independent of solid hits against immovable
-/// obstacles. Compute it once, either before the deferred casts or in phase B.
-priv fn ccd_hit_roots(base_bodies: [Rigid], links: [LinkItem], candidates: [BodyPair], solid_hits: [InitialHit]) -> Vec<u64> {
-    let n = base_bodies.len()
-    let parent = Vec.with_capacity<u64>(n)
-    for i in 0u64..n { parent.push(i) }
-
-    for li in 0u64..links.len() {
-        let lk = links[li]
-        if base_bodies[lk.a].enabled && base_bodies[lk.b].enabled && base_bodies[lk.a].is_dynamic() && base_bodies[lk.b].is_dynamic() {
-            ccd_unite_dyn(mut parent.slice_mut(0u64, n), lk.a, lk.b)
-        }
-    }
-    for i in 0u64..n {
-        if base_bodies[i].enabled && base_bodies[i].is_dynamic() {
-            if base_bodies[i].frame is .Some(fi) {
-                if base_bodies[fi].enabled && base_bodies[fi].is_dynamic() {
-                    ccd_unite_dyn(mut parent.slice_mut(0u64, n), i, fi)
-                }
-            }
-        }
-    }
-    for k in 0u64..solid_hits.len() {
-        let p = candidates[solid_hits[k].ordinal]
-        let di = base_bodies[p.a].is_dynamic()
-        let dj = base_bodies[p.b].is_dynamic()
-        if di && dj { ccd_unite_dyn(mut parent.slice_mut(0u64, n), p.a, p.b) }
-    }
-    parent
-}
-
-/// The root table is dead once the numbered islands exist. Reuse its
-/// prefix to schedule only unsolved islands, largest first. The settled
+/// Schedules only unsolved islands, largest first. The settled
 /// results stay in the suffix and keep their original island IDs.
 @deterministic
 @budget(max_heap_allocs: 0)
@@ -80,8 +29,8 @@ priv fn ccd_schedule_islands(
     if count > workers {
         // Only the empty result slots need a new order.
         std.slice.sort_unstable_by(mut ids[0u64..count], |a, b| {
-            let l = islands[a.to_u64()].members.len() + islands[a.to_u64()].links.len()
-            let r = islands[b.to_u64()].members.len() + islands[b.to_u64()].links.len()
+            let l = islands[a.to_u64()].hits.len()
+            let r = islands[b.to_u64()].hits.len()
             if l > r || (l == r && a < b) { Ordering.Less }
             else if l < r || (l == r && a > b) { Ordering.Greater }
             else { Ordering.Equal }
@@ -103,35 +52,14 @@ priv fn ccd_restore_islands(mut ids: [u32], mut jobs: [Option<Result<IslandOutco
     }
 }
 
-/// Advance all bodies across substep `rules.h` with Box3D-style per-island bullet TOI.
+/// Advance all bodies across substep `rules.h` with Box3D-style per-island bullet TOI. A pair that is no
+/// faster than the solver looks ahead has its contact there already and is not swept, unless it is one of
+/// `toi`, which the solver was told to leave to the sweep. `watch` has looked ahead.
 /// Returns `Ok(false)` if a partial sleep-group tick expanded and must restart.
-pub fn travel_islands(
-    mut w: Physics,
-    rules: TickRules,
-    terrain: Terrain,
-    is_partial: bool,
-    links: [LinkItem],
-    excluded: [BodyPair],
-    mut bodies: [Rigid],
-    mut substep_unseen: Vec<ObsRec>,
-    // #if pe-contact-witnesses
-    mut witnesses: Vec<ContactWitness>,
-    // #endif pe-contact-witnesses
-) -> Result<bool, str> {
-    let mobile_tree = QueryBvh.empty()
-    travel_islands_refit(
-        mut w, rules, terrain, is_partial, links, excluded,
-        mut bodies, mut substep_unseen, mut mobile_tree,
-        // #if pe-contact-witnesses
-        mut witnesses,
-        // #endif pe-contact-witnesses
-    )
-}
-
-fn travel_islands_refit(
+fn travel_islands(
     mut w: Physics, rules: TickRules, terrain: Terrain, is_partial: bool,
-    links: [LinkItem], excluded: [BodyPair], mut bodies: [Rigid],
-    mut substep_unseen: Vec<ObsRec>, mut mobile_tree: QueryBvh,
+    links: [LinkItem], excluded: [BodyPair], toi: [BodyPair], watch: PairWatch, mut bodies: [Rigid],
+    mut substep_unseen: Vec<ObsRec>,
     // #if pe-contact-witnesses
     mut witnesses: Vec<ContactWitness>,
     // #endif pe-contact-witnesses
@@ -139,92 +67,27 @@ fn travel_islands_refit(
     let dt = rules.h
     let n = bodies.len()
     let end = n - 1u64
-    let any_ccd = false
-    for i in 0u64..end {
-        if bodies[i].enabled && bodies[i].ccd { any_ccd = true; break }
-    }
-    if !any_ccd && !(is_partial && w.sleep_groups.view().has_ccd) {
-        drift_substep(w.entries.view_of(), rules, mut bodies)?
-        return .Ok(true)
-    }
-
-    // Phase A: collect swept CCD candidates over [0, dt]
+    let whole = w.keeps_fixed_tree(is_partial, end)
     let ev = w.entries.view_of()
-    let flat = terrain.is_flat_plane()
-    let elev = terrain.elevation.to_f64()
-    let mobile_ivs = Vec.new<BroadInterval>()
-    let fixed_ivs = Vec.new<BroadInterval>()
+
+    // Phase A: the pairs that may meet over [0, dt], and which of them are swept
     let candidates = Vec.new<BodyPair>()
-
-    for i in 0u64..end {
-        let r = bodies[i]
-        if !r.enabled { continue }
-        if r.kind is .Static {
-            let b = rigid_bounds(ev, r).grow(PHYS_MARGIN)
-            fixed_ivs.push(BroadInterval { index: i, bounds: b })
-        } else {
-            let m = rigid_motion(r, dt)
-            let b = rigid_swept_bounds(ev, r, m.travel, m.spin).grow(PHYS_MARGIN)
-            mobile_ivs.push(BroadInterval { index: i, bounds: b })
-            if ccd_ground_ok(r, terrain, w.config) && r.ccd && (!flat || b.min.y <= elev + PHYS_MARGIN) {
-                candidates.push(BodyPair { a: i, b: end })
-            }
-        }
-    }
-
-    if is_partial {
-        let reached = Vec.new<u32>()
-        for mi in 0u64..mobile_ivs.len() {
-            let idx = mobile_ivs[mi].index
-            let b = mobile_ivs[mi].bounds
-            let r = bodies[idx]
-            let size = pe_math.f64_max(b.max.x - b.min.x, pe_math.f64_max(b.max.y - b.min.y, b.max.z - b.min.z))
-            let near_raw = 0.01 + (r.v.length() + r.w.length() * size) * dt
-            let near = pe_math.f64_min(near_raw, 0.5 * size + 0.01)
-            w.sleep_groups.view().reach(b, 8.0 * near, mut reached)
-        }
-        if !reached.is_empty() {
-            for ri in 0u64..reached.len() {
-                let groups = w.sleep_groups.edit()
-                groups[0u64].include_body(reached[ri])
-            }
-            return .Ok(false)
-        }
-    }
-
-    // Refit the current substep's partition with actual swept boxes. Use
-    // the CCD fixed bounds, including the tick's own partial numbering.
-    // Both collectors sort the same canonical pairs alongside the terrain.
-    let indexed = mobile_ivs.len() >= 256u64 && !mobile_tree.is_empty()
-    let fixed_tree = if indexed { fixed_interval_tree(fixed_ivs.view_of()) } else { QueryBvh.empty() }
-    if indexed {
-        broad_collect_refit(
-            mobile_ivs.view_of(), fixed_tree, bodies, excluded, mut candidates, mut mobile_tree, true,
-        )
-    } else {
-        broad_collect_pairs(mobile_ivs.view_of(), fixed_ivs.view_of(), mut candidates, |lo, hi| {
-            let a: view Rigid = bodies[lo]
-            let b: view Rigid = bodies[hi]
-            (a.ccd || b.ccd) && ccd_pairs_collide(a, b, BodyPair { a: lo, b: hi }, excluded)
-        })
-    }
-
-    let most_p = w.most_pairs()
-    let idle_pairs = if is_partial { w.sleep_groups.view().idle_pairs } else { 0u64 }
-    if candidates.len() + idle_pairs > most_p {
-        return .Err("More than ${most_p} pairs of bodies overlap in one tick")
-    }
-    if candidates.is_empty() {
+    let swept = Vec.new<u64>()
+    watch.may_meet(bodies, w.config, rules, terrain, toi, mut candidates, mut swept)
+    if swept.is_empty() {
         drift_substep(ev, rules, mut bodies)?
         return .Ok(true)
     }
 
     let solid_hits = Vec.new<InitialHit>()
     let passthrough_hits = Vec.new<InitialHit>()
-    let parent = Vec.new<u64>()
-    let nc = candidates.len()
+    let crews = Crews.new(bodies, links)
+    // Casts that stopped at an earlier impact of the same crew, and where
+    let unfinished = Vec.new<(u64, f64)>()
+    let nc = swept.len()
     let threads = std.sync.SimPool.configured_threads()
     let pl = w.config.plane
+    w.tally.swept += nc
     if nc >= CCD_CAST_PARALLEL_THRESHOLD && threads > 1u64 {
         let hits = Vec.with_capacity<Option<InitialHit>>(nc)
         for _ in 0u64..nc { hits.push(.None) }
@@ -232,20 +95,20 @@ fn travel_islands_refit(
         // large lists more finely across SimPool's dynamic claim queue.
         let chunks = if nc >= threads * 32u64 { threads * 8u64 } else { threads * 2u64 }
         let share = (nc + chunks - 1u64) / chunks
-        let c_ro = candidates.view_of()
+        let (c_ro, s_ro) = (candidates.view_of(), swept.view_of())
         let b_ro = bodies
         let hsl = hits.slice_mut(0u64, nc)
         std.sync.SimPool.par_chunks_mut(mut hsl, share, |ci, mut chunk| {
             for k in 0u64..chunk.len() {
-                let pair = c_ro[ci * share + k]
-                let a = b_ro[pair.a]
-                let b = b_ro[pair.b]
-                if dvec3_eq(a.v, b.v) && dvec3_is_zero(a.w) && dvec3_is_zero(b.w) { continue }
-                if ccd_cast_pair(ev, a, b, pair.b == end, terrain, dt, pl) is .Some(h) {
+                let ordinal = s_ro[ci * share + k]
+                let pair = c_ro[ordinal]
+                let a: view Rigid = b_ro[pair.a]
+                let b: view Rigid = b_ro[pair.b]
+                if ccd_cast_pair(ev, a, b, pair.b == end, terrain, dt, pl, watch.pair_gives(pair.a, pair.b)) is .Some(h) {
                     if h.fraction > 1.0e-10 {
-                        let sensor = a.sensor || b.sensor
+                        let sensor = a.senses(b)
                         let pt = sensor || (!a.is_dynamic() && !b.is_dynamic())
-                        chunk[k] = .Some(InitialHit { ordinal: ci * share + k, cast: h, sensor, passthrough: pt })
+                        chunk[k] = .Some(InitialHit { ordinal, cast: h, sensor, passthrough: pt })
                     }
                 }
             }
@@ -256,43 +119,42 @@ fn travel_islands_refit(
             }
         }
     } else {
+        let fast = Vec.with_capacity<BodyPair>(nc)
+        for k in 0u64..nc { fast.push(candidates[swept[k]]) }
         let (order, split) = if pl is .None {
-            ccd_schedule(ev, bodies, candidates.view_of())
+            ccd_schedule(ev, bodies, fast.view_of())
         } else { (Vec.new<u64>(), nc) }
         let earliest = Vec.new<f64>()
         for k in 0u64..nc {
-            let ordinal = if order.is_empty() { k } else { order[k] }
-            let pair = candidates[ordinal]
-            let a = bodies[pair.a]
-            let b = bodies[pair.b]
-            if dvec3_eq(a.v, b.v) && dvec3_is_zero(a.w) && dvec3_is_zero(b.w) { continue }
-            // Every hit joining two dynamic bodies has already run at full
-            // extent. A later one-dynamic solid only matters through this
-            // component's earliest impact, even after a subsequent merge.
-            if k >= split && parent.is_empty() && !solid_hits.is_empty() {
-                parent = ccd_hit_roots(bodies, links, candidates.view_of(), solid_hits.view_of())
-                for _ in 0u64..n { earliest.push(1.0) }
+            let at = if order.is_empty() { k } else { order[k] }
+            let ordinal = swept[at]
+            let pair = fast[at]
+            let a: view Rigid = bodies[pair.a]
+            let b: view Rigid = bodies[pair.b]
+            // The late casts are costly. Each goes only as far as the earliest impact of its crew, which will
+            // most likely change the path. If it does not, the cast goes on from there.
+            if k >= split && earliest.is_empty() {
+                earliest = Vec.filled<f64>(crews.count(), 1.0)
                 for h in 0u64..solid_hits.len() {
                     let p = candidates[solid_hits[h].ordinal]
-                    let m = if bodies[p.a].is_dynamic() { p.a } else { p.b }
-                    let root = uf_root(mut parent.slice_mut(0u64, n), m)
-                    earliest[root] = pe_math.f64_min(earliest[root], solid_hits[h].cast.fraction)
+                    for body in [p.a, p.b] {
+                        if crews.of[body] == NONE_U32 { continue }
+                        let c = crews.of[body].to_u64()
+                        earliest[c] = pe_math.f64_min(earliest[c], solid_hits[h].cast.fraction)
+                    }
                 }
             }
-            let root = if k >= split && !parent.is_empty() {
-                let m = if a.is_dynamic() { pair.a } else { pair.b }
-                uf_root(mut parent.slice_mut(0u64, n), m)
-            } else { n }
-            let limit = if root < n { pe_math.f64_min(1.0, earliest[root] + 1.0e-10) } else { 1.0 }
-            if ccd_cast_pair(ev, a, b, pair.b == end, terrain, dt, pl, .None, limit) is .Some(h) {
+            let crew = if k >= split { crews.of[if a.is_dynamic() { pair.a } else { pair.b }].to_u64() } else { NO_PLACE }
+            let limit = if crew != NO_PLACE { pe_math.f64_min(1.0, earliest[crew] + 1.0e-10) } else { 1.0 }
+            if ccd_cast_pair(ev, a, b, pair.b == end, terrain, dt, pl, watch.pair_gives(pair.a, pair.b), .None, limit) is .Some(h) {
                 if h.fraction > 1.0e-10 {
-                    if root < n { earliest[root] = pe_math.f64_min(earliest[root], h.fraction) }
-                    let sensor = a.sensor || b.sensor
+                    if crew != NO_PLACE { earliest[crew] = pe_math.f64_min(earliest[crew], h.fraction) }
+                    let sensor = a.senses(b)
                     let pt = sensor || (!a.is_dynamic() && !b.is_dynamic())
                     let ih = InitialHit { ordinal, cast: h, sensor, passthrough: pt }
                     if pt { passthrough_hits.push(ih) } else { solid_hits.push(ih) }
                 }
-            }
+            } else if limit < 1.0 { unfinished.push((ordinal, limit)) }
         }
     }
 
@@ -310,82 +172,70 @@ fn travel_islands_refit(
         return .Ok(true)
     }
 
-    // Phase B: dynamic-only Union-Find sub-island partitioning
+    // Phase B: crews that may meet within the substep form an island
     // Each island advances private members. The input stays unchanged through all retries.
-    if parent.is_empty() { parent = ccd_hit_roots(bodies, links, candidates.view_of(), solid_hits.view_of()) }
-    let in_ccd = Vec.with_capacity<bool>(n)
-    for _ in 0u64..n { in_ccd.push(false) }
+    let count = crews.count()
+    let parent = Vec.with_capacity<u64>(count)
+    for c in 0u64..count { parent.push(c) }
+    let struck = Vec.filled<bool>(count, false)
+    for k in 0u64..candidates.len() {
+        let (a, b) = (crews.of[candidates[k].a], crews.of[candidates[k].b])
+        if a != NONE_U32 && b != NONE_U32 && a != b { ccd_unite(mut parent.slice_mut(0u64, count), a.to_u64(), b.to_u64()) }
+    }
     for k in 0u64..solid_hits.len() {
         let p = candidates[solid_hits[k].ordinal]
-        if bodies[p.a].is_dynamic() { in_ccd[p.a] = true }
-        if bodies[p.b].is_dynamic() { in_ccd[p.b] = true }
+        if crews.of[p.a] != NONE_U32 { struck[crews.of[p.a].to_u64()] = true }
+        if crews.of[p.b] != NONE_U32 { struck[crews.of[p.b].to_u64()] = true }
     }
-    ccd_propagate(bodies, mut parent.slice_mut(0u64, n), mut in_ccd.slice_mut(0u64, n))
-    for k in 0u64..passthrough_hits.len() {
-        let p = candidates[passthrough_hits[k].ordinal]
-        if in_ccd[p.a] && in_ccd[p.b] { ccd_unite_dyn(mut parent.slice_mut(0u64, n), p.a, p.b) }
-    }
-
     // Phase C: parallel per-island advancement with bounded deterministic escalation
-    // Only outside bodies use these immutable time-zero sweeps. The
-    // fallback index, if needed, contains global IDs for both kinds.
-    let sweep_index = if indexed {
-        move fixed_tree
-    } else {
-        ccd_sweep_index(fixed_ivs.view_of(), mobile_ivs.view_of(), in_ccd.view_of())
-    }
-    let empty = QueryBvh.empty()
-    let mobile_index: view QueryBvh = if indexed { mobile_tree } else { empty }
+    let fixed_tree: view QueryBvh = if whole { w.static_broad_bvh.view() } else { watch.fixed_tree }
     let final_done = Vec.new<IslandDone>()
     let final_body_island = Vec.new<u32>()
     let previous = Vec.new<IslandDone>()
 
     for round in 0u64..(MAX_ESCALATION_ROUNDS + 1u64) {
-        let body_island = Vec.with_capacity<u32>(n)
-        let root_to_island = Vec.with_capacity<u32>(n)
-        for _ in 0u64..n { body_island.push(NONE_U32); root_to_island.push(NONE_U32) }
+        let active = Vec.filled<bool>(count, false)
+        for c in 0u64..count { if struck[c] { active[uf_root(mut parent.slice_mut(0u64, count), c)] = true } }
+        let number = Vec.filled<u32>(count, NONE_U32)
+        let places = Vec.filled<u32>(count, NONE_U32)
+        let body_island = Vec.filled<u32>(n, NONE_U32)
         let islands = Vec.new<CcdIsland>()
-        for i in 0u64..n {
-            if !in_ccd[i] { continue }
-            let r = uf_root(mut parent.slice_mut(0u64, n), i)
-            let id = if root_to_island[r] == NONE_U32 {
-                let nid = islands.len().to_u32()
-                root_to_island[r] = nid
-                islands.push(CcdIsland {
-                    members: Vec.new<u64>(), links: Vec.new<u64>(),
-                    init_fraction: 1.0, init_ordinal: 0u64, init_witness: .None, init_passthroughs: Vec.new<(BodyPair, CastHit, bool)>(), any_ccd: false,
-                })
-                nid
-            } else {
-                root_to_island[r]
+        for c in 0u64..count {
+            let r = uf_root(mut parent.slice_mut(0u64, count), c)
+            if !active[r] { continue }
+            if number[r] == NONE_U32 {
+                number[r] = islands.len().to_u32()
+                islands.push(CcdIsland { crews: Vec.new<u32>(), hits: Vec.new<AwaitedHit>() })
             }
-            body_island[i] = id
-            islands[id.to_u64()].members.push(i)
-            if bodies[i].ccd { islands[id.to_u64()].any_ccd = true }
+            let id = number[r].to_u64()
+            places[c] = islands[id].crews.len().to_u32()
+            islands[id].crews.push(c.to_u32())
+            for m in crews.members_of(c.to_u32()) { body_island[m.to_u64()] = id.to_u32() }
         }
-        for li in 0u64..links.len() {
-            let lk = links[li]
-            if !bodies[lk.a].enabled || !bodies[lk.b].enabled { continue }
-            let id = if body_island[lk.a] != NONE_U32 { body_island[lk.a] } else { body_island[lk.b] }
-            if id != NONE_U32 { islands[id.to_u64()].links.push(li) }
+        let island_of = |pair: BodyPair| -> u32 {
+            if body_island[pair.a] != NONE_U32 { body_island[pair.a] } else { body_island[pair.b] }
         }
         for k in 0u64..solid_hits.len() {
             let h: view InitialHit = solid_hits[k]
             let pair = candidates[h.ordinal]
-            let id = if body_island[pair.a] != NONE_U32 { body_island[pair.a] } else { body_island[pair.b] }
-            if id != NONE_U32 && ccd_precedes(
-                h.cast.fraction, h.ordinal, islands[id.to_u64()].init_fraction, islands[id.to_u64()].init_ordinal,
-            ) {
-                islands[id.to_u64()].init_fraction = h.cast.fraction
-                islands[id.to_u64()].init_ordinal = h.ordinal
-                islands[id.to_u64()].init_witness = .Some((pair, h.cast.feature))
-            }
+            let id = island_of(pair)
+            if id != NONE_U32 { islands[id.to_u64()].hits.push(AwaitedHit { t: dt * h.cast.fraction, pair, hit: .Some(h.cast) }) }
+        }
+        for k in 0u64..unfinished.len() {
+            let (ordinal, fraction) = unfinished[k]
+            let pair = candidates[ordinal]
+            let id = island_of(pair)
+            if id != NONE_U32 { islands[id.to_u64()].hits.push(AwaitedHit { t: dt * fraction, pair, hit: .None }) }
         }
         for k in 0u64..passthrough_hits.len() {
             let h: view InitialHit = passthrough_hits[k]
             let pair = candidates[h.ordinal]
-            let id = if body_island[pair.a] != NONE_U32 { body_island[pair.a] } else { body_island[pair.b] }
-            if id != NONE_U32 { islands[id.to_u64()].init_passthroughs.push((pair, h.cast, h.sensor)) }
+            let id = island_of(pair)
+            if id != NONE_U32 {
+                islands[id.to_u64()].hits.push(AwaitedHit {
+                    t: dt * h.cast.fraction, pair, hit: .Some(h.cast), sensor: h.sensor, passthrough: true,
+                })
+            }
         }
 
         let allow_escalate = round < MAX_ESCALATION_ROUNDS
@@ -395,52 +245,34 @@ fn travel_islands_refit(
         // A merge elsewhere cannot change an independent solution. The
         // initial bodies, links and hit lists are immutable, and both ends
         // of any shared hit have already been united. Cluster numbers may
-        // change, so match the actual ordered members. The last round uses
+        // change, so match the actual crews. The last round uses
         // a different escalation policy and always advances from scratch.
         if !previous.is_empty() {
             let prior = std.mem.replace(mut previous, Vec.new<IslandDone>())
             for done in move prior {
-                let count = done.members.len()
-                if count == 0u64 { continue }
-                let id = body_island[done.members[0u64].index].to_u64()
-                if id >= ni || islands[id].members.len() != count { continue }
-                let same = true
-                for k in 0u64..count {
-                    if done.members[k].index != islands[id].members[k] { same = false; break }
-                }
-                if same { outcomes[id] = .Some(.Ok(.Done { done: move done })) }
+                let id = body_island[crews.members_of(done.crews[0u64])[0u64].to_u64()].to_u64()
+                if id < ni && islands[id].crews == done.crews { outcomes[id] = .Some(.Ok(.Done { done: move done })) }
             }
         }
+        let field = ImpactField {
+            config: w.config, entries: ev, terrain, rules, links, excluded, toi, bodies
+            watch, fixed_tree, crews, islands: body_island.view_of(), places: places.view_of(), dt, may_join: allow_escalate
+        }
         if ni >= CCD_ISLAND_PARALLEL_THRESHOLD && threads > 1u64 {
-            let cfg_ro = w.config
-            let fb_ro = fixed_ivs.view_of()
-            let bb_ro = bodies
-            let bi_ro = body_island.view_of()
-            let mt_ro = mobile_ivs.view_of()
             let isl_ro = islands.view_of()
-            let count = ccd_schedule_islands(
-                isl_ro, threads, mut root_to_island.slice_mut(0u64, ni), mut outcomes.slice_mut(0u64, ni),
-            )
-            if count > 0u64 {
-                let order = root_to_island.view_of()
-                let osl = outcomes.slice_mut(0u64, count)
+            let ids = Vec.filled<u32>(ni, 0u32)
+            let open = ccd_schedule_islands(isl_ro, threads, mut ids.slice_mut(0u64, ni), mut outcomes.slice_mut(0u64, ni))
+            if open > 0u64 {
+                let order = ids.view_of()
+                let osl = outcomes.slice_mut(0u64, open)
                 std.sync.SimPool.par_chunks_mut(mut osl, 1u64, |task, mut chunk| {
-                    let iid = order[task].to_u64()
-                    chunk[0u64] = .Some(advance_island(
-                        cfg_ro, ev, terrain, rules, links, excluded, fb_ro, bb_ro, bi_ro, mt_ro,
-                        sweep_index, mobile_index, iid.to_u32(), isl_ro[iid], dt, allow_escalate,
-                    ))
+                    chunk[0u64] = .Some(advance_island(field, isl_ro[order[task].to_u64()], order[task]))
                 })
             }
-            ccd_restore_islands(mut root_to_island.slice_mut(0u64, ni), mut outcomes.slice_mut(0u64, ni))
+            ccd_restore_islands(mut ids.slice_mut(0u64, ni), mut outcomes.slice_mut(0u64, ni))
         } else {
             for iid in 0u64..ni {
-                if outcomes[iid] is .Some(_) { continue }
-                outcomes[iid] = .Some(advance_island(
-                    w.config, ev, terrain, rules, links, excluded, fixed_ivs.view_of(),
-                    bodies, body_island.view_of(), mobile_ivs.view_of(),
-                    sweep_index, mobile_index, iid.to_u32(), islands[iid], dt, allow_escalate,
-                ))
+                if outcomes[iid] is .None { outcomes[iid] = .Some(advance_island(field, islands[iid], iid.to_u32())) }
             }
         }
 
@@ -459,20 +291,20 @@ fn travel_islands_refit(
             let nd = done_list.len()
             for ia in 0u64..nd {
                 for ib in (ia + 1u64)..nd {
-                    if !islands[ia].any_ccd && !islands[ib].any_ccd { continue }
                     if !done_list[ia].swept_bounds.intersects(done_list[ib].swept_bounds) { continue }
                     let found_m = false
-                    for la in 0u64..islands[ia].members.len() {
+                    for la in 0u64..done_list[ia].members.len() {
                         if found_m { break }
-                        let ma = islands[ia].members[la]
+                        let ma = done_list[ia].members[la].index
                         let ba = done_list[ia].member_swept[la]
                         if !ba.intersects(done_list[ib].swept_bounds) { continue }
-                        for lb in 0u64..islands[ib].members.len() {
-                            let mb = islands[ib].members[lb]
+                        for lb in 0u64..done_list[ib].members.len() {
+                            let mb = done_list[ib].members[lb].index
                             if !(bodies[ma].ccd || bodies[mb].ccd) { continue }
                             if ba.intersects(done_list[ib].member_swept[lb]) {
                                 let pair = ccd_canon(ma, mb)
-                                if ccd_pairs_collide(bodies[ma], bodies[mb], pair, excluded) {
+                                if ccd_pairs_collide(bodies[ma], bodies[mb], pair, excluded)
+                                    && ccd_ends_outrun(ev, bodies, done_list[ia].members[la], done_list[ib].members[lb], toi, watch, pair, dt) {
                                     merges.push(pair)
                                     found_m = true
                                     break
@@ -492,17 +324,9 @@ fn travel_islands_refit(
 
         if round + 1u64 < MAX_ESCALATION_ROUNDS { previous = move done_list }
         for k in 0u64..merges.len() {
-            let p = merges[k]
-            if bodies[p.a].is_dynamic() { in_ccd[p.a] = true }
-            if bodies[p.b].is_dynamic() { in_ccd[p.b] = true }
-            if bodies[p.a].is_dynamic() && bodies[p.b].is_dynamic() {
-                ccd_unite_dyn(mut parent.slice_mut(0u64, n), p.a, p.b)
-            }
-        }
-        ccd_propagate(bodies, mut parent.slice_mut(0u64, n), mut in_ccd.slice_mut(0u64, n))
-        for k in 0u64..passthrough_hits.len() {
-            let p = candidates[passthrough_hits[k].ordinal]
-            if in_ccd[p.a] && in_ccd[p.b] { ccd_unite_dyn(mut parent.slice_mut(0u64, n), p.a, p.b) }
+            let a = crews.of[merges[k].a].to_u64()
+            let b = crews.of[merges[k].b].to_u64()
+            ccd_unite(mut parent.slice_mut(0u64, count), a, b)
         }
     }
 
@@ -535,10 +359,17 @@ fn travel_islands_refit(
         }
     }
 
+    let moved = Vec.filled<bool>(n, false)
+    for di in 0u64..final_done.len() {
+        for mi in 0u64..final_done[di].members.len() { moved[final_done[di].members[mi].index] = true }
+    }
+
     // Only moving frames need their original pose and velocity across publication.
     let before = ridden_states(bodies)
 
     for di in 0u64..final_done.len() {
+        w.tally.impacts += final_done[di].impacts
+        w.tally.again += final_done[di].sweeps
         for mi in 0u64..final_done[di].members.len() {
             let ms = final_done[di].members[mi]
             bodies[ms.index].p = ms.p
@@ -566,37 +397,15 @@ fn travel_islands_refit(
     }
 
     // Drift all uninvolved bodies across full `dt`
-    if before.is_empty() {
-        for i in 0u64..n {
-            if final_body_island[i] == NONE_U32 { bodies[i].drift_free(ev, dt)? }
-        }
-    } else {
-        for i in 0u64..n {
-            if final_body_island[i] == NONE_U32 && ((bodies[i].frame is .None) || !bodies[i].is_dynamic()) {
-                bodies[i].drift_free(ev, dt)?
-            }
-        }
+    drift_all_free(ev, mut bodies, moved.view_of(), dt)?
+    if !before.is_empty() {
         let after = ridden_states(bodies)
         for i in 0u64..n {
-            if final_body_island[i] != NONE_U32 { continue }
+            if moved[i] { continue }
             let .Some(fi) = bodies[i].frame else { continue }
             if !bodies[i].enabled || !bodies[i].is_dynamic() { continue }
             bodies[i].drift_in_frame(ev, FrameStep { from: before[fi], to: after[fi] }, dt)?
         }
     }
     .Ok(true)
-}
-
-test "CCD keeps the original swept witness at exact ties and never rounds near ties together" {
-    let t = 0.5f64
-    let earlier = std.f64.from_bits(std.f64.to_bits(t) - 1u64)
-    let later = std.f64.from_bits(std.f64.to_bits(t) + 1u64)
-    assert !ccd_precedes(1.0, 1u64, 1.0, 0u64)
-    assert !ccd_precedes(1.0, 0u64, 1.0, 0u64)
-    assert ccd_precedes(t, 7u64, 1.0, 0u64)
-    assert ccd_precedes(t, 2u64, t, 7u64)
-    assert !ccd_precedes(t, 7u64, t, 2u64)
-    assert !ccd_precedes(t, 7u64, t, 7u64)
-    assert ccd_precedes(earlier, 7u64, t, 2u64)
-    assert !ccd_precedes(later, 2u64, t, 7u64)
 }

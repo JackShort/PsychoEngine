@@ -1,0 +1,112 @@
+/// Which models the triangles of a picture belong to, and at which level each is drawn. Worked out from
+/// the finished lists when somebody asks, so play counts nothing for it.
+namespace pe_render
+
+const HEAVIEST_MODELS: u64 = 24u64
+
+priv struct ModelLoad {
+    model: u64
+    solid: u64 = 0u64
+    clear: u64 = 0u64
+    /// In each map of the sun that was drawn anew
+    sun: [u64; 5] = [0u64; 5]
+    /// Pieces drawn for the eye by level, the finest first.
+    pieces: Vec<u64> = []
+}
+
+priv enum ModelTriangles { Solid, Clear, Sun { map: u64 } }
+
+priv fn ModelLoad.all(m: ModelLoad) -> u64 { m.solid + m.clear + m.sun[0u64] + m.sun[1u64] + m.sun[2u64] + m.sun[3u64] + m.sun[4u64] }
+
+/// Where the triangles of a piece begin at one of its levels.
+priv struct RangeOwner { start: u32, model: u32, step: u32 }
+
+priv fn range_owners(models: [DrawModel]) -> Vec<RangeOwner> {
+    let out = Vec.new<RangeOwner>()
+    for m in 0u64..models.len() {
+        let model: view DrawModel = models[m]
+        if model.base is .Some(base) {
+            for p in model.pieces { out.push(RangeOwner { start: base + p.first, model: m.to_u32(), step: 0u32 }) }
+        }
+        let shared = model.shares_vertices()
+        let from = if shared { model.base } else { model.loaded }
+        let .Some(page) = from else { continue }
+        for step in (if shared { 1u64 } else { 0u64 })..model.steps.len() + 1u64 {
+            if step == 0u64 && model.detail is .None { continue }
+            for i in 0u64..model.pieces.len() {
+                let r = model.range(step.to_u8(), i)
+                if r[1u64] > 0u32 { out.push(RangeOwner { start: page + r[0u64], model: m.to_u32(), step: step.to_u32() }) }
+            }
+        }
+    }
+    out.sort_by({ a: RangeOwner, b: RangeOwner => a.start.cmp(b.start) })
+    out
+}
+
+priv fn range_owner(owners: [RangeOwner], start: u32) -> Option<u64> {
+    let (lo, hi) = (0u64, owners.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if owners[mid].start < start { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < owners.len() && owners[lo].start == start { .Some(lo) } else { .None }
+}
+
+priv fn note_draws(owners: [RangeOwner], mut loads: Vec<ModelLoad>, draws: [ListDraw], into: ModelTriangles) {
+    for d in draws {
+        let .Some(at) = range_owner(owners, d.first) else { continue }
+        let (m, step) = (owners[at].model.to_u64(), owners[at].step.to_u64())
+        let copies = (d.to - d.from).to_u64()
+        let triangles = (d.count / 3u32).to_u64() * copies
+        match into {
+            .Solid => { loads[m].solid += triangles }
+            .Clear => { loads[m].clear += triangles }
+            .Sun { map } => {
+                loads[m].sun[map] += triangles
+                continue
+            }
+        }
+        while loads[m].pieces.len() <= step { loads[m].pieces.push(0u64) }
+        loads[m].pieces[step] += copies
+    }
+}
+
+/// The models with the most triangles in this picture, the heaviest first. Clusters are not among them.
+priv fn InstanceLists.heaviest(l: InstanceLists) -> Vec<ModelLoad> {
+    let owners = range_owners(l.models.view_of())
+    let loads = [ModelLoad { model } for model in 0u64..l.models.len()]
+    note_draws(owners, mut loads, l.solid.draws, .Solid)
+    note_draws(owners, mut loads, l.hand_solid.draws, .Solid)
+    note_draws(owners, mut loads, l.clear_ones.draws, .Clear)
+    note_draws(owners, mut loads, l.hand_clear.draws, .Clear)
+    note_draws(owners, mut loads, l.surface_layers.draws, .Clear)
+    for k in 0u64..l.sun_static.len() { note_draws(owners, mut loads, l.sun_static[k].draws, .Sun { map: k }) }
+    for k in 0u64..l.sun_moving.len() { note_draws(owners, mut loads, l.sun_moving[k].draws, .Sun { map: k }) }
+    loads.sort_by({ a: ModelLoad, b: ModelLoad => b.all().cmp(a.all()) })
+    let used = 0u64
+    while used < std.num.min(loads.len(), HEAVIEST_MODELS) && loads[used].all() > 0u64 { used += 1u64 }
+    loads.truncate(used)
+    loads
+}
+
+fn SceneModels.write_heaviest(scene: SceneModels, mut w: std.json.Writer) {
+    w.key("heaviest")
+    w.begin_array()
+    for load in scene.lists.heaviest() {
+        w.begin_object()
+        let source = if scene.living.is_empty() || load.model >= scene.living[0u64].models.len() { "" } else { scene.living[0u64].models[load.model].model.source }
+        w.field_str("model", if source.is_empty() { "visual#${load.model}" } else { source })
+        w.field_u64("opaque", load.solid)
+        w.field_u64("transparent", load.clear)
+        w.key("sun")
+        w.begin_array()
+        for n in load.sun { w.u64(n) }
+        w.end_array()
+        w.key("piecesByLevel")
+        w.begin_array()
+        for n in load.pieces { w.u64(n) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}

@@ -1,0 +1,412 @@
+/// One joint of a tree: how its rows push its two bodies, and how those give way.
+namespace world
+
+priv const TREE_NOBODY: u32 = 0xffffffffu32
+
+// ---------------------------------------------------------------------------
+// Pushes and twists
+// ---------------------------------------------------------------------------
+
+/// Three numbers of a push and three of a twist, two by two
+@derive(Copy)
+pub struct Row6 {
+    xy: simd<f64, 2>
+    zu: simd<f64, 2>
+    vw: simd<f64, 2>
+}
+
+@deterministic
+fn Row6.zero() -> Row6 {
+    let none = std.simd.f64x2.splat(0.0)
+    Row6 { xy: none, zu: none, vw: none }
+}
+
+@deterministic
+@inline(always)
+fn Row6.of(push: pe_math.DVec3, twist: pe_math.DVec3) -> Row6 {
+    Row6 {
+        xy: std.simd.f64x2.from_array([push.x, push.y])
+        zu: std.simd.f64x2.from_array([push.z, twist.x])
+        vw: std.simd.f64x2.from_array([twist.y, twist.z])
+    }
+}
+
+@deterministic
+@inline(always)
+fn Row6.dot(a: Row6, b: Row6) -> f64 {
+    let s = a.xy * b.xy + a.zu * b.zu + a.vw * b.vw
+    std.simd.f64x2.lane(s, 0u64) + std.simd.f64x2.lane(s, 1u64)
+}
+
+@deterministic
+@inline(always)
+fn Row6.plus(a: Row6, b: Row6) -> Row6 { Row6 { xy: a.xy + b.xy, zu: a.zu + b.zu, vw: a.vw + b.vw } }
+
+/// `a` and `times` as much of `b`
+@deterministic
+@inline(always)
+fn Row6.and_part(a: Row6, b: Row6, times: f64) -> Row6 {
+    let t = std.simd.f64x2.splat(times)
+    Row6 { xy: a.xy + b.xy * t, zu: a.zu + b.zu * t, vw: a.vw + b.vw * t }
+}
+
+/// How a body gives way: the speeds that it gets from a push or a twist of one, row by row
+@derive(Copy)
+pub struct Mass6 {
+    rows: [Row6; 6]
+}
+
+@deterministic
+fn Mass6.zero() -> Mass6 { Mass6 { rows: [Row6.zero(); 6] } }
+
+/// A body that no joint holds
+@deterministic
+fn Mass6.free(mass_inv: f64, inertia: pe_math.DMat3) -> Mass6 {
+    let none = pe_math.DVec3.zero()
+    let t: view pe_math.DMat3 = inertia
+    Mass6 {
+        rows: [
+            Row6.of(pe_math.DVec3.new(mass_inv, 0.0, 0.0), none),
+            Row6.of(pe_math.DVec3.new(0.0, mass_inv, 0.0), none),
+            Row6.of(pe_math.DVec3.new(0.0, 0.0, mass_inv), none),
+            Row6.of(none, pe_math.DVec3.new(t.x_axis.x, t.y_axis.x, t.z_axis.x)),
+            Row6.of(none, pe_math.DVec3.new(t.x_axis.y, t.y_axis.y, t.z_axis.y)),
+            Row6.of(none, pe_math.DVec3.new(t.x_axis.z, t.y_axis.z, t.z_axis.z)),
+        ]
+    }
+}
+
+@deterministic
+@inline(always)
+fn Mass6.times(m: Mass6, x: Row6) -> Row6 {
+    let out = Row6.zero()
+    out = out.and_part(m.rows[0u64], std.simd.f64x2.lane(x.xy, 0u64))
+    out = out.and_part(m.rows[1u64], std.simd.f64x2.lane(x.xy, 1u64))
+    out = out.and_part(m.rows[2u64], std.simd.f64x2.lane(x.zu, 0u64))
+    out = out.and_part(m.rows[3u64], std.simd.f64x2.lane(x.zu, 1u64))
+    out = out.and_part(m.rows[4u64], std.simd.f64x2.lane(x.vw, 0u64))
+    out.and_part(m.rows[5u64], std.simd.f64x2.lane(x.vw, 1u64))
+}
+
+/// Takes away what a row no longer lets the body do.
+@deterministic
+@inline(always)
+fn Mass6.hold(mut m: Mass6, x: Row6, gain: f64) {
+    m.rows[0u64] = m.rows[0u64].and_part(x, -(gain * std.simd.f64x2.lane(x.xy, 0u64)))
+    m.rows[1u64] = m.rows[1u64].and_part(x, -(gain * std.simd.f64x2.lane(x.xy, 1u64)))
+    m.rows[2u64] = m.rows[2u64].and_part(x, -(gain * std.simd.f64x2.lane(x.zu, 0u64)))
+    m.rows[3u64] = m.rows[3u64].and_part(x, -(gain * std.simd.f64x2.lane(x.zu, 1u64)))
+    m.rows[4u64] = m.rows[4u64].and_part(x, -(gain * std.simd.f64x2.lane(x.vw, 0u64)))
+    m.rows[5u64] = m.rows[5u64].and_part(x, -(gain * std.simd.f64x2.lane(x.vw, 1u64)))
+}
+
+// ---------------------------------------------------------------------------
+// The rows of a joint
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct HeldJoint {
+    pub joint: u32
+    pub pair: LocalPair
+    pub moves_a: bool
+    pub moves_b: bool
+    pub rows: [u32; 8]
+    pub count: u64
+}
+
+/// Whether the same rows push, of the same joint.
+@deterministic
+fn HeldJoint.holds_same(a: HeldJoint, b: HeldJoint) -> bool {
+    if a.count != b.count { return false }
+    for r in 0u64..a.count { if a.rows[r] != b.rows[r] { return false } }
+    true
+}
+
+/// How much the rows of a joint give way, as the softness of the joint asks for.
+@deterministic
+priv fn block_softness_into(held: HeldJoint, rows: [JointRow], bodies: [SolverBody], bias: bool, mut out: [[f64; 8]; 8]) {
+    let n = held.count
+    for r in 0u64..n {
+        for c in 0u64..n { out[r][c] = 0.0 }
+        let row: view JointRow = rows[held.rows[r].to_u64()]
+        out[r][r] = LEAST_SOFTNESS * row.axis.inv_mass + row.gamma
+    }
+    if !bias { return }
+    let one: view SolverBody = bodies[held.pair.a.to_u64()]
+    let two: view SolverBody = bodies[held.pair.b.to_u64()]
+    let sum = (if one.dynamic { one.mass_inv } else { 0.0 }) + (if two.dynamic { two.mass_inv } else { 0.0 })
+    let pin = 0u64
+    while pin < n {
+        let row: view JointRow = rows[held.rows[pin].to_u64()]
+        if !(row.kind is .Rigid) || row.axis.is_angular() { break }
+        pin += 1u64
+    }
+    // What the rows that hold the place leave of the turns: those are as soft as what is left.
+    let first = held.rows[0u64].to_u64()
+    let leads = first == 0u64 || rows[first - 1u64].joint_index != held.joint
+    let pinned = leads && (pin == 2u64 || pin == 3u64) && n > pin
+    let lower: [[f64; 3]; 8] = [[0.0; 3]; 8]
+    let gain: [f64; 3] = [0.0; 3]
+    let stiff = rows[first].softness.mass_scale
+    for r in 0u64..n {
+        let row: view JointRow = rows[held.rows[r].to_u64()]
+        let ratio = row.softness.impulse_scale / row.softness.mass_scale
+        let rigid = row.kind is .Rigid
+        let turns = row.axis.is_angular()
+        let left = pinned && r >= pin && row.joint_index == held.joint
+        for c in 0u64..(r + 1u64) {
+            let other: view JointRow = rows[held.rows[c].to_u64()]
+            let tied = r == c || (rigid && (other.kind is .Rigid) && turns == other.axis.is_angular())
+            let needed = pinned && c < pin
+            if !tied && !needed { continue }
+            let x = sum * row.axis.n.dot(other.axis.n) + row.axis.ra.dot(other.axis.ia) + row.axis.rb.dot(other.axis.ib)
+            if needed {
+                let y = x
+                for k in 0u64..c { y -= lower[r][k] * lower[c][k] * gain[k] }
+                if r == c {
+                    if !(y > 1.0e-12 * x) { pinned = false; continue }
+                    gain[c] = 1.0 / y
+                }
+                lower[r][c] = y
+            }
+            if !tied { continue }
+            if left {
+                if c < pin {
+                    x -= stiff * x
+                } else {
+                    for k in 0u64..pin { x -= stiff * lower[r][k] * lower[c][k] * gain[k] }
+                }
+            }
+            out[r][c] += ratio * x
+            if r != c { out[c][r] += ratio * x }
+        }
+    }
+}
+
+@deterministic
+pub fn block_softness(held: HeldJoint, rows: [JointRow], bodies: [SolverBody], bias: bool) -> [[f64; 8]; 8] {
+    let out: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    block_softness_into(held, rows, bodies, bias, mut out)
+    out
+}
+
+@deterministic
+pub fn own_joint_softness(pair: LocalPair, rows: [JointRow], bodies: [SolverBody]) -> [[f64; 8]; 8] {
+    let cnt = if rows.len() > 8u64 { 8u64 } else { rows.len() }
+    let held = HeldJoint {
+        joint: rows[0u64].joint_index
+        pair: pair
+        moves_a: true
+        moves_b: true
+        rows: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32]
+        count: cnt
+    }
+    block_softness(held, rows, bodies, true)
+}
+
+// ---------------------------------------------------------------------------
+// A joint of a tree
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct TreeLink {
+    pub held: HeldJoint
+    pub index: u32
+    pub parent: u32
+    pub child: u32
+    /// What the rows push and twist
+    to_parent: [Row6; 8]
+    to_child: [Row6; 8]
+    soft: [[f64; 8]; 8]
+    /// How the rows resist, split into two triangles: below the diagonal the factors, and one over the diagonal
+    lower: [[f64; 8]; 8]
+    gain: [f64; 8]
+    /// What the rows do to the parent, each without the part of those before it
+    swept: [Row6; 8]
+    pub rest: [f64; 8]
+    /// How the parent gives way before this link holds it
+    loose: Mass6
+    /// Its rows are not those that it was prepared with
+    stale: bool
+}
+
+@deterministic
+fn TreeLink.of(held: HeldJoint, index: u32, parent: u32, child: u32) -> TreeLink {
+    TreeLink {
+        held, index, parent, child,
+        to_parent: [Row6.zero(); 8], to_child: [Row6.zero(); 8],
+        soft: [[0.0; 8]; 8], lower: [[0.0; 8]; 8], gain: [0.0; 8], swept: [Row6.zero(); 8],
+        rest: [0.0; 8], loose: Mass6.zero(), stale: true,
+    }
+}
+
+/// The body at the other end, also if nothing moves it
+@deterministic
+@inline(always)
+fn TreeLink.beyond(link: TreeLink) -> u64 {
+    if link.held.pair.a == link.parent { link.held.pair.b.to_u64() } else { link.held.pair.a.to_u64() }
+}
+
+@deterministic
+fn TreeLink.take_rows(mut link: TreeLink, rows: [JointRow], bodies: [SolverBody], bias: bool) {
+    for r in 0u64..link.held.count {
+        let row: view JointRow = rows[link.held.rows[r].to_u64()]
+        let one = Row6.of(row.axis.n, row.axis.ra)
+        let two = Row6.of(row.axis.n.neg(), row.axis.rb.neg())
+        if row.pair.a == link.parent {
+            link.to_parent[r] = one
+            link.to_child[r] = two
+        } else {
+            link.to_parent[r] = two
+            link.to_child[r] = one
+        }
+    }
+    block_softness_into(link.held, rows, bodies, bias, mut link.soft)
+}
+
+/// Splits how the rows resist into its triangles, and takes from the parent what they no longer let it do.
+@deterministic
+fn TreeLink.fold(mut link: TreeLink, mut mass: [Mass6]) -> bool {
+    let n = link.held.count
+    let has_child = link.child != TREE_NOBODY
+    let near = mass[link.parent.to_u64()]
+    let far = if has_child { mass[link.child.to_u64()] } else { Mass6.zero() }
+    for r in 0u64..n {
+        let moved = near.times(link.to_parent[r])
+        let swept = moved
+        let beyond = if has_child { far.times(link.to_child[r]) } else { Row6.zero() }
+        let part: [f64; 8] = [0.0; 8]
+        for c in 0u64..r {
+            let x = link.soft[r][c] + link.to_parent[c].dot(moved) + link.to_child[c].dot(beyond)
+            for k in 0u64..c { x -= link.lower[c][k] * part[k] }
+            part[c] = x
+            let l = x * link.gain[c]
+            link.lower[r][c] = l
+            swept = swept.and_part(link.swept[c], -l)
+        }
+        let whole = link.soft[r][r] + link.to_parent[r].dot(moved) + link.to_child[r].dot(beyond)
+        let d = whole
+        for k in 0u64..r { d -= link.lower[r][k] * part[k] }
+        if !(d > 1.0e-12 * whole) { return false }
+        link.gain[r] = 1.0 / d
+        link.swept[r] = swept
+    }
+    for r in 0u64..n { near.hold(link.swept[r], link.gain[r]) }
+    mass[link.parent.to_u64()] = near
+    true
+}
+
+/// On the way to the root: what the rows miss, and what the parent's speeds get from it.
+@deterministic
+fn TreeLink.answer_up(mut link: TreeLink, rows: [JointRow], bodies: [SolverBody], inv_h: f64, bias: bool, mut push: [Row6]) {
+    let n = link.held.count
+    let parent = link.parent.to_u64()
+    let here: view SolverBody = bodies[parent]
+    let there: view SolverBody = bodies[link.beyond()]
+    let near = push[parent].plus(Row6.of(here.v, here.w))
+    let far = Row6.of(there.v, there.w)
+    if link.child != TREE_NOBODY { far = far.plus(push[link.child.to_u64()]) }
+    let out = push[parent]
+    for r in 0u64..n {
+        let x = -(link.to_parent[r].dot(near) + link.to_child[r].dot(far))
+        if bias {
+            x += rows[link.held.rows[r].to_u64()].target(inv_h)
+            for c in 0u64..n { x -= link.soft[r][c] * rows[link.held.rows[c].to_u64()].impulse }
+        }
+        for k in 0u64..r { x -= link.lower[r][k] * link.rest[k] }
+        link.rest[r] = x
+        out = out.and_part(link.swept[r], link.gain[r] * x)
+    }
+    push[parent] = out
+}
+
+/// On the way back: what the rows push, now that the push on the parent is known.
+@deterministic
+fn TreeLink.answer_down(mut link: TreeLink, mut push: [Row6]) {
+    let n = link.held.count
+    let parent = link.parent.to_u64()
+    let near = push[parent]
+    let out = near
+    let far = Row6.zero()
+    let r = n
+    while r > 0u64 {
+        r -= 1u64
+        let x = (link.rest[r] - link.swept[r].dot(near)) * link.gain[r]
+        for k in (r + 1u64)..n { x -= link.lower[k][r] * link.rest[k] }
+        link.rest[r] = x
+        out = out.and_part(link.to_parent[r], x)
+        far = far.and_part(link.to_child[r], x)
+    }
+    push[parent] = out
+    if link.child != TREE_NOBODY { push[link.child.to_u64()] = far }
+}
+
+@deterministic
+priv fn tree_link_check_limits(
+    mut link: TreeLink,
+    rows: [JointRow],
+    mut share: f64,
+    mut has_stop: bool,
+    mut stop_k: u32,
+    mut stop_bound: f64,
+) {
+    let n = link.held.count
+    for r in 0u64..n {
+        let k = link.held.rows[r]
+        let ku = k.to_u64()
+        let add = link.rest[r]
+        let imp = rows[ku].impulse
+        let bound = if add < 0.0 { rows[ku].min_j } else { rows[ku].max_j }
+        if (imp + add - bound) * add > 0.0 {
+            let reach = pe_math.f64_max((bound - imp) / add, 0.0)
+            if reach < share {
+                share = reach
+                has_stop = true
+                stop_k = k
+                stop_bound = bound
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn tree_link_apply(
+    mut link: TreeLink,
+    mut rows: [JointRow],
+    mut bodies: [SolverBody],
+    share: f64,
+    has_stop: bool,
+    stop_k: u32,
+    stop_bound: f64,
+) {
+    let ai = link.held.pair.a.to_u64()
+    let bi = link.held.pair.b.to_u64()
+    let va = solver_vel_load(bodies, ai)
+    let vb = solver_vel_load(bodies, bi)
+    let n = link.held.count
+    for r in 0u64..n {
+        let k = link.held.rows[r]
+        let ku = k.to_u64()
+        let add = link.rest[r]
+        let imp = rows[ku].impulse
+        let next = if has_stop && stop_k == k {
+            stop_bound
+        } else {
+            pe_math.f64_clamp(imp + share * add, rows[ku].min_j, rows[ku].max_j)
+        }
+        let dj = next - imp
+        rows[ku].impulse = next
+        if std.f64.abs(dj) >= 1.0e-14 {
+            let ax_n = rows[ku].axis.n
+            if rows[ku].pair.a == link.held.pair.a {
+                va.apply_axis_impulse(ax_n, rows[ku].axis.ia, dj, 1.0)
+                vb.apply_axis_impulse(ax_n, rows[ku].axis.ib, dj, -1.0)
+            } else {
+                vb.apply_axis_impulse(ax_n, rows[ku].axis.ia, dj, 1.0)
+                va.apply_axis_impulse(ax_n, rows[ku].axis.ib, dj, -1.0)
+            }
+        }
+    }
+    solver_vel_store(mut bodies, ai, va)
+    solver_vel_store(mut bodies, bi, vb)
+}

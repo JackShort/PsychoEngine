@@ -1,22 +1,34 @@
 #!/usr/bin/env python3
-"""Put function names into a crash report of an exported game.
+"""Put function names into a crash report or a profile of a game.
 
 A report holds the calls as program and offset, because an exported game has
 no symbols. They are in psychoengine_player.pdb or, for a Mac, in
 psychoengine-player.symbols. scripts/native.sh puts that file beside the
-player. Keep it for each version you ship.
+player. Keep it for each version you ship. On a Mac those of the last builds
+also stay in target/symbols, where the report's own one is found by itself.
+
+A profile that macOS writes with `sample PID SECONDS -file REPORT` is told
+apart by itself. The functions come first, by the time each spent, then the
+calls of every thread.
 
 Usage: crash_symbols.py REPORT [--symbols FILE]
 """
 import argparse
 import bisect
+import collections
 import ctypes as c
+import functools
+import os
 from pathlib import Path
 import re
 import struct
 import sys
 
+import release_env
+
 ROOT = Path(__file__).resolve().parents[1]
+KEPT = ROOT / "target/symbols"
+KEPT_BUILDS = 8
 BASE = 0x10000000
 MACH = 0xfeedfacf
 
@@ -91,6 +103,35 @@ class Mach:
         return plain(self.names[i]) if i >= 0 else None
 
 
+def keep(path, folder=KEPT, most=KEPT_BUILDS):
+    """Files the names of a build under the ID that its reports carry, and lets go of the oldest."""
+    with path.open("rb") as file:
+        data = file.read(1 << 16)
+    at = 32
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        kind, size = struct.unpack_from("<II", data, at)
+        if kind == 0x1b:  # LC_UUID
+            folder.mkdir(parents=True, exist_ok=True)
+            there = folder / (data[at+8:at+24].hex().upper() + ".symbols")
+            there.unlink(missing_ok=True)
+            release_env.clone_file(path, there)
+            os.utime(there)
+            break
+        at += size
+    builds = sorted(folder.glob("*.symbols"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in builds[most:]:
+        old.unlink(missing_ok=True)
+
+
+def kept_for(text, folder=KEPT):
+    """The names that were kept for the build in a report, if it is one of the last."""
+    for found in re.finditer(r"^Symbols: +([0-9A-F]{32})|<([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})>", text, re.M):
+        path = folder / ((found[1] or found[2]).replace("-", "") + ".symbols")
+        if path.is_file():
+            return path
+    return None
+
+
 def plain(name):
     """The parts of a Rust name in the order a reader needs. Types it was made for follow at the end."""
     if not re.match(r"_?R[A-Z]", name):
@@ -131,12 +172,65 @@ def explain(text, symbols):
     return "\n".join(out) + "\n"
 
 
+# Where threads wait for work or for each other
+IDLE = re.compile(r"(__ulock_wait|__psynch|semaphore_|mach_msg|kevent|__select|poll\b|__workq_kernreturn|__semwait|swtch|nanosleep|read$|__read_nocancel|start_wqthread)")
+
+
+def profile(text, symbols, rows=60):
+    """What `sample` wrote about the game's own program, with the time each function spent."""
+    # The list names an app by its bundle, and the calls name its file.
+    image = next((m[2] for m in re.finditer(r"^ +0x[0-9a-f]+ - +0x[0-9a-f]+ .*<([0-9A-F-]{36})> .*?([^/\n]+)$", text, re.M)
+                  if m[1].replace("-", "") == symbols.id), None)
+    if image is None:
+        raise ValueError(f"these symbols, {symbols.id}, belong to no program in this profile")
+    # Several threads and calls stand at the same place, and a place has one name.
+    names = functools.lru_cache(None)(lambda at: symbols.name(at) or hex(at))
+    place = re.compile(rf"\?\?\?  \(in {re.escape(image)}\)  load address 0x[0-9a-f]+ \+ 0x([0-9a-f]+)")
+    start, end = text.index("Call graph:"), text.index("Total number in stack")
+    head, tree, out = text[:start], text[start:end].splitlines(), []
+    rows_of = [re.match(r"^([ +!:|]*)(\d+) (.*)$", line) for line in tree]
+    own, whole, threads, stack = collections.Counter(), collections.Counter(), [], []
+    for i, line in enumerate(tree):
+        row = rows_of[i]
+        if not row:
+            out.append(line)
+            continue
+        depth, count = len(row[1]), int(row[2])
+        below = rows_of[i+1] if i + 1 < len(tree) else None
+        # A caller's address is the one after its call.
+        calls = below is not None and len(below[1]) > depth
+        line = place.sub(lambda m: f"{names(int(m[1], 16) - calls)}  (in {image})", line)
+        out.append(line)
+        if re.match(r" *\d+ Thread_", line):
+            threads.append([row[3], count, 0])
+            stack = []
+            continue
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        name = re.sub(r"  \(in .*", "", re.match(r"^[ +!:|]*\d+ (.*)$", line)[1])
+        if name not in (n for _, n in stack):
+            whole[name] += count
+        # What a function spent itself is what its calls leave.
+        for spent, sign in ((name, 1), (stack[-1][1] if stack else None, -1)):
+            if spent and IDLE.match(spent):
+                threads[-1][2] += sign * count
+            elif spent:
+                own[spent] += sign * count
+        stack.append((depth, name))
+    table = [f"Samples of functions at work, {sum(own.values())} in all. A thread that waits is left out.", "", "    own  with calls  function"]
+    table += [f"{count:7}  {whole[name]:10}  {name}" for name, count in own.most_common(rows) if count]
+    table += ["", "   busy  of  thread"] + [f"{count-idle:7}  {count}  {name}" for name, count, idle in threads]
+    return "\n".join([*table, "", head.rstrip(), "", *out]) + "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("report", type=Path)
     kept = "psychoengine_player.pdb" if sys.platform == "win32" else "psychoengine-player.symbols"
-    parser.add_argument("--symbols", "--pdb", type=Path, default=ROOT / "target/native" / kept)
+    parser.add_argument("--symbols", "--pdb", type=Path)
     args = parser.parse_args()
+    text = args.report.read_text(encoding="utf-8", errors="replace")
+    args.symbols = args.symbols or kept_for(text) or ROOT / "target/native" / kept
     if not args.symbols.is_file():
         raise ValueError(f"there is no {args.symbols}. Build the player with scripts/native.sh, or name the file you kept with --symbols")
     with args.symbols.open("rb") as file:
@@ -144,7 +238,8 @@ def main():
     if not mac and sys.platform != "win32":
         raise ValueError("reading a PDB needs Windows")
     read = Mach if mac else Pdb
-    sys.stdout.write(explain(args.report.read_text(encoding="utf-8"), read(args.symbols.resolve())))
+    named = profile if text.startswith("Analysis of sampling") else explain
+    sys.stdout.write(named(text, read(args.symbols.resolve())))
 
 
 if __name__ == "__main__":

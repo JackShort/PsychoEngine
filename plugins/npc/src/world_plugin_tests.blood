@@ -959,6 +959,46 @@ test "npc_offline_spots_uses_pe_walk_navprobe_matching_live_bit_for_bit" {
     }
 }
 
+test "a spot behind a wall counts as reachable if the walker passes through the wall, before and during a run" {
+    let author = NpcAuthorPlugin {}
+    let creg = pe_plugin.CommandRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(author, mut creg)).is_ok()
+    let game = r#"{"schema":1,"id":"wall","name":"Wall","scene":"main","seed":7,"tickLimit":120,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"state":{},"controls":{"move":false},"navigation":{"cell":0.5,"bounds":[-8,-8,8,8],"profiles":{"walk":{"radius":0.35,"height":1.8}}},"npc":{"ambient":0.1,"profiles":{"sentry":{"range":20}},"agents":{"watcher":{"profile":"sentry","targets":["watcher"]}}}},"pluginConfigs":{"navigation":true,"npc":true}}"#
+    for (wall, own, open) in [
+        ("\"kind\":\"static\"", "", false),
+        ("\"kind\":\"static\",\"overlaps\":1", "", true),
+        ("\"kind\":\"static\",\"overlaps\":2", "", false),
+        ("\"kind\":\"kinematic\",\"group\":7", "", false),
+        ("\"kind\":\"kinematic\",\"group\":7", ",\"group\":7", true),
+        ("\"kind\":\"kinematic\",\"layer\":2", ",\"overlaps\":2", true),
+    ] {
+        let scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,8,14]},\"Camera\":{\"target\":[0,0,0],\"fov\":50}}},{\"id\":\"wall\",\"name\":\"wall\",\"components\":{\"Transform\":{\"translation\":[0,1.5,0]},\"Body\":{${wall},\"shape\":{\"type\":\"box\",\"halfExtents\":[0.3,1.5,9]}}}},{\"id\":\"watcher\",\"name\":\"watcher\",\"components\":{\"Transform\":{\"translation\":[-4,0.9,0]},\"Body\":{\"kind\":\"kinematic\"${own},\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"near\",\"name\":\"near\",\"components\":{\"Transform\":{\"translation\":[-2,0,3]},\"Spot\":{\"tags\":[\"post\"],\"snapToNav\":true}}},{\"id\":\"far\",\"name\":\"far\",\"components\":{\"Transform\":{\"translation\":[3,0,-3]},\"Spot\":{\"tags\":[\"post\"],\"snapToNav\":true}}}]}"
+        let files = pe_codec.SortedMap.new<str>()
+        let _ = files.insert("game.json", game.clone())
+        let _ = files.insert("scenes/main.scene.json", scene.clone())
+        let texts = world.ProjectTexts.new(game)
+        let _ = texts.scenes.insert("main", scene)
+        let _ = texts.scripts.insert("game", "")
+        let rp = world.read_project(texts)
+        assert rp.issues.is_empty()
+        let .Ok(run) = world.Run.start_with(rp.project.clone_project(), "", world.StillModule.new(), RealNavNpcSet.new(), 7u32) else {
+            assert false; return
+        }
+        let q = "{\"type\":\"spots\",\"actor\":\"watcher\",\"from\":{\"kind\":\"spots\",\"tags\":[\"post\"]},\"criteria\":[{\"kind\":\"reachable\",\"filter\":true}]}"
+        let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
+        let .Ok(before) = run_author_with_files(author, creg, mut ctx, files, "npc.spots", "{\"query\":${q}}") else { assert false; return }
+        let .Ok(during) = world.PluginSet.query(
+            run.plugins, "npc", "spots", q, world.PluginTick.at(0u32, 7u32, -10.0f32), run.state.play.terrain, run.state.play.physics, run.state.play.poses,
+        ) else { assert false; return }
+        for (when, answer) in [("before", before), ("during", during)] {
+            let .Ok(v) = try std.json.Value.parse(answer) else { assert false; return }
+            let found = match v.get_view("candidates") { .Some(c) => std.json.Value.encode(c), .None => "" }
+            std.test.assert_eq("near, ${when}: ${wall}${own}", found.contains("\"near\""), true)
+            std.test.assert_eq("far, ${when}: ${wall}${own}", found.contains("\"far\""), open)
+        }
+    }
+}
+
 test "npc: a copy costs the same however many decisions are remembered, and going back keeps them exact" {
     let nav_cfg = "{\"cell\":0.5,\"bounds\":[-10,-10,10,10],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}}"
     let ai_cfg = "{\"ambient\":0.2,\"traceDepth\":32,\"profiles\":{\"sentry\":{\"range\":20,\"fov\":120,\"eye\":[0,1.2,0],\"forward\":[0,0,-1],\"senseEvery\":1,\"decideEvery\":1}},\"agents\":{\"watcher\":{\"profile\":\"sentry\",\"targets\":[\"enemy\"],\"policy\":\"guard_ai\"}},\"targets\":{\"enemy\":{\"offset\":[0,1.0,0]}},\"policies\":{\"guard_ai\":{\"entry\":\"idle\",\"modes\":{\"idle\":{},\"engage\":{}},\"transitions\":[{\"from\":\"idle\",\"to\":\"engage\",\"when\":[{\"sensor\":\"hasVisible\"}],\"reason\":\"spotted\"}]}}}"

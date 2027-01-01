@@ -201,7 +201,8 @@ pub fn desktop_restore_compiled(
     for i in 0u64..rec.inputs.len() {
         let _ = run.enqueue(rec.inputs[i].clone_cmd())?
     }
-    let _ = play_compiled(mut run, rec.ticks)?
+    let pace = RoutePace.new()
+    let _ = play_compiled(mut run, rec.ticks, mut pace)?
     if !run.recorded(rec) { return .Err("recording_mismatch") }
     .Ok(())
 }
@@ -278,6 +279,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
         return .Ok(())
     }
 
+    // The game ends the same with any number. One thread shows the whole work of a tick, as a browser without threads does it.
+    if route_val.get_view("threads") is .Some(v) { std.sync.SimPool.set_threads(v.as_u64() ?? 0u64) }
+
     let start_ns = std.perf.now_ns()
     let items_list = if route_val.get_view("commands") is .Some(.List { .. }) {
         route_val.get_view("commands")
@@ -310,14 +314,20 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
         }
         .None => false
     }
+    let pace = route_pace(route_val)
     if !has_rec {
         for at in 0u64..ticks {
             if run.state.result is .Some(_) { break }
             if at % TICKS_IN_A_STEP.to_u64() == 0u64 { note_work(.Replay) }
+            let keeps = wants_moment(route_val, at + 1u64)
+            if keeps { run.state.play.moment_at = (at + 1u64).to_u32() }
+            let tick_ns = std.perf.now_ns()
             let step = if linked.is_empty() { run.step() } else { run.step_recorded(mut linked[0]) }
+            pace.add(std.perf.now_ns() - tick_ns, run.state.play.physics.tally)
             if step is .Err(why) {
                 return .Err("route step failed: ${why}")
             }
+            if keeps { write_moment(report_path, run.state.play, at + 1u64)? }
         }
     }
     let elapsed_ms = (std.perf.now_ns() - start_ns).to_f64() / 1_000_000.0f64
@@ -328,14 +338,20 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
     let length = run.state.tick
     let digest = run.digest()
 
+    if !route_checks(route_val) {
+        return write_route_report(
+            report_path, opt_str_field(route_val, "id") ?? "inline", length, digest, .None, .None, elapsed_ms,
+            build, status_json, saved, receipts_json, "[]", pace,
+        )
+    }
     let fracs: [f64; 3] = [0.73f64, 0.31f64, 0.06f64]
     let cp_jb = world.JsonBuf.with_capacity(256u64)
     cp_jb.push_byte(91u8)
     let all_cp_match = true
     for fi in 0u64..3u64 {
         let cp_tick = std.f64.floor(length.to_f64() * fracs[fi]).to_u32()
-        let at = pe_linked.seek(proj, mut run, mut linked, cp_tick)?
-        let back = pe_linked.seek(proj, mut run, mut linked, length)?
+        let at = route_seek(proj, mut run, mut linked, cp_tick)?
+        let back = route_seek(proj, mut run, mut linked, length)?
         let matched = back == digest
         if !matched { all_cp_match = false }
         if fi > 0u64 { cp_jb.push_byte(44u8) }
@@ -359,15 +375,29 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
         route_id,
         length,
         digest,
-        restored,
-        pass,
+        .Some(restored),
+        .Some(pass),
         elapsed_ms,
         build,
         status_json,
         saved,
         receipts_json,
         checkpoints_json,
+        pace,
     )
+}
+
+/// Seeks and tells of it. The checks after a route play it five times over.
+priv fn route_seek(
+    proj: world.Project,
+    mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    mut linked: Vec<world.CompiledProgramModule<pe_linked.Program>>,
+    target: u32,
+) -> Result<str, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if linked.is_empty() || target == run.state.tick { return pe_linked.seek(proj, mut run, mut linked, target) }
+    let rewind = pe_linked.rewind_from(.Some(proj), run, target)?
+    while !rewind.advance(TICKS_IN_A_STEP)? { note_work(.Replay) }
+    .Ok(rewind.finish(mut run, mut linked))
 }
 
 pub fn route_dev_seek(
@@ -375,7 +405,7 @@ pub fn route_dev_seek(
     mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
     mut cb: DesktopCompiledBridge,
     target: u32,
-) -> Result<str, str> {
+) -> Result<str, str> needs { pe.ffi.wgpu.WgpuRaw } {
     if target > run.horizon { return .Err("seek_past_horizon") }
     if target == run.state.tick && run.paused_error is .None { return .Ok(run.digest()) }
     let next = run.fork_empty()?
@@ -387,6 +417,7 @@ pub fn route_dev_seek(
         return .Err(why)
     }
     while next.state.tick < target && next.state.result is .None {
+        if next.state.tick % TICKS_IN_A_STEP == 0u32 { note_work(.Replay) }
         if next.step_recorded(mut fresh_cb.module) is .Err(why) {
             fresh_cb.close()
             return .Err(why)
@@ -513,6 +544,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
     let length = run.state.tick
     let digest = run.digest()
 
+    if !route_checks(route_val) {
+        return write_route_report(
+            report_path, opt_str_field(route_val, "id") ?? "inline", length, digest, .None, .None, elapsed_ms,
+            build, status_json, saved, receipts_json, "[]",
+        )
+    }
     let fracs: [f64; 3] = [0.73f64, 0.31f64, 0.06f64]
     let cp_jb = world.JsonBuf.with_capacity(256u64)
     cp_jb.push_byte(91u8)
@@ -539,7 +576,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
     let pass = restored && all_cp_match
     let route_id = opt_str_field(route_val, "id") ?? "inline"
     write_route_report(
-        report_path, route_id, length, digest, restored, pass, elapsed_ms,
+        report_path, route_id, length, digest, .Some(restored), .Some(pass), elapsed_ms,
         build, status_json, saved, receipts_json, checkpoints_json,
     )
 }
@@ -623,6 +660,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
     }
 
     let start_ns = std.perf.now_ns()
+    let pace = RoutePace.new()
     let items_list = if route_val.get_view("commands") is .Some(.List { .. }) {
         route_val.get_view("commands")
     } else {
@@ -642,7 +680,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
             srun.close_compiled()
             return .Err("route restore failed: ${why}")
         }
-    } else if play_compiled(mut srun, ticks.to_u32()) is .Err(why) {
+    } else if play_compiled(mut srun, ticks.to_u32(), mut pace) is .Err(why) {
         srun.close_compiled()
         return .Err("route step failed: ${why}")
     }
@@ -653,6 +691,13 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
     let length = srun.state.tick
     let digest = srun.digest()
 
+    if !route_checks(route_val) {
+        srun.close_compiled()
+        return write_route_report(
+            report_path, opt_str_field(route_val, "id") ?? "inline", length, digest, .None, .None, elapsed_ms,
+            build, status_json, saved, receipts_json, "[]", pace,
+        )
+    }
     let fracs: [f64; 3] = [0.73f64, 0.31f64, 0.06f64]
     let cp_jb = world.JsonBuf.with_capacity(256u64)
     cp_jb.push_byte(91u8)
@@ -698,60 +743,17 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe.ffi.
         route_id,
         length,
         digest,
-        restored,
-        pass,
+        .Some(restored),
+        .Some(pass),
         elapsed_ms,
         build,
         status_json,
         saved,
         receipts_json,
         checkpoints_json,
+        pace,
     )
 }
 
-priv fn write_route_report(
-    report_path: str,
-    route_id: str,
-    length: u32,
-    digest: str,
-    restored: bool,
-    pass: bool,
-    elapsed_ms: f64,
-    build: str,
-    status_json: str,
-    recording_json: str,
-    receipts_json: str,
-    checkpoints_json: str,
-) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
-    let jb = world.JsonBuf.with_capacity(1024u64 + status_json.len() + recording_json.len() + receipts_json.len())
-    jb.push_raw("{\"status\":")
-    jb.push_raw(status_json)
-    jb.push_raw(",\"recording\":")
-    jb.push_raw(recording_json)
-    jb.push_raw(",\"receipts\":")
-    jb.push_raw(receipts_json)
-    jb.push_raw(",\"ms\":")
-    jb.push_f64(elapsed_ms)
-    jb.push_raw(",\"checkpoints\":")
-    jb.push_raw(checkpoints_json)
-    jb.push_raw(",\"restored\":")
-    jb.push_bool(restored)
-    jb.push_raw(",\"verdict\":")
-    jb.push_str(if pass { "pass" } else { "fail" })
-    jb.push_raw(",\"route\":")
-    jb.push_str(route_id)
-    jb.push_raw(",\"tick\":")
-    jb.push_u64(length.to_u64())
-    jb.push_raw(",\"digest\":")
-    jb.push_str(digest)
-    jb.push_raw(",\"runner\":\"desktop\",\"build\":")
-    jb.push_str(build)
-    jb.push_raw(",\"layer\":\"native player simulation\",\"platform\":")
-    jb.push_raw(route_platform_json())
-    jb.push_byte(125u8)
-    let out_bytes = std.bytes.of_str(jb.into_str())
-    std.sys.Fs.write(report_path, out_bytes) catch {
-        std.sys.IoError { kind, .. } => return .Err("${report_path}: ${kind.message()}")
-    }
-    .Ok(())
-}
+/// Whether the game is rewound and restored once it is over, which plays the route five times more.
+priv fn route_checks(route: std.json.Value) -> bool { !(route.get_view("checks") is .Some(.Bool { value: false })) }
