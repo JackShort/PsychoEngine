@@ -260,7 +260,7 @@ For a simple vehicle, send one `wheel` action per wheel each tick, up to 16. Loc
 
 Stiffness is in N/m, damping in N·s/m and drive and brake in N. Whole-vehicle handling and wheel visuals remain under game control. The legacy sea and river modes use their waterline and terrain footprint. Authored [water surfaces](water.md) add moving waves, currents, dry regions and local density. Spheres displace a spherical cap. Boxes and capsules use weighted samples for buoyancy, drag and restoring torque. Convex and compound bodies use the clipped volume of each part. Shading ripples have no physical force.
 
-The optional wheel `mask` limits the suspension sweep to layers shared with the chassis collision mask. Omit it to use the whole chassis mask. For a frame that collides with the road on layer 1 and a rider on layer 2, a chassis mask of 3 and a wheel mask of 1 let the suspension ride on the road while preserving physical contact with the rider.
+The optional wheel `mask` limits the suspension sweep to layers shared with the chassis collision mask. Omit it to use the whole chassis mask. For a frame that collides with the road on layer 1 and a rider on layer 2, a chassis mask of 3 and a wheel mask of 1 let the suspension ride on the road while preserving physical contact with the rider. The suspension also leaves out what the chassis passes through and the bodies of its `group`.
 
 ## Joint limits, springs, sliders and cone-twist joints
 

@@ -993,3 +993,59 @@ test "world_pacejka_thermal_tracked_tank_and_over_128_wheel_fleet" {
     assert run.seek(30u32) == .Ok(d30)
     assert run.seek(45u32) == .Ok(d45)
 }
+
+// ============================================================================
+// 11. Suspension and the layers, the overlaps and the group of the chassis
+// ============================================================================
+
+priv const HOVER_PADS: str = "{\"count\":4,\"ids\":[1,2,3,4],\"kind\":[6,6,6,6],\"mounts\":[[-1,0,-1.5],[1,0,-1.5],[-1,0,1.5],[1,0,1.5]],\"axes\":[[0,1,0],[0,1,0],[0,1,0],[0,1,0]],\"up\":[[0,0,-1],[0,0,-1],[0,0,-1],[0,0,-1]],\"tuning\":[[1.2,6000,1400,20000],[1.2,6000,1400,20000],[1.2,6000,1400,20000],[1.2,6000,1400,20000]],\"extra\":[[3,0.1,0,0],[3,0.1,0,0],[3,0.1,0,0],[3,0.1,0,0]],\"controls\":[[1,0],[1,0],[1,0],[1,0]]}"
+
+/// Where a vehicle of layer 2 is after a second on flat ground, with a slab of layer 4 and group 7 in its way if there
+/// is one: in a world, and in the small one of the plugin
+priv fn w_rest_on_slab(vehicle: str, parts: Option<str>, y: f32, bits: (u32, u32), slab_overlaps: Option<u32>) -> ([f32; 3], [f32; 3]) needs { std.test.Asserts } fails { VehiclesError } {
+    let pd = pe_codec.SortedMap.new<str>()
+    let _ = pd.insert("vehicles.Vehicle", vehicle.clone())
+    if parts is .Some(pads) { let _ = pd.insert("vehicles.Parts", pads.clone()) }
+    let small = ProjectView.default()
+    let car = w_car_body(1000.0f32)
+    car.layer = 2u32
+    car.overlaps = bits.0
+    car.group = bits.1
+    let ents = Vec.new<world.Entity>()
+    ents.push(w_entity("car", [0.0f32, y, 0.0f32], .Some(move car), move pd))
+    if slab_overlaps is .Some(layers) {
+        let slab = world.Body.default()
+        slab.kind = .Static
+        slab.shape = .Box { half_extents: [4.0f32, 0.1f32, 4.0f32] }
+        slab.layer = 4u32
+        slab.overlaps = layers
+        slab.group = 7u32
+        ents.push(w_entity("slab", [0.0f32, 0.1f32, 0.0f32], .Some(move slab), pe_codec.SortedMap.new<str>()))
+    }
+    for e in ents { small.entities.push(world_entity_to_view(e)) }
+    let .Ok(run) = world.Run.start_with(w_project(w_flat_terrain(), move ents, .Some("{}")), "", world.StillModule.new(), OneVehicles.new(), 7u32) else {
+        assert false; return ([0.0f32; 3], [0.0f32; 3])
+    }
+    assert run.step_n(60u32) is .Ok(_)
+    let st = VehiclesState.from_project(small, VehiclesConfig.default(), 7u32)?
+    for _ in 0u32..60u32 { st.step_full_tick(1.0f32 / 60.0f32)? }
+    let .Some(a) = run.state.play.physics.pose("car") else { assert false; return ([0.0f32; 3], [0.0f32; 3]) }
+    let .Some(b) = st.physics.pose("car") else { assert false; return ([0.0f32; 3], [0.0f32; 3]) }
+    (a.translation, b.translation)
+}
+
+test "wheels and hover pads find what the body of their vehicle collides with, and nothing else" {
+    for (name, vehicle, parts, y) in [
+        ("swept wheels", "{}", Option<str>.None, 0.63f32), ("ray wheels", "{\"sweep\":false}", .None, 0.63f32), ("hover pads", "{\"count\":0}", .Some(HOVER_PADS), 1.1f32),
+    ] {
+        let (free, free_small) = w_rest_on_slab(vehicle, parts, y, (0u32, 0u32), .None)?
+        for (overlaps, group, slab_overlaps, solid) in [
+            (0u32, 0u32, 0u32, true), (8u32, 8u32, 8u32, true), (4u32, 0u32, 0u32, false), (0u32, 0u32, 2u32, false), (0u32, 7u32, 0u32, false),
+        ] {
+            let (at, small) = w_rest_on_slab(vehicle, parts, y, (overlaps, group), .Some(slab_overlaps))?
+            let what = "$name, overlaps $overlaps, group $group, slab $slab_overlaps"
+            std.test.assert_eq("$what: ${at[1u64]}, without the slab ${free[1u64]}", if solid { at[1u64] > free[1u64] + 0.1f32 } else { at == free }, true)
+            std.test.assert_eq("$what in the small world: ${small[1u64]}, without the slab ${free_small[1u64]}", if solid { small[1u64] > free_small[1u64] + 0.1f32 } else { small == free_small }, true)
+        }
+    }
+}

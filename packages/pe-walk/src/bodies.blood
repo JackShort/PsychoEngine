@@ -3,6 +3,26 @@ namespace pe_walk
 /// The place of the ground in an answer, and of nobody in a filter
 pub const NO_PLACE: u32 = 0xffff_ffffu32
 
+/// Which bodies collide with each other
+@derive(Copy, Eq, Show)
+pub struct CollisionBits {
+    pub layer: u32
+    pub mask: u32
+    /// The layers that it passes through
+    pub overlaps: u32 = 0u32
+    /// All that share it pass each other, unless it is zero
+    pub group: u32 = 0u32
+}
+
+/// Whether two bodies collide, by the rule that the solver of a world follows
+@deterministic
+@inline
+pub fn CollisionBits.meets(a: CollisionBits, b: CollisionBits) -> bool {
+    (b.mask & a.layer) != 0u32 && (b.layer & a.mask) != 0u32
+        && ((a.overlaps & b.layer) | (b.overlaps & a.layer)) == 0u32
+        && (a.group == 0u32 || a.group != b.group)
+}
+
 /// What whoever walks wants to know of a body
 @derive(Copy, Eq, Show)
 pub struct WalkBody {
@@ -24,7 +44,13 @@ pub struct WalkBody {
     pub round: Option<Round>
     /// Whether it is made of faces or parts, which can lie above each other
     pub soup: bool
+    pub overlaps: u32 = 0u32
+    pub group: u32 = 0u32
 }
+
+@deterministic
+@inline
+pub fn WalkBody.bits(b: WalkBody) -> CollisionBits { CollisionBits { layer: b.layer, mask: b.mask, overlaps: b.overlaps, group: b.group } }
 
 /// An upright capsule, or a sphere if it has no straight part
 @derive(Copy, Eq, Show)
@@ -129,17 +155,17 @@ fn Among.free<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, body: (Round, f32
 fn way_of(from: [f32; 3], to: [f32; 3]) -> [f32; 3] { [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]] }
 
 @deterministic
-fn Among.blocked<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, p: Profile, from: [f32; 3], to: [f32; 3], ignore: u32) -> Option<BodyHit> {
-    a.swept(p.shape(), p.filter(ignore), from, to)
+fn Among.blocked<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, p: Profile, f: NavQueryFilter, from: [f32; 3], to: [f32; 3]) -> Option<BodyHit> {
+    a.swept(p.shape(), f, from, to)
 }
 
 /// A short vertical ray is used both for support along a portal and to see where a moving platform is
 @deterministic
-fn Among.support<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, p: Profile, at: [f32; 3], depth: f32, ignore: u32) -> Option<BodyHit> {
-    let f = p.filter(ignore)
-    f.limit = 8u64
+fn Among.support<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, p: Profile, f: NavQueryFilter, at: [f32; 3], depth: f32) -> Option<BodyHit> {
+    let several = f
+    several.limit = 8u64
     let hits: Vec<BodyHit> = []
-    WalkQuestions.ray<B>(a.bodies, a.index, a.ground, [at[0u64], at[1u64] + depth, at[2u64]], [0.0f32, -1.0f32, 0.0f32], 2.0f32 * depth, f, mut hits)
+    WalkQuestions.ray<B>(a.bodies, a.index, a.ground, [at[0u64], at[1u64] + depth, at[2u64]], [0.0f32, -1.0f32, 0.0f32], 2.0f32 * depth, several, mut hits)
     for h in hits { if h.normal[1u64] + 0.0001f32 >= p.floor_normal() { return .Some(h) } }
     .None
 }
@@ -147,14 +173,14 @@ fn Among.support<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, p: Profile, at
 /// Whether somebody who moves and slides gets from one floor to another. The head keeps the padding of the
 /// sweeps, which have seen the sides.
 @deterministic
-fn Among.walk<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, p: Profile, ignore: u32, ends: [[f32; 3]; 2]) -> bool {
+fn Among.walk<G, X, B: WalkQuestions<G, X>>(a: Among<G, X, B>, p: Profile, f: NavQueryFilter, ends: [[f32; 3]; 2]) -> bool {
     let half = (p.height + p.padding + 0.003f32) * 0.5f32
-    let f = p.filter(ignore)
-    f.terrain = p.terrain
+    let all = f
+    all.terrain = p.terrain
     let from: [f32; 3] = [ends[0u64][0u64], ends[0u64][1u64] + half, ends[0u64][2u64]]
     let to: [f32; 3] = [ends[1u64][0u64], ends[1u64][1u64] + half, ends[1u64][2u64]]
     WalkQuestions.walk<B>(
         a.bodies, a.index, a.ground, Round { radius: p.radius, half_height: half - p.radius }, [from, to], profile_stride(p),
-        p.controller([0.0f32, 0.0f32, 0.0f32]), f,
+        p.controller([0.0f32, 0.0f32, 0.0f32]), all,
     )
 }

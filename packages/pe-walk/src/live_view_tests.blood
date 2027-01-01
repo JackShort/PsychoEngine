@@ -1,0 +1,59 @@
+/// What stands in the way of one walker is what its own body collides with.
+namespace pe_walk
+
+/// What one walker sees, counted body by body
+priv fn seen_one_by_one(p: NavPhysics, me: u64) -> (u64, BlockerMark) {
+    let count = 0u64
+    let sum = BlockerMark.zero()
+    let own = p.look(me).bits()
+    for i in 0u64..p.len() {
+        let b = p.look(i)
+        if i == me || !b.enabled || b.sensor || !own.meets(b.bits()) { continue }
+        count += 1u64
+        sum = sum.plus(BlockerMark.from_pose(WalkBodies.name(p, i), b.at, b.turn))
+    }
+    (count, sum)
+}
+
+test "a walker sees all that its body collides with, and not itself" {
+    let config = WalkConfig.new([-4.0f32, -4.0f32, 4.0f32, 4.0f32], 0.5f32)
+    let how = Profile.default()
+    how.layer = 1u32
+    how.overlaps = 8u32
+    let _ = config.profiles.insert("walk", how)
+    let ground = NavTerrain.flat_dry()
+    let mesh = NavMesh.bake(config, ground, -2.0f32, NavPhysics.new())?
+    let all = 0u64
+    let alone = 0u64
+    for seed in 0u32..69u32 {
+        let roll = |i: u32, salt: u32, n: u32| -> u32 { pe_codec.digest_bytes(std.bytes.of_str("${seed} ${i} ${salt}"))[0u64].to_u32() % n }
+        let p = NavPhysics.new()
+        for i in 0u32..2u32 + seed % 23u32 {
+            let b = NavBody.default_kinematic_capsule(0.3f32, 0.6f32)
+            // Every other one walks with the profile, and passes through at least what that passes through
+            let walks = i % 2u32 == 0u32
+            b.layer = if walks { 1u32 } else { [1u32, 2u32, 4u32, 8u32, 6u32][roll(i, 1u32, 5u32).to_u64()] }
+            b.overlaps = [0u32, 0u32, 1u32, 2u32, 6u32][roll(i, 2u32, 5u32).to_u64()] | (if walks { 8u32 } else { 0u32 })
+            b.group = [0u32, 0u32, 3u32, 5u32][roll(i, 3u32, 4u32).to_u64()]
+            b.sensor = !walks && roll(i, 4u32, 9u32) == 0u32
+            let x = (i % 6u32).to_f32() - 2.5f32
+            let z = (i / 6u32).to_f32() - 1.5f32
+            p.insert("p${i + 10u32}", b, [x, 0.9f32, z], UNIT_QUAT)?
+        }
+        let live = mesh.live_bodies(ground, p, [])
+        let shared = LiveShared.collect(mesh, p, live, "walk")?
+        let here: Lent<NavTerrain, NavPhysics> = Lent { ground, bodies: p }
+        for i in 0u64..p.len() {
+            if i % 2u64 != 0u64 { continue }
+            let v = shared.seen_from(here, i.to_u32())
+            let (count, sum) = seen_one_by_one(p, i)
+            assert v.live == (count > 0u64) && v.seen.sum == sum
+            all += count
+            if count == 0u64 { alone += 1u64 }
+        }
+        // Somebody who is not there yet passes through what the profile names, and has no group
+        let nobody = shared.seen_from(here, NO_PLACE)
+        assert nobody.seen == shared.sum && nobody.live == (shared.count > 0u64)
+    }
+    assert all > 1000u64 && alone > 10u64
+}

@@ -101,6 +101,7 @@ priv fn fmt_volume_json(v: pe_walk.Volume) -> str {
 priv fn fmt_profile_json(p: pe_walk.Profile) -> str {
     let b = std.bytes.Bytes.with_capacity(256u64)
     b.push_str("{\"radius\":${fmt_f32_canon(p.radius)},\"height\":${fmt_f32_canon(p.height)},\"stepHeight\":${fmt_f32_canon(p.step_height)},\"maxSlopeDegrees\":${fmt_f32_canon(p.max_slope_degrees)},\"padding\":${fmt_f32_canon(p.padding)},\"supportRadius\":${fmt_opt_f32(p.support_radius)},\"wadeDepth\":${fmt_opt_f32(p.wade_depth)},\"terrain\":${if p.terrain { "true" } else { "false" }},\"layer\":${p.layer},\"mask\":${p.mask}")
+    if p.overlaps != 0u32 { b.push_str(",\"overlaps\":${p.overlaps}") }
     if p.traversal != pe_walk.Traversal.default() {
         b.push_str(",\"traversal\":${fmt_traversal_json(p.traversal)}")
     }
@@ -185,18 +186,17 @@ priv fn nav_is_live_static_id(cfg: pe_walk.WalkConfig, id: str) -> bool {
 /// Exact live blocker body places matching Rust `walk/live.rs::Shared::collect` (`v.moved()`).
 priv fn nav_moved_places(
     mesh: pe_walk.NavMesh,
-    layer: pe_walk.NavLayer,
+    asks: pe_walk.NavQueryFilter,
     physics: world.Physics,
     actor: Option<str>,
 ) -> Vec<u32> {
     let out = Vec.new<u32>()
-    let p = layer.profile
     let n = pe_walk.WalkBodies.len(physics)
     let fixed_at = 0u64
     for i in 0u64..n {
         let b = pe_walk.WalkBodies.look(physics, i)
         if !b.enabled || b.sensor { continue }
-        if (b.mask & p.layer) == 0u32 || (b.layer & p.mask) == 0u32 { continue }
+        if !asks.bits().meets(b.bits()) { continue }
         let bid = pe_walk.WalkBodies.name(physics, i)
         if actor is .Some(aid) && aid == bid { continue }
         let baked = if mesh.is_tiled {
@@ -226,7 +226,7 @@ priv fn nav_docked_at(
 ) -> bool {
     let .Some(bid) = link.body else { return false }
     let p = layer.profile
-    let f = p.filter(ignore_place)
+    let f = p.filter(pe_walk.NO_PLACE).by(physics, ignore_place)
     f.limit = 8u64
     let hits = Vec.new<pe_walk.BodyHit>()
     pe_walk.WalkQuestions.ray(
@@ -259,7 +259,7 @@ priv fn nav_cell_blocked(
     if !has_live { return .None }
     let p = layer.profile
     let (round, lift) = p.shape()
-    let f = p.filter(ignore_place)
+    let f = p.filter(pe_walk.NO_PLACE).by(physics, ignore_place)
     let .Some(hit) = pe_walk.WalkQuestions.sweep(
         physics, idx, round,
         [at[0u64], at[1u64] + lift, at[2u64]],
@@ -405,12 +405,14 @@ pub fn nav_inspect_response_json(
         .None => pe_walk.NO_PLACE
     }
     // Compute exact live blocker count and navigationRevision matching Rust `View::new`
-    // (skip actor itself so `shared.count` == `moved().len()` and `shared.sum.text(actor)` == `View::revision()`).
+    // (skip the actor itself and what its body does not collide with, so `shared.count` == `moved().len()` and
+    // `shared.sum.text(actor)` == `View::revision()`).
+    let asks = layer.profile.filter(pe_walk.NO_PLACE).by(physics, ignore_place)
     let skip = Vec.new<bool>()
     if actor is .Some(aid) {
         if pe_walk.WalkBodies.find(physics, aid) is .Some(aplace) {
             let n_bodies = pe_walk.WalkBodies.len(physics)
-            for bi in 0u64..n_bodies { skip.push(bi == aplace) }
+            for bi in 0u64..n_bodies { skip.push(bi == aplace || !asks.bits().meets(pe_walk.WalkBodies.look(physics, bi).bits())) }
         }
     }
     let all_live = mesh.live_bodies(terrain, physics, skip.view_of())
@@ -419,7 +421,7 @@ pub fn nav_inspect_response_json(
     if expected_rev is .Some(er) && nav_rev != er {
         fail pe_plugin.PluginError.ValidationFailed { reason: "navigation revision changed, restart paging" }
     }
-    let moved_places = nav_moved_places(mesh, layer, physics, actor)
+    let moved_places = nav_moved_places(mesh, asks, physics, actor)
     let live_idx = pe_walk.WalkQuestions.index(physics, moved_places.view_of())
 
     let rev_j = std.json.Value.encode(std.json.Value.Str { value: revision.clone() })
