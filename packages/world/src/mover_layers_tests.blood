@@ -113,13 +113,90 @@ test "a mover climbs what climbLayer names even if its body passes through that"
     }
 }
 
-test "a planted foot finds all solid ground but what the body passes through or shares a group with" {
+/// What the feet of a character that no physics moves are planted on. It stands on a slab, and a plate that belongs to
+/// its ragdoll lies above that.
+priv fn planted_on(move hero: Option<Body>, slab: Body, move plate: Option<Body>) -> str needs { std.test.Asserts } {
+    let sc = SceneData.new("main")
+    let hero_entity = Entity.new("hero", "Hero")
+    let look = VisualSpec.default()
+    look.kind = "model"
+    look.asset = .Some("walker")
+    hero_entity.visual = .Some(move look)
+    sc.entities.push(move hero_entity)
+    let project = Project.new(Game.default("feet", "Feet"), move sc)
+    let _ = project.assets.insert("walker", Asset {
+        digest: "0000000000000000000000000000000000000000000000000000000000000000"
+        format: "model", source: "assets/walker.glb", license: "CC0", author: "Test"
+        distribute: false, bytes: 1024u64, settings: test_motion_settings_json(test_motion_db()), surface: .None
+    })
+
+    let cfg = PhysicsConfig.default()
+    if plate is .Some(_) {
+        let part = RagdollLinkPart {
+            body: "plate", node: "shin", translation: [0.0f32; 3], rotation: IDENTITY_QUAT, offset: [0.0f32; 3]
+            node_rotation: IDENTITY_QUAT, body_region: .None, parent: .None, joint: .None, inertia: .None
+            rest_angle: .None, damping: .None
+        }
+        cfg.ragdolls.push(RagdollLink { actor: "hero", parts: [move part] })
+    }
+    let .Ok(w) = Physics.new(move cfg) else { assert false; return "" }
+    let feet = [0.0f32, 0.1f32, 0.0f32]
+    for (id, body, half, at) in [
+        ("hero", move hero, [0.2f32, 0.4f32, 0.2f32], [0.0f32, 0.9f32, 0.0f32])
+        ("slab", .Some(slab.clone_body()), [2.0f32, 0.1f32, 2.0f32], [0.0f32, 0.0f32, 0.0f32])
+        ("plate", move plate, [2.0f32, 0.02f32, 2.0f32], [0.0f32, 0.3f32, 0.0f32])
+    ] {
+        let .Some(b) = body else { continue }
+        let b = b.clone_body()
+        b.kind = .Kinematic
+        b.shape = .Box { half_extents: half }
+        assert w.insert(id, b, at, IDENTITY_QUAT) is .Ok(_)
+    }
+
+    let at = Presentation.default()
+    at.translation = feet
+    let pose = ActorPose.new(at)
+    let gait = Locomotion.default()
+    gait.request.velocity = .Some([0.0f32, 0.0f32, 0.0f32])
+    pose.look.set_animation(.Some(Animation { locomotion: .Some(move gait) }))
+    let poses = Poses.new()
+    poses.set("hero", move pose)
+    assert Timelines.from_project(project).locomote_poses(Terrain.flat(0.0f32), w, mut poses, 1u32) is .Ok(())
+    let .Some(after) = poses.get_view("hero") else { assert false; return "" }
+    let .Some(animation) = after.look.animation else { assert false; return "" }
+    let .Some(gait) = animation.view().locomotion else { assert false; return "" }
+    std.test.assert_eq("feet on the ground", gait.feet.len(), 2u64)
+    assert gait.feet[0u64].support == gait.feet[1u64].support
+    gait.feet[0u64].support.clone()
+}
+
+test "a planted foot stands on what the character collides with if it has a group or overlaps" {
     for m in meetings().view_of() {
-        let (w, _) = meet(m, [2.0f32, 0.1f32, 2.0f32], [0.0f32, 0.1f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
-        let sole = pe_math.Vec3.new(0.0f32, 0.1f32, 0.0f32)
-        let .Ok(.Some(on)) = cast_support_surface("hero", Terrain.flat(0.0f32), w, w.query_index(), sole, LocomotionRequest {}) else { assert false; return }
-        // The body of an actor that no physics moves often only tells what may hit it, so its mask says nothing of the floor
-        std.test.assert_eq("foot: ${m.name}", on.id == "slab", m.solid || m.name.ends_with("mask"))
+        // Else the body often only tells what may hit it, so its mask says nothing of the floor
+        let marked = m.hero.group != 0u32 || m.hero.overlaps != 0u32
+        let on = if m.solid || (!marked && m.name.ends_with("mask")) { "slab" } else { GROUND_ID }
+        std.test.assert_eq("foot: ${m.name}", planted_on(.Some(m.hero.clone_body()), m.slab, .None), on)
+        for (group, overlaps) in [(9u32, 0u32), (0u32, STONE_LAYER)] {
+            if marked { continue }
+            let hero = m.hero.clone_body()
+            hero.group = group
+            hero.overlaps = overlaps
+            let on = if m.solid { "slab" } else { GROUND_ID }
+            std.test.assert_eq("foot with group $group and overlaps $overlaps: ${m.name}", planted_on(.Some(move hero), m.slab, .None), on)
+        }
+    }
+}
+
+test "a planted foot of such a character does not stand on its own ragdoll" {
+    let slab = meeting("slab", true).slab
+    for (group, overlaps, on) in [(7u32, 0u32, "slab"), (0u32, STONE_LAYER, "slab"), (0u32, LIMB_LAYER, GROUND_ID)] {
+        let hero = meeting("hero", true).hero
+        let plate = hero.clone_body()
+        hero.group = group
+        hero.overlaps = overlaps
+        // The hero has a body, or only a ragdoll, whose root asks
+        std.test.assert_eq("body, group $group, overlaps $overlaps", planted_on(.Some(hero.clone_body()), slab, .Some(plate.clone_body())), on)
+        std.test.assert_eq("ragdoll, group $group, overlaps $overlaps", planted_on(.None, slab, .Some(hero.clone_body())), on)
     }
 }
 
