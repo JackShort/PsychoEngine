@@ -1,6 +1,6 @@
 # Synchronous physics and navigation from gameplay
 
-With `game.play.sdk.version` set to `1`, call `f.scene` inside a live gameplay hook. A script can probe a controller move, identify a blocker and choose an action in the same tick. A single request returns one result. A nonempty list returns one result per item in the same order. The world script and every behavior hook share this method. `f.ray` and `f.ray_first` are shorter and faster for rays.
+With `game.play.sdk.version` set to `1`, call `f.scene` inside a live gameplay hook. A script can probe a controller move, identify a blocker and choose an action in the same tick. A single request returns one result. A nonempty list returns one result per item in the same order. The world script and every behavior hook share this method. `f.ray` and `f.ray_first` are shorter and faster for rays. With a `radius` above 0 a ball flies along the ray, as for a camera that must not come too near a wall. `distance` is then how far the middle of the ball gets, and `point` is where it touches.
 
 The query is a value with a `type`. The answer comes as a type of the script that derives `std.Json` and names the fields it needs, as `f.scene<Query, Answer>(query)`. It is `.None` if nothing is there. The method is in [`asks.blood`](../packages/pe-play/src/asks.blood).
 
