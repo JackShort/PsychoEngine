@@ -145,7 +145,7 @@ def run(engine, reference, work):
                                            uid='local-test', seller='engine test', license='CC0')]))
     params = dict(id='take', kind='audio', digest=source_digest, settings=dict(file='test.wav', **settings))
     before=head()
-    # Only a person can agree to the terms of the marketplace, with `pe fab accept`. Nobody did here.
+    # Only a person can agree to the terms of the marketplace, with `pe fab.accept`. Nobody did here.
     for dry in (True, False):
         try:
             client('fab.import', base=before, dryRun=dry, requestKey=f'terms-{dry}', **params)

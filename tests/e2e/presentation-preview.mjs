@@ -18,9 +18,13 @@ await fixture(async page=>{
       position:[x,0,0],orientation,tangents:[-1,1,-1,1],rect:[i*.5,0,.5,1]
     }))
     const frame=async(extra={})=>{
-      await new Promise(requestAnimationFrame)
       const options={eye,target,alpha:1,seconds:g.tick()/60,scale:1,debug:0,jitter:false,cut:true,clearGi:true,...extra}
-      if(!r.draw(g,JSON.stringify(options)))throw Error('not presented')
+      // The light in the first picture after a cut is rough, so compare what it settles to.
+      for(let turn=0;turn<12;turn++){
+        await new Promise(requestAnimationFrame)
+        if(turn)options.cut=options.clearGi=false
+        if(!r.draw(g,JSON.stringify(options)))throw Error('not presented')
+      }
       const pics=[]
       for(let i=0;i<(options.stereo?.length||1);i++)pics.push(await r.viewPixels(i,false))
       return pics
