@@ -143,14 +143,45 @@ priv fn FabricMotion.update(mut e: FabricMotion, a: world.Arcade, index: world.N
 /// One solver owns its cloth, contact history and displacement bank.
 /// Poses and surroundings remain immutable until the scoped work joins.
 /// A single garment still solves in its original order on a single thread.
+fn LiveSurfaces.list_residents(mut m: LiveSurfaces) {
+    let now = [m.fabric.len(),m.standby.len(),m.claims]
+    if m.listed == now { return }
+    m.residents.clear()
+    for i in 0u64..m.fabric.len() { if !m.fabric[i].standby { m.residents.push(i) } }
+    m.listed = now
+}
+
+/// A seat that nobody sits in
+priv fn vacant_fabric() -> FabricMotion {
+    let sim = vacant_solver(pe_cloth.ClothParams.default())
+    let reach = pe_cloth.Reach.new([],[])
+    let stand_in = pe_cloth.StandIn.new([],[],[])
+    let wrap = pe_cloth.ClothWrap { triangles:[], nodes:0u64, free:[], seats:[] }
+    FabricMotion {
+        surface:ClothSurface { sim:move sim, wrap:move wrap, unique:[], travel:0.0f32 }, index:0u64, model:0u64
+        owners:[], owner:"", driver:.None, reach, wind:pe_math.Vec3.zero(), local:[], allow_limbs:false, stand_in:move stand_in
+    }
+}
+
+/// Puts those side by side that this picture has to work on: whoever is worn in sight, and whoever was
+/// until now. `rise` gives them back.
+priv fn LiveSurfaces.seat(mut m: LiveSurfaces, living: pe_render.LivingModels) {
+    m.seated.clear()
+    for i in m.residents {
+        if m.fabric[i].active || m.fabric[i].retire_detail || living.motion_root(m.fabric[i].index) is .Some(_) { m.seated.push(i) }
+    }
+    while m.bench.len() < m.seated.len() { m.bench.push(vacant_fabric()) }
+    m.swap_seats()
+}
+
+priv fn LiveSurfaces.swap_seats(mut m: LiveSurfaces) {
+    for k in 0u64..m.seated.len() { std.mem.swap(mut m.fabric[m.seated[k]],mut m.bench[k]) }
+}
+
 priv fn prepare_fabric(mut rows: [FabricMotion], wraps: [pe_cloth.ClothWrap], anchors: [AnchorPattern], a: world.Arcade, nearby: world.Nearby,
     living: pe_render.LivingModels, clock: PresentationTime, dt: f32, gust: pe_math.Vec3, reset: bool) {
     pe_codec.PreparePool.par_chunks_mut<FabricMotion>(mut rows, 1u64, |_: u64, mut set: [FabricMotion]| {
         for i in 0u64..set.len() {
-            if set[i].standby {
-                set[i].active = false
-                continue
-            }
             let .Some(root) = living.motion_root(set[i].index) else {
                 set[i].active = false
                 continue
@@ -217,11 +248,14 @@ pub fn LiveSurfaces.present(mut m: LiveSurfaces, mut living: pe_render.LivingMod
         if m.frame == 0xffffffffu32 { m.frame = 1u32 } else { m.frame += 1u32 }
     }
     let nearby = pe_cloth.fabric_candidates(a.physics, !m.fabric.is_empty())
-    prepare_fabric(mut m.fabric.slice_mut(0u64,m.fabric.len()),m.wraps,m.anchors,a,nearby,living,clock,dt,gust,reset)
+    m.list_residents()
+    m.seat(living)
+    prepare_fabric(mut m.bench.slice_mut(0u64,m.seated.len()),m.wraps,m.anchors,a,nearby,living,clock,dt,gust,reset)
+    m.swap_seats()
     // Vertex banks and commands belong to the render owner. Publish the
     // completed displacements in discovery order, including retirements.
-    for i in 0u64..m.fabric.len() {
-        if m.fabric[i].standby { continue }
+    for seat in 0u64..m.seated.len() {
+        let i = m.seated[seat]
         let index = m.fabric[i].index
         // A replaced page may have a different base or span. Its first
         // sample must never refer to the retired page's previous bank.
