@@ -1,0 +1,58 @@
+/// The Mover 2.0 characters come and go with their actors.
+namespace world
+
+/// Gives each of these entities that has a `Mover` its character (no allocation where none has).
+fn Arcade.open_movers(mut a: Arcade, project: Project, indices: [u64], placement: SharedPlacement) {
+    let states = Vec.new<(str, std.Cow<MoverState>)>()
+    let modes = Vec.new<(str, RootMotionSyncMode)>()
+    let seats = Vec.new<(str, u32)>()
+    for idx in indices {
+        let e: view Entity = project.scene.entities[idx]
+        let .Some(mcfg) = e.mover else { continue }
+        let wp: Presentation = match a.poses.get_view(e.id) {
+            .Some(p) => p.at.to_owned()
+            .None => pose_from_root(project, a.terrain, idx, .None, placement.offset(idx))
+        }
+        let yaw = arcade_quat_yaw(wp.rotation)
+        let mst = if e.has_capsule() { MoverState.new(mcfg, wp.translation, yaw) } else { MoverState.from_feet(mcfg, wp.translation, yaw) }
+        states.push((e.id.clone(), std.Cow.new(move mst)))
+        modes.push((e.id.clone(), e.mover_sync))
+        if mover_entity_player_seat(e) is .Some(seat) { seats.push((e.id.clone(), seat)) }
+    }
+    if states.is_empty() { return }
+    let movers = a.movers.take() ?? pe_codec.SortedMap.new<std.Cow<MoverState>>()
+    movers.exchange(|_: str, _: std.Cow<MoverState>| -> bool { false }, move states)
+    a.movers = .Some(move movers)
+    let synced = a.mover_sync_modes.take() ?? std.Cow.new(pe_codec.SortedMap.new<RootMotionSyncMode>())
+    let own = synced.edit()
+    own[0u64].exchange(|_: str, _: RootMotionSyncMode| -> bool { false }, move modes)
+    a.mover_sync_modes = .Some(move synced)
+    if seats.is_empty() { return }
+    let seated = a.mover_player_seats.take() ?? std.Cow.new(pe_codec.SortedMap.new<u32>())
+    let rows = seated.edit()
+    rows[0u64].exchange(|_: str, _: u32| -> bool { false }, move seats)
+    a.mover_player_seats = .Some(move seated)
+}
+
+priv fn Entity.has_capsule(e: Entity) -> bool { e.body is .Some(b) && b.shape is .Capsule { .. } }
+
+fn Arcade.forget_movers(mut a: Arcade, gone: std.Set<str>) {
+    if a.movers.take() is .Some(movers) {
+        movers.exchange(|id: str, _: std.Cow<MoverState>| -> bool { gone.contains(id) }, [])
+        if !movers.is_empty() { a.movers = .Some(move movers) }
+    }
+}
+
+/// The character goes where its actor was put, however high above its feet the actor has its pivot.
+fn Arcade.place_mover(mut a: Arcade, id: str, was: Presentation, now: Presentation, stop: bool) {
+    let held = a.movers.take()
+    let .Some(movers) = move held else { return }
+    if movers.index_of(id) is .Some(row) {
+        let rows = movers.edit_vals()
+        let own = rows[row].edit()
+        for i in 0u64..3u64 { own[0u64].position[i] += now.translation[i] - was.translation[i] }
+        if now.rotation != was.rotation { own[0u64].yaw = arcade_quat_yaw(now.rotation) }
+        if stop { own[0u64].velocity = [0.0f32; 3] }
+    }
+    a.movers = .Some(move movers)
+}

@@ -272,21 +272,54 @@ fn Poses.remove(mut p: Poses, id: str) {
 priv fn Poses.rearrange(mut p: Poses, index: u64, move pose: Option<Standing>) {
     let standing = Vec.with_capacity<Option<Standing>>(p.actor_count())
     for _ in 0u64..p.actor_count() { standing.push(Option<Standing>.None) }
-    {
-        let numbers = p.numbers.view()
-        let ats = p.ats.view()
-        let ats_before = p.ats_before.view()
-        for place in 0u64..p.len() {
-            standing[numbers[place].to_u64()] = .Some(Standing {
-                at: ats[place], look: p.looks.at(place).to_owned()
-                at_before: ats_before[place], look_before: p.looks_before.at(place).to_owned(), off: p.is_off(place)
-                seconds: p.seconds_at(place), clock: p.seconds_before(place)
-            })
-        }
-    }
+    for place in 0u64..p.len() { standing[p.number_at(place).to_u64()] = .Some(p.standing_at(place)) }
     standing[index] = move pose
     p.lay_out(move standing)
     p.shifted = true
+}
+
+priv fn Poses.standing_at(p: Poses, place: u64) -> Standing {
+    Standing {
+        at: p.ats.view()[place], look: p.looks.at(place).to_owned()
+        at_before: p.ats_before.view()[place], look_before: p.looks_before.at(place).to_owned(), off: p.is_off(place)
+        seconds: p.seconds_at(place), clock: p.seconds_before(place)
+    }
+}
+
+/// Some actors go and others come, all in one pass. `kept` has the numbers of those that stay, in the
+/// order of their new numbers. They keep everything that is known of both ticks. The new ones come after
+/// them, each as it stands or with `.None` if it has no pose. The answer says which number each one has
+/// now that was there before, `NOWHERE` for none.
+fn Poses.exchange(mut p: Poses, kept: [u32], move fresh: Vec<(str, Option<ActorPose>)>) -> Vec<u32> {
+    let numbers = Vec.filled<u32>(p.actor_count(), NOWHERE)
+    for i in 0u64..kept.len() { numbers[kept[i].to_u64()] = i.to_u32() }
+    let count = kept.len() + fresh.len()
+    let standing = Vec.with_capacity<Option<Standing>>(count)
+    for _ in 0u64..count { standing.push(Option<Standing>.None) }
+    for place in 0u64..p.len() {
+        let to = numbers[p.number_at(place).to_u64()]
+        if to != NOWHERE { standing[to.to_u64()] = .Some(p.standing_at(place)) }
+    }
+    let lives = Vec.with_capacity<u32>(count)
+    for number in kept { lives.push(p.lives.view()[number.to_u64()]) }
+    let names = Vec.with_capacity<(str, u32)>(fresh.len())
+    for (name, pose) in move fresh {
+        let number = lives.len()
+        if move pose is .Some(begins) { standing[number] = .Some(Standing.still(move begins, 0.0f32)) }
+        names.push((move name, number.to_u32()))
+        lives.push(1u32)
+    }
+    // #if pe-mesh-patches
+    p.patch_now.renumber(numbers.view_of())
+    p.patch_before.renumber(numbers.view_of())
+    // #endif pe-mesh-patches
+    let rows = p.names.edit_vals()
+    for i in 0u64..rows.len() { rows[i] = numbers[rows[i].to_u64()] }
+    p.names.exchange(|_: str, number: u32| -> bool { number == NOWHERE }, move names)
+    p.lives = std.Cow.new(move lives)
+    p.lay_out(move standing)
+    p.shifted = true
+    move numbers
 }
 
 // --- The ticks

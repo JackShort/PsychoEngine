@@ -326,6 +326,66 @@ pub fn SortedMap.clear<V: std.Clone + std.Storable + std.Portable + std.Shareabl
     }
 }
 
+/// Takes out the rows that `goes` names and puts in those of `fresh`, in one pass over the table, where
+/// `insert` and `remove` would move the rest of it for every single row. A key that is there gets its new
+/// value. `fresh` comes in any order and names no key twice. A map that nothing changes stays shared.
+pub fn SortedMap.exchange<V: std.Clone + std.Storable + std.Portable + std.Shareable>(
+    mut m: SortedMap<V>, goes: |str, V| -> bool, move fresh: Vec<(str, V)>,
+) {
+    let old = m.len()
+    let order = make_index_vec(fresh.len())
+    sort_u64_by(mut order, |a: u64, b: u64| -> Ordering { cmp_str_bytes(fresh[a].0, fresh[b].0) })
+    // Where each row is going to stand: first those that are there, then `fresh`
+    let ends = Vec.with_capacity<u64>(old + fresh.len())
+    let places = Vec.filled<u64>(fresh.len(), 0u64)
+    let next = 0u64
+    let row = 0u64
+    let gone = old + fresh.len()
+    let any = !fresh.is_empty()
+    for i in 0u64..old {
+        let key = m.keys_view()[i]
+        let replaced = false
+        while next < order.len() {
+            let by = cmp_str_bytes(fresh[order[next]].0, key)
+            if by is .Greater { break }
+            places[order[next]] = row
+            row += 1u64
+            next += 1u64
+            if by is .Equal { replaced = true; break }
+        }
+        if replaced || goes(key, m.vals_view()[i]) { ends.push(gone); any = true; continue }
+        ends.push(row)
+        row += 1u64
+    }
+    if !any { return }
+    while next < order.len() { places[order[next]] = row; row += 1u64; next += 1u64 }
+
+    let (names, values) = (std.mem.replace(mut m, SortedMap.new<V>())).into_parts()
+    let kept = 0u64
+    for i in 0u64..old {
+        if ends[i] == gone { continue }
+        if kept != i { names.swap(kept, i); values.swap(kept, i) }
+        ends[kept] = ends[i]
+        kept += 1u64
+    }
+    names.truncate(kept)
+    values.truncate(kept)
+    ends.truncate(kept)
+    names.reserve(places.len())
+    values.reserve(places.len())
+    for (name, value) in move fresh { names.push(move name); values.push(move value) }
+    for place in places { ends.push(place) }
+    for i in 0u64..ends.len() {
+        while ends[i] != i {
+            let to = ends[i]
+            names.swap(i, to)
+            values.swap(i, to)
+            ends.swap(i, to)
+        }
+    }
+    m = SortedMap.from_sorted(move names, move values)
+}
+
 pub fn SortedMap.keys_cloned<V>(m: SortedMap<V>) -> Vec<str> { m.keys.get() }
 
 /// A copy that shares its tables with `m` until one of the two is written to

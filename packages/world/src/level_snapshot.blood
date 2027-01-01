@@ -132,6 +132,28 @@ fn Arcade.save_level_generations(mut a: Arcade, tick: u32, carried: [str]) -> Re
     .Ok(())
 }
 
+/// Only those that are new in a level get a generation. The handles of all others stay good.
+fn Arcade.save_fresh_generations(mut a: Arcade, tick: u32, first: u64) -> Result<(), str> {
+    let held = a.runtime.levels.take()
+    let .Some(lv) = move held else { return .Ok(()) }
+    let rows = Vec.with_capacity<(str, u32)>(a.sdk.actor_count() - first)
+    for i in first..a.sdk.actor_count() {
+        let actor = a.sdk.actor(i)
+        if actor.generation == 0u32 || !a.poses.contains(actor.id) { continue }
+        let previous = lv.generations.get_cloned(actor.id) ?? 0u32
+        if previous == 4294967295u32 { return .Err("actor generation exhausted") }
+        let generation = previous + 1u32
+        if lv.stream is .Some(_) && generation <= tick { generation = tick + 1u32 }
+        rows.push((actor.id.clone(), generation))
+        let own = a.sdk.edit_actor(i)
+        own[0u64].generation = generation
+    }
+    lv.generations.exchange(|_: str, _: u32| -> bool { false }, move rows)
+    if lv.stream is .Some(_) { lv.stream_generations(a.sdk) }
+    a.runtime.levels = .Some(move lv)
+    .Ok(())
+}
+
 fn LevelRuntime.stream_generations(mut lv: LevelRuntime, sdk: SdkStore) {
     let names = Vec.with_capacity<str>(sdk.actor_count())
     let numbers = std.Map.new<str, u32>()
@@ -229,6 +251,7 @@ fn LevelRuntime.canonical_request(lv: LevelRuntime, target: str, v: std.json.Val
     }
     if !extensions.is_empty() { b.push_raw(",\"extensions\":"); b.stream_ids(extensions.view_of()) }
     if lv.pending_rebase { b.push_raw(",\"rebase\":true") }
+    if lv.pending_shared { b.push_raw(",\"shared\":true") }
     b.push_raw("},\"place\":{")
     for i in 0u64..lv.pending_places.len() {
         if i > 0u64 { b.push_byte(44u8) }

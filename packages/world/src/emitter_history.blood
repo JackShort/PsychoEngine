@@ -186,6 +186,33 @@ fn Arcade.open_emitters(mut a: Arcade, project: Project, indices: [u64], tick: u
     a.record_emitters(tick)
 }
 
+/// The level changes around the emitters that stay: `shared` tells them by their place in the scene. Their
+/// births go on. Every other emitter begins anew, also one of a level that starts over.
+fn Arcade.exchange_emitters(mut a: Arcade, project: Project, indices: [u64], shared: [bool]) {
+    let held = a.history.take()
+    let places = Vec.new<EmitterPlace>()
+    let anew = std.Set.new<str>()
+    for i in indices {
+        let e = project.scene.entities[i]
+        let .Some(raw) = e.emitter else { continue }
+        if shared[i] && held is .Some(h) && h.book.find(e.id) is .Some(at) {
+            places.push(h.book.place(at).to_owned())
+            continue
+        }
+        let _ = anew.insert(e.id.clone())
+        let found = emitter_places(project, [SceneEmitter { entity: i, emitter: raw.clone() }], |name: str| a.poses.contains(name))
+        for place in move found { places.push(move place) }
+    }
+    if places.is_empty() { return }
+    a.history = .Some(if move held is .Some(h) {
+        h.book.change_except(move places, anew)
+        h.slots.set(Vec.new<Option<u64>>())
+        h
+    } else {
+        EmitterHistory { book: EmitterBook.new(move places), effect_origin: a.runtime.effect_origin }
+    })
+}
+
 fn Arcade.record_emitters(mut a: Arcade, tick: u32) {
     let .Some(h) = std.mem.take(mut a.history) else { return }
     // Move old samples before adding this tick's local emitter positions.
@@ -279,12 +306,19 @@ fn Arcade.complete_stream(mut a: Arcade, project: Project, delta: Option<StreamS
         a.poses.jumped()
     }
     if changes.added.is_empty() && changes.removed.is_empty() { return }
-    let list: Vec<SceneEmitter> = []
+    let indices = Vec.new<u64>()
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
-        if e.emitter is .Some(raw) && a.sdk.find_actor(e.id) is .Some(_) {
-            list.push(SceneEmitter { entity: i, emitter: raw.clone() })
-        }
+        if e.emitter is .Some(_) && a.sdk.find_actor(e.id) is .Some(_) { indices.push(i) }
+    }
+    a.add_emitters(project, indices.view_of())
+}
+
+/// These are the emitters from now on. One that was there before keeps its births.
+fn Arcade.add_emitters(mut a: Arcade, project: Project, indices: [u64]) {
+    let list: Vec<SceneEmitter> = []
+    for i in indices {
+        if project.scene.entities[i].emitter is .Some(raw) { list.push(SceneEmitter { entity: i, emitter: raw.clone() }) }
     }
     if list.is_empty() { a.history = .None; return }
     let places = emitter_places(project, list, |name: str| a.poses.contains(name))

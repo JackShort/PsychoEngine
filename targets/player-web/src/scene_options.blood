@@ -355,7 +355,15 @@ priv fn web_apply_level_overrides(mut proj: world.Project, raw_game_or_world_jso
 /// so `ScenePack` / `SceneCast.of` matches the active level's cooked `scenery.json` 1:1, applies
 /// per-level `terrain` and `environment` overrides, and never trips `"missing visual slot"` on
 /// entities belonging to other levels (`hall` vs `vault`).
-fn scoped_project_for_active_level(game: WebGameSession) -> Result<world.Project, str> {
+fn scoped_project_for_active_level(game: WebGameSession) -> Result<world.Project, str> { scoped_project(game, active_level_of(game.run.state.play)) }
+
+/// The level that a world is in, and nothing in a game without levels
+fn active_level_of(play: world.Arcade) -> str {
+    if play.runtime.levels is .Some(lv) { lv.active_level.clone() } else { "" }
+}
+
+/// The same for a level that the game isn't in yet.
+fn scoped_project(game: WebGameSession, level: str) -> Result<world.Project, str> {
     let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
     let proj = authored.clone_project()
     if proj.game.play is .Some(play) && play.levels is .Some(plan) {
@@ -366,10 +374,8 @@ fn scoped_project_for_active_level(game: WebGameSession) -> Result<world.Project
             for i in 0u64..proj.scene.entities.len() {
                 let _ = places.insert(proj.scene.entities[i].id.clone(), i)
             }
-            let is_shared = Vec.filled<bool>(proj.scene.entities.len(), false)
-            for i in 0u64..plan.shared.len() {
-                if places.lookup(plan.shared[i]) is .Some(at) { is_shared[at] = true }
-            }
+            let is_shared = Vec.with_capacity<bool>(proj.scene.entities.len())
+            for e in proj.scene.entities { is_shared.push(plan.shares(e)) }
             let kept = Vec.new<world.Entity>()
             for i in 0u64..proj.scene.entities.len() {
                 let root = i
@@ -417,10 +423,7 @@ fn scoped_project_for_active_level(game: WebGameSession) -> Result<world.Project
             terr.water = .Dry
             proj.game.terrain = .Some(move terr)
         } else {
-            let active = match game.run.state.play.runtime.levels {
-                .Some(lv) => lv.active_level.clone()
-                .None => plan.initial.clone()
-            }
+            let active = if level.is_empty() { plan.initial.clone() } else { level.clone() }
             if proj.level_entities(plan, active) is .Ok(indices) {
                 let kept = Vec.with_capacity<world.Entity>(indices.len())
                 for i in 0u64..indices.len() {

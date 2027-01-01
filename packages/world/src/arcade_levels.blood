@@ -10,8 +10,9 @@ pub fn Arcade.seen_level_json(a: Arcade) -> str {
     }
 }
 
-/// Switches a multi-level `Arcade` to `target_level`, carrying over specified actors'
-/// poses, physics velocities, and custom components (`carry` + level camera!).
+/// Switches a multi-level `Arcade` to `target_level`. The actors of `carry_ids` take their poses,
+/// velocities and components along into bodies that are made anew. With `carry.shared` in the waiting
+/// request every shared actor stays what it is, and only the scenery changes (`swap_scenery`).
 pub fn Arcade.switch_level(
     mut a: Arcade,
     project: Project,
@@ -23,6 +24,7 @@ pub fn Arcade.switch_level(
     let .Some(plan) = play.levels else { return .Err("project has no game.play.levels") }
     let next_grid_opt: Option<CellGrid> = .None
     let next_stream_opt: Option<StreamLive> = .None
+    let owners: Vec<str> = []
     let indices: Vec<u64> = if plan.streamed {
         let g_opt: Option<CellGrid> = match a.runtime.levels {
             .Some(lv0) => match lv0.grid {
@@ -52,10 +54,89 @@ pub fn Arcade.switch_level(
         next_stream_opt = .Some(move st)
         move idxs
     } else {
-        project.level_entities(plan, target_level)?
+        owners = project.level_owners(plan)?
+        project.entities_of(plan, target_level, owners)?
     }
 
     let camera_transfer: Option<Lens> = if a.runtime.levels is .Some(old) { old.carried_camera(a.camera, target_level)? } else { .None }
+    if !plan.streamed { next_grid_opt = plan.build_cell_grid()? }
+    let next = NextLevel {
+        id: target_level.clone(), terrain: project.level_ground(plan, target_level, next_grid_opt, next_stream_opt)?
+        placement: project.shared_placement(target_level)?, indices: move indices, owners: move owners, grid: move next_grid_opt, stream: move next_stream_opt
+    }
+    let weather = (a.weather, a.runtime.weather_set, a.runtime.weather_tx)
+    let keep: LevelKeep = if a.runtime.levels is .Some(old) { old.pending_keep.clone() } else { LevelKeep {} }
+    let keeps_weather = keep.weather
+    if plan.scene_environment(target_level)? is .Some(env) { a.enter_environment(env) }
+    else { a.enter_environment(project.game.environment) }
+    if keeps_weather {
+        let (now, set, change) = move weather
+        a.weather = move now
+        a.runtime.weather_set = move set
+        a.runtime.weather_tx = move change
+    }
+    let shared = a.runtime.levels is .Some(old) && old.pending_shared
+    let (entry, settled) = if shared { a.swap_scenery(project, next, move keep, tick)? }
+        else { (a.build_level(project, play, plan, next, carry_ids, move keep, tick)?, 0u64) }
+
+    // Opening camera of target level (stands at `indices[0]` for discrete levels, or first camera for streamed)
+    for index in next.indices {
+        let cam_e = project.scene.entities[index]
+        if cam_e.camera is .Some(cam) {
+            let lens = Lens.opening(project.position(cam_e), cam.target, cam.fov)
+            lens.translate_opening(next.placement.offset(index))
+            lens.reference_aspect = cam.reference_aspect
+            lens.near_meters = cam.near_meters
+            lens.far_meters = cam.far_meters
+            lens.cut = true
+            a.camera = lens
+            a.previous_camera = lens
+            break
+        }
+    }
+    if camera_transfer is .Some(carried) {
+        a.camera = carried
+        a.previous_camera = carried
+    }
+    let transitions = match a.runtime.levels { .Some(lv) => lv.transitions + 1u32, .None => 1u32 }
+    if a.runtime.levels is .Some(lv0) {
+        let lv = lv0.clone()
+        lv.active_level = target_level.clone()
+        lv.entered_tick = tick
+        lv.transitions = transitions
+        lv.loader.active_level = target_level.clone()
+        lv.loader.phase = .Activated
+        lv.loader.pending = .None
+        lv.forget_transfer()
+        lv.entering = .Some(move entry)
+        if plan.streamed {
+            lv.grid = move next.grid
+            lv.stream = move next.stream
+            lv.frame_shift = [0.0f64, 0.0f64, 0.0f64]
+        }
+        if lv.grid is .Some(g) { lv.cells.transfer(g, target_level, tick)? }
+        lv.cells.continuous_camera = camera_transfer is .Some(lens) && !lens.cut
+        lv.enter_references(a.poses, carry_ids, shared, tick)?
+        a.runtime.levels = .Some(move lv)
+    } else {
+        a.runtime.levels = .Some(LevelRuntime {
+            active_level: target_level.clone(), entered_tick: tick, loader: LevelLoaderMachine.new(target_level)
+            pending_carry: Vec.new<str>(), grid: move next.grid, stream: move next.stream
+            frame_shift: [0.0f64, 0.0f64, 0.0f64], transitions, entering: .Some(move entry)
+        })
+    }
+    a.center_cells()?
+    a.open_stamps(project, tick, shared)?
+    if shared { a.save_fresh_generations(tick, settled) } else { a.save_level_generations(tick, carry_ids) }
+}
+
+/// Everything of a level but what the whole world shares: new bodies, actors and poses, and in them what
+/// the carried actors bring along.
+priv fn Arcade.build_level(
+    mut a: Arcade, project: Project, play: Play, plan: LevelPlan, next: NextLevel, carry_ids: [str], move keep: LevelKeep, tick: u32,
+) -> Result<LevelEntry, str> {
+    let target_level = next.id.clone()
+    let indices = next.indices.view_of()
     // Capture carried actors' live poses & body velocities before rebuilding level
     let carried_poses = pe_codec.SortedMap.new<ActorPose>()
     let carried_vel = pe_codec.SortedMap.new<([f32; 3], [f32; 3])>()
@@ -82,17 +163,15 @@ pub fn Arcade.switch_level(
         }
     }
 
-    if !plan.streamed { next_grid_opt = plan.build_cell_grid()? }
-    let terrain = project.level_ground(plan, target_level, next_grid_opt, next_stream_opt)?
+    let terrain = next.terrain.clone_terrain()
     let budgets = project.budgets()
     let phys = Physics.with_body_limit(play.physics.clone_config(), budgets.world.bodies)?
     phys.limit_pairs(budgets.world.pairs)
     let sdk = SdkStore.new(target_level)
-    let placement = project.shared_placement(target_level)?
     let setup = ActorSetup.read(project, mut sdk)
     let spots = pe_codec.SortedMap.new<str>()
     let policies = pe_codec.SortedMap.new<str>()
-    let slots = setup.roster.count(project, indices.view_of())
+    let slots = setup.roster.count(project, indices)
     if !setup.roster.legacy_view { check_script_slots(slots, budgets.simulation.sdk_slots)? }
     let names = Vec.with_capacity<str>(slots)
     let poses = Vec.with_capacity<Option<ActorPose>>(slots)
@@ -102,7 +181,7 @@ pub fn Arcade.switch_level(
         let idx = indices[k]
         let e = project.scene.entities[idx]
         if !setup.roster.includes(e) { continue }
-        let wp = stream_member_pose(project, terrain, next_stream_opt, next_grid_opt, idx, .None, placement.offset(idx))?
+        let wp = next.pose(project, idx)?
         if carried_poses.get_view(e.id) is .Some(cp) { wp = cp.at }
         let (pose, actor) = setup.instantiate(e, wp)
         let spot = ActorSpot.of(wp, actor.active)
@@ -137,26 +216,16 @@ pub fn Arcade.switch_level(
         let e = project.scene.entities[idx]
         if !setup.roster.includes(e) { continue }
         let .Some(spec) = e.soft_body else { continue }
-        let wp = stream_member_pose(project, terrain, next_stream_opt, next_grid_opt, idx, .None, placement.offset(idx))?
+        let wp = next.pose(project, idx)?
         if carried_poses.get_view(e.id) is .Some(cp) { wp = cp.at }
         let entry = spec.instantiate(e.id, wp, phys)?
         phys.insert_softbody_entry(move entry)?
     }
 
-    if !plan.streamed && !carry_ids.is_empty() && next_grid_opt is .Some(grid) && a.runtime.levels is .Some(old) {
+    if !plan.streamed && !carry_ids.is_empty() && next.grid is .Some(grid) && a.runtime.levels is .Some(old) {
         phys.transfer_cell_contacts(a.physics, grid, old.active_level, target_level, carry_ids, old.pending_places)?
     }
 
-    let weather = (a.weather, a.runtime.weather_set, a.runtime.weather_tx)
-    let keep: LevelKeep = if a.runtime.levels is .Some(old) { old.pending_keep.clone() } else { LevelKeep {} }
-    if plan.scene_environment(target_level)? is .Some(env) { a.enter_environment(env) }
-    else { a.enter_environment(project.game.environment) }
-    if keep.weather {
-        let (now, set, change) = move weather
-        a.weather = move now
-        a.runtime.weather_set = move set
-        a.runtime.weather_tx = move change
-    }
     sdk.keep_for_level(a.sdk, carry_ids, keep.timers)
     let entry = LevelEntry { opening: project.level_state_json(target_level)?, actors: carry_ids.to_vec(), keep: move keep }
     a.physics = move phys
@@ -175,65 +244,11 @@ pub fn Arcade.switch_level(
     a.open_emitters(project, indices, tick)
     a.locals = move locals
     a.locals_revision += 1u64
-    a.set_links(setup.roster.links(project, indices.view_of()))
+    a.set_links(setup.roster.links(project, indices))
     check_hit_regions(project)?
     a.animated_catalog = AnimatedCatalog.from_project(project)
-    a.timelines = Timelines.from_project_entities(project, indices.view_of())
-
-    // Opening camera of target level (stands at `indices[0]` for discrete levels, or first camera for streamed)
-    for ci in 0u64..indices.len() {
-        let cam_e = project.scene.entities[indices[ci]]
-        if cam_e.camera is .Some(cam) {
-            let lens = Lens.opening(project.position(cam_e), cam.target, cam.fov)
-            lens.translate_opening(placement.offset(indices[ci]))
-            lens.reference_aspect = cam.reference_aspect
-            lens.near_meters = cam.near_meters
-            lens.far_meters = cam.far_meters
-            lens.cut = true
-            a.camera = lens
-            a.previous_camera = lens
-            break
-        }
-    }
-    if camera_transfer is .Some(carried) {
-        a.camera = carried
-        a.previous_camera = carried
-    }
-    let transitions = match a.runtime.levels { .Some(lv) => lv.transitions + 1u32, .None => 1u32 }
-    if a.runtime.levels is .Some(lv0) {
-        let lv = lv0.clone()
-        lv.active_level = target_level.clone()
-        lv.entered_tick = tick
-        lv.transitions = transitions
-        lv.loader.active_level = target_level.clone()
-        lv.loader.phase = .Activated
-        lv.loader.pending = .None
-        lv.pending_carry.clear()
-        lv.pending_keep = LevelKeep {}
-        lv.entering = .Some(move entry)
-        lv.pending_camera = false
-        lv.pending_rebase = false
-        lv.pending_places = pe_codec.SortedMap.new<CellPlacement>()
-        if plan.streamed {
-            lv.grid = move next_grid_opt
-            lv.stream = move next_stream_opt
-            lv.frame_shift = [0.0f64, 0.0f64, 0.0f64]
-        }
-        if lv.grid is .Some(g) { lv.cells.transfer(g, target_level, tick)? }
-        lv.cells.continuous_camera = camera_transfer is .Some(lens) && !lens.cut
-        lv.enter_references(a.poses, carry_ids, tick)?
-        a.runtime.levels = .Some(move lv)
-    } else {
-        a.runtime.levels = .Some(LevelRuntime {
-            active_level: target_level.clone(), entered_tick: tick, loader: LevelLoaderMachine.new(target_level)
-            pending_carry: Vec.new<str>(), grid: move next_grid_opt, stream: move next_stream_opt
-            frame_shift: [0.0f64, 0.0f64, 0.0f64], transitions, entering: .Some(move entry)
-        })
-    }
-    a.center_cells()?
-    a.open_stamps(project, tick)?
-    a.save_level_generations(tick, carry_ids)?
-    .Ok(())
+    a.timelines = Timelines.from_project_entities(project, indices)
+    .Ok(move entry)
 }
 
 /// Steps a streamed cell world (`tests/e2e/levels_stream.py`): updates resident cells around focus
@@ -314,66 +329,22 @@ pub fn Arcade.stream_tick(mut a: Arcade, project: Project, tick: u32, mut events
     }
     // Apply floating-origin rebase shift to all poses, physics bodies, and camera!
     if delta.rebased_shift is .Some(shift) {
-        let dx = shift.x.to_f32()
-        let dy = shift.y.to_f32()
-        let dz = shift.z.to_f32()
-        if a.navigation.take() is .Some(agents) {
-            agents.shift([-dx, -dy, -dz])
-            a.navigation = .Some(move agents)
-        }
-        a.runtime.shift_decals([-dx, -dy, -dz])
-        a.shift_flights([-dx, -dy, -dz])
-        lv.frame_shift = [lv.frame_shift[0u64] + shift.x, lv.frame_shift[1u64] + shift.y, lv.frame_shift[2u64] + shift.z]
-        // Shift camera
-        a.camera.eye = [a.camera.eye[0u64] - dx, a.camera.eye[1u64] - dy, a.camera.eye[2u64] - dz]
-        a.camera.target = [a.camera.target[0u64] - dx, a.camera.target[1u64] - dy, a.camera.target[2u64] - dz]
-        if a.camera.probe_target is .Some(p) {
-            a.camera.probe_target = .Some([p[0u64] - dx, p[1u64] - dy, p[2u64] - dz])
-        }
-        if a.previous_camera.probe_target is .Some(p) {
-            a.previous_camera.probe_target = .Some([p[0u64] - dx, p[1u64] - dy, p[2u64] - dz])
-        }
-        a.previous_camera.eye = [a.previous_camera.eye[0u64] - dx, a.previous_camera.eye[1u64] - dy, a.previous_camera.eye[2u64] - dz]
-        a.previous_camera.target = [a.previous_camera.target[0u64] - dx, a.previous_camera.target[1u64] - dy, a.previous_camera.target[2u64] - dz]
-        a.camera.shift_subjects([dx, dy, dz])
-        a.previous_camera.shift_subjects([dx, dy, dz])
         let own_cuts = a.runtime.cuts_between(tick, tick)
-        a.runtime.shift_cameras([dx, dy, dz], tick)
-        // Shift all poses & SDK actors
-        let np = a.poses.len()
-        for pi in 0u64..np {
-            let at: Presentation = a.poses.shown_at(pi).at
-            at.translation = [at.translation[0u64] - dx, at.translation[1u64] - dy, at.translation[2u64] - dz]
-            a.poses.put_at(pi, at)
-        }
-        for ai in 0u64..a.sdk.actor_count() {
-            let t = a.sdk.spot(ai).translation
-            let own = a.sdk.edit_spot(ai)
-            own[0u64].translation = [t[0u64] - dx, t[1u64] - dy, t[2u64] - dz]
-        }
-        a.shift_sound_sources([-dx, -dy, -dz], [-shift.x, -shift.y, -shift.z])
-        a.shift_plant_bends(pe_math.vec3(-dx, -dy, -dz))
-        a.camera.cut = true
+        lv.frame_shift = [lv.frame_shift[0u64] + shift.x, lv.frame_shift[1u64] + shift.y, lv.frame_shift[2u64] + shift.z]
+        a.shift_frame([-shift.x, -shift.y, -shift.z], tick)?
         let detail = JsonBuf.with_capacity(96u64)
         detail.push_raw(r#"{"from":"#)
         detail.cell(old_origin)
         detail.push_raw(r#","to":"#)
         detail.cell(st.origin)
         detail.push_raw(r#","shift":"#)
-        detail.push_f32_3([-dx, -dy, -dz])
+        detail.push_f32_3([-shift.x.to_f32(), -shift.y.to_f32(), -shift.z.to_f32()])
         if !own_cuts.is_empty() {
             detail.push_raw(r#","cuts":"#)
             detail.push_raw(own_cuts)
         }
         detail.push_byte(125u8)
         events.push(SimEvent.new(tick, "level.rebased", detail.into_str()))
-        a.physics.shift_frame([-dx, -dy, -dz])?
-        if a.archetype_ecs.take() is .Some(ecs) {
-            let own = ecs.edit()
-            own[0u64].shift_origin([-dx, -dy, -dz])
-            a.archetype_ecs = .Some(move ecs)
-        }
-        a.shift_movers([-dx, -dy, -dz])
     }
 
     if departed || !delta.added.is_empty() || !delta.removed.is_empty() {

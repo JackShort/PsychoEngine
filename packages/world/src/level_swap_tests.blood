@@ -1,0 +1,355 @@
+/// `carry: { shared: true }`: only the scenery of a level changes, and everyone that the levels share
+/// stays exactly what they are.
+namespace world
+
+priv const HALLS_GAME: str = r##"{"schema":1,"id":"halls","name":"Halls","scene":"main","seed":1,"tickLimit":4000,"rules":"game","environment":{},
+  "terrain":{"form":"flat"},"play":{"controls":{"move":false,"actions":[]},"ui":{},"audio":{},"sdk":{"version":1},
+  "physics":{"joints":[{"id":"grip","a":"hero","b":"sword","anchorA":[0.3,0,0],"anchorB":[-0.3,0,0],"kind":{"type":"ball"}}]},
+  "levels":{"version":1,"initial":"yard","shared":["cam"],"sharedTags":["cast"],"references":["hero","yard_ball","vault_slab"],"leadTicks":1,"scenes":{
+    "yard":{"tags":["yard"]},"vault":{"tags":["vault"]}}}}}"##
+
+priv const HALLS_SCENE: str = r##"{"schema":1,"scene":"main","entities":[
+  {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,13,8]},"Camera":{"target":[0,10,0],"fov":50}}},
+  {"id":"stage","name":"Stage","tags":["cast"],"components":{"Transform":{"translation":[0,10,0]},"Visual":{"kind":"box"},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[8,0.5,8]}}}},
+  {"id":"yard_slab","name":"Yard slab","tags":["yard"],"components":{"Transform":{"translation":[20,10,0]},"Visual":{"kind":"box"},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[4,0.5,4]}}}},
+  {"id":"hero","name":"Hero","tags":["cast"],"components":{"Transform":{"translation":[0,10.751,0]},"Visual":{"kind":"box"},"Driver":{},"Emitter":{"kind":"smoke","color":"#808080","rate":30,"simulation":{"space":"world","capacity":200,"lifetime":5}},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.25,0.25,0.25]},"mass":4}}},
+  {"id":"sword","name":"Sword","tags":["cast"],"components":{"Transform":{"translation":[0.6,10.751,0]},"Visual":{"kind":"box"},"Driver":{},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.25,0.05,0.05]},"mass":1}}},
+  {"id":"stone","name":"Stone","tags":["cast"],"components":{"Transform":{"translation":[-4,10.751,0]},"Visual":{"kind":"box"},"Driver":{},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.25,0.25,0.25]},"mass":4}}},
+  {"id":"crate","name":"Crate","tags":["cast"],"components":{"Transform":{"translation":[20,10.751,0]},"Visual":{"kind":"box"},"Driver":{},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.25,0.25,0.25]},"mass":4}}},
+  {"id":"lamp","name":"Lamp","tags":["cast"],"components":{"Transform":{"translation":[1,14,1]},"Visual":{"kind":"sphere"}}},
+  {"id":"foe","name":"Foe","tags":["cast"],"components":{"Transform":{"translation":[5,12,5]},"Visual":{"kind":"box"},"Driver":{"pool":"foes"},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.2}}}},
+  {"id":"yard_ball","name":"Yard ball","tags":["yard"],"components":{"Transform":{"translation":[2,10.751,0]},"Visual":{"kind":"box"},"Driver":{},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.25,0.25,0.25]},"mass":1}}},
+  {"id":"yard_lamp","name":"Yard lamp","tags":["yard"],"components":{"Transform":{"translation":[3,14,0]},"Visual":{"kind":"sphere"},"Driver":{},"Emitter":{"kind":"smoke","color":"#808080","rate":30,"simulation":{"space":"world","capacity":200,"lifetime":5}}}},
+  {"id":"vault_slab","name":"Vault slab","tags":["vault"],"components":{"Transform":{"translation":[20,7,0]},"Visual":{"kind":"box"},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[4,0.5,4]}}}},
+  {"id":"vault_foe","name":"Vault foe","tags":["vault"],"components":{"Transform":{"translation":[6,13,0]},"Visual":{"kind":"box"},"Driver":{"pool":"bats"},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.2}}}}]}"##
+
+priv fn halls() -> Project { vm_test_project(HALLS_GAME, HALLS_SCENE, "") }
+
+priv fn opened(p: Project) -> Result<Arcade, str> needs { std.test.Asserts } {
+    let a = Arcade.from_project(p)
+    if a is .Err(why) { std.test.assert_eq("open", why, "") }
+    move a
+}
+
+/// The physics goes on and everyone is where their body is.
+priv fn Arcade.settle(mut a: Arcade, ticks: u32) -> Result<(), str> {
+    for _ in 0u32..ticks {
+        a.physics.step(a.terrain, a.water_y)?
+        a.poses.follow(a.physics)
+    }
+    .Ok(())
+}
+
+priv fn Arcade.go(mut a: Arcade, p: Project, request: str, tick: u32) -> Result<(), str> {
+    let held = a.runtime.levels.take()
+    let .Some(lv) = move held else { return .Err("no levels") }
+    let asked = lv.request_json(request, tick)
+    a.runtime.levels = .Some(move lv)
+    asked?
+    if a.activate_pending_level(p, tick, false) { return .Ok(()) }
+    .Err(if a.runtime.levels is .Some(now) && now.loader.last_error is .Some(why) { why.clone() } else { "nothing happened" })
+}
+
+priv fn Arcade.handle(a: Arcade, id: str) -> u32 { if a.actor_index(id) is .Some(i) { a.sdk.actor(i).generation } else { 99u32 } }
+
+priv fn Arcade.at(a: Arcade, id: str) -> [f32; 3] { if a.physics.pose(id) is .Some(p) { p.translation } else { [0.0f32; 3] } }
+
+priv fn Arcade.sleeps(a: Arcade, id: str) -> bool { a.physics.pose(id) is .Some(p) && p.sleeping }
+
+/// What went wrong, or nothing
+priv fn said(r: Result<(), str>) -> str { if r is .Err(why) { why.clone() } else { "" } }
+
+priv fn Arcade.names(a: Arcade) -> str {
+    let out = ""
+    for i in 0u64..a.sdk.actor_count() { out = if i == 0u64 { a.sdk.actor(i).id.clone() } else { "${out} ${a.sdk.actor(i).id}" } }
+    out
+}
+
+test "a level swaps its scenery around everyone that the levels share" {
+    let p = halls()
+    for grouped in [true, false] {
+        let .Ok(a) = opened(p) else { assert false; return }
+        std.test.assert_eq("who is there: ${a.names()}", a.names(), "stage yard_slab hero sword stone crate foe yard_ball yard_lamp")
+        let .Ok(edit) = try std.json.Value.parse(r##"{"a":"hero","b":"yard_ball","kind":{"type":"rope","length":3}}"##) else { assert false; return }
+        let rope = said(a.physics.apply_joint_edit("rope", edit))
+        std.test.assert_eq("rope: ${rope}", rope, "")
+        assert a.settle(200u32) is .Ok(_)
+        assert a.sleeps("stone") && a.sleeps("crate") && a.sleeps("hero")
+        if !grouped { a.physics.forget_sleep_groups() }
+
+        // What a game changes about them while it runs
+        let .Ok(tuned) = try std.json.Value.parse(r##"{"breakForce":77}"##) else { assert false; return }
+        assert a.physics.apply_joint_edit("grip", tuned) is .Ok(_)
+        let .Some(hero) = a.poses.ref_of("hero") else { assert false; return }
+        assert a.poses.edit(hero, |mut look: ActorLook| -> () { look.opacity = 0.25f32; look.tint = [1.0f32, 0.0f32, 0.0f32] })
+        let .Some(row) = a.actor_index("hero") else { assert false; return }
+        let own = a.sdk.edit_actor(row)
+        let _ = own[0u64].components.insert("Wounds", "{\"cuts\":3}")
+        own[0u64].generation = 5u32
+        a.sdk.schedule_timer("hero", "", "bleed", 900u32, 0u32, "{}")
+        a.sdk.schedule_timer("yard_lamp", "", "flicker", 900u32, 0u32, "{}")
+        a.sdk.schedule_timer("", "", "dawn", 900u32, 0u32, "{}")
+        let _ = a.runtime.actor_materials.insert("hero", ActorMaterialSlots.none())
+        let _ = a.runtime.actor_materials.insert("yard_lamp", ActorMaterialSlots.none())
+        let before = a.at("hero")
+        let stone = a.physics.body_ref("stone")
+        let crate = a.at("crate")
+        let events = a.physics.events.len()
+
+        let gone = a.go(p, r##"{"level":"vault","carry":{"shared":true}}"##, 300u32)
+        std.test.assert_eq("swap: ${said(gone)}", said(gone), "")
+        std.test.assert_eq("who is there then: ${a.names()}", a.names(), "stage hero sword stone crate foe vault_slab vault_foe")
+        assert a.sdk.scene_id == "vault" && a.sdk.world_id == "halls"
+        for i in 0u64..a.sdk.actor_count() { assert a.poses.id_of(a.sdk.actor(i).id) is .Some(who) && who.index.to_u64() == i }
+
+        // Handles, looks, components, timers and materials of those that stay
+        assert a.handle("hero") == 5u32 && a.handle("foe") == 0u32 && a.handle("vault_slab") == 1u32 && a.handle("vault_foe") == 0u32
+        let .Some(seen) = a.poses.get_view("hero") else { assert false; return }
+        assert seen.look.opacity == 0.25f32 && seen.look.tint == [1.0f32, 0.0f32, 0.0f32]
+        assert a.actor_index("hero") is .Some(at) && a.sdk.actor(at).components.get_cloned("Wounds") == .Some("{\"cuts\":3}")
+        assert a.sdk.timers.len() == 1u64 && a.sdk.timers[0u64].key == "bleed"
+        assert a.runtime.actor_materials.contains("hero") && !a.runtime.actor_materials.contains("yard_lamp")
+
+        // Bodies: the same ones at the same places. The joint keeps what was tuned, and the one to the scenery ends.
+        assert a.at("hero") == before && a.physics.body_ref("stone") == stone
+        assert a.physics.body("yard_slab") is .None && a.physics.body("yard_ball") is .None && a.physics.body("vault_slab") is .Some(_)
+        assert a.physics.config.joints.len() == 1u64 && a.physics.config.joints[0u64].break_force == .Some(77.0f32)
+        assert a.physics.pose("foe") is .Some(f) && !f.enabled && a.physics.pose("vault_foe") is .Some(v) && !v.enabled
+        assert a.sleeps("stone") && !a.sleeps("hero") && !a.sleeps("sword")
+        assert a.physics.events.len() < events && a.physics.validate() is .Ok(_)
+
+        // Who stood on the scenery falls to what is there now, and nobody else notices anything.
+        assert a.settle(1u32) is .Ok(_)
+        assert a.sleeps("stone")
+        assert a.settle(240u32) is .Ok(_)
+        std.test.assert_eq("crate fell (${a.at("crate")[1u64]})", std.f32.abs(a.at("crate")[1u64] - 7.75f32) < 0.02f32, true)
+        assert crate[1u64] > 10.7f32 && a.at("stone")[1u64] > 10.7f32 && std.f32.abs(a.at("hero")[1u64] - before[1u64]) < 0.02f32
+        let .Some(lv) = a.runtime.levels else { assert false; return }
+        assert lv.transitions == 1u32 && !lv.pending_shared && lv.active_level == "vault"
+        assert lv.references[0u64].id == "hero" && lv.references[0u64].generation == 1u32
+        assert lv.references[1u64].id == "vault_slab" && lv.references[1u64].generation == 1u32
+
+        // And back: the scenery is made anew, with a new generation.
+        assert a.go(p, r##"{"level":"yard","carry":{"shared":true,"worldTimers":true}}"##, 600u32) is .Ok(_)
+        assert a.handle("yard_slab") == 2u32 && a.handle("yard_lamp") == 2u32 && a.handle("hero") == 5u32
+        assert a.at("yard_ball")[0u64] == 2.0f32 && a.physics.config.joints.len() == 1u64
+    }
+}
+
+test "a level that starts over makes its own scenery anew and nobody else" {
+    let p = halls()
+    let .Ok(a) = opened(p) else { assert false; return }
+    assert a.physics.apply("yard_ball", .Impulse { v: [0.0f32, 9.0f32, 3.0f32] }) is .Ok(_)
+    assert a.physics.apply("stone", .Impulse { v: [0.0f32, 9.0f32, 3.0f32] }) is .Ok(_)
+    assert a.settle(20u32) is .Ok(_)
+    let stone = a.at("stone")
+    assert a.at("yard_ball")[1u64] > 11.0f32 && stone[1u64] > 10.9f32
+    assert a.go(p, r##"{"level":"yard","carry":{"shared":true}}"##, 20u32) is .Ok(_)
+    assert a.at("yard_ball")[1u64] < 11.0f32 && a.at("stone") == stone
+    assert a.physics.pose("stone") is .Some(s) && s.velocity[2u64] > 0.0f32
+    assert a.physics.pose("yard_ball") is .Some(b) && b.velocity == [0.0f32; 3]
+    assert a.handle("yard_ball") == 2u32 && a.handle("stone") == 1u32
+}
+
+test "carried actors can be placed on arrival, and a wrong name fails the change" {
+    let p = halls()
+    let .Ok(a) = opened(p) else { assert false; return }
+    assert a.physics.apply("hero", .Velocity { v: [1.0f32, 0.0f32, 0.0f32] }) is .Ok(_)
+    assert a.physics.apply("sword", .Velocity { v: [1.0f32, 0.0f32, 0.0f32] }) is .Ok(_)
+    let names = a.names()
+    for (place, wrong) in [
+        ("nobody", "there is no shared actor nobody"), ("vault_slab", "vault_slab belongs to the next level"), ("lamp", "there is no shared actor lamp")
+    ] {
+        let tried = a.go(p, "{\"level\":\"vault\",\"carry\":{\"shared\":true},\"place\":{\"${place}\":{\"translation\":[1,2,3]}}}", 4u32)
+        assert tried is .Err(why) && why.contains(wrong)
+        let .Some(lv) = a.runtime.levels else { assert false; return }
+        assert a.names() == names && lv.active_level == "yard" && !lv.pending_shared
+        assert lv.last_receipt_json.contains("\"failed\"")
+    }
+    let to = r##"{"level":"vault","carry":{"shared":true},"place":{"hero":{"translation":[20,9,1],"rotation":[0,1,0,0],"stop":true},"sword":{"translation":[19,9,1]}}}"##
+    assert a.go(p, to, 5u32) is .Ok(_)
+    assert a.at("hero") == [20.0f32, 9.0f32, 1.0f32] && a.at("sword") == [19.0f32, 9.0f32, 1.0f32]
+    assert a.physics.pose("hero") is .Some(h) && h.velocity == [0.0f32; 3] && h.rotation == [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    assert a.physics.pose("sword") is .Some(s) && s.velocity == [1.0f32, 0.0f32, 0.0f32]
+    assert a.poses.find("hero") is .Some(k) && a.poses.ats_before.view()[k].translation == [20.0f32, 9.0f32, 1.0f32]
+    assert a.actor_index("hero") is .Some(i) && a.sdk.spot(i).translation == [20.0f32, 9.0f32, 1.0f32]
+}
+
+test "a request names what it carries once, and only truth values pass" {
+    let p = halls()
+    let .Ok(a) = opened(p) else { assert false; return }
+    let .Some(lv) = a.runtime.levels.clone() else { assert false; return }
+    assert lv.request_json(r##"{"level":"vault","carry":{"shared":1}}"##, 1u32) is .Err(why) && why == "carry.shared needs true or false"
+    assert lv.request_json(r##"{"level":"vault","place":{"hero":{"stop":true}}}"##, 1u32) is .Err(why) && why.contains("place requires a carried actor")
+    assert lv.request_json(r##"{"level":"vault","carry":{"shared":true},"place":{"hero":{"stop":true}}}"##, 1u32) is .Ok(_)
+    assert lv.pending_shared && lv.pending_request.contains(",\"shared\":true}")
+    assert lv.request_json(r##"{"cancel":true}"##, 1u32) is .Ok(_) && !lv.pending_shared && lv.pending_places.is_empty()
+    assert lv.request_json(r##"{"level":"vault","carry":{"shared":false}}"##, 1u32) is .Ok(_)
+    assert !lv.pending_shared && !lv.pending_request.contains("shared")
+}
+
+/// A body of many parts on joints, as a fighter has it
+priv fn parts_scene(count: u64) -> (str, str) {
+    let scene = r##"{"schema":1,"scene":"main","entities":[
+  {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+  {"id":"vault_slab","name":"Vault slab","tags":["vault"],"components":{"Transform":{"translation":[50,0,0]},"Visual":{"kind":"box"},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[40,0.5,4]}}}}"##
+    let joints = ""
+    for i in 0u64..count {
+        scene.push(",{\"id\":\"part${i}\",\"name\":\"P\",\"tags\":[\"cast\"],\"components\":{\"Transform\":{\"translation\":[${i.to_f32() * 0.25f32},2,0]},\"Visual\":{\"kind\":\"box\"},\"Driver\":{},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.1,0.1,0.1]},\"mass\":1}}}")
+        if i > 0u64 {
+            if i > 1u64 { joints.push(",") }
+            joints.push("{\"id\":\"j${i}\",\"a\":\"part${i - 1u64}\",\"b\":\"part${i}\",\"anchorA\":[0.125,0,0],\"anchorB\":[-0.125,0,0],\"kind\":{\"type\":\"ball\"}}")
+        }
+    }
+    let game = HALLS_GAME.replace(r##"{"id":"grip","a":"hero","b":"sword","anchorA":[0.3,0,0],"anchorB":[-0.3,0,0],"kind":{"type":"ball"}}"##, joints)
+        .replace(r##"["hero","yard_ball","vault_slab"]"##, "[]")
+    scene.push("]}")
+    (game, move scene)
+}
+
+test "a hero of 140 parts moves to the door in one request, with every joint" {
+    let (game, scene) = parts_scene(140u64)
+    let p = vm_test_project(game, scene, "")
+    let .Ok(a) = opened(p) else { assert false; return }
+    assert a.settle(5u32) is .Ok(_)
+    let request = "{\"level\":\"vault\",\"carry\":{\"shared\":true},\"place\":{"
+    let was = Vec.new<[f32; 3]>()
+    for i in 0u64..140u64 {
+        let at = a.at("part${i}")
+        was.push(at)
+        if i > 0u64 { request.push(",") }
+        request.push("\"part${i}\":{\"translation\":[${at[0u64] + 40.0f32},${at[1u64]},${at[2u64]}],\"stop\":true}")
+    }
+    request.push("}}")
+    let result = a.go(p, request, 9u32)
+    std.test.assert_eq("arrival: ${said(result)}", said(result), "")
+    for i in 0u64..140u64 {
+        let at = a.at("part${i}")
+        assert std.f32.abs(at[0u64] - was[i][0u64] - 40.0f32) < 0.001f32 && at[1u64] == was[i][1u64]
+    }
+    assert a.physics.config.joints.len() == 139u64 && a.settle(30u32) is .Ok(_)
+    for i in 1u64..140u64 {
+        let (l, r) = (a.at("part${i - 1u64}"), a.at("part${i}"))
+        let d = pe_math.Vec3.new(r[0u64] - l[0u64], r[1u64] - l[1u64], r[2u64] - l[2u64]).length()
+        assert d < 0.3f32 && l[1u64] > 0.5f32
+    }
+}
+
+priv const HALLS_SCRIPT: str = r##"pub fn step(_state: str, input: str) -> Result<str, str> {
+    let tick = std.json.Cursor.new(input).i64_or("tick", 0i64) catch { _ => 0i64 }
+    if tick == 12i64 { return .Ok("{\"actors\":{\"stone\":{\"impulse\":[3,9,0],\"opacity\":0.5}}}") }
+    if tick == 20i64 { return .Ok("{\"level\":{\"to\":\"vault\",\"carry\":{\"shared\":true},\"place\":{\"hero\":{\"translation\":[20,10,1]},\"sword\":{\"translation\":[20.6,10,1]}}}}") }
+    if tick == 60i64 { return .Ok("{\"level\":{\"to\":\"yard\",\"carry\":{\"shared\":true}}}") }
+    .Ok("{}")
+}"##
+
+/// How many particles an emitter has given off so far
+priv fn births<M: GameplayModule, P: PluginSet>(r: Run<M, P>, id: str) -> u32 {
+    if r.state.play.history is .Some(h) && h.book.find(id) is .Some(at) { h.book.game_trail(at).total_births } else { 0u32 }
+}
+
+test "recordings and seeks give the same world on both sides of a change" {
+    let p = vm_test_project(HALLS_GAME, HALLS_SCENE, HALLS_SCRIPT)
+    let .Ok(run) = Run.start(p, HALLS_SCRIPT, VenomScriptModule.for_script(HALLS_SCRIPT, "game"), 1u32) else { assert false; return }
+    let digests = Vec.new<str>()
+    let why = ""
+    for tick in 1u32..101u32 {
+        if run.step() is .Err(e) { why = "${tick}: ${e}"; break }
+        digests.push(run.digest())
+        // Smoke of the hero goes on through both changes. That of the yard begins anew with its lamp.
+        if tick == 19u32 { assert births(run, "hero") >= 9u32 && births(run, "yard_lamp") >= 9u32 }
+        if tick == 40u32 { assert births(run, "hero") >= 19u32 && births(run, "yard_lamp") == 0u32 }
+        if tick == 63u32 { assert births(run, "hero") >= 30u32 && births(run, "yard_lamp") <= 3u32 }
+    }
+    std.test.assert_eq("steps: ${why}", why, "")
+    assert run.state.play.runtime.levels is .Some(lv) && lv.transitions == 2u32 && lv.active_level == "yard"
+    assert run.count_events("level.loaded") == 2u64
+    assert run.state.play.poses.get_view("stone") is .Some(s) && s.look.opacity == 0.5f32
+    for (to, then) in [(10u32, 50u32), (20u32, 21u32), (21u32, 100u32), (59u32, 62u32), (61u32, 70u32)] {
+        assert run.seek(to) is .Ok(_)
+        std.test.assert_eq("seek ${to}", run.digest(), digests[to.to_u64() - 1u64])
+        assert run.step_n(then - to) is .Ok(_)
+        std.test.assert_eq("${to} to ${then}", run.digest(), digests[then.to_u64() - 1u64])
+    }
+    assert run.seek(100u32) is .Ok(_)
+    let .Ok(again) = run.replay_text(run.recording_text()) else { assert false; return }
+    assert again.advance_n(1000u32) is .Ok(_)
+    let .Ok(back) = again.finish() else { assert false; return }
+    std.test.assert_eq("replay", back.digest(), digests[99u64])
+}
+
+test "what the scripts take along names those that left, not those that stay" {
+    let entry = LevelEntry { opening: "null", keep: LevelKeep {}, shared: true, left: ["bat", "crate", "lamp"] }
+    for (id, comes) in [("hero", true), ("bat", false), ("crate", false), ("lamp", false), ("a", true), ("zoo", true), ("cr", true)] {
+        assert entry.brings(id) == comes
+    }
+    let named = LevelEntry { opening: "null", keep: LevelKeep {}, actors: ["hero"] }
+    assert named.brings("hero") && !named.brings("bat")
+}
+
+test "everyone moves over with the origin of the next cell, and a wall seen from both sides stays one body" {
+    let .Ok(p) = solid_project("[2000000001,0,-1900000000]", false) else { assert false; return }
+    let .Ok(a) = opened(p) else { assert false; return }
+    let .Some(door) = a.physics.body_ref("door") else { assert false; return }
+    assert a.physics.apply("hero", .Teleport { translation: [18.5f32, 9.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }) is .Ok(_)
+    assert a.physics.apply("hero", .Velocity { v: [2.0f32, 0.0f32, 0.0f32] }) is .Ok(_)
+    a.poses.follow(a.physics)
+    let over = a.go(p, r##"{"level":"hall","carry":{"shared":true,"rebase":true}}"##, 1u32)
+    std.test.assert_eq("over: ${said(over)}", said(over), "")
+    assert a.at("hero") == [-13.5f32, 9.0f32, 0.0f32] && a.physics.pose("hero") is .Some(h) && h.velocity == [2.0f32, 0.0f32, 0.0f32]
+    assert a.poses.get_view("hero") is .Some(seen) && seen.at.translation == [-13.5f32, 9.0f32, 0.0f32]
+    assert a.physics.body_ref("door") == .Some(door) && a.poses.contains("door") && a.physics.cell_owner("door") == .Some("hall")
+    assert std.f32.abs(a.at("door")[0u64] + 14.25f32) < 0.001f32
+    let events: Vec<SimEvent> = []
+    assert a.advance_cells(1u32, mut events) is .Ok(_)
+    let back = a.go(p, r##"{"level":"dock","carry":{"shared":true,"rebase":true}}"##, 2u32)
+    std.test.assert_eq("back: ${said(back)}", said(back), "")
+    assert a.at("hero") == [18.5f32, 9.0f32, 0.0f32] && a.physics.body_ref("door") == .Some(door) && !a.poses.contains("door")
+    assert a.physics.validate() is .Ok(_)
+}
+
+priv const COAST_GAME: str = r##"{"schema":1,"id":"coast","name":"Coast","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},"terrain":{"form":"flat","water":"dry"},
+  "play":{"state":{},"controls":{"move":false,"look":false},"levels":{"version":1,"initial":"start","shared":["camera"],"sharedTags":["cast"],"leadTicks":2,"references":["hero"],"scenes":{"start":{}},
+  "cells":{"size":32,"origins":{"start":[0,0,0]},"focus":"hero","stream":{"extent":{"min":[-2,0,-2],"max":[12,0,2]},"assign":true,"load":40,"release":60,"budget":{"maxLive":25,"loadsPerTick":8,"maxEntities":4096,"maxParked":32}}}}}}"##
+
+priv const COAST_SCENE: str = r##"{"schema":1,"scene":"main","entities":[
+  {"id":"camera","name":"Cam","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":50}}},
+  {"id":"hero","name":"Hero","tags":["cast"],"components":{"Transform":{"translation":[0,2,0]},"Driver":{},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.25,0.25,0.25]},"mass":4}}},
+  {"id":"dog","name":"Dog","tags":["cast"],"components":{"Transform":{"translation":[2,2,0]},"Driver":{},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.25,0.25,0.25]},"mass":2}}},
+  {"id":"hut","name":"Hut","components":{"Transform":{"translation":[10,0.5,0]},"Visual":{"kind":"box"},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}},
+  {"id":"far_hut","name":"Far hut","components":{"Transform":{"translation":[262,0.5,0]},"Visual":{"kind":"box"},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}},
+  {"id":"far_ball","name":"Far ball","components":{"Transform":{"translation":[266,3,0]},"Driver":{},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.25},"mass":1}}}]}"##
+
+priv const COAST_SCRIPT: str = r##"pub fn step(_state: str, input: str) -> Result<str, str> {
+    let tick = std.json.Cursor.new(input).i64_or("tick", 0i64) catch { _ => 0i64 }
+    if tick == 20i64 { return .Ok("{\"level\":{\"to\":\"c8_0_0\",\"carry\":{\"shared\":true}}}") }
+    .Ok("{}")
+}"##
+
+test "a streamed world takes everyone along to another region" {
+    let p = vm_test_project(COAST_GAME, COAST_SCENE, COAST_SCRIPT)
+    let .Ok(run) = Run.start(p, COAST_SCRIPT, VenomScriptModule.for_script(COAST_SCRIPT, "game"), 1u32) else { assert false; return }
+    let digests = Vec.new<str>()
+    let why = ""
+    let dog = [0.0f32; 3]
+    for tick in 1u32..81u32 {
+        if run.step() is .Err(e) { why = "${tick}: ${e}"; break }
+        digests.push(run.digest())
+        let a = run.state.play
+        if tick == 21u32 { assert a.physics.body("hut") is .Some(_) && a.physics.body("far_hut") is .None; dog = a.at("dog") }
+        if tick == 22u32 {
+            assert a.physics.body("hut") is .None && a.poses.contains("hero") && a.handle("hero") == 1u32
+            assert std.f32.abs(a.at("dog")[0u64] - dog[0u64]) < 0.01f32 && std.f32.abs(a.at("dog")[1u64] - dog[1u64]) < 0.1f32
+        }
+    }
+    std.test.assert_eq("steps: ${why}", why, "")
+    let a = run.state.play
+    assert a.physics.body("far_hut") is .Some(_) && a.poses.contains("far_ball") && a.physics.validate() is .Ok(_)
+    assert std.f32.abs(a.at("far_hut")[0u64] - 6.0f32) < 0.001f32 && a.at("dog")[1u64] < 0.3f32
+    for (to, then) in [(15u32, 40u32), (22u32, 80u32), (60u32, 70u32)] {
+        assert run.seek(to) is .Ok(_)
+        std.test.assert_eq("seek ${to}", run.digest(), digests[to.to_u64() - 1u64])
+        assert run.step_n(then - to) is .Ok(_)
+        std.test.assert_eq("${to} to ${then}", run.digest(), digests[then.to_u64() - 1u64])
+    }
+}

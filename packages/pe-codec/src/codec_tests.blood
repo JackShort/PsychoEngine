@@ -248,6 +248,47 @@ test "a copy of a sorted map shares what neither side wrote" {
     assert third.keys_view()[0u64] == "b" && third.keys_view()[1u64] == "c"
 }
 
+test "an exchange of many rows gives the same map as single writes" {
+    let seed = 0x5ca1ab1eu64
+    let below = |mut seed: u64, n: u64| -> u64 {
+        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        (seed >> 33u64) % n
+    }
+    for round in 0u64..60u64 {
+        let one = SortedMap.new<u64>()
+        for _ in 0u64..below(mut seed, 40u64) { let _ = one.insert("k${below(mut seed, 60u64)}", below(mut seed, 1000u64)) }
+        let all = one.clone_map()
+        let before = one.clone_map()
+        let fresh: Vec<(str, u64)> = []
+        let named = std.Set.new<str>()
+        for _ in 0u64..below(mut seed, 20u64) {
+            let key = "k${below(mut seed, 60u64)}"
+            if named.insert(key.clone()) { fresh.push((key, 1000u64 + below(mut seed, 1000u64))) }
+        }
+        let odd = round % 3u64 != 0u64
+        for key in before.keys_cloned() {
+            if odd && (before.get_cloned(key) ?? 0u64) % 2u64 == 1u64 { let _ = one.remove(key) }
+        }
+        for (key, value) in fresh { let _ = one.insert(key.clone(), value) }
+        let idle = fresh.is_empty() && one.len() == before.len()
+        all.exchange(|_: str, v: u64| -> bool { odd && v % 2u64 == 1u64 }, move fresh)
+        assert all.keys_cloned() == one.keys_cloned()
+        for i in 0u64..one.len() { assert all.val(i) == one.val(i) }
+        assert all.shares(before) == idle
+    }
+}
+
+test "an exchange moves values that own memory and leaves a copy of the map alone" {
+    let all = SortedMap.new<Vec<str>>()
+    for i in 0u64..9u64 { let _ = all.insert("k${i}", ["v${i}", "w${i}"]) }
+    let before = all.clone_map()
+    let fresh: Vec<(str, Vec<str>)> = [("k85", ["new"]), ("a", ["first"]), ("k3", ["other"])]
+    all.exchange(|key: str, v: Vec<str>| -> bool { key == "k5" || v[0u64] == "v7" }, move fresh)
+    assert all.keys_cloned() == ["a", "k0", "k1", "k2", "k3", "k4", "k6", "k8", "k85"]
+    assert all.val(0u64)[0u64] == "first" && all.val(4u64).len() == 1u64 && all.val(6u64)[1u64] == "w6" && all.val(8u64)[0u64] == "new"
+    assert before.len() == 9u64 && before.val(3u64)[0u64] == "v3" && before.val(7u64)[1u64] == "w7"
+}
+
 test "unique SortedMap inserts keep O(log N) allocations and never clone backing Vecs per insert" {
     // Pre-build descending keys so popping yields ascending order with zero string clones in the measured loop.
     let keys = Vec.with_capacity<str>(1024u64)

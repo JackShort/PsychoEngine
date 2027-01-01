@@ -68,6 +68,8 @@ pub struct LevelRuntime {
     pub pending_carry: Vec<str>
     pub pending_rebase: bool = false
     pub pending_camera: bool = false
+    /// Every shared actor goes on living, and only the scenery changes
+    pub pending_shared: bool = false
     pub pending_request: str = "{}"
     /// What else the waiting request carries
     pub pending_keep: LevelKeep = LevelKeep {}
@@ -161,12 +163,8 @@ pub fn LevelRuntime.request_json(mut lv: LevelRuntime, text: str, tick: u32) -> 
         if lv.loader.pending is .Some(old) {
             lv.last_receipt_json = level_receipt_json(tick, lv.active_level, old.target_level, "cancelled", .None)
         }
-        lv.pending_keep = LevelKeep {}
         lv.loader.cancel()
-        lv.pending_camera = false
-        lv.pending_rebase = false
-        lv.pending_places = pe_codec.SortedMap.new<CellPlacement>()
-        lv.pending_carry.clear()
+        lv.forget_transfer()
         lv.requested_tick = 0u32
         return .Ok(())
     }
@@ -200,14 +198,26 @@ pub fn LevelRuntime.request_json(mut lv: LevelRuntime, text: str, tick: u32) -> 
         }
     }
     lv.read_cell_carry(v)?
-    for id in lv.pending_places.keys_view() {
-        if !lv.pending_carry.contains(id) { return .Err("place requires a carried actor: ${id}") }
+    if !lv.pending_shared {
+        for id in lv.pending_places.keys_view() {
+            if !lv.pending_carry.contains(id) { return .Err("place requires a carried actor: ${id}") }
+        }
     }
     lv.pending_request = lv.canonical_request(target, v)?
     lv.pending_keep = LevelKeep.read(v)?
     lv.loader.request(LevelLoadRequest { target_level: move target, directive, due_tick: due, seed: 0u32, arrival }, tick)?
     lv.requested_tick = tick
     .Ok(())
+}
+
+/// Nothing waits to be carried any more.
+fn LevelRuntime.forget_transfer(mut lv: LevelRuntime) {
+    lv.pending_camera = false
+    lv.pending_rebase = false
+    lv.pending_shared = false
+    lv.pending_places = pe_codec.SortedMap.new<CellPlacement>()
+    lv.pending_carry.clear()
+    lv.pending_keep = LevelKeep {}
 }
 
 /// JSON value for `Run.seen()` (`[id, entered]`).

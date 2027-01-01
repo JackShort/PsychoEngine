@@ -45,6 +45,9 @@ priv fn LevelMap.divide(mut map: LevelMap, p: Project) -> Result<(), EngineFault
     for i in 0u64..p.scene.entities.len() { let _ = places.insert(p.scene.entities[i].id.clone(), i) }
     let shared = texts_of(map.config, "shared")?
     for i in 0u64..shared.len() { map.give(p, places, shared[i], "")? }
+    let common = texts_of(map.config, "sharedTags")?
+    for tag in common { if !is_label(tag) { return .Err(level_fault("levels.sharedTags cannot have the tag '${tag}'")) } }
+    map.give_tagged(p, places, common, "")?
     let scenes = match map.config.get_view("scenes") { .Some(found) => found.to_owned(), .None => empty_object() }
     if scenes is .Object { keys, values } {
         for i in 0u64..keys.len() {
@@ -52,14 +55,7 @@ priv fn LevelMap.divide(mut map: LevelMap, p: Project) -> Result<(), EngineFault
             for k in 0u64..roots.len() { map.give(p, places, roots[k], keys[i])? }
             let tags = texts_of(values[i], "tags")?
             for k in 0u64..tags.len() { if !is_label(tags[k]) { return .Err(level_fault("level '${keys[i]}' cannot have the tag '${tags[k]}'")) } }
-            if tags.is_empty() { continue }
-            for at in 0u64..p.scene.entities.len() {
-                let e = p.scene.entities[at]
-                if e.parent is .Some(_) { continue }
-                let wanted = false
-                for k in 0u64..e.tags.len() { if tags.contains(e.tags[k]) { wanted = true } }
-                if wanted { map.give(p, places, e.id, keys[i])? }
-            }
+            map.give_tagged(p, places, tags, keys[i])?
         }
     }
     let given = map.owners.clone_map()
@@ -80,11 +76,22 @@ priv fn LevelMap.divide(mut map: LevelMap, p: Project) -> Result<(), EngineFault
     .Ok(())
 }
 
+/// Give a level, or all of them, every root that has one of the tags.
+priv fn LevelMap.give_tagged(mut map: LevelMap, p: Project, places: pe_codec.SortedMap<u64>, tags: Vec<str>, level: str) -> Result<(), EngineFault> {
+    if tags.is_empty() { return .Ok(()) }
+    for e in p.scene.entities {
+        if e.parent is .Some(_) { continue }
+        let wanted = for tag in e.tags { if tags.contains(tag) { break true } } else { false }
+        if wanted { map.give(p, places, e.id, level)? }
+    }
+    .Ok(())
+}
+
 priv fn LevelMap.give(mut map: LevelMap, p: Project, places: pe_codec.SortedMap<u64>, root: str, level: str) -> Result<(), EngineFault> {
     let is_root = match places.get_view(root) { .Some(at) => p.scene.entities[at].parent is .None, .None => false }
     if !is_root { return .Err(level_fault("levels names '${root}', which is no entity without a parent")) }
     if map.owners.get_cloned(root) is .Some(first) && first != level {
-        return .Err(level_fault("'${root}' is in more than one level. One that all of them have goes only into 'shared'"))
+        return .Err(level_fault("'${root}' is in more than one level. One that all of them have goes only into 'shared' or 'sharedTags'"))
     }
     let _ = map.owners.insert(root.clone(), level.clone())
     .Ok(())

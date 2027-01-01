@@ -41,6 +41,26 @@ fn SleepGroups.unlink(mut g: SleepGroups, joint: u32) {
     g.stale = true
 }
 
+/// Many joints ended at once. `places` says where each of them is now, or `NONE_U32`.
+fn SleepGroups.renumber_joints(mut g: SleepGroups, places: [u32]) {
+    remap_list(mut g.active_joints, places)
+    let kept = 0u64
+    for grp in 0u64..g.awake.len() {
+        let lo = g.group_joint_lo[grp].to_u64()
+        let hi = g.group_joint_hi[grp].to_u64()
+        g.group_joint_lo[grp] = kept.to_u32()
+        for k in lo..hi {
+            let at = places[g.group_joints[k].to_u64()]
+            if at == NONE_U32 { continue }
+            g.group_joints[kept] = at
+            kept += 1u64
+        }
+        g.group_joint_hi[grp] = kept.to_u32()
+    }
+    g.group_joints.truncate(kept)
+    g.stale = true
+}
+
 fn BodyEntry.footprint(e: BodyEntry, plane: Option<Plane>) -> Option<Bounds> {
     if !e.pose.enabled { return .None }
     .Some(e.bounds_in(plane).grow(PHYS_MARGIN))
@@ -67,6 +87,26 @@ fn SleepGroups.depart(mut g: SleepGroups, at: u64, old: Option<Bounds>) {
         let hi = g.group_body_hi[group].to_u64()
         for k in lo..hi {
             if g.group_bodies[k].to_u64() == at { g.wake_group(group.to_u32()); break }
+        }
+    }
+}
+
+/// The same for all that one edit takes out. Their neighbors are found one by one, and the sleepers
+/// that a joint or a frame ties to any of them in a single pass.
+priv fn SleepGroups.depart_all(mut g: SleepGroups, gone: [bool], entries: [std.Cow<BodyEntry>], plane: Option<Plane>) {
+    let fixed = false
+    for i in 0u64..gone.len() {
+        if !gone[i] || g.touch_body(i) { continue }
+        g.disturb(entries[i].view().footprint(plane))
+        fixed = true
+    }
+    if !fixed { return }
+    for group in 0u64..g.awake.len() {
+        if g.awake[group] { continue }
+        let lo = g.group_body_lo[group].to_u64()
+        let hi = g.group_body_hi[group].to_u64()
+        for k in lo..hi {
+            if gone[g.group_bodies[k].to_u64()] { g.wake_group(group.to_u32()); break }
         }
     }
 }
@@ -125,14 +165,11 @@ fn Physics.before_body_edits(mut w: Physics, gone: [bool]) -> Vec<u32> {
     if !w.has_sleep_groups { return Vec.new<u32>() }
     let ids = Vec.with_capacity<u32>(w.entries.len())
     for i in 0u64..w.entries.len() {
-        if i < gone.len() && gone[i] {
-            let bounds = w.entries[i].view().footprint(w.config.plane)
-            let groups = w.sleep_groups.edit()
-            groups[0u64].depart(i, bounds)
-            ids.push(NONE_U32)
-        } else {
-            ids.push(w.entries[i].view().index)
-        }
+        ids.push(if i < gone.len() && gone[i] { NONE_U32 } else { w.entries[i].view().index })
+    }
+    if !gone.is_empty() {
+        let groups = w.sleep_groups.edit()
+        groups[0u64].depart_all(gone, w.entries.view_of(), w.config.plane)
     }
     // The index is unusable during the edit. Rebuild its row mapping once,
     // after all insertions, removals and replacements have been applied.

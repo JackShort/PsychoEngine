@@ -208,28 +208,61 @@ priv fn Project.cell_solids(p: Project, level: str) -> Result<Option<CellSolids>
     .Ok(.Some(CellSolids { target: move target, owners: move owners, local: move own, near: move near }))
 }
 
-/// The bodies of the active level are in `physics` already.
-pub fn Project.install_cell_solids(p: Project, mut physics: Physics, ground: Terrain, level: str) -> Result<(), str> {
-    let .Some(play) = p.game.play else { return .Ok(()) }
-    let .Some(plan) = play.levels else { return .Ok(()) }
-    let .Some(found) = p.cell_solids(level)? else { return .Ok(()) }
-    for shape in found.local { physics.bind_cell(p.scene.entities[shape.index].id, found.target)? }
+/// A solid of a level or of its neighbor, as the level has it
+struct CellSolid {
+    entity: u64
+    owner: str
+    borrowed: bool
+    translation: [f32; 3]
+    rotation: [f32; 4]
+}
+
+/// First those of the level itself, then those that it borrows
+fn Project.cell_bodies(p: Project, ground: Terrain, level: str) -> Result<Vec<CellSolid>, str> {
+    let .Some(play) = p.game.play else { return .Ok([]) }
+    let .Some(plan) = play.levels else { return .Ok([]) }
+    let .Some(found) = p.cell_solids(level)? else { return .Ok([]) }
+    let out = Vec.with_capacity<CellSolid>(found.local.len() + found.near.len())
+    for shape in found.local {
+        let translation = authored_world_pose(p, ground, shape.index).translation
+        out.push(CellSolid { entity: shape.index, owner: found.target.clone(), borrowed: false, translation, rotation: shape.rotation })
+    }
     for item in found.near {
         let index = item.0.index
-        let e = p.scene.entities[index]
-        let .Some(body) = e.body else { return .Err("missing cell body ${e.id}") }
         let at = item.1
         if ground.field is .Some(f) && f.window is .Some(_) {
             at[1] += ground.height(at[0], at[2])
         } else {
             let source = p.scene_ground(plan, found.owners[index])?
-            let x = e.transform.translation
+            let x = p.scene.entities[index].transform.translation
             at[1] += source.height(x[0], x[2])
         }
-        physics.insert(e.id, body, at, item.0.rotation)?
-        physics.bind_cell(e.id, found.owners[index])?
+        out.push(CellSolid { entity: index, owner: found.owners[index].clone(), borrowed: true, translation: at, rotation: item.0.rotation })
+    }
+    .Ok(move out)
+}
+
+/// The bodies of the active level are in `physics` already.
+pub fn Project.install_cell_solids(p: Project, mut physics: Physics, ground: Terrain, level: str) -> Result<(), str> {
+    for solid in p.cell_bodies(ground, level)? {
+        let e = p.scene.entities[solid.entity]
+        if solid.borrowed {
+            let .Some(body) = e.body else { return .Err("missing cell body ${e.id}") }
+            physics.insert(e.id, body, solid.translation, solid.rotation)?
+        }
+        physics.bind_cell(e.id, solid.owner)?
     }
     .Ok(())
+}
+
+/// The place of the body in `entries` that this solid already is, if a neighbor had it just like that.
+fn Physics.holds_cell(w: Physics, id: str, solid: CellSolid) -> Option<u64> {
+    let .Some(at) = w.find_body_present(id) else { return .None }
+    let e = w.entries[at].view()
+    if !(e.cell_owner is .Some(owner) && owner == solid.owner) { return .None }
+    for i in 0u64..3u64 { if std.f32.abs(e.pose.translation[i] - solid.translation[i]) > 0.001f32 { return .None } }
+    for i in 0u64..4u64 { if std.f32.abs(e.pose.rotation[i] - solid.rotation[i]) > 0.00001f32 { return .None } }
+    .Some(at)
 }
 
 /// What a level takes from its neighbors by `cells.collision`, for an author.

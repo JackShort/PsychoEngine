@@ -382,8 +382,16 @@ pub fn Physics.return_own(
     .Ok(())
 }
 
+/// A level changes around the bodies that stay: the marked ones leave together with their joints, and
+/// what rested on them falls. `ground` says that the ground is another one from now on.
+fn Physics.take_out(mut w: Physics, gone: [bool], ground: bool) {
+    let any = for i in 0u64..gone.len() { if gone[i] { break true } } else { false }
+    if any { w.drop_joints(gone) }
+    if any || ground { w.leave(gone, ground) }
+}
+
 /// One mark for each place in `entries`, all false.
-priv fn Physics.no_marks(w: Physics) -> Vec<bool> {
+fn Physics.no_marks(w: Physics) -> Vec<bool> {
     let marks = Vec.with_capacity<bool>(w.entries.len())
     for _ in 0u64..w.entries.len() { marks.push(false) }
     marks
@@ -392,21 +400,26 @@ priv fn Physics.no_marks(w: Physics) -> Vec<bool> {
 /// Tells most names of bodies that stay from those of a few that go without looking them up. One
 /// step asks it for every contact, support and hit of a whole battle.
 @derive(Copy)
-priv struct GoneNames { bits: [u64; 4] }
+priv struct GoneNames {
+    bits: [u64; 4]
+    /// The ground goes as well
+    ground: bool
+}
 
-priv fn Physics.gone_names(w: Physics, gone: [bool]) -> GoneNames {
+priv fn Physics.gone_names(w: Physics, gone: [bool], ground: bool) -> GoneNames {
     let bits = [0u64; 4]
     for i in 0u64..gone.len() {
         if !gone[i] { continue }
         let h = pe.hash_text(w.entries[i].view().id)
         bits[h >> 6u64 & 3u64] = bits[h >> 6u64 & 3u64] | 1u64 << (h & 63u64)
     }
-    GoneNames { bits }
+    GoneNames { bits, ground }
 }
 
 priv fn Physics.is_gone(w: Physics, gone: [bool], names: GoneNames, id: str) -> bool {
     let h = pe.hash_text(id)
-    names.bits[h >> 6u64 & 3u64] >> (h & 63u64) & 1u64 != 0u64 && w.is_marked(gone, id)
+    if names.bits[h >> 6u64 & 3u64] >> (h & 63u64) & 1u64 != 0u64 && w.is_marked(gone, id) { return true }
+    names.ground && id == GROUND_ID
 }
 
 priv fn Physics.is_marked(w: Physics, marks: [bool], id: str) -> bool {
@@ -415,8 +428,8 @@ priv fn Physics.is_marked(w: Physics, marks: [bool], id: str) -> bool {
 }
 
 /// Takes the marked bodies out.
-priv fn Physics.leave(mut w: Physics, gone: [bool]) {
-    w.let_go(gone)
+priv fn Physics.leave(mut w: Physics, gone: [bool], ground: bool = false) {
+    w.let_go(gone, false, ground)
     let layout = w.before_body_edits(gone)
     for i in 0u64..gone.len() {
         if gone[i] { w.note_entry_removed(i) }
@@ -465,8 +478,8 @@ fn Physics.resized(mut w: Physics, at: u64) {
 /// Drops every contact and every result of the last tick that names a marked body.
 /// Leaves `events` and `contact_impulses` untouched without allocation when no entry references a gone body
 /// (`crates/world/src/physics/rest.rs::retain`).
-priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
-    let names = w.gone_names(gone)
+priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false, ground: bool = false) {
+    let names = w.gone_names(gone, ground)
     let drop_ev = false
     let count = if resize { 0u64 } else { w.events.len() }
     for i in 0u64..count {
@@ -599,7 +612,7 @@ priv fn Physics.movement_without(w: Physics, gone: [bool], names: GoneNames, m: 
 }
 
 /// Keeps what `stay` says, in its order.
-priv fn keep_marked<T>(mut list: Vec<T>, stay: [bool]) {
+fn keep_marked<T>(mut list: Vec<T>, stay: [bool]) {
     let kept = 0u64
     for i in 0u64..stay.len() {
         if !stay[i] { continue }

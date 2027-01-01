@@ -20,6 +20,24 @@ pub struct LevelEntry {
     /// The actors that come along
     pub actors: Vec<str> = []
     pub keep: LevelKeep
+    /// Everyone comes along but those of `left`, which are in the order of their names.
+    pub shared: bool = false
+    pub left: Vec<str> = []
+}
+
+fn LevelEntry.brings(e: LevelEntry, id: str) -> bool {
+    if !e.shared { return for c in e.actors { if c == id { break true } } else { false } }
+    let from = 0u64
+    let to = e.left.len()
+    while from < to {
+        let mid = (from + to) / 2u64
+        match pe_codec.cmp_str_bytes(e.left[mid], id) {
+            .Equal => return false
+            .Less => from = mid + 1u64
+            .Greater => to = mid
+        }
+    }
+    true
 }
 
 /// The request has been through `canonical_request`, so its flags are flags.
@@ -97,16 +115,21 @@ fn SdkStore.keep_for_level(mut s: SdkStore, before: SdkStore, carried: [str], ti
     for m in before.inbox { if comes(m.from_actor) && comes(m.to_actor) { s.inbox.push(m.clone_msg()) } }
 }
 
+/// The same where everyone comes along but those of `gone`.
+fn SdkStore.leave_level(mut s: SdkStore, gone: std.Set<str>, timers: bool) {
+    s.timers.retain(|t: SdkTimer| -> bool { if t.owner_actor.is_empty() { timers } else { !gone.contains(t.owner_actor) } })
+    let comes = |id: str| -> bool { !id.is_empty() && !gone.contains(id) }
+    s.inbox.retain(|m: SdkMessage| -> bool { comes(m.from_actor) && comes(m.to_actor) })
+}
+
 /// The same for a compiled game. Its actors take their timers with them as they leave.
-priv fn ScriptStore.leave_level(mut s: ScriptStore, plan: ScriptPlan, carried: [str], timers: bool) {
-    if !timers {
+priv fn ScriptStore.leave_level(mut s: ScriptStore, plan: ScriptPlan, entry: LevelEntry) {
+    if !entry.keep.timers {
         let all = std.mem.take(mut s.timers)
         for t in move all { if t.owner != OWNER_WORLD { s.timers.push(move t) } }
     }
     let comes = |owner: u32| -> bool {
-        if owner == OWNER_WORLD { return false }
-        let id: view str = plan.actors[plan.owner_actor(owner).to_u64()].id
-        for c in carried { if c == id { break true } } else { false }
+        owner != OWNER_WORLD && entry.brings(plan.actors[plan.owner_actor(owner).to_u64()].id)
     }
     let queue = std.mem.take(mut s.queue)
     for m in move queue { if comes(m.source) && comes(m.target) { s.queue.push(move m) } }
@@ -121,6 +144,6 @@ fn ScriptRun.enter_level<P: pe.Program>(mut r: ScriptRun<P>, entry: LevelEntry) 
     if r.make_world("", "{}") is .Some(why) { return .Err(why) }
     let (begun, fresh) = r.state_of(OWNER_WORLD)?
     if r.make_world(entry.state(begun, before)?, if entry.keep.streams { streams } else { fresh }) is .Some(why) { return .Err(why) }
-    r.store.leave_level(r.plan, entry.actors.view_of(), entry.keep.timers)
+    r.store.leave_level(r.plan, entry)
     .Ok(())
 }

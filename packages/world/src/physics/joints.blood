@@ -155,6 +155,34 @@ pub fn Physics.remove_joint(mut w: Physics, index: u64) -> Result<Joint, str> {
     .Ok(move removed)
 }
 
+/// The joints of the marked bodies end, all in one pass, and both ends of each wake.
+fn Physics.drop_joints(mut w: Physics, gone: [bool]) {
+    let count = w.config.joints.len()
+    let places = Vec.with_capacity<u32>(count)
+    let stay = Vec.with_capacity<bool>(count)
+    let kept = 0u32
+    for i in 0u64..count {
+        let ((fa, a), (fb, b)) = w.joint_ends(i)
+        let goes = (fa && gone[a]) || (fb && gone[b])
+        if goes { w.wake_joint(i) }
+        stay.push(!goes)
+        places.push(if goes { NONE_U32 } else { kept })
+        if !goes { kept += 1u32 }
+    }
+    if kept.to_u64() == count { return }
+    if w.has_sleep_groups {
+        let groups = w.sleep_groups.edit()
+        groups[0u64].renumber_joints(places.view_of())
+    }
+    keep_marked(mut w.config.joints, stay.view_of())
+    if w.joint_impulses.len() == count { keep_marked(mut w.joint_impulses, stay.view_of()) } else { w.joint_impulses.clear() }
+    if w.joint_body_cache.len() == count { keep_marked(mut w.joint_body_cache, stay.view_of()) } else { w.joint_body_cache_valid = false }
+    if !w.joint_names.is_empty() {
+        w.joint_names = std.Map.new<str, u64>()
+        w.prepare_joint_names()
+    }
+}
+
 /// Remove a named joint by ID.
 pub fn Physics.remove_joint_by_id(mut w: Physics, id: str) -> Result<Joint, str> {
     w.prepare_joint_names()

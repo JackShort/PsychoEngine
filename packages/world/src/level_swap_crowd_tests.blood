@@ -1,0 +1,172 @@
+/// `carry: { shared: true }` in a compiled game, and what it costs with a crowd.
+namespace world
+
+@derive(Copy, std.Json)
+priv struct TakeAll { shared: bool = true }
+@derive(std.Json)
+priv struct TakeAllTo { to: str, carry: TakeAll = TakeAll {} }
+@derive(std.Json)
+priv struct RoomOnly { id: str }
+
+/// A game that holds on to handles, as one with its own plan of a fighter does
+priv struct HallState {
+    hero: pe.Id
+    foe: pe.Id
+    room: str = ""
+    cuts: u32 = 0u32
+}
+priv fn hall_start() -> HallState { HallState { hero: pe.Id.none(), foe: pe.Id.none() } }
+priv fn hall_step(mut s: HallState, mut f: pe.Frame) {
+    s.room = if f.level<RoomOnly>() is .Some(here) { here.id.clone() } else { "" }
+    if f.tick == 1u32 {
+        s.hero = f.ref("hero")
+        s.foe = f.spawn_at("foes", [5.0f32, 3.0f32, 5.0f32])
+    }
+    if f.tick < 3u32 { return }
+    if !f.valid(s.hero) || !f.valid(s.foe) { f.blame("a handle has gone stale in ${s.room}"); return }
+    if f.tick == 4u32 { s.cuts = 3u32; f.set_opacity(s.hero, 0.25f32) }
+    if f.tick == 6u32 { f.level_to(TakeAllTo { to: "vault" }) }
+    if f.tick == 20u32 { f.set_translation(s.foe, [6.0f32, 4.0f32, 5.0f32]) }
+    if f.tick == 30u32 { f.level_to(TakeAllTo { to: "yard" }) }
+    if f.look(s.hero).opacity != (if f.tick > 4u32 { 0.25f32 } else { 1.0f32 }) { f.blame("the hero looks otherwise in ${s.room}") }
+}
+priv fn hall_report(s: HallState) -> str { "{\"room\":\"${s.room}\",\"cuts\":${s.cuts}}" }
+
+priv struct HallGame { root: pe.World<HallState> }
+impl pe.Game for HallGame {
+    fn enter(mut g: HallGame, move l: pe.Lent) -> i64 { g.root.enter_recorded(move l, hall_start, hall_step, hall_report) }
+}
+impl GameFork for HallGame { fn fork_game(g: HallGame) -> HallGame { g.clone() } }
+
+priv fn hall_guest(p: Project) -> Result<CompiledProgramModule<pe.BuiltIn<HallGame>>, str> {
+    let game = pe.BuiltIn.new<HallGame>(HallGame { root: pe.World.new<HallState>() })
+    CompiledProgramModule.start<pe.BuiltIn<HallGame>>(p, move game, [], 1u32)
+}
+
+priv fn hall_run() -> Result<(), str> needs { std.test.Asserts } {
+    let p = halls()
+    let run = Run.start(p, "", VenomScriptModule.for_script("", "game"), 1u32)?
+    run.simulation = p.program_identity()
+    let game = hall_guest(p)?
+    for tick in 1u32..41u32 {
+        run.step_recorded(mut game)?
+        if tick == 10u32 {
+            assert run.state.play.runtime.levels is .Some(lv) && lv.active_level == "vault"
+            assert run.state.play.physics.pose("foe") is .Some(foe) && foe.enabled && foe.translation == [5.0f32, 3.0f32, 5.0f32]
+        }
+        if tick == 24u32 { assert run.state.play.physics.pose("foe") is .Some(foe) && foe.translation == [6.0f32, 4.0f32, 5.0f32] }
+    }
+    assert run.state.play.runtime.levels is .Some(back) && back.active_level == "yard" && back.transitions == 2u32
+    let replay = run.replay_text(run.recording_text())?
+    let second = hall_guest(p)?
+    while !replay.advance_recorded(mut second, 7u32)? {}
+    let again = replay.finish()?
+    std.test.assert_eq("replay", again.digest(), run.digest())
+    assert game.saved_world_state()? == second.saved_world_state()?
+    .Ok(())
+}
+
+test "a compiled game keeps its handles and its own state through changes of the scenery" {
+    let done = hall_run()
+    std.test.assert_eq("run", if done is .Err(why) { why } else { "" }, "")
+}
+
+/// So many fighters of 125 actors each: 16 bodies on 15 joints, 69 parts that only show, 40 drops of
+/// blood in a pool. Two levels with 1,200 pieces of scenery each.
+priv fn crowd(fighters: u64) -> Project {
+    let scene = r##"{"schema":1,"scene":"main","entities":[
+  {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,30,80]},"Camera":{"target":[0,0,0],"fov":50}}},
+  {"id":"floor","name":"Floor","tags":["cast"],"components":{"Transform":{"translation":[0,-0.5,0]},"Visual":{"kind":"box"},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[200,0.5,200]}}}}"##
+    let joints = ""
+    for n in 0u64..fighters {
+        let (x, z) = ((n % 16u64).to_f32() * 3.0f32 - 24.0f32, (n / 16u64).to_f32() * 3.0f32 - 15.0f32)
+        for i in 0u64..125u64 {
+            let (at, more) = if i < 16u64 {
+                ("${x + i.to_f32() * 0.15f32},0.11,${z}", ",\"Visual\":{\"kind\":\"box\"},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.06,0.1,0.1]},\"mass\":4}")
+            } else if i < 85u64 {
+                ("${x},${1.0f32 + i.to_f32() * 0.01f32},${z}", ",\"Visual\":{\"kind\":\"box\"}")
+            } else { ("${x},-5,${z}", ",\"Visual\":{\"kind\":\"sphere\"}") }
+            let driver = if i < 85u64 { "{}" } else { "{\"pool\":\"blood${n}\"}" }
+            scene.push(",{\"id\":\"f${n}_${i}\",\"name\":\"P\",\"tags\":[\"cast\"],\"components\":{\"Transform\":{\"translation\":[${at}]},\"Driver\":${driver}${more}}}")
+            if i > 0u64 && i < 16u64 {
+                if !joints.is_empty() { joints.push(",") }
+                joints.push("{\"id\":\"j${n}_${i}\",\"a\":\"f${n}_${i - 1u64}\",\"b\":\"f${n}_${i}\",\"anchorA\":[0.075,0,0],\"anchorB\":[-0.075,0,0],\"kind\":{\"type\":\"ball\"}}")
+            }
+        }
+    }
+    for level in ["yard", "vault"] {
+        for i in 0u64..1200u64 {
+            let (x, z) = ((i % 40u64).to_f32() * 4.0f32 - 80.0f32, (i / 40u64).to_f32() * 4.0f32 + 30.0f32)
+            let body = if i % 2u64 == 0u64 { ",\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[1,2,1]}}" } else { "" }
+            scene.push(",{\"id\":\"${level}${i}\",\"name\":\"W\",\"tags\":[\"${level}\"],\"components\":{\"Transform\":{\"translation\":[${x},2,${z}]},\"Visual\":{\"kind\":\"box\"}${body}}}")
+        }
+    }
+    scene.push("]}")
+    let game = r##"{"schema":1,"id":"crowd","name":"Crowd","scene":"main","seed":1,"tickLimit":4000,"rules":"game","environment":{},"terrain":{"form":"flat","elevation":-40},
+  "budgets":{"target":"native","simulation":{"sdkSlots":65536,"receivingActors":65536,"actorChanges":65536},"world":{"bodies":16384,"pairs":262144,"entities":65536}},
+  "play":{"controls":{"move":false,"actions":[]},"ui":{},"audio":{},"sdk":{"version":1},"physics":{"joints":["##
+    game.push(joints)
+    game.push(r##"]},"levels":{"version":1,"initial":"yard","shared":["cam"],"sharedTags":["cast"],"leadTicks":2,"scenes":{"yard":{"tags":["yard"]},"vault":{"tags":["vault"]}}}}}"##)
+    vm_test_project(game, scene, "")
+}
+
+@derive(Copy)
+priv struct MarchState { ticks: u32 = 0u32 }
+priv fn march_start() -> MarchState { MarchState {} }
+priv fn march_step(mut s: MarchState, mut f: pe.Frame) {
+    s.ticks += 1u32
+    if f.tick % 20u32 == 18u32 { f.level_to(TakeAllTo { to: if f.tick % 40u32 == 18u32 { "vault" } else { "yard" } }) }
+}
+priv fn march_report(s: MarchState) -> str { "{\"ticks\":${s.ticks}}" }
+priv struct MarchGame { root: pe.World<MarchState> }
+impl pe.Game for MarchGame {
+    fn enter(mut g: MarchGame, move l: pe.Lent) -> i64 { g.root.enter_recorded(move l, march_start, march_step, march_report) }
+}
+impl GameFork for MarchGame { fn fork_game(g: MarchGame) -> MarchGame { g.clone() } }
+
+priv fn ms(from: u64, to: u64) -> f64 { (to - from).to_f64() / 1.0e6 }
+
+priv fn march(fighters: u64, mut out: std.bytes.Bytes) -> Result<(), str> {
+    let t0 = std.perf.now_ns()
+    let p = crowd(fighters)
+    let t1 = std.perf.now_ns()
+    let run = Run.start(p, "", VenomScriptModule.for_script("", "game"), 1u32)?
+    run.simulation = p.program_identity()
+    let inner = pe.BuiltIn.new<MarchGame>(MarchGame { root: pe.World.new<MarchState>() })
+    let game = CompiledProgramModule.start<pe.BuiltIn<MarchGame>>(p, move inner, [], 1u32)?
+    let t2 = std.perf.now_ns()
+    out.push_str("${fighters * 125u64} actors: read ${ms(t0, t1)} ms, start ${ms(t1, t2)} ms\n")
+    let (changes, after, others) = (Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>())
+    for tick in 1u32..801u32 {
+        let from = std.perf.now_ns()
+        run.step_recorded(mut game)?
+        let took = ms(from, std.perf.now_ns())
+        // The crowd falls and settles in the first ticks.
+        if tick > 100u32 { if tick % 20u32 == 0u32 { changes.push(took) } else if tick % 20u32 == 1u32 { after.push(took) } else { others.push(took) } }
+    }
+    for (what, times) in [("a change of the level", changes), ("the tick after it", after), ("other ticks", others)] {
+        let sorted = times.clone()
+        sorted.sort_by(|a: f64, b: f64| -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        out.push_str("  ${what}: fastest ${sorted[0u64]} ms, middle ${sorted[sorted.len() / 2u64]} ms\n")
+    }
+    let .Some(lv) = run.state.play.runtime.levels else { return .Err("no level") }
+    if lv.transitions != 40u32 { return .Err("${lv.transitions} changes instead of 40: ${lv.last_receipt_json}") }
+    run.state.play.physics.validate()?
+    .Ok(())
+}
+
+/// `PE_LEVEL_BENCH_OUT` names a file for the times of 5,000 and of 20,000. Without it a small crowd goes.
+@tag("soak")
+test "a crowd of 20,000 goes through changes of the level" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let path = std.sys.Env.var("PE_LEVEL_BENCH_OUT")
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let sizes: [u64] = if path is .Some(_) { [40u64, 160u64] } else { [8u64] }
+        for fighters in sizes {
+            let went = march(fighters, mut out)
+            if went is .Err(why) { out.push_str("${why}\n") }
+            if path is .Some(file) { std.sys.Fs.write_atomic(file, out.view_of())? }
+            std.test.assert_eq("march: ${said(went)}", said(went), "")
+        }
+    }
+}

@@ -1,0 +1,312 @@
+/// A change of level that keeps everyone. The shared actors stay exactly what they are: their bodies,
+/// contacts and joints, their place in the picture and everything that was changed about them while the
+/// game ran. Only the scenery of the one level goes and that of the other comes, so the cost follows the
+/// scenery and one pass over those that stay.
+namespace world
+
+/// The level that a world is about to be in
+struct NextLevel {
+    id: str
+    indices: Vec<u64>
+    terrain: Terrain
+    placement: SharedPlacement
+    /// By the place in the scene: the level that has the entity, empty for all of them. None in a streamed world.
+    owners: Vec<str>
+    grid: Option<CellGrid> = .None
+    stream: Option<StreamLive> = .None
+}
+
+fn NextLevel.pose(n: NextLevel, project: Project, index: u64) -> Result<Presentation, str> {
+    stream_member_pose(project, n.terrain, n.stream, n.grid, index, .None, n.placement.offset(index))
+}
+
+/// Who stays, who goes and who comes
+priv struct LevelSwap {
+    /// See `NextLevel.shared`
+    shared: Vec<bool>
+    /// The places in `sdk.actors` of those that stay, in order
+    stays: Vec<u64>
+    gone: std.Set<str>
+    /// The places in the scene of those that are made now
+    fresh: Vec<u64>
+}
+
+/// By the place in the scene: whether every level has the entity
+priv fn NextLevel.shared(n: NextLevel, entities: u64) -> Vec<bool> {
+    if n.stream is .Some(st) { return [i < st.layout.len() && st.layout[i].home is .None for i in 0u64..entities] }
+    [owner.is_empty() for owner in n.owners]
+}
+
+/// Actors stand in the order of the scene for the most part, so the next one is looked at first.
+priv fn Arcade.plan_swap(a: Arcade, project: Project, move shared: Vec<bool>, indices: [u64], roster: ActorRoster) -> LevelSwap {
+    let count = a.sdk.actor_count()
+    let here = Vec.filled<bool>(count, false)
+    let fresh = Vec.new<u64>()
+    let next = 0u64
+    for i in indices {
+        let e: view Entity = project.scene.entities[i]
+        if !roster.includes(e) { continue }
+        if shared[i] {
+            let at: Option<u64> = if next < count && a.sdk.actor(next).id == e.id { .Some(next) } else { a.actor_index(e.id) }
+            if at is .Some(k) { here[k] = true; next = k + 1u64; continue }
+        }
+        fresh.push(i)
+    }
+    let stays = Vec.with_capacity<u64>(count)
+    let gone = std.Set.new<str>()
+    for k in 0u64..count { if here[k] { stays.push(k) } else { let _ = gone.insert(a.sdk.actor(k).id.clone()) } }
+    LevelSwap { shared: move shared, stays: move stays, gone: move gone, fresh: move fresh }
+}
+
+/// Every place of the world lies `by` further on, because its origin is another one now.
+fn Arcade.shift_frame(mut a: Arcade, by: [f64; 3], tick: u32) -> Result<(), str> {
+    let d = [by[0u64].to_f32(), by[1u64].to_f32(), by[2u64].to_f32()]
+    let back = [-d[0u64], -d[1u64], -d[2u64]]
+    if a.navigation.take() is .Some(agents) {
+        agents.shift(d)
+        a.navigation = .Some(move agents)
+    }
+    a.runtime.shift_decals(d)
+    a.shift_flights(d)
+    a.camera.shift_frame(d)
+    a.previous_camera.shift_frame(d)
+    a.camera.shift_subjects(back)
+    a.previous_camera.shift_subjects(back)
+    a.runtime.shift_cameras(back, tick)
+    a.poses.shift_all(d)
+    for ai in 0u64..a.sdk.actor_count() {
+        let t = a.sdk.spot(ai).translation
+        let own = a.sdk.edit_spot(ai)
+        own[0u64].translation = [t[0u64] + d[0u64], t[1u64] + d[1u64], t[2u64] + d[2u64]]
+    }
+    a.shift_sound_sources(d, by)
+    a.shift_plant_bends(pe_math.vec3(d[0u64], d[1u64], d[2u64]))
+    a.camera.cut = true
+    a.physics.shift_frame(d)?
+    if a.archetype_ecs.take() is .Some(ecs) {
+        let own = ecs.edit()
+        own[0u64].shift_origin(d)
+        a.archetype_ecs = .Some(move ecs)
+    }
+    a.shift_movers(d)
+    .Ok(())
+}
+
+priv fn Lens.shift_frame(mut c: Lens, by: [f32; 3]) {
+    for i in 0u64..3u64 {
+        c.eye[i] += by[i]
+        c.target[i] += by[i]
+    }
+    if c.probe_target is .Some(p) { c.probe_target = .Some([p[0u64] + by[0u64], p[1u64] + by[1u64], p[2u64] + by[2u64]]) }
+}
+
+/// A transition also takes along where a cutscene or a script lets an actor look and reach.
+priv fn Arcade.shift_everyone(mut a: Arcade, old: LevelRuntime, target: str, tick: u32) -> Result<(), str> {
+    let by = old.frame_shift_to(target)?
+    a.shift_frame(by, tick)?
+    a.shift_emitters([by[0u64].to_f32(), by[1u64].to_f32(), by[2u64].to_f32()])
+    for place in 0u64..a.poses.len() {
+        if a.poses.look_at(place).staged is .None { continue }
+        let wrong: Option<str> = .None
+        a.poses.edit_clock_at(place, |mut look: ActorLook, mut _: f32| -> () {
+            if old.rebase_staged(target, mut look) is .Err(why) { wrong = .Some(why) }
+        })
+        if wrong is .Some(why) { return .Err(why) }
+    }
+    .Ok(())
+}
+
+/// The bodies of the scenery change. Everything between two bodies that stay goes on as it was: contacts,
+/// joints with what was changed about them, and sleep. What lost its hold or got something in its way wakes.
+priv fn Arcade.swap_bodies(mut a: Arcade, project: Project, next: NextLevel, swap: LevelSwap, fresh: [FreshActor]) -> Result<(), str> {
+    let solids = project.cell_bodies(next.terrain, next.id)?
+    let gone = a.physics.no_marks()
+    for i in 0u64..gone.len() {
+        let e = a.physics.entries[i].view()
+        gone[i] = e.cell_owner is .Some(_) || swap.gone.contains(match e.owner { .Some(owner) => owner, .None => e.id })
+    }
+    let held = std.Set.new<str>()
+    for solid in solids {
+        let id = project.scene.entities[solid.entity].id
+        if a.physics.holds_cell(id, solid) is .Some(at) {
+            gone[at] = false
+            let _ = held.insert(id.clone())
+        }
+    }
+    a.physics.take_out(gone.view_of(), !a.terrain.same(next.terrain))
+    for id in a.physics.softbody_ids() { if swap.gone.contains(id) { let _ = a.physics.remove_softbody(id) } }
+
+    let bodies = Vec.with_capacity<BodyInsert>(fresh.len() + solids.len())
+    for one in fresh {
+        let e = project.scene.entities[one.entity]
+        let .Some(body) = e.body else { continue }
+        if held.contains(e.id) { continue }
+        bodies.push(BodyInsert { id: e.id.clone(), body: body.clone_body(), translation: one.at.translation, rotation: one.at.rotation })
+    }
+    for solid in solids {
+        let e = project.scene.entities[solid.entity]
+        if !solid.borrowed || held.contains(e.id) { continue }
+        let .Some(body) = e.body else { return .Err("missing cell body ${e.id}") }
+        bodies.push(BodyInsert { id: e.id.clone(), body: body.clone_body(), translation: solid.translation, rotation: solid.rotation })
+    }
+    a.physics.insert_batch(bodies.view_of())?
+    for one in fresh {
+        let e = project.scene.entities[one.entity]
+        if !one.active && e.body is .Some(_) { a.physics.apply(e.id, .Enabled { enabled: false })? }
+    }
+    for solid in solids {
+        let id = project.scene.entities[solid.entity].id
+        if !held.contains(id) { a.physics.bind_cell(id, solid.owner)? }
+    }
+    for one in fresh {
+        let e = project.scene.entities[one.entity]
+        let .Some(spec) = e.soft_body else { continue }
+        let entry = spec.instantiate(e.id, one.at, a.physics)?
+        a.physics.insert_softbody_entry(move entry)?
+    }
+    a.physics.clear_fields()
+    .Ok(())
+}
+
+/// Where a new actor begins, and whether it waits in a pool
+@derive(Copy)
+priv struct FreshActor {
+    entity: u64
+    at: Presentation
+    active: bool
+}
+
+/// By the place in `sdk.actors`: the number in `poses`, `NOWHERE` if it has none
+priv fn Arcade.pose_numbers(a: Arcade) -> Vec<u32> {
+    let out = Vec.filled<u32>(a.sdk.actor_count(), NOWHERE)
+    let names = a.poses.names.keys_view()
+    for row in 0u64..names.len() {
+        let number: u32 = a.poses.names.val(row)
+        if number.to_u64() < out.len() && a.sdk.actor(number.to_u64()).id == names[row] { out[number.to_u64()] = number }
+    }
+    for i in 0u64..out.len() {
+        if out[i] == NOWHERE && a.poses.id_of(a.sdk.actor(i).id) is .Some(who) { out[i] = who.index }
+    }
+    out
+}
+
+/// Takes the world into the next level. The result says for the scripts who left, and how many stay. Those
+/// stand first in `sdk.actors`.
+fn Arcade.swap_scenery(mut a: Arcade, project: Project, next: NextLevel, move keep: LevelKeep, tick: u32) -> Result<(LevelEntry, u64), str> {
+    let .Some(old) = a.runtime.levels.clone() else { return .Err("carry.shared needs a level to come from") }
+    if old.pending_rebase { a.shift_everyone(old, next.id, tick)? }
+    let sdk = SdkStore.new(next.id)
+    let setup = ActorSetup.read(project, mut sdk)
+    let swap = a.plan_swap(project, next.shared(project.scene.entities.len()), next.indices.view_of(), setup.roster)
+    let slots = swap.stays.len() + swap.fresh.len()
+    let budgets = project.budgets()
+    if !setup.roster.legacy_view { check_script_slots(slots, budgets.simulation.sdk_slots)? }
+
+    // Those that stay keep their order, and the new ones stand behind them, in `sdk.actors` as in `poses`.
+    let numbers = a.pose_numbers()
+    let kept = Vec.with_capacity<u32>(swap.stays.len())
+    let added = Vec.new<(str, Option<ActorPose>)>()
+    let rows = Vec.with_capacity<std.Cow<SdkActor>>(slots)
+    let places = Vec.with_capacity<ActorSpot>(slots)
+    for posed in [true, false] {
+        for k in swap.stays {
+            if (numbers[k] != NOWHERE) != posed { continue }
+            if posed { kept.push(numbers[k]) } else { added.push((a.sdk.actor(k).id.clone(), Option<ActorPose>.None)) }
+            rows.push(a.sdk.rows()[k].clone())
+            places.push(a.sdk.spot(k))
+        }
+    }
+    let locals = Vec.new<(str, Transform)>()
+    let spots = Vec.new<(str, str)>()
+    let policies = Vec.new<(str, str)>()
+    let fresh = Vec.with_capacity<FreshActor>(swap.fresh.len())
+    for i in swap.fresh {
+        let e = project.scene.entities[i]
+        let at = next.pose(project, i)?
+        let (pose, actor) = setup.instantiate(e, at)
+        added.push((e.id.clone(), move pose))
+        if setup.roster.live_links() && e.parent is .Some(_) { locals.push((e.id.clone(), e.transform)) }
+        if e.plugin_data.get_view("npc.Spot") is .Some(v) { spots.push((e.id.clone(), v.to_owned())) }
+        if e.plugin_data.get_view("npc.Policy") is .Some(v) { policies.push((e.id.clone(), v.to_owned())) }
+        fresh.push(FreshActor { entity: i, at, active: actor.active })
+        places.push(ActorSpot.of(at, actor.active))
+        actor.one_binding_each()
+        rows.push(std.Cow.new(move actor))
+    }
+
+    a.swap_bodies(project, next, swap, fresh.view_of())?
+    a.terrain = next.terrain.clone_terrain()
+    let moved = a.poses.exchange(kept.view_of(), move added)
+    a.poses.jumped()
+    a.runtime.flights.renumber(moved.view_of())
+    a.sdk.set_rows(move rows, move places)
+    a.sdk.scene_id = move sdk.scene_id
+    a.sdk.world_id = move sdk.world_id
+    a.sdk.leave_level(swap.gone, keep.timers)
+    a.sdk_on = a.sdk_on || setup.enabled
+    a.telemetry.limits = budgets.simulation
+    if !setup.roster.legacy_view { a.telemetry.record_slots(slots) }
+
+    let left = |id: str| -> bool { swap.gone.contains(id) }
+    a.locals.exchange(|id: str, _: Transform| -> bool { left(id) }, move locals)
+    a.locals_revision += 1u64
+    a.runtime.spots.exchange(|id: str, _: str| -> bool { left(id) }, move spots)
+    a.runtime.policies.exchange(|id: str, _: str| -> bool { left(id) }, move policies)
+    a.runtime.forget_actors(swap.gone)
+    a.forget_movers(swap.gone)
+    a.open_movers(project, swap.fresh.view_of(), next.placement)
+    a.set_links(setup.roster.links(project, next.indices.view_of()))
+    a.exchange_plants(project, next.indices.view_of(), swap.shared.view_of())?
+    a.exchange_emitters(project, next.indices.view_of(), swap.shared.view_of())
+    a.timelines.exchange(project, swap.gone, swap.fresh.view_of())
+    a.place_carried(old.pending_places, swap)?
+
+    let names = Vec.with_capacity<str>(swap.gone.len())
+    for id in swap.gone.items_view() { names.push(id.clone()) }
+    pe_codec.sort_strings(mut names)
+    .Ok((LevelEntry { opening: project.level_state_json(next.id)?, keep: move keep, shared: true, left: move names }, swap.stays.len()))
+}
+
+/// What hangs on an actor by its name ends with it.
+priv fn ArcadeRuntime.forget_actors(mut rt: ArcadeRuntime, gone: std.Set<str>) {
+    rt.actor_materials.exchange(|id: str, _: ActorMaterialSlots| -> bool { gone.contains(id) }, [])
+    rt.previous_actor_materials.exchange(|id: str, _: ActorMaterialSlots| -> bool { gone.contains(id) }, [])
+    rt.anim_graphs.exchange(|id: str, _: AnimGraphMachine| -> bool { gone.contains(id) }, [])
+    rt.drop_decals_of(gone)
+    if rt.locks.take() is .Some(locks) {
+        locks.actors.retain(|id: str| -> bool { !gone.contains(id) })
+        rt.locks = .Some(move locks)
+    }
+}
+
+/// Puts carried actors where the request wants them, without a way there. What hangs on them follows.
+priv fn Arcade.place_carried(mut a: Arcade, wanted: pe_codec.SortedMap<CellPlacement>, swap: LevelSwap) -> Result<(), str> {
+    if wanted.is_empty() { return .Ok(()) }
+    let snapped = std.Set.new<str>()
+    for i in 0u64..wanted.len() {
+        let id = wanted.keys_view()[i]
+        let to = wanted.val(i)
+        let .Some(k) = a.actor_index(id) else { return .Err("place: there is no shared actor ${id}") }
+        if k >= swap.stays.len() { return .Err("place: ${id} belongs to the next level. Only a shared actor can be placed") }
+        let .Some(place) = a.poses.find(id) else { return .Err("place: ${id} has no place in the world") }
+        let was: Presentation = a.poses.ats.view()[place]
+        let at = Presentation { translation: to.translation ?? was.translation, rotation: to.rotation ?? was.rotation, scale: was.scale }
+        if to.translation is .Some(_) || to.rotation is .Some(_) {
+            a.poses.put_at(place, at)
+            a.poses.jump_at(place)
+            let own = a.sdk.edit_spot(k)
+            own[0u64].put(at)
+            if a.physics.find_body(id).0 { a.physics.apply(id, .Teleport { translation: at.translation, rotation: at.rotation })? }
+            if a.poses.id_of(id) is .Some(who) { let _ = a.runtime.flights.remove(who.index) }
+            let _ = snapped.insert(id.clone())
+        }
+        let moves = a.physics.find_body_present(id) is .Some(row) && !(a.physics.entries[row].view().body.view().kind is .Static)
+        if to.stop && moves {
+            a.physics.apply(id, .Velocity { v: [0.0f32; 3] })?
+            a.physics.apply(id, .AngularVelocity { w: [0.0f32; 3] })?
+        }
+        a.place_mover(id, was, at, to.stop)
+    }
+    if !snapped.is_empty() { a.propagate_transforms(snapped)? }
+    .Ok(())
+}

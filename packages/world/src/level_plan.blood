@@ -12,6 +12,8 @@ pub struct LevelPlan {
     pub scenes: Vec<LevelScene>
     /// Roots that every level has.
     pub shared: Vec<str>
+    /// Every root with one of these tags is shared as well.
+    pub shared_tags: Vec<str> = []
     pub references: Vec<str> = []
     pub lead_ticks: u32 = 2u32
     pub cancel_input: Option<str> = .None
@@ -59,6 +61,7 @@ pub fn LevelPlan.clone_plan(p: LevelPlan) -> LevelPlan {
         initial: p.initial.clone()
         scenes: move scenes
         shared: p.shared.clone()
+        shared_tags: p.shared_tags.clone()
         references: p.references.clone()
         lead_ticks: p.lead_ticks
         cancel_input: match p.cancel_input { .Some(key) => .Some(key.clone()), .None => .None }
@@ -76,6 +79,7 @@ fn read_level_plan(move f: Fields, mut issues: Vec<Issue>) -> LevelPlan {
         initial: f.text("initial", "")
         scenes: Vec.new<LevelScene>()
         shared: f.texts("shared")
+        shared_tags: f.texts("sharedTags")
         references: f.texts("references")
         lead_ticks: f.whole("leadTicks", 2i64, 0i64, 4294967295i64).to_u32()
         cancel_input: f.maybe_text("cancelInput")
@@ -154,7 +158,7 @@ pub fn LevelPlan.build_cell_grid(plan: LevelPlan) -> Result<Option<CellGrid>, st
     .Ok(.Some(move grid))
 }
 
-/// Resolves which entities belong to `resident_cells` (plus `plan.shared` roots) in a streamed
+/// Resolves which entities belong to `resident_cells` (plus the shared roots) in a streamed
 /// cell world (`tests/e2e/levels_stream.py`). Entities are assigned by their root transform's cell
 /// coordinate when `cells.stream.assign` is true, or by explicit level origin / cell name.
 pub fn Project.stream_cell_entities(
@@ -278,7 +282,7 @@ struct SharedPlacement {
 }
 
 fn Project.shared_placement(p: Project, level: str) -> Result<SharedPlacement, str> {
-    if p.game.play is .Some(play) && play.levels is .Some(plan) && !plan.streamed && !plan.shared.is_empty() {
+    if p.game.play is .Some(play) && play.levels is .Some(plan) && !plan.streamed && plan.has_shared() {
         for scene in plan.scenes {
             if scene.id == level && scene.shared_translation != [0.0f32; 3] {
                 return .Ok(SharedPlacement { delta: scene.shared_translation, owners: p.level_owners(plan)? })
@@ -294,7 +298,10 @@ fn SharedPlacement.offset(s: SharedPlacement, index: u64) -> [f32; 3] {
 
 /// The same for any level of a plan.
 pub fn Project.level_entities(p: Project, plan: LevelPlan, level: str) -> Result<Vec<u64>, str> {
-    let owners = p.level_owners(plan)?
+    p.entities_of(plan, level, p.level_owners(plan)?)
+}
+
+fn Project.entities_of(p: Project, plan: LevelPlan, level: str, owners: Vec<str>) -> Result<Vec<u64>, str> {
     let wanted: Option<str> = .None
     let known = false
     for i in 0u64..plan.scenes.len() {
@@ -354,6 +361,16 @@ priv fn Project.named_roots(p: Project, plan: LevelPlan, places: std.Map<str,u64
         let at = root_place(entities, places, plan.shared[i])?
         give_root(entities, mut owners, mut owned, at, "")?
     }
+    if !plan.shared_tags.is_empty() {
+        for tag in plan.shared_tags {
+            if !is_level_label(tag) { return .Err("sharedTags must be valid IDs") }
+        }
+        for i in 0u64..entities.len() {
+            if entities[i].parent is .None && has_tag(entities[i], plan.shared_tags.view_of()) {
+                give_root(entities, mut owners, mut owned, i, "")?
+            }
+        }
+    }
     for k in 0u64..plan.scenes.len() {
         let s = plan.scenes[k]
         for i in 0u64..s.tags.len() {
@@ -402,6 +419,15 @@ fn Project.level_owners(p: Project, plan: LevelPlan) -> Result<Vec<str>, str> {
     .Ok(move owners)
 }
 
+fn LevelPlan.has_shared(plan: LevelPlan) -> bool { !plan.shared.is_empty() || !plan.shared_tags.is_empty() }
+
+/// Whether every level has this root, because the plan names it or one of its tags
+pub fn LevelPlan.shares(plan: LevelPlan, root: Entity) -> bool {
+    if has_tag(root, plan.shared_tags.view_of()) { return true }
+    for id in plan.shared { if id == root.id { return true } }
+    false
+}
+
 priv fn root_place(entities: [Entity], places: std.Map<str, u64>, id: str) -> Result<u64, str> {
     if places.lookup(id) is .Some(at) {
         if entities[at].parent is .None { return .Ok(at) }
@@ -411,7 +437,7 @@ priv fn root_place(entities: [Entity], places: std.Map<str, u64>, id: str) -> Re
 
 priv fn give_root(entities: [Entity], mut owners: Vec<str>, mut owned: Vec<bool>, at: u64, level: str) -> Result<(), str> {
     if owned[at] && owners[at] != level {
-        return .Err("${entities[at].id} belongs to more than one scene. Declare shared roots only in shared")
+        return .Err("${entities[at].id} belongs to more than one scene. Declare shared roots only in shared or sharedTags")
     }
     owned[at] = true
     owners[at] = level.clone()
