@@ -116,7 +116,7 @@ Save it as `bronze.venom` and run it with `pe --session "$SID" script.run bronze
 
 `material.bake` stores a `Material` or `MaterialInstance` as a `"surface"` texture asset in `assets`, in one revision with its file:
 
-- **What it takes:** `color`, `roughness`, `metallic`, `opacity`, and the pictures of `baseSurface` with their normals. `tileScale` repeats those pictures. `wetness` says how wet the scene is, 0 if left out, and the material's own `wetness` scales it as it does in rain.
+- **What it takes:** `color`, `roughness`, `metallic`, `opacity`, and the pictures of `baseSurface` with their normals. Without a `roughness` or `metallic` of its own, the material keeps those of the pictures. `tileScale` repeats those pictures. `wetness` says how wet the scene is, 0 if left out, and the material's own `wetness` scales it as it does in rain.
 - **Shader code:** the native player (`./scripts/native.sh`) paints a material with `surface` or `mask` code on the graphics card. It compiles this one shader and draws no scene. Params, `MaterialFunction`s, `surface` params, `oe_*` helpers and derivatives (`dpdx`, `dpdy`, `fwidth`) work as in a scene, and `o.opacity` becomes the alpha. `p.seconds` is 0, `p.position` is `(u, 0, v)` and `p.vertex_color` is white. `o.ao` darkens the color, as it does for an imported surface.
 - **Without a player or a card:** a material with code is refused with `missing_player` or `no_graphics_card`, and nothing is stored. The other materials need neither.
 - **Directions:** `p.uv` is `(0, 0)` in the upper left corner of the texture, `u` grows to the right and `v` downwards. On a [decal](lighting-depth.md#decals) `u` grows along the box's +X and `v` along its +Z, so on a wall that the box's −Z points up, `v = 0` is at the top.

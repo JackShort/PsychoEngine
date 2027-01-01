@@ -143,7 +143,10 @@ pub fn inspect_grading(p: Project, rev: str) -> str {
 // Real PBR Surface & Texture Baking (`materials.rs` + `surfaces.rs` + `bake.rs`)
 // ---------------------------------------------------------------------------
 
-const BAKE_DEFAULT_ROUGHNESS: f32 = 0.55f32
+priv const BAKE_DEFAULT_ROUGHNESS: f32 = 0.55f32
+/// What a material leaves of its roughness and metal if it says nothing: those of its surface, if it has one
+fn usual_roughness(on_surface: bool) -> f32 { if on_surface { 1.0f32 } else { BAKE_DEFAULT_ROUGHNESS } }
+fn usual_metal(on_surface: bool) -> f32 { if on_surface { 1.0f32 } else { 0.0f32 } }
 
 /// Decoded input surface texture layer supplied to `bake_material_planes` for `baseSurface`.
 pub struct BakeSurfaceInput {
@@ -451,17 +454,18 @@ pub fn bake_material_planes(
                 .Err(msg) => return .Err(EngineFault.new("invalid_request", msg))
             }
         }
-        rough_base = pe_math.f32_clamp(j_opt_f64(res, "roughness", BAKE_DEFAULT_ROUGHNESS.to_f64()).to_f32(), 0.04f32, 1.0f32)
-        metal_base = pe_math.f32_clamp(j_opt_f64(res, "metallic", 0.0).to_f32(), 0.0f32, 1.0f32)
+        if j_opt_str(res, "baseSurface") is .Some(bs) {
+            if !bs.is_empty() { base_surface_id = .Some(bs) }
+        }
+        let on_surface = base_surface_id is .Some(_)
+        rough_base = pe_math.f32_clamp(j_opt_f64(res, "roughness", usual_roughness(on_surface).to_f64()).to_f32(), 0.04f32, 1.0f32)
+        metal_base = pe_math.f32_clamp(j_opt_f64(res, "metallic", usual_metal(on_surface).to_f64()).to_f32(), 0.0f32, 1.0f32)
         opacity_base = pe_math.f32_clamp(j_opt_f64(res, "opacity", 1.0).to_f32(), 0.0f32, 1.0f32)
         em_scale = pe_math.f32_max(j_opt_f64(res, "emission", 0.0).to_f32(), 0.0f32)
         mat_wetness = pe_math.f32_clamp(j_opt_f64(res, "wetness", 1.0).to_f32(), 0.0f32, 1.0f32)
         mat_repeat = pe_math.f32_max(j_opt_f64(res, "repeat", 1.0).to_f32(), 0.001f32)
         blend = j_opt_str(res, "blend") ?? "opaque"
         cutoff = pe_math.f32_clamp(j_opt_f64(res, "cutoff", if blend == "masked" { 0.5 } else { 0.0 }).to_f32(), 0.0f32, 1.0f32)
-        if j_opt_str(res, "baseSurface") is .Some(bs) {
-            if !bs.is_empty() { base_surface_id = .Some(bs) }
-        }
     } else if find_material_preset(mat_id) is .Some(preset) {
         base_rgb = match world.parse_hex_color_linear(preset.base_color) {
             .Ok(c) => c

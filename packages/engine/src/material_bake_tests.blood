@@ -101,3 +101,21 @@ test "a material written in WGSL is refused without a graphics card, and never b
         assert svc.call("material.bake", asked_bake(session, head, "k2", "")) is .Err(EngineFault { code: "no_folder", .. })
     }
 }
+
+test "a baked material keeps the roughness and the metal of its picture unless it names its own" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Errands.Folderless } {
+        let p = changed_game("game.json", "\"play\": {", "\"play\": {")
+        assert p.put_record("materials/plate.json", .Some("{\"baseSurface\":\"steel\"}")) is .Ok(_)
+        assert p.put_record("materials/dull.json", .Some("{\"baseSurface\":\"steel\",\"roughness\":0.5,\"metallic\":0}")) is .Ok(_)
+        assert p.put_record("materials/bare.json", .Some("{\"color\":\"#808080\"}")) is .Ok(_)
+        let steel = pe_codec.SortedMap.new<BakeSurfaceInput>()
+        let (color, response) = (Vec.filled<u8>(64u64, 255u8), Vec.with_capacity<u8>(64u64))
+        for _ in 0..16 { for b in [128u8, 128u8, 153u8, 255u8] { response.push(b) } }
+        let _ = steel.insert("steel", BakeSurfaceInput { width: 4u32, height: 4u32, color: move color, response: move response })
+        for (id, rough, metal) in [("plate", 153u8, 255u8), ("dull", 77u8, 0u8), ("bare", 140u8, 0u8)] {
+            let planes = match bake_material_planes(p, id, steel, BakeMaterialOptions.default_with(512u32)) { .Ok(v) => move v, .Err(f) => { std.test.assert_eq("$id: ${f.message}", false, true); return } }
+            std.test.assert_eq("roughness of $id", planes.response[2u64], rough)
+            std.test.assert_eq("metal of $id", planes.response[3u64], metal)
+        }
+    }
+}
