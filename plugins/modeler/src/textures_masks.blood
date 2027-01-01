@@ -368,16 +368,13 @@ priv fn mask_forms(model: kernel.Model, needs: [u32], every: u32) -> Vec<Option<
 }
 /// The same without the edges that lie in or against something else.
 priv fn bared_forms(forms: [Option<kernel.finish.Form>], sky: kernel.finish.Sky, world: [Vec3]) -> Vec<Option<kernel.finish.Form>> {
-    let out: Vec<Option<kernel.finish.Form>> = []
-    for part in 0..forms.len() {
+    kernel.check.each<Option<kernel.finish.Form>>(forms.len(), 1, |part: u64| -> Option<kernel.finish.Form> {
+        let .Some(own) = forms[part] else { return .None }
         let at = world[part]
-        if forms[part] is .Some(own) {
-            let f = own.clone()
-            f.bury(|p: Vec3, way: Vec3, reach: f32| -> f32 { sky.free(part, p + at, way, reach) })
-            out.push(.Some(move f))
-        } else { out.push(.None) }
-    }
-    out
+        let f = own.clone()
+        f.bury(|p: Vec3, way: Vec3, reach: f32| -> f32 { sky.free(part, p + at, way, reach) })
+        .Some(move f)
+    })
 }
 /// The folds of each part in a grid, for a width or as far as wear gets. `texels` has the size of one for each part.
 /// Where a band is a few texels wide the grid also holds what lies just past it, so that one question tells whether
@@ -462,6 +459,36 @@ fn Marks.alike(m: Marks, model: kernel.Model, needs: [u32], every: u32, i: u64, 
 }
 
 /// Sort the edges by place and send the rays. `sharp` is how fine a texture this is for.
+/// How many texels wide the squares are that share one look around, at most `most`. A shingle of a house is a texel or
+/// two wide. In a larger square one look would speak for all of it, and it may fall on the end that others cover.
+priv fn look_cell(tris: [AtlasTri], needs: [u32], every: u32, most: u64) -> u64 {
+    let charts = 0u64
+    for t in tris { charts = std.num.max(charts, t.chart.to_u64() + 1) }
+    let area = Vec.filled(charts, 0.0f32)
+    let ends: Vec<[u64; 4]> = Vec.filled(charts, [0xffff_ffffu64, 0u64, 0xffff_ffffu64, 0u64])
+    for t in tris {
+        if every | (if t.mat_idx < needs.len() { needs[t.mat_idx] } else { 0u32 }) == 0 { continue }
+        let c = t.chart.to_u64()
+        area[c] += std.f32.abs(t.denom) * 0.5f32
+        let e = ends[c]
+        ends[c] = [std.num.min(e[0], t.min_x), std.num.max(e[1], t.max_x), std.num.min(e[2], t.min_y), std.num.max(e[3], t.max_y)]
+    }
+    let cell = most
+    while cell > 1 {
+        let (all, narrow) = (0.0f32, 0.0f32)
+        for c in 0..charts {
+            if area[c] <= 0.0f32 { continue }
+            let e = ends[c]
+            let long = std.num.max(e[1] - e[0], e[3] - e[2]) + 1
+            all += area[c]
+            if area[c] < long.to_f32() * cell.to_f32() { narrow += area[c] }
+        }
+        // Nails and beads are small everywhere. Only where they make up much of the model it pays to look closer.
+        if narrow <= all * 0.2f32 { break }
+        cell /= 2
+    }
+    cell
+}
 fn Marks.look(mut m: Marks, tris: [AtlasTri], bands: [Vec<u64>], band_h: u64, edge: u64, needs: [u32], every: u32, sharp: bool) {
     if every == 0 && (for n in needs { if n != 0 { break false } } else { true }) { return }
     let texels = Vec.filled(m.world.len(), 0.0f32)
@@ -470,13 +497,14 @@ fn Marks.look(mut m: Marks, tris: [AtlasTri], bands: [Vec<u64>], band_h: u64, ed
     for i in 0..m.plan.len() { if m.hollow[i] == i && m.plan[i].along() is .Some(w) { m.bands[i] = mask_grids(m.forms, .Some(w), texels) } }
     let .Some(sky) = m.sky else { return }
     if m.fars.is_empty() && m.touch <= 0.0f32 { return }
-    let mut_cell = std.num.max(edge / (if sharp { 256u64 } else { 128u64 }), 1u64)
-    m.cell = std.num.min(mut_cell, band_h)
+    let most = std.num.min(std.num.max(edge / (if sharp { 256u64 } else { 128u64 }), 1u64), band_h)
+    m.cell = look_cell(tris, needs, every, most)
     m.across = edge / m.cell
     let cell = m.cell
     let across = m.across
     let hollow = m.shade || !m.fars.is_empty()
-    let way = kernel.finish.ways(if sharp { 48 } else { 24 })
+    // More looks side by side need fewer rays each, since every texel mixes those around it.
+    let way = kernel.finish.ways(std.num.max((if sharp { 48u64 } else { 24u64 }) * m.cell / most, 12u64))
     let rows = kernel.check.each<Vec<(u64, Probe)>>(bands.len(), 1, |b: u64| -> Vec<(u64, Probe)> {
         // For each square, the texel of every chart in it that lies most central.
         let best = Map.new<u64, (f32, u64, u64, u64)>()
