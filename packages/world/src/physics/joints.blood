@@ -43,16 +43,18 @@ priv fn same_joint_kind_variant(a: JointKind, b: JointKind) -> bool {
 fn Physics.prepare_joint_names(mut w: Physics) {
     if !w.joint_names.is_empty() || w.config.joints.view().len() < 128u64 { return }
     let names = std.Map.with_capacity<str, u64>(w.config.joints.view().len())
-    for i in 0u64..w.config.joints.view().len() {
-        if w.config.joints.view()[i].id is .Some(id) { let _ = names.insert(id.clone(), i) }
+    let joints: view Vec<Joint> = w.config.joints.view()
+    for i in 0u64..joints.len() {
+        if joints[i].id is .Some(id) { let _ = names.insert(id.clone(), i) }
     }
     w.joint_names = move names
 }
 
 pub fn Physics.joint_index(w: Physics, id: str) -> Option<u64> {
     if !w.joint_names.is_empty() { return w.joint_names.get_cloned_str(id) }
-    for i in 0u64..w.config.joints.view().len() {
-        if w.config.joints.view()[i].id is .Some(jid) {
+    let joints: view Vec<Joint> = w.config.joints.view()
+    for i in 0u64..joints.len() {
+        if joints[i].id is .Some(jid) {
             if jid == id { return .Some(i) }
         }
     }
@@ -66,7 +68,8 @@ fn Physics.joint_ends(w: Physics, index: u64) -> ((bool, u64), (bool, u64)) {
         let (a, b) = w.joint_body_cache[index]
         return ((a != NONE_U32, a.to_u64()), (b != NONE_U32, b.to_u64()))
     }
-    (w.find_body(w.config.joints.view()[index].a), w.find_body(w.config.joints.view()[index].b))
+    let joints: view Vec<Joint> = w.config.joints.view()
+    (w.find_body(joints[index].a), w.find_body(joints[index].b))
 }
 
 /// Appending one joint leaves all prior body references valid.
@@ -79,7 +82,8 @@ fn Physics.append_joint_ends(mut w: Physics, index: u64) {
 /// Measure a joint from the committed poses with the solver's own coordinates.
 pub fn Physics.joint_reading(w: Physics, index: u64) -> Option<JointReading> {
     if index >= w.config.joints.view().len() { return .None }
-    let joint = w.config.joints.view()[index]
+    let joints: view Vec<Joint> = w.config.joints.view()
+    let joint = joints[index]
     let ((has_a, ia), (has_b, ib)) = w.joint_ends(index)
     if !has_a || !has_b { return .None }
     let ea: view BodyEntry = w.entries[ia].view()
@@ -119,8 +123,9 @@ pub fn Physics.joint_reading(w: Physics, index: u64) -> Option<JointReading> {
 /// Readings of every named joint, in canonical sorted order.
 pub fn Physics.named_joints(w: Physics) -> pe_codec.SortedMap<JointReading> {
     let out = pe_codec.SortedMap.new<JointReading>()
-    for i in 0u64..w.config.joints.view().len() {
-        if w.config.joints.view()[i].id is .Some(jid) {
+    let joints: view Vec<Joint> = w.config.joints.view()
+    for i in 0u64..joints.len() {
+        if joints[i].id is .Some(jid) {
             if w.joint_reading(i) is .Some(r) {
                 let _ = out.insert(jid.clone(), r)
             }
@@ -142,15 +147,17 @@ pub fn Physics.remove_joint(mut w: Physics, index: u64) -> Result<Joint, str> {
     if index < w.joint_impulses.len() {
         let _ = try w.joint_impulses.remove(index)
     }
-    let removed = w.config.joints.view()[index].clone_joint()
+    let joints: view Vec<Joint> = w.config.joints.view()
+    let removed = joints[index].clone_joint()
     let js = w.config.joints.edit()
     let _ = try js[0u64].remove(index)
     if !w.joint_names.is_empty() {
         if removed.id is .Some(id) { let _ = w.joint_names.remove(id) }
         // Removal shifts only this suffix. In particular removing a recently added
         // joint must not re-hash all of the scene's permanent named joints.
-        for i in index..w.config.joints.view().len() {
-            if w.config.joints.view()[i].id is .Some(id) { w.joint_names.insert_str_view(id, i) }
+        let left: view Vec<Joint> = w.config.joints.view()
+        for i in index..left.len() {
+            if left[i].id is .Some(id) { w.joint_names.insert_str_view(id, i) }
         }
     }
     .Ok(move removed)
@@ -172,7 +179,8 @@ pub fn Physics.set_joint_enabled(mut w: Physics, index: u64, enabled: bool) -> R
 }
 
 priv fn Physics.gate_joint(mut w: Physics, index: u64, enabled: bool) {
-    if w.config.joints.view()[index].enabled == enabled { return }
+    let joints: view Vec<Joint> = w.config.joints.view()
+    if joints[index].enabled == enabled { return }
     let js = w.config.joints.edit()
     js[0u64][index].enabled = enabled
     if index < w.joint_impulses.len() {
@@ -185,12 +193,13 @@ priv fn Physics.gate_joint(mut w: Physics, index: u64, enabled: bool) {
 pub fn Physics.set_joint_anchors(mut w: Physics, index: u64, anchor_a: [f32; 3], anchor_b: [f32; 3]) -> Result<(), str> {
     if index >= w.config.joints.view().len() { return .Err("Unknown joint ${index}") }
     w.check_cell_joint(index)?
-    let next = w.config.joints.view()[index].clone_joint()
+    let joints: view Vec<Joint> = w.config.joints.view()
+    let next = joints[index].clone_joint()
     next.anchor_a = anchor_a
     next.anchor_b = anchor_b
     w.check_joint(next)?
     next.canonicalize()
-    if w.config.joints.view()[index] == next { return .Ok(()) }
+    if joints[index] == next { return .Ok(()) }
     let js = w.config.joints.edit()
     js[0u64][index] = move next
     if index < w.joint_impulses.len() {
@@ -203,7 +212,8 @@ pub fn Physics.set_joint_anchors(mut w: Physics, index: u64, anchor_a: [f32; 3],
 priv fn Physics.tuned(w: Physics, index: u64, kind: JointKind) -> Result<Joint, str> {
     if index >= w.config.joints.view().len() { return .Err("Unknown joint ${index}") }
     w.check_cell_joint(index)?
-    let next = w.config.joints.view()[index].clone_joint()
+    let joints: view Vec<Joint> = w.config.joints.view()
+    let next = joints[index].clone_joint()
     next.kind = kind
     w.check_joint(next)?
     next.canonicalize()
@@ -227,8 +237,9 @@ pub fn Physics.retune_all(mut w: Physics, kinds: [(u64, JointKind)]) -> Result<(
     }
     for item in move tuned_list {
         let (index, joint) = move item
-        if w.config.joints.view()[index] == joint { continue }
-        let old_kind = w.config.joints.view()[index].kind
+        let joints: view Vec<Joint> = w.config.joints.view()
+        if joints[index] == joint { continue }
+        let old_kind = joints[index].kind
         let new_kind = joint.kind
         let js = w.config.joints.edit()
         js[0u64][index] = move joint
@@ -352,11 +363,13 @@ priv fn Physics.tune_at(mut w: Physics, index: u64, patch: std.json.Value) -> Re
     if ekeys.len() == 1u64 && ekeys[0u64] == "enabled" {
         let .Bool { value } = evals[0u64] else { return .Err("enabled: needs true or false") }
         // Keep validation, immutability and wake semantics. Enabling cannot alter geometry.
-        w.check_joint(w.config.joints.view()[index])?
+        let joints: view Vec<Joint> = w.config.joints.view()
+        w.check_joint(joints[index])?
         w.gate_joint(index, value)
         return .Ok(())
     }
-    let old = w.config.joints.view()[index].clone_joint()
+    let joints: view Vec<Joint> = w.config.joints.view()
+    let old = joints[index].clone_joint()
     let next = old.clone_joint()
     let explicit_kind: Option<JointKind> = .None
     let k_keys = Vec.new<str>()
@@ -438,7 +451,7 @@ priv fn Physics.tune_at(mut w: Physics, index: u64, patch: std.json.Value) -> Re
     }
     w.check_joint(next)?
     next.canonicalize()
-    if w.config.joints.view()[index] == next { return .Ok(()) }
+    if joints[index] == next { return .Ok(()) }
     let reset_impulse = !same_joint_kind_variant(old.kind, next.kind)
         || old.anchor_a != next.anchor_a
         || old.anchor_b != next.anchor_b
