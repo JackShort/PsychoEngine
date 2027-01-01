@@ -34,7 +34,7 @@ fn Conductor.handle_control(mut c: Conductor, ask: SoundAsk, when_sec: f64) {
                 if p.accepts(val) {
                     // Timeline dispatch has already updated the ramp. Enqueuing
                     // this output as a new input would repeat it on every tick.
-                    c.orders.stream_op(StreamOp.SetParam { name: ask.parameter.clone(), value: val, at_sample })
+                    c.orders.stream_op(StreamOp.SetParam { name: ask.parameter.clone(), value: val, at_sample, instance: ask.instance.clone() })
                 }
             }
         }
@@ -150,7 +150,8 @@ fn Conductor.happen(mut c: Conductor, tick: i64, news: [SoundNews]) {
         // Route `soundEvents` calls and future-tick `sample` commands through `SoundTimeline`.
         let base_sample = if tick >= 0i64 { tick.to_u64() * 800u64 } else { 0u64 }
         let is_future_sample = match ask.sample { .Some(abs_s) => abs_s >= base_sample + 800u64, .None => false }
-        if ask.event.len() > 0u64 || is_future_sample || !ask.parameter.is_empty() {
+        // A change for one instance has been through the timeline of the game, which knows what plays.
+        if ask.event.len() > 0u64 || is_future_sample || (!ask.parameter.is_empty() && ask.instance.is_empty()) {
             let cmd_text = if ask.raw.len() > 0u64 { ask.raw.clone() } else { detail.clone() }
             let cmds: [str; 1] = [cmd_text]
             if tick >= 0i64 {
@@ -305,6 +306,7 @@ fn Conductor.play_at(mut c: Conductor, ask: SoundAsk, tick: Option<i64>, when: f
             tt
         }
         let is_cont = c.plan.graph_plans[pi].continuous
+        if !c.plan.takes_settings(ask.settings.view_of(), is_cont) { c.graph_dropped += 1u64; c.counts.dropped += 1u64; return }
         let use_spatial_stream = c.plan.graph_mix.spatial && a.at is .Some(_)
         if is_cont || use_spatial_stream {
             let placed = !is_cont && use_spatial_stream
@@ -336,7 +338,7 @@ fn Conductor.play_at(mut c: Conductor, ask: SoundAsk, tick: Option<i64>, when: f
                 bus, gain: base_gain.to_f32(), pitch: pitch.to_f32(), priority: priority.to_u8()
                 range: range.to_f32(), at: a.at, velocity: ask.velocity ?? [0.0f32; 3]
                 start_sample: frame_at(t, 48000.0f64), elapsed: c.resumed_age
-                cue: ask.cue.clone(), spatial: spatial_ov
+                cue: ask.cue.clone(), spatial: spatial_ov, settings: settings_copied(ask.settings.view_of())
             })
             if bus == .Dialogue || bind.duck {
                 c.duck_to(t, if is_cont { .None } else { .Some(t + c.plan.graph_plans[pi].duration.to_f64() / pitch) }, c.plan.graph_mix.duck)

@@ -29,7 +29,7 @@ Each connection needs an open file of its own, so the system must allow the proc
 
 ### Quantize-once dirty tick slab & `0xB1` binary deltas
 
-On each authoritative tick the server runs `TickSlab.capture` **once** (`O(dirty objects)`, not `O(objects * clients)`), quantizing dirty entity positions to millimetres, rotations to 32-bit smallest-three quaternions, scales, animation clocks (only when a clip is active), styles, parent NetIDs, and components into a shared flat arena. Per-seat emitters then perform cheap integer/bitmask diffs against each seat's baseline and emit `0xB1` binary delta frames over WebTransport datagrams and binary WebSocket frames (~5–10× smaller than JSON text). Older peers that do not advertise `binaryDelta: true` automatically receive JSON fallback frames.
+On each authoritative tick the server runs `TickSlab.capture` **once** (`O(dirty objects)`, not `O(objects * clients)`), quantizing dirty entity positions to millimetres, rotations to 32-bit smallest-three quaternions, scales, animation clocks (only when a clip is active), styles, parent NetIDs, and components into a shared flat arena. Per-seat emitters then perform cheap integer/bitmask diffs against each seat's baseline and emit `0xB1` binary delta frames over binary WebSocket frames (~5–10× smaller than JSON text). Older peers that do not advertise `binaryDelta: true` automatically receive JSON fallback frames.
 
 ### Compatibility
 
@@ -177,7 +177,7 @@ The journal format did not change. A promoted standby stores the same document t
 
 ## Datagram transport
 
-A `ws` listener can open a UDP port next to its TCP port. The desktop player sends its input there, hears where things are, and carries voice. A lost packet then costs one packet, where a TCP connection would hold everything back until it came again.
+A `ws` listener can open an encrypted UDP port next to its TCP port. Browsers and the desktop player send their input there, and the desktop player also hears where things are and carries voice. A lost packet then costs one packet, where a TCP connection would hold everything back until it came again.
 
 ```sh
 pe --session "$SID" network.listen --network "$NETWORK" --clients '["alice","bob"]' \
@@ -188,29 +188,38 @@ The result names the port, and holds an invitation for each player:
 
 ```json
 {"invitations": {"alice": "peer_..."},
- "datagram": {"url": "https://192.168.1.20:7777/<room>/wt", "port": 7777, "udpFallbackPort": 51312,
-  "protocol": "pe-datagram", "certificateHashes": ["<base64 SHA-256>"], "maxFrameBytes": 8800}}
+ "datagram": {"url": "https://192.168.1.20:7777/<room>", "port": 7777, "protocol": "pe-dtls",
+  "certificateHashes": ["<base64 SHA-256>"], "maxFrameBytes": 65536, "player": "192.168.1.20:7777#<hash>"}}
 ```
 
-Start the player with both:
+A page of the room takes the offer by itself. Start the desktop player with `player` and the invitation:
 
 ```sh
-PE_NET_HOST=192.168.1.20:7777 PE_NET_INVITATION=peer_... PE_NET_ENTITY=p0 ./game
+PE_NET_HOST='192.168.1.20:7777#<hash>' PE_NET_INVITATION=peer_... PE_NET_ENTITY=p0 ./game
 ```
 
-`PE_NET_HOST` takes an IPv4 address or `localhost`, also as the `url` above. It can stand in the project as `play.network.host`. The invitation is a secret, so it comes from the environment only. `PE_NET_ENTITY` names the player's own entity.
+`PE_NET_HOST` takes an IPv4 address or `localhost`. What follows the `#` is the hash of the host's certificate, and without it the player does not connect. Each listener makes a new certificate. The invitation is a secret, so it comes from the environment only. `PE_NET_ENTITY` names the player's own entity.
 
 The game in the player stands until the host's clock runs (`network.play`, or a lobby that starts by itself). The player then takes over the host's tick and stays a few ticks ahead of it, so that an input is there in time. It does the same after a long gap, and when it joins a game that is already running.
 
-### Browsers use the WebSocket
+### How the port is protected
 
-The port speaks a protocol of its own. It looks like QUIC from outside, but it is neither QUIC nor HTTP/3, and no build of the engine contains a QUIC library. A browser cannot open a WebTransport session to it. A page therefore ignores the offer, and everything goes over the WebSocket.
+- Everything a player says is encrypted with DTLS 1.2 through OpenSSL. A listener without OpenSSL fails to start with `datagram: true`. There is no plain port to fall back to.
+- The host's certificate is its own, so no authority vouches for it. The offer names its SHA-256 hash, and a player compares the two before saying anything. Whoever changes the offer on its way can name a certificate of their own, so send the offer and the invitation over a connection that you trust: serve the page over HTTPS with `wss://`.
+- A player first knocks with a signed STUN check. The name and password for it come from the hash in the offer. Anybody else gets no answer, and the port keeps nothing about them.
+- The player needs no certificate. The invitation says who they are, inside the encrypted connection.
+
+### Browsers
+
+A page opens an ordinary WebRTC data channel to the port, unordered and without repetition. It needs no signalling server, no STUN and no TURN server, because the offer has everything that the browser has to know. This also works on a page without HTTPS.
+
+Only inputs go there. An input whose answer does not come in time goes out again on the WebSocket with the same number, and the host counts it once. When the port cannot be reached, the page stays on the WebSocket and tries again after 15 s. `traffic.datagram` of the peer says whether the port is in use.
 
 The page can use WebTransport when something else provides it, such as a proxy in front of the room. The `datagram` object given to `NetworkPeer.connect` or `LobbyClient.open` then says `"protocol": "webtransport"`, or names no protocol.
 
 ### What the port answers
 
-Each message is a JSON text. On `port` it is the payload of one datagram. On `udpFallbackPort` it is a frame split over at most eight datagrams of 1,100 bytes, each with seven bytes of header: `0xD1`, a 32-bit frame number, the index of this datagram and the count.
+Each message is a JSON text. The desktop player puts one into each encrypted datagram. A browser sends and gets frames split over at most eight messages of 1,100 bytes, each with seven bytes of header: `0xD1`, a 32-bit frame number, the index of this message and the count.
 
 | Message | Answer |
 |---|---|
@@ -218,7 +227,7 @@ Each message is a JSON text. On `port` it is the payload of one datagram. On `ud
 | `{"type":"input","invitation","seq","tick","input"}` | `{"type":"state"}` with `tick`, `running`, `ack` (the last `seq` it took), `digest` (lockstep rooms only) and `poses` |
 | `{"type":"req","id","invitation","message"}` | The answer of the WebSocket to the same `message`. Only `input` is allowed. |
 | `{"type":"ping","t"}` | `{"type":"pong","t"}` |
-| A voice packet | None. The other players on `port` get it. |
+| A voice packet | None. The other players on the port get it. |
 
 - The invitation decides the seat. A message without a valid one changes nothing and learns nothing about the game.
 - An input holds only the axes that the seat owns. Others are left out.
@@ -230,13 +239,9 @@ Handshake, baselines, tick deltas, roster, lobby, reconnect, host migration and 
 
 ### Bounds
 
-- 256 connections on `port`. One that has been silent for 10 s gives its place to a new one.
+- 256 connections on the port. One that has been silent for 10 s gives its place to a new one. When the port is full, one that has shown no valid invitation does so at once.
 - 240 messages a second from each player. The rest is dropped.
-- A receiver holds at most 16 unfinished frames of at most 8,800 bytes.
-
-### Nothing on the port is encrypted
-
-Whoever can read the traffic between a player and the host can read the invitation, and use it. Use the port on a network you trust, or inside a tunnel. The certificate and its hash are part of the offer for the day the port speaks QUIC, and protect nothing today. The WebSocket is encrypted when it runs behind TLS (`wss://`).
+- The port holds at most 64 unfinished frames of a browser, of at most 8,800 bytes. A larger input goes over the WebSocket.
 
 ### Diagnosing loss
 

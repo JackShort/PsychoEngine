@@ -1361,7 +1361,7 @@ pub fn TestCinemaHost.call(
 // ============================================================================
 
 priv fn test_sustained_bank() -> SustainedBank fails { CinemaError } {
-    let raw = "{\"parameters\":{\"level\":{\"default\":0,\"min\":0,\"max\":1,\"smoothMs\":100}},\"graphs\":{\"air\":{\"continuous\":true,\"fade\":0,\"nodes\":[{\"id\":\"osc\",\"type\":\"oscillator\",\"hz\":137}]}},\"cues\":{\"vent\":{\"graph\":\"air\"}}}"
+    let raw = "{\"parameters\":{\"level\":{\"default\":0,\"min\":0,\"max\":1,\"smoothMs\":100},\"hit\":{\"trigger\":true}},\"graphs\":{\"air\":{\"continuous\":true,\"fade\":0,\"nodes\":[{\"id\":\"osc\",\"type\":\"oscillator\",\"hz\":137}]}},\"cues\":{\"vent\":{\"graph\":\"air\"}}}"
     SustainedBank.from_json(parse_json_str(raw)?)?
 }
 
@@ -1466,6 +1466,64 @@ test "sustained_rs_joined_tone_matches_uninterrupted_pcm" {
         if d > max_diff { max_diff = d }
     }
     assert any_loud && max_diff <= 1i32
+}
+
+test "a cut brings back what each sound hears by then, and no trigger" {
+    let rows = run_sustained_case(
+        "[{\"id\":\"tail\",\"range\":[0,5],\"startTick\":11}]",
+        [
+            (1u32, "{\"cue\":\"air\",\"instance\":\"a\",\"parameters\":{\"level\":0.2,\"hit\":1}}"),
+            (1u32, "{\"cue\":\"air\",\"instance\":\"b\"}"),
+            (2u32, "{\"parameter\":\"hit\",\"value\":1}"),
+            (2u32, "{\"parameter\":\"level\",\"value\":1,\"instance\":\"gone\"}"),
+            (10u32, "{\"parameter\":\"level\",\"value\":1,\"instance\":\"a\"}"),
+            (12u32, "{\"parameter\":\"hit\",\"value\":1,\"instance\":\"b\"}"),
+        ],
+    )?
+    // Both sounds, the rest of the glide of a, and the trigger that comes after the cut.
+    assert rows.len() == 4u64
+    let own = jget(rows[0u64], "parameters").unwrap_or(jnull())
+    assert jread_str(rows[0u64], "instance", "", "r0")? == "a" && !jhas(own, "hit")
+    // 800 of 4800 samples of the way from 0.2 to 1
+    assert approx_f64(jget(own, "level").unwrap_or(jnull()).as_f64() ?? -1.0, 0.2 + 0.8 / 6.0, 1e-6)
+    assert jread_str(rows[1u64], "parameter", "", "r1")? == "level" && jread_str(rows[1u64], "instance", "", "r1")? == "a"
+    assert jget(rows[1u64], "value").unwrap_or(jnull()).as_f64() == .Some(1.0) && jget(rows[1u64], "sourceElapsed").unwrap_or(jnull()).as_u64() == .Some(800u64)
+    assert jread_str(rows[2u64], "instance", "", "r2")? == "b" && !jhas(rows[2u64], "parameters")
+    assert jread_str(rows[3u64], "parameter", "", "r3")? == "hit" && jread_str(rows[3u64], "instance", "", "r3")? == "b"
+}
+
+priv fn cut_film(scene: CinemaScene, heard: [(u32, str)], shots: str, ticks: u64) -> Vec<u8> fails { CinemaError } {
+    let evs = run_sustained_case(shots, heard)?
+    let o = JObj.new()
+    o.put("op", jstr("mix"))
+    o.put("offset", ju64(0u64))
+    o.put("samples", ju64(ticks * 800u64))
+    o.put("listenerHash", jstr("h"))
+    o.put("listeners", parse_json_str("[{\"sample\":0,\"eye\":[0,0,5],\"target\":[0,0,0]}]")?)
+    o.put("events", jlist(move evs))
+    let none: [str; 0] = []
+    mix_film_audio("film", FilmSounds.new(scene), o.build(), none)?.master_wav.clone()
+}
+
+test "a cut into a glide of one sound sounds like the film without the cut" {
+    let scene = CinemaScene.blank()
+    scene.play_audio_json = r#"{"reverb":0,"parameters":{"level":{"default":0,"min":0,"max":1,"smoothMs":100}},"graphs":{"air":{"continuous":true,"fade":0,"gain":1,
+"nodes":[{"id":"osc","type":"oscillator","hz":137},{"id":"out","type":"math","op":"multiply","a":"osc","b":{"parameter":"level"}}]}},"cues":{"vent":{"graph":"air"}}}"#
+    let heard: [(u32, str); 2] = [
+        (1u32, "{\"cue\":\"vent\",\"instance\":\"a\",\"parameters\":{\"level\":0.25}}"),
+        (33u32, "{\"parameter\":\"level\",\"value\":1,\"instance\":\"a\"}"),
+    ]
+    let full = cut_film(scene, heard, "[{\"id\":\"shot\",\"range\":[0,42],\"startTick\":0}]", 42u64)?
+    let tail = cut_film(scene, heard, "[{\"id\":\"shot\",\"range\":[0,7],\"startTick\":35}]", 7u64)?
+    let pcm = |bytes: [u8], i: u64| -> i32 { (bytes[44u64 + i * 2u64].to_u16() | (bytes[45u64 + i * 2u64].to_u16() << 8u16)).to_i16().to_i32() }
+    let loud = 0i32
+    for i in 0u64..(7u64 * 1600u64) {
+        let a = pcm(tail.view_of(), i)
+        let b = pcm(full.view_of(), i + 35u64 * 1600u64)
+        assert a - b <= 2i32 && b - a <= 2i32
+        if a > loud { loud = a }
+    }
+    assert loud > 1600i32
 }
 
 test "audio_match_rs_signed_delay_measured_after_level_changes" {

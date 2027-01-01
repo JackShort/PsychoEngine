@@ -236,11 +236,15 @@ priv fn pc_check_audio_graphs_params_cues(
             let pid = keys[i]
             if !pe_plugin.valid_id(pid) { return .Err(pc_fault("invalid parameter id ${pid}")) }
             let p = values[i]
-            pc_deny_unknown(p, ["default", "min", "max", "smoothMs"], "audio.parameters.${pid}")?
-            let def_v = pc_req_f64(p, "default", "audio.parameters.${pid}")?
-            let min_v = pc_req_f64(p, "min", "audio.parameters.${pid}")?
-            let max_v = pc_req_f64(p, "max", "audio.parameters.${pid}")?
-            let sm = pc_opt_f64(p, "smoothMs", 0.0, "audio.parameters.${pid}")?
+            let whose = "audio.parameters.${pid}"
+            pc_deny_unknown(p, ["default", "min", "max", "smoothMs", "trigger"], whose)?
+            // A trigger is a pulse, so it needs no range and has no glide.
+            let pulse = pc_opt_bool(p, "trigger", false, whose)?
+            let def_v = if pulse { pc_opt_f64(p, "default", 0.0, whose)? } else { pc_req_f64(p, "default", whose)? }
+            let min_v = if pulse { pc_opt_f64(p, "min", 0.0, whose)? } else { pc_req_f64(p, "min", whose)? }
+            let max_v = if pulse { pc_opt_f64(p, "max", 1.0, whose)? } else { pc_req_f64(p, "max", whose)? }
+            let sm = pc_opt_f64(p, "smoothMs", 0.0, whose)?
+            if pulse && sm != 0.0 { return .Err(pc_fault("${whose}: a trigger has no smoothMs")) }
             if !std.f64.is_finite(max_v - min_v) || def_v < min_v || def_v > max_v || sm < 0.0 || sm > 10000.0 {
                 return .Err(pc_fault("audio.parameters.${pid}: expected finite min <= default <= max and smoothMs in 0..10000"))
             }

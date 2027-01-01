@@ -25,7 +25,7 @@ const key = 'netproj/' + randomUUID()
 const only = new Set(process.argv.slice(2))
 if (only.delete('all')) only.clear()
 for (const group of only) {
-  assert.ok(['projected', 'multiroom', 'migration', 'spatial', 'gameplay', 'seats', 'defaults', 'package', 'voting', 'transports', 'service'].includes(group),
+  assert.ok(['projected', 'multiroom', 'migration', 'spatial', 'gameplay', 'seats', 'defaults', 'package', 'voting', 'transports', 'service', 'browsers'].includes(group),
     'unknown network test group ' + group)
 }
 const wanted = name => !only.size || only.has(name)
@@ -458,7 +458,7 @@ async function testMigrationDatagramContinuity(ctx, sdk) {
   })
   const hostPid = workers().filter(pid => !beforeWorkers.has(pid))
   assert.equal(hostPid.length, 1, `expected 1 host worker, found ${JSON.stringify(hostPid)}`)
-  assert.ok(host.datagram?.url?.startsWith('https://'), 'primary host advertises WebTransport datagram URL')
+  assert.ok(host.datagram?.url?.startsWith('https://'), 'primary host advertises its port for datagrams')
 
   const standby = sCtx.write('network.standby', {
     host: host.wsUrl,
@@ -469,15 +469,14 @@ async function testMigrationDatagramContinuity(ctx, sdk) {
     takeoverSeconds: 2,
     ttlSeconds: 120,
   })
-  assert.ok(standby.datagram?.url?.startsWith('https://'), 'standby advertises WebTransport datagram URL')
+  assert.ok(standby.datagram?.url?.startsWith('https://'), 'standby advertises its port for datagrams')
   assert.notEqual(standby.datagram.url, host.datagram.url)
 
-  // A page leaves the port of the desktop player alone. One behind a WebTransport server would say so
-  const page = new sdk.WebSocketTransport(host.invitations.alice, {url: host.wsUrl, datagram: host.datagram})
+  // A page leaves a port alone whose protocol it does not know
+  const page = new sdk.WebSocketTransport(host.invitations.alice, {url: host.wsUrl, datagram: {...host.datagram, protocol: 'other'}})
   assert.equal(page.datagramInfo, null)
   page.close()
-  const spoken = offer => ({...offer, protocol: 'webtransport'})
-  const ws = new sdk.WebSocketTransport(host.invitations.alice, {url: host.wsUrl, datagram: spoken(host.datagram)})
+  const ws = new sdk.WebSocketTransport(host.invitations.alice, {url: host.wsUrl, datagram: host.datagram})
   let successor = null
   ws.onroster = msg => {
     if (msg?.roster?.successor) successor = msg.roster.successor
@@ -502,7 +501,7 @@ async function testMigrationDatagramContinuity(ctx, sdk) {
 
     // Kill primary host without warning and rebind transport to standby with its datagram descriptor!
     process.kill(hostPid[0], 'SIGKILL')
-    ws.redirect(successor.wsUrl, spoken(successor.datagram))
+    ws.redirect(successor.wsUrl, successor.datagram)
     assert.equal(ws.counters.datagramRebinds, 1)
     assert.equal(ws.counters.datagramUrl, standby.datagram.url)
 
@@ -1060,19 +1059,13 @@ function askLine(port, message) {
   })
 }
 
-let framesSaid = 0
-// Says something to the plain port for datagrams, and gives back what it answers, or null.
-function sayDatagram(socket, port, message) {
+// Says something to a UDP port, and gives back what it answers, or null.
+function sayPlain(socket, port, bytes) {
   return new Promise(resolve => {
     const wait = setTimeout(() => { socket.off('message', heard); resolve(null) }, 700)
-    const heard = part => {
-      clearTimeout(wait)
-      socket.off('message', heard)
-      resolve(JSON.parse(part.subarray(7).toString()))
-    }
-    socket.on('message', heard)
-    // One frame in one part: the magic byte, the number of the frame, which is heard once, the first part of one
-    socket.send(Buffer.concat([Buffer.from([0xd1, 0, 0, 0, ++framesSaid, 0, 1]), Buffer.from(JSON.stringify(message))]), port, '127.0.0.1')
+    const heard = part => { clearTimeout(wait); resolve(part) }
+    socket.once('message', heard)
+    socket.send(bytes, port, '127.0.0.1')
   })
 }
 
@@ -1145,31 +1138,23 @@ async function testTransports(ctx, sdk) {
   assert.equal(await upgradeStatus(local, 'https://other.example'), 403)
   ctx.write('network.close', {network: near.network})
 
-  // Anybody can reach a UDP port, but only an invitation has a seat there
+  // Anybody can reach a UDP port, but it answers only who knows the offer, and never in plain text
   const played = open()
   ctx.write('network.join', {network: played.network, client: 'alice', seat: 0, handshake: played.handshake})
   const udp = ctx.write('network.listen', {network: played.network, transport: 'ws', datagram: true, clients: ['alice']})
-  const mine = {invitation: udp.invitations.alice}
-  const tick = () => ctx.read('network.inspect', {network: played.network}).server.tick
+  assert.equal(udp.datagram.protocol, 'pe-dtls')
+  assert.equal(udp.datagram.udpFallbackPort, undefined)
+  const [place, pin] = udp.datagram.player.split('#')
+  assert.equal(place, new URL(udp.datagram.url).host, 'what the desktop player takes')
+  assert.deepEqual(Buffer.from(pin, 'base64url'), Buffer.from(udp.datagram.certificateHashes[0], 'base64'))
   const socket = dgram.createSocket('udp4')
   try {
-    const say = message => sayDatagram(socket, udp.datagram.udpFallbackPort, message)
-    const input = {type: 'input', seq: 1, tick: 5, seat: 0, input: {moveX: 1}}
-    assert.equal((await say({type: 'hello', seat: 0})).bound, false)
-    assert.equal((await say(input)).code, 'invalid_invitation')
-    assert.equal(await say({op: 'sync', invitation: udp.invitations.alice}), null)
-    assert.equal((await say({type: 'req', id: 1, ...mine, message: {op: 'sync'}})).status, 403)
-    assert.equal(tick(), 0, 'no datagram moves the clock')
-    const hello = await say({type: 'hello', ...mine})
-    assert.ok(hello.bound && hello.seat === 0 && !hello.running, JSON.stringify(hello))
-    ctx.write('network.play', {network: played.network, listener: udp.listener, ticks: 120})
-    await until('the clock', async () => (await say({type: 'hello', ...mine})).running)
-    const seen = await say({...input, ...mine, tick: undefined})
-    assert.ok(seen.type === 'state' && seen.poses.p0 && seen.ack === 1, JSON.stringify(seen))
-    await until('the end of the clock', () => tick() === 120)
-    const last = await say({...input, ...mine, seq: 2})
-    assert.equal(last.running, false)
-    assert.ok(last.poses.p0.at[0] > seen.poses.p0.at[0], 'the input of the player moves p0')
+    const hello = Buffer.from(JSON.stringify({type: 'hello', invitation: udp.invitations.alice}))
+    assert.equal(await sayPlain(socket, udp.datagram.port, hello), null)
+    assert.equal(await sayPlain(socket, udp.datagram.port, Buffer.concat([Buffer.from([0xd1, 0, 0, 0, 1, 0, 1]), hello])), null)
+    // A STUN check without the password of the offer
+    const check = Buffer.concat([Buffer.from([0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]), Buffer.alloc(12, 7)])
+    assert.equal(await sayPlain(socket, udp.datagram.port, check), null)
   } finally {
     socket.close()
   }
@@ -1249,6 +1234,70 @@ async function testRoomOfTheService(ctx) {
   console.log('   OK: its own process, its own rules about origins, and it goes on without the service')
 }
 
+// A page of the room in a real browser, which needs Playwright (docs/browser-runtime.md). PE_BROWSERS names others
+// than Chromium, as in `PE_BROWSERS=chromium,firefox,webkit`.
+async function testBrowsersOnThePort(ctx) {
+  const {openGPU} = await import('../runtime/harness.mjs')
+  for (const browserName of (process.env.PE_BROWSERS || 'chromium').split(',')) {
+    console.log(`11) ${browserName} sends its inputs to the encrypted port...`)
+    const browser = await openGPU({browserName})
+    try {
+      for (const loss of [0, 20]) {
+        const opened = ctx.write('network.open', {build: ctx.build, mode: 'projected', snapshotTicks: 1,
+          seats: [{axes: ['moveX'], entities: ['p0']}]})
+        ctx.write('network.join', {network: opened.network, client: 'alice', seat: 0, handshake: opened.handshake})
+        const host = ctx.write('network.listen', {network: opened.network, transport: 'ws', clients: ['alice'], datagram: true,
+          ttlSeconds: 120, ...(loss ? {datagramLoss: loss} : {})})
+        ctx.write('network.play', {network: opened.network, listener: host.listener, ticks: 3600})
+        const page = await browser.newPage()
+        try {
+          await page.goto(new URL('transport.json', host.url).href)
+          const seen = await page.evaluate(async ({host, handshake, sends}) => {
+            const sdk = await import(new URL('network.mjs', host.url).href)
+            const link = new sdk.WebSocketTransport(host.invitations.alice, {url: host.wsUrl, datagram: host.datagram})
+            const peer = await sdk.NetworkPeer.connect(link, handshake)
+            const began = performance.now()
+            while (!link.counters.datagram && performance.now() - began < 8000) await new Promise(done => setTimeout(done, 10))
+            const openMs = performance.now() - began
+            const before = {...link.counters}
+            let accepted = 0, last = 0
+            for (let i = 0; i < sends; i++) {
+              // Without a wish for a tick the host takes the next one, also for an input that was lost at first
+              const {requestedTick} = await peer.send({moveX: 1})
+              if (requestedTick <= last) throw Error(`tick ${requestedTick} after ${last}`)
+              last = requestedTick
+              accepted++
+            }
+            // The heartbeat comes once a second
+            await new Promise(done => setTimeout(done, 1500))
+            const counters = {...link.counters}
+            peer.close()
+            // The same player opens the page again, and goes on
+            const again = await sdk.NetworkPeer.connect(host.invitations.alice, handshake, {wsUrl: host.wsUrl, datagram: host.datagram})
+            last = (await again.send({moveX: 1})).requestedTick
+            again.close()
+            return {openMs, accepted, last, before, counters}
+          }, {host, handshake: opened.handshake, sends: 60})
+          const {counters, before} = seen
+          const sent = counters.datagramsSent - before.datagramsSent
+          assert.ok(counters.datagram, `the port opened: ${JSON.stringify(seen)}`)
+          assert.ok(sent >= 60 && counters.datagramsReceived > before.datagramsReceived + 60 * (loss ? 0.4 : 1) - 1, JSON.stringify(seen))
+          assert.ok(seen.accepted === 60 && seen.last > 60, 'every input arrives, a lost one over the socket')
+          if (!loss) assert.equal(counters.datagramFallbacks, 0)
+          else assert.ok(counters.datagramFallbacks > 0, 'some were lost')
+          console.log(`   OK: open after ${seen.openMs.toFixed(0)} ms, ${sent} datagrams out, ${counters.datagramsReceived} back, ` +
+            `${counters.datagramFallbacks} repeated on the socket, round trip ${counters.datagramRttMs?.toFixed(1)} ms (loss ${loss} %)`)
+        } finally {
+          await page.close()
+          ctx.write('network.close', {network: opened.network})
+        }
+      }
+    } finally {
+      await browser.close()
+    }
+  }
+}
+
 async function main() {
   const sdk = await loadNetworkModule()
   const ctx = createProjectedProject('main')
@@ -1263,6 +1312,7 @@ async function main() {
   if (wanted('voting')) await testVoterAuthority()
   if (wanted('transports')) await testTransports(ctx, sdk)
   if (wanted('service')) await testRoomOfTheService(ctx)
+  if (wanted('browsers')) await testBrowsersOnThePort(ctx)
   console.log('ALL PROJECTED NETWORK CHECKS PASSED')
 }
 

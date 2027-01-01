@@ -661,7 +661,7 @@ fn BankStream.measure_at(s: BankStream, target: StreamTarget) -> u64 {
 pub fn DeviceBank.accept(mut d: DeviceBank, move op: StreamOp) -> Result<(), str> {
     let now = if d.film_at > d.stream.cursor { d.film_at } else { d.stream.cursor }
     match move op {
-        .Start { graph, instance, voice_name, bus, gain, pitch, priority, range, at, velocity, start_sample, elapsed, cue, spatial } => {
+        .Start { graph, instance, voice_name, bus, gain, pitch, priority, range, at, velocity, start_sample, elapsed, cue, spatial, settings } => {
             let .Some(pi) = d.bank.find_plan(graph) else { return .Err("Unknown live graph ${graph}") }
             let bi_opt: Option<u64> = if !cue.is_empty() { d.bank.find_binding(cue) } else { .None }
             let resolved_bi: Option<u64> = match bi_opt { .Some(idx) => .Some(idx), .None => d.bank.find_binding(graph) }
@@ -673,6 +673,7 @@ pub fn DeviceBank.accept(mut d: DeviceBank, move op: StreamOp) -> Result<(), str
             binding.range = range
             binding.priority = priority
             if spatial is .Some(em) { binding.spatial = em.over(binding.spatial) }
+            let own = d.bank.own_settings(pi, settings.view_of())?
             let clip_idx: Option<u64> = .None
             if d.bank.plans[pi].continuous {
                 d.bank.require_plan_samples(pi)?
@@ -683,7 +684,7 @@ pub fn DeviceBank.accept(mut d: DeviceBank, move op: StreamOp) -> Result<(), str
             let loc: Option<[f32; 3]> = match at { .Some(p) => .Some(device_position(p)), .None => .None }
             d.stream.push_pending(start_sample, StreamCmd.Start { cmd: StreamStartCmd {
                 binding: move binding, plan_idx: pi, instance: move instance, voice: move voice
-                at: loc, velocity: bv3_arr(velocity), clip_idx, elapsed
+                at: loc, velocity: bv3_arr(velocity), clip_idx, elapsed, settings: move own
                 live_cost: d.bank.plans[pi].live_cost, delay_frames: d.bank.plans[pi].delay_frames
             } })
         }
@@ -706,10 +707,10 @@ pub fn DeviceBank.accept(mut d: DeviceBank, move op: StreamOp) -> Result<(), str
             let loc: Option<Bv3> = match at { .Some(p) => .Some(bv3_arr(device_position(p))), .None => .None }
             d.stream.push_pending(at_sample, StreamCmd.Move { instance: move instance, at: loc, velocity: bv3_arr(velocity) })
         }
-        .SetParam { name, value, at_sample } => {
+        .SetParam { name, value, at_sample, instance } => {
             let .Some(slot) = find_parameter(d.bank.parameters.view_of(), name) else { return .Err("Unknown live parameter ${name}") }
             if !d.bank.parameters[slot].accepts(value) { return .Err("Live parameter out of range") }
-            d.stream.push_pending(at_sample, StreamCmd.Set { slot, target: value, elapsed: d.film_age })
+            d.stream.push_pending(at_sample, StreamCmd.Set { slot, target: value, elapsed: d.film_age, instance: move instance })
         }
         .Obstruct { target, gain, cutoff_hz } => {
             let voice = StreamTarget.Voice { id: move target }

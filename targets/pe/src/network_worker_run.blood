@@ -5,9 +5,6 @@ priv fn run_network_worker_core(
     args: [str],
     stop_sig_fd: Option<std.os.BorrowedFd>,
     compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
-    open_quic: |pe.ffi.net_tls.PeNetAddr| -> Option<pe.ffi.net_tls.QuicEndpoint>,
-    pump_quic: |pe.ffi.net_tls.QuicEndpoint, mut pe_network.RoomHostRuntime, mut pe_network.RoomDatagrams, u64| -> (),
-    close_quic: |mut pe.ffi.net_tls.QuicEndpoint| -> (),
 ) -> u8
 needs { std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw, pe_script.ScriptDlRaw } {
     if args.len() == 0u64 { return 2u8 }
@@ -100,58 +97,22 @@ needs { std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, s
     let base = nw_base_address(public_url, bind_str, ws_port)
     let dg_host = nw_host_of(base)
     let bind_host = nw_host_of(bind_str)
-    let dg_port: u16 = 0u16
-    let worker_quic_port: u16 = 0u16
-    let worker_quic_cert: str = ""
     let dg_json_opt: Option<str> = .None
-    let worker_quic_ep: Option<pe.ffi.net_tls.QuicEndpoint> = .None
-    let loss = nw_number(sv, "datagramLoss", 0u64).to_u32()
-    let datagrams = pe_network.RoomDatagrams.new(loss)
+    let door_port: Option<pe.ffi.net_tls.DatagramPort> = .None
+    let datagrams = pe_network.RoomDatagrams.new(nw_number(sv, "datagramLoss", 0u64).to_u32())
     if want_dg {
-        // The number of the TCP port, if it is free, so that one rule in a firewall names both
-        // and on the address of the TCP port: `localhost` is 127.0.0.1 there
-        let plain_host = if bind_host == "localhost" { "127.0.0.1" } else { bind_host.replace("[", "").replace("]", "") }
-        let opened: Option<pe.ffi.net_tls.QuicEndpoint> = .None
-        for wish in [ws_port, 0u16] {
-            let places = pe.ffi.net_tls.host_addrs(plain_host, wish)
-            if opened is .None && !places.is_empty() { opened = open_quic(places[0u64]) }
-        }
-        if move opened is .Some(qep) {
-            worker_quic_port = qep.local_port
-            worker_quic_cert = qep.cert_sha256_b64.clone()
-            worker_quic_ep = .Some(move qep)
-        }
-    }
-    let udp_peer: Option<pe_network.OsUdpDatagramPeer> = if want_dg {
-        let wish = if worker_quic_port == ws_port { 0u16 } else { ws_port }
-        match nw_bind_datagrams(bind_host, wish, loss) {
-            .Ok(up) => {
-                dg_port = up.local_port
-                let wt_port = if worker_quic_port > 0u16 { worker_quic_port } else { dg_port }
-                let durl = "https://${dg_host}:${wt_port}/${initial_net_id}/wt"
-                let cert_h = if !worker_quic_cert.is_empty() {
-                    worker_quic_cert.clone()
-                } else {
-                    pe_network.cert_hash_base64("cert:${lst_id}:${wt_port}")
-                }
-                let proto = if worker_quic_port > 0u16 { "pe-datagram" } else { "udp-d1" }
-                dg_json_opt = .Some("{\"url\":\"${durl}\",\"port\":${wt_port},\"udpFallbackPort\":${dg_port},\"protocol\":\"${proto}\",\"certificateHashes\":[\"${cert_h}\"],\"maxFrameBytes\":${pe_network.DATAGRAM_MAX_FRAME}}")
-                .Some(move up)
+        match open_datagram_port(bind_host, ws_port) {
+            .Ok(opened) => {
+                dg_json_opt = .Some(datagram_offer(opened, dg_host, initial_net_id))
+                door_port = .Some(move opened)
             }
-            .Err(e) => {
+            .Err(why) => {
                 let fd1 = std.os.from_raw(ws_listener_raw); std.sys.Net.close_quiet(move fd1)
                 let fd2 = std.os.from_raw(ctrl_listener_raw); std.sys.Net.close_quiet(move fd2)
-                if move worker_quic_ep is .Some(q) { let q_own = move q; close_quic(mut q_own) }
-                let jb = engine.JsonOut.with_capacity(128u64)
-                jb.push_raw("{\"ready\":false,\"message\":")
-                jb.push_str(e.message)
-                jb.push_byte(125u8)
-                let _ = nw_write_atomic("${worker_dir}/ready.json", jb.into_str())
+                let _ = nw_write_atomic("${worker_dir}/ready.json", "{\"ready\":false,\"message\":${std.json.encode(why)}}")
                 return 1u8
             }
         }
-    } else {
-        .None
     }
 
     let poller = match try std.sys.Poll.open() {
@@ -159,8 +120,7 @@ needs { std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, s
         .Err(_) => {
             let fd1 = std.os.from_raw(ws_listener_raw); std.sys.Net.close_quiet(move fd1)
             let fd2 = std.os.from_raw(ctrl_listener_raw); std.sys.Net.close_quiet(move fd2)
-            if move worker_quic_ep is .Some(q) { let q_own = move q; close_quic(mut q_own) }
-            match move udp_peer { .Some(up) => up.close(), .None => () }
+            if move door_port is .Some(q) { q.close() }
             return 1u8
         }
     }
@@ -202,8 +162,7 @@ needs { std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, s
                 std.sys.Net.close_quiet(move ws)
                 let ctrl = std.os.from_raw(ctrl_listener_raw)
                 std.sys.Net.close_quiet(move ctrl)
-                if move worker_quic_ep is .Some(q) { let q_own = move q; close_quic(mut q_own) }
-                match move udp_peer { .Some(up) => up.close(), .None => () }
+                if move door_port is .Some(q) { q.close() }
                 return 2u8
             }
         }
@@ -232,7 +191,7 @@ needs { std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, s
     rjb.push_raw(",\"ctrlPort\":")
     rjb.push_u64(ctrl_port.to_u64())
     rjb.push_raw(",\"datagramPort\":")
-    rjb.push_u64(dg_port.to_u64())
+    rjb.push_u64(match door_port { .Some(d) => d.local_port.to_u64(), .None => 0u64 })
     if dg_json_opt is .Some(dg) {
         rjb.push_raw(",\"datagram\":")
         rjb.push_raw(dg)
@@ -392,21 +351,11 @@ needs { std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, s
         }
 
         // The port for datagrams
-        worker_quic_ep = match move worker_quic_ep {
-            .Some(qep) => {
-                pump_quic(qep, mut rt, mut datagrams, now_sec)
-                .Some(move qep)
+        if door_port is .Some(_) {
+            if door_port.take() is .Some(opened) {
+                let _ = answer_datagram_port(mut opened, mut rt, mut datagrams, 512u64, now_ns / 1_000_000u64)
+                door_port = .Some(move opened)
             }
-            .None => .None
-        }
-
-        // Pump optional UDP 0xD1 fallback datagrams
-        udp_peer = match move udp_peer {
-            .Some(up) => {
-                let _ = answer_udp_port(mut up, mut rt, mut datagrams, 128u64, now_sec)
-                .Some(move up)
-            }
-            .None => .None
         }
 
         // Standby follower poll & automatic failover takeover
@@ -522,11 +471,7 @@ needs { std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, s
     let lfd1 = std.os.from_raw(ws_listener_raw); std.sys.Net.close_quiet(move lfd1)
     let lfd2 = std.os.from_raw(ctrl_listener_raw); std.sys.Net.close_quiet(move lfd2)
     let _ = try std.sys.Poll.close(mut poller)
-    if move worker_quic_ep is .Some(qep) {
-        let q_own = move qep
-        close_quic(mut q_own)
-    }
-    match move udp_peer { .Some(up) => up.close(), .None => () }
+    if move door_port is .Some(opened) { opened.close() }
     for i in 0u64..primary.len() { primary[i].close() }
     for i in 0u64..relays.len() { relays[i].ws.close() }
     for i in 0u64..games.len() { games[i].close() }

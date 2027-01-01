@@ -29,6 +29,7 @@ fn clip_directed()->bool{return false;}
 fn near_along(ray:vec3f)->f32{return 0.;}
 fn hash2(v:vec2f)->f32{return fract(v.x/32.);}
 fn air_sun_shadow(p:vec3f)->f32{return 1.;}
+fn air_sun(p:vec3f)->vec3f{return vec3f(1.);}
 fn cloud_shadow(p:vec3f)->f32{return 1.;}
 fn sunlight()->vec3f{return vec3f(0.);}
 fn haze_shafts()->f32{return 0.;}

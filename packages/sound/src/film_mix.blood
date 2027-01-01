@@ -41,6 +41,8 @@ pub struct OfflineMixer {
     pub rate: f64
     pub rendered: u64
     pub guard: u64
+    /// Present until `start` when a graph has nodes that only the graph bank runs.
+    bank: Vec<GraphBank> = []
 }
 
 pub fn OfflineMixer.new(audio_json: str, rate: f64) -> Result<OfflineMixer, str> {
@@ -57,13 +59,16 @@ pub fn OfflineMixer.new_with_provider(
     prefs.volume = 0.82f64
     let m = Mixer.new(rate, plan.reverb.to_f32())
     m.exact = true
-    let c = Conductor.new(move plan, prefs, rate)
+    let bank = Vec.new<GraphBank>()
+    if plan.needs_bank() { bank.push(GraphBank.compile_with_provider(audio_json, provider)?) }
+    let c = Conductor.new(move plan, prefs, rate, !bank.is_empty())
     let _ = m.obey(mut c.orders)
-    .Ok(OfflineMixer { conductor: move c, mixer: move m, rate, rendered: 0u64, guard: GUARD_SAMPLES })
+    .Ok(OfflineMixer { conductor: move c, mixer: move m, rate, rendered: 0u64, guard: GUARD_SAMPLES, bank: move bank })
 }
 
 /// Loads a WAV PCM16 / Float32 / IMA-ADPCM project sound file into the offline mixer.
 pub fn OfflineMixer.load_file(mut om: OfflineMixer, name: str, bytes: [u8]) -> Result<Recording, str> {
+    if !om.bank.is_empty() && om.conductor.plan.sample_files.contains(name) { om.bank[0u64].bind_sample(name, bytes)? }
     let rec = om.conductor.load_file(name, bytes)?
     let _ = om.mixer.obey(mut om.conductor.orders)
     .Ok(rec)
@@ -84,6 +89,11 @@ pub fn OfflineMixer.set_stem(mut om: OfflineMixer, stem: Option<Bus>) {
 pub fn OfflineMixer.start(mut om: OfflineMixer, tick: u32, guard_samples: u64) {
     om.guard = guard_samples
     om.rendered = 0u64
+    if !om.bank.is_empty() {
+        let bank = std.mem.replace(mut om.bank[0u64], GraphBank.empty())
+        om.bank.clear()
+        om.conductor.install_device_graph(move bank)
+    }
     om.conductor.start_offline(tick, guard_samples)
     let _ = om.mixer.obey(mut om.conductor.orders)
 }

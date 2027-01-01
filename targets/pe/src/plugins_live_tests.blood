@@ -233,53 +233,49 @@ test "a room's port for datagrams seats players by their invitation and passes t
         for seat in 0u32..2u32 { assert (try room.join("player${seat}", seat, pe_network.Impairment.default(), pe_network.Interest.default())).is_ok() }
         let rt = pe_network.RoomHostRuntime.new("room-port", move room, pe_network.Lobby.new(false, .None, 0u64, 0u64), .None, "listener-port")
         let port = pe_network.RoomDatagrams.new()
-        let here = pe.ffi.net_tls.loopback_v4(0u16)
-        let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(here, "localhost", "h3", 1200u32, 0u32) else { assert false; return }
+        let .Ok(srv) = open_datagram_port("127.0.0.1", 0u16) else { assert false; return }
         defer { srv.close() }
+        // What `PE_NET_HOST` takes names the certificate too
+        let offer = datagram_offer(srv, "127.0.0.1", "room-port")
+        let .Ok(told) = (try std.json.Value.parse(offer)) else { assert false; return }
+        assert (try pe_network.validate_datagram_metadata_json(told)).is_ok()
+        assert offer.contains("\"player\":\"127.0.0.1:${srv.local_port}#")
         let at = pe.ffi.net_tls.loopback_v4(srv.local_port)
-        let .Ok(first) = pe.ffi.net_tls.QuicEndpoint.open_client(here, "h3", 1200u32, 0u32) else { assert false; return }
+        let .Ok(first) = pe.ffi.net_tls.DatagramLine.open(at, srv.pin) else { assert false; return }
         defer { first.close() }
-        let .Ok(second) = pe.ffi.net_tls.QuicEndpoint.open_client(here, "h3", 1200u32, 0u32) else { assert false; return }
+        let .Ok(second) = pe.ffi.net_tls.DatagramLine.open(at, srv.pin) else { assert false; return }
         defer { second.close() }
-        let (.Ok(first_id), .Ok(second_id)) = (first.connect(at, "localhost"), second.connect(at, "localhost")) else { assert false; return }
 
-        // What this client hears next, while the host does its work
-        let hear = |ep: pe.ffi.net_tls.QuicEndpoint, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams, tries: u32| -> Vec<u8> {
-            for _ in 0u32..tries {
-                let _ = answer_quic_port(srv, mut rt, mut port, 16u64, 5u64)
-                let _ = ep.poll(16u32)
-                if ep.try_recv_datagram_ex() is .Ok(.Some(rx)) { return move rx.data }
+        // What this player hears next, while the host does its work
+        let hear = |mut line: pe.ffi.net_tls.DatagramLine, mut srv: pe.ffi.net_tls.DatagramPort, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams| -> Vec<u8> {
+            for _ in 0u32..800u32 {
+                let _ = answer_datagram_port(mut srv, mut rt, mut port, 16u64, 5000u64)
+                let heard = line.take(16u64, 5000u64)
+                if !heard.is_empty() { return heard[0u64].clone() }
             }
             Vec.new<u8>()
         }
-        let ready = |ep: pe.ffi.net_tls.QuicEndpoint, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams| -> bool {
-            for _ in 0u32..800u32 {
-                let _ = answer_quic_port(srv, mut rt, mut port, 16u64, 5u64)
-                let _ = ep.poll(16u32)
-                if ep.stats().handshakes_completed >= 1u32 { return true }
-            }
-            false
-        }
-        assert ready(first, mut rt, mut port) && ready(second, mut rt, mut port)
+        assert hear(mut first, mut srv, mut rt, mut port).is_empty() && first.state == .Open
+        assert hear(mut second, mut srv, mut rt, mut port).is_empty() && second.state == .Open
 
         let .Ok(packet) = (try pe_network.encode_voip_packet(pe_network.VoipPacket {
             header: pe_network.VoipPacketHeader { seat_id: 0u16, seq: 1u16, timestamp_48k: 0u32, flags: 0u8, channels: 1u8, payload_len: 3u16, _pad: 0u32 }
             payload: [1u8, 2u8, 3u8].to_vec()
         })) else { assert false; return }
         // The seat is not for the asking
-        assert first.send_datagram_wt(first_id, 3u64, b"{\"type\":\"hello\",\"seat\":0}") is .Ok(_)
-        assert std.text.from_utf8_lossy(hear(first, mut rt, mut port, 800u32).view_of()).contains("\"bound\":false")
+        assert first.say(b"{\"type\":\"hello\",\"seat\":0}")
+        assert std.text.from_utf8_lossy(hear(mut first, mut srv, mut rt, mut port).view_of()).contains("\"bound\":false")
         for seat in 0u64..2u64 {
             let hello: [u8] = "{\"type\":\"hello\",\"invitation\":\"${rt.invitation_of("player${seat}") ?? ""}\"}"
-            let sent = if seat == 0u64 { first.send_datagram_wt(first_id, 3u64, hello) } else { second.send_datagram_wt(second_id, 3u64, hello) }
-            assert sent is .Ok(_)
-            let said = if seat == 0u64 { hear(first, mut rt, mut port, 800u32) } else { hear(second, mut rt, mut port, 800u32) }
+            let sent = if seat == 0u64 { first.say(hello) } else { second.say(hello) }
+            assert sent
+            let said = if seat == 0u64 { hear(mut first, mut srv, mut rt, mut port) } else { hear(mut second, mut srv, mut rt, mut port) }
             assert std.text.from_utf8_lossy(said.view_of()).contains("\"seat\":${seat}")
         }
         // Voice reaches the other player, and names the seat of the one who speaks
-        assert second.send_datagram_wt(second_id, 9u64, packet.view_of()) is .Ok(_)
-        let .Ok(voice) = (try pe_network.decode_voip_packet(hear(first, mut rt, mut port, 800u32).view_of())) else { assert false; return }
+        assert second.say(packet.view_of())
+        let .Ok(voice) = (try pe_network.decode_voip_packet(hear(mut first, mut srv, mut rt, mut port).view_of())) else { assert false; return }
         assert voice.header.seat_id == 1u16
-        assert hear(second, mut rt, mut port, 200u32).is_empty()
+        assert hear(mut second, mut srv, mut rt, mut port).is_empty()
     }
 }

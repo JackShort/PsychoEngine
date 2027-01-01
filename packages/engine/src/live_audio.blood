@@ -52,7 +52,7 @@ pub fn live_audio_events(args: std.json.Value, frames: u64) -> Result<std.json.V
         for j in 0u64..keys.len() {
             let k = keys[j]
             match k {
-                "offset" | "gain" | "bus" | "pitch" | "instance" | "at" | "range" | "priority" | "value" | "repeat" => {}
+                "offset" | "gain" | "bus" | "pitch" | "instance" | "at" | "range" | "priority" | "value" | "repeat" | "parameters" => {}
                 "cue" | "parameter" | "stop" => count += 1u64
                 _ => return .Err(audio_request_error("unknown audition event field ${k}"))
             }
@@ -67,13 +67,22 @@ pub fn live_audio_events(args: std.json.Value, frames: u64) -> Result<std.json.V
         if !cue {
             for j in 0u64..keys.len() {
                 let k = keys[j]
-                if k != "offset" && k != "parameter" && k != "value" && k != "stop" {
+                // `instance` says whose parameter it is. A stop already names its sound.
+                let whose = k == "instance" && row.get_view("parameter") is .Some(_)
+                if k != "offset" && k != "parameter" && k != "value" && k != "stop" && !whose {
                     return .Err(audio_request_error("unexpected control fields"))
                 }
             }
         }
         if (row.get_view("parameter") is .Some(_)) != (row.get_view("value") is .Some(_)) {
             return .Err(audio_request_error("a parameter needs a numeric value"))
+        }
+        if row.get_view("parameters") is .Some(own) {
+            let .Object { keys: names, values } = own else { return .Err(audio_request_error("parameters must be an object of numbers")) }
+            for j in 0u64..names.len() {
+                let _ = check_id(names[j])?
+                if values[j].as_f64() is .None { return .Err(audio_request_error("a parameter needs a numeric value")) }
+            }
         }
         if row.get_view("bus") is .Some(_) && !live_bus(j_req_str(row,"bus")?) {
             return .Err(audio_request_error("invalid event bus"))
