@@ -217,15 +217,19 @@ pub fn link_streamed(source: str) -> str fails { ShaderError } {
 }
 
 /// The shader with the read of baked light on solid models. Only the programs that start at
-/// `visual_lit` have what it reads.
+/// `visual_lit` or `visual_lane_lit` have what it reads.
 pub fn link_baked(source: str) -> str fails { ShaderError } {
-    let entry = |name: str, more: str| "@vertex fn ${name}(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{var o=visual_vertex(inst,corner);${more}return o;}\n"
-    let stages = "${entry("visual", "")}${entry("visual_lit", "baked_vertex(&o,inst,model_vertex_number(corner));")}fn visual_vertex(inst:u32,corner:u32)->Varying{"
-    let text = put_code(source, "@vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{", stages, 1u64)?
+    let entry = |name: str, out: str, give: str| "@vertex fn ${name}(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->${out}{var o=visual_point(inst,corner);baked_vertex(&o,inst,model_vertex_number(corner));return ${give};}\n"
+    let point = "fn visual_point(inst:u32,corner:u32)->Varying{"
+    let text = put_code(source, point, "${entry("visual_lit", "Varying", "o")}${entry("visual_lane_lit", "ModelLane", "lane_of(inst,o)")}${point}", 1u64)?
+    // Which layers of the atlas a piece has, for the pixels
+    text = put_code(text, "/*OE_BAKED_LANE*/", "@location(11) @interpolate(flat) baked_at:u32,", 1u64)?
+    text = put_code(text, "/*OE_BAKED_SEND*/", "o.baked_at=v.custom_mat.w;", 1u64)?
+    text = put_code(text, "/*OE_BAKED_TAKE*/", "v.custom_mat.w=at.baked_at;", 1u64)?
     text = put_code(text, "/*OE_BAKED_DECL*/", WGSL_BAKED, 1u64)?
     // All places between the stages are taken, so where a vertex lies in the atlas travels beside
     // the one that holds a single number.
-    text = put_code(text, "@location(12) blend_v:f32,", "@location(12) blend_light:vec3f,", 1u64)?
+    text = put_code(text, "@location(12) blend_v:f32,", "@location(12) blend_light:vec3f,", 2u64)?
     text = put_code(text, ".blend_v", ".blend_light.x", count_marks(text, ".blend_v"))?
     text = put_code(text, "/*OE_BAKED_READ*/", "baked_read(v);", 5u64)?
     text = put_code(text, "/*OE_BAKED_MIRROR*/", "if textureNumLevels(local_radiance)>1u{return baked_mirror(index,ray,r);}", 1u64)?

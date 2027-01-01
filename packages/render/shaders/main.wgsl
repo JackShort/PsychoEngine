@@ -490,6 +490,17 @@ fn metal_and_glow(y:f32)->u32{
     let live=y>1.5;
     return u32(round(sat(y-select(0.,2.,live))*255.))|select(0u,256u,live);
 }
+// What every vertex of a piece has alike. Both stages can read it from its row.
+fn piece_fields(o:ptr<function,Varying>,instance:ModelInstance){
+    (*o).custom_mat=instance.custom_mat;
+    (*o).dye=instance.glow;
+    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
+    let primary_slot=instance_primary_slot(instance);
+    let glow_slot=instance_glow_slot(instance);
+    (*o).props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u)|((instance.custom_mat.z&ROW_REAL_RELIEF)>>10u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
+    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
+    (*o).data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,select(0.,instance.tint.a,(instance.custom_mat.z&SOLID_FADE)!=0u));
+}
 @vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{return visual_point(inst,corner);}
 // The same in the view of a lamp, for what it shines through. See pane_tint.
 @vertex fn visual_pane(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
@@ -549,21 +560,14 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     let mask=instance.glow.w>0.&&instance.response.w<.5;
     o.slab=slab;
     o.blend_v=v.color.r;
-    o.custom_mat=instance.custom_mat;
+    piece_fields(&o,instance);
     let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
     let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
-    o.dye=instance.glow;
-    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
-    let primary_slot=instance_primary_slot(instance);
-    let glow_slot=instance_glow_slot(instance);
-    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u)|((instance.custom_mat.z&ROW_REAL_RELIEF)>>10u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
     // Motion relative to the shadow map, independent of camera travel
     // and procedural wind. Current and previous poses already include skin.
     let travel=rest_p-rest_old;
     o.props.y|=select(0u,RECEIVER_MOTION,dot(travel,travel)>sq(4.*f.soft.w));
-    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
-    o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,select(0.,instance.tint.a,(instance.custom_mat.z&SOLID_FADE)!=0u));
     if glass_pane(instance.response.w){
         // Where on the pane this is, from -1 to 1. The rim is plain glass.
         let axis=u32(instance.response.z);
@@ -585,6 +589,74 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     let rtt_tag=instance.refs.x&0x00ffffffu;
     if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){o.pos=vec4f(0.,0.,2.,1.);}
     return o;
+}
+// What a model hands to its pixels. A crowd has about a triangle for each pixel, and a card that draws in tiles
+// keeps all of this for every vertex until the picture is done. So what is alike for the whole piece stays in
+// its row, and the pixels read it there.
+struct ModelLane{
+   @invariant @builtin(position) pos:vec4f,
+   @location(0) p:vec3f,
+   @location(1) n:vec3f,
+   @location(2) albedo:vec4f,
+   @location(3) uv:vec2f,
+   // The row in the low 22 bits, then LANE_MOVES, LANE_RIM and a byte for how far a strand has faded in
+   @location(4) @interpolate(flat) piece:u32,
+   // Without the depth, which nobody asks for
+   @location(5) old:vec3f,
+   @location(6) vertex_mask:OEMaskLane,
+   @location(7) flow:vec3f,
+   @location(8) tangent:vec4f,
+   @location(9) local_p:vec3f,
+   @location(10) local_n:vec3f,
+   @location(12) blend_v:f32,
+   /*OE_BAKED_LANE*/
+}
+// The same for the depth of a piece with holes
+struct HoleLane{
+   @invariant @builtin(position) pos:vec4f,
+   @location(0) uv:vec2f,
+   @location(1) @interpolate(flat) piece:u32,
+   @location(2) alpha:f32,
+   @location(3) vertex_mask:OEMaskLane,
+}
+const LANE_ROW:u32=0x3fffffu;
+const LANE_MOVES:u32=0x400000u;
+const LANE_RIM:u32=0x800000u;
+fn lane_piece(inst:u32,v:Varying)->u32{
+    let instance=model_instances[inst];
+    return inst|select(0u,LANE_MOVES,(v.props.y&RECEIVER_MOTION)!=0u)|select(0u,LANE_RIM,v.data.y!=instance.response.w)
+        |select(0u,u32(round(sat(v.data.w)*255.))<<24u,instance.glow.w<0.);
+}
+fn lane_fields(v:ptr<function,Varying>,piece:u32){
+    let instance=model_instances[piece&LANE_ROW];
+    piece_fields(v,instance);
+    if (piece&LANE_MOVES)!=0u{(*v).props.y|=RECEIVER_MOTION;}
+    if (piece&LANE_RIM)!=0u{(*v).data.y-=.375;}
+    if instance.glow.w<0.{(*v).data.w=f32(piece>>24u)/255.;}
+}
+fn lane_of(inst:u32,v:Varying)->ModelLane{
+    var o:ModelLane;
+    o.pos=v.pos;o.p=v.p;o.n=v.n;o.albedo=v.albedo;o.uv=v.uv;
+    o.piece=lane_piece(inst,v);
+    o.old=v.old.xyw;o.vertex_mask=v.vertex_mask;o.flow=v.flow;o.tangent=v.tangent;
+    o.local_p=v.local_p;o.local_n=v.local_n;o.blend_v=v.blend_v;
+    /*OE_BAKED_SEND*/
+    return o;
+}
+fn lane_surface(at:ModelLane)->Varying{
+    var v:Varying;
+    lane_fields(&v,at.piece);
+    v.slab=slab_for(model_instances[at.piece&LANE_ROW].refs.w);
+    v.pos=at.pos;v.p=at.p;v.n=at.n;v.albedo=at.albedo;v.uv=at.uv;
+    v.old=vec4f(at.old.xy,0.,at.old.z);v.vertex_mask=at.vertex_mask;v.flow=at.flow;v.tangent=at.tangent;
+    v.local_p=at.local_p;v.local_n=at.local_n;v.blend_v=at.blend_v;
+    /*OE_BAKED_TAKE*/
+    return v;
+}
+@vertex fn visual_lane(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelLane{return lane_of(inst,visual_point(inst,corner));}
+@vertex fn visual_holes(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->HoleLane{
+    let v=visual_point(inst,corner);
+    return HoleLane(v.pos,v.uv,lane_piece(inst,v),v.albedo.a,v.vertex_mask);
 }
 struct DepthPoint{
     @invariant @builtin(position) pos:vec4f,
@@ -1366,6 +1438,13 @@ fn id_wanted(v:Varying)->bool{
    var o:Pixel;
    /*OE_COVERAGE_ID*/
    return o;
+}
+// `coverage` for the lane of `visual_holes`, where no target asks for an ID
+@fragment fn hole_coverage(at:HoleLane){
+   var v:Varying;
+   lane_fields(&v,at.piece);
+   v.pos=at.pos;v.uv=at.uv;v.albedo=vec4f(0.,0.,0.,at.alpha);v.vertex_mask=at.vertex_mask;
+   coverage_test(v);
 }
 // Non-discarding coverage prepass entry points for opaque model pieces
 // without alpha cutoff, hair strands, or low-alpha vertex colours, keeping
@@ -3065,7 +3144,8 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    if PLAIN_COAT{let vn=normalize(v.n+vec3f(1e-15));bend_x=dpdx(vn);bend_y=dpdy(vn);}
    return shade_surface_d(v,false,false,false,false,PLAIN_COAT,dx,dy,ds,dt,dx,dy,bend_x,bend_y);
 }
-@fragment fn model_surface(v:Varying)->Pixel{
+@fragment fn model_surface(at:ModelLane)->Pixel{
+   let v=lane_surface(at);
    /*OE_BAKED_READ*/
    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
    let ldx=dpdx(v.local_p);let ldy=dpdy(v.local_p);
@@ -3073,10 +3153,10 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    if PLAIN_COAT{let vn=normalize(v.n+vec3f(1e-15));bend_x=dpdx(vn);bend_y=dpdy(vn);}
    return shade_surface_d(v,true,false,false,false,PLAIN_COAT,dx,dy,ds,dt,ldx,ldy,bend_x,bend_y);
 }
-@fragment fn coat_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false,true);}
-@fragment fn deep_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,true,true);}
-@fragment fn living_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,true,false,false,true);}
-@fragment fn hair_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,true,false,true);}
+@fragment fn coat_surface(at:ModelLane)->Pixel{let v=lane_surface(at);/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false,true);}
+@fragment fn deep_surface(at:ModelLane)->Pixel{let v=lane_surface(at);/*OE_BAKED_READ*/return shade_surface(v,true,false,false,true,true);}
+@fragment fn living_surface(at:ModelLane)->Pixel{let v=lane_surface(at);/*OE_BAKED_READ*/return shade_surface(v,true,true,false,false,true);}
+@fragment fn hair_surface(at:ModelLane)->Pixel{let v=lane_surface(at);/*OE_BAKED_READ*/return shade_surface(v,true,false,true,false,true);}
 
 // Visibility buffer G-buffer textures unpacked by `vis_raster.wgsl::vis_unpack`.
 // Resolved inside `Pass::Forward` with Reverse-Z `Greater` depth test and

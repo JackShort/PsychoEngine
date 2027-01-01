@@ -2,7 +2,86 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_4: str = r#"       }
+priv const WGSL_MAIN_PART_4: str = r#"           }
+           coat_weight=min(vec3f(1.),coat_weight*multiscatter_gain(vec3f(coat_f0),coat_ess));
+           var highlight=vec3f(0.);
+           if shade>0.&&sun_active&&dot(coat_n,f.sun.xyz)>0.{
+               highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat_f0),coat_r)*sun*shade;
+           }
+           let coat_env_spec=coat_w*sky_coat*coat_weight*ao;
+           direct*=beneath;
+           gi*=beneath;
+           diffuse_tint*=beneath;
+           spec=spec*beneath+coat_w*(highlight+coat_lamps)+coat_env_spec;
+           ambient_spec=ambient_spec*beneath+coat_env_spec;
+           spec_weight=spec_weight*beneath+coat_w*coat_weight*ao;
+       }
+       if s.rtt_screen&&!TOLD{
+           direct=vec3f(0.);
+           gi=vec3f(0.);
+       }
+       c=direct+gi+spec+glow;
+       let dist=length(p-f.eye.xyz);
+       if body{
+          let rim=sq(1.-nv);
+          c+=base*.049+s.body_dye*(.014+s.body_data.x*rim*.327*smoothstep(5.,14.,dist));
+          c+=s.body_data.y*(.1+.9*rim)*vec3f(.088,.043,.014);
+       }
+       if organic&&!canopy{c+=base*sun*.032*sat(dot(-f.sun.xyz,V));}
+
+
+
+       var air=Air(vec3f(1.),vec3f(0.));
+       if !(is_viewmodel||s.no_fog){air=aerial_perspective(f.eye.xyz,p,dist);}
+       let through=air.through;
+       c=c*through+horizon(-V)*air.share;
+       pane_body*=through;
+       var ambient_share=1.;
+       if f.settings.z==0u{ambient_share=sat(luma(through*(gi/*OE_BAKED_SHARE*/+ambient_spec))/max(1e-6,luma(c)));}
+       switch f.settings.z{
+          case 1u:{c=direct;}
+          case 2u:{c=gi;}
+          case 3u:{c=spec;}
+          case 5u:{c=.5+.5*n;}
+          case 6u:{c=vec3f(shade);}
+          case 7u:{c=base;}
+          case 8u:{c=bounce;}
+          case 9u:{c=p+vec3f(96.);}
+          case 10u:{c=s.emission;}
+          case 11u:{c=vec3f(s.pos_w); if s.pos_w>0.{c=vec3f(1./s.pos_w);}}
+          case 13u:{c=atmosphere(p,vec3f(0.),-V,dist);}
+          case 14u:{c=n;}
+          case 15u:{c=vec3f(rough,metal,ao);}
+          case 17u:{c=local_env.rgb;}
+          case 18u:{c=vec3f(shade,cloud_shadow(p),aerial_transmittance(f.eye.xyz,p,dist));}
+
+
+          case 19u:{
+             c=vec3f(0.);
+             if flesh{c=vec3f(sat(1.-log2(max(skin.depth,.0005)/.0005)/7.),smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*skin_px),sat(2.5*skin_px/8.));}
+          }
+
+
+
+          case 20u:{c=split*env_ref;}
+          case 21u:{c=local.diffuse;}
+          case 22u:{c=f0;}
+          case 23u:{c=vec3f(spec_rough,select(metal,metal/.698,conducts),0.);}
+
+
+
+          case 24u:{
+             let layered=has_coat||sheen_w>0.||s.irid.x>0.||layer.family==2u||layer.family==5u||flesh||hair;
+             let modelled=!(layered||canopy||organic||body||lightmapped||spec_scale!=1.||built==15u);
+             c=vec3f(select(0.,1.,modelled),local_env.a,0.);
+          }
+          default:{}
+       }
+
+
+       if near>0.&&f.settings.z==0u{
+           scatter=vec4f((direct+gi)*through,skin_pack(skin_level,luma(diffuse),s.entity_odd));
+       }
        let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.||f.settings.z>=20u);
 
 
@@ -189,7 +268,8 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    if PLAIN_COAT{let vn=normalize(v.n+vec3f(1e-15));bend_x=dpdx(vn);bend_y=dpdy(vn);}
    return shade_surface_d(v,false,false,false,false,PLAIN_COAT,dx,dy,ds,dt,dx,dy,bend_x,bend_y);
 }
-@fragment fn model_surface(v:Varying)->Pixel{
+@fragment fn model_surface(at:ModelLane)->Pixel{
+   let v=lane_surface(at);
    /*OE_BAKED_READ*/
    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
    let ldx=dpdx(v.local_p);let ldy=dpdy(v.local_p);
@@ -197,10 +277,10 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    if PLAIN_COAT{let vn=normalize(v.n+vec3f(1e-15));bend_x=dpdx(vn);bend_y=dpdy(vn);}
    return shade_surface_d(v,true,false,false,false,PLAIN_COAT,dx,dy,ds,dt,ldx,ldy,bend_x,bend_y);
 }
-@fragment fn coat_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false,true);}
-@fragment fn deep_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,true,true);}
-@fragment fn living_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,true,false,false,true);}
-@fragment fn hair_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,true,false,true);}
+@fragment fn coat_surface(at:ModelLane)->Pixel{let v=lane_surface(at);/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false,true);}
+@fragment fn deep_surface(at:ModelLane)->Pixel{let v=lane_surface(at);/*OE_BAKED_READ*/return shade_surface(v,true,false,false,true,true);}
+@fragment fn living_surface(at:ModelLane)->Pixel{let v=lane_surface(at);/*OE_BAKED_READ*/return shade_surface(v,true,true,false,false,true);}
+@fragment fn hair_surface(at:ModelLane)->Pixel{let v=lane_surface(at);/*OE_BAKED_READ*/return shade_surface(v,true,false,true,false,true);}
 
 
 
@@ -642,84 +722,4 @@ struct Held{
 @fragment fn transparent_fade(v:Varying)->Veiled{
    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
    let facing=normalize(v.n+vec3f(1e-15));
-   let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
-   let lpx=dpdx(v.local_p);let lpy=dpdy(v.local_p);
-
-
-   var coverage=1.;
-   if v.dye.w!=0.||v.data.y>.5{
-       coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
-   }
-   on_glass=false;
-   let state=eval_surface_material(v,true,false,false,px,py,ux,uy,nx,ny,lpx,lpy);
-   let dndu=dpdx(state.n);
-   let dndv=dpdy(state.n);
-   let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
-   if state.custom_alpha>=0.{alpha=sat(state.custom_alpha);}
-   if coverage<v.dye.w||alpha<.005{discard;return Veiled();}
-   let out=finish_surface_lighting(v,state,true,false,false,PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
-   return Veiled(vec4f(out.color.rgb,alpha),vec4f(out.motion.xy,.93,alpha),vec4f(length(f.eye.xyz-v.p),1.,0.,alpha));
-}
-const MOST_BEND=.15;
-
-fn bent_view(v:Varying,bend:vec2f)->vec3f{
-   let size=vec2f(textureDimensions(scene_color));
-   let here=v.pos.xy/size;
-
-
-   let turn=bend*v.pos.w;
-   let held=turn/sqrt(1.+dot(turn,turn)/(MOST_BEND*MOST_BEND));
-   let uv=here+vec2f(held.x,-held.y)*f.lens.x/size;
-   let bent=held_uv(here,uv);
-   let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
-
-   return select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
-}
-
-struct Shown{base:vec3f,n:vec3f,uv:vec2f,V:vec3f,dist:f32,rough:f32,metal:f32,ao:f32,veil:f32,wetness:f32}
-fn shown_model(v:Varying,facing:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f)->Shown{
-   let away=v.p-f.eye.xyz;let dist=length(away);
-   let flags=v.props.x>>8u;
-   var o=Shown(v.albedo.rgb,facing,v.uv,-away/max(.001,dist),dist,1.-f32(v.props.x&255u)/255.,f32(v.props.y&255u)/255.,1.,1.,
-       select(f.storm.z*v.data.z,v.data.z,(flags&1024u)!=0u));
-   vertex_frame=vec4f(0.);
-   if abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
-       let along=v.tangent.xyz-facing*dot(facing,v.tangent.xyz);
-       if dot(along,along)>1e-12{vertex_frame=vec4f(normalize(along),sign(v.tangent.w));}
-   }
-   if v.props.z>=MODEL_LAYER_END{return o;}
-   let slot=v.props.z-64u;
-   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z,(v.props.x&REAL_RELIEF)!=0u);
-   o.ao=detail.occlusion;o.uv=detail.uv;
-   if surfaces.layer[slot].x<=0.{return o;}
-   let sample=baked_grad(slot,o.uv,ds,dt);
-   o.veil=sample.alpha;o.base*=sample.base;
-   var bump=sample.detail;
-   if (flags&256u)==0u{o.rough*=sample.roughness;}
-   if (flags&512u)==0u{o.metal*=sample.metal;}
-   if detail.blend>0.{
-       let over=baked_grad(detail.layer,o.uv,ds,dt);
-       o.base=mix(o.base,over.base,detail.blend);
-       bump=mix(bump,over.detail,detail.blend);
-       o.rough=mix(o.rough,over.roughness,detail.blend);
-       o.metal=mix(o.metal,over.metal,detail.blend);
-   }
-   o.n=cotangent(o.n,bump,dx,dy,ds,dt);
-   if (u32(surfaces.layer[slot].z)&2u)!=0u{
-
-       let n=normalize(mix(v.n,o.n,.58)+vec3f(0.,.0001,0.));
-       o.n=select(n,-n,dot(n,o.V)<0.);
-       o.metal=0.;o.rough=max(.51,o.rough);
-       let lod=clamp(log2(max(.0001,dist*31./f.lens.x)),.0,7.);
-       let fleck=detail_tex(v.p.xz*.32+v.p.y*.087-fract(f.origin.xz*.32+f.origin.y*.087),lod+.9);
-       o.base*=.72+.36*fleck.b+.22*fleck.a;
-   }
-   return o;
-}
-
-
-
-
-fn shining(v:Varying,shown:Shown,n:vec3f,light:vec3f,alpha:f32,ao:f32,coverage:f32,bend:vec2f,ds:vec2f,dt:vec2f)->Veiled{
 "#

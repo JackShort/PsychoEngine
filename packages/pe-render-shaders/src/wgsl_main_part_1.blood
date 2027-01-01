@@ -2,7 +2,79 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_1: str = r#"
+priv const WGSL_MAIN_PART_1: str = r#"    var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    /*OE_STREAM_SHADOW_ANCHOR*/
+    /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
+    var projected=light*vec4f(swayed,1.);
+    /*OE_STREAM_CASTER*/
+    return CasterPoint(projected,swayed,shape.local_p);
+}
+fn solid_caster(corner:u32,instance:ModelInstance,light:mat4x4f)->vec4f{
+    let slab=slab_for(instance.refs.w);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
+    return caster_point(corner,v,instance,light,slab).projected;
+}
+@vertex fn solid_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->@builtin(position) vec4f{
+    return solid_caster(corner,model_instances[inst],f.sun_near);
+}
+@vertex fn solid_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->@builtin(position) vec4f{
+    return solid_caster(corner,model_instances[inst],f.sun_far);
+}
+fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
+    let slab=slab_for(instance.refs.w);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true,slab.w);
+    let clip=caster_point(corner,v,instance,light,slab);
+    let mask=instance.glow.w>0.&&instance.response.w<.5;
+
+
+    let tint_alpha=instance.tint.a*select(1.,-1.,coating(instance.refs.z).family==2u);
+
+
+
+    let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
+    let separate=mask||solid;
+    return ModelShadow(clip.projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
+        vec4f(tint_alpha*select(v.color.a,1.,separate),instance.glow.w,instance.response.w,select(1.,v.color.a,separate)),
+        instance.custom_mat,clip.swayed/*OE_MASK_SHADOW_POINT*/);
+}
+@vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
+@vertex fn visual_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_far);}
+
+
+
+
+fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
+    if kind<64u||kind>=MODEL_LAYER_END{return 1.;}
+    let slot=kind-64u;
+    let config=surfaces.layer[slot];
+    if config.x==0.||(u32(config.z)&1u)==0u{return 1.;}
+    let across=dot(dx,dx)>=dot(dy,dy);
+    let sweep=select(dy,dx,across);
+    let wide=length(sweep);
+    let narrow=length(select(dx,dy,across));
+    let steps=clamp(ceil(wide/max(narrow,1e-9)-.25),1.,4.);
+    let lod=max(config.y,log2(max(.001,wide/steps*config.w))-.36);
+
+
+    if steps==1.{return surface_color(slot,uv,lod).a;}
+    let a=surface_color(slot,uv+sweep*(.5/steps-.5),lod).a;
+    let b=surface_color(slot,uv+sweep*(1.5/steps-.5),lod).a;
+    var sum=a+b;
+    if steps>2.{sum+=surface_color(slot,uv+sweep*(2.5/steps-.5),lod).a;}
+    if steps>3.{sum+=surface_color(slot,uv+sweep*(3.5/steps-.5),lod).a;}
+    return sum/steps;
+}
+
+
+
+fn even_dots(at:vec2f)->f32{
+    let p=vec2u(at);let q=p>>vec2u(1u);
+    let fine=(((p.x^p.y)&1u)<<1u)|(p.y&1u);
+    let wide=(((q.x^q.y)&1u)<<1u)|(q.y&1u);
+    return (f32(fine*4u+wide)+.5)/16.;
+}
+@fragment fn visual_cutout(v:ModelShadow){
+
 
     let dx=dpdx(v.uv);let dy=dpdy(v.uv);
     var coverage=v.opacity.w;
@@ -650,76 +722,4 @@ fn id_wanted(v:Varying)->bool{
    var o:Pixel;
    /*OE_COVERAGE_ID*/
    return o;
-}
-
-
-
-@fragment fn solid_coverage(v:Varying)->Pixel{
-   var o:Pixel;
-   /*OE_COVERAGE_ID*/
-   return o;
-}
-@fragment fn solid_depth(){}
-fn mix_ground(a:SurfaceSample,b:SurfaceSample,t:f32)->SurfaceSample{
-   return SurfaceSample(mix(a.base,b.base,t),1.,mix(a.detail,b.detail,t),mix(a.roughness,b.roughness,t),mix(a.metal,b.metal,t));
-}
-@group(0) @binding(32) var local_radiance:texture_cube_array<f32>;
-fn local_tap(index:u32,ray:vec3f)->vec4f{
-    return textureSampleLevel(local_radiance,sky_sampler,ray,i32(index),0.);
-}
-
-
-fn local_lobe(index:u32,ray:vec3f,r:f32)->vec4f{
-    /*OE_BAKED_MIRROR*/
-    if r<.18{return local_tap(index,ray);}
-    let axis=select(vec3f(0.,1.,0.),vec3f(0.,0.,1.),abs(ray.y)>.95);
-    let u=normalize(cross(axis,ray))*(r*r*.61);
-    let v=cross(ray,u);
-    return (local_tap(index,ray+u)+local_tap(index,ray-u)+local_tap(index,ray+v)+local_tap(index,ray-v))*.25;
-}
-fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
-    if !oe_has(oe_reflection_boxes)||f.reflection_counts.x==0u||r>=.68||f.settings.w==3u{return vec4f(0.);}
-    var result=vec4f(0.);
-    var total=0.;
-    for(var j=0u;j<f.reflection_counts.x;j++){
-        let b=f.reflections[j];
-        let border=b.extent_gain.xyz-abs(p-b.center_fade.xyz);
-        let wall=min(border.x,min(border.y,border.z));
-        if wall<=0.||b.extent_gain.w<=0.{continue;}
-        let w=smoothstep(0.,b.center_fade.w,wall)*b.extent_gain.w;
-        let dist=reflection_exit(b,p,reflected);
-        let ray=normalize(p+dist*reflected-b.capture.xyz);
-        result+=local_lobe(j,ray,r)*w;
-        total+=w;
-    }
-    return result*((1.-smoothstep(.32,.68,r))/max(1.,total));
-}
-
-const NO_DECALS=16777216u;
-
-
-const SOLID_FADE=536870912u;
-const STRAIGHT_GLASS=268435456u;
-
-const ROW_REAL_RELIEF=1073741824u;
-const REAL_RELIEF=1048576u;
-
-const NO_FOG=128u;
-
-const FAR_FACES=33554432u;
-const NEAR_FACES=67108864u;
-
-
-
-
-
-fn decal_selection(at:u32,c:vec2u,tag:u32,p:vec3f,local_p:vec3f)->u32{
-    let child=c&vec2u(7u);
-    let ground=decal_world_bins(p)+vec3u(16u,24u,28u);
-    let skin=decal_bind_bins(local_p)+vec3u(16u,22u,30u);
-    let reach=clusters[at+child.x]&clusters[at+8u+child.y];
-    let match_tag=clusters[at+36u+((tag+(tag>>5u))&31u)];
-    let miss_ground=clusters[at+ground.x]|clusters[at+ground.y]|clusters[at+ground.z];
-    let miss_skin=clusters[at+skin.x]|clusters[at+skin.y]|clusters[at+skin.z];
-    return (reach&~miss_ground)|(match_tag&~miss_skin);
 "#

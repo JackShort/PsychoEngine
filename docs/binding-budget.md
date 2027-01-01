@@ -20,7 +20,8 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Forward `surface` and its model, relief and eye variants, tiles | 13 | 5 | 5 | 0 | 5 | 44,032 B |
 | Forward `surface` (variants), tiles + native ray queries (`+rays`) | 13 | 5 | 6 | 0 | 5 | 44,032 B |
 | Forward `surface` (variants), tiles + live RTT (`@52`/`@53`) | 14 | 6 | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
-| Forward `surface` of models, tiles + live RTT, in a level with [baked light](baked-light.md) (`@62`, `@63`) | 15 | 6 | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
+| Forward `model_surface`, `coat_surface`, `deep_surface`, `living_surface`, `hair_surface`: as `surface`, and the rows of the pieces (`@15`) and their layers (`@26`) | +0 | +0 | +2 | 0 | +0 | 44,032 B |
+| The same with tiles + live RTT, in a level with [baked light](baked-light.md) (`@62`, `@63`) | 15 | 6 | 8 (9 `+rays`, native only) | 0 | 5 | 44,032 B |
 | Forward `vis_resolve` (Visibility Buffer resolve), tiles | 15 (16 `+rtt`) | 5 (6 `+rtt`) | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `custom_resolve` (thin G-buffer custom-material resolve) | 9 | 3 | 4 (5 `+rays`) | 0 | 3 | 44,032 B |
 | Custom G-buffer `custom_gbuf_surface` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`, 3 `+params`) | 0 | 2–3 | 8,560 B |
@@ -28,8 +29,9 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Pictures of distant models `shade_stand` | 7 (9 under lamps) | 4 (5) | 1 (4) | 0 | 3 (5) | 11,632 B (44,032 B) |
 | Forward `transparent`, tiles | 15 (16 `+rtt`) | 6 (7 `+rtt`) | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
 | Coverage / cutout / ID (`coverage`, `cutout`, `id_coverage`, `diagnostic_sight`), tiles | 4 | 2 | 1 | 0 | 3 | 8,560 B |
-| Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 4 | 0 | 1 | 8,560 B |
-| Model vertex `visual_lit`, only in a level with baked light (`@61`) | 0 | 0 | 5 | 0 | 1 | 8,560 B |
+| Depth of models with holes (`hole_coverage`) | 3 | 2 | 2 | 0 | 2 | 8,560 B |
+| Model vertex (`visual`, `visual_lane`, `visual_holes`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 4 | 0 | 1 | 8,560 B |
+| Model vertex `visual_lit` and `visual_lane_lit`, only in a level with baked light (`@61`) | 0 | 0 | 5 | 0 | 1 | 8,560 B |
 | Probe update (web) | 6 | 3 | 6 | 1 | 3 | 44,032 B |
 | Probe update (native, ray queries) | 6 | 3 | 7 | 1 | 3 | 44,032 B |
 | Glossy reflections `glossy_trace` | 10 | 3 | 4 | 2 | 3 | 44,032 B |
