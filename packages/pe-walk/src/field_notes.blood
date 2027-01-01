@@ -1,0 +1,218 @@
+/// Shared fields in a saved game. The searches are not in it, only where each began and how far it was. When
+/// somebody asks again they are made from that on the baked mesh, and come out as they were.
+namespace pe_walk
+
+const NOTES_VERSION: u32 = 1u32
+
+@derive(Copy)
+struct SearchNote {
+    /// The middle of the cell of the goal, and the place on it
+    cell: [f32; 3]
+    to: [f32; 3]
+    settled: u64
+    worn: bool
+}
+
+struct FieldNote {
+    name: str
+    profile: str
+    waits: bool
+    new: Option<SearchNote>
+    old: Option<SearchNote>
+    /// The middle of the cell of the goal whose whole floor is known
+    land: Option<[f32; 3]>
+}
+
+/// The pages of rows that were there. Reading one counts as work, so whether it is there makes a difference.
+struct FloorNote {
+    profile: str
+    pages: Vec<u32>
+}
+
+struct FieldNotes {
+    floors: Vec<FloorNote>
+    fields: Vec<FieldNote>
+}
+
+// --- From the searches
+
+fn note_of(s: Option<std.Cow<FieldSearch>>, g: FieldGround) -> Option<SearchNote> {
+    let .Some(shared) = s else { return .None }
+    let held: view std.Cow<FieldSearch> = shared
+    let own = held.view()
+    // Its goal may have gone with the floor
+    if !g.has(own.goal) { return .None }
+    .Some(SearchNote { cell: g.cell(own.goal).at, to: own.to, settled: own.settled, worn: own.worn })
+}
+
+fn FieldBook.noted(b: FieldBook) -> FieldNotes {
+    let out = FieldNotes { floors: Vec.new<FloorNote>(), fields: Vec.new<FieldNote>() }
+    for i in 0u64..b.floors.len() {
+        let g = b.floors[i].ground.view()
+        out.floors.push(FloorNote { profile: b.floors[i].profile.clone(), pages: [k.to_u32() for k in 0u64..g.pages.len() if !g.pages[k].view().is_empty()] })
+        for k in 0u64..b.fields.len() {
+            if b.fields[k].profile != b.floors[i].profile { continue }
+            let f: view SharedField = b.fields[k]
+            let land: Option<[f32; 3]> = match f.land {
+                .Some(l) => if g.has(l.view().goal) { .Some(g.cell(l.view().goal).at) } else { .None }
+                .None => .None
+            }
+            out.fields.push(FieldNote { name: f.name.clone(), profile: f.profile.clone(), waits: f.waits, new: note_of(f.new, g), old: note_of(f.old, g), land })
+        }
+    }
+    out
+}
+
+// --- Back to the searches
+
+/// A search again, as far as it was. A mesh that changed since may have no cell there.
+@deterministic
+fn SearchNote.again(n: SearchNote, layer: NavLayer, mut ground: std.Cow<FieldGround>) -> Option<FieldSearch> {
+    let .Some(goal) = layer.pick(n.cell) else { return .None }
+    let s = FieldSearch.begin(goal, n.to, layer.len())
+    while !s.done() && s.settled < n.settled {
+        let purse = MAX_EXPANSIONS
+        if s.stretch(ground.view(), n.settled, mut purse) is .Needs { page } {
+            let own = ground.edit()
+            own[0u64].fill(layer, page)
+        }
+    }
+    s.worn = n.worn
+    .Some(move s)
+}
+
+@deterministic
+fn FieldBook.recall(mut b: FieldBook, mesh: NavMesh) {
+    let .Some(notes) = b.notes.take() else { return }
+    b.floors.clear()
+    b.fields.clear()
+    for f in notes.floors {
+        let .Some(layer) = mesh.layers.get_view(f.profile) else { continue }
+        let at = b.floor(mesh, layer, f.profile)
+        let ground = b.floors[at].ground.edit()
+        for page in f.pages { if page.to_u64() < ground[0u64].pages.len() { ground[0u64].fill(layer, page.to_u64()) } }
+    }
+    for n in notes.fields {
+        let .Some(layer) = mesh.layers.get_view(n.profile) else { continue }
+        let at = b.floor(mesh, layer, n.profile)
+        let f = SharedField.fresh(n.name, n.profile)
+        f.waits = n.waits
+        if n.new is .Some(s) && s.again(layer, mut b.floors[at].ground) is .Some(made) { f.new = .Some(std.Cow.new(move made)) }
+        if n.old is .Some(s) && s.again(layer, mut b.floors[at].ground) is .Some(made) { f.old = .Some(std.Cow.new(move made)) }
+        if n.land is .Some(cell) {
+            let whole = SearchNote { cell, to: cell, settled: MAX_EXPANSIONS, worn: false }
+            if whole.again(layer, mut b.floors[at].ground) is .Some(made) { f.land = .Some(std.Cow.new(made.land())) }
+        }
+        b.fields.push(move f)
+    }
+}
+
+// --- As bytes
+
+fn put_text(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+fn put_place(mut b: std.bytes.Bytes, p: [f32; 3]) { for x in p { b.push_u32_le(std.f32.to_bits(x)) } }
+
+fn put_search(mut b: std.bytes.Bytes, s: Option<SearchNote>) {
+    let .Some(n) = s else { b.push_byte(0u8); return }
+    b.push_byte(if n.worn { 2u8 } else { 1u8 })
+    put_place(mut b, n.cell)
+    put_place(mut b, n.to)
+    b.push_u64_le(n.settled)
+}
+
+/// What a saved game keeps of the fields
+pub fn FieldBook.save(b: FieldBook) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    if b.notes is .Some(n) { n.write(mut out) } else { b.noted().write(mut out) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn FieldNotes.write(n: FieldNotes, mut out: std.bytes.Bytes) {
+    out.push_u32_le(NOTES_VERSION)
+    out.push_u32_le(n.floors.len().to_u32())
+    for f in n.floors {
+        put_text(mut out, f.profile)
+        out.push_u32_le(f.pages.len().to_u32())
+        for p in f.pages { out.push_u32_le(p) }
+    }
+    out.push_u32_le(n.fields.len().to_u32())
+    for f in n.fields {
+        put_text(mut out, f.name)
+        put_text(mut out, f.profile)
+        out.push_byte(if f.waits { 1u8 } else { 0u8 })
+        put_search(mut out, f.new)
+        put_search(mut out, f.old)
+        if f.land is .Some(at) { out.push_byte(1u8); put_place(mut out, at) } else { out.push_byte(0u8) }
+    }
+}
+
+@derive(Copy)
+struct NoteReader { at: u64 }
+
+fn NoteReader.take(mut r: NoteReader, data: [u8], n: u64) -> [u8] from { data } fails { NavError } {
+    if n > data.len() || r.at > data.len() - n { fail nav_err("the saved fields of navigation end too early") }
+    let from = r.at
+    r.at += n
+    data[from..from + n]
+}
+
+fn NoteReader.byte(mut r: NoteReader, data: [u8]) -> u8 fails { NavError } { r.take(data, 1u64)?[0u64] }
+fn NoteReader.word(mut r: NoteReader, data: [u8]) -> u32 fails { NavError } { std.bytes.load_u32_le(r.take(data, 4u64)?, 0u64) }
+
+/// A count of things that take at least so many bytes each, so that no broken count asks for the memory
+fn NoteReader.count(mut r: NoteReader, data: [u8], size: u64) -> u64 fails { NavError } {
+    let n = r.word(data)?.to_u64()
+    if n * size > data.len() - r.at { fail nav_err("the saved fields of navigation end too early") }
+    n
+}
+
+fn NoteReader.text(mut r: NoteReader, data: [u8]) -> str fails { NavError } {
+    let n = r.count(data, 1u64)?
+    std.text.from_utf8_lossy(r.take(data, n)?)
+}
+
+fn NoteReader.place(mut r: NoteReader, data: [u8]) -> [f32; 3] fails { NavError } {
+    let p: [f32; 3] = [std.f32.from_bits(r.word(data)?), std.f32.from_bits(r.word(data)?), std.f32.from_bits(r.word(data)?)]
+    if !finite_point(p) { fail nav_err("a saved field of navigation has no place") }
+    p
+}
+
+fn NoteReader.search(mut r: NoteReader, data: [u8]) -> Option<SearchNote> fails { NavError } {
+    let kind = r.byte(data)?
+    if kind == 0u8 { return .None }
+    let cell = r.place(data)?
+    let to = r.place(data)?
+    let low = r.word(data)?.to_u64()
+    let high = r.word(data)?.to_u64()
+    .Some(SearchNote { cell, to, settled: low | (high << 32u64), worn: kind == 2u8 })
+}
+
+/// The fields of a saved game. They are made when somebody asks for them.
+pub fn FieldBook.load(data: [u8]) -> FieldBook fails { NavError } {
+    let r = NoteReader { at: 0u64 }
+    if r.word(data)? != NOTES_VERSION { fail nav_err("the saved fields of navigation have another form") }
+    let notes = FieldNotes { floors: Vec.new<FloorNote>(), fields: Vec.new<FieldNote>() }
+    for _ in 0u64..r.count(data, 8u64)? {
+        let profile = r.text(data)?
+        let pages = Vec.new<u32>()
+        for _ in 0u64..r.count(data, 4u64)? { pages.push(r.word(data)?) }
+        notes.floors.push(FloorNote { profile: move profile, pages: move pages })
+    }
+    for _ in 0u64..r.count(data, 12u64)? {
+        let name = r.text(data)?
+        let profile = r.text(data)?
+        let waits = r.byte(data)? != 0u8
+        let new = r.search(data)?
+        let old = r.search(data)?
+        let land: Option<[f32; 3]> = if r.byte(data)? == 0u8 { .None } else { .Some(r.place(data)?) }
+        notes.fields.push(FieldNote { name: move name, profile: move profile, waits, new: move new, old: move old, land })
+    }
+    if r.at != data.len() { fail nav_err("the saved fields of navigation are too long") }
+    let b = FieldBook.new()
+    b.notes = .Some(move notes)
+    b
+}

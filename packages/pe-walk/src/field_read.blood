@@ -1,0 +1,234 @@
+/// Where a foot goes next in a shared field: along the ways of the cells for as far as it looks ahead, then back
+/// to the furthest point of that course which it reaches on a straight line.
+namespace pe_walk
+
+/// A course has at most so many points, each about a cell after the last
+const COURSE: u64 = 64u64
+
+/// Where the edge of the floor is beside a cell, a line may pass its middle this far outside. The bake only
+/// tried the middles and the lines between them with the whole body.
+const LEAN_ROOM: f32 = 0.05f32
+
+@derive(Copy)
+struct FieldPoint { cell: u32, at: [f32; 2] }
+
+@derive(Copy)
+struct FieldAhead {
+    at: [f32; 3]
+    left: f32
+}
+
+/// The way across the corner between one along x and one along z
+@deterministic @inline
+fn corner_way(x: u32, z: u32) -> u32 {
+    if x == 0u32 { if z == 2u32 { 1u32 } else { 7u32 } } else if z == 2u32 { 3u32 } else { 5u32 }
+}
+
+/// Whether the body has floor under it and no wall beside it at a place in the quarter of a cell that `x` and
+/// `z` lean to
+@deterministic
+fn FieldCell.holds(c: FieldCell, x: f32, z: f32, room: [f32; 2]) -> bool {
+    let wide = std.f32.abs(x) > room[0u64]
+    let deep = std.f32.abs(z) > room[1u64]
+    let wx = if x > 0.0f32 { 0u32 } else { 4u32 }
+    let wz = if z > 0.0f32 { 2u32 } else { 6u32 }
+    if wide && deep { return c.leads_out(corner_way(wx, wz)) }
+    (!wide || c.leads_out(wx)) && (!deep || c.leads_out(wz))
+}
+
+/// The nearest place to this one that `holds`
+@deterministic
+fn FieldCell.pull(c: FieldCell, at: [f32; 2], room: f32) -> [f32; 2] {
+    let x = at[0u64] - c.at[0u64]
+    let z = at[1u64] - c.at[2u64]
+    if c.ways & 0xffu32 == 0xffu32 { return at }
+    let wx = if x > 0.0f32 { 0u32 } else { 4u32 }
+    let wz = if z > 0.0f32 { 2u32 } else { 6u32 }
+    if !c.leads_out(wx) { x = pe_math.f32_clamp(x, -room, room) }
+    if !c.leads_out(wz) { z = pe_math.f32_clamp(z, -room, room) }
+    if std.f32.abs(x) > room && std.f32.abs(z) > room && !c.leads_out(corner_way(wx, wz)) {
+        if std.f32.abs(x) < std.f32.abs(z) { x = pe_math.f32_clamp(x, -room, room) } else { z = pe_math.f32_clamp(z, -room, room) }
+    }
+    [c.at[0u64] + x, c.at[2u64] + z]
+}
+
+/// Whether a straight line over joined floor leads from one place to another. An end that stands at the edge of
+/// the floor itself may do so, and the line comes away from there evenly.
+@deterministic
+fn FieldGround.sees(g: FieldGround, from: FieldPoint, to: FieldPoint, room: f32) -> bool {
+    let d: [f32; 2] = [to.at[0u64] - from.at[0u64], to.at[1u64] - from.at[1u64]]
+    let first = g.cell(from.cell).at
+    let last = g.cell(to.cell).at
+    let leaves: [f32; 2] = [std.f32.abs(from.at[0u64] - first[0u64]), std.f32.abs(from.at[1u64] - first[2u64])]
+    let ends: [f32; 2] = [std.f32.abs(to.at[0u64] - last[0u64]), std.f32.abs(to.at[1u64] - last[2u64])]
+    let wx = if d[0u64] > 0.0f32 { 0u32 } else { 4u32 }
+    let wz = if d[1u64] > 0.0f32 { 2u32 } else { 6u32 }
+    let half: [f32; 2] = [g.steps[0u64] * (if wx == 0u32 { 0.5f32 } else { -0.5f32 }), g.steps[1u64] * (if wz == 2u32 { 0.5f32 } else { -0.5f32 })]
+    let cell = from.cell
+    let t = 0.0f32
+    for _ in 0u64..4u64 * COURSE {
+        let c = g.cell(cell)
+        let mid: [f32; 2] = [c.at[0u64] - from.at[0u64], c.at[2u64] - from.at[1u64]]
+        let tx = if d[0u64] == 0.0f32 { 2.0f32 } else { (mid[0u64] + half[0u64]) / d[0u64] }
+        let tz = if d[1u64] == 0.0f32 { 2.0f32 } else { (mid[1u64] + half[1u64]) / d[1u64] }
+        let next = pe_math.f32_clamp(pe_math.f32_min(tx, tz), t, 1.0f32)
+        if c.ways & 0xffu32 != 0xffu32 {
+            // Each part of the line in a quarter of the cell of its own
+            let a = if d[0u64] == 0.0f32 { t } else { pe_math.f32_clamp(mid[0u64] / d[0u64], t, next) }
+            let b = if d[1u64] == 0.0f32 { t } else { pe_math.f32_clamp(mid[1u64] / d[1u64], t, next) }
+            let cuts: [f32; 4] = [t, pe_math.f32_min(a, b), pe_math.f32_max(a, b), next]
+            for i in 0u64..3u64 {
+                let p = cuts[i]
+                let q = cuts[i + 1u64]
+                if q <= p { continue }
+                let free: [f32; 2] = [
+                    room + leaves[0u64] * (1.0f32 - p) + ends[0u64] * q,
+                    room + leaves[1u64] * (1.0f32 - p) + ends[1u64] * q,
+                ]
+                // The sides come from the middle of the part, and how far it leans from its ends
+                let m = (p + q) * 0.5f32
+                let x = pe_math.f32_max(std.f32.abs(d[0u64] * p - mid[0u64]), std.f32.abs(d[0u64] * q - mid[0u64]))
+                let z = pe_math.f32_max(std.f32.abs(d[1u64] * p - mid[1u64]), std.f32.abs(d[1u64] * q - mid[1u64]))
+                if !c.holds(if d[0u64] * m > mid[0u64] { x } else { -x }, if d[1u64] * m > mid[1u64] { z } else { -z }, free) { return false }
+            }
+        }
+        if next >= 1.0f32 { return cell == to.cell }
+        let way = if tx < tz { wx } else if tz < tx { wz } else { corner_way(wx, wz) }
+        if !c.leads_out(way) { return false }
+        cell = c.near[way.to_u64()]
+        if !g.has(cell) { return false }
+        t = next
+    }
+    false
+}
+
+/// How a cell goes on, as a step in x and z
+@deterministic @inline
+fn FieldGround.stride(g: FieldGround, on: u16) -> [f32; 2] {
+    let way = (on & WAY_MASK).to_u64()
+    let side = if on & LEANS_ON != 0u16 { (way + 1u64) % 8u64 } else { (way + 7u64) % 8u64 }
+    let lean = ((on >> LEAN_AT) & 255u16).to_f32() / 255.0f32
+    let x = WAY_X[way].to_f32()
+    let z = WAY_Z[way].to_f32()
+    [
+        g.steps[0u64] * (x + lean * (WAY_X[side].to_f32() - x)),
+        g.steps[1u64] * (z + lean * (WAY_Z[side].to_f32() - z)),
+    ]
+}
+
+/// The way from a cell to the one beside it that a place lies on, or 8 if it lies on the cell itself
+@deterministic
+fn FieldGround.side_of(g: FieldGround, c: FieldCell, at: [f32; 2]) -> u32 {
+    let dx = at[0u64] - c.at[0u64]
+    let dz = at[1u64] - c.at[2u64]
+    let wide = std.f32.abs(dx) > g.steps[0u64] * 0.5f32
+    let deep = std.f32.abs(dz) > g.steps[1u64] * 0.5f32
+    let wx = if dx > 0.0f32 { 0u32 } else { 4u32 }
+    let wz = if dz > 0.0f32 { 2u32 } else { 6u32 }
+    if wide && deep { corner_way(wx, wz) } else if wide { wx } else if deep { wz } else { 8u32 }
+}
+
+/// The next cell on the way to the goal and the place on it, from a place on this one
+@deterministic
+fn FieldSearch.onward(s: FieldSearch, g: FieldGround, p: FieldPoint, room: f32) -> Option<FieldPoint> {
+    let c = g.cell(p.cell)
+    let on = s.ways[p.cell.to_u64()]
+    let here = s.cost[p.cell.to_u64()]
+    let by = g.stride(on)
+    let q: [f32; 2] = [p.at[0u64] + by[0u64], p.at[1u64] + by[1u64]]
+    let way = g.side_of(c, q)
+    if way < 8u32 && c.leads_out(way) {
+        let n = c.near[way.to_u64()]
+        if s.knows(n) && s.cost[n.to_u64()] < here { return .Some(FieldPoint { cell: n, at: g.cell(n).pull(q, room) }) }
+    }
+    // From here it leads past the floor, so through the middle of the cell that this one goes by
+    let own = (on & WAY_MASK).to_u32()
+    let side = if on & LEANS_ON != 0u16 { (own + 1u32) % 8u32 } else { (own + 7u32) % 8u32 }
+    let pair: [u32; 2] = if (on >> LEAN_AT) & 255u16 > 127u16 { [side, own] } else { [own, side] }
+    for w in pair {
+        if !c.leads_out(w) { continue }
+        let n = c.near[w.to_u64()]
+        if !s.knows(n) || s.cost[n.to_u64()] >= here { continue }
+        let at = g.cell(n).at
+        return .Some(FieldPoint { cell: n, at: [at[0u64], at[2u64]] })
+    }
+    .None
+}
+
+/// The course of a foot for `look` metres. It ends at `to`, which lies on the cell of the goal.
+@deterministic
+fn FieldSearch.course(s: FieldSearch, g: FieldGround, from: FieldPoint, to: [f32; 2], look: f32, room: f32, mut course: [FieldPoint; 64]) -> u64 {
+    let p = FieldPoint { cell: from.cell, at: g.cell(from.cell).pull(from.at, room) }
+    let gone = 0.0f32
+    for i in 0u64..COURSE {
+        let last = p.cell == s.goal
+        let q = if last { FieldPoint { cell: p.cell, at: to } } else {
+            let .Some(next) = s.onward(g, p, room) else { return i }
+            next
+        }
+        let x = q.at[0u64] - p.at[0u64]
+        let z = q.at[1u64] - p.at[1u64]
+        let length = std.f32.sqrt(x * x + z * z)
+        if gone + length > look && i > 0u64 {
+            let part = (look - gone) / length
+            let at: [f32; 2] = [p.at[0u64] + x * part, p.at[1u64] + z * part]
+            let c = g.cell(p.cell)
+            let way = g.side_of(c, at)
+            let cell = if way == 8u32 { p.cell } else if c.leads_out(way) && g.has(c.near[way.to_u64()]) { c.near[way.to_u64()] } else { return i }
+            course[i] = FieldPoint { cell, at: g.cell(cell).pull(at, room) }
+            return i + 1u64
+        }
+        course[i] = q
+        if last { return i + 1u64 }
+        gone += length
+        p = q
+    }
+    COURSE
+}
+
+/// The distance from a place to the goal, which lies at `to`
+@deterministic
+fn FieldSearch.rest(s: FieldSearch, g: FieldGround, p: FieldPoint, to: [f32; 2]) -> f32 {
+    if p.cell == s.goal {
+        let x = to[0u64] - p.at[0u64]
+        let z = to[1u64] - p.at[1u64]
+        return std.f32.sqrt(x * x + z * z)
+    }
+    let c = g.cell(p.cell).at
+    let by = g.stride(s.ways[p.cell.to_u64()])
+    let along = (by[0u64] * (p.at[0u64] - c[0u64]) + by[1u64] * (p.at[1u64] - c[2u64])) / std.f32.sqrt(by[0u64] * by[0u64] + by[1u64] * by[1u64])
+    pe_math.f32_max(s.cost[p.cell.to_u64()] - along, 0.0f32)
+}
+
+/// Where the foot at `foot`, which belongs to the place `from`, walks to. Nothing if the floor in front of it
+/// changed since the search.
+@deterministic
+fn FieldSearch.ahead(s: FieldSearch, g: FieldGround, foot: [f32; 3], from: FieldPoint, to: [f32; 3], look: f32, room: f32) -> Option<FieldAhead> {
+    let course: [FieldPoint; 64] = [from; 64]
+    let end: [f32; 2] = [to[0u64], to[2u64]]
+    let n = s.course(g, from, end, look, room, mut course)
+    if n == 0u64 { return .None }
+    let beside = from.at[0u64] != foot[0u64] || from.at[1u64] != foot[2u64]
+    let pick = n - 1u64
+    // One beside the floor first comes back onto it
+    if beside { pick = 0u64 } else if pick > 0u64 && !g.sees(from, course[pick], room) {
+        let near = 0u64
+        while pick - near > 1u64 {
+            let mid = (near + pick) / 2u64
+            if g.sees(from, course[mid], room) { near = mid } else { pick = mid }
+        }
+        pick = near
+    }
+    let p = course[pick]
+    let on_goal = p.cell == s.goal && p.at == end
+    let at: [f32; 3] = [p.at[0u64], if on_goal { to[1u64] } else { g.cell(p.cell).at[1u64] }, p.at[1u64]]
+    .Some(FieldAhead { at, left: gap(foot, at) + s.rest(g, p, end) })
+}
+
+@deterministic @inline
+fn gap(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let x = b[0u64] - a[0u64]
+    let y = b[1u64] - a[1u64]
+    let z = b[2u64] - a[2u64]
+    std.f32.sqrt(x * x + y * y + z * z)
+}
