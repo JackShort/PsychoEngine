@@ -25,12 +25,18 @@ priv fn PcgHarness.parts(h: PcgHarness, prefab: str) -> Vec<world.PrefabPart> ne
     }
 }
 
-/// Holds the copy `root` to the parts that the core makes of its prefab. Its root stands at a place of its own.
-priv fn PcgHarness.check_copy(h: PcgHarness, root: str, prefab: str) needs { std.test.Asserts } fails { PcgError } {
+/// The entity that a part is in the copy `root`.
+priv fn id_in(root: str, path: str) -> str { if path.is_empty() { root.clone() } else { "$root--${path.replace("/", "--")}" } }
+
+/// Holds the copy `root` to the parts that the core makes of its prefab, from number `first` on. Its root stands at a place of its own.
+priv fn PcgHarness.check_copy(h: PcgHarness, root: str, prefab: str, first: u64) needs { std.test.Asserts } fails { PcgError } {
     let parts = h.parts(prefab)
-    for part in parts {
-        let id = if part.path.is_empty() { root.clone() } else { "$root--${part.path.replace("/", "--")}" }
+    for i in first..parts.len() {
+        let part = parts[i]
+        let id = id_in(root, part.path)
         let e = h.entity(id)?
+        let above: Option<str> = match part.parent { .Some(path) => .Some(id_in(root, path)), .None => .None }
+        std.test.assert_eq("the parent of $id", jget_str(e, "parent"), above)
         std.test.assert_eq("the name of $id", jget_str(e, "name"), .Some(part.name.clone()))
         let all = Vec.new<str>()
         // A place that says nothing may be written or not, so both are read first
@@ -57,7 +63,7 @@ test "a graph makes every part of a prefab in a prefab as the core does" {
         let out = h.edit("geometry.pcg", "{\"id\":\"$prefab\",\"recipe\":{\"nodes\":[{\"id\":\"at\",\"type\":\"sample\",\"bounds\":[40,40,60,60],\"count\":2,\"spacing\":4},{\"id\":\"made\",\"type\":\"spawnPrefab\",\"input\":\"at\",\"prefab\":\"$prefab\"}]}}")?
         let count = h.parts(prefab).len()
         std.test.assert_eq("the entities of $prefab", jget_u64(jget(out, "info") ?? jnull(), "entities"), .Some(count * 2u64))
-        for n in 0u32..2u32 { h.check_copy("$prefab--$n", prefab)? }
+        for n in 0u32..2u32 { h.check_copy("$prefab--$n", prefab, 0u64)? }
     }
     // The avenue has two of everything in a street, down to the bulb in its base
     assert h.parts("avenue").len() == 13u64
@@ -77,8 +83,7 @@ test "rooms have all parts of the prefabs that stand in them" {
     let h = nested_harness()
     let _ = h.edit("geometry.interior", r##"{"id":"cabin","prefab":"cabin","blueprint":{"floors":[{"rooms":[{"id":"hall","bounds":[-3,-3,3,3]}]}],"fixtures":[{"id":"light","at":[1,0,1],"prefab":"street"}]},"instantiate":{"id":"cabin_a","at":[90,0,0],"overrides":{"fixture_light/bulb":{"Light":{"lumens":5}}}}}"##)?
     for part in h.parts("cabin") {
-        let id = if part.path.is_empty() { "cabin_a" } else { "cabin_a--${part.path.replace("/", "--")}" }
-        let _ = h.entity(id)?
+        let _ = h.entity(id_in("cabin_a", part.path))?
     }
     lost_nothing(h, "cabin_a--fixture_light--bulb", r##"{"Light":{"color":"#ffffff","lumens":5,"radius":9},"Custom":{"hp":7}}"##)?
     lost_nothing(h, "cabin_a--fixture_light--base--foot", r##"{"Visual":{"kind":"box"},"Custom":{"steel":false}}"##)?
@@ -88,6 +93,74 @@ test "copies of a prefab have what its root takes from another one" {
     let h = nested_harness()
     let _ = h.edit("geometry.instance", r##"{"id":"row","recipe":{"transforms":[{"translation":[9,0,0]}],"prefab":"street"}}"##)?
     lost_nothing(h, "row--0", r##"{"Visual":{"kind":"cylinder"},"Custom":{"watt":40},"Policy":{"policy":"guard"}}"##)?
+}
+
+priv fn PcgHarness.ids(h: PcgHarness) -> Vec<str> fails { PcgError } {
+    let .Some(.List { items }) = jget(h.scene_json()?, "entities") else { return [] }
+    [jget_str(items[i], "id") ?? "" for i in 0u64..items.len()]
+}
+
+/// Removes by hand every entity whose ID starts with `start`.
+priv fn PcgHarness.remove_by_hand(mut h: PcgHarness, start: str) fails { PcgError } {
+    let scene = h.scene_json()?
+    let .Some(.List { items }) = jget(scene, "entities") else { fail pcg_err("no entities") }
+    let kept = Vec.new<std.json.Value>()
+    for i in 0u64..items.len() { if !(jget_str(items[i], "id") ?? "").starts_with(start) { kept.push(items[i].clone()) } }
+    let _ = h.records.insert("scenes/main.scene.json", jencode_canonical(jset(scene, "entities", jlist(move kept))))
+}
+
+test "copies of a prefab have all of its children" {
+    let h = nested_harness()
+    for prefab in ["avenue", "street", "lamp", "bulb"] {
+        let out = h.edit("geometry.instance", "{\"id\":\"$prefab\",\"recipe\":{\"transforms\":[{\"translation\":[9,0,0]},{\"translation\":[30,0,4],\"rotation\":[0,0.6,0,0.8]}],\"prefab\":\"$prefab\",\"tags\":[\"mine\"]}}")?
+        std.test.assert_eq("the entities of $prefab", jget_u64(out, "changed"), .Some(h.parts(prefab).len() * 2u64))
+        for n in 0u32..2u32 { h.check_copy("$prefab--$n", prefab, 1u64)? }
+        // Once more, nothing is new
+        let again = h.edit("geometry.instance", "{\"id\":\"$prefab\"}")?
+        std.test.assert_eq("changes of $prefab", jget_u64(again, "changed"), .Some(0u64))
+    }
+    let out = h.edit("geometry.remove", r##"{"id":"avenue"}"##)?
+    std.test.assert_eq("removed", jget_u64(out, "removed"), .Some(26u64))
+}
+
+test "copies of a prefab with children follow it, and what somebody removed stays away" {
+    let h = nested_harness()
+    let row = r##"{"id":"row","recipe":{"transforms":[{"translation":[9,0,0]},{"translation":[20,0,0]},{"translation":[30,0,4]}],"prefab":"lamp"}}"##
+    let _ = h.edit("geometry.instance", row)?
+    h.remove_by_hand("row--0")?
+    h.remove_by_hand("row--1--base")?
+    // The lamp gets a hook, and its base a plate
+    let scene = h.scene_json()?
+    let lamp = LAMP.replace("\"children\":{\"bulb\"", "\"children\":{\"hook\":{\"at\":[0,3,0]},\"bulb\"").replace("\"children\":{\"foot\"", "\"children\":{\"plate\":{\"at\":[0,1,0]},\"foot\"")
+    let prefabs = jset(jget(scene, "prefabs") ?? jnull(), "lamp", parsed(lamp)?)
+    let _ = h.records.insert("scenes/main.scene.json", jencode_canonical(jset(scene, "prefabs", move prefabs)))
+    let _ = h.edit("geometry.instance", r##"{"id":"row"}"##)?
+    h.check_copy("row--2", "lamp", 1u64)?
+    let ids = h.ids()?
+    std.test.assert_eq("${std.text.join(ids, " ")}", ids.len(), 9u64)
+    for id in ["row--1", "row--1--bulb", "row--1--hook"] { std.test.assert_eq("there is $id", ids.contains(id), true) }
+
+    // With fewer copies, a bulb that somebody changed stays where it was, on its own
+    h.by_hand("row--2--bulb", "Light", "{\"lumens\":7}")?
+    let _ = h.edit("geometry.instance", r##"{"id":"row","recipe":{"transforms":[{"translation":[9,0,0]},{"translation":[20,0,0]}],"prefab":"lamp"}}"##)?
+    let bulb = h.entity("row--2--bulb")?
+    assert !jhas(bulb, "parent") && !h.ids()?.contains("row--2")
+    lost_nothing(h, "row--2--bulb", r##"{"Transform":{"translation":[30,2,4]},"Light":{"lumens":7}}"##)?
+    // The same when the whole recipe goes
+    h.by_hand("row--1--bulb", "Light", "{\"lumens\":8}")?
+    let _ = h.edit("geometry.remove", r##"{"id":"row"}"##)?
+    assert h.ids()?.len() == 2u64 && !jhas(h.entity("row--1--bulb")?, "parent")
+    lost_nothing(h, "row--1--bulb", r##"{"Transform":{"translation":[20,2,0]},"Light":{"lumens":8}}"##)?
+}
+
+test "a prefab with children is not copied with a scale" {
+    let h = nested_harness()
+    match h.refusal_or("geometry.instance", r##"{"id":"row","recipe":{"transforms":[{"translation":[9,0,0]},{"scale":[2,2,2]}],"prefab":"street"}}"##) {
+        .Ok(_) => assert false
+        .Err(why) => std.test.assert_eq(why, why.contains("Copies of prefab street need the scale [1,1,1]"), true)
+    }
+    // One entity alone can have any
+    let _ = h.edit("geometry.instance", r##"{"id":"row","recipe":{"transforms":[{"scale":[2,2,2]}],"prefab":"bulb"}}"##)?
 }
 
 test "a prefab that cannot be laid out is refused with its name" {
