@@ -1,7 +1,8 @@
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
-import {randomBytes} from 'node:crypto'
+import {spawnSync} from 'node:child_process'
+import {createHash,randomBytes} from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import {pipelineBatch} from '../../web/pipelines.mjs'
@@ -103,16 +104,17 @@ export async function openGPU({headless=true,args=[],browserName='chromium'}={})
   if(/^(1|true|yes|on)$/i.test(process.env.HEADLESS||''))headless=true
   const defaultGpu=/^(1|true|yes|on)$/i.test(process.env.DEFAULT_GPU||'')
   // Chromium rounds GPU times to 100 us, which a fast card's passes stay under.
-  const timing=browserName==='chromium'?['--disable-dawn-features=timestamp_quantization']:[]
+  // Chromium 147 refuses every indirect dispatch without the second flag, and with it all commands of that
+  // submission ("ImmediateAddressSpace feature is not enabled"), so nothing is culled on the card.
+  const always=browserName==='chromium'?['--disable-dawn-features=timestamp_quantization','--enable-unsafe-webgpu']:[]
   const flags=browserName==='chromium'&&!defaultGpu&&(process.env.CHROMIUM||process.platform==='linux')?
-    ['--enable-unsafe-webgpu',
-     ...(process.platform==='darwin'?['--use-angle=metal']:
+    [...(process.platform==='darwin'?['--use-angle=metal']:
          process.platform==='linux'?['--enable-features=Vulkan','--use-gl=angle','--use-angle=vulkan']:[]),
      '--ignore-gpu-blocklist']:[]
   // Programs that a packaged Windows app starts see its private files under %LOCALAPPDATA%. The loader of
   // Windows does not, and refuses a browser that is named by such a path.
   const chromium=process.platform==='win32'&&process.env.CHROMIUM&&fs.existsSync(process.env.CHROMIUM)?fs.realpathSync.native(process.env.CHROMIUM):process.env.CHROMIUM
-  const browser=await pw[browserName].launch({headless,executablePath:browserName==='chromium'?chromium:undefined,args:[...timing,...flags,...args]})
+  const browser=await pw[browserName].launch({headless,executablePath:browserName==='chromium'?chromium:undefined,args:[...always,...flags,...args]})
   return browser
 }
 export function observe(page){
@@ -482,7 +484,28 @@ export async function initFixture(page,config){
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
   },{...config,batchSource:pipelineBatch.toString()})
 }
-export async function fixture(callback,{width=1200,height=760,compact=false,scale=1,fixedProducts=false,root='target',content='demo',client='client',options}={}){
+// Where a fixture page finds the game of `tests/fixtures/<name>.venom`. Exports it once for each engine,
+// player and script, for all tests.
+export function authored(name){
+  const scenes=path.join('target','scenes'),script=`tests/fixtures/${name}.venom`
+  const key=createHash('sha256')
+  for(const file of [script,script.replace(/\.venom$/,'.game.venom')])if(fs.existsSync(file))key.update(fs.readFileSync(file))
+  for(const file of [engineFile(process.cwd()),'target/release/engine',...fs.readdirSync('target/client').sort().map(f=>'target/client/'+f)])
+    if(fs.existsSync(file)){const {size,mtimeMs}=fs.statSync(file);key.update(`${file} ${size} ${mtimeMs}\n`)}
+  const start=`${name}-${key.digest('hex').slice(0,16)}-`
+  fs.mkdirSync(scenes,{recursive:true})
+  const made=fs.readdirSync(scenes).find(dir=>dir.startsWith(start)&&fs.existsSync(path.join(scenes,dir,'author.json')))
+  const out=made?path.join(scenes,made):fs.mkdtempSync(path.join(scenes,start))
+  if(!made){
+    const done=spawnSync(process.env.PYTHON||'python3',['-B','scripts/author.py',script,'--out',out],{encoding:'utf8'})
+    if(done.status!==0)throw Error(`${name} was not exported: ${done.error??done.stdout+done.stderr}`)
+  }
+  const {build,project}=JSON.parse(fs.readFileSync(path.join(out,'author.json'),'utf8'))
+  const root=path.join(project,'dist/web','app-'+build)
+  const {gameWasm,files}=JSON.parse(fs.readFileSync(path.join(root,'manifest.json'),'utf8'))
+  return {root,client:'.',content:'.',gameWasm,navigation:files['navigation.tiles']&&'navigation.tiles'}
+}
+export async function fixture(callback,{width=1200,height=760,compact=false,scale=1,fixedProducts=false,root='target',content='demo',client='client',options,gameWasm,navigation}={}){
  const server=await serve(root,{fixture:true})
  const browser=await openGPU()
  try{
@@ -490,7 +513,7 @@ export async function fixture(callback,{width=1200,height=760,compact=false,scal
    const errors=observe(page)
    await page.goto(server.url)
    console.log('browser',browser.version(),{width,height,compact,scale})
-   const info=await initFixture(page,{compact,width,height,scale,fixedProducts,client,content,options})
+   const info=await initFixture(page,{compact,width,height,scale,fixedProducts,client,content,options,gameWasm,navigation})
    console.log('renderer',info)
    await callback(page,errors)
    if(errors.length)throw Error(errors.join('\n').slice(0,2048))

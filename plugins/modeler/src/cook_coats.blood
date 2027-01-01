@@ -103,18 +103,24 @@ priv fn coat_rgba(picture:kernel.coat.Picture)->Vec<u8> {
     pixels
 }
 
+/// Writes one page for each picture that coats show, and gives their finishes the place it got. The
+/// model may have no atlas in front of them, and two coats may share a page.
 priv fn coat_pages(mut set:MeshSet) fails {pe_plugin.PluginError} {
-    let done=Vec.new<u32>()
+    let done=Vec.new<(u32,u32)>()
     for i in 0..set.pieces.len() {
-        let p=set.pieces[i]
-        let .Some(kind)=p.coat else {continue}
-        let .Some(f)=p.finish else {continue}
-        let .Some(slot)=f.texture else {continue}
-        if done.contains(slot) {continue}
-        done.push(slot)
+        let .Some(kind)=set.pieces[i].coat else {continue}
+        let .Some(f)=set.pieces[i].finish.clone() else {continue}
+        let .Some(want)=f.texture else {continue}
+        let known:Option<u32>=for pair in done {if pair.0==want {break .Some(pair.1)}} else {.None}
+        let slot=known ?? set.maps.len().to_u32()
+        f.texture=.Some(slot)
+        let cutoff=f.cutoff
+        set.pieces[i].finish=.Some(move f)
+        if known is .Some(_) {continue}
+        done.push((want,slot))
         let picture=kernel.coat.Picture.of(kind)
         let edge=picture.edge.to_u32()
-        let flags=art.MAT_FLAG_MODEL | (if picture.cut {art.MAT_FLAG_ALPHA | art.mat_cutout_flags(f.cutoff)} else {0u32})
+        let flags=art.MAT_FLAG_MODEL | (if picture.cut {art.MAT_FLAG_ALPHA | art.mat_cutout_flags(cutoff)} else {0u32})
         let spec=art.SurfaceEncodeSpec{slot,flags,texture_edge:edge,force_virtual:false,relief:false}
         let pixels=coat_rgba(picture)
         let response=Vec.with_capacity<u8>(pixels.len())

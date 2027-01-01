@@ -854,6 +854,12 @@ test "native preview honors explicit binaries named like a shipping player befor
         std.sys.Fs.remove(author) catch { _ => { assert false; return } }
         assert local_preview_player(base, .None, .None, .Some(alternative.clone())) == .Some(alternative.clone())
         assert local_preview_player(base, .None, .None, .None) == .Some(direct.clone())
+        // The program that exports ship takes no previews, the one beside it does.
+        let beside = "${base}/build/authoring/${name}"
+        std.sys.Fs.make_dir_all("${base}/build/authoring") catch { _ => { assert false; return } }
+        std.sys.Fs.write(beside, std.bytes.of_str(beside)) catch { _ => { assert false; return } }
+        assert local_preview_player(base, .None, .None, .Some(alternative.clone())) == .Some(beside.clone())
+        std.sys.Fs.remove(beside) catch { _ => { assert false; return } }
         std.sys.Fs.remove(direct) catch { _ => { assert false; return } }
         assert local_preview_player(base, .Some("${base}/build/engine"), .None, .None) == .Some(alternative.clone())
     }
@@ -1018,6 +1024,36 @@ open(os.path.join(work, 'preview_response.json'), 'w').write(json.dumps(answer))
             assert work_left_in("${root}/.engine/work", "stage-").is_empty()
             let entries = std.sys.Fs.list(std.sys.temp_dir()) catch { _ => { assert false; return } }
             for i in 0u64..entries.len() { assert !entries[i].name.starts_with(mine) }
+        }
+    }
+}
+
+test "a player without previews draws the opening scene and refuses every other picture" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(py) = find_python3() else { assert false; return }
+        let base = test_folder.fresh("plain-player")
+        let .Ok(png) = encode_rgba_png(RgbaImage.solid(64u32, 64u32, 40u8, 90u8, 160u8, 255u8)) else { assert false; return }
+        assert (try std.sys.Fs.write("${base}/picture.png", png)).is_ok()
+        let script = "${base}/player.py"
+        let source = r###"
+import os, shutil, sys
+if '--screenshot' in sys.argv:
+    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'picture.png'), sys.argv[sys.argv.index('--screenshot') + 1])
+"###
+        assert (try std.sys.Fs.write(script, std.bytes.of_str(source))).is_ok()
+        let player = if DesktopTarget.host().os is .Windows { "${base}/player.cmd" } else { "${base}/player.sh" }
+        assert write_test_wrapper(player, py, script).is_ok()
+        let root = "${base}/project"
+        let svc = EngineService.local(root, Project.blank("plain", "Plain"))
+        svc.folder = .Some(ProjectFolder { root: root.clone(), handle: 0u64, notices: Vec.new<StoreNotice>(), unfinished: .None })
+        let .Ok((sess, _)) = svc.store.open_session("local", .None, "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) else { assert false; return }
+        let asked = "{\"session\":\"${sess.id}\",\"backend\":\"native\",\"resolution\":[64,64]"
+        assert execute_render_capture_with_player(mut svc, .Some(player.clone()), .None, "${asked}}") is .Ok(_)
+        for more in ["\"tick\":5", "\"seed\":3", "\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":45}"] {
+            match execute_render_capture_with_player(mut svc, .Some(player.clone()), .None, "${asked},${more}}") {
+                .Ok(_) => { assert more == "refused" }
+                .Err(fault) => assert fault.code == "missing_player"
+            }
         }
     }
 }

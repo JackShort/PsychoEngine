@@ -9,7 +9,7 @@ violation, one ends by a fast fail that only the second process can report, and 
 device each time it has one. PSYCHOENGINE_SOFTWARE_GPU=1 takes
 Windows' own renderer in the card's place, for dx12.
 
-Needs a player built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
+On a Mac it builds the player with its symbols first. On Windows it needs one built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
 """
 import json
 import os
@@ -20,7 +20,7 @@ import subprocess
 import sys
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "plugins"), str(Path(__file__).resolve().parents[2] / "scripts")]
-from engine_fixture import bell_yard, fixture
+from engine_fixture import ROOT, bell_yard, fixture
 from desktop_player import PLAYER
 import crash_symbols
 WINDOWS = os.name == "nt"
@@ -195,6 +195,9 @@ def window(exe, folder, name, build, backend, kind):
 if __name__ == "__main__":
     if not WINDOWS and sys.platform != "darwin":
         sys.exit("this checks crash reports on Windows and macOS. Run it there")
+    if not WINDOWS and "DESKTOP_PLAYER" not in os.environ:
+        # An ordinary build leaves the names out. This does nothing when the player has them.
+        subprocess.run(["scripts/native.sh", "--symbols", "--game-only"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
     assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
     SYMBOLS = crash_symbols.Pdb(PLAYER.with_name("psychoengine_player.pdb").resolve()) if WINDOWS else crash_symbols.Mach(PLAYER.with_name("psychoengine-player.symbols"))
     with fixture("desktop-crash") as (p, _):

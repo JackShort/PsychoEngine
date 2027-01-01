@@ -1,8 +1,8 @@
 // Exercise the ungraded, full-frame shutter accumulator on an actual WebGPU
 // device. The scene and its pages are read through the same hooks as a film.
-// Use --content=bench-courtyard --actor=runner to exercise moving actor layers.
+// Use --actor=runner to exercise moving actor layers.
 import assert from 'node:assert/strict'
-import {fixture} from '../runtime/harness.mjs'
+import {authored,fixture} from '../runtime/harness.mjs'
 
 const opts=Object.fromEntries(process.argv.slice(2).map(s=>s.replace(/^--/,'').split('=')))
 const width=320,height=192
@@ -154,4 +154,4 @@ await fixture(async(page,errors)=>{
   assert.ok(measures.bright>0&&measures.changed>0&&measures.seen>0&&measures.moved>0&&measures.lit>0)
   assert.equal(measures.visibility.requestedMask,0)
   assert.deepEqual(errors,[])
-},{...opts,width,height})
+},{...authored('bench-courtyard'),...opts,width,height})

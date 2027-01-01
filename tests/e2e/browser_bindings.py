@@ -25,6 +25,10 @@ def check(binary, home, work):
         # player or the content-addressed files in an existing export.
         local = work / "installation"
         shutil.copytree(home / "web", local / "web")
+        # An installation has both fonts here, as scripts/release/product.py puts them.
+        (local / "fonts").mkdir()
+        for font in ("tests/fixtures/folio.ui/Hack-Regular.ttf", "assets/fonts/Ubuntu-Light.ttf"):
+            shutil.copy(home / font, local / "fonts")
         player = local / "target/client"
         player.mkdir(parents=True)
         for name in ("player.js", "player_bg.wasm", "transfer.wasm"):

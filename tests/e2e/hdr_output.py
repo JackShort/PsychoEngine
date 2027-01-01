@@ -3,10 +3,11 @@
 Each sample's scene-linear value goes through grade.inspect with the frame's
 grade, exposure and the canvas headroom. Its `encoded` value must match what
 the extended-range surface received within two code values of SDR white,
-above white as well as below it.
+above white as well as below it. Without a folder it makes the scene and
+plays it with hdr-output.mjs first.
 """
 from pathlib import Path
-import json, sys
+import json, subprocess, sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from author import Client, root, record
 
@@ -47,4 +48,10 @@ def test(folder):
 
 
 if __name__ == "__main__":
-    test(Path(sys.argv[1]).resolve())
+    if len(sys.argv) > 1:
+        test(Path(sys.argv[1]).resolve())
+    else:
+        from authored_scene import authored
+        with authored("grading") as made:
+            subprocess.run(["node", "tests/e2e/hdr-output.mjs", str(made)], cwd=root, check=True, timeout=300)
+            test(made)

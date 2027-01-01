@@ -55,7 +55,7 @@ fn probe(@builtin(global_invocation_id) at:vec3u){
    let y=(f32(at.y)-128.)/200.;
    let uv=vec2f(x,y)/select(width,8.,i==4u)+.5;
    let px=vec2f(at.xy)+.5;
-   out[at.y*257u+at.x]=sun_soft(i,vec3f(x,y,0.),uv,.5+height/246.99,vec3f(0.,0.,1.),px);
+   out[at.y*257u+at.x]=sun_soft(i,vec3f(x,y,0.),uv,.5+height/246.99,vec3f(0.,0.,1.),px,false);
 }`
 
 async function sample(code) {

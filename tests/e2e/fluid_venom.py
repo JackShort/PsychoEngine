@@ -88,7 +88,7 @@ def run(engine, out, author_only):
         return c("fluid.build", id="pilot", dryRun=True, base=opened["revision"], **args)
 
     for path in sorted((root / "plugins/fluid-studio/recipes").glob("*.venom")):
-        expected = check(recipe=path.stem)
+        expected = check(source=path.read_text())
         (folder / path.name).write_text(path.read_text())
         made = check(path=path.name)
         assert made == expected, (path.name, made, expected)

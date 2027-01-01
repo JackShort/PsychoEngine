@@ -9,6 +9,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+import cli_stamp
 import cross_build
 import player_sources as sources
 
@@ -167,6 +168,41 @@ class PlayerSources(unittest.TestCase):
             sources.mark(self.program("half"), now, self.root)
         with self.assertRaisesRegex(ValueError, "Not the digests"):
             sources.from_text(now[sources.PLAYER])
+
+    def test_the_command_line_is_built_again_after_an_edit_and_only_then(self):
+        self.write("targets/pe/package.blood", 'Package { name: "pe", deps: [Dep { name: "engine" }] }\n')
+        both = sources.empty() + b" " + sources.empty(sources.WEB_PLAYER)
+        linked, program, stamp = self.program("engine.new", both), self.root / "engine", self.root / "engine.stamp.json"
+
+        def plan(profile="local"):
+            now = sources.digests(self.root)
+            digest = cli_stamp.input_digest(profile, sources.as_text(now), self.root, {})
+            return digest, sources.as_text(now), cli_stamp.up_to_date(program, stamp, digest, now, self.root)
+
+        digest, said, ready = plan()
+        self.assertFalse(ready)
+        real_mark = sources.mark
+        with mock.patch.object(cli_stamp.release_env, "host"), \
+             mock.patch.object(sources, "mark", lambda at, now: real_mark(at, now, self.root)):
+            cli_stamp.publish(linked, program, stamp, "local", digest, said)
+        self.assertFalse(linked.exists())
+        self.assertEqual(plan(), (digest, said, True))
+        self.assertFalse(plan("release")[2])
+        for name in ("packages/engine/src/lib.blood", "packages/world/src/a.blood", "scripts/build.sh"):
+            path = self.root / name
+            text = path.read_text() if path.exists() else None
+            self.write(name, (text or "") + "// edited\n")
+            self.assertFalse(plan()[2], name)
+            path.unlink() if text is None else path.write_text(text)
+            self.assertTrue(plan()[2], name)
+        # A test of the engine is no part of the program
+        self.write("packages/engine/src/lib_tests.blood", "test\n")
+        self.assertTrue(plan()[2])
+        # Another program at its place, or one that lost its stamp, is built again
+        program.write_bytes(program.read_bytes() + b"more")
+        self.assertFalse(plan()[2])
+        stamp.write_text("no json")
+        self.assertFalse(plan()[2])
 
     def test_a_text_at_the_end_of_the_program_texts_is_kept(self):
         # Texts end with a zero byte, and "00000000" can share the end of a longer text.

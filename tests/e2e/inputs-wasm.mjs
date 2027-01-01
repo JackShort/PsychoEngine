@@ -11,10 +11,11 @@ initSync({module:readFileSync(resolve(app,'player_bg.wasm'))})
 const orders = resolve(app,'orders.venom')
 const project = existsSync(orders) ? JSON.parse(readFileSync(resolve(app,'world.json'),'utf8')) : {
   game:{schema:1,id:'controls',name:'Controls',scene:'main',seed:1,tickLimit:4000,terrain:{form:'flat',water:'dry'},
-    environment:{},play:{state:{},physics:{}}},
+    environment:{},rules:'game',play:{state:{},physics:{}}},
   scene:{schema:1,scene:'main',entities:[
     {id:'eye',name:'Eye',components:{Transform:{translation:[0,2,6]},Camera:{target:[0,2,0],fov:45}}}
-  ]}
+  ]},
+  scripts:{game:''},assets:{}
 }
 const game = new Game(JSON.stringify(project),existsSync(orders) ? readFileSync(orders) : new Uint8Array())
 const input = new InputRules()

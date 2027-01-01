@@ -50,12 +50,13 @@ priv enum SocketStage {
     Ends
 }
 
-priv struct SocketSlot {
+priv linear struct SocketSlot {
     /// 0 for a free slot
     id: u64 = 0u64
     /// How many connections had the slot before
     uses: u64 = 0u64
-    fd: i32 = -1i32
+    /// None for a free slot
+    fd: Option<std.os.Fd> = .None
     stage: SocketStage = .Asks
     rx: Vec<u8> = Vec.new<u8>()
     parser: WsFrameParser = WsFrameParser.new(0u64, true)
@@ -82,11 +83,12 @@ pub enum SocketEvent {
     Stop
 }
 
-pub struct SocketLoop {
+/// Must be closed, which ends its connections and frees its port.
+pub linear struct SocketLoop {
     pub port: u16
     pub max_connections: u64
     priv poller: std.sys.Poller
-    priv listener: i32
+    priv listener: std.os.Fd
     priv listening: bool
     priv rest_until_ns: u64
     priv slots: Vec<SocketSlot>
@@ -119,11 +121,10 @@ pub fn SocketLoop.open(bind_addr: str, max_connections: u64, stop: Option<std.os
     let poller = std.sys.Poll.open() catch {
         _ => { std.sys.Net.close_quiet(move fd); fail net_err("cannot open a poll queue") }
     }
-    let raw = std.os.into_raw(move fd)
     let now = std.sys.Clock.now()
     let l = SocketLoop {
-        port, max_connections, poller: move poller, listener: raw, listening: false, rest_until_ns: 0u64
-        slots: Vec.new<SocketSlot>(), free: Vec.new<u64>(), open: 0u64, now_ns: now, sweep_ns: now + SWEEP_NS
+        port, max_connections, poller: move poller, listener: move fd, listening: false, rest_until_ns: 0u64
+        slots: Vec.new_linear<SocketSlot>(), free: Vec.new<u64>(), open: 0u64, now_ns: now, sweep_ns: now + SWEEP_NS
         ready: Vec.with_capacity<std.sys.PollEvent>(256u64), chunk: std.bytes.Bytes.with_capacity(READ_BYTES)
         fresh: Vec.new<u64>(), unflushed: Vec.new<u64>(), gone: Vec.new<u64>()
     }
@@ -139,7 +140,7 @@ pub fn SocketLoop.open(bind_addr: str, max_connections: u64, stop: Option<std.os
 }
 
 priv fn SocketLoop.listen(mut l: SocketLoop) needs { std.sys.Poll } {
-    l.listening = (try std.sys.Poll.register(mut l.poller, l.listener, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))).is_ok()
+    l.listening = (try std.sys.Poll.register_fd(mut l.poller, l.listener.borrow(), std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))).is_ok()
 }
 
 /// Ends the wait of `turn` from another task.
@@ -210,10 +211,7 @@ pub fn SocketLoop.turn(mut l: SocketLoop, timeout_ms: u64, mut out: Vec<SocketEv
 
 priv fn SocketLoop.accept(mut l: SocketLoop) needs { std.sys.Net, std.sys.Poll } {
     loop {
-        let listener = std.os.from_raw(l.listener)
-        let got = try std.sys.Net.accept_nonblocking(listener)
-        let _ = std.os.into_raw(move listener)
-        match move got {
+        match try std.sys.Net.accept_nonblocking(l.listener) {
             .Ok(cfd) => {
                 if l.open >= l.max_connections {
                     std.sys.Net.close_quiet(move cfd)
@@ -224,7 +222,7 @@ priv fn SocketLoop.accept(mut l: SocketLoop) needs { std.sys.Net, std.sys.Poll }
             .Err(e) => {
                 if e.kind is .WouldBlock { return }
                 // The listener stays ready while no descriptor is left, so asking again at once would spin
-                let _ = try std.sys.Poll.deregister(mut l.poller, l.listener)
+                let _ = try std.sys.Poll.deregister_fd(mut l.poller, l.listener.borrow())
                 l.listening = false
                 l.rest_until_ns = l.now_ns + NO_DESCRIPTOR_REST_NS
                 return
@@ -241,10 +239,11 @@ priv fn SocketLoop.take_in(mut l: SocketLoop, move cfd: std.os.Fd) needs { std.s
     // The upper half counts the uses of the slot, so a late event of its last connection finds nothing
     let uses = l.slots[at].uses
     let id = ((uses & 0xFFFF_FFFFu64) << 32u64) | (at + FIRST_SLOT)
-    l.slots[at] = SocketSlot {
-        id, uses: uses + 1u64, fd: std.os.into_raw(move cfd)
+    let free = std.mem.replace(mut l.slots[at], SocketSlot {
+        id, uses: uses + 1u64, fd: .Some(move cfd)
         until_ns: l.now_ns + HTTP_TIMEOUT_MS * 1_000_000u64, heard_ns: l.now_ns
-    }
+    })
+    close_slot(move free)
     l.open += 1u64
     l.watch_slot(at, std.sys.Interest.of(.Readable))
 }
@@ -253,32 +252,36 @@ priv fn SocketLoop.take_in(mut l: SocketLoop, move cfd: std.os.Fd) needs { std.s
 priv fn SocketLoop.watch_slot(mut l: SocketLoop, at: u64, want: std.sys.Interest) needs { std.sys.Net, std.sys.Poll } {
     let had = l.slots[at].watched
     if had == want { return }
-    let fd = l.slots[at].fd
     let token = std.sys.Token { raw: l.slots[at].id }
     l.slots[at].watched = want
-    let done = if want.is_empty() {
-        let _ = try std.sys.Poll.deregister(mut l.poller, fd)
-        true
-    } else if had.is_empty() {
-        (try std.sys.Poll.register(mut l.poller, fd, token, want)).is_ok()
-    } else {
-        (try std.sys.Poll.modify(mut l.poller, fd, token, want)).is_ok()
+    let done = match l.slots[at].fd {
+        .Some(fd) => if want.is_empty() {
+            let _ = try std.sys.Poll.deregister_fd(mut l.poller, fd.borrow())
+            true
+        } else if had.is_empty() {
+            (try std.sys.Poll.register_fd(mut l.poller, fd.borrow(), token, want)).is_ok()
+        } else {
+            (try std.sys.Poll.modify_fd(mut l.poller, fd.borrow(), token, want)).is_ok()
+        }
+        .None => false
     }
     if !done { l.drop(at) }
 }
 
-priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
-    if raw < 0i32 { return }
-    let fd = std.os.from_raw(raw)
-    std.sys.Net.close_quiet(move fd)
+priv fn close_slot(move slot: SocketSlot) needs { std.sys.Net } {
+    let SocketSlot { fd, .. } = move slot
+    if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
 }
 
 priv fn SocketLoop.drop(mut l: SocketLoop, at: u64) needs { std.sys.Net, std.sys.Poll } {
     let id = l.slots[at].id
     if id == 0u64 { return }
-    if !l.slots[at].watched.is_empty() { let _ = try std.sys.Poll.deregister(mut l.poller, l.slots[at].fd) }
-    close_raw_fd(l.slots[at].fd)
-    l.slots[at] = SocketSlot { uses: l.slots[at].uses }
+    if !l.slots[at].watched.is_empty() && l.slots[at].fd is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut l.poller, fd.borrow())
+    }
+    let uses = l.slots[at].uses
+    let last = std.mem.replace(mut l.slots[at], SocketSlot { uses })
+    close_slot(move last)
     l.free.push(at)
     l.open -= 1u64
     l.gone.push(id)
@@ -287,10 +290,13 @@ priv fn SocketLoop.drop(mut l: SocketLoop, at: u64) needs { std.sys.Net, std.sys
 priv fn SocketLoop.read(mut l: SocketLoop, at: u64, mut out: Vec<SocketEvent>) needs { std.sys.Net, std.sys.Poll } {
     let id = l.slots[at].id
     let ended = false
-    let fd = std.os.from_raw(l.slots[at].fd)
     for _ in 0u32..READS_PER_TURN {
         l.chunk.clear()
-        match try std.sys.Net.recv_upto(fd, mut l.chunk, READ_BYTES) {
+        let got: Result<u64, std.sys.IoError> = match l.slots[at].fd {
+            .Some(fd) => try std.sys.Net.recv_upto(fd, mut l.chunk, READ_BYTES)
+            .None => .Ok(0u64)
+        }
+        match got {
             .Ok(n) => {
                 if n == 0u64 { ended = true; break }
                 l.slots[at].heard_ns = l.now_ns
@@ -310,7 +316,6 @@ priv fn SocketLoop.read(mut l: SocketLoop, at: u64, mut out: Vec<SocketEvent>) n
             }
         }
     }
-    let _ = std.os.into_raw(move fd)
     if l.slots[at].stage == .Asks { l.take_request(at, mut out) }
     if l.slots[at].id == id && l.slots[at].stage == .Talks { l.take_frames(at, mut out) }
     if !ended || l.slots[at].id != id { return }
@@ -365,10 +370,13 @@ priv fn SocketLoop.take_frames(mut l: SocketLoop, at: u64, mut out: Vec<SocketEv
 /// Sends what waits, as far as the connection takes it, and ends one that has had its last.
 priv fn SocketLoop.flush_slot(mut l: SocketLoop, at: u64) needs { std.sys.Net, std.sys.Poll } {
     if l.slots[at].id == 0u64 { return }
-    let fd = std.os.from_raw(l.slots[at].fd)
     let broken = false
     while l.slots[at].sent < l.slots[at].tx.len() {
-        match try std.sys.Net.send_from(fd, l.slots[at].tx, l.slots[at].sent) {
+        let went: Result<u64, std.sys.IoError> = match l.slots[at].fd {
+            .Some(fd) => try std.sys.Net.send_from(fd, l.slots[at].tx, l.slots[at].sent)
+            .None => .Ok(0u64)
+        }
+        match went {
             .Ok(n) => {
                 if n == 0u64 { break }
                 l.slots[at].sent += n
@@ -379,7 +387,6 @@ priv fn SocketLoop.flush_slot(mut l: SocketLoop, at: u64) needs { std.sys.Net, s
             }
         }
     }
-    let _ = std.os.into_raw(move fd)
     let all = l.slots[at].sent >= l.slots[at].tx.len()
     if broken || (all && l.slots[at].stage == .Ends) { l.drop(at); return }
     let reads = l.slots[at].watched.contains(.Readable)
@@ -471,13 +478,12 @@ priv fn SocketLoop.sweep(mut l: SocketLoop) needs { std.sys.Net, std.sys.Poll } 
 }
 
 /// Ends every connection at once and lets go of the port.
-pub fn SocketLoop.close(mut l: SocketLoop) needs { std.sys.Net, std.sys.Poll } {
+pub fn SocketLoop.close(move l: SocketLoop) needs { std.sys.Net, std.sys.Poll } {
     l.flush()
     for at in 0u64..l.slots.len() { l.drop(at) }
-    if l.listener >= 0i32 {
-        let _ = try std.sys.Poll.deregister(mut l.poller, l.listener)
-        close_raw_fd(l.listener)
-        l.listener = -1i32
-    }
-    let _ = try std.sys.Poll.close(mut l.poller)
+    let SocketLoop { poller, listener, slots, .. } = move l
+    for slot in move slots { close_slot(move slot) }
+    let _ = try std.sys.Poll.deregister_fd(mut poller, listener.borrow())
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Poll.close(mut poller)
 }

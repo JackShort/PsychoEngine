@@ -58,9 +58,7 @@ visual-diagnostics visual-samples water
 EXAMPLE_LIB_FILES = (
     "scene.venom",
     "characters.venom",
-    "diagnostics.venom",
     "district.venom",
-    "locomotion.venom",
     "walk.venom",
     "play.css",
     "play.jsx",

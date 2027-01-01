@@ -153,90 +153,15 @@ fi
 
 # The engine carries the digests of both players' sources, and each player its own, so the engine
 # can refuse a player that would draw with other shaders and rules than its own.
-player_sources=$(python3 -B "$ROOT/scripts/player_sources.py")
-
-cli_digest=$(python3 -B - "$ROOT" "$profile_key" "$player_sources" <<'PY'
-import hashlib, os, sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-profile_key = sys.argv[2]
-player_sources_text = sys.argv[3]
-sys.path.insert(0, str(root / "scripts"))
-import native_libraries, player_sources
-
-state = hashlib.sha256()
-state.update(b"pe-cli-stamp-v1\n")
-state.update(f"profile:{profile_key}\n".encode())
-state.update(f"build_version:{os.environ.get('PSYCHOENGINE_BUILD_VERSION', '').strip()}\n".encode())
-state.update(f"player_sources:{player_sources_text}\n".encode())
-state.update(f"std_store:{os.environ.get('BLOOD_STD_STORE', '')}\n".encode())
-for rel in ("workspace.blood", "scripts/venom.pin", "scripts/build.sh"):
-    p = root / rel
-    if p.is_file():
-        state.update(f"file:{rel}:{hashlib.sha256(p.read_bytes()).hexdigest()}\n".encode())
-host_plat = native_libraries.here()
-for lib_path in (
-    root / "ffi/wgpu/lib/libpe_wgpu.a",
-    root / "ffi/wgpu/lib/pe_wgpu.lib",
-    root / "ffi/codecs/vendor" / host_plat / "lib/libmeshoptimizer.a",
-    root / "ffi/codecs/vendor" / host_plat / "lib/meshoptimizer.lib",
-    root / "ffi/codecs/vendor" / host_plat / "lib/libufbx.a",
-    root / "ffi/codecs/vendor" / host_plat / "lib/ufbx.lib",
-    root / "ffi/codecs/vendor" / host_plat / "lib/libminiaudio.a",
-    root / "ffi/codecs/vendor" / host_plat / "lib/miniaudio.lib",
-):
-    if lib_path.is_file():
-        st = lib_path.stat()
-        state.update(f"lib:{lib_path.relative_to(root).as_posix()}:{st.st_size}:{st.st_mtime_ns}\n".encode())
-for pkg_dir in player_sources.linked(root, "pe"):
-    for folder, files in player_sources.walk(pkg_dir):
-        for fname in files:
-            if fname.endswith("_tests.blood"):
-                continue
-            if Path(fname).suffix in player_sources.KINDS or fname == "package.blood":
-                p = folder / fname
-                rel = p.relative_to(root).as_posix()
-                raw = p.read_bytes().replace(b"\r\n", b"\n")
-                state.update(f"src:{rel}:{hashlib.sha256(raw).hexdigest()}\n".encode())
-print(state.hexdigest())
-PY
-)
+planned=$(python3 -B "$ROOT/scripts/cli_stamp.py" plan "$out_bin" "$stamp_file" "$profile_key")
+{ read -r cli_state; read -r cli_digest; player_sources=$(cat); } <<EOF
+$planned
+EOF
 
 need_cli=1
-if [ "$force_cli" != "1" ] && [ -f "$out_bin" ] && [ -f "$stamp_file" ]; then
-  if python3 -B - "$ROOT" "$out_bin" "$stamp_file" "$cli_digest" <<'PY'
-import hashlib, json, sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-out_bin = Path(sys.argv[2])
-stamp_file = Path(sys.argv[3])
-expected_digest = sys.argv[4]
-sys.path.insert(0, str(root / "scripts"))
-import player_sources
-
-try:
-    meta = json.loads(stamp_file.read_text(encoding="utf-8"))
-    st = out_bin.stat()
-except (OSError, ValueError):
-    sys.exit(1)
-if not isinstance(meta, dict):
-    sys.exit(1)
-if meta.get("inputDigest") != expected_digest:
-    sys.exit(1)
-if meta.get("size") != st.st_size or meta.get("mtimeNs") != st.st_mtime_ns:
-    sys.exit(1)
-if player_sources.compare(out_bin) != "same":
-    sys.exit(1)
-if hashlib.sha256(out_bin.read_bytes()).hexdigest() != meta.get("binarySha256"):
-    sys.exit(1)
-sys.exit(0)
-PY
-  then
-    need_cli=0
-    echo "==> [build] Reusing up-to-date target/release/engine$exe (pass --force or PE_FORCE_CLI=1 to rebuild)"
-  fi
+if [ "$force_cli" != "1" ] && [ "$cli_state" = same ]; then
+  need_cli=0
+  echo "==> [build] Reusing up-to-date target/release/engine$exe (pass --force or PE_FORCE_CLI=1 to rebuild)"
 fi
 
 need_wasm=0
@@ -306,31 +231,8 @@ build_cli_now() {
   else
     cp -p "$raw_bin" "$tmp_bin"
   fi
-  python3 -B "$ROOT/scripts/player_sources.py" mark "$tmp_bin" "$player_sources"
-  python3 -B "$ROOT/scripts/release_env.py" host "$tmp_bin"
-  mv -f "$tmp_bin" "$out_bin"
-  chmod 755 "$out_bin"
+  python3 -B "$ROOT/scripts/cli_stamp.py" publish "$tmp_bin" "$out_bin" "$stamp_file" "$profile_key" "$cli_digest" "$player_sources"
   rm -f "$raw_bin.publish.lock" "$tmp_bin.publish.lock" "$out_bin.publish.lock"
-  python3 -B - "$out_bin" "$stamp_file" "$cli_digest" "$profile_key" <<'PY'
-import hashlib, json, os, sys
-from pathlib import Path
-
-out_bin = Path(sys.argv[1])
-stamp_file = Path(sys.argv[2])
-input_digest = sys.argv[3]
-profile_key = sys.argv[4]
-st = out_bin.stat()
-payload = json.dumps({
-    "inputDigest": input_digest,
-    "profile": profile_key,
-    "size": st.st_size,
-    "mtimeNs": st.st_mtime_ns,
-    "binarySha256": hashlib.sha256(out_bin.read_bytes()).hexdigest(),
-}, indent=2, sort_keys=True) + "\n"
-tmp = stamp_file.with_name(stamp_file.name + ".tmp")
-tmp.write_text(payload, encoding="utf-8")
-os.replace(tmp, stamp_file)
-PY
 }
 
 # When BOTH CLI (`--slot pe`) and Wasm (`--slot wasm`) need rebuilding on POSIX with
@@ -373,25 +275,29 @@ if not doc.get("ready"):
     sys.exit("pe doctor reported ready=false: " + json.dumps(doc))
 ' "$doctor_json"
 
-for threads in "" "-threaded"; do
-  client="$ROOT/target/client$threads/player_bg.wasm"
-  case "$(python3 -B "$ROOT/scripts/player_sources.py" compare "$client")" in
-    other|none)
-      echo "==> [build] The browser player is outdated: ${client#"$ROOT"/} was built from other sources than this engine."
-      echo "            Web builds are refused until you run ${threads:+PE_WEB_THREADS=1 }./scripts/wasm.sh web"
-      ;;
-  esac
-done
-
-for player in "$ROOT/target/native/psychoengine-player$exe" "$ROOT/target/native/authoring/psychoengine-player$exe"; do
-  case "$(python3 -B "$ROOT/scripts/player_sources.py" compare "$player")" in
-    other|none)
-      echo "==> [build] The native player is outdated: ${player#"$ROOT"/} was built from other sources than this engine."
-      echo "            Native previews are refused until you run ./scripts/native.sh"
-      break
-      ;;
-  esac
-done
+# One word for each player: same, other, none (never marked) or missing.
+# shellcheck disable=SC2046
+set -- $(python3 -B "$ROOT/scripts/player_sources.py" compare --with "$player_sources" \
+  "$ROOT/target/client/player_bg.wasm" "$ROOT/target/client-threaded/player_bg.wasm" \
+  "$ROOT/target/native/psychoengine-player$exe" "$ROOT/target/native/authoring/psychoengine-player$exe")
+case "${1:-}" in
+  other|none)
+    echo "==> [build] The browser player is outdated: target/client/player_bg.wasm was built from other sources than this engine."
+    echo "            Web builds are refused until you run ./scripts/wasm.sh web"
+    ;;
+esac
+case "${2:-}" in
+  other|none)
+    echo "==> [build] The browser player is outdated: target/client-threaded/player_bg.wasm was built from other sources than this engine."
+    echo "            Web builds are refused until you run PE_WEB_THREADS=1 ./scripts/wasm.sh web"
+    ;;
+esac
+case "${3:-} ${4:-}" in
+  *other*|*none*)
+    echo "==> [build] A native player in target/native was built from other sources than this engine."
+    echo "            Native previews are refused until you run ./scripts/native.sh"
+    ;;
+esac
 
 # Lightweight daily cache size guard (<1 ms when already checked recently).
 python3 -B "$ROOT/scripts/release_env.py" prune-cache --auto >/dev/null 2>&1 || true
