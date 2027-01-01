@@ -269,6 +269,11 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                     let viewer = ViewerContext.for_seat(client, seat, team, anchor, [1.0f32, 0.0f32, 0.0f32])
                     viewer.anchor_id = move anchor_id
                     viewer.generation = gen
+                    // A page that comes back goes on with the number that the host expects next
+                    if rt.room.find_peer(client) is .Some(pi) {
+                        viewer.next_seq = rt.room.peers[pi].next_seq
+                        viewer.ack = rt.room.peers[pi].ack
+                    }
                     let tmp_st = SeatProjectionState.new()
                     let pkt = project_for_seat_with_state(
                         rt.room.config, rt.room.rules, rt.room.slab, rt.room.grid, viewer,
@@ -303,6 +308,13 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                 let own_full = rt.room.ownership_for_viewer_json(.Some(seat), team)
                 return HostReply.json(200u16, "{\"protocol\":${json_str_lit(PROTOCOL)},\"network\":${json_str_lit(rt.network_id)},\"client\":${json_str_lit(client)},\"seat\":${seat},\"generation\":${gen},\"mode\":\"lockstep\",\"handshake\":${rt.room.config.handshake_json()},\"ownership\":${own_full},\"from\":0,\"to\":${rt.room.tick()},\"serverTick\":${rt.room.tick()},\"digest\":${json_str_lit(rt.room.server.world.digest())},\"binaryDelta\":${want_bin},\"hotpatches\":${hp_entries},\"entities\":${std.text.from_utf8_lossy(ents_json.view_of())},\"roster\":${rt.roster_json()}}")
             } else if op == "input" {
+                // The player sends an input again, with its number, when the answer to it got lost
+                if json_u32_field(val, "sequence") is .Some(number) && rt.room.find_peer(client) is .Some(pi) {
+                    let peer = rt.room.peers[pi]
+                    if number > 0u32 && number + 1u32 == peer.next_seq {
+                        return HostReply.json(200u16, "{\"sequence\":${number},\"requestedTick\":${peer.last_requested},\"tick\":${rt.room.tick()},\"repeated\":true}")
+                    }
+                }
                 let sres = try rt.room.submit_record(client, val)
                 match sres {
                     .Ok((seq, req_tick)) => {

@@ -615,6 +615,7 @@ pub enum BankGraphOp {
     Delay { input: str, seconds: f32, feedback: f32, mix: Control, ping_pong: bool }
     Reverb { input: str, room: f32, damping: f32, mix: Control, ir: Option<IrSpec>, ir_idx: Option<u64> }
     Drive { input: str, amount: Control, mix: Control }
+    Unit { spec: UnitSpec }
 }
 
 pub struct BankGraphNode {
@@ -642,6 +643,46 @@ pub struct BankPlan {
     pub live_cost: u64
     pub delay_frames: u32
     pub steady: bool
+    /// Whether a node is a unit or has a control that follows a node.
+    pub wired: bool
+    /// Each node in `order` writes the slot of its place there. `ports` has the first slot of its
+    /// further results, which follow all of these.
+    pub ports: Vec<u64>
+    pub slots: u64
+    pub out: u64
+}
+
+/// The node that `name` means, and which of its ports. A node whose own name has a dot goes first.
+fn bank_node_named(nodes: [BankGraphNode], name: str) -> Option<(u64, Option<u64>)> {
+    for i in 0u64..nodes.len() { if nodes[i].id == name { return .Some((i, .None)) } }
+    for i in 0u64..nodes.len() {
+        if nodes[i].op is .Unit { spec } {
+            for k in 0u64..spec.kind.port_count() { if name == "${nodes[i].id}.${spec.kind.port_name(k)}" { return .Some((i, .Some(k))) } }
+        }
+    }
+    .None
+}
+
+fn BankPlan.slot_named(p: BankPlan, name: str) -> Option<u64> {
+    let .Some((node, port)) = bank_node_named(p.nodes.view_of(), name) else { return .None }
+    for s in 0u64..p.order.len() {
+        if p.order[s] == node { return .Some(if port is .Some(k) { p.ports[s] + k } else { s }) }
+    }
+    .None
+}
+
+/// A control as the voice reads it, also one that follows a node.
+fn BankPlan.lane(p: BankPlan, c: Control) -> BankLane {
+    let lane = BankLane.from_control(c)
+    if c is .Signal { node, scale, bias, lo, hi } && p.slot_named(node) is .Some(slot) {
+        lane.kind = 3u8
+        lane.slot = slot.to_u32()
+        lane.scale = scale
+        lane.bias = bias
+        lane.fixed = lo
+        lane.most = hi
+    }
+    lane
 }
 
 priv fn bank_op_edges(op: BankGraphOp) -> Vec<str> {
@@ -654,8 +695,44 @@ priv fn bank_op_edges(op: BankGraphOp) -> Vec<str> {
         }
         .Multiply { a, b } => { out.push(a.clone()); out.push(b.clone()) }
         .Mix { inputs } => { for i in 0u64..inputs.len() { out.push(inputs[i].clone()) } }
+        .Unit { spec } => { for i in 0u64..spec.inputs.len() { out.push(spec.inputs[i].clone()) } }
+    }
+    // Controls that follow a node come after the inputs, so those keep their places.
+    match op {
+        .Sample { rate, .. } => control_edge(mut out, rate)
+        .Oscillator { hz, depth, .. } => { control_edge(mut out, hz); control_edge(mut out, depth) }
+        .Gain { gain, pan, .. } => { control_edge(mut out, gain); control_edge(mut out, pan) }
+        .Filter { hz, .. } => control_edge(mut out, hz)
+        .Delay { mix, .. } => control_edge(mut out, mix)
+        .Drive { amount, mix, .. } => { control_edge(mut out, amount); control_edge(mut out, mix) }
+        .Unit { spec } => { for i in 0u64..spec.controls.len() { control_edge(mut out, spec.controls[i]) } }
+        _ => {}
     }
     out
+}
+
+/// The recording that a node reads, or none.
+fn bank_op_file(op: BankGraphOp) -> str {
+    match op {
+        .Sample { file, .. } => file.clone()
+        .Reverb { ir, .. } => if ir is .Some(spec) { spec.file.clone() } else { "" }
+        .Unit { spec } => spec.file.clone()
+        _ => ""
+    }
+}
+
+/// Whether the node is a unit or has a control that follows a node.
+priv fn bank_op_wired(op: BankGraphOp) -> bool {
+    match op {
+        .Unit { .. } => true
+        .Oscillator { hz, depth, .. } => hz is .Signal { .. } || depth is .Signal { .. }
+        .Sample { rate, .. } => rate is .Signal { .. }
+        .Gain { gain, pan, .. } => gain is .Signal { .. } || pan is .Signal { .. }
+        .Filter { hz, .. } => hz is .Signal { .. }
+        .Delay { mix, .. } => mix is .Signal { .. }
+        .Drive { amount, mix, .. } => amount is .Signal { .. } || mix is .Signal { .. }
+        _ => false
+    }
 }
 
 priv fn bank_op_cost(op: BankGraphOp) -> u64 {
@@ -665,6 +742,7 @@ priv fn bank_op_cost(op: BankGraphOp) -> u64 {
         .Delay { .. } | .Filter { .. } => 3u64
         .Oscillator { .. } | .Noise { .. } => 2u64
         .Mix { inputs } => (inputs.len() + 2u64) / 3u64
+        .Unit { spec } => spec.cost()
         _ => 1u64
     }
 }

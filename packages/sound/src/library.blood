@@ -175,10 +175,53 @@ priv fn parse_dsp_library(raw: std.json.Value) -> Result<DspLibrary, str> {
 
 priv fn rewrite_socket(v: std.json.Value, wires: pe_codec.SortedMap<str>) -> Result<std.json.Value, str> {
     let .Some(key) = v.as_str() else { return .Err("DSP node edge must be a local name") }
-    let .Some(mapped) = wires.get_cloned(key) else {
-        return .Err("DSP body references undeclared input or node ${key}")
+    if wires.get_cloned(key) is .Some(mapped) { return .Ok(std.json.Value.Str { value: move mapped }) }
+    // `clock.beat` reads a further result of `clock`.
+    if pe_plugin.sound_port_owner(key) is .Some(owner) && wires.get_cloned(owner) is .Some(mapped) {
+        return .Ok(std.json.Value.Str { value: "${mapped}${key[owner.len()..key.len()]}" })
     }
-    .Ok(std.json.Value.Str { value: move mapped })
+    .Err("DSP body references undeclared input or node ${key}")
+}
+
+/// A field of a body node that may name another one, or stand for a control of the library node.
+priv fn rewrite_control(
+    v: std.json.Value, wires: pe_codec.SortedMap<str>, controls: pe_codec.SortedMap<std.json.Value>, mut used: Vec<str>,
+) -> Result<std.json.Value, str> {
+    let .Object { keys, values } = v else { return .Ok(v.clone()) }
+    if keys.len() == 1u64 && keys[0u64] == "control" {
+        let .Some(cname) = sound_text(v, "control") else { return .Err("a DSP control reference contains only control") }
+        let _ = lib_insert_unique(mut used, cname)
+        let .Some(cval) = controls.get_view(cname) else { return .Err("undeclared DSP control ${cname}") }
+        return .Ok(lib_clone_val(cval.to_owned()))
+    }
+    if sound_text(v, "node") is .None { return .Ok(v.clone()) }
+    let ks = Vec.with_capacity<str>(keys.len())
+    let vs = Vec.with_capacity<std.json.Value>(keys.len())
+    for i in 0u64..keys.len() {
+        ks.push(keys[i].clone())
+        vs.push(if keys[i] == "node" { rewrite_socket(values[i], wires)? } else { values[i].clone() })
+    }
+    .Ok(std.json.Value.Object { keys: move ks.items, values: move vs.items })
+}
+
+/// One entry of `inputs`: a name, or what a mixer does with it.
+priv fn rewrite_entry(
+    v: std.json.Value, wires: pe_codec.SortedMap<str>, controls: pe_codec.SortedMap<std.json.Value>, mut used: Vec<str>,
+) -> Result<std.json.Value, str> {
+    let .Object { keys, values } = v else { return rewrite_socket(v, wires) }
+    let ks = Vec.with_capacity<str>(keys.len())
+    let vs = Vec.with_capacity<std.json.Value>(keys.len())
+    for i in 0u64..keys.len() {
+        ks.push(keys[i].clone())
+        vs.push(if values[i].as_str() is .Some(_) { rewrite_socket(values[i], wires)? } else { rewrite_control(values[i], wires, controls, mut used)? })
+    }
+    .Ok(std.json.Value.Object { keys: move ks.items, values: move vs.items })
+}
+
+/// Whether a node of the graph answers to this name, also as one of its ports.
+priv fn lib_known(ids: [str], name: str) -> bool {
+    if lib_vec_contains(ids, name) { return true }
+    match pe_plugin.sound_port_owner(name) { .Some(owner) => lib_vec_contains(ids, owner), .None => false }
 }
 
 priv fn expand_dsp_body(
@@ -193,40 +236,27 @@ priv fn expand_dsp_body(
         let .Object { keys, values } = row else { return .Err("DSP body must contain graph nodes") }
         let ntype = sound_text(row, "type") ?? ""
         if ntype == "plugin" { return .Err("DSP library bodies cannot nest plugin nodes") }
-        if ntype == "sample" { return .Err("DSP library bodies cannot read samples") }
+        if ntype == "sample" || sound_text(row, "file") is .Some(_) { return .Err("DSP library bodies cannot read samples") }
         let new_keys = Vec.with_capacity<str>(keys.len())
         let new_vals = Vec.with_capacity<std.json.Value>(values.len())
         for ki in 0u64..keys.len() {
             let k = keys[ki]
             let v = values[ki].clone()
-            let nv: std.json.Value = if k == "id" || k == "input" || k == "a" || k == "b" {
+            let nv: std.json.Value = if k == "id" || k == "input" || (ntype == "multiply" && (k == "a" || k == "b")) {
                 rewrite_socket(v, wires)?
             } else if k == "modulator" && !(v is .Null) {
+                rewrite_socket(v, wires)?
+            } else if v.as_str() is .Some(_) && pe_plugin.sound_field_names_node(k) {
                 rewrite_socket(v, wires)?
             } else if k == "inputs" {
                 let .List { items } = v else { return .Err("mix.inputs must be a list") }
                 let mapped_list = Vec.with_capacity<std.json.Value>(items.len())
                 for mi in 0u64..items.len() {
-                    mapped_list.push(rewrite_socket(items[mi].clone(), wires)?)
+                    mapped_list.push(rewrite_entry(items[mi], wires, controls, mut used)?)
                 }
                 std.json.Value.List { items: move mapped_list.items }
             } else {
-                let is_ctrl_ref = match v {
-                    .Object { keys: cks, .. } => cks.len() == 1u64 && cks[0u64] == "control"
-                    _ => false
-                }
-                if is_ctrl_ref {
-                    let .Some(cname) = sound_text(v, "control") else {
-                        return .Err("a DSP control reference contains only control")
-                    }
-                    let _ = lib_insert_unique(mut used, cname)
-                    let .Some(cval) = controls.get_view(cname) else {
-                        return .Err("undeclared DSP control ${cname}")
-                    }
-                    lib_clone_val(cval.to_owned())
-                } else {
-                    move v
-                }
+                rewrite_control(v, wires, controls, mut used)?
             }
             new_keys.push(k.clone())
             new_vals.push(move nv)
@@ -265,21 +295,15 @@ priv fn expand_graph_plugins(
             return .Err("duplicate or invalid node id ${nid}")
         }
     }
-    if output_name is .Some(on) && !lib_vec_contains(reserved.view_of(), on) {
+    if output_name is .Some(on) && !lib_known(reserved.view_of(), on) {
         return .Err("unknown graph output")
     }
     let last_id = sound_text(list[list.len() - 1u64], "id") ?? ""
     let avoid = Vec.with_capacity<str>(reserved.len() * 2u64)
     for i in 0u64..reserved.len() { avoid.push(reserved[i].clone()) }
     for i in 0u64..list.len() {
-        for wk in ["input", "a", "b", "modulator"] {
-            if sound_text(list[i], wk) is .Some(wid) { let _ = lib_insert_unique(mut avoid, wid) }
-        }
-        if sound_part(list[i], "inputs") is .List { items: ins } {
-            for k in 0u64..ins.len() {
-                if ins[k].as_str() is .Some(wid) { let _ = lib_insert_unique(mut avoid, wid) }
-            }
-        }
+        let reads = pe_plugin.sound_node_reads(list[i])
+        for k in 0u64..reads.len() { let _ = lib_insert_unique(mut avoid, reads[k]) }
     }
 
     let seq = 0u64
@@ -332,7 +356,7 @@ priv fn expand_graph_plugins(
             let .Some(src_id) = call_inputs.get_cloned(def.inputs[ki]) else {
                 return .Err("${call_id} requires the declared inputs and only declared controls")
             }
-            if !lib_vec_contains(reserved.view_of(), src_id) {
+            if !lib_known(reserved.view_of(), src_id) {
                 return .Err("${call_id} requires the declared inputs and only declared controls")
             }
         }
@@ -360,7 +384,7 @@ priv fn expand_graph_plugins(
                 let _ = call_controls.insert(p.name.clone(), std.json.Value.from_f64(p.default.to_f64()))
             }
             if call_controls.get_view(p.name) is .Some(ctrl_v) {
-                let _ = parse_control(ctrl_v.to_owned(), p.default, continuous, params, p.name, p.min, p.max, 0xffff_ffffu32)?
+                let _ = bank_control(ctrl_v.to_owned(), p.default, continuous, params, p.name, p.min, p.max, 0xffff_ffffu32)?
             }
         }
 

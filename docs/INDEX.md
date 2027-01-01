@@ -106,7 +106,8 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | --- | --- |
 | [audio.md](audio.md) | Deterministic 48 kHz procedural sound graphs, cues, buses, voice limits, convolution/algorithmic reverb, and `audio.render`. |
 | [spatial-audio.md](spatial-audio.md) | 3D positional audio (`graphMix.spatial`): binaural HRTF, distance curves, air absorption, Doppler, physics occlusion, diffraction, reverb zones, and portals. |
-| [continuous-audio.md](continuous-audio.md) | Continuous streaming DSP graphs, real-time audio parameters (`f.sound_parameter`), and `f.move_sound`/`f.stop_sound`. |
+| [sound-graph-nodes.md](sound-graph-nodes.md) | Clocks, counters, chance, triggered envelopes, maths, mixers, stereo delays and granular nodes for sound graphs, and controls that follow another node. |
+| [continuous-audio.md](continuous-audio.md) | Continuous streaming DSP graphs, real-time audio parameters for all sounds or one (`f.sound_parameter`, `f.tune_sound`), triggers, and `f.move_sound`/`f.stop_sound`. |
 | [sample-reader.md](sample-reader.md) | Play imported PCM16 WAV and streamed ADPCM/FLAC assets inside procedural audio graphs via `sample` nodes. |
 | [sound-cursors.md](sound-cursors.md) | Deterministic simulation-owned playback cursors (`f.sound_cursor`, `f.sound_control`) with seek, pause, and rate control. |
 | [audio-loops.md](audio-loops.md) | Author seamless beat-length music and ambience loops with the Audio plugin package. |
