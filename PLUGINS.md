@@ -217,7 +217,7 @@ The following IDs come from the [CLI registry](targets/pe/src/plugin_catalog.blo
 | `pe-physics-debugger` | `plugins/physics-debugger` | `physics-debugger` | — | `2 / 0` | Recordings of a physics run (`CVD1`): body, contact, joint and query telemetry, and the first difference between two runs |
 | `pe-insights` | `plugins/insights` | `insights` | — | `2 / 0` | Frame profiler panel: percentiles, hitches, allocation hot spots, Chrome/Perfetto trace export |
 
-The **26 registered plugins** provide **271 plugin commands** and **116 component schemas**. No commands or MCP tools share a name.
+The **26 registered plugins** provide **272 plugin commands** and **116 component schemas**. No commands or MCP tools share a name.
 
 ---
 
