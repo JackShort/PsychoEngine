@@ -223,7 +223,7 @@ priv fn block_softness_into(held: HeldJoint, rows: [JointRow], bodies: [SolverBo
             let blk = r_rigid && (rows[cu].kind is .Rigid) && (r_ang == rows[cu].axis.is_angular())
             if !(blk || r == c) { continue }
             let x = own[r][c]
-            if r >= pin && has_pinned {
+            if r >= pin && has_pinned && rows[ru].joint_index == held.joint {
                 for ii in 0u64..pin {
                     for kk in 0u64..pin {
                         x -= ms0 * own[r][ii] * hm[ii][kk] * own[c][kk]
@@ -269,6 +269,8 @@ pub struct JointTree {
     pub planned: Vec<HeldJoint>
     selectors: Vec<TreeSelector>
     pub links: Vec<TreeLink>
+    /// Which of `held` the links hold. The others close loops.
+    in_tree: Vec<bool>
     pub all_rigid: bool
     pub has_loops: bool
     pub ready_has: bool
@@ -285,6 +287,7 @@ pub fn JointTree.new() -> JointTree {
         planned: Vec.new<HeldJoint>()
         selectors: Vec.new<TreeSelector>()
         links: Vec.new<TreeLink>()
+        in_tree: Vec.new<bool>()
         all_rigid: true
         has_loops: false
         ready_has: false
@@ -333,9 +336,26 @@ priv fn JointTree.gather(mut jt: JointTree, rows: [JointRow], bodies: [SolverBod
                 h.count += 1u64
             }
         }
-        if h.count > 0u64 { jt.held.push(h) }
+        if h.count > 0u64 && !jt.joins_held(h, rows) { jt.held.push(h) }
         at = end
     }
+}
+
+/// A rope or a spring beside the joint of the same two bodies is held with it, or it would close a loop.
+@deterministic
+priv fn JointTree.joins_held(mut jt: JointTree, h: HeldJoint, rows: [JointRow]) -> bool {
+    for r in 0u64..h.count { if rows[h.rows[r].to_u64()].kind is .Rigid { return false } }
+    for k in 0u64..jt.held.len() {
+        let same = (jt.held[k].pair.a == h.pair.a && jt.held[k].pair.b == h.pair.b)
+            || (jt.held[k].pair.a == h.pair.b && jt.held[k].pair.b == h.pair.a)
+        if !same || jt.held[k].count + h.count > 8u64 { continue }
+        for r in 0u64..h.count {
+            jt.held[k].rows[jt.held[k].count] = h.rows[r]
+            jt.held[k].count += 1u64
+        }
+        return true
+    }
+    false
 }
 
 @deterministic
@@ -359,6 +379,8 @@ priv fn JointTree.plan(mut jt: JointTree, nb: u64) {
     // Each link holds several dense matrices. Avoid moving them as the
     // breadth-first traversal appends at most one link per held joint.
     jt.links.reserve(jt.held.len())
+    jt.in_tree.clear()
+    for _ in 0u64..jt.held.len() { jt.in_tree.push(false) }
     let start = Vec.with_capacity<u32>(nb + 2u64)
     for _ in 0u64..(nb + 2u64) { start.push(0u32) }
     for k in 0u64..jt.held.len() {
@@ -411,6 +433,7 @@ priv fn JointTree.plan(mut jt: JointTree, nb: u64) {
                     seen[child.to_u64()] = true
                     walk.push(child)
                 }
+                jt.in_tree[k] = true
                 jt.links.push(TreeLink {
                     held: h, index: k.to_u32(), parent, child,
                     to_parent: [[0.0; 6]; 8], to_child: [[0.0; 6]; 8],
@@ -508,8 +531,9 @@ priv fn prepare_tree_link(mut link: TreeLink, rows: [JointRow], bodies: [SolverB
 @deterministic
 priv fn solve_tree_link_up(mut link: TreeLink, rows: [JointRow], bodies: [SolverBody], inv_h: f64, bias: bool, mut push: [[f64; 6]]) {
     let n = link.held.count
-    let ai = link.held.pair.a.to_u64()
-    let bi = link.held.pair.b.to_u64()
+    let pair = link.held.pair
+    let ai = pair.a.to_u64()
+    let bi = pair.b.to_u64()
     let av = bodies[ai].v
     let aw = bodies[ai].w
     let bv = bodies[bi].v
@@ -521,8 +545,11 @@ priv fn solve_tree_link_up(mut link: TreeLink, rows: [JointRow], bodies: [Solver
     let child_u = child.to_u64()
     for r in 0u64..n {
         let rk = link.held.rows[r].to_u64()
-        let spd = rows[rk].axis.n.dot(dv) + rows[rk].axis.ra.dot(aw) - rows[rk].axis.rb.dot(bw)
-        let x = -spd
+        let x = if rows[rk].pair.a == pair.a {
+            rows[rk].axis.rb.dot(bw) - rows[rk].axis.n.dot(dv) - rows[rk].axis.ra.dot(aw)
+        } else {
+            rows[rk].axis.n.dot(dv) + rows[rk].axis.rb.dot(aw) - rows[rk].axis.ra.dot(bw)
+        }
         if bias {
             x += rows[rk].target(inv_h)
             for c in 0u64..n { x -= link.soft[r][c] * rows[link.held.rows[c].to_u64()].impulse }
@@ -621,8 +648,13 @@ priv fn tree_link_apply(
         rows[ku].impulse = next
         if std.f64.abs(dj) >= 1.0e-14 {
             let ax_n = rows[ku].axis.n
-            va.apply_axis_impulse(ax_n, rows[ku].axis.ia, dj, 1.0)
-            vb.apply_axis_impulse(ax_n, rows[ku].axis.ib, dj, -1.0)
+            if rows[ku].pair.a == link.held.pair.a {
+                va.apply_axis_impulse(ax_n, rows[ku].axis.ia, dj, 1.0)
+                vb.apply_axis_impulse(ax_n, rows[ku].axis.ib, dj, -1.0)
+            } else {
+                vb.apply_axis_impulse(ax_n, rows[ku].axis.ia, dj, 1.0)
+                va.apply_axis_impulse(ax_n, rows[ku].axis.ib, dj, -1.0)
+            }
         }
     }
     solver_vel_store(mut bodies, ai, va)
@@ -630,7 +662,7 @@ priv fn tree_link_apply(
 }
 
 @deterministic
-priv fn JointTree.prepare(mut jt: JointTree, rows: [JointRow], bodies: [SolverBody], bias: bool) -> bool {
+fn JointTree.prepare(mut jt: JointTree, rows: [JointRow], bodies: [SolverBody], bias: bool) -> bool {
     if jt.must_gather(rows, bias) {
         jt.gather(rows, bodies, bias)
         let exact_eq = jt.held.len() == jt.planned.len()
@@ -699,25 +731,32 @@ priv fn JointTree.prepare(mut jt: JointTree, rows: [JointRow], bodies: [SolverBo
     true
 }
 
+/// Leaves in `rest` of each link what its rows have to push in addition.
+@deterministic
+fn JointTree.find_impulses(mut jt: JointTree, rows: [JointRow], bodies: [SolverBody], inv_h: f64, bias: bool) {
+    let nb = bodies.len()
+    let nlinks = jt.links.len()
+    let push_sl = jt.push_scratch.slice_mut(0u64, nb)
+    let links_sl = jt.links.slice_mut(0u64, nlinks)
+    for i in 0u64..nb { push_sl[i] = [0.0; 6] }
+    let li = nlinks
+    while li > 0u64 {
+        li -= 1u64
+        solve_tree_link_up(mut links_sl[li], rows, bodies, inv_h, bias, mut push_sl)
+    }
+    for i in 0u64..nb { push_sl[i] = [0.0; 6] }
+    for li2 in 0u64..nlinks { solve_tree_link_down(mut links_sl[li2], mut push_sl) }
+}
+
 @deterministic
 pub fn JointTree.solve(mut jt: JointTree, mut rows: [JointRow], mut bodies: [SolverBody], inv_h: f64, bias: bool) -> bool {
     let nb = bodies.len()
     while jt.push_scratch.len() < nb { jt.push_scratch.push([0.0; 6]) }
     for _ in 0u64..TREE_STEPS {
         if !jt.prepare(rows, bodies, bias) { return false }
+        jt.find_impulses(rows, bodies, inv_h, bias)
         let nlinks = jt.links.len()
-        let push_sl = jt.push_scratch.slice_mut(0u64, nb)
         let links_sl = jt.links.slice_mut(0u64, nlinks)
-        for i in 0u64..nb { push_sl[i] = [0.0; 6] }
-        let li = nlinks
-        while li > 0u64 {
-            li -= 1u64
-            solve_tree_link_up(mut links_sl[li], rows, bodies, inv_h, bias, mut push_sl)
-        }
-        for i in 0u64..nb { push_sl[i] = [0.0; 6] }
-        for li2 in 0u64..nlinks {
-            solve_tree_link_down(mut links_sl[li2], mut push_sl)
-        }
         let share: f64 = 1.0
         let has_stop = false
         let stop_k: u32 = 0u32

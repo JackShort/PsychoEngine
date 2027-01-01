@@ -430,6 +430,8 @@ pub struct JointWorkspace {
     pub tangled_val: bool
     pub gradient: JointGradient
     pub guided: bool
+    /// The speeds are those that the joints want, and nothing else pushed since
+    settled: bool = false
     /// For `PhysicsTally`: joints solved by a pass, and exactly
     passed: u64 = 0u64
     exact: u64 = 0u64
@@ -463,6 +465,7 @@ pub fn JointWorkspace.begin(mut ws: JointWorkspace, bodies: [SolverBody]) {
     ws.spans.clear()
     ws.tree.restart(bodies)
     ws.gradient.restart()
+    ws.settled = false
 }
 
 @deterministic
@@ -497,14 +500,34 @@ pub fn JointWorkspace.is_tangled(mut ws: JointWorkspace, bodies: [SolverBody]) -
         let nr = ws.rows.len()
         while cur < nr {
             let ji = ws.rows[cur].joint_index
-            pairs.push(ws.rows[cur].pair)
-            cur += 1u64
-            while cur < nr && ws.rows[cur].joint_index == ji { cur += 1u64 }
+            let pair = ws.rows[cur].pair
+            let guest = true
+            while cur < nr && ws.rows[cur].joint_index == ji {
+                if ws.rows[cur].kind is .Rigid { guest = false }
+                cur += 1u64
+            }
+            // See `JointTree.joins_held`
+            if guest {
+                guest = false
+                for k in 0u64..pairs.len() {
+                    if (pairs[k].a == pair.a && pairs[k].b == pair.b) || (pairs[k].a == pair.b && pairs[k].b == pair.a) { guest = true }
+                }
+            }
+            if !guest { pairs.push(pair) }
         }
         ws.tangled_val = count_joint_loops(pairs.view_of(), bodies) * JOINTS_PER_LOOP > pairs.len()
         ws.tangled_known = true
     }
     ws.tangled_val
+}
+
+/// Solves the joints for good if they form a tree, or nearly one. A joint by itself is as quick with a pass.
+@deterministic
+priv fn JointWorkspace.settle_exactly(mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, bias: bool) -> bool {
+    let nr = ws.rows.len()
+    if nr < 4u64 || ws.rows[0u64].joint_index == ws.rows[nr - 1u64].joint_index || ws.is_tangled(bodies) { return false }
+    ws.exact += 1u64
+    ws.tree.settle_exactly(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, bias)
 }
 
 @deterministic
@@ -519,6 +542,9 @@ pub fn JointWorkspace.solve_trees(mut ws: JointWorkspace, mut bodies: [SolverBod
 
 @deterministic
 pub fn JointWorkspace.solve_there(mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, joints_only: bool) {
+    if ws.settled { return }
+    ws.settled = ws.settle_exactly(mut bodies, inv_h, true)
+    if ws.settled { ws.guided = false; return }
     ws.guided = joints_only && ws.is_tangled(bodies)
     if ws.guided {
         ws.gradient.before(ws.rows.view_of(), bodies, inv_h, true)
@@ -530,6 +556,12 @@ pub fn JointWorkspace.solve_there(mut ws: JointWorkspace, mut bodies: [SolverBod
 
 @deterministic
 pub fn JointWorkspace.solve_back(mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, pass: u64, passes: JointPasses, alone: bool) -> f64 {
+    if ws.settled {
+        // Contacts have pushed since. Who has any goes on until they agree with the joints.
+        if alone { return 0.0 }
+        ws.settled = ws.settle_exactly(mut bodies, inv_h, true)
+        if ws.settled { return F64_INF }
+    }
     let nr = ws.rows.len()
     if ws.guided {
         let _ = ws.solve_pass(mut bodies, inv_h, true, false, false)
@@ -545,6 +577,7 @@ pub fn JointWorkspace.solve_back(mut ws: JointWorkspace, mut bodies: [SolverBody
 @deterministic
 pub fn JointWorkspace.settle(mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, first: u64, passes: JointPasses) -> bool {
     if passes.bias <= 1u64 { return false }
+    if ws.settled { return true }
     for pass in first..(passes.bias - 1u64) {
         if ws.is_tangled(bodies) {
             ws.solve_there(mut bodies, inv_h, true)
@@ -570,6 +603,8 @@ pub fn JointWorkspace.relax(mut ws: JointWorkspace, mut bodies: [SolverBody], in
         ws.rows[i].refresh_hinge(bodies[pair.a.to_u64()], bodies[pair.b.to_u64()])
     }
     ws.spans.clear()
+    ws.settled = false
+    if ws.settle_exactly(mut bodies, inv_h, false) { return }
     for pass in 0u64..passes.relax {
         let done = if guided {
             ws.gradient.before(ws.rows.view_of(), bodies, inv_h, false)

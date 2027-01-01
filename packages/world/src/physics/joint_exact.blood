@@ -1,0 +1,109 @@
+/// Solves a skeleton exactly, its stops included, instead of closing in on it pass by pass.
+///
+/// The tree gives the one answer to a set of rows that push. What is left is to find that set: a stop that
+/// would have to pull lets go, one that is run over takes hold, and the tree is solved again. Most
+/// substeps keep the set of the one before, and are done at once.
+namespace world
+
+/// Rounds over what pushes. After the last one a skeleton keeps what it has: the next substep goes on from there.
+priv const EXACT_ROUNDS: u64 = 8u64
+/// Speed, in m/s, by which a row may be missed
+priv const EXACT_SPEED: f64 = 1.0e-4
+
+/// What a row lets its two bodies do, by the bodies of the row itself: a rope may name them the other way round.
+@deterministic
+@inline(always)
+priv fn row_speed_of(row: view JointRow, bodies: [SolverBody]) -> f64 {
+    let a: view SolverBody = bodies[row.pair.a.to_u64()]
+    let b: view SolverBody = bodies[row.pair.b.to_u64()]
+    row.axis.n.dot(a.v.sub(b.v)) + row.axis.ra.dot(a.w) - row.axis.rb.dot(b.w)
+}
+
+@deterministic
+@inline(always)
+priv fn push_row(mut row: JointRow, mut bodies: [SolverBody], next: f64) {
+    let add = next - row.impulse
+    row.impulse = next
+    if std.f64.abs(add) < 1.0e-14 { return }
+    bodies[row.pair.a.to_u64()].apply_axis_impulse(row.axis.n, row.axis.ia, add, 1.0)
+    bodies[row.pair.b.to_u64()].apply_axis_impulse(row.axis.n, row.axis.ib, add, -1.0)
+}
+
+/// Solves the joints for good. False if it cannot: then the passes have to do it.
+@deterministic
+fn JointTree.settle_exactly(mut jt: JointTree, mut rows: [JointRow], mut bodies: [SolverBody], inv_h: f64, bias: bool) -> bool {
+    let nb = bodies.len()
+    while jt.push_scratch.len() < nb { jt.push_scratch.push([0.0; 6]) }
+    for round in 0u64..EXACT_ROUNDS {
+        let last = round + 1u64 == EXACT_ROUNDS
+        if !jt.prepare(rows, bodies, bias) {
+            if !jt.held.is_empty() { return false }
+        } else {
+            jt.find_impulses(rows, bodies, inv_h, bias)
+            if !last && !jt.all_rigid && jt.let_go(mut rows, mut bodies) { continue }
+            for li in 0u64..jt.links.len() {
+                tree_link_apply(mut jt.links[li], mut rows, mut bodies, 1.0, false, 0u32, 0.0)
+            }
+        }
+        if last { return true }
+        let more = jt.take_hold(mut rows, mut bodies, inv_h, bias)
+        if jt.has_loops && jt.close_loops(mut rows, mut bodies, inv_h, bias) { more = true }
+        if !more { return true }
+    }
+    true
+}
+
+/// Rows that the answer drives past what they can do stay at their limit, and the others are solved without them.
+@deterministic
+priv fn JointTree.let_go(jt: JointTree, mut rows: [JointRow], mut bodies: [SolverBody]) -> bool {
+    let any = false
+    for li in 0u64..jt.links.len() {
+        let link: view TreeLink = jt.links[li]
+        for r in 0u64..link.held.count {
+            let k = link.held.rows[r].to_u64()
+            let next = rows[k].impulse + link.rest[r]
+            if next >= rows[k].min_j && next <= rows[k].max_j { continue }
+            let bound = if next < rows[k].min_j { rows[k].min_j } else { rows[k].max_j }
+            push_row(mut rows[k], mut bodies, bound)
+            any = true
+        }
+    }
+    any
+}
+
+/// Rows that stand aside although they should push begin to do so.
+@deterministic
+priv fn JointTree.take_hold(jt: JointTree, mut rows: [JointRow], mut bodies: [SolverBody], inv_h: f64, bias: bool) -> bool {
+    let any = false
+    for i in 0u64..jt.selectors.len() {
+        let k = jt.selectors[i].row.to_u64()
+        if rows[k].pushes(bias) || rows[k].axis.eff_mass <= 0.0 { continue }
+        if !bias && (!(rows[k].kind is .Limit) || rows[k].slack > 0.0) { continue }
+        let miss = (if bias { rows[k].target(inv_h) } else { 0.0 }) - row_speed_of(rows[k], bodies)
+            - (if bias { rows[k].gamma * rows[k].impulse } else { 0.0 })
+        let worth = if rows[k].axis.is_angular() { EXACT_SPEED / SETTLED_ARM } else { EXACT_SPEED }
+        if std.f64.abs(miss) <= worth { continue }
+        let next = pe_math.f64_clamp(rows[k].impulse + miss / (rows[k].axis.inv_mass + rows[k].gamma), rows[k].min_j, rows[k].max_j)
+        if next == rows[k].impulse { continue }
+        push_row(mut rows[k], mut bodies, next)
+        any = true
+    }
+    any
+}
+
+/// Joints that close a loop are not part of the tree. They are solved after it, and it after them.
+@deterministic
+priv fn JointTree.close_loops(jt: JointTree, mut rows: [JointRow], mut bodies: [SolverBody], inv_h: f64, bias: bool) -> bool {
+    let most = 0.0
+    for k in 0u64..jt.held.len() {
+        if jt.in_tree[k] { continue }
+        let first = jt.held[k].rows[0u64].to_u64()
+        while first > 0u64 && rows[first - 1u64].joint_index == jt.held[k].joint { first -= 1u64 }
+        let end = first + 1u64
+        while end < rows.len() && rows[end].joint_index == jt.held[k].joint { end += 1u64 }
+        let pair = jt.held[k].pair
+        let change = solve_joint_measured_at(mut rows[first..end], mut bodies, pair.a.to_u64(), pair.b.to_u64(), inv_h, bias, true)
+        if change > most { most = change }
+    }
+    most > EXACT_SPEED * EXACT_SPEED
+}
