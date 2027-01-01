@@ -1,0 +1,139 @@
+/// Glass in a frame: the frame keeps its faces behind it, whatever happens to the two together.
+namespace kernel.csg
+
+/// Runs steps and gives back what the last one made, or its fault.
+priv fn steps(list: [str]) -> kernel.Solid fails { kernel.Fault } {
+    let pool: Vec<kernel.Shape> = []
+    for text in list {
+        let .Some(op) = (try std.json.decode<recipe.Op>(text.replace("'", "\""))).ok() else { fail kernel.Fault.new("test", "This step cannot be read: $text") }
+        pool.push(kernel.run(op, pool)?.shape.clone())
+    }
+    pool[pool.len() - 1].solid.clone()
+}
+priv fn made(list: [str]) -> kernel.Solid {
+    match try steps(list) { .Ok(s) => s.clone(), .Err(e) => { assert e.display() == ""; kernel.Solid.empty() } }
+}
+/// A frame of 0.5 m with an opening of 0.4 m, and a pane of 10 mm that goes 5 mm into it on each side.
+priv const FRAME: [str; 7] = [
+    "{'op':'box','size':[0.5,0.5,0.04]}", "{'op':'box','size':[0.4,0.4,1]}", "{'op':'cut','from':0,'tools':[1]}", "{'op':'paint','of':2,'material':0,'surfaces':null}"
+    "{'op':'box','size':[0.41,0.41,0.01]}", "{'op':'paint','of':4,'material':1,'surfaces':null,'clear':true}", "{'op':'union','items':[3,5]}"
+]
+const HARD: f64 = 0.0036
+const PANE: f64 = 0.0016
+priv fn after(more: [str]) -> kernel.Solid {
+    let all: Vec<str> = [s.clone() for s in FRAME]
+    for s in more { all.push(s.clone()) }
+    made(all)
+}
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1.0e-9 }
+/// The volumes of what is hard and what is clear, each of them closed.
+priv fn volumes(s: kernel.Solid) -> (f64, f64) {
+    assert s.holes() == 0
+    let .Some(both) = layers(s) else { return if s.surfaces.all({ f => f.clear }) { (0.0, s.volume()) } else { (s.volume(), 0.0) } }
+    assert both.hard.holes() == 0 && both.clear.holes() == 0
+    for f in both.clear.surfaces { assert f.material == .Some(1u32) }
+    for f in both.hard.surfaces { assert f.material != .Some(1u32) }
+    (both.hard.volume(), both.clear.volume())
+}
+priv fn consists(s: kernel.Solid, hard: f64, clear: f64) -> bool {
+    let (a, b) = volumes(s)
+    near(a, hard) && near(b, clear)
+}
+
+test "a pane leaves its frame whole" {
+    let s = after([])
+    assert consists(s, HARD, PANE)
+    // Joined with something more it is the same pane, and so it is next to another one.
+    assert consists(after(["{'op':'box','size':[0.1,0.1,0.1]}", "{'op':'transform','of':7,'moveBy':[0.5,0,0]}", "{'op':'union','items':[6,8]}"]), HARD + 0.001, PANE)
+    assert consists(after(["{'op':'array','of':6,'layout':{'kind':'line','count':3,'step':[0.5,0,0]}}"]), HARD * 3.0, PANE * 3.0)
+    assert near(heal_volume(s), HARD + PANE)
+}
+priv fn heal_volume(s: kernel.Solid) -> f64 { match try heal(s) { .Ok(h) => h.volume(), .Err(_) => -1.0 } }
+
+test "what stands in glass stays there to be seen" {
+    // A thick block with a pin all inside of it.
+    let s = made(["{'op':'box','size':[0.2,0.2,0.2]}", "{'op':'paint','of':0,'material':1,'surfaces':null,'clear':true}", "{'op':'box','size':[0.1,0.1,0.1]}", "{'op':'union','items':[1,2]}"])
+    assert consists(s, 0.001, 0.007)
+    // And a pane all inside a wall is gone.
+    let s = made(["{'op':'box','size':[0.2,0.2,0.2]}", "{'op':'box','size':[0.1,0.1,0.1]}", "{'op':'paint','of':1,'material':1,'surfaces':null,'clear':true}", "{'op':'union','items':[0,2]}"])
+    assert consists(s, 0.008, 0.0) && layers(s) is .None
+}
+
+test "cuts, slices and intersections treat the pane and its frame alike" {
+    // Through the middle of the pane alone, through both, and through the frame alone.
+    let hole = "{'op':'box','size':[0.1,0.1,1]}"
+    assert consists(after([hole.clone(), "{'op':'cut','from':6,'tools':[7]}"]), HARD, PANE - 0.0001)
+    let moved = |x: f64| -> str { "{'op':'transform','of':7,'moveBy':[$x,0,0]}" }
+    assert consists(after([hole.clone(), moved(0.2), "{'op':'cut','from':6,'tools':[8]}"]), HARD - 0.0002, PANE - 0.00005)
+    assert consists(after([hole.clone(), moved(0.25), moved(-0.25), "{'op':'cut','from':6,'tools':[8,9]}"]), HARD - 2.0 * 0.05 * 0.1 * 0.04, PANE)
+    assert consists(after([hole.clone(), moved(0.2), "{'op':'cut','from':6,'tools':[8]}", "{'op':'cut','from':9,'tools':[7]}"]), HARD - 0.0002, PANE - 0.00015)
+    assert consists(after(["{'op':'slice','of':6,'point':[0,0,0],'normal':[1,0,0]}"]), HARD * 0.5, PANE * 0.5)
+    assert consists(after(["{'op':'slice','of':6,'point':[0.22,0,0],'normal':[1,0,0]}"]), 0.03 * 0.5 * 0.04, 0.0)
+    assert consists(after([hole.clone(), "{'op':'intersect','items':[6,7]}"]), 0.0, 0.0001)
+    assert consists(after([hole.clone(), moved(0.2), "{'op':'intersect','items':[6,8]}"]), 0.0002, 0.00005)
+}
+
+test "a painted tool leaves a pane clear" {
+    let s = after(["{'op':'box','size':[0.1,0.1,1]}", "{'op':'paint','of':7,'material':0,'surfaces':null}", "{'op':'cut','from':6,'tools':[8]}"])
+    assert consists(s, HARD, PANE - 0.0001)
+}
+
+test "a pane that is flush with its frame shares its corners and stays apart" {
+    let flush = ["{'op':'box','size':[0.4,0.4,0.04]}", "{'op':'paint','of':7,'material':1,'surfaces':null,'clear':true}", "{'op':'union','items':[3,8]}"]
+    assert consists(after(flush), HARD, 0.0064)
+    let next = |op: str| -> kernel.Solid {
+        let all: Vec<str> = [s.clone() for s in flush]
+        all.push(op.clone())
+        after(all)
+    }
+    assert consists(next("{'op':'slice','of':9,'point':[0,0,0],'normal':[1,0,0]}"), HARD * 0.5, 0.0032)
+    assert consists(next("{'op':'array','of':9,'layout':{'kind':'line','count':2,'step':[0.5,0,0]}}"), HARD * 2.0, 0.0128)
+    for op in ["{'op':'bend','of':9,'axis':'x','angle':40}", "{'op':'twist','of':9,'axis':'x','angle':20}", "{'op':'bevel','of':9,'edges':'convex','width':0.002}"] {
+        let (hard, clear) = volumes(next(op))
+        assert hard > HARD * 0.9 && hard < HARD * 1.1 && clear > 0.0058 && clear < 0.0070
+    }
+}
+
+test "a cut that misses both the pane and its frame says so" {
+    let all: Vec<str> = [s.clone() for s in FRAME]
+    for s in ["{'op':'box','size':[0.1,0.1,0.1]}", "{'op':'transform','of':7,'moveBy':[2,0,0]}", "{'op':'cut','from':6,'tools':[8]}"] { all.push(s.clone()) }
+    match try steps(all) { .Ok(_) => { assert false }, .Err(e) => { assert e.code == "cut_missed" } }
+}
+
+test "a pane that is painted over becomes one with its frame" {
+    let s = after(["{'op':'paint','of':6,'material':0,'surfaces':null}"])
+    assert layers(s) is .None && s.shells().len() == 1 && near(s.volume(), HARD + PANE) && s.holes() == 0
+    // Glass that is opaque was never one.
+    assert consists(after(["{'op':'paint','of':4,'material':2,'surfaces':null}", "{'op':'union','items':[3,7]}"]), HARD + PANE, 0.0)
+}
+
+priv fn fault_of(more: [str]) -> str {
+    let all: Vec<str> = [s.clone() for s in FRAME]
+    for s in more { all.push(s.clone()) }
+    match try steps(all) { .Ok(_) => "", .Err(e) => e.display() }
+}
+test "the forms that change a whole shape keep the pane closed" {
+    assert fault_of(["{'op':'bend','of':6,'axis':'x','angle':40}"]) == ""
+    assert fault_of(["{'op':'bevel','of':6,'edges':'convex','width':0.002}"]) == ""
+    let s = after(["{'op':'bend','of':6,'axis':'x','angle':40}"])
+    assert s.holes() == 0 && layers(s) is .Some(_)
+    // Nobody sees the rim of the pane, so it is no edge to round. The frame alone loses a little.
+    let s = after(["{'op':'bevel','of':6,'edges':'convex','width':0.002}"])
+    let (hard, clear) = volumes(s)
+    assert hard < HARD && hard > HARD * 0.98 && near(clear, PANE)
+}
+
+test "a new skin goes around a pane and its frame together" {
+    for op in ["{'op':'subdivide','of':6,'levels':1,'keep':'all','hold':null}", "{'op':'inflate','of':6,'by':-0.002,'cell':0.004}"] {
+        let s = after([op.clone()])
+        assert s.holes() == 0 && layers(s) is .None && s.shells().len() == 1 && s.volume() > 0.0035 && s.volume() < HARD + PANE + 1.0e-9
+    }
+}
+
+test "two things share the volume of both their bodies" {
+    let s = after([])
+    let .Ok(v) = try overlap_volume(s, s) else { assert false; return }
+    assert near(v, HARD + PANE)
+    let .Ok(v) = try overlap_volume(s, cuboid(DVec3.new(-0.05, -0.05, -1.0), DVec3.new(0.05, 0.05, 1.0))) else { assert false; return }
+    assert near(v, 0.0001)
+}

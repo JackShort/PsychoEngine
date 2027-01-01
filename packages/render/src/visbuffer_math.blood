@@ -5,33 +5,6 @@ namespace pe_render
 // Deterministic VisBuffer Math (Reverse-Z Depth Ordering, Payload Packing, Octahedral Normals)
 // ---------------------------------------------------------------------------
 
-/// Encodes a Reverse-Z depth `z` in `(0.0, 1.0]` and a 12-bit visibility slot into one `u32`
-/// (`(depth_20 << 12) | (slot & 0xfff)`) for 1-instruction lock-free `atomicMax` on WebGPU/Metal.
-@deterministic
-pub fn vis_pack_depth20_slot12(z: f32, slot12: u32) -> u32 {
-    let zb = vis_encode_depth(z)
-    let d20 = (zb >> 11u32) & 0x000f_ffffu32
-    (d20 << 12u32) | (slot12 & 0x0fffu32)
-}
-
-@deterministic
-pub fn vis_unpack_depth20_slot12(word: u32) -> (u32, u32) {
-    ((word >> 12u32) & 0x000f_ffffu32, word & 0x0fffu32)
-}
-
-/// Packs exact 32-bit Reverse-Z depth bits and 32-bit visibility ID into a single `u64`
-/// matching the native `FEAT_SHADER_INT64_ATOMIC` `atomicMax(&vis64[px], (z << 32) | vis_id)`.
-@deterministic
-pub fn vis_pack_u64_depth_payload(z: f32, vis_id: u32) -> u64 {
-    let zb = vis_encode_depth(z)
-    (zb.to_u64() << 32u64) | vis_id.to_u64()
-}
-
-@deterministic
-pub fn vis_unpack_u64_depth_payload(word: u64) -> (u32, u32) {
-    ((word >> 32u64).to_u32(), (word & 0xffff_ffffu64).to_u32())
-}
-
 /// A triangle on the screen, as the reference rasterizer takes it: each corner is `(x, y, z)` in
 /// pixels and Reverse-Z depth.
 @derive(Copy)
@@ -58,15 +31,14 @@ priv fn sw_ref_top_left(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
     (by < ay) || ((by == ay) && (bx > ax))
 }
 
-/// Deterministic CPU reference of `vis_raster.wgsl::rasterize_tri_depth_pass` and its payload pass:
-/// 1/256 px sub-pixel snapping, exact top-left fill rule, optional backface culling and Reverse-Z
-/// max depth, where the larger payload wins an exact tie.
+/// The reference of `vis_raster_depth_cached` and the payload passes after it, in plain code: the
+/// top-left fill rule, both sides of a triangle and Reverse-Z depth, where the larger payload wins
+/// an exact tie.
 @deterministic
 pub fn vis_raster_ref_cpu(
     tris: [SwRefTri],
     width: u32,
     height: u32,
-    backface_cull: bool,
 ) -> SwRefRasterOutput {
     let n_px = width.to_u64() * height.to_u64()
     let depth = Vec.filled<u32>(n_px, 0u32)
@@ -82,27 +54,23 @@ pub fn vis_raster_ref_cpu(
         let a0 = t.p0
         let a1 = t.p1
         let a2 = t.p2
-        let p0x = std.f32.round(a0[0u64] * 256.0f32) * (1.0f32 / 256.0f32)
-        let p0y = std.f32.round(a0[1u64] * 256.0f32) * (1.0f32 / 256.0f32)
-        let p1x = std.f32.round(a1[0u64] * 256.0f32) * (1.0f32 / 256.0f32)
-        let p1y = std.f32.round(a1[1u64] * 256.0f32) * (1.0f32 / 256.0f32)
-        let p2x = std.f32.round(a2[0u64] * 256.0f32) * (1.0f32 / 256.0f32)
-        let p2y = std.f32.round(a2[1u64] * 256.0f32) * (1.0f32 / 256.0f32)
+        let p0x = a0[0u64]
+        let p0y = a0[1u64]
+        let p1x = a1[0u64]
+        let p1y = a1[1u64]
+        let p2x = a2[0u64]
+        let p2y = a2[1u64]
         let z0 = a0[2u64]
         let z1 = a1[2u64]
         let z2 = a2[2u64]
         let area = sw_ref_edge(p0x, p0y, p1x, p1y, p2x, p2y)
-        if backface_cull {
+        if std.f32.abs(area) < 1.0e-6f32 { culled_tris += 1u32; continue }
+        if area < 0.0f32 {
+            let tx = p1x; p1x = p2x; p2x = tx
+            let ty = p1y; p1y = p2y; p2y = ty
+            let tz = z1; z1 = z2; z2 = tz
+            area = sw_ref_edge(p0x, p0y, p1x, p1y, p2x, p2y)
             if area <= 1.0e-6f32 { culled_tris += 1u32; continue }
-        } else {
-            if std.f32.abs(area) < 1.0e-6f32 { culled_tris += 1u32; continue }
-            if area < 0.0f32 {
-                let tx = p1x; p1x = p2x; p2x = tx
-                let ty = p1y; p1y = p2y; p2y = ty
-                let tz = z1; z1 = z2; z2 = tz
-                area = sw_ref_edge(p0x, p0y, p1x, p1y, p2x, p2y)
-                if area <= 1.0e-6f32 { culled_tris += 1u32; continue }
-            }
         }
         let lox = pe_math.f32_min(p0x, pe_math.f32_min(p1x, p2x))
         let loy = pe_math.f32_min(p0y, pe_math.f32_min(p1y, p2y))

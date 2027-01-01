@@ -5,6 +5,8 @@ namespace kernel.check
 priv const RAYS: u64 = 1500
 /// A thin place narrower than this share of its part is not worth a word.
 priv const SPECK: f64 = 5.0e-3
+/// Thin spots within this share of a part from its thinnest one belong to the same place.
+priv const PLACE: f64 = 5.0e-2
 /// A triangle narrower than this shades badly, in metres.
 priv const NARROW: f64 = 1.0e-6
 
@@ -98,17 +100,28 @@ priv fn stats_of(s: Scene, i: u64) -> Stats {
         if !(DVec3.dot(other, m) < -0.9) || hit.distance < low && tapers(body, middle, m, other, hit.distance) { continue }
         samples.push(Through { distance: hit.distance, area: DVec3.length(DVec3.cross(c[1] - c[0], c[2] - c[0])), middle })
     }
-    if samples.is_empty() { return out }
-    let least = samples[0]
-    for x in samples { if x.distance < least.distance { least = x } }
-    let (total, thin) = (0.0f64, 0.0f64)
-    for x in samples {
-        total += x.area
-        if x.distance <= least.distance * 2.0 { thin += x.area }
-    }
-    out.wall = .Some(Wall { thickness: least.distance, at: s.world[i].point(least.middle), share: thin / kernel.max(total, 1.0e-300), across: std.f64.sqrt(thin * 0.5 * step.to_f64()) })
+    if wall_of(samples, s.items[i].diagonal, step) is .Some(w) { out.wall = .Some(Wall { thickness: w.thickness, at: s.world[i].point(w.at), share: w.share, across: w.across }) }
     out
 }
+/// The thinnest place that lines through a part of this size found. One triangle in `step` has a line.
+@deterministic
+priv fn wall_of(samples: [Through], diagonal: f64, step: u64) -> Option<Wall> {
+    if samples.is_empty() { return .None }
+    let least = samples[0]
+    for x in samples { if x.distance < least.distance { least = x } }
+    let (total, thin, place) = (0.0f64, 0.0f64, 0.0f64)
+    for x in samples {
+        total += x.area
+        if x.distance > least.distance * 2.0 { continue }
+        thin += x.area
+        // The rims of a thousand leaves are thin as well, but no one place.
+        if kernel.distance(x.middle, least.middle) <= diagonal * PLACE { place += x.area }
+    }
+    .Some(Wall { thickness: least.distance, at: least.middle, share: thin / kernel.max(total, 1.0e-300), across: std.f64.sqrt(place * 0.5 * step.to_f64()) })
+}
+/// Whether that is thinner than it should be. A speck on a house is nothing that anyone will see.
+@deterministic
+priv fn is_thin(w: Wall, diagonal: f64) -> bool { w.thickness < thin_limit(diagonal) && w.share < 0.5 && w.across > diagonal * SPECK }
 
 pub fn part_findings(s: Scene, stats: [Stats]) -> Vec<Finding> {
     let out: Vec<Finding> = []
@@ -132,8 +145,7 @@ pub fn part_findings(s: Scene, stats: [Stats]) -> Vec<Finding> {
                 .with_fix("List the corners of its `mesh` faces counter-clockwise as seen from outside.").about([name.clone()]))
         }
         if own.wall is .Some(w) {
-            // A speck on a house is nothing that anyone will see.
-            if w.thickness < thin_limit(s.items[i].diagonal) && w.share < 0.5 && w.across > s.items[i].diagonal * SPECK { thin.push((i, w)) }
+            if is_thin(w, s.items[i].diagonal) { thin.push((i, w)) }
         }
         if own.slivers > 8 && own.slivers * 20 > body.triangles.len() {
             rough.push(name)
