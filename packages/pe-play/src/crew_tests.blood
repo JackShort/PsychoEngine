@@ -1,0 +1,94 @@
+namespace pe
+
+/// What the engine's side of these tests keeps. Two threads that ask at once find it taken.
+priv struct Gate { asked: u32 }
+
+priv fn gate_ask(desk: u64, kind: u32, question: [u8], mut answer: [u8]) -> i64 {
+    let n = std.hot.try_with_box_mut<Gate, u32>(desk, |mut g| { g.asked += 1u32; g.asked })
+    if kind != ASK_SCENE || n is .None { return -1i64 }
+    let out = std.slice.copy_bytes(mut answer, question)
+    out.to_i64()
+}
+
+priv fn one_owner() -> Blank {
+    let rows = Blank.new()
+    rows.owners.push(OwnerRow {
+        name: NONE, actor: NONE, binding: NONE, slot: 0u32, entropy: 7u32, flags: OWNER_ENABLED, version: 1u32, from_version: 1u32
+        due: Span.empty(), messages: Span.empty(), contacts: Span.empty(), markers: Span.empty()
+        timers: Span.empty(), results: Span.empty(), npc: NONE
+    })
+    rows
+}
+
+/// Everything that a tick of `n` rows comes to on so many threads.
+priv fn crew_tick(n: u64, threads: u64) -> (Vec<u64>, Vec<CommandRow>, str, str, u32) {
+    let rows = one_owner()
+    let desk = std.hot.box_new_shared<Gate>(Gate { asked: 0u32 })
+    let lent = Lent.blank(rows)
+    lent.desk = desk
+    lent.ask = gate_ask
+    let f = Frame.open(move lent, [])
+    f.answering = true
+    f.dt = 0.5f32
+    f.emit("before", 1u32)
+    let xs = [i * 3u64 for i in 0u64..n]
+    let most = 10u64
+    std.sync.SimPool.with_threads<()>(threads, || f.each(mut xs, |i, mut x, mut g| {
+        x += (g.dt * 2.0f32).to_u64() * most + (g.scene<u64, u64>(i) ?? 1000u64)
+        if i % 3u64 == 0u64 { g.emit("row", i) }
+        if i % 4u64 == 0u64 { g.ui(x) }
+    }))
+    f.emit("after", 2u32)
+    let asked = std.hot.box_into_inner<Gate>(desk).asked
+    (move xs, f.rows.clone(), std.text.from_utf8_lossy(f.data.view_of()), f.trouble(), asked)
+}
+
+test "work on the rows of a list comes to the same on any number of threads" {
+    for n in [0u64, 1u64, 7u64, 200u64] {
+        let (xs, rows, data, trouble, asked) = crew_tick(n, 1u64)
+        std.test.assert_eq("no trouble", trouble, "")
+        assert asked.to_u64() == n && xs.len() == n
+        for i in 0u64..n { assert xs[i] == i * 4u64 + 10u64 }
+        // Commands count on through the rows, and every row finds its own words.
+        let calls = 0u32
+        for r in rows {
+            if r.call == 0u32 { continue }
+            calls += 1u32
+            assert r.call == calls && r.op == OP_EMIT
+        }
+        assert calls.to_u64() == 2u64 + (n + 2u64) / 3u64
+        assert data.starts_with("before1") && data.ends_with("after2")
+        for threads in [2u64, 3u64, 8u64] {
+            let (ys, more, text, why, questions) = crew_tick(n, threads)
+            assert ys == xs && more == rows && text == data && why == trouble && questions == asked
+        }
+    }
+}
+
+test "the first row in trouble speaks, and some things stay outside" {
+    for threads in [1u64, 2u64, 8u64] {
+        let rows = one_owner()
+        let f = Frame.open(Lent.blank(rows), [[]])
+        let xs = [0u32; 50].to_vec()
+        std.sync.SimPool.with_threads<()>(threads, || f.each(mut xs, |i, mut _, mut g| { if i == 31u64 || i == 45u64 { g.blame("row $i") } }))
+        assert f.trouble().starts_with("row 31")
+    }
+    let said = |try_it: |mut Frame| -> ()| -> str {
+        let rows = one_owner()
+        let f = Frame.open(Lent.blank(rows), [[]])
+        let xs = [0u32; 3].to_vec()
+        f.each(mut xs, |_, mut _, mut g| try_it(mut g))
+        f.trouble()
+    }
+    assert said(|mut g| { let _ = g.draw() }).contains("random numbers within each()")
+    assert said(|mut g| { let _ = g.spawn("pool") }).contains("spawning within each()")
+    assert said(|mut g| { let ys = [1u32].to_vec(); g.each(mut ys, |_, mut _, mut _| {}) }).contains("each() within each()")
+}
+
+test "rows together cannot give more commands than one" {
+    let rows = one_owner()
+    let f = Frame.open(Lent.blank(rows), [])
+    let xs = [0u32; 300].to_vec()
+    f.each(mut xs, |_, mut _, mut g| g.emit("row", 1u32))
+    assert f.trouble().contains("intent budget")
+}

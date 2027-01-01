@@ -35,7 +35,7 @@ priv fn in_world<W: std.Storable, R>(mut b: std.Box<W>, f: |mut W| -> R) -> R {
 }
 
 /// Put an answer into the room of the script. Below 0 it is the text of an error.
-fn desk_ask<W: ScriptWorld + std.Storable>(desk: u64, kind: u32, question: [u8], mut out: [u8]) -> i64 {
+fn desk_ask<W: ScriptWorld + std.Storable + std.Portable>(desk: u64, kind: u32, question: [u8], mut out: [u8]) -> i64 {
     let got = std.hot.try_with_box_mut<ScriptDesk<W>, (bool, Vec<u8>)>(desk, { mut d: ScriptDesk<W> => d.answer(kind, question, out.len()) })
     let .Some((good, bytes)) = move got else { return -1i64 }
     let n = bytes.len()
@@ -44,12 +44,12 @@ fn desk_ask<W: ScriptWorld + std.Storable>(desk: u64, kind: u32, question: [u8],
     if good { n.to_i64() } else { -(n.to_i64()) - 1i64 }
 }
 
-fn desk_take<W: ScriptWorld + std.Storable>(desk: u64, rows: [pe.CommandRow], data: [u8]) -> bool {
+fn desk_take<W: ScriptWorld + std.Storable + std.Portable>(desk: u64, rows: [pe.CommandRow], data: [u8]) -> bool {
     let got = std.hot.try_with_box_mut<ScriptDesk<W>, bool>(desk, { mut d: ScriptDesk<W> => d.receive(rows, data) })
     got ?? false
 }
 
-fn desk_mark<W: ScriptWorld + std.Storable>(desk: u64, at: u32, hook: u32) {
+fn desk_mark<W: ScriptWorld + std.Storable + std.Portable>(desk: u64, at: u32, hook: u32) {
     let _ = std.hot.try_with_box_mut<ScriptDesk<W>, ()>(desk, { mut d: ScriptDesk<W> =>
         d.now[0] = at
         d.now[1] = hook
@@ -63,7 +63,7 @@ priv fn ScriptDesk.receive<W: std.Storable>(mut d: ScriptDesk<W>, rows: [pe.Comm
     true
 }
 
-priv fn ScriptDesk.answer<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, kind: u32, question: [u8], room: u64) -> (bool, Vec<u8>) {
+priv fn ScriptDesk.answer<W: ScriptWorld + std.Storable + std.Portable>(mut d: ScriptDesk<W>, kind: u32, question: [u8], room: u64) -> (bool, Vec<u8>) {
     if kind == pe.ASK_REST { return (true, std.mem.take(mut d.rest)) }
     let (good, bytes) = match d.look(kind, question) {
         .Ok(b) => (true, move b)
@@ -84,7 +84,7 @@ priv fn as_bytes(move r: Result<str, str>) -> Result<Vec<u8>, str> {
     }
 }
 
-priv fn ScriptDesk.look<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, kind: u32, question: [u8]) -> Result<Vec<u8>, str> {
+priv fn ScriptDesk.look<W: ScriptWorld + std.Storable + std.Portable>(mut d: ScriptDesk<W>, kind: u32, question: [u8]) -> Result<Vec<u8>, str> {
     if kind == pe.ASK_CAST {
         if !d.open { return .Err("scene() is only available in gameplay callbacks") }
         if d.closed() is .Some(e) { return .Err(e) }
@@ -129,7 +129,7 @@ priv fn ScriptDesk.closed<W: std.Storable>(d: ScriptDesk<W>) -> Option<str> {
     .None
 }
 
-priv fn ScriptDesk.component<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, actor: u32, name: str) -> str {
+priv fn ScriptDesk.component<W: ScriptWorld + std.Storable + std.Portable>(mut d: ScriptDesk<W>, actor: u32, name: str) -> str {
     let i = actor.to_u64()
     if i >= d.components.len() { return "" }
     if is_builtin(name) {
@@ -140,7 +140,7 @@ priv fn ScriptDesk.component<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>
 }
 
 /// `[actor, ["Component","path",…]]`. The answer is empty if nothing is there.
-priv fn ScriptDesk.number<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, v: std.json.Value) -> str {
+priv fn ScriptDesk.number<W: ScriptWorld + std.Storable + std.Portable>(mut d: ScriptDesk<W>, v: std.json.Value) -> str {
     let index = if v.at_view(0u64) is .Some(n) { n.as_u64() ?? 4294967295u64 } else { 4294967295u64 }
     let path: Vec<str> = []
     if v.at_view(1u64) is .Some(list) { for i in 0u64..list.len() { if list.at_view(i) is .Some(p) { path.push(p.as_str() ?? "") } } }
@@ -178,7 +178,7 @@ priv fn ScriptDesk.plugin_call<W: std.Storable>(d: ScriptDesk<W>, v: std.json.Va
 }
 
 /// One query of the scene, or a list of them.
-priv fn ScriptDesk.scene<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, v: std.json.Value) -> Result<str, str> {
+priv fn ScriptDesk.scene<W: ScriptWorld + std.Storable + std.Portable>(mut d: ScriptDesk<W>, v: std.json.Value) -> Result<str, str> {
     if !v.is_array() {
         return match d.scene_one(v) {
             .Ok(t) => .Ok(move t)
@@ -200,7 +200,7 @@ priv fn ScriptDesk.scene<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, v:
     .Ok(std.text.from_utf8_lossy(out.view_of()))
 }
 
-priv fn ScriptDesk.scene_one<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, q: std.json.Value) -> Result<str, str> {
+priv fn ScriptDesk.scene_one<W: ScriptWorld + std.Storable + std.Portable>(mut d: ScriptDesk<W>, q: std.json.Value) -> Result<str, str> {
     let kind = if q.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
     if kind.len() == 0u64 { return .Err("scene item needs a query type") }
     if kind == "nativePlugin" {
@@ -223,12 +223,12 @@ priv fn ScriptDesk.scene_one<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>
     d.ask_world(q)
 }
 
-priv fn ScriptDesk.ask_world<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, q: std.json.Value) -> Result<str, str> {
+priv fn ScriptDesk.ask_world<W: ScriptWorld + std.Storable + std.Portable>(mut d: ScriptDesk<W>, q: std.json.Value) -> Result<str, str> {
     let plan: view ScriptPlan = d.plan
     in_world<W, Result<str, str>>(mut d.world, { mut w: W => w.scene(plan, q) })
 }
 
-priv fn ScriptDesk.cast<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, row: pe.CastRow) -> Result<Vec<u8>, str> {
+priv fn ScriptDesk.cast<W: ScriptWorld + std.Storable + std.Portable>(mut d: ScriptDesk<W>, row: pe.CastRow) -> Result<Vec<u8>, str> {
     let names: Vec<str> = []
     let plan: view ScriptPlan = d.plan
     let hits = match in_world<W, Result<Vec<pe.RayHit>, str>>(mut d.world, { mut w: W => w.cast(plan, row, mut names) }) {

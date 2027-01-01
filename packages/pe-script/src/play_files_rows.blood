@@ -455,46 +455,57 @@ pub fn spell(letters: [Letter]) -> str { std.pod.with_slice_bytes<Letter, str>(l
 @inline
 pub fn reads(letters: [Letter], text: [u8]) -> bool { letters.len() == text.len() && std.pod.with_slice_bytes<Letter, bool>(letters, { b => b == text }) }
 
-/// Everything that the engine lends for one call. It must not outlive the call.
+/// Everything that the engine lends for one call. It must not outlive the call. The lists are views of whole
+/// lists rather than slices, so a script can only read them, and its frame may go to [[Frame.each]].
 @derive(Copy)
 pub struct Lent {
     pub call: CallRow
     /// The size of this struct and of the rows, so two builds that disagree find out.
     pub shape: u64
-    pub texts: [Letter]
-    pub words: [Span]
+    pub texts: view Vec<Letter>
+    pub words: view Vec<Span>
     /// A hash table of the words: the number of a word and 1, or 0.
-    pub index: [u32]
+    pub index: view Vec<u32>
     /// The actor that has the name of a word, and 1, or 0.
-    pub holders: [u32]
-    pub actors: [ActorRow]
-    pub poses: [Pose]
-    pub bodies: [Body]
-    pub looks: [Look]
-    pub links: [u32]
+    pub holders: view Vec<u32>
+    pub actors: view Vec<ActorRow>
+    pub poses: view Vec<Pose>
+    pub bodies: view Vec<Body>
+    pub looks: view Vec<Look>
+    pub links: view Vec<u32>
     /// The actors that scripts can see, by name.
-    pub order: [u32]
-    pub owners: [OwnerRow]
-    pub due: [Timer]
-    pub messages: [Message]
-    pub contacts: [Contact]
-    pub values: [ValueRow]
+    pub order: view Vec<u32>
+    /// The owners of all calls of the tick. This call is for those in `speakers`, see [[Lent.owner]].
+    pub owners: view Vec<OwnerRow>
+    pub speakers: Span
+    pub due: view Vec<Timer>
+    pub messages: view Vec<Message>
+    pub contacts: view Vec<Contact>
+    /// The call may see the first `value_count` of them.
+    pub values: view Vec<ValueRow>
+    pub value_count: u64
     /// The rows that owners and the call point at: markers, answers, persons and events of a sequence.
-    pub notes: [ValueRow]
-    pub controls: [ControlRow]
-    pub pools: [PoolRow]
-    pub methods: [MethodRow]
+    pub notes: view Vec<ValueRow>
+    pub controls: view Vec<ControlRow>
+    pub pools: view Vec<PoolRow>
+    pub methods: view Vec<MethodRow>
     /// Where the scripts are: the place of the owner in `owners` and the hook, or 0 for a step. A script that
     /// stops halfway cannot say it any more.
     pub mark: fn(u64, u32, u32) -> ()
-    pub data: [Letter]
+    pub data: view Vec<Letter>
     /// Where the engine's side of the call is, for the functions below.
     pub desk: u64
     pub ask: fn(u64, u32, [u8], mut [u8]) -> i64
     pub take: fn(u64, [CommandRow], [u8]) -> bool
 }
 
-/// Lists for a [[Lent]] without rows.
+/// Who speaks in the call, from 0.
+@inline
+pub fn Lent.owner(l: Lent, i: u64) -> OwnerRow { l.owners[l.speakers.from.to_u64() + i] }
+@inline
+pub fn Lent.owner_count(l: Lent) -> u64 { l.speakers.len() }
+
+/// Lists for a [[Lent]], to begin with empty ones.
 @derive(std.Json)
 pub struct Blank {
     pub texts: Vec<Letter>, pub words: Vec<Span>, pub index: Vec<u32>, pub holders: Vec<u32>, pub actors: Vec<ActorRow>, pub poses: Vec<Pose>, pub bodies: Vec<Body>
@@ -507,11 +518,13 @@ pub fn Blank.new() -> Blank {
         contacts: [], values: [], notes: [], controls: [], pools: [], methods: [], data: []
     }
 }
+/// A call without an engine behind it, which lends these rows.
 pub fn Lent.blank(b: Blank) -> Lent {
     Lent {
         call: CallRow.new(0u32), shape: 0u64, texts: b.texts, words: b.words, index: b.index, holders: b.holders, actors: b.actors, poses: b.poses
-        bodies: b.bodies, looks: b.looks, links: b.links, order: b.order, owners: b.owners, due: b.due, messages: b.messages, contacts: b.contacts
-        values: b.values, notes: b.notes, controls: b.controls, pools: b.pools, methods: b.methods, mark: mark_nobody, data: b.data, desk: 0u64, ask: ask_nobody, take: take_nothing
+        bodies: b.bodies, looks: b.looks, links: b.links, order: b.order, owners: b.owners
+        speakers: Span { from: 0u32, to: b.owners.len().to_u32() }, due: b.due, messages: b.messages, contacts: b.contacts
+        values: b.values, value_count: b.values.len(), notes: b.notes, controls: b.controls, pools: b.pools, methods: b.methods, mark: mark_nobody, data: b.data, desk: 0u64, ask: ask_nobody, take: take_nothing
     }
 }
 pub fn mark_nobody(_desk: u64, _at: u32, _hook: u32) {}
@@ -533,7 +546,7 @@ pub fn shape() -> u64 {
 }
 
 /// Counts up when a row keeps its size but means something else.
-priv const LAYOUT: u64 = 2u64
+priv const LAYOUT: u64 = 3u64
 
 /// FNV over a text, for the table of words.
 @inline

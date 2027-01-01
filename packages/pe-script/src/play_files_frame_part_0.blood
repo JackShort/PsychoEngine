@@ -43,7 +43,7 @@ pub struct Frame {
     /// Seconds in a tick.
     pub dt: f32
     priv l: Lent
-    /// The owner that speaks, a row of `l.owners`.
+    /// The owner that speaks, counted from the first of the call.
     priv at: u32
     priv rows: Vec<CommandRow>
     priv data: std.bytes.Bytes
@@ -62,11 +62,13 @@ pub struct Frame {
     priv boxes: u32
     priv places: Option<Places>
     priv fault: str
+    /// In the work of [[Frame.each]]: whose turn it is to ask the engine.
+    priv turn: Option<view std.sync.Mutex<bool>> = .None
 }
 
 /// The frame of a call, with the streams of its owners.
 pub fn Frame.open(move l: Lent, move streams: Vec<Vec<Stream>>) -> Frame {
-    let n = l.owners.len()
+    let n = l.owner_count()
     Frame {
         tick: l.call.tick, seat: seen_seat(l.call.seat), seed: l.call.seed, dt: 1.0f32 / 60.0f32, l, at: 0u32
         rows: [], data: std.bytes.Bytes.new(), streams, counts: Vec.filled<u32>(n, 0u32), made: []
@@ -76,7 +78,7 @@ pub fn Frame.open(move l: Lent, move streams: Vec<Vec<Stream>>) -> Frame {
 
 /// Speak for another owner of the call. `on_batch` uses it before it writes for one of its owners.
 pub fn Frame.speak_for(mut f: Frame, owner: u64) {
-    if owner < f.l.owners.len() { f.at = owner.to_u32() }
+    if owner < f.l.owner_count() { f.at = owner.to_u32() }
 }
 
 /// What went wrong first, or an empty text.
@@ -364,48 +366,58 @@ fn Frame.decoded<T: std.Json>(mut f: Frame, site: std.Site, text: str, what: str
     }
 }
 
-/// Ask the engine during the call. Nothing comes back if it refused, and then the error is noted.
-fn Frame.asked(mut f: Frame, site: std.Site, kind: u32, question: [u8]) -> Option<str> {
-    let ask = f.l.ask
-    let room = Vec.filled<u8>(1024u64, 0u8)
-    let n = ask(f.l.desk, kind, question, mut room.view_of_mut())
+/// What the engine says to a question, or why it refuses. `most` is how many bytes are likely to come.
+fn Frame.answer(f: Frame, kind: u32, question: [u8], most: u64) -> Result<Vec<u8>, str> {
+    if f.turn is .Some(turn) { return std.sync.Mutex.with<bool, Result<Vec<u8>, str>>(turn, |mut _| f.l.answer(kind, question, most)) }
+    f.l.answer(kind, question, most)
+}
+priv fn Lent.answer(l: Lent, kind: u32, question: [u8], most: u64) -> Result<Vec<u8>, str> {
+    let ask = l.ask
+    let room = Vec.filled<u8>(most, 0u8)
+    let n = ask(l.desk, kind, question, mut room.view_of_mut())
     let size = if n < 0i64 { (-(n + 1i64)).to_u64() } else { n.to_u64() }
     if size > room.len() {
         room = Vec.filled<u8>(size, 0u8)
-        let _ = ask(f.l.desk, ASK_REST, [], mut room.view_of_mut())
+        let _ = ask(l.desk, ASK_REST, [], mut room.view_of_mut())
     }
-    let text = std.text.from_utf8_lossy(room[0u64..size])
-    if n < 0i64 {
-        f.note(site, text)
-        return .None
+    if n < 0i64 { .Err(std.text.from_utf8_lossy(room[0u64..size])) } else { .Ok(room[0u64..size].to_vec()) }
+}
+
+/// Ask the engine during the call. Nothing comes back if it refused, and then the error is noted.
+fn Frame.asked(mut f: Frame, site: std.Site, kind: u32, question: [u8]) -> Option<str> {
+    match f.answer(kind, question, 1024u64) {
+        .Ok(text) => .Some(std.text.from_utf8_lossy(text))
+        .Err(why) => {
+            f.note(site, why)
+            .None
+        }
     }
-    .Some(text)
 }
 
 // --- Who speaks
 
 /// The actor whose behavior runs. The world script has none.
 pub fn Frame.me(f: Frame) -> Id {
-    let o = f.l.owners[f.at.to_u64()]
+    let o = f.l.owner(f.at.to_u64())
     if o.actor == NONE { return Id.none() }
     Id { index: o.actor, generation: f.l.actors[o.actor.to_u64()].generation }
 }
 /// The name of that actor.
 pub fn Frame.id(f: Frame) -> str { f.name(f.me()) }
 /// The name of the binding that runs.
-pub fn Frame.binding(f: Frame) -> str { f.l.text(f.l.owners[f.at.to_u64()].binding) }
+pub fn Frame.binding(f: Frame) -> str { f.l.text(f.l.owner(f.at.to_u64()).binding) }
 /// `actor/binding`, or `world`.
-pub fn Frame.owner(f: Frame) -> str { f.l.text(f.l.owners[f.at.to_u64()].name) }
-pub fn Frame.entropy(f: Frame) -> u32 { f.l.owners[f.at.to_u64()].entropy }
-pub fn Frame.version(f: Frame) -> u32 { f.l.owners[f.at.to_u64()].version }
-pub fn Frame.from_version(f: Frame) -> u32 { f.l.owners[f.at.to_u64()].from_version }
-priv fn Frame.flag(f: Frame, flag: u32) -> bool { f.l.owners[f.at.to_u64()].flags & flag != 0u32 }
+pub fn Frame.owner(f: Frame) -> str { f.l.text(f.l.owner(f.at.to_u64()).name) }
+pub fn Frame.entropy(f: Frame) -> u32 { f.l.owner(f.at.to_u64()).entropy }
+pub fn Frame.version(f: Frame) -> u32 { f.l.owner(f.at.to_u64()).version }
+pub fn Frame.from_version(f: Frame) -> u32 { f.l.owner(f.at.to_u64()).from_version }
+priv fn Frame.flag(f: Frame, flag: u32) -> bool { f.l.owner(f.at.to_u64()).flags & flag != 0u32 }
 pub fn Frame.started(f: Frame) -> bool { f.flag(OWNER_STARTED) }
 pub fn Frame.active(f: Frame) -> bool { f.flag(OWNER_ACTIVE) }
 pub fn Frame.enabled(f: Frame) -> bool { f.flag(OWNER_ENABLED) }
 pub fn Frame.scheduled(f: Frame) -> bool { f.flag(OWNER_SCHEDULED) }
 /// How many owners the call has.
-pub fn Frame.owners(f: Frame) -> u64 { f.l.owners.len() }
+pub fn Frame.owners(f: Frame) -> u64 { f.l.owner_count() }
 
 /// Whether a word, such as the key of a timer or the name of a message, is that text.
 pub fn Frame.is(f: Frame, word: u32, text: str) -> bool {
@@ -421,17 +433,17 @@ pub fn Frame.data_text(f: Frame, data: Span) -> str { f.l.data_text(data) }
 
 /// The timers of the speaker that ran out in this tick.
 pub fn Frame.due(f: Frame) -> Vec<Timer> {
-    let s = f.l.owners[f.at.to_u64()].due
+    let s = f.l.owner(f.at.to_u64()).due
     [f.l.due[i] for i in s.from.to_u64()..s.to.to_u64()]
 }
 /// The messages that the speaker gets in this tick.
 pub fn Frame.messages(f: Frame) -> Vec<Message> {
-    let s = f.l.owners[f.at.to_u64()].messages
+    let s = f.l.owner(f.at.to_u64()).messages
     [f.l.messages[i] for i in s.from.to_u64()..s.to.to_u64()]
 }
 /// The keys of the timers of the speaker that still run.
 pub fn Frame.timers(f: Frame) -> Vec<str> {
-    let s = f.l.owners[f.at.to_u64()].timers
+    let s = f.l.owner(f.at.to_u64()).timers
     [f.l.text(f.l.links[i]) for i in s.from.to_u64()..s.to.to_u64()]
 }
 /// What the actor of the speaker touches. The world script sees all contacts.
@@ -442,12 +454,12 @@ pub fn Frame.contacts(f: Frame) -> Vec<Contact> {
 /// before issuing commands on this frame.
 @budget(max_heap_allocs: 0)
 pub fn Frame.contacts_view(f: Frame) -> [Contact] {
-    let o = f.l.owners[f.at.to_u64()]
+    let o = f.l.owner(f.at.to_u64())
     let s = if o.actor == NONE { f.l.call.contacts } else { o.contacts }
     f.l.contacts[s.from.to_u64()..s.to.to_u64()]
 }
 /// The markers that the clip of the actor passed.
-pub fn Frame.markers(f: Frame) -> Vec<Note> { f.notes(f.l.owners[f.at.to_u64()].markers) }
+pub fn Frame.markers(f: Frame) -> Vec<Note> { f.notes(f.l.owner(f.at.to_u64()).markers) }
 /// What a running sequence did in this tick.
 pub fn Frame.sequence_events(f: Frame) -> Vec<Note> { f.notes(f.l.call.sequence) }
 fn Lent.note_at(l: Lent, i: u64) -> Note {
@@ -467,7 +479,7 @@ pub fn Frame.result<T: std.Json>(mut f: Frame, key: str, @caller site: std.Site)
 pub fn Frame.result_text(f: Frame, key: str) -> Option<str> {
     let w = f.l.word(key)
     if w == NONE { return .None }
-    let s = f.l.owners[f.at.to_u64()].results
+    let s = f.l.owner(f.at.to_u64()).results
     for i in s.from.to_u64()..s.to.to_u64() {
         if f.l.notes[i].key == w { break .Some(f.l.data_text(f.l.notes[i].data)) }
     } else { .None }
@@ -477,7 +489,7 @@ pub fn Frame.has_result(f: Frame, key: str) -> bool { f.result_text(key) is .Som
 // --- What the engine tells
 
 priv fn Frame.value_text(f: Frame, area: u32, key: u32) -> Option<str> {
-    for v in f.l.values { if v.area == area && v.key == key { break .Some(f.l.data_text(v.data)) } } else { .None }
+    for v in f.l.values[0u64..f.l.value_count] { if v.area == area && v.key == key { break .Some(f.l.data_text(v.data)) } } else { .None }
 }
 fn Frame.value<T: std.Json>(mut f: Frame, site: std.Site, area: u32, key: u32, what: str) -> Option<T> {
     let .Some(text) = f.value_text(area, key) else { return .None }
@@ -493,12 +505,12 @@ priv fn Frame.named<T: std.Json>(mut f: Frame, site: std.Site, area: u32, name: 
 pub fn Frame.weather<T: std.Json>(mut f: Frame, @caller site: std.Site) -> Option<T> { f.value<T>(site, VALUE_WEATHER, NONE, "weather") }
 /// The level that plays. A behavior has to declare that it reads `Level`.
 pub fn Frame.level<T: std.Json>(mut f: Frame, @caller site: std.Site) -> Option<T> {
-    if f.l.owners[f.at.to_u64()].actor != NONE && f.l.call.flags & CALL_LEVEL == 0u32 { return .None }
+    if f.l.owner(f.at.to_u64()).actor != NONE && f.l.call.flags & CALL_LEVEL == 0u32 { return .None }
     f.value<T>(site, VALUE_LEVEL, NONE, "level")
 }
 /// What a person knows, or for the world script all of them.
 pub fn Frame.npc<T: std.Json>(mut f: Frame, @caller site: std.Site) -> Option<T> {
-    let o = f.l.owners[f.at.to_u64()]
+    let o = f.l.owner(f.at.to_u64())
     if o.actor == NONE { return f.value<T>(site, VALUE_NPC, NONE, "npc") }
     if o.npc == NONE { return .None }
     f.decoded<T>(site, f.l.data_text(f.l.notes[o.npc.to_u64()].data), "npc")
@@ -516,7 +528,7 @@ pub fn Frame.hits<T: std.Json>(mut f: Frame, @caller site: std.Site) -> Vec<T> {
 /// The reading of a joint, by its name.
 pub fn Frame.joint<T: std.Json>(mut f: Frame, id: str, @caller site: std.Site) -> Option<T> { f.named<T>(site, VALUE_JOINTS, id, "joint") }
 /// The names of the joints that have a reading.
-pub fn Frame.joints(f: Frame) -> Vec<str> { [f.l.text(v.key) for v in f.l.values if v.area == VALUE_JOINTS] }
+pub fn Frame.joints(f: Frame) -> Vec<str> { [f.l.text(v.key) for v in f.l.values[0u64..f.l.value_count] if v.area == VALUE_JOINTS] }
 /// The sequence that plays.
 pub fn Frame.sequence<T: std.Json>(mut f: Frame, @caller site: std.Site) -> Option<T> { f.value<T>(site, VALUE_SEQUENCE, NONE, "sequence") }
 
@@ -595,12 +607,13 @@ pub fn Frame.seats(f: Frame) -> Vec<u32> {
 pub fn Frame.draw(mut f: Frame) -> f64 { f.draw_from("main") }
 
 pub fn Frame.draw_from(mut f: Frame, name: str, @caller site: std.Site) -> f64 {
+    if f.only_apart(site, "random numbers") { return 0.0 }
     let own = f.at.to_u64()
     if own >= f.streams.len() {
         f.note(site, "no streams for this owner")
         return 0.0
     }
-    let entropy = f.l.owners[own].entropy
+    let entropy = f.l.owner(own).entropy
     let n = f.streams[own].len()
     let k = for i in 0u64..n { if f.streams[own][i].name == name { break i } } else { n }
     if k == n && (n >= 32u64 || !good_name(name)) {
@@ -709,17 +722,4 @@ pub fn Frame.action_triggered_of(f: Frame, seat: u32, action: str) -> bool {
 
 /// Returns the `[0.0, 1.0]` trigger progress (e.g. Hold / Tap / Pulse) for `action` on the active seat.
 pub fn Frame.action_progress(f: Frame, action: str) -> f32 {
-    f.bridge_f32("__pe.ei.${f.seat}.${action}.p") ?? 0.0f32
-}
-
-/// Returns the active Mover 2.0 locomotion mode code (`MOVER_MODE_*`) for actor `who`,
-/// or [[MOVER_MODE_NONE]] if the actor has no Mover 2.0 controller.
-pub fn Frame.mover_mode<W: Who>(f: Frame, who: W) -> u32 {
-    let id = who.look_up(f)
-    if id.index == NONE { return MOVER_MODE_NONE }
-    let name = f.name(id)
-    let v = f.bridge_f32("__pe.mv.${name}.mode") ?? 0.0f32
-    if v < 0.0f32 { 0u32 } else { v.to_u32() }
-}
-
 "#

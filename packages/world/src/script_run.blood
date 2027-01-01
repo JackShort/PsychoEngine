@@ -154,8 +154,8 @@ pub fn ScriptRun.apply_initial_world_state<P: pe.Program>(mut r: ScriptRun<P>, s
 // --- Calls
 
 /// Make one call. The world lies on the desk while the script runs.
-fn ScriptRun.enter<P: pe.Program, W: ScriptWorld + std.Storable>(mut r: ScriptRun<P>, move w: W, mut seen: ScriptSeen, call: pe.CallRow, owners: pe.Span) -> DeskOutcome<W> {
-    let desk = std.hot.box_new<ScriptDesk<W>>(ScriptDesk {
+fn ScriptRun.enter<P: pe.Program, W: ScriptWorld + std.Storable + std.Portable>(mut r: ScriptRun<P>, move w: W, mut seen: ScriptSeen, call: pe.CallRow, owners: pe.Span) -> DeskOutcome<W> {
+    let desk = std.hot.box_new_shared<ScriptDesk<W>>(ScriptDesk {
         world: std.Box.new(move w), plan: std.mem.replace(mut r.plan, ScriptPlan.none()), components: std.mem.take(mut r.store.components)
         methods: std.mem.take(mut r.methods), terms: std.mem.replace(mut r.terms, pe_codec.SortedMap.new<u32>())
         module: call.module, open: call.mode == pe.MODE_STEP, rows: [], data: std.bytes.Bytes.new(), rest: [], now: [0u32, 0u32]
@@ -171,34 +171,18 @@ fn ScriptRun.enter<P: pe.Program, W: ScriptWorld + std.Storable>(mut r: ScriptRu
     DeskOutcome { world: world.take(), code, rows: move rows, data: move data }
 }
 
-priv fn go<P: pe.Program, W: ScriptWorld + std.Storable>(mut program: P, mut view: ScriptView, mut seen: ScriptSeen, call: pe.CallRow, owners: pe.Span, desk: u64) -> i64 {
+priv fn go<P: pe.Program, W: ScriptWorld + std.Storable + std.Portable>(mut program: P, mut view: ScriptView, mut seen: ScriptSeen, call: pe.CallRow, owners: pe.Span, desk: u64) -> i64 {
     view.now[0] = 0u32
     view.now[1] = 0u32
     let val_end = if call.module == 0u32 { view.values.len() } else { view.shared }
     let l = pe.Lent {
         call, shape: pe.shape()
-        texts: view.words.texts.slice_mut(0u64, view.words.texts.len())
-        words: view.words.spans.slice_mut(0u64, view.words.spans.len())
-        index: view.words.index.slice_mut(0u64, view.words.index.len())
-        holders: view.words.holders.slice_mut(0u64, view.words.holders.len())
-        actors: view.actors.slice_mut(0u64, view.actors.len())
-        poses: seen.poses.slice_mut(0u64, seen.poses.len())
-        bodies: seen.bodies.slice_mut(0u64, seen.bodies.len())
-        looks: seen.looks.slice_mut(0u64, seen.looks.len())
-        links: view.links.slice_mut(0u64, view.links.len())
-        order: view.order.slice_mut(0u64, view.order.len())
-        owners: view.owners.slice_mut(owners.from.to_u64(), owners.to.to_u64())
-        due: view.due.slice_mut(0u64, view.due.len())
-        messages: view.messages.slice_mut(0u64, view.messages.len())
-        contacts: view.contacts.slice_mut(0u64, view.contacts.len())
-        values: view.values.slice_mut(0u64, val_end)
-        notes: view.notes.slice_mut(0u64, view.notes.len())
-        controls: view.controls.slice_mut(0u64, view.controls.len())
-        pools: view.pools.slice_mut(0u64, view.pools.len())
-        methods: view.methods.slice_mut(0u64, view.methods.len())
+        texts: view.words.texts, words: view.words.spans, index: view.words.index, holders: view.words.holders
+        actors: view.actors, poses: seen.poses, bodies: seen.bodies, looks: seen.looks, links: view.links, order: view.order
+        owners: view.owners, speakers: owners, due: view.due, messages: view.messages, contacts: view.contacts
+        values: view.values, value_count: val_end, notes: view.notes, controls: view.controls, pools: view.pools
+        methods: view.methods, data: view.data, desk
         mark: { d: u64, a: u32, h: u32 => desk_mark<W>(d, a, h) }
-        data: view.data.slice_mut(0u64, view.data.len())
-        desk
         ask: { d: u64, k: u32, q: [u8], mut o: [u8] => desk_ask<W>(d, k, q, mut o) }
         take: { d: u64, rows: [pe.CommandRow], b: [u8] => desk_take<W>(d, rows, b) }
     }
@@ -313,7 +297,7 @@ priv fn ScriptRun.disagrees<P: pe.Program>(mut r: ScriptRun<P>) -> Option<str> {
 
 /// Go on with changed scripts after the tick of `seen`. The states stay if they fit, or go through `migrate`.
 /// After an error the old scripts go on as if nothing had happened.
-pub fn ScriptRun.reload<P: pe.Program, W: ScriptWorld + std.Storable>(mut r: ScriptRun<P>, move plan: ScriptPlan, move program: P, move world: W, mut seen: ScriptSeen) -> (W, Option<str>) {
+pub fn ScriptRun.reload<P: pe.Program, W: ScriptWorld + std.Storable + std.Portable>(mut r: ScriptRun<P>, move plan: ScriptPlan, move program: P, move world: W, mut seen: ScriptSeen) -> (W, Option<str>) {
     if r.unlike(plan) is .Some(e) {
         let unused = move program
         unused.close()
