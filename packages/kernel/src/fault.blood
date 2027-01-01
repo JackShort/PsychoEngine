@@ -5,6 +5,21 @@ namespace kernel
 priv const MAX_WORD: u64 = 80u64
 priv const MAX_WORDS: u64 = 5_000u64
 
+/// How many further refused parts one error names.
+pub const MOST_ALSO: u64 = 24u64
+
+/// What was wrong with another part that was made at the same time.
+@derive(Eq, Show, std.Json)
+pub struct Also {
+    pub code: str
+    pub message: str
+    pub fix: str
+    @std.Json(omit_empty)
+    pub part: Option<str>
+    @std.Json(omit_empty)
+    pub line: Option<u32>
+}
+
 /// Error raised by modeler kernel and recipe operations.
 /// States what was received, what is allowed, and one concrete change that would work.
 @derive(Eq, Show)
@@ -15,6 +30,8 @@ pub struct Fault {
     pub part: Option<str>
     pub line: Option<u32>
     pub logs: Vec<str>
+    /// The other parts that were refused, so that one answer tells all that can be mended at once.
+    pub also: Vec<Also>
 }
 
 pub fn Fault.new(code: str, message: str) -> Fault {
@@ -25,6 +42,7 @@ pub fn Fault.new(code: str, message: str) -> Fault {
         part: .None
         line: .None
         logs: Vec.new<str>()
+        also: Vec.new<Also>()
     }
 }
 
@@ -37,6 +55,12 @@ pub fn Fault.with_part(move f: Fault, part: str) -> Fault {
     if f.part is .None {
         f.part = .Some(part.clone())
     }
+    f
+}
+
+priv fn Fault.owned(move f: Fault, part: Option<str>, line: Option<u32>) -> Fault {
+    f.part = part.clone()
+    f.line = line
     f
 }
 
@@ -55,6 +79,18 @@ pub fn Fault.with_logs(move f: Fault, printed: [str]) -> Fault {
     }
     f.logs = move out
     f
+}
+
+/// Adds what was wrong elsewhere. Only the first few are kept.
+pub fn Fault.and_also(mut f: Fault, other: Fault) {
+    if f.also.len() >= MOST_ALSO { return }
+    f.also.push(Also {
+        code: other.code.clone()
+        message: brief(other.message, 400u64)
+        fix: brief(other.fix, 200u64)
+        part: other.part.clone()
+        line: other.line
+    })
 }
 
 /// Shorten arbitrarily huge strings (e.g. from hostile recipes) so fault messages remain bounded.
@@ -95,6 +131,13 @@ pub fn Fault.to_json(f: Fault) -> std.json.Value {
             arr.push(std.json.Value.Str { value: f.logs[i].clone() })
         }
         keys.push("logs"); values.push(std.json.Value.List { items: move arr.items })
+    }
+    if !f.also.is_empty() {
+        let arr = Vec.with_capacity<std.json.Value>(f.also.len())
+        for a in f.also {
+            arr.push(Fault.new(a.code, a.message).with_fix(a.fix).owned(a.part, a.line).to_json())
+        }
+        keys.push("also"); values.push(std.json.Value.List { items: move arr.items })
     }
     std.json.Value.Object { keys: move keys.items, values: move values.items }
 }

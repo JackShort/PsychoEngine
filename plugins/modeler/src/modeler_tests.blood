@@ -109,6 +109,13 @@ priv fn run_test_recipe_source(source: str, input_json: str) -> str {
         } else if source == "FAILING_RECIPE" {
             recipe.part("a", recipe.box(1.0, 1.0, 1.0))
             recipe.part("b", recipe.box(-1.0, 1.0, 1.0))
+        } else if source == "THREE_BAD_PARTS" {
+            recipe.part("base", recipe.box(1.0, 0.2, 1.0))
+            for (i, name) in [(1.0f64, "leg"), (2.0, "shelf"), (3.0, "lid")] {
+                let hole = recipe.box(0.1, 0.1, 0.1).shift([0.0, 9.0, 0.0])
+                recipe.part(name, recipe.box(0.1 * i, 0.5, 0.1).shift([2.0 * i, 0.0, 0.0]).cut(hole))
+            }
+            recipe.finish(recipe.FinishMore { atlas: 256u32 })
         } else if source == "LAYERED_STEEL" {
             let rust = recipe.layer("rust", recipe.LayerMore { preset: .Rust, on: [recipe.on_edges(0.04)] })
             let steel = recipe.material("steel", .Steel, layers: [rust])
@@ -508,6 +515,22 @@ test "a_failing_recipe_explains_itself_and_changes_nothing" {
     assert lab.head == before
     let snap = lab.revisions.get_cloned(lab.head) ?? Map.new<str, str>()
     assert snap.get_cloned("assets/thing.asset.json") is .None
+}
+
+test "one_refusal_names_every_part_that_was_refused" {
+    let lab = ModelerLab.new()
+    match lab.call_raw("model.build", "{\"id\":\"shelf\",\"source\":\"THREE_BAD_PARTS\"}") {
+        .Err(.Refused { code, details, .. }) => {
+            assert code == "cut_missed"
+            let det = std.json.Value.parse(details) catch { _ => std.json.object().finish() }
+            assert j_str(det, "part") == "leg"
+            let .Some(.List { items }) = det.get_view("also") else { assert false; return }
+            assert items.len() == 2u64
+            assert j_str(items[0], "part") == "shelf" && j_str(items[1], "part") == "lid"
+            assert j_str(items[1], "code") == "cut_missed" && j_u64(items[1], "line") > 0u64
+        }
+        _ => assert false
+    }
 }
 
 test "a_quick_look_at_one_part_is_never_saved" {
