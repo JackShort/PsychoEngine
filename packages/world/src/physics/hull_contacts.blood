@@ -255,9 +255,10 @@ priv fn solids_meet(
 
 /// The distance between a ball or capsule and a solid. Outside, the direction at an edge or corner
 /// comes from the nearest pair of points. A capsule whose middle line goes through the solid leaves
-/// it by the shortest way.
+/// it by the shortest way. If one face alone shows that the two are more than `beyond` apart, its
+/// distance is the answer, which may be less than the whole one.
 @deterministic
-priv fn round_solid(r: Round, h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> Contact {
+priv fn round_solid(r: Round, h: Hull, p: pe_math.DVec3, q: pe_math.DQuat, beyond: Option<f64>) -> Contact {
     let into = q.conjugate()
     let a = into.mul_vec3(r.a.sub(p))
     let b = into.mul_vec3(r.b.sub(p))
@@ -280,6 +281,7 @@ priv fn round_solid(r: Round, h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> Co
         if x > 0.0 && y <= 0.0 { entry = pe_math.f64_max(entry, x / (x - y)) }
         if y > 0.0 && x <= 0.0 { exit = pe_math.f64_min(exit, x / (x - y)) }
     }
+    if beyond is .Some(far) { if d - r.r > far { return Contact { p: r.a, n: q.mul_vec3(normal), gap: d - r.r } } }
     let inside = !outside && entry <= exit + PHYS_EPS
     if inside && dvec3_eq(a, b) {
         let n = q.mul_vec3(normal)
@@ -307,10 +309,19 @@ priv fn round_solid(r: Round, h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> Co
     let offset = if inside { normal.scale(CAST_EPS - d) } else { pe_math.DVec3.zero() }
     let spine = Round { a: a.add(offset), b: b.add(offset), r: 0.0 }
     let nearest = Contact { p: pe_math.DVec3.zero(), n: pe_math.DVec3.zero(), gap: 1.0e308 }
-    for i in 0u64..h.triangles.len() {
-        let t = h.triangles[i]
-        let c = round_triangle(spine, [h.corners.points[t[0u64].to_u64()], h.corners.points[t[1u64].to_u64()], h.corners.points[t[2u64].to_u64()]])
-        if c.gap < nearest.gap { nearest = c }
+    // The nearest point lies on a face that looks at the capsule. Only where rounding leaves none are all tried.
+    for all in [false, true] {
+        for i in 0u64..h.triangles.len() {
+            let t = h.triangles[i]
+            let corners: [pe_math.DVec3; 3] = [h.corners.points[t[0u64].to_u64()], h.corners.points[t[1u64].to_u64()], h.corners.points[t[2u64].to_u64()]]
+            if !all {
+                let out = corners[1u64].sub(corners[0u64]).cross(corners[2u64].sub(corners[0u64]))
+                if spine.a.sub(corners[0u64]).dot(out) <= 0.0 && spine.b.sub(corners[0u64]).dot(out) <= 0.0 { continue }
+            }
+            let c = round_triangle(spine, corners)
+            if c.gap < nearest.gap { nearest = c }
+        }
+        if nearest.gap < 1.0e308 { break }
     }
     let n = if inside { normal } else { nearest.n }
     let dist = if inside { d } else { nearest.gap }
@@ -416,7 +427,7 @@ fn HullSet.against(
     }
     match other {
         .Round { r } => {
-            let c = round_solid(r, s.hulls[piece], p, q)
+            let c = round_solid(r, s.hulls[piece], p, q, margin)
             if first { c.flipped() } else { c }
         }
         .Poly { p: flat } => {
@@ -450,11 +461,13 @@ priv fn HullSet.meet_prim(
 ) {
     let found = Vec.new<Contact>()
     if !(s.hulls[piece].curve is .None) {
-        let _ = support_hull_prim_manifold(s.hulls[piece], p, q, other, first, margin, mut found)
+        let c = support_hull_prim_manifold(s.hulls[piece], p, q, other, first, margin, mut found)
+        if c.gap > margin { out.apart = c.gap }
         for i in 0u64..found.len() { if found[i].gap <= margin { out.add_feature(found[i], Feature.none()) } }
         return
     }
     let c = s.against(piece, p, q, other, first, .Some(margin), mut found)
+    if c.gap > margin { out.apart = c.gap }
     let .Round { r } = other else {
         for i in 0u64..found.len() { if found[i].gap <= margin { out.add_feature(found[i], Feature.none()) } }
         return
@@ -465,7 +478,7 @@ priv fn HullSet.meet_prim(
     // A capsule that lies on a face touches it with both ends
     let ends: [pe_math.DVec3; 2] = [r.a, r.b]
     for i in 0u64..2u64 {
-        let end = s.against(piece, p, q, .Round { r: Round { a: ends[i], b: ends[i], r: r.r } }, first, .None, mut found)
+        let end = s.against(piece, p, q, .Round { r: Round { a: ends[i], b: ends[i], r: r.r } }, first, .Some(margin), mut found)
         if end.gap <= margin && end.n.dot(c.n) > 0.9999 { out.add_feature(end, Feature.none()) }
     }
 }
@@ -555,14 +568,15 @@ priv fn piece_contacts(
     match (built_a, built_b) {
         (.Hulls { set: sa }, .Hulls { set: sb }) => {
             let found = Vec.new<Contact>()
-            if !(sa.hulls[i].curve is .None) || !(sb.hulls[j].curve is .None) {
-                let _ = support_hulls_manifold(sa.hulls[i], pa, qa, sb.hulls[j], pb, qb, margin, mut found)
+            let c = if !(sa.hulls[i].curve is .None) || !(sb.hulls[j].curve is .None) {
+                support_hulls_manifold(sa.hulls[i], pa, qa, sb.hulls[j], pb, qb, margin, mut found)
             } else {
-                let _ = solids_meet(
+                solids_meet(
                     sa.hulls[i].corners.placed(pa, qa), sa.hulls[i].facets,
                     sb.hulls[j].corners.placed(pb, qb), sb.hulls[j].facets, .Some(margin), mut found,
                 )
             }
+            if c.gap > margin { out.apart = c.gap }
             for k in 0u64..found.len() { if found[k].gap <= margin { out.add_feature(found[k], Feature.none()) } }
         }
         (.Hulls { set }, .Tree { tree }) => {
@@ -661,11 +675,17 @@ priv fn hull_piece_pairs(
     let out = Patch.empty()
     let hidden: Option<(Contact, Feature)> = .None
     let incident: Option<Contact> = .None
+    let apart = 1.0e308
     for i in 0u64..built_a.pieces() {
-        let space = piece_bounds(shape_a, built_a, i, pa, qa).grow(margin)
+        let box = piece_bounds(shape_a, built_a, i, pa, qa)
+        let space = box.grow(margin)
         for j in 0u64..boxes.len() {
-            if !space.intersects(boxes[j]) { continue }
+            if !space.intersects(boxes[j]) {
+                apart = pe_math.f64_min(apart, box.apart(boxes[j]))
+                continue
+            }
             let some = piece_contacts(shape_a, built_a, i, pa, qa, shape_b, built_b, j, pb, qb, margin)
+            apart = if some.count == 0u64 { pe_math.f64_min(apart, some.apart) } else { 0.0 }
             for k in 0u64..some.count {
                 let c = some.data[k]
                 let feature = some.features[k]
@@ -702,5 +722,6 @@ priv fn hull_piece_pairs(
     }
     // What is so deep inside that it touches only between parts still has to get out
     if out.count == 0u64 { if hidden is .Some((c, feature)) { out.add_feature(c, feature) } }
+    if out.count == 0u64 { out.apart = apart }
     out
 }
