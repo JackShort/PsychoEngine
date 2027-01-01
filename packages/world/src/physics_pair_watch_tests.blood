@@ -1,0 +1,166 @@
+/// The pairs of a tick that goes through substeps: what is skipped or carried along must be what a fresh look finds.
+namespace world
+
+/// Numbers from 0 to 1 that are the same in every run
+priv fn watch_dice(mut seed: u64) -> f64 {
+    seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+    (seed / 65536u64 % 10000u64).to_f64() / 10000.0
+}
+
+priv fn watch_spot(mut seed: u64, size: f64) -> pe_math.DVec3 {
+    let x = watch_dice(mut seed) * 2.0 - 1.0
+    let y = watch_dice(mut seed) * 2.0 - 1.0
+    let z = watch_dice(mut seed) * 2.0 - 1.0
+    pe_math.DVec3.new(x, y, z).scale(size)
+}
+
+priv fn watch_turned(mut seed: u64) -> pe_math.DQuat {
+    let v = watch_spot(mut seed, 1.0)
+    pe_math.DQuat { x: v.x, y: v.y, z: v.z, w: watch_dice(mut seed) + 0.01 }.normalize()
+}
+
+priv fn watch_shape(kind: u64) -> Shape {
+    match kind % 6u64 {
+        0u64 => .Sphere { radius: 0.06f32 }
+        1u64 => .Capsule { radius: 0.04f32, half_height: 0.15f32 }
+        2u64 => .Box { half_extents: [0.1f32, 0.05f32, 0.15f32] }
+        3u64 => hull_block([0.12f32, 0.04f32, 0.08f32], [0.02f32, 0.0f32, 0.0f32])
+        4u64 => hull_pair(hull_block([0.04f32, 0.3f32, 0.02f32], [0.0f32, 0.0f32, 0.0f32]), .Sphere { radius: 0.02f32 })
+        _ => .Cylinder { radius: 0.05f32, half_height: 0.1f32, center: [0.0f32, 0.0f32, 0.0f32], axis: [0.0f32, 1.0f32, 0.0f32] }
+    }
+}
+
+/// The lines and the triangles of a shape. A ball or capsule has one line with its radius.
+priv fn watch_lines(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, mut lines: Vec<Round>, mut sides: Vec<[pe_math.DVec3; 3]>) {
+    match shape {
+        .Compound { parts } => { for k in 0u64..parts.len() { watch_lines(parts[k], p, q, mut lines, mut sides) } }
+        .Box { half_extents } => watch_lines(hull_block(half_extents, [0.0f32, 0.0f32, 0.0f32]), p, q, mut lines, mut sides)
+        .Convex { vertices, triangles } => {
+            for t in triangles.view_of() {
+                let c = |k: u64| -> pe_math.DVec3 { p.add(q.mul_vec3(vec3_d(vertices[t[k].to_u64()]))) }
+                let (x, y, z) = (c(0u64), c(1u64), c(2u64))
+                sides.push([x, y, z])
+                lines.push(Round { a: x, b: y, r: 0.0 })
+                lines.push(Round { a: y, b: z, r: 0.0 })
+                lines.push(Round { a: z, b: x, r: 0.0 })
+            }
+        }
+        _ => { if shape_primitive(shape, p, q) is .Round { r } { lines.push(r) } }
+    }
+}
+
+test "two shapes that do not touch are at least as far apart as their contacts say" {
+    let seed = 7u64
+    let told = 0u64
+    for round in 0u64..3000u64 {
+        let (sa, sb) = (watch_shape(round % 5u64), watch_shape(round / 5u64 % 5u64))
+        let (.Ok(ba), .Ok(bb)) = (sa.build(), sb.build()) else { assert false; return }
+        let pa = watch_spot(mut seed, 0.2)
+        let pb = watch_spot(mut seed, 0.2)
+        let qa = watch_turned(mut seed)
+        let qb = watch_turned(mut seed)
+        let patch = pair_contacts(sa, ba, pa, qa, sb, bb, pb, qb, 0.02)
+        if patch.count > 0u64 { assert patch.apart == 0.0; continue }
+        let (la, ta) = (Vec.new<Round>(), Vec.new<[pe_math.DVec3; 3]>())
+        let (lb, tb) = (Vec.new<Round>(), Vec.new<[pe_math.DVec3; 3]>())
+        watch_lines(sa, pa, qa, mut la, mut ta)
+        watch_lines(sb, pb, qb, mut lb, mut tb)
+        let least = 1.0e308
+        for l in la.view_of() { for t in tb.view_of() { least = pe_math.f64_min(least, round_triangle(l, t).gap) } }
+        for l in lb.view_of() { for t in ta.view_of() { least = pe_math.f64_min(least, round_triangle(l, t).gap) } }
+        for l in la.view_of() { for m in lb.view_of() { least = pe_math.f64_min(least, round_round(l, m).gap) } }
+        assert least > 0.02 - 1.0e-6
+        assert patch.apart > 0.02
+        assert patch.apart <= least + 1.0e-6
+        told += 1u64
+    }
+    assert told > 1000u64
+}
+
+test "a capsule finds the nearest place of a solid among the faces that it sees" {
+    let seed = 11u64
+    for round in 0u64..3000u64 {
+        let shape = if round % 2u64 == 0u64 { hull_block([0.12f32, 0.04f32, 0.08f32], [0.0f32, 0.0f32, 0.0f32]) } else { hull_corner() }
+        let .Ok(.Hulls { set }) = shape.build() else { assert false; return }
+        let size = if round % 2u64 == 0u64 { 0.2 } else { 4.0 }
+        let r = Round { a: watch_spot(mut seed, size), b: watch_spot(mut seed, size), r: 0.03 }
+        let p = watch_spot(mut seed, 0.1 * size)
+        let q = watch_turned(mut seed)
+        let c = round_solid(r, set.hulls[0u64], p, q, .None)
+        if c.gap + r.r <= 1.0e-6 { continue }
+        let nearest = 1.0e308
+        for t in set.hulls[0u64].triangles.view_of() {
+            let corner = |k: u64| -> pe_math.DVec3 { p.add(q.mul_vec3(set.hulls[0u64].corners.points[t[k].to_u64()])) }
+            nearest = pe_math.f64_min(nearest, round_triangle(r, [corner(0u64), corner(1u64), corner(2u64)]).gap)
+        }
+        assert std.f64.abs(c.gap - nearest) < 1.0e-9
+        // Leaving early may tell less, but never that they are nearer than asked for
+        let early = round_solid(r, set.hulls[0u64], p, q, .Some(0.02))
+        assert if nearest > 0.02 { early.gap > 0.02 && early.gap <= nearest + 1.0e-9 } else { std.f64.abs(early.gap - nearest) < 1.0e-9 }
+    }
+}
+
+test "what a substep does not measure again is what a fresh look finds" {
+    let seed = 3u64
+    let w = crews_world(4u8)
+    for i in 0u64..90u64 {
+        let b = Body.default()
+        b.kind = if i % 9u64 == 8u64 { .Static } else { .Dynamic }
+        b.ccd = i % 2u64 == 0u64
+        b.sensor = i % 11u64 == 5u64
+        b.shape = watch_shape(i)
+        let at = watch_spot(mut seed, 0.6)
+        assert w.insert("b_$i", b, [at.x.to_f32(), at.y.to_f32(), at.z.to_f32()], watch_turned(mut seed).as_quat().to_array()) is .Ok(_)
+    }
+    let .Ok(stage) = prepare_step_subset(mut w, 0.0f32, .None, false, [], [], WheelPlan.empty()) else { assert false; return }
+    let bodies = move stage.bodies
+    let rules = stage.rules
+    let none: [BodyPair; 0] = []
+    let end = bodies.len() - 1u64
+    for i in 0u64..end {
+        if bodies[i].kind is .Static { continue }
+        // Some lie nearly still, some are fast
+        let speed = if i % 3u64 == 0u64 { 0.05 } else { 6.0 }
+        bodies[i].v = watch_spot(mut seed, speed)
+        bodies[i].w = watch_spot(mut seed, speed * 3.0)
+    }
+    let watch = PairWatch.new()
+    assert watch.begin(mut w, rules, crews_void(), false, bodies.view_of(), none)
+    let tally = PhysicsTally {}
+    for s in 0u64..40u64 {
+        if s > 0u64 { assert watch.follow(mut w, rules, crews_void(), false, bodies.view_of(), none, rules.h * 2.0) }
+        let near = Vec.new<BodyPair>()
+        let toi = Vec.new<BodyPair>()
+        let patches = watch.measure(w.entries.view_of(), bodies.view_of(), rules, crews_void(), true, mut near, mut toi, mut tally)
+        let at = 0u64
+        for a in 0u64..end {
+            for b in (a + 1u64)..end {
+                let pair = BodyPair { a, b }
+                let told = at < patches.len() && patches[at].pair == pair
+                if !bodies[a].is_dynamic() && !bodies[b].is_dynamic() { assert !told; continue }
+                let fast = (bodies[a].ccd || bodies[b].ccd) && ccd_pair_outruns(w.entries.view_of(), bodies[a], bodies[b], false, rules.h, rules.spec_cfg)
+                let margin = if fast || bodies[a].senses(bodies[b]) { PHYS_MARGIN } else { rules.spec }
+                let fresh = patch_at_pair(w.entries.view_of(), bodies.view_of(), crews_void(), a, b, margin)
+                let gap = if fresh.deepest() is .Some(c) { c.gap } else { 1.0e308 }
+                if told {
+                    assert patches[at].swept == fast
+                    let .Some(c) = patches[at].patch.deepest() else { assert false; return }
+                    assert std.f64.abs(c.gap - gap) < 0.0001 || (gap > 1.0e307 && c.gap > margin - 0.0001)
+                    at += 1u64
+                } else {
+                    assert gap > margin - 0.0001
+                }
+            }
+        }
+        assert at == patches.len()
+        // Another speed now and then, as from a blow
+        for i in 0u64..end {
+            if !(bodies[i].kind is .Static) && watch_dice(mut seed) < 0.1 { bodies[i].v = watch_spot(mut seed, 8.0) }
+        }
+        assert watch.look_ahead(mut w, rules, crews_void(), false, bodies.view_of(), none, rules.h * 2.0)
+        for i in 0u64..end { assert bodies[i].drift_free(w.entries.view_of(), rules.h) is .Ok(_) }
+    }
+    // Most of it was never looked at again.
+    assert tally.carried > 100u64
+    assert tally.measured < tally.near || tally.near == 0u64
+}

@@ -123,11 +123,9 @@ priv struct ImpactField {
     /// What the solver left to the sweep
     toi: [BodyPair]
     bodies: [Rigid]
-    fixed: [BroadInterval]
-    mobile: [BroadInterval]
-    /// Trees over the boxes that the bodies sweep from the start to the end, or nothing if there are few
+    /// What the bodies sweep from the start to the end
+    watch: view PairWatch
     fixed_tree: view QueryBvh
-    mobile_tree: view QueryBvh
     crews: view Crews
     /// The island of a body, and the place of a crew in its island
     islands: [u32]
@@ -369,18 +367,12 @@ fn ImpactRun.body_at(run: ImpactRun, f: ImpactField, body: u64, t: f64) -> view 
 fn ImpactRun.near(mut run: ImpactRun, f: ImpactField, body: u64, r: Rigid, box: Bounds, casting: bool, skip: [u64]) {
     let hits = Vec.new<u64>()
     let walk = BvhWalk.new()
-    if !f.mobile_tree.is_empty() {
-        // The refitted tree stores places among the mobile boxes, which can have gaps in their body numbers.
-        while f.mobile_tree.next_near(box, mut walk) is .Some(k) { hits.push(f.mobile[k].index) }
-        walk = BvhWalk.new()
+    // The rooms are larger than what the bodies sweep.
+    while f.watch.mobile_tree.next_near(box, mut walk) is .Some(k) {
+        if f.watch.bodies[k].ahead.intersects(box) { hits.push(f.watch.bodies[k].body) }
     }
-    if !f.fixed_tree.is_empty() {
-        while f.fixed_tree.next_near(box, mut walk) is .Some(k) { hits.push(k) }
-    }
-    if f.mobile_tree.is_empty() && f.fixed_tree.is_empty() {
-        for i in 0u64..f.fixed.len() { if box.intersects(f.fixed[i].bounds) { hits.push(f.fixed[i].index) } }
-        for i in 0u64..f.mobile.len() { if box.intersects(f.mobile[i].bounds) { hits.push(f.mobile[i].index) } }
-    }
+    walk = BvhWalk.new()
+    while f.fixed_tree.next_near(box, mut walk) is .Some(k) { hits.push(k) }
     for other in hits {
         if other == body || (casting && !r.ccd && !f.bodies[other].ccd) || run.slot_of(f, other) is .Some(_) { continue }
         let pair = ccd_canon(body, other)

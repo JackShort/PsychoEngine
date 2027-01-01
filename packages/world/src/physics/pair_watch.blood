@@ -1,0 +1,522 @@
+/// The pairs of bodies that may meet while a tick goes through its substeps, and what is known of each.
+///
+/// Every body gets room for its whole way through the tick, so the trees are asked once. Only a body that
+/// leaves its room gets another one and asks again. Two bodies are measured once their boxes meet, and again
+/// only when they have moved against each other by enough to change the answer: those that were far enough
+/// apart stay unmeasured, and contacts of bodies that hardly move against each other are carried along.
+///
+/// Nothing of this outlives the tick, so it is in no snapshot.
+namespace world
+
+/// What a room has beyond the way that the speed at the start foretells.
+priv const ROOM_GIVE: f64 = 0.01
+/// How far two bodies may move against each other until their contacts are found anew. On a curve of 4 cm
+/// contacts that are carried so far are off by less than a tenth of `PHYS_MARGIN`.
+priv const CARRIED_SHIFT: f64 = 0.001
+/// The same for a turn, as the sine of half its angle
+priv const CARRIED_TURN: f64 = 0.004
+/// The distance of curved solids comes from a search that ends near the exact number.
+priv const APART_SLACK: f64 = 0.0005
+
+/// Where the origin of a body is, and how it is turned.
+@derive(Copy)
+priv struct Stand {
+    o: pe_math.DVec3
+    q: pe_math.DQuat
+}
+
+/// The other one as this one sees it.
+@deterministic
+@inline
+priv fn Stand.sees(s: Stand, other: Stand) -> Stand {
+    let into = s.q.conjugate()
+    Stand { o: into.mul_vec3(other.o.sub(s.o)), q: into.mul_quat(other.q) }
+}
+
+@deterministic
+@inline
+priv fn Stand.into(s: Stand, p: pe_math.DVec3) -> pe_math.DVec3 { s.q.conjugate().mul_vec3(p.sub(s.o)) }
+
+@deterministic
+@inline
+priv fn Stand.out(s: Stand, p: pe_math.DVec3) -> pe_math.DVec3 { s.o.add(s.q.mul_vec3(p)) }
+
+/// The sine of half the angle between two turns.
+@deterministic
+@inline
+priv fn half_turn(a: pe_math.DQuat, b: pe_math.DQuat) -> f64 {
+    let d = a.conjugate().mul_quat(b)
+    std.f64.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+}
+
+@derive(Copy)
+priv struct WatchedBody {
+    body: u64
+    /// Where it was when it got its room, and its box there
+    stood: Stand
+    box: Bounds
+    /// From the origin to the farthest place that a turn moves
+    reach: f64
+    now: Stand
+    /// Around the body as it is, and around its way through the substep
+    here: Bounds
+    ahead: Bounds
+    mover: CcdMover
+    /// It rides on another body
+    rides: bool
+}
+
+@deterministic
+priv fn WatchedBody.new(entries: [std.Cow<BodyEntry>], body: u64, r: Rigid) -> WatchedBody {
+    let now = Stand { o: r.origin(), q: r.q }
+    let box = rigid_bounds(entries, r)
+    WatchedBody {
+        body, stood: now, box, reach: turning_reach(entries, r), now, here: box, ahead: box.grow(PHYS_MARGIN)
+        mover: ccd_mover(entries, r), rides: r.frame is .Some(_)
+    }
+}
+
+/// Takes over where a body is now. Its box only gets larger than it has to be, without a look at the shape.
+@deterministic
+priv fn WatchedBody.follow(mut s: WatchedBody, r: Rigid) {
+    s.now = Stand { o: r.origin(), q: r.q }
+    s.here = s.box.translated(s.now.o.sub(s.stood.o)).grow(2.0 * half_turn(s.stood.q, s.now.q) * s.reach)
+    s.mover.center = r.p
+    s.lead(r)
+}
+
+/// Takes over how fast a body is now.
+@deterministic
+@inline
+priv fn WatchedBody.lead(mut s: WatchedBody, r: Rigid) {
+    let still = r.sleeping || (r.kind is .Static)
+    s.mover.v = if still { pe_math.DVec3.zero() } else { r.v }
+    s.mover.w = if still { pe_math.DVec3.zero() } else { r.w }
+}
+
+@deterministic
+@inline
+priv fn WatchedBody.swept(s: WatchedBody, com: f64, way: pe_math.DVec3, dt: f64) -> Bounds {
+    s.here.union_b(s.here.translated(way)).grow(pe_math.f64_min(s.mover.w.length() * dt, 2.0) * (s.reach + com))
+}
+
+/// Room for what is left of the tick.
+@deterministic
+priv fn WatchedBody.room(s: WatchedBody, bodies: [Rigid], rules: TickRules, left: f64) -> Bounds {
+    let r: view Rigid = bodies[s.body]
+    let way = s.mover.v.scale(left).add(estimated_accel(bodies, r, rules.gravity).scale(0.5 * left * left))
+    s.swept(r.com.length(), way, left).grow(rules.spec + ROOM_GIVE).union_b(s.ahead)
+}
+
+/// The contacts of two bodies, each seen from its body.
+@derive(Copy)
+priv struct CarriedPatch {
+    on_a: [pe_math.DVec3; 4]
+    on_b: [pe_math.DVec3; 4]
+    /// As the first body sees them
+    n: [pe_math.DVec3; 4]
+    features: [Feature; 4]
+    count: u64
+}
+
+@deterministic
+priv fn CarriedPatch.take(p: Patch, a: Stand, b: Stand) -> CarriedPatch {
+    let none = [pe_math.DVec3.zero(); 4]
+    let out = CarriedPatch { on_a: none, on_b: none, n: none, features: p.features, count: p.count }
+    for i in 0u64..p.count {
+        let c = p.data[i]
+        out.on_a[i] = a.into(c.p.add(c.n.scale(0.5 * c.gap)))
+        out.on_b[i] = b.into(c.on_b())
+        out.n[i] = a.q.conjugate().mul_vec3(c.n)
+    }
+    out
+}
+
+@deterministic
+priv fn CarriedPatch.put(h: CarriedPatch, a: Stand, b: Stand) -> Patch {
+    let out = Patch.empty()
+    for i in 0u64..h.count {
+        let pa = a.out(h.on_a[i])
+        let pb = b.out(h.on_b[i])
+        let n = a.q.mul_vec3(h.n[i])
+        out.data[i] = Contact { p: pa.add(pb).scale(0.5), n, gap: pa.sub(pb).dot(n) }
+    }
+    out.features = h.features
+    out.count = h.count
+    out
+}
+
+@derive(Copy)
+priv struct WatchedPair {
+    pair: BodyPair
+    /// Their places among the watched bodies. The ground has none
+    a: u32
+    b: u32
+    /// One of the two asks for sweeps
+    ccd: bool
+    /// One senses the other
+    senses: bool
+    /// Nothing can push either
+    unmoved: bool
+    /// Measured in this tick, with contacts up to `margin`
+    known: bool = false
+    margin: f64 = 0.0
+    /// How far apart they were at least, 0 if they touch or nobody knows
+    apart: f64 = 0.0
+    /// The second body as the first saw it then, or with `from_b` the other way round
+    seen: Stand
+    from_b: bool
+    /// Where its contacts are among `carried`
+    carried: u32 = NONE_U32
+}
+
+@deterministic
+@inline
+priv fn WatchedPair.sight(p: WatchedPair, a: WatchedBody, b: WatchedBody) -> Stand {
+    if p.from_b { b.now.sees(a.now) } else { a.now.sees(b.now) }
+}
+
+/// What is to be done for a pair of the substep.
+@derive(Copy)
+priv struct PairLook {
+    at: u32
+    margin: f64
+    /// Its contacts are carried along
+    carry: bool
+}
+
+struct PairWatch {
+    /// In a flat world nothing is remembered from one substep to the next.
+    planar: bool
+    /// The mobile ones first
+    bodies: Vec<WatchedBody>
+    /// The rooms of the mobile ones
+    rooms: Vec<BroadInterval>
+    /// By body: its place above
+    seats: Vec<u32>
+    /// In order
+    pairs: Vec<WatchedPair>
+    carried: Vec<CarriedPatch>
+    /// Over the rooms, by place
+    mobile_tree: QueryBvh
+    /// Over the fixed bodies of a tick that is not over all bodies
+    fixed_tree: QueryBvh
+}
+
+fn PairWatch.new() -> PairWatch {
+    PairWatch {
+        planar: false
+        bodies: Vec.new<WatchedBody>(), rooms: Vec.new<BroadInterval>(), seats: Vec.new<u32>()
+        pairs: Vec.new<WatchedPair>(), carried: Vec.new<CarriedPatch>()
+        mobile_tree: QueryBvh.empty(), fixed_tree: QueryBvh.empty()
+    }
+}
+
+/// Gives every body its room and finds the pairs whose rooms meet. False if one of them reaches bodies that
+/// were left out. Those take part now, and the tick has to start over.
+fn PairWatch.begin(mut t: PairWatch, mut w: Physics, rules: TickRules, terrain: Terrain, is_partial: bool, bodies: [Rigid], excluded: [BodyPair]) -> bool {
+    let end = bodies.len() - 1u64
+    let whole = w.keeps_fixed_tree(is_partial, end)
+    t.planar = w.config.plane is .Some(_)
+    let fixed = Vec.new<BroadInterval>()
+    t.seats = Vec.filled<u32>(bodies.len(), NONE_U32)
+    for i in 0u64..end {
+        let r: view Rigid = bodies[i]
+        if !r.enabled { continue }
+        if r.kind is .Static {
+            if !whole { fixed.push(BroadInterval { index: i, bounds: rigid_bounds(w.entries.view_of(), r).grow(PHYS_MARGIN) }) }
+            continue
+        }
+        let s = WatchedBody.new(w.entries.view_of(), i, r)
+        t.seats[i] = t.bodies.len().to_u32()
+        t.rooms.push(BroadInterval { index: i, bounds: s.room(bodies, rules, rules.tick_dt) })
+        t.bodies.push(s)
+    }
+    if is_partial && w.reach_left_out(bodies, t.rooms.view_of(), rules.tick_dt) { return false }
+    if !whole { t.fixed_tree = fixed_interval_tree(fixed.view_of()) }
+
+    let found = Vec.new<BodyPair>()
+    for k in 0u64..t.rooms.len() {
+        if meets_ground(w.config, terrain, bodies[t.rooms[k].index], t.rooms[k].bounds) {
+            found.push(BodyPair { a: t.rooms[k].index, b: end })
+        }
+    }
+    let tree: view QueryBvh = if whole { w.static_broad_bvh.view() } else { t.fixed_tree }
+    broad_collect_refit(t.rooms.view_of(), tree, bodies, excluded, mut found, mut t.mobile_tree)
+    if t.rooms.is_empty() { return true }
+    t.pairs = Vec.with_capacity<WatchedPair>(found.len())
+    for k in 0u64..found.len() {
+        let p = t.pair_of(w.entries.view_of(), bodies, found[k])
+        t.pairs.push(p)
+    }
+    true
+}
+
+/// Whether a body can touch the ground at all, and its box comes near.
+@deterministic
+fn meets_ground(config: PhysicsConfig, terrain: Terrain, r: Rigid, b: Bounds) -> bool {
+    (config.plane is .None) && r.terrain_on && !(terrain.form is .Void) && (config.terrain_layer & r.mask) != 0u32
+        && (!terrain.is_flat_plane() || b.min.y <= terrain.elevation.to_f64() + PHYS_MARGIN)
+}
+
+@deterministic
+priv fn PairWatch.pair_of(mut t: PairWatch, entries: [std.Cow<BodyEntry>], bodies: [Rigid], p: BodyPair) -> WatchedPair {
+    let ground = p.b + 1u64 == bodies.len()
+    for i in [p.a, p.b] {
+        // A fixed body is watched from its first pair on
+        if t.seats[i] != NONE_U32 || (ground && i == p.b) { continue }
+        t.seats[i] = t.bodies.len().to_u32()
+        t.bodies.push(WatchedBody.new(entries, i, bodies[i]))
+    }
+    let a = t.seats[p.a]
+    let b = t.seats[p.b]
+    WatchedPair {
+        pair: p, a, b, ccd: bodies[p.a].ccd || bodies[p.b].ccd, senses: bodies[p.a].senses(bodies[p.b])
+        unmoved: !bodies[p.a].is_dynamic() && !bodies[p.b].is_dynamic()
+        // Of a wall and a stone, the stone has less reach, so its turns tell less than those of the wall.
+        seen: t.bodies[a.to_u64()].now, from_b: !ground && t.bodies[a.to_u64()].reach < t.bodies[b.to_u64()].reach
+    }
+}
+
+/// Takes over where the bodies are at the start of a substep, `left` before the end of the tick. Those that
+/// left their room get another one. False as in `begin`.
+fn PairWatch.follow(mut t: PairWatch, mut w: Physics, rules: TickRules, terrain: Terrain, is_partial: bool, bodies: [Rigid], excluded: [BodyPair], left: f64) -> bool {
+    let strays = Vec.new<u64>()
+    for k in 0u64..t.rooms.len() {
+        t.bodies[k].follow(bodies[t.bodies[k].body])
+        t.bodies[k].ahead = t.bodies[k].here
+        if !t.rooms[k].bounds.holds(t.bodies[k].here.grow(rules.spec)) { strays.push(k) }
+    }
+    strays.is_empty() || t.let_out(mut w, rules, terrain, is_partial, bodies, excluded, left, strays.view_of())
+}
+
+/// Takes over where the bodies go with the speeds that the solver gave them. False as in `begin`.
+fn PairWatch.look_ahead(mut t: PairWatch, mut w: Physics, rules: TickRules, terrain: Terrain, is_partial: bool, bodies: [Rigid], excluded: [BodyPair], left: f64) -> bool {
+    let strays = Vec.new<u64>()
+    for k in 0u64..t.rooms.len() {
+        let r: view Rigid = bodies[t.bodies[k].body]
+        t.bodies[k].lead(r)
+        t.bodies[k].ahead = t.bodies[k].swept(r.com.length(), t.bodies[k].mover.v.scale(rules.h), rules.h).grow(PHYS_MARGIN)
+        if !t.rooms[k].bounds.holds(t.bodies[k].ahead) { strays.push(k) }
+    }
+    strays.is_empty() || t.let_out(mut w, rules, terrain, is_partial, bodies, excluded, left, strays.view_of())
+}
+
+/// Gives bodies another room and adds the pairs that they have there.
+@inline(never)
+priv fn PairWatch.let_out(mut t: PairWatch, mut w: Physics, rules: TickRules, terrain: Terrain, is_partial: bool, bodies: [Rigid], excluded: [BodyPair], left: f64, strays: [u64]) -> bool {
+    let rooms = Vec.with_capacity<BroadInterval>(strays.len())
+    for k in strays {
+        let i = t.bodies[k].body
+        let ahead = t.bodies[k].ahead
+        t.bodies[k] = WatchedBody.new(w.entries.view_of(), i, bodies[i])
+        t.bodies[k].ahead = ahead
+        t.rooms[k].bounds = t.bodies[k].room(bodies, rules, left)
+        rooms.push(t.rooms[k])
+    }
+    if is_partial && w.reach_left_out(bodies, rooms.view_of(), rules.tick_dt) { return false }
+    t.mobile_tree.sync_mobile_boxes(t.rooms.view_of())
+    let end = bodies.len() - 1u64
+    let found = Vec.new<BodyPair>()
+    let none: [BroadInterval; 0] = []
+    for k in 0u64..rooms.len() {
+        let room = rooms[k]
+        if meets_ground(w.config, terrain, bodies[room.index], room.bounds) { found.push(BodyPair { a: room.index, b: end }) }
+        query_bvh_pairs_one(t.mobile_tree, room.index, room.bounds, t.rooms.view_of(), false, bodies, excluded, mut found, true)
+        let tree: view QueryBvh = if w.keeps_fixed_tree(is_partial, end) { w.static_broad_bvh.view() } else { t.fixed_tree }
+        query_bvh_pairs_one(tree, room.index, room.bounds, none, false, bodies, excluded, mut found)
+    }
+    dedup_body_pairs(mut found)
+
+    let old = std.mem.replace(mut t.pairs, Vec.new<WatchedPair>())
+    let all = Vec.with_capacity<WatchedPair>(old.len() + found.len())
+    let k = 0u64
+    for f in 0u64..found.len() {
+        let p = found[f]
+        while k < old.len() && (old[k].pair.a < p.a || (old[k].pair.a == p.a && old[k].pair.b < p.b)) {
+            all.push(old[k])
+            k += 1u64
+        }
+        if k < old.len() && old[k].pair == p { continue }
+        let fresh = t.pair_of(w.entries.view_of(), bodies, p)
+        all.push(fresh)
+    }
+    while k < old.len() {
+        all.push(old[k])
+        k += 1u64
+    }
+    t.pairs = move all
+    true
+}
+
+/// Whether two watched bodies may cover more than the solver looks ahead. See `ccd_pair_outruns`.
+@deterministic
+@inline
+priv fn PairWatch.outruns(t: PairWatch, p: WatchedPair, rules: TickRules) -> bool {
+    let a: view WatchedBody = t.bodies[p.a.to_u64()]
+    if rules.spec_cfg <= 0.0 || p.senses || a.rides { return true }
+    if p.b == NONE_U32 { return (a.mover.v.length() + a.mover.w.length() * a.mover.reach) * rules.h > rules.spec_cfg }
+    let b: view WatchedBody = t.bodies[p.b.to_u64()]
+    b.rides || a.mover.travel(b.mover, rules.h) > rules.spec_cfg
+}
+
+/// How far the two have moved against each other at most since they were measured, and the sine of half their turn.
+@deterministic
+@inline
+priv fn PairWatch.moved(t: PairWatch, p: WatchedPair) -> (f64, f64) {
+    let a: view WatchedBody = t.bodies[p.a.to_u64()]
+    let b: view WatchedBody = t.bodies[p.b.to_u64()]
+    let now = p.sight(a, b)
+    let turn = half_turn(p.seen.q, now.q)
+    (now.o.sub(p.seen.o).length() + 2.0 * turn * (if p.from_b { a.reach } else { b.reach }), turn)
+}
+
+/// The contacts of the substep, in the order of the pairs. `near` gets the pairs whose boxes meet, `toi` those
+/// that are too fast for the solver, if somebody asks for sweeps. Their contacts count only where they touch.
+fn PairWatch.measure(
+    mut t: PairWatch, entries: [std.Cow<BodyEntry>], bodies: [Rigid], rules: TickRules, terrain: Terrain,
+    sweeps: bool, mut near: Vec<BodyPair>, mut toi: Vec<BodyPair>, mut tally: PhysicsTally,
+) -> Vec<WitnessedPatch> {
+    let looks = Vec.new<PairLook>()
+    let patches = Vec.new<WitnessedPatch>()
+    let load = 0u64
+    for k in 0u64..t.pairs.len() {
+        let p: view WatchedPair = t.pairs[k]
+        let a: view WatchedBody = t.bodies[p.a.to_u64()]
+        let box = a.here.grow(rules.spec)
+        if p.b == NONE_U32 {
+            if terrain.is_flat_plane() && box.min.y > terrain.elevation.to_f64() + PHYS_MARGIN { continue }
+        } else {
+            if !box.intersects(t.bodies[p.b.to_u64()].here) { continue }
+        }
+        near.push(p.pair)
+        let carry = false
+        let shift = 0.0
+        if p.known && !t.planar {
+            let (way, turn) = t.moved(p)
+            shift = way
+            if p.apart - way > rules.spec + APART_SLACK { continue }
+            carry = p.carried != NONE_U32 && way <= CARRIED_SHIFT && turn <= CARRIED_TURN
+        }
+        let swept = sweeps && p.ccd && t.outruns(p, rules)
+        if swept { toi.push(p.pair) }
+        let margin = if swept || p.senses { PHYS_MARGIN } else { rules.spec }
+        if p.known && !t.planar && p.apart - shift > margin + APART_SLACK { continue }
+        carry = carry && p.margin >= margin
+        looks.push(PairLook { at: k.to_u32(), margin, carry })
+        patches.push(WitnessedPatch { pair: p.pair, patch: Patch.empty(), swept })
+        load += if carry { 1u64 } else { pair_load(entries, bodies, p.pair) }
+    }
+
+    let count = looks.len()
+    let threads = std.sync.SimPool.configured_threads()
+    if count >= 4u64 && threads > 1u64 && load >= PAIRS_SHARED_LOAD {
+        let share = std.num.max((count + threads * 4u64 - 1u64) / (threads * 4u64), 4u64)
+        let all = patches.slice_mut(0u64, count)
+        let own: view PairWatch = t
+        let asked = looks.view_of()
+        std.sync.SimPool.par_chunks_mut(mut all, share, |ci, mut chunk| {
+            for k in 0u64..chunk.len() { chunk[k].patch = own.look(entries, bodies, terrain, asked[ci * share + k]) }
+        })
+    } else {
+        for k in 0u64..count { patches[k].patch = t.look(entries, bodies, terrain, looks[k]) }
+    }
+
+    // What touches stays, and everybody remembers what was measured.
+    let kept = 0u64
+    for k in 0u64..count {
+        let look = looks[k]
+        if look.carry { tally.carried += 1u64 } else {
+            tally.measured += 1u64
+            t.remember(look, patches[k].patch)
+        }
+        if patches[k].patch.count == 0u64 { continue }
+        if kept != k { patches[kept] = patches[k] }
+        kept += 1u64
+    }
+    patches.truncate(kept)
+    patches
+}
+
+@deterministic
+priv fn PairWatch.look(t: PairWatch, entries: [std.Cow<BodyEntry>], bodies: [Rigid], terrain: Terrain, look: PairLook) -> Patch {
+    let p: view WatchedPair = t.pairs[look.at.to_u64()]
+    if !look.carry { return patch_at_pair(entries, bodies, terrain, p.pair.a, p.pair.b, look.margin) }
+    let patch = t.carried[p.carried.to_u64()].put(t.bodies[p.a.to_u64()].now, t.bodies[p.b.to_u64()].now)
+    if p.margin > look.margin {
+        // Found with a longer look ahead than it gets now
+        let some = Patch.empty()
+        for i in 0u64..patch.count { if patch.data[i].gap <= look.margin { some.add_feature(patch.data[i], patch.features[i]) } }
+        return some
+    }
+    patch
+}
+
+@deterministic
+priv fn PairWatch.remember(mut t: PairWatch, look: PairLook, patch: Patch) {
+    let p = t.pairs[look.at.to_u64()]
+    if p.b == NONE_U32 { return }
+    let a = t.bodies[p.a.to_u64()]
+    let b = t.bodies[p.b.to_u64()]
+    p.known = true
+    p.margin = look.margin
+    p.apart = if patch.count == 0u64 { patch.apart } else { 0.0 }
+    p.seen = p.sight(a, b)
+    if patch.count == 0u64 {
+        p.carried = NONE_U32
+    } else {
+        let held = CarriedPatch.take(patch, a.now, b.now)
+        if p.carried == NONE_U32 {
+            p.carried = t.carried.len().to_u32()
+            t.carried.push(held)
+        } else {
+            t.carried[p.carried.to_u64()] = held
+        }
+    }
+    t.pairs[look.at.to_u64()] = p
+}
+
+/// The pairs that may meet within the substep and have a body that asks for sweeps, in order. `casts` gets the
+/// places among them of those that are to be swept: fast ones and those of `toi`, unless they are too far apart.
+@deterministic
+fn PairWatch.may_meet(
+    t: PairWatch, bodies: [Rigid], config: PhysicsConfig, rules: TickRules, terrain: Terrain, toi: [BodyPair],
+    mut candidates: Vec<BodyPair>, mut casts: Vec<u64>,
+) {
+    for k in 0u64..t.pairs.len() {
+        let p: view WatchedPair = t.pairs[k]
+        if !p.ccd { continue }
+        let a: view WatchedBody = t.bodies[p.a.to_u64()]
+        let ground = p.b == NONE_U32
+        if ground {
+            if !meets_ground(config, terrain, bodies[p.pair.a], a.ahead) { continue }
+        } else {
+            if !a.ahead.intersects(t.bodies[p.b.to_u64()].ahead) { continue }
+        }
+        let at = candidates.len()
+        candidates.push(p.pair)
+        let ra: view Rigid = bodies[p.pair.a]
+        let rb: view Rigid = bodies[p.pair.b]
+        if dvec3_eq(ra.v, rb.v) && dvec3_is_zero(ra.w) && dvec3_is_zero(rb.w) { continue }
+        if !t.outruns(p, rules) && !holds_body_pair(toi, p.pair) { continue }
+        if !ground && p.known && p.apart > 0.0 && !t.planar {
+            let (way, _) = t.moved(p)
+            if p.apart - way - a.mover.travel(t.bodies[p.b.to_u64()].mover, rules.h) > PHYS_MARGIN + APART_SLACK { continue }
+        }
+        casts.push(at)
+    }
+}
+
+/// What senses, or is led past others, touches after the last substep.
+fn PairWatch.measure_unpushed(t: PairWatch, entries: [std.Cow<BodyEntry>], bodies: [Rigid], rules: TickRules, terrain: Terrain) -> Vec<WitnessedPatch> {
+    let out = Vec.new<WitnessedPatch>()
+    for k in 0u64..t.pairs.len() {
+        let p: view WatchedPair = t.pairs[k]
+        if !p.senses && !p.unmoved { continue }
+        let box = t.bodies[p.a.to_u64()].here.grow(PHYS_MARGIN)
+        if p.b != NONE_U32 && !box.intersects(t.bodies[p.b.to_u64()].here) { continue }
+        let patch = patch_at_pair(entries, bodies, terrain, p.pair.a, p.pair.b, PHYS_MARGIN)
+        if patch.count > 0u64 { out.push(WitnessedPatch { pair: p.pair, patch }) }
+    }
+    out
+}

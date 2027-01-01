@@ -296,7 +296,7 @@ priv fn run_substep_after_kick(
     mut peak_twist: Vec<f64>,
     mut cache: Vec<std.Cow<CachedManifold>>,
     mut groups: Vec<SubstepIsland>,
-    mut mobile_tree: QueryBvh,
+    mut watch: PairWatch,
     mut finds: TickFinds,
 ) -> Result<bool, str> {
     let nb_all = bodies.len()
@@ -307,11 +307,23 @@ priv fn run_substep_after_kick(
         bodies[i].supported_up = false
     }
 
-    let candidates = Vec.new<BodyPair>()
-    if !find_pairs(mut w, sp.rules, terrain, sp.is_partial, bodies.view_of(), excluded, false, sp.rules.spec, mut candidates, mut mobile_tree)? {
-        return .Ok(false)
+    let left = sp.rules.h * (sp.rules.substeps - s).to_f64()
+    let all_here = if s == 0u64 {
+        watch.begin(mut w, sp.rules, terrain, sp.is_partial, bodies.view_of(), excluded)
+    } else {
+        watch.follow(mut w, sp.rules, terrain, sp.is_partial, bodies.view_of(), excluded, left)
     }
-    let patches = examine_pairs(w.entries.view_of(), bodies.view_of(), sp.rules, terrain, false, sp.any_ccd, sp.rules.spec, candidates.view_of())
+    if !all_here { return .Ok(false) }
+    let near = Vec.new<BodyPair>()
+    // The solver does not see the contacts of these until they touch, so they stay with the sweep even if it
+    // slows the pair down.
+    let toi = Vec.new<BodyPair>()
+    let tally = w.tally
+    let patches = watch.measure(
+        w.entries.view_of(), bodies.view_of(), sp.rules, terrain, sp.any_ccd, mut near, mut toi, mut tally,
+    )
+    w.tally = tally
+    w.check_pairs(sp.is_partial, near.len())?
     let Touches { touches, unseen, has_resting_support, pending_sensors: _, pending_kinematic: _ } = collect_touches(
         w.entries.view_of(), mut bodies.slice_mut(0u64, nb_all), patches.view_of(), cache.view_of(), nothing, false, false,
     )
@@ -323,7 +335,7 @@ priv fn run_substep_after_kick(
         links, bodies.view_of(), patches.view_of(), touches.view_of(),
         mut impulses_push.slice_mut(0u64, n_links), mut impulses_twist.slice_mut(0u64, n_links),
     )
-    w.tally.near += candidates.len()
+    w.tally.near += near.len()
     w.tally.touching += touches.len()
     w.tally.joints += n_links
     let n_islands = all.islands.len()
@@ -396,12 +408,10 @@ priv fn run_substep_after_kick(
     w.tally.islands += ng
 
     if sp.any_ccd {
-        // The solver has not seen these contacts, so they stay with the sweep even if it slowed the pair down.
-        let toi = Vec.new<BodyPair>()
-        for k in 0u64..patches.len() { if patches[k].swept { toi.push(patches[k].pair) } }
-        if !travel_islands_refit(
-            mut w, sp.rules, terrain, sp.is_partial, links, excluded, toi.view_of(),
-            mut bodies.slice_mut(0u64, nb_all), mut unseen, mut mobile_tree,
+        if !watch.look_ahead(mut w, sp.rules, terrain, sp.is_partial, bodies.view_of(), excluded, left) { return .Ok(false) }
+        if !travel_islands(
+            mut w, sp.rules, terrain, sp.is_partial, links, excluded, toi.view_of(), watch,
+            mut bodies.slice_mut(0u64, nb_all), mut unseen,
             // #if pe-contact-witnesses
             mut finds.witnesses,
             // #endif pe-contact-witnesses
@@ -476,7 +486,7 @@ priv fn run_substep_after_kick(
     finds.seen = add_seen(finds.seen.view_of(), more.view_of())
     sort_manifolds(mut next)
     cache = move next
-    finds.patches = move patches
+    finds.near = move near
     .Ok(true)
 }
 
@@ -489,21 +499,12 @@ priv fn finish_substeps_sensors(
     excluded: [BodyPair],
     mut bodies: Vec<Rigid>,
     move cache: Vec<std.Cow<CachedManifold>>,
-    mut mobile_tree: QueryBvh,
+    mut watch: PairWatch,
     mut finds: TickFinds,
 ) -> Result<bool, str> {
     // What sensors and led bodies touch only after the last substep
-    let near = Vec.new<BodyPair>()
-    if !find_pairs(mut w, rules, terrain, is_partial, bodies.view_of(), excluded, false, PHYS_MARGIN, mut near, mut mobile_tree)? {
-        return .Ok(false)
-    }
-    let pairs = Vec.new<BodyPair>()
-    for k in 0u64..near.len() {
-        let p = near[k]
-        let sensor = bodies[p.a].senses(bodies[p.b])
-        if sensor || (!bodies[p.a].is_dynamic() && !bodies[p.b].is_dynamic()) { pairs.push(p) }
-    }
-    let last = examine_pairs(w.entries.view_of(), bodies.view_of(), rules, terrain, false, false, PHYS_MARGIN, pairs.view_of())
+    if !watch.follow(mut w, rules, terrain, is_partial, bodies.view_of(), excluded, 0.0) { return .Ok(false) }
+    let last = watch.measure_unpushed(w.entries.view_of(), bodies.view_of(), rules, terrain)
     let unseen = Vec.new<ObsRec>()
     for k in 0u64..last.len() {
         let p = last[k].pair
@@ -557,18 +558,18 @@ fn solve_substeps<W: pe_plugin.WaterField>(
     }
     let cache = init_substep_cache(w, is_partial)
     let groups = Vec.new<SubstepIsland>()
-    let mobile_tree = QueryBvh.empty()
+    let watch = PairWatch.new()
     let decks = if rules.water_tick is .Some(_) { find_decks(w, field, is_partial) } else { Vec.new<Deck>() }
 
     for s in 0u64..rules.substeps {
         kick_substep(w.entries.view_of(), rules, terrain, field, decks.view_of(), s, mut bodies.slice_mut(0u64, nb_all))?
         if !run_substep_after_kick(
             mut w, sp, terrain, links, excluded, s, mut bodies,
-            mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut cache, mut groups, mut mobile_tree, mut finds,
+            mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut cache, mut groups, mut watch, mut finds,
         )? {
             return .Ok(false)
         }
     }
 
-    finish_substeps_sensors(mut w, rules, terrain, is_partial, excluded, mut bodies, move cache, mut mobile_tree, mut finds)
+    finish_substeps_sensors(mut w, rules, terrain, is_partial, excluded, mut bodies, move cache, mut watch, mut finds)
 }

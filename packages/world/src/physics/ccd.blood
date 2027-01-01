@@ -54,12 +54,12 @@ priv fn ccd_restore_islands(mut ids: [u32], mut jobs: [Option<Result<IslandOutco
 
 /// Advance all bodies across substep `rules.h` with Box3D-style per-island bullet TOI. A pair that is no
 /// faster than the solver looks ahead has its contact there already and is not swept, unless it is one of
-/// `toi`, which the solver was told to leave to the sweep.
+/// `toi`, which the solver was told to leave to the sweep. `watch` has looked ahead.
 /// Returns `Ok(false)` if a partial sleep-group tick expanded and must restart.
-fn travel_islands_refit(
+fn travel_islands(
     mut w: Physics, rules: TickRules, terrain: Terrain, is_partial: bool,
-    links: [LinkItem], excluded: [BodyPair], toi: [BodyPair], mut bodies: [Rigid],
-    mut substep_unseen: Vec<ObsRec>, mut mobile_tree: QueryBvh,
+    links: [LinkItem], excluded: [BodyPair], toi: [BodyPair], watch: PairWatch, mut bodies: [Rigid],
+    mut substep_unseen: Vec<ObsRec>,
     // #if pe-contact-witnesses
     mut witnesses: Vec<ContactWitness>,
     // #endif pe-contact-witnesses
@@ -67,82 +67,14 @@ fn travel_islands_refit(
     let dt = rules.h
     let n = bodies.len()
     let end = n - 1u64
-    let any_ccd = false
-    for i in 0u64..end {
-        if bodies[i].enabled && bodies[i].ccd { any_ccd = true; break }
-    }
-    if !any_ccd && !(is_partial && w.sleep_groups.view().has_ccd) {
-        drift_substep(w.entries.view_of(), rules, mut bodies)?
-        return .Ok(true)
-    }
-
-    // Phase A: collect swept CCD candidates over [0, dt]
+    let whole = w.keeps_fixed_tree(is_partial, end)
     let ev = w.entries.view_of()
-    let flat = terrain.is_flat_plane()
-    let elev = terrain.elevation.to_f64()
-    let mobile_ivs = Vec.new<BroadInterval>()
-    let fixed_ivs = Vec.new<BroadInterval>()
+
+    // Phase A: the pairs that may meet over [0, dt], and which of them are swept
     let candidates = Vec.new<BodyPair>()
-
-    for i in 0u64..end {
-        let r = bodies[i]
-        if !r.enabled { continue }
-        if r.kind is .Static {
-            let b = rigid_bounds(ev, r).grow(PHYS_MARGIN)
-            fixed_ivs.push(BroadInterval { index: i, bounds: b })
-        } else {
-            let m = rigid_motion(r, dt)
-            let b = rigid_swept_bounds(ev, r, m.travel, m.spin).grow(PHYS_MARGIN)
-            mobile_ivs.push(BroadInterval { index: i, bounds: b })
-            if ccd_ground_ok(r, terrain, w.config) && r.ccd && (!flat || b.min.y <= elev + PHYS_MARGIN) {
-                candidates.push(BodyPair { a: i, b: end })
-            }
-        }
-    }
-
-    if is_partial {
-        let reached = Vec.new<u32>()
-        for mi in 0u64..mobile_ivs.len() {
-            let idx = mobile_ivs[mi].index
-            let b = mobile_ivs[mi].bounds
-            let r = bodies[idx]
-            let size = pe_math.f64_max(b.max.x - b.min.x, pe_math.f64_max(b.max.y - b.min.y, b.max.z - b.min.z))
-            let near_raw = 0.01 + (r.v.length() + r.w.length() * size) * dt
-            let near = pe_math.f64_min(near_raw, 0.5 * size + 0.01)
-            w.sleep_groups.view().reach(b, 8.0 * near, mut reached)
-        }
-        if !reached.is_empty() {
-            for ri in 0u64..reached.len() {
-                let groups = w.sleep_groups.edit()
-                groups[0u64].include_body(reached[ri])
-            }
-            return .Ok(false)
-        }
-    }
-
-    // Refit the current substep's partition with actual swept boxes. Use
-    // the CCD fixed bounds, including the tick's own partial numbering.
-    // Both collectors sort the same canonical pairs alongside the terrain.
-    let indexed = mobile_ivs.len() >= 256u64 && !mobile_tree.is_empty()
-    let fixed_tree = if indexed { fixed_interval_tree(fixed_ivs.view_of()) } else { QueryBvh.empty() }
-    if indexed {
-        broad_collect_refit(
-            mobile_ivs.view_of(), fixed_tree, bodies, excluded, mut candidates, mut mobile_tree, true,
-        )
-    } else {
-        broad_collect_pairs(mobile_ivs.view_of(), fixed_ivs.view_of(), mut candidates, |lo, hi| {
-            let a: view Rigid = bodies[lo]
-            let b: view Rigid = bodies[hi]
-            (a.ccd || b.ccd) && ccd_pairs_collide(a, b, BodyPair { a: lo, b: hi }, excluded)
-        })
-    }
-
-    let most_p = w.most_pairs()
-    let idle_pairs = if is_partial { w.sleep_groups.view().idle_pairs } else { 0u64 }
-    if candidates.len() + idle_pairs > most_p {
-        return .Err("More than ${most_p} pairs of bodies overlap in one tick")
-    }
-    if candidates.is_empty() {
+    let swept = Vec.new<u64>()
+    watch.may_meet(bodies, w.config, rules, terrain, toi, mut candidates, mut swept)
+    if swept.is_empty() {
         drift_substep(ev, rules, mut bodies)?
         return .Ok(true)
     }
@@ -152,10 +84,11 @@ fn travel_islands_refit(
     let crews = Crews.new(bodies, links)
     // Casts that stopped at an earlier impact of the same crew, and where
     let unfinished = Vec.new<(u64, f64)>()
-    let nc = candidates.len()
+    let nc = swept.len()
     let threads = std.sync.SimPool.configured_threads()
     let pl = w.config.plane
     let ahead = rules.spec_cfg
+    w.tally.swept += nc
     if nc >= CCD_CAST_PARALLEL_THRESHOLD && threads > 1u64 {
         let hits = Vec.with_capacity<Option<InitialHit>>(nc)
         for _ in 0u64..nc { hits.push(.None) }
@@ -163,21 +96,20 @@ fn travel_islands_refit(
         // large lists more finely across SimPool's dynamic claim queue.
         let chunks = if nc >= threads * 32u64 { threads * 8u64 } else { threads * 2u64 }
         let share = (nc + chunks - 1u64) / chunks
-        let c_ro = candidates.view_of()
+        let (c_ro, s_ro) = (candidates.view_of(), swept.view_of())
         let b_ro = bodies
         let hsl = hits.slice_mut(0u64, nc)
         std.sync.SimPool.par_chunks_mut(mut hsl, share, |ci, mut chunk| {
             for k in 0u64..chunk.len() {
-                let pair = c_ro[ci * share + k]
+                let ordinal = s_ro[ci * share + k]
+                let pair = c_ro[ordinal]
                 let a: view Rigid = b_ro[pair.a]
                 let b: view Rigid = b_ro[pair.b]
-                if dvec3_eq(a.v, b.v) && dvec3_is_zero(a.w) && dvec3_is_zero(b.w) { continue }
-                if !ccd_pair_outruns(ev, a, b, pair.b == end, dt, ahead) && !holds_body_pair(toi, pair) { continue }
                 if ccd_cast_pair(ev, a, b, pair.b == end, terrain, dt, pl) is .Some(h) {
                     if h.fraction > 1.0e-10 {
                         let sensor = a.senses(b)
                         let pt = sensor || (!a.is_dynamic() && !b.is_dynamic())
-                        chunk[k] = .Some(InitialHit { ordinal: ci * share + k, cast: h, sensor, passthrough: pt })
+                        chunk[k] = .Some(InitialHit { ordinal, cast: h, sensor, passthrough: pt })
                     }
                 }
             }
@@ -188,18 +120,18 @@ fn travel_islands_refit(
             }
         }
     } else {
+        let fast = Vec.with_capacity<BodyPair>(nc)
+        for k in 0u64..nc { fast.push(candidates[swept[k]]) }
         let (order, split) = if pl is .None {
-            ccd_schedule(ev, bodies, candidates.view_of())
+            ccd_schedule(ev, bodies, fast.view_of())
         } else { (Vec.new<u64>(), nc) }
         let earliest = Vec.new<f64>()
-        let casts = 0u64
         for k in 0u64..nc {
-            let ordinal = if order.is_empty() { k } else { order[k] }
-            let pair = candidates[ordinal]
+            let at = if order.is_empty() { k } else { order[k] }
+            let ordinal = swept[at]
+            let pair = fast[at]
             let a: view Rigid = bodies[pair.a]
             let b: view Rigid = bodies[pair.b]
-            if dvec3_eq(a.v, b.v) && dvec3_is_zero(a.w) && dvec3_is_zero(b.w) { continue }
-            if !ccd_pair_outruns(ev, a, b, pair.b == end, dt, ahead) && !holds_body_pair(toi, pair) { continue }
             // The late casts are costly. Each goes only as far as the earliest impact of its crew, which will
             // most likely change the path. If it does not, the cast goes on from there.
             if k >= split && earliest.is_empty() {
@@ -215,7 +147,6 @@ fn travel_islands_refit(
             }
             let crew = if k >= split { crews.of[if a.is_dynamic() { pair.a } else { pair.b }].to_u64() } else { NO_PLACE }
             let limit = if crew != NO_PLACE { pe_math.f64_min(1.0, earliest[crew] + 1.0e-10) } else { 1.0 }
-            casts += 1u64
             if ccd_cast_pair(ev, a, b, pair.b == end, terrain, dt, pl, .None, limit) is .Some(h) {
                 if h.fraction > 1.0e-10 {
                     if crew != NO_PLACE { earliest[crew] = pe_math.f64_min(earliest[crew], h.fraction) }
@@ -226,7 +157,6 @@ fn travel_islands_refit(
                 }
             } else if limit < 1.0 { unfinished.push((ordinal, limit)) }
         }
-        w.tally.swept += casts
     }
 
     if solid_hits.is_empty() {
@@ -249,7 +179,7 @@ fn travel_islands_refit(
     let parent = Vec.with_capacity<u64>(count)
     for c in 0u64..count { parent.push(c) }
     let struck = Vec.filled<bool>(count, false)
-    for k in 0u64..nc {
+    for k in 0u64..candidates.len() {
         let (a, b) = (crews.of[candidates[k].a], crews.of[candidates[k].b])
         if a != NONE_U32 && b != NONE_U32 && a != b { ccd_unite(mut parent.slice_mut(0u64, count), a.to_u64(), b.to_u64()) }
     }
@@ -258,21 +188,8 @@ fn travel_islands_refit(
         if crews.of[p.a] != NONE_U32 { struck[crews.of[p.a].to_u64()] = true }
         if crews.of[p.b] != NONE_U32 { struck[crews.of[p.b].to_u64()] = true }
     }
-    let in_ccd = Vec.filled<bool>(n, false)
-    for c in 0u64..count {
-        if struck[c] { for m in crews.members_of(c.to_u32()) { in_ccd[m.to_u64()] = true } }
-    }
-
     // Phase C: parallel per-island advancement with bounded deterministic escalation
-    // Only outside bodies use these immutable time-zero sweeps. The
-    // fallback index, if needed, contains global IDs for both kinds.
-    let sweep_index = if indexed {
-        move fixed_tree
-    } else {
-        ccd_sweep_index(fixed_ivs.view_of(), mobile_ivs.view_of(), in_ccd.view_of())
-    }
-    let empty = QueryBvh.empty()
-    let mobile_index: view QueryBvh = if indexed { mobile_tree } else { empty }
+    let fixed_tree: view QueryBvh = if whole { w.static_broad_bvh.view() } else { watch.fixed_tree }
     let final_done = Vec.new<IslandDone>()
     let final_body_island = Vec.new<u32>()
     let previous = Vec.new<IslandDone>()
@@ -340,8 +257,7 @@ fn travel_islands_refit(
         }
         let field = ImpactField {
             config: w.config, entries: ev, terrain, rules, links, excluded, toi, bodies
-            fixed: fixed_ivs.view_of(), mobile: mobile_ivs.view_of(), fixed_tree: sweep_index, mobile_tree: mobile_index
-            crews, islands: body_island.view_of(), places: places.view_of(), dt, may_join: allow_escalate
+            watch, fixed_tree, crews, islands: body_island.view_of(), places: places.view_of(), dt, may_join: allow_escalate
         }
         if ni >= CCD_ISLAND_PARALLEL_THRESHOLD && threads > 1u64 {
             let isl_ro = islands.view_of()
