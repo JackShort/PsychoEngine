@@ -6,8 +6,9 @@
 //   ./scripts/with-env node tests/bench/threaded-physics.mjs [target/client-threaded]
 //     [--people 100] [--threads 1,2,4,8] [--turns 12] [--ticks 32] [--draw] [--cores 8] [--json report.json]
 //
-// --draw also draws the crowd all the while and reports how long the drawing thread took for a
-// picture, which the simulation's threads must not change. --cores keeps all cores but that many
+// --draw also draws all the while and reports how long the drawing thread took for a picture. Only
+// the ground is in it, because the shapes of the figures come from an export. To time pictures of a
+// real game, seal it and use `profile.measure` with `threads`. --cores keeps all cores but that many
 // busy with other work, which comes close to a computer with fewer of them.
 import assert from 'node:assert/strict'
 import {copyFile, mkdtemp, rm, writeFile} from 'node:fs/promises'

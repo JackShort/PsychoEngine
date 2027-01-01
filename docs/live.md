@@ -29,6 +29,17 @@ Use the pinned Venom compiler from `scripts/get-venom.sh`, Python 3, Node.js, Cl
 
 The crew has one worker less than half the cores that the browser reports, at most seven: 4 cores give 1, 8 cores give 3, 16 cores give 7. For tests and timings, `localStorage['game.simulation.threads']` sets how many threads compute the simulation, the worker itself included, from 1 to 16. `profile.measure` does the same with `threads`.
 
+100 figures of 16 bodies and 15 joints each, all moving, in a sealed game in Chrome on an M3 Max with 16 cores and little else to do. Every run drew all 240 pictures of its 4 seconds. Median times in milliseconds:
+
+| Threads | Tick | Encoding a picture |
+| --- | --- | --- |
+| 1 | 14.7 | 2.1 |
+| 2 | 8.9 | 2.2 |
+| 4 | 6.4 | 2.4 |
+| 8 | 4.9 | 2.5 |
+
+The drawing thread waits for nobody in the crew, but busy cores slow each other down a little. Each worker of the crew also takes about 2.5 MiB of the shared memory, most of it for its stack.
+
 [`scripts/wasm_threads.py`](../scripts/wasm_threads.py) puts the crew behind the two functions through which `SimPool` reaches its threads, when a player with threads is linked. So neither the physics nor a plugin knows about it, and the ordinary player has none of it. `SimPool.set_threads` and `SimPool.with_threads` have no effect in the browser.
 
 Each thread keeps the free memory blocks of up to 8 KiB that it used last, at most 2 MiB. What it has too much of goes to shelves that all threads share, at most 32 MiB, and only the rest goes back to the heap, which one thread at a time can use. So blocks that the simulation allocates and the cleanup worker frees go round without waiting. The head of [`scripts/wasm_threads.ll`](../scripts/wasm_threads.ll) describes this, and `scripts/with-env node tests/bench/wasm-allocator.mjs --against <revision>` compares its speed with an earlier version.
@@ -38,7 +49,7 @@ Each thread keeps the free memory blocks of up to 8 KiB that it used last, at mo
 - Pass `PE_WEB_THREADS=1` and any client override to the engine process that plans and seals the game. Serve the local export with `PE_WEB_THREADS=1 pe serve "$EXPORTED_DIR"`.
 - To target browsers without isolation, unset both variables before building a separate ordinary export. Each seal contains one player pair.
 
-After the stock threaded build, run `scripts/with-env node tests/e2e/threaded-player.mjs` to compare worker results with serial simulation, also for a crowd of jointed bodies on 1, 2, 4 and 8 threads. `scripts/with-env node tests/bench/threaded-physics.mjs --draw` times that crowd in Chrome for each number of threads, and the pictures drawn meanwhile. On a WebGPU browser, run `scripts/with-env node tests/e2e/threaded-webgpu.mjs` to exercise drawing and simulation together. Both tests accept an optional player directory for a custom build.
+After the stock threaded build, run `scripts/with-env node tests/e2e/threaded-player.mjs` to compare worker results with serial simulation, also for a crowd of jointed bodies on 1, 2, 4 and 8 threads. `scripts/with-env node tests/bench/threaded-physics.mjs` times that crowd in Chrome for each number of threads. On a WebGPU browser, run `scripts/with-env node tests/e2e/threaded-webgpu.mjs` to exercise drawing and simulation together. Both tests accept an optional player directory for a custom build.
 
 `tests/e2e/graphics-loss.mjs EXPORT` ends Chrome's graphics process under an exported game, ordinary or threaded, and expects the picture back after one recovery. It also lets the graphics worker fail and hang.
 
