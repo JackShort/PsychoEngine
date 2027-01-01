@@ -89,6 +89,8 @@ const SIM_FLAG_FLOOR: u32 = 128u;
 
 const SIM_FLAG_CLEAR: u32 = 256u;
 
+const SIM_FLAG_LIQUID: u32 = 512u;
+
 const MAX_STEP: f32 = .1;
 const TRAIL_STEP: f32 = 1./60.;
 
@@ -98,6 +100,7 @@ const SCENE_LIT: u32 = 8u;
 const PARTICLE_SUB_BIT: u32 = 0x80000000u;
 const PARTICLE_FLAG_SUBMERGED: u32 = 1u;
 const PARTICLE_FLAG_BORN: u32 = 2u;
+const PARTICLE_FLAG_LANDED: u32 = 4u;
 
 @group(0) @binding(1) var<storage,read> blocks:array<SourceBlock>;
 @group(0) @binding(2) var<storage,read_write> sprites:array<Simulated>;
@@ -664,7 +667,7 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
 
     let rel=sat(age/life);
     let fade=smoothstep(0.,.06,rel)*(1.-smoothstep(.45,1.,rel));
-    let alpha=st.color_alpha.a*fade*select(0.,1.,(flags&SIM_FLAG_ENABLED)!=0u);
+    let alpha=st.color_alpha.a*fade*select(0.,1.,(flags&(SIM_FLAG_ENABLED|SIM_FLAG_LIQUID))==SIM_FLAG_ENABLED);
     atomicAdd(&stats.evaluated,1u);
     if !sprite_visible(pos,r,1.,alpha){
         sprites[sprite_dst]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
@@ -694,9 +697,10 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     let local_slot=pid-em.slot_info.x;
     let flags=em.ribbon_info.w;
     let lit=f32(em.slot_info.w&SCENE_LIT);
-    let enabled=(flags&SIM_FLAG_ENABLED)!=0u;
+    let liquid=(flags&SIM_FLAG_LIQUID)!=0u;
+    let enabled=(flags&SIM_FLAG_ENABLED)!=0u&&!liquid;
     let ribbon_segs=em.ribbon_info.x;
-    let stride_sprites=max(1u,ribbon_segs);
+    let stride_sprites=select(max(1u,ribbon_segs),0u,liquid);
     let sprite_base=em.ribbon_info.y+local_slot*stride_sprites;
     let frame_dt=clamp(sim_params.dt_time.x,0.,MAX_STEP);
     let time=sim_params.dt_time.y;
@@ -718,8 +722,4 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
 
     let span=select(frame_dt,st.pos_age.w,just_spawned);
     let steps=select(1u,clamp(u32(ceil(span*60.-.01)),1u,MAX_CATCH_UP),just_spawned);
-    let dt=span/f32(steps);
-    let age=select(st.pos_age.w+frame_dt,st.pos_age.w,just_spawned);
-    let rng=st.state_meta.y;
-    if st.pos_age.w<0.||age>=life{
 "#
