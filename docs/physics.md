@@ -342,9 +342,20 @@ Behaviors use the same functions. A write needs Body write permission and one co
 | Wrist | `coneTwist` | Swing 0.8, twist ±0.3 |
 | Ankle | `coneTwist` | Swing 0.5, twist ±0.2 |
 
-Masses follow common body-segment proportions of the total, 75 kg by default. Every joint has a light damper so a limp body settles.
+Masses follow common body-segment proportions: pelvis 14, spine 13, chest 20 and head 8 parts, and on each side thigh 10, shin 5, upper arm 3, forearm 2, hand 1.5 and foot 1.5. A partial skeleton divides the same total among the parts it has. Every joint has a light damper so a limp body settles.
 
-The options `layer`, `mask`, `overlaps` and `group` set the [field of the same name](#pass-through-some-layers) in the body of every part. Left out, they are what a body has without them. Give the character and the parts one `group` so that they pass through each other, and name in `overlaps` the layers that a limp body falls through, such as curtains.
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `prefix` | `ragdoll` | A body's ID is `<prefix>.<bone name>`. A character that an ID cannot hold becomes `_` |
+| `mass` | 75 | Kilograms of all parts together, 0.1–100000 |
+| `regions` | {} | Bone name to region, or to `null` to leave the bone out. The name decides for bones that are not listed |
+| `forward` | From the feet | The way the character faces in model space. Knees and elbows bend by it. Without it the first toe decides, and −Z for a skeleton without toes |
+| `layer`, `mask`, `overlaps` | 1, all, 0 | The [field of the same name](#pass-through-some-layers) in the body of every part. Name in `overlaps` the layers that a limp body falls through, such as curtains |
+| `group` | 1 | The collision `group` of every part, which keeps the parts from colliding with each other. With 0 only parts that share a joint pass through each other. Give every character a number of its own, or two ragdolls fall through each other. Give the character's own body the same one |
+| `friction` | 0.8 | Friction of every part, 0–8 |
+| `damping` | 3 | How fast a joint calms down, per second, 0–1000. It is scaled by the inertia of each limb, so heavy and light limbs settle alike. 0 leaves the joints free |
+
+An unknown option, a value out of range, a region for a bone that the skeleton lacks, or bones that do not form one tree are refused with the reason.
 
 ```json
 {
@@ -360,7 +371,7 @@ The options `layer`, `mask`, `overlaps` and `group` set the [field of the same n
 }
 ```
 
-Pass this object as an item to `geometry.ragdoll` to receive `parts`, each with a body, its rest pose and its bone offset, and `joints` ready for `game.play.physics.joints`. Add `"local":true` when bone poses are relative to their parents. Add `"actor":"hero"` to also receive a `link` for `game.play.physics.ragdolls`.
+Pass this object as an item to `geometry.ragdoll` to receive `parts`, each with a body, its rest pose and its bone offset, and `joints` ready for `game.play.physics.joints`. A part has the `id` of its body, the `bone` and `region` it carries, the `translation` and `rotation` of the body at rest, the bone's place in the body as `offset` and `nodeRotation`, the limb's `inertia` about its joint, and the IDs of its `parent` body and `joint`. Add `"local":true` when bone poses are relative to their parents. Add `"actor":"hero"` to also receive a `link` for `game.play.physics.ragdolls`.
 
 ### Switch an animated character into its ragdoll
 

@@ -1041,43 +1041,44 @@ test "rust_tests_ragdoll_rows_assemble_bodies_and_joints_from_bones" {
         if jget(row, "parts") is .Some(.List { items: parts }) {
             assert parts.len() == 6u64 && jget_str(parts[0u64], "id") == .Some("hero.Hips")
         }
-        if jget(row, "joints") is .Some(.List { items: joints }) { assert joints.len() == 5u64 }
+        let .Some(joints) = jget(row, "joints") else { assert false; return }
+        let issues = Vec.new<world.Issue>()
+        let settings = parse_json_str("{\"joints\":${jencode_canonical(joints)}}")?
+        let config = world.PhysicsConfig.from_json(move settings, "physics", mut issues)
+        assert issues.is_empty() && config is .Some(c) && c.joints.len() == 5u64
+            && c.joints[3u64].kind is .Hinge { limits: .Some(_), .. }
         assert jget(row, "link") is .None
     }
     let bad = parse_json_str("{\"items\":[{\"bones\":[{\"name\":\"a\",\"translation\":[0,0,0]}]}]}")?
     assert (try inspect_at(p, "r", "geometry.ragdoll", bad)).is_err()
 }
 
-/// The bodies of a ragdoll of two bones, made with these options.
-priv fn ragdoll_bodies(options: str) -> Vec<std.json.Value> fails { PcgError } {
-    let args = parse_json_str("{\"items\":[{\"bones\":[{\"name\":\"Hips\",\"translation\":[0,1,0]},{\"name\":\"Spine\",\"parent\":0,\"translation\":[0,1.15,0]}],\"options\":{$options}}]}")?
+/// One row of `geometry.ragdoll` for hips and a spine.
+priv fn small_ragdoll(more: str) -> std.json.Value fails { PcgError } {
+    let args = parse_json_str("{\"items\":[{\"bones\":[{\"name\":\"Hips\",\"translation\":[0,1,0]},{\"name\":\"Spine\",\"parent\":0,\"translation\":[0,1.15,0]}]$more}]}")?
     let rep = inspect_at(PcgProject.blank(), "r", "geometry.ragdoll", args)?
-    let out = Vec.new<std.json.Value>()
     let .Some(.List { items }) = jget(rep, "rows") else { fail pcg_err("no rows") }
-    let .Some(.List { items: parts }) = jget(items[0u64], "parts") else { fail pcg_err("no parts") }
-    for i in 0u64..parts.len() { if jget(parts[i], "body") is .Some(body) { out.push(jclone(body)) } }
-    out
+    jclone(items[0u64])
 }
 
-test "every part of a ragdoll gets the layers and the group of the options" {
-    for body in ragdoll_bodies("")? {
-        assert jget_u64(body, "layer") == .Some(1u64) && jget_u64(body, "mask") == .Some(0xffff_ffffu64)
-        assert !jhas(body, "overlaps") && !jhas(body, "group")
+test "the command gives every part the options, and refuses what the generator refuses" {
+    for (options, mass, group) in [("", 75.0f32, 1u64), (",\"options\":{\"mass\":30,\"layer\":8,\"mask\":13,\"overlaps\":4,\"group\":7,\"friction\":0.3}", 30.0f32, 7u64)] {
+        let row = small_ragdoll(options)?
+        let .Some(.List { items: parts }) = jget(row, "parts") else { assert false; return }
+        assert parts.len() == 2u64
+        let total = 0.0f32
+        for i in 0u64..parts.len() {
+            let .Some(body) = jget(parts[i], "body") else { assert false; return }
+            total += jget_f32(body, "mass") ?? 0.0f32
+            assert jget_u64(body, "group") == .Some(group) && jhas(body, "overlaps") == (group == 7u64)
+            assert jget_u64(body, "layer") == .Some(if group == 7u64 { 8u64 } else { 1u64 })
+        }
+        assert std.f32.abs(total - mass) < 0.001f32
     }
-    let same = ragdoll_bodies("\"layer\":1,\"mask\":4294967295,\"overlaps\":0,\"group\":0")?
-    let plain = ragdoll_bodies("")?
-    assert same.len() == 2u64 && plain.len() == 2u64
-    for i in 0u64..2u64 { assert jencode_canonical(same[i]) == jencode_canonical(plain[i]) }
-    for body in ragdoll_bodies("\"layer\":8,\"mask\":13,\"overlaps\":4,\"group\":7")? {
-        assert jget_u64(body, "layer") == .Some(8u64) && jget_u64(body, "mask") == .Some(13u64)
-        assert jget_u64(body, "overlaps") == .Some(4u64) && jget_u64(body, "group") == .Some(7u64)
-        // A prefab or an instance made from this body keeps both
-        let kept = Body.from_json(body)?
-        assert kept.overlaps == 4u32 && kept.clone_body().overlaps == 4u32 && kept.clone_body().group == 7u32
-        assert jencode_canonical(kept.to_json()) == jencode_canonical(body)
-    }
-    for wrong in ["\"overlaps\":-1", "\"overlaps\":4294967296", "\"layer\":1.5", "\"mask\":null", "\"group\":\"a\""] {
-        assert (try ragdoll_bodies(wrong)).is_err()
+    let .Some(link) = jget(small_ragdoll(",\"actor\":\"hero\"")?, "link") else { assert false; return }
+    assert jget_str(link, "actor") == .Some("hero")
+    for wrong in [",\"options\":{\"overlaps\":-1}", ",\"options\":{\"mass\":0}", ",\"options\":{\"mas\":1}", ",\"actor\":\"\"", ",\"bone\":1"] {
+        assert (try small_ragdoll(wrong)).is_err()
     }
 }
 

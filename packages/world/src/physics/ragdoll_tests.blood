@@ -1,0 +1,341 @@
+/// The ragdoll generator against what docs/physics.md promises: the limits, the masses, the options
+/// and what it refuses.
+namespace world
+
+/// A T-pose facing +Z, 1.78 m tall, with the usual helper bones.
+priv fn mixamo_bones() -> Vec<Bone> {
+    let out = Vec.new<Bone>()
+    // Not the frame of the bodies, so that the offsets between both show
+    let turned = ragdoll_turn(pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_y(), 0.3))
+    let add = |name: str, parent: Option<u64>, at: [f32; 3]| -> u64 {
+        out.push(Bone { name: "mixamorig:$name", parent, translation: at, rotation: turned })
+        out.len() - 1u64
+    }
+    let hips = add("Hips", .None, [0.0f32, 1.0f32, 0.0f32])
+    let spine = add("Spine", .Some(hips), [0.0f32, 1.1f32, 0.0f32])
+    let spine1 = add("Spine1", .Some(spine), [0.0f32, 1.22f32, 0.0f32])
+    let spine2 = add("Spine2", .Some(spine1), [0.0f32, 1.34f32, 0.0f32])
+    let neck = add("Neck", .Some(spine2), [0.0f32, 1.5f32, 0.0f32])
+    let head = add("Head", .Some(neck), [0.0f32, 1.58f32, 0.0f32])
+    let _ = add("HeadTop_End", .Some(head), [0.0f32, 1.78f32, 0.0f32])
+    for (side, x) in [("Left", 1.0f32), ("Right", -1.0f32)] {
+        let shoulder = add("${side}Shoulder", .Some(spine2), [0.06f32 * x, 1.46f32, 0.0f32])
+        let arm = add("${side}Arm", .Some(shoulder), [0.18f32 * x, 1.46f32, 0.0f32])
+        let fore = add("${side}ForeArm", .Some(arm), [0.46f32 * x, 1.46f32, 0.0f32])
+        let hand = add("${side}Hand", .Some(fore), [0.72f32 * x, 1.46f32, 0.0f32])
+        let _ = add("${side}HandMiddle1", .Some(hand), [0.81f32 * x, 1.46f32, 0.0f32])
+        let thigh = add("${side}UpLeg", .Some(hips), [0.09f32 * x, 0.93f32, 0.0f32])
+        let shin = add("${side}Leg", .Some(thigh), [0.09f32 * x, 0.5f32, 0.0f32])
+        let foot = add("${side}Foot", .Some(shin), [0.09f32 * x, 0.08f32, 0.0f32])
+        let _ = add("${side}ToeBase", .Some(foot), [0.09f32 * x, 0.0f32, 0.14f32])
+    }
+    out
+}
+
+priv fn bones_json(bones: [Bone], more: str) -> std.json.Value {
+    let out = JsonBuf.with_capacity(4096u64)
+    out.push_raw("{\"bones\":[")
+    for i in 0u64..bones.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_raw("{\"name\":")
+        out.push_str(bones[i].name)
+        if bones[i].parent is .Some(p) { out.push_raw(",\"parent\":$p") }
+        out.push_raw(",\"translation\":")
+        out.push_f32_3(bones[i].translation)
+        out.push_raw(",\"rotation\":")
+        out.push_f32_4(bones[i].rotation)
+        out.push_byte(125u8)
+    }
+    out.push_raw("]$more}")
+    value_of(out.into_str())
+}
+
+priv fn value_of(text: str) -> std.json.Value {
+    let .Ok(v) = (try std.json.Value.parse(text)) else { assert false; return std.json.Value.Null }
+    move v
+}
+
+/// How far a joint stands outside its limits in radians, and its ends apart in metres.
+priv fn worst_joint(w: Physics) -> (f32, f32) {
+    let angle = 0.0f32
+    let gap = 0.0f32
+    for i in 0u64..w.config.joints.len() {
+        let .Some(r) = w.joint_reading(i) else { continue }
+        gap = pe_math.f32_max(gap, r.separation)
+        match w.config.joints[i].kind {
+            .Hinge { limits: .Some(range), .. } => {
+                if r.angle is .Some(a) { angle = pe_math.f32_max(angle, outside(a, range)) }
+            }
+            .ConeTwist { swing, twist: .Some(range), .. } => {
+                if r.swing is .Some(s) { angle = pe_math.f32_max(angle, s - swing) }
+                if r.twist is .Some(t) { angle = pe_math.f32_max(angle, outside(t, range)) }
+            }
+            _ => {}
+        }
+    }
+    (angle, gap)
+}
+
+priv fn outside(value: f32, range: [f32; 2]) -> f32 {
+    let middle = 0.5f32 * (range[0u64] + range[1u64])
+    let off = value - middle
+    off = off - pe_math.TAU_F32 * std.f32.round(off / pe_math.TAU_F32)
+    pe_math.f32_max(std.f32.abs(off) - 0.5f32 * (range[1u64] - range[0u64]), 0.0f32)
+}
+
+priv fn near(a: f32, b: f32, slack: f32) -> bool { std.f32.abs(a - b) <= slack }
+
+/// Share of the body, and the limits of the joint to the parent: a hinge from and to, measured
+/// from a straight limb, or the swing and the twist of a cone.
+priv const PROMISED: [(Region, f32, f32, f32); 10] = [
+    (.Pelvis, 0.14f32, 0.0f32, 0.0f32),
+    (.Spine, 0.13f32, 0.35f32, 0.3f32),
+    (.Chest, 0.20f32, 0.35f32, 0.3f32),
+    (.Head, 0.08f32, 0.6f32, 0.7f32),
+    (.UpperArm, 0.03f32, 1.5f32, 0.9f32),
+    (.Forearm, 0.02f32, -0.05f32, 2.5f32),
+    (.Hand, 0.015f32, 0.8f32, 0.3f32),
+    (.Thigh, 0.10f32, 1.0f32, 0.5f32),
+    (.Shin, 0.05f32, -0.05f32, 2.4f32),
+    (.Foot, 0.015f32, 0.5f32, 0.2f32),
+]
+
+test "a named skeleton becomes sixteen parts on fifteen joints with the promised masses and limits" {
+    let bones = mixamo_bones()
+    let .Ok(doll) = Ragdoll.assemble(bones.view_of(), RagdollOptions.default()) else { assert false; return }
+    assert doll.parts.len() == 16u64 && doll.joints.len() == 15u64
+    let total = 0.0f32
+    for part in doll.parts { total += part.body.mass }
+    assert near(total, 75.0f32, 0.001f32)
+    for part in doll.parts {
+        let found = false
+        for (limb, share, first, second) in PROMISED {
+            if limb != part.body_region { continue }
+            found = true
+            std.test.assert_eq("mass of ${part.name}", near(part.body.mass, 75.0f32 * share / 1.01f32, 0.001f32), true)
+            assert part.body.friction == 0.8f32 && part.body.group == 1u32 && part.body.layer == 1u32
+            let .Some(j) = part.joint else { continue }
+            let right = match doll.joints[j].kind {
+                .Hinge { limits: .Some(range), spring: .Some(s), .. } => {
+                    (limb is .Shin || limb is .Forearm) && near(range[0u64] - s.rest, first, 1e-4f32)
+                        && near(range[1u64] - s.rest, second, 1e-4f32) && near(s.damping, 3.0f32 * part.inertia, 1e-4f32)
+                }
+                .ConeTwist { swing, twist: .Some(range), spring: .Some(s), .. } => {
+                    swing == first && near(range[1u64] - range[0u64], 2.0f32 * second, 1e-4f32)
+                        && near(s.damping, 3.0f32 * part.inertia, 1e-4f32)
+                }
+                _ => false
+            }
+            std.test.assert_eq("joint of ${part.name}", right, true)
+        }
+        assert found
+    }
+    // It stands inside its limits with its joints closed, and gives back the poses that went in
+    let still = PhysicsConfig.default()
+    still.gravity = [0.0f32; 3]
+    let .Ok(w) = Physics.new(move still) else { assert false; return }
+    assert doll.install(mut w, [0.0f32; 3], IDENTITY_QUAT, true) is .Ok(_)
+    let (angle, gap) = worst_joint(w)
+    assert angle < 1e-5f32 && gap < 1e-5f32
+    let .Ok(poses) = doll.pose(w) else { assert false; return }
+    for row in poses {
+        let bone = bones[row.0]
+        for k in 0u64..3u64 { assert near(row.1.0[k], bone.translation[k], 1e-5f32) }
+    }
+}
+
+test "an arm that is bent at rest flexes in the plane it is bent in" {
+    for (elbow, hand) in [
+        ([-0.316f32, 1.139f32, 0.056f32], [-0.174f32, 1.211f32, 0.25f32]),
+        ([-0.293f32, 1.182f32, 0.129f32], [-0.109f32, 1.329f32, 0.264f32]),
+        ([-0.2f32, 1.13f32, 0.09f32], [-0.12f32, 1.36f32, 0.16f32]),
+        ([-0.3f32, 1.16f32, -0.12f32], [-0.05f32, 1.12f32, -0.2f32]),
+    ] {
+        let bones = Vec.new<Bone>()
+        let none = IDENTITY_QUAT
+        bones.push(Bone { name: "pelvis", parent: .None, translation: [0.0f32, 0.93f32, 0.0f32], rotation: none })
+        bones.push(Bone { name: "spine", parent: .Some(0u64), translation: [0.0f32, 1.12f32, 0.0f32], rotation: none })
+        bones.push(Bone { name: "head", parent: .Some(1u64), translation: [0.0f32, 1.58f32, 0.1f32], rotation: none })
+        bones.push(Bone { name: "upperarm_r", parent: .Some(1u64), translation: [-0.18f32, 1.4f32, 0.05f32], rotation: none })
+        bones.push(Bone { name: "lowerarm_r", parent: .Some(3u64), translation: elbow, rotation: none })
+        bones.push(Bone { name: "hand_r", parent: .Some(4u64), translation: hand, rotation: none })
+        let options = RagdollOptions.default()
+        options.forward = .Some([0.0f32, 0.0f32, 1.0f32])
+        let .Ok(doll) = Ragdoll.assemble(bones.view_of(), options) else { assert false; return }
+        let upper = doll.parts[3u64]
+        let lower = doll.parts[4u64]
+        let .Some(j) = lower.joint else { assert false; return }
+        let .Hinge { axis_b, limits: .Some(range), .. } = doll.joints[j].kind else { assert false; return }
+        let along = |turn: [f32; 4]| quat_d(turn).mul_vec3(pe_math.DVec3.unit_y())
+        let axis = quat_d(upper.rotation).mul_vec3(vec3_d(axis_b))
+        assert std.f64.abs(axis.dot(along(upper.rotation))) < 1e-5 && std.f64.abs(axis.dot(along(lower.rotation))) < 1e-5
+        // To 2.5 rad of flexion, or as far as the arm is folded at rest
+        let span = range[1u64] - range[0u64]
+        assert span > 2.549f32 && span < 3.2f32
+    }
+}
+
+test "the options of a ragdoll choose its bones, its front, its weight and how it slides and settles" {
+    let bones = mixamo_bones()
+    let options = RagdollOptions.default()
+    options.prefix = "hero"
+    options.mass = 120.0f32
+    options.friction = 0.35f32
+    options.damping = 0.0f32
+    options.layer = 8u32
+    options.mask = 13u32
+    options.overlaps = 4u32
+    options.group = 0u32
+    let _ = options.regions.insert("mixamorig:LeftHand", .None)
+    let _ = options.regions.insert("mixamorig:RightHand", .None)
+    let _ = options.regions.insert("mixamorig:Neck", .Some(Region.Spine))
+    let .Ok(doll) = Ragdoll.assemble(bones.view_of(), options) else { assert false; return }
+    // Without both hands. The neck is now the top of the spine, and with it the chest.
+    assert doll.parts.len() == 14u64
+    let total = 0.0f32
+    for part in doll.parts {
+        total += part.body.mass
+        let b = part.body
+        assert b.friction == 0.35f32 && b.layer == 8u32 && b.mask == 13u32 && b.overlaps == 4u32 && b.group == 0u32
+        assert !(part.body_region is .Hand) && part.id.starts_with("hero.mixamorig_")
+        assert (part.body_region is .Chest) == (part.name == "mixamorig:Neck")
+    }
+    assert near(total, 120.0f32, 0.001f32)
+    for j in doll.joints {
+        let loose = match j.kind { .Hinge { spring: .None, .. } => true, .ConeTwist { spring: .None, .. } => true, _ => false }
+        assert loose
+    }
+
+    // Bones without a telling name are named in the options
+    let plain = Vec.new<Bone>()
+    plain.push(Bone { name: "a", parent: .None, translation: [0.0f32, 1.0f32, 0.0f32], rotation: IDENTITY_QUAT })
+    plain.push(Bone { name: "b", parent: .Some(0u64), translation: [0.0f32, 1.4f32, 0.0f32], rotation: IDENTITY_QUAT })
+    assert Ragdoll.assemble(plain.view_of(), RagdollOptions.default()) is .Err(_)
+    let named = RagdollOptions.default()
+    let _ = named.regions.insert("a", .Some(Region.Pelvis))
+    let _ = named.regions.insert("b", .Some(Region.Head))
+    assert Ragdoll.assemble(plain.view_of(), named) is .Ok(two) && two.parts.len() == 2u64
+
+    // A straight knee bends away from the front, so the other front turns its axis round
+    let knee = |front: [f32; 3]| -> [f32; 3] {
+        let o = RagdollOptions.default()
+        o.forward = .Some(front)
+        let .Ok(made) = Ragdoll.assemble(bones.view_of(), o) else { return [0.0f32; 3] }
+        for part in made.parts {
+            if part.name == "mixamorig:LeftLeg" && part.joint is .Some(j) && made.joints[j].kind is .Hinge { axis_b, .. } {
+                return axis_b
+            }
+        }
+        [0.0f32; 3]
+    }
+    let ahead = knee([0.0f32, 0.0f32, 1.0f32])
+    let behind = knee([0.0f32, 0.0f32, -1.0f32])
+    assert near(std.f32.abs(ahead[0u64]), 1.0f32, 1e-5f32) && near(ahead[0u64] + behind[0u64], 0.0f32, 1e-5f32)
+}
+
+test "a ragdoll answers with bodies, joints and a link that the scene and the physics read as they are" {
+    let bones = mixamo_bones()
+    let .Ok(text) = Ragdoll.answer(bones_json(bones.view_of(), ",\"actor\":\"hero\",\"options\":{\"prefix\":\"hero\",\"mass\":70}")) else { assert false; return }
+    let row = std.json.Value.parse(text)?
+    let .Some(.List { items: joints }) = row.get_view("joints") else { assert false; return }
+    let .Some(link) = row.get_view("link") else { assert false; return }
+    let issues = Vec.new<Issue>()
+    let settings = std.json.Value.parse("{\"joints\":${std.json.Value.encode(row.get_view("joints") ?? std.json.Value.Null)},\"ragdolls\":[${std.json.Value.encode(link)}]}")?
+    let config = PhysicsConfig.from_json(move settings, "physics", mut issues)
+    assert issues.is_empty() && joints.len() == 15u64
+    let .Some(c) = move config else { assert false; return }
+    let .Ok(w) = Physics.new(move c) else { assert false; return }
+    let .Some(.List { items: parts }) = row.get_view("parts") else { assert false; return }
+    assert parts.len() == 16u64
+    for i in 0u64..parts.len() {
+        let f = Fields.of(parts[i].clone(), "part", mut issues)
+        let .Some(f) = move f else { assert false; return }
+        let id = f.text("id", "")
+        let at = f.triple("translation", [0.0f32; 3])
+        let turn = f.quad("rotation", IDENTITY_QUAT)
+        let body = Body.from_json(f.take("body") ?? std.json.Value.Null, "body", mut f.found)
+        for name in ["bone", "region", "parent", "joint", "offset", "nodeRotation", "inertia"] { let _ = f.take(name) }
+        f.end([], mut issues)
+        let .Some(b) = move body else { assert false; return }
+        assert w.insert(id, b, at, turn) is .Ok(_)
+    }
+    assert issues.is_empty()
+    // It falls down limp and comes to rest with its joints closed
+    let ground = Terrain.flat(0.0f32)
+    for _ in 0u64..600u64 { assert w.step(ground, -1000.0f32) is .Ok(_) }
+    let (angle, gap) = worst_joint(w)
+    assert angle < 0.01f32 && gap < 0.002f32
+    assert w.pose("hero.mixamorig_Hips") is .Some(hips) && hips.translation[1u64] < 0.4f32 && hips.translation[1u64] > 0.05f32
+
+    // Poses given bone by bone make the same ragdoll
+    let steps = Vec.new<Bone>()
+    for bone in bones {
+        let at = bone.translation
+        let turn = bone.rotation
+        if bone.parent is .Some(p) {
+            let back = quat_d(bones[p].rotation).conjugate()
+            at = arr_f32(back.mul_vec3(vec3_d(at).sub(vec3_d(bones[p].translation))))
+            turn = ragdoll_turn(back.mul_quat(quat_d(turn)))
+        }
+        steps.push(Bone { name: bone.name.clone(), parent: bone.parent, translation: at, rotation: turn })
+    }
+    let .Ok(again) = Ragdoll.answer(bones_json(steps.view_of(), ",\"local\":true")) else { assert false; return }
+    let other = std.json.Value.parse(again)?
+    assert other.get_view("link") is .None
+    let .Some(.List { items: same }) = other.get_view("parts") else { assert false; return }
+    for i in 0u64..same.len() {
+        let a = Fields.of(parts[i].clone(), "a", mut issues)
+        let b = Fields.of(same[i].clone(), "b", mut issues)
+        let .Some(a) = move a else { assert false; return }
+        let .Some(b) = move b else { assert false; return }
+        let pa = a.triple("translation", [9.0f32; 3])
+        let pb = b.triple("translation", [-9.0f32; 3])
+        for k in 0u64..3u64 { assert near(pa[k], pb[k], 1e-5f32) }
+        let ignored = Vec.new<Issue>()
+        a.leave(mut ignored)
+        b.leave(mut ignored)
+    }
+}
+
+test "a ragdoll refuses what it cannot use and says what it needs" {
+    let bones = mixamo_bones()
+    let why = |more: str| -> str {
+        match Ragdoll.answer(bones_json(bones.view_of(), more)) { .Ok(_) => "", .Err(text) => text }
+    }
+    assert why("") == ""
+    for (options, needs) in [
+        ("\"mass\":0", "options.mass needs 0.1–100000 kg"),
+        ("\"mass\":\"70\"", "ragdoll.options.mass: needs a number"),
+        ("\"friction\":-0.1", "options.friction needs 0–8"),
+        ("\"friction\":9", "options.friction needs 0–8"),
+        ("\"damping\":-1", "options.damping needs 0–1000 per second"),
+        ("\"layer\":0", "options.layer needs at least one layer"),
+        ("\"layer\":-1", "ragdoll.options.layer"),
+        ("\"mask\":1.5", "ragdoll.options.mask"),
+        ("\"overlaps\":4294967296", "ragdoll.options.overlaps"),
+        ("\"group\":\"a\"", "ragdoll.options.group"),
+        ("\"prefix\":\"a b\"", "options.prefix needs"),
+        ("\"forward\":[0,0]", "ragdoll.options.forward"),
+        ("\"forward\":[0,0,0]", "options.forward needs a direction across"),
+        ("\"forward\":[0,2,0]", "options.forward needs a direction across"),
+        ("\"regions\":{\"mixamorig:Hips\":\"hip\"}", "ragdoll.options.regions.mixamorig:Hips: needs pelvis, spine"),
+        ("\"regions\":{\"Tail\":\"spine\"}", "options.regions names Tail, which is no bone"),
+        ("\"regions\":{\"mixamorig:Hips\":null}", "need to form one tree, and these form 3"),
+        ("\"weight\":70", "ragdoll.options.weight: unknown field"),
+    ] {
+        let said = why(",\"options\":{$options}")
+        if !said.contains(needs) { std.test.assert_eq("options $options", said, needs) }
+    }
+    assert why(",\"actor\":\"no id\"").contains("ragdolls.no id")
+    assert why(",\"local\":1").contains("ragdoll.local")
+    let bad = |text: str| -> str {
+        match Ragdoll.answer(value_of(text)) { .Ok(_) => "", .Err(said) => said }
+    }
+    assert bad("[]").contains("needs an object") && bad("{}").contains("ragdoll.bones: is missing")
+    assert bad("{\"bones\":[]}").contains("1–1024 bones")
+    assert bad("{\"bones\":[{\"name\":\"a\",\"translation\":[0,0,0]}]}").contains("Name them in options.regions")
+    assert bad("{\"bones\":[{\"name\":\"hips\",\"parent\":0,\"translation\":[0,0,0]}]}").contains("must follow its parent")
+    assert bad("{\"bones\":[{\"name\":\"hips\",\"translation\":[0,0,0],\"rotation\":[0,0,0,2]}]}").contains("Bone hips: ")
+    assert bad("{\"bones\":[{\"name\":\"hips\",\"translation\":[0,1,0]},{\"name\":\"spine a\",\"parent\":0,\"translation\":[0,1.2,0]},{\"name\":\"spine_a\",\"parent\":1,\"translation\":[0,1.4,0]}]}")
+        .contains("Two bones make the body ID ragdoll.spine_a")
+}
