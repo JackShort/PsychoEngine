@@ -164,7 +164,8 @@ pub struct TickWishes {
     // #endif pe-mesh-patches
     expressions: Vec<NamedWeight> = []
     params: Vec<ParamEdit> = []
-    priv places: std.Map<u64, u64>
+    /// The place of an actor in `changes` plus one, or 0. It may be shorter than the list of actors.
+    priv places: Vec<u32>
     priv camera: Option<Lens>
     effect_motion: [f32; 3] = [0.0f32; 3]
     physics_time_scale: f32 = 1.0f32
@@ -174,7 +175,7 @@ pub fn TickWishes.new() -> TickWishes {
     TickWishes {
         actors: Vec.new<u64>()
         changes: Vec.new<ActorChange>()
-        places: std.Map.new<u64, u64>()
+        places: Vec.new<u32>()
         camera: .None
     }
 }
@@ -182,21 +183,45 @@ pub fn TickWishes.new() -> TickWishes {
 /// How many actors change.
 pub fn TickWishes.actor_count(w: TickWishes) -> u64 { w.actors.len() }
 
-priv fn TickWishes.add(mut w: TickWishes, actor: u64, move change: ActorChange) {
-    if w.places.lookup(actor) is .Some(at) {
+/// Where the change of an actor is in `changes`.
+@inline
+@budget(max_heap_allocs: 0)
+fn TickWishes.place_of(w: TickWishes, actor: u64) -> Option<u64> {
+    if actor >= w.places.len() || w.places[actor] == 0u32 { return .None }
+    .Some(w.places[actor].to_u64() - 1u64)
+}
+
+priv fn TickWishes.add(mut w: TickWishes, actor: u64, actors: u64, move change: ActorChange) {
+    if w.place_of(actor) is .Some(at) {
         w.changes[at].take_over(move change)
         return
     }
-    let _ = w.places.insert(actor, w.actors.len())
+    while w.places.len() < actors { w.places.push(0u32) }
     w.actors.push(actor)
     w.changes.push(move change)
+    w.places[actor] = w.actors.len().to_u32()
+}
+
+/// Gives the memory of the lists that were carried out to the next tick, which starts with empty ones.
+priv fn TickWishes.take_lists(mut w: TickWishes, mut done: TickWishes) {
+    for actor in done.actors { done.places[actor] = 0u32 }
+    done.actors.clear()
+    done.changes.clear()
+    done.expressions.clear()
+    done.params.clear()
+    std.mem.swap(mut w.actors, mut done.actors)
+    std.mem.swap(mut w.changes, mut done.changes)
+    std.mem.swap(mut w.places, mut done.places)
+    std.mem.swap(mut w.expressions, mut done.expressions)
+    std.mem.swap(mut w.params, mut done.params)
 }
 
 /// Asks for a change of the actor at this place of `sdk.actors`. More changes of it in the same tick
 /// are one, and the last value of a field counts.
 pub fn Arcade.wish_actor(mut a: Arcade, actor: u64, move change: ActorChange) -> Result<(), str> {
-    if actor >= a.sdk.actor_count() { return .Err("there is no actor ${actor}") }
-    a.wishes.add(actor, move change)
+    let actors = a.sdk.actor_count()
+    if actor >= actors { return .Err("there is no actor ${actor}") }
+    a.wishes.add(actor, actors, move change)
     .Ok(())
 }
 
@@ -291,10 +316,7 @@ priv fn Arcade.apply_actor_motion(mut a: Arcade, tick: u32) -> Result<(), str> {
             }
         }
     }
-    wishes.params.clear()
-    std.mem.swap(mut a.wishes.params, mut wishes.params)
-    wishes.expressions.clear()
-    std.mem.swap(mut a.wishes.expressions, mut wishes.expressions)
+    a.wishes.take_lists(mut wishes)
     a.fly(tick)?
     if !a.hierarchy.view().is_empty() {
         a.propagate_transforms(snapped)?

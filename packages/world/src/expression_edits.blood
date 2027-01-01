@@ -3,9 +3,14 @@
 /// the complete previous pose for interpolation, snapshots and undo.
 namespace world
 
+/// Looks from `from` on, round the end of the list. Edits mostly follow the order of the list, so whoever goes on
+/// behind the last one found reads one name for each.
 @budget(max_heap_allocs: 0)
-priv fn expression_index(controls: [NamedWeight], name: [u8]) -> Option<u64> {
-    for i in 0u64..controls.len() {
+priv fn expression_index(controls: [NamedWeight], name: [u8], from: u64) -> Option<u64> {
+    for i in from..controls.len() {
+        if std.bytes.eq(controls[i].name, name) { return .Some(i) }
+    }
+    for i in 0u64..std.num.min<u64>(from, controls.len()) {
         if std.bytes.eq(controls[i].name, name) { return .Some(i) }
     }
     .None
@@ -18,15 +23,17 @@ fn Arcade.collect_expressions(mut a: Arcade, actor: u64, id: str, rows: [pe.Comm
     if a.runtime.frozen("animation") { return pe.Span.empty() }
     let start = a.wishes.expressions.len().to_u32()
     let known = !declaring
-    if a.wishes.places.lookup(actor) is .Some(i) && a.wishes.changes[i].animation_json is .Some(_) { known = false }
+    if a.wishes.place_of(actor) is .Some(i) && a.wishes.changes[i].animation_json is .Some(_) { known = false }
     let previous: [NamedWeight] = if known && a.poses.driver_place(actor, id) is .Some(slot)
         && a.poses.val_at_view(slot) is .Some(pose) && pose.look.animation is .Some(ab) {
         ab.view().expressions.view_of()
     } else { [] }
+    let next = 0u64
     for r in rows {
         if r.flags != pe.ROW_EXPRESSION { continue }
         let key = data[r.key.from.to_u64()..r.key.to.to_u64()]
-        let name = if expression_index(previous, key) is .Some(at) {
+        let name = if expression_index(previous, key, next) is .Some(at) {
+            next = at + 1u64
             if previous[at].value == r.at[0] { continue }
             previous[at].name.clone()
         } else { std.text.from_utf8_lossy(key) }
@@ -39,8 +46,10 @@ fn Arcade.collect_expressions(mut a: Arcade, actor: u64, id: str, rows: [pe.Comm
 /// working pose and discards it in full if validation fails.
 @budget(max_heap_allocs: 0)
 priv fn write_expressions(mut controls: [NamedWeight], edits: [NamedWeight]) -> Option<u64> {
+    let next = 0u64
     for i in 0u64..edits.len() {
-        let .Some(at) = expression_index(controls, edits[i].name) else { return .Some(i) }
+        let .Some(at) = expression_index(controls, edits[i].name, next) else { return .Some(i) }
+        next = at + 1u64
         if !(std.f32.abs(edits[i].value) <= VISUAL_MORPH_LIMIT) { return .Some(i) }
         controls[at].value = no_minus(edits[i].value)
     }

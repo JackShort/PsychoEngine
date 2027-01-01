@@ -130,6 +130,13 @@ pub fn check_state_size(name: str, json_text: str, kib: u64) -> Result<(), str> 
     check_state_value(name, value, kib)
 }
 
+/// The same for a text that the engine's own writer made. No value takes more than six times its length in there, so
+/// the text of a small state says enough and is not read again.
+fn check_written_state(name: str, json_text: str, kib: u64) -> Result<(), str> {
+    if json_text.starts_with("{") && std.u64.saturating_mul(json_text.len(), 6u64) <= std.u64.saturating_mul(kib, 1024u64) { return .Ok(()) }
+    check_state_size(name, json_text, kib)
+}
+
 pub fn check_state_for_budgets(name: str, json_text: str, web_kib: u64, budgets: ResolvedBudgets) -> Result<(), str> {
     if budgets.simulation.is_unconstrained() { return check_object_json(name, json_text) }
     check_state_size(name, json_text, std.u64.saturating_mul(web_kib, budgets.simulation.vm_scale().to_u64()))
@@ -167,10 +174,16 @@ test "state_size byte boundaries count UTF-8, controls and escaped keys" {
         let at = base.replace("\"pad\":\"\"", "\"pad\":\"${pad}\"")
         assert check_state_size("state", at, 1u64) == .Ok(())
         let beyond = base.replace("\"pad\":\"\"", "\"pad\":\"${pad}!\"")
+        assert check_written_state("state", at, 1u64) == .Ok(())
+        assert check_written_state("state", beyond, 1u64) is .Err(_)
         let .Err(message) = check_state_size("state", beyond, 1u64) else { assert false; return }
         assert message.contains("(1 bytes over)") && message.contains("Largest keys:")
     }
     assert check_state_size("state", "{}", 18446744073709551615u64) == .Ok(())
+    // The shortest text for its value
+    let .Ok(power) = json_parse("{\"a\":1e20}") else { assert false; return }
+    assert state_bytes(power, STATE_EXACT) <= 6u64 * "{\"a\":1e20}".len()
+    assert check_written_state("state", "[]", 1u64) == .Err("state must be an object")
     assert check_object_json("custom", "[]") == .Err("custom must be an object")
     let graph = std.text.repeat("g", 132000u64)
     let .Err(why) = check_audio_size("{\"graphs\":{\"long\":{ \"data\":\"${graph}\"}}}") else { assert false; return }
