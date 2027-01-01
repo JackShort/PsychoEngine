@@ -49,6 +49,14 @@ priv struct BakeCage {
     max_in:f32
 }
 
+priv const BAKE_NOWHERE:u32=0xffffffffu32
+/// Where the corners and the middle of a detailed triangle come closest to the simple mesh, and how high they
+/// stand over it there.
+@derive(Copy)
+priv struct BakeNear {
+    face:[u32;4]
+    height:[f32;4]
+}
 priv fn bake_cage(low:MeshSet,surface:BakeSurface,high:MeshSet,source:BakeSurface,apart:bool,extrude:Option<f32>,reach:Option<f32>)->BakeCage {
     let positions=Vec.new<DVec3>()
     for p in low.pieces {for v in p.positions {positions.push(v)}}
@@ -79,25 +87,40 @@ priv fn bake_cage(low:MeshSet,surface:BakeSurface,high:MeshSet,source:BakeSurfac
     let inside=above.clone()
     let gaps=Vec.new<(u64,f32,f32)>()
     let most=source.size*0.1f32
-    for t in 0..source.faces.len() {
+    // Which simple pieces a detailed one may lie on. Names are compared once here and not for every triangle.
+    let kin=[[!apart || l.name==h.name for l in low.pieces] for h in high.pieces]
+    let some=[row.contains(true) for row in kin]
+    let hits=kernel.check.each(source.faces.len(),256,|t:u64|->BakeNear {
+        let out=BakeNear{face:[BAKE_NOWHERE;4],height:[0.0f32;4]}
         let f=source.faces[t]
+        if !some[f.piece] {return out}
         let q=source.corners[t]
-        let cross=Vec3.cross(q[1]-q[0],q[2]-q[0])
-        for k in 0..4 {
+        for k in 0u64..4u64 {
             let p=if k==3 {kernel.single.over(q[0]+q[1]+q[2],3.0f32)} else {q[k]}
             let near=surface.scene.closest_where(p,most,|j:u32|->bool {
                 let other=surface.faces[j.to_u64()]
-                Vec3.dot(f.normal,other.normal)>0.2f32 && (!apart || low.pieces[other.piece].name==high.pieces[f.piece].name)
+                kin[f.piece][other.piece] && Vec3.dot(f.normal,other.normal)>0.2f32
             })
             if near is .Some(hit) {
-                let neighbor=surface.faces[hit.triangle.to_u64()]
-                let h=if Vec3.dot(p-hit.point,neighbor.normal)<0.0f32 {-hit.distance} else {hit.distance}
-                for id in neighbor.tri {
-                    let at=point[neighbor.piece][id.to_u64()].to_u64()
-                    above[at]=kernel.single.max(above[at],h)
-                    inside[at]=kernel.single.max(inside[at],-h)
-                }
-                if k==3 {gaps.push((hit.triangle.to_u64(),h,cross.length()))}
+                out.face[k]=hit.triangle
+                out.height[k]=if Vec3.dot(p-hit.point,surface.faces[hit.triangle.to_u64()].normal)<0.0f32 {-hit.distance} else {hit.distance}
+            }
+        }
+        out
+    })
+    for t in 0..hits.len() {
+        for k in 0u64..4u64 {
+            if hits[t].face[k]==BAKE_NOWHERE {continue}
+            let h=hits[t].height[k]
+            let neighbor=surface.faces[hits[t].face[k].to_u64()]
+            for id in neighbor.tri {
+                let at=point[neighbor.piece][id.to_u64()].to_u64()
+                above[at]=kernel.single.max(above[at],h)
+                inside[at]=kernel.single.max(inside[at],-h)
+            }
+            if k==3 {
+                let q=source.corners[t]
+                gaps.push((hits[t].face[k].to_u64(),h,Vec3.cross(q[1]-q[0],q[2]-q[0]).length()))
             }
         }
     }
