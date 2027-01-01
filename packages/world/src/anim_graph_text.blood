@@ -1,0 +1,204 @@
+/// What a script sends to the animation graph of an actor, and how the graph stands in the text of a state
+/// and in what a script reads back.
+namespace world
+
+const GRAPH_REQUEST: str = "id, enabled, set, fire, enter, reset"
+/// Only to read. Who sends back all that it has read does not change them.
+const GRAPH_CURSOR: str = "params, state, serial, since, cycles, clock, ended, fades, inertialize, samples, events, root"
+
+/// Sets a parameter, sorted among the others by its name.
+fn set_graph_param(mut params: Vec<GraphParam>, name: str, value: GraphValue) {
+    let (lo, hi) = (0u64, params.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(params[mid].name, name) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { params[mid].value = value; return }
+        }
+    }
+    params.push(GraphParam { name: name.clone(), value })
+    for i in lo..(params.len() - 1u64) { params.swap(i, params.len() - 1u64) }
+}
+
+priv fn graph_value(v: std.json.Value) -> Option<GraphValue> {
+    if v is .Bool { value } { return .Some(.Flag { on: value }) }
+    let .Some(x) = f32_of(v) else { return .None }
+    if graph_number(x) { .Some(.Number { value: no_minus(x) }) } else { .None }
+}
+
+priv fn read_graph_enter(v: std.json.Value) -> Result<GraphEnter, str> {
+    let bad = "animation.graph.enter needs the name of a state, or {state, blend: 0..60 s, offset: 0..1, mode: blend or inertialize}"
+    let out = GraphEnter { state: "" }
+    if v is .Str { value } { out.state = value.clone() } else {
+        let .Object { keys, values } = v else { return .Err(bad) }
+        for i in 0u64..keys.len() {
+            match keys[i] {
+                "state" => { out.state = values[i].as_str() ?? "" }
+                "blend" => { out.blend = f32_of(values[i]) ?? -1.0f32 }
+                "offset" => { out.offset = f32_of(values[i]) ?? -1.0f32 }
+                "mode" => match values[i].as_str() ?? "" {
+                    "blend" => { out.inertialize = false }
+                    "inertialize" => { out.inertialize = true }
+                    _ => return .Err(bad)
+                }
+                _ => return .Err("unknown field animation.graph.enter.${keys[i]}. It has state, blend, offset, mode")
+            }
+        }
+    }
+    let right = valid_id(out.state) && out.blend >= 0.0f32 && out.blend <= 60.0f32 && out.offset >= 0.0f32 && out.offset <= 1.0f32
+    if right { .Ok(out) } else { .Err(bad) }
+}
+
+/// Carries out `animation.graph`. What was sent before stays: a script names the graph once and then sends the
+/// parameters that change. An error leaves everything as it was.
+fn apply_graph_request(mut slot: Option<std.Cow<GraphMachine>>, v: std.json.Value) -> Result<(), str> {
+    if v is .Str { value } {
+        // As a Visual names it
+        let named = std.json.object()
+        named.push("id", std.json.Value.Str { value: value.clone() })
+        return apply_graph_request(mut slot, named.finish())
+    }
+    let .Object { keys, values } = v else { return .Err("animation.graph must be an object with the id of a graph") }
+    let read_back = v.get_view("serial") is .Some(_)
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if is_listed(GRAPH_REQUEST, key) || (read_back && is_listed(GRAPH_CURSOR, key)) { continue }
+        return .Err("unknown field animation.graph.${key}. It has ${GRAPH_REQUEST}")
+    }
+    if switch_in(v, "animation.graph", "enabled")? == .Some(false) { slot = .None; return .Ok(()) }
+    let reset = switch_in(v, "animation.graph", "reset")? ?? false
+    let id: Option<str> = match v.get_view("id") {
+        .None | .Some(.Null) => .None
+        .Some(.Str { value }) if valid_id(value) => .Some(value.clone())
+        _ => return .Err("animation.graph.id must be a stable ID")
+    }
+    let m = match (slot, id) {
+        (.Some(now), .Some(name)) => if reset || now.view().id != name { GraphMachine { id: name.clone() } } else { now.get() }
+        (.Some(now), .None) => if reset { GraphMachine { id: now.view().id.clone() } } else { now.get() }
+        (.None, .Some(name)) => GraphMachine { id: name.clone() }
+        (.None, .None) => return .Err("animation.graph needs an id to start")
+    }
+    match v.get_view("set") {
+        .None | .Some(.Null) => {}
+        .Some(.Object { keys: names, values: told }) => {
+            for i in 0u64..names.len() {
+                let value = graph_value(told[i])
+                if value is .Some(x) && valid_id(names[i]) { set_graph_param(mut m.params, names[i], x) }
+                else { return .Err("animation.graph.set.${names[i]} needs a stable ID and a bool or a finite number within ±1e6") }
+            }
+        }
+        _ => return .Err("animation.graph.set must be an object")
+    }
+    match v.get_view("fire") {
+        .None | .Some(.Null) => {}
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let name = items[i].as_str() ?? ""
+                if !valid_id(name) { return .Err("animation.graph.fire names an invalid parameter ${name}") }
+                set_graph_param(mut m.params, name, .Flag { on: true })
+            }
+        }
+        _ => return .Err("animation.graph.fire must be a list of triggers")
+    }
+    if m.params.len() > GRAPH_MAX_PARAMETERS { return .Err("a graph takes at most ${GRAPH_MAX_PARAMETERS} parameters") }
+    if v.get_view("enter") is .Some(told) && !(told is .Null) { m.enter = .Some(read_graph_enter(told)?) }
+    slot = .Some(std.Cow.new(move m))
+    .Ok(())
+}
+
+/// A field that is true, false, or not there
+fn switch_in(v: std.json.Value, what: str, field: str) -> Result<Option<bool>, str> {
+    match v.get_view(field) {
+        .None | .Some(.Null) => .Ok(.None)
+        .Some(.Bool { value }) => .Ok(.Some(value))
+        _ => .Err("${what}.${field} must be true or false")
+    }
+}
+
+priv fn push_named(mut jb: JsonBuf, key: str, text: str) {
+    jb.push_raw(key)
+    jb.push_str(text)
+}
+
+priv fn push_count(mut jb: JsonBuf, key: str, n: u32) {
+    jb.push_raw(key)
+    jb.push_u32(n)
+}
+
+/// `held` says that the graph did not move in this tick, because it was frozen. Then it tells of no event and no
+/// way again.
+fn push_graph_json(mut jb: JsonBuf, m: GraphMachine, held: bool = false) {
+    push_named(mut jb, "{\"id\":", m.id)
+    if !m.params.is_empty() {
+        jb.push_raw(",\"params\":{")
+        for i in 0u64..m.params.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_key(m.params[i].name)
+            match m.params[i].value { .Flag { on } => jb.push_bool(on), .Number { value } => jb.push_f32(value) }
+        }
+        jb.push_byte(125u8)
+    }
+    if m.enter is .Some(e) {
+        push_named(mut jb, ",\"enter\":{\"state\":", e.state)
+        push_field(mut jb, ",\"blend\":", e.blend)
+        push_field(mut jb, ",\"offset\":", e.offset)
+        if e.inertialize { jb.push_raw(",\"mode\":\"inertialize\"") }
+        jb.push_byte(125u8)
+    }
+    push_named(mut jb, ",\"state\":", m.state)
+    push_count(mut jb, ",\"serial\":", m.serial)
+    push_count(mut jb, ",\"since\":", m.since)
+    push_count(mut jb, ",\"cycles\":", m.cycles)
+    push_field(mut jb, ",\"clock\":", m.clock)
+    jb.push_raw(",\"ended\":")
+    jb.push_bool(m.ended)
+    if !m.fades.is_empty() {
+        jb.push_raw(",\"fades\":[")
+        for i in 0u64..m.fades.len() {
+            let f: view GraphFade = m.fades[i]
+            push_named(mut jb, if i > 0u64 { ",{\"state\":" } else { "{\"state\":" }, f.state)
+            push_count(mut jb, ",\"serial\":", f.serial)
+            push_count(mut jb, ",\"cycles\":", f.cycles)
+            push_field(mut jb, ",\"clock\":", f.clock)
+            push_field(mut jb, ",\"elapsed\":", f.elapsed)
+            push_field(mut jb, ",\"duration\":", f.duration)
+            if f.curve is .Linear { jb.push_raw(",\"curve\":\"linear\"") }
+            jb.push_byte(125u8)
+        }
+        jb.push_byte(93u8)
+    }
+    push_cut_history(mut jb, m.inertialize.view_of())
+    if !m.samples.is_empty() {
+        jb.push_raw(",\"samples\":[")
+        for i in 0u64..m.samples.len() {
+            let s: view GraphSample = m.samples[i]
+            push_named(mut jb, if i > 0u64 { ",{\"clip\":" } else { "{\"clip\":" }, s.clip)
+            push_field(mut jb, ",\"seconds\":", s.seconds)
+            push_field(mut jb, ",\"step\":", s.step)
+            jb.push_raw(",\"looping\":")
+            jb.push_bool(s.looping)
+            push_field(mut jb, ",\"weight\":", s.weight)
+            push_count(mut jb, ",\"key\":[", s.serial)
+            push_count(mut jb, ",", s.child)
+            jb.push_raw("]}")
+        }
+        jb.push_byte(93u8)
+    }
+    if !held && !m.events.is_empty() {
+        jb.push_raw(",\"events\":[")
+        for i in 0u64..m.events.len() {
+            let e: view GraphEvent = m.events[i]
+            push_named(mut jb, if i > 0u64 { ",{\"name\":" } else { "{\"name\":" }, e.name)
+            push_named(mut jb, ",\"state\":", e.state)
+            push_named(mut jb, ",\"clip\":", e.clip)
+            push_field(mut jb, ",\"time\":", e.time)
+            push_field(mut jb, ",\"at\":", e.at)
+            push_field(mut jb, ",\"weight\":", e.weight)
+            jb.push_byte(125u8)
+        }
+        jb.push_byte(93u8)
+    }
+    if !held && m.root != [0.0f32, 0.0f32, 0.0f32] { push_place(mut jb, ",\"root\":", m.root) }
+    jb.push_byte(125u8)
+}

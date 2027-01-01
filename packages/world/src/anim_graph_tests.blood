@@ -1,0 +1,472 @@
+/// Animation graphs: reading, requests, the exact ticks of transitions and fades, blends and inertialized cuts.
+/// The numbers are those of the Rust engine (`visual/graph/tests.rs`).
+namespace world
+
+priv const HERO_GRAPH: str = r##"{
+    "parameters":{"speed":{"type":"float"},"grounded":{"type":"bool","default":true},"jump":{"type":"trigger"}},
+    "entry":"idle",
+    "states":{"idle":{"clip":"idle"},"walk":{"clip":"walk"},"jump":{"clip":"jump","looping":false}},
+    "transitions":[
+        {"from":"*","to":"jump","when":[{"parameter":"jump"},{"parameter":"grounded"}],"blend":0.1},
+        {"from":"jump","to":"idle","exit":1,"blend":0.2},
+        {"from":"idle","to":"walk","when":[{"parameter":"speed","op":">","value":0.1}],"blend":0.2},
+        {"from":"walk","to":"idle","when":[{"parameter":"speed","op":"<=","value":0.1}],"blend":0.2,"curve":"linear"}
+    ]}"##
+
+priv const GAIT_GRAPH: str = r##"{
+    "parameters":{"speed":{"type":"float","default":2},"x":{"type":"float"},"z":{"type":"float"}},
+    "entry":"move",
+    "states":{"move":{"blend":"gait"},"rest":{"clip":"idle"},"strafe":{"blend":"plane"}},
+    "blends":{
+        "gait":{"kind":"1d","parameter":"speed","children":[{"clip":"idle","at":0},{"clip":"walk","at":1},{"clip":"run","at":3}]},
+        "plane":{"kind":"2d","parameters":["x","z"],"children":[
+            {"clip":"idle","at":[0,0]},{"clip":"walk","at":[0,1]},{"clip":"jump","at":[0,-1]},{"clip":"run","at":[1,0]},{"clip":"walk","at":[-1,0]}]}
+    },
+    "transitions":[
+        {"from":"move","to":"rest","when":[{"parameter":"speed","op":"<","value":0.1}],"blend":0.2,"curve":"linear"},
+        {"from":"rest","to":"move","when":[{"parameter":"speed","op":">=","value":0.1}],"blend":0.2}
+    ]}"##
+
+fn hero_graph_text() -> str { HERO_GRAPH.clone() }
+fn gait_graph_text() -> str { GAIT_GRAPH.clone() }
+
+/// The clips of the model that the graphs of these tests play
+fn graph_clips() -> pe_codec.SortedMap<MotionClip> {
+    let out = pe_codec.SortedMap.new<MotionClip>()
+    let marks = |a: str, at: f32, b: str, end: f32| -> Vec<ClipMarker> { [ClipMarker { name: a.clone(), time: at }, ClipMarker { name: b.clone(), time: end }] }
+    let _ = out.insert("idle", MotionClip { seconds: 1.0f32 })
+    let _ = out.insert("walk", MotionClip { seconds: 1.0f32, markers: marks("left", 0.25f32, "right", 0.75f32), root: [[0.0f32; 3], [1.2f32, 0.0f32, 0.0f32]] })
+    let _ = out.insert("run", MotionClip { seconds: 0.5f32, markers: marks("left", 0.1f32, "right", 0.35f32), root: [[0.0f32; 3], [1.5f32, 0.0f32, 0.0f32]] })
+    let _ = out.insert("jump", MotionClip { seconds: 0.5f32, markers: marks("apex", 0.25f32, "land", 0.5f32) })
+    out
+}
+
+/// The same as settings of a model in a project
+fn graph_motion_text() -> str {
+    r##"{"motion":{"idle":{"seconds":1},
+        "walk":{"seconds":1,"markers":[{"name":"left","time":0.25},{"name":"right","time":0.75}],"root":[[0,0,0],[1.2,0,0]]},
+        "run":{"seconds":0.5,"markers":[{"name":"left","time":0.1},{"name":"right","time":0.35}],"root":[[0,0,0],[1.5,0,0]]},
+        "jump":{"seconds":0.5,"markers":[{"name":"apex","time":0.25},{"name":"land","time":0.5}]}}}"##
+}
+
+/// A graph, or the first thing that is wrong with it
+fn graph_from(text: str) -> Result<AnimGraph, str> {
+    let issues: Vec<Issue> = []
+    let all = read_graphs("{\"graphs\":{\"it\":${text}}}", "play.animation", mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    match all.get_cloned("it") { .Some(g) => .Ok(move g), .None => .Err("no graph was read") }
+}
+
+fn told_graph(mut slot: Option<std.Cow<GraphMachine>>, text: str) -> str {
+    let .Ok(v) = json_parse(text) else { return "no JSON" }
+    match apply_graph_request(mut slot, v) { .Ok(_) => "", .Err(why) => why.clone() }
+}
+
+/// A graph that plays for one actor, tick by tick
+struct GraphPlay {
+    graph: AnimGraph
+    clips: pe_codec.SortedMap<MotionClip>
+    slot: Option<std.Cow<GraphMachine>> = .None
+    tick: u32 = 0u32
+    rate: f32 = 1.0f32
+    lead: GraphLead = GraphLead { clip: "", seconds: 0.0f32 }
+}
+
+fn graph_play(text: str) -> GraphPlay needs { std.test.Asserts } {
+    let graph = match graph_from(text) { .Ok(g) => move g, .Err(why) => { std.test.assert_eq("the graph", why, ""); AnimGraph { parameters: [], entry: 0u64, states: [], transitions: [], blends: [], clips: [], events: [] } } }
+    let p = GraphPlay { graph: move graph, clips: graph_clips() }
+    p.send("{\"id\":\"it\"}")
+    p
+}
+
+fn GraphPlay.send(mut p: GraphPlay, text: str) -> () needs { std.test.Asserts } { std.test.assert_eq("request ${text}", told_graph(mut p.slot, text), "") }
+
+fn GraphPlay.machine(p: GraphPlay) -> GraphMachine { match p.slot { .Some(m) => m.get(), .None => GraphMachine { id: "none" } } }
+
+fn GraphPlay.run(mut p: GraphPlay, ticks: u32) -> GraphMachine needs { std.test.Asserts } {
+    for _ in 0u32..ticks {
+        p.tick += 1u32
+        let m = p.machine()
+        match m.step(p.graph, p.clips, .None, p.tick, p.rate) {
+            .Ok(lead) => { p.lead = lead.clone() }
+            .Err(why) => std.test.assert_eq("tick ${p.tick}", why, "")
+        }
+        p.slot = .Some(std.Cow.new(move m))
+    }
+    p.machine()
+}
+
+priv fn GraphPlay.fault(mut p: GraphPlay) -> str {
+    let m = p.machine()
+    match m.step(p.graph, p.clips, .None, 1u32, 1.0f32) { .Ok(_) => "", .Err(why) => why.clone() }
+}
+
+fn GraphMachine.flag(m: GraphMachine, name: str) -> bool { for p in m.params { if p.name == name { return p.value == .Flag { on: true } } }; false }
+
+/// The clips that are seen with their shares, as text
+fn GraphMachine.seen(m: GraphMachine) -> str {
+    let out = ""
+    for s in m.samples { out.push("${s.clip} ${s.weight} ") }
+    out
+}
+
+fn GraphMachine.total(m: GraphMachine) -> f32 {
+    let sum = 0.0f32
+    for s in m.samples { sum += s.weight }
+    sum
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 1.0e-6f32 }
+
+test "what is wrong with a graph names the state or the transition" {
+    assert graph_from(HERO_GRAPH) is .Ok(_) && graph_from(GAIT_GRAPH) is .Ok(_)
+    let edit = |from: str, to: str| -> str {
+        let changed = HERO_GRAPH.replace(from, to)
+        if changed == HERO_GRAPH { return "nothing was changed" }
+        match graph_from(changed) { .Ok(_) => "", .Err(why) => why.clone() }
+    }
+    assert edit("\"entry\":\"idle\"", "\"entry\":\"run\"").contains("play.animation.graphs.it.entry: unknown state run")
+    assert edit("\"idle\":{\"clip\":\"idle\"}", "\"idle\":{}").contains("states.idle.clip: a state needs either a clip or a blend")
+    assert edit("\"idle\":{\"clip\":\"idle\"}", "\"idle\":{\"clip\":\"idle\",\"speed\":-1}").contains("states.idle.speed")
+    assert edit("\"idle\":{\"clip\":\"idle\"}", "\"idle\":{\"clip\":\"idle\",\"pace\":2}").contains("states.idle")
+    assert edit("\"idle\":{\"clip\":\"idle\"}", "\"idle\":{\"clip\":\"idle\",\"speedParameter\":\"grounded\"}").contains("must be a float parameter")
+    assert edit("\"to\":\"idle\",\"exit\":1,", "\"to\":\"idle\",").contains("transitions[1].when")
+    assert edit("\"from\":\"idle\",\"to\":\"walk\"", "\"from\":\"idle\",\"to\":\"run\"").contains("transitions[2].to: unknown state run")
+    assert edit("\"parameter\":\"speed\",\"op\":\">\"", "\"parameter\":\"pace\",\"op\":\">\"").contains("unknown parameter pace")
+    assert edit("\"op\":\">\",\"value\":0.1", "\"op\":\">\",\"value\":true").contains("a condition on speed")
+    assert edit("{\"parameter\":\"jump\"}", "{\"parameter\":\"jump\",\"op\":\">\"}").contains("a condition on jump")
+    assert edit("\"value\":0.1}],\"blend\":0.2}", "\"value\":0.1}],\"blend\":61}").contains("transitions[2].blend")
+    assert edit("\"speed\":{\"type\":\"float\"}", "\"speed\":{\"type\":\"float\",\"default\":1e9}").contains("parameters.speed.default")
+    assert edit("\"idle\":{\"clip\":\"idle\"}", "\"bad id\":{\"clip\":\"idle\"}").contains("states.bad id: needs a stable ID")
+    let many = ""
+    for i in 0u64..GRAPH_MAX_STATES { many.push("\"s${i}\":{\"clip\":\"idle\"},") }
+    assert edit("\"idle\":{\"clip\":\"idle\"}", "${many}\"idle\":{\"clip\":\"idle\"}").contains("states: takes at most ${GRAPH_MAX_STATES} states")
+    let issues: Vec<Issue> = []
+    let none = read_graphs("{}", "play.animation", mut issues)
+    assert none.is_empty() && issues.is_empty()
+    let _ = read_graphs("{\"graphs\":{\"bad id\":${HERO_GRAPH}}}", "play.animation", mut issues)
+    assert issues.len() == 1u64 && issues[0u64].path == "play.animation.graphs.bad id" && issues[0u64].message == "needs a stable ID"
+}
+
+test "requests stay, and a wrong one changes nothing" {
+    let slot: Option<std.Cow<GraphMachine>> = .None
+    assert told_graph(mut slot, "{\"set\":{\"speed\":1}}").contains("needs an id")
+    assert told_graph(mut slot, "{\"id\":\"hero\",\"set\":{\"speed\":1.5},\"fire\":[\"jump\"]}") == ""
+    assert told_graph(mut slot, "{\"set\":{\"grounded\":false}}") == ""
+    let .Some(m) = slot else { assert false; return }
+    // Sorted by name, whatever the order in which they came
+    assert m.view().params == [
+        GraphParam { name: "grounded", value: .Flag { on: false } },
+        GraphParam { name: "jump", value: .Flag { on: true } },
+        GraphParam { name: "speed", value: .Number { value: 1.5f32 } },
+    ]
+    let before = m.get()
+    for bad in ["{\"set\":{\"speed\":1e9}}", "{\"set\":{\"no name\":1}}", "{\"enter\":{\"state\":\"idle\",\"blend\":-1}}", "{\"id\":\"bad id\"}", "{\"unknown\":1}"] {
+        let copy = slot.clone()
+        assert told_graph(mut copy, bad) != ""
+        assert copy is .Some(same) && same.view() == before
+    }
+    // The same name keeps where it stands. Another one or a reset begins anew.
+    assert told_graph(mut slot, "{\"id\":\"hero\"}") == "" && slot is .Some(kept) && kept.view().params.len() == 3u64
+    assert told_graph(mut slot, "{\"reset\":true}") == "" && slot is .Some(anew) && anew.view().params.is_empty()
+    assert told_graph(mut slot, "{\"enabled\":false}") == "" && slot is .None
+
+    let p = graph_play(HERO_GRAPH)
+    p.send("{\"set\":{\"pace\":1}}")
+    assert p.fault().contains("no parameter pace")
+    p.send("{\"reset\":true,\"set\":{\"speed\":true}}")
+    assert p.fault().contains("finite number")
+    p.send("{\"reset\":true,\"enter\":\"swim\"}")
+    assert p.fault().contains("no state swim")
+    p.send("{\"reset\":true}")
+    let _ = p.clips.remove("jump")
+    assert p.fault().contains("no clip jump")
+}
+
+test "conditions, exit times and triggers take their transitions on exact ticks" {
+    let p = graph_play(HERO_GRAPH)
+    // The first tick enters the first state at its first frame.
+    let m = p.run(1u32)
+    assert m.state == "idle" && m.serial == 1u32 && m.since == 1u32 && m.clock == 0.0f32 && m.flag("grounded")
+    assert p.lead.clip == "idle" && p.lead.seconds == 0.0f32
+    assert m.samples.len() == 1u64 && m.samples[0u64].serial == 1u32 && m.samples[0u64].child == 0u32
+    // A clock that repeats comes round on the exact tick and counts the play.
+    m = p.run(60u32)
+    assert m.clock == 0.0f32 && m.cycles == 1u32 && near(m.samples[0u64].step, 1.0f32 / 60.0f32)
+
+    // The condition holds in tick 62. The source plays on under a smooth fade and is gone after 0.2 s.
+    p.send("{\"set\":{\"speed\":1.2}}")
+    m = p.run(1u32)
+    assert p.tick == 62u32 && m.state == "walk" && m.since == 62u32 && m.serial == 2u32 && p.lead.clip == "walk"
+    // What is entered has no share yet.
+    assert m.fades.len() == 1u64 && m.samples.len() == 1u64 && m.samples[0u64].clip == "idle"
+    m = p.run(6u32)
+    assert m.fades[0u64].elapsed == 0.1f32 && m.seen() == "idle 0.5 walk 0.5 " && m.samples[1u64].seconds == 0.1f32
+    assert std.f32.abs(m.root[0u64] - 0.5f32 * 1.2f32 / 60.0f32) < 1.0e-7f32
+    assert p.run(5u32).fades.len() == 1u64
+    m = p.run(1u32)
+    assert m.fades.is_empty() && m.seen() == "walk 1.0 " && m.clock == 0.2f32
+
+    // A trigger waits for the other conditions of its transition, and is spent then.
+    p.send("{\"fire\":[\"jump\"],\"set\":{\"grounded\":false}}")
+    m = p.run(3u32)
+    assert m.state == "walk" && m.flag("jump")
+    p.send("{\"set\":{\"grounded\":true}}")
+    m = p.run(1u32)
+    let jumped = p.tick
+    assert m.state == "jump" && !m.flag("jump") && m.since == jumped
+
+    // A way from every state does not lead to where it is. A clip that plays once stops on its last frame, and
+    // its exit time counts in that tick.
+    p.send("{\"fire\":[\"jump\"]}")
+    m = p.run(29u32)
+    assert m.state == "jump" && !m.ended && m.serial == 3u32 && near(m.clock, 29.0f32 / 60.0f32)
+    m = p.run(1u32)
+    assert m.state == "idle" && m.since == jumped + 30u32 && p.tick == jumped + 30u32 && m.fades[0u64].clock == 0.5f32 && p.lead.clip == "idle"
+    // The trigger that waits goes on from there.
+    m = p.run(1u32)
+    assert m.state == "jump" && m.fades.len() == 2u64 && near(m.total(), 1.0f32) && m.fades[0u64].clock == 0.5f32
+}
+
+test "fades that are broken off keep their mix, in their order and within the limit" {
+    let p = graph_play(r##"{"parameters":{"go":{"type":"trigger"},"pace":{"type":"float","default":1}},"entry":"a",
+        "states":{"a":{"clip":"idle"},"b":{"clip":"walk","speedParameter":"pace"},"c":{"clip":"jump","speed":0}},
+        "transitions":[
+            {"from":"a","to":"b","when":[{"parameter":"go"}],"blend":1,"curve":"linear"},
+            {"from":"b","to":"c","when":[{"parameter":"go"}],"blend":1,"curve":"linear","offset":0.5},
+            {"from":"c","to":"a","when":[{"parameter":"go"}],"blend":1,"curve":"linear"}]}"##)
+    let _ = p.run(1u32)
+    p.send("{\"fire\":[\"go\"],\"set\":{\"pace\":2}}")
+    let _ = p.run(30u32)
+    p.send("{\"fire\":[\"go\"]}")
+    let m = p.run(16u32)
+    // From a to b for 45 ticks, from b to c for 15 of them: c covers a quarter of both.
+    assert m.seen() == "idle ${0.25f32 * 0.75f32} walk ${0.75f32 * 0.75f32} jump 0.25 "
+    // It starts half way in, a speed of zero holds it there, and the parameter doubles the walk that fades.
+    assert m.samples[2u64].seconds == 0.25f32 && m.samples[2u64].step == 0.0f32 && near(m.samples[1u64].step, 2.0f32 / 60.0f32)
+    assert std.f32.abs(m.root[0u64] - 0.5625f32 * 2.4f32 / 60.0f32) < 1.0e-7f32
+
+    for _ in 0u64..(GRAPH_MAX_FADES + 4u64) {
+        p.send("{\"fire\":[\"go\"]}")
+        m = p.run(1u32)
+        assert m.fades.len() <= GRAPH_MAX_FADES && std.f32.abs(m.total() - 1.0f32) < 1.0e-5f32
+        for i in 1u64..m.samples.len() { assert m.samples[i].serial > m.samples[i - 1u64].serial }
+    }
+    assert m.fades.len() == GRAPH_MAX_FADES
+    m = p.run(60u32)
+    assert m.fades.is_empty() && m.samples.len() == 1u64
+
+    // To enter at once throws every fade away. With a fade the source goes on.
+    p.send("{\"enter\":{\"state\":\"b\",\"blend\":0.5}}")
+    assert p.run(1u32).fades.len() == 1u64
+    p.send("{\"enter\":\"c\"}")
+    m = p.run(1u32)
+    assert m.state == "c" && m.fades.is_empty() && m.clock == 0.0f32 && m.enter is .None
+}
+
+// --- Blends
+
+priv fn same_shares(got: [f32], want: [f32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0u64..got.len() { if !near(got[i], want[i]) { return false } }
+    true
+}
+
+test "the shares of a blend are exact at its clips and steady between them" {
+    let .Ok(graph) = graph_from(GAIT_GRAPH) else { assert false; return }
+    let .Some(line) = graph.blend("gait") else { assert false; return }
+    let along: [(f32, [f32; 3]); 8] = [
+        (-5.0f32, [1.0f32, 0.0f32, 0.0f32]), (0.0f32, [1.0f32, 0.0f32, 0.0f32]), (0.5f32, [0.5f32, 0.5f32, 0.0f32]), (1.0f32, [0.0f32, 1.0f32, 0.0f32]),
+        (2.0f32, [0.0f32, 0.5f32, 0.5f32]), (2.5f32, [0.0f32, 0.25f32, 0.75f32]), (3.0f32, [0.0f32, 0.0f32, 1.0f32]), (99.0f32, [0.0f32, 0.0f32, 1.0f32]),
+    ]
+    for (speed, want) in along { assert same_shares(graph.blends[line].shares(speed, speed), want) }
+    let .Some(flat) = graph.blend("plane") else { assert false; return }
+    let plane = graph.blends[flat].clone()
+    let places: [[f32; 2]; 5] = [[0.0f32, 0.0f32], [0.0f32, 1.0f32], [0.0f32, -1.0f32], [1.0f32, 0.0f32], [-1.0f32, 0.0f32]]
+    for i in 0u64..5u64 {
+        let got = plane.shares(places[i][0u64], places[i][1u64])
+        for j in 0u64..5u64 { assert got[j] == (if i == j { 1.0f32 } else { 0.0f32 }) }
+    }
+    assert plane.shares(0.0f32, 0.5f32) == [0.5f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32]
+    assert plane.shares(0.5f32, 0.0f32) == [0.5f32, 0.0f32, 0.0f32, 0.5f32, 0.0f32]
+    // Far outside the nearest direction counts.
+    assert plane.shares(0.0f32, 40.0f32) == [0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let diagonal = plane.shares(0.5f32, 0.5f32)
+    assert near(diagonal[1u64], diagonal[3u64]) && diagonal[2u64] == 0.0f32 && diagonal[4u64] == 0.0f32
+    // All over the plane they stay in range, make one together and change little by little.
+    for i in 0u32..61u32 {
+        let last: Vec<f32> = []
+        for j in 0u32..61u32 {
+            let got = plane.shares((i.to_f32() - 30.0f32) * 0.05f32, (j.to_f32() - 30.0f32) * 0.05f32)
+            let sum = 0.0f32
+            for k in 0u64..5u64 {
+                assert got[k] >= 0.0f32 && got[k] <= 1.0f32
+                if !last.is_empty() { assert std.f32.abs(got[k] - last[k]) < 0.12f32 }
+                sum += got[k]
+            }
+            assert std.f32.abs(sum - 1.0f32) < 1.0e-5f32
+            last = move got
+        }
+    }
+    let edit = |from: str, to: str| -> str {
+        let changed = GAIT_GRAPH.replace(from, to)
+        if changed == GAIT_GRAPH { return "nothing was changed" }
+        match graph_from(changed) { .Ok(_) => "", .Err(why) => why.clone() }
+    }
+    assert edit("\"move\":{\"blend\":\"gait\"}", "\"move\":{\"blend\":\"none\"}").contains("unknown blend none")
+    assert edit("\"move\":{\"blend\":\"gait\"}", "\"move\":{\"blend\":\"gait\",\"clip\":\"walk\"}").contains("either a clip or a blend")
+    assert edit("{\"clip\":\"idle\",\"at\":0}", "{\"clip\":\"idle\",\"at\":2}").contains("ascending")
+    assert edit("[{\"clip\":\"idle\",\"at\":0},{\"clip\":\"walk\",\"at\":1},{\"clip\":\"run\",\"at\":3}]", "[]").contains("blends.gait.children")
+    assert edit("\"at\":[0,1]", "\"at\":[0,0]").contains("distinct")
+    assert edit("\"parameter\":\"speed\",\"children\"", "\"parameter\":\"pace\",\"children\"").contains("float parameter")
+    assert edit("\"kind\":\"1d\"", "\"kind\":\"3d\"").contains("blends.gait.kind")
+    let clips = graph_clips()
+    let _ = clips.remove("run")
+    assert graph.fits(clips) is .Err(why) && why.contains("no clip run")
+}
+
+test "the clips of a blend stay in step while its parameter changes and while it fades" {
+    let p = graph_play(GAIT_GRAPH)
+    // Half a walk of 1 s and half a run of 0.5 s: one play of both takes 0.75 s.
+    let m = p.run(2u32)
+    let phase = 1.0f32 / 60.0f32 / 0.75f32
+    assert std.f32.abs(m.clock - phase) < 1.0e-7f32 && m.seen() == "walk 0.5 run 0.5 "
+    assert m.samples[0u64].child == 1u32 && m.samples[1u64].child == 2u32
+    assert std.f32.abs(m.samples[0u64].seconds - phase) < 1.0e-7f32 && std.f32.abs(m.samples[1u64].seconds - phase * 0.5f32) < 1.0e-7f32
+    assert std.f32.abs(m.samples[1u64].step - phase * 0.5f32) < 1.0e-7f32
+    assert std.f32.abs(m.root[0u64] - (0.5f32 * 1.2f32 + 0.5f32 * 1.5f32) * phase) < 1.0e-7f32
+    // Of equal shares the first is the clip of the actor.
+    assert p.lead.clip == "walk"
+    m = p.run(43u32)
+    assert m.cycles == 0u32 && m.clock > 0.97f32
+    m = p.run(2u32)
+    assert m.cycles == 1u32
+    for s in m.samples { assert s.seconds < 0.05f32 && s.step > 0.0f32 }
+    assert near(m.samples[0u64].seconds, 2.0f32 * m.samples[1u64].seconds)
+
+    // Another speed changes the shares and the pace, and never the phase.
+    let before = m.clock
+    p.send("{\"set\":{\"speed\":3}}")
+    m = p.run(1u32)
+    assert near(m.clock - before, 1.0f32 / 60.0f32 / 0.5f32) && m.seen() == "run 1.0 " && p.lead.clip == "run"
+    assert std.f32.abs(p.lead.seconds - m.clock * 0.5f32) < 1.0e-7f32
+
+    // One that fades goes on following its parameters.
+    p.send("{\"set\":{\"speed\":0}}")
+    let _ = p.run(1u32)
+    p.send("{\"enter\":{\"state\":\"move\",\"blend\":0.2},\"set\":{\"speed\":0.5}}")
+    m = p.run(4u32)
+    assert m.state == "move" && m.fades.len() == 2u64 && m.fades[0u64].state == "move" && m.fades[1u64].state == "rest" && near(m.total(), 1.0f32)
+    let idle = [s.clone() for s in m.samples if s.clip == "idle"]
+    assert idle.len() == 3u64 && idle[0u64].serial != idle[2u64].serial && idle[0u64].seconds != idle[2u64].seconds
+
+    // A blend that plays once stops at its end and can leave there.
+    let once = graph_play(r##"{"parameters":{"speed":{"type":"float","default":2.1}},"entry":"vault",
+        "states":{"vault":{"blend":"gait","looping":false},"rest":{"clip":"idle"}},
+        "blends":{"gait":{"kind":"1d","parameter":"speed","children":[{"clip":"walk","at":1.2},{"clip":"run","at":3}]}},
+        "transitions":[{"from":"vault","to":"rest","exit":1}]}"##)
+    while once.tick < 60u32 && once.machine().state != "rest" { let _ = once.run(1u32) }
+    assert once.tick == 46u32 || once.tick == 47u32
+}
+
+// --- What is seen of it
+
+/// One bone that each clip moves along x: `idle` from 0 to 1, `walk` from 0 to 10, and `jump` stands at 100
+fn graph_rig() -> (Rig, RigTracks) {
+    let rig = Rig.none()
+    rig.nodes.push(RigNode { name: "root", parent: .None, rest: BoneTrs.identity(), matrix: .None })
+    for name in ["idle", "walk", "jump"] {
+        rig.clips.push(RigClip { name: name.clone(), length: 1.0f32, channels: [RigChannel { node: 0u64, path: .Translation, curve: .Linear, first: rig.clips.len() * 2u64, count: 2u64 }] })
+    }
+    let key = |time: f32, x: f32| -> RigKey { RigKey { time, value: [x, 0.0f32, 0.0f32, 0.0f32] } }
+    (move rig, RigTracks { exact: [key(0.0f32, 0.0f32), key(1.0f32, 1.0f32), key(0.0f32, 0.0f32), key(1.0f32, 10.0f32), key(0.0f32, 100.0f32), key(1.0f32, 100.0f32)] })
+}
+
+/// Where the bone stands for an actor whose own clip is `jump`, and what the evaluator did
+fn graph_shown(m: GraphMachine) -> (f32, RigMotion) {
+    let (rig, keys) = graph_rig()
+    let look = ActorPose.new(Presentation.default()).look
+    look.set_animation(.Some(Animation { graph: .Some(std.Cow.new(m.clone())) }))
+    let pose = RigPose.none()
+    pose.begin(rig, keys, look, .Some(2u64), 0.0f32, true)
+    let stats = pose.controlled(rig, keys, look, pe_math.Mat4.identity(), 1.0f32, true)
+    (pose.nodes[0u64].w_axis.x, move stats)
+}
+
+priv fn some_sample(clip: str, seconds: f32, weight: f32, serial: u32) -> GraphSample {
+    GraphSample { clip: clip.clone(), seconds, step: 1.0f32 / 60.0f32, looping: true, weight, serial, child: 0u32 }
+}
+
+priv fn graph_with(move samples: Vec<GraphSample>) -> GraphMachine { GraphMachine { id: "hero", state: "walk", samples: move samples } }
+
+test "a picture shows the clips of the graph by their shares, also between two ticks" {
+    // They take the place of the actor's own clip, which would say 100.
+    assert graph_shown(graph_with([some_sample("walk", 0.5f32, 1.0f32, 2u32)])).0 == 5.0f32
+    let two = graph_with([some_sample("idle", 0.5f32, 0.75f32, 1u32), some_sample("walk", 0.5f32, 0.25f32, 2u32)])
+    assert near(graph_shown(two).0, 1.625f32)
+    let three = graph_with([some_sample("idle", 0.5f32, 0.25f32, 1u32), some_sample("walk", 0.5f32, 0.25f32, 2u32), some_sample("jump", 0.0f32, 0.5f32, 3u32)])
+    assert std.f32.abs(graph_shown(three).0 - 51.375f32) < 1.0e-4f32
+    // A clip that the model does not have holds the bone where it was modelled, for its share.
+    let (x, stats) = graph_shown(graph_with([some_sample("walk", 0.5f32, 0.5f32, 2u32), some_sample("swim", 0.0f32, 0.5f32, 3u32)]))
+    assert near(x, 2.5f32) && stats.missing_clips == 1u64
+    // Before its first step the clip of the actor is seen.
+    assert graph_shown(graph_with([])).0 == 100.0f32
+
+    // Half way between two ticks each clock is half a step back and each share half way from the one before.
+    let old = graph_with([some_sample("idle", 0.5f32, 1.0f32, 1u32)])
+    let mixed = two.clone()
+    mixed.between(.Some(old), 0.5f32)
+    assert mixed.samples[0u64].seconds == 0.5f32 - 0.5f32 / 60.0f32 && mixed.samples[0u64].weight == 0.875f32 && mixed.samples[1u64].weight == 0.125f32
+    let end = two.clone()
+    end.between(.Some(old), 1.0f32)
+    assert end.samples == two.samples
+    // One that came round goes back over the seam.
+    let seam = graph_with([some_sample("walk", 0.0f32, 1.0f32, 2u32)])
+    seam.between(.None, 0.5f32)
+    seam.samples[0u64].weight = 1.0f32
+    assert std.f32.abs(graph_shown(seam).0 - 10.0f32 * (1.0f32 - 0.5f32 / 60.0f32)) < 1.0e-4f32
+    // A locked actor holds its graph, and its pictures do not go to and fro.
+    let held = two.clone()
+    held.between(.Some(two), 0.5f32)
+    assert held == two
+}
+
+test "an inertialized transition plays one clip, without a jump, and goes the same way again" {
+    let p = graph_play(HERO_GRAPH.replace("\"blend\":", "\"mode\":\"inertialize\",\"blend\":"))
+    let before = graph_shown(p.run(20u32)).0
+    p.send("{\"set\":{\"speed\":1}}")
+    let m = p.run(1u32)
+    assert m.state == "walk" && m.fades.is_empty() && m.seen() == "walk 1.0 " && m.inertialize.len() == 1u64
+    let (x, stats) = graph_shown(m)
+    assert stats.fades == 0u64 && stats.inertialized == 1u64 && std.f32.abs(x - before) < 0.05f32
+
+    // Broken off by the next one. What was saved goes the same way again.
+    let saved = m.clone()
+    let _ = p.run(5u32)
+    p.send("{\"fire\":[\"jump\"]}")
+    m = p.run(1u32)
+    assert m.state == "jump" && m.fades.is_empty() && m.inertialize.len() == 2u64
+    let end = p.run(33u32)
+    p.slot = .Some(std.Cow.new(move saved))
+    p.tick = 21u32
+    let _ = p.run(5u32)
+    p.send("{\"fire\":[\"jump\"]}")
+    assert p.run(34u32) == end
+}
+
+test "a graph of 128 states and 300 transitions reads and plays" {
+    let (parameters, children, states, ways, events) = ("", "", "\"s_0\":{\"blend\":\"loco\"}", "", "")
+    for i in 0u64..80u64 { parameters.push("${if i > 0u64 { "," } else { "" }}\"p_${i}\":{\"type\":\"float\"}") }
+    for i in 0u64..24u64 { children.push("${if i > 0u64 { "," } else { "" }}{\"clip\":\"blend_${i}\",\"at\":${i}}") }
+    for i in 1u64..128u64 { states.push(",\"s_${i}\":{\"clip\":\"clip_${i}\"}") }
+    for i in 0u64..127u64 { ways.push("{\"from\":\"s_${i}\",\"to\":\"s_${i + 1u64}\",\"when\":[{\"parameter\":\"p_0\",\"op\":\">\",\"value\":${i + 1u64}}]},") }
+    for i in 0u64..200u64 { ways.push("{\"from\":\"s_${i % 120u64 + 1u64}\",\"to\":\"s_0\",\"when\":[{\"parameter\":\"p_1\",\"op\":\">\",\"value\":${i + 1u64}}]},") }
+    let all = ""
+    for i in 0u64..16u64 { all.push("${if i > 0u64 { "," } else { "" }}{\"parameter\":\"p_${i}\",\"op\":\">=\",\"value\":0}") }
+    ways.push("{\"from\":\"s_0\",\"to\":\"s_1\",\"when\":[${all}]}")
+    for i in 1u64..80u64 { events.push("${if i > 1u64 { "," } else { "" }}\"clip_${i}\":[{\"name\":\"a\",\"time\":0.1},{\"name\":\"b\",\"time\":0.2}]") }
+    let p = graph_play("{\"entry\":\"s_0\",\"parameters\":{${parameters}},\"blends\":{\"loco\":{\"kind\":\"1d\",\"parameter\":\"p_0\",\"children\":[${children}]}},\"states\":{${states}},\"transitions\":[${ways}],\"events\":{${events}}}")
+    for i in 0u64..24u64 { let _ = p.clips.insert("blend_${i}", MotionClip { seconds: 1.0f32 }) }
+    for i in 1u64..128u64 { let _ = p.clips.insert("clip_${i}", MotionClip { seconds: 1.0f32 }) }
+    assert p.run(1u32).state == "s_0" && p.run(1u32).state == "s_1"
+}

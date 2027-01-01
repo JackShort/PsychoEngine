@@ -1,0 +1,264 @@
+/// Animation graphs in a game: a script sends parameters and reads back what the graph did, and the run goes
+/// back, is saved and is frozen. The orders and the numbers are those of the Rust engine (`visual/graph/tests.rs`).
+namespace world
+
+/// What every script of these tests reads first
+priv const GRAPH_SCRIPT_HEAD: str = r###"pub fn step(state: str, input: str) -> Result<str, str> {
+    let all = std.json.Value.parse(input) catch { _ => return .Err("no input") }
+    let own = std.json.Value.parse(state) catch { _ => return .Err("no state") }
+    let tick = 0i64
+    if all.get_view("tick") is .Some(v) { tick = v.as_i64() ?? 0i64 }
+    let last = ""
+    let x = 0.0f64
+    let changes = 0i64
+    let clip = ""
+"###
+
+fn graph_script(body: str) -> str {
+    let out = GRAPH_SCRIPT_HEAD.clone()
+    out.push(body)
+    out
+}
+
+/// A game with an actor that has the clips of `graph_motion_text`. `parts` are its further components and
+/// `more` are further entities, each with a comma behind it.
+fn graph_game(graphs: str, source: str, parts: str, more: str, play: str) -> ProjectTexts {
+    let texts = ProjectTexts.new("{\"schema\":1,\"id\":\"hero\",\"name\":\"Hero\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{},\"terrain\":{\"form\":\"flat\"},\"play\":{\"animation\":{\"graphs\":{${graphs}}}${play}}}")
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[${more}{\"id\":\"actor\",\"name\":\"Actor\",\"components\":{\"Driver\":{},\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"model\",\"asset\":\"rig\",\"clip\":\"idle\"}${parts}}},{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,4,7]},\"Camera\":{\"target\":[0,0,0],\"fov\":45}}}]}")
+    let _ = texts.assets.insert("rig", "{\"digest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"format\":\"model\",\"source\":\"assets/rig.glb\",\"license\":\"CC0\",\"settings\":${graph_motion_text()}}")
+    let _ = texts.scripts.insert("game", source.clone())
+    texts
+}
+
+fn start_game(texts: ProjectTexts) -> Result<Run<VenomScriptModule, NoPlugins>, str> {
+    let reading = read_project_playable(texts)
+    if !reading.issues.is_empty() { return .Err("${reading.issues[0u64].path}: ${reading.issues[0u64].message}") }
+    let source = (texts.scripts.get_view("game") ?? "").to_owned()
+    Run.start(reading.project, source, VenomScriptModule.for_script(source, "game"), 1u32)
+}
+
+/// Plays on, and answers why it stopped.
+fn Run.play_on(mut r: Run<VenomScriptModule, NoPlugins>, ticks: u32) -> str {
+    let end = r.state.tick + ticks
+    match r.step_n(ticks) { .Ok(n) => if n == end { "" } else { "stopped at ${n}" }, .Err(why) => why.clone() }
+}
+
+fn Run.look_of(r: Run<VenomScriptModule, NoPlugins>, id: str) -> Option<Animation> {
+    let .Some(pose) = r.state.play.poses.get_view(id) else { return .None }
+    match pose.look.animation { .Some(a) => .Some(a.get()), .None => .None }
+}
+
+fn Run.graph_of(r: Run<VenomScriptModule, NoPlugins>, id: str) -> GraphMachine {
+    if r.look_of(id) is .Some(a) && a.graph is .Some(m) { return m.get() }
+    GraphMachine { id: "none" }
+}
+
+fn frozen_animation() -> std.json.Value {
+    match json_parse("{\"freeze\":{\"systems\":[\"animation\"]}}") { .Ok(v) => move v, .Err(_) => .Null }
+}
+
+/// Goes back to `to` and plays as far as before. The digest has every bit of the state in it.
+fn Run.goes_the_same_way(mut r: Run<VenomScriptModule, NoPlugins>, to: u32) -> str {
+    let (end, want) = (r.state.tick, r.digest())
+    if r.seek(to) is .Err(why) { return "seek: ${why}" }
+    let why = r.play_on(end - to)
+    if why != "" { return why }
+    if r.digest() == want { "" } else { "another digest" }
+}
+
+/// Starts anew from a saved run and plays to `end`.
+fn digest_after_restore(texts: ProjectTexts, saved: str, end: u32) -> str {
+    let .Ok(run) = start_game(texts) else { return "no start" }
+    if run.restore_text(saved) is .Err(why) { return "restore: ${why}" }
+    let why = run.play_on(end - run.state.tick)
+    if why != "" { return why }
+    run.digest()
+}
+
+/// Walks from tick 10 to 70, jumps on 80, and goes where the root of the clips goes.
+priv const WALKING_BODY: str = r###"    if own.get_view("last") is .Some(v) { last = v.as_str() ?? "" }
+    if own.get_view("x") is .Some(v) { x = v.as_f64() ?? 0.0f64 }
+    if own.get_view("changes") is .Some(v) { changes = v.as_i64() ?? 0i64 }
+    let now = ""
+    let ended = false
+    if all.get_view("actors") is .Some(actors) && actors.get_view("actor") is .Some(a) {
+        if a.get_view("rootDelta") is .Some(d) && d.at_view(0u64) is .Some(step) { x += step.as_f64() ?? 0.0f64 }
+        if a.get_view("clip") is .Some(c) { clip = c.as_str() ?? "" }
+        if a.get_view("clipEnded") is .Some(e) { ended = e.as_bool() ?? false }
+        if a.get_view("animation") is .Some(an) && an.get_view("graph") is .Some(g) && g.get_view("state") is .Some(s) { now = s.as_str() ?? "" }
+    }
+    if now != last { changes += 1i64 }
+    let speed = if tick >= 10i64 && tick < 70i64 { 1.2f64 } else { 0.0f64 }
+    let fire = if tick == 80i64 { "\"jump\"" } else { "" }
+    .Ok("{\"state\":{\"last\":\"${now}\",\"x\":${x},\"changes\":${changes},\"clip\":\"${clip}\",\"ended\":${ended}},\"actors\":{\"actor\":{\"translation\":[${x},0,0],\"animation\":{\"graph\":{\"id\":\"hero\",\"set\":{\"speed\":${speed}},\"fire\":[${fire}]}}}}}")
+}"###
+
+fn walking_script() -> str { graph_script(WALKING_BODY) }
+
+fn Run.told(r: Run<VenomScriptModule, NoPlugins>, field: str) -> str {
+    let .Ok(v) = json_parse(r.module.state_json) else { return "no state" }
+    match v.get_view(field) { .Some(x) => x.encode(), .None => "nothing" }
+}
+
+test "a scripted game drives a graph, and it goes the same way after a seek and a restore" {
+    let texts = graph_game("\"hero\":${hero_graph_text()}", walking_script(), "", "", "")
+    let started = start_game(texts)
+    if started is .Err(why) { std.test.assert_eq("start", why, "") }
+    let .Ok(run) = started else { assert false; return }
+    std.test.assert_eq("to 40", run.play_on(40u32), "")
+    let saved = run.recording_text()
+    let m = run.graph_of("actor")
+    assert m.state == "walk" && m.since == 10u32
+    assert run.state.play.poses.get_view("actor") is .Some(pose) && pose.look.clip == .Some("walk")
+    assert run.state.play.poses.find("actor") is .Some(at) && run.state.play.poses.seconds_at(at) == 0.5f32
+    std.test.assert_eq("clip", run.told("clip"), "\"walk\"")
+    std.test.assert_eq("to 120", run.play_on(80u32), "")
+    // idle, walk, idle, jump, idle
+    std.test.assert_eq("changes", run.told("changes"), "5")
+    std.test.assert_eq("last", run.told("last"), "\"idle\"")
+    m = run.graph_of("actor")
+    assert m.since == 110u32 && m.serial == 5u32
+    // Sixty ticks of walking, less the shares lost to both fades
+    assert run.state.play.poses.get_view("actor") is .Some(there) && there.at.translation[0u64] > 1.15f32 && there.at.translation[0u64] < 1.25f32
+
+    let digest = run.digest()
+    std.test.assert_eq("seek", run.goes_the_same_way(25u32), "")
+    std.test.assert_eq("restore", digest_after_restore(texts, saved, 120u32), digest)
+    let .Ok(child) = run.fork(50u32) else { assert false; return }
+    std.test.assert_eq("fork", child.play_on(70u32), "")
+    std.test.assert_eq("fork", child.digest(), digest)
+}
+
+test "a frozen animation holds its graph and moves nobody" {
+    let .Ok(run) = start_game(graph_game("\"hero\":${hero_graph_text()}", walking_script(), "", "", "")) else { assert false; return }
+    std.test.assert_eq("to 30", run.play_on(30u32), "")
+    let before = run.graph_of("actor")
+    assert before.state == "walk"
+    assert run.intervene(frozen_animation()) is .Ok(_)
+    std.test.assert_eq("frozen", run.play_on(5u32), "")
+    assert run.graph_of("actor") == before
+    let held = run.told("x")
+    std.test.assert_eq("frozen", run.play_on(5u32), "")
+    std.test.assert_eq("x", run.told("x"), held)
+    assert run.graph_of("actor") == before
+    std.test.assert_eq("seek", run.goes_the_same_way(32u32), "")
+}
+
+priv fn sends(graph: str) -> str {
+    let out = std.json.encode("{\"actors\":{\"actor\":{\"animation\":{\"graph\":${graph}}}}}")
+    "pub fn step(state: str, input: str) -> Result<str, str> {\n    return .Ok(${out})\n}\n"
+}
+
+test "a run says which graph, state or clip it cannot play" {
+    let fails = |graph: str| -> str {
+        let .Ok(run) = start_game(graph_game("\"hero\":${hero_graph_text()}", sends(graph), "", "", "")) else { return "no start" }
+        run.play_on(1u32)
+    }
+    let why = fails("{\"id\":\"villain\"}")
+    assert why.contains("actor") && why.contains("unknown animation graph villain")
+    assert fails("{\"id\":\"hero\",\"set\":{\"mood\":1}}").contains("no parameter mood")
+    assert fails("{\"id\":\"hero\",\"enter\":\"swim\"}").contains("no state swim")
+    assert fails("{\"id\":\"hero\"}") == ""
+    // A graph that is wrong does not even start.
+    let bad = start_game(graph_game("\"hero\":${hero_graph_text().replace("\"entry\":\"idle\"", "\"entry\":\"none\"")}", sends("{\"id\":\"hero\"}"), "", "", ""))
+    assert bad is .Err(told) && told.contains("play.animation.graphs.hero.entry")
+    let swims = start_game(graph_game("\"hero\":${hero_graph_text().replace("\"clip\":\"jump\"", "\"clip\":\"swim\"")}", sends("{\"id\":\"hero\"}"), "", "", ""))
+    if swims is .Ok(run) { assert run.play_on(1u32).contains("no clip swim") }
+}
+
+test "a graph that an entity names plays without a script" {
+    let texts = graph_game("\"hero\":${hero_graph_text()}", "pub fn step(state: str, input: str) -> Result<str, str> {\n    return .Ok(\"{}\")\n}\n", "", "", "")
+    let scene = (texts.scenes.get_view("main") ?? "").to_owned()
+    let _ = texts.scenes.insert("main", scene.replace("\"clip\":\"idle\"", "\"animation\":{\"graph\":{\"id\":\"hero\",\"set\":{\"speed\":1}}}"))
+    let .Ok(run) = start_game(texts) else { assert false; return }
+    std.test.assert_eq("to 30", run.play_on(30u32), "")
+    let m = run.graph_of("actor")
+    assert m.state == "walk" && m.since == 2u32
+}
+
+test "a scripted blend changes its shares without a jump and goes the same way after a seek" {
+    let source = graph_script(r###"    let speed = tick.to_f64() * 0.05f64
+    if own.get_view("x") is .Some(v) { x = v.as_f64() ?? 0.0f64 }
+    if all.get_view("actors") is .Some(actors) && actors.get_view("actor") is .Some(a) && a.get_view("rootDelta") is .Some(d) && d.at_view(0u64) is .Some(step) { x += step.as_f64() ?? 0.0f64 }
+    .Ok("{\"state\":{\"x\":${x}},\"actors\":{\"actor\":{\"animation\":{\"graph\":{\"id\":\"gait\",\"set\":{\"speed\":${speed}}}}}}}")
+}"###)
+    let .Ok(run) = start_game(graph_game("\"gait\":${gait_graph_text()}", source, "", "", "")) else { assert false; return }
+    let last = 0.0f32
+    for tick in 1u32..60u32 {
+        std.test.assert_eq("tick ${tick}", run.play_on(1u32), "")
+        let m = run.graph_of("actor")
+        assert std.f32.abs(m.total() - 1.0f32) < 1.0e-5f32
+        // The whole blend goes faster little by little.
+        if tick > 24u32 { assert m.root[0u64] >= last - 1.0e-6f32 && m.root[0u64] - last < 0.004f32 }
+        last = m.root[0u64]
+    }
+    assert run.graph_of("actor").seen().contains("run")
+    std.test.assert_eq("seek", run.goes_the_same_way(13u32), "")
+}
+
+test "an inertialized graph plays in a game, also between ticks, and goes the same way again" {
+    let quick = hero_graph_text().replace("\"blend\":", "\"mode\":\"inertialize\",\"blend\":")
+    let texts = graph_game("\"hero\":${quick}", walking_script(), "", "", "")
+    let .Ok(run) = start_game(texts) else { assert false; return }
+    std.test.assert_eq("to 12", run.play_on(12u32), "")
+    let m = run.graph_of("actor")
+    assert m.state == "walk" && m.fades.is_empty() && m.samples.len() == 1u64 && m.inertialize.len() == 1u64
+    let saved = run.recording_text()
+    std.test.assert_eq("to 112", run.play_on(100u32), "")
+    let digest = run.digest()
+    std.test.assert_eq("seek", run.goes_the_same_way(11u32), "")
+    std.test.assert_eq("restore", digest_after_restore(texts, saved, 112u32), digest)
+}
+
+test "markers of a graph reach a script once, also after a seek, a restore and a freeze" {
+    let source = graph_script(r###"    let left = 0i64
+    let rows = 0i64
+    let every = 0i64
+    let name = ""
+    if own.get_view("left") is .Some(v) { left = v.as_i64() ?? 0i64 }
+    if own.get_view("all") is .Some(v) { every = v.as_i64() ?? 0i64 }
+    if own.get_view("rows") is .Some(v) { rows = v.as_i64() ?? 0i64 }
+    if own.get_view("name") is .Some(v) { name = v.as_str() ?? "" }
+    if all.get_view("actors") is .Some(actors) && actors.get_view("actor") is .Some(a) {
+        if a.get_view("markers") is .Some(list) {
+            for i in 0u64..list.len() {
+                every += 1i64
+                let heard = ""
+                if list.at_view(i) is .Some(one) { heard = one.as_str() ?? "" }
+                if heard == "left" { left += 1i64 }
+            }
+        }
+        if a.get_view("animation") is .Some(an) && an.get_view("graph") is .Some(g) && g.get_view("events") is .Some(list) {
+            for i in 0u64..list.len() {
+                rows += 1i64
+                if list.at_view(i) is .Some(one) && one.get_view("name") is .Some(n) { name = n.as_str() ?? "" }
+            }
+        }
+    }
+    let fire = if tick == 100i64 { "\"jump\"" } else { "" }
+    .Ok("{\"state\":{\"left\":${left},\"all\":${every},\"rows\":${rows},\"name\":\"${name}\"},\"actors\":{\"actor\":{\"animation\":{\"graph\":{\"id\":\"stride\",\"fire\":[${fire}]}}}}}")
+}"###)
+    let texts = graph_game("\"stride\":${stride_graph_text()}", source, "", "", "")
+    let .Ok(run) = start_game(texts) else { assert false; return }
+    std.test.assert_eq("to 50", run.play_on(50u32), "")
+    let saved = run.recording_text()
+    std.test.assert_eq("to 160", run.play_on(110u32), "")
+    // The walk is entered in tick 1 and left in tick 100, 1.65 s in: start, left and mid twice each and right
+    // once. Then takeoff, apex and land.
+    std.test.assert_eq("state ${run.module.state_json}", run.module.state_json, "{\"left\":2,\"all\":10,\"rows\":10,\"name\":\"land\"}")
+    let digest = run.digest()
+    std.test.assert_eq("seek", run.goes_the_same_way(15u32), "")
+    std.test.assert_eq("state ${run.module.state_json}", run.module.state_json, "{\"left\":2,\"all\":10,\"rows\":10,\"name\":\"land\"}")
+    std.test.assert_eq("restore", digest_after_restore(texts, saved, 160u32), digest)
+
+    // It stops in the tick that told `left`, and freezes. The graph still has the event, and nobody counts it again.
+    let .Ok(frozen) = start_game(texts) else { assert false; return }
+    std.test.assert_eq("to 16", frozen.play_on(16u32), "")
+    let m = frozen.graph_of("actor")
+    assert m.events.len() == 1u64 && m.events[0u64].name == "left"
+    assert frozen.intervene(frozen_animation()) is .Ok(_)
+    std.test.assert_eq("frozen", frozen.play_on(10u32), "")
+    assert frozen.graph_of("actor").events.len() == 1u64
+    std.test.assert_eq("left", frozen.told("left"), "1")
+    std.test.assert_eq("rows", frozen.told("rows"), frozen.told("all"))
+}
