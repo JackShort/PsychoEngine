@@ -1,0 +1,171 @@
+/// Paints one material over the square of its texture space, from u = v = 0 in the upper left corner to 1. No scene
+/// takes part. The shader comes from `world.MaterialLibrary.bake_text`, which also says what each picture holds.
+namespace pe_player_desktop
+
+/// Colour and opacity, then normal, roughness and metal, then light and occlusion
+pub const PAINTED_PLANES: u64 = 3u64
+/// Texels of one submission. A driver resets the card when a single one runs for about two seconds, and a material
+/// may count hundreds of thousands of operations for each texel.
+priv const TEXELS_AT_ONCE: u32 = 1048576u32
+/// Bytes of one buffer that is read back
+priv const BYTES_AT_ONCE: u32 = 67108864u32
+
+pub struct MaterialPainter {
+    pub edge: u32
+    pub pictures: Vec<pe_gpu_abi.Image>
+    views: Vec<pe_gpu_abi.ImageView>
+    pipeline: pe_gpu_abi.RenderPipeline
+    group: pe_gpu_abi.BindGroup
+    colors: pe_gpu_abi.Image
+    responses: pe_gpu_abi.Image
+    back: pe_gpu_abi.Buffer
+}
+
+/// What the pictures, the surfaces that the material reads, and one buffer for reading take on the card.
+pub fn material_paint_bytes(edge: u32, surfaces: u64, side: u32) -> u64 {
+    let picture = edge.to_u64() * edge.to_u64() * 4u64
+    let read = std.num.max(surfaces, 1u64) * 2u64 * (side.to_u64() * side.to_u64() * 4u64 * 4u64 / 3u64 + 1024u64)
+    picture * PAINTED_PLANES + read + std.num.min(picture, BYTES_AT_ONCE.to_u64()) + 1048576u64
+}
+
+/// `settings` is the block `OEBakeUniform` of the shader, and `params` the rows of `world.ParamLayout.pack`.
+/// `surfaces` pairs of pictures follow with `load_surface`, each `side` texels wide, a power of two.
+pub fn MaterialPainter.open(
+    mut k: pe_render.Keeper, shader: str, settings: [u8], params: [f32], surfaces: u32, side: u32, edge: u32,
+) -> MaterialPainter fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let fs = pe_gpu_abi.STAGE_FRAGMENT
+    // A shader without parameters does not use its table, so the layout cannot come from it.
+    let layout = k.dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, fs, pe_gpu_abi.BIND_UNIFORM)
+        pe_gpu_abi.Slot.buffer(1u32, fs, pe_gpu_abi.BIND_UNIFORM)
+        pe_gpu_abi.Slot.texture(2u32, fs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D_ARRAY)
+        pe_gpu_abi.Slot.texture(3u32, fs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D_ARRAY)
+        pe_gpu_abi.Slot.sampler(4u32, fs, pe_gpu_abi.SAMPLER_FILTERING)
+        pe_gpu_abi.Slot.buffer(5u32, fs, pe_gpu_abi.BIND_UNIFORM)
+    ])?
+    let read = pe_gpu_abi.ImageDesc {
+        width: side, height: side, layers: std.num.max(surfaces, 1u32), mips: 32u32 - side.leading_zeros()
+        format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    }
+    let (colors, color_view) = k.seen(.Textures, "painted from: colours", read, pe_gpu_abi.VIEW_2D_ARRAY)?
+    let (responses, response_view) = k.seen(.Textures, "painted from: normals", read, pe_gpu_abi.VIEW_2D_ARRAY)?
+    let tile = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        wrap: [pe_gpu_abi.WRAP_REPEAT; 3], mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR
+    })?
+    let table = Vec.with_capacity<u8>(world.MAX_MATERIAL_ROWS * 16u64)
+    for v in params { pe_render.push_word(mut table, std.f32.to_bits(v)) }
+    while table.len() < world.MAX_MATERIAL_ROWS * 16u64 { pe_render.push_word(mut table, 0u32) }
+    let count = Vec.with_capacity<u8>(16u64)
+    for word in [surfaces, 0u32, 0u32, 0u32] { pe_render.push_word(mut count, word) }
+    let own = k.filled(.Rest, "material paint settings", gpu.BUF_UNIFORM, settings)?
+    let given = k.filled(.Rest, "material paint parameters", gpu.BUF_UNIFORM, table.view_of())?
+    let layers = k.filled(.Rest, "material paint surfaces", gpu.BUF_UNIFORM, count.view_of())?
+    let group = k.dev.create_bind_group(layout.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_render.whole(0u32, own), pe_render.whole(1u32, given), pe_render.view(2u32, color_view), pe_render.view(3u32, response_view), pe_render.sampler(4u32, tile), pe_render.whole(5u32, layers)
+    ])?
+    let module = k.dev.create_whole_module("material paint", std.bytes.of_str(shader).view_of())?
+    let pipeline = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "material paint", layout: k.dev.create_pipeline_layout([layout])?.id
+        vertex: module, vertex_entry: "vs_bake", fragment: .Some(module), fragment_entry: "fs_bake"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA8UNORM }, pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA8UNORM }, pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA8UNORM }]
+    })?
+    let pictures = Vec.with_capacity<pe_gpu_abi.Image>(PAINTED_PLANES)
+    let views = Vec.with_capacity<pe_gpu_abi.ImageView>(PAINTED_PLANES)
+    let drawn = pe_gpu_abi.ImageDesc { width: edge, height: edge, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC }
+    for label in ["painted colour", "painted normal", "painted light"] {
+        let (image, seen) = k.seen(.Rest, label, drawn, pe_gpu_abi.VIEW_2D)?
+        pictures.push(image)
+        views.push(seen)
+    }
+    let back = k.dev.create_buffer("painted texels", gpu.BufferDesc {
+        size: row_bytes(edge).to_u64() * std.num.min(edge, BYTES_AT_ONCE / row_bytes(edge)).to_u64()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+    })?
+    MaterialPainter { edge, pictures: move pictures, views: move views, pipeline, group, colors, responses, back }
+}
+
+/// A row of a picture with the room that a copy needs
+priv fn row_bytes(edge: u32) -> u32 { (edge * 4u32 + 255u32) / 256u32 * 256u32 }
+
+/// Brings one of the surfaces that the material reads, with all its coarser levels.
+pub fn MaterialPainter.load_surface(p: MaterialPainter, mut k: pe_render.Keeper, at: u32, color: [u8], response: [u8]) fails { pe_gpu_abi.AbiError } {
+    let side = p.colors.width
+    let (base, detail) = (color.to_vec(), response.to_vec())
+    for mip in 0u32..p.colors.mips {
+        let texels = side.to_u64() * side.to_u64() * 4u64
+        k.dev.write_image(p.colors, mip, [0u32, 0u32, at], [side, side, 1u32], side * 4u32, side, base.view_of()[0u64..texels])?
+        k.dev.write_image(p.responses, mip, [0u32, 0u32, at], [side, side, 1u32], side * 4u32, side, detail.view_of()[0u64..texels])?
+        if side > 1u32 {
+            pe_render.halve_texels(mut base, side)
+            pe_render.halve_texels(mut detail, side)
+            side /= 2u32
+        }
+    }
+}
+
+/// How many times `paint` is to be called, each followed by a submission.
+pub fn MaterialPainter.bands(p: MaterialPainter) -> u32 { (p.edge + p.band() - 1u32) / p.band() }
+
+priv fn MaterialPainter.band(p: MaterialPainter) -> u32 { std.num.clamp(TEXELS_AT_ONCE / p.edge, 1u32, p.edge) }
+
+/// Records a part of the pictures. The derivatives at its edges are right, as the triangle goes on there.
+pub fn MaterialPainter.paint(p: MaterialPainter, mut e: pe_gpu_abi.CommandEncoder, band: u32) {
+    let load = if band == 0u32 { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP }
+    let colors = Vec.with_capacity<pe_gpu_abi.PassColor>(PAINTED_PLANES)
+    for v in p.views { colors.push(pe_gpu_abi.PassColor { view: v.id, load }) }
+    let from = band * p.band()
+    e.begin_wide_pass("material paint", colors.view_of(), .None, pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(p.pipeline)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, p.group, [])
+    if gpu.DeviceBox.new(0u32, from, p.edge, std.num.min(p.edge, from + p.band())) is .Some(area) { e.set_scissor_rect(area) }
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+}
+
+/// In how many parts one picture is read back, and the bytes of the largest.
+pub fn MaterialPainter.parts(p: MaterialPainter) -> (u32, u64) {
+    let rows = (p.back.size / row_bytes(p.edge).to_u64()).to_u32()
+    ((p.edge + rows - 1u32) / rows, p.back.size)
+}
+
+/// Records the copy of a part under the number `request`. It must be taken before the next one is sent. The bytes
+/// that come back, of which `tight` leaves the texels.
+pub fn MaterialPainter.read(p: MaterialPainter, mut e: pe_gpu_abi.CommandEncoder, plane: u64, part: u32, request: u32) -> u64 {
+    let row = row_bytes(p.edge)
+    let most = (p.back.size / row.to_u64()).to_u32()
+    let from = part * most
+    let rows = std.num.min(most, p.edge - from)
+    e.copy_image(
+        pe_gpu_abi.CopySide.Image { image: p.pictures[plane].id, mip: 0u32, origin: [0u32, from, 0u32] },
+        pe_gpu_abi.CopySide.Texels { buffer: p.back.id, offset: 0u32, row_bytes: row, rows }, [p.edge, rows, 1u32],
+    )
+    e.read_later(request, p.back, 0u32, rows * row)
+    rows.to_u64() * row.to_u64()
+}
+
+/// Appends the texels of a part, without what fills up its rows.
+pub fn MaterialPainter.tight(p: MaterialPainter, part: [u8], mut out: Vec<u8>) {
+    let (row, wide) = (row_bytes(p.edge).to_u64(), p.edge.to_u64() * 4u64)
+    if row == wide {
+        out.push_bytes(part)
+        return
+    }
+    for y in 0u64..part.len() / row { out.push_bytes(part[y * row..y * row + wide]) }
+}
+
+test "a painter covers every row once, in parts that a driver and a buffer can bear" {
+    for edge in [64u32, 512u32, 1024u32, 4096u32, 8192u32] {
+        let k = pe_render.Keeper.new(64u32, 64u32, material_paint_bytes(edge, 0u64, 1u32))
+        let p = MaterialPainter.open(mut k, "", [0u8; 48], [], 0u32, 1u32, edge)?
+        assert p.bands() * p.band() >= edge && (p.bands() - 1u32) * p.band() < edge
+        assert p.band() == edge || p.band() * edge <= TEXELS_AT_ONCE
+        let (parts, most) = p.parts()
+        assert most <= BYTES_AT_ONCE.to_u64()
+        let read = 0u64
+        for part in 0u32..parts {
+            let e = pe_gpu_abi.CommandEncoder.new()
+            read += p.read(mut e, 0u64, part, 1u32)
+        }
+        assert read == row_bytes(edge).to_u64() * edge.to_u64()
+    }
+}
