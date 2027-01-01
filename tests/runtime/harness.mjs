@@ -127,6 +127,14 @@ export function observe(page){
   page.on('crash',()=>{errors.push("crash");console.error('browser page crashed')})
   return errors
 }
+// The opening screen lies over a game until its first view is whole, and then fades. A menu is drawn and
+// reported behind it by then, but takes no click and no key yet.
+export async function opened(page,timeout=45000){
+  await page.waitForFunction(()=>document.body.dataset.phase==='failure'||document.body.dataset.phase!=='loading'&&
+    getComputedStyle(document.getElementById('startup')).visibility==='hidden',null,{timeout})
+  const failed=await page.evaluate(()=>document.body.dataset.phase==='failure'&&document.body.innerText)
+  if(failed)throw Error('The game did not open: '+failed.slice(0,400))
+}
 // Playwright base64-encodes entire route replies in one browser message.
 // Keep large files on the private preview route, with a single verified
 // snapshot per transfer. Drop it immediately after the last range.

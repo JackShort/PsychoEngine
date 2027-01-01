@@ -6,7 +6,7 @@ import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {engineFile,observe,openGPU,serve} from '../runtime/harness.mjs'
+import {engineFile,observe,openGPU,serve,opened} from '../runtime/harness.mjs'
 
 const root=fileURLToPath(new URL('../..',import.meta.url))
 const work=mkdtempSync(join(tmpdir(),'pe-modifier-input-'))
@@ -114,9 +114,9 @@ function desktop(binary){
 }
 try{
   call('project.create',{path:project,template:'blank',id:'modifier-input',requestKey:'create'})
-  const opened=call('session.open',{project,branch:'main',requestKey:'open'})
-  session=opened.session
-  const {revision}=call('scene.patch',{base:opened.revision,requestKey:'setup',ops:[
+  const first=call('session.open',{project,branch:'main',requestKey:'open'})
+  session=first.session
+  const {revision}=call('scene.patch',{base:first.revision,requestKey:'setup',ops:[
     {op:'game.set',field:'play',value:play},{op:'game.set',field:'rules',value:'game'},
     {op:'script.set',id:'game',source:script},{op:'ui.set',source:ui}
   ]})
@@ -139,6 +139,7 @@ try{
   const page=await browser.newPage({viewport:{width:640,height:400}})
   const errors=observe(page)
   await page.goto(server.url)
+  await opened(page)
   await page.evaluate(async()=>{window.report=(await import(document.querySelector('script[type=module]').src)).inspect})
   const wait=(fn,arg)=>page.waitForFunction(fn,arg,{timeout:30000})
   const down=key=>page.keyboard.down(key),up=key=>page.keyboard.up(key)
