@@ -1,0 +1,104 @@
+/// A path trace finds the light between surfaces for itself, so it leaves out what a lightmap has baked.
+/// The same map without the mark of a lightmap is a glow, and the paths see it.
+namespace pe_player_desktop
+
+priv const LIT_PATH_SIZE: [u32; 2] = [96u32, 72u32]
+
+priv fn lit_path_map(edge: u32, flags: u32, left: [u8; 3], right: [u8; 3]) -> Result<Vec<u8>, str> {
+    let (color, response): (Vec<u8>, Vec<u8>) = ([], [])
+    for _ in 0u32..edge {
+        for x in 0u32..edge {
+            for k in 0u64..3u64 { color.push(if x * 2u32 < edge { left[k] } else { right[k] }) }
+            color.push(255u8)
+            for v in [128u8, 128u8, 255u8, 0u8] { response.push(v) }
+        }
+    }
+    match try art.encode_mat1_from_rgba(0u32, edge, flags, color.view_of(), response.view_of()) {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(why) => .Err("${why}")
+    }
+}
+
+/// Two metres of gray wall that look along Z, with a second map that is red on the left and blue on the right.
+priv fn lit_path_wall(flags: u32) -> Result<Vec<u8>, str> {
+    let stream = art.VisualStream.new()
+    for corner in [[-1.0f32, -1.0f32], [1.0f32, -1.0f32], [1.0f32, 1.0f32], [-1.0f32, 1.0f32]] {
+        stream.vertices.push(art.ModelVertex.new(pe_math.vec3(corner[0u64], corner[1u64], 0.0f32), pe_math.Vec3.unit_z(),
+            pe_math.Vec2.new(corner[0u64] * 0.5f32 + 0.5f32, 0.5f32 - corner[1u64] * 0.5f32)))
+    }
+    for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { stream.indices.push(i) }
+    let model = art.Model.none()
+    model.source = "wall"
+    let finish = art.Finish { texture: .Some(0u32), emissive_map: .Some(1u32), glow: [1.0f32; 3], emissive_average: .Some([0.2f32; 3]) }
+    model.pieces.push(art.Piece { first: 0u32, count: 6u32, min: [-1.0f32, -1.0f32, 0.0f32], max: [1.0f32, 1.0f32, 0.0f32], material: move finish })
+    let maps: Vec<Vec<u8>> = [[], []]
+    for edge in art.EDGES {
+        maps[0u64].append_move(lit_path_map(edge, art.MAT_FLAG_MODEL, [188u8; 3], [188u8; 3])?)
+        maps[1u64].append_move(lit_path_map(edge, flags, [224u8, 32u8, 32u8], [32u8, 32u8, 224u8])?)
+    }
+    let file = art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: move maps }
+    file.model.vertex_count = file.stream.vertices.len().to_u32()
+    file.model.mesh_id = art.model_mesh_ids(file).0
+    .Ok(file.write())
+}
+
+/// The light that the paths bring from the left half of the wall and from the right one.
+priv fn lit_path_look(folder: str, flags: u32, sky: str) -> Result<([f64; 3], [f64; 3]), str> needs {
+    std.sys.Env, std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
+} {
+    let dir = test_folder.fresh(folder)
+    let file = lit_path_wall(flags)?
+    let digest = pe_codec.digest(file.view_of())
+    pt_test_write_project(dir, "{\"schema\":1,\"id\":\"lit-path\",\"name\":\"Lit\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[0.5,0.8,-0.6],\"sunStrength\":0,\"sky\":${sky},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}",
+        pt_test_scene_json([
+            "{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,2,3]},\"Camera\":{\"target\":[0,2,0],\"fov\":50}}}",
+            "{\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[0,2,0]},\"Visual\":{\"kind\":\"model\",\"asset\":\"wall\"}}}",
+        ]))?
+    for part in ["assets", ".engine/blobs"] { std.sys.Fs.make_dir_all("${dir}/${part}") catch { _ => return .Err("no folder ${part}") } }
+    let asset = "{\"digest\":\"${digest}\",\"format\":\"model\",\"source\":\"assets/wall.model\",\"license\":\"Original\",\"author\":\"Engine test\",\"distribute\":true,\"bytes\":${file.len()},\"settings\":{}}"
+    std.sys.Fs.write("${dir}/assets/wall.asset.json", std.bytes.of_str(asset)) catch { _ => return .Err("could not write the asset") }
+    std.sys.Fs.write("${dir}/.engine/blobs/${digest}", file) catch { _ => return .Err("could not write the model") }
+    let (w, h) = (LIT_PATH_SIZE[0u64], LIT_PATH_SIZE[1u64])
+    let backend = NativeGpuBackend.open_headless(w, h, .None)
+    defer { backend.close() }
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 { return .Err("there is no graphics card") }
+    let req = pe_path_tracer.PathTraceRequest {
+        core: pe_path_tracer.PathTraceOptions { samples: 32u32, bounces: 4u32, seed: 3u32, ..pe_path_tracer.PathTraceOptions {} }
+        ..pe_path_tracer.PathTraceRequest {}
+    }
+    let out = pt_test_render_direct(mut backend, dir, w, h, req, [])?
+    if out.validation_errors != 0u32 { return .Err("${out.validation_errors} validation errors") }
+    let (eye, aim) = ([0.0f32, 2.0f32, 3.0f32], [0.0f32, 2.0f32, 0.0f32])
+    let seen = pe_path_tracer.sample_path_points(out.sums.view_of(), [w, h], out.samples, [
+        pt_test_project(eye, aim, 50.0f32, w, h, [-0.5f32, 2.0f32, 0.0f32]),
+        pt_test_project(eye, aim, 50.0f32, w, h, [0.5f32, 2.0f32, 0.0f32]),
+    ])
+    .Ok((seen[0u64].rgb, seen[1u64].rgb))
+}
+
+test "a path trace leaves a baked lightmap out, and sees the same map as a glow without its mark" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc
+    } {
+        let (none, sky) = ("{\"brightness\":0,\"ambient\":0}", "{\"brightness\":1,\"ambient\":1}")
+        let baked = art.MAT_FLAG_MODEL | art.MAT_FLAG_LIGHTMAP
+        let looks: Vec<([f64; 3], [f64; 3])> = []
+        for (name, flags, air) in [("lit-path-baked", baked, none.clone()), ("lit-path-glow", art.MAT_FLAG_MODEL, none), ("lit-path-sky", baked, sky)] {
+            match lit_path_look(name, flags, air) {
+                .Ok(look) => {
+                    std.sys.Stdio.eprintln("${name}: left ${look.0[0u64]} ${look.0[1u64]} ${look.0[2u64]}, right ${look.1[0u64]} ${look.1[1u64]} ${look.1[2u64]}")
+                    looks.push(look)
+                }
+                .Err(why) => { std.sys.Stdio.eprintln("${name}: ${why}"); assert false; return }
+            }
+        }
+        // In the dark the wall with a lightmap is dark, and the one that glows is not.
+        assert pt_test_luma(looks[0u64].0) < 0.001 && pt_test_luma(looks[0u64].1) < 0.001
+        assert looks[1u64].0[0u64] > 0.3 && looks[1u64].0[0u64] > 4.0 * looks[1u64].0[2u64]
+        assert looks[1u64].1[2u64] > 0.3 && looks[1u64].1[2u64] > 4.0 * looks[1u64].1[0u64]
+        // Under a sky the paths light the wall with a lightmap as any other, the same on both sides.
+        let (left, right) = (pt_test_luma(looks[2u64].0), pt_test_luma(looks[2u64].1))
+        assert left > 0.01 && std.f64.abs(left - right) < 0.25 * left
+    }
+}
