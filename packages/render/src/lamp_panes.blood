@@ -20,7 +20,6 @@ const PANE_TARGET: pe_gpu_abi.Target = pe_gpu_abi.Target {
 }
 
 /// Where the panes of several faces are drawn with their colours.
-@derive(Copy)
 priv struct PaneSheet {
     edge: u32
     image: pe_gpu_abi.Image
@@ -80,9 +79,9 @@ priv fn LampPanes.arrange(mut s: LampPanes, draws: [LampDraw], edge: u32) {
 fn LampPanes.prepare(mut s: LampPanes, mut k: Keeper, f: FrameBlock, draws: [LampDraw], most: u32) fails { KeepError, pe_gpu_abi.AbiError } {
     s.places.clear()
     if draws.is_empty() {
-        if s.sheet is .Some(old) {
+        if s.sheet is .Some(_) {
             s.rest += 1u32
-            if s.rest > PANES_REST { s.drop_sheet(mut k, old) }
+            if s.rest > PANES_REST { s.drop_sheet(mut k) }
         }
         return
     }
@@ -93,9 +92,12 @@ fn LampPanes.prepare(mut s: LampPanes, mut k: Keeper, f: FrameBlock, draws: [Lam
         k.let_go([module.lease])
     }
     let want = sheet_edge(draws, most)
-    if s.sheet is .Some(old) { if old.edge < want { s.drop_sheet(mut k, old) } }
-    if s.sheet is .None { s.sheet = s.new_sheet(mut k, want)? }
-    if s.sheet is .Some(sheet) { s.arrange(draws, sheet.edge) }
+    if s.edge() < want {
+        s.drop_sheet(mut k)
+        s.sheet = s.new_sheet(mut k, want)?
+    }
+    let edge = s.edge()
+    if edge > 0u32 { s.arrange(draws, edge) }
     let frame_bytes = k.frame_bytes()
     while s.poses.len() < draws.len() {
         s.poses.push(k.buffer(.Shadows, "glass before lamps pose", frame_bytes, gpu.BUF_UNIFORM)?)
@@ -119,11 +121,13 @@ priv fn LampPanes.new_sheet(s: LampPanes, mut k: Keeper, edge: u32) -> Option<Pa
     .Some(PaneSheet { edge, image, onto, group: k.dev.create_bind_group(pack.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [view(4u32, onto)])? })
 }
 
-priv fn LampPanes.drop_sheet(mut s: LampPanes, mut k: Keeper, old: PaneSheet) {
+priv fn LampPanes.edge(s: LampPanes) -> u32 { if s.sheet is .Some(t) { t.edge } else { 0u32 } }
+
+priv fn LampPanes.drop_sheet(mut s: LampPanes, mut k: Keeper) {
+    s.rest = 0u32
+    let .Some(old) = s.sheet.take() else { return }
     k.release(.Shadows, old.image)
     k.let_go([old.onto.lease, old.group.lease])
-    s.sheet = .None
-    s.rest = 0u32
 }
 
 /// How many bytes of the card hold their colours now.
@@ -146,7 +150,8 @@ fn LampPanes.paint(s: LampPanes, mut e: pe_gpu_abi.CommandEncoder, draws: [LampD
 
 /// Brings them to their tiles of the atlas, which the open pass draws into.
 fn LampPanes.stow(s: LampPanes, mut e: pe_gpu_abi.CommandEncoder, draws: [LampDraw], round: u32) {
-    let (Some(sheet), Some(pack)) = (s.sheet, s.pack) else { return }
+    let .Some(sheet) = s.sheet else { return }
+    let .Some(pack) = s.pack else { return }
     e.set_render_pipeline(pack)
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sheet.group, [])
     for p in s.places {
