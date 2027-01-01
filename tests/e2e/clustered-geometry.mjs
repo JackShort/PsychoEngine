@@ -277,6 +277,28 @@ await fixture(async page=>{
     check('visBuffer.diagnostics',diagnostics.cost.bytes===16*internal[0]*internal[1]&&
       Object.values(diagnostics).every(pass=>pass.nonzero>0&&!pass.changed),diagnostics)
     report.visibility=result
+    // Large clusters go through the hardware and small ones through the compute raster. Both must
+    // give a pixel on the seam between them to one of the two, as the hardware alone does.
+    const seam=await page.evaluate(async()=>{
+      const sum={views:0,mixed:0,differing:0}
+      for(let k=0;k<40;k++){
+        const camera={eye:[.0052*k,2.25+.0068*k,5.6+.032*k],target:[0,2.25,0],fov:45,clusterError:0,
+          clusterDepth:false,jitter:false,cut:true}
+        const taken=[]
+        for(const visBuffer of [false,true]){
+          await draw({...camera,shading:{visBuffer}},3)
+          taken.push(await r.linearPixels())
+        }
+        const vis=JSON.parse(r.report()).shading.visBuffer,[x,y]=taken
+        sum.views++
+        if(vis.swClusters&&vis.hwClusters)sum.mixed++
+        for(let i=0;i<x.length;i+=4)
+          if(Math.max(Math.abs(x[i]-y[i]),Math.abs(x[i+1]-y[i+1]),Math.abs(x[i+2]-y[i+2]))>.08)sum.differing++
+      }
+      return sum
+    })
+    check('visBuffer.seam',seam.mixed>seam.views/2&&seam.differing*4<seam.views,seam)
+    report.seam=seam
   }
   report.verdict=report.checks.every(c=>c.pass)?'pass':'fail'
   Object.assign(report,{source,viewport,info,browser:page.context().browser().version(),compact,build:state.build})

@@ -347,26 +347,35 @@ priv fn PagePool.remove(mut p: PagePool, page: u32) {
     p.left[page.to_u64()] = true
 }
 
+/// Vertices and indices that pages may take. On the way to a smaller size that is what the pool is
+/// going to hold: a page that takes more would be thrown out again, and the pool never get there.
+priv fn PagePool.most(p: PagePool) -> [u32; 2] { if p.resizing { p.capacity(p.budget) } else { [std.u32.MAX, std.u32.MAX] } }
+
 /// Room that nothing holds.
-pub fn PagePool.free(p: PagePool) -> PageRoom {
+pub fn PagePool.free(p: PagePool) -> PageRoom { p.room_after(0u64, 0u32, 0u32) }
+
+/// The room once so many bytes, vertices and indices are gone.
+priv fn PagePool.room_after(p: PagePool, bytes: u64, v: u32, i: u32) -> PageRoom {
+    let most = p.most()
     PageRoom {
-        bytes: std.u64.saturating_sub(p.limit, p.used), vertices: p.vertices.left.to_u64(), indices: p.indices.left.to_u64()
+        bytes: std.u64.saturating_sub(std.u64.saturating_add(p.limit, bytes), p.used)
+        vertices: std.num.min(p.vertices.left + v, std.u32.saturating_sub(most[0u64], p.vertices.used() - v)).to_u64()
+        indices: std.num.min(p.indices.left + i, std.u32.saturating_sub(most[1u64], p.indices.used() - i)).to_u64()
         stride: p.stride
     }
 }
 
 /// Room for pages that could come, with the room of those that may leave.
 pub fn PagePool.vacancy(p: PagePool, demand: PageDemand) -> PageRoom {
-    let room = p.free()
-    let spare = 0u64
+    let bytes = 0u64
+    let (v, i) = (0u32, 0u32)
     for e in p.list {
         if !may_leave(e, demand) { continue }
-        spare += e.bytes
-        room.vertices += e.vertex[1u64].to_u64()
-        room.indices += e.index[1u64].to_u64()
+        bytes += e.bytes
+        v += e.vertex[1u64]
+        i += e.index[1u64]
     }
-    room.bytes = std.u64.saturating_sub(std.u64.saturating_add(p.limit, spare), p.used)
-    room
+    p.room_after(bytes, v, i)
 }
 
 /// Of the room available to a draw, exclude idle pages already
@@ -412,6 +421,7 @@ priv fn PagePool.settle(mut p: PagePool, page: u32, v: u32, i: u32, frame: u64, 
     p.trial[0u64].follow(p.vertices)
     p.trial[1u64].follow(p.indices)
     let used = p.used
+    let most = p.most()
     // Most pages push out one or two others, so a heap that gives the next one is enough.
     p.order.clear()
     let ranked = !push
@@ -419,7 +429,9 @@ priv fn PagePool.settle(mut p: PagePool, page: u32, v: u32, i: u32, frame: u64, 
     let extra = 0u64
     let scattered = loop {
         let room: Option<[u32; 2]> = .None
-        if used + bytes <= p.limit {
+        let fits = used + bytes <= p.limit && std.u32.saturating_add(p.trial[0u64].used(), v) <= most[0u64]
+            && std.u32.saturating_add(p.trial[1u64].used(), i) <= most[1u64]
+        if fits {
             if p.trial[0u64].opening(v) is .Some(a) {
                 if p.trial[1u64].opening(i) is .Some(b) { room = .Some([a.cost, b.cost]) }
             }
@@ -510,7 +522,7 @@ priv fn PagePool.fits_ceiling(p: PagePool, most: [u32; 2]) -> bool {
 /// too large.
 pub fn PagePool.trim(mut p: PagePool, demand: PageDemand) -> Vec<u32> {
     let out: Vec<u32> = []
-    let most = if p.resizing { p.capacity(p.budget) } else { [std.u32.MAX, std.u32.MAX] }
+    let most = p.most()
     if p.fits_ceiling(most) { return out }
     for page in p.candidates(demand) {
         if p.fits_ceiling(most) { break }

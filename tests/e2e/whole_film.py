@@ -123,8 +123,8 @@ class Studio:
         return self("film.plan", build=self.game["build"], **source, sequence=sequence, range=list(frames),
                     width=size[0], height=size[1], outputs=list(outputs), **settings)["id"]
 
-    def render(self, plan, operation="film.render"):
-        job = await_build(self.client, self(operation, plan=plan), 900)
+    def render(self, plan, operation="film.render", **more):
+        job = await_build(self.client, self(operation, plan=plan, **more), 900)
         assert job["state"] == "succeeded", str(job)[:2000]
         return job["result"]
 
@@ -328,21 +328,28 @@ def recordings(s):
 
 
 def seams(s):
-    """A film drawn by several browsers, and one made of two halves, against the same film in one piece."""
+    """A film made of two halves, and one drawn by several browsers, against the same film in one piece."""
+    for turn, backend in enumerate(("native", "browser")):
+        # The same plan has the same folder, so another seed for each film. With one sample
+        # for each picture it changes nothing.
+        seamless(s, backend, s.seed + 2 * turn)
+
+
+def seamless(s, backend, seed):
     a, b, c = FPS * 4, FPS * 5, FPS * 6
-    whole = s.plan([a, c])
-    s.render(whole)
-    s.client.env["ENGINE_CINEMA_BROWSER_MIB"] = "36"
-    # The same plan has the same folder, so another seed for a second one. With one sample
-    # for each picture it changes nothing.
-    many = s.plan([a, c], samplingSeed=s.seed + 1)
-    done = s.render(many)
-    s.client.env.pop("ENGINE_CINEMA_BROWSER_MIB")
-    print("browsers", done["profile"]["browserBatches"], flush=True)
-    assert done["profile"]["browserBatches"] >= 4, done["profile"]
-    halves = [s.plan([a, b]), s.plan([b, c])]
+    whole = s.plan([a, c], samplingSeed=seed)
+    done = s.render(whole, backend=backend)
+    many = whole
+    if backend == "browser":
+        s.client.env["ENGINE_CINEMA_BROWSER_MIB"] = "36"
+        many = s.plan([a, c], samplingSeed=seed + 1)
+        done = s.render(many, backend=backend)
+        s.client.env.pop("ENGINE_CINEMA_BROWSER_MIB")
+        assert done["profile"]["browserBatches"] >= 4, done["profile"]
+    print("drawn by", backend, "in", done["profile"]["browserBatches"], "browsers", flush=True)
+    halves = [s.plan([a, b], samplingSeed=seed), s.plan([b, c], samplingSeed=seed)]
     for half in halves:
-        s.render(half)
+        s.render(half, backend=backend)
     frames = range(a, c)
     one = sums(s.folder(whole), frames)
     two = sums(s.folder(halves[0]), range(a, b)) + sums(s.folder(halves[1]), range(b, c))
@@ -505,7 +512,7 @@ def stopped(s):
         if turn == 1:
             # A browser is full after seven frames, so the next one opens at once.
             s.client.env["ENGINE_CINEMA_BROWSER_MIB"] = "100"
-        job = s("film.render", plan=long)["id"]
+        job = s("film.render", plan=long, backend="browser")["id"]
         s.client.env.pop("ENGINE_CINEMA_BROWSER_MIB", None)
         until = time.monotonic() + 120
         while (s.client("job.status", job=job).get("progress") or {}).get("completed", 0) < 3 * turn:

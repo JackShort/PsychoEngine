@@ -1,8 +1,6 @@
 /// How a game shows itself on the screen, and how it gets from one way to another, which takes the
 /// system a while. Only the logic is here. Whoever has the window looks at it once a frame and asks the
 /// system for what comes out, see `game_window.blood`.
-///
-/// Not compiled yet.
 namespace pe_player_desktop
 
 /// The most time that the system has for a change.
@@ -10,6 +8,9 @@ priv const MODE_CHANGE_LIMIT_NS: u64 = 5000000000u64
 /// How long a Mac has to show the new state before it counts. It says so when its animation begins, and
 /// a change that is asked for meanwhile would be overwritten by the end of the last one.
 priv const MAC_MODE_REST_NS: u64 = 750000000u64
+/// When a Mac is asked again. While it still clears away the full screen of another program it drops what
+/// it is asked for and says nothing. A change that it did take is over by then.
+priv const MAC_ASK_AGAIN_NS: u64 = 1500000000u64
 
 @derive(Copy, Eq, Show)
 pub enum WindowMode {
@@ -65,6 +66,10 @@ struct ModeChange {
     started: u64
     /// Since when the step can be seen without a break
     shown_since: u64
+    /// When the system was last asked for the step
+    asked: u64
+    /// Whether anybody has looked since the wish
+    looked: bool = false
 }
 
 pub struct ModeSwitch {
@@ -106,7 +111,7 @@ fn ModeSwitch.begin(mut s: ModeSwitch, target: WindowMode, now: u64) -> Option<W
     }
     if s.mode == target { return .None }
     let step = s.mode.step_to(target)
-    s.change = .Some(ModeChange { step, target, started: now, shown_since: now })
+    s.change = .Some(ModeChange { step, target, started: now, shown_since: now, asked: now })
     .Some(step)
 }
 
@@ -132,14 +137,17 @@ pub fn ModeSwitch.look(mut s: ModeSwitch, seen: WindowMode, now: u64, slow: bool
         s.mode = seen
         return .None
     }
+    // A game can load between the wish and the first look, and that time does not count.
+    if !c.looked { c = ModeChange { started: now, asked: now, looked: true, ..c } }
     // The title bar comes back last.
     let shown = seen == c.step && (framed || !slow || s.mode != .Fullscreen || c.step != .Windowed)
     let shown_since = if shown { c.shown_since } else { now }
     let rest = if slow && (s.mode == .Fullscreen || c.step == .Fullscreen) { MAC_MODE_REST_NS } else { 0u64 }
     let done = shown && now - shown_since >= rest
     if !done && now - c.started < MODE_CHANGE_LIMIT_NS {
-        s.change = .Some(ModeChange { shown_since, ..c })
-        return .None
+        let again = slow && !shown && now - c.asked >= MAC_ASK_AGAIN_NS
+        s.change = .Some(ModeChange { shown_since, asked: if again { now } else { c.asked }, ..c })
+        return if again { .Some(c.step) } else { .None }
     }
     s.mode = seen
     s.change = .None

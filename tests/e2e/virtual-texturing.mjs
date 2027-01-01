@@ -377,7 +377,8 @@ await fixture(async page=>{
   results.memory=await page.evaluate(()=>{const s=JSON.parse(r.report());return {memoryEstimate:s.memoryEstimate,materialBytes:s.materialBytes,
     tier:s.tier.virtualCacheBytes,cacheBytes:s.virtualTexture.cacheBytes,tableBytes:s.virtualTexture.tableBytes,slots:s.virtualTexture.slots,format:s.virtualTexture.format}})
   results.transfer=await page.evaluate(()=>vt.transfer)
-  check('timing',results.timing.streamed.samples>=64&&results.timing.streamed.gatherMs!=null,results.timing.streamed)
+  // The player times one picture in five.
+  check('timing',results.timing.streamed.samples>=128/5-1&&results.timing.streamed.gatherMs!=null,results.timing.streamed)
 },{root:state.app,client:'.',content:'.',...viewport})
 
 // RGBA8 holds 441 tiles in the same budget, fewer than the sweep needs.
@@ -505,7 +506,8 @@ async function play({build,camera}){
     const errors=[]
     page.on('pageerror',e=>errors.push(String(e)))
     page.on('console',m=>{if(m.type()==='error')errors.push(m.text())})
-    await page.route('**/runtime.mjs',route=>route.fulfill({contentType:'text/javascript',body:runtime+'\n;('+probe.toString()+')()\n'}))
+    await page.route('**/runtime.mjs',async route=>route.fulfill({response:await route.fetch(),
+      body:runtime+'\n;('+probe.toString()+')()\n'}))
     await page.goto(host.url)
     const r=await page.evaluate(play,{build:state.build,camera:views.grid})
     results.runtime={ms:r.ms,frames:r.frames,transfer:r.transfer,resident:r.report.residentTiles,uploads:r.report.uploads,
