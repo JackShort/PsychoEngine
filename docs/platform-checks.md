@@ -109,7 +109,7 @@ A game built on a Mac has still not started on Windows. Only a copy of one can s
 
 ## Windows games exported from a Mac
 
-`pe export --target windows-x64` packs a game with a player cross-built on the Mac ([how](native-player.md#export-for-windows-from-a-mac)). **None of these has started on Windows.** This Mac has no Wine, so nothing below ran the program. [Games exported on a PC](#exported-games) have.
+`pe export --target windows-x64` packs a game with [a player for Windows](native-player.md#export-for-windows-from-a-mac). The archived engine could build that on the Mac itself, which the rows below are from. **None of these has started on Windows.** This Mac has no Wine, so nothing below ran the program. [Games exported on a PC](#exported-games) have.
 
 | Read on the Mac on 2026-12-22, by `tests/e2e/windows_export.py` | Result |
 | --- | --- |
@@ -173,7 +173,7 @@ If an entry has the same second, run the test again without a player beside it b
 About ten minutes on a Windows 10 or 11 PC. `tests/e2e/desktop_windows.py` does steps 1 to 8 by itself, except playing: [run it with `WINDOWS_GAME`](native-player.md#checking-parity) on the copied folder. On the Mac:
 
 ```sh
-./scripts/native.sh && ./scripts/native.sh --target windows-x64
+# With the player of a PC in target/native/windows-x64, see native-player.md.
 ./pe export tests/fixtures/bell-yard --target windows-x64 --output dist/windows
 ```
 
@@ -214,14 +214,7 @@ Custom opaque and masked Masters (`Program::Plain`, including first-person viewm
   | Displaced panel, change of its upper band in 0.5 s | 0.91 | 0.89 |
   | Bump map, spread of the normals (over 0.015) | 0.71 | 0.71 |
 
-- **Windows check from macOS:** Type-checks the desktop player for `x86_64-pc-windows-gnu` without linking or running on Windows:
-
-  ```sh
-  python3 -B scripts/cross_build.py --target windows-x64 --package desktop \
-    --output target/windows-x64/psychoengine-player.exe --check
-  ```
-
-  As above, a passing `--check` proves only that the code compiles for Windows; it does **not** run DXC or Direct3D 12 on macOS.
+- **Windows check from macOS:** not possible. `venom check` always checks for the system it runs on and takes no target, and [a Mac cannot build the player for Windows](gaps.md#venom-on-windows). Both need a PC.
 
 ### Windows Direct3D 12 DXIL cold-vs-warm benchmark
 

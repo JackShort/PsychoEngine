@@ -107,6 +107,14 @@ Two scenes were compared at 960×540 with a picture in which every face was draw
 
 Once everybody rests, the pictures are identical to the ones before. In the crowd on the standard profile, drawing the figures over 20 faces took 0.7 ms of the M2 Max's graphics card at 1280×720, and the whole frame was no slower. On the compact profile it took 0.3 to 0.6 ms for 8 faces.
 
+### Tiles for tinted glass
+
+A face whose light goes through [tinted glass](lighting-depth.md#coloured-light-behind-glass) has a second tile of the same size, and its view stands right after that of the face. Depth cannot multiply the colours of several panes, so the panes before a face are first drawn into an image with colours, which is as large as the tiles of that frame need, and then packed into the bits of a depth. Shaders read them without one more texture.
+
+The panes of a face are drawn together when one of them changes or moves, whatever the other casters do, and kept until then. Up to `emptyBudget` faces get theirs in one frame, those without any first. A face shows its map only with the colours of its panes, so until then, or where the atlas lacks the room, it stays with its proxy. The image goes once no pane has changed for 240 frames.
+
+Without such glass before a mapped light there is no second tile, no image and no pass. In [`renderer.localShadows`](#inspect-the-result), `glassViews` counts the tiles of this frame, `glassDrawn` those that it drew, and `glassTexels` gives the size for each assignment.
+
 ### Plugin layers
 
 [Render plugins](../PLUGINS.md) can read local shadow maps via the core `@group(0)` bindings: twelve matrices, four-bit layer slots for the first 64 lamps and a depth array of fixed layers. Each frame in which a face changes, the renderer copies the most important valid faces into those layers, nearest texel. It copies only while a plugin reads local lights. A plugin therefore sees at most 256 texels per face in the standard profile and 128 in the compact one, and the hard comparison. The plugin lighting check reads them in the browser: its mapped lights fill all 12 layers at 256 texels in the standard profile and all 6 at 128 in the compact one.
@@ -200,7 +208,7 @@ Open a [development session](live.md) and query `renderer.localShadows`.
 
 * `localLights` lists each active entity `Light` with its resolved `shadow` mode (`"proxy"`, `"map"` or `"none"`). Active local lights are sampled authoritatively from the live project entities (`world.json`) rather than the static `scenery.json` `lights` array, so removing or editing entity `Light` components takes effect immediately without stale scenery entries.
 * `shading.lightClusters.proxyLampVisits` gives the per-ray proxy BVH visit cap for lamp shadow rays (`256` standard, `192` compact, `0` / uncapped film). `shading.meshTracing.lampVisits` gives the triangle BVH visit cap (`128` standard, `512` film).
-* `shading.lightClusters.shadowModes` counts active lights by path: `unshadowed`, `proxyTraced`, `meshTraced`, `proxyOnlyBudgeted` (proxy lights downgraded from triangle tracing because more than two active proxy lights overlap in their cluster cell), `mapped` and `mappedFallback`.
+* `shading.lightClusters.shadowModes` counts active lights by path: `unshadowed`, `proxyTraced`, `meshTraced`, `proxyOnlyBudgeted` (proxy lights whose shadows on skin, on hair and in fog come from the boxes alone, because more than two active proxy lights overlap in their cluster cell; standard surfaces trace [the strongest at each point](lighting-depth.md#light-clusters) against the triangles), `mapped` and `mappedFallback`.
 * `maxTracedLightsPerCell`, `tracedAssignments` and `cellsWithOverlappingTraced` measure how many proxy/mesh-traced lights overlap inside light-cluster cells.
 * `shadowAdvice` reports `status` (`"ok"` or `"warn"`), the observed counts, `guidance` thresholds (`overlapThreshold`, `denseProxyNodes`, `denseMeshRows`, `maxMeshLightsPerCell`), and an actionable `advice` string when overlapping proxy-traced lights walk a dense proxy or mesh BVH, recommending `shadow: "none"` on small decorative/fill lights or `shadow: "map"` on key casters.
 

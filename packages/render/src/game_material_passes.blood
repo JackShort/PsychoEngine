@@ -32,6 +32,8 @@ pub enum MaterialPass {
     FillPlain
     /// The thin G-buffer of pieces with holes
     ModelHoles
+    /// What it lets through of the light of a lamp
+    Pane
     /// Lit where they are the nearest surface
     LitPlain
     LitDeep
@@ -47,17 +49,17 @@ pub enum MaterialPass {
     Ground
 }
 
-priv const FIRST_LIT: u64 = 15u64
-priv const PASSES: [MaterialPass; 24] = [
-    .Model, .Layer, .Haze, .Solid, .Holes, .Tags, .ShadowNear, .ShadowFar, .HolesNear, .HolesFar, .Note, .NoteLate, .Fill, .FillPlain, .ModelHoles
+priv const FIRST_LIT: u64 = 16u64
+priv const PASSES: [MaterialPass; 25] = [
+    .Model, .Layer, .Haze, .Solid, .Holes, .Tags, .ShadowNear, .ShadowFar, .HolesNear, .HolesFar, .Note, .NoteLate, .Fill, .FillPlain, .ModelHoles, .Pane
     .LitPlain, .LitDeep, .LitLiving, .LitHair, .Blend, .BlendPlain, .BlendUnlit, .Held, .Ground
 ]
 
 pub fn MaterialPass.slot(p: MaterialPass) -> u64 {
     match p {
         .Model => 0u64, .Layer => 1u64, .Haze => 2u64, .Solid => 3u64, .Holes => 4u64, .Tags => 5u64, .ShadowNear => 6u64, .ShadowFar => 7u64
-        .HolesNear => 8u64, .HolesFar => 9u64, .Note => 10u64, .NoteLate => 11u64, .Fill => 12u64, .FillPlain => 13u64, .ModelHoles => 14u64
-        .LitPlain => 15u64, .LitDeep => 16u64, .LitLiving => 17u64, .LitHair => 18u64, .Blend => 19u64, .BlendPlain => 20u64, .BlendUnlit => 21u64, .Held => 22u64, .Ground => 23u64
+        .HolesNear => 8u64, .HolesFar => 9u64, .Note => 10u64, .NoteLate => 11u64, .Fill => 12u64, .FillPlain => 13u64, .ModelHoles => 14u64, .Pane => 15u64
+        .LitPlain => 16u64, .LitDeep => 17u64, .LitLiving => 18u64, .LitHair => 19u64, .Blend => 20u64, .BlendPlain => 21u64, .BlendUnlit => 22u64, .Held => 23u64, .Ground => 24u64
     }
 }
 
@@ -83,7 +85,7 @@ pub const NEED_TAGS: u32 = 64u32
 pub const NEED_SHADOW: u32 = 128u32
 pub const NEED_SHADOW_HOLES: u32 = 256u32
 /// All that the shader without light can do
-priv const NEEDS_THIN: u32 = 262655u32
+priv const NEEDS_THIN: u32 = 786943u32
 pub const NEED_LIT_PLAIN: u32 = 512u32
 pub const NEED_LIT_DEEP: u32 = 1024u32
 pub const NEED_LIT_LIVING: u32 = 2048u32
@@ -94,11 +96,12 @@ pub const NEED_HELD: u32 = 32768u32
 pub const NEED_GROUND: u32 = 65536u32
 pub const NEED_BLEND_PLAIN: u32 = 131072u32
 pub const NEED_MODEL_HOLES: u32 = 262144u32
+pub const NEED_PANE: u32 = 524288u32
 priv const NEEDS_LIT: u32 = 261632u32
 
 fn MaterialPass.need(p: MaterialPass) -> u32 {
     match p {
-        .Model => NEED_MODEL, .ModelHoles => NEED_MODEL_HOLES, .Layer => NEED_LAYER, .Haze => NEED_HAZE, .Solid => NEED_SOLID, .Holes => NEED_HOLES, .Tags => NEED_TAGS
+        .Model => NEED_MODEL, .ModelHoles => NEED_MODEL_HOLES, .Pane => NEED_PANE, .Layer => NEED_LAYER, .Haze => NEED_HAZE, .Solid => NEED_SOLID, .Holes => NEED_HOLES, .Tags => NEED_TAGS
         .ShadowNear => NEED_SHADOW, .ShadowFar => NEED_SHADOW, .HolesNear => NEED_SHADOW_HOLES, .HolesFar => NEED_SHADOW_HOLES
         .Note => NEED_NOTES, .NoteLate => NEED_NOTES, .Fill => NEED_NOTES, .FillPlain => NEED_NOTES
         .LitPlain => NEED_LIT_PLAIN, .LitDeep => NEED_LIT_DEEP, .LitLiving => NEED_LIT_LIVING, .LitHair => NEED_LIT_HAIR
@@ -214,6 +217,8 @@ priv struct Looks {
     thin: bool = false
     /// Programs of the lit pass
     lit: u32 = 0u32
+    /// It is glass, whose colour passes on to the light.
+    glass: bool = false
 }
 
 /// The number of the `SurfaceProgram` that draws such a material solid, without a relief map.
@@ -223,6 +228,7 @@ priv fn solid_program(shading: Option<world.Shading>) -> u32 {
 }
 
 priv fn Looks.add(mut l: Looks, blend: world.MaterialBlend, shading: Option<world.Shading>, unlit: bool) {
+    if shading is .Some(s) { if s.family == .Glass && s.weight > 0.0f32 { l.glass = true } }
     match blend {
         .Opaque => { l.opaque = true }
         .Masked => { l.masked = true }
@@ -288,6 +294,7 @@ pub fn plan_materials(l: world.MaterialLibrary, ground: str, held: [str], shade:
         if moves { need |= NEED_TAGS }
         if looks.masked || (moves && looks.see_through) { need |= NEED_SHADOW_HOLES }
         need |= looks.lit
+        if looks.glass || m.tints() { need |= NEED_PANE }
         if !m.on_surface { need |= looks.blend }
         if looks.see_through && in_hand[i] { need |= NEED_HELD }
         if under == .Some(i) && shader.has_surface { need |= NEED_GROUND }
@@ -393,6 +400,7 @@ priv fn MaterialPass.targets(p: MaterialPass, s: Signals) -> Vec<pe_gpu_abi.Targ
         .ModelHoles => [pe_gpu_abi.Target { format } for format in THIN_FORMATS]
         .Layer => [pe_gpu_abi.Target { format, blend: .Some(SHARE_OVER) } for format in LAYER_FORMATS]
         .Haze => [pe_gpu_abi.Target { format: HDR, blend: .Some(pe_gpu_abi.Blend { color: SUM, alpha: SUM }) }]
+        .Pane => [PANE_TARGET]
         .Note => [pe_gpu_abi.Target { format: NOTE_FORMAT }]
         .NoteLate => [pe_gpu_abi.Target { format: NOTE_FORMAT }]
         .Fill => fill_targets(s.feedback)
@@ -443,6 +451,7 @@ priv fn veil_targets() -> Vec<pe_gpu_abi.Target> {
 priv fn MaterialPass.depth(p: MaterialPass) -> Option<pe_gpu_abi.DepthState> {
     match p {
         .Haze => .None
+        .Pane => .None
         .ShadowNear => .Some(caster_depth())
         .ShadowFar => .Some(caster_depth())
         .HolesNear => .Some(caster_depth())
@@ -469,6 +478,7 @@ fn MaterialPass.stages(p: MaterialPass, s: Signals) -> (str, str) {
         .ModelHoles => ("visual", "custom_gbuf_holes")
         .Layer => ("visual", "custom_layer_model")
         .Haze => ("visual_haze", "custom_haze_model")
+        .Pane => ("visual_pane", "custom_pane")
         .Solid => if s.tags() { ("visual", "solid_coverage") } else { ("visual_depth", "solid_depth") }
         .Holes => ("visual", "coverage")
         .Tags => ("visual", "id_coverage")

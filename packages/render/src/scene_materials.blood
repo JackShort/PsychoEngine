@@ -30,6 +30,9 @@ pub struct SceneMaterials {
     /// The same for its other maps, and for each draw slot of the lamps
     sun: Vec<MaterialGroups>
     lamps: Vec<MaterialGroups>
+    /// The same for each slot of what colours the light of lamps
+    panes: Vec<MaterialGroups>
+    sun_panes: Vec<MaterialGroups>
     /// Whether these groups hold what is there now
     bound: bool = false
     /// At most one of each
@@ -159,7 +162,7 @@ priv fn Painter.wear_planned(mut t: Painter, mut k: Keeper, move table: GameMate
     let rows = MaterialRows.new(mut k)?
     let _ = rows.send(mut k, table)?
     t.scene[0u64].wear.push(SceneMaterials {
-        table: move table, rows: move rows, programs: move programs, shown: MaterialGroups.new(.Scene), sun: [], lamps: [], thin: [], notes: [], starts, places: []
+        table: move table, rows: move rows, programs: move programs, shown: MaterialGroups.new(.Scene), sun: [], lamps: [], panes: [], sun_panes: [], thin: [], notes: [], starts, places: []
         behind: [view(0u32, t.veil), view(1u32, t.canvas.depth), sampler(2u32, t.samplers.smooth)], ranges: [], noted: []
     })
     t.ensure_thin_surfaces(mut k)?
@@ -294,6 +297,8 @@ priv fn SceneMaterials.wants(w: SceneMaterials, lists: InstanceLists, ids: bool)
     for d in lists.surface_layers.draws { w.programs.want(mut needs, d.master, NEED_LAYER) }
     let shadow = |masked: bool| -> u32 { if masked { NEED_SHADOW_HOLES } else { NEED_SHADOW } }
     for r in lists.shadow.ranges { w.programs.want(mut needs, r.master, shadow(r.masked)) }
+    for r in lists.panes.ranges { w.programs.want(mut needs, r.master, NEED_PANE) }
+    for r in lists.sun_panes.ranges { w.programs.want(mut needs, r.master, NEED_PANE) }
     for d in lists.lamp_cuts { if d.master != 0u32 { w.programs.want(mut needs, d.master, shadow(d.masked)) } }
     for c in 0u64..SUN_CASCADES {
         for r in lists.sun_static[c].ranges { w.programs.want(mut needs, r.master, shadow(r.masked)) }
@@ -354,13 +359,34 @@ fn SceneMaterials.prepare(mut w: SceneMaterials, mut k: Keeper, lists: InstanceL
 
 /// Makes the groups again if a program or anything that they read is another one.
 priv fn SceneMaterials.bind(mut w: SceneMaterials, mut k: Keeper, reads: Vec<pe_gpu_abi.BindGroupEntry>, light: Light) fails { MaterialGroupError, pe_gpu_abi.AbiError } {
-    if w.bound && w.shown.fit(w.programs) { return }
-    w.shown.make(mut k, w.programs, reads.view_of(), w.behind)?
-    while w.sun.len() < SUN_CASCADES - 2u64 { w.sun.push(MaterialGroups.new(.Shadows)) }
-    while w.lamps.len() < light.lamps.shadows.poses.len() { w.lamps.push(MaterialGroups.new(.Shadows)) }
-    for i in 0u64..w.sun.len() { w.sun[i].make(mut k, w.programs, framed(reads, light.sun.uniforms[i]).view_of(), [])? }
-    for i in 0u64..w.lamps.len() { w.lamps[i].make(mut k, w.programs, framed(reads, light.lamps.shadows.poses[i]).view_of(), [])? }
-    w.bound = true
+    if !w.bound || !w.shown.fit(w.programs) {
+        w.shown.make(mut k, w.programs, reads.view_of(), w.behind)?
+        while w.sun.len() < SUN_CASCADES - 2u64 { w.sun.push(MaterialGroups.new(.Shadows)) }
+        while w.lamps.len() < light.lamps.shadows.poses.len() { w.lamps.push(MaterialGroups.new(.Shadows)) }
+        for i in 0u64..w.sun.len() { w.sun[i].make(mut k, w.programs, framed(reads, light.sun.uniforms[i]).view_of(), [])? }
+        for i in 0u64..w.lamps.len() { w.lamps[i].make(mut k, w.programs, framed(reads, light.lamps.shadows.poses[i]).view_of(), [])? }
+        w.drop_panes(mut k)
+        w.bound = true
+    }
+    // A picture may draw more of them than any before it.
+    more_panes(mut k, w.programs, reads, light.lamps.shadows.panes.poses.view_of(), mut w.panes)?
+    more_panes(mut k, w.programs, reads, light.sun.glass.panes.poses.view_of(), mut w.sun_panes)?
+}
+
+/// Makes the groups for what colours light that are still missing, one for each of these frames.
+priv fn more_panes(mut k: Keeper, programs: MaterialPrograms, reads: Vec<pe_gpu_abi.BindGroupEntry>, poses: [pe_gpu_abi.Buffer], mut groups: Vec<MaterialGroups>) fails { MaterialGroupError, pe_gpu_abi.AbiError } {
+    while groups.len() < poses.len() {
+        let more = MaterialGroups.new(.Panes)
+        more.make(mut k, programs, framed(reads, poses[groups.len()]).view_of(), [])?
+        groups.push(move more)
+    }
+}
+
+priv fn SceneMaterials.drop_panes(mut w: SceneMaterials, mut k: Keeper) {
+    for i in 0u64..w.panes.len() { w.panes[i].empty(mut k) }
+    for i in 0u64..w.sun_panes.len() { w.sun_panes[i].empty(mut k) }
+    w.panes.clear()
+    w.sun_panes.clear()
 }
 
 /// The same entries with another frame.
@@ -446,6 +472,7 @@ fn SceneMaterials.give_back(mut w: SceneMaterials, mut k: Keeper) {
     w.shown.empty(mut k)
     for i in 0u64..w.sun.len() { w.sun[i].empty(mut k) }
     for i in 0u64..w.lamps.len() { w.lamps[i].empty(mut k) }
+    w.drop_panes(mut k)
     for i in 0u64..w.thin.len() { w.thin[i].give_back(mut k) }
     if w.retained_thin is .Some(p) { p.give_back(mut k) }
     for i in 0u64..w.notes.len() { w.notes[i].give_back(mut k) }

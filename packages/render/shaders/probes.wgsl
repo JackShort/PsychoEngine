@@ -591,7 +591,7 @@ fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
     var facing=h.n;
     if h.leafy{share=sun_on_leaves(-dot(f.sun.xyz,d));facing=f.sun.xyz;}
     var sun=vec3f(0.);
-    if share.y>0.{sun=sunlight()*share*umbra(p,facing,false,vec2f(0.))*cloud_shadow(p);}
+    if share.y>0.{sun=sunlight()*share*umbra_on(p,facing,facing,false,vec2f(0.))*sun_glass_near(sun_pair,p)*cloud_shadow(p);}
     var incident=(sun+lamps(p,h.n))*.31831;
     if f.settings.w!=1u&&f.counts.w>0u{
         // A mesh hit can lie a wall's width from probes on the far side, so

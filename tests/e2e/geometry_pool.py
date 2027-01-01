@@ -47,6 +47,12 @@ BACK = dict(eye=[0, 4.2, 6], target=[0, 4.2, 26], fov=48)
 SHARE = .35 if sys.platform == "darwin" else .7
 
 
+def held(page):
+    """The bytes of a listed page on the card: blocks of 256, a word for each
+    triangle and one more for every 256 of them."""
+    return page["visualBlocks"] * 256 + page["visualIndices"] // 3 * 4 + -(-page["visualIndices"] // 768) * 4
+
+
 def card(pool):
     """Graphics memory that leaves this many MiB to the geometry pool."""
     return round(pool * (TEXTURES + GEOMETRY + SHADOWS) / GEOMETRY / SHARE)
@@ -164,7 +170,7 @@ def check(args, out):
     listed = json.loads(scenery.read_text())
     assert listed["visuals"].get("hierarchy") and not listed["visuals"].get("conventional"), listed["visuals"].get("conventional")
     pages = [p for p in listed["pages"] if p["id"] >= 32]
-    sizes = [p["visualVertices"] * 44 + p["visualIndices"] * 4 for p in pages]
+    sizes = [held(p) for p in pages]
     whole, spare = sum(sizes), 2 * max(sizes)
     print("Prepared", out, len(pages), "pages,", round(whole / MIB), "MiB", flush=True)
     if args.prepare:

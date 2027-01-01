@@ -58,19 +58,8 @@ pub fn Painter.start_film(mut t: Painter, mut k: Keeper, shadows: u32, binding: 
 priv fn Painter.prepare_film(mut t: Painter, mut k: Keeper, shadows: u32, size: u64) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let resized = t.light.sun.side != shadows
     if resized {
-        t.light.sun.film_size(mut k, shadows)?
-        t.air.inputs.sun = t.light.sun.pair
-        film_sun_entries(mut t.reads, t.light.sun.pair, t.light.sun.wide)
-        film_sun_entries(mut t.bounce_reads, t.light.sun.pair, t.light.sun.wide)
-        film_sun_entries(mut t.glossy_reads, t.light.sun.pair, t.light.sun.wide)
-        t.contact.resize(mut k, t.drawn[0u64], t.drawn[1u64], [
-            whole(0u32, t.frame), view(2u32, t.canvas.motion), view(3u32, t.canvas.depth),
-            view(8u32, t.light.sun.pair), sampler(34u32, t.samplers.nearer),
-        ])?
-        for entry in mut t.compose_reads {
-            if entry.binding == 7u32 { entry = view(7u32, t.contact.seen) }
-            if entry.binding == 8u32 { entry = view(8u32, t.light.sun.pair) }
-        }
+        t.light.sun.remake_pair(mut k, shadows, false)?
+        t.read_sun_pair(mut k)?
     }
     let more = t.light.lamps.shadows.film(mut k)?
     if more || resized {
@@ -85,33 +74,6 @@ priv fn Painter.prepare_film(mut t: Painter, mut k: Keeper, shadows: u32, size: 
     let params = k.buffer(.Rest, "sample weight and channel", 16u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
     t.film_capture.push(FilmCapture { pixels, params, pipe })
     let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
-}
-
-priv fn film_sun_entries(mut entries: Vec<pe_gpu_abi.BindGroupEntry>, pair: pe_gpu_abi.ImageView, wide: pe_gpu_abi.ImageView) {
-    for entry in mut entries {
-        if entry.binding == 37u32 { entry = view(37u32, wide) }
-        if entry.binding == 39u32 { entry = view(39u32, pair) }
-    }
-}
-
-/// The renderer is still fresh. No cached depth or submitted frame can refer
-/// to a shadow layer, and its pose buffers and shaders can be kept.
-priv fn SunShadows.film_size(mut s: SunShadows, mut k: Keeper, side: u32) fails { KeepError, pe_gpu_abi.AbiError } {
-    let usage = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
-    let desc = pe_gpu_abi.ImageDesc { width: side, height: side, layers: 2u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage }
-    let (pair_image, pair) = k.seen(.Shadows, "sun cascades", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
-    // Only the near/far pair changes size. The wide depth atlas retains
-    // its device resolution, including the fine detail layer.
-    let near = k.dev.create_image_view(pair_image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: 0u32, layers: 1u32 })?
-    let far = k.dev.create_image_view(pair_image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: 1u32, layers: 1u32 })?
-    k.let_go([s.pair.lease, s.layers[0u64].lease, s.layers[1u64].lease])
-    k.release(.Shadows, s.images[0u64])
-    s.pair = pair
-    s.images[0u64] = pair_image
-    s.layers[0u64] = near
-    s.layers[1u64] = far
-    s.side = side
-    s.invalidate()
 }
 
 pub fn Painter.film_sample(t: Painter, mut k: Keeper, weight: f32, first: bool, motion: bool) -> Result<(), str> {

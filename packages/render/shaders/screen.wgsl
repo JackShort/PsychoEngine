@@ -1001,7 +1001,7 @@ fn integrate_air_stream(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
             for(var j=0u;j<steps;j++){
                let distance_along=t_cur+(f32(j)+jitter)*stride;
                let p=f.eye.xyz+distance_along*ray;
-               let sun_vis=air_sun_shadow(p)*cloud_shadow(p);
+               let sun_vis=air_sun(p);
                var extinction=0.;
                var scatter=vec3f(0.);
                var weight=vec3f(0.);

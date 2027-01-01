@@ -143,9 +143,11 @@ fn lamp_unpack(e:LampEntry)->LampView{
 fn lamp_tile(tile:u32)->vec4f{
     let size=f32(1u<<(tile>>28u));
     let unit=bitcast<f32>((127u-((tile>>24u)&15u))<<23u);
-    let at=vec2f(f32((tile&0xfffu)<<4u),f32(((tile>>12u)&0xfffu)<<4u));
+    let at=vec2f(f32((tile&0x7ffu)<<4u),f32(((tile>>12u)&0xfffu)<<4u));
     return vec4f(at*unit,size*unit,size);
 }
+// Tinted glass stands between the lamp and what this tile shows: see lamp_glass.
+const TILE_GLAZED:u32=0x800u;
 const LOCAL_SOFT_BIT:u32=256u;
 const LOCAL_MAPS_BIT:u32=1024u;
 fn lamp_view(index:u32,face:u32)->u32{
@@ -199,7 +201,8 @@ fn lamp_pcf(view:LampView,at:vec2f,z:f32)->f32{
 // packed tile, or 0. `along` is the view's other axis. The bits of the atlas
 // size, which all tiles share, tell how that face lies: bit 24 swaps its x and
 // y, bits 25 and 26 turn them round. The axes are those of shadows::projection.
-fn lamp_beside(index:u32,axis:vec3f,out:vec3f,along:vec3f)->u32{
+// With `glass` it is the tile of the panes before that face, or 1 if it has none.
+fn lamp_beside(index:u32,axis:vec3f,out:vec3f,along:vec3f,glass:bool)->u32{
     let face=oe_shadow_face(out);
     let v=lamp_view(index,face);
     if v==0u||(v>512u&&f.shadow_book.y==0u){return 0u;}
@@ -207,7 +210,12 @@ fn lamp_beside(index:u32,axis:vec3f,out:vec3f,along:vec3f)->u32{
     let right=cross(out,up);
     let a=vec2f(dot(axis,right),dot(axis,up));
     let b=vec2f(dot(along,right),dot(along,up));
-    return (lamp_tile_at(v-1u)&0xf0ffffffu)|select(0u,1u<<24u,abs(a.y)>.5)
+    var tile=lamp_tile_at(v-1u);
+    if glass{
+        if (tile&TILE_GLAZED)==0u{return 1u;}
+        tile=lamp_tile_at(v);
+    }
+    return (tile&0xf0ffffffu)|select(0u,1u<<24u,abs(a.y)>.5)
         |select(0u,1u<<25u,a.x+a.y<0.)|select(0u,1u<<26u,b.x+b.y<0.);
 }
 // Where a tap of the soft filter reads the atlas, and the metres along the
@@ -227,7 +235,7 @@ fn lamp_tap(rect:vec3f,texel:f32,beside:vec2u,c:vec2f)->vec3f{
             if (word&0x1000000u)!=0u{at=at.yx;}
             let size=f32(1u<<(word>>28u));
             let scale=rect.z*texel;
-            tile=vec4f(vec2f(f32((word&0xfffu)<<4u),f32(((word>>12u)&0xfffu)<<4u))*scale,size*scale,1./size);
+            tile=vec4f(vec2f(f32((word&0x7ffu)<<4u),f32(((word>>12u)&0xfffu)<<4u))*scale,size*scale,1./size);
         }
     }
     let edge=1.-tile.w;
@@ -304,8 +312,8 @@ fn lamp_soft(index:u32,v_idx:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:
     var beside=vec2u(0u);
     if !spot&&!whole{
         let x=normalize(sx);let y=normalize(sy);
-        if abs(ndc.x)+reach>1.{beside.x=lamp_beside(index,axis,x*sign(ndc.x),y);}
-        if abs(ndc.y)+reach>1.{beside.y=lamp_beside(index,axis,y*sign(ndc.y),x);}
+        if abs(ndc.x)+reach>1.{beside.x=lamp_beside(index,axis,x*sign(ndc.x),y,false);}
+        if abs(ndc.y)+reach>1.{beside.y=lamp_beside(index,axis,y*sign(ndc.y),x,false);}
     }
     // Single clip projection reused for both screen-space blue-noise spin and soft_share depth.
     let s=f.clip*vec4f(q,1.);
@@ -427,7 +435,7 @@ fn lamp_soft(index:u32,v_idx:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:
                 let caxis=vec3f(cm[0].w,cm[1].w,cm[2].w);
                 let x=abs(c.x)>=abs(c.y);
                 let out=select(csy,csx,x)*sign(select(c.y,c.x,x));
-                faces=vec2u(lamp_beside(index,caxis,out,select(csx,csy,x)));
+                faces=vec2u(lamp_beside(index,caxis,out,select(csx,csy,x),false));
             }
             let tap=lamp_tap(view.rect.xyz,half_unit,faces,c);
             tap_xy=tap.xy;
@@ -449,7 +457,99 @@ fn lamp_soft(index:u32,v_idx:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:
     }
     return lit*per;
 }
-// Visibility of lamp `index` from `p`. A mapped face with a view reads the
+// What tinted glass does to the colour of the light that the last call of
+// lamp_visibility let through.
+var<private> lamp_tint:vec3f=vec3f(1.);
+// What all panes before a texel let through of each colour, and how far along
+// the axis the nearest of them is as a share of the range, as `pack_panes` in
+// local_blit.wgsl packed it into the bits of a depth. No glass is a depth of one.
+fn pane_unpack(depth:f32)->vec4f{
+    let bits=bitcast<u32>(depth)-0x800000u;
+    if bits>=0x3f000000u{return vec4f(1.,1.,1.,8.);}
+    let c=vec3f(f32((bits>>23u)&63u),f32((bits>>17u)&63u),f32((bits>>11u)&63u))*(1./63.);
+    return vec4f(c*c,f32(bits&2047u)*(1./2047.));
+}
+// The same under a tap of the soft filter. See lamp_tap.
+fn pane_tap(rect:vec3f,texel:f32,beside:vec2u,c:vec2f,side:f32)->vec4f{
+    let far=abs(c);
+    if max(far.x,far.y)>1.&&select(beside.y,beside.x,far.x>=far.y)==1u{return vec4f(1.,1.,1.,8.);}
+    let tap=lamp_tap(rect,texel,beside,c);
+    let pane=pane_unpack(textureLoad(local_depth,vec2i(tap.xy*side),0,0));
+    return vec4f(pane.rgb,pane.a/tap.z);
+}
+// The colour that the light of a lamp has at `q` behind tinted glass. Its panes
+// have a tile of their own, in the view `v_idx` after that of the face. Only what
+// lies behind the nearest pane takes their colour. A source of `radius` metres
+// blurs the picture of the glass with the distance from it, as lamp_soft does
+// with the edge of a shadow.
+fn lamp_glass(index:u32,v_idx:u32,q:vec3f,radius:f32,spot:bool)->vec3f{
+    let view=lamp_unpack(lamp_entry_at(v_idx));
+    let pos=view.clip*vec4f(q,1.);
+    if pos.w<=0.{return vec3f(1.);}
+    let ndc=pos.xy/pos.w;
+    let here=pos.w/view.lens.z;
+    // How much farther than the glass it has to be for each unit to the side where
+    // it finds that glass. Otherwise glass at a slant would stand before itself.
+    let slant=2.*here*view.lens.w;
+    let side=f32(textureDimensions(local_depth).x);
+    let unit=2./view.lens.x;
+    var sum=vec3f(0.);
+    if radius>0.{
+        let wide=1./(pos.w*view.lens.w);
+        let reach=clamp(2.*radius*wide,1.5*unit,max(16.*unit,.25));
+        var beside=vec2u(0u);
+        if !spot&&any(abs(ndc)+reach>vec2f(1.)){
+            let m=view.clip;
+            let axis=vec3f(m[0].w,m[1].w,m[2].w);
+            let x=normalize(vec3f(m[0].x,m[1].x,m[2].x));
+            let y=normalize(vec3f(m[0].y,m[1].y,m[2].y));
+            if abs(ndc.x)+reach>1.{beside.x=lamp_beside(index,axis,x*sign(ndc.x),y,true);}
+            if abs(ndc.y)+reach>1.{beside.y=lamp_beside(index,axis,y*sign(ndc.y),x,true);}
+        }
+        let s=f.clip*vec4f(q,1.);
+        let px=(s.xy/max(s.w,1e-6)*vec2f(.5,-.5)+.5)*f.screen.xy;
+        let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+        let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
+        let start=vec2f(cos(spin),sin(spin));
+        // How far the glass is that the disk sees from here.
+        var near=0.;var found=0.;
+        var turn=start;
+        for(var k=0u;k<8u;k++){
+            let far=reach*disk_reach(k,.125);
+            let pane=pane_tap(view.rect.xyz,.5*unit,beside,ndc+turn*far,side);
+            turn=golden_turn(turn);
+            if here>pane.a+slant*far{near+=pane.a;found+=1.;}
+        }
+        let disk=min(radius*wide*max(0.,here*found/max(near,1e-6)-1.),reach);
+        if disk>unit{
+            let seen=clamp(2.*radius*f.lens.x*.25/max(s.w,1e-3),0.,1.);
+            let taps=soft_taps(u32(f32(max(f.cascade.z,12u))*clamp(disk/(16.*unit),1.,2.)),seen);
+            let per=1./f32(taps);
+            turn=start;
+            for(var k=0u;k<taps;k++){
+                let far=disk*disk_reach(k,per);
+                let pane=pane_tap(view.rect.xyz,.5*unit,beside,ndc+turn*far,side);
+                turn=golden_turn(turn);
+                sum+=select(vec3f(1.),pane.rgb,here>pane.a+slant*far);
+            }
+            return sum*per;
+        }
+    }
+    // The four texels around the point.
+    let low=view.rect.xy*side;
+    let at=(clamp(ndc,vec2f(-1.),vec2f(1.))*vec2f(.5,-.5)+.5)*view.lens.x-.5;
+    let corner=floor(at);
+    let w=at-corner;
+    for(var k=0u;k<4u;k++){
+        let c=vec2f(f32(k&1u),f32(k>>1u));
+        let pane=pane_unpack(textureLoad(local_depth,vec2i(low+clamp(corner+c,vec2f(0.),vec2f(view.lens.x-1.))),0,0));
+        let share=mix(1.-w,w,c);
+        sum+=share.x*share.y*select(vec3f(1.),pane.rgb,here>pane.a+slant*unit);
+    }
+    return sum;
+}
+// Visibility of lamp `index` from `p`. Glass colours what it lets through: see
+// `lamp_tint`. A mapped face with a view reads the
 // atlas; `soft` allows the contact-hardening filter, which fog and probe
 // updates skip. Everything else traces the proxy hierarchy, and the traced
 // triangles where they cover proxies.
@@ -489,6 +589,7 @@ fn lamp_reach(table:u32,ray:vec3f,radius:f32)->f32{
     return lit;
 }
 fn lamp_unshaded(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mesh:bool)->f32{
+    lamp_tint=vec3f(1.);
     let mode=lamp_mode(index);
     if mode==2u{return 1.;}
     let origin=light.pos_radius.xyz;
@@ -497,7 +598,8 @@ fn lamp_unshaded(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mes
         let spot=light.cone.x>0.;
         let v=lamp_view(index,select(oe_shadow_face(ray),0u,spot));
         if v!=0u&&(v<=512u||f.shadow_book.y!=0u){
-            let view=lamp_unpack(lamp_entry_at(v-1u));
+            let face=lamp_entry_at(v-1u);
+            let view=lamp_unpack(face);
             let direction=ray*inverseSqrt(max(1e-8,dot(ray,ray)));
             let axial=select(max(abs(ray.x),max(abs(ray.y),abs(ray.z))),dot(ray,light.direction.xyz),spot);
             let metre=2.*max(0.,axial)*view.lens.w/view.lens.x;
@@ -517,10 +619,12 @@ fn lamp_unshaded(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mes
             // its own.
             if pos.w>0.&&pos.z>=0.&&pos.z<=pos.w&&all(abs(ndc)<=vec2f(select(1.1,1.,spot))){
                 let radius=lamp_source_radius(light);
-                if known>0.||(soft&&radius>0.&&(f.shading.x&LOCAL_SOFT_BIT)!=0u&&dot(n,n)>.5){
-                    return lamp_soft(index,v-1u,view,q,n,origin,ndc,pos.w,radius,spot,known);
-                }
-                return lamp_pcf(view,view.rect.xy+(ndc*vec2f(.5,-.5)+.5)*view.rect.zw,pos.z/pos.w);
+                let wide=soft&&radius>0.&&(f.shading.x&LOCAL_SOFT_BIT)!=0u&&dot(n,n)>.5;
+                var lit=0.;
+                if known>0.||wide{lit=lamp_soft(index,v-1u,view,q,n,origin,ndc,pos.w,radius,spot,known);}
+                else{lit=lamp_pcf(view,view.rect.xy+(ndc*vec2f(.5,-.5)+.5)*view.rect.zw,pos.z/pos.w);}
+                if (face.tile&TILE_GLAZED)!=0u&&lit>0.{lamp_tint=lamp_glass(index,v,q,select(0.,radius,wide),spot);}
+                return lit;
             }
         }
     }

@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from author import Client, await_build, root  # noqa: E402
 from dense_geometry import dense  # noqa: E402
-from geometry_pool import BACK, FRONT, MIB, differ, look, platform, wait  # noqa: E402
+from geometry_pool import BACK, FRONT, MIB, differ, held, look, platform, wait  # noqa: E402
 
 BROWSER_PAGES = 1024
 WALLS = dict(front=FRONT, back=BACK)
@@ -159,12 +159,11 @@ function handle(e){if(e.action==="begin")command("start")}""")),
     scenery = json.loads(next(Path(first["path"]).rglob("scenery.json")).read_text())
     assert scenery["visuals"].get("hierarchy") and not scenery["visuals"].get("conventional"), scenery["visuals"].get("conventional")
     pages = [p for p in scenery["pages"] if p["id"] >= 32]
-    # Blocks of 256 bytes, a word per triangle and one more for every 256 of them.
-    held = sum(p["visualBlocks"] * 256 + p["visualIndices"] // 3 * 4 + -(-p["visualIndices"] // 768) * 4 for p in pages) / MIB
-    print("For the desktop alone:", len(pages), "pages,", round(held), "MiB", flush=True)
+    whole_mib = sum(map(held, pages)) / MIB
+    print("For the desktop alone:", len(pages), "pages,", round(whole_mib), "MiB", flush=True)
     assert len(pages) > BROWSER_PAGES, len(pages)
 
-    one, few = round(held * .62), max(1, round(held * .06))
+    one, few = round(whole_mib * .62), max(1, round(whole_mib * .06))
     single, single_picture = capture("single", one)
     second = exported("single")
     tight, tight_picture = capture("tight", few)
@@ -188,7 +187,7 @@ function handle(e){if(e.action==="begin")command("start")}""")),
         assert pool["used"] <= pool["limit"] and pool["errorScale"] < 1.1 and cut["pageMisses"] == 0, (name, pool, cut)
     again = differ(out / "played/front.png", out / "played/front-again.png")
     assert rows["front-again"]["memoryPools"]["geometry"]["evictions"] > 0 and again[1] < .001, (again, rows["front-again"]["memoryPools"])
-    (out / "report.json").write_text(json.dumps(dict(pages=len(pages), mib=held, missed=sorted(missed), change=change,
+    (out / "report.json").write_text(json.dumps(dict(pages=len(pages), mib=whole_mib, missed=sorted(missed), change=change,
         single=single["geometryPages"], tight=tight["geometryPages"], played={k: g["memoryPools"]["geometry"] for k, g in rows.items()}), indent=1))
     print("Native pages passed:", out)
 
