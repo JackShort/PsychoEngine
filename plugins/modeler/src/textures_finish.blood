@@ -278,6 +278,31 @@ fn AtlasTri.place(t: AtlasTri, at: [f32; 3]) -> Vec3 { kernel.single.of(t.c0 * a
 @inline @deterministic
 fn AtlasTri.face(t: AtlasTri) -> Vec3 { kernel.single.of(t.n_local) }
 
+/// One texel: the material of a triangle at these shares of its corners, with the decals over it. `shown` are the
+/// masks that every texel needs and `needs` those of each material. `seen` is a mask to show instead.
+@deterministic
+priv fn paint_texel(
+    mats: [CompiledMaterial], bare: kernel.preview.Look, marks: Marks, shown: u32, needs: [u32], seen: Option<u64>
+    decals: [CompiledDecal], images: [art.RgbaImage], tri: AtlasTri, x: u64, y: u64, at: [f32; 3]
+) -> kernel.finish.Raw {
+    let p = tri.c0 * at[0].to_f64() + tri.c1 * at[1].to_f64() + tri.c2 * at[2].to_f64()
+    let need = shown | (if tri.mat_idx < needs.len() { needs[tri.mat_idx] } else { 0u32 })
+    let site = if need == 0u32 { MaskSite.NONE } else { marks.read(tri, x, y, at, need) }
+    if seen is .Some(k) {
+        return kernel.finish.Raw { color: Vec3.splat(site.marks[k]), rough: 0.9f32, metal: 0.0f32, height: 0.5f32, sky: 1.0f32, glow: Vec3.ZERO }
+    }
+    let (sample, height) = sample_material_compiled(mats, bare, tri.mat_idx, tri.w.point(p), site)
+    if !decals.is_empty() {
+        if sample_decals_compiled(decals, p, tri.n_local, images) is .Some((dc, dr, dm, dg, da)) {
+            sample.color = kernel.single.lerp(sample.color, dc, da)
+            sample.rough = sample.rough + (dr - sample.rough) * da
+            sample.metal = sample.metal + (dm - sample.metal) * da
+            sample.glow = sample.glow + dg * da
+        }
+    }
+    sample.height = pe_math.f32_max(height, 0.0f32)
+    sample
+}
 /// Synthesize procedural PBR textures and UV atlas for `model`, attaching `model.finish`.
 /// Respects `quality_edge` cap, recipe `finish.atlas`, and optional `only` (`Layer` / `Mask`).
 pub fn finish_model(
@@ -409,13 +434,15 @@ pub fn finish_model(
                 let step = kernel.single.of(c[0u64] * a.to_f64() + c[1u64] * b.to_f64() - c[2u64] * (a + b).to_f64())
                 step * kernel.single.min(1.0f32, 2.0f32 * texel / kernel.single.max(step.length(), 1.0e-18f32))
             }
-            tris.push(AtlasTri {
+            let tri = AtlasTri {
                 c0: c[0u64], c1: c[1u64], c2: c[2u64], n_local, w,
                 part_idx: pi, mat_idx, t, chart: charts[pi][t], texel, x0, y0, x1, y1, x2, y2, denom, min_x, max_x, min_y, max_y
                 right: across((y1 - y2) / denom, (y2 - y0) / denom), up: across((x2 - x1) / denom, (x0 - x2) / denom)
-            })
-            let b0 = min_y / band_h
+            }
+            if tri.is_narrow() { tri.widen() }
+            let b0 = tri.min_y / band_h
             let b1 = max_y / band_h
+            tris.push(move tri)
             for b in b0..=b1 { band_tris[b].push(tid) }
         }
     }
@@ -443,8 +470,6 @@ pub fn finish_model(
             let dx_21 = tri.x2 - tri.x1
             let dy_20 = tri.y2 - tri.y0
             let dx_02 = tri.x0 - tri.x2
-            let p_decals = part_decals[tri.part_idx].view_of()
-            let has_decals = apply_decals && !p_decals.is_empty()
             for py in py0..=py1 {
                 let sy = py.to_f32() + 0.5f32
                 let row_off = (py - y_start) * edge
@@ -458,27 +483,13 @@ pub fn finish_model(
                     let w1 = (dy_20 * sx_x2 + t1_y) / tri.denom
                     let w2 = 1.0f32 - w0 - w1
                     if w0 < BLEED || w1 < BLEED || w2 < BLEED { continue }
-                    let p_loc = tri.c0 * w0.to_f64() + tri.c1 * w1.to_f64() + tri.c2 * w2.to_f64()
-                    let p_w = tri.w.point(p_loc)
-                    let need = shown | (if tri.mat_idx < needs.len() { needs[tri.mat_idx] } else { 0u32 })
-                    let site = if need == 0u32 { MaskSite.NONE } else { marks.read(tri, px, py, [w0, w1, w2], need) }
-                    if seen is .Some(k) {
-                        band_out[row_off + px] = kernel.finish.Raw { color: Vec3.splat(site.marks[k]), rough: 0.9f32, metal: 0.0f32, height: 0.5f32, sky: 1.0f32, glow: Vec3.ZERO }
-                        continue
-                    }
-                    let (sample, sh) = sample_material_compiled(mats_view, bare_look, tri.mat_idx, p_w, site)
-                    if has_decals {
-                        if sample_decals_compiled(p_decals, p_loc, tri.n_local, imgs_view) is .Some((dc, dr, dm, dg, da)) {
-                            sample.color = kernel.single.lerp(sample.color, dc, da)
-                            sample.rough = sample.rough + (dr - sample.rough) * da
-                            sample.metal = sample.metal + (dm - sample.metal) * da
-                            sample.glow = sample.glow + dg * da
-                        }
-                    }
-                    sample.height = pe_math.f32_max(sh, 0.0f32)
-                    band_out[row_off + px] = sample
+                    band_out[row_off + px] = paint_texel(mats_view, bare_look, marks, shown, needs.view_of(), seen, part_decals[tri.part_idx].view_of(), imgs_view, tri, px, py, [w0, w1, w2])
                 }
             }
+        }
+        for m in missed(tris_view, list, y_start, y_end, edge, |x: u64, y: u64| -> bool { band_out[(y - y_start) * edge + x].height >= 0.0f32 }) {
+            let tri = tris_view[m.tri]
+            band_out[(m.y - y_start) * edge + m.x] = paint_texel(mats_view, bare_look, marks, shown, needs.view_of(), seen, part_decals[tri.part_idx].view_of(), imgs_view, tri, m.x, m.y, m.at)
         }
     })
 

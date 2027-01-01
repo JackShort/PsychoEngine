@@ -507,43 +507,43 @@ fn Marks.look(mut m: Marks, tris: [AtlasTri], bands: [Vec<u64>], band_h: u64, ed
     let way = kernel.finish.ways(std.num.max((if sharp { 48u64 } else { 24u64 }) * m.cell / most, 12u64))
     let rows = kernel.check.each<Vec<(u64, Probe)>>(bands.len(), 1, |b: u64| -> Vec<(u64, Probe)> {
         // For each square, the texel of every chart in it that lies most central.
-        let best = Map.new<u64, (f32, u64, u64, u64)>()
+        let best = Map.new<u64, (f32, u64, u64, u64, [f32; 3])>()
         for id in bands[b] {
             let tri = tris[id]
             let need = every | (if tri.mat_idx < needs.len() { needs[tri.mat_idx] } else { 0u32 })
             if need == 0 { continue }
             let (top, end) = (std.num.max(tri.min_y, b * band_h), std.num.min(tri.max_y + 1, (b + 1) * band_h))
             if top >= end { continue }
+            let narrow = tri.is_narrow()
             for row in top / cell..(end - 1) / cell + 1 { for col in tri.min_x / cell..tri.max_x / cell + 1 {
-                let mine: Option<(f32, u64, u64)> = .None
+                let mine: Option<(f32, u64, u64, [f32; 3])> = .None
                 for y in std.num.max(top, row * cell)..std.num.min(end, (row + 1) * cell) {
                     for x in std.num.max(tri.min_x, col * cell)..std.num.min(tri.max_x + 1, (col + 1) * cell) {
                         let (dx, dy) = ((x % cell).to_f32() * 2.0f32 - cell.to_f32() + 1.0f32, (y % cell).to_f32() * 2.0f32 - cell.to_f32() + 1.0f32)
                         let d = dx * dx + dy * dy
                         if mine is .Some(old) { if old.0 < d { continue } }
-                        let at = tri.at(x, y)
-                        if at[0] < BLEED || at[1] < BLEED || at[2] < BLEED { continue }
+                        let .Some((at, past)) = tri.reaches(x, y, narrow) else { continue }
                         // A texel past the rim gets paint too, but one inside knows better.
                         if at[0] < 0.0f32 || at[1] < 0.0f32 || at[2] < 0.0f32 { d += 1.0e6f32 }
+                        if past > 0.0f32 { d += 2.0e6f32 * (1.0f32 + past) }
                         if mine is .Some(old) { if old.0 < d { continue } }
-                        mine = .Some((d, x, y))
+                        mine = .Some((d, x, y, at))
                     }
                 }
-                let .Some((d, x, y)) = mine else { continue }
+                let .Some((d, x, y, at)) = mine else { continue }
                 let name = (row * across + col) << 32 | tri.chart.to_u64()
                 // Of equal parts in one place the last is painted, so it is also the one that looks.
                 if best.get_cloned(name) is .Some(old) { if old.0 < d { continue } }
-                best.insert(name, (d, id, x, y))
+                best.insert(name, (d, id, x, y, at))
             } }
         }
         let names: Vec<u64> = best.keys_view().to_vec()
         names.sort()
         let out: Vec<(u64, Probe)> = []
         for name in names {
-            let .Some((_, id, x, y)) = best.get_cloned(name) else { continue }
+            let .Some((_, id, x, y, at)) = best.get_cloned(name) else { continue }
             let tri = tris[id]
             let part = tri.part_idx
-            let at = tri.at(x, y)
             let p = tri.place(at) + m.world[part]
             let n = tri.face()
             let probe = Probe { chart: tri.chart, p, n, open: [1.0f32; 12], gap: std.f32.INFINITY }
@@ -713,6 +713,13 @@ priv fn Marks.along(m: Marks, tri: AtlasTri, q: Vec3, k: u64, width: f32) -> [f3
     let own = f.bands[tri.t]
     [kernel.single.max(near[0], kernel.single.share(2.0f32 * own[0])), kernel.single.max(near[1], kernel.single.share(2.0f32 * own[1]))]
 }
+/// One texel of the packed picture.
+@deterministic
+priv fn Marks.packed(m: Marks, list: [u64; 3], need: u32, tri: AtlasTri, x: u64, y: u64, at: [f32; 3]) -> [u8; 4] {
+    let s = m.read(tri, x, y, at, need)
+    let hollow = 1.0f32 - (1.0f32 - s.marks[list[1]]) * (1.0f32 - s.marks[list[2]])
+    [kernel.single.byte(s.marks[list[0]]), kernel.single.byte(hollow), kernel.single.byte(s.ground / m.tall), kernel.single.byte(s.up)]
+}
 /// The packed picture for a shader: edges, corners and cavities, height, up. Gaps between the charts take the
 /// colour beside them, as in every other texture of the model.
 fn Marks.pack(m: Marks, list: [u64; 3], tris: [AtlasTri], bands: [Vec<u64>], band_h: u64, edge: u64) -> Vec<u8> {
@@ -726,12 +733,11 @@ fn Marks.pack(m: Marks, list: [u64; 3], tris: [AtlasTri], bands: [Vec<u64>], ban
                 for x in tri.min_x..tri.max_x + 1 {
                     let at = tri.at(x, y)
                     if at[0] < BLEED || at[1] < BLEED || at[2] < BLEED { continue }
-                    let s = m.read(tri, x, y, at, need)
-                    let hollow = 1.0f32 - (1.0f32 - s.marks[list[1]]) * (1.0f32 - s.marks[list[2]])
-                    own[(y - top) * edge + x] = ([kernel.single.byte(s.marks[list[0]]), kernel.single.byte(hollow), kernel.single.byte(s.ground / m.tall), kernel.single.byte(s.up)], true)
+                    own[(y - top) * edge + x] = (m.packed(list, need, tri, x, y, at), true)
                 }
             }
         }
+        for q in missed(tris, bands[b], top, top + band_h, edge, |x: u64, y: u64| -> bool { own[(y - top) * edge + x].1 }) { own[(q.y - top) * edge + q.x] = (m.packed(list, need, tris[q.tri], q.x, q.y, q.at), true) }
     })
     let colors: Vec<[u8; 4]> = [t.0 for t in texels]
     kernel.finish.bleed(edge, mut colors, |i: u64| -> bool { texels[i].1 })

@@ -1,0 +1,45 @@
+/// Thin pieces on a large model keep their own colour.
+namespace pe_modeler
+
+/// Rods of 1 mm, black and white in turn, before a wall where a texel is many times as wide.
+priv fn rods() -> Option<kernel.Model> {
+    let rep = recipe.Report {}
+    provide { recipe.Recipe.Live(recipe.params_of("{}")) } {
+        let wall = recipe.material("wall", .Plain, recipe.MaterialMore { color: "#808080" })
+        let (black, white) = (recipe.material("black", .Plain, recipe.MaterialMore { color: "#000000" }), recipe.material("white", .Plain, recipe.MaterialMore { color: "#ffffff" }))
+        recipe.part("wall", recipe.box(3.0, 2.0, 0.2).shift([0.0, 1.0, 0.0]), recipe.PartMore { material: wall })
+        for i in 0..24u64 {
+            let rod = recipe.box(0.001, 0.2 + 0.01 * i.to_f64(), 0.001).shift([-1.0 + 0.08 * i.to_f64(), 1.0, -0.12])
+            recipe.part("rod$i", rod, recipe.PartMore { material: if i % 2 == 0 { black } else { white } })
+        }
+        recipe.finish(recipe.FinishMore { atlas: 512u32, cavities: 0.02 })
+        rep = recipe.report()
+    }
+    let .Some(doc) = rep.document else { return .None }
+    let cache = kernel.eval.Cache.new()
+    let .Ok((model, _)) = (try kernel.eval.evaluate(doc, mut cache)) else { return .None }
+    let made = move model
+    if (try finish_model(mut made, doc.finish, 1024u32, std.BTreeMap.new(), .None)) is .Err(_) { return .None }
+    .Some(move made)
+}
+
+test "a piece thinner than a texel has its own colour and none of its neighbours" {
+    let .Some(m) = rods() else { assert false; return }
+    let .Some(f) = m.finish else { assert false; return }
+    let wrong = 0u64
+    let seen = 0u64
+    for p in 1..m.parts.len() {
+        for uv in f.uvs[p] {
+            // Along the middle of each triangle from a corner to the other side.
+            for k in 0..9u64 {
+                let w = (k.to_f32() + 0.5f32) / 9.0f32
+                let (u, v) = (uv[0][0] * (1.0f32 - w) + (uv[1][0] + uv[2][0]) * 0.5f32 * w, uv[0][1] * (1.0f32 - w) + (uv[1][1] + uv[2][1]) * 0.5f32 * w)
+                let bright = f.sample([u, v], 0.0f32).color.y
+                seen += 1
+                if if p % 2 == 1 { bright > 0.1f32 } else { bright < 0.6f32 } { wrong += 1 }
+            }
+        }
+    }
+    assert seen > 2000
+    assert wrong == 0
+}
