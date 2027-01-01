@@ -8,6 +8,9 @@ pub struct ActorGroup {
     lists: ActorLists
     /// Compact static prop cache retained across single-worker and parallel runs (ER-113).
     props: CompactProps
+    /// Who rests, and how many do: see `resting_actors.blood`
+    resting: Vec<bool> = []
+    rested: u32 = 0u32
 }
 
 /// Puts the joints and shapes that the group draws into the tables, and their places into its rows.
@@ -62,6 +65,7 @@ fn ActorGroup.fill_direct(mut g: ActorGroup, f: ListFrame, models: [DrawModel], 
     }
     g.lists.clear()
     g.props.fit(g.actors, models)
+    g.open_rest(f)
     let has_boxes = f.boxes is .Some(_)
     let group_boxes = match f.boxes {
         .Some(b) => b
@@ -71,6 +75,7 @@ fn ActorGroup.fill_direct(mut g: ActorGroup, f: ListFrame, models: [DrawModel], 
     let view_px = if f.sight.views.is_empty() { 0.0f32 } else { f.sight.views[0u64].px }
     let view_compact = if f.sight.views.is_empty() { false } else { f.sight.views[0u64].compact }
     for i in 0u64..g.actors.len() {
+        if g.rests(i, f, states) { continue }
         if !f.excluded.is_empty() && target_hidden(f.excluded.view_of(), g.actors[i].tag) {
             g.actors[i].audit_drawn = 0u32
             continue
@@ -92,6 +97,7 @@ fn ActorGroup.fill_direct(mut g: ActorGroup, f: ListFrame, models: [DrawModel], 
             g.props.try_store(i, g.actors[i], models)
         }
     }
+    g.lists.stats.hidden += g.rested
 }
 
 priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, models: [DrawModel], states: [ActorState], posed: [PosedPiece], parts: [PosedPart], sections: [SkinSections] = []) {
@@ -499,6 +505,7 @@ fn PiecePoses.prepare_skins(mut p: PiecePoses, lists: InstanceLists, states: [Ac
             for i in 0u64..count { p.parts[i].projected = .None }
             p.has_projected = false
         }
+        p.due.swept()
         return
     }
     let sections = std.mem.take(mut p.sections)
@@ -508,9 +515,11 @@ fn PiecePoses.prepare_skins(mut p: PiecePoses, lists: InstanceLists, states: [Ac
     let pieces: [PosedPiece] = p.pieces
     let parts: [PosedPart] = p.parts
     let beats: [PoseBeat] = p.beats
-    pe_codec.PreparePool.par_chunks_mut<SkinSections>(mut sections.slice_mut(0u64, count), 16u64, |chunk: u64, mut jobs: [SkinSections]| {
-        let first = chunk * 16u64
-        for i in 0u64..jobs.len() {
+    pe_codec.PreparePool.par_chunks_mut<SkinSections>(mut sections.slice_mut(0u64, count), DUE_PER_WORD, |word: u64, mut jobs: [SkinSections]| {
+        let first = word * DUE_PER_WORD
+        let left = read.due.unswept[word]
+        while left != 0u32 {
+            let i = next_due(mut left)
             jobs[i].projected = .None
             jobs[i].rows.clear()
             jobs[i].light_ready = false
@@ -530,7 +539,14 @@ fn PiecePoses.prepare_skins(mut p: PiecePoses, lists: InstanceLists, states: [Ac
             if actor.parts[row.ordinal.to_u64()].gi { jobs[i].prepare_light(first + i, read, poses, shapes, compact, available) }
         }
     })
-    for i in 0u64..count { p.parts[i].projected = sections[i].projected }
+    for word in 0u64..p.due.unswept.len() {
+        let left = p.due.unswept[word]
+        while left != 0u32 {
+            let i = word * DUE_PER_WORD + next_due(mut left)
+            p.parts[i].projected = sections[i].projected
+        }
+    }
+    p.due.swept()
     p.has_projected = true
     p.sections = move sections
 }

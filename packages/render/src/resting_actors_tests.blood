@@ -1,0 +1,68 @@
+/// Tests of `resting_actors.blood`: who rests is drawn, hidden and placed as if every picture looked at all.
+namespace pe_render
+
+priv fn rest_lists(count: u32) -> InstanceLists {
+    let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+    let model = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+    let actors = Vec.new<SceneActor>()
+    for i in 0u32..count {
+        // Two in five share a state with a neighbour, and one in five stands still.
+        let state: Option<u32> = if i % 5u32 == 4u32 { .None } else { .Some((i / 5u32) * 3u32 + std.num.min(i % 5u32, 2u32)) }
+        actors.push(SceneActor {
+            tag: i + 1u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])], state
+            relative: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, (i % 3u32).to_f32(), 0.0f32))
+            fallback: pe_math.Mat4.from_translation(pe_math.vec3(i.to_f32() * 0.1f32, 0.0f32, 0.0f32))
+        })
+    }
+    InstanceLists.new([move model], move actors)
+}
+
+test "resting actors: pictures that pass over them are the same as pictures that look at all" {
+    let count = 310u32
+    let states = ActorStates.new(["a${1000u64 + i}" for i in 0u64..(count / 5u32 * 3u32).to_u64()])
+    let (rests, looks) = (rest_lists(count), rest_lists(count))
+    let eye = pe_math.vec3(0.0f32, 4.0f32, 9.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32).mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let seed = 7u32
+    let roll = |mut from: u32| -> u32 { from = from.wrapping_mul(1664525u32).wrapping_add(1013904223u32); from >> 8u32 }
+    let change = |mut to: ActorStates, mut from: u32| {
+        let row = (roll(mut from) % to.rows.len().to_u32()).to_u64()
+        to.rows[row].known = roll(mut from) % 9u32 != 0u32
+        to.rows[row].visible = roll(mut from) % 4u32 == 0u32
+        to.rows[row].translation = pe_math.vec3((roll(mut from) % 90u32).to_f32() * 0.1f32 - 4.0f32, 0.0f32, 0.0f32)
+        to.stir(row)
+    }
+    let rested = 0u32
+    std.sync.SimPool.with_threads<()>(1u64, || {
+        for frame in 0u32..90u32 {
+            for _ in 0u32..roll(mut seed) % 7u32 { change(mut states, mut seed) }
+            if frame == 40u32 { rests.forget(); looks.forget() }
+            if frame == 50u32 {
+                let (a, b) = (rests.take_actors(), looks.take_actors())
+                rests.set_actors(move a)
+                looks.set_actors(move b)
+            }
+            rests.frame.sight.look([ListView { eye, clip, px: 500.0f32 }])
+            looks.frame.sight.look([ListView { eye, clip, px: 500.0f32 }])
+            rests.frame.picture = frame + 1u32
+            looks.frame.picture = frame + 1u32
+            rests.wake(states)
+            rests.prepare(states.rows, [])
+            looks.prepare(states.rows, [])
+            // Now and then a picture is made without anybody else listening, or more changes before they do.
+            if frame % 11u32 == 5u32 { change(mut states, mut seed) }
+            if frame % 7u32 != 3u32 { states.heard() }
+            if frame % 13u32 == 6u32 { change(mut states, mut seed); states.heard() }
+            assert rests.stats == looks.stats
+            assert rests.frame_totals() == looks.frame_totals() && rests.instances.len() == looks.instances.len()
+            for g in 0u64..rests.groups.len() {
+                rested += rests.groups[g].rested
+                for i in 0u64..rests.groups[g].actors.len() {
+                    let (a, b) = (rests.groups[g].actors[i].last_parent, looks.groups[g].actors[i].last_parent)
+                    assert a == b && rests.groups[g].actors[i].audit_drawn == looks.groups[g].actors[i].audit_drawn
+                }
+            }
+        }
+    })
+    assert rested > 3000u32
+}
