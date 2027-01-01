@@ -49,6 +49,7 @@ All runtime Scene Graph capabilities are opt-in via `game.play.sdk.sceneGraph: t
 Constraints enforced at definition and project validation time:
 - Up to **8 levels** of hierarchy and nested `prefab` composition depth, strictly **cycle-checked** (`prefab.cycle`, `prefab.depth`).
 - Up to **256 expanded nodes** per prefab (`prefab.tree`).
+- An override names single fields of a part by its path, and `null` takes a field or a component away.
 - Non-leaf parent nodes must keep unit scale `[1, 1, 1]` (`transform.parent_scale`).
 - `prefab.define` with `entity` and `recursive: true` captures an existing scene subtree into a reusable tree prefab.
 - Legacy flat prefabs continue to serialize identically in `scene.prefabs`.
