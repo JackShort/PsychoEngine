@@ -31,6 +31,7 @@ fn hash2(v:vec2f)->f32{return fract(v.x/32.);}
 fn air_sun_shadow(p:vec3f)->f32{return 1.;}
 fn cloud_shadow(p:vec3f)->f32{return 1.;}
 fn sunlight()->vec3f{return vec3f(0.);}
+fn haze_shafts()->f32{return 0.;}
 fn sky_ambient()->vec3f{return vec3f(1.);}
 fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{return vec3f(0.);}
 ${density}
