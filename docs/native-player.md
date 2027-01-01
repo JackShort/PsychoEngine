@@ -25,7 +25,7 @@ For a project on disk, export in one step:
 
 Give the program the game's own icon, version and company in [`game.release`](#icon-version-and-company). `--icon assets/other.png` takes another icon for one export, and `--app` on macOS wraps the program in an [application bundle](#application-bundle).
 
-In an agent session, build as for the web and call `export.native` with an unused path beneath `dist/`, and optionally the build ID, `target`, `icon` and `app`. Without a build ID it takes the newest build of the revision. A build made with another version of the engine doesn't play: with its ID the export is refused, and without one the export makes a new build first. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
+In an agent session, build as for the web and call `export.native` with an unused path beneath `dist/`, and optionally the build ID, `target`, `icon`, `app` and `zip`, the path of an archive of the folder. Without a build ID it takes the newest build of the revision. A build made with another version of the engine doesn't play: with its ID the export is refused, and without one the export makes a new build first. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
 
 | Field | Meaning |
 | --- | --- |
