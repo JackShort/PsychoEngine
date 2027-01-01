@@ -1,0 +1,73 @@
+/// What a level takes from the one before: its own opening state, and the fields that a request carries.
+namespace world
+
+priv const ROOMS_GAME: str = r##"{"schema":1,"id":"rooms","name":"Rooms","scene":"main","seed":1,"tickLimit":300,"rules":"game","environment":{},
+  "terrain":{"form":"flat"},"play":{"state":{"coins":0,"pass":false,"place":"nowhere"},"controls":{"move":false,"actions":[]},"ui":{},"audio":{},
+  "levels":{"version":1,"initial":"shore","shared":["cam","hero"],"leadTicks":1,"scenes":{
+    "shore":{"roots":["key"],"state":{"place":"Shore"}},"vault":{"roots":["gate"],"state":{"place":"Vault"}}}}}}"##
+
+priv const ROOMS_SCENE: str = r##"{"schema":1,"scene":"main","entities":[
+  {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+  {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,1,4]},"Visual":{"kind":"box"},"Driver":{}}},
+  {"id":"key","name":"Key","components":{"Transform":{"translation":[0,1,0]},"Visual":{"kind":"box"},"Driver":{}}},
+  {"id":"gate","name":"Gate","components":{"Transform":{"translation":[0,1,-4]},"Visual":{"kind":"box"},"Driver":{}}}]}"##
+
+/// Counts a coin on every tick, takes the pass on the first, and leaves for the vault on the second.
+priv const ROOMS_SCRIPT: str = r##"pub fn step(state: str, input: str) -> Result<str, str> {
+    let s = std.json.Cursor.new(state)
+    let tick = std.json.Cursor.new(input).i64_or("tick", 0i64) catch { _ => 0i64 }
+    let coins = s.i64_or("coins", 0i64) catch { _ => 0i64 }
+    let place = s.str_or("place", "") catch { _ => "" }
+    let pass = s.bool_or("pass", false) catch { _ => false }
+    if tick == 1i64 { pass = true }
+    let out = "{\"state\":{\"coins\":${coins + 1i64},\"pass\":${pass},\"place\":\"${place}\"}"
+    if tick == 2i64 { return .Ok("${out},\"weather\":{\"wind\":7},\"level\":{\"to\":\"vault\",\"carry\":CARRY}}") }
+    .Ok("${out}}")
+}"##
+
+priv fn rooms(carry: str) -> Result<Run<VenomScriptModule, NoPlugins>, str> needs { std.test.Asserts } {
+    let quoted = std.json.encode(carry)
+    let script = ROOMS_SCRIPT.replace("CARRY", quoted[1u64..quoted.len() - 1u64])
+    let project = vm_test_project(ROOMS_GAME, ROOMS_SCENE, script)
+    let run = Run.start(project, script, VenomScriptModule.for_script(script, "game"), 1u32)
+    if run is .Err(why) { std.test.assert_eq("rooms", why, "") }
+    move run
+}
+
+priv fn why_stopped(mut run: Run<VenomScriptModule, NoPlugins>, ticks: u32) -> str {
+    match run.step_n(ticks) { .Ok(_) => "", .Err(why) => move why }
+}
+
+test "a level opens with its own state over that of the game" {
+    let .Ok(run) = rooms("{}") else { assert false; return }
+    std.test.assert_eq("opening", run.module.state_json, r##"{"coins":0,"pass":false,"place":"Shore"}"##)
+    let why = why_stopped(mut run, 3u32)
+    std.test.assert_eq("steps: ${why}", why, "")
+    std.test.assert_eq("vault", run.module.state_json, r##"{"coins":1,"pass":false,"place":"Vault"}"##)
+}
+
+test "a level gets the fields of the state that the request carries" {
+    let .Ok(run) = rooms(r##"{"entities":["hero"],"state":["pass"]}"##) else { assert false; return }
+    let why = why_stopped(mut run, 3u32)
+    std.test.assert_eq("steps: ${why}", why, "")
+    std.test.assert_eq("vault", run.module.state_json, r##"{"coins":1,"pass":true,"place":"Vault"}"##)
+}
+
+test "the weather changes with the level unless it is carried" {
+    let .Ok(left) = rooms("{}") else { assert false; return }
+    assert left.step_n(2u32) is .Ok(_)
+    std.test.assert_eq("before", left.state.play.weather.wind, 7.0f32)
+    assert left.step() is .Ok(_)
+    assert left.state.play.weather.wind != 7.0f32
+    let .Ok(kept) = rooms(r##"{"weather":true}"##) else { assert false; return }
+    assert kept.step_n(3u32) is .Ok(_)
+    std.test.assert_eq("carried", kept.state.play.weather.wind, 7.0f32)
+}
+
+test "carrying a field that the state doesn't have stops the tick that asks for it" {
+    let .Ok(run) = rooms(r##"{"state":["key"]}"##) else { assert false; return }
+    assert run.step() is .Ok(_)
+    let .Err(why) = run.step() else { assert false; return }
+    assert why.contains("carry.state names \"key\"")
+    std.test.assert_eq("tick", run.state.tick, 1u32)
+}

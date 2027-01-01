@@ -69,6 +69,10 @@ priv fn VenomScriptModule.invoke_prog(
     m: VenomScriptModule, prog: VmProgram, state: str, hook: str, extra: str, params: str,
     move allowed: Option<Vec<str>>, mut ctx: HookCtx, behavior: Option<u64>,
 ) -> Result<str, ScriptError> {
+    if prog.refusal() is .Some(msg) {
+        let script = match behavior { .Some(i) => m.behaviors[i].script.clone(), .None => m.rules_id.clone() }
+        return .Err(.Runtime { msg: "script '${script}': ${msg}" })
+    }
     let state_val = std.json.Value.parse(state) catch { _ => return .Err(.InvalidState { msg: "script state must be JSON" }) }
     let env = VmEnv.new(prog.slot_count, state, move state_val, hook, extra, params, move allowed)
     let returned = vm_exec_stmts(prog, prog.root, mut env, mut ctx)?
@@ -94,15 +98,22 @@ priv fn VenomScriptModule.invoke_prog(
 
 /// Expand nested defaults before the first frame, including UI reads at tick zero.
 pub fn Project.initial_state_json(project: Project) -> Result<str, str> {
+    let level = if project.game.play is .Some(play) && play.levels is .Some(plan) { plan.initial.clone() } else { "" }
+    project.level_state_json(level)
+}
+
+/// The state that a level opens with, before a request carries fields into it.
+pub fn Project.level_state_json(project: Project, level: str) -> Result<str, str> {
     let .Some(play) = project.game.play else { return .Ok("{}") }
     let budgets = project.budgets()
     if play.state_json != "null" { check_state_for_budgets("play.state", play.state_json, 32u64, budgets)? }
     if play.audio_json != "null" { check_audio_for_budgets(play.audio_json, budgets)? }
-    let .Some(sdk) = play.sdk_json else { return .Ok(play.state_json.clone()) }
+    let opening = level_opening(play, level)?
+    let .Some(sdk) = play.sdk_json else { return .Ok(move opening) }
     let .Ok(config) = json_parse(sdk) else { return .Err("invalid sdk JSON") }
-    let .Some(schema) = config.get_view("stateSchema") else { return .Ok(play.state_json.clone()) }
-    if schema.is_null() { return .Ok(play.state_json.clone()) }
-    let .Ok(state) = json_parse(play.state_json) else { return .Err("initial state must be JSON") }
+    let .Some(schema) = config.get_view("stateSchema") else { return .Ok(move opening) }
+    if schema.is_null() { return .Ok(move opening) }
+    let .Ok(state) = json_parse(opening) else { return .Err("initial state must be JSON") }
     match vm_check_declared(std.json.encode<std.json.Value>(schema), "state", move state) {
         .Ok(v) => .Ok(std.json.encode<std.json.Value>(v))
         .Err(e) => .Err(e.message())
@@ -144,7 +155,8 @@ priv fn vm_target(v: std.json.Value, ctx: HookCtx) -> Result<ActorRef, ScriptErr
     .Ok(move r)
 }
 
-priv fn vm_patch_component(key: str) -> str {
+/// What this form took a few fields for before. A game that declares it still runs.
+priv fn vm_older_component(key: str) -> str {
     if key == "translation" || key == "rotation" || key == "scale" || key == "snap" || key == "pose" || key == "flight" { return "Transform" }
     if key == "body" || key == "velocity" || key == "angularVelocity" || key == "impulse" || key == "force" || key == "torque" || key == "enabled" || key == "gravityScale" || key == "kinematic" || key == "mass" || key == "friction" || key == "restitution" { return "Body" }
     if key == "animation" || key == "clip" || key == "seconds" || key == "blend" { return "Animation" }
@@ -154,6 +166,17 @@ priv fn vm_patch_component(key: str) -> str {
     if key == "level" { return "Level" }
     if key == "drive" || key == "walk" || key == "navigate" { return "Driver" }
     "Visual"
+}
+
+/// The component that a field of an actor belongs to, as in the typed form
+priv fn vm_patch_component(key: str) -> str {
+    let own = match world_field_of(key) { .Some(field) => component_name(component_of(field)), .None => "" }
+    if own.is_empty() { vm_older_component(key) } else { move own }
+}
+
+/// Whether a field may be set through a component, or by a behavior that may write it
+priv fn vm_is_field_of(key: str, component: str) -> bool {
+    component == vm_patch_component(key) || component == vm_older_component(key)
 }
 
 priv fn VenomScriptModule.apply_patch(
@@ -188,8 +211,7 @@ priv fn VenomScriptModule.apply_patch(
         data = wrapper.finish()
     } else {
         for field in keys.view_of() {
-            let kind = vm_patch_component(field)
-            if component != kind { return .Err(.Runtime { msg: "${kind}.${field} cannot be set via ${component}" }) }
+            if !vm_is_field_of(field, component) { return .Err(.Runtime { msg: "${vm_patch_component(field)}.${field} cannot be set via ${component}" }) }
         }
     }
     vm_apply_actor_patch(actor.id, data, mut ctx)
@@ -283,7 +305,7 @@ priv fn VenomScriptModule.apply_sdk_output(
             if values[i] is .Object { keys: fields, .. } {
                 for k in fields.view_of() {
                     let kind = vm_patch_component(k)
-                    if !m.behaviors[bi].write.contains(kind) { return .Err(.Runtime { msg: "missing write capability for ${kind}" }) }
+                    if !m.behaviors[bi].write.contains(kind) && !m.behaviors[bi].write.contains(vm_older_component(k)) { return .Err(.Runtime { msg: "missing write capability for ${kind}" }) }
                 }
             }
         }
@@ -396,6 +418,34 @@ priv fn vm_emit_plugin_cmd(item: std.json.Value, default_key: str, mut ctx: Hook
         .None => "{}"
     }
     ctx.plugin_call(owner, key, plugin, method, args_json)
+}
+
+/// `requests` and `queries`: questions by name, whose answers are in `results` of the next tick. One of
+/// type `nativePlugin` calls a plugin, and a `transition` changes the level.
+priv fn vm_requests(parsed: std.json.Value, mut ctx: HookCtx) -> Result<(), ScriptError> {
+    let asked = std.json.object()
+    let any = false
+    for area in ["requests", "queries"] {
+        let .Some(all) = parsed.get_view(area) else { continue }
+        if all.is_null() { continue }
+        let .Object { keys, values } = all else { return .Err(.Runtime { msg: "${area}: needs an object with a query in each field" }) }
+        for i in 0u64..keys.len() {
+            let q = values[i]
+            if q.is_null() { continue }
+            let kind = vm_member_str(q, "type", "")
+            if kind == "nativePlugin" {
+                vm_emit_plugin_cmd(q, keys[i], mut ctx)
+            } else if kind == "transition" {
+                let .Some(level) = q.get_view("value") else { return .Err(.Runtime { msg: "${area}.${keys[i]}: a transition needs a level request in value" }) }
+                ctx.level(std.json.encode<std.json.Value>(level))
+            } else {
+                asked.push(keys[i], q)
+                any = true
+            }
+        }
+    }
+    if any { ctx.queries(std.json.encode<std.json.Value>(asked.finish())) }
+    .Ok(())
 }
 
 /// JSON and typed guests share the same actor-field checks. A live map is
@@ -647,12 +697,7 @@ priv fn vm_apply_step_output(
             }
         }
     }
-    if parsed.get_view("requests") is .Some(rv) && !rv.is_null() {
-        ctx.queries(std.json.encode<std.json.Value>(rv))
-    }
-    if parsed.get_view("queries") is .Some(qv) && !qv.is_null() {
-        ctx.queries(std.json.encode<std.json.Value>(qv))
-    }
+    vm_requests(parsed, mut ctx)?
     if parsed.get_view("pluginCommands") is .Some(pcv) && !pcv.is_null() {
         match pcv {
             .List { items } => {

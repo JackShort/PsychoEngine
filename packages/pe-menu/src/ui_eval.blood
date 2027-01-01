@@ -11,113 +11,80 @@ fn UiEvalCtx.call_fn_idx(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, args: [UiVa
     let sc = UiScope.with_capacity(n_params + 8u64)
     for i in 0u64..n_params {
         let v: UiVal = if i < args.len() { args[i].clone_val() } else { UiVal.Undefined }
-        sc.set(env.script.funcs[idx].params[i].clone(), move v)
+        sc.push(env.script.funcs[idx].params[i], ctx.held_as(env, env.script.funcs[idx].params[i], move v))
     }
     ctx.eval_stmt(env, env.script.funcs[idx].body, mut sc) ?? UiVal.Undefined
 }
 
-priv fn UiEvalCtx.call_method(mut ctx: UiEvalCtx, env: EvalEnv, recv: UiVal, method: str, args: [UiVal]) -> UiVal {
-    match recv {
-        .Undefined | .Null => .Undefined
-        .HostFn { name } if name == "Array" => ctx.call_array(env, method,args)
-        .HostFn { name } if name == "Object" => ctx.call_object(env, method,args)
-        .HostFn { name } if name == "JSON" => {
-            if args.is_empty() || (args[0u64] is .Undefined) { return .Undefined }
-            if method == "stringify" { return .Str { v: std.json.Value.encode(ctx.json_value(env, args[0u64])) } }
-            if method == "parse" {
-                let raw = uival_str(args[0u64])
-                let .Ok(data) = try std.json.Value.parse(raw) else {
-                    ctx.error = "Invalid JSON value"
-                    return .Undefined
-                }
-                return uival_from_json(data)
-            }
-            .Undefined
-        }
-        .Num { v } if method == "toFixed" => {
-            let digits = if args.is_empty() { 0.0 } else { uival_num(args[0u64]) }
-            if digits<0.0 || digits>100.0 {
-                ctx.error = "Invalid toFixed precision"
-                return .Undefined
-            }
-            .Str { v: std.text.fmt_f64_fixed_ties_even(v,digits.to_u64()) }
-        }
-        .MathObj => ctx.call_host(env, "Math.${method}", args)
-        .Array { items } => {
-            if method == "includes" && args.len() > 0u64 {
-                for i in 0u64..items.len() {
-                    if uival_strict_eq(items[i], args[0u64]) { return .Bool { v: true } }
-                }
-                return .Bool { v: false }
-            }
-            if method == "concat" {
-                let all = Vec.with_capacity<UiVal>(items.len()+args.len())
-                for item in items { all.push(item.clone_val()) }
-                for arg in args {
-                    if arg is .Array { items: more } {
-                        for value in more { all.push(value.clone_val()) }
-                    } else { all.push(arg.clone_val()) }
-                }
-                return .Array { items: move all }
-            }
-            if (method == "map" || method == "filter" || method == "some" || method == "find") && !args.is_empty() {
-                return ctx.eval_array_iter_method(env, items.view_of(), method, args[0u64])
-            }
-            if method == "join" {
-                let sep = if args.len() > 0u64 { uival_str(args[0u64]) } else { "," }
-                let parts = Vec.with_capacity<str>(items.len())
-                for i in 0u64..items.len() { parts.push(uival_str(items[i])) }
-                return .Str { v: std.text.join(parts, sep) }
-            }
-            .Undefined
-        }
-        .Str { v } => {
-            if method == "replace" && args.len() >= 2u64 {
-                return .Str { v: str_replace_first(v, uival_str(args[0u64]), uival_str(args[1u64])) }
-            }
-            if method == "includes" && args.len() >= 1u64 {
-                return .Bool { v: v.contains(uival_str(args[0u64])) }
-            }
-            if method == "startsWith" && args.len() >= 1u64 {
-                return .Bool { v: v.starts_with(uival_str(args[0u64])) }
-            }
-            if method == "endsWith" && args.len() >= 1u64 {
-                return .Bool { v: v.ends_with(uival_str(args[0u64])) }
-            }
-            if method == "toUpperCase" { return .Str { v: std.text.upper(v) } }
-            if method == "toLowerCase" { return .Str { v: std.text.lower(v) } }
-            if method == "slice" {
-                let n = v.len().to_i64()
-                let from = if args.is_empty() { 0i64 } else { uival_num(args[0u64]).to_i64() }
-                let to = if args.len()<2u64 { n } else { uival_num(args[1u64]).to_i64() }
-                if from<0i64 { from += n }
-                if to<0i64 { to += n }
-                from = std.num.max<i64>(0i64,std.num.min<i64>(from,n))
-                to = std.num.max<i64>(from,std.num.min<i64>(to,n))
-                return .Str { v: std.text.from_utf8_lossy(v[from.to_u64()..to.to_u64()]) }
-            }
-            if method == "trim" {
-                return .Str { v: std.text.trim(v) }
-            }
-            .Undefined
-        }
+fn UiEvalCtx.call_method(mut ctx: UiEvalCtx, env: EvalEnv, recv: UiVal, method: str, args: [UiVal]) -> UiVal {
+    let answer: Option<UiVal> = match recv {
+        .Undefined | .Null => .Some(.Undefined)
+        .HostFn { name } if name == "Array" => return ctx.call_array(env, method, args)
+        .HostFn { name } if name == "Object" => return ctx.call_object(env, method, args)
+        .HostFn { name } if name == "JSON" => return ctx.call_json(env, method, args)
+        .HostFn { name } if name == "Number" => return ctx.call_host(env, "Number.${method}", args)
+        .MathObj => return ctx.call_host(env, "Math.${method}", args)
+        .Num { v } => ctx.number_method(v, method, args)
+        .Bool { .. } if method == "toString" => .Some(.Str { v: uival_str(recv) })
+        .Array { items } => ctx.list_method(env, items, method, args)
+        .Str { v } => ctx.text_method(v, method, args)
         _ => {
             let fn_v = ctx.get_prop(env, recv, method)
-            ctx.call_callable(env, fn_v, args)
+            if method == "hasOwnProperty" && (fn_v is .Undefined) && !args.is_empty() {
+                return .Bool { v: !(ctx.get_prop(env, recv, uival_str(args[0u64])) is .Undefined) }
+            }
+            if ui_can_call(fn_v) { .Some(ctx.call_callable(env, fn_v, args)) } else { .None }
         }
+    }
+    if answer is .Some(v) { return move v }
+    let what = match recv { .Array { .. } => "A list", .Str { .. } => "A text", .Num { .. } => "A number", .Bool { .. } => "true or false", _ => "This value" }
+    ctx.fail_with("${what} has no `${method}()` here")
+}
+
+priv fn ui_can_call(v: UiVal) -> bool { match v { .Func { .. } | .HostFn { .. } | .Closure { .. } => true, _ => false } }
+
+/// The values of a call or a list, with the items of a `...list` in its place.
+fn UiEvalCtx.eval_items(mut ctx: UiEvalCtx, env: EvalEnv, items: [u64], mut sc: UiScope) -> Vec<UiVal> {
+    let out = Vec.with_capacity<UiVal>(items.len())
+    for i in 0u64..items.len() {
+        if items[i] < env.script.exprs.len() && env.script.exprs[items[i]] is .Spread { arg } {
+            match move ctx.eval_expr(env, arg, mut sc) {
+                .Array { items: more } => { for item in move more { out.push(move item) } }
+                .Str { v } => { for part in ui_letters(v) { out.push(.Str { v: part.clone() }) } }
+                _ => { let _ = ctx.fail_with("Only a list or a text can stand behind `...` here") }
+            }
+        } else { out.push(ctx.eval_expr(env, items[i], mut sc)) }
+    }
+    out
+}
+
+/// A record of the player as a plain object. Any other value stays as it is.
+fn UiEvalCtx.plain(mut ctx: UiEvalCtx, env: EvalEnv, move v: UiVal) -> UiVal {
+    match v {
+        .FrameObj | .GameObj | .LiveStateObj | .LocalObj { .. } | .StateObj | .EventObj { .. } => uival_from_json(ctx.json_value(env, v))
+        _ => v
     }
 }
 
 fn UiEvalCtx.eval_stmt(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiScope) -> Option<UiVal> {
     if !ctx.in_budget() || idx >= env.script.stmts.len() { return .None }
     match env.script.stmts[idx] {
-        .VarDecl { names, inits } => {
+        .VarDecl { names, inits, wide } => {
+            // A function can use the name of the declaration that it stands in
+            let cells = !wide && !env.script.shared.is_empty()
+            if cells {
+                for i in 0u64..names.len() {
+                    let early = sc.index_of(names[i]) is .Some(slot) && slot >= ctx.block && sc.vals[slot] is .Cell { .. }
+                    if !early && env.script.shared.contains(names[i]) { sc.declare(ctx.block, names[i], ctx.new_cell(.Undefined)) }
+                }
+            }
             for i in 0u64..names.len() {
                 let v: UiVal = match inits[i] {
                     .Some(ei) => ctx.eval_expr(env, ei, mut sc)
-                    .None => UiVal.Undefined
+                    // `var name` keeps the value that the name has
+                    .None => if wide { continue } else { UiVal.Undefined }
                 }
-                sc.set(names[i].clone(), move v)
+                if wide || (cells && env.script.shared.contains(names[i])) { ctx.assign_name(mut sc, names[i], move v) } else { sc.declare(ctx.block, names[i], move v) }
             }
             .None
         }
@@ -139,14 +106,17 @@ fn UiEvalCtx.eval_stmt(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiSco
         }
         .ForOf { name, source, body, keys } => {
             let value = ctx.eval_expr(env, source, mut sc)
-            let iterable = if keys { ctx.enumerate(env, value,"keys") } else { move value }
+            let iterable = if keys { ctx.enumerate(env, value,"keys") } else if value is .Str { v } { ui_text_list(ui_letters(v)) } else { move value }
             let .Array { items } = iterable else {
-                ctx.error = "Interface script expected an iterable"
+                ctx.at = source
+                let _ = ctx.fail_with("Interface script expected an iterable")
                 return .Some(.Undefined)
             }
+            let mark = sc.keys.len()
+            sc.push(name, .Undefined)
             for i in 0u64..items.len() {
                 if !ctx.in_budget() { break }
-                sc.set(name.clone(), items[i].clone_val())
+                sc.vals[mark] = ctx.held_as(env, name, items[i].clone_val())
                 if ctx.eval_stmt(env, body, mut sc) is .Some(rv) {
                     ctx.loop_ctrl = 0u8
                     return .Some(move rv)
@@ -155,14 +125,19 @@ fn UiEvalCtx.eval_stmt(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiSco
                 if ctx.loop_ctrl == 2u8 { ctx.loop_ctrl = 0u8 }
                 if !ctx.error.is_empty() { break }
             }
+            sc.truncate(mark)
             .None
         }
         .ForLoop { init, cond, step, body } => {
+            let (mark, around) = (sc.keys.len(), ctx.block)
+            defer { ctx.block = around }
+            ctx.block = mark
             if init is .Some(si) {
                 if ctx.eval_stmt(env, si, mut sc) is .Some(rv) { return .Some(move rv) }
                 if !ctx.error.is_empty() { return .None }
             }
             loop {
+                if cond is .Some(ci) { ctx.at = ci }
                 if !ctx.in_budget() { break }
                 if cond is .Some(ci) {
                     let cv = ctx.eval_expr(env, ci, mut sc)
@@ -175,15 +150,19 @@ fn UiEvalCtx.eval_stmt(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiSco
                 if ctx.loop_ctrl == 1u8 { ctx.loop_ctrl = 0u8; break }
                 if ctx.loop_ctrl == 2u8 { ctx.loop_ctrl = 0u8 }
                 if !ctx.error.is_empty() { break }
+                if !env.script.shared.is_empty() { ctx.renew_cells(mut sc, mark) }
                 if step is .Some(se) {
                     let _ = ctx.eval_expr(env, se, mut sc)
                     if !ctx.error.is_empty() { break }
                 }
             }
+            sc.truncate(mark)
             .None
         }
         .While { cond, body } => {
             loop {
+                // An endless loop is told with its own line
+                ctx.at = cond
                 if !ctx.in_budget() { break }
                 let cv = ctx.eval_expr(env, cond, mut sc)
                 if !ctx.error.is_empty() || !uival_truthy(cv) { break }
@@ -212,14 +191,18 @@ fn UiEvalCtx.eval_stmt(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiSco
             }
             .Some(move rv)
         }
-        .Block { stmts } => {
+        .Block { stmts, early } => {
+            let (mark, around) = (sc.keys.len(), ctx.block)
+            ctx.block = mark
+            for i in 0u64..early.len() { sc.push(early[i], ctx.new_cell(.Undefined)) }
+            let answer: Option<UiVal> = .None
             for i in 0u64..stmts.len() {
-                if ctx.eval_stmt(env, stmts[i], mut sc) is .Some(rv) {
-                    return .Some(move rv)
-                }
-                if ctx.loop_ctrl != 0u8 || !ctx.error.is_empty() { break }
+                answer = ctx.eval_stmt(env, stmts[i], mut sc)
+                if answer is .Some(_) || ctx.loop_ctrl != 0u8 || !ctx.error.is_empty() { break }
             }
-            .None
+            sc.truncate(mark)
+            ctx.block = around
+            answer
         }
         .ExprStmt { expr } => {
             let _ = ctx.eval_expr(env, expr, mut sc)
@@ -238,27 +221,21 @@ fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiSco
         .Str { v } => .Str { v: v.clone() }
         .Ident { name } => ctx.lookup(env, sc, name)
         .Array { items } => {
-            let out = Vec.with_capacity<UiVal>(items.len())
-            for i in 0u64..items.len() { out.push(ctx.eval_expr(env, items[i], mut sc)) }
-            .Array { items: move out }
+            .Array { items: ctx.eval_items(env, items.view_of(), mut sc) }
         }
         .Object { keys, vals, spreads } => {
             let ok = Vec.with_capacity<str>(keys.len())
             let ov = Vec.with_capacity<UiVal>(keys.len())
+            let more = false
             for i in 0u64..keys.len() {
                 let v = ctx.eval_expr(env, vals[i], mut sc)
                 if spreads[i] {
-                    if (v is .FrameObj) || (v is .GameObj) || (v is .LiveStateObj) ||
-                        (v is .LocalObj { .. }) || (v is .StateObj) || (v is .EventObj { .. }) {
-                        v = uival_from_json(ctx.json_value(env, v))
-                    }
+                    v = ctx.plain(env, move v)
+                    more = true
                     if v is .Object { keys: sk, vals: sv } {
-                        for j in 0u64..sk.len() {
-                            ok.push(sk[j].clone())
-                            ov.push(sv[j].clone_val())
-                        }
+                        for j in 0u64..sk.len() { put_field(mut ok, mut ov, sk[j], sv[j].clone_val()) }
                     }
-                } else {
+                } else if more { put_field(mut ok, mut ov, keys[i], move v) } else {
                     ok.push(keys[i].clone())
                     ov.push(move v)
                 }
@@ -280,6 +257,7 @@ fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiSco
                 }
                 return .Str { v:kind }
             }
+            if op == TK_BIT_NOT { return .Num { v: -1.0 - ui_int32(uival_num(av)) } }
             if op == TK_BANG { .Bool { v: !uival_truthy(av) } }
             else if op == TK_MINUS { .Num { v: -uival_num(av) } }
             else { .Num { v: uival_num(av) } }
@@ -299,7 +277,7 @@ fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiSco
             }
             if (op == TK_EQEQEQ || op == TK_NEQEQ) && lhs < env.script.exprs.len() && rhs < env.script.exprs.len() {
                 if env.script.exprs[lhs] is .Ident { name } && env.script.exprs[rhs] is .Str { v: rstr } {
-                    if sc.get_view(name) is .Some(lv) {
+                    if ctx.find(sc, name) is .Some(lv) {
                         let eq = match lv { .Str { v: lstr } => lstr == rstr, _ => false }
                         return .Bool { v: if op == TK_EQEQEQ { eq } else { !eq } }
                     }
@@ -321,17 +299,21 @@ fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiSco
                 }
                 return .Num { v: uival_num(lv) + uival_num(rv) }
             }
+            if lv is .Str { v: x } && rv is .Str { v: y } && js_power(op) == js_power(TK_LT) {
+                return .Bool { v: if op == TK_LT { x < y } else if op == TK_LE { x <= y } else if op == TK_GT { x > y } else { x >= y } }
+            }
             let a = uival_num(lv)
             let b = uival_num(rv)
             if op == TK_MINUS { return .Num { v: a - b } }
             if op == TK_STAR { return .Num { v: a * b } }
             if op == TK_SLASH { return .Num { v: if b != 0.0 { a / b } else { 0.0 } } }
-            if op == TK_PERCENT { return .Num { v: if b != 0.0 { a - std.f64.floor(a / b) * b } else { 0.0 } } }
+            if op == TK_PERCENT { return .Num { v: if b != 0.0 { a % b } else { 0.0 } } }
+            if op == TK_POWER { return .Num { v: std.f64.pow(a, b) } }
             if op == TK_LT { return .Bool { v: a < b } }
             if op == TK_LE { return .Bool { v: a <= b } }
             if op == TK_GT { return .Bool { v: a > b } }
             if op == TK_GE { return .Bool { v: a >= b } }
-            .Undefined
+            .Num { v: ui_bits(op, a, b) }
         }
         .Ternary { cond, then_e, else_e } => {
             let cv = ctx.eval_expr(env, cond, mut sc)
@@ -340,149 +322,39 @@ fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiSco
         .Member { obj, prop, optional: _ } => {
             if obj < env.script.exprs.len() {
                 if env.script.exprs[obj] is .Ident { name } {
-                    if sc.get_view(name) is .Some(ov) {
-                        return ctx.get_prop(env, ov, prop)
-                    }
-                    if ctx.globals.index_of(name) is .Some(gi) {
-                        match ctx.globals.vals[gi] {
-                            .Array { items } => {
-                                if prop == "length" { return .Num { v: items.len().to_f64() } }
-                                let index = std.num.parse_u64(prop) catch { _ => return .Undefined }
-                                if index < items.len() { return items[index].clone_val() }
-                                return .Undefined
-                            }
-                            .Str { v } => {
-                                if prop == "length" { return .Num { v: interface.count_utf16_units(v).to_f64() } }
-                                return .Undefined
-                            }
-                            .Object { keys, vals } => {
-                                let i = keys.len()
-                                while i > 0u64 {
-                                    i -= 1u64
-                                    if keys[i] == prop { return vals[i].clone_val() }
-                                }
-                                return .Undefined
-                            }
-                            _ => {}
-                        }
-                    }
+                    if ctx.find(sc, name) is .Some(v) && ui_part(v, prop) is .Some(part) { return move part }
                 }
             }
             let ov = ctx.eval_expr(env, obj, mut sc)
             ctx.get_prop(env, ov, prop)
         }
         .Index { obj, idx: ie, optional: _ } => {
-            if obj < env.script.exprs.len() {
-                if env.script.exprs[obj] is .Ident { name } {
-                    let iv = ctx.eval_expr(env, ie, mut sc)
-                    if sc.get_view(name) is .Some(ov) {
-                        match ov {
-                            .Array { items } => {
-                                let k = uival_num(iv).to_i64()
-                                return if k >= 0i64 && k.to_u64() < items.len() { items[k.to_u64()].clone_val() } else { .Undefined }
-                            }
-                            .Object { .. } | .StateObj | .LocalObj { .. } | .EventObj { .. } | .FrameObj | .GameObj | .LiveStateObj => {
-                                return ctx.get_prop(env, ov, uival_str(iv))
-                            }
-                            _ => return .Undefined
-                        }
-                    }
-                    if ctx.globals.index_of(name) is .Some(gi) {
-                        match ctx.globals.vals[gi] {
-                            .Array { items } => {
-                                let k = uival_num(iv).to_i64()
-                                return if k >= 0i64 && k.to_u64() < items.len() { items[k.to_u64()].clone_val() } else { .Undefined }
-                            }
-                            .Object { keys, vals } => {
-                                let prop = uival_str(iv)
-                                let i = keys.len()
-                                while i > 0u64 {
-                                    i -= 1u64
-                                    if keys[i] == prop { return vals[i].clone_val() }
-                                }
-                                return .Undefined
-                            }
-                            _ => {}
-                        }
-                    }
-                    let ov = ctx.lookup(env, sc, name)
-                    return match ov {
-                        .Array { items } => {
-                            let k = uival_num(iv).to_i64()
-                            if k >= 0i64 && k.to_u64() < items.len() { items[k.to_u64()].clone_val() } else { .Undefined }
-                        }
-                        .Object { .. } | .StateObj | .LocalObj { .. } | .EventObj { .. } | .FrameObj | .GameObj | .LiveStateObj => ctx.get_prop(env, ov, uival_str(iv))
-                        _ => .Undefined
-                    }
-                }
+            if obj < env.script.exprs.len() && env.script.exprs[obj] is .Ident { name } {
+                let key = ctx.eval_expr(env, ie, mut sc)
+                if ctx.find(sc, name) is .Some(v) && ui_index(v, key) is .Some(part) { return move part }
+                let ov = ctx.lookup(env, sc, name)
+                return ctx.get_index(env, ov, key)
             }
             let ov = ctx.eval_expr(env, obj, mut sc)
-            let iv = ctx.eval_expr(env, ie, mut sc)
-            match ov {
-                .Array { items } => {
-                    let k = uival_num(iv).to_i64()
-                    if k >= 0i64 && k.to_u64() < items.len() { items[k.to_u64()].clone_val() } else { .Undefined }
-                }
-                .Object { .. } | .StateObj | .LocalObj { .. } | .EventObj { .. } | .FrameObj | .GameObj | .LiveStateObj => ctx.get_prop(env, ov, uival_str(iv))
-                _ => .Undefined
-            }
+            let key = ctx.eval_expr(env, ie, mut sc)
+            ctx.get_index(env, ov, key)
         }
         .Call { callee, args, optional } => {
-            if callee < env.script.exprs.len() {
-                if env.script.exprs[callee] is .Ident { name } && name == "__jsx" {
-                    return ctx.eval_jsx_call(env, args.view_of(), mut sc)
-                }
+            if callee >= env.script.exprs.len() { return .Undefined }
+            if env.script.exprs[callee] is .Ident { name } && name == "__jsx" {
+                return ctx.eval_jsx_call(env, args.view_of(), mut sc)
             }
-            if callee < env.script.exprs.len() {
-                if env.script.exprs[callee] is .Member { obj, prop, optional: mopt } {
-                    if (prop == "map" || prop == "filter" || prop == "some" || prop == "find")
-                        && args.len() == 1u64
-                        && obj < env.script.exprs.len()
-                        && args[0u64] < env.script.exprs.len()
-                        && env.script.exprs[obj] is .Ident { name }
-                        && env.script.exprs[args[0u64]] is .Arrow { .. }
-                    {
-                        if sc.get_view(name) is .None {
-                            if ctx.globals.index_of(name) is .Some(gi) {
-                                if ctx.globals.vals[gi] is .Array { .. } {
-                                    return ctx.eval_global_arrow_iter(env, gi, prop, args[0u64], sc)
-                                }
-                            }
-                        }
-                    }
-                    let eval_args = Vec.with_capacity<UiVal>(args.len())
-                    for i in 0u64..args.len() { eval_args.push(ctx.eval_expr(env, args[i], mut sc)) }
-                    if prop != "push" && obj < env.script.exprs.len() {
-                        if env.script.exprs[obj] is .Ident { name } {
-                            if sc.get_view(name) is .Some(rv) {
-                                if (mopt || optional) && ((rv is .Null) || (rv is .Undefined)) {
-                                    return .Undefined
-                                }
-                                return ctx.call_method(env, rv, prop, eval_args.view_of())
-                            }
-                        }
-                    }
-                    let recv = ctx.eval_expr(env, obj, mut sc)
-                    if (mopt || optional) && ((recv is .Null) || (recv is .Undefined)) {
-                        return .Undefined
-                    }
-                    if prop == "push" && recv is .Array { items } {
-                        let values = Vec.with_capacity<UiVal>(items.len()+eval_args.len())
-                        for item in items { values.push(item.clone_val()) }
-                        for item in eval_args { values.push(item.clone_val()) }
-                        let count = values.len()
-                        let assigned = UiVal.Array { items:move values }
-                        if env.script.exprs[obj] is .Ident { name } { ctx.assign_name(mut sc,name,move assigned) }
-                        else { ctx.assign_property(env, obj,assigned,mut sc) }
-                        return .Num { v:count.to_f64() }
-                    }
-                    return ctx.call_method(env, recv, prop, eval_args.view_of())
-                }
+            if env.script.exprs[callee] is .Member { obj, prop, optional: mopt } {
+                return ctx.eval_method_call(env, idx, obj, prop, args.view_of(), mopt, optional, mut sc)
             }
-            let eval_args = Vec.with_capacity<UiVal>(args.len())
-            for i in 0u64..args.len() { eval_args.push(ctx.eval_expr(env, args[i], mut sc)) }
+            let eval_args = ctx.eval_items(env, args.view_of(), mut sc)
             let fv = ctx.eval_expr(env, callee, mut sc)
             if optional && ((fv is .Null) || (fv is .Undefined)) { return .Undefined }
+            if ctx.error.is_empty() { ctx.at = idx }
+            if !ui_can_call(fv) {
+                let what = match env.script.exprs[callee] { .Ident { name } => "`${name}`", _ => "This value" }
+                return ctx.fail_with("${what} is not a function")
+            }
             ctx.call_callable(env, fv, eval_args.view_of())
         }
         .Update { target, before, increment } => {
@@ -492,7 +364,7 @@ fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiSco
                 match env.script.exprs[target] {
                     .Ident { name } => ctx.assign_name(mut sc,name,UiVal.Num { v: next })
                     .Member { .. } | .Index { .. } => ctx.assign_property(env, target,UiVal.Num { v: next },mut sc)
-                    _ => { ctx.error = "Invalid increment target" }
+                    _ => { let _ = ctx.fail_with("Invalid increment target") }
                 }
             }
             .Num { v: if before { next } else { prev } }
@@ -519,5 +391,61 @@ fn UiEvalCtx.eval_expr(mut ctx: UiEvalCtx, env: EvalEnv, idx: u64, mut sc: UiSco
             }
             .Closure { params: move ps, body_expr, body_stmt, env_keys: move eks, env_vals: move evs }
         }
+        .Spread { arg } => ctx.eval_expr(env, arg, mut sc)
+        .Entry { key, val } => {
+            let name = uival_str(ctx.eval_expr(env, key, mut sc))
+            let v = ctx.eval_expr(env, val, mut sc)
+            .Object { keys: [name].to_vec(), vals: one_value(move v) }
+        }
+        .Default { val, otherwise } => {
+            let v = ctx.eval_expr(env, val, mut sc)
+            if v is .Undefined { ctx.eval_expr(env, otherwise, mut sc) } else { move v }
+        }
+        .Without { obj, keys } => {
+            let whole = ctx.eval_expr(env, obj, mut sc)
+            let .Object { keys: names, vals } = ctx.plain(env, move whole) else { return .Object { keys: Vec.new<str>(), vals: Vec.new<UiVal>() } }
+            let (left, kept) = (Vec.new<str>(), Vec.new<UiVal>())
+            for i in 0u64..names.len() {
+                if keys.contains(names[i]) { continue }
+                left.push(names[i].clone())
+                kept.push(vals[i].clone_val())
+            }
+            .Object { keys: move left, vals: move kept }
+        }
+        .Fault { why } => {
+            if ctx.error.is_empty() { ctx.at = idx }
+            ctx.fail_with(why)
+        }
     }
+}
+
+/// A field that is there already keeps its place among the others.
+priv fn put_field(mut keys: Vec<str>, mut vals: Vec<UiVal>, key: str, move v: UiVal) {
+    for i in 0u64..keys.len() { if keys[i] == key { vals[i] = move v; return } }
+    keys.push(key.clone())
+    vals.push(move v)
+}
+
+priv fn one_value(move v: UiVal) -> Vec<UiVal> {
+    let out = Vec.with_capacity<UiVal>(1u64)
+    out.push(move v)
+    out
+}
+
+/// A number as the operators on bits see it: whole, and within 32 bits with a sign.
+priv fn ui_int32(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
+    let whole = std.f64.trunc(v)
+    let within = whole - std.f64.floor(whole / 4294967296.0) * 4294967296.0
+    if within >= 2147483648.0 { within - 4294967296.0 } else { within }
+}
+
+priv fn ui_bits(op: u8, a: f64, b: f64) -> f64 {
+    let bits = |v: f64| -> u64 { let w = ui_int32(v); (if w < 0.0 { w + 4294967296.0 } else { w }).to_u64() }
+    let (x, y) = (bits(a), bits(b))
+    let by = y & 31u64
+    if op == TK_USHR { return (x >> by).to_f64() }
+    if op == TK_SHR { return std.f64.floor(ui_int32(a) / (1u64 << by).to_f64()) }
+    let made = if op == TK_BIT_AND { x & y } else if op == TK_BIT_OR { x | y } else if op == TK_BIT_XOR { x ^ y } else { (x << by) & 0xffffffffu64 }
+    ui_int32(made.to_f64())
 }

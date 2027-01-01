@@ -14,7 +14,7 @@
 ///     6. `megaLights: true` with emissive mesh (`EmissiveMeshCdf`) & analytical area lights
 ///        (`Sphere`/`Quad`/`Disk`/`Tube`): executes inside `Painter.draw_deformed` with non-zero
 ///        pixel delta, `mega_lights_emissive_cdf_active() == true`, and 0 leaks.
-///     7. `eyePhotoreal: true` + `naniteTessellation: true` + ALL 7 W13 toggles active simultaneously
+///     7. `eyePhotoreal: true` + `naniteExt: true` + ALL 7 W13 toggles active simultaneously
 ///        + live resize + dynamic toggle-off + full `Painter.leave` -> `live_count == 0`,
 ///        `retired_count == 0`, `validation_errors == 0`!
 namespace pe.ffi.wgpu
@@ -294,7 +294,7 @@ priv fn w13w_build_scene(
 }
 
 priv fn w13w_append_box_verts(
-    mut verts: Vec<pe_nanite_ext.TessCoarseVertGpu>,
+    mut verts: Vec<pe_nanite_ext.AssemblyVertGpu>,
     mut indices: Vec<u32>,
     bmin: pe_math.Vec3,
     bmax: pe_math.Vec3,
@@ -310,7 +310,7 @@ priv fn w13w_append_box_verts(
     let center = bmin.add(bmax).scale(0.5f32)
     for i in 0u64..8u64 {
         let n = corners[i].sub(center).normalize()
-        verts.push(pe_nanite_ext.TessCoarseVertGpu.make(corners[i], n, pe_math.Vec2.new((i & 1u64).to_f32(), ((i >> 1u64) & 1u64).to_f32())))
+        verts.push(pe_nanite_ext.AssemblyVertGpu.make(corners[i], n, pe_math.Vec2.new((i & 1u64).to_f32(), ((i >> 1u64) & 1u64).to_f32())))
     }
     let idx: [u32; 36] = [
         4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
@@ -352,7 +352,7 @@ test "W13-WIRE-1-METAL-1: Default Painter allocates 0 W13 GPU stages and retires
         }
         assert !t.has_w13_resources()
         assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
-        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !nanite.has_nanite_tessellation() && !ext.lighting.has_neural_radiance_cache()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !nanite.has_gpu() && !ext.lighting.has_neural_radiance_cache()
         w13w_send_checked(ctx, mut k.dev, "w13w_default_open")
 
         assert atmo.prepare_weather_surface(mut k, t, p, true) is .Ok(())
@@ -377,9 +377,9 @@ test "W13-WIRE-1-METAL-1: Default Painter allocates 0 W13 GPU stages and retires
         assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !nanite.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu() && !ext.lighting.has_any_gpu()
         assert t.ext_mask == pe_plugin.EXT_NONE
         assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
-        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !nanite.has_nanite_tessellation() && !ext.lighting.has_neural_radiance_cache()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !nanite.has_gpu() && !ext.lighting.has_neural_radiance_cache()
         assert !photo.uses_rvt() && !atmo.uses_weather_surface() && !ext.subsurface.uses_sss_profiles()
-        assert !ext.bloom.uses_fft_bloom() && !photo.uses_eye_photoreal() && !nanite.uses_nanite_tessellation() && !ext.lighting.uses_neural_radiance_cache()
+        assert !ext.bloom.uses_fft_bloom() && !photo.uses_eye_photoreal() && !nanite.uses_nanite_ext() && !ext.lighting.uses_neural_radiance_cache()
 
         nanite.retire(mut k.dev)
         photo.retire(mut k.dev)
@@ -1010,18 +1010,18 @@ test "W13-WIRE-1-METAL-6: game.json megaLights:true with EmissiveMeshCdf + analy
     }
 }
 
-test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+Asm+Skinned DQ) + resize + toggle-off + Painter.leave 0 leaks" {
+test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Asm+Skinned DQ) + resize + toggle-off + Painter.leave 0 leaks" {
     provide { WgpuRaw, std.sys.Env.Snapshot, card_turn.Shared } {
         let (ctx, feats, max_bl) = w13w_open_ctx()
         defer { WgpuRaw.context_destroy(ctx) }
         WgpuRaw.clear_resources(ctx)
         let (w, h) = (192u32, 128u32)
 
-        let env = w13w_parse_game_env("\"rain\":0.6,\"renderToggles\":{\"rvt\":true,\"weatherSurface\":true,\"sssProfiles\":true,\"fftBloom\":true,\"eyePhotoreal\":true,\"restirGiPt\":true,\"neuralRadianceCache\":true,\"naniteTessellation\":true}")
+        let env = w13w_parse_game_env("\"rain\":0.6,\"renderToggles\":{\"rvt\":true,\"weatherSurface\":true,\"sssProfiles\":true,\"fftBloom\":true,\"eyePhotoreal\":true,\"restirGiPt\":true,\"neuralRadianceCache\":true,\"naniteExt\":true}")
         let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
         assert opts.toggles.rvt && opts.toggles.weather_surface && opts.toggles.sss_profiles
         assert opts.toggles.fft_bloom && opts.toggles.eye_photoreal && opts.toggles.restir_gi_pt
-        assert opts.toggles.neural_radiance_cache && opts.toggles.nanite_tessellation
+        assert opts.toggles.neural_radiance_cache && opts.toggles.nanite_ext
 
         let k = pe_render.Keeper.new(w, h, 1u64 << 30u64)
         k.dev.features = feats
@@ -1046,17 +1046,12 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
             pe_math.vec3(0.15f32, 0.05f32, 1.0f32).normalize(), .OceanBlue,
         )
 
-        // Populate all 3 Nanite 2.0 stages (Adaptive Tessellation + Assemblies + Skinned DQ) via `pe-nanite-ext`!
-        let t_verts = Vec.new<pe_nanite_ext.TessCoarseVertGpu>()
+        // Populate both Nanite 2.0 stages (Assemblies + Skinned DQ) via `pe-nanite-ext`!
+        let t_verts = Vec.new<pe_nanite_ext.AssemblyVertGpu>()
         let t_idxs = Vec.new<u32>()
         let bmin = pe_math.vec3(-1.0f32, 0.0f32, -3.5f32)
         let bmax = pe_math.vec3(1.0f32, 2.0f32, -1.5f32)
         let (ft, tc, vc) = w13w_append_box_verts(mut t_verts, mut t_idxs, bmin, bmax)
-        let patches: [pe_nanite_ext.DicePatchGpu; 1] = [
-            pe_nanite_ext.DicePatchGpu.make(ft, tc, 0u32, 1u32, 0.06f32, 0.5f32, pe_math.Vec2.new(1.0f32, 1.0f32), bmin, bmax, 4u32, pe_nanite_ext.TESS_HEIGHT_ANALYTIC),
-        ]
-        nanite.upload_tess_scene(mut k.dev, patches, t_verts.view_of(), t_idxs.view_of(), 8192u32)?
-
         let parts: [pe_nanite_ext.AssemblyPartDesc; 1] = [
             pe_nanite_ext.AssemblyPartDesc.make(bmin, bmax, 0.05f32, ft, tc, vc, 10u32),
         ]
@@ -1127,8 +1122,8 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         assert photo.has_eye_photoreal() && photo.uses_eye_photoreal() && photo.eye_photoreal_draws() == 1u64
         assert photo.eye_photoreal_target_image() is .Some(_)
         assert t.uses_ext_lighting() && ext.lighting.has_neural_radiance_cache() && ext.lighting.uses_neural_radiance_cache()
-        assert nanite.has_nanite_tessellation() && nanite.uses_nanite_tessellation()
-        assert nanite.last_tess_used && nanite.last_asm_used && nanite.last_skinned_used
+        assert nanite.has_gpu() && nanite.uses_nanite_ext()
+        assert nanite.last_asm_used && nanite.last_skinned_used
 
         // Live resize + Frame 2 -> zero validation errors, all 7 stages continue seamlessly!
         p.lens.width = 160u32
@@ -1153,7 +1148,7 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
         assert k.dev.complete_fence(f2)
         assert photo.eye_photoreal_draws() == 2u64 && ext.bloom.dispatches() == 1u64 && ext.subsurface.dispatches() == 1u64
-        assert nanite.last_tess_used && nanite.last_asm_used && nanite.last_skinned_used
+        assert nanite.last_asm_used && nanite.last_skinned_used
 
         // Toggle ALL 7 W13 stages OFF -> strictly 0 W13 resources retained!
         let off_toggles = pe_render.RenderToggles.default()
@@ -1166,7 +1161,7 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
         assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !nanite.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu() && !ext.lighting.has_any_gpu()
         assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
-        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !nanite.has_nanite_tessellation() && !ext.lighting.has_neural_radiance_cache()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !nanite.has_gpu() && !ext.lighting.has_neural_radiance_cache()
 
         // Full Painter.leave teardown -> live_count == 0, retired_count == 0, validation_errors == 0!
         atmo.retire_with_keeper(mut k)
@@ -1174,7 +1169,7 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         nanite.retire(mut k.dev)
         pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
         w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_all7")
-        w13w_append_report("W13W_7_ALL_SEVEN_W13 | rvt=ok weather=ok sss=ok fft=ok eye=ok nrc=ok nanite=tess+asm+skin resize=ok toggle_off=0_res leaks=0 val_errors=0")
+        w13w_append_report("W13W_7_ALL_SEVEN_W13 | rvt=ok weather=ok sss=ok fft=ok eye=ok nrc=ok nanite=asm+skin resize=ok toggle_off=0_res leaks=0 val_errors=0")
     }
 }
 
@@ -1244,7 +1239,7 @@ test "W13-WIRE-1-METAL-8: game.json eyePhotoreal:true projects live 5-phenomenon
     }
 }
 
-test "W13-WIRE-1-METAL-9: game.json naniteTessellation:true auto-extracts Picture meshes & composites live pixel delta with 0 manual uploads & 0 leaks" {
+test "W13-WIRE-1-METAL-9: game.json naniteExt:true auto-extracts Picture meshes & composites live pixel delta with 0 manual uploads & 0 leaks" {
     provide { WgpuRaw, std.sys.Env.Snapshot, card_turn.Shared } {
         let (ctx, feats, max_bl) = w13w_open_ctx()
         defer { WgpuRaw.context_destroy(ctx) }
@@ -1255,9 +1250,9 @@ test "W13-WIRE-1-METAL-9: game.json naniteTessellation:true auto-extracts Pictur
         for mode in 0u32..2u32 {
             WgpuRaw.clear_resources(ctx)
             let env = w13w_parse_game_env(if mode == 0u32 {
-                "\"renderToggles\":{\"naniteTessellation\":false}"
+                "\"renderToggles\":{\"naniteExt\":false}"
             } else {
-                "\"renderToggles\":{\"naniteTessellation\":true}"
+                "\"renderToggles\":{\"naniteExt\":true}"
             })
             let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
             let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
@@ -1280,11 +1275,11 @@ test "W13-WIRE-1-METAL-9: game.json naniteTessellation:true auto-extracts Pictur
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
             if mode == 0u32 {
-                assert !nanite.has_nanite_tessellation() && !nanite.uses_nanite_tessellation()
+                assert !nanite.has_gpu() && !nanite.uses_nanite_ext()
                 px_off = w13w_read_picture_rgba(ctx, w, h)
             } else {
-                assert nanite.has_nanite_tessellation() && nanite.uses_nanite_tessellation()
-                assert nanite.last_tess_used && nanite.last_asm_used
+                assert nanite.has_gpu() && nanite.uses_nanite_ext()
+                assert nanite.last_asm_used
                 px_on = w13w_read_picture_rgba(ctx, w, h)
             }
             nanite.retire(mut k.dev)

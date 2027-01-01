@@ -1,0 +1,126 @@
+/// What the scripts have as a level opens: `play.state`, over it the `state` of the level, and over
+/// both the fields that `carry.state` of the request names. The random streams and the timers of the
+/// world begin anew unless the request carries them.
+namespace world
+
+/// What a transition carries besides actors and the camera
+@derive(Eq)
+pub struct LevelKeep {
+    pub state: Vec<str> = []
+    pub weather: bool = false
+    pub timers: bool = false
+    pub streams: bool = false
+}
+
+/// What the scripts have to be given before they run in a new level for the first time
+@derive(Eq)
+pub struct LevelEntry {
+    /// The state that the level opens with, as JSON
+    pub opening: str
+    /// The actors that come along
+    pub actors: Vec<str> = []
+    pub keep: LevelKeep
+}
+
+/// The request has been through `canonical_request`, so its flags are flags.
+fn LevelKeep.read(v: std.json.Value) -> Result<LevelKeep, str> {
+    let on = |name: str| -> bool { v.get_view("carry") is .Some(c) && c.get_view(name) is .Some(.Bool { value: true }) }
+    .Ok(LevelKeep { state: carry_names(v, "state")?, weather: on("weather"), timers: on("worldTimers"), streams: on("worldStreams") })
+}
+
+/// `play.state` with the `state` of a level over it, field by field.
+fn level_opening(play: Play, level: str) -> Result<str, str> {
+    let .Some(plan) = play.levels else { return .Ok(play.state_json.clone()) }
+    for scene in plan.scenes {
+        if scene.id != level { continue }
+        let .Some(own) = scene.state_json else { break }
+        return overlaid(play.state_json, own)
+    }
+    .Ok(play.state_json.clone())
+}
+
+priv fn overlaid(base: str, over: str) -> Result<str, str> {
+    let .Ok(top) = json_parse(over) else { return .Err("the state of a level must be JSON") }
+    let .Ok(under) = json_parse(base) else { return .Err("initial state must be JSON") }
+    .Ok(arcade_merge_json_objs(under, top).encode())
+}
+
+/// The named fields of a state. One that it doesn't have keeps its opening value.
+priv fn named_fields(state: str, names: [str]) -> Result<str, str> {
+    let out = std.json.object()
+    let .Ok(v) = json_parse(state) else { return .Err("carry.state needs a state in JSON") }
+    for name in names { if v.get_view(name) is .Some(x) { out.push(name, x.to_owned()) } }
+    .Ok(out.finish().encode())
+}
+
+/// The state on the first tick of a level. `begun` is what the script itself begins with.
+fn LevelEntry.state(e: LevelEntry, begun: str, before: str) -> Result<str, str> {
+    let opening = if e.opening == "null" { begun.clone() } else { overlaid(begun, e.opening)? }
+    if e.keep.state.is_empty() { return .Ok(move opening) }
+    overlaid(opening, named_fields(before, e.keep.state.view_of())?)
+}
+
+fn Arcade.enters_level(a: Arcade) -> bool { a.runtime.levels is .Some(lv) && lv.entering is .Some(_) }
+
+/// Hand over the entry if the level is new. The scripts get it once.
+fn Arcade.take_level_entry(mut a: Arcade) -> Option<LevelEntry> {
+    if !a.enters_level() { return .None }
+    let .Some(lv) = a.runtime.levels.take() else { return .None }
+    let entry = lv.entering.take()
+    a.runtime.levels = .Some(move lv)
+    move entry
+}
+
+/// Whether a script has asked in this tick for a transition that carries fields of the state
+fn Arcade.asks_to_keep_state(a: Arcade, tick: u32) -> bool {
+    a.runtime.levels is .Some(lv) && lv.requested_tick == tick && lv.loader.pending is .Some(_) && !lv.pending_keep.state.is_empty()
+}
+
+/// A name in `carry.state` that the state doesn't have is a mistake that would only show in the next level.
+/// `state` is what the scripts left in this tick.
+pub fn Arcade.check_level_request(a: Arcade, tick: u32, state: str) -> Result<(), str> {
+    if !a.asks_to_keep_state(tick) { return .Ok(()) }
+    let .Some(lv) = a.runtime.levels else { return .Ok(()) }
+    let .Ok(v) = json_parse(state) else { return .Err("carry.state needs a state in JSON") }
+    for name in lv.pending_keep.state {
+        if v.get_view(name) is .None { return .Err("level: carry.state names \"${name}\", which the state doesn't have") }
+    }
+    .Ok(())
+}
+
+/// The timers and messages of actors that come along. The world's own timers come along if asked for.
+fn SdkStore.keep_for_level(mut s: SdkStore, before: SdkStore, carried: [str], timers: bool) {
+    let comes = |id: str| -> bool { for c in carried { if c == id { break true } } else { false } }
+    for t in before.timers {
+        if if t.owner_actor.is_empty() { timers } else { comes(t.owner_actor) } { s.timers.push(t.clone_timer()) }
+    }
+    for m in before.inbox { if comes(m.from_actor) && comes(m.to_actor) { s.inbox.push(m.clone_msg()) } }
+}
+
+/// The same for a compiled game. Its actors take their timers with them as they leave.
+priv fn ScriptStore.leave_level(mut s: ScriptStore, plan: ScriptPlan, carried: [str], timers: bool) {
+    if !timers {
+        let all = std.mem.take(mut s.timers)
+        for t in move all { if t.owner != OWNER_WORLD { s.timers.push(move t) } }
+    }
+    let comes = |owner: u32| -> bool {
+        if owner == OWNER_WORLD { return false }
+        let id: view str = plan.actors[plan.owner_actor(owner).to_u64()].id
+        for c in carried { if c == id { break true } } else { false }
+    }
+    let queue = std.mem.take(mut s.queue)
+    for m in move queue { if comes(m.source) && comes(m.target) { s.queue.push(move m) } }
+    s.results = []
+}
+
+/// The world script begins anew in the new level, with the fields that it carries.
+fn ScriptRun.enter_level<P: pe.Program>(mut r: ScriptRun<P>, entry: LevelEntry) -> Result<(), str> {
+    let (before, streams) = r.state_of(OWNER_WORLD)?
+    // A linked game may keep its state to itself. It takes none from outside, not even what it has just told.
+    if before.is_empty() || r.make_world(before, streams) is .Some(_) { return .Ok(()) }
+    if r.make_world("", "{}") is .Some(why) { return .Err(why) }
+    let (begun, fresh) = r.state_of(OWNER_WORLD)?
+    if r.make_world(entry.state(begun, before)?, if entry.keep.streams { streams } else { fresh }) is .Some(why) { return .Err(why) }
+    r.store.leave_level(r.plan, entry.actors.view_of(), entry.keep.timers)
+    .Ok(())
+}

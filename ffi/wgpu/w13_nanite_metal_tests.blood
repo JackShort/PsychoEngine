@@ -1,16 +1,8 @@
 /// Wave W13-2 Real Apple M2 Max Metal GPU Verification & Benchmark Suite:
 ///   0. `W13-METAL-0`: Offline Tint + real Metal WGSL validation for portable, `FEAT_SUBGROUPS`,
-///      `FEAT_SHADER_INT64_ATOMIC` (`atomic<u64>`) dual variants, plus Tessellation, Assemblies,
-///      and Skinned Nanite compute shaders (0 browser WGSL lints, 0 validation errors, 0 leaks).
-///   1. `W13-METAL-1`: Adaptive Heightmap / Displacement Micro-Triangle Tessellation
-///      (`AdaptiveTessStage` + `DicePatchGpu`): 0-alloc idle proof, R16 & RGBA8 heightmap
-///      displacement pixel-delta > 0 vs flat base, crack-free shared-edge continuity with distinct
-///      per-edge tessellation factors, and clean LOD reduction at distance.
-///   2. `W13-METAL-2`: Single-Pass 64-Bit/Portable Atomic SW Micro-Triangle Rasterizer
-///      (`vis_raster_micro_tris_single_pass` & `vis_raster_micro_tris_packed`): >= 99% exact
-///      pixel agreement vs CPU top-left reference on depth & payload across heavy overdraw,
-///      backface culling, `<= 64 px` SW vs `> 64 px` HW indirect routing, AND real Metal GPU
-///      hardware-timestamped Mtri/s throughput benchmark!
+///      `FEAT_SHADER_INT64_ATOMIC` (`atomic<u64>`) dual variants, plus Assemblies and Skinned Nanite compute shaders (0 browser WGSL lints, 0 validation errors, 0 leaks).
+///   2. `W13-METAL-2`: the software rasters of clusters agree with the plain-code reference on depth
+///      and payload, over a closed sheet, a pile with ties, back faces and large triangles.
 ///   3. `W13-METAL-3`: Nanite Assemblies (`AssemblyPartDesc` + `AssemblyNodeInstance`):
 ///      128 instanced multi-part assemblies (768 part instances) sharing 4 parts in VRAM
 ///      (> 10x VRAM savings), GPU frustum + Reverse-Z Hi-Z occlusion culling, material overrides,
@@ -50,10 +42,6 @@ priv fn w13_2_take_bytes(ctx: u64, req_id: u32, byte_len: u64) -> Vec<u8> needs 
     }
     assert got == byte_len.to_i64()
     out
-}
-
-priv fn w13_2_read_u64_le(b: [u8], off: u64) -> u64 {
-    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4u64).to_u64() << 32u64)
 }
 
 priv fn w13_2_tint_check(source: str) needs { WgslRaw, std.test.Asserts } {
@@ -148,7 +136,7 @@ priv fn w13_2_make_hiz_texture(
 }
 
 priv fn w13_2_append_box_mesh(
-    mut verts: Vec<pe_nanite_ext.TessCoarseVertGpu>,
+    mut verts: Vec<pe_nanite_ext.AssemblyVertGpu>,
     mut indices: Vec<u32>,
     bmin: pe_math.Vec3,
     bmax: pe_math.Vec3,
@@ -166,7 +154,7 @@ priv fn w13_2_append_box_mesh(
     let center = bmin.add(bmax).scale(0.5f32)
     for i in 0u64..8u64 {
         let n = corners[i].sub(center).normalize()
-        verts.push(pe_nanite_ext.TessCoarseVertGpu.make(corners[i], n, pe_math.Vec2.new((i & 1u64).to_f32(), ((i >> 1u64) & 1u64).to_f32())))
+        verts.push(pe_nanite_ext.AssemblyVertGpu.make(corners[i], n, pe_math.Vec2.new((i & 1u64).to_f32(), ((i >> 1u64) & 1u64).to_f32())))
     }
     let box_idx: [u32; 36] = [
         4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
@@ -180,15 +168,10 @@ priv fn w13_2_append_box_mesh(
     (first_tri, 12u32, 8u32)
 }
 
-test "W13-METAL-0: Offline Tint + Metal WGSL validation for dual-variant single-pass SW raster, tessellation, assemblies, and skinned Nanite" {
+test "W13-METAL-0: Offline Tint + Metal WGSL validation for dual-variant single-pass SW raster, assemblies, and skinned Nanite" {
     // 1. Struct layout sizes lockstep across Blood @gpu_layout and WGSL
-    assert std.GpuLayout.gpu_size<pe_render.SwMicroTriGpu>() == 64u64
-    assert std.GpuLayout.gpu_size<pe_render.SwHwIndirectArgsGpu>() == 32u64
     assert std.GpuLayout.gpu_size<pe_render.VisMergeParamsGpu>() == 48u64
-    assert std.GpuLayout.gpu_size<pe_nanite_ext.TessConfigGpu>() == 128u64
-    assert std.GpuLayout.gpu_size<pe_nanite_ext.DicePatchGpu>() == 64u64
-    assert std.GpuLayout.gpu_size<pe_nanite_ext.TessCoarseVertGpu>() == 32u64
-    assert std.GpuLayout.gpu_size<pe_nanite_ext.TessStatsGpu>() == 32u64
+    assert std.GpuLayout.gpu_size<pe_nanite_ext.AssemblyVertGpu>() == 32u64
     assert std.GpuLayout.gpu_size<pe_nanite_ext.AssemblyPartDesc>() == 64u64
     assert std.GpuLayout.gpu_size<pe_nanite_ext.AssemblyNodeInstance>() == 64u64
     assert std.GpuLayout.gpu_size<pe_nanite_ext.AssemblyRootInstance>() == 64u64
@@ -224,8 +207,6 @@ test "W13-METAL-0: Offline Tint + Metal WGSL validation for dual-variant single-
         assert !src.contains("/*OE_VIS_PACKED_MODE")
         assert src.contains("vis_raster_sw_depth") && src.contains("vis_raster_sw_payload")
         assert src.contains("vis_raster_single_pass_packed")
-        assert src.contains("vis_raster_micro_tris_depth") && src.contains("vis_raster_micro_tris_payload")
-        assert src.contains("vis_raster_micro_tris_packed")
         if v_cfg.subgroups {
             assert src.contains("enable subgroups;")
         } else {
@@ -238,18 +219,13 @@ test "W13-METAL-0: Offline Tint + Metal WGSL validation for dual-variant single-
     }
 
     let merge_wgsl = pe_render.vis_merge_to_color_wgsl()
-    let tess_wgsl = pe_nanite_ext.nanite_tess_dice_wgsl()
     let asm_wgsl = pe_nanite_ext.nanite_assembly_wgsl()
     let skin_wgsl = pe_nanite_ext.nanite_skinned_wgsl()
     assert !asm_wgsl.contains("asm_commit_single_pass") && asm_wgsl.contains("nanite_assembly_sw_raster_depth") && asm_wgsl.contains("nanite_assembly_sw_raster_payload")
     assert !skin_wgsl.contains("skin_commit_single_pass") && skin_wgsl.contains("nanite_skinned_sw_raster_depth") && skin_wgsl.contains("nanite_skinned_sw_raster_payload")
-    assert tess_wgsl.contains("nanite_tess_raster_depth") && tess_wgsl.contains("nanite_tess_raster_payload")
     assert pe_render.find_wgsl_hidden_builtins(merge_wgsl).is_empty()
     assert pe_render.find_wgsl_unclear_operators(merge_wgsl).is_empty()
     assert pe_render.find_wgsl_lost_stores(merge_wgsl).is_empty()
-    assert pe_render.find_wgsl_hidden_builtins(tess_wgsl).is_empty()
-    assert pe_render.find_wgsl_unclear_operators(tess_wgsl).is_empty()
-    assert pe_render.find_wgsl_lost_stores(tess_wgsl).is_empty()
     assert pe_render.find_wgsl_hidden_builtins(asm_wgsl).is_empty()
     assert pe_render.find_wgsl_unclear_operators(asm_wgsl).is_empty()
     assert pe_render.find_wgsl_lost_stores(asm_wgsl).is_empty()
@@ -267,7 +243,6 @@ test "W13-METAL-0: Offline Tint + Metal WGSL validation for dual-variant single-
             }
         }
         w13_2_tint_check(merge_wgsl)
-        w13_2_tint_check(tess_wgsl)
         w13_2_tint_check(asm_wgsl)
         w13_2_tint_check(skin_wgsl)
     }
@@ -300,10 +275,7 @@ test "W13-METAL-0: Offline Tint + Metal WGSL validation for dual-variant single-
             let p1 = k.dev.create_compute_pipeline(0u32, sm, "vis_raster_sw_depth", false)?
             let p2 = k.dev.create_compute_pipeline(0u32, sm, "vis_raster_sw_payload", false)?
             let p3 = k.dev.create_compute_pipeline(0u32, sm, "vis_raster_single_pass_packed", false)?
-            let p4 = k.dev.create_compute_pipeline(0u32, sm, "vis_raster_micro_tris_depth", false)?
-            let p5 = k.dev.create_compute_pipeline(0u32, sm, "vis_raster_micro_tris_payload", false)?
-            let p6 = k.dev.create_compute_pipeline(0u32, sm, "vis_raster_micro_tris_packed", false)?
-            k.let_go([p0.lease, p1.lease, p2.lease, p3.lease, p4.lease, p5.lease, p6.lease, sm.lease])
+            k.let_go([p0.lease, p1.lease, p2.lease, p3.lease, sm.lease])
             compiled_variants += 1u32
         }
         assert compiled_variants == (if has_sg { 8u32 } else { 4u32 })
@@ -323,7 +295,34 @@ test "W13-METAL-0: Offline Tint + Metal WGSL validation for dual-variant single-
     }
 }
 
-test "W13-METAL-1: Adaptive Heightmap/Displacement Micro-Triangle Tessellation (R16 + RGBA8, Crack-Free, LOD, 0-Alloc Idle)" {
+/// Where `p` stands on a screen of `w` by `h` pixels, with its Reverse-Z depth, as the shader has it.
+priv fn w13_2_on_screen(vp: pe_math.Mat4, p: pe_math.Vec3, w: u32, h: u32) -> [f32; 3] {
+    let c = vp.mul_vec4(pe_math.vec4(p.x, p.y, p.z, 1.0f32))
+    let iw = 1.0f32 / c.w
+    [(c.x * iw * 0.5f32 + 0.5f32) * w.to_f32(), (c.y * iw * -0.5f32 + 0.5f32) * h.to_f32(), c.z * iw]
+}
+
+priv fn w13_2_run(mut e: pe_gpu_abi.CommandEncoder, name: str, pipe: pe_gpu_abi.ComputePipeline, group: pe_gpu_abi.BindGroup, x: u32) {
+    e.begin_compute_pass(name)
+    e.set_compute_pipeline(pipe)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+    e.dispatch_workgroups(x, 1u32, 1u32)
+    e.end_compute_pass()
+}
+
+/// The resources that the cluster passes read, without the targets that they write.
+priv fn w13_2_cluster_reads(
+    frame: pe_gpu_abi.Buffer, queue: pe_gpu_abi.Buffer, indices: pe_gpu_abi.Buffer, instances: pe_gpu_abi.Buffer,
+    joints: pe_gpu_abi.Buffer, cfg: pe_gpu_abi.Buffer, vertices: pe_gpu_abi.Buffer,
+) -> Vec<pe_gpu_abi.BindGroupEntry> {
+    [
+        pe_render.whole(0u32, frame), pe_render.whole(1u32, queue), pe_render.whole(3u32, indices),
+        pe_render.whole(4u32, instances), pe_render.whole(5u32, joints), pe_render.whole(17u32, cfg),
+        pe_render.whole(60u32, vertices),
+    ]
+}
+
+test "W13-METAL-2: the software rasters of clusters agree with the plain-code reference" {
     provide { WgpuRaw, std.sys.Env.Snapshot, card_turn.Shared } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
@@ -332,7 +331,6 @@ test "W13-METAL-1: Adaptive Heightmap/Displacement Micro-Triangle Tessellation (
         )
         if ctx == 0u64 { assert false; return }
         defer { WgpuRaw.context_destroy(ctx) }
-
         let info = PeWgpuAdapterInfo {
             backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
             features: 0u32, name_len: 0u32, name: [0u8; 96],
@@ -343,602 +341,172 @@ test "W13-METAL-1: Adaptive Heightmap/Displacement Micro-Triangle Tessellation (
         let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
         k.dev.set_features(info.features)
 
-        // 1. Zero-allocation proof when no displaced clusters exist
-        let idle_tess = pe_nanite_ext.AdaptiveTessStage.new_empty()
-        assert !idle_tess.is_allocated() && idle_tess.gpu_bytes == 0u64
-        let no_patches: [pe_nanite_ext.DicePatchGpu; 0] = []
-        let no_verts: [pe_nanite_ext.TessCoarseVertGpu; 0] = []
-        let no_idx: [u32; 0] = []
-        idle_tess.upload_scene(mut k, no_patches, no_verts, no_idx, 1024u32)?
-        assert !idle_tess.is_allocated() && idle_tess.gpu_bytes == 0u64 && k.dev.leases.live_count() == 0u64
+        // Every corner stands on the grid of 1/16 m that the packed vertices keep exactly.
+        let step = 1.0f32 / 16.0f32
+        let corners = Vec.new<pe_math.Vec3>()
+        // The first triangle of each cluster.
+        let starts = Vec.new<u32>()
 
-        // 2. Build a 2x2 coarse quad grid (9 vertices, 8 triangles sharing internal edges)
-        //    sized and viewed obliquely so:
-        //    (a) flat coarse triangles fit <= 64 px SW bbox (real non-zero flat baseline!), AND
-        //    (b) near vs far edges project to DIFFERENT integer tessellation factors (`k_near > k_far`),
-        //        actively exercising our watertight ring-stitch triangulation across shared seams!
-        let coarse_verts = Vec.new<pe_nanite_ext.TessCoarseVertGpu>()
-        for iz in 0u32..3u32 {
-            let fz = iz.to_f32() * 0.5f32
-            let z = -0.85f32 + fz * 1.70f32
-            for ix in 0u32..3u32 {
-                let fx = ix.to_f32() * 0.5f32
-                let x = -0.85f32 + fx * 1.70f32
-                coarse_verts.push(pe_nanite_ext.TessCoarseVertGpu.make(
-                    pe_math.vec3(x, 0.0f32, z),
-                    pe_math.Vec3.unit_y(),
-                    pe_math.Vec2.new(fx, fz),
-                ))
+        // 1. A closed sheet of 10x10 quads that share their edges, all seen from the front.
+        starts.push((corners.len() / 3u64).to_u32())
+        for gy in 0u32..10u32 {
+            for gx in 0u32..10u32 {
+                let x0 = -2.0f32 + gx.to_f32() * 3.0f32 * step
+                let x1 = x0 + 3.0f32 * step
+                let y0 = 2.0f32 - gy.to_f32() * 3.0f32 * step
+                let y1 = y0 - 3.0f32 * step
+                corners.push(pe_math.vec3(x0, y0, 0.0f32)); corners.push(pe_math.vec3(x1, y0, 0.0f32)); corners.push(pe_math.vec3(x1, y1, 0.0f32))
+                corners.push(pe_math.vec3(x0, y0, 0.0f32)); corners.push(pe_math.vec3(x1, y1, 0.0f32)); corners.push(pe_math.vec3(x0, y1, 0.0f32))
             }
         }
-        let coarse_indices: Vec<u32> = [
-            0u32, 3u32, 4u32,  0u32, 4u32, 1u32,
-            1u32, 4u32, 5u32,  1u32, 5u32, 2u32,
-            3u32, 6u32, 7u32,  3u32, 7u32, 4u32,
-            4u32, 7u32, 8u32,  4u32, 8u32, 5u32,
-        ]
-        // Verify CPU canonical edge-factor symmetry `factor(A, B) == factor(B, A)` bit-for-bit!
-        let near_eye = pe_math.vec3(0.0f32, 2.3f32, 3.6f32)
-        let tgt = pe_math.vec3(0.0f32, 0.1f32, 0.0f32)
-        let (vp_near, focal_near, z_near, z_far) = w13_2_make_camera(near_eye, tgt, w, h)
-        let k_ab = pe_nanite_ext.tess_canonical_edge_factor(pe_math.vec3(-0.85f32, 0.0f32, 0.0f32), pe_math.vec3(0.0f32, 0.0f32, 0.85f32), vp_near, focal_near, z_near, 8.0f32, 12u32)
-        let k_ba = pe_nanite_ext.tess_canonical_edge_factor(pe_math.vec3(0.0f32, 0.0f32, 0.85f32), pe_math.vec3(-0.85f32, 0.0f32, 0.0f32), vp_near, focal_near, z_near, 8.0f32, 12u32)
-        let k_far_edge = pe_nanite_ext.tess_canonical_edge_factor(pe_math.vec3(-0.85f32, 0.0f32, -0.85f32), pe_math.vec3(0.0f32, 0.0f32, -0.85f32), vp_near, focal_near, z_near, 8.0f32, 12u32)
-        assert k_ab == k_ba && k_ab > k_far_edge && k_far_edge >= 2u32
+        // 2. 32 triangles over the same pixels, in mixed order, of which four share the nearest place.
+        starts.push((corners.len() / 3u64).to_u32())
+        for i in 0u32..32u32 {
+            let z = if (i % 8u32) == 5u32 { 2.0f32 } else { ((i * 19u32 + 7u32) % 31u32).to_f32() * step }
+            corners.push(pe_math.vec3(-1.75f32, 1.5f32, z)); corners.push(pe_math.vec3(-0.75f32, 1.5f32, z)); corners.push(pe_math.vec3(-1.25f32, 0.5f32, z))
+        }
+        // 3. 32 triangles that turn their back.
+        starts.push((corners.len() / 3u64).to_u32())
+        for i in 0u32..32u32 {
+            let x = 0.5f32 + (i % 4u32).to_f32() * 0.25f32
+            let y = 1.75f32 - (i / 4u32).to_f32() * 0.25f32
+            corners.push(pe_math.vec3(x, y, 0.5f32)); corners.push(pe_math.vec3(x, y - 0.1875f32, 0.5f32)); corners.push(pe_math.vec3(x + 0.1875f32, y, 0.5f32))
+        }
+        // 4. Two large ones, of which the second leaves the screen.
+        starts.push((corners.len() / 3u64).to_u32())
+        corners.push(pe_math.vec3(0.0f32, -0.25f32, 0.5f32)); corners.push(pe_math.vec3(2.0f32, -0.25f32, 0.25f32)); corners.push(pe_math.vec3(1.0f32, -2.0f32, 0.75f32))
+        corners.push(pe_math.vec3(-4.0f32, -0.5f32, 0.0f32)); corners.push(pe_math.vec3(-0.25f32, -0.5f32, 1.0f32)); corners.push(pe_math.vec3(-1.0f32, -4.0f32, 0.0f32))
+        let count = (corners.len() / 3u64).to_u32()
 
-        // 3. Build 32x32 R16 heightmap (smooth central dome/ridge) & RGBA8 equivalent
-        let r16_hm = Vec.with_capacity<u16>(32u64 * 32u64)
-        let rgba8_hm = Vec.with_capacity<u8>(32u64 * 32u64 * 4u64)
-        for hy in 0u32..32u32 {
-            let fy = (hy.to_f32() + 0.5f32) / 32.0f32 - 0.5f32
-            for hx in 0u32..32u32 {
-                let fx = (hx.to_f32() + 0.5f32) / 32.0f32 - 0.5f32
-                let d2 = fx * fx + fy * fy
-                let dome = std.f32.exp(-d2 * 14.0f32)
-                let ridge = 0.5f32 + 0.5f32 * std.f32.cos((fx + fy) * 12.56637f32)
-                let hv = pe_math.f32_clamp(0.15f32 + 0.70f32 * dome + 0.15f32 * ridge, 0.0f32, 1.0f32)
-                r16_hm.push((hv * 65535.0f32).to_u16())
-                let h8 = (hv * 255.0f32).to_u8()
-                rgba8_hm.push(h8); rgba8_hm.push(h8); rgba8_hm.push(h8); rgba8_hm.push(255u8)
+        let eye = pe_math.vec3(0.0f32, 0.0f32, 5.0f32)
+        let (vp, _, _, _) = w13_2_make_camera(eye, pe_math.Vec3.zero(), w, h)
+        let tris = Vec.with_capacity<pe_render.SwRefTri>(count.to_u64())
+        let queue_rows = Vec.new<pe_render.SwCluster>()
+        for ci in 0u64..starts.len() {
+            let end = if ci + 1u64 < starts.len() { starts[ci + 1u64] } else { count }
+            queue_rows.push(pe_render.SwCluster { first_index: starts[ci] * 3u32, tri_count: end - starts[ci], instance: 0u32, packed: pe_render.VIS_PLAIN_INDEX_BIT })
+            for t in starts[ci]..end {
+                let at = t.to_u64() * 3u64
+                tris.push(pe_render.SwRefTri {
+                    p0: w13_2_on_screen(vp, corners[at], w, h)
+                    p1: w13_2_on_screen(vp, corners[at + 1u64], w, h)
+                    p2: w13_2_on_screen(vp, corners[at + 2u64], w, h)
+                    payload: pe_render.vis_pack_payload(ci.to_u32(), t - starts[ci])
+                })
             }
         }
+        let want = pe_render.vis_raster_ref_cpu(tris.view_of(), w, h, true)
+        assert want.drawn_tris == 234u32 && want.culled_tris == 32u32
 
-        let stub = k.dev.create_shader_module("w13_tess_stub", w13_2_stub_vis_wgsl())?
+        let stub = k.dev.create_shader_module("w13_2_stub", w13_2_stub_vis_wgsl())?
         let vis = pe_render.ModelVisibility.new(mut k, [w, h], pe_render.Signals {}, stub, pe_render.FWD_ABSENT_ALL)?
-        let tess = pe_nanite_ext.AdaptiveTessStage.new_empty()
-        let frame_bytes = w13_2_make_global_frame_bytes(near_eye, tgt, w, h)
-        let frame_buf = k.filled(.Rest, "w13_tess_frame", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, frame_bytes.view_of())?
-        let depth_rb = k.buffer(.Rest, "w13_tess_depth_rb", vis.depth.size, gpu.BUF_MAP_READ)?
-        let stats_rb = k.buffer(.Rest, "w13_tess_stats_rb", std.Pod.pod_size<pe_nanite_ext.TessStatsGpu>(), gpu.BUF_MAP_READ)?
+        vis.set_micro_disp_config(mut k, pe_render.SwMicroDispConfigGpu.disabled().with_backface_cull(true))?
+        let (vd, vp_buf) = vis.vis_buffers()
+        let frame_bytes = w13_2_make_global_frame_bytes(eye, pe_math.Vec3.zero(), w, h)
+        let frame_buf = k.filled(.Rest, "w13_2_frame", gpu.BUF_UNIFORM, frame_bytes.view_of())?
+        let vtx = w13_2_pack_plain_model_words(corners.view_of())
+        let vtx_buf = k.filled(.Geometry, "w13_2_vtx", gpu.BUF_STORAGE, vtx.view_of())?
+        let idx_words = [pe_render.VisBinWordGpu { word: i } for i in 0u32..corners.len().to_u32()]
+        let idx_buf = k.filled(.Geometry, "w13_2_idx", gpu.BUF_STORAGE, std.pod.vec_as_bytes<pe_render.VisBinWordGpu>(idx_words))?
+        let inst: Vec<pe_render.ModelInstanceGpu> = [pe_render.ModelInstanceGpu.identity(0u32, 1u32)]
+        let inst_buf = k.filled(.Rest, "w13_2_inst", gpu.BUF_STORAGE, std.pod.vec_as_bytes<pe_render.ModelInstanceGpu>(inst))?
+        let joint: Vec<pe_render.ModelJointGpu> = [pe_render.ModelJointGpu.identity()]
+        let joint_buf = k.filled(.Rest, "w13_2_joint", gpu.BUF_STORAGE, std.pod.vec_as_bytes<pe_render.ModelJointGpu>(joint))?
+        let clusters = queue_rows.len().to_u32()
+        let queue_buf = k.buffer(.Rest, "w13_2_queue", 16u64 + queue_rows.len() * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+        let head: Vec<pe_render.SwQueueHeader> = [pe_render.SwQueueHeader { dispatch_x: clusters, dispatch_y: 1u32, dispatch_z: 1u32, count: clusters }]
+        k.dev.queue_write_buffer(queue_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwQueueHeader>(head))?
+        k.dev.queue_write_buffer(queue_buf, 16u32, std.pod.vec_as_bytes<pe_render.SwCluster>(queue_rows))?
+        let depth_rb = k.buffer(.Rest, "w13_2_depth_rb", vd.size, gpu.BUF_MAP_READ)?
+        let pay_rb = k.buffer(.Rest, "w13_2_pay_rb", vp_buf.size, gpu.BUF_MAP_READ)?
 
-        let patch_disp = pe_nanite_ext.DicePatchGpu.make(
-            0u32, 8u32, 0u32, 1u32, 0.55f32, 0.15f32, pe_math.Vec2.new(1.0f32, 1.0f32),
-            pe_math.vec3(-0.85f32, 0.0f32, -0.85f32), pe_math.vec3(0.85f32, 0.6f32, 0.85f32),
-            12u32, pe_nanite_ext.TESS_HEIGHT_R16 | pe_nanite_ext.TESS_FLAG_CURVATURE_BOOST,
-        )
-        tess.ensure_allocated(mut k, 1u32, 9u32, 24u32, 32u32 * 32u32, 4096u32)?
-        assert tess.is_allocated() && tess.gpu_bytes > 0u64
-        tess.upload_scene(mut k, [patch_disp], coarse_verts.view_of(), coarse_indices.view_of(), 4096u32)?
-        tess.upload_heightmap_r16(mut k, 32u32, 32u32, r16_hm.view_of())?
+        let auto = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
+        let depth_reads = w13_2_cluster_reads(frame_buf, queue_buf, idx_buf, inst_buf, joint_buf, vis.sw_cfg, vtx_buf)
+        depth_reads.push(pe_render.whole(6u32, vd))
+        let depth_bg = k.dev.create_bind_group(vis.raster_sw_depth.id, auto, 0u32, depth_reads.view_of())?
+        depth_reads.push(pe_render.whole(16u32, vis.args))
+        let packed_bg = k.dev.create_bind_group(vis.raster_single_pass_packed.id, auto, 0u32, depth_reads.view_of())?
+        depth_reads.push(pe_render.whole(7u32, vp_buf))
+        let payload_bg = k.dev.create_bind_group(vis.raster_sw_payload.id, auto, 0u32, depth_reads.view_of())?
 
-        let .Some(mt_buf) = tess.micro_tris_buffer() else { assert false; return }
-        let .Some(hw_buf) = tess.hw_indirect_buffer() else { assert false; return }
-        let .Some(st_buf) = tess.stats_buffer() else { assert false; return }
-
-        // Pass A: Flat base mesh (`disp_scale = 0.0`, `max_subdiv = 1`, `TESS_HEIGHT_OFF`)
-        let patch_flat = pe_nanite_ext.DicePatchGpu.make(
-            0u32, 8u32, 0u32, 1u32, 0.0f32, 0.0f32, pe_math.Vec2.new(1.0f32, 1.0f32),
-            pe_math.vec3(-0.85f32, 0.0f32, -0.85f32), pe_math.vec3(0.85f32, 0.1f32, 0.85f32),
-            1u32, pe_nanite_ext.TESS_HEIGHT_OFF,
-        )
-        tess.upload_scene(mut k, [patch_flat], coarse_verts.view_of(), coarse_indices.view_of(), 4096u32)?
-        let cfg_flat = pe_nanite_ext.TessConfigGpu.make(
-            vp_near, w, h, focal_near, 8.0f32, 1u32, 0.0f32, 0.0f32,
-            pe_math.Vec2.new(1.0f32, 1.0f32), 32u32, 32u32, pe_nanite_ext.TESS_HEIGHT_OFF, 0u32, z_near, z_far, 1u32,
-        )
-        let enc_a = pe_gpu_abi.CommandEncoder.new()
-        enc_a.clear_buffer(vis.depth, 0u32, vis.depth.size.to_u32())
-        enc_a.clear_buffer(vis.payload, 0u32, vis.payload.size.to_u32())
-        tess.encode_dice(mut k, mut enc_a, cfg_flat)?
-        vis.encode_micro_tris_single_pass(mut k, mut enc_a, frame_buf, mt_buf, hw_buf, 64u32, false)?
-        enc_a.copy_buffer_to_buffer(vis.depth, 0u32, depth_rb, 0u32, vis.depth.size.to_u32())
-        enc_a.read_later(1301u32, depth_rb, 0u32, vis.depth.size.to_u32())
-        let fa = k.submit(enc_a)?
+        // Depth first, then the payload of what is nearest.
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        enc.clear_buffer(vd, 0u32, vd.size.to_u32())
+        enc.clear_buffer(vp_buf, 0u32, vp_buf.size.to_u32())
+        w13_2_run(mut enc, "w13_2_depth", vis.raster_sw_depth, depth_bg, clusters)
+        w13_2_run(mut enc, "w13_2_payload", vis.raster_sw_payload, payload_bg, clusters)
+        enc.copy_buffer_to_buffer(vd, 0u32, depth_rb, 0u32, vd.size.to_u32())
+        enc.copy_buffer_to_buffer(vp_buf, 0u32, pay_rb, 0u32, vp_buf.size.to_u32())
+        enc.read_later(1310u32, depth_rb, 0u32, vd.size.to_u32())
+        enc.read_later(1311u32, pay_rb, 0u32, vp_buf.size.to_u32())
+        let fa = k.submit(enc)?
         w13_2_exec_checked(ctx, mut k.dev)
         assert k.dev.complete_fence(fa)
-        let flat_depth = w13_2_take_bytes(ctx, 1301u32, vis.depth.size)
+        let got_depth = w13_2_take_bytes(ctx, 1310u32, vd.size)
+        let got_pay = w13_2_take_bytes(ctx, 1311u32, vp_buf.size)
 
-        // Pass B: Adaptive R16 heightmap micro-triangle tessellation (mixed per-edge factors -> ring-stitch!)
-        tess.upload_scene(mut k, [patch_disp], coarse_verts.view_of(), coarse_indices.view_of(), 4096u32)?
-        let cfg_r16 = pe_nanite_ext.TessConfigGpu.make(
-            vp_near, w, h, focal_near, 8.0f32, 12u32, 0.55f32, 0.15f32,
-            pe_math.Vec2.new(1.0f32, 1.0f32), 32u32, 32u32, pe_nanite_ext.TESS_HEIGHT_R16, pe_nanite_ext.TESS_FLAG_CURVATURE_BOOST, z_near, z_far, 1u32,
-        )
-        let enc_b = pe_gpu_abi.CommandEncoder.new()
-        enc_b.clear_buffer(vis.depth, 0u32, vis.depth.size.to_u32())
-        enc_b.clear_buffer(vis.payload, 0u32, vis.payload.size.to_u32())
-        tess.encode_dice(mut k, mut enc_b, cfg_r16)?
-        vis.encode_micro_tris_single_pass(mut k, mut enc_b, frame_buf, mt_buf, hw_buf, 64u32, false)?
-        enc_b.copy_buffer_to_buffer(vis.depth, 0u32, depth_rb, 0u32, vis.depth.size.to_u32())
-        enc_b.read_later(1302u32, depth_rb, 0u32, vis.depth.size.to_u32())
-        enc_b.copy_buffer_to_buffer(st_buf, 0u32, stats_rb, 0u32, 32u32)
-        enc_b.read_later(1303u32, stats_rb, 0u32, 32u32)
-        let fb = k.submit(enc_b)?
+        // Both in one word: 20 bits of depth and 12 of the triangle.
+        let enc_p = pe_gpu_abi.CommandEncoder.new()
+        enc_p.clear_buffer(vd, 0u32, vd.size.to_u32())
+        w13_2_run(mut enc_p, "w13_2_packed", vis.raster_single_pass_packed, packed_bg, clusters)
+        enc_p.copy_buffer_to_buffer(vd, 0u32, depth_rb, 0u32, vd.size.to_u32())
+        enc_p.read_later(1312u32, depth_rb, 0u32, vd.size.to_u32())
+        let fp = k.submit(enc_p)?
         w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(fb)
+        assert k.dev.complete_fence(fp)
+        let got_packed = w13_2_take_bytes(ctx, 1312u32, vd.size)
 
-        let disp_depth = w13_2_take_bytes(ctx, 1302u32, vis.depth.size)
-        let st_r16 = w13_2_take_bytes(ctx, 1303u32, 32u64)
-        let emitted_near = read_u32_le(st_r16.view_of(), 12u64)
-        let sw_near = read_u32_le(st_r16.view_of(), 16u64)
-        let max_fac_near = read_u32_le(st_r16.view_of(), 28u64)
-        // Mixed per-edge factors (not uniform max_k^2 * 8) actively exercise watertight ring-stitch!
-        assert emitted_near >= 120u32 && emitted_near < 8u32 * 12u32 * 12u32 && sw_near == emitted_near && max_fac_near >= 5u32
-
-        // Measure pixel-delta vs REAL rendered flat base AND verify zero crack holes across the interior shared-edge zone!
-        let flat_covered = 0u64
-        let changed_px = 0u64
-        let silhouette_raised_px = 0u64
-        let disp_covered = 0u64
-        let interior_holes = 0u64
-        for py in 0u32..h {
-            for px in 0u32..w {
-                let off = (py * w + px).to_u64() * 4u64
-                let zb_flat = read_u32_le(flat_depth.view_of(), off)
-                let zb_disp = read_u32_le(disp_depth.view_of(), off)
-                if zb_flat != 0u32 { flat_covered += 1u64 }
-                if zb_disp != 0u32 { disp_covered += 1u64 }
-                if zb_disp != zb_flat { changed_px += 1u64 }
-                if zb_flat == 0u32 && zb_disp != 0u32 { silhouette_raised_px += 1u64 }
-            }
-        }
-        // Check a 36x36 interior region squarely over the shared coarse-triangle cross seam at center (128, 128)
-        for py in 110u32..146u32 {
-            for px in 110u32..146u32 {
-                let off = (py * w + px).to_u64() * 4u64
-                if read_u32_le(disp_depth.view_of(), off) == 0u32 { interior_holes += 1u64 }
-            }
-        }
-        assert flat_covered > 3000u64 && disp_covered > flat_covered && changed_px > 3000u64 && silhouette_raised_px > 200u64
-        assert interior_holes == 0u64 // Strictly 0 T-junction crack holes across mixed-factor shared coarse seams!
-
-        // Pass C: RGBA8 heightmap path verification
-        let patch_rgba8 = pe_nanite_ext.DicePatchGpu.make(
-            0u32, 8u32, 0u32, 1u32, 0.55f32, 0.15f32, pe_math.Vec2.new(1.0f32, 1.0f32),
-            pe_math.vec3(-0.85f32, 0.0f32, -0.85f32), pe_math.vec3(0.85f32, 0.6f32, 0.85f32),
-            10u32, pe_nanite_ext.TESS_HEIGHT_RGBA8,
-        )
-        tess.upload_scene(mut k, [patch_rgba8], coarse_verts.view_of(), coarse_indices.view_of(), 4096u32)?
-        tess.upload_heightmap_rgba8(mut k, 32u32, 32u32, rgba8_hm.view_of())?
-        let cfg_rgba8 = pe_nanite_ext.TessConfigGpu.make(
-            vp_near, w, h, focal_near, 8.0f32, 10u32, 0.55f32, 0.15f32,
-            pe_math.Vec2.new(1.0f32, 1.0f32), 32u32, 32u32, pe_nanite_ext.TESS_HEIGHT_RGBA8, 0u32, z_near, z_far, 1u32,
-        )
-        let enc_c = pe_gpu_abi.CommandEncoder.new()
-        enc_c.clear_buffer(vis.depth, 0u32, vis.depth.size.to_u32())
-        enc_c.clear_buffer(vis.payload, 0u32, vis.payload.size.to_u32())
-        tess.encode_dice(mut k, mut enc_c, cfg_rgba8)?
-        vis.encode_micro_tris_single_pass(mut k, mut enc_c, frame_buf, mt_buf, hw_buf, 64u32, false)?
-        enc_c.copy_buffer_to_buffer(vis.depth, 0u32, depth_rb, 0u32, vis.depth.size.to_u32())
-        enc_c.read_later(1304u32, depth_rb, 0u32, vis.depth.size.to_u32())
-        let fc = k.submit(enc_c)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(fc)
-        let rgba8_depth = w13_2_take_bytes(ctx, 1304u32, vis.depth.size)
-        let rgba8_changed = 0u64
+        let covered = 0u64
+        let same = 0u64
+        let same_packed = 0u64
+        let stray = 0u64
+        let pile = 0u64
+        let pile_torn = 0u64
+        let nearest = pe_render.vis_pack_payload(1u32, 29u32)
         for i in 0u64..(w.to_u64() * h.to_u64()) {
-            if read_u32_le(rgba8_depth.view_of(), i * 4u64) != read_u32_le(flat_depth.view_of(), i * 4u64) {
-                rgba8_changed += 1u64
+            let (d, p, word) = (read_u32_le(got_depth.view_of(), i * 4u64), read_u32_le(got_pay.view_of(), i * 4u64), read_u32_le(got_packed.view_of(), i * 4u64))
+            let (rd, rp) = (want.depth[i], want.payload[i])
+            if rd == 0u32 {
+                if d != 0u32 || p != 0u32 || word != 0u32 { stray += 1u64 }
+                continue
+            }
+            covered += 1u64
+            let off = if d >= rd { d - rd } else { rd - d }
+            if p == rp && off <= 8u32 { same += 1u64 }
+            let .Some((cluster, tri)) = pe_render.vis_unpack_payload(rp) else { assert false; return }
+            let (d20, slot) = pe_render.vis_unpack_depth20_slot12(word)
+            let r20 = (rd >> 11u32) & 0x000f_ffffu32
+            let off20 = if d20 >= r20 { d20 - r20 } else { r20 - d20 }
+            if off20 <= 1u32 && slot == ((((cluster << 6u32) ^ tri) + 1u32) & 0x0fffu32) { same_packed += 1u64 }
+            // Of the four that tie in the pile, the largest payload wins at every pixel.
+            if rp == nearest {
+                pile += 1u64
+                if (p >> 10u32) == 2u32 && p != nearest { pile_torn += 1u64 }
             }
         }
-        assert rgba8_changed > 3000u64
+        // Edges may differ by a pixel where the card rounds another way.
+        assert covered > 25_000u64 && same * 1000u64 >= covered * 995u64 && same_packed * 1000u64 >= covered * 995u64
+        assert stray * 1000u64 <= covered * 5u64
+        assert pile > 2000u64 && pile_torn == 0u64
+        // The sheet is closed: no pixel well inside it stays empty.
+        let a = w13_2_on_screen(vp, pe_math.vec3(-2.0f32, 2.0f32, 0.0f32), w, h)
+        let b = w13_2_on_screen(vp, pe_math.vec3(-0.125f32, 0.125f32, 0.0f32), w, h)
+        for y in (a[1u64].to_u32() + 1u32)..b[1u64].to_u32() {
+            for x in (a[0u64].to_u32() + 1u32)..b[0u64].to_u32() {
+                assert read_u32_le(got_depth.view_of(), (y * w + x).to_u64() * 4u64) != 0u32
+            }
+        }
+        w13_2_append_report("[W13-METAL-2 Cluster raster] covered=${covered} same=${same} packed=${same_packed} stray=${stray} pile=${pile} torn=${pile_torn}")
 
-        // Pass D: Clean LOD reduction at distance (camera ~15x farther -> strictly fewer micro-triangles!)
-        let far_eye = pe_math.vec3(0.0f32, 34.0f32, 54.0f32)
-        let (vp_far, focal_far, _, _) = w13_2_make_camera(far_eye, tgt, w, h)
-        let cfg_far = pe_nanite_ext.TessConfigGpu.make(
-            vp_far, w, h, focal_far, 8.0f32, 12u32, 0.55f32, 0.15f32,
-            pe_math.Vec2.new(1.0f32, 1.0f32), 32u32, 32u32, pe_nanite_ext.TESS_HEIGHT_R16, 0u32, z_near, z_far, 1u32,
-        )
-        let enc_d = pe_gpu_abi.CommandEncoder.new()
-        tess.encode_dice(mut k, mut enc_d, cfg_far)?
-        enc_d.copy_buffer_to_buffer(st_buf, 0u32, stats_rb, 0u32, 32u32)
-        enc_d.read_later(1305u32, stats_rb, 0u32, 32u32)
-        let fd = k.submit(enc_d)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(fd)
-        let st_far = w13_2_take_bytes(ctx, 1305u32, 32u64)
-        let emitted_far = read_u32_le(st_far.view_of(), 12u64)
-        let max_fac_far = read_u32_le(st_far.view_of(), 28u64)
-        assert emitted_far > 0u32 && emitted_far * 4u32 < emitted_near && max_fac_far < max_fac_near
-
-        w13_2_append_report(
-            "[W13-METAL-1 Adaptive Tessellation] idle_bytes=0 | flat_px=${flat_covered} -> disp_px=${disp_covered} (delta=${changed_px} silhouette_raised=+${silhouette_raised_px}) | near_tris=${emitted_near} (max_k=${max_fac_near}, ring_stitch=active) -> far_tris=${emitted_far} (max_k=${max_fac_far}) | rgba8_delta=${rgba8_changed} crack_holes=${interior_holes}",
-        )
-
-        tess.leave(mut k)
         vis.leave(mut k)
-        k.release_buffer(.Rest, frame_buf)
-        k.release_buffer(.Rest, depth_rb)
-        k.release_buffer(.Rest, stats_rb)
-        k.let_go([stub.lease])
+        k.release_buffer(.Geometry, vtx_buf)
+        k.release_buffer(.Geometry, idx_buf)
+        for one in [frame_buf, inst_buf, joint_buf, queue_buf, depth_rb, pay_rb] { k.release_buffer(.Rest, one) }
+        k.let_go([depth_bg.lease, packed_bg.lease, payload_bg.lease, stub.lease])
         let fend = k.submit(pe_gpu_abi.CommandEncoder.new())?
         w13_2_exec_checked(ctx, mut k.dev)
         assert k.dev.complete_fence(fend)
         assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
-    }
-}
-
-test "W13-METAL-2: Single-Pass Atomic SW Micro-Triangle Rasterizer (>= 99% Ref Parity, HW Routing, Real Metal Mtri/s)" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, card_turn.Alone } {
-        let no_path: [u8; 0] = []
-        let ctx = WgpuRaw.context_create(
-            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
-            0u32, 0u64, 0u64, 0u32, FEAT_SUBGROUPS | FEAT_TIMESTAMP_QUERY, MEMORY_HINT_PERFORMANCE,
-        )
-        if ctx == 0u64 { assert false; return }
-        defer { WgpuRaw.context_destroy(ctx) }
-
-        let info = PeWgpuAdapterInfo {
-            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
-            features: 0u32, name_len: 0u32, name: [0u8; 96],
-        }
-        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
-        let has_ts = (info.features & FEAT_TIMESTAMP_QUERY) != 0u32
-
-        // -------------------------------------------------------------------
-        // Part A: Exact Z-Ordering, Watertight Coverage, Backface & 64px Routing vs CPU Ref
-        // -------------------------------------------------------------------
-        let (w, h) = (256u32, 256u32)
-        let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
-        k.dev.set_features(info.features)
-
-        let tris = Vec.new<pe_render.SwMicroTriGpu>()
-        let next_id = 1u32
-
-        // 1. Watertight 10x10 shared-edge quad grid (200 front-facing CW-screen triangles, 12x12 px quads)
-        for gy in 0u32..10u32 {
-            for gx in 0u32..10u32 {
-                let x0 = 24.0f32 + gx.to_f32() * 12.0f32
-                let y0 = 24.0f32 + gy.to_f32() * 12.0f32
-                let x1 = x0 + 12.0f32
-                let y1 = y0 + 12.0f32
-                let z = 0.25f32 + 0.01f32 * ((gx + gy).to_f32() / 18.0f32)
-                tris.push(pe_render.SwMicroTriGpu {
-                    p0_z0: std.simd.f32x4.from_array([x0, y0, z, 1.0f32])
-                    p1_z1: std.simd.f32x4.from_array([x1, y0, z, 1.0f32])
-                    p2_z2: std.simd.f32x4.from_array([x1, y1, z, 1.0f32])
-                    tri_meta: std.simd.u32x4.from_array([next_id, 0u32, 0u32, 0u32])
-                })
-                next_id += 1u32
-                tris.push(pe_render.SwMicroTriGpu {
-                    p0_z0: std.simd.f32x4.from_array([x0, y0, z, 1.0f32])
-                    p1_z1: std.simd.f32x4.from_array([x1, y1, z, 1.0f32])
-                    p2_z2: std.simd.f32x4.from_array([x0, y1, z, 1.0f32])
-                    tri_meta: std.simd.u32x4.from_array([next_id, 0u32, 0u32, 0u32])
-                })
-                next_id += 1u32
-            }
-        }
-        // 2. Heavy concurrent overdraw: 8 overlapping depth layers in shuffled Z order over (40..100, 40..100)
-        //    (48x48 px bbox <= 64 px -> exercises hierarchical 8x8 tile culling & atomic Z race-freedom!)
-        let z_layers: [f32; 8] = [0.35f32, 0.82f32, 0.51f32, 0.91f32, 0.44f32, 0.77f32, 0.62f32, 0.88f32]
-        for li in 0u64..8u64 {
-            let z = z_layers[li]
-            let off = li.to_f32() * 3.0f32
-            tris.push(pe_render.SwMicroTriGpu {
-                p0_z0: std.simd.f32x4.from_array([36.0f32 + off, 36.0f32 + off, z, 1.0f32])
-                p1_z1: std.simd.f32x4.from_array([84.0f32 + off, 38.0f32 + off, z - 0.02f32, 1.0f32])
-                p2_z2: std.simd.f32x4.from_array([60.0f32 + off, 84.0f32 + off, z + 0.02f32, 1.0f32])
-                tri_meta: std.simd.u32x4.from_array([next_id, 0u32, 0u32, 0u32])
-            })
-            next_id += 1u32
-        }
-        // 3. 32 intentionally backfacing triangles (negative screen area -> MUST be culled!)
-        for bi in 0u32..32u32 {
-            let bx = 160.0f32 + (bi % 4u32).to_f32() * 16.0f32
-            let by = 24.0f32 + (bi / 4u32).to_f32() * 16.0f32
-            tris.push(pe_render.SwMicroTriGpu {
-                p0_z0: std.simd.f32x4.from_array([bx, by, 0.95f32, 1.0f32])
-                p1_z1: std.simd.f32x4.from_array([bx, by + 12.0f32, 0.95f32, 1.0f32])
-                p2_z2: std.simd.f32x4.from_array([bx + 12.0f32, by, 0.95f32, 1.0f32])
-                tri_meta: std.simd.u32x4.from_array([next_id, 0u32, 0u32, 0u32])
-            })
-            next_id += 1u32
-        }
-        // 4. 10 oversized triangles (80x80 px bbox > 64 px -> MUST route to SwHwIndirectArgs!)
-        for oi in 0u32..10u32 {
-            let ox = 150.0f32 + oi.to_f32()
-            tris.push(pe_render.SwMicroTriGpu {
-                p0_z0: std.simd.f32x4.from_array([ox, 150.0f32, 0.7f32, 1.0f32])
-                p1_z1: std.simd.f32x4.from_array([ox + 80.0f32, 150.0f32, 0.7f32, 1.0f32])
-                p2_z2: std.simd.f32x4.from_array([ox + 40.0f32, 230.0f32, 0.7f32, 1.0f32])
-                tri_meta: std.simd.u32x4.from_array([next_id, 0u32, 0u32, 0u32])
-            })
-            next_id += 1u32
-        }
-
-        // Compute exact deterministic CPU reference
-        let cpu_ref = pe_render.vis_raster_micro_tris_ref_cpu(tris.view_of(), w, h, true)
-        assert cpu_ref.sw_tris == 208u32 && cpu_ref.hw_overflow_tris == 10u32 && cpu_ref.culled_tris == 32u32
-
-        let stub = k.dev.create_shader_module("w13_sp_stub", w13_2_stub_vis_wgsl())?
-        let vis = pe_render.ModelVisibility.new(mut k, [w, h], pe_render.Signals {}, stub, pe_render.FWD_ABSENT_ALL)?
-        vis.set_micro_disp_config(mut k, pe_render.SwMicroDispConfigGpu.disabled().with_backface_cull(true))?
-
-        let frame_bytes = w13_2_make_global_frame_bytes(pe_math.vec3(0.0f32, 0.0f32, 5.0f32), pe_math.Vec3.zero(), w, h)
-        let frame_buf = k.filled(.Rest, "w13_sp_frame", gpu.BUF_UNIFORM, frame_bytes.view_of())?
-        let q_bytes = 16u64 + tris.len() * std.Pod.pod_size<pe_render.SwMicroTriGpu>()
-        let mt_buf = k.buffer(.Rest, "w13_sp_mt", q_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
-        let hdr_v: Vec<pe_render.SwMicroTriQueueHeader> = [pe_render.SwMicroTriQueueHeader {
-            dispatch_x: 4u32, dispatch_y: 1u32, dispatch_z: 1u32, count: tris.len().to_u32()
-        }]
-        k.dev.queue_write_buffer(mt_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwMicroTriQueueHeader>(hdr_v))?
-        k.dev.queue_write_buffer(mt_buf, 16u32, std.pod.slice_to_bytes<pe_render.SwMicroTriGpu>(tris.view_of()).view_of())?
-
-        let hw_init: Vec<pe_render.SwHwIndirectArgsGpu> = [pe_render.SwHwIndirectArgsGpu.empty()]
-        let hw_buf = k.filled(.Rest, "w13_sp_hw", gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC, std.pod.vec_as_bytes<pe_render.SwHwIndirectArgsGpu>(hw_init))?
-        let depth_rb = k.buffer(.Rest, "w13_sp_depth_rb", vis.depth.size, gpu.BUF_MAP_READ)?
-        let pay_rb = k.buffer(.Rest, "w13_sp_pay_rb", vis.payload.size, gpu.BUF_MAP_READ)?
-        let hw_rb = k.buffer(.Rest, "w13_sp_hw_rb", 32u64, gpu.BUF_MAP_READ)?
-
-        // Run tear-free 2-pass full 32+32-bit micro-triangle kernel
-        let enc_a = pe_gpu_abi.CommandEncoder.new()
-        enc_a.clear_buffer(vis.depth, 0u32, vis.depth.size.to_u32())
-        enc_a.clear_buffer(vis.payload, 0u32, vis.payload.size.to_u32())
-        vis.encode_micro_tris_single_pass(mut k, mut enc_a, frame_buf, mt_buf, hw_buf, 8u32, false)?
-        enc_a.copy_buffer_to_buffer(vis.depth, 0u32, depth_rb, 0u32, vis.depth.size.to_u32())
-        enc_a.copy_buffer_to_buffer(vis.payload, 0u32, pay_rb, 0u32, vis.payload.size.to_u32())
-        enc_a.copy_buffer_to_buffer(hw_buf, 0u32, hw_rb, 0u32, 32u32)
-        enc_a.read_later(1310u32, depth_rb, 0u32, vis.depth.size.to_u32())
-        enc_a.read_later(1311u32, pay_rb, 0u32, vis.payload.size.to_u32())
-        enc_a.read_later(1312u32, hw_rb, 0u32, 32u32)
-        let fa = k.submit(enc_a)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(fa)
-
-        let gpu_depth = w13_2_take_bytes(ctx, 1310u32, vis.depth.size)
-        let gpu_pay = w13_2_take_bytes(ctx, 1311u32, vis.payload.size)
-        let gpu_hw = w13_2_take_bytes(ctx, 1312u32, 32u64)
-
-        assert read_u32_le(gpu_hw.view_of(), 0u64) == 30u32  // 10 overflow tris * 3 indices
-        assert read_u32_le(gpu_hw.view_of(), 20u64) == 10u32 // overflow_tris
-        assert read_u32_le(gpu_hw.view_of(), 24u64) == 208u32 // sw_raster_tris
-        assert read_u32_le(gpu_hw.view_of(), 28u64) == 32u32  // backface culled_tris
-
-        let total_px = w.to_u64() * h.to_u64()
-        let exact_match = 0u64
-        let payload_match = 0u64
-        let depth_near_match = 0u64
-        let covered_ref = 0u64
-        let covered_match = 0u64
-        let grid_holes = 0u64
-        for py in 0u32..h {
-            for px in 0u32..w {
-                let idx = (py * w + px).to_u64()
-                let gd = read_u32_le(gpu_depth.view_of(), idx * 4u64)
-                let gp = read_u32_le(gpu_pay.view_of(), idx * 4u64)
-                let rd = cpu_ref.depth[idx]
-                let rp = cpu_ref.payload[idx]
-                let dz_ulp = if gd >= rd { gd - rd } else { rd - gd }
-                let depth_ok = (gd == 0u32 && rd == 0u32) || (gd != 0u32 && rd != 0u32 && dz_ulp <= 4u32)
-                if gp == rp { payload_match += 1u64 }
-                if depth_ok { depth_near_match += 1u64 }
-                if depth_ok && gp == rp { exact_match += 1u64 }
-                if rd != 0u32 {
-                    covered_ref += 1u64
-                    if depth_ok && gp == rp { covered_match += 1u64 }
-                }
-                // Check zero crack holes inside the 10x10 watertight quad grid (24..144, 24..144)
-                if px >= 24u32 && px < 144u32 && py >= 24u32 && py < 144u32 && gd == 0u32 {
-                    grid_holes += 1u64
-                }
-            }
-        }
-        let agree_pct = (exact_match.to_f64() * 100.0f64) / total_px.to_f64()
-        let pay_pct = (payload_match.to_f64() * 100.0f64) / total_px.to_f64()
-        let dep_pct = (depth_near_match.to_f64() * 100.0f64) / total_px.to_f64()
-        let cov_agree_pct = (covered_match.to_f64() * 100.0f64) / pe_math.f32_max(covered_ref.to_f32(), 1.0f32).to_f64()
-        assert agree_pct >= 99.0f64 && pay_pct >= 99.0f64 && dep_pct >= 99.0f64 && cov_agree_pct >= 99.0f64 && grid_holes == 0u64
-
-        // Also verify 1-instruction packed 20:12 `atomicMax<u32>` kernel agreement!
-        k.dev.queue_write_buffer(hw_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwHwIndirectArgsGpu>(hw_init))?
-        let enc_p = pe_gpu_abi.CommandEncoder.new()
-        enc_p.clear_buffer(vis.depth, 0u32, vis.depth.size.to_u32())
-        vis.encode_micro_tris_single_pass(mut k, mut enc_p, frame_buf, mt_buf, hw_buf, 8u32, true)?
-        enc_p.copy_buffer_to_buffer(vis.depth, 0u32, depth_rb, 0u32, vis.depth.size.to_u32())
-        enc_p.read_later(1313u32, depth_rb, 0u32, vis.depth.size.to_u32())
-        let fp = k.submit(enc_p)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(fp)
-        let gpu_packed = w13_2_take_bytes(ctx, 1313u32, vis.depth.size)
-        let packed_match = 0u64
-        for idx in 0u64..total_px {
-            let word = read_u32_le(gpu_packed.view_of(), idx * 4u64)
-            let rd = cpu_ref.depth[idx]
-            let rp = cpu_ref.payload[idx]
-            let want_word = if rd == 0u32 { 0u32 } else { pe_render.vis_pack_depth20_slot12(std.f32.from_bits(rd), rp & 0x0fffu32) }
-            if word == want_word { packed_match += 1u64 }
-        }
-        let packed_pct = (packed_match.to_f64() * 100.0f64) / total_px.to_f64()
-        assert packed_pct >= 99.0f64
-
-        vis.leave(mut k)
-        k.release_buffer(.Rest, frame_buf)
-        k.release_buffer(.Rest, mt_buf)
-        k.release_buffer(.Rest, hw_buf)
-        k.release_buffer(.Rest, depth_rb)
-        k.release_buffer(.Rest, pay_rb)
-        k.release_buffer(.Rest, hw_rb)
-        k.let_go([stub.lease])
-        let f_clean_a = k.submit(pe_gpu_abi.CommandEncoder.new())?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(f_clean_a)
-        assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
-
-        // -------------------------------------------------------------------
-        // Part B: Real Apple M2 Max Metal GPU Hardware-Timestamp Mtri/s Benchmark (1280x720, 262K Micro-Tris)
-        // -------------------------------------------------------------------
-        let (bw, bh) = (1280u32, 720u32)
-        let kb = pe_render.Keeper.new(bw, bh, 512u64 << 20u64)
-        kb.dev.set_features(info.features)
-
-        let n_bench: u32 = 262_144u32 // 512 x 256 x 2 micro-triangles (~2.5x2.5 px each)
-        let b_tris = Vec.with_capacity<pe_render.SwMicroTriGpu>(n_bench.to_u64())
-        let cols: u32 = 512u32
-        let rows: u32 = 256u32
-        let cw = 2.4f32
-        let ch = 2.4f32
-        let tid = 1u32
-        for r in 0u32..rows {
-            let y0 = 32.0f32 + r.to_f32() * ch
-            let y1 = y0 + ch
-            for c in 0u32..cols {
-                let x0 = 24.0f32 + c.to_f32() * cw
-                let x1 = x0 + cw
-                let z = 0.25f32 + 0.5f32 * (((r ^ c) & 255u32).to_f32() / 255.0f32)
-                b_tris.push(pe_render.SwMicroTriGpu {
-                    p0_z0: std.simd.f32x4.from_array([x0, y0, z, 1.0f32])
-                    p1_z1: std.simd.f32x4.from_array([x1, y0, z, 1.0f32])
-                    p2_z2: std.simd.f32x4.from_array([x1, y1, z, 1.0f32])
-                    tri_meta: std.simd.u32x4.from_array([tid, 0u32, 0u32, 0u32])
-                })
-                tid += 1u32
-                b_tris.push(pe_render.SwMicroTriGpu {
-                    p0_z0: std.simd.f32x4.from_array([x0, y0, z, 1.0f32])
-                    p1_z1: std.simd.f32x4.from_array([x1, y1, z, 1.0f32])
-                    p2_z2: std.simd.f32x4.from_array([x0, y1, z, 1.0f32])
-                    tri_meta: std.simd.u32x4.from_array([tid, 0u32, 0u32, 0u32])
-                })
-                tid += 1u32
-            }
-        }
-        let stub_b = kb.dev.create_shader_module("w13_b_stub", w13_2_stub_vis_wgsl())?
-        let vis_b = pe_render.ModelVisibility.new(mut kb, [bw, bh], pe_render.Signals {}, stub_b, pe_render.FWD_ABSENT_ALL)?
-        vis_b.set_micro_disp_config(mut kb, pe_render.SwMicroDispConfigGpu.disabled().with_backface_cull(true))?
-        let fb_bytes = w13_2_make_global_frame_bytes(pe_math.vec3(0.0f32, 0.0f32, 5.0f32), pe_math.Vec3.zero(), bw, bh)
-        let fb_buf = kb.filled(.Rest, "w13_b_frame", gpu.BUF_UNIFORM, fb_bytes.view_of())?
-        let b_qbytes = 16u64 + b_tris.len() * std.Pod.pod_size<pe_render.SwMicroTriGpu>()
-        let b_mt_buf = kb.buffer(.Rest, "w13_b_mt", b_qbytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
-        let b_hdr: Vec<pe_render.SwMicroTriQueueHeader> = [pe_render.SwMicroTriQueueHeader {
-            dispatch_x: pe_render.VIS_RASTER_WORKGROUPS, dispatch_y: 1u32, dispatch_z: 1u32, count: n_bench
-        }]
-        kb.dev.queue_write_buffer(b_mt_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwMicroTriQueueHeader>(b_hdr))?
-        kb.dev.queue_write_buffer(b_mt_buf, 16u32, std.pod.slice_to_bytes<pe_render.SwMicroTriGpu>(b_tris.view_of()).view_of())?
-        let b_hw_buf = kb.filled(.Rest, "w13_b_hw", gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST, std.pod.vec_as_bytes<pe_render.SwHwIndirectArgsGpu>(hw_init))?
-
-        let bg_dep = kb.dev.create_bind_group(vis_b.raster_micro_tris_depth.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: fb_buf.id, offset: 0u32, size: fb_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis_b.depth.id, offset: 0u32, size: vis_b.depth.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 16u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis_b.args.id, offset: 0u32, size: vis_b.args.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 17u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis_b.sw_cfg.id, offset: 0u32, size: vis_b.sw_cfg.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 21u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b_mt_buf.id, offset: 0u32, size: b_mt_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 22u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b_hw_buf.id, offset: 0u32, size: b_hw_buf.size.to_u32() },
-        ])?
-        let bg_pay = kb.dev.create_bind_group(vis_b.raster_micro_tris_payload.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: fb_buf.id, offset: 0u32, size: fb_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis_b.depth.id, offset: 0u32, size: vis_b.depth.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis_b.payload.id, offset: 0u32, size: vis_b.payload.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 16u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis_b.args.id, offset: 0u32, size: vis_b.args.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 17u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis_b.sw_cfg.id, offset: 0u32, size: vis_b.sw_cfg.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 21u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b_mt_buf.id, offset: 0u32, size: b_mt_buf.size.to_u32() },
-        ])?
-        let bg_pk = kb.dev.create_bind_group(vis_b.raster_micro_tris_packed.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: fb_buf.id, offset: 0u32, size: fb_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis_b.depth.id, offset: 0u32, size: vis_b.depth.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 16u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis_b.args.id, offset: 0u32, size: vis_b.args.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 17u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis_b.sw_cfg.id, offset: 0u32, size: vis_b.sw_cfg.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 21u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b_mt_buf.id, offset: 0u32, size: b_mt_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 22u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b_hw_buf.id, offset: 0u32, size: b_hw_buf.size.to_u32() },
-        ])?
-
-        let qset_opt: Option<pe_gpu_abi.QuerySet> = if has_ts {
-            .Some(kb.dev.create_query_set(pe_gpu_abi.QUERY_TIMESTAMP, 6u32)?)
-        } else { .None }
-        let ts_res = kb.buffer(.Rest, "w13_ts_res", 256u64, gpu.BUF_QUERY_RESOLVE | gpu.BUF_COPY_SRC)?
-        let ts_rb = kb.buffer(.Rest, "w13_ts_rb", 256u64, gpu.BUF_MAP_READ)?
-
-        let sp_ms_list = Vec.new<f64>()
-        let pk_ms_list = Vec.new<f64>()
-        for it in 0u32..6u32 {
-            let enc = pe_gpu_abi.CommandEncoder.new()
-            enc.clear_buffer(vis_b.depth, 0u32, vis_b.depth.size.to_u32())
-            enc.clear_buffer(vis_b.payload, 0u32, vis_b.payload.size.to_u32())
-            match qset_opt {
-                .Some(qs) => enc.begin_wide_compute("w13_sw_2pass_depth", .Some(pe_gpu_abi.PassClock { queries: qs.id, begin: 0u32, end: 1u32 }))
-                .None => enc.begin_compute_pass("w13_sw_2pass_depth")
-            }
-            enc.set_compute_pipeline(vis_b.raster_micro_tris_depth)
-            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg_dep, [])
-            enc.dispatch_workgroups(pe_render.VIS_RASTER_WORKGROUPS, 1u32, 1u32)
-            enc.end_compute_pass()
-
-            match qset_opt {
-                .Some(qs) => enc.begin_wide_compute("w13_sw_2pass_payload", .Some(pe_gpu_abi.PassClock { queries: qs.id, begin: 2u32, end: 3u32 }))
-                .None => enc.begin_compute_pass("w13_sw_2pass_payload")
-            }
-            enc.set_compute_pipeline(vis_b.raster_micro_tris_payload)
-            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg_pay, [])
-            enc.dispatch_workgroups(pe_render.VIS_RASTER_WORKGROUPS, 1u32, 1u32)
-            enc.end_compute_pass()
-
-            enc.clear_buffer(vis_b.depth, 0u32, vis_b.depth.size.to_u32())
-            match qset_opt {
-                .Some(qs) => enc.begin_wide_compute("w13_sw_packed_u32", .Some(pe_gpu_abi.PassClock { queries: qs.id, begin: 4u32, end: 5u32 }))
-                .None => enc.begin_compute_pass("w13_sw_packed_u32")
-            }
-            enc.set_compute_pipeline(vis_b.raster_micro_tris_packed)
-            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg_pk, [])
-            enc.dispatch_workgroups(pe_render.VIS_RASTER_WORKGROUPS, 1u32, 1u32)
-            enc.end_compute_pass()
-
-            if qset_opt is .Some(qs) {
-                enc.resolve_query_set(qs, 0u32, 6u32, ts_res, 0u32)
-                enc.copy_buffer_to_buffer(ts_res, 0u32, ts_rb, 0u32, 48u32)
-                enc.read_later(1320u32 + it, ts_rb, 0u32, 48u32)
-            }
-            let fb_it = kb.submit(enc)?
-            w13_2_exec_checked(ctx, mut kb.dev)
-            assert kb.dev.complete_fence(fb_it)
-            if has_ts {
-                let tb = w13_2_take_bytes(ctx, 1320u32 + it, 48u64)
-                if it >= 1u32 {
-                    let d0 = w13_2_read_u64_le(tb.view_of(), 0u64)
-                    let d1 = w13_2_read_u64_le(tb.view_of(), 8u64)
-                    let y0 = w13_2_read_u64_le(tb.view_of(), 16u64)
-                    let y1 = w13_2_read_u64_le(tb.view_of(), 24u64)
-                    let p0 = w13_2_read_u64_le(tb.view_of(), 32u64)
-                    let p1 = w13_2_read_u64_le(tb.view_of(), 40u64)
-                    let two_pass_ns = (if d1 > d0 { d1 - d0 } else { 0u64 }) + (if y1 > y0 { y1 - y0 } else { 0u64 })
-                    if two_pass_ns > 0u64 { sp_ms_list.push(two_pass_ns.to_f64() * 1.0e-6f64) }
-                    if p1 > p0 { pk_ms_list.push((p1 - p0).to_f64() * 1.0e-6f64) }
-                }
-            }
-        }
-        let sp_ms = w10b_median(mut sp_ms_list)
-        let pk_ms = w10b_median(mut pk_ms_list)
-        let sp_mtri_s = if sp_ms > 1.0e-4f64 { (n_bench.to_f64() / 1.0e6f64) / (sp_ms * 1.0e-3f64) } else { 0.0f64 }
-        let pk_mtri_s = if pk_ms > 1.0e-4f64 { (n_bench.to_f64() / 1.0e6f64) / (pk_ms * 1.0e-3f64) } else { 0.0f64 }
-        if has_ts {
-            assert sp_ms > 0.0f64 && sp_mtri_s > 10.0f64 && pk_mtri_s > 10.0f64
-        }
-
-        w13_2_append_report(
-            "[W13-METAL-2 Tear-Free SW Raster] ref_agree=${w10b_fmt_ms(agree_pct)}% (covered=${w10b_fmt_ms(cov_agree_pct)}%, packed20_12=${w10b_fmt_ms(packed_pct)}%, cracks=${grid_holes}) | hw_overflow=10/10 bf_culled=32/32 | 262K_microtris_720p: two_pass_exact=${w10b_fmt_ms(sp_ms)}ms (${w10b_fmt_ms(sp_mtri_s)} Mtri/s) packed_u32=${w10b_fmt_ms(pk_ms)}ms (${w10b_fmt_ms(pk_mtri_s)} Mtri/s)",
-        )
-
-        vis_b.leave(mut kb)
-        if qset_opt is .Some(qs) { kb.let_go([qs.lease]) }
-        kb.release_buffer(.Rest, ts_res)
-        kb.release_buffer(.Rest, ts_rb)
-        kb.release_buffer(.Rest, fb_buf)
-        kb.release_buffer(.Rest, b_mt_buf)
-        kb.release_buffer(.Rest, b_hw_buf)
-        kb.let_go([bg_dep.lease, bg_pay.lease, bg_pk.lease, stub_b.lease])
-        let fb_end = kb.submit(pe_gpu_abi.CommandEncoder.new())?
-        w13_2_exec_checked(ctx, mut kb.dev)
-        assert kb.dev.complete_fence(fb_end)
-        assert kb.dev.leases.live_count() == 0u64 && kb.dev.leases.retired_count() == 0u64
     }
 }
 
@@ -956,7 +524,7 @@ test "W13-METAL-3: Nanite Assemblies (128 Multi-Part Assemblies Sharing 4 Parts 
         let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
 
         // 1. Build 4 shared mesh parts stored ONCE in VRAM (Pillar, Arch, Roof, Frame)
-        let part_verts = Vec.new<pe_nanite_ext.TessCoarseVertGpu>()
+        let part_verts = Vec.new<pe_nanite_ext.AssemblyVertGpu>()
         let part_indices = Vec.new<u32>()
         let parts = Vec.new<pe_nanite_ext.AssemblyPartDesc>()
         let part_boxes: [(pe_math.Vec3, pe_math.Vec3, u32); 4] = [
@@ -1417,107 +985,21 @@ test "W13-METAL-5: 32-Way Concurrent Overdraw (0 Torn Pixels), >64px Large-Tri N
         let pay_rb = k.buffer(.Rest, "w13_5_pay_rb", vis.payload.size, gpu.BUF_MAP_READ)?
 
         // -------------------------------------------------------------------
-        // Part A: 32-Way Concurrent Overlapping Triangles at the EXACT Same Pixels (0 Torn Pixels!)
-        //   - 32 overlapping triangles all covering (64..120, 64..120) simultaneously across 32 lanes!
-        //   - Shuffled depths + deliberate 4-way exact depth tie at the winning frontmost depth `z = 0.9375`!
+        // Part A: 32-Way Concurrent Overlapping Assemblies and Skinned Clusters at the EXACT Same Pixels (0 Torn Pixels!)
         // -------------------------------------------------------------------
-        let race_tris = Vec.with_capacity<pe_render.SwMicroTriGpu>(32u64)
-        let win_z = 0.9375f32
-        let win_z_bits = std.f32.to_bits(win_z)
-        let max_tie_payload = 0u32
-        for i in 0u32..32u32 {
-            // Scramble order so contenders arrive in adversarial interleaved depth order,
-            // with lanes 5, 13, 21, 29 ALL tying at exact `win_z = 0.9375`!
-            let is_tie_winner = (i % 8u32) == 5u32
-            let z = if is_tie_winner {
-                win_z
-            } else {
-                0.20f32 + (((i * 19u32 + 7u32) % 31u32).to_f32() / 32.0f32) * 0.70f32
-            }
-            let payload = 0x0010_0000u32 | ((i + 1u32) * 37u32)
-            if is_tie_winner && payload > max_tie_payload { max_tie_payload = payload }
-            race_tris.push(pe_render.SwMicroTriGpu {
-                p0_z0: std.simd.f32x4.from_array([64.0f32, 64.0f32, z, 1.0f32])
-                p1_z1: std.simd.f32x4.from_array([120.0f32, 64.0f32, z, 1.0f32])
-                p2_z2: std.simd.f32x4.from_array([92.0f32, 120.0f32, z, 1.0f32])
-                tri_meta: std.simd.u32x4.from_array([payload, 0u32, 0u32, 0u32])
-            })
-        }
-        let race_mt_buf = k.buffer(.Rest, "w13_5_race_mt", 16u64 + 32u64 * 64u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
-        let race_hdr: Vec<pe_render.SwMicroTriQueueHeader> = [pe_render.SwMicroTriQueueHeader {
-            dispatch_x: 1u32, dispatch_y: 1u32, dispatch_z: 1u32, count: 32u32
-        }]
-        k.dev.queue_write_buffer(race_mt_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwMicroTriQueueHeader>(race_hdr))?
-        let race_mt_bytes = std.pod.slice_to_bytes<pe_render.SwMicroTriGpu>(race_tris.view_of())
-        k.dev.queue_write_buffer(race_mt_buf, 16u32, race_mt_bytes.view_of())?
-        let hw_init: Vec<pe_render.SwHwIndirectArgsGpu> = [pe_render.SwHwIndirectArgsGpu.empty()]
-        let hw_buf = k.filled(.Rest, "w13_5_hw", gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC, std.pod.vec_as_bytes<pe_render.SwHwIndirectArgsGpu>(hw_init))?
-
-        vis.set_micro_disp_config(mut k, pe_render.SwMicroDispConfigGpu.disabled().with_backface_cull(true))?
         let (vd, vp_buf) = vis.vis_buffers()
-        let enc_r = pe_gpu_abi.CommandEncoder.new()
-        enc_r.clear_buffer(vd, 0u32, vd.size.to_u32())
-        enc_r.clear_buffer(vp_buf, 0u32, vp_buf.size.to_u32())
-        vis.encode_micro_tris_into(mut k, mut enc_r, frame_buf, race_mt_buf, hw_buf, vd, vp_buf, 4u32, false)?
-        enc_r.copy_buffer_to_buffer(vd, 0u32, depth_rb, 0u32, vd.size.to_u32())
-        enc_r.copy_buffer_to_buffer(vp_buf, 0u32, pay_rb, 0u32, vp_buf.size.to_u32())
-        enc_r.read_later(1350u32, depth_rb, 0u32, vd.size.to_u32())
-        enc_r.read_later(1351u32, pay_rb, 0u32, vp_buf.size.to_u32())
-        let fr = k.submit(enc_r)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(fr)
 
-        let r_dep = w13_2_take_bytes(ctx, 1350u32, vd.size)
-        let r_pay = w13_2_take_bytes(ctx, 1351u32, vp_buf.size)
-        let r_covered = 0u64
-        let r_torn = 0u64
-        for idx in 0u64..(w.to_u64() * h.to_u64()) {
-            let d = read_u32_le(r_dep.view_of(), idx * 4u64)
-            let p = read_u32_le(r_pay.view_of(), idx * 4u64)
-            if d != 0u32 || p != 0u32 {
-                r_covered += 1u64
-                let dz_ulp = if d >= win_z_bits { d - win_z_bits } else { win_z_bits - d }
-                if d == 0u32 || dz_ulp > 2u32 || p != max_tie_payload { r_torn += 1u64 }
-            }
-        }
-        assert r_covered > 1400u64 && r_torn == 0u64 // STRICTLY 0 torn pixels across 32 concurrent contenders + 4-way exact tie!
-
-        // Also stress-test 32-way concurrent overlapping triangles on 1-instruction packed 20:12 `atomicMax<u32>`!
-        let enc_rp = pe_gpu_abi.CommandEncoder.new()
-        enc_rp.clear_buffer(vd, 0u32, vd.size.to_u32())
-        vis.encode_micro_tris_into(mut k, mut enc_rp, frame_buf, race_mt_buf, hw_buf, vd, vp_buf, 4u32, true)?
-        enc_rp.copy_buffer_to_buffer(vd, 0u32, depth_rb, 0u32, vd.size.to_u32())
-        enc_rp.read_later(1362u32, depth_rb, 0u32, vd.size.to_u32())
-        let frp = k.submit(enc_rp)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(frp)
-        let rp_buf = w13_2_take_bytes(ctx, 1362u32, vd.size)
-        let want_slot12 = max_tie_payload & 0x0fffu32
-        let want_d20 = (win_z_bits >> 11u32) & 0x000f_ffffu32
-        let rp_cov = 0u64
-        let rp_torn = 0u64
-        for idx in 0u64..(w.to_u64() * h.to_u64()) {
-            let word = read_u32_le(rp_buf.view_of(), idx * 4u64)
-            if word != 0u32 {
-                rp_cov += 1u64
-                let (got_d20, got_slot) = pe_render.vis_unpack_depth20_slot12(word)
-                let d20_diff = if got_d20 >= want_d20 { got_d20 - want_d20 } else { want_d20 - got_d20 }
-                if d20_diff > 1u32 || got_slot != want_slot12 { rp_torn += 1u64 }
-            }
-        }
-        assert rp_cov == r_covered && rp_torn == 0u64
-
-        // Also stress-test 32-way concurrent overlapping Nanite Assembly roots at the exact same pixels
+        // 32-way concurrent overlapping Nanite Assembly roots at the exact same pixels
         // using a standalone `NaniteAssemblyStage` (mirroring `NaniteExtRenderState`) rasterizing straight into `vis`!
         let (hiz_img, hiz_view) = w13_2_make_hiz_texture(mut k, 32u32, 32u32, 0.0f32)?
         let asm_stage = pe_nanite_ext.NaniteAssemblyStage.new_empty()
-        let asm_verts = Vec.new<pe_nanite_ext.TessCoarseVertGpu>()
+        let asm_verts = Vec.new<pe_nanite_ext.AssemblyVertGpu>()
         let asm_indices = Vec.new<u32>()
         // Flat quad spanning x=[-0.6, 0.6], y=[-0.6, 0.6], z=0
-        asm_verts.push(pe_nanite_ext.TessCoarseVertGpu.make(pe_math.vec3(-0.6f32, -0.6f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32)))
-        asm_verts.push(pe_nanite_ext.TessCoarseVertGpu.make(pe_math.vec3(0.6f32, -0.6f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 0.0f32)))
-        asm_verts.push(pe_nanite_ext.TessCoarseVertGpu.make(pe_math.vec3(0.6f32, 0.6f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 1.0f32)))
-        asm_verts.push(pe_nanite_ext.TessCoarseVertGpu.make(pe_math.vec3(-0.6f32, 0.6f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 1.0f32)))
+        asm_verts.push(pe_nanite_ext.AssemblyVertGpu.make(pe_math.vec3(-0.6f32, -0.6f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32)))
+        asm_verts.push(pe_nanite_ext.AssemblyVertGpu.make(pe_math.vec3(0.6f32, -0.6f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 0.0f32)))
+        asm_verts.push(pe_nanite_ext.AssemblyVertGpu.make(pe_math.vec3(0.6f32, 0.6f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 1.0f32)))
+        asm_verts.push(pe_nanite_ext.AssemblyVertGpu.make(pe_math.vec3(-0.6f32, 0.6f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 1.0f32)))
         for idx_v in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { asm_indices.push(idx_v) }
         let asm_parts: [pe_nanite_ext.AssemblyPartDesc; 1] = [
             pe_nanite_ext.AssemblyPartDesc.make(pe_math.vec3(-0.6f32, -0.6f32, -0.05f32), pe_math.vec3(0.6f32, 0.6f32, 0.05f32), 0.01f32, 0u32, 2u32, 4u32, 1u32),
@@ -1618,11 +1100,8 @@ test "W13-METAL-5: 32-Way Concurrent Overdraw (0 Torn Pixels), >64px Large-Tri N
         assert skin_cov > 5000u64 && skin_torn == 0u64
 
         // -------------------------------------------------------------------
-        // Part B: >64px Large-Triangle Non-Drop Proof across `sw_queue` (`vis_raster_sw_depth`/`payload`
-        //         & `vis_raster_single_pass_packed`), `vis_raster_micro_tris_*` (`SW_CFG_RASTER_LARGE_SW`),
-        //         and `AdaptiveTessStage.encode_dice_and_raster_into_vis` (`TESS_FLAG_RASTER_LARGE_SW`)!
+        // Part B: >64px Large-Triangle Non-Drop Proof across `sw_queue` (`vis_raster_sw_depth`/`payload`)
         // -------------------------------------------------------------------
-        // B1: `sw_queue` cluster containing a huge 150x150 px triangle (>64px!)
         let big_vtx = w13_2_pack_plain_model_words([
             pe_math.vec3(-1.4f32, -1.4f32, 1.2f32),
             pe_math.vec3(1.4f32, -1.4f32, 1.2f32),
@@ -1699,48 +1178,11 @@ test "W13-METAL-5: 32-Way Concurrent Overdraw (0 Torn Pixels), >64px Large-Tri N
         // Triangle spans ~160x160 px (> 64 px!), area ~ 12,000+ pixels -> MUST NOT be dropped!
         assert big_sw_px > 9000u64
 
-        // B2: >64px micro-triangle (128x128 px) with `SW_CFG_RASTER_LARGE_SW` -> NOT dropped!
-        let large_mt: [pe_render.SwMicroTriGpu; 1] = [pe_render.SwMicroTriGpu {
-            p0_z0: std.simd.f32x4.from_array([64.0f32, 48.0f32, 0.60f32, 1.0f32])
-            p1_z1: std.simd.f32x4.from_array([192.0f32, 48.0f32, 0.60f32, 1.0f32])
-            p2_z2: std.simd.f32x4.from_array([128.0f32, 176.0f32, 0.60f32, 1.0f32])
-            tri_meta: std.simd.u32x4.from_array([0x0001_0042u32, 0u32, 0u32, 0u32])
-        }]
-        let large_mt_buf = k.buffer(.Rest, "w13_5_large_mt", 16u64 + 64u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
-        let l_hdr: Vec<pe_render.SwMicroTriQueueHeader> = [pe_render.SwMicroTriQueueHeader { dispatch_x: 1u32, dispatch_y: 1u32, dispatch_z: 1u32, count: 1u32 }]
-        k.dev.queue_write_buffer(large_mt_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwMicroTriQueueHeader>(l_hdr))?
-        let l_bytes = std.pod.slice_to_bytes<pe_render.SwMicroTriGpu>(large_mt)
-        k.dev.queue_write_buffer(large_mt_buf, 16u32, l_bytes.view_of())?
-        k.dev.queue_write_buffer(hw_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwHwIndirectArgsGpu>(hw_init))?
-        vis.set_micro_disp_config(mut k, pe_render.SwMicroDispConfigGpu.disabled().with_backface_cull(true).with_raster_large_sw(true))?
-
-        let enc_lmt = pe_gpu_abi.CommandEncoder.new()
-        enc_lmt.clear_buffer(vd, 0u32, vd.size.to_u32())
-        enc_lmt.clear_buffer(vp_buf, 0u32, vp_buf.size.to_u32())
-        vis.encode_micro_tris_into(mut k, mut enc_lmt, frame_buf, large_mt_buf, hw_buf, vd, vp_buf, 1u32, false)?
-        enc_lmt.copy_buffer_to_buffer(vd, 0u32, depth_rb, 0u32, vd.size.to_u32())
-        enc_lmt.copy_buffer_to_buffer(vp_buf, 0u32, pay_rb, 0u32, vp_buf.size.to_u32())
-        enc_lmt.read_later(1358u32, depth_rb, 0u32, vd.size.to_u32())
-        enc_lmt.read_later(1359u32, pay_rb, 0u32, vp_buf.size.to_u32())
-        let flmt = k.submit(enc_lmt)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(flmt)
-        let l_dep = w13_2_take_bytes(ctx, 1358u32, vd.size)
-        let l_pay = w13_2_take_bytes(ctx, 1359u32, vp_buf.size)
-        let large_mt_px = 0u64
-        for idx in 0u64..(w.to_u64() * h.to_u64()) {
-            let d = read_u32_le(l_dep.view_of(), idx * 4u64)
-            let p = read_u32_le(l_pay.view_of(), idx * 4u64)
-            if d != 0u32 && p == 0x0001_0042u32 { large_mt_px += 1u64 }
-        }
-        // 128x128 right-ish triangle has exact area = 0.5 * 128 * 128 = 8192 pixels!
-        assert large_mt_px >= 8000u64 && large_mt_px <= 8350u64
-
         // -------------------------------------------------------------------
-        // Part C: Live `encode_merge_vis_to_color` + `AdaptiveTessStage.encode_dice_and_raster_into_vis`
+        // Part C: Live `encode_merge_vis_to_color`
         //   - Pre-renders a close blue occluder (`z = 0.90`) on the LEFT half (`x < 128`) and dark
         //     background (`z = 0.0`) on the RIGHT half of `(color_img, depth_img)`.
-        //   - Merges the 128x128 Nanite triangle (at `z = 0.60`, straddling `x = 64..192`) straight
+        //   - Merges the large triangle of part B (straddling `x = 128`) straight
         //     from `ModelVisibility`'s live buffers into `(color_view, depth_view)` via Reverse-Z!
         //   - Proves: left half stays blue (depth-occluded), right half gets real HDR shaded color,
         //     background stays untouched, and 0 GPU leaks!
@@ -1803,57 +1245,22 @@ struct OccOut { @location(0) c: vec4f, @builtin(frag_depth) d: f32 }
         assert k.dev.complete_fence(fm)
 
         let hdr_px = w13_2_take_bytes(ctx, 1360u32, row_bytes.to_u64() * h.to_u64())
-        // Left side inside triangle (x=108, y=72): occluded by z=0.90 scene wall -> stays blue (B > 0.8, R < 0.1)!
-        let left_rgb = w13_2_read_rgba16f_rgb(hdr_px.view_of(), ((72u32 * w + 108u32) * 8u32).to_u64())
+        // Left side inside triangle (x=108, y=160): occluded by z=0.90 scene wall -> stays blue (B > 0.8, R < 0.1)!
+        let left_rgb = w13_2_read_rgba16f_rgb(hdr_px.view_of(), ((160u32 * w + 108u32) * 8u32).to_u64())
         assert left_rgb[2u64] > 0.80f32 && left_rgb[0u64] < 0.12f32
-        // Right side inside triangle (x=148, y=72): visible Nanite surface (z=0.60 > 0.0) -> real shaded HDR!
-        let right_rgb = w13_2_read_rgba16f_rgb(hdr_px.view_of(), ((72u32 * w + 148u32) * 8u32).to_u64())
+        // Right side inside triangle (x=148, y=160): visible Nanite surface -> real shaded HDR!
+        let right_rgb = w13_2_read_rgba16f_rgb(hdr_px.view_of(), ((160u32 * w + 148u32) * 8u32).to_u64())
         assert (right_rgb[0u64] + right_rgb[1u64] + right_rgb[2u64]) > 0.50f32
         // Uncovered right background (x=240, y=240): preserved untouched (~0.02)!
         let bg_rgb = w13_2_read_rgba16f_rgb(hdr_px.view_of(), ((240u32 * w + 240u32) * 8u32).to_u64())
         assert bg_rgb[0u64] < 0.05f32 && bg_rgb[1u64] < 0.05f32 && bg_rgb[2u64] < 0.05f32
 
-        // Also verify standalone `AdaptiveTessStage.encode_dice_and_raster_into_vis` on a >64px coarse triangle!
-        let tess_stage = pe_nanite_ext.AdaptiveTessStage.new_empty()
-        let tess_v: [pe_nanite_ext.TessCoarseVertGpu; 3] = [
-            pe_nanite_ext.TessCoarseVertGpu.make(pe_math.vec3(-1.3f32, -1.2f32, 1.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32)),
-            pe_nanite_ext.TessCoarseVertGpu.make(pe_math.vec3(1.3f32, -1.2f32, 1.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 0.0f32)),
-            pe_nanite_ext.TessCoarseVertGpu.make(pe_math.vec3(0.0f32, 1.2f32, 1.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.5f32, 1.0f32)),
-        ]
-        let tess_i: [u32; 3] = [0u32, 1u32, 2u32]
-        let tess_p: [pe_nanite_ext.DicePatchGpu; 1] = [pe_nanite_ext.DicePatchGpu.make(
-            0u32, 1u32, 0u32, 7u32, 0.0f32, 0.0f32, pe_math.Vec2.new(1.0f32, 1.0f32),
-            pe_math.vec3(-1.3f32, -1.2f32, 0.9f32), pe_math.vec3(1.3f32, 1.2f32, 1.1f32),
-            1u32, pe_nanite_ext.TESS_HEIGHT_OFF | pe_nanite_ext.TESS_FLAG_RASTER_LARGE_SW,
-        )]
-        tess_stage.upload_scene(mut k, tess_p, tess_v, tess_i, 64u32)?
-        let tcfg_big = pe_nanite_ext.TessConfigGpu.make(
-            vp, w, h, focal, 512.0f32, 1u32, 0.0f32, 0.0f32, pe_math.Vec2.new(1.0f32, 1.0f32),
-            2u32, 2u32, pe_nanite_ext.TESS_HEIGHT_OFF, pe_nanite_ext.TESS_FLAG_RASTER_LARGE_SW, z_near, z_far, 1u32,
-        )
-        let enc_t = pe_gpu_abi.CommandEncoder.new()
-        enc_t.clear_buffer(vd, 0u32, vd.size.to_u32())
-        enc_t.clear_buffer(vp_buf, 0u32, vp_buf.size.to_u32())
-        tess_stage.encode_dice_and_raster_into_vis(mut k, mut enc_t, tcfg_big, vis)?
-        enc_t.copy_buffer_to_buffer(vd, 0u32, depth_rb, 0u32, vd.size.to_u32())
-        enc_t.read_later(1361u32, depth_rb, 0u32, vd.size.to_u32())
-        let ft = k.submit(enc_t)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(ft)
-        let t_dep = w13_2_take_bytes(ctx, 1361u32, vd.size)
-        let tess_big_px = 0u64
-        for idx in 0u64..(w.to_u64() * h.to_u64()) {
-            if read_u32_le(t_dep.view_of(), idx * 4u64) != 0u32 { tess_big_px += 1u64 }
-        }
-        assert tess_big_px > 6000u64
-
         w13_2_append_report(
-            "[W13-METAL-5 Race & LargeTri & LiveMerge] 32way_microtri_torn=${r_torn}/${r_covered} 32way_asm_torn=${asm_torn}/${asm_cov} 32way_skin_torn=${skin_torn}/${skin_cov} | large_gt64px: sw_queue=${big_sw_px}px microtri=${large_mt_px}px tess=${tess_big_px}px | merge_hdr_vis=PASS leaks=0",
+            "[W13-METAL-5 Race & LargeTri & LiveMerge] 32way_asm_torn=${asm_torn}/${asm_cov} 32way_skin_torn=${skin_torn}/${skin_cov} | large_gt64px: sw_queue=${big_sw_px}px | merge_hdr_vis=PASS leaks=0",
         )
 
         asm_stage.leave(mut k)
         skin_stage.leave(mut k)
-        tess_stage.leave(mut k)
         vis.leave(mut k)
         k.release(.Rest, hiz_img)
         k.release(.Rest, color_img)
@@ -1861,14 +1268,11 @@ struct OccOut { @location(0) c: vec4f, @builtin(frag_depth) d: f32 }
         k.release_buffer(.Rest, frame_buf)
         k.release_buffer(.Rest, depth_rb)
         k.release_buffer(.Rest, pay_rb)
-        k.release_buffer(.Rest, race_mt_buf)
-        k.release_buffer(.Rest, hw_buf)
         k.release_buffer(.Geometry, big_vtx_buf)
         k.release_buffer(.Geometry, big_idx_buf)
         k.release_buffer(.Rest, big_inst_buf)
         k.release_buffer(.Rest, big_jnt_buf)
         k.release_buffer(.Rest, swq_buf)
-        k.release_buffer(.Rest, large_mt_buf)
         k.release_buffer(.Rest, color_rb)
         k.let_go([hiz_view.lease, color_view.lease, scene_depth_view.lease, bg_sw_d.lease, bg_sw_p.lease, occ_pipe.lease, occ_sm.lease, stub.lease])
         let fend = k.submit(pe_gpu_abi.CommandEncoder.new())?

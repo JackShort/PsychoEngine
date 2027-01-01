@@ -221,6 +221,7 @@ pub fn trace_level_segment(
     }
     sort_dedup_f64(mut cuts)
 
+    let wide = terrain.field is .Some(f) && f.window is .Some(_)
     let intervals = Vec.with_capacity<WindowInterval>(cuts.len())
     let unowned: f64 = 0.0
     for k in 0u64..(cuts.len() - 1u64) {
@@ -245,7 +246,8 @@ pub fn trace_level_segment(
         if owner is .None {
             unowned += length
         }
-        let ground: Option<f32> = if cell == origin || (cell.y == origin.y && cell_distance(origin, cell) <= 1u32) {
+        // Without a window the ground is that of the origin alone.
+        let ground: Option<f32> = if cell == origin || (wide && cell.y == origin.y && cell_distance(origin, cell) <= 1u32) {
             .Some(terrain.height(px.to_f32(), pz.to_f32()))
         } else {
             .None
@@ -271,184 +273,8 @@ pub fn trace_level_segment(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Boundary Collision Window (`crates/world/src/levels/window/collision.rs`)
-// ---------------------------------------------------------------------------
-
-pub struct WindowCollisionConfig {
-    pub tags: Vec<str>
-    pub margin: f32
-    pub limit: u64
-    pub max_triangles: u64
-    pub max_vertices: u64
-}
-
-pub fn WindowCollisionConfig.default() -> WindowCollisionConfig {
-    let tags = Vec.new<str>()
-    tags.push("solid")
-    WindowCollisionConfig {
-        tags: move tags
-        margin: 2.0f32
-        limit: 128u64
-        max_triangles: 32768u64
-        max_vertices: 65536u64
-    }
-}
-
-pub struct BoundarySolid {
-    pub entity_id: str
-    pub owner_cell: CellCoord
-    pub min: [f32; 3]
-    pub max: [f32; 3]
-    pub triangles: u64
-    pub vertices: u64
-}
-
-@derive(Copy, Eq, Show)
-pub struct BoundaryQueryHit {
-    pub solid_index: u64
-    pub t_enter: f32
-    pub t_exit: f32
-    pub hit: bool
-}
-
-/// Static solid index selecting neighboring boundary solids within `size/2 + margin`
-/// and running deterministic AABB/ray boundary queries (with `SimPool` batch support).
-pub struct BoundarySolidIndex {
-    pub cell_size: u32
-    pub margin: f32
-    pub solids: Vec<BoundarySolid>
-}
-
-pub fn BoundarySolidIndex.new(cell_size: u32, margin: f32) -> BoundarySolidIndex {
-    BoundarySolidIndex { cell_size, margin, solids: Vec.new<BoundarySolid>() }
-}
-
-pub fn BoundarySolidIndex.insert(mut idx: BoundarySolidIndex, move solid: BoundarySolid) {
-    idx.solids.push(move solid)
-}
-
-/// Selects solids from neighbor cells whose bounds reach inside `origin`'s boundary margin.
-pub fn BoundarySolidIndex.select_for_cell(
-    idx: BoundarySolidIndex,
-    origin: CellCoord,
-    cfg: WindowCollisionConfig,
-) -> Result<Vec<u64>, str> {
-    let half = idx.cell_size.to_f64() * 0.5
-    let edge = half + cfg.margin.to_f64()
-    let selected = Vec.new<u64>()
-    let total_tris: u64 = 0u64
-    let total_verts: u64 = 0u64
-
-    for i in 0u64..idx.solids.len() {
-        let s = idx.solids[i]
-        let dist = cell_distance(s.owner_cell, origin)
-        if dist == 0u32 || dist > 1u32 { continue }
-        let off = stream_offset(s.owner_cell, origin, idx.cell_size)
-        let lo0 = off[0u64] + s.min[0u64].to_f64()
-        let hi0 = off[0u64] + s.max[0u64].to_f64()
-        let lo1 = off[1u64] + s.min[1u64].to_f64()
-        let hi1 = off[1u64] + s.max[1u64].to_f64()
-        let lo2 = off[2u64] + s.min[2u64].to_f64()
-        let hi2 = off[2u64] + s.max[2u64].to_f64()
-        if hi0 >= -edge && lo0 <= edge && hi1 >= -edge && lo1 <= edge && hi2 >= -edge && lo2 <= edge {
-            if selected.len() >= cfg.limit {
-                return .Err("boundary collision solid count exceeds limit")
-            }
-            total_tris += s.triangles
-            total_verts += s.vertices
-            if total_tris > cfg.max_triangles || total_verts > cfg.max_vertices {
-                return .Err("boundary collision geometry budget exceeded")
-            }
-            selected.push(i)
-        }
-    }
-    .Ok(move selected)
-}
-
-/// Exact slab ray-vs-AABB intersection in `origin`'s frame.
-@deterministic
-priv fn slab_intersect_origin(
-    s: BoundarySolid,
-    origin: CellCoord,
-    cell_size: u32,
-    seg_from: [f32; 3],
-    seg_to: [f32; 3],
-) -> (bool, f32, f32) {
-    let off = stream_offset(s.owner_cell, origin, cell_size)
-    let lo: [f32; 3] = [
-        (off[0u64] + s.min[0u64].to_f64()).to_f32(),
-        (off[1u64] + s.min[1u64].to_f64()).to_f32(),
-        (off[2u64] + s.min[2u64].to_f64()).to_f32(),
-    ]
-    let hi: [f32; 3] = [
-        (off[0u64] + s.max[0u64].to_f64()).to_f32(),
-        (off[1u64] + s.max[1u64].to_f64()).to_f32(),
-        (off[2u64] + s.max[2u64].to_f64()).to_f32(),
-    ]
-    let tmin: f32 = 0.0f32
-    let tmax: f32 = 1.0f32
-    for axis in 0u64..3u64 {
-        let d = seg_to[axis] - seg_from[axis]
-        if std.f32.abs(d) < 1e-8f32 {
-            if seg_from[axis] < lo[axis] || seg_from[axis] > hi[axis] {
-                return (false, 0.0f32, 0.0f32)
-            }
-        } else {
-            let inv = 1.0f32 / d
-            let t0 = (lo[axis] - seg_from[axis]) * inv
-            let t1 = (hi[axis] - seg_from[axis]) * inv
-            let ta = if t0 < t1 { t0 } else { t1 }
-            let tb = if t0 < t1 { t1 } else { t0 }
-            if ta > tmin { tmin = ta }
-            if tb < tmax { tmax = tb }
-            if tmin > tmax { return (false, 0.0f32, 0.0f32) }
-        }
-    }
-    (true, tmin, tmax)
-}
-
-/// Deterministic nearest boundary collision query for a segment in `origin`'s frame.
-@deterministic
-pub fn BoundarySolidIndex.query_segment(
-    idx: BoundarySolidIndex,
-    origin: CellCoord,
-    seg: WindowSegment,
-) -> BoundaryQueryHit {
-    let best = BoundaryQueryHit { solid_index: 0u64, t_enter: 2.0f32, t_exit: 0.0f32, hit: false }
-    for i in 0u64..idx.solids.len() {
-        let (ok, te, tx) = slab_intersect_origin(idx.solids[i], origin, idx.cell_size, seg.from, seg.to)
-        if ok && (!best.hit || te < best.t_enter) {
-            best = BoundaryQueryHit { solid_index: i, t_enter: te, t_exit: tx, hit: true }
-        }
-    }
-    best
-}
-
-/// Deterministic `SimPool`-parallel batch boundary collision query (`1T == 2T == 4T` bit-exact!).
-@deterministic
-pub fn BoundarySolidIndex.query_segments_batch(
-    idx: BoundarySolidIndex,
-    origin: CellCoord,
-    segments: [WindowSegment],
-) -> Vec<BoundaryQueryHit> {
-    let n = segments.len()
-    let out = Vec.filled<BoundaryQueryHit>(
-        n,
-        BoundaryQueryHit { solid_index: 0u64, t_enter: 2.0f32, t_exit: 0.0f32, hit: false },
-    )
-    if n >= 16u64 && std.sync.SimPool.configured_threads() > 1u64 {
-        let sl = out.slice_mut(0u64, n)
-        std.sync.SimPool.par_chunks_mut<BoundaryQueryHit>(mut sl, 8u64, |chunk_idx: u64, mut chunk: [BoundaryQueryHit]| {
-            let base = chunk_idx * 8u64
-            for local in 0u64..chunk.len() {
-                chunk[local] = idx.query_segment(origin, segments[base + local])
-            }
-        })
-    } else {
-        for i in 0u64..n {
-            out[i] = idx.query_segment(origin, segments[i])
-        }
-    }
-    out
+/// Where the entities of a level stand as it opens, in the frame of its cell.
+pub fn Project.level_places(p: Project, plan: LevelPlan, level: str, ground: Terrain) -> Result<Vec<(u64, [f32; 3])>, str> {
+    let shift = p.shared_placement(level)?
+    .Ok([(i, stream_member_pose(p, ground, .None, .None, i, .None, shift.offset(i))?.translation) for i in p.level_entities(plan, level)?])
 }

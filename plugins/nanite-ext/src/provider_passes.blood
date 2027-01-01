@@ -3,62 +3,6 @@ namespace pe_nanite_ext
 
 // --- Manual Scene Upload APIs (Owned by `NaniteExtRenderState`, 0 Leases on Core `Painter`) ---
 
-/// Uploads coarse displaced patches into `NaniteExtRenderState.tess` (lazily instantiating on `dev`).
-pub fn NaniteExtRenderState.upload_tess_scene(
-    mut s: NaniteExtRenderState,
-    mut dev: pe_gpu_abi.GpuDevice,
-    patches: [DicePatchGpu],
-    verts: [TessCoarseVertGpu],
-    indices: [u32],
-    max_micro_tris: u32 = 65536u32,
-) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
-    let sk = s.take_or_make_keeper()
-    sk.swap_device(mut dev)
-    defer {
-        sk.flush_and_restore_device(mut dev)
-        s.scratch_keeper = .Some(move sk)
-    }
-    if s.tess is .None {
-        s.tess = .Some(AdaptiveTessStage.new_empty())
-    }
-    if std.mem.replace(mut s.tess, Option<AdaptiveTessStage>.None) is .Some(st_in) {
-        let st = move st_in
-        let k_err: Option<pe_render.KeepError> = .None
-        let a_err: Option<pe_gpu_abi.AbiError> = .None
-        st.upload_scene(mut sk, patches, verts, indices, max_micro_tris) catch {
-            pe_render.KeepError.Full { label, wanted, left } => { k_err = .Some(pe_render.KeepError.Full { label, wanted, left }) }
-            pe_render.KeepError.Format { label, format } => { k_err = .Some(pe_render.KeepError.Format { label, format }) }
-            err => { a_err = .Some(err) }
-        }
-        s.tess = .Some(move st)
-        if k_err is .Some(err) { fail err }
-        if a_err is .Some(err) { fail err }
-        s.manual_tess = true
-    }
-}
-
-pub fn NaniteExtRenderState.upload_tess_heightmap_r16(
-    mut s: NaniteExtRenderState,
-    mut dev: pe_gpu_abi.GpuDevice,
-    width: u32,
-    height: u32,
-    samples: [u16],
-) fails { pe_gpu_abi.AbiError } {
-    if s.tess is .None { return }
-    let sk = s.take_or_make_keeper()
-    sk.swap_device(mut dev)
-    defer {
-        sk.flush_and_restore_device(mut dev)
-        s.scratch_keeper = .Some(move sk)
-    }
-    if std.mem.replace(mut s.tess, Option<AdaptiveTessStage>.None) is .Some(st_in) {
-        let st = move st_in
-        let r = try st.upload_heightmap_r16(mut sk, width, height, samples)
-        s.tess = .Some(move st)
-        if r is .Err(err) { fail err }
-    }
-}
-
 /// Uploads a hierarchical Nanite Assembly DAG onto `NaniteExtRenderState.assemblies`.
 pub fn NaniteExtRenderState.upload_assembly_dag(
     mut s: NaniteExtRenderState,
@@ -66,7 +10,7 @@ pub fn NaniteExtRenderState.upload_assembly_dag(
     parts: [AssemblyPartDesc],
     nodes: [AssemblyNodeInstance],
     roots: [AssemblyRootInstance],
-    part_verts: [TessCoarseVertGpu],
+    part_verts: [AssemblyVertGpu],
     part_indices: [u32],
     max_visible: u32 = 16384u32,
 ) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
@@ -171,7 +115,6 @@ priv fn NaniteExtRenderState.prepare_gpu_passes(
     eye: pe_math.Vec3,
     focal_px: f32,
     near: f32,
-    far: f32,
     sun_raw: pe_math.Vec3,
     sun_strength: f32,
     ambient_luma: f32,
@@ -179,45 +122,16 @@ priv fn NaniteExtRenderState.prepare_gpu_passes(
 ) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let w = std.num.max(w_in, 1u32)
     let h = std.num.max(h_in, 1u32)
-    s.prepared_tess = false
     s.prepared_asm = false
     s.prepared_skinned = false
-    s.last_tess_used = false
     s.last_asm_used = false
     s.last_skinned_used = false
 
-    let micro_buf_opt: Option<pe_gpu_abi.Buffer> = .None
-    if std.mem.replace(mut s.tess, Option<AdaptiveTessStage>.None) is .Some(st_in) {
-        let st = move st_in
-        let r: Result<(), pe_gpu_abi.AbiError> = if st.active_patches > 0u32 && st.is_allocated() {
-            let tcfg = TessConfigGpu.make(
-                clip, w, h, focal_px,
-                s.target_edge_px, s.max_subdiv,
-                s.disp_scale_m, s.disp_bias,
-                pe_math.Vec2.new(1.0f32, 1.0f32),
-                st.height_w, st.height_h, st.height_mode,
-                TESS_FLAG_BACKFACE_CULL | TESS_FLAG_CURVATURE_BOOST,
-                near, far, st.active_patches,
-            )
-            let dr = try st.prepare_dice(mut k, tcfg)
-            if dr is .Ok(()) {
-                s.prepared_tess = true
-                micro_buf_opt = st.micro_tris_buffer()
-            }
-            dr
-        } else {
-            .Ok(())
-        }
-        s.tess = .Some(move st)
-        if r is .Err(err) { fail err }
-    }
-
-    let need_tess_rast = !(micro_buf_opt is .None)
     let has_hiz = !(hiz_view_opt is .None)
     let need_asm = has_hiz && match s.assemblies { .Some(a) => a.root_count > 0u32 && a.is_allocated(), .None => false }
     let need_skin = has_hiz && match s.skinned { .Some(sk) => sk.cluster_count > 0u32 && sk.is_allocated(), .None => false }
 
-    if !need_tess_rast && !need_asm && !need_skin {
+    if !need_asm && !need_skin {
         s.active = true
         return
     }
@@ -249,7 +163,7 @@ priv fn NaniteExtRenderState.prepare_gpu_passes(
         inv_view_proj: pe_render.Mat4Gpu.from_mat4(inverse_clip)
         cam_pos_bias: f32x4(eye.x, eye.y, eye.z, 0.0004f32)
         sun_rad_amb: f32x4(sun_d.x * sun_strength, sun_d.y * sun_strength, sun_d.z * sun_strength, ambient_luma)
-        dims_flags: u32x4(w, h, if need_tess_rast { 1u32 } else { 0u32 }, 0u32)
+        dims_flags: u32x4(w, h, 0u32, 0u32)
     }
 
     if std.mem.replace(mut s.comp_helper, Option<NaniteCompositeHelper>.None) is .Some(hlp_in) {
@@ -258,26 +172,6 @@ priv fn NaniteExtRenderState.prepare_gpu_passes(
         let ur = try {
             let nb = std.pod.to_bytes<NaniteResolveParamsGpu>(nu)
             k.dev.queue_write_buffer(hlp.params_buf, 0u32, nb.view_of())?
-            if micro_buf_opt is .Some(mbuf) {
-                if hlp.tess_raster_bg is .None
-                    || hlp.bound_micro_id != mbuf.id
-                    || hlp.bound_depth_id != vis_depth.id
-                    || hlp.bound_payload_id != vis_payload.id
-                {
-                    if std.mem.replace(mut hlp.tess_raster_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) {
-                        k.let_go([g.lease])
-                    }
-                    hlp.tess_raster_bg = .Some(k.dev.create_bind_group(hlp.tess_raster_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-                        pe_render.whole(0u32, hlp.params_buf),
-                        pe_render.whole(1u32, mbuf),
-                        pe_render.whole(2u32, vis_depth),
-                        pe_render.whole(3u32, vis_payload),
-                    ])?)
-                    hlp.bound_micro_id = mbuf.id
-                    hlp.bound_depth_id = vis_depth.id
-                    hlp.bound_payload_id = vis_payload.id
-                }
-            }
             if hlp.resolve_bg is .None
                 || hlp.bound_res_depth_id != vis_depth.id
                 || hlp.bound_res_payload_id != vis_payload.id
@@ -336,20 +230,18 @@ priv fn NaniteExtRenderState.prepare_gpu_passes(
 }
 
 /// Prepares `NaniteExtRenderState` directly from a live `Painter` and `Picture`.
-/// Strictly O(1) dormant (`0` GPU allocations, `0` heap allocations) when `toggles.nanite_tessellation == false`.
+/// Strictly O(1) dormant (`0` GPU allocations, `0` heap allocations) when `toggles.nanite_ext == false`.
 pub fn NaniteExtRenderState.prepare_from_painter(
     mut s: NaniteExtRenderState,
     mut dev: pe_gpu_abi.GpuDevice,
     painter: view pe_render.Painter,
     picture: view pe_render.Picture,
 ) -> Result<(), str> {
-    if !painter.render_toggles().nanite_tessellation {
+    if !painter.render_toggles().nanite_ext {
         if s.has_gpu() { s.retire(mut dev) }
         s.active = false
-        s.prepared_tess = false
         s.prepared_asm = false
         s.prepared_skinned = false
-        s.last_tess_used = false
         s.last_asm_used = false
         s.last_skinned_used = false
         return .Ok(())
@@ -362,11 +254,10 @@ pub fn NaniteExtRenderState.prepare_from_painter(
         s.scratch_keeper = .Some(move sk)
     }
 
-    if s.tess is .None { s.tess = .Some(AdaptiveTessStage.new_empty()) }
     if s.assemblies is .None { s.assemblies = .Some(NaniteAssemblyStage.new_empty()) }
     if s.skinned is .None { s.skinned = .Some(NaniteSkinnedStage.new_empty()) }
 
-    s.auto_extract_scene(mut sk, painter, picture) catch {
+    s.auto_extract_scene(mut sk, picture) catch {
         pe_render.KeepError.Full { label, .. } => {
             let msg = "nanite-ext auto-extract budget full: ${label}"
             s.fault = .Some(msg.clone())
@@ -396,7 +287,7 @@ pub fn NaniteExtRenderState.prepare_from_painter(
 
     s.prepare_gpu_passes(
         mut sk, w, h, sight.clip, sight.inverse, cur_lens.eye, sight.pixels,
-        cur_lens.near, cur_lens.far, picture.sky.sun.truncate(), picture.sky.sun.w,
+        cur_lens.near, picture.sky.sun.truncate(), picture.sky.sun.w,
         amb_luma, .Some(painter.hiz_pyramid_view()),
     ) catch {
         pe_render.KeepError.Full { label, .. } => {
@@ -422,33 +313,15 @@ priv fn NaniteExtRenderState.encode_precompute(
     mut s: NaniteExtRenderState,
     mut enc: pe_gpu_abi.CommandEncoder,
 ) {
-    s.last_tess_used = false
     s.last_asm_used = false
     s.last_skinned_used = false
-    if !s.prepared_tess && !s.prepared_asm && !s.prepared_skinned { return }
+    if !s.prepared_asm && !s.prepared_skinned { return }
 
-    if s.prepared_tess {
-        if s.tess is .Some(st) {
-            st.encode_dice_prepared(mut enc)
-            s.last_tess_used = true
-        }
-    }
     let .Some((vis_depth, vis_payload, sz)) = s.vis_scratch else { return }
     let clear_sz = (sz[0u64].to_u64() * sz[1u64].to_u64() * 4u64).to_u32()
     enc.clear_buffer(vis_depth, 0u32, clear_sz)
     enc.clear_buffer(vis_payload, 0u32, clear_sz)
 
-    if s.prepared_tess {
-        if s.comp_helper is .Some(hlp) {
-            if hlp.tess_raster_bg is .Some(tbg) {
-                enc.begin_wide_compute("w13_nanite_tess_raster", .None)
-                enc.set_compute_pipeline(hlp.tess_raster_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, tbg, [])
-                enc.dispatch_workgroups(128u32, 1u32, 1u32)
-                enc.end_compute_pass()
-            }
-        }
-    }
     if s.prepared_asm {
         if s.assemblies is .Some(st) {
             st.encode_cull_and_raster_prepared(mut enc)
@@ -469,7 +342,7 @@ priv fn NaniteExtRenderState.encode_opaque(
     color_view_id: u32,
     depth_view_id: u32,
 ) {
-    if !s.uses_nanite_tessellation() || color_view_id == 0u32 || depth_view_id == 0u32 { return }
+    if !s.uses_nanite_ext() || color_view_id == 0u32 || depth_view_id == 0u32 { return }
     let .Some(hlp) = s.comp_helper else { return }
     let .Some(rbg) = hlp.resolve_bg else { return }
     enc.begin_wide_pass(
@@ -485,7 +358,7 @@ priv fn NaniteExtRenderState.encode_opaque(
 }
 
 /// Live `Painter` render-stage hook invoked inside `Painter.draw_with_stages*`:
-/// - `.PreCompute`: Adaptive tessellation dice/split + micro-tri SW raster + Nanite Assemblies + Skeletal DQ.
+/// - `.PreCompute`: Nanite Assemblies + Skeletal DQ.
 /// - `.Opaque`: Reverse-Z depth-tested PBR shading resolve directly onto `ctx.color_view` + `ctx.depth_view`.
 pub fn NaniteExtRenderState.encode_stage(
     mut s: NaniteExtRenderState,
@@ -509,8 +382,7 @@ pub fn NaniteExtRenderState.encode_stage(
 // ---------------------------------------------------------------------------
 
 /// Engine-owned `pe_plugin.RenderPlugin` contract implementation for `plugins/nanite-ext`.
-/// Registers `.PreCompute` (Adaptive Tessellation + Nanite Assemblies + Nanite Skeletal DQ)
-/// and `.Opaque` (Reverse-Z live shading resolve).
+/// Registers `.PreCompute` (Nanite Assemblies + Nanite Skeletal DQ) and `.Opaque` (Reverse-Z live shading resolve).
 @derive(Copy, Eq, Show)
 pub struct NaniteExtRenderPlugin {}
 
@@ -544,10 +416,8 @@ impl pe_plugin.RenderPlugin<NaniteExtFrameInput, NaniteExtRenderState> for Nanit
         if !sim.enabled {
             if inst.has_gpu() { inst.retire(mut device) }
             inst.active = false
-            inst.prepared_tess = false
             inst.prepared_asm = false
             inst.prepared_skinned = false
-            inst.last_tess_used = false
             inst.last_asm_used = false
             inst.last_skinned_used = false
             return
@@ -564,7 +434,7 @@ impl pe_plugin.RenderPlugin<NaniteExtFrameInput, NaniteExtRenderState> for Nanit
         let sun_str = if sim.sun_strength > 0.0f32 { sim.sun_strength } else { frame.sun_strength }
         inst.prepare_gpu_passes(
             mut sk, sim.width, sim.height, sim.clip, sim.inverse_clip, eye,
-            sim.focal_px, sim.near, sim.far, sun, sun_str, sim.ambient_luma, sim.hiz_view,
+            sim.focal_px, sim.near, sun, sun_str, sim.ambient_luma, sim.hiz_view,
         ) catch {
             pe_render.KeepError.Full { label, .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "nanite-ext budget full: ${label}" }
             pe_render.KeepError.Format { label, .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "nanite-ext format error: ${label}" }

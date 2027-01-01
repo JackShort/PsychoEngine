@@ -24,6 +24,8 @@ priv enum UiVal {
     EventObj { path: Vec<str> }
     LocalObj { key: str }
     MathObj
+    /// Only in a scope: the value stands in `UiEvalCtx.cells`, where the functions that use the name find it too
+    Cell { at: u64 }
     Func { idx: u64 }
     HostFn { name: str }
     Closure { params: Vec<str>, body_expr: Option<u64>, body_stmt: Option<u64>, env_keys: Vec<str>, env_vals: Vec<UiVal> }
@@ -59,6 +61,7 @@ fn UiVal.clone_val(v: UiVal) -> UiVal {
         .EventObj { path } => .EventObj { path:ui_copy_path(path.view_of()) }
         .LocalObj { key } => .LocalObj { key: key.clone() }
         .MathObj => .MathObj
+        .Cell { at } => .Cell { at }
         .Func { idx } => .Func { idx }
         .HostFn { name } => .HostFn { name: name.clone() }
         .Closure { params, body_expr, body_stmt, env_keys, env_vals } => {
@@ -144,13 +147,7 @@ fn UiEvalCtx.json_value(mut ctx: UiEvalCtx, env: EvalEnv, v: UiVal) -> std.json.
 
         .Undefined | .Null => .Null
         .Bool { v } => interface.j_bool(v)
-        .Num { v } => {
-            if std.f64.is_finite(v) && std.f64.floor(v) == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
-                interface.j_i64(v.to_i64())
-            } else {
-                interface.j_f64(v)
-            }
-        }
+        .Num { v } => ui_num_json(v)
         .Str { v } => interface.j_str(v)
         .Array { items } => {
             let out = Vec.with_capacity<std.json.Value>(items.len())
@@ -190,18 +187,37 @@ priv fn uival_truthy(v: UiVal) -> bool {
     }
 }
 
+/// JSON has no NaN and no infinite numbers, so they turn into null.
+priv fn ui_num_json(v: f64) -> std.json.Value {
+    if !std.f64.is_finite(v) { return .Null }
+    if std.f64.floor(v) == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 { return interface.j_i64(v.to_i64()) }
+    interface.j_f64(v)
+}
+
+/// A text as a number: 0 if it is empty, and NaN if it is none.
+priv fn ui_text_num(text: str) -> f64 {
+    let t = std.text.trim(text)
+    if t.is_empty() { return 0.0 }
+    let b: [u8] = t
+    let first = if b[0u64] == '-' || b[0u64] == '+' { 1u64 } else { 0u64 }
+    if first >= b.len() || !(std.text.is_ascii_digit(b[first]) || b[first] == '.') {
+        return if t == "Infinity" || t == "+Infinity" { std.f64.INFINITY } else if t == "-Infinity" { -std.f64.INFINITY } else { std.f64.NAN }
+    }
+    match try std.num.parse_f64(t) { .Ok(n) => n, .Err(_) => std.f64.NAN }
+}
+
+/// A value that is missing counts as 0, also where JavaScript has NaN.
 priv fn uival_num(v: UiVal) -> f64 {
     match v {
         .Num { v } => v
         .Bool { v } => if v { 1.0 } else { 0.0 }
-        .Null => 0.0
-        .Str { v } => std.num.parse_f64(v) catch { _ => 0.0 }
+        .Str { v } => ui_text_num(v)
         _ => 0.0
     }
 }
 
 priv fn push_js_num_bytes(mut buf: std.bytes.Bytes, v: f64) {
-    if !std.f64.is_finite(v) { buf.push_byte(48u8); return }
+    if !std.f64.is_finite(v) { buf.push_str(fmt_js_num(v)); return }
     if std.f64.floor(v) == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
         let iv = v.to_i64()
         if iv == 0i64 { buf.push_byte(48u8); return }
@@ -224,29 +240,48 @@ priv fn push_js_num_bytes(mut buf: std.bytes.Bytes, v: f64) {
     let text: [u8; 24] = [0u8; 24]
     let n = 0u64
     std.json.put_f64(mut text, mut n, v)
-    buf.push_bytes(text[0u64..n])
+    push_js_digits(mut buf, text[0u64..n])
+}
+
+/// The JSON text of a number in the form of JavaScript, which writes all digits from 0.000001 up to 21 places.
+priv fn push_js_digits(mut buf: std.bytes.Bytes, text: [u8]) {
+    let end = text.len()
+    let cut = 0u64
+    while cut < end && text[cut] != 'e' { cut += 1u64 }
+    if cut == end {
+        if end > 2u64 && text[end - 1u64] == '0' && text[end - 2u64] == '.' { end -= 2u64 }
+        buf.push_bytes(text[0u64..end])
+        return
+    }
+    let small = text[cut + 1u64] == '-'
+    let power = 0u64
+    for i in (cut + 2u64)..end { power = power * 10u64 + (text[i] - '0').to_u64() }
+    if power > (if small { 6u64 } else { 20u64 }) { buf.push_bytes(text); return }
+    let at = 0u64
+    if text[0u64] == '-' { buf.push_byte('-'); at = 1u64 }
+    if small {
+        buf.push_str("0.")
+        for _ in 1u64..power { buf.push_byte('0') }
+    }
+    let places = 0u64
+    for i in at..cut { if text[i] != '.' { buf.push_byte(text[i]); places += 1u64 } }
+    if !small { for _ in places..(power + 1u64) { buf.push_byte('0') } }
 }
 
 priv fn push_uival_str_bytes(mut buf: std.bytes.Bytes, v: UiVal) {
     match v {
         .Str { v: s } => buf.push_str(s)
         .Num { v: n } => push_js_num_bytes(mut buf, n)
-        .Bool { v: b } => buf.push_str(if b { "true" } else { "false" })
-        .Null => buf.push_str("null")
-        .Undefined => buf.push_str("undefined")
-        _ => {}
+        _ => buf.push_str(uival_str(v))
     }
 }
 
 priv fn fmt_js_num(v: f64) -> str {
-    if !std.f64.is_finite(v) { return "0" }
-    if std.f64.floor(v) == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
-        return "${v.to_i64()}"
-    }
-    let text: [u8; 24] = [0u8; 24]
-    let n = 0u64
-    std.json.put_f64(mut text, mut n, v)
-    std.text.from_utf8_lossy(text[0u64..n])
+    if std.f64.is_nan(v) { return "NaN" }
+    if !std.f64.is_finite(v) { return if v > 0.0 { "Infinity" } else { "-Infinity" } }
+    let buf = std.bytes.Bytes.with_capacity(24u64)
+    push_js_num_bytes(mut buf, v)
+    buf.into_str_lossy()
 }
 
 priv fn uival_str(v: UiVal) -> str {
@@ -256,10 +291,23 @@ priv fn uival_str(v: UiVal) -> str {
         .Bool { v } => if v { "true" } else { "false" }
         .Null => "null"
         .Undefined => "undefined"
-        _ => ""
+        .Array { items } => ui_join(items, ",")
+        .Func { .. } | .HostFn { .. } | .Closure { .. } => "function"
+        _ => "[object Object]"
     }
 }
 
+/// The items as one text. A missing item adds nothing.
+priv fn ui_join(items: Vec<UiVal>, sep: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(items.len() * 8u64)
+    for i in 0u64..items.len() {
+        if i > 0u64 { buf.push_str(sep) }
+        match items[i] { .Undefined | .Null => {}, _ => push_uival_str_bytes(mut buf, items[i]) }
+    }
+    buf.into_str_lossy()
+}
+
+/// `===`. A list or an object is copied where JavaScript shares it, so two of them are the same if they hold the same.
 priv fn uival_strict_eq(a: UiVal, b: UiVal) -> bool {
     match (a, b) {
         (.Undefined, .Undefined) => true
@@ -267,6 +315,19 @@ priv fn uival_strict_eq(a: UiVal, b: UiVal) -> bool {
         (.Bool { v: x }, .Bool { v: y }) => x == y
         (.Num { v: x }, .Num { v: y }) => x == y
         (.Str { v: x }, .Str { v: y }) => x == y
+        (.Array { items: x }, .Array { items: y }) => {
+            if x.len() != y.len() { return false }
+            for i in 0u64..x.len() { if !uival_strict_eq(x[i], y[i]) { return false } }
+            true
+        }
+        (.Object { keys: xk, vals: xv }, .Object { keys: yk, vals: yv }) => {
+            if xk.len() != yk.len() { return false }
+            for i in 0u64..xk.len() { if xk[i] != yk[i] || !uival_strict_eq(xv[i], yv[i]) { return false } }
+            true
+        }
+        (.FrameObj, .FrameObj) | (.GameObj, .GameObj) | (.LiveStateObj, .LiveStateObj) | (.StateObj, .StateObj) => true
+        (.LocalObj { key: x }, .LocalObj { key: y }) => x == y
+        (.Func { idx: x }, .Func { idx: y }) => x == y
         _ => false
     }
 }
@@ -274,6 +335,8 @@ priv fn uival_strict_eq(a: UiVal, b: UiVal) -> bool {
 priv fn uival_loose_eq(a: UiVal, b: UiVal) -> bool {
     match (a, b) {
         (.Null, .Undefined) | (.Undefined, .Null) => true
+        (.Num { .. }, .Str { .. }) | (.Str { .. }, .Num { .. }) | (.Bool { .. }, .Num { .. }) | (.Num { .. }, .Bool { .. })
+            | (.Bool { .. }, .Str { .. }) | (.Str { .. }, .Bool { .. }) => uival_num(a) == uival_num(b)
         _ => uival_strict_eq(a, b)
     }
 }
@@ -300,19 +363,23 @@ fn UiScope.set(mut sc: UiScope, k: str, move v: UiVal) {
             return
         }
     }
+    sc.push(k, move v)
+}
+
+/// Another name in front of all that are there. It hides an older one of the same name.
+fn UiScope.push(mut sc: UiScope, k: str, move v: UiVal) {
     sc.keys.push(k.clone())
     sc.vals.push(move v)
 }
 
-priv fn UiScope.get(sc: UiScope, k: str) -> Option<UiVal> {
-    let i = sc.keys.len()
-    while i > 0u64 {
-        i -= 1u64
-        if sc.keys[i] == k {
-            return .Some(sc.vals[i].clone_val())
-        }
-    }
-    .None
+/// A name of the block that begins at `from`. One of the same name around the block stays as it is.
+fn UiScope.declare(mut sc: UiScope, from: u64, k: str, move v: UiVal) {
+    if sc.index_of(k) is .Some(i) && i >= from { sc.vals[i] = move v } else { sc.push(k, move v) }
+}
+
+fn UiScope.truncate(mut sc: UiScope, len: u64) {
+    sc.keys.truncate(len)
+    sc.vals.truncate(len)
 }
 
 fn UiScope.get_view(sc: UiScope, k: str) -> Option<view UiVal> {
@@ -357,12 +424,20 @@ priv struct UiEvalCtx {
     frozen_state: bool = false
     commands: Vec<std.json.Value>
     steps: u64
+    step_limit: u64
     globals: UiScope
+    /// The values of names that a function keeps and that change. The first `kept` ones stay for the next event.
+    cells: Vec<UiVal>
+    kept: u64 = 0u64
     event_root: std.json.Value = std.json.Value.Null
     local: std.json.Value
     windows: std.json.Value
     depth: u32 = 0u32
     loop_ctrl: u8 = 0u8
+    /// Where the names of the innermost block begin in the scope
+    block: u64 = 0u64
+    /// The call or value that is worked out, for the line of an error
+    at: u64 = 0u64
     error: str = ""
 }
 
@@ -373,20 +448,40 @@ fn UiEvalCtx.game_view(ctx: UiEvalCtx, env: EvalEnv) -> view std.json.Value {
     }
 }
 
+/// The statements outside of all functions. What one of them declares is known to the functions right behind it.
 fn UiEvalCtx.begin(mut ctx: UiEvalCtx, env: EvalEnv) {
-    let globals = UiScope.new()
     for i in 0u64..env.script.top_stmts.len() {
-        let _ = ctx.eval_stmt(env, env.script.top_stmts[i], mut globals)
+        let own = UiScope.new()
+        ctx.block = 0u64
+        if env.script.stmts[env.script.top_stmts[i]] is .VarDecl { names, inits, wide: false } {
+            for k in 0u64..names.len() {
+                let v: UiVal = match inits[k] { .Some(e) => ctx.eval_expr(env, e, mut own), .None => .Undefined }
+                if !ctx.error.is_empty() { break }
+                ctx.globals.set(names[k], move v)
+            }
+        } else { let _ = ctx.eval_stmt(env, env.script.top_stmts[i], mut own) }
         if !ctx.error.is_empty() { break }
     }
-    ctx.globals = move globals
+    ctx.kept = ctx.cells.len()
 }
 
+/// Stops the interface with a message. The first one counts.
+fn UiEvalCtx.fail_with(mut ctx: UiEvalCtx, why: str) -> UiVal {
+    if ctx.error.is_empty() { ctx.error = why.clone() }
+    .Undefined
+}
+
+/// One event or one view that works out more than `step_limit` counts as an endless loop, like the loop limit of Unreal.
+/// The view of a large battle takes 80000 steps, and a million take about 40 milliseconds.
 fn UiEvalCtx.in_budget(mut ctx: UiEvalCtx) -> bool {
     if !ctx.error.is_empty() { return false }
     ctx.steps += 1u64
-    if ctx.steps > 50000u64 || ctx.depth >= 64u32 {
-        ctx.error = "Interface script exceeded the execution budget"
+    if ctx.steps > ctx.step_limit {
+        ctx.error = "Interface script took more than ${ctx.step_limit} steps, which looks like an endless loop. stepLimit in ui/config.json allows more"
+        return false
+    }
+    if ctx.depth >= 64u32 {
+        ctx.error = "Interface script calls functions more than 64 deep"
         return false
     }
     true
@@ -441,61 +536,167 @@ fn UiEvalCtx.get_prop(mut ctx: UiEvalCtx, env: EvalEnv, obj: UiVal, prop: str) -
             .Some(v) => uival_from_json(v)
             .None => .Undefined
         }
-        .MathObj => .HostFn { name: "Math.${prop}" }
-        .Object { keys, vals } => {
-            let i = keys.len()
-            while i > 0u64 {
-                i -= 1u64
-                if keys[i] == prop { return vals[i].clone_val() }
-            }
-            .Undefined
+        .MathObj => match prop {
+            "PI" => .Num { v: std.f64.PI }
+            "E" => .Num { v: std.f64.E }
+            "SQRT2" => .Num { v: std.f64.sqrt(2.0) }
+            "LN2" => .Num { v: std.f64.ln(2.0) }
+            "LN10" => .Num { v: std.f64.ln(10.0) }
+            _ => .HostFn { name: "Math.${prop}" }
         }
-        .Array { items } => {
-            if prop == "length" { return .Num { v: items.len().to_f64() } }
-            let index = std.num.parse_u64(prop) catch { _ => return .Undefined }
-            if index < items.len() { return items[index].clone_val() }
-            .Undefined
+        .Object { .. } | .Array { .. } | .Str { .. } => ui_part(obj, prop) ?? UiVal.Undefined
+        .HostFn { name } if name == "Number" => match prop {
+            "MAX_SAFE_INTEGER" => .Num { v: 9007199254740991.0 }
+            "MIN_SAFE_INTEGER" => .Num { v: -9007199254740991.0 }
+            "EPSILON" => .Num { v: 2.220446049250313e-16 }
+            "NaN" => .Num { v: std.f64.NAN }
+            "POSITIVE_INFINITY" => .Num { v: std.f64.INFINITY }
+            "NEGATIVE_INFINITY" => .Num { v: -std.f64.INFINITY }
+            _ => .HostFn { name: "Number.${prop}" }
         }
-        .Str { v } => {
-            if prop == "length" { return .Num { v: interface.count_utf16_units(v).to_f64() } }
-            .Undefined
-        }
+        .HostFn { name } if name == "Array" || name == "Object" || name == "JSON" => .HostFn { name: "${name}.${prop}" }
         _ => .Undefined
     }
 }
 
-fn UiEvalCtx.assign_name(mut ctx: UiEvalCtx, mut sc: UiScope, key: str, move value: UiVal) {
-    if !sc.keys.contains(key) && ctx.globals.keys.contains(key) {
-        ctx.globals.set(key,move value)
-    } else { sc.set(key,move value) }
+/// The part of a list, a text or a plain object that `value[key]` is. Nothing for the records of the player.
+priv fn ui_index(value: UiVal, key: UiVal) -> Option<UiVal> {
+    match value {
+        .Array { items } => {
+            if key is .Str { v } && v == "length" { return .Some(.Num { v: items.len().to_f64() }) }
+            .Some(match ui_place(key) { .Some(at) if at < items.len() => items[at].clone_val(), _ => .Undefined })
+        }
+        .Str { v } => {
+            if key is .Str { v: k } && k == "length" { return .Some(.Num { v: interface.count_utf16_units(v).to_f64() }) }
+            let .Some(at) = ui_place(key) else { return .Some(.Undefined) }
+            let part = text_part(v, at, at + 1u64)
+            .Some(if part.is_empty() { .Undefined } else { .Str { v: part } })
+        }
+        .Object { .. } => ui_part(value, uival_str(key))
+        _ => .None
+    }
 }
 
-fn UiEvalCtx.lookup(ctx: UiEvalCtx, env: EvalEnv, sc: UiScope, name: str) -> UiVal {
-    if sc.get(name) is .Some(v) { return move v }
-    if ctx.globals.get(name) is .Some(v) { return move v }
-    if name == "Math" { return .MathObj }
-    if name == "Object" || name == "JSON" || name == "structuredClone" { return .HostFn { name:name.clone() } }
-    if name == "Error" || name == "Number" || name == "String" || name == "Array" || name == "local" || name == "virtualize" {
-        return .HostFn { name: name.clone() }
+/// The part of a list, a text or a plain object with this name. Nothing for the records of the player.
+priv fn ui_part(value: UiVal, prop: str) -> Option<UiVal> {
+    match value {
+        .Array { items } => {
+            if prop == "length" { return .Some(.Num { v: items.len().to_f64() }) }
+            let index: Option<u64> = try std.num.parse_u64(prop)
+            .Some(match index { .Some(i) if i < items.len() => items[i].clone_val(), _ => .Undefined })
+        }
+        .Str { v } => .Some(if prop == "length" { .Num { v: interface.count_utf16_units(v).to_f64() } } else { .Undefined })
+        .Object { keys, vals } => {
+            let i = keys.len()
+            while i > 0u64 {
+                i -= 1u64
+                if keys[i] == prop { return .Some(vals[i].clone_val()) }
+            }
+            .Some(.Undefined)
+        }
+        _ => .None
     }
-    if name == "__jsx" || name == "command" || name == "input" || name == "emit" || name == "send" || name == "t" {
-        return .HostFn { name: name.clone() }
+}
+
+/// A place in a list. A part behind the point is left out.
+priv fn ui_place(key: UiVal) -> Option<u64> {
+    let at = match key { .Num { v } => v, .Bool { .. } | .Str { .. } => uival_num(key), _ => return .None }
+    if !(at >= 0.0 && at < 4294967296.0) { return .None }
+    .Some(at.to_u64())
+}
+
+fn UiEvalCtx.get_index(mut ctx: UiEvalCtx, env: EvalEnv, value: UiVal, key: UiVal) -> UiVal {
+    match ui_index(value, key) { .Some(v) => move v, .None => ctx.get_prop(env, value, uival_str(key)) }
+}
+
+fn UiEvalCtx.assign_name(mut ctx: UiEvalCtx, mut sc: UiScope, key: str, move value: UiVal) {
+    if sc.index_of(key) is .Some(slot) {
+        if sc.vals[slot] is .Cell { at } { ctx.set_cell(at, move value) } else { sc.vals[slot] = move value }
+        return
     }
-    for i in 0u64..env.script.funcs.len() {
-        if env.script.funcs[i].name == name {
-            return .Func { idx: i }
+    if ctx.globals.index_of(key) is .Some(slot) {
+        ctx.keep_cells(value)
+        ctx.globals.vals[slot] = move value
+        return
+    }
+    sc.push(key, move value)
+}
+
+/// What stands in a scope for a name with this value: a cell, if a function keeps the name and it changes.
+fn UiEvalCtx.held_as(mut ctx: UiEvalCtx, env: EvalEnv, name: str, move value: UiVal) -> UiVal {
+    if env.script.shared.is_empty() || !env.script.shared.contains(name) { return move value }
+    ctx.new_cell(move value)
+}
+
+fn UiEvalCtx.new_cell(mut ctx: UiEvalCtx, move value: UiVal) -> UiVal {
+    ctx.cells.push(move value)
+    .Cell { at: ctx.cells.len() - 1u64 }
+}
+
+fn UiEvalCtx.set_cell(mut ctx: UiEvalCtx, at: u64, move value: UiVal) {
+    if at < ctx.kept { ctx.keep_cells(value) }
+    if at < ctx.cells.len() { ctx.cells[at] = move value }
+}
+
+/// Every turn of a loop has names of its own.
+fn UiEvalCtx.renew_cells(mut ctx: UiEvalCtx, mut sc: UiScope, from: u64) {
+    for i in from..sc.vals.len() {
+        if sc.vals[i] is .Cell { at } && at < ctx.cells.len() {
+            let v = ctx.cells[at].clone_val()
+            sc.vals[i] = ctx.new_cell(move v)
         }
     }
-    .Undefined
 }
 
-priv fn str_replace_first(s: str, from: str, to: str) -> str {
-    if from.is_empty() { return s.clone() }
-    let idx = std.text.find(s, from) catch { _ => return s.clone() }
-    let b: [u8] = s
-    let head = std.text.from_utf8_lossy(b[0u64..idx])
-    let tail = std.text.from_utf8_lossy(b[(idx + from.len())..b.len()])
-    "${head}${to}${tail}"
+/// A function that goes into a name of the whole file still needs its cells at the next event.
+fn UiEvalCtx.keep_cells(mut ctx: UiEvalCtx, value: UiVal) {
+    if ctx.cells.len() > ctx.kept && ui_holds_cell(value) { ctx.kept = ctx.cells.len() }
+}
+
+priv fn ui_holds_cell(value: UiVal) -> bool {
+    match value {
+        .Cell { .. } => true
+        .Array { items } | .Object { vals: items, .. } | .Closure { env_vals: items, .. } => {
+            for i in 0u64..items.len() { if ui_holds_cell(items[i]) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The cells that stay when a call of `view` or `handle` is over.
+fn UiEvalCtx.take_cells(mut ctx: UiEvalCtx) -> Vec<UiVal> {
+    ctx.cells.truncate(ctx.kept)
+    std.mem.take(mut ctx.cells)
+}
+
+/// The value of a name in a scope or in the file.
+fn UiEvalCtx.find(ctx: UiEvalCtx, sc: UiScope, name: str) -> Option<view UiVal> {
+    let .Some(v) = sc.get_view(name) else { return ctx.globals.get_view(name) }
+    if v is .Cell { at } { return ctx.cells.get_view(at) }
+    .Some(v)
+}
+
+/// The names that every interface knows, beside `Math`.
+priv const UI_HOST_NAMES: [str; 20] = [
+    "__jsx", "command", "emit", "input", "send", "local", "virtualize", "t", "Object", "JSON", "structuredClone", "Error", "Number", "String",
+    "Array", "Boolean", "parseInt", "parseFloat", "isNaN", "isFinite",
+]
+
+fn UiEvalCtx.lookup(ctx: UiEvalCtx, env: EvalEnv, sc: UiScope, name: str) -> UiVal {
+    if ctx.find(sc, name) is .Some(v) { return v.clone_val() }
+    for i in 0u64..env.script.funcs.len() {
+        if env.script.funcs[i].name == name { return .Func { idx: i } }
+    }
+    for i in 0u64..UI_HOST_NAMES.len() {
+        if UI_HOST_NAMES[i] == name { return .HostFn { name: name.clone() } }
+    }
+    match name {
+        "Math" => .MathObj
+        "NaN" => .Num { v: std.f64.NAN }
+        "Infinity" => .Num { v: std.f64.INFINITY }
+        _ => .Undefined
+    }
 }
 
 priv fn flatten_jsx_children_owned(move items: Vec<UiVal>, mut kids: Vec<interface.Piece>, mut text: std.bytes.Bytes) {

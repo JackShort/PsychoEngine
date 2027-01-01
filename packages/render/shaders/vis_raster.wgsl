@@ -99,32 +99,6 @@ struct FoliageVoxelQueue {
     items: array<FoliageVoxelBrick>,
 }
 
-// Watertight screen-space micro-triangle emitted by `AdaptiveTessStage` (64 bytes = 1 GPU cache line, std430).
-struct SwMicroTri {
-    p0_z0: vec4f, // (p0.x, p0.y, z0, inv_w0)
-    p1_z1: vec4f, // (p1.x, p1.y, z1, inv_w1)
-    p2_z2: vec4f, // (p2.x, p2.y, z2, inv_w2)
-    tri_meta: vec4u, // (vis_id, instance_mat, normal_oct, flags)
-}
-struct SwMicroTriQueue {
-    dispatch_x: u32,
-    dispatch_y: u32,
-    dispatch_z: u32,
-    count: u32,
-    items: array<SwMicroTri>,
-}
-// Indirect draw args + overflow telemetry for triangles exceeding the 64 px SW bbox threshold (32 bytes, std430).
-struct SwHwIndirectArgs {
-    index_count: atomic<u32>,
-    instance_count: u32,
-    first_index: u32,
-    base_vertex: i32,
-    first_instance: u32,
-    overflow_tris: atomic<u32>,
-    sw_raster_tris: atomic<u32>,
-    culled_tris: atomic<u32>,
-}
-
 // Visibility buffer rasterization & unpack bindings (sw_queue is read-only after pack_cut).
 @group(0) @binding(1) var<storage, read> sw_queue: SwQueue;
 @group(0) @binding(3) var<storage, read> indices: array<u32>;
@@ -143,10 +117,6 @@ struct SwHwIndirectArgs {
 @group(0) @binding(18) var<storage, read_write> sw_packets: SwPacketBuffer;
 @group(0) @binding(19) var<storage, read> sw_height_alpha: array<u32>;
 @group(0) @binding(20) var<storage, read> foliage_voxels: FoliageVoxelQueue;
-// Adaptive tessellation micro-triangle queue & HW overflow indirect draw args (W13-2).
-@group(0) @binding(21) var<storage, read> sw_micro_tris: SwMicroTriQueue;
-@group(0) @binding(22) var<storage, read_write> sw_hw_indirect: SwHwIndirectArgs;
-
 // GPU skinned cluster bound update bindings (disjoint entry points).
 struct PatchNode {
     lower: vec4f,
@@ -200,9 +170,7 @@ const SW_CFG_WIND_OVERRIDE: u32 = 2u;
 const SW_CFG_VOXEL_TEMPORAL: u32 = 4u;
 const SW_CFG_BACKFACE_CULL: u32 = 8u;
 const SW_CFG_HIER_TILE_CULL: u32 = 16u;
-const SW_CFG_RASTER_LARGE_SW: u32 = 32u;
 
-const SW_SINGLE_PASS_MAX_BBOX_EDGE: i32 = 64;
 const SW_SUBPIXEL_SCALE: f32 = 256.0;
 const SW_SUBPIXEL_INV: f32 = 1.0 / 256.0;
 /*OE_VIS_PACKED_MODE*/const VIS_SINGLE_PASS_PACKED_DEFAULT: bool = true;/*OE_VIS_PACKED_MODE_END*/
@@ -1312,7 +1280,7 @@ fn vis_commit_payload(idx: u32, z_bits: u32, payload: u32) {
 }
 
 struct SwTriRasterSetup {
-    status: u32, // 0u = rasterize, 1u = >64px overflow to HW, 2u = culled
+    status: u32, // 0u = rasterize, 2u = culled
     p0: vec2f,
     p1: vec2f,
     p2: vec2f,
@@ -1327,8 +1295,8 @@ struct SwTriRasterSetup {
 }
 
 // Shared bit-identical triangle setup for Pass 1 (depth), Pass 2 (payload), and packed u32 paths.
-// When `route_large_to_hw == false`, oversized (> 64 px) triangles are NEVER dropped — they
-// rasterize cleanly up to clipped screen bounds via hierarchical 8x8 tile culling!
+// Large triangles are never dropped: they rasterize up to the clipped screen bounds via
+// hierarchical 8x8 tile culling.
 fn prepare_sw_tri_raster(
     p0_raw: vec2f,
     p1_raw: vec2f,
@@ -1338,7 +1306,6 @@ fn prepare_sw_tri_raster(
     z2_raw: f32,
     dim_i: vec2i,
     backface_cull: bool,
-    route_large_to_hw: bool,
 ) -> SwTriRasterSetup {
     var out: SwTriRasterSetup;
     out.status = 2u;
@@ -1366,10 +1333,6 @@ fn prepare_sw_tri_raster(
     let max_px = min(dim_i - vec2i(1), vec2i(floor(hi - 0.5)));
     if (min_px.x > max_px.x) || (min_px.y > max_px.y) { return out; }
     let span = (max_px - min_px) + vec2i(1);
-    if route_large_to_hw && ((span.x > SW_SINGLE_PASS_MAX_BBOX_EDGE) || (span.y > SW_SINGLE_PASS_MAX_BBOX_EDGE)) {
-        out.status = 1u;
-        return out;
-    }
 
     let tl0 = is_top_left(p1, p2);
     let tl1 = is_top_left(p2, p0);
@@ -1401,9 +1364,8 @@ fn rasterize_tri_depth_pass(
     dim_i: vec2i,
     stride: u32,
     backface_cull: bool,
-    route_large_to_hw: bool,
 ) -> u32 {
-    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull, route_large_to_hw);
+    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull);
     if s.status != 0u { return s.status; }
 
     let tl0 = (s.tl_mask & 1u) != 0u;
@@ -1545,9 +1507,8 @@ fn rasterize_tri_payload_pass(
     dim_i: vec2i,
     stride: u32,
     backface_cull: bool,
-    route_large_to_hw: bool,
 ) -> u32 {
-    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull, route_large_to_hw);
+    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull);
     if s.status != 0u { return s.status; }
 
     let tl0 = (s.tl_mask & 1u) != 0u;
@@ -1687,9 +1648,8 @@ fn rasterize_tri_single_pass_packed(
     dim_i: vec2i,
     stride: u32,
     backface_cull: bool,
-    route_large_to_hw: bool,
 ) -> u32 {
-    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull, route_large_to_hw);
+    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull);
     if s.status != 0u { return s.status; }
 
     let tl0 = (s.tl_mask & 1u) != 0u;
@@ -1816,7 +1776,7 @@ fn rasterize_tri_single_pass_packed(
 }
 
 // Tiled 8x8 hierarchical 2-pass SW cluster rasterizer (Pass 1: depth, 6 storage buffers <= 8).
-// Rasterizes ALL triangles up to full clipped screen bounds (`route_large_to_hw = false` -> 0 dropped >64px tris!).
+// Rasterizes ALL triangles up to full clipped screen bounds.
 @compute @workgroup_size(64)
 fn vis_raster_sw_depth(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) num_wg: vec3u, @builtin(local_invocation_index) lane: u32) {
     let total = min(sw_queue.count, arrayLength(&sw_queue.items));
@@ -1875,7 +1835,7 @@ fn vis_raster_sw_depth(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups
             let p2 = (((c2.xy * iw2) * vec2f(0.5, -0.5)) + 0.5) * dim;
             let rc = rasterize_tri_depth_pass(
                 p0, p1, p2, c0.z * iw0, c1.z * iw1, c2.z * iw2,
-                dim_i, stride, backface_cull, false,
+                dim_i, stride, backface_cull,
             );
             if rc > 2u { continue; }
         }
@@ -1951,7 +1911,7 @@ fn vis_raster_sw_payload(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgrou
             let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
             let rc = rasterize_tri_payload_pass(
                 p0, p1, p2, c0.z * iw0, c1.z * iw1, c2.z * iw2,
-                payload, dim_i, stride, backface_cull, false,
+                payload, dim_i, stride, backface_cull,
             );
             if rc > 2u { continue; }
         }
@@ -1961,7 +1921,7 @@ fn vis_raster_sw_payload(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgrou
 
 // Single-word packed 20-bit Reverse-Z depth + 12-bit slot single-pass SW rasterizer (8 storage buffers).
 // Exact 1-instruction race-free `atomicMax(&vis_depth[idx], (d20 << 12u) | slot12)` on portable WebGPU & Metal;
-// rasterizes all cluster triangles up to clipped screen bounds (`route_large_to_hw = false` -> 0 dropped tris!).
+// rasterizes all cluster triangles up to clipped screen bounds.
 @compute @workgroup_size(64)
 fn vis_raster_single_pass_packed(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) num_wg: vec3u, @builtin(local_invocation_index) lane: u32) {
     let total = min(sw_queue.count, arrayLength(&sw_queue.items));
@@ -2016,128 +1976,12 @@ fn vis_raster_single_pass_packed(@builtin(workgroup_id) wg: vec3u, @builtin(num_
             let p2 = (((c2.xy * iw2) * vec2f(0.5, -0.5)) + 0.5) * dim;
             let slot12 = ((((cluster_idx << 6u) ^ tri) + 1u) & 0x0fffu);
             let slot_nz = select(slot12, 1u, slot12 == 0u);
-            let rc = rasterize_tri_single_pass_packed(
+            rasterize_tri_single_pass_packed(
                 p0, p1, p2, c0.z * iw0, c1.z * iw1, c2.z * iw2,
-                slot_nz, dim_i, stride, backface_cull, false,
+                slot_nz, dim_i, stride, backface_cull,
             );
-            if rc == 1u {
-                atomicAdd(&sw_hw_indirect.index_count, 3u);
-                atomicAdd(&sw_hw_indirect.overflow_tris, 1u);
-            } else if rc == 0u {
-                atomicAdd(&sw_hw_indirect.sw_raster_tris, 1u);
-            } else {
-                atomicAdd(&sw_hw_indirect.culled_tris, 1u);
-            }
         }
         workgroupBarrier();
-    }
-}
-
-// Race-free 2-pass SW micro-triangle queue rasterizer (Pass 1: depth + HW overflow telemetry, 4 storage buffers).
-// Routes >64px triangles to `sw_hw_indirect` by default, or SW-rasterizes up to screen bounds when `SW_CFG_RASTER_LARGE_SW` is set.
-@compute @workgroup_size(64)
-fn vis_raster_micro_tris_depth(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) num_wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let total = min(sw_micro_tris.count, arrayLength(&sw_micro_tris.items));
-    if (wg.x == 0u) && (lane == 0u) {
-        let any_mt = min(total, 1u);
-        vis_resolve_args[1] = any_mt;
-        vis_resolve_args[4] = any_mt * ((u32(f.screen.x) + 7u) / 8u);
-        vis_resolve_args[5] = any_mt * ((u32(f.screen.y) + 7u) / 8u);
-        vis_resolve_args[6] = any_mt;
-    }
-    let tid = (wg.x * 64u) + lane;
-    let total_lanes = max(num_wg.x, 1u) * 64u;
-    let dim_i = vec2i(f.screen.xy);
-    let stride = u32(dim_i.x);
-    let backface_cull = (sw_cfg.grid_meta.w & SW_CFG_BACKFACE_CULL) != 0u;
-    let route_large = (sw_cfg.grid_meta.w & SW_CFG_RASTER_LARGE_SW) == 0u;
-    for (var i = tid; i < total; i += total_lanes) {
-        let mt = sw_micro_tris.items[i];
-        let payload = mt.tri_meta.x;
-        if payload == 0u { continue; }
-        let rc = rasterize_tri_depth_pass(
-            mt.p0_z0.xy, mt.p1_z1.xy, mt.p2_z2.xy,
-            mt.p0_z0.z, mt.p1_z1.z, mt.p2_z2.z,
-            dim_i, stride, backface_cull, route_large,
-        );
-        if rc == 1u {
-            atomicAdd(&sw_hw_indirect.index_count, 3u);
-            atomicAdd(&sw_hw_indirect.overflow_tris, 1u);
-        } else if rc == 0u {
-            atomicAdd(&sw_hw_indirect.sw_raster_tris, 1u);
-        } else {
-            atomicAdd(&sw_hw_indirect.culled_tris, 1u);
-        }
-    }
-}
-
-// Race-free 2-pass SW micro-triangle queue rasterizer (Pass 2: payload, 4 storage buffers).
-// 100% tear-free at any contender count and deterministic on exact depth ties (`atomicMax(&vis_payload[px], payload)`).
-@compute @workgroup_size(64)
-fn vis_raster_micro_tris_payload(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) num_wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let total = min(sw_micro_tris.count, arrayLength(&sw_micro_tris.items));
-    if (wg.x == 0u) && (lane == 0u) {
-        let any_mt = min(total, 1u);
-        vis_resolve_args[1] = any_mt;
-        vis_resolve_args[4] = any_mt * ((u32(f.screen.x) + 7u) / 8u);
-        vis_resolve_args[5] = any_mt * ((u32(f.screen.y) + 7u) / 8u);
-        vis_resolve_args[6] = any_mt;
-    }
-    let tid = (wg.x * 64u) + lane;
-    let total_lanes = max(num_wg.x, 1u) * 64u;
-    let dim_i = vec2i(f.screen.xy);
-    let stride = u32(dim_i.x);
-    let backface_cull = (sw_cfg.grid_meta.w & SW_CFG_BACKFACE_CULL) != 0u;
-    let route_large = (sw_cfg.grid_meta.w & SW_CFG_RASTER_LARGE_SW) == 0u;
-    for (var i = tid; i < total; i += total_lanes) {
-        let mt = sw_micro_tris.items[i];
-        let payload = mt.tri_meta.x;
-        if payload == 0u { continue; }
-        let rc = rasterize_tri_payload_pass(
-            mt.p0_z0.xy, mt.p1_z1.xy, mt.p2_z2.xy,
-            mt.p0_z0.z, mt.p1_z1.z, mt.p2_z2.z,
-            payload, dim_i, stride, backface_cull, route_large,
-        );
-        if rc > 2u { continue; }
-    }
-}
-
-// Single-word packed 20:12 micro-triangle queue rasterizer (4 storage buffers): 100% race-free 1 atomic/px!
-@compute @workgroup_size(64)
-fn vis_raster_micro_tris_packed(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) num_wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let total = min(sw_micro_tris.count, arrayLength(&sw_micro_tris.items));
-    if (wg.x == 0u) && (lane == 0u) {
-        let any_mt = min(total, 1u);
-        vis_resolve_args[1] = any_mt;
-        vis_resolve_args[4] = any_mt * ((u32(f.screen.x) + 7u) / 8u);
-        vis_resolve_args[5] = any_mt * ((u32(f.screen.y) + 7u) / 8u);
-        vis_resolve_args[6] = any_mt;
-    }
-    let tid = (wg.x * 64u) + lane;
-    let total_lanes = max(num_wg.x, 1u) * 64u;
-    let dim_i = vec2i(f.screen.xy);
-    let stride = u32(dim_i.x);
-    let backface_cull = (sw_cfg.grid_meta.w & SW_CFG_BACKFACE_CULL) != 0u;
-    let route_large = (sw_cfg.grid_meta.w & SW_CFG_RASTER_LARGE_SW) == 0u;
-    for (var i = tid; i < total; i += total_lanes) {
-        let mt = sw_micro_tris.items[i];
-        let payload = mt.tri_meta.x;
-        if payload == 0u { continue; }
-        let slot12 = payload & 0x0fffu;
-        let slot_nz = select(slot12, 1u, slot12 == 0u);
-        let rc = rasterize_tri_single_pass_packed(
-            mt.p0_z0.xy, mt.p1_z1.xy, mt.p2_z2.xy,
-            mt.p0_z0.z, mt.p1_z1.z, mt.p2_z2.z,
-            slot_nz, dim_i, stride, backface_cull, route_large,
-        );
-        if rc == 1u {
-            atomicAdd(&sw_hw_indirect.index_count, 3u);
-            atomicAdd(&sw_hw_indirect.overflow_tris, 1u);
-        } else if rc == 0u {
-            atomicAdd(&sw_hw_indirect.sw_raster_tris, 1u);
-        } else {
-            atomicAdd(&sw_hw_indirect.culled_tris, 1u);
-        }
     }
 }
 

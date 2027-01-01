@@ -1,0 +1,409 @@
+/// Reads the expressions, functions and patterns of a menu.
+namespace pe_menu
+
+/// How strongly an operator between two values binds. 0 for what is no such operator.
+priv fn js_power(kind: u8) -> u8 {
+    match kind {
+        TK_NULLISH => 1u8
+        TK_OR => 2u8
+        TK_AND => 3u8
+        TK_BIT_OR => 4u8
+        TK_BIT_XOR => 5u8
+        TK_BIT_AND => 6u8
+        TK_EQEQEQ | TK_NEQEQ | TK_EQEQ | TK_NEQ => 7u8
+        TK_LT | TK_LE | TK_GT | TK_GE => 8u8
+        TK_SHL | TK_SHR | TK_USHR => 9u8
+        TK_PLUS | TK_MINUS => 10u8
+        TK_STAR | TK_SLASH | TK_PERCENT => 11u8
+        TK_POWER => 12u8
+        _ => 0u8
+    }
+}
+
+/// What to use in place of something that `new` makes.
+priv fn js_unknown_new(name: str) -> str {
+    let instead = match name {
+        "Map" | "WeakMap" => ". Use an object"
+        "Set" | "WeakSet" => ". Use a list and includes"
+        "Date" => ". There is no clock here. Count with ui.game.tick"
+        "RegExp" => ". Use includes, startsWith, indexOf, split or replace"
+        _ => ""
+    }
+    "`new ${name}` is not known here${instead}"
+}
+
+/// The name of a value that a pattern takes apart. No name in the code looks like it.
+fn JsParser.pattern_name(mut p: JsParser) -> str {
+    p.patterns += 1u64
+    "{${p.patterns}"
+}
+
+/// `= value` behind a name of a pattern or a parameter.
+fn JsParser.parse_default(mut p: JsParser, val: u64) -> u64 {
+    if !p.eat(TK_ASSIGN) { return val }
+    let otherwise = p.parse_assign()
+    p.add_expr(.Default { val, otherwise })
+}
+
+/// One name or pattern inside a pattern, with the value that it gets.
+fn JsParser.parse_target(mut p: JsParser, val: u64, mut names: Vec<str>, mut inits: Vec<Option<u64>>) {
+    if p.kind() == TK_LBRACE || p.kind() == TK_LBRACK {
+        let from = p.pos
+        p.pos = p.ends[from] + 1u64
+        let whole = p.parse_default(val)
+        let after = p.pos
+        p.pos = from
+        let name = p.pattern_name()
+        names.push(name.clone())
+        inits.push(.Some(whole))
+        let source = p.add_expr(.Ident { name })
+        p.parse_pattern(source, mut names, mut inits)
+        p.pos = after
+        return
+    }
+    let name = p.peek().text
+    p.need(TK_IDENT, "a name")
+    let value = p.parse_default(val)
+    names.push(name)
+    inits.push(.Some(value))
+}
+
+/// `{a, b: c, d = 1, ...rest}` or `[a, , b, ...rest]`. Every name turns into a declaration that reads its part of `source`.
+fn JsParser.parse_pattern(mut p: JsParser, source: u64, mut names: Vec<str>, mut inits: Vec<Option<u64>>) {
+    if p.eat(TK_LBRACK) {
+        let at = 0u64
+        while p.kind() != TK_RBRACK {
+            if p.eat(TK_COMMA) { at += 1u64; continue }
+            let idx = p.add_expr(.Num { v: at.to_f64() })
+            if p.eat(TK_SPREAD) {
+                let part = p.add_expr(.Member { obj: source, prop: "slice", optional: true })
+                let rest = p.add_expr(.Call { callee: part, args: [idx].to_vec(), optional: true })
+                p.parse_target(rest, mut names, mut inits)
+            } else {
+                let val = p.add_expr(.Index { obj: source, idx, optional: true })
+                p.parse_target(val, mut names, mut inits)
+            }
+            at += 1u64
+            if p.kind() != TK_RBRACK {
+                p.need(TK_COMMA, ",")
+                if p.kind() == TK_EOF { return }
+            }
+        }
+        p.pos += 1u64
+        return
+    }
+    p.need(TK_LBRACE, "{")
+    let taken = Vec.new<str>()
+    while p.kind() != TK_RBRACE && p.kind() != TK_EOF {
+        if p.eat(TK_SPREAD) {
+            let rest = p.add_expr(.Without { obj: source, keys: move taken })
+            p.parse_target(rest, mut names, mut inits)
+            taken = Vec.new<str>()
+        } else {
+            let key = p.peek()
+            if key.kind != TK_IDENT && key.kind != TK_STR && key.kind != TK_NUM {
+                p.fault("${key.shown()} cannot stand in a pattern")
+                p.pos += 1u64
+                continue
+            }
+            p.pos += 1u64
+            taken.push(key.text.clone())
+            let val = p.add_expr(.Member { obj: source, prop: key.text.clone(), optional: true })
+            if !p.eat(TK_COLON) { p.pos -= 1u64 }
+            p.parse_target(val, mut names, mut inits)
+        }
+        if p.kind() != TK_RBRACE { p.need(TK_COMMA, ",") }
+    }
+    p.need(TK_RBRACE, "}")
+}
+
+/// The parameters in round brackets, and a statement that gives defaults and takes patterns apart, if one has them.
+fn JsParser.parse_params(mut p: JsParser) -> (Vec<str>, Option<u64>) {
+    let params = Vec.new<str>()
+    let names = Vec.new<str>()
+    let inits = Vec.new<Option<u64>>()
+    p.need(TK_LPAREN, "(")
+    while p.kind() != TK_RPAREN && p.kind() != TK_EOF {
+        if p.kind() == TK_SPREAD { p.fault("`...` before a parameter is not known here. Take a list in one parameter") ; p.pos += 1u64 }
+        let plain = p.kind() == TK_IDENT && (p.peek_at(1u64).kind == TK_COMMA || p.peek_at(1u64).kind == TK_RPAREN)
+        if plain {
+            params.push(p.peek().text.clone())
+            p.pos += 1u64
+        } else {
+            let name = if p.kind() == TK_IDENT { p.peek().text } else { p.pattern_name() }
+            params.push(name.clone())
+            let given = p.add_expr(.Ident { name })
+            let before = p.pos
+            p.parse_target(given, mut names, mut inits)
+            if p.pos == before { p.pos += 1u64 }
+        }
+        if p.kind() != TK_RPAREN { p.need(TK_COMMA, ",") }
+    }
+    p.need(TK_RPAREN, ")")
+    if names.is_empty() { return (move params, .None) }
+    (move params, .Some(p.add_stmt(.VarDecl { names: move names, inits: move inits, wide: false })))
+}
+
+/// The braces of a function, behind the statement for its parameters.
+fn JsParser.parse_fn_body(mut p: JsParser, first: Option<u64>) -> u64 {
+    let around = std.mem.take(mut p.wide)
+    let body = p.parse_block()
+    let stmts = Vec.new<u64>()
+    if !p.wide.is_empty() { stmts.push(p.add_wide_names()) }
+    p.wide = move around
+    if first is .Some(s) { stmts.push(s) }
+    if stmts.is_empty() { return body }
+    stmts.push(body)
+    p.add_block(move stmts)
+}
+
+/// One value, without a comma behind it.
+fn JsParser.parse_expr(mut p: JsParser) -> u64 { p.parse_assign() }
+
+/// Values with commas between them. The last one counts.
+fn JsParser.parse_sequence(mut p: JsParser) -> u64 {
+    let last = p.parse_assign()
+    while p.eat(TK_COMMA) {
+        let rhs = p.parse_assign()
+        last = p.add_expr(.Binary { op: TK_COMMA, lhs: last, rhs })
+    }
+    last
+}
+
+fn JsParser.looks_like_arrow(p: JsParser) -> bool {
+    let kind = p.kind()
+    if kind == TK_IDENT { return p.peek_at(1u64).kind == TK_ARROW }
+    kind == TK_LPAREN && p.toks[std.num.min<u64>(p.ends[p.pos] + 1u64, p.toks.len() - 1u64)].kind == TK_ARROW
+}
+
+fn JsParser.parse_arrow(mut p: JsParser) -> u64 {
+    let (params, first) = if p.kind() == TK_IDENT {
+        let name = p.peek().text
+        p.pos += 1u64
+        ([name].to_vec(), Option<u64>.None)
+    } else { p.parse_params() }
+    p.need(TK_ARROW, "=>")
+    if p.kind() == TK_LBRACE {
+        let body = p.parse_fn_body(first)
+        return p.add_expr(.Arrow { params: move params, body_expr: .None, body_stmt: .Some(body) })
+    }
+    let value = p.parse_assign()
+    let .Some(s) = first else { return p.add_expr(.Arrow { params: move params, body_expr: .Some(value), body_stmt: .None }) }
+    let answer = p.add_stmt(.Return { val: .Some(value) })
+    let body = p.add_block([s, answer].to_vec())
+    p.add_expr(.Arrow { params: move params, body_expr: .None, body_stmt: .Some(body) })
+}
+
+fn JsParser.parse_assign(mut p: JsParser) -> u64 {
+    if p.looks_like_arrow() { return p.parse_arrow() }
+    let lhs = p.parse_ternary()
+    let kind = p.kind()
+    if kind != TK_COMPOUND && kind != TK_ASSIGN { return lhs }
+    let place = match p.exprs[lhs] { .Ident { .. } | .Member { .. } | .Index { .. } => true, _ => false }
+    if !place { p.fault("nothing can be assigned to what stands in front of ${p.peek().shown()}. A pattern needs const or let") }
+    let op = p.peek().num.to_u8()
+    p.pos += 1u64
+    let rhs = p.parse_assign()
+    let val = if kind == TK_COMPOUND { p.add_expr(.Binary { op, lhs, rhs }) } else { rhs }
+    p.add_expr(.Assign { target: lhs, val })
+}
+
+fn JsParser.parse_ternary(mut p: JsParser) -> u64 {
+    let cond = p.parse_binary(1u8)
+    if !p.eat(TK_QUEST) { return cond }
+    let then_e = p.parse_assign()
+    p.need(TK_COLON, ":")
+    let else_e = p.parse_assign()
+    p.add_expr(.Ternary { cond, then_e, else_e })
+}
+
+fn JsParser.parse_binary(mut p: JsParser, least: u8) -> u64 {
+    let lhs = p.parse_unary()
+    loop {
+        if (p.is_kw("in") || p.is_kw("instanceof")) && !p.peek().line_before {
+            let why = if p.is_kw("in") { "`in` is known here only in a for loop. Compare object[key] with undefined" } else { "`instanceof` is not known here. Use typeof or Array.isArray" }
+            lhs = p.bad(why)
+            p.pos += 1u64
+            let _ = p.parse_unary()
+            continue
+        }
+        let op = p.kind()
+        let power = js_power(op)
+        if power == 0u8 || power < least { return lhs }
+        p.pos += 1u64
+        // a ** b ** c is a ** (b ** c)
+        let rhs = p.parse_binary(if op == TK_POWER { power } else { power + 1u8 })
+        lhs = p.add_expr(.Binary { op, lhs, rhs })
+    }
+}
+
+fn JsParser.parse_unary(mut p: JsParser) -> u64 {
+    let k = p.kind()
+    if k == TK_IDENT {
+        let word = p.peek().text
+        let op = match word { "typeof" => TK_TYPEOF, "void" => TK_VOID, "delete" => TK_DELETE, _ => 0u8 }
+        if op != 0u8 {
+            p.pos += 1u64
+            let arg = p.parse_unary()
+            return p.add_expr(.Unary { op, arg })
+        }
+        if word == "new" && p.peek_at(1u64).kind == TK_IDENT {
+            p.pos += 1u64
+            let name = p.peek().text
+            // These two do the same without `new`
+            if name == "Error" || name == "Array" { return p.parse_postfix() }
+            let made = p.bad(js_unknown_new(name))
+            let _ = p.parse_postfix()
+            return made
+        }
+    }
+    if k == TK_INCREMENT || k == TK_DECREMENT {
+        p.pos += 1u64
+        let target = p.parse_unary()
+        return p.add_expr(.Update { target, before: true, increment: k == TK_INCREMENT })
+    }
+    if k == TK_BANG || k == TK_MINUS || k == TK_PLUS || k == TK_BIT_NOT {
+        p.pos += 1u64
+        let arg = p.parse_unary()
+        return p.add_expr(.Unary { op: k, arg })
+    }
+    p.parse_postfix()
+}
+
+/// A call stands in the line of the name that it calls, also if its arguments go on for many lines.
+fn JsParser.add_call(mut p: JsParser, callee: u64, optional: bool) -> u64 {
+    let args = p.parse_items(TK_RPAREN, ")")
+    let call = p.add_expr(.Call { callee, args: move args, optional })
+    p.lines[call] = p.lines[callee]
+    call
+}
+
+fn JsParser.parse_postfix(mut p: JsParser) -> u64 {
+    let expr = p.parse_primary()
+    loop {
+        let k = p.kind()
+        if (k == TK_INCREMENT || k == TK_DECREMENT) && !p.peek().line_before {
+            p.pos += 1u64
+            return p.add_expr(.Update { target: expr, before: false, increment: k == TK_INCREMENT })
+        }
+        if k != TK_DOT && k != TK_QDOT && k != TK_LBRACK && k != TK_LPAREN { return expr }
+        p.pos += 1u64
+        let optional = k == TK_QDOT
+        if k == TK_LBRACK || (optional && p.eat(TK_LBRACK)) {
+            let idx = p.parse_sequence()
+            p.need(TK_RBRACK, "]")
+            expr = p.add_expr(.Index { obj: expr, idx, optional })
+        } else if k == TK_LPAREN || (optional && p.eat(TK_LPAREN)) {
+            expr = p.add_call(expr, optional)
+        } else {
+            let prop = p.peek().text
+            p.need(TK_IDENT, "a name")
+            expr = p.add_expr(.Member { obj: expr, prop, optional })
+        }
+    }
+}
+
+/// Values up to a closing bracket, each also with `...` in front of it.
+fn JsParser.parse_items(mut p: JsParser, close: u8, sign: str) -> Vec<u64> {
+    let items = Vec.new<u64>()
+    while p.kind() != close && p.kind() != TK_EOF {
+        let before = p.pos
+        if p.eat(TK_SPREAD) {
+            let arg = p.parse_expr()
+            items.push(p.add_expr(.Spread { arg }))
+        } else { items.push(p.parse_expr()) }
+        if p.kind() != close { p.need(TK_COMMA, ",") }
+        if p.pos == before { p.pos += 1u64 }
+    }
+    p.need(close, sign)
+    items
+}
+
+fn JsParser.parse_object(mut p: JsParser) -> u64 {
+    let keys = Vec.new<str>()
+    let vals = Vec.new<u64>()
+    let spreads = Vec.new<bool>()
+    while p.kind() != TK_RBRACE && p.kind() != TK_EOF {
+        let before = p.pos
+        let spread = p.kind() == TK_SPREAD || p.kind() == TK_LBRACK
+        let key = p.peek()
+        if p.eat(TK_SPREAD) {
+            vals.push(p.parse_expr())
+        } else if p.eat(TK_LBRACK) {
+            let name = p.parse_expr()
+            p.need(TK_RBRACK, "]")
+            p.need(TK_COLON, ":")
+            let val = p.parse_expr()
+            vals.push(p.add_expr(.Entry { key: name, val }))
+        } else if key.kind == TK_STR || key.kind == TK_IDENT || key.kind == TK_NUM {
+            p.pos += 1u64
+            if p.kind() == TK_LPAREN {
+                let (params, first) = p.parse_params()
+                let body = p.parse_fn_body(first)
+                vals.push(p.add_expr(.Arrow { params: move params, body_expr: .None, body_stmt: .Some(body) }))
+            } else if key.kind == TK_IDENT && (p.kind() == TK_COMMA || p.kind() == TK_RBRACE) {
+                // `{name}` is `{name: name}`
+                vals.push(p.add_expr(.Ident { name: key.text.clone() }))
+            } else {
+                p.need(TK_COLON, ":")
+                vals.push(p.parse_expr())
+            }
+        } else {
+            vals.push(p.bad("${key.shown()} cannot stand in an object"))
+        }
+        keys.push(if spread { "" } else { key.text.clone() })
+        spreads.push(spread)
+        if p.kind() != TK_RBRACE { p.need(TK_COMMA, ",") }
+        if p.pos == before { p.pos += 1u64 }
+    }
+    p.need(TK_RBRACE, "}")
+    p.add_expr(.Object { keys: move keys, vals: move vals, spreads: move spreads })
+}
+
+fn JsParser.parse_primary(mut p: JsParser) -> u64 {
+    let t = p.peek()
+    if t.kind == TK_NUM {
+        p.pos += 1u64
+        return p.add_expr(.Num { v: t.num })
+    }
+    if t.kind == TK_STR {
+        p.pos += 1u64
+        return p.add_expr(.Str { v: t.text.clone() })
+    }
+    if t.kind == TK_IDENT {
+        p.pos += 1u64
+        return match t.text {
+            "true" => p.add_expr(.Bool { v: true })
+            "false" => p.add_expr(.Bool { v: false })
+            "null" => p.add_expr(.Null)
+            "undefined" => p.add_expr(.Undefined)
+            "function" => {
+                if p.kind() == TK_IDENT { p.pos += 1u64 }
+                let (params, first) = p.parse_params()
+                let body = p.parse_fn_body(first)
+                p.add_expr(.Arrow { params: move params, body_expr: .None, body_stmt: .Some(body) })
+            }
+            "this" | "super" => p.bad("`${t.text}` is not known here. Give the function the value as a parameter")
+            _ => p.add_expr(.Ident { name: t.text.clone() })
+        }
+    }
+    if t.kind == TK_LPAREN {
+        p.pos += 1u64
+        let inner = p.parse_sequence()
+        p.need(TK_RPAREN, ")")
+        return inner
+    }
+    if t.kind == TK_LBRACK {
+        p.pos += 1u64
+        let items = p.parse_items(TK_RBRACK, "]")
+        return p.add_expr(.Array { items: move items })
+    }
+    if t.kind == TK_LBRACE {
+        p.pos += 1u64
+        return p.parse_object()
+    }
+    if t.kind == TK_SLASH {
+        return p.bad("a regular expression is not known here. Use includes, startsWith, indexOf, split or replace")
+    }
+    p.bad("expected a value and not ${t.shown()}")
+}

@@ -1,7 +1,6 @@
 /// `pe-nanite-ext` Pure-Venom Unit & Contract Tests:
 ///   1. `@gpu_layout` struct sizes & portable WGSL lint verification (0 hidden builtins, 0 unclear ops, 0 lost stores)
-///   2. Deterministic CPU mirrors for crack-free tessellation, Assembly VRAM savings, `mat3x4` composition,
-///      and dynamic DQ posed OBB bounds
+///   2. Deterministic CPU mirrors for Assembly VRAM savings, `mat3x4` composition, and dynamic DQ posed OBB bounds
 ///   3. `NaniteExtRenderPlugin` (`pe_plugin.RenderPlugin`) & `NaniteExtRenderState` O(1) dormancy
 ///      (0 GPU leases, 0 allocs when disabled), live `.PreCompute` + `.Opaque` execution, live resize,
 ///      toggle-off teardown, and idempotent 0-leak `retire`.
@@ -50,11 +49,8 @@ priv fn nanite_ext_test_picture(width: u32, height: u32) -> pe_render.Picture fa
     }
 }
 
-test "pe-nanite-ext: @gpu_layout sizes and portable WGSL lints pass for tessellation, assemblies, skinned, and composite" {
-    assert std.GpuLayout.gpu_size<TessConfigGpu>() == 128u64
-    assert std.GpuLayout.gpu_size<DicePatchGpu>() == 64u64
-    assert std.GpuLayout.gpu_size<TessCoarseVertGpu>() == 32u64
-    assert std.GpuLayout.gpu_size<TessStatsGpu>() == 32u64
+test "pe-nanite-ext: @gpu_layout sizes and portable WGSL lints pass for assemblies, skinned, and composite" {
+    assert std.GpuLayout.gpu_size<AssemblyVertGpu>() == 32u64
     assert std.GpuLayout.gpu_size<AssemblyPartDesc>() == 64u64
     assert std.GpuLayout.gpu_size<AssemblyNodeInstance>() == 64u64
     assert std.GpuLayout.gpu_size<AssemblyRootInstance>() == 64u64
@@ -68,8 +64,7 @@ test "pe-nanite-ext: @gpu_layout sizes and portable WGSL lints pass for tessella
     assert std.GpuLayout.gpu_size<SkinnedCullStatsGpu>() == 32u64
     assert std.GpuLayout.gpu_size<NaniteResolveParamsGpu>() == 112u64
 
-    let shaders: [str; 4] = [
-        nanite_tess_dice_wgsl(),
+    let shaders: [str; 3] = [
         nanite_assembly_wgsl(),
         nanite_skinned_wgsl(),
         nanite_composite_wgsl(),
@@ -83,23 +78,7 @@ test "pe-nanite-ext: @gpu_layout sizes and portable WGSL lints pass for tessella
     }
 }
 
-test "pe-nanite-ext: deterministic CPU mirrors for crack-free tessellation, Assembly VRAM savings, and DQ bounds" {
-    let vp = pe_math.Mat4.perspective_infinite_reverse_rh(0.87266f32, 1.0f32, 0.1f32)
-        .mul_mat4(pe_math.Mat4.look_at_rh(pe_math.vec3(0.0f32, 2.0f32, 4.0f32), pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
-    let a = pe_math.vec3(-1.0f32, 0.0f32, 0.5f32)
-    let b = pe_math.vec3(1.0f32, 0.0f32, -0.5f32)
-    let kab = tess_canonical_edge_factor(a, b, vp, 256.0f32, 0.1f32, 4.0f32, 16u32)
-    let kba = tess_canonical_edge_factor(b, a, vp, 256.0f32, 0.1f32, 4.0f32, 16u32)
-    assert kab == kba && kab >= 2u32
-
-    assert tess_watertight_tri_count(1u32, 1u32, 1u32) == 1u32
-    assert tess_watertight_tri_count(4u32, 4u32, 4u32) == 16u32
-    assert tess_watertight_tri_count(2u32, 4u32, 6u32) == 30u32
-
-    let r16_words = tess_pack_heightmap_r16([0u16, 32768u16, 65535u16, 32768u16])
-    let h_mid = tess_sample_height_cpu(r16_words.view_of(), 2u32, 2u32, TESS_HEIGHT_R16, pe_math.Vec2.new(0.25f32, 0.25f32))
-    assert h_mid >= 0.0f32 && h_mid <= 1.0f32
-
+test "pe-nanite-ext: deterministic CPU mirrors for Assembly VRAM savings, and DQ bounds" {
     let vram = compute_assembly_vram_savings(4u32, 256u32, 512u32, 128u32, 6u32, 6u32)
     assert vram.total_part_instances == 768u64 && vram.savings_ratio() > 10.0f64
 
@@ -136,7 +115,7 @@ test "pe-nanite-ext: NaniteExtRenderPlugin + NaniteExtRenderState O(1) dormancy,
     assert !pe_plugin.RenderPlugin.draws_overlay(plug)
 
     let state = pe_plugin.RenderPlugin.create(plug, mut k.dev)?
-    assert state.is_dormant() && !state.has_gpu() && !state.uses_nanite_tessellation()
+    assert state.is_dormant() && !state.has_gpu() && !state.uses_nanite_ext()
 
     let leases_before = k.dev.leases.live_count()
     let allocs0 = std.perf.heap_allocs()
@@ -145,11 +124,11 @@ test "pe-nanite-ext: NaniteExtRenderPlugin + NaniteExtRenderState O(1) dormancy,
     std.test.assert_eq("dormant prepare_from_painter heap allocs", dormant_allocs, 0u64)
     assert state.is_dormant() && !state.has_gpu() && k.dev.leases.live_count() == leases_before
 
-    // 2. Enable `nanite_tessellation` toggle -> auto-extracts scene meshes & executes PreCompute + Opaque!
-    let on_toggles = pe_render.RenderToggles { nanite_tessellation: true }
+    // 2. Enable the `nanite_ext` toggle -> auto-extracts scene meshes & executes PreCompute + Opaque!
+    let on_toggles = pe_render.RenderToggles { nanite_ext: true }
     painter.set_render_toggles(mut k, on_toggles)?
     assert state.prepare_from_painter(mut k.dev, painter, p) is .Ok(())
-    assert state.active && state.has_gpu() && state.prepared_tess && state.prepared_asm
+    assert state.active && state.has_gpu() && state.prepared_asm
 
     let f1 = painter.draw_with_stages(mut k, p, pe_render.Onset { cut: true, jitter: false },
         { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
@@ -157,8 +136,8 @@ test "pe-nanite-ext: NaniteExtRenderPlugin + NaniteExtRenderState O(1) dormancy,
         })?
     assert k.dev.complete_fence(f1)
     assert state.check() is .Ok(())
-    assert state.uses_nanite_tessellation() && state.last_tess_used && state.last_asm_used
-    assert painter.spine_stage_executed("nanite_tessellation")
+    assert state.uses_nanite_ext() && state.last_asm_used
+    assert painter.spine_stage_executed("nanite_ext")
 
     // 3. Live resize + Frame 2 -> zero leaks, continues executing cleanly!
     p.lens.width = 128u32
@@ -171,12 +150,12 @@ test "pe-nanite-ext: NaniteExtRenderPlugin + NaniteExtRenderState O(1) dormancy,
             state.encode_stage(st, sctx, mut enc, mut d)
         })?
     assert k.dev.complete_fence(f2)
-    assert state.uses_nanite_tessellation() && state.last_tess_used && state.last_asm_used
+    assert state.uses_nanite_ext() && state.last_asm_used
 
     // 4. Toggle OFF -> sync_render_toggles immediately retires all Nanite GPU leases (idempotent!)
     painter.set_render_toggles(mut k, pe_render.RenderToggles.default())?
     state.sync_render_toggles(mut k.dev, painter.render_toggles())
-    assert state.is_dormant() && !state.has_gpu() && !state.uses_nanite_tessellation()
+    assert state.is_dormant() && !state.has_gpu() && !state.uses_nanite_ext()
     // Second retire is strictly 0-alloc idempotent no-op!
     let ra0 = std.perf.heap_allocs()
     state.retire(mut k.dev)
@@ -193,27 +172,26 @@ test "pe-nanite-ext: NaniteExtRenderPlugin + NaniteExtRenderState O(1) dormancy,
     pe_plugin.RenderPlugin.encode(plug, mut state, .Opaque, mut enc0, pass_ctx)?
     assert enc0.stream.compute_dispatches == 0u32 && enc0.stream.draw_calls == 0u32
 
-    let v0: [TessCoarseVertGpu; 3] = [
-        TessCoarseVertGpu.make(pe_math.vec3(-0.5f32, 0.0f32, -2.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32)),
-        TessCoarseVertGpu.make(pe_math.vec3(0.5f32, 0.0f32, -2.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 0.0f32)),
-        TessCoarseVertGpu.make(pe_math.vec3(0.0f32, 0.8f32, -2.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.5f32, 1.0f32)),
+    let v0: [AssemblyVertGpu; 3] = [
+        AssemblyVertGpu.make(pe_math.vec3(-0.5f32, 0.0f32, -2.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32)),
+        AssemblyVertGpu.make(pe_math.vec3(0.5f32, 0.0f32, -2.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 0.0f32)),
+        AssemblyVertGpu.make(pe_math.vec3(0.0f32, 0.8f32, -2.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.5f32, 1.0f32)),
     ]
-    let p0: [DicePatchGpu; 1] = [DicePatchGpu.make(
-        0u32, 1u32, 0u32, 1u32, 0.05f32, 0.5f32, pe_math.Vec2.new(1.0f32, 1.0f32),
-        pe_math.vec3(-0.5f32, 0.0f32, -2.1f32), pe_math.vec3(0.5f32, 0.8f32, -1.9f32),
-        4u32, TESS_HEIGHT_ANALYTIC,
-    )]
-    state.upload_tess_scene(mut k.dev, p0, v0, [0u32, 1u32, 2u32], 1024u32)?
+    let (lo, hi) = (pe_math.vec3(-0.5f32, 0.0f32, -2.1f32), pe_math.vec3(0.5f32, 0.8f32, -1.9f32))
+    let parts: [AssemblyPartDesc; 1] = [AssemblyPartDesc.make(lo, hi, 0.05f32, 0u32, 1u32, 3u32, 1u32)]
+    let nodes: [AssemblyNodeInstance; 1] = [AssemblyNodeInstance.from_mat4(pe_math.Mat4.identity(), 0u32, ASM_MATERIAL_INHERIT)]
+    let roots: [AssemblyRootInstance; 1] = [AssemblyRootInstance.from_mat4(pe_math.Mat4.identity(), 0u32, 1u32, 0u32)]
+    state.upload_assembly_dag(mut k.dev, parts, nodes, roots, v0, [0u32, 1u32, 2u32], 64u32)?
     let sight = p.lens.sight()
     pe_plugin.RenderPlugin.prepare(plug, mut state, mut k.dev, NaniteExtFrameInput {
         enabled: true, width: 128u32, height: 80u32,
         clip: sight.clip, inverse_clip: sight.inverse, eye: p.lens.eye,
-        focal_px: sight.pixels, near: p.lens.near, far: p.lens.far,
+        focal_px: sight.pixels, near: p.lens.near, hiz_view: .Some(painter.hiz_pyramid_view()),
     }, frame)?
     let enc1 = pe_gpu_abi.CommandEncoder.new()
     pe_plugin.RenderPlugin.encode(plug, mut state, .PreCompute, mut enc1, pass_ctx)?
     pe_plugin.RenderPlugin.encode(plug, mut state, .Opaque, mut enc1, pass_ctx)?
-    assert enc1.stream.compute_dispatches > 0u32 && state.uses_nanite_tessellation()
+    assert enc1.stream.compute_dispatches > 0u32 && state.uses_nanite_ext()
     let f3 = k.submit(enc1)?
     assert k.dev.complete_fence(f3)
     pe_plugin.RenderPlugin.resize(plug, mut state, mut k.dev, 160u32, 96u32)?
