@@ -1,0 +1,105 @@
+/// Which bodies somebody wrote to. What follows the bodies after a step looks at those and leaves the
+/// ones that rest alone, so a body that waits costs a tick one byte to read and nothing else.
+///
+/// Every write to a row of `Physics.entries` goes through `Physics.edit_row`, which notes it.
+namespace world
+
+priv const FIXED: u8 = 1u8
+priv const AWAKE: u8 = 2u8
+priv const ASLEEP: u8 = 3u8
+/// Added to the kind of a body that has come as far as the world goes
+priv const AT_EDGE: u8 = 4u8
+
+struct RowEdits {
+    /// By place in `Physics.entries`. Of another length than those it knows nothing: all may have changed.
+    marks: Vec<bool> = []
+    /// What each body counts for, and how many count for each
+    kinds: Vec<u8> = []
+    counts: [u64; 8] = [0u64; 8]
+}
+
+/// The one body to write to, as `[0]`. Copies of the world that still hold the row keep it as it is.
+@inline
+fn Physics.edit_row(mut w: Physics, place: u64) -> [BodyEntry] from { w } {
+    w.mark_row(place)
+    w.entries[place].edit()
+}
+
+/// For whoever puts another row at a place
+@inline
+fn Physics.mark_row(mut w: Physics, place: u64) {
+    if place < w.edits.marks.len() { w.edits.marks[place] = true }
+}
+
+/// Bodies came, left or changed their places.
+fn Physics.mark_all_rows(mut w: Physics) { w.edits.marks.clear() }
+
+/// Whether the body at a place may be another than at the last `settle_rows`
+@inline
+fn Physics.row_edited(w: Physics, place: u64) -> bool {
+    w.edits.marks.len() != w.entries.len() || w.edits.marks[place]
+}
+
+/// Whatever follows the bodies has seen them all.
+fn Physics.settle_rows(mut w: Physics) {
+    let n = w.entries.len()
+    if w.edits.marks.len() != n { w.edits.marks = Vec.filled<bool>(n, false); return }
+    for place in 0u64..n { w.edits.marks[place] = false }
+}
+
+priv fn row_kind(e: BodyEntry) -> u8 {
+    if e.body.view().kind is .Static { return FIXED }
+    let kind = if !e.pose.enabled || e.pose.sleeping { ASLEEP } else { AWAKE }
+    if physics_at_edge(e.pose.translation) { kind | AT_EDGE } else { kind }
+}
+
+/// Counts the bodies again that were written to. `body_counts` and `bodies_at_edge` say the same of a
+/// world that nobody keeps count of.
+fn Physics.count_rows(mut w: Physics) {
+    let n = w.entries.len()
+    if w.edits.marks.len() != n || w.edits.kinds.len() != n {
+        w.edits.kinds = Vec.filled<u8>(n, 0u8)
+        w.edits.counts = [0u64; 8]
+        w.edits.counts[0u64] = n
+    }
+    for place in 0u64..n {
+        if w.edits.kinds[place] != 0u8 && !w.row_edited(place) { continue }
+        let kind = row_kind(w.entries[place].view())
+        let old = w.edits.kinds[place]
+        if kind == old { continue }
+        w.edits.counts[old.to_u64()] -= 1u64
+        w.edits.counts[kind.to_u64()] += 1u64
+        w.edits.kinds[place] = kind
+    }
+}
+
+/// `(total, active, sleeping, static)` as `count_rows` left it
+fn Physics.counted_rows(w: Physics) -> (u64, u64, u64, u64) {
+    let c = w.edits.counts
+    (w.entries.len(), c[2u64] + c[6u64], c[3u64] + c[7u64], c[1u64])
+}
+
+/// The names of the bodies at the edge of the world, in their order. There are hardly ever any.
+fn Physics.name_rows_at_edge(w: Physics, mut out: Vec<str>) {
+    if w.edits.counts[6u64] + w.edits.counts[7u64] == 0u64 { return }
+    for place in 0u64..w.edits.kinds.len() {
+        if w.edits.kinds[place] & AT_EDGE != 0u8 { out.push(w.entries[place].view().id.clone()) }
+    }
+}
+
+/// Returns IDs of all non-static bodies stopped at the world edge (`>= 99 km`), in canonical order.
+pub fn Physics.bodies_at_edge(w: Physics) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i].view()
+        if row_kind(e) & AT_EDGE != 0u8 { out.push(e.id.clone()) }
+    }
+    out
+}
+
+/// Returns `(total, active, sleeping, static_count)` matching `crates/world/src/physics.rs::body_counts`.
+pub fn Physics.body_counts(w: Physics) -> (u64, u64, u64, u64) {
+    let counts = [0u64; 8]
+    for i in 0u64..w.entries.len() { counts[row_kind(w.entries[i].view()).to_u64() & 3u64] += 1u64 }
+    (w.entries.len(), counts[2u64], counts[3u64], counts[1u64])
+}

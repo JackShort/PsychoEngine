@@ -302,121 +302,6 @@ priv fn Arcade.apply_actor_motion(mut a: Arcade, tick: u32) -> Result<(), str> {
     .Ok(())
 }
 
-/// Who hangs on whom from now on, parents before their children
-fn Arcade.set_links(mut a: Arcade, move links: Vec<HierarchyLink>) {
-    let children = Vec.new<bool>()
-    if !links.is_empty() {
-        children = Vec.filled<bool>(a.poses.actor_count(), false)
-        for i in 0u64..links.len() {
-            if a.poses.id_of(links[i].child) is .Some(who) { children[who.index.to_u64()] = true }
-        }
-    }
-    a.hierarchy = std.Cow.new(move links)
-    a.parented = std.Cow.new(move children)
-}
-
-/// Whether the actor with this number has a parent in `a.hierarchy`
-priv fn Arcade.has_parent(a: Arcade, number: u32) -> bool {
-    let children: view Vec<bool> = a.parented.view()
-    number.to_u64() < children.len() && children[number.to_u64()]
-}
-
-/// Propagates parent poses through `a.locals` into children in topological order
-/// (`origin/main:crates/world/src/arcade.rs::propagate_transforms`).
-pub fn Arcade.propagate_transforms(mut a: Arcade, snapped: std.Set<str>) -> Result<(), str> {
-    if a.hierarchy.view().is_empty() { return .Ok(()) }
-    let eff_snap = std.Set.new<str>()
-    let links: view Vec<HierarchyLink> = a.hierarchy.view()
-    for i in 0u64..links.len() {
-        let link: view HierarchyLink = links[i]
-        if snapped.contains(link.parent) { let _ = eff_snap.insert(link.parent.clone()) }
-        if snapped.contains(link.child) { let _ = eff_snap.insert(link.child.clone()) }
-    }
-    let n = a.hierarchy.view().len()
-    for i in 0u64..n {
-        let (cid, pid) = {
-            let hlinks: view Vec<HierarchyLink> = a.hierarchy.view()
-            (hlinks[i].child.clone(), hlinks[i].parent.clone())
-        }
-        if eff_snap.contains(pid) { let _ = eff_snap.insert(cid.clone()) }
-        let parent_at: Option<Presentation> = match a.poses.get_view(pid) { .Some(p) => .Some(p.at), .None => .None }
-        let .Some(pp) = parent_at else { continue }
-        let local = match a.locals.get_view(cid) {
-            .Some(lt) => Transform { translation: lt.translation, rotation: lt.rotation, scale: lt.scale }
-            .None => Transform.default()
-        }
-        let (wt, wq, ws) = compose_world_pose(pp, local)
-        let is_snap = eff_snap.contains(cid)
-        let moved = false
-        let next = Presentation { translation: wt, rotation: wq, scale: ws }
-        if a.poses.find(cid) is .Some(place) {
-            moved = a.poses.shown_at(place).at != next
-            if !next.is_valid() { return .Err("actors.${cid}: invalid propagated transform") }
-            a.poses.put_at(place, next)
-        }
-        if a.actor_index(cid) is .Some(ai) {
-            let own = a.sdk.edit_spot(ai)
-            own[0u64].put(next)
-        }
-        let (has_body, bplace) = a.physics.find_body(cid)
-        if has_body {
-            match a.physics.entries[bplace].view().body.view().kind {
-                .Kinematic => {
-                    if is_snap { a.physics.apply(cid, .Teleport { translation: wt, rotation: wq })? }
-                    else if moved {
-                        let action = a.physics.lead(cid, wt, wq)
-                        a.physics.apply(cid, action)?
-                    }
-                }
-                .Static => {
-                    if is_snap || moved { a.physics.apply(cid, .Teleport { translation: wt, rotation: wq })? }
-                }
-                .Dynamic => {
-                    if is_snap { a.physics.apply(cid, .Teleport { translation: wt, rotation: wq })? }
-                }
-            }
-        }
-        if is_snap { a.poses.jump(cid) }
-    }
-    .Ok(())
-}
-
-/// Syncs parent-child transforms after physics (`origin/main:crates/world/src/arcade.rs::sync_hierarchy_after_physics`).
-pub fn Arcade.sync_hierarchy_after_physics(mut a: Arcade) -> Result<(), str> {
-    if a.hierarchy.view().is_empty() { return .Ok(()) }
-    let n = a.hierarchy.view().len()
-    for i in 0u64..n {
-        let (cid, pid) = {
-            let hlinks: view Vec<HierarchyLink> = a.hierarchy.view()
-            (hlinks[i].child.clone(), hlinks[i].parent.clone())
-        }
-        let parent_at: Option<Presentation> = match a.poses.get_view(pid) { .Some(p) => .Some(p.at), .None => .None }
-        let .Some(pp) = parent_at else { continue }
-        let (has_body, bplace) = a.physics.find_body(cid)
-        let is_dyn = has_body && (a.physics.entries[bplace].view().body.view().kind is .Dynamic)
-        if is_dyn {
-            if a.poses.get_view(cid) is .Some(cp) {
-                let loc = world_to_local_transform(pp, cp.at.translation, cp.at.rotation, cp.at.scale)
-                let _ = a.locals.insert(cid.clone(), move loc)
-                a.locals_revision += 1u64
-            }
-        } else if a.locals.get_view(cid) is .Some(lt) {
-            let local = Transform { translation: lt.translation, rotation: lt.rotation, scale: lt.scale }
-            let (wt, wq, ws) = compose_world_pose(pp, local)
-            let next = Presentation { translation: wt, rotation: wq, scale: ws }
-            if a.poses.find(cid) is .Some(place) && a.poses.shown_at(place).at != next {
-                if !next.is_valid() { return .Err("actors.${cid}: invalid hierarchy transform") }
-                a.poses.put_at(place, next)
-            }
-            if a.actor_index(cid) is .Some(ai) {
-                let own = a.sdk.edit_spot(ai)
-                own[0u64].put(next)
-            }
-        }
-    }
-    .Ok(())
-}
-
 /// One actor: first how it looks (and local transform if parented), then its body.
 fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange, expressions: [NamedWeight] = []) -> Result<(), str> {
     let id = {
@@ -451,8 +336,7 @@ priv fn Arcade.change_placed(
             if !within3(v, 0.0001f32, 1000.0f32) { return .Err("invalid local scale") }
             loc.scale = v
         }
-        let _ = a.locals.insert(id.clone(), move loc)
-        a.locals_revision += 1u64
+        if a.put_local(id, loc) { a.poses.stir(row, FOR_LINKS) }
     }
 
     let shown = a.poses.shown_at(row)

@@ -145,7 +145,7 @@ fn Physics.change(mut w: Physics, idx: u64, change: BodyChange, v: [f32; 3], tur
         .Velocity | .Spin | .Target => w.entries[idx].view().controller is .Some(_)
         _ => false
     }
-    let own = w.entries[idx].edit()
+    let own = w.edit_row(idx)
     own[0u64].make_change(change, v, turn, pl)
     if clears_ctrl && w.controller_body_count != 0u64 { w.controller_body_count -= 1u64 }
     .Ok(())
@@ -167,7 +167,7 @@ priv fn Physics.change_frame(mut w: Physics, idx: u64, frame: Option<str>) -> Re
     if w.entries[idx].view().body.view().kind is .Static { return .Err("Static bodies cannot ride a moving reference frame") }
     // Whoever rides there already keeps what is known of the motion
     if w.entries[idx].view().pose.frame != frame {
-        let own = w.entries[idx].edit()
+        let own = w.edit_row(idx)
         own[0u64].pose.frame = frame.clone()
         own[0u64].frame_motion = motion
     }
@@ -212,19 +212,19 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
         .KinematicTarget { translation, rotation } => { w.change(idx, .Target, translation, rotation)? }
         .Force { v } => {
             w.entries[idx].view().body.view().check_push(v)?
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             own[0u64].pull(vec3_d(v), pe_math.DVec3.zero())?
         }
         .Torque { w: twist } => {
             w.entries[idx].view().body.view().check_push(twist)?
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             own[0u64].pull(pe_math.DVec3.zero(), vec3_d(twist))?
         }
         .ImpulseAt { impulse, point } => {
             w.entries[idx].view().body.view().check_push(impulse)?
             if !bounded3(point, MAX_POSITION) { return .Err("Invalid impulse point") }
             let around = w.entries[idx].view().lever(point, pl).cross(vec3_d(impulse))
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             own[0u64].make_change(.Impulse, impulse, upright, pl)
             own[0u64].twist(around, pl)
         }
@@ -232,13 +232,13 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
             w.entries[idx].view().body.view().check_push(force)?
             if !bounded3(point, MAX_POSITION) { return .Err("Invalid force point") }
             let around = w.entries[idx].view().lever(point, pl).cross(vec3_d(force))
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             own[0u64].pull(vec3_d(force), around)?
         }
         .Rotation { rotation } => {
             check_transform(w.entries[idx].view().pose.translation, rotation)?
             let facing = unit_quat(rotation)
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             own[0u64].pose.rotation = facing
             own[0u64].pose.grounded = false
             own[0u64].pose.support = .None
@@ -249,7 +249,7 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
         .Teleport { translation, rotation } => {
             check_transform(translation, rotation)?
             let had_ctrl = w.entries[idx].view().controller is .Some(_)
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             own[0u64].pose.translation = zero3(translation)
             own[0u64].pose.rotation = unit_quat(rotation)
             own[0u64].pose.grounded = false
@@ -263,7 +263,7 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
         .MoveAndSlide { request } => {
             let rate = w.step_rate
             let had_ctrl = w.entries[idx].view().controller is .Some(_)
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             own[0u64].walk(request, rate)?
             if !had_ctrl { w.controller_body_count += 1u64 }
         }
@@ -276,7 +276,7 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
             let wc = wheel
             wc.canonicalize()
             let was_empty = w.entries[idx].view().wheels.is_empty()
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             own[0u64].wheels.push(wc)
             if was_empty { w.wheel_body_count += 1u64 }
         }
@@ -284,7 +284,7 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
         .CollisionFilter { layer, mask, group } => {
             if layer is .Some(n) && n == 0u32 { return .Err("Collision layer must be nonzero") }
             w.body_revision += 1u64
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             let body = own[0u64].body.edit()
             if layer is .Some(n) { body[0u64].layer = n }
             if mask is .Some(n) { body[0u64].mask = n }
@@ -294,7 +294,7 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
             // The same again wakes nobody, so a script can say it every tick
             if w.entries[idx].view().body.view().overlaps == layers { return .Ok(()) }
             w.body_revision += 1u64
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             let body = own[0u64].body.edit()
             body[0u64].overlaps = layers
         }
@@ -305,7 +305,7 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
             if !w.change_collision(idx, shape)? { return .Ok(()) }
         }
         .MassProperties { patch } => {
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             // The same again wakes nobody
             let changed = own[0u64].change_mass(patch, pl)?
             if !changed { return .Ok(()) }
@@ -316,7 +316,7 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
                 let e = w.entries[idx].view()
                 (e.controller is .Some(_), !e.wheels.is_empty())
             } else { (false, false) }
-            let own = w.entries[idx].edit()
+            let own = w.edit_row(idx)
             own[0u64].pose.enabled = enabled
             own[0u64].pose.movement = .None
             if !enabled {
