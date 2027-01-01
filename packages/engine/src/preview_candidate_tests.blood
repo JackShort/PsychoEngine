@@ -73,3 +73,36 @@ test "two tiles match only when they were drawn under the same conditions" {
     std.test.assert_eq("what differs", std.text.join(rows, "|"),
         "|tick|lens|seat|commandDigest|exposure|profile|exposure missingCaptureMetadata")
 }
+
+priv fn revision_drawn(svc: EngineService, args: str) -> str needs { std.sys.Fs } {
+    match preview_revision(svc, object_value(args), "r_head") {
+        .Ok(revision) => revision
+        .Err(why) => why.code.clone()
+    }
+}
+
+test "a picture shows the revision of the build that it names" {
+    provide { std.sys.SystemFs } {
+        let svc = EngineService.local("/tmp/pe-drawn-revision", Project.blank("drawn", "Drawn"))
+        assert svc.jobs.pin_build_seal("0123456789abcdef0123", "r_old", "seal", "{}") is .Ok(_)
+        assert svc.retain_evidence("r_older", "image/png", std.bytes.of_str("png"), "{\"build\":\"stg_a\",\"stageKey\":\"stg_a\"}") is .Ok(_)
+        assert revision_drawn(svc, "{}") == "r_head"
+        assert revision_drawn(svc, "{\"build\":\"0123456789abcdef0123\"}") == "r_old"
+        assert revision_drawn(svc, "{\"build\":\"0123456789abcdef0123\",\"revision\":\"r_new\"}") == "r_new"
+        assert revision_drawn(svc, "{\"build\":\"stg_a\"}") == "r_older"
+        assert revision_drawn(svc, "{\"build\":\"stg_b\"}") == "unknown_build"
+        assert revision_drawn(svc, "{\"build\":\"fedcba98765432100123\"}") == "unknown_build"
+    }
+}
+
+test "a sweep in the browser is refused" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let svc = EngineService.local("/tmp/pe-browser-sweep", Project.blank("sweep", "Sweep"))
+        let .Ok((opened, _)) = svc.store.open_session("local", .None, "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) else { assert false; return }
+        let args = "{\"session\":\"${opened.id}\",\"backend\":\"browser\",\"samples\":[{\"tick\":1}]}"
+        match execute_render_sweep_with_player(mut svc, .None, .None, args) {
+            .Err(why) => assert why.code == "invalid_request" && why.message.contains("native player")
+            .Ok(_) => assert false
+        }
+    }
+}
