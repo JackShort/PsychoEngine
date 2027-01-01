@@ -32,6 +32,9 @@ fn air_sun_shadow(p:vec3f)->f32{return 1.;}
 fn cloud_shadow(p:vec3f)->f32{return 1.;}
 fn sunlight()->vec3f{return vec3f(0.);}
 fn haze_shafts()->f32{return 0.;}
+fn haze_density(y:f32)->f32{return 0.;}
+fn horizon(ray:vec3f)->vec3f{return vec3f(0.);}
+fn medium_seen(light:vec3f,share:f32,p:vec3f,d:f32,sky:vec3f)->vec3f{return light;}
 fn sky_ambient()->vec3f{return vec3f(1.);}
 fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{return vec3f(0.);}
 ${density}

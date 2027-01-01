@@ -7,7 +7,7 @@ const opts=Object.fromEntries(process.argv.slice(2).map(s=>s.replace(/^--/,'').s
 const source=readFileSync(new URL('../../tools/preview.mjs',import.meta.url),'utf8')
 const section=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)))
 const player=section('function installReplay()', '// Run the interface')+
-  section('function lensOf(spec)', 'function wavHeader(samples)')
+  section('function lensOf(spec,', 'function wavHeader(samples)')
 await fixture(async(page,errors)=>{
   const result=await page.evaluate(async player=>{
     const launch=new Function(player+';installReplay();installLevels(false);return drawView')
