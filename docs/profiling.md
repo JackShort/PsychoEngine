@@ -93,7 +93,7 @@ These are wall-clock times. A part also grows when the system runs other program
 ./pe pace old/game.app fight.report.json new/game.app fight.report.json --turns 3
 ```
 
-It plays what `--report` or a `record` step wrote, in a hidden window, in real time and to its last tick, and prints the time between pictures (median and 95th percentile), where the processor spent it, and the time on the graphics card. `--passes` times every pass by its own name and averages the last 120 pictures. Play it again with a smaller `--scale`: what stays the same is the cost of the vertices, what shrinks with it is the cost of the pixels.
+It plays what `--report` or a `record` step wrote, in a hidden window, in real time and to its last tick. For each quarter of the run it prints the time between pictures (median and 95th percentile), the time on the graphics card, and where the processor spent the rest. Pictures of the menu do not count. `--passes` times every pass by its own name and lists the means of the last quarter. Play it again with a smaller `--scale` (at least 0.5): what stays the same is the cost of the vertices, what shrinks with it is the cost of the pixels.
 
 With several pairs the players take turns, so a warm or busy computer slows all of them alike. Nothing else should use the graphics card meanwhile. `--after '{"phase":"menu","node":"start"}'` names what to wait for before the run starts, `--tick` stops earlier, `--out DIR` keeps the files, and `--json` prints one value.
 

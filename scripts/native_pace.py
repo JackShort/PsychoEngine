@@ -12,7 +12,8 @@ import subprocess
 import sys
 import tempfile
 
-LAST = 120  # pictures at the end of the run whose passes count
+PARTS = 4  # of a run that are told apart, since most games get busier
+CPU = ("eventWait", "events", "update", "acquire", "encode", "submit", "present", "after")
 
 
 def program(path):
@@ -30,37 +31,61 @@ def program(path):
 
 def steps(tick, args):
     """What the player does: take the recording, play it to its end, write down the times."""
-    yield {"command": {"kind": "platform", "name": "resolution", "data": {"scale": args.scale}}}
+    yield {"traceFrames": 8192, "command": {"kind": "platform", "name": "resolution", "data": {"scale": args.scale}}}
     if args.passes:
         yield {"command": {"kind": "platform", "name": "measureGpu", "data": {"on": True}}}
     yield {"wait": args.after, "import": "run.recording.json",
            "command": {"kind": "platform", "name": "importRecording", "data": {"replay": True}}}
     yield {"wait": {"tick": tick}, "within": args.within, "inspect": "times.json"}
-    if args.passes:
-        yield {"trace": "frames.json"}
+    yield {"trace": "frames.json"}
     yield {"exit": True}
 
 
-def by_pass(events):
-    """Milliseconds a picture of each named pass, and of the whole card, over the last pictures of the run."""
-    spans, rows = [], {}
+def pictures(events):
+    """The pictures of the run itself, without those of the menu before it: what took how many milliseconds.
+    `{frame: {"tick":…, "ms":…, "cpu": {part: ms}, "card": ms or None, "unnamed": ms, "passes": {name: ms}}}`"""
+    rows = {}
     for event in events:
-        frame = event.get("args", {}).get("frame")
-        if event.get("ph") != "X" or (event.get("cat") != "gpu" and event.get("tid") != 2):
+        args = event.get("args", {})
+        if event.get("ph") != "X" or not args.get("tick"):
             continue
-        if event["name"] == "Device frame":
-            spans.append((frame, event["dur"] / 1000, event["args"].get("unnamedMs", 0)))
-        else:
-            row = rows.setdefault(event["name"], {})
-            row[frame] = row.get(frame, 0) + event["dur"] / 1000
-    spans = spans[-LAST:]
-    if not spans:
-        raise ValueError("the card of this computer times no passes")
-    kept = {frame for frame, _, _ in spans}
-    mean = lambda values: round(sum(values) / len(spans), 3)
-    named = {name: mean([ms for frame, ms in row.items() if frame in kept]) for name, row in rows.items()}
-    return {"frames": len(spans), "ms": mean([s[1] for s in spans]), "unnamed": mean([s[2] for s in spans]),
-            "passes": dict(sorted(((k, v) for k, v in named.items() if v >= .01), key=lambda row: -row[1]))}
+        row = rows.setdefault(args["frame"], {"tick": args["tick"], "ms": None, "cpu": {}, "card": None, "unnamed": 0, "passes": {}})
+        ms, name = event["dur"] / 1000, event["name"]
+        if name == "Frame":
+            row["ms"] = ms
+        elif name == "Device frame":
+            row["card"], row["unnamed"] = ms, args.get("unnamedMs") or 0
+        elif event.get("cat") == "gpu":
+            row["passes"][name] = row["passes"].get(name, 0) + ms
+        elif name in CPU:
+            row["cpu"][name] = row["cpu"].get(name, 0) + ms
+    return {frame: row for frame, row in rows.items() if row["ms"] is not None}
+
+
+def summary(rows):
+    """What these pictures took: the time between them, and the means of its parts."""
+    rows = list(rows)
+    times = sorted(row["ms"] for row in rows)
+    at = lambda share: round(times[min(len(times) - 1, int(len(times) * share))], 2)
+    timed = [row for row in rows if row["card"] is not None]
+
+    def means(key, among):
+        names = {name for row in among for name in row[key]}
+        out = {name: round(sum(row[key].get(name, 0) for row in among) / len(among), 3) for name in names}
+        return dict(sorted(((k, v) for k, v in out.items() if v >= .01), key=lambda row: -row[1]))
+
+    return {"ticks": [min(row["tick"] for row in rows), max(row["tick"] for row in rows)], "pictures": len(rows),
+            "p50": at(.5), "p95": at(.95), "processor": means("cpu", rows),
+            "card": round(sum(row["card"] for row in timed) / len(timed), 2) if timed else None,
+            "unnamed": round(sum(row["unnamed"] for row in timed) / len(timed), 2) if timed else None,
+            "passes": means("passes", timed) if timed else {}}
+
+
+def parts(rows):
+    """The run in PARTS of as many ticks each, from first to last."""
+    last = max(row["tick"] for row in rows.values()) + 1
+    found = [[row for row in rows.values() if row["tick"] * PARTS // last == part] for part in range(PARTS)]
+    return [summary(part) for part in found if part]
 
 
 def play(player, report, folder, args):
@@ -80,27 +105,25 @@ def play(player, report, folder, args):
     times = folder / "times.json"
     if not times.is_file():
         raise ValueError(f"{player} did not reach tick {tick}:\n{(done.stdout + done.stderr)[-1200:]}")
-    metrics = json.loads(times.read_text(encoding="utf-8"))["metrics"]
-    frame, card = metrics["frameTime"], metrics["frameTime"]["gpu"]
-    part = lambda rows, n: {k: round(v / n, 2) for k, v in sorted(rows.items(), key=lambda row: -float(row[1] or 0))
-                            if isinstance(v, (int, float)) and v / n >= .05}
-    out = {"frames": frame["frames"], "p50": metrics["frameMs"]["p50"], "p95": metrics["frameMs"]["p95"],
-           "processor": part(frame["partsMs"], max(1, frame["frames"])),
-           "card": {"ms": round(card["spanMs"] / max(1, card["frames"]), 2), **part(card["partsMs"], max(1, card["frames"]))},
-           "size": metrics["graphics"]["internal"]}
-    if args.passes:
-        out["byPass"] = by_pass(json.loads((folder / "frames.json").read_text(encoding="utf-8"))["traceEvents"])
-    return out
+    rows = pictures(json.loads((folder / "frames.json").read_text(encoding="utf-8"))["traceEvents"])
+    if not rows:
+        raise ValueError(f"{player} drew no picture of the run")
+    size = json.loads(times.read_text(encoding="utf-8"))["metrics"]["graphics"]["internal"]
+    return {"size": size, **summary(rows.values()), "parts": parts(rows)}
 
 
 def text(name, row):
-    parts = lambda rows: ", ".join(f"{k} {v}" for k, v in rows.items() if k != "ms")
-    lines = [f"{name}: {row['p50']:.1f} ms a picture, {row['p95']:.1f} at the 95th percentile, {row['frames']} pictures of {row['size']}",
-             f"  processor: {parts(row['processor'])}", f"  card {row['card']['ms']}: {parts(row['card'])}"]
-    if "byPass" in row:
-        by = row["byPass"]
-        lines.append(f"  the last {by['frames']} pictures: {by['ms']} on the card, {by['unnamed']} of it without a name")
-        lines += [f"  {ms:9.3f}  {what}" for what, ms in by["passes"].items()]
+    lines = [f"{name}: {row['pictures']} pictures of {row['size'][0]}x{row['size'][1]}",
+             f"  {'ticks':>11} {'p50':>7} {'p95':>7} {'card':>7}  processor"]
+    for part in [*row["parts"], row]:
+        ticks = f"{part['ticks'][0]}-{part['ticks'][1]}"
+        card = "-" if part["card"] is None else f"{part['card']:.1f}"
+        busy = ", ".join(f"{k} {v:.1f}" for k, v in part["processor"].items() if v >= .05)
+        lines.append(f"  {ticks:>11} {part['p50']:7.1f} {part['p95']:7.1f} {card:>7}  {busy}")
+    last = row["parts"][-1]
+    if last["passes"]:
+        lines.append(f"  the card in the last part, {last['unnamed']:.2f} ms of it without a name")
+        lines += [f"  {ms:9.3f}  {what}" for what, ms in last["passes"].items()]
     return "\n".join(lines)
 
 
@@ -108,7 +131,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("pairs", nargs="+", metavar="PLAYER REPORT")
     parser.add_argument("--size", default="1920x1080", help="of the window")
-    parser.add_argument("--scale", type=float, default=1.0, help="how much of the window's width is drawn")
+    parser.add_argument("--scale", type=float, default=1.0, help="how much of the window's width is drawn, from 0.5")
     parser.add_argument("--profile", default="high")
     parser.add_argument("--turns", type=int, default=2, help="how often each of them plays")
     parser.add_argument("--passes", action="store_true")
