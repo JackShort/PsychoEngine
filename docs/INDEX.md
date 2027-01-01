@@ -95,7 +95,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [characters.md](characters.md) | Assemble modular characters from bodies, rigid socket props, and skinned outfits (`models.assemble`/`models.cast`). |
 | [metahuman.md](metahuman.md) | Import Epic MetaHuman characters with `.dna` facial rigs, corrective expressions, and LOD sections. |
 | [cloth.md](cloth.md) | Prepare and simulate cloth panels and fitted garments attached to scene anchors or character sockets. |
-| [animation-graph.md](animation-graph.md) | What scripts hear of clips, inertialization, full-body IK, rig constraints and expressions. Authored state machines, which are checked but not played yet. |
+| [animation-graph.md](animation-graph.md) | Authored state machines with transitions, 1D/2D blend trees and clip events, inertialization, ragdoll blending, what scripts hear of clips, full-body IK, rig constraints and expressions. |
 | [locomotion.md](locomotion.md) | Motion matching, trajectory search, contact-locked foot-planting IK, and movement policy comparison. |
 | [animation-bindings.md](animation-bindings.md) | Pin a model's rig and clips for hit regions on bones, ragdolls and bone queries. |
 | [visual-samples.md](visual-samples.md) | Shared GPU clip sampling for animating hundreds of ordinary `Visual` model instances. |

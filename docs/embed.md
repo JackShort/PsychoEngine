@@ -49,7 +49,7 @@ If you build gameplay simulation in host browser JavaScript outside the project,
 - **3D navigation & crowd steering** — baked navmeshes, dynamic obstacles, jump/climb links, and cooperative avoidance ([navigation](navigation.md))
 - **Spatial audio & occlusion** — binaural HRTF, Doppler, air absorption, physics collider occlusion, diffraction, reverb zones, and portals ([spatial audio](spatial-audio.md))
 - **NPC perception & utility AI** — line-of-sight/hearing/proximity sensing, typed memory, declarative policies, and scored spots ([NPC](npc.md))
-- **Animation, IK & ragdolls** — crossfades, inertialization, clip markers, two-bone and full-body IK, rig constraints, foot-planting, and ragdoll bodies ([animation graphs](animation-graph.md), [locomotion](locomotion.md))
+- **Animation graphs, IK & ragdolls** — state machines, blend trees, crossfades, inertialization, clip markers, two-bone and full-body IK, rig constraints, foot-planting, and ragdolls with springs, weights and hits ([animation graphs](animation-graph.md), [locomotion](locomotion.md))
 - **Projected PBR decals** — entity-attached, shadow-receiving surface decals ([lighting depth](lighting-depth.md#decals))
 - **Diegetic 3D world-space UI** — depth-tested, physics-occluded interactive `surface={...}` panels and `world={[x,y,z]}` markers ([portable UI](portable-ui.md#perspective-controls))
 - **Replay, headless QA, multiplayer & offline film** — deterministic verification, `qa.playtest`, authoritative rollback/projected multiplayer, and `film.direct`
