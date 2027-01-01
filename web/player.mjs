@@ -3334,6 +3334,8 @@ export function createGpuDriver(device, options = {}) {
       const msg = typeof e.pe_gpu_last_error === 'function'
         ? readSessionError(e, 'pe_gpu_last_error', handle, 'Wasm GPU frame call returned failure')
         : 'Wasm GPU frame call returned failure'
+      // The call may have made or destroyed something before it failed.
+      if (e.pe_gpu_refused?.(handle, headerSlot.ptr, HEADER_WORDS)) replaySessionHeader(handle, headerSlot.ptr)
       throw new Error(msg)
     }
     const res = replaySessionHeader(handle, headerSlot.ptr, null, frameOpts)
@@ -3540,6 +3542,8 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
     const s = sessions.get(sessionId)
     if (!s || s.closed) return
     s.closed = true
+    s.presentedBitmap?.close()
+    s.presentedBitmap = null
     sessions.delete(sessionId)
     s.stopGpuFault?.()
     try { s.executor?.close() } catch {}
@@ -3708,8 +3712,18 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
     }
   }
 
+  function copyOwnedCanvas() {
+    stereoCopy ??= new OffscreenCanvas(ownedCanvas.width, ownedCanvas.height)
+    if (stereoCopy.width !== ownedCanvas.width || stereoCopy.height !== ownedCanvas.height) {
+      stereoCopy.width = ownedCanvas.width
+      stereoCopy.height = ownedCanvas.height
+    }
+    stereoCopy.getContext('2d', { alpha: false }).drawImage(ownedCanvas, 0, 0)
+    return stereoCopy.transferToImageBitmap()
+  }
+
   function handleFrame(msg) {
-    const { sessionId, seq, drawSeq, isDraw, cmdsBuf, cmdWords, payBuf, payloadBytes, timingPlan, capturePresented } = msg
+    const { sessionId, seq, drawSeq, isDraw, cmdsBuf, cmdWords, payBuf, payloadBytes, timingPlan, capturePresented, copyPresented } = msg
     const transfer = []
     if (cmdsBuf) transfer.push(cmdsBuf)
     if (payBuf) transfer.push(payBuf)
@@ -3742,6 +3756,11 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
         timingPlan,
         capturePresented,
       })
+      // Later the browser may have taken this picture off the canvas.
+      if (copyPresented && ownedCanvas) {
+        session.presentedBitmap?.close()
+        session.presentedBitmap = copyOwnedCanvas()
+      }
       if (sync) {
         Atomics.store(sync, GPU_SYNC_SUBMITTED_SEQ, seq)
         if (isDraw && drawSeq) Atomics.store(sync, GPU_SYNC_SUBMITTED_DRAW, drawSeq)
@@ -3889,18 +3908,13 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
       case 'copyBitmap': {
         const { rpcId, sessionId } = msg
         try {
-          getSession(sessionId)
+          const session = getSession(sessionId)
           if (!ownedCanvas) {
             replyOk(rpcId, null)
             return
           }
-          stereoCopy ??= new OffscreenCanvas(ownedCanvas.width, ownedCanvas.height)
-          if (stereoCopy.width !== ownedCanvas.width || stereoCopy.height !== ownedCanvas.height) {
-            stereoCopy.width = ownedCanvas.width
-            stereoCopy.height = ownedCanvas.height
-          }
-          stereoCopy.getContext('2d', { alpha: false }).drawImage(ownedCanvas, 0, 0)
-          const bmp = stereoCopy.transferToImageBitmap()
+          const bmp = session.presentedBitmap ?? copyOwnedCanvas()
+          session.presentedBitmap = null
           replyOk(rpcId, bmp, [bmp])
         } catch (err) {
           replyErr(rpcId, err)
@@ -4352,6 +4366,7 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
   const inFlightPainterReadbacks = new Map()
   const readyWaiters = []
 
+  let bitmapArmed = false
   let cachedStats = {
     resourceCount: 0,
     waitingPipelines: 0,
@@ -4598,7 +4613,9 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
         payloadBytes: header.payloadBytes,
         timingPlan,
         capturePresented: frameOpts?.capturePresented ?? null,
+        copyPresented: isDraw && bitmapArmed,
       }, [slot.cmdsBuf, slot.payBuf])
+      if (isDraw) bitmapArmed = false
     } catch (err) {
       if (timingPlan) {
         if (timingPlan.used > 0) tsBusyMask &= ~(1 << timingPlan.slotIndex)
@@ -4626,6 +4643,8 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
       const msg = typeof e.pe_gpu_last_error === 'function'
         ? readSessionError(e, 'pe_gpu_last_error', handle, 'Wasm GPU frame call returned failure')
         : 'Wasm GPU frame call returned failure'
+      // The call may have made or destroyed something before it failed.
+      if (e.pe_gpu_refused?.(handle, headerSlot.ptr, HEADER_WORDS)) replaySessionHeader(handle, headerSlot.ptr)
       throw new Error(msg)
     }
     const res = replaySessionHeader(handle, headerSlot.ptr, null, frameOpts)
@@ -4882,6 +4901,9 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
       return host.rpc({ type: 'readPresented', sessionId })
     },
     supportsAsyncPipelines: () => Boolean(openInfo.asyncRender || openInfo.asyncCompute),
+    armPresentedBitmap() {
+      bitmapArmed = true
+    },
     copyPresentedBitmap() {
       if (closed || lostError) return Promise.reject(lostError ?? new Error('GPU driver is closed'))
       return host.rpc({ type: 'copyBitmap', sessionId })
@@ -7507,6 +7529,8 @@ export class Renderer {
   flushErrorScopes() { return this._driver.flushErrorScopes() }
   getSeenOpcodes() { return this._driver.getSeenOpcodes() }
   get usesSubmitThread() { return Boolean(this._driver?.isWorkerThread) }
+  /** Have the next picture copied as it is drawn, for `copyPresentedBitmap`. Without, that copies what the canvas still shows. */
+  armPresentedBitmap() { this._driver?.armPresentedBitmap?.() }
   copyPresentedBitmap() { return this._driver?.copyPresentedBitmap?.() ?? null }
   waitSubmitReady() { return this._driver?.waitSubmitReady?.() ?? null }
   flushSubmit() { return this._driver?.flushSubmit?.() ?? Promise.resolve() }

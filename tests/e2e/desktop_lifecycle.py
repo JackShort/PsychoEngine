@@ -160,6 +160,12 @@ def saves(game):
     return slots
 
 
+def saved_soon(game, asked):
+    """Only the slot `last` is there. The thread that plays finishes the ticks it has begun before it hands over the game."""
+    kept, at = saves(game), json.loads(asked.read_text())["tick"]
+    return set(kept) == {"last"} and 0 <= kept["last"]-at < 12
+
+
 def platform(name, **data):
     return {"command": {"kind": "platform", "name": name, "data": data}}
 
@@ -170,7 +176,7 @@ def closing(game):
     _, _, out["menu"] = game.run([{"wait": {"node": "exit"}}, {"inspect": "at.json"}, {"press": "exit"}, STAY])
     # A save and the end asked for between the same two frames.
     work, _, out["command"] = game.run([*PLAY, {"record": "at.json"}, platform("save", slot="last"), platform("quit"), STAY])
-    assert saves(game) == {"last": json.loads((work/"at.json").read_text())["tick"]}, saves(game)
+    assert saved_soon(game, work/"at.json"), saves(game)
     # The menu asks no question, so the window closes at once.
     _, _, out["unasked"] = game.run([{"wait": {"node": "exit"}}, {"inspect": "at.json"}, {"close": True}, STAY])
     # Stay, then save and quit.
@@ -207,7 +213,7 @@ def closing(game):
         # Signing out does not ask, and keeps what was saved before.
         work, _, out["session"] = game.run([*PLAY, {"record": "at.json"}, platform("save", slot="last"), {"inspect": "saved.json"}, {"wait": {"node": "stay"}}, {"inspect": "asked.json"}, STAY],
             [dict(until="saved.json", quit="session")])
-        assert not (work/"asked.json").exists() and saves(game) == {"last": json.loads((work/"at.json").read_text())["tick"]}, saves(game)
+        assert not (work/"asked.json").exists() and saved_soon(game, work/"at.json"), saves(game)
     # Also where the driver still compiles shaders behind the menu.
     assert max(out.values()) < 15, out
     return {k: round(v, 1) for k, v in out.items()}

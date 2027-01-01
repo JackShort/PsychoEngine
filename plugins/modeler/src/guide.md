@@ -173,6 +173,8 @@ finish(levels: [far(6000), far(800, error: mm(8.0)), far(300, maps: 512)])
 
 Lists are flat or nested. `normals`, `uvs` and `colors` have an entry for each vertex or for each corner. Without normals, edges that turn by more than `crease`, 40 degrees, are hard, or the pairs in `hard`. `materials` has a number for each triangle, `joints` and `weights` any number of influences, of which the four strongest stay.
 
+`"thin":0.0005` lets the finest mesh itself move by half a millimetre, so that it needs far fewer triangles. Use it for evenly spaced grids from a script or a sculpt: flat skin gives up most of them, creases keep theirs. It differs from a level in what it protects, as it is seen close up. A fold that only a morph makes counts as if it were bent already. Open edges stay point by point, so parts that meet there still meet. Loose sheets such as stitches all stay. Skin weights and morphs are read at the new place. `trianglesBefore` tells what it came from. An entry of `pieces` can have its own `thin`, or `false` for hair and the like. Measure anything that counts vertices, such as cut tables, on the full mesh. Cloth with `anchoredCloth` keeps all its points.
+
 Add `"wind":{"amplitude":0.034,"flutter":0.006,"frequency":1.5,"rootHeight":0.002,"tipHeight":0.34,"exponent":1.55}` to a standard or foliage material in `model.mesh`. The two amplitudes are metres at unit `weather.wind`. Weight rises from zero at `rootHeight` (default 0) to one at `tipHeight` (default highest Y on the material). An `exponent` above one keeps lower stems stiffer. A `BendVolume` on a moving actor presses the same flexible vertices in calm air.
 
 Add `morphs` to a mesh to shape it by name. For example, `"morphs":[{"name":"raise","indices":[2],"positions":[[0,0.02,0]]}]` raises vertex 2 by two centimetres at weight 1. Give one local displacement in metres per original vertex, or list distinct zero-based `indices` and give just those displacements in that order. Optional `normals` are changes to the unit normals in the same order. Omit them for no change. Each shape starts at `weight` 0 unless specified. Names are unique within a mesh. One shape moves every copy of a vertex across seams and materials.
@@ -508,7 +510,51 @@ pub fn model() needs { Recipe } {
 - **In a game** they are ordinary morph targets of the part, as those of `model.mesh`: 0 is the model, 1 the other values. Several add up, so judge two together before a game mixes them.
 - **They stay** until a build says `morphs` again, also after a change of the recipe. `morphs: false` lets go of them. Variants get the same ones.
 - **What the answer says**: `moves` is how far the furthest point goes and `off` how far the result is from the shape that these values make, both in metres. `folded` counts triangles that turned over. A picture shows the model and each slider at 1.
+- **For a joint that bends**, such as an elbow, see `model joint sliders`.
 - **What a slider cannot do**: add triangles, parts, holes or fingers. Every part must exist for all values. Where a muscle rises out of nothing, give the model enough triangles there, or choose the middle form as the model and make both ends sliders.
+
+## joint sliders
+
+Bones pinch a bent joint: an elbow goes flat like a hose, and a knee loses its cap. A joint slider puts that right. You sculpt the limb bent at a few angles, the engine finds the one slider that brings the skin there, and the bone fills it by itself as it bends.
+
+A recipe with a parameter that bends the flesh, and a bone at the same place:
+
+```venom
+pub fn model() needs { Recipe } {
+    let a = param("bend", 0.0, min: 0.0, max: 150.0) * std.f64.PI / 180.0
+    let foot: [f64; 3] = [0.0, 0.5 - 0.4 * std.f64.cos(a), 0.4 * std.f64.sin(a)]
+    let thigh = limb([[0.0, 0.9, 0.0], [0.0, 0.5, 0.0]], [0.075, 0.055])
+    let shin = limb([[0.0, 0.5, 0.0], foot], [0.055, 0.04])
+    part("leg", blend([thigh, shin], 0.02, cell: 0.006), material: material("skin", .Skin))
+    rig([
+        bone("thigh", [0.0, 0.5, 0.0], head: [0.0, 0.9, 0.0]),
+        bone("shin", [0.0, 0.1, 0.0], parent: "thigh"),
+    ])
+}
+```
+
+```json
+{"name": "model.build", "args": {"base": "r_…", "id": "leg", "path": "recipes/leg.venom", "morphs": {"kneeFlex": {"joint": "shin", "bend": "bend", "angles": [60, 100, 130]}}, "requestKey": "leg-1"}}
+```
+
+`joint` is the bone that turns, `bend` the parameter that bends the sculpt, in degrees, and `angles` where to look.
+
+A mesh that did not come from a recipe, such as an imported character, takes its sculpts from stored models:
+
+```json
+{"name": "model.morphs", "args": {"base": "r_…", "id": "athlete", "morphs": {"kneeFlex": {"joint": "knee", "bent": {"60": "leg_60", "100": "leg_100", "130": "leg_130"}}}, "requestKey": "knee-1"}}
+```
+
+- **Sculpts** need no bones and no matching triangles, only the surface. Three bends are a good number: a small one, a right angle and the widest. Make them from one shape, so that each leads on to the next. They stand where the model stands. If not, `at` is the place of the joint in the sculpts. `mirror: true` uses the sculpts of a left limb for the right one.
+- **`pivot`** is the place about which the joint bends, when its node stands elsewhere, such as in the middle of a body. The answer says so if it finds that.
+- **The axis** is found by itself when it is x, y or z. Otherwise give `axis`, by the right hand rule.
+- **`reach`** is how far the slider goes along the limb: one length, or `[past the joint, before it]`. It fades out towards both ends. Without it, two fifths of the shorter side.
+- **Which parts**: all whose skin goes over from one bone to the other there, with their hair and what is joined to them along a seam. `read` and `moved` name them. With a sleeve over the arm, say what the sculpt shows: `skin: ["arm"]`. The sleeve then folds along.
+- **The unbent sculpt**: if the model is another shape than your sculpt, such as a hose over the leg, give `straight` too. The model then takes the bend and keeps its own width.
+- **What the answer says**: for each bend, how far the skin is from the sculpt in millimetres, `before` with the bones alone and `after` with the slider. `middle` is the usual distance, nine of ten places are closer than `nine`, and `most` is the furthest, which `worst` places. `hidden` is the skin inside the fold that no sculpt can show. It goes along with its neighbours and is held inside the sculpts, and `out` is how far it still comes out at most. A picture shows each bend: the sculpt, the bones alone, and with the slider.
+- **In a game** there is nothing to do: the joint fills the slider whenever a clip, IK or a script bends it. `value` is how full it is at each bend: with h = cos(angle / 2) it is (1 − h) / (1.4 · max(0.4, h)), at most 1. Beyond the widest sculpt it stays as it is there. A game that names the slider in `animation.morphs` or as an expression control sets it by hand instead.
+- **Export** writes the slider into a GLB as an ordinary shape. Other programs, and a model that is imported again, have to fill it themselves.
+- **What it cannot do**: serve two axes at once. A shoulder needs one slider for each way it turns, and they add up. It corrects skin, so a hinge between rigid parts has no use for it.
 
 ## layers
 

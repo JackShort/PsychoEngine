@@ -1,8 +1,8 @@
 // Use an actual scene and compare the Studio survey's GPU reduction to every
 // pixel in the same camera's debug-ID view, including equal-depth ties.
-// scripts/with-env node tests/e2e/studio-survey.mjs --content=bench-courtyard
+// scripts/with-env node tests/e2e/studio-survey.mjs
 import assert from 'node:assert/strict'
-import {fixture} from '../runtime/harness.mjs'
+import {authored,fixture} from '../runtime/harness.mjs'
 
 const opts = Object.fromEntries(process.argv.slice(2).map(s => s.replace(/^--/, '').split('=')))
 if ('compact' in opts) opts.compact = opts.compact === 'true'
@@ -116,4 +116,4 @@ await fixture(async (page, errors) => {
   assert.equal(result.after, result.before + 1)
   assert.ok(result.same && result.subjects)
   console.log('Studio subject surveys passed', result.subjects, 'subjects and', result.pixels, 'pixels')
-}, {content:'bench-courtyard', ...opts, width, height})
+}, {...authored('bench-courtyard'), ...opts, width, height})

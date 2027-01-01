@@ -191,11 +191,13 @@ priv fn builder_apex<V: ClusterVertex, O: art.MeshoptSeam>(
     let levels = Vec.new<(Vec<u32>, f32)>()
     let use_t = cluster_threads(threads)
     let avail = std.sync.SimPool.configured_threads()
-    if use_t <= 1u64 || limits.len() <= 1u64 {
+    if !st.cutout {
+        levels = builder_levels(opt, vertices, st, source, goal, limits.view_of(), use_t)
+    } else if use_t <= 1u64 || limits.len() <= 1u64 {
         let remap = Vec.filled<u32>(vertices.len(), std.u32.MAX)
         for li in 0u64..limits.len() {
             let .Some((next, err, lost)) = apex_try(opt, vertices, st, mut remap.items.slice_mut(0u64, remap.len()), source, goal, limits[li]) else { break }
-            if st.cutout && !cluster_covers(before_area, cluster_area_pair(vertices, next.view_of())) {
+            if !cluster_covers(before_area, cluster_area_pair(vertices, next.view_of())) {
                 break
             }
             let last_len = if levels.is_empty() { source.len() } else { levels[levels.len() - 1u64].0.len() }
@@ -210,7 +212,7 @@ priv fn builder_apex<V: ClusterVertex, O: art.MeshoptSeam>(
         // Dispatch largest error budgets first within each batch so the heaviest collapses start at
         // t = 0 and lighter attempts backfill any early-finishing worker, then consume results in
         // strict ascending index order for 100% bit-exact determinism.
-        let batch_size = if st.cutout { use_t } else { limits.len() }
+        let batch_size = use_t
         let nv = vertices.len()
         let offset: u64 = 0u64
         let stopped = false
@@ -240,7 +242,7 @@ priv fn builder_apex<V: ClusterVertex, O: art.MeshoptSeam>(
             for bi in 0u64..batch_len {
                 let ci = batch_len - 1u64 - bi
                 let .Some((next, err, lost)) = std.mem.take(mut results[ci]) else { stopped = true; break }
-                if st.cutout && !cluster_covers(before_area, cluster_area_pair(vertices, next.view_of())) {
+                if !cluster_covers(before_area, cluster_area_pair(vertices, next.view_of())) {
                     stopped = true
                     break
                 }

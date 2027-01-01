@@ -1,0 +1,165 @@
+/// The public names of `pe`, the package that every game script uses, read from the source text that the
+/// engine compiles games with.
+namespace engine
+
+/// The files of the package, in the order in which a reader needs them. `transport` carries a call from one
+/// program to another, and no script uses it.
+priv const PLAY_PARTS: [(str, str); 7] = [
+    ("frame", "What a game script reads in a tick: actors, input, time, results and random numbers"),
+    ("wishes", "What it changes about an actor: place, speed, look and components"),
+    ("wishes_world", "What else it changes: spawns, timers, messages, sounds, camera, interface and the end of the game"),
+    ("query", "How it finds actors"),
+    ("asks", "Rays, other questions about the scene, and plugins"),
+    ("program", "The hooks of a world script and of a behavior"),
+    ("rows", "The structs and constants that the other parts name"),
+]
+
+struct PlaySymbol {
+    /// `Frame.set_visible`, or `Ray`
+    name: str
+    about: str
+    /// Without the body of a function
+    text: str
+}
+
+/// A function without its body, and without the place of the call, which the compiler fills in.
+priv fn play_head(lines: Vec<str>, from: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let depth = 0i32
+    for i in from..lines.len() {
+        let line: [u8] = lines[i]
+        for j in 0u64..line.len() {
+            let c = line[j]
+            if c == 40u8 || c == 91u8 { depth += 1i32 }
+            if c == 41u8 || c == 93u8 { depth -= 1i32 }
+            if c == 123u8 && depth == 0i32 {
+                return out.into_str_lossy().trim().replace(", @caller site: std.Site", "").replace("@caller site: std.Site", "")
+            }
+            out.push_byte(c)
+        }
+        out.push_byte(10u8)
+    }
+    out.into_str_lossy()
+}
+
+/// A struct, enum or trait, or a constant of several lines. Of a struct only what a script may use.
+priv fn play_block(lines: Vec<str>, from: u64) -> str {
+    let out = lines[from].clone()
+    if out.ends_with("}") || !(out.ends_with("{") || out.ends_with("[")) { return out }
+    let fields = out.starts_with("pub struct ")
+    let notes = ""
+    for i in (from + 1u64)..lines.len() {
+        let line = lines[i]
+        if line == "}" || line == "]" { return "${out}\n${line}" }
+        if fields && line.trim().starts_with("//") { notes = "${notes}\n${line}"; continue }
+        if !fields || line.starts_with("    pub ") { out = "${out}${notes}\n${line}" }
+        notes = ""
+    }
+    out
+}
+
+/// What one file of the package offers to a script. What handles a `Lent`, the rows of a call, belongs to the engine.
+fn play_symbols(source: str) -> Vec<PlaySymbol> {
+    let out = Vec.new<PlaySymbol>()
+    let lines: Vec<str> = [line.clone() for line in source.split("\n")]
+    let about = ""
+    let derived = ""
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if line.starts_with("///") { about = "${about}${line}\n"; continue }
+        if line.starts_with("@derive") { derived = "${line}\n"; continue }
+        if line.starts_with("@") { continue }
+        for kind in ["pub fn ", "pub struct ", "pub enum ", "pub trait ", "pub const "] {
+            if !line.starts_with(kind) { continue }
+            let text = if kind == "pub fn " { play_head(lines, i) } else { play_block(lines, i) }
+            if text.contains("Lent") || about.contains("Lent") { break }
+            let rest: [u8] = line
+            let end = for j in kind.len()..rest.len() {
+                let c = rest[j]
+                if c == 60u8 || c == 40u8 || c == 58u8 || c == 32u8 { break j }
+            } else { rest.len() }
+            out.push(PlaySymbol { name: std.text.from_utf8_lossy(rest[kind.len()..end]), about: about.clone(), text: "${derived}${text}" })
+            break
+        }
+        about = ""
+        derived = ""
+    }
+    out
+}
+
+priv fn play_source(part: str) -> str {
+    for (path, text) in pe_script.PLAY_FILES { if path == "src/${part}.blood" { return text.clone() } }
+    ""
+}
+
+/// One file of the package as declarations. None for another name.
+fn play_part(part: str) -> Option<str> {
+    let about = for (name, about) in PLAY_PARTS { if name == part { break about.clone() } } else { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("// ${about}.\n")
+    for s in play_symbols(play_source(part)) { out.push_str("\n${s.about}${s.text}\n") }
+    .Some(out.into_str_lossy())
+}
+
+/// A function that a script calls on its frame, by its name without `Frame.`.
+fn frame_function(name: str) -> Option<PlaySymbol> {
+    for s in play_symbols(play_source("frame")) { if s.name == "Frame.${name}" { return .Some(s.clone()) } }
+    .None
+}
+
+/// The functions of the frame as topics for `search` and `describe`, such as `gameplay.set_visible`.
+fn gameplay_topics() -> Vec<PlaySymbol> {
+    let out = Vec.new<PlaySymbol>()
+    for (part, _) in PLAY_PARTS {
+        for s in play_symbols(play_source(part)) {
+            let .Some(name) = after(s.name, "Frame.") else { continue }
+            if is_game_page("gameplay.${name}") { continue }
+            let about = s.about.replace("///", "").replace("\n", " ").replace("  ", " ").trim()
+            out.push(PlaySymbol { name: "gameplay.${name}", about: if about.is_empty() { s.text.clone() } else { about }, text: s.text.clone() })
+        }
+    }
+    out
+}
+
+test "every file of the gameplay package is a part, and its declarations are whole" {
+    for (path, _) in pe_script.PLAY_FILES {
+        if path == "package.blood" || path == "src/transport.blood" { continue }
+        let listed = for (name, _) in PLAY_PARTS { if path == "src/${name}.blood" { break true } } else { false }
+        assert listed
+    }
+    let all = ""
+    for (name, _) in PLAY_PARTS { all = "${all}${play_part(name) ?? ""}" }
+    for has in ["pub fn Frame.pressed(f: Frame, name: str) -> bool\n", "pub fn Frame.set_visible<W: Who>(mut f: Frame, who: W, v: bool)\n",
+        "pub struct Ray {\n    pub origin: [f32; 3]\n", "    /// Where in the tick, from 0 to 1. Without it, at its end.\n    pub subtick: Option<f32> = .None\n}\n",
+        "pub const CAST_TERRAIN: u32 = 2u32\n", "    /// Seconds in a tick.\n    pub dt: f32\n}\n", "    pub on_tick: Option<fn(mut Own<S, P>, mut Frame) -> ()>\n"] {
+        if !all.contains(has) { std.test.assert_eq("missing ${has}", "no", "yes") }
+    }
+    for not in ["Lent", "priv ", "@caller", "namespace", "f.note("] { if all.contains(not) { std.test.assert_eq("left in ${not}", "no", "yes") } }
+    let topics = gameplay_topics()
+    assert topics.len() > 200u64
+    for t in topics { assert !t.name.contains(" ") && t.text.contains("pub fn Frame.") }
+}
+
+test "the hooks are declared as the package calls them" {
+    let types = play_part("program") ?? ""
+    let missing = ""
+    for (_, text, _) in OPS_HOOKS {
+        let head = text.replace("pub fn ", "").replace("pe.", "").replace("Params", "P").replace("State", "S")
+        let .Some((name, rest)) = split_once_byte(head, 40u8) else { missing = "${missing}${head}\n"; continue }
+        // `mut me: Own<S, P>` stands in the type as `mut Own<S, P>`
+        let types_of = Vec.new<str>()
+        for word in rest.replace(")", "").replace(" -> S", "").split(", ") {
+            types_of.push(match split_once_byte(word, 58u8) {
+                .Some((left, kind)) => {
+                    let how = if left.starts_with("mut ") { "mut " } else if left.starts_with("move ") || left == "old" { "move " } else { "" }
+                    "${how}${kind.trim()}"
+                }
+                .None => word.clone()
+            })
+        }
+        let gives = if head.ends_with("-> S") { "S" } else { "()" }
+        let want = "pub ${name}: Option<fn(${std.text.join(types_of, ", ")}) -> ${gives}>"
+        if !types.contains(want) { missing = "${missing}${want}\n" }
+    }
+    std.test.assert_eq("missing hooks", missing, "")
+}

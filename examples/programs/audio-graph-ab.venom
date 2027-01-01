@@ -1,91 +1,55 @@
-// Pure-Venom audio graph A/B audition program (`examples/programs/audio-graph-ab.venom`, `caps: []`, `@deterministic`).
-// Validates 1..=32 sampleBindings, cue presence in events, non-empty buses, emits the A/B/A2
-// capture-audition-restore-verify call sequence, and evaluates completed capture results when provided.
+// Compares a cue of a running game with another version of its graph. It captures the cue, plays the version of
+// the project's revision instead, captures it again, takes the change back and captures a third time. The first and the
+// last take must be the same to the sample. It needs a game that runs with controls and an attachment with control,
+// see docs/live-audio.md. Its sound must run, which takes a click in the game or with runtime.input. Input:
+// {"attachment":"...","cue":"pad","graph":"pad","frames":48000,"buses":["effects"],
+// "events":[{"cue":"pad","offset":1920}],"sampleBindings":{"recorded":{"asset":"looped","sha256":"..."}}}.
+// If a take fails, runtime.audition with "action":"restore" or runtime.detach takes the change back.
 
-priv fn opt_str(v: std.json.Value, k: str, fallback: str) -> str {
-    match v.get_view(k) { .Some(x) => x.as_str() ?? fallback.clone(), .None => fallback.clone() }
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
 }
 
+// A field of the input as JSON, or what is used without it.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let attachment = opt_str(req, "attachment", "")
-    let cue = opt_str(req, "cue", "")
-    let graph = opt_str(req, "graph", cue)
-    let revision = opt_str(req, "revision", "rev_0")
-    let task = opt_str(req, "task", "audio-graph-ab")
-    let frames = match req.get_view("frames") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-    let lead_samples = match req.get_view("leadSamples") { .Some(v) => v.as_u64() ?? 8192u64, .None => 8192u64 }
-
-    if frames == 0u64 { return .Err("Supply a positive capture frame count") }
-    let sb_ok = match req.get_view("sampleBindings") {
-        .Some(sb) => match sb.to_owned() {
-            .Object { keys, values: _ } => keys.len() >= 1u64 && keys.len() <= 32u64
-            _ => false
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    if at(req, "step").is_null() {
+        let cue = at(req, "cue").as_str() ?? ""
+        if (at(req, "attachment").as_str() ?? "").is_empty() || cue.is_empty() { return .Err("Give the attachment and the cue") }
+        let own = "\"attachment\":${at(req, "attachment").encode()}"
+        let events = pick(req, "events", "[{\"cue\":${std.json.encode(cue)},\"offset\":1920}]")
+        let take = |name: str| "{\"op\":\"runtime.audioCapture\",\"args\":{${own},\"listener\":\"camera\",\"frames\":${pick(req, "frames", "48000")},\"buses\":${pick(req, "buses", "[\"effects\"]")},\"events\":${events},\"leadSamples\":${pick(req, "leadSamples", "8192")},\"requestKey\":\"$$task/${name}\"}}"
+        let bind = "\"graph\":${pick(req, "graph", std.json.encode(cue))},\"revision\":${pick(req, "revision", "\"$$revision\"")}"
+        for key in ["sampleBindings", "sha256"] {
+            if req.get_view(key) is .Some(v) { bind = "${bind},\"${key}\":${v.encode()}" }
         }
-        .None => false
+        return .Ok("{\"continue\":true,\"calls\":[
+            {\"op\":\"runtime.audio\",\"args\":{${own}}},
+            ${take("before")},
+            {\"op\":\"runtime.audition\",\"args\":{${own},\"action\":\"preview\",\"cue\":${std.json.encode(cue)},${bind},\"requestKey\":\"$$task/preview\"}},
+            ${take("after")},
+            {\"op\":\"runtime.audition\",\"args\":{${own},\"action\":\"restore\",\"preview\":\"$$calls.2.preview.preview\",\"requestKey\":\"$$task/restore\"}},
+            ${take("restored")}
+        ]}")
     }
-    if !sb_ok { return .Err("Supply 1-32 sampleBindings") }
-
-    let has_cue = match req.get_view("events") {
-        .Some(ev) => match ev.to_owned() {
-            .List { items } => {
-                let found = false
-                for i in 0u64..items.len() {
-                    if opt_str(items[i], "cue", "") == cue && cue.len() > 0u64 {
-                        found = true
-                        break
-                    }
-                }
-                found
-            }
-            _ => false
-        }
-        .None => false
-    }
-    if !has_cue { return .Err("Schedule the cue under review in events") }
-
-    let has_buses = match req.get_view("buses") {
-        .Some(bv) => match bv.to_owned() {
-            .List { items } => items.len() > 0u64
-            _ => false
-        }
-        .None => false
-    }
-    if !has_buses { return .Err("Choose the audible bus or master") }
-
-    // If caller provides completed A/B/A2 captures, compute exact restore and change verdict.
-    if req.get_view("before") is .Some(before) {
-        if req.get_view("after") is .Some(after) {
-            if req.get_view("restored") is .Some(restored) {
-                let b_pcm = match before.get_view("pcm") { .Some(p) => opt_str(p.to_owned(), "sha256", ""), .None => "" }
-                let a_pcm = match after.get_view("pcm") { .Some(p) => opt_str(p.to_owned(), "sha256", ""), .None => "" }
-                let r_pcm = match restored.get_view("pcm") { .Some(p) => opt_str(p.to_owned(), "sha256", ""), .None => "" }
-                let b_lis = match before.get_view("listener") { .Some(l) => std.json.encode(l.to_owned()), .None => "null" }
-                let a_lis = match after.get_view("listener") { .Some(l) => std.json.encode(l.to_owned()), .None => "null" }
-                let r_lis = match restored.get_view("listener") { .Some(l) => std.json.encode(l.to_owned()), .None => "null" }
-                let listener_matched = b_lis == a_lis && b_lis == r_lis
-                let changed = b_pcm.len() > 0u64 && a_pcm.len() > 0u64 && b_pcm != a_pcm
-                let exact_restore = b_pcm.len() > 0u64 && r_pcm.len() > 0u64 && b_pcm == r_pcm
-                let complete = (match after.get_view("complete") { .Some(v) => v.as_bool() ?? false, .None => false })
-                    && (match restored.get_view("complete") { .Some(v) => v.as_bool() ?? false, .None => false })
-                return .Ok("{\"complete\":${complete},\"previewRevision\":${std.json.encode(revision)},\"frames\":${frames},\"listenerMatched\":${listener_matched},\"changed\":${changed},\"exactRestore\":${exact_restore}}")
-            }
-        }
-    }
-
-    let sb_json = match req.get_view("sampleBindings") { .Some(v) => std.json.encode(v.to_owned()), .None => "{}" }
-    let ev_json = match req.get_view("events") { .Some(v) => std.json.encode(v.to_owned()), .None => "[]" }
-    let bus_json = match req.get_view("buses") { .Some(v) => std.json.encode(v.to_owned()), .None => "[]" }
-    let sha_part = match req.get_view("sha256") {
-        .Some(v) => if v.is_null() { "" } else { ",\"sha256\":${std.json.encode(v.to_owned())}" }
-        .None => ""
-    }
-
-    let cap = |name: str| -> str {
-        "{\"op\":\"runtime.audioCapture\",\"args\":{\"attachment\":${std.json.encode(attachment)},\"listener\":\"camera\",\"frames\":${frames},\"buses\":${bus_json},\"events\":${ev_json},\"leadSamples\":${lead_samples},\"requestKey\":${std.json.encode("${task}/${name}")}}}"
-    }
-    let calls = "[{\"op\":\"runtime.audio\",\"args\":{\"attachment\":${std.json.encode(attachment)}}},${cap("before")},{\"op\":\"runtime.audition\",\"args\":{\"attachment\":${std.json.encode(attachment)},\"cue\":${std.json.encode(cue)},\"graph\":${std.json.encode(graph)},\"sampleBindings\":${sb_json},\"revision\":${std.json.encode(revision)},\"action\":\"preview\",\"requestKey\":${std.json.encode("${task}/bind")}${sha_part}}},${cap("after")},{\"op\":\"runtime.audition\",\"args\":{\"attachment\":${std.json.encode(attachment)},\"action\":\"restore\",\"preview\":\"$$swap.preview\",\"requestKey\":${std.json.encode("${task}/restore")}}},${cap("restored")}]"
-    .Ok("{\"script\":\"examples/programs/audio-graph-ab.venom\",\"cue\":${std.json.encode(cue)},\"graph\":${std.json.encode(graph)},\"frames\":${frames},\"leadSamples\":${lead_samples},\"calls\":${calls}}")
+    let (before, after, restored) = (at(req, "lastResults.1.result"), at(req, "lastResults.3.result"), at(req, "lastResults.5.result"))
+    let sound = |take: std.json.Value| at(take, "artifact.metadata.sha256")
+    let complete = true
+    for take in [before.clone(), after.clone(), restored.clone()] { complete = complete && (at(take, "complete").as_bool() ?? false) }
+    let same_place = at(before, "listener") == at(after, "listener") && at(before, "listener") == at(restored, "listener")
+    .Ok("{\"complete\":${complete},\"listenerMatched\":${same_place},\"changed\":${sound(before) != sound(after)},\"exactRestore\":${sound(before) == sound(restored)},
+        \"takes\":[${at(before, "artifact").encode()},${at(after, "artifact").encode()},${at(restored, "artifact").encode()}]}")
 }

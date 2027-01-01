@@ -1,11 +1,28 @@
 /// `morphs` of `model.build`: sliders of a recipe model. Each is the recipe with other values for some of its
 /// parameters, kept as a move of the model's own points. A game sets them by name, as those of `model.mesh`.
+///
+/// A joint slider has a bone and a parameter that bends the shape there. It is made from the recipe at a few bends, and
+/// the bone fills it. See `joint_morphs.blood`.
 namespace pe_modeler
 
 priv const MOST_MORPHS: u64 = 64
+const JOINT_RECIPE_FIX: str = "morphs: {\"kneeFlex\": {\"joint\": \"shin\", \"bend\": \"bend\", \"angles\": [60, 100, 130]}}"
 
-/// The recipe of a slider with its own values.
-struct MorphDoc { name: str, doc: recipe.Doc }
+/// The recipe of a slider with its own values. A joint slider has one for each bend, in a row.
+struct MorphDoc { name: str, doc: recipe.Doc, joint: Option<JointAsk> = .None, angle: f64 = 0.0 }
+
+/// Whether a slider belongs to a joint. A parameter takes no list, so none can be taken for one.
+priv fn of_joint(row: Map<str, std.json.Value>) -> bool { row.contains("joint") && row.get_cloned("angles") is .Some(.List { .. }) }
+/// A joint slider of a recipe: what it is, the parameter that bends the shape, and how far.
+priv fn recipe_joint(name: str, row: Map<str, std.json.Value>) -> (JointAsk, str, Vec<f64>) fails { pe_plugin.PluginError } {
+    let all = std.json.object()
+    for i in 0u64..row.len() { all.push(row.keys_view()[i].clone(), row.values_view()[i].clone()) }
+    let v = all.finish()
+    let ask = joint_ask(name, v, ["bend", "angles"], JOINT_RECIPE_FIX)?
+    let .Some(list) = v.get_view("angles") else { return (move ask, "", []) }
+    let .Ok(angles) = try std.json.decode<Vec<f64>>(list.encode()) else { fail bad_joint(name, "`angles` is a list of degrees.", JOINT_RECIPE_FIX) }
+    (move ask, text_arg(v, "bend") ?? "bend", joint_angles(name, move angles, JOINT_RECIPE_FIX)?)
+}
 
 priv fn bad_morphs(message: str, fix: str = "morphs: {\"heavy\": {\"bulk\": 1.12}}") -> pe_plugin.PluginError {
     explained(kernel.Fault.new("bad_morphs", message).with_fix(fix))
@@ -37,7 +54,9 @@ fn morphs_asked(
         let row = out.values_view()[i]
         if name.is_empty() || name.len() > 256 { fail bad_morphs("A morph needs a name from 1 to 256 bytes.") }
         if row.is_empty() { fail bad_morphs("Morph `$name` changes no parameter, so it would move nothing.") }
-        for p in row.keys_view() {
+        let changed: Vec<str> = [k.clone() for k in row.keys_view()]
+        if of_joint(row) { let (_, bend, _) = recipe_joint(name, row)?; changed = [bend] }
+        for p in changed {
             if params.contains(p) { continue }
             let known = [k.clone() for k in params.keys_view()]
             let list = if known.is_empty() { "It has none." } else { "It has ${std.text.join(known, ", ")}." }
@@ -55,15 +74,29 @@ fn morph_docs(
     for i in 0u64..rec.morphs.len() {
         let name = rec.morphs.keys_view()[i]
         let row = rec.morphs.values_view()[i]
+        if of_joint(row) {
+            // Parts alone have no bones, so a picture of them goes without.
+            if !only.is_empty() { continue }
+            let (ask, bend, angles) = recipe_joint(name, row)?
+            for angle in angles {
+                let params = rec.params.clone()
+                params.insert(bend.clone(), std.json.Value.Number { value: std.json.Number { text: std.json.encode(angle) } })
+                out.push(MorphDoc { name: name.clone(), doc: morph_doc(mut ctx, rec, name, params, only)?, joint: .Some(ask.clone()), angle })
+            }
+            continue
+        }
         let params = rec.params.clone()
         for j in 0u64..row.len() { params.insert(row.keys_view()[j].clone(), row.values_view()[j].clone()) }
-        let read = read_with_kept(mut ctx, rec.source, params, rec.kept, rec.images, rec.libraries) catch { e => fail of_morph(name, e) }
-        let doc = read.doc.clone()
-        if !only.is_empty() { doc = extract(doc, [p.clone() for p in only]) catch { e => fail of_morph(name, explained(e)) } }
-        if rec.quality == "draft" { draft_geometry(mut doc) }
-        out.push(MorphDoc { name: name.clone(), doc: move doc })
+        out.push(MorphDoc { name: name.clone(), doc: morph_doc(mut ctx, rec, name, params, only)? })
     }
     out
+}
+priv fn morph_doc(mut ctx: pe_plugin.AuthorCtx, rec: Record, name: str, params: Map<str, std.json.Value>, only: [str]) -> recipe.Doc fails { pe_plugin.PluginError } {
+    let read = read_with_kept(mut ctx, rec.source, params, rec.kept, rec.images, rec.libraries) catch { e => fail of_morph(name, e) }
+    let doc = read.doc.clone()
+    if !only.is_empty() { doc = extract(doc, [p.clone() for p in only]) catch { e => fail of_morph(name, explained(e)) } }
+    if rec.quality == "draft" { draft_geometry(mut doc) }
+    doc
 }
 
 /// A refusal that names the slider which it is about. One that waits for the host stays as it is.
@@ -76,7 +109,16 @@ priv fn of_morph(name: str, e: pe_plugin.PluginError) -> pe_plugin.PluginError {
 fn add_morphs(mut model: kernel.Model, docs: [MorphDoc], mut cache: kernel.eval.Cache) fails { pe_plugin.PluginError } {
     let rest = model.rest()
     let made: Vec<kernel.morph.Morph> = []
-    for d in docs {
+    for n in 0u64..docs.len() {
+        let d = docs[n]
+        if d.joint is .Some(ask) {
+            // The first of its bends takes the others along.
+            if n > 0 && docs[n - 1].joint is .Some(_) && docs[n - 1].name == d.name { continue }
+            let end = n + 1
+            while end < docs.len() && docs[end].joint is .Some(_) && docs[end].name == d.name { end += 1 }
+            made.push(joint_of_recipe(model, rest, ask, docs[n..end], mut cache)?)
+            continue
+        }
         let (other, _) = kernel.eval.evaluate(d.doc, mut cache) catch { e => fail of_morph(d.name, explained(e)) }
         let there = other.rest()
         let place = Map.new<str, u64>()
@@ -99,6 +141,96 @@ fn add_morphs(mut model: kernel.Model, docs: [MorphDoc], mut cache: kernel.eval.
         made.push(kernel.morph.Morph { name: d.name.clone(), parts: move parts })
     }
     model.morphs = move made
+}
+
+/// The skin of a recipe model that bends at a bone, a point for each of its solids' points.
+priv struct RecipeSkin {
+    held: JointSkin
+    /// Where each part begins that the slider moves.
+    first: Vec<Option<u64>>
+    /// The parts that the slider is found from.
+    read: Vec<bool>
+}
+priv fn recipe_skin(model: kernel.Model, rest: [kernel.Affine], sk: kernel.Skeleton, ask: JointAsk, bone: u64) -> RecipeSkin fails { pe_plugin.PluginError } {
+    let above = sk.bones[bone].parent ?? bone
+    let under = |top: u64| -> Vec<bool> {
+        let out = Vec.filled(sk.bones.len(), false)
+        for i in 0u64..out.len() { out[i] = i == top || (sk.bones[i].parent is .Some(up) && out[up]) }
+        out
+    }
+    let (own, limb) = (under(bone), under(above))
+    for o in ask.skin { if model.find(o) is .None { fail bad_joint(ask.name, "the recipe makes no part `$o`.", JOINT_RECIPE_FIX) } }
+    let out = RecipeSkin { held: JointSkin { skin: kernel.morph.Skin { points: [], triangles: [], share: [] }, at: sk.bones[bone].head }, first: [], read: [] }
+    for i in 0u64..model.parts.len() {
+        let p = model.parts[i]
+        let weights: [[(u16, f32); 4]] = match sk.weights.get_view(i) { .Some(w) => w.view_of(), .None => [] }
+        let shares = Vec.with_capacity<(f64, bool)>(weights.len())
+        for of in weights {
+            let (share, much) = (0.0f64, 0.0f64)
+            for w in of {
+                if own[w.0.to_u64()] { share += w.1.to_f64() }
+                if limb[w.0.to_u64()] { much += w.1.to_f64() }
+            }
+            shares.push((if much > 0.5 { share } else { 0.0 }, much > 0.5))
+        }
+        let named = is_listed(ask.skin, p.name)
+        if !(named && !weights.is_empty()) && !shares.any({ s => s.0 > BENDS_BETWEEN[0] && s.0 < BENDS_BETWEEN[1] }) { out.first.push(.None); out.read.push(false); continue }
+        let read = named || ask.skin.is_empty()
+        let base = out.held.skin.points.len()
+        out.first.push(.Some(base))
+        out.read.push(read)
+        for v in 0u64..p.solid.points.len() {
+            out.held.skin.points.push(p.solid.points[v] + rest[i].translation)
+            out.held.skin.share.push(shares[v].0)
+        }
+        if !read { continue }
+        for t in p.solid.triangles {
+            if t.all({ v => shares[v.to_u64()].1 }) { out.held.skin.triangles.push([t[0] + base.to_u32(), t[1] + base.to_u32(), t[2] + base.to_u32()]) }
+        }
+    }
+    if !out.read.any({ r => r }) { fail bad_joint(ask.name, "no part bends at `${ask.joint}`: each follows one bone alone.", "Leave `bone` out of the part, so that its skin bends, and check where the two bones meet.") }
+    out
+}
+/// Make a joint slider from the recipe at each of its bends.
+priv fn joint_of_recipe(
+    model: kernel.Model, rest: [kernel.Affine], ask: JointAsk, bends: [MorphDoc], mut cache: kernel.eval.Cache,
+) -> kernel.morph.Morph fails { pe_plugin.PluginError } {
+    let .Some(sk) = model.skeleton else { fail bad_joint(ask.name, "the recipe makes no skeleton, and a joint slider corrects what bones do to the skin.", "rig([bone(\"thigh\", [0.0, 0.5, 0.0], head: [0.0, 0.9, 0.0]), bone(\"shin\", [0.0, 0.1, 0.0], parent: \"thigh\")])") }
+    let bone = for i in 0u64..sk.bones.len() { if sk.bones[i].name == ask.joint { break i } } else {
+        fail bad_joint(ask.name, "the skeleton has no bone `${ask.joint}`. It has ${std.text.join([b.name.clone() for b in sk.bones], ", ")}.", JOINT_RECIPE_FIX)
+    }
+    if sk.bones[bone].parent is .None { fail bad_joint(ask.name, "`${ask.joint}` hangs on no other bone, so nothing bends there.", "Name the bone below the joint, such as the shin for a knee.") }
+    let RecipeSkin { held, first, read } = recipe_skin(model, rest, sk, ask, bone)?
+    let sculpts: Vec<JointSculpt> = []
+    for d in bends {
+        let (other, _) = kernel.eval.evaluate(d.doc, mut cache) catch { e => fail of_morph(d.name, explained(e)) }
+        let there = other.rest()
+        let out = JointSculpt { angle: d.angle, name: "the recipe at ${d.angle} degrees", points: [], triangles: [] }
+        for i in 0u64..model.parts.len() {
+            if !read[i] { continue }
+            let .Some(j) = other.find(model.parts[i].name) else { fail bad_joint(ask.name, "bent by ${d.angle} degrees the recipe makes no `${model.parts[i].name}`.", "Keep the same parts for all values.") }
+            let base = out.points.len().to_u32()
+            for p in other.parts[j].solid.points { out.points.push(p + there[j].translation) }
+            for t in other.parts[j].solid.triangles { out.triangles.push([t[0] + base, t[1] + base, t[2] + base]) }
+        }
+        sculpts.push(move out)
+    }
+    let net = joint_net(ask, held, .None, sculpts)?
+    let parts: Vec<Option<kernel.morph.Move>> = []
+    for i in 0u64..model.parts.len() {
+        let .Some(base) = first[i] else { parts.push(.None); continue }
+        let n = model.parts[i].solid.points.len()
+        let by = [net.at(held.skin.points[base + v]) for v in 0u64..n]
+        let most = 0.0
+        for d in by { most = kernel.max(most, DVec3.length(d)) }
+        if most < 1.0e-6 { parts.push(.None); continue }
+        let fold = kernel.morph.Fold {
+            hinge: kernel.morph.Hinge { at: net.hinge.at - rest[i].translation, axis: net.hinge.axis }, bends: net.bends.clone()
+            share: [held.skin.share[base + v] for v in 0u64..n], keep: [net.kept(held.skin.points[base + v]) for v in 0u64..n]
+        }
+        parts.push(.Some(kernel.morph.Move { by: move by, most, off: 0.0, folded: 0, fold: .Some(move fold) }))
+    }
+    kernel.morph.Morph { name: ask.name.clone(), parts: move parts, joint: .Some((bone, move net)) }
 }
 
 /// The model with one slider at full weight, for a picture.
@@ -127,7 +259,15 @@ fn morph_report(
         } }
         let row = Fields.new()
         row.put("name", m.name)
-        row.put("params", rec.morphs.get_cloned(m.name) ?? Map.new<str, std.json.Value>())
+        let values = rec.morphs.get_cloned(m.name) ?? Map.new<str, std.json.Value>()
+        if m.joint is .Some((_, net)) {
+            let (ask, _, _) = recipe_joint(m.name, values)?
+            joint_report(ask, net, most, mut row, mut notices)
+            rows.push(row.text())
+            if most == 0.0 { notices.push("Morph `${m.name}` moves nothing, since the bones alone bring the skin to the bent shapes.") }
+            continue
+        }
+        row.put("params", values)
         row.put("moves", tidy(most))
         row.put("off", tidy(off))
         if folded > 0 { row.put("folded", folded) }

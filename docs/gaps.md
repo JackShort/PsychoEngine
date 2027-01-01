@@ -112,6 +112,16 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 - **Faint grain behind deeply tinted glass.** Tinted glass covers a share of the texels of a shadow map (`even_dots` in `crates/render/src/shaders/main.wgsl`). `sun_soft` in `light.wgsl` turns them into an even shade with 8 search taps and 12 comparisons, whose pattern turns from pixel to pixel and frame to frame. What a pixel misses, the filter over time would settle, but it keeps next to no history of glass (`out.motion` of `fn transparent` in `main.wgsl` marks it with .93). Clear panes cast no shadow and are not affected. A seat behind panes of colour (0.25, 0.3, 0.3) in a low sun stands out by 1.3% from pixel to pixel while the car is at rest, and by 0.4% while it drives. It takes an enlarged picture to see it. Since 25 December the panes show less light of their own, so the same grain is a larger share: 0.74% instead of 0.62% behind the panes with a lamp. More history for glass would settle it. *Check:* `the_sun_and_a_lamp_reach_the_seat_of_a_closed_car` in `crates/render/src/glass_tests.rs` measures the same with a lamp. *Small, optional.*
 - **Hills past 128 m.** The ground past the detailed sheet has a point every 8 m at first and every 64 m at the end, so a car on `form:"hills"` can sink or float by up to the relief there. This ground is made at export, so finer rings would have to be made while playing. [Mesh terrain](terrain.md) draws the ground that bodies stand on. *Medium, optional: use mesh terrain for large hills.*
 
+### Plugins that simulate but draw nothing
+
+`python3 tests/plugins/plugin_packages.py` plays the example of every plugin and compares a picture with one of the same scene without the plugin. Three of them change no pixel, in the browser and natively. The tree, the sail and the effect are all there in the simulation.
+
+- **Effects made of emitters,** such as the preset `campfire`. `desktop_visible_vfx` in `targets/player-desktop/src/effects_draw.blood` lets only an effect with a particle graph through (`vfx_state_has_niagara`), and the browser player does the same. The mesh and the flipbook that an effect brings along are missing for the same reason.
+- **Cloth from a `cloth.Fabric`,** and a model with `liveCloth`, whose flag hangs still.
+- **Trees of a `vegetation.Plot`.**
+
+The shaders are in the folders of the plugins. What is missing is the way from the simulation to them. *Large, each on its own.*
+
 ## Streaming and materials
 
 ### ER-51 · More than 256 distinct materials in a browser

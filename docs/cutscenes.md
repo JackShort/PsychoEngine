@@ -16,7 +16,7 @@ pe --session "$SID" script.run examples/programs/cutscene.venom --key gate
 pe play "$PWD/gate"
 ```
 
-Walk with D. Space skips the cutscene. The program also plays the game twice by itself, once watching and once skipping.
+Walk with D. Space skips the cutscene. The program also plays the game twice by itself, once watching and once skipping. Its answer has the events of both runs and what they left behind, which must be the same. `--input '{"skipAt":200}'` skips at another tick.
 
 A cutscene has three parts: a sequence that says what is seen, a command that starts it, and a hook that hears when it is over.
 
@@ -80,7 +80,7 @@ pub fn on_sequence(mut me: pe.Own<State, Params>, mut f: pe.Frame, move note: pe
 {"controls": {"move": true, "actions": [{"id": "skip", "label": "Skip", "key": "Space"}]}}
 ```
 
-`on_sequence` hears `end` after watching and after a skip. Put what the story needs there, such as an open door or the next task.
+`on_sequence` hears `end` after watching and after a skip. Put what the story needs there, such as an open door or the next task. In the example the world script has the hook too, and leaves the gate open.
 
 ### See it without playing
 

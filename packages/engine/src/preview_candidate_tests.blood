@@ -1,0 +1,108 @@
+/// Tests of what a capture tries without saving it.
+namespace engine
+
+priv const WALL: str = r##"{"params":{"tiling":{"kind":"vec2","default":[4,8],"min":1,"max":64},"paint":{"kind":"color","default":"#9b4432"}},"surface":"var o = oe_surface(p);\no.base = params.paint * params.tiling.x;\nreturn o;"}"##
+
+priv fn candidate_tried(proj: Project, candidate: str) -> str {
+    match with_candidate(proj.clone(), object_value("{\"candidate\":${candidate}}")) {
+        .Err(why) => "${why.code}: ${why.message}"
+        .Ok(p) => {
+            let out = ""
+            for path in ["scripts/game.venom", "game.json", "materials/wall.json", "material-instances/aged.json"] {
+                if p.files.files.get_view(path) is .Some(file) { out = "${out}|${file.text}" }
+            }
+            out.replace(" ", "").replace("\n", "")
+        }
+    }
+}
+
+test "a candidate changes a copy of the project" {
+    let files = Project.blank("trial", "Trial").files.clone()
+    let _ = apply_ops(mut files, object_value("{\"ops\":[{\"op\":\"material.set\",\"id\":\"wall\",\"material\":${WALL}},{\"op\":\"material.instance\",\"id\":\"aged\",\"instance\":{\"parent\":\"wall\",\"roughness\":0.5,\"params\":{\"paint\":\"#111111\"}}}]}"))
+    let proj = Project.of_files(move files) catch { _ => { assert false; return } }
+    let before = candidate_tried(proj, "null")
+    for (candidate, shows) in [
+        (r##"{"scripts":{"game":"pub fn step(state: str, _input: str) -> Result<str, str> {\n    // other\n    .Ok(state)\n}\n"}}"##, "//other"),
+        (r##"{"state":{"launch":{"seed":7}}}"##, r##""state":{"launch":{"seed":7}}"##),
+        (r##"{"exposure":2.5}"##, r##""exposure":2.5"##),
+        (r##"{"materialInstances":{"aged":{"roughness":0.25}}}"##, "0.25"),
+        (r##"{"materialParams":{"aged":{"paint":"#222222"}}}"##, "#222222"),
+        (r##"{"materialParams":{"wall":{"paint":"#333333"}}}"##, "#333333"),
+    ] {
+        let after = candidate_tried(proj, candidate)
+        std.test.assert_eq(candidate, after.contains(shows) && !before.contains(shows) && !after.contains("invalid_request"), true)
+    }
+    std.test.assert_eq("the answer names what was tried", candidate_json(object_value(r##"{"candidate":{"exposure":2,"materialParams":{"wall":{"paint":"#333333"}}}}"##)) ?? "",
+        r##"{"exposure":2,"materialParams":["wall"],"committed":false}"##)
+    std.test.assert_eq("the project stays as it was", candidate_tried(proj, "null"), before)
+}
+
+test "a candidate that cannot be tried is refused" {
+    let files = Project.blank("trial", "Trial").files.clone()
+    let _ = apply_ops(mut files, object_value("{\"ops\":[{\"op\":\"material.set\",\"id\":\"wall\",\"material\":${WALL}}]}"))
+    let proj = Project.of_files(move files) catch { _ => { assert false; return } }
+    for (candidate, why) in [
+        ("{}", "name what the candidate changes"), ("[1]", "candidate needs an object"),
+        (r##"{"bindings":{}}"##, "a candidate has no 'bindings'"),
+        (r##"{"scripts":{"other":""}}"##, "there is no script 'other'"),
+        (r##"{"materialInstances":{"new":{"roughness":1}}}"##, "Name its parent"),
+        (r##"{"materialInstances":{"wall":{"surface":"return oe_surface(p);"}}}"##, "not shader code"),
+        (r##"{"materialParams":{"wall":{"shine":1}}}"##, "declares no parameter"),
+        (r##"{"materialParams":{"none":{"shine":1}}}"##, "there is no material or instance 'none'"),
+    ] {
+        let said = candidate_tried(proj, candidate)
+        std.test.assert_eq("${candidate}: ${said}", said.starts_with("invalid_request") && said.contains(why), true)
+    }
+    for (series, why) in [(r##"[{"samples":[],"bindings":{}}]"##, "has no 'bindings'"), (r##"[{"samples":[],"state":3}]"##, "state needs an object"), (r##"[{"seed":1,"seat":0,"state":{},"commands":[],"samples":[]}]"##, "")] {
+        let said = match check_series(object_value("{\"series\":${series}}")) { .Ok(_) => "", .Err(f) => f.message.clone() }
+        std.test.assert_eq("${series}: ${said}", said.is_empty() == why.is_empty() && said.contains(why), true)
+    }
+}
+
+test "two tiles match only when they were drawn under the same conditions" {
+    let tile = r##"{"operation":"render.sweep","capture":{"profile":{"quality":"standard","warmup":4},"device":"card","browser":"native-wgpu/metal","jitter":false,"resolution":[120,90],"exposure":1},"sample":{"tick":16,"lens":{"fov":50},"seed":1,"seat":0,"commandDigest":"d"}}"##
+    let rows: Vec<str> = []
+    for (from, to) in [
+        ("\"seed\":1", "\"seed\":1"), ("\"tick\":16", "\"tick\":17"), ("\"fov\":50", "\"fov\":40"), ("\"seat\":0", "\"seat\":1"),
+        ("\"d\"", "\"e\""), ("\"exposure\":1", "\"exposure\":2"), ("\"warmup\":4", "\"warmup\":5"), ("\"exposure\":1", "\"other\":1"),
+    ] {
+        let wrong: Vec<str> = []
+        let _ = compare_sweep_tiles(object_value(tile), object_value(tile.replace(from, to)), mut wrong)
+        rows.push(std.text.join(wrong, " "))
+    }
+    std.test.assert_eq("what differs", std.text.join(rows, "|"),
+        "|tick|lens|seat|commandDigest|exposure|profile|exposure missingCaptureMetadata")
+}
+
+priv fn revision_drawn(svc: EngineService, args: str) -> str needs { std.sys.Fs } {
+    match preview_revision(svc, object_value(args), "r_head") {
+        .Ok(revision) => revision
+        .Err(why) => why.code.clone()
+    }
+}
+
+test "a picture shows the revision of the build that it names" {
+    provide { std.sys.SystemFs } {
+        let svc = EngineService.local("/tmp/pe-drawn-revision", Project.blank("drawn", "Drawn"))
+        assert svc.jobs.pin_build_seal("0123456789abcdef0123", "r_old", "seal", "{}") is .Ok(_)
+        assert svc.retain_evidence("r_older", "image/png", std.bytes.of_str("png"), "{\"build\":\"stg_a\",\"stageKey\":\"stg_a\"}") is .Ok(_)
+        assert revision_drawn(svc, "{}") == "r_head"
+        assert revision_drawn(svc, "{\"build\":\"0123456789abcdef0123\"}") == "r_old"
+        assert revision_drawn(svc, "{\"build\":\"0123456789abcdef0123\",\"revision\":\"r_new\"}") == "r_new"
+        assert revision_drawn(svc, "{\"build\":\"stg_a\"}") == "r_older"
+        assert revision_drawn(svc, "{\"build\":\"stg_b\"}") == "unknown_build"
+        assert revision_drawn(svc, "{\"build\":\"fedcba98765432100123\"}") == "unknown_build"
+    }
+}
+
+test "a sweep in the browser is refused" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let svc = EngineService.local("/tmp/pe-browser-sweep", Project.blank("sweep", "Sweep"))
+        let .Ok((opened, _)) = svc.store.open_session("local", .None, "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) else { assert false; return }
+        let args = "{\"session\":\"${opened.id}\",\"backend\":\"browser\",\"samples\":[{\"tick\":1}]}"
+        match execute_render_sweep_with_player(mut svc, .None, .None, args) {
+            .Err(why) => assert why.code == "invalid_request" && why.message.contains("native player")
+            .Ok(_) => assert false
+        }
+    }
+}

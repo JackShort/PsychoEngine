@@ -1,0 +1,82 @@
+/// A joint that bends fills the shape made for it, whoever bends it.
+namespace world
+
+priv fn bent_by(degrees: f32, about: [f32; 3]) -> [f32; 4] {
+    pe_math.Quat.from_axis_angle(pe_math.Vec3.from_array(about), degrees * 0.017453292f32).to_array()
+}
+/// A leg whose bones do not stand along the axes: a hip, a knee that folds about x of the model, and a skin with two shapes.
+priv fn leg(pose: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]) -> (Rig, RigTracks) {
+    let hip = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_z(), 0.5f32)
+    let axis = hip.conjugate().mul_vec3(pe_math.Vec3.unit_x())
+    let knee = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_y(), 0.3f32)
+    let rig = Rig.none()
+    rig.nodes.push(RigNode { name: "hip", parent: .None, rest: BoneTrs { translation: [0.1f32, 0.9f32, 0.0f32], rotation: hip.to_array(), scale: [1.0f32; 3] }, matrix: .None })
+    rig.nodes.push(RigNode { name: "knee", parent: .Some(0), rest: BoneTrs { translation: [0.0f32, -0.4f32, 0.0f32], rotation: knee.to_array(), scale: [1.0f32; 3] }, matrix: .None })
+    rig.nodes.push(RigNode { name: "skin", parent: .None, rest: BoneTrs.identity(), matrix: .None })
+    let shape = |name: str| -> MorphTarget { MorphTarget { name: name.clone(), weight: 0.0f32, wrinkle: [0.0f32; 4] } }
+    rig.morphs.push(MorphRow { node: 2, targets: [shape("heavy"), shape("kneeFlex")] })
+    rig.bends.push(MorphBend { name: "kneeFlex", joint: 1, axis: axis.to_array(), most: 2.268928f32 })
+    let turned = pe_math.Quat.from_xyzw(pose[0u64], pose[1u64], pose[2u64], pose[3u64])
+    // The bend goes first, as the thigh sees it, and then the shin stands on it as it did at rest.
+    let about = hip.conjugate().mul_quat(turned).mul_quat(hip).mul_quat(knee).to_array()
+    rig.clips.push(RigClip { name: "fold", length: 1.0f32, channels: [RigChannel { node: 1, path: .Rotation, curve: .Linear, first: 0, count: 1 }] })
+    rig.packed.push([0u32; 2])
+    (move rig, RigTracks { exact: [RigKey { time: 0.0f32, value: about }], packed: [] })
+}
+priv fn close(a: f32, b: f64) -> bool { std.f64.abs(a.to_f64() - b) < 0.0002 }
+
+test "the fullness of a joint's shape grows with what bones take from the skin" {
+    let degrees = |d: f64| -> f64 { bend_fill(d * 0.017453292519943295) }
+    for (d, want) in [(-30.0f64, 0.0f64), (0.0, 0.0), (60.0, 0.11050), (100.0, 0.39694), (130.0, 0.97588), (180.0, 1.0)] { assert std.f64.abs(degrees(d) - want) < 0.0005 }
+}
+
+test "a bent joint fills its shape, and a straight or overstretched one does not" {
+    for (d, want) in [(0.0f32, 0.0f64), (60.0f32, 0.1105), (100.0f32, 0.3969), (130.0f32, 0.9759), (150.0f32, 0.9759), (-20.0f32, 0.0)] {
+        let (rig, tracks) = leg(bent_by(d, [1.0f32, 0.0f32, 0.0f32]))
+        assert rig.fault(tracks.exact, tracks.packed) is .None
+        let pose = rig.pose(tracks, .Some(0), 0.0f32, false)
+        assert close(pose.weights[0][1], want) && pose.weights[0][0] == 0.0f32
+        assert rig.pose(tracks, .None, 0.0f32, false).weights[0][1] == 0.0f32
+    }
+    // A turn of the shin about itself bends nothing, and takes nothing from a bend.
+    let (still, still_tracks) = leg(bent_by(50.0f32, [0.0f32, 1.0f32, 0.0f32]))
+    assert close(still.pose(still_tracks, .Some(0), 0.0f32, false).weights[0][1], 0.0)
+}
+
+test "a game that sets the shape by name keeps it, and a body that hangs on the joint fills it" {
+    let (rig, tracks) = leg(bent_by(100.0f32, [1.0f32, 0.0f32, 0.0f32]))
+    let p = ActorPose.new(Presentation.default())
+    let pose = rig.pose(tracks, .Some(0), 0.0f32, false)
+    let _ = pose.controlled(rig, tracks, p.look, pe_math.Mat4.identity(), 1.0f32, false)
+    assert close(pose.weights[0][1], 0.3969)
+    let own = Animation { morphs: [MorphControl { node: "*", target: "kneeFlex", weight: 0.25f32, mix: 1.0f32 }] }
+    p.look.set_animation(.Some(own))
+    let _ = pose.controlled(rig, tracks, p.look, pe_math.Mat4.identity(), 1.0f32, false)
+    assert pose.weights[0][1] == 0.25f32
+    // Two falling bodies, straight again.
+    p.look.set_animation(.None)
+    let rest = rig.at_rest()
+    let _ = pose.controlled(rig, tracks, p.look, pe_math.Mat4.identity(), 1.0f32, false, [DrivenBone { node: 0, place: rest[0] }, DrivenBone { node: 1, place: rest[1] }])
+    assert close(pose.weights[0][1], 0.0)
+}
+
+test "bends survive the file, and a wrong one is found" {
+    let (rig, tracks) = leg()
+    let issues: Vec<Issue> = []
+    let .Ok(value) = try std.json.Value.parse(rig.to_json()) else { assert false; return }
+    let .Some(fields) = Fields.of(move value, "rig", mut issues) else { assert false; return }
+    let back = Rig.read(move fields, mut issues)
+    assert issues.is_empty() && back.bends.len() == 1 && back.to_json() == rig.to_json()
+    assert back.bends[0].name == "kneeFlex" && back.bends[0].joint == 1 && back.bends[0].axis == rig.bends[0].axis
+    for wrong in 0u64..5 {
+        let bad = rig.clone()
+        match wrong {
+            0 => { bad.bends[0].joint = 9 }
+            1 => { bad.bends[0].axis = [0.0f32; 3] }
+            2 => { bad.bends[0].most = 0.0f32 }
+            3 => { bad.bends[0].name = "elbowFlex" }
+            _ => { bad.bends.push(bad.bends[0].clone()) }
+        }
+        assert bad.fault(tracks.exact, tracks.packed) is .Some(_)
+    }
+}

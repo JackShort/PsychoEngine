@@ -1,44 +1,72 @@
-// Pure-Venom authoring script converted from `plugins/vfx/examples/field.psy` (`caps: []`, `@deterministic`).
-// A vector field and a curve as files of their own. vfx.publish packs the effect with both of them into
-// one asset, which then needs no other file.
+// Builds a vector field and a curve as files of their own, uses both in an effect and packs all of it into one asset
+// that needs no other file. If the field is missing, the effect takes its fallback, a slow breeze upward.
+// Nothing changes in the project.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
+priv const AIR: str = r##"{
+  "type": "vectorField",
+  "data": {
+    "origin": [-1, 0, -1], "dimensions": [2, 2, 2], "spacing": 2,
+    "values": [[0, 2, -2], [2, 4, 0], [-1, 3, -1], [3, 2, 1], [-2, 3, 0], [0, 2, 2], [-3, 2, -1], [1, 3, 3]]
+  }
+}"##
 
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+priv const DRAG: str = r##"{"type": "curve", "data": {"keys": [[0, 0.1], [0.45, 0.6], [1, 2.4]]}}"##
+
+priv const EFFECT: str = r##"{
+  "schema": 1, "id": "cinders", "quality": "fixed", "seed": 107, "seedPolicy": "fixed",
+  "params": {"intensity": {"type": "number", "min": 0, "max": 2, "unit": "ratio", "default": 1, "affects": "new"}},
+  "dependencies": "$DEPENDENCIES",
+  "resources": {
+    "soot": {"type": "gradient", "data": {"keys": [[0, "#ffefe4ff"], [0.7, "#ff9a53c0"], [1, "#c6421900"]]}},
+    "rim": {"type": "spline", "data": {"points": [[-0.9, 0, 0], [0, 0.15, 0], [0.9, 0, 0]]}}
+  },
+  "emitters": [
+    {
+      "id": "specks", "shape": {"asset": "rim"}, "capacity": 256,
+      "spawn": {"rate": {"param": "intensity", "scale": 60}},
+      "init": {"life": 2, "velocity": [0, 0.8, 0], "spread": [0.32, 0.49, 0.41], "width": 0.09},
+      "update": [
+        {"id": "lift", "type": "vectorField", "asset": "air"},
+        {"id": "slow", "type": "dragOverLife", "asset": "pull"},
+        {"id": "glow", "type": "temperatureOverLife", "keys": [[0, 6600], [0.6, 3400], [1, 1350]]},
+        {"id": "turn", "type": "rotationOverLife", "keys": [[0, -0.92], [1, 2.8]]},
+        {"id": "fade", "type": "colorOverLife", "asset": "soot"}
+      ],
+      "render": [{"type": "sprite", "blend": "add", "emissive": true, "soft": true}]
     }
-}
+  ]
+}"##
 
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/vfx/examples/field.venom\",\"name\":\"field\",\"opCount\":2,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"vfx.resource\",\"args\":{\"resource\":{\"type\":\"vectorField\",\"data\":{\"origin\":[-1,0,-1],\"dimensions\":[2,2,2],\"")
-    out.push_str("spacing\":2,\"values\":[[0,2,-2],[2,4,0],[-1,3,-1],[3,2,1],[-2,3,0],[0,2,2],[-3,2,-1],[1,3,3]]}}}},{\"op\":\"vfx.resource\",\"args\":{\"target\":\"dragOverLife\",\"resource\":{\"type\":\"curve\",\"data\":{\"keys\":[[0,0.1],[0.45,0.6],[1,2.4]]}")
-    out.push_str("}}}]}")
+// The value at a path such as "report.measurement.causes.0", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
 }
-
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    if at(req, "step").is_null() {
+        return .Ok("{\"continue\":true,\"calls\":[
+            {\"op\":\"vfx.resource\",\"args\":{\"resource\":${AIR}}},
+            {\"op\":\"vfx.resource\",\"args\":{\"target\":\"dragOverLife\",\"resource\":${DRAG}}}
+        ]}")
+    }
+    let digest = |i: u64| at(req, "lastResults.${i}.result.report.dependency.digest").encode()
+    let file = |i: u64| "{\"json\":${at(req, "lastResults.${i}.result.products.0.json").encode()}}"
+    let effect = EFFECT.replace("\"$$DEPENDENCIES\"", "[
+        {\"id\":\"air\",\"type\":\"vectorField\",\"file\":\"air\",\"digest\":${digest(0u64)},\"optional\":true,\"fallback\":{\"type\":\"vectorField\",\"data\":{\"dimensions\":[1,1,1],\"values\":[[0,0.2,0]]}}},
+        {\"id\":\"pull\",\"type\":\"curve\",\"file\":\"pull\",\"digest\":${digest(1u64)}}
+    ]")
+    .Ok("{\"calls\":[
+        {\"op\":\"vfx.publish\",\"args\":{\"effect\":${effect},\"files\":{\"air\":${file(0u64)},\"pull\":${file(1u64)}}}},
+        {\"op\":\"vfx.report\",\"args\":{\"effect\":${effect},\"seconds\":2,\"files\":{\"air\":${file(0u64)},\"pull\":${file(1u64)}}}},
+        {\"op\":\"vfx.report\",\"args\":{\"effect\":${effect},\"seconds\":2,\"files\":{\"pull\":${file(1u64)}}}}
+    ],\"return\":{\"products\":\"$$calls.0.products\",\"withField\":\"$$calls.1.report.measurement.emitters.specks\",\"withFallback\":\"$$calls.2.report.measurement.emitters.specks\"}}")
 }

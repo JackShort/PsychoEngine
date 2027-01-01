@@ -1,17 +1,13 @@
 // Exercise the exported player's public save, restore and seek APIs with the
 // same ledger and hashes as the native CLI. No device or animation clock needed.
 import fs from "node:fs"
-import path from "node:path"
-import {pathToFileURL} from "node:url"
 import assert from "node:assert/strict"
+import {exported} from "./exported_game.mjs"
 
 const [base,input,hashes]=process.argv.slice(2)
 const expected=JSON.parse(hashes)
 const source=JSON.parse(fs.readFileSync(input,"utf8"))
-const read=name=>fs.readFileSync(path.join(base,name))
-const {Game,initSync}=await import(pathToFileURL(path.resolve(base,"player.js")).href)
-initSync({module:read("player_bg.wasm")})
-const game=new Game(read("world.json").toString(),read('orders.venom'))
+const game=await (await exported(base)).open()
 game.reset(source.seed,source.seat)
 for(const command of source.inputs)game.command(JSON.stringify(command))
 const ticks=Object.keys(expected).map(Number).sort((a,b)=>a-b)

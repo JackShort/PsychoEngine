@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified 15-subsystem cross-engine benchmark runner (Rust origin/main vs Venom origin/venom).
+"""Unified 15-subsystem cross-engine benchmark runner (Rust origin/rust vs Venom origin/main).
 
 Examples:
   python3 -B tests/bench/run.py --list
@@ -99,7 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--rust-home",
         type=Path,
         default=DEFAULT_RUST_HOME,
-        help=f"Rust origin/main checkout root (default: {DEFAULT_RUST_HOME})",
+        help=f"Rust origin/rust checkout root (default: {DEFAULT_RUST_HOME})",
     )
     parser.add_argument(
         "--rust-engine",
@@ -110,7 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--venom-home",
         type=Path,
         default=ROOT,
-        help="Venom origin/venom checkout root (default: repository root)",
+        help="Venom origin/main checkout root (default: repository root)",
     )
     parser.add_argument(
         "--venom-engine",

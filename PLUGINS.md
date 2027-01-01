@@ -211,13 +211,13 @@ The following IDs come from the [CLI registry](targets/pe/src/plugin_catalog.blo
 | `pe-pcg` | `plugins/pcg` | `pcg` | `plugins/pcg/` (`1`) | `21 / 6` | Curves, sweeps, 2D boolean polygons, 3D terrain-aware scatter/PCG graphs, walkable interiors, collision fitting |
 | `pe-importers` | `plugins/importers` | `importers` | — | `28 / 3` | Interchange glTF/FBX/USD/OBJ/STL/PLY/KTX2/Draco importers, character assembly, Fab provenance |
 | `pe-cinema` | `plugins/cinema` | `cinema` | — | `21 / 5` | Offline multi-shot timelines, lens/optics, focus solving, actor direction, OpenEXR/MP4/WebM/WAV delivery |
-| `pe-modeler` | `plugins/modeler` | `modeler` | — | `10 / 0` | Requires `importers`, `pcg`: procedural 3D model construction, bevels, boolean parts, measurements, surface inspection |
+| `pe-modeler` | `plugins/modeler` | `modeler` | — | `11 / 0` | Requires `importers`, `pcg`: procedural 3D model construction, bevels, boolean parts, measurements, surface inspection |
 | `pe-fluid-studio` | `plugins/fluid-studio` | `fluid-studio` | `plugins/fluid-studio/` (`32`) | `4 / 1` | Offline authoring solver & recipe bakery for smoke, fire, steam, and explosion simulations |
 | `pe-light-baker` | `plugins/light-baker` | `light-baker` | — | `2 / 1` | Offline `PELIGHT1` path-traced bounce light baking, probe wall-distance marching, worst-tile inspection |
 | `pe-physics-debugger` | `plugins/physics-debugger` | `physics-debugger` | — | `2 / 0` | Recordings of a physics run (`CVD1`): body, contact, joint and query telemetry, and the first difference between two runs |
 | `pe-insights` | `plugins/insights` | `insights` | — | `2 / 0` | Frame profiler panel: percentiles, hitches, allocation hot spots, Chrome/Perfetto trace export |
 
-The **26 registered plugins** provide **271 plugin commands** and **116 component schemas**. No commands or MCP tools share a name.
+The **26 registered plugins** provide **272 plugin commands** and **116 component schemas**. No commands or MCP tools share a name.
 
 ---
 

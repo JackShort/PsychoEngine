@@ -58,9 +58,7 @@ visual-diagnostics visual-samples water
 EXAMPLE_LIB_FILES = (
     "scene.venom",
     "characters.venom",
-    "diagnostics.venom",
     "district.venom",
-    "locomotion.venom",
     "walk.venom",
     "play.css",
     "play.jsx",
@@ -288,7 +286,7 @@ def common(out, source, host, player, installers, public_key, version, fixture):
         write(out / "docs/api.json", encode(api))
         declarations = api.get("declarations")
         if isinstance(declarations, str) and declarations:
-            write(out / "docs/psychoscript.d.ts", declarations.encode("utf-8"))
+            write(out / "docs/sdk-types.txt", declarations.encode("utf-8"))
         for name in ["blank"]:
             project = tmp / name
             pe("project.create", json.dumps(dict(path=str(project), template=name, requestKey="starter-" + name)))
@@ -424,7 +422,7 @@ def allow_common(key):
         "signing-public.pem",
         "build.json",
         "docs/api.json",
-        "docs/psychoscript.d.ts",
+        "docs/sdk-types.txt",
         "scripts/install.ps1",
         "scripts/install.sh",
         "package.json",

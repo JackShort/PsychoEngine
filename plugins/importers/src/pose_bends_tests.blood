@@ -1,0 +1,28 @@
+/// `models.pose` shows a shape that a joint fills as full as a game does.
+namespace pe_importers
+
+test "a knee that a clip bends fills its shape, unless the request sets it" {
+    let rig = world.Rig.none()
+    let rest = world.BoneTrs.identity()
+    let shin = world.BoneTrs { translation: [0.0f32, -0.4f32, 0.0f32], rotation: rest.rotation, scale: rest.scale }
+    rig.nodes.push(world.RigNode { name: "hip", parent: .None, rest, matrix: .None })
+    rig.nodes.push(world.RigNode { name: "knee", parent: .Some(0), rest: shin, matrix: .None })
+    rig.nodes.push(world.RigNode { name: "skin", parent: .None, rest, matrix: .None })
+    let shape = |name: str| -> world.MorphTarget { world.MorphTarget { name: name.clone(), weight: 0.0f32, wrinkle: [0.0f32; 4] } }
+    rig.morphs.push(world.MorphRow { node: 2, targets: [shape("heavy"), shape("kneeFlex")] })
+    rig.bends.push(world.MorphBend { name: "kneeFlex", joint: 1, axis: [1.0f32, 0.0f32, 0.0f32], most: 2.268928f32 })
+    rig.clips.push(world.RigClip { name: "fold", length: 1.0f32, channels: [world.RigChannel { node: 1, path: .Rotation, curve: .Linear, first: 0, count: 1 }] })
+    rig.packed.push([0u32; 2])
+    let bent = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_x(), 100.0f32 * 0.017453292f32).to_array()
+    let tracks = world.RigTracks { exact: [world.RigKey { time: 0.0f32, value: bent }], packed: [] }
+
+    let rested = eval_controlled_pose(rig, tracks, .None, 0.0f32, false, pe_math.Mat4.identity(), .None)
+    assert rested.weights[0][1] == 0.0f32
+    let folded = eval_controlled_pose(rig, tracks, .Some(0), 0.0f32, false, pe_math.Mat4.identity(), .None)
+    assert std.f32.abs(folded.weights[0][1] - 0.3969f32) < 0.0005f32 && folded.weights[0][0] == 0.0f32
+
+    let own = PoseAnimationInput.empty()
+    own.morphs.push(PoseMorphInput { node: "skin", target: "kneeFlex", weight: 0.25f32, mix: 1.0f32 })
+    let set = eval_controlled_pose(rig, tracks, .Some(0), 0.0f32, false, pe_math.Mat4.identity(), .Some(own))
+    assert set.weights[0][1] == 0.25f32
+}

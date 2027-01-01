@@ -1,0 +1,46 @@
+/// A still shows the sky of the running game.
+namespace pe_player_desktop
+
+priv fn sky_scene(mut k: pe_render.Keeper, env: world.Environment, size: [u32; 2]) -> Result<(pe_stage.RunningScene, world.Arcade), str> needs { std.sys.Fs } {
+    let game = world.Game.default("sky", "Sky")
+    game.environment = env.clone_env()
+    let data = world.SceneData.new("main")
+    let box = world.Entity.new("box", "Box")
+    box.visual = .Some(world.VisualSpec.default())
+    data.entities.push(move box)
+    let project = world.Project.new(move game, move data)
+    let a = world.Arcade.at_rest(project)?
+    let cooked = art_cook.cook_scene(project, pe_codec.SortedMap.new<Result<Vec<u8>, str>>()) catch { why => return .Err("${why}") }
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let read = world.Reading { project: move project, issues: [], library: world.MaterialLibrary {} }
+    let pack = pe_stage.ScenePack.of(move read, manifest, "", .Rgba8)?
+    let scene = pe_stage.RunningScene.open(mut k, move pack, a, pe_stage.SceneOptions { drawn: size, shown: size, tier: .Compact, jitter: false })?
+    .Ok((move scene, move a))
+}
+
+test "a still has the sky of the running game, by day and by night" {
+    provide { std.sys.MemFs } {
+        let size = [64u32, 36u32]
+        for sun in [[0.3f32, 0.8f32, -0.5f32], [0.3f32, -0.2f32, 0.5f32]] {
+            let env = world.Environment.default()
+            env.sun = sun
+            env.clouds = 0.4f32
+            let (card, other) = (pe_render.Keeper.new(64u32, 36u32, 1u64 << 30u64), pe_render.Keeper.new(64u32, 36u32, 1u64 << 30u64))
+            let .Ok((played, a)) = sky_scene(mut card, env, size) else { assert false; return }
+            let .Ok((still, _)) = sky_scene(mut other, env, size) else { assert false; return }
+            let plain = still.picture.sky.table.clone()
+
+            let effects = DesktopEffects {}
+            effects.init_sky(env, true)
+            assert effects.draw_stage(mut played, mut card, a, 1.0f32, a.camera, false, false, .None) is .Ok(_)
+            let skin = StillSkin.of(env, true)
+            assert skin.draw(mut other, mut still, a, 1.0f32) is .Ok(_)
+
+            let (x, y) = (played.picture.sky, still.picture.sky)
+            assert x.sun == y.sun && x.direct == y.direct && x.aerial == y.aerial && x.exposure_gain == y.exposure_gain
+            assert x.ambient == y.ambient && x.ambient_gain == y.ambient_gain && x.diffuse == y.diffuse
+            assert x.table_size == y.table_size && std.bytes.eq(x.table.view_of(), y.table.view_of())
+            assert !std.bytes.eq(plain.view_of(), y.table.view_of())
+        }
+    }
+}

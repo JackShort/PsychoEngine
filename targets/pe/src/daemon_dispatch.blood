@@ -252,11 +252,22 @@ priv fn save_changes(
     match db.save_drafts(mut svc.live.drafts, svc.jobs.now) { .Ok(_) => .None, .Err(f) => .Some(f) }
 }
 
+/// [[save_changes]] for a single command, which ends with its answer. Without the lock of the project a
+/// session or run is only in memory, so its ID would already be void when somebody gets to read it.
+priv fn save_command(
+    sqlite_db: Option<engine.SqliteProjectStore>,
+    mut svc: engine.EngineService,
+) -> Option<engine.EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    if save_changes(sqlite_db, mut svc) is .Some(f) { return .Some(f) }
+    if sqlite_db is .None || !svc.has_passing_sessions() { return .None }
+    .Some(engine.EngineFault.new("project_in_use", "Another command is at work on this project and did not end in time, so nothing of this one is saved. Ask again when that one is done."))
+}
+
 /// Opens the database of the project and goes on with what the service before had saved there.
 priv fn open_project_database(
     folder: str,
     mut svc: engine.EngineService,
-) -> Result<engine.SqliteProjectStore, engine.EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+) -> Result<engine.SqliteProjectStore, engine.EngineFault> needs { std.os.Libc, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     let db = svc.open_history(folder)?
     let loaded: Result<(), engine.EngineFault> = match db.load_jobs(mut svc.jobs) {
         .Ok(_) => db.load_drafts(mut svc.live.drafts)
@@ -272,7 +283,7 @@ priv fn open_project_database(
 }
 
 /// After the last save. From here on another service may have the project.
-priv fn close_project_database(db: engine.SqliteProjectStore, mut svc: engine.EngineService) needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+priv fn close_project_database(db: engine.SqliteProjectStore, mut svc: engine.EngineService) needs { std.os.Libc, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     db.close()
     svc.jobs.hold.give_back()
 }

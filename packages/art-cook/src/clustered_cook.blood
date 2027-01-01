@@ -223,6 +223,16 @@ pub fn cluster_draft_write(drafts: [Option<ClusterDraft>]) -> Vec<u8> {
             art.push_f32_le(mut w.bytes, draft.apex[ai].1)
             w.write_varint(draft.closed[ai].to_u64())
         }
+        w.write_varint(draft.turned.len())
+        for one in draft.turned {
+            w.write_varint(one.place.to_u64())
+            for n in [one.way, one.along] { for k in 0u64..3u64 { w.bytes.push(n[k].to_u8()) } }
+        }
+        w.write_varint(draft.turns.len())
+        for level in draft.turns {
+            w.write_varint(level.len())
+            for c in level { w.write_varint(c[0u64].to_u64()); w.write_varint(c[1u64].to_u64()) }
+        }
     }
     w.bytes
 }
@@ -325,6 +335,32 @@ pub fn cluster_draft_read(bytes: [u8], pieces: u64, vertices: u64) -> Option<Vec
             apex.push((move run, err))
             closed.push(cl)
         }
+        let copies = draft_read_u32(bytes, mut at)?.to_u64()
+        if copies > (bytes.len() - at) / 7u64 { return .None }
+        let turned = Vec.with_capacity<ClusterTurned>(copies)
+        for _ in 0u64..copies {
+            let place = draft_read_u32(bytes, mut at)?
+            if place.to_u64() >= vertices || at + 6u64 > bytes.len() { return .None }
+            let toward = |from: u64| -> [i8; 3] { [bytes[from].to_i8(), bytes[from + 1u64].to_i8(), bytes[from + 2u64].to_i8()] }
+            turned.push(ClusterTurned { place, way: toward(at), along: toward(at + 3u64) })
+            at += 6u64
+        }
+        let tcount = draft_read_u32(bytes, mut at)?.to_u64()
+        if tcount != 0u64 && tcount != ncount + acount { return .None }
+        let turns = Vec.with_capacity<Vec<[u32; 2]>>(tcount)
+        for i in 0u64..tcount {
+            let corners = if i < ncount { indices[i].len() } else { apex[i - ncount].0.len() }
+            let n = draft_read_u32(bytes, mut at)?.to_u64()
+            if n > corners || n > (bytes.len() - at) / 2u64 { return .None }
+            let level = Vec.with_capacity<[u32; 2]>(n)
+            for _ in 0u64..n {
+                let corner = draft_read_u32(bytes, mut at)?
+                let copy = draft_read_u32(bytes, mut at)?
+                if corner.to_u64() >= corners || copy.to_u64() >= copies { return .None }
+                level.push([corner, copy])
+            }
+            turns.push(move level)
+        }
         if indices.len() != ncount || roots.to_u64() > ncount { return .None }
         for ni in 0u64..ncount {
             if nodes[ni].children[0u64].to_u64() + nodes[ni].children[1u64].to_u64() > ncount { return .None }
@@ -333,7 +369,7 @@ pub fn cluster_draft_read(bytes: [u8], pieces: u64, vertices: u64) -> Option<Vec
             slot, piece, materials: Vec.new<u32>(), roots, pixels
             nodes: move nodes, support: Vec.new<[u32; 2]>(), apex: Vec.new<art.ClusterApex>(), bones: move bones
         }
-        out.push(.Some(ClusterDraft { group: move group, indices: move indices, apex: move apex, closed: move closed }))
+        out.push(.Some(ClusterDraft { group: move group, indices: move indices, apex: move apex, closed: move closed, turned: move turned, turns: move turns }))
     }
     if at == bytes.len() { .Some(move out) } else { .None }
 }
@@ -509,8 +545,8 @@ pub fn cook_model_clusters<O: art.MeshoptSeam>(
     let src_verts = if has_detail { data.detail.vertices.view_of() } else { data.stream.vertices.view_of() }
     let src_inds = if has_detail { data.detail.indices.view_of() } else { data.stream.indices.view_of() }
 
-    // The corners of displaced pieces get marks once their clusters are known.
-    let marked: Vec<art.ModelVertex> = if displaced_model(data.model) { src_verts.to_vec() } else { [] }
+    // The clusters get corners of their own where they need them, and those of displaced pieces get marks.
+    let worn: Vec<art.ModelVertex> = src_verts.to_vec()
     let still: Vec<u64> = []
     let wraps: Vec<u64> = []
 
@@ -546,17 +582,22 @@ pub fn cook_model_clusters<O: art.MeshoptSeam>(
         let draft_opt = if !ready.is_empty() {
             std.mem.take(mut ready[pi])
         } else {
-            build_cluster_draft_with(opt, src_verts, piece_inds, coarse, p_settings, 0u32, pi.to_u32())
+            build_lit_draft(opt, src_verts, piece_inds, coarse, p_settings, 0u32, pi.to_u32())
         }
         let .Some(draft) = draft_opt else {
             ranges.push(foundation.append(src_verts, piece_inds))
             still.push(pi)
             continue
         }
+        // Heights fade out along the edges of a piece, and only the corners of the source know these. So a displaced
+        // piece gets new ones where the heights are gone.
+        let turned_from = 0.0f32
         if piece.material.displacement is .Some(how) {
-            if displaced_draft(mut draft, mut marked, piece_inds, how) { wraps.push(pi) }
+            if displaced_draft(mut draft, mut worn, piece_inds, how) { wraps.push(pi) }
+            turned_from = displaced_limit(how)
         }
-        let worn_verts = if marked.is_empty() { src_verts } else { marked.view_of() }
+        cluster_turn_faces(mut worn, mut draft, turned_from)
+        let worn_verts = worn.view_of()
         draft.group.slot = slot
         if !next_budget.reserve(draft.group, placements) { return .Ok("placed buffer budget") }
         let start = foundation.indices.len().to_u32()
@@ -684,9 +725,11 @@ pub fn cook_prototype_clusters<O: art.MeshoptSeam>(
             return .Ok(.Err("below cluster threshold"))
         }
     }
-    let .Some(draft) = build_cluster_draft_with(opt, high.verts.view_of(), high.indices.view_of(), low.indices.len() / 3u64, options, slot, 0u32) else {
+    let .Some(draft) = build_lit_draft(opt, high.verts.view_of(), high.indices.view_of(), low.indices.len() / 3u64, options, slot, 0u32) else {
         return .Ok(.Err("no reducible cluster"))
     }
+    let worn: Vec<art.Vertex> = high.verts.view_of().to_vec()
+    cluster_turn_faces(mut worn, mut draft)
     let mat_seen = Vec.filled<bool>(256u64, false)
     for vi in 0u64..high.verts.len() { mat_seen[high.verts[vi].finish[2u64].to_u64()] = true }
     for m in 0u64..256u64 { if mat_seen[m] { draft.group.materials.push(m.to_u32()) } }
@@ -697,9 +740,9 @@ pub fn cook_prototype_clusters<O: art.MeshoptSeam>(
     let rest = PackedSceneryBuf.new()
     for i in 0u64..draft.group.nodes.len() {
         if i < draft.group.roots.to_u64() {
-            root.set_node(high.verts.view_of(), draft.indices[i].view_of(), mut draft.group.nodes[i], 0u32, base)
+            root.set_node(worn.view_of(), draft.indices[i].view_of(), mut draft.group.nodes[i], 0u32, base)
         } else {
-            rest.set_node(high.verts.view_of(), draft.indices[i].view_of(), mut draft.group.nodes[i], page, page_first)
+            rest.set_node(worn.view_of(), draft.indices[i].view_of(), mut draft.group.nodes[i], page, page_first)
         }
     }
     next_b.vertices += root.vertices.len() + rest.vertices.len()

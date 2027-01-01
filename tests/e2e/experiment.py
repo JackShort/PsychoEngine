@@ -186,7 +186,10 @@ def verify(engine, folder, resident=False):
     client, base = open_game(engine, folder, resident)
 
     def put(op, key, expected, who=base, **args):
-        result = client("run." + op, run=who, expectedTick=expected, requestKey=key, **args)
+        # A sweep starts from a tick that it names itself and leaves the run as it is.
+        if op != "sweep":
+            args["expectedTick"] = expected
+        result = client("run." + op, run=who, requestKey=key, **args)
         assert not result.get("error"), result
         return result
 

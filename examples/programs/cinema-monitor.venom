@@ -1,80 +1,54 @@
-// Pure-Venom receipt metric monitor & extrema inspector (`examples/programs/cinema-monitor.venom`, `caps: []`, `@deterministic`).
-// Queries `film.metrics` for a chosen metric (default `visibleFraction` for subject or `lightChangeStops`),
-// deduplicates and sorts extrema frames (including `frame - 1` for stop-change metrics), and optionally builds `film.inspect`.
+// Reads the measurements of a rendered film and returns the first, lowest, highest and last frame of one signal.
+// {"plan":"film_...","field":"exposure"} names the film and the signal. Without `field` it is `lightChangeStops`, or
+// `visibleFraction` if there is a `subject`. `shot`, `viewShot`, `range` and `frames` choose the frames, and
+// "test":{"op":"gt","value":0.25} looks for the frames in which the signal passes. "images":true returns a sheet.
 
-@deterministic
-pub fn extrema_frames(field: str, frames_in: Vec<i64>) -> Vec<i64> {
-    let out: Vec<i64> = []
-    let include_prev = field == "lightChangeStops" || field == "exposureChangeStops"
-    for f in frames_in {
-        if include_prev {
-            let prev = f - 1i64
-            if !out.contains(prev) { out.push(prev) }
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
         }
-        if !out.contains(f) { out.push(f) }
+        here = move next
     }
-    out.sort()
-    out
+    here
 }
-
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let plan = match req.get_view("plan") { .Some(v) => v.as_str() ?? "", .None => "" }
-    if plan.len() == 0u64 { return .Err("Supply a film plan ID") }
-    let has_subject = match req.get_view("subject") { .Some(v) => (v.as_str() ?? "").len() > 0u64, .None => false }
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let step = at(req, "step").as_u64() ?? 0u64
+    let plan = at(req, "plan")
+    if step < 2u64 && (plan.as_str() ?? "").is_empty() { return .Err("Give the id of a film as plan") }
     let field = match req.get_view("field") {
-        .Some(v) => {
-            let s = v.as_str() ?? ""
-            if s.len() > 0u64 { s } else if has_subject { "visibleFraction" } else { "lightChangeStops" }
+        .Some(v) => v.as_str() ?? ""
+        .None => if at(req, "subject").is_null() { "lightChangeStops" } else { "visibleFraction" }
+    }
+    if step == 0u64 {
+        let more = ""
+        for key in ["shot", "subject", "viewShot", "range", "frames"] {
+            if req.get_view(key) is .Some(v) { more = "${more},\"${key}\":${v.encode()}" }
         }
-        .None => if has_subject { "visibleFraction" } else { "lightChangeStops" }
-    }
-    let want_images = match req.get_view("images") { .Some(v) => v.as_bool() ?? false, .None => false }
-    let tile_width = match req.get_view("tileWidth") { .Some(v) => v.as_u64() ?? 320u64, .None => 320u64 }
-    let channels_json = match req.get_view("channels") {
-        .Some(v) => std.json.encode(v.to_owned())
-        .None => "[\"png\"]"
-    }
-
-    // If caller passes summary extrema from `film.metrics`, compute deduplicated sorted frames directly.
-    if req.get_view("summary") is .Some(sum) {
-        let raw_frames: Vec<i64> = []
-        if sum.get_view(field) is .Some(metric) {
-            for pt_key in ["first", "min", "max", "last"] {
-                if metric.get_view(pt_key) is .Some(pt) {
-                    if pt.get_view("frame") is .Some(fv) {
-                        if fv.as_i64() is .Some(fr) { raw_frames.push(fr) }
-                    }
-                }
-            }
+        if req.get_view("test") is .Some(v) {
+            more = "${more},\"test\":{\"field\":${std.json.encode(field)},\"op\":${at(v, "op").encode()},\"value\":${at(v, "value").encode()}}"
         }
-        let sorted = extrema_frames(field, raw_frames)
-        return .Ok("{\"plan\":${std.json.encode(plan)},\"field\":${std.json.encode(field)},\"frames\":${std.json.encode(sorted)},\"images\":${want_images}}")
+        return .Ok("{\"nextInput\":${input},\"calls\":[{\"op\":\"film.metrics\",\"args\":{\"plan\":${plan.encode()},\"fields\":[${std.json.encode(field)}],\"limit\":0${more}}}]}")
     }
-
-    let args = std.bytes.Bytes.with_capacity(512u64)
-    args.push_str("{\"plan\":${std.json.encode(plan)},\"fields\":[${std.json.encode(field)}],\"limit\":0")
-    for k in ["shot", "subject", "viewShot", "range", "frames"] {
-        if req.get_view(k) is .Some(kv) {
-            if !kv.is_null() { args.push_str(",${std.json.encode(k)}:${std.json.encode(kv.to_owned())}") }
+    let kept = at(req, "lastResults.0.result")
+    if step == 2u64 { return .Ok("{\"sheet\":${kept.encode()}}") }
+    let signal = match at(kept, "summary").get_view(field) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    // A change needs the frame before it as well.
+    let frames: Vec<i64> = []
+    for point in ["first", "min", "max", "last"] {
+        if at(signal, "${point}.frame").as_i64() is .Some(frame) {
+            if field.ends_with("ChangeStops") && frame > 0i64 && !frames.contains(frame - 1i64) { frames.push(frame - 1i64) }
+            if !frames.contains(frame) { frames.push(frame) }
         }
     }
-    if req.get_view("test") is .Some(tv) {
-        if tv.is_object() {
-            let op_s = match tv.get_view("op") { .Some(v) => v.as_str() ?? "", .None => "" }
-            let val_s = match tv.get_view("value") { .Some(v) => std.json.encode(v.to_owned()), .None => "0" }
-            args.push_str(",\"test\":{\"field\":${std.json.encode(field)},\"op\":${std.json.encode(op_s)},\"value\":${val_s}}")
-        }
-    }
-    args.push_byte(125u8)
-
-    let calls = std.bytes.Bytes.with_capacity(1024u64)
-    calls.push_str("[{\"op\":\"film.metrics\",\"args\":${args.into_str_lossy()}}")
-    if want_images {
-        calls.push_str(",{\"op\":\"film.inspect\",\"args\":{\"plan\":${std.json.encode(plan)},\"frames\":\"$$extrema\",\"channels\":${channels_json},\"tileWidth\":${tile_width}}}")
-    }
-    calls.push_byte(93u8)
-    .Ok("{\"script\":\"examples/programs/cinema-monitor.venom\",\"plan\":${std.json.encode(plan)},\"field\":${std.json.encode(field)},\"calls\":${calls.into_str_lossy()}}")
+    frames.sort()
+    let summary = "\"plan\":${plan.encode()},\"field\":${std.json.encode(field)},\"committed\":${at(kept, "committed").encode()},\"summary\":${signal.encode()},\"matches\":${at(kept, "matches").encode()},\"frames\":${std.json.encode(frames)}"
+    if !(at(req, "images").as_bool() ?? false) || frames.is_empty() { return .Ok("{${summary}}") }
+    let channels = match req.get_view("channels") { .Some(v) => v.encode(), .None => "[\"png\"]" }
+    .Ok("{\"calls\":[{\"op\":\"film.inspect\",\"args\":{\"plan\":${plan.encode()},\"frames\":${std.json.encode(frames)},\"channels\":${channels}}}],\"return\":{${summary},\"sheet\":\"$$last\"}}")
 }

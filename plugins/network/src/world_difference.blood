@@ -1,0 +1,67 @@
+/// Where the committed world of a client first differs from the one of the server.
+namespace pe_network
+
+priv fn difference_row(entity: str, component: str, field: str, expected: str, actual: str) -> str {
+    "{\"entity\":${entity},\"component\":${json_str_lit(component)},\"field\":${json_str_lit(field)},\"expected\":${expected},\"actual\":${actual}}"
+}
+
+priv fn axis_difference(id: str, component: str, name: str, server: [f32], client: [f32]) -> Option<str> {
+    let axes: [str; 4] = ["x", "y", "z", "w"]
+    for i in 0u64..server.len() {
+        if server[i] != client[i] {
+            return .Some(difference_row(json_str_lit(id), component, "${name}.${axes[i]}", pe_codec.fmt_f32_shortest(server[i]), pe_codec.fmt_f32_shortest(client[i])))
+        }
+    }
+    .None
+}
+
+priv fn SimEntity.difference(s: SimEntity, c: SimEntity) -> Option<str> {
+    if axis_difference(s.id, "Transform", "translation", s.translation, c.translation) is .Some(row) { return .Some(row) }
+    if axis_difference(s.id, "Transform", "rotation", s.rotation, c.rotation) is .Some(row) { return .Some(row) }
+    if axis_difference(s.id, "Transform", "scale", s.scale, c.scale) is .Some(row) { return .Some(row) }
+    if axis_difference(s.id, "Body", "velocity", s.velocity, c.velocity) is .Some(row) { return .Some(row) }
+    if axis_difference(s.id, "Body", "angularVelocity", s.angular_velocity, c.angular_velocity) is .Some(row) { return .Some(row) }
+    if s.visible != c.visible { return .Some(difference_row(json_str_lit(s.id), "Visual", "visible", "${s.visible}", "${c.visible}")) }
+    for i in 0u64..s.components.entries.len() {
+        let .Some(name) = s.components.entries.key_at(i) else { continue }
+        let .Some(want) = s.components.entries.val_at_view(i) else { continue }
+        let found = c.components.get(name.to_owned()) ?? "null"
+        if want != found { return .Some(difference_row(json_str_lit(s.id), name.to_owned(), "", want.to_owned(), found)) }
+    }
+    .None
+}
+
+/// The first value of a client's world that is not the server's, as JSON. Actors come first, then the state of the
+/// game. If only something differs that a room does not carry, the row has the two digests.
+fn SimWorld.difference(server: SimWorld, client: SimWorld) -> str {
+    for i in 0u64..server.entities.len() {
+        let at: Option<u64> = if i < client.entities.len() && client.entities[i].id == server.entities[i].id { .Some(i) } else { client.find_entity(server.entities[i].id) }
+        let .Some(ci) = at else { return difference_row(json_str_lit(server.entities[i].id), "", "", "true", "false") }
+        if server.entities[i].difference(client.entities[ci]) is .Some(row) { return row }
+    }
+    for i in 0u64..client.entities.len() {
+        if server.find_entity(client.entities[i].id) is .None { return difference_row(json_str_lit(client.entities[i].id), "", "", "false", "true") }
+    }
+    if server.play_state_json != client.play_state_json {
+        return difference_row("null", "", "state", json_str_lit(pe_codec.digest_str(server.play_state_json)), json_str_lit(pe_codec.digest_str(client.play_state_json)))
+    }
+    difference_row("null", "", "digest", json_str_lit(server.digest()), json_str_lit(client.digest()))
+}
+
+/// The earliest committed tick from `from` up to `to` at which a client was wrong, and how often that happened.
+/// The rows stay when the clients agree again.
+fn Trace.divergence(t: Trace, client: Option<str>, from: u32, to: u32) -> (Option<str>, u64) {
+    let first: Option<u64> = .None
+    let count = 0u64
+    for i in 0u64..t.entries.len() {
+        let e: view TraceEntry = t.entries[i]
+        if e.kind != "divergence" || e.tick < from || e.tick >= to { continue }
+        if client is .Some(only) && only != e.client { continue }
+        count += 1u64
+        let earlier = match first { .Some(at) => e.tick < t.entries[at].tick, .None => true }
+        if earlier { first = .Some(i) }
+    }
+    let .Some(at) = first else { return (.None, count) }
+    let e: view TraceEntry = t.entries[at]
+    (.Some(append_json_fields(e.detail, "\"client\":${json_str_lit(e.client)},\"tick\":${e.tick}")), count)
+}

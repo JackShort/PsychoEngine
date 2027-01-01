@@ -1,7 +1,7 @@
 // Compare sparse reads to independently mapped RGBA16F history, including
 // off-axis ray length, ordering and the bytes actually requested from WebGPU.
 import assert from 'node:assert/strict'
-import {fixture} from '../runtime/harness.mjs'
+import {authored,fixture} from '../runtime/harness.mjs'
 
 const opts = Object.fromEntries(process.argv.slice(2).map(arg => arg.replace(/^--/, '').split('=')))
 if ('compact' in opts) opts.compact = opts.compact === 'true'
@@ -110,4 +110,4 @@ await fixture(async (page, errors) => {
   }, {width,height})
   assert.deepEqual(errors, [])
   console.log('Resolved scene samples passed', result)
-}, {content:'bench-courtyard', ...opts, width, height})
+}, {...authored('bench-courtyard'), ...opts, width, height})

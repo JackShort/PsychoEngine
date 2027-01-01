@@ -12,7 +12,7 @@ from output_switch import png
 def verify_chip_faces():
     """The first vertex supplies the correct flat normal for each face."""
     base = ROOT / "plugins/destruction"
-    render = (base / "src/render.blood").read_text()
+    render = (ROOT / "plugins/destruction-render/src/render.blood").read_text()
     table = render.split("pub const CHIP_INDICES:", 1)[1].split("= [", 1)[1].split("]", 1)[0]
     indices = list(map(int, re.findall(r"(\d+)u16", table)))
     assert len(indices) == 36, indices

@@ -115,7 +115,7 @@ priv fn gd_run_once(
     // #if pe-vegetation
     pe_vegetation_render.install_contacts(mut keeper, pack.project)
     // #endif pe-vegetation
-    let skin = StillSkin {}
+    let skin = StillSkin.of(env, tier.is_compact())
     let discover_skin_streams = false
     // #if pe-deformer
     discover_skin_streams = pack.project.plugin_enabled("deformer")
@@ -146,7 +146,6 @@ priv fn gd_run_once(
     running.picture.shadow_tick = tick
 
     // 4. Resolve diagnostic camera & lighting overrides on `running.picture`
-    let eff_env = env
     let alpha = 1.0f32
     let seconds = tick.to_f64() / world.HZ.to_f64()
     let lights: Option<Vec<art.RadianceLight>> = .None
@@ -155,22 +154,10 @@ priv fn gd_run_once(
         if !(alpha >= 0.0f32 && alpha <= 1.0f32) { return .Err("camera alpha must be in 0..1") }
         lights = gd_camera_lights(cam_v)?
         if cam_v.get_view("seconds") is .Some(at) && at.as_f64() is .Some(v) { seconds = v }
-        if gd_j_f32_opt(cam_v, "rain") is .Some(v) { eff_env.rain = v }
-        if gd_j_f32_opt(cam_v, "wind") is .Some(v) { eff_env.wind = v }
-        if gd_j_vec3_opt(cam_v, "sun") is .Some(sv) { eff_env.sun = sv.to_array() }
-        if gd_j_f32_opt(cam_v, "strength") is .Some(st) { eff_env.sun_strength = st }
-        if gd_j_f32_opt(cam_v, "sunStrength") is .Some(st) { eff_env.sun_strength = st }
-        if gd_j_f32_opt(cam_v, "exposure") is .Some(ex) { eff_env.exposure = ex }
-        if gd_j_f32_opt(cam_v, "fog") is .Some(fg) { eff_env.fog = fg }
     }
     let focus = gd_apply_lens(mut running.picture.lens, proj_for_run, run.state().play, req, alpha)?
     let prev_sec = (seconds - (tick - prev_tick).to_f64() / world.HZ.to_f64()).to_f32()
-    let weather = eff_env.weather()
-    let (sky, sky_gain) = sky_light(pe_atmosphere.SkyEnvironment.of(eff_env), weather, running.picture.lens.eye, prev_sec)
-    running.picture.sky = move sky
-    running.picture.now.exposure = weather.exposure * sky_gain
-    running.picture.now.fog = eff_env.fog
-    running.picture.air.clouds = .Some(planet_clouds(pe_atmosphere.ResolvedClouds.resolve(pe_atmosphere.SkyEnvironment.of(eff_env), weather)))
+    gd_light(mut skin, mut running, run.state().play, gd_weather(run.state().play, req), prev_sec)
 
     // Sync initial poses at `prev_tick`
     // #if pe-sdf
@@ -192,6 +179,11 @@ priv fn gd_run_once(
         if step_i >= 4u32 && !m_busy && !p_busy && !running.is_loading(files) { break }
     }
     let waited = settle_tiles(ctx, mut skin, mut keeper, mut running, run.state().play, 1.0f32, mut files, maps, tiles)?
+    if waited is .Some(_) {
+        // Those pictures had the camera and the weather of the game
+        focus = gd_apply_lens(mut running.picture.lens, proj_for_run, run.state().play, req, alpha)?
+        gd_light(mut skin, mut running, run.state().play, gd_weather(run.state().play, req), prev_sec)
+    }
 
     // The fields which had placeholders when settling began now see
     // the uploaded mesh pages, including a diagnosis of tick zero.
@@ -221,6 +213,7 @@ priv fn gd_run_once(
         // #endif pe-sdf
         running.tick(run.state().play)
         focus = gd_apply_lens(mut running.picture.lens, proj_for_run, run.state().play, req, alpha)?
+        gd_light(mut skin, mut running, run.state().play, gd_weather(run.state().play, req), seconds.to_f32())
         if stream_root is .Some(_) { gd_prepare_cells(mut feed, mut running, mut keeper, mut files, proj_for_run, run.state().play, alpha)? }
     }
 
@@ -394,12 +387,13 @@ priv fn gd_run_once(
         rw.begin_array(); rw.f64(up.x.to_f64()); rw.f64(up.y.to_f64()); rw.f64(up.z.to_f64()); rw.end_array()
     }
     rw.field_f64("roll", lens.roll.to_f64())
-    rw.field_f64("exposure", eff_env.exposure.to_f64())
-    rw.field_f64("fog", eff_env.fog.to_f64())
-    rw.key("sun"); rw.begin_array(); for c in eff_env.sun { rw.f64(c.to_f64()) }; rw.end_array()
-    rw.field_f64("strength", eff_env.sun_strength.to_f64())
-    rw.field_f64("rain", eff_env.rain.to_f64())
-    rw.field_f64("wind", eff_env.wind.to_f64())
+    let weather = gd_weather(run.state().play, req)
+    rw.field_f64("exposure", weather.exposure.to_f64())
+    rw.field_f64("fog", weather.fog.to_f64())
+    rw.key("sun"); rw.begin_array(); for c in weather.sun { rw.f64(c.to_f64()) }; rw.end_array()
+    rw.field_f64("strength", weather.sun_strength.to_f64())
+    rw.field_f64("rain", weather.rain.to_f64())
+    rw.field_f64("wind", weather.wind.to_f64())
     rw.field_f64("alpha", alpha.to_f64())
     rw.field_f64("scale", 1.0)
     rw.field_bool("audit", true)
@@ -521,6 +515,8 @@ priv fn gd_run_once(
     rw.end_object()
 
     rw.field_str("presentedFile", "presented.png")
+    // `gd_prepare_cells` refuses a picture that lacks a cell.
+    if stream_root is .Some(_) { gd_field_json(mut rw, "streamedCells", pwe_streamed_cells_json([0u64])) }
     rw.end_object()
 
     let report_json = rw.finish()

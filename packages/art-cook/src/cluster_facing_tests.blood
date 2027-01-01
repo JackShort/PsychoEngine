@@ -1,0 +1,104 @@
+/// A stone with hard edges has a copy of every corner for each face. What is left of it has to keep using the right one.
+namespace art_cook
+
+priv const CF_STONES: u64 = 6u64
+priv const CF_CELLS: u64 = 6u64
+
+/// A floor of stones, each with its own tilt: a top and four sides that share places along their edges and no normal.
+priv fn cf_stones() -> (Vec<art.ModelVertex>, Vec<u32>) {
+    let vertices = Vec.new<art.ModelVertex>()
+    let indices = Vec.new<u32>()
+    for s in 0u64..(CF_STONES * CF_STONES) {
+        let i = s % CF_STONES
+        let j = s / CF_STONES
+        let low = pe_math.Vec3.new(i.to_f32() * 0.5f32, 0.0f32, j.to_f32() * 0.5f32)
+        let tilt = pe_math.Vec2.new(0.06f32 * std.f32.sin(s.to_f32() * 2.4f32), 0.06f32 * std.f32.cos(s.to_f32() * 1.7f32))
+        let sides: [(pe_math.Vec3, pe_math.Vec3, pe_math.Vec3); 5] = [
+            (pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec3.unit_x()),
+            (pe_math.Vec3.zero(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_x()),
+            (pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y()),
+            (pe_math.Vec3.zero(), pe_math.Vec3.unit_z(), pe_math.Vec3.unit_y()),
+            (pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z()),
+        ]
+        for f in 0u64..5u64 {
+            let (from, along, up) = sides[f]
+            let first = vertices.len().to_u32()
+            for v in 0u64..(CF_CELLS + 1u64) {
+                for u in 0u64..(CF_CELLS + 1u64) {
+                    let p = from.add(along.scale(u.to_f32() / CF_CELLS.to_f32())).add(up.scale(v.to_f32() / CF_CELLS.to_f32()))
+                    let high = 0.15f32 + tilt.x * (p.x - 0.5f32) + tilt.y * (p.z - 0.5f32)
+                    let at = low.add(pe_math.Vec3.new(p.x * 0.45f32, p.y * high, p.z * 0.45f32))
+                    // The pattern runs on around the edges, so the two sides of one may merge.
+                    vertices.push(art.ModelVertex.new(at, along.cross(up), pe_math.Vec2.new(at.x + at.y, at.z + at.y)))
+                }
+            }
+            let row = CF_CELLS.to_u32() + 1u32
+            for c in 0u32..(CF_CELLS * CF_CELLS).to_u32() {
+                let a = first + c / CF_CELLS.to_u32() * row + c % CF_CELLS.to_u32()
+                for k in [a, a + 1u32, a + row, a + row, a + 1u32, a + row + 1u32] { indices.push(k) }
+            }
+        }
+    }
+    (move vertices, move indices)
+}
+
+/// The part of the surface whose light is more than 45 degrees off that of the source in the same place.
+priv fn cf_wrong(vertices: [art.ModelVertex], indices: [u32], source: [u32]) -> f32 {
+    let corner = |ids: [u32], i: u64| -> pe_math.Vec3 { pe_math.Vec3.from_array(vertices[ids[i].to_u64()].pos) }
+    let across = |ids: [u32], t: u64| -> pe_math.Vec3 {
+        corner(ids, t * 3u64 + 1u64).sub(corner(ids, t * 3u64)).cross(corner(ids, t * 3u64 + 2u64).sub(corner(ids, t * 3u64)))
+    }
+    let all = 0.0f32
+    let wrong = 0.0f32
+    for t in 0u64..(indices.len() / 3u64) {
+        let way = across(indices, t)
+        let mid = corner(indices, t * 3u64).add(corner(indices, t * 3u64 + 1u64)).add(corner(indices, t * 3u64 + 2u64)).scale(1.0f32 / 3.0f32)
+        // Without the tree: the faces of a stone are flat, so the nearest one says what the light is.
+        let shown = pe_math.Vec3.zero()
+        let best = std.f32.MAX
+        for s in 0u64..(source.len() / 3u64) {
+            let own = across(source, s)
+            if own.dot(way) <= 0.0f32 { continue }
+            let off = closest_on_tri(mid, corner(source, s * 3u64), corner(source, s * 3u64 + 1u64), corner(source, s * 3u64 + 2u64)).sub(mid).length()
+            if off < best { best = off; shown = own }
+        }
+        for k in 0u64..3u64 {
+            let n = vertices[indices[t * 3u64 + k].to_u64()].normal
+            let light = pe_math.Vec3.new(n[0u64].to_f32(), n[1u64].to_f32(), n[2u64].to_f32())
+            all += way.length()
+            if light.dot(shown) < 0.707f32 * light.length() * shown.length() { wrong += way.length() }
+        }
+    }
+    wrong / all
+}
+
+test "what is left of a stone is lit like the stone" {
+    let (stones, faces) = cf_stones()
+    let source = faces.view_of()
+    assert cf_wrong(stones.view_of(), source, source) < 0.001f32
+    let .Some(draft) = build_cluster_draft_on(1u64, stones.view_of(), source, 200u64, ClusterSettings {}, 0u32, 0u32) else { assert false; return }
+    cluster_turn_find(stones.view_of(), source, mut draft, 1u64)
+    // It is stored like this, and the same for any number of workers.
+    let stored = cluster_draft_write([.Some(move draft)])
+    let .Some(again) = build_cluster_draft_on(1u64, stones.view_of(), source, 200u64, ClusterSettings {}, 0u32, 0u32) else { assert false; return }
+    std.sync.SimPool.with_threads<()>(4u64, || { cluster_turn_find(stones.view_of(), source, mut again, 4u64) })
+    assert cluster_draft_write([.Some(move again)]) == stored
+    let .Some(read) = cluster_draft_read(stored.view_of(), 1u64, stones.len()) else { assert false; return }
+    let .Some(draft) = std.mem.take(mut read[0u64]) else { assert false; return }
+    assert cluster_draft_read(stored.view_of()[0u64..stored.len() - 1u64], 1u64, stones.len()) is .None
+    let before = 0.0f32
+    for (indices, _) in draft.apex { before = pe_math.f32_max(before, cf_wrong(stones.view_of(), indices.view_of(), source)) }
+    assert before > 0.1f32
+    let places = stones.len()
+    cluster_turn_faces(mut stones, mut draft)
+    assert stones.len() > places
+    let coarser = 0u64
+    for i in 0u64..draft.group.nodes.len() {
+        if draft.group.nodes[i].children[1u64] == 0u32 { continue }
+        coarser += 1u64
+        assert cf_wrong(stones.view_of(), draft.indices[i].view_of(), source) < 0.03f32
+    }
+    assert coarser > 5u64
+    assert draft.apex.len() > 1u64
+    for (indices, _) in draft.apex { assert cf_wrong(stones.view_of(), indices.view_of(), source) < 0.03f32 }
+}

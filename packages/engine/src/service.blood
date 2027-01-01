@@ -131,7 +131,7 @@ pub fn EngineService.call_plugin<P: pe_plugin.AuthorPlugin>(
 /// Runs the command of a plugin without a session, on the newest revision of `main`. It can change nothing.
 pub fn EngineService.try_plugin<P: pe_plugin.AuthorPlugin>(mut svc: EngineService, plugin: P, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
     let args = parse_json_obj(args_json)?
-    let at = j_opt_str(args, "revision") ?? svc.store.branch_head("main")?
+    let at = j_opt_str(args, "revision") ?? svc.store.default_head()?
     svc.run_plugin<P>(plugin, .None, op, args, args_json, at)
 }
 
@@ -439,14 +439,17 @@ priv enum EditPrep {
 
 @inline(never)
 priv fn EngineService.prepare_batch_edit(
-    svc: EngineService, op: str, args: std.json.Value, args_json: str,
+    svc: EngineService, op: str, args: std.json.Value, args_json: str, head: str,
 ) -> Result<EditPrep, EngineFault> {
-    if op != "scene.plan" && !j_opt_bool(args, "dryRun", false) {
+    let saves = op != "scene.plan" && !j_opt_bool(args, "dryRun", false)
+    if saves {
         if svc.store.check_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json))? is .Some(prev) {
             return .Ok(.Cached { json: move prev })
         }
     }
     let base = j_req_str(args, "base")?
+    // Before the old revision is read: the worker of a script knows none but its own.
+    if saves && base != head { return .Err(branch_advanced(base, head)) }
     let old = svc.store.read_revision(base)?
     let next = old.clone_project()
     let details = apply_patch_batch(mut next, args)?
@@ -455,14 +458,16 @@ priv fn EngineService.prepare_batch_edit(
 
 @inline(never)
 priv fn EngineService.prepare_single_edit(
-    svc: EngineService, op: str, args: std.json.Value, args_json: str,
+    svc: EngineService, op: str, args: std.json.Value, args_json: str, head: str,
 ) -> Result<EditPrep, EngineFault> {
-    if !j_opt_bool(args, "dryRun", false) {
+    let saves = !j_opt_bool(args, "dryRun", false)
+    if saves {
         if svc.store.check_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json))? is .Some(prev) {
             return .Ok(.Cached { json: move prev })
         }
     }
     let base = j_req_str(args, "base")?
+    if saves && base != head { return .Err(branch_advanced(base, head)) }
     let old = svc.store.read_revision(base)?
     let next = old.clone_project()
     let details = apply_patch_step(mut next, step_of(op, args))?
@@ -536,7 +541,7 @@ fn EngineService.call_checked(
                 return svc.branch_edit(sess, op, args, args_json, head_rev)
             }
             if op == "scene.plan" || op == "scene.patch" || op == "tx.stage" {
-                return match svc.prepare_batch_edit(op, args, args_json)? {
+                return match svc.prepare_batch_edit(op, args, args_json, head_rev)? {
                     .Cached { json } => .Ok(move json)
                     .Ready { base, old, next, details } => {
                         preflight_changed_shaders(old, next)?
@@ -553,7 +558,7 @@ fn EngineService.call_checked(
                 }
             }
             if is_edit_step(op) {
-                return match svc.prepare_single_edit(op, args, args_json)? {
+                return match svc.prepare_single_edit(op, args, args_json, head_rev)? {
                     .Cached { json } => .Ok(move json)
                     .Ready { base, old, next, details } => {
                         if op == "kit.apply" { details = svc.trial_kit_edit(sess, base, next, args, details)? }
@@ -662,7 +667,7 @@ priv fn EngineService.call_checked_core(
         return .Ok(.Done { json: jb.into_str() })
     }
     if op == "sdk.types" {
-        return .Ok(.Done { json: sdk_types_json(svc.plugins) })
+        return .Ok(.Done { json: sdk_types_json(svc.plugins, j_opt_str(args, "part"))? })
     }
     if op == "schema.list" {
         return .Ok(.Done { json: component_list(svc.plugins) })

@@ -9,6 +9,12 @@ priv const END: f64 = 0.14
 priv const OFF: f64 = 0.6
 /// Stems over this share of the root's thickness are old and have no leaves.
 priv const OLD: f64 = 0.75
+/// A stem at least this thick bends by about so many radians from one place to the next. A kink in a thinner one is
+/// too small to see.
+priv const SUPPLE: f64 = 0.004
+priv const BEND: f64 = 0.2
+/// Places that one step of a way gets at most for its bend.
+priv const BENDS: f64 = 6.0
 
 /// Takes the corners out of the ways, and keeps them on the surface. The roots and the ends stay.
 priv fn settle(bed: Bed, limits: Limits, mut t: Tree) {
@@ -27,11 +33,11 @@ priv fn settle(bed: Bed, limits: Limits, mut t: Tree) {
 }
 
 /// The middle line of a stem from where it starts to its end.
-priv struct Stem {
-    at: Vec<DVec3>
+pub struct Stem {
+    pub at: Vec<DVec3>
     /// Away from the surface.
-    out: Vec<DVec3>
-    radius: Vec<f64>
+    pub out: Vec<DVec3>
+    pub radius: Vec<f64>
 }
 
 /// One stem from each root and from each fork, whose thickest branch goes on as the same stem.
@@ -92,7 +98,37 @@ priv fn stem_of(bed: Bed, t: Tree, way: [u64], radius: [f64], first: f64) -> Ste
         s.out.push(n)
         s.radius.push(thick[i])
     }
-    s
+    bent(bed, s)
+}
+/// The same stem with more places where it turns, so that it bends there and has no kink. Those that it has stay, as
+/// others start there, and none of the new ones lies deeper in the surface than they do.
+priv fn bent(bed: Bed, s: Stem) -> Stem {
+    let last = s.at.len() - 1
+    let out = Stem { at: [], out: [], radius: [] }
+    for i in 0..s.at.len() {
+        out.at.push(s.at[i])
+        out.out.push(s.out[i])
+        out.radius.push(s.radius[i])
+        if i == last || s.radius[i] < SUPPLE { continue }
+        let (from, to, step) = (s.along(i), s.along(i + 1), s.at[i + 1] - s.at[i])
+        let long = DVec3.length(step)
+        let way = kernel.normalize_or(step, from)
+        // How far both ends turn away from the straight step between them.
+        let turn = DVec3.length(from - way) + DVec3.length(to - way)
+        let parts = kernel.min(std.f64.ceil(turn / BEND), BENDS).to_u64()
+        for k in 1..parts {
+            let t = k.to_f64() / parts.to_f64()
+            let (a, b) = (1.0 - t, t)
+            let radius = s.radius[i] * a + s.radius[i + 1] * b
+            let n = kernel.normalize_or(kernel.lerp(s.out[i], s.out[i + 1], t), s.out[i])
+            let at = s.at[i] * (a * a * (1.0 + 2.0 * b)) + from * (long * a * a * b) + s.at[i + 1] * (b * b * (1.0 + 2.0 * a)) - to * (long * b * b * a)
+            if bed.ground.body.nearest(at, long + radius) is .Some(near) { if near.signed < radius * OFF { at = at + n * (radius * OFF - near.signed) } }
+            out.at.push(at)
+            out.out.push(n)
+            out.radius.push(radius)
+        }
+    }
+    out
 }
 /// The way that a stem runs at one of its places.
 priv fn Stem.along(s: Stem, i: u64) -> DVec3 {

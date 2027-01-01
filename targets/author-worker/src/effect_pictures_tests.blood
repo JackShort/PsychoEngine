@@ -1,0 +1,123 @@
+/// The effects of a game in the pictures of the authoring player.
+namespace pe_player_desktop
+
+priv const FIRE_SCRIPT: str = r##"@derive(std.Json)
+pub struct State { pub burns: bool = false }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if f.tick != 1u32 || !s.burns { return }
+    let play = std.json.Value.parse("{\"request\":1,\"seed\":7,\"position\":[0,0.3,0],\"count\":0,\"params\":[0,0,0,0],\"values\":[[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]}") catch { _ => return }
+    f.plugin("vfx").call(mut f, "launched", "playSet", play)
+}
+"##
+
+test "a sweep plays each series with its own state and shows the effect that it starts" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let work = test_folder.fresh("effect-pictures")
+        for folder in ["scenes", "scripts"] { let _ = try std.sys.Fs.make_dir_all("${work}/game/${folder}") }
+        for (file, text) in [
+            ("game.json", "{\"schema\":1,\"id\":\"fire\",\"name\":\"Fire\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"terrain\":{\"form\":\"flat\",\"water\":\"dry\"},\"environment\":{\"vegetation\":0.0,\"clouds\":0.0},\"pluginConfigs\":{\"vfx\":{\"preset\":\"campfire\"}}}"),
+            ("scenes/main.scene.json", "{\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,1.2,4]},\"Camera\":{\"target\":[0,0.7,0],\"fov\":50}}}]}"),
+            ("scripts/game.venom", FIRE_SCRIPT),
+        ] { assert (try std.sys.Fs.write("${work}/game/${file}", std.bytes.of_str(text))).is_ok() }
+
+        let s = PreviewWorkerSession.open(work, 320u32, 180u32, .None)
+        defer { s.close() }
+        if !s.backend.has_wgpu_native { return }
+        let places = "\"project\":${std.json.encode<str>("${work}/game")},\"resolution\":[320,180],\"width\":320,\"height\":180,\"warmup\":2,\"outDir\":${std.json.encode<str>("${work}/out")},\"outputPng\":${std.json.encode<str>("${work}/out/sheet.png")}"
+        let burns = "{\"state\":{\"burns\":true},\"samples\":[{\"tick\":90,\"label\":\"fire\"}]}"
+        let cold = "{\"samples\":[{\"tick\":90,\"label\":\"none\"}]}"
+        let seeded = "{\"seed\":9,\"samples\":[{\"tick\":90,\"label\":\"seed\"}]}"
+        let (text, _) = pwe_dispatch_request(mut s, "{\"op\":\"sweep\",${places},\"series\":[${cold},${burns},${burns},${seeded}]}")
+        let told = std.json.Value.parse(text) catch { _ => { assert false; return } }
+        std.test.assert_eq(text, pwe_j_bool(told, "ok", false), true)
+        let seen: Vec<str> = []
+        for i in 0u64..3u64 {
+            let png = std.sys.Fs.read("${work}/out/tile-${i}.png") catch { _ => { assert false; return } }
+            assert png.len() > 100u64
+            seen.push(pe_codec.digest(png.view_of()))
+        }
+        // A comparison sees that the first tile began in another state.
+        let of = |i: u64, key: str| match told.get_view("tiles") {
+            .Some(.List { items }) if i < items.len() => (pwe_j_get(items[i], key) ?? std.json.Value.Null).encode()
+            _ => ""
+        }
+        std.test.assert_eq("another state", of(0u64, "commandDigest") == of(1u64, "commandDigest"), false)
+        std.test.assert_eq("the same state", of(1u64, "commandDigest"), of(2u64, "commandDigest"))
+        std.test.assert_eq("the seed of the game", of(1u64, "seed"), "1")
+        std.test.assert_eq("a seed of its own", of(3u64, "seed"), "9")
+        std.test.assert_eq("which changes the run", of(3u64, "digest") == of(0u64, "digest"), false)
+        std.test.assert_eq("the camera", of(1u64, "lens").contains("\"fov\":50"), true)
+        std.test.assert_eq("the fire is in the picture", seen[0u64] == seen[1u64], false)
+        std.test.assert_eq("and looks the same twice", seen[1u64], seen[2u64])
+    }
+}
+
+test "a picture says that the sheets of the cloth plugin are missing in it" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let work = test_folder.fresh("cloth-pictures")
+        let _ = try std.sys.Fs.make_dir_all("${work}/game/scenes")
+        for (file, text) in [
+            ("game.json", "{\"schema\":1,\"id\":\"sail\",\"name\":\"Sail\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"terrain\":{\"form\":\"flat\",\"water\":\"dry\"},\"pluginConfigs\":{\"cloth\":{}}}"),
+            ("scenes/main.scene.json", "{\"scene\":\"main\",\"entities\":[{\"id\":\"rig\",\"components\":{\"Transform\":{\"translation\":[0,3,0]},\"PluginData\":{\"cloth.Fabric\":{\"kind\":2,\"pins\":49,\"width\":3.15,\"height\":2.5}}}}]}"),
+        ] { assert (try std.sys.Fs.write("${work}/game/${file}", std.bytes.of_str(text))).is_ok() }
+
+        let s = PreviewWorkerSession.open(work, 320u32, 180u32, .None)
+        defer { s.close() }
+        if !s.backend.has_wgpu_native { return }
+        let places = "\"project\":${std.json.encode<str>("${work}/game")},\"resolution\":[320,180],\"width\":320,\"height\":180,\"warmup\":2,\"outDir\":${std.json.encode<str>("${work}/out")},\"outputPng\":${std.json.encode<str>("${work}/out/sheet.png")}"
+        let (text, _) = pwe_dispatch_request(mut s, "{\"op\":\"sweep\",${places},\"series\":[{\"samples\":[{\"tick\":2,\"label\":\"sail\"}]}]}")
+        let told = std.json.Value.parse(text) catch { _ => { assert false; return } }
+        std.test.assert_eq(text, pwe_j_bool(told, "ok", false), true)
+        std.test.assert_eq(text, text.contains("\"kind\":\"cloth_left_out\"") && text.contains("so rig can't be seen"), true)
+    }
+}
+
+test "a picture names the models whose live cloth it shows at rest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let work = test_folder.fresh("stiff-cloth")
+        let _ = try std.sys.Fs.make_dir_all("${work}/scenes")
+        let shown = |id: str, asset: str| "{\"id\":\"${id}\",\"components\":{\"Visual\":{\"kind\":\"model\",\"asset\":\"${asset}\"}}}"
+        for (file, text) in [
+            ("game.json", "{\"schema\":1,\"id\":\"flag\",\"name\":\"Flag\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1}"),
+            ("scenes/main.scene.json", "{\"scene\":\"main\",\"entities\":[${shown("a", "flag")},${shown("b", "flag")},${shown("c", "wall")}]}"),
+        ] { assert (try std.sys.Fs.write("${work}/${file}", std.bytes.of_str(text))).is_ok() }
+        let (reading, _) = pwe_read_project_with_texts(work)
+        let p = move reading.project
+        for (id, settings) in [("flag", "{\"visual\":true,\"liveCloth\":{\"wind\":[1.5,0,-3]}}"), ("wall", "{\"visual\":true}"), ("unused", "{\"liveCloth\":true}")] {
+            let _ = p.assets.insert(id.clone(), world.Asset {
+                digest: "", format: "model", source: "assets/${id}.glb", license: "", author: "", distribute: true, bytes: 0u64,
+                settings: settings.clone(), surface: .None,
+            })
+        }
+        std.test.assert_eq("the placed flag", std.text.join(pwe_stiff_cloth(p), ","), "flag")
+    }
+}
+
+test "the settings of a model are read once, however often it stands in the scene" {
+    let p = world.Project.new(world.Game.default("stones", "Stones"), world.SceneData.new("main"))
+    let long = "{\"visual\":true,\"points\":[${std.text.join(Vec.filled<str>(100000u64, "0"), ",")}]}"
+    let _ = p.assets.insert("stone", world.Asset {
+        digest: "", format: "model", source: "assets/stone.glb", license: "", author: "", distribute: true, bytes: 0u64,
+        settings: move long, surface: .None,
+    })
+    let quickest = |p: world.Project| {
+        let best = 0xffff_ffff_ffffu64
+        for _ in 0u32..5u32 {
+            let from = std.perf.now_ns()
+            assert pwe_stiff_cloth(p).is_empty()
+            best = std.num.min(best, std.perf.now_ns() - from)
+        }
+        best
+    }
+    let place = |i: u64| {
+        let e = world.Entity.new("stone_${i}", "Stone")
+        e.visual = .Some(world.VisualSpec { asset: .Some("stone"), ..world.VisualSpec.default() })
+        e
+    }
+    p.scene.entities.push(place(0u64))
+    let one = quickest(p)
+    for i in 1u64..400u64 { p.scene.entities.push(place(i)) }
+    let many = quickest(p)
+    std.test.assert_eq("400 stones took ${many} ns and one ${one} ns", many < 40u64 * one, true)
+}

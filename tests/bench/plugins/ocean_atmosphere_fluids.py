@@ -5,7 +5,7 @@
   3. fluids       (multi-solver gas3d/shallow/flip3d/gas2d simulation, cooker, queries, rollback)
   4. fluid-studio (GPU sparse-brick simulation fluid.build, fluid.inspect, PEGAS001 volume bake, flipbook film bake, fluid.export)
 
-Drives BOTH Rust (`origin/main`) and Venom (`origin/venom`) engines on identical
+Drives BOTH Rust (`origin/rust`) and Venom (`origin/main`) engines on identical
 deterministic inputs using ABBA alternating execution, peak RSS telemetry, and
 cryptographic output parity verification via `tests/bench/common.py`.
 

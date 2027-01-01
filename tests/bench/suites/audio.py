@@ -1,8 +1,8 @@
 """Subsystem 09: Audio — Spatial HRTF mixing, FLAC/convolution reverb, worklet streaming, and offline WAV render.
 
 Primary workload runs `suites/js/audio_wasm.mjs` against the byte-identical
-`tests/fixtures/spatial-audio.json` fixture shared by Rust (`origin/main`) and
-Venom (`origin/venom`), verifying all 5 pinned bit-exact audio digests
+`tests/fixtures/spatial-audio.json` fixture shared by Rust (`origin/rust`) and
+Venom (`origin/main`), verifying all 5 pinned bit-exact audio digests
 (`spatial_mix`, `effects_stem`, `stream_fnv1a`, `area6_mix`, `area6_stream_fnv1a`).
 Also runs native CLI `audio.inspect` (graph bake) + `audio.render` (48 kHz WAV).
 """

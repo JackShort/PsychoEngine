@@ -1,51 +1,63 @@
-// Pure-Venom rig attachment camera program (`examples/programs/cinema-attach.venom`, `caps: []`, `@deterministic`).
-// Follows a prepared rig attachment while game and camera clocks diverge, validating and sampling
-// screenBounds, focus, meshClearance, and optional film.preview with visibility.
+// Films an actor with a camera that rides along at a fixed offset, for a dozen frames, and checks the framing, the
+// focus and the clearance. Nothing is saved. Run cinema-arch.venom first, or name an actor of your own project:
+// {"entity":"hero","take":"route","rig":{"node":"head"},"offset":[0,0,0],"eye":[0,0.1,2.5],"frames":12,"startTick":0}.
+// `rig` puts the camera on a joint of the model instead of the whole actor. "local":true turns it with the actor,
+// "freeze":true stops the game while the camera moves, and `actors` directs actors as in a shot.
+// "preview":true draws the frames, which needs the authoring player.
 
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
+}
+
+// A field of the input as JSON, or what the stage of cinema-arch.venom needs.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
+
+// Which film to look at. `build` pins a finished build. Without it the project is taken as it is now.
+priv fn source(req: std.json.Value) -> str {
+    let build = match req.get_view("build") { .Some(v) => ",\"build\":${v.encode()}", .None => "" }
+    "\"take\":${pick(req, "take", "\"stroll\"")}${build}"
+}
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let build = match req.get_view("build") { .Some(v) => v.as_str() ?? "", .None => "" }
-    let entity = match req.get_view("entity") { .Some(v) => v.as_str() ?? "", .None => "" }
-    if entity.len() == 0u64 { return .Err("Supply an entity ID to mount the attachment camera") }
-    let count = match req.get_view("frames") { .Some(v) => v.as_u64() ?? 12u64, .None => 12u64 }
-    if count == 0u64 { return .Err("frames must be positive") }
-    let start_tick = match req.get_view("startTick") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-    let freeze = match req.get_view("freeze") { .Some(v) => v.as_bool() ?? false, .None => false }
-    let local = match req.get_view("local") { .Some(v) => v.as_bool() ?? false, .None => false }
-    let focal = match req.get_view("focalMm") { .Some(v) => v.as_f64() ?? 38.0, .None => 38.0 }
-    let aperture = match req.get_view("aperture") { .Some(v) => v.as_f64() ?? 2.8, .None => 2.8 }
-    let shutter = match req.get_view("shutter") { .Some(v) => v.as_f64() ?? 144.0, .None => 144.0 }
-    let rig_json = match req.get_view("rig") { .Some(v) => std.json.encode(v.to_owned()), .None => "null" }
-    let offset_json = match req.get_view("offset") { .Some(v) => std.json.encode(v.to_owned()), .None => "[0,0,0]" }
-    let eye_json = match req.get_view("eye") { .Some(v) => std.json.encode(v.to_owned()), .None => "[0,0.1,2.5]" }
-    let fps_json = match req.get_view("fps") { .Some(v) => std.json.encode(v.to_owned()), .None => "[24,1]" }
-    let actors_json = match req.get_view("actors") { .Some(v) => std.json.encode(v.to_owned()), .None => "{}" }
-    let inspect_json = match req.get_view("inspect") {
-        .Some(v) => std.json.encode(v.to_owned())
-        .None => "[0,${count - 1u64}]"
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    if at(req, "step").is_null() {
+        let count = match req.get_view("frames") { .Some(v) => v.as_u64() ?? 0u64, .None => 12u64 }
+        if count == 0u64 { return .Err("frames is a number above 0") }
+        let freeze = at(req, "freeze").as_bool() ?? false
+        let rig = match req.get_view("rig") { .Some(v) => ",\"rig\":${v.encode()}", .None => "" }
+        let film = "{\"version\":1,\"title\":\"Attached camera\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":${pick(req, "fps", "[24,1]")},\"shutter\":${pick(req, "shutter", "144")},
+            \"bindings\":{\"mount\":{\"entity\":${pick(req, "entity", "\"walker\"")}${rig},\"offset\":${pick(req, "offset", "[0,0,0]")},\"screen\":[0.5,0.5]}},
+            \"shots\":[{\"id\":\"follow\",\"range\":[0,${count}],\"startTick\":${pick(req, "startTick", "0")},\"speed\":${if freeze { 0u32 } else { 1u32 }},\"muteEvents\":${freeze},
+                \"follow\":\"mount\",\"lookAt\":\"mount\",\"focusOn\":\"mount\",\"local\":${pick(req, "local", "false")},\"actors\":${pick(req, "actors", "{}")},
+                \"tracks\":{\"eye\":${pick(req, "eye", "[0,0.1,2.5]")},\"target\":[0,0,0],\"focalMm\":${pick(req, "focalMm", "38")},\"aperture\":${pick(req, "aperture", "2.8")}}}]}"
+        let used = "\"sequence\":${film},${source(req)},\"width\":640,\"height\":360"
+        let frames = "\"frames\":${pick(req, "inspect", "[0,${count - 1u64}]")},\"subjects\":[\"mount\"]"
+        let draw = if at(req, "preview").as_bool() ?? false {
+            ",{\"op\":\"film.preview\",\"args\":{${used},${frames},\"measures\":[\"screenBounds\",\"focus\",\"meshClearance\",\"visibility\"],\"warmup\":2,\"requestKey\":\"$$task/preview\"}}"
+        } else { "" }
+        return .Ok("{\"continue\":true,\"calls\":[
+            {\"op\":\"sequence.validate\",\"args\":{${used}}},
+            {\"op\":\"sequence.sample\",\"args\":{${used},${frames},\"measures\":[\"screenBounds\",\"focus\",\"meshClearance\"]}}${draw}
+        ]}")
     }
-    let take_part = match req.get_view("take") {
-        .Some(v) => if v.is_null() { "" } else { ",\"take\":${std.json.encode(v.to_owned())}" }
-        .None => ""
-    }
-
-    let speed = if freeze { 0u64 } else { 1u64 }
-    let sequence = "{\"version\":1,\"title\":\"Attachment camera\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":${fps_json},\"shutter\":${shutter},\"bindings\":{\"mount\":{\"entity\":${std.json.encode(entity)},\"rig\":${rig_json},\"offset\":${offset_json},\"screen\":[0.5,0.5]}},\"shots\":[{\"id\":\"follow\",\"range\":[0,${count}],\"startTick\":${start_tick},\"speed\":${speed},\"muteEvents\":${freeze},\"follow\":\"mount\",\"lookAt\":\"mount\",\"focusOn\":\"mount\",\"local\":${local},\"tracks\":{\"eye\":${eye_json},\"target\":[0,0,0],\"focalMm\":${focal},\"aperture\":${aperture}},\"actors\":${actors_json}}]}"
-    let source = "\"build\":${std.json.encode(build)},\"sequence\":${sequence}${take_part}"
-
-    let calls = std.bytes.Bytes.with_capacity(2048u64)
-    calls.push_str("[{\"op\":\"sequence.validate\",\"args\":{${source}}},{\"op\":\"sequence.sample\",\"args\":{${source},\"subjects\":[\"mount\"],\"measures\":[\"screenBounds\",\"focus\",\"meshClearance\"],\"frames\":${inspect_json},\"width\":640,\"height\":360}}")
-    if req.get_view("preview") is .Some(pv) {
-        if !pv.is_null() {
-            let seed_part = match req.get_view("samplingSeed") {
-                .Some(sv) => if sv.is_null() { "" } else { ",\"samplingSeed\":${std.json.encode(sv.to_owned())}" }
-                .None => ""
-            }
-            calls.push_str(",{\"op\":\"film.preview\",\"args\":{${source},\"subjects\":[\"mount\"],\"measures\":[\"screenBounds\",\"focus\",\"meshClearance\",\"visibility\"],\"frames\":${inspect_json},\"width\":640,\"height\":360,\"warmup\":2,\"requestKey\":${std.json.encode(pv.to_owned())}${seed_part}}}")
+    let sample = at(req, "lastResults.1.result")
+    let rows: Vec<str> = []
+    if at(sample, "rows") is .List { items } {
+        for i in 0u64..items.len() {
+            let view = at(items[i], "views.0")
+            rows.push("{\"frame\":${at(items[i], "frame").encode()},\"eye\":${at(view, "camera.eye").encode()},\"mount\":${at(view, "subjects.0.worldAnchor").encode()}}")
         }
     }
-    calls.push_byte(93u8)
-    .Ok("{\"script\":\"examples/programs/cinema-attach.venom\",\"entity\":${std.json.encode(entity)},\"frames\":${count},\"calls\":${calls.into_str_lossy()}}")
+    .Ok("{\"frames\":${at(req, "lastResults.0.result.frames").encode()},\"measures\":${at(sample, "measures").encode()},\"rows\":[${std.text.join(rows, ",")}],\"preview\":${at(req, "lastResults.2.result.plan").encode()}}")
 }

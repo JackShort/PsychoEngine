@@ -1,0 +1,93 @@
+/// How skin takes the light when the slider of a joint moves it.
+///
+/// Bones turn the normal of a point, but where its share changes along the limb they also lean the surface, and the
+/// normal does not know. So the slider looks at the folded surface itself, and asks which normal the bones would have to
+/// start from to end up on it.
+namespace kernel.morph
+
+/// A normal and the slider's part of it cannot be further apart than this: at the full bend it turns over at most.
+priv const LEAN: f64 = 1.9
+
+/// What a slider has to know of its joint for the light, one value for each point that it moves.
+pub struct Fold {
+    pub hinge: Hinge
+    pub bends: Vec<Bend>
+    /// How far each point follows the joint.
+    pub share: Vec<f64>
+    /// How much of the slider is left there, from 0 to 1.
+    pub keep: Vec<f64>
+}
+
+/// A place to a hundredth of a millimetre.
+@derive(Copy, Eq, Hash)
+struct Mark { x: i64, y: i64, z: i64 }
+@deterministic
+fn Mark.of(p: DVec3) -> Mark { Mark { x: kernel.round(p.x * 1.0e5).to_i64(), y: kernel.round(p.y * 1.0e5).to_i64(), z: kernel.round(p.z * 1.0e5).to_i64() } }
+
+/// Corners that stand for one place of a smooth surface: the same place, and nearly the same normal. Meshes cut their
+/// skin along seams of materials and pictures, and both sides have to take the light alike.
+@deterministic
+priv fn same_places(points: [DVec3], normals: [DVec3], keep: [f64]) -> Vec<u32> {
+    let out = Vec.filled(points.len(), NONE)
+    let seen = Map.new<Mark, u32>()
+    let next = Vec.filled(points.len(), NONE)
+    for i in 0..points.len() {
+        if keep[i] <= 0.0 { continue }
+        let key = Mark.of(points[i])
+        out[i] = i.to_u32()
+        let .Some(first) = seen.get_cloned(key) else { seen.insert(key, i.to_u32()); continue }
+        let at = first
+        while true {
+            if DVec3.dot(normals[at.to_u64()], normals[i]) > 0.9 { out[i] = at; break }
+            if next[at.to_u64()] == NONE { next[at.to_u64()] = i.to_u32(); break }
+            at = next[at.to_u64()]
+        }
+    }
+    out
+}
+
+/// The normal of the surface at each place, from the triangles around it.
+@deterministic
+priv fn surface_normals(points: [DVec3], triangles: [[u32; 3]], same: [u32]) -> Vec<DVec3> {
+    let out = Vec.filled(points.len(), DVec3.ZERO)
+    for t in triangles {
+        let a = points[t[0].to_u64()]
+        let n = DVec3.cross(points[t[1].to_u64()] - a, points[t[2].to_u64()] - a)
+        for v in t { let s = same[v.to_u64()].to_u64(); out[s] = out[s] + n }
+    }
+    [DVec3.normalize_or_zero(n) for n in out]
+}
+/// What to add to each normal when the slider is full. `by` is the move of each point.
+@deterministic
+pub fn leans(points: [DVec3], normals: [DVec3], triangles: [[u32; 3]], by: [DVec3], fold: Fold) -> Vec<DVec3> {
+    let n = points.len()
+    let out = Vec.filled(n, DVec3.ZERO)
+    let same = same_places(points, normals, fold.keep)
+    let near: Vec<[u32; 3]> = []
+    for t in triangles { if same[t[0].to_u64()] != NONE && same[t[1].to_u64()] != NONE && same[t[2].to_u64()] != NONE { near.push(t) } }
+    let h = fold.hinge
+    // What a normal shows beyond the triangles, such as a fine crease, stays.
+    let plain = surface_normals(points, near, same)
+    let relief = [if same[i] == NONE || plain[same[i].to_u64()] == DVec3.ZERO { DVec3.ZERO } else { normals[i] - plain[same[i].to_u64()] } for i in 0..n]
+    let total = 0.0
+    for b in fold.bends {
+        let full = [if same[i] == NONE { DVec3.ZERO } else { h.pose(points[i] + by[i] * b.value, fold.share[i], b.angle) } for i in 0..n]
+        let after = surface_normals(full, near, same)
+        let much = b.counts() * b.value
+        total += much * b.value
+        for i in 0..n {
+            if same[i] == NONE { continue }
+            let c = after[same[i].to_u64()]
+            if c == DVec3.ZERO { continue }
+            let want = DVec3.normalize_or_zero(h.unturn(c, fold.share[i], b.angle) + relief[i])
+            if want == DVec3.ZERO { continue }
+            out[i] = out[i] + (want - normals[i]) * much
+        }
+    }
+    for i in 0..n {
+        let way = out[i] * (fold.keep[i] / kernel.max(total, 1.0e-12))
+        let long = DVec3.length(way)
+        out[i] = if long > LEAN { way * (LEAN / long) } else { way }
+    }
+    out
+}

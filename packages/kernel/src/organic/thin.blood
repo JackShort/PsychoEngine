@@ -10,6 +10,8 @@ pub struct Probe {
     /// Through the solid from here, straight in.
     pub thickness: f64
     pub triangle: u32
+    /// How much of that is left once other shapes are removed. Beside something removed, how thick the wall is.
+    pub left: f64
 }
 
 /// Points spread evenly over a solid's surface.
@@ -43,7 +45,7 @@ pub fn probes(source: Source) -> Vec<Probe> {
             let point = c[0] + (c[1] - c[0]) * u + (c[2] - c[0]) * v
             let m = body.normals[t]
             let .Some(hit) = body.ray(point, DVec3.new(-m.x, -m.y, -m.z), 1.0e-7, kernel.INFINITY) else { continue }
-            out.push(Probe { point, thickness: hit.distance, triangle: t.to_u32() })
+            out.push(Probe { point, thickness: hit.distance, triangle: t.to_u32(), left: hit.distance })
         }
     }
     out
@@ -58,9 +60,11 @@ pub fn thinnest(probes: [Probe]) -> f64 {
 }
 
 /// The probes of one source that should lie on the finished surface but do not, if they are more than a tip or
-/// a rim.
+/// a rim. `tool` says that the source is removed, so what is left lies outside of it.
+/// A probe of a solid that lies inside the result is not lost: a crease beside it, narrower than the cells, was
+/// filled. Melting does that wherever shapes come close.
 @deterministic
-pub fn lost(field: Field, probes: [Probe], made: kernel.check.Body, cell: f64) -> Vec<Probe> {
+pub fn lost(field: Field, source: Source, probes: [Probe], tool: bool, made: kernel.check.Body, cell: f64) -> Vec<Probe> {
     let all = Distance.everything(field)
     let scratch = Scratch.new()
     let seen = 0u64
@@ -68,8 +72,27 @@ pub fn lost(field: Field, probes: [Probe], made: kernel.check.Body, cell: f64) -
     for p in probes {
         if std.f64.abs(Distance.at(field, p.point, all, mut scratch).distance) > 0.25 * cell { continue }
         seen += 1
-        if made.nearest(p.point, 1.5 * cell) is .None { lost.push(p) }
+        if made.nearest(p.point, 1.5 * cell) is .Some(_) { continue }
+        if !tool { if made.nearest(p.point, kernel.INFINITY) is .Some(n) { if n.signed < 0.0 { continue } } }
+        lost.push(p)
     }
     if lost.len() * 25 <= seen { lost.clear() }
+    for k in 0..lost.len() {
+        let m = source.body.normals[lost[k].triangle.to_u64()]
+        lost[k].left = wall(field, lost[k], if tool { m } else { DVec3.new(-m.x, -m.y, -m.z) }, all, cell, mut scratch)
+    }
     lost
+}
+/// From a probe on the surface straight through the solid to where it ends, no further than the probe's own
+/// thickness.
+@deterministic
+priv fn wall(field: Field, p: Probe, way: DVec3, all: [u32], cell: f64, mut scratch: Scratch) -> f64 {
+    let (deep, inside) = (0.0f64, false)
+    for _ in 0u64..1000u64 {
+        if !(deep < p.thickness) { break }
+        let d = Distance.at(field, p.point + way * deep, all, mut scratch).distance
+        if d < 0.0 { inside = true } else if inside || deep > cell { return deep }
+        deep += kernel.max(std.f64.abs(d), 0.02 * cell)
+    }
+    p.thickness
 }

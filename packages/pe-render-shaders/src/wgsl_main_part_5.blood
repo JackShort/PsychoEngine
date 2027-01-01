@@ -2,10 +2,20 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_5: str = r#"   let held=turn/sqrt(1.+dot(turn,turn)/(MOST_BEND*MOST_BEND));
+priv const WGSL_MAIN_PART_5: str = r#"
+@fragment fn transparent_plain(v:Varying)->Veiled{return see_through(v,false);}
+@fragment fn transparent_held(v:Varying)->Held{let o=see_through(v,true);return Held(o.color,o.motion);}
+const MOST_BEND=.15;
+
+fn bent_view(v:Varying,bend:vec2f)->vec3f{
+   let size=vec2f(textureDimensions(scene_color));
+   let here=v.pos.xy/size;
+
+
+   let turn=bend*v.pos.w;
+   let held=turn/sqrt(1.+dot(turn,turn)/(MOST_BEND*MOST_BEND));
    let uv=here+vec2f(held.x,-held.y)*f.lens.x/size;
-   let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
-   let bent=mix(here,uv,smoothstep(0.,.03,border));
+   let bent=held_uv(here,uv);
    let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
 
    return select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
@@ -172,9 +182,12 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
 
        let dist=length(toward);
        let V=toward/max(dist,.001);
-       let nv=sat(dot(facing,V));
+
+       let leaning=normalize(state.n+facing*max(0.,.02-dot(state.n,V))/max(.05,dot(facing,V)));
+       let bump=select(facing,leaning,dot(state.n,facing)>0.);
+       let nv=sat(dot(bump,V));
        if layer.rough<.35&&dist<64.{
-           let mirrored=reflect(-V,facing);
+           let mirrored=reflect(-V,bump);
            let ahead=smoothstep(-.15,.35,dot(mirrored,-V));
            if ahead>.01{
 
@@ -191,7 +204,7 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
        }
        var tint=v.albedo.rgb;
        if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(v.props.z-64u){tint*=baked(v.props.z-64u,v.uv,span).base;}
-       let through=refraction(v,layer,extent,curved,tint);
+       let through=refraction(v,layer,extent,curved,tint,bump);
        soft=through.soft;
        away=through.away;
 

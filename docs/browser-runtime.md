@@ -41,7 +41,7 @@ The source CLI uses the same managed browser as an installed CLI. A separate Pla
 | `NODE_LIB` | Legacy module directory containing `playwright` or `playwright-core`. In this mode the CLI can use Node from PATH unless explicitly overridden. |
 | `CHROMIUM` | Selects a Chromium-compatible executable. A headless-shell build supports offscreen runs only. |
 | `HEADLESS=1` | Forces offscreen launches, even when a development request asks for a window. |
-| `DEFAULT_GPU=1` | Leaves WebGPU flags and graphics backend selection to the browser. Otherwise the harness enables WebGPU, ignores the GPU blocklist and requests Metal on macOS. |
+| `DEFAULT_GPU=1` | Leaves the GPU blocklist and the choice of a graphics backend to the browser. Otherwise the harness ignores the blocklist and requests Metal on macOS. Chromium always starts with `--enable-unsafe-webgpu`, since version 147 refuses every indirect dispatch without it. |
 
 Offline example with a preloaded archive directory on macOS or Linux
 

@@ -1,0 +1,91 @@
+// Gives a rigged model with clips an index of its motion, under a new id. The model that it starts from stays as it is.
+// It checks that the new model comes from exactly that source with the same settings, author and licence. If the id
+// is there already, it only checks. Input: {"source":"source-actor","id":"walker"} and, if you do not want the defaults,
+// "profile" with the fields of `settings.locomotion`. docs/locomotion.md describes them.
+
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
+}
+/// Whether two values are the same, whatever the order of the keys.
+priv fn equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Object { keys, values }, .Object { keys: others, .. }) => {
+            if keys.len() != others.len() { return false }
+            for i in 0u64..keys.len() {
+                let .Some(v) = b.get_view(keys[i]) else { return false }
+                if !equal(values[i], v) { return false }
+            }
+            true
+        }
+        (.List { items }, .List { items: others }) => {
+            if items.len() != others.len() { return false }
+            for i in 0u64..items.len() { if !equal(items[i], others[i]) { return false } }
+            true
+        }
+        _ => match (a.as_f64(), b.as_f64()) { (.Some(x), .Some(y)) => x == y, _ => a == b }
+    }
+}
+
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let kept = std.json.Value.parse(state) catch { _ => return .Err("Expected the state of the last step") }
+    let step = at(req, "step").as_u64() ?? 0u64
+    let asked = if step == 0u64 { req.clone() } else { at(kept, "asked") }
+    let source = at(asked, "source").as_str() ?? ""
+    let id = at(asked, "id").as_str() ?? ""
+    if source.is_empty() || id.is_empty() || source == id { return .Err("Give two different ids as source and id") }
+    if step == 0u64 {
+        return .Ok("{\"continue\":true,\"asked\":${input},\"calls\":[
+            {\"op\":\"asset.inspect\",\"args\":{\"revision\":\"$$revision\",\"id\":${std.json.encode(source)},\"verify\":true}},
+            {\"op\":\"asset.list\",\"args\":{\"revision\":\"$$revision\",\"search\":${std.json.encode(id)},\"limit\":64}}
+        ]}")
+    }
+    let model = if step == 1u64 { at(req, "lastResults.0.result.asset") } else { at(kept, "model") }
+    if step == 1u64 {
+        if (at(model, "format").as_str() ?? "") != "model" || (at(model, "settings.report.skins").as_u64() ?? 0u64) == 0u64 {
+            return .Err("${source} is no prepared model with a skeleton")
+        }
+        // The new model keeps the detail of the old one.
+        let settings: Vec<str> = ["\"locomotion\":${match asked.get_view("profile") { .Some(v) => v.encode(), .None => "true" }}"]
+        for key in ["triangles", "coarseTriangles", "mergeStatic", "threshold"] {
+            let v = at(model, "settings.recipe.${key}")
+            if !v.is_null() { settings.push("\"${key}\":${v.encode()}") }
+        }
+        let recipe = "{${std.text.join(settings, ",")}}"
+        let there = false
+        if at(req, "lastResults.1.result.rows") is .List { items } {
+            for i in 0u64..items.len() { there = there || (at(items[i], "id").as_str() ?? "") == id }
+        }
+        let make = if there { "" } else {
+            "{\"op\":\"models.prepare\",\"args\":{\"base\":\"$$revision\",\"id\":${std.json.encode(id)},\"source\":${std.json.encode(source)},\"settings\":${recipe},\"requestKey\":\"$$task/index\"}},"
+        }
+        let short = "{\"digest\":${at(model, "digest").encode()},\"author\":${at(model, "author").encode()},\"license\":${at(model, "license").encode()},\"distribute\":${at(model, "distribute").encode()}}"
+        return .Ok("{\"continue\":true,\"asked\":${at(kept, "asked").encode()},\"model\":${short},\"recipe\":${recipe},\"calls\":[
+            ${make}{\"op\":\"asset.inspect\",\"args\":{\"revision\":\"$$revision\",\"id\":${std.json.encode(id)},\"verify\":true}}
+        ]}")
+    }
+    let made = at(req, "lastResults.1.result.asset")
+    let existing = made.is_null()
+    if existing { made = at(req, "lastResults.0.result.asset") }
+    let same = (at(made, "settings.inputs.0.id").as_str() ?? "") == source && at(made, "settings.inputs.0.digest") == at(model, "digest")
+    let recipe = at(kept, "recipe")
+    if recipe is .Object { keys, .. } {
+        for i in 0u64..keys.len() { same = same && equal(at(made, "settings.recipe.${keys[i]}"), at(recipe, keys[i])) }
+    }
+    for key in ["author", "license", "distribute"] { same = same && at(made, key) == at(model, key) }
+    let index = at(made, "settings.report.locomotion")
+    if !same || (at(index, "samples").as_u64() ?? 0u64) == 0u64 {
+        return .Err("${id} comes from another source or other settings. Give a new id.")
+    }
+    .Ok("{\"revision\":\"$$revision\",\"id\":${std.json.encode(id)},\"digest\":${at(made, "digest").encode()},\"existing\":${existing},\"samples\":${at(index, "samples").encode()},\"tracks\":${at(index, "tracks").encode()}}")
+}

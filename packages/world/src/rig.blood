@@ -98,6 +98,8 @@ pub struct Rig {
     pub packed: Vec<[u32; 2]>
     /// In the order of their nodes
     pub morphs: Vec<MorphRow>
+    /// The shapes among them that a joint fills by itself
+    pub bends: Vec<MorphBend> = []
 }
 
 pub fn Rig.none() -> Rig { Rig { nodes: [], skins: [], clips: [], packed: [], morphs: [] } }
@@ -200,6 +202,7 @@ pub fn RigPose.turn_to(mut p: RigPose, r: Rig, tracks: RigTracks, clip: Option<u
         let place = match r.nodes[i].parent { .Some(up) => p.nodes[up].mul_mat4(own), .None => own }
         p.nodes.push(place)
     }
+    if !r.bends.is_empty() { p.follow_bends(r, .None) }
     p.palette(r)
 }
 
@@ -301,7 +304,7 @@ pub fn Rig.moved_by_clips(r: Rig, tracks: RigTracks) -> Vec<bool> {
 }
 
 /// The matrix of a rotation that is of length 1 already.
-priv fn standing(b: BoneTrs) -> pe_math.Mat4 {
+fn standing(b: BoneTrs) -> pe_math.Mat4 {
     pe_math.Mat4.from_scale_rotation_translation(
         pe_math.Vec3.from_array(b.scale),
         pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64]),
@@ -411,6 +414,7 @@ pub fn Rig.fault(r: Rig, keys: [RigKey], packed: [u32]) -> Option<str> {
         }
     }
     if rows > MAX_MORPH_ROWS { return .Some("more shapes than fit") }
+    if r.bends_fault() is .Some(why) { return .Some(why) }
     if !r.packed.is_empty() && r.packed.len() != r.clips.len() { return .Some("packed curves without a clip") }
     let names = std.Set.with_capacity<str>(r.clips.len())
     for i in 0u64..r.clips.len() {
@@ -514,6 +518,7 @@ pub fn Rig.read(move f: Fields, mut issues: Vec<Issue>) -> Rig {
         g.end([], mut f.found)
     }
     r.packed = f.spans("packed")
+    r.bends = read_bends(mut f)
     // Their nodes are the names of the members, in the order of their digits.
     let rows = f.members("morphs")
     for i in 0u64..rows.len() {
@@ -611,5 +616,6 @@ pub fn Rig.to_json(r: Rig) -> str {
         }
         o.raw("morphs", rows.done())
     }
+    write_bends(mut o, r.bends)
     o.done()
 }

@@ -52,6 +52,8 @@ Edits are individually committed. On an unexpected error, keep the branch isolat
 
 A test with a synthetic project, since removed, covered preview, pinned adoption, private grants, fallback, idempotent retries and main-branch isolation.
 
+The program [model-lod.venom](../examples/programs/model-lod.venom) does this for up to 15 models: `{"assets":[{"id":"rack","coarseTriangles":1400,"maxStreamBytes":95000}]}` previews them, and `"apply":true` adopts what was recommended.
+
 ## Method and limits
 
 The planner measures a conservative simplification after joining fully identical rigid vertices within each material. A one-face probe observes what can survive each chart boundary. Its actual delivered count seeds the allocation. It is not assumed to be a mathematical minimum. The planner inverts the importer’s rounded proportional allocation to derive an additional total target from the probes. It measures distinct plans using the existing counts, observed counts, fitted areas, source face counts and supplied cap. At most twelve plans are tested. Replaying the winning plan must reproduce its complete model digest. No monotonicity of quality, returned triangle counts or byte costs is assumed.

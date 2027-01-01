@@ -1,6 +1,8 @@
 # Vegetation
 
-Plants that live. Each plant is a plot with a species, an age and its share of light, water and soil. Plots grow, flower, shed leaves, spread seeds and die. The plugin also bends grass and draws ground cover.
+Plants that live. Each plant is a plot with a species, an age and its share of light, water and soil. Plots grow, flower, shed leaves, spread seeds and die. The plugin also bends grass.
+
+**The players do not draw a plot or its ground cover yet.** Place a model at the plot and let it follow the size that the game script reads, as [grove.venom](examples/grove.venom) does.
 
 ## Use it
 
@@ -11,8 +13,9 @@ Plants that live. Each plant is a plot with a species, an age and its share of l
 ## Examples
 
 - [use.venom](examples/use.venom) plants one oak and reads its plot.
+- [grove.venom](examples/grove.venom) grows a clearing of four species. Simple models follow the size of their plots and lose their leaves in winter.
 
-Run it with `script.run` in a blank project.
+Run them with `script.run` in a blank project.
 
 ## Build the model of a plant
 

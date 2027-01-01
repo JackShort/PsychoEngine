@@ -103,7 +103,7 @@ If loose chunks already have bodies in shared physics, `holdWrecks` returns `BUS
 
 The damage of a blow comes off the building's health in full. It is spread over the pieces in reach and spills over to the next ones when these are worn out. A building also loses the health of what falls off it.
 
-A building breaks the same way in the browser and in the desktop player, so a recording of one plays on the other. `scripts/animation-parity.sh collapse_parity pe-destruction` shoots a tower down on both and compares all of it. The plugin's `clippy.toml` keeps out the functions that round differently from system to system, such as `f32::powf`.
+A building breaks the same way in the browser and in the desktop player, so a recording of one plays on the other.
 
 ## What it costs
 

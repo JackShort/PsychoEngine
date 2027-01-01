@@ -242,7 +242,9 @@ def plan_changed_targets(
 def write_for_shell(plan: dict, folder: Path) -> None:
     """check.sh reads everything from here at once, because each start of Python costs it a tenth of a second."""
     def write(name: str, text: str) -> None:
-        (folder / name).write_text(text, encoding="utf-8", newline="\n")
+        # `write_text` takes `newline` only since Python 3.10, and macOS brings 3.9.
+        with open(folder / name, "w", encoding="utf-8", newline="\n") as out:
+            out.write(text)
 
     write("plan.json", json.dumps(plan, indent=2) + "\n")
     print(f"resolved_base={shlex.quote(plan['base'] or '')}")
