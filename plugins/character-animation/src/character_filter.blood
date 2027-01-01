@@ -1,0 +1,89 @@
+/// What a character finds when it looks for ground under its feet or for room to get up.
+namespace pe_animation
+
+/// The filter for these questions. It follows the rule by which the solver lets two bodies collide, and leaves
+/// out the whole character: its own body and those of its `Puppet`.
+///
+/// A character none of whose bodies has a `group` or `overlaps` looks by the mask that its component names, whatever
+/// its own `layer` and `mask` say, and leaves out nothing but the body that asks.
+pub struct CharacterFilter {
+    pub query: world.QueryFilter
+    /// Bodies of the character that `query` alone would find. It asks for one answer more than there are of them.
+    own: Vec<str>
+    /// Whether a body of the character has a group or passes through a layer
+    marked: bool
+}
+
+/// For the body `asks`, or for a character without one if there are no `bits`
+@deterministic
+priv fn CharacterFilter.new(asks: str, bits: Option<pe_plugin.CollisionBits>, mask: u32) -> CharacterFilter {
+    let query = world.QueryFilter.default()
+    let marked = false
+    if bits is .Some(b) {
+        marked = b.group != 0u32 || b.overlaps != 0u32
+        if marked { query = world.QueryFilter.of_bits(b) } else { query.own_layer = b.layer }
+    }
+    query.mask = query.mask & mask
+    query.ignore = .Some(asks.clone())
+    query.limit = 1u64
+    CharacterFilter { query: move query, own: Vec.new<str>(), marked }
+}
+
+@deterministic
+priv fn CharacterFilter.add_own<T, P: AnimPhysicsApi<T>>(mut f: CharacterFilter, physics: P, id: str) {
+    if f.query.ignore is .Some(asks) && asks == id { return }
+    let .Some(bits) = physics.phys_body_bits(id) else { return }
+    f.marked = f.marked || bits.group != 0u32 || bits.overlaps != 0u32
+    if f.query.finds(bits) { f.own.push(id.clone()) }
+}
+
+@deterministic
+priv fn CharacterFilter.add_character<T, P: AnimPhysicsApi<T>>(
+    mut f: CharacterFilter, physics: P, actor: str, puppet: PuppetComponent,
+) {
+    f.add_own<T, P>(physics, actor)
+    for i in 0u64..puppet.bodies.len() {
+        if puppet.bodies[i] is .Some(id) { f.add_own<T, P>(physics, id) }
+    }
+    if !f.marked { f.own.clear() }
+    f.query.limit = f.own.len() + 1u64
+}
+
+/// For the feet of `actor`. Its own body asks, or the root of its puppet if it has none.
+@deterministic
+pub fn CharacterFilter.of_feet<T, P: AnimPhysicsApi<T>>(
+    physics: P, puppets: pe_codec.SortedMap<PuppetComponent>, actor: str, mask: u32,
+) -> CharacterFilter {
+    let bits = physics.phys_body_bits(actor)
+    let .Some(puppet) = puppets.get_view(actor) else { return CharacterFilter.new(actor, bits, mask) }
+    if bits is .None && puppet.root.to_u64() < puppet.bodies.len() {
+        if puppet.bodies[puppet.root.to_u64()] is .Some(root) { bits = physics.phys_body_bits(root) }
+    }
+    let f = CharacterFilter.new(actor, bits, mask)
+    f.add_character<T, P>(physics, actor, puppet)
+    f
+}
+
+/// For the puppet of `actor` that wants to get up. Its root body asks.
+@deterministic
+pub fn CharacterFilter.of_puppet<T, P: AnimPhysicsApi<T>>(
+    physics: P, puppet: PuppetComponent, actor: str, root_body: str,
+) -> CharacterFilter {
+    let f = CharacterFilter.new(root_body, physics.phys_body_bits(root_body), puppet.world_mask)
+    f.add_character<T, P>(physics, actor, puppet)
+    f
+}
+
+/// Whether the body is one of the character itself, which an answer may still name
+@deterministic
+pub fn CharacterFilter.owns(f: CharacterFilter, id: str) -> bool {
+    for i in 0u64..f.own.len() { if f.own[i] == id { return true } }
+    false
+}
+
+/// Whether a solid body with these bits counts
+@deterministic
+pub fn CharacterFilter.finds(f: CharacterFilter, id: str, bits: pe_plugin.CollisionBits) -> bool {
+    if f.query.ignore is .Some(asks) && asks == id { return false }
+    f.query.finds(bits) && !f.owns(id)
+}
