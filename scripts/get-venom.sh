@@ -96,6 +96,10 @@ if [ -z "${BLOOD_CACHE_DIR:-}" ]; then
   fi
 fi
 
+# The compiler cuts its cache down to 10 GiB after a build unless told otherwise, and this is the cache
+# of the engine. Leave it as it is: the next run of scripts/with-env applies the engine's own limit.
+export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-0}"
+
 work=$(mktemp -d "${TMPDIR:-/tmp}/$name.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
