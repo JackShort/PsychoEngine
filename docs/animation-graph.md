@@ -341,6 +341,10 @@ There are no limits of joints, no poles, no rotation of the effector and no shif
 
 ## Corrective and combination facial expressions (`animation.expressions`)
 
+A joint can fill a corrective shape by itself: see [joint sliders](modeler.md#joint-sliders). They follow the final pose of an actor, and need nothing in its `animation`.
+
+An actor's `expressions.controls` set shapes by name. Its `rules` are not evaluated yet: a list with a rule in it is refused with `animation.expressions.rules requires corrective expression evaluation`. What follows describes their form.
+
 Corrective and combination rules evaluate deterministically after explicit `animation.morphs` and before hierarchy composition, using either rig-baked rules (for example compiled at import time from a MetaHuman `.dna` file into `rig.expressions`) or runtime inline rules under `animation.expressions`.
 
 ```json
