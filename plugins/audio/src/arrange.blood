@@ -233,7 +233,7 @@ priv fn link_doppler(
     voice: str,
     source: ArrSource,
     mut raw: std.json.Value,
-) -> std.json.Value fails { AudioError } {
+) fails { AudioError } {
     if !std.f64.is_finite(d.max_ratio) || d.max_ratio < 1.01 || d.max_ratio > 2.0 {
         fail audio_err("doppler.maxRatio outside 1.01..2")
     }
@@ -280,17 +280,11 @@ priv fn link_doppler(
             jset(mut raw, "controls", move cur_ctrls)
         }
     }
-    let out = JObj.new()
-    out.put("min", jrust_f64(low)); out.put("max", jrust_f64(high))
-    out.build()
 }
 
-priv fn transmission_json(loss_db: f32, hz: f32) -> std.json.Value fails { AudioError } {
+priv fn check_transmission(loss_db: f32, hz: f32) fails { AudioError } {
     check_f32_range(loss_db, 0.0f32, 96.0f32, "lossDb")?
     check_f32_range(hz, 80.0f32, 20_000.0f32, "cutoffHz")?
-    let o = JObj.new()
-    o.put("gain", jrust_f32(dsp_gain(-loss_db))); o.put("cutoff", jrust_f32(hz))
-    o.build()
 }
 
 priv fn arr_count_map_keys(v: std.json.Value, min_n: u64, max_n: u64, kind: str) -> Vec<str> fails { AudioError } {
@@ -378,7 +372,7 @@ priv fn compile_arr_music(
     let norm_sections_val = norm_sections.build()
 
     let norm_stems = JObj.new()
-    let stems_arr = Vec.with_capacity<std.json.Value>(stem_keys.len())
+    let set_stems = JObj.new()
     let .Some(init_row) = jget(secs_v, initial) else { fail audio_err("unknown initial score section") }
     for si in 0u64..stem_keys.len() {
         let key = stem_keys[si]
@@ -411,8 +405,8 @@ priv fn compile_arr_music(
         let _ = b.graphs.insert(voice.clone(), g.build())
         b.cost += 1u64
         let se = JObj.new()
-        se.put("id", jstr(key)); se.put("voice", jstr(voice)); se.put("level", jstr(level))
-        stems_arr.push(se.build())
+        se.put("voice", jstr(voice)); se.put("pan", jrust_f32(pan))
+        set_stems.put(key, se.build())
     }
 
     let doc_out = JObj.new()
@@ -423,16 +417,10 @@ priv fn compile_arr_music(
     doc_out.put("offsetSamples", ju32(offset_samples))
     doc_out.put("initial", jstr(initial))
     doc_out.put("stems", norm_stems.build())
-    doc_out.put("sections", jclone(norm_sections_val))
+    doc_out.put("sections", move norm_sections_val)
 
-    let out = JObj.new()
-    out.put("milliBpm", ju64(milli.to_u64()))
-    out.put("meter", ju32(beats_per_bar))
-    out.put("quantum", ju32(quantize_beats))
-    out.put("fadeFrames", ju32(std.f32.round(fade * 48.0f32).to_u32()))
-    out.put("offset", ju32(offset_samples))
-    out.put("initial", jstr(initial))
-    out.put("stems", jlist(move stems_arr))
-    out.put("sections", move norm_sections_val)
-    (out.build(), doc_out.build())
+    let doc = doc_out.build()
+    let settings = jclone(doc)
+    jset(mut settings, "stems", set_stems.build())
+    (move settings, move doc)
 }

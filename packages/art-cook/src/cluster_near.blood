@@ -1,0 +1,156 @@
+/// Finds the face of a mesh that lies nearest to a place, among those that look the same way.
+namespace art_cook
+
+/// Faces in a leaf, and boxes under one box.
+priv const NEAR_WIDTH: u64 = 4u64
+
+/// The faces along a curve through space, and boxes around every four of them, every four of those and so on. The
+/// boxes of a level follow each other, the finest first.
+struct NearFaces {
+    faces: Vec<u32>
+    places: Vec<[pe_math.Vec3; 3]>
+    /// What each face looks at, not of unit length.
+    ways: Vec<pe_math.Vec3>
+    low: Vec<pe_math.Vec3>
+    high: Vec<pe_math.Vec3>
+    levels: Vec<u64>
+}
+
+/// Spreads the lower 21 bits so that two others fit between any two of them.
+@deterministic
+@overflow(wrap)
+@inline
+priv fn near_spread(n: u64) -> u64 {
+    let x = n & 0x1f_ffffu64
+    x = (x | x << 32u64) & 0x1f00000000ffffu64
+    x = (x | x << 16u64) & 0x1f0000ff0000ffu64
+    x = (x | x << 8u64) & 0x100f00f00f00f00fu64
+    x = (x | x << 4u64) & 0x10c30c30c30c30c3u64
+    (x | x << 2u64) & 0x1249249249249249u64
+}
+
+@deterministic
+fn NearFaces.of<V: ClusterVertex>(vertices: [V], indices: [u32]) -> NearFaces {
+    let count = indices.len() / 3u64
+    let place = |i: u64| -> pe_math.Vec3 { pe_math.Vec3.from_array(ClusterVertex.cv_place(vertices[indices[i].to_u64()])) }
+    let low = pe_math.Vec3.splat(std.f32.MAX)
+    let high = pe_math.Vec3.splat(-std.f32.MAX)
+    for i in 0u64..count * 3u64 { let p = place(i); low = low.min(p); high = high.max(p) }
+    let size = high.sub(low)
+    let most = pe_math.f32_max(pe_math.f32_max(size.x, size.y), size.z)
+    let fine = if most > 0.0f32 && std.f32.is_finite(most) { 2_097_151.0f32 / most } else { 0.0f32 }
+    let order = Vec.with_capacity<(u64, u32)>(count)
+    for t in 0u64..count {
+        let mid = place(t * 3u64).add(place(t * 3u64 + 1u64)).add(place(t * 3u64 + 2u64)).scale(1.0f32 / 3.0f32).sub(low).scale(fine)
+        let cell = |x: f32| -> u64 { if x > 0.0f32 { art.min_u64(x.to_u64(), 2_097_151u64) } else { 0u64 } }
+        order.push((near_spread(cell(mid.x)) | near_spread(cell(mid.y)) << 1u64 | near_spread(cell(mid.z)) << 2u64, t.to_u32()))
+    }
+    order.sort_unstable_by({ a: (u64, u32), b: (u64, u32) => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    let near = NearFaces {
+        faces: Vec.with_capacity<u32>(count), places: Vec.with_capacity<[pe_math.Vec3; 3]>(count)
+        ways: Vec.with_capacity<pe_math.Vec3>(count), low: [], high: [], levels: []
+    }
+    for (_, t) in order {
+        let at = t.to_u64() * 3u64
+        let (a, b, c) = (place(at), place(at + 1u64), place(at + 2u64))
+        near.faces.push(t)
+        near.places.push([a, b, c])
+        near.ways.push(b.sub(a).cross(c.sub(a)))
+    }
+    let first = 0u64
+    while first < count {
+        let (lo, hi) = (pe_math.Vec3.splat(std.f32.MAX), pe_math.Vec3.splat(-std.f32.MAX))
+        for i in first..art.min_u64(first + NEAR_WIDTH, count) {
+            for p in near.places[i] { lo = lo.min(p); hi = hi.max(p) }
+        }
+        near.low.push(lo)
+        near.high.push(hi)
+        first += NEAR_WIDTH
+    }
+    near.levels.push(0u64)
+    let from = 0u64
+    while near.low.len() - from > 1u64 {
+        let end = near.low.len()
+        near.levels.push(end)
+        while from < end {
+            let (lo, hi) = (near.low[from], near.high[from])
+            for i in (from + 1u64)..art.min_u64(from + NEAR_WIDTH, end) { lo = lo.min(near.low[i]); hi = hi.max(near.high[i]) }
+            near.low.push(lo)
+            near.high.push(hi)
+            from += NEAR_WIDTH
+        }
+        from = end
+    }
+    near.levels.push(near.low.len())
+    near
+}
+
+/// How far a place is from a box, squared.
+@deterministic
+@inline
+priv fn NearFaces.off(n: NearFaces, i: u64, p: pe_math.Vec3) -> f32 {
+    let d = n.low[i].sub(p).max(p.sub(n.high[i])).max(pe_math.Vec3.zero())
+    d.dot(d)
+}
+
+/// Tries one face. `best` is the distance to the nearest one so far, squared.
+@deterministic
+@inline
+priv fn NearFaces.try_face(n: NearFaces, k: u64, p: pe_math.Vec3, way: pe_math.Vec3, mut best: f32, mut found: Option<(u32, pe_math.Vec3)>) -> bool {
+    if n.ways[k].dot(way) <= 0.0f32 { return false }
+    let c = n.places[k]
+    let at = closest_on_tri(p, c[0u64], c[1u64], c[2u64])
+    let d = at.sub(p)
+    if d.dot(d) >= best { return false }
+    best = d.dot(d)
+    found = .Some((n.faces[k], at))
+    true
+}
+
+/// Goes from one search to the next: where the last one ended, and room for the boxes that wait. Searches for places close
+/// to each other are quick with it. It changes which of two faces that are equally far is found, so use one for what
+/// always runs in the same order.
+struct NearTrail { last: u64 = std.u64.MAX, waiting: Vec<(u64, u64, f32)> = [] }
+
+/// The nearest face that looks toward `way` at all, and the place on it.
+@deterministic
+fn NearFaces.find(n: NearFaces, p: pe_math.Vec3, way: pe_math.Vec3, mut trail: NearTrail) -> Option<(u32, pe_math.Vec3)> {
+    if n.faces.is_empty() { return .None }
+    let best = std.f32.MAX
+    let found: Option<(u32, pe_math.Vec3)> = .None
+    let last = trail.last
+    if last < n.faces.len() {
+        let from = last / NEAR_WIDTH * NEAR_WIDTH
+        for k in from..art.min_u64(from + NEAR_WIDTH, n.faces.len()) { if n.try_face(k, p, way, mut best, mut found) { last = k } }
+    }
+    // Level, box of that level and how far it is. At most three wait on every level.
+    trail.waiting.clear()
+    trail.waiting.push((n.levels.len() - 2u64, 0u64, 0.0f32))
+    while !trail.waiting.is_empty() {
+        let (level, i, off) = trail.waiting[trail.waiting.len() - 1u64]
+        trail.waiting.truncate(trail.waiting.len() - 1u64)
+        if off >= best { continue }
+        let from = i * NEAR_WIDTH
+        if level == 0u64 {
+            for k in from..art.min_u64(from + NEAR_WIDTH, n.faces.len()) { if n.try_face(k, p, way, mut best, mut found) { last = k } }
+            continue
+        }
+        // The nearest of them comes last, and so is next.
+        let start = trail.waiting.len()
+        let below = n.levels[level - 1u64]
+        for k in from..art.min_u64(from + NEAR_WIDTH, n.levels[level] - below) {
+            let d = n.off(below + k, p)
+            if d >= best { continue }
+            trail.waiting.push((level - 1u64, k, d))
+            let j = trail.waiting.len() - 1u64
+            while j > start && trail.waiting[j - 1u64].2 < trail.waiting[j].2 {
+                let held = trail.waiting[j]
+                trail.waiting[j] = trail.waiting[j - 1u64]
+                trail.waiting[j - 1u64] = held
+                j -= 1u64
+            }
+        }
+    }
+    trail.last = last
+    found
+}

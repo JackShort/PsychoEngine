@@ -1,31 +1,58 @@
-// Pure-Venom optical sampling lock check (`examples/programs/cinema-sampling.venom`, `caps: []`).
-// Compares deterministic `film.plan` + `film.schedule` optical shifts across two recordings of
-// the same build under a shared `samplingSeed` (default 0, preset preview, temporal 3, spatial 1).
+// Shows that `samplingSeed` gives two recordings of one game the same camera samples. It plans both with one seed
+// and compares the schedule of a frame. Nothing is drawn. Without `recordings` it plays the game twice, the second
+// time a tick longer. Run cinema-arch.venom first, or name your own film:
+// {"sequence":"arch","frame":3,"samplingSeed":0,"recordings":[FIRST,SECOND]}, both from run.recording.
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let build = cur.str_or("build", "") catch { _ => "" }
-    let frame = cur.u64_or("frame", 0u64) catch { _ => 0u64 }
-    let seed = cur.u64_or("samplingSeed", 0u64) catch { _ => 0u64 }
-
-    let rec_count = 0u64
-    let rec_opt = cur.opt_field("recordings") catch { _ => .None }
-    if rec_opt is .Some(rc) {
-        let iter = rc
-        while true {
-            let elem = iter.next_elem() catch { _ => .None }
-            if elem is .Some(_) { rec_count += 1u64 } else { break }
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
         }
+        here = move next
     }
-    if rec_count != 2u64 {
-        return .Err("Supply two recordings of the same build")
-    }
+    here
+}
 
-    let out = std.bytes.Bytes.with_capacity(768u64)
-    out.push_str("{\"script\":\"examples/programs/cinema-sampling.venom\",\"build\":\"${build}\",\"frame\":${frame},\"samplingSeed\":${seed},")
-    out.push_str("\"settings\":{\"preset\":\"preview\",\"temporal\":3,\"spatial\":1,\"warmup\":1,\"outputs\":[\"png\"]},")
-    out.push_str("\"steps\":[{\"op\":\"film.plan\",\"requestKey\":\"cinema-sampling/plan/0\"},{\"op\":\"film.schedule\",\"frame\":${frame},\"limit\":1},{\"op\":\"film.plan\",\"requestKey\":\"cinema-sampling/plan/1\"},{\"op\":\"film.schedule\",\"frame\":${frame},\"limit\":1}]}")
-    .Ok(out.into_str_lossy())
+// A field of the input as JSON, or what the stage of cinema-arch.venom needs.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
+
+// Which film to look at. `build` pins a finished build. Without it the project is taken as it is now.
+priv fn source(req: std.json.Value) -> str {
+    let build = match req.get_view("build") { .Some(v) => ",\"build\":${v.encode()}", .None => "" }
+    "\"take\":${pick(req, "take", "\"stroll\"")}${build}"
+}
+@deterministic
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let takes = at(req, "recordings")
+    if at(req, "step").is_null() && takes.is_null() {
+        let calls: Vec<str> = []
+        for i in 0u64..2u64 {
+            calls.push("{\"op\":\"run.start\",\"args\":{\"revision\":\"$$revision\",\"seat\":0,\"seed\":41,\"requestKey\":\"$$task/start${i}\"}}")
+            calls.push("{\"op\":\"run.step\",\"args\":{\"run\":\"$$run\",\"expectedTick\":0,\"ticks\":${780u64 + i},\"requestKey\":\"$$task/step${i}\"}}")
+            calls.push("{\"op\":\"run.recording\",\"args\":{\"run\":\"$$run\"}}")
+            calls.push("{\"op\":\"run.stop\",\"args\":{\"run\":\"$$run\",\"expectedTick\":${780u64 + i},\"requestKey\":\"$$task/stop${i}\"}}")
+        }
+        return .Ok("{\"nextInput\":${input},\"calls\":[${std.text.join(calls, ",")}]}")
+    }
+    let rows = at(req, "lastResults")
+    if at(rows, "1.op").as_str() == .Some("film.schedule") {
+        let (first, second) = (at(rows, "1.result"), at(rows, "3.result"))
+        if at(first, "rows").encode() != at(second, "rows").encode() { return .Err("The two takes got different samples") }
+        return .Ok("{\"sameSchedule\":true,\"plans\":[${at(first, "plan").encode()},${at(second, "plan").encode()}],\"takes\":[${at(first, "center.take").encode()},${at(second, "center.take").encode()}]}")
+    }
+    let pair = if takes.is_null() { [at(rows, "2.result.recording"), at(rows, "6.result.recording")] } else { [at(takes, "0"), at(takes, "1")] }
+    if pair[0u64].is_null() || pair[1u64].is_null() { return .Err("Give two recordings of one game") }
+    let build = match req.get_view("build") { .Some(v) => ",\"build\":${v.encode()}", .None => "" }
+    let calls: Vec<str> = []
+    for i in 0u64..2u64 {
+        calls.push("{\"op\":\"film.plan\",\"args\":{\"sequence\":${pick(req, "sequence", "\"arch\"")},\"recording\":${pair[i].encode()}${build},\"preset\":\"preview\",\"temporal\":3,\"spatial\":1,\"samplingSeed\":${pick(req, "samplingSeed", "0")},\"requestKey\":\"$$task/plan${i}\"}}")
+        calls.push("{\"op\":\"film.schedule\",\"args\":{\"plan\":\"$$last.plan\",\"frame\":${pick(req, "frame", "3")},\"limit\":3}}")
+    }
+    .Ok("{\"continue\":true,\"calls\":[${std.text.join(calls, ",")}]}")
 }

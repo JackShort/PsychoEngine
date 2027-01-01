@@ -25,7 +25,7 @@ Models that ask for clusters and can't have them are also [warnings of `build.cr
 | `detail_waiting` | The named models draw a coarser shape until their pages are loaded |
 | `placements_cut` | Some placements draw their coarsest shape, because the frame ran out of triangles |
 | `models_not_clustered` | The named models asked for clusters and kept whole levels |
-| `cloth_stiff`, `hair_stiff` | [Live cloth or hair](cloth.md#settingslivecloth) of the named models stays still |
+| `cloth_stiff`, `hair_stiff` | [Live cloth or hair](cloth.md#settingslivecloth) of the named models stays still. In a capture it always does |
 | `cloth_detail_stiff`, `hair_detail_stiff` | The same for the fine mesh only, which shows near the camera |
 | `maps_cut` | Materials on screen draw from smaller maps than they ask for |
 | `tiles_off` | [Virtual textures](virtual-texturing.md) can't stream |
@@ -33,6 +33,9 @@ Models that ask for clusters and can't have them are also [warnings of `build.cr
 | `lamp_shadows_cut` | Lamps found no room in the [shadow atlas](local-shadows.md) |
 | `lamp_shadows_waiting` | Lamps have tiles and use simpler shadows while their maps update |
 | `decals_cut` | More decals overlap than one place can hold |
+| `particles_left_out` | A capture shows one moment, and the particles of the named [emitters](../plugins/vfx/README.md) live on the graphics card |
+| `cloth_left_out` | The named entities have a sheet or a garment of the [cloth plugin](../plugins/cloth/README.md), which the players do not draw yet |
+| `past_left_out` | A capture of the browser does not play fire, smoke, live cloth and hair up to its moment |
 | `rays_simplified` | [Traced](mesh-tracing.md) light sees boxes in place of the models |
 
 `visuals.refinement.waiting` lists the models behind `detail_waiting` with their missing pages, and `errorScaleCause` is `"pool"` or `"output"` while `errorScale` is above 1.

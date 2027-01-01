@@ -38,7 +38,7 @@ pub fn run(_state: str, _input: str) -> Result<str, str> {
 
 ## Examples
 
-This game script needs an effect from `vfx.configure` with `{"preset":"waterfall"}`. It starts the waterfall, turns its flow up with the forward key and counts the falling drops. The two numbers are the `key` of the parameter `flow` and of the emitter `drops` in the answer of `vfx.report`.
+This game script is [falls.game.venom](examples/falls.game.venom). It needs an effect from `vfx.configure` with `{"preset":"waterfall"}`. It starts the waterfall, turns its flow up with the forward key and counts the falling drops. The two numbers are the `key` of the parameter `flow` and of the emitter `drops` in the answer of `vfx.report`.
 
 ```venom
 @derive(std.Json)
@@ -69,12 +69,14 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 These are single programs for `script.run`.
 
 - [quickstart.venom](examples/quickstart.venom) writes an effect as a document and measures it for two seconds.
+- [sweep.venom](examples/sweep.venom) draws a contact sheet of an effect at several times and distances. [compare.venom](examples/compare.venom) draws two effects and compares the pictures. Both take their edits back and need the authoring player.
+- [rosette.venom](examples/rosette.venom), [impact.venom](examples/impact.venom) and [grid.venom](examples/grid.venom) use functions of their own for the birth of a particle, for the sparks of an impact and for the picture alone.
 - [falls.venom](examples/falls.venom) changes the stock waterfall. [industrial-blast.venom](examples/industrial-blast.venom) composes a flash, fire, sparks and smoke into one timed blast.
-- [field.venom](examples/field.venom) builds a vector field and a curve as resources.
+- [field.venom](examples/field.venom) builds a vector field and a curve as files and packs them into one effect.
 - [graphics.venom](examples/graphics.venom) gives particles a mesh and a flipbook of your own.
-- [decals.venom](examples/decals.venom) projects marks onto chosen materials. [force-frames.venom](examples/force-frames.venom) reads in which frame the forces of the portal act.
-- [repair.venom](examples/repair.venom) measures a baseline of the waterfall, seen from three distances.
-- [portal.venom](examples/portal.venom) puts the portal into the project. The others leave the project alone.
+- [decals.venom](examples/decals.venom) projects marks onto chosen materials. [force-frames.venom](examples/force-frames.venom) lets the forces of the portal turn with the actor that carries it.
+- [repair.venom](examples/repair.venom) finds a pool that is too small, enlarges it and checks the repair against a baseline.
+- [portal.venom](examples/portal.venom) puts the portal and a script for it into the project. The others leave the project as it was.
 
 ## Use your own mesh and flipbook
 
@@ -302,6 +304,8 @@ The runtime query `sample` takes `emitter`, `seed`, `ordinal`, `position` and `a
 ## Inspect a running game
 
 Use the queries `stats`, `inspect`, `particle` and `value` of `f.plugin("vfx")` in the game script. `render.capture` gives the picture.
+
+Particles, ribbons and decals of the simulation show in every player, in stills, sweeps and films. An emitter with a `capacity` of 4096 or more, or with `gpuSim`, keeps its particles on the graphics card. Only a running player shows those, and a still names them in `notices`. A path traced picture shows no effects and says so in `pathTrace.notTraced`.
 
 Every particle, instance and parameter result carries the queried tick, including missing rows (status 5), expired handles (3) and rejected requests (4). Check status before using other fields.
 

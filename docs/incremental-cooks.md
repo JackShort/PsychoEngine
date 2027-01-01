@@ -13,6 +13,8 @@ Everything is in the project's `.engine` folder and can be deleted at any time.
 | `preview-stages` | The files that a preview opened. They share their blocks with the cooks where the disk can. On Windows their folders lead to those of the cook. | 16 entries and 8 GiB |
 | `cook-parts` | The parts of a cook that take long and depend on one model alone | 1 GiB |
 
+The clusters of large models are stored after every million triangles or so. If a first cook is stopped, the next one goes on from there.
+
 What was used longest ago goes first. A cook stays while a preview leads to it. A page goes when no cook and no preview lists it and it is over a day old, so that no other engine's cook that is still running loses one.
 
 The manifest of a preview says which of its files are in `preview-pages`. No link leads there, so whoever deletes a preview or a cook leaves the pages alone. Before a preview is shown, all its pages have to be there with the right size. The contents are checked when the time of a file says that something other than the engine wrote it, and a cook compares every page that it finds with its own. If a page is missing or damaged, the scene is cooked again.

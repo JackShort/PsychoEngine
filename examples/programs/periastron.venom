@@ -1,6 +1,7 @@
-// Pure-Venom authoring builder for Periastron (`examples/programs/periastron.venom`, `caps: []`, `@deterministic`).
-// Procedurally constructs the orbital relay encounter: flight actor, 5 sentinel interceptors,
-// 86 Fibonacci-spiral debris bodies, 6 laser rays, rim light, and 2 verification routes.
+// @use scene
+// Builds Periastron: a ship, five interceptors, 86 pieces of debris on a spiral, the laser rays and two routes. It works
+// in a project that has the models and materials of examples/periastron. Run it with scripts/author.py --session, which
+// adds the game script periastron.game.venom. A second run replaces what it made.
 
 priv fn turn_quat_json(a: f64) -> str {
     let sy = std.f64.sin(a * 0.5)
@@ -14,23 +15,19 @@ priv fn push_op(mut ops: std.bytes.Bytes, mut first: bool, body: str) {
     ops.push_str(body)
 }
 
-priv fn build_ops(base: str, task: str, gameplay: str, staged: Vec<str>, modules: std.Map<str, str>) -> (str, u64, u64) {
+priv fn build_ops(gameplay: str, staged: Vec<str>, modules: std.Map<str, str>) -> str {
     let ops = std.bytes.Bytes.with_capacity(32768u64)
     ops.push_byte(91u8)
     let first = true
-    let op_count = 0u64
-    let entity_count = 0u64
 
     for eid in staged {
         push_op(mut ops, mut first, "{\"op\":\"remove\",\"entity\":${std.json.encode(eid)}}")
-        op_count += 1u64
     }
     let mkeys = modules.keys()
     mkeys.sort()
     for mid in mkeys {
         let src = (try modules.get(mid)).ok() ?? ""
         push_op(mut ops, mut first, "{\"op\":\"script.set\",\"id\":${std.json.encode(mid)},\"source\":${std.json.encode(src)}}")
-        op_count += 1u64
     }
 
     push_op(mut ops, mut first, "{\"op\":\"game.set\",\"field\":\"name\",\"value\":\"Periastron\"}")
@@ -43,12 +40,9 @@ priv fn build_ops(base: str, task: str, gameplay: str, staged: Vec<str>, modules
     push_op(mut ops, mut first, "{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"fov\",\"value\":43}")
     push_op(mut ops, mut first, "{\"op\":\"terrain.configure\",\"value\":{\"form\":\"void\",\"water\":\"dry\"}}")
     push_op(mut ops, mut first, "{\"op\":\"script.set\",\"id\":\"game\",\"source\":${std.json.encode(gameplay)}}")
-    op_count += 10u64
 
     // Player craft
     push_op(mut ops, mut first, "{\"op\":\"create\",\"id\":\"flight\",\"tags\":[\"staged\"],\"at\":[0,0,0],\"components\":{\"Visual\":{\"kind\":\"model\",\"asset\":\"hero\"},\"Transform\":{\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Driver\":{}}}")
-    op_count += 1u64
-    entity_count += 1u64
 
     // 5 sentinel interceptors
     let targets: [[f64; 3]; 5] = [
@@ -62,8 +56,6 @@ priv fn build_ops(base: str, task: str, gameplay: str, staged: Vec<str>, modules
         let p = targets[i]
         let pt = "[${p[0u64]},${p[1u64]},${p[2u64]}]"
         push_op(mut ops, mut first, "{\"op\":\"create\",\"id\":\"foe${i}\",\"tags\":[\"staged\"],\"at\":${pt},\"components\":{\"Visual\":{\"kind\":\"model\",\"asset\":\"sentinel\"},\"Transform\":{\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Driver\":{\"data\":{\"point\":${pt}}}}}")
-        op_count += 1u64
-        entity_count += 1u64
     }
 
     // 86 orbital debris bodies along golden-angle spiral
@@ -83,51 +75,29 @@ priv fn build_ops(base: str, task: str, gameplay: str, staged: Vec<str>, modules
         let y = std.f64.sin(a) * r * 0.73
         let rot = turn_quat_json(a)
         push_op(mut ops, mut first, "{\"op\":\"create\",\"id\":\"debris-${i}\",\"tags\":[\"staged\"],\"at\":[${x},${y},${z}],\"components\":{\"Visual\":${visual},\"Transform\":{\"rotation\":${rot},\"scale\":[${scale},${scale * 0.82},${scale * 1.13}]}}}")
-        op_count += 1u64
-        entity_count += 1u64
     }
 
     // 6 laser beams (ray0 player pulse, ray1..ray5 enemy beams)
     for i in 0u64..6u64 {
         let color = if i == 0u64 { "#84e8ff" } else { "#ff6941" }
         push_op(mut ops, mut first, "{\"op\":\"create\",\"id\":\"ray${i}\",\"tags\":[\"staged\"],\"at\":[0,0,0],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[0.052,0.052,1],\"material\":\"stone\",\"color\":\"${color}\",\"emission\":20,\"castsShadow\":false,\"gi\":false},\"Driver\":{\"hidden\":true,\"receive\":false}}}")
-        op_count += 1u64
-        entity_count += 1u64
     }
 
     // Key rim light
     push_op(mut ops, mut first, "{\"op\":\"create\",\"id\":\"rim\",\"tags\":[\"staged\"],\"at\":[5,1.4,3],\"components\":{\"Light\":{\"color\":\"#527fff\",\"lumens\":480,\"radius\":10}}}")
-    op_count += 1u64
-    entity_count += 1u64
 
     // QA routes
     push_op(mut ops, mut first, "{\"op\":\"route.set\",\"id\":\"first-contact\",\"route\":{\"ticks\":90,\"seat\":0,\"commands\":[{\"tick\":1,\"input\":{\"fire\":1,\"track\":1},\"action\":\"input\",\"id\":\"press-0\"},{\"tick\":58,\"input\":{},\"action\":\"input\",\"id\":\"press-1\"}],\"expect\":{\"events/game.down\":1}}}")
     push_op(mut ops, mut first, "{\"op\":\"route.set\",\"id\":\"flight\",\"route\":{\"ticks\":100,\"seat\":0,\"commands\":[{\"tick\":1,\"input\":{\"moveY\":1,\"moveX\":0.2,\"lift\":0.45,\"boost\":1},\"action\":\"input\",\"id\":\"press-0\"},{\"tick\":63,\"input\":{},\"action\":\"input\",\"id\":\"press-1\"}],\"expect\":{\"ends\":false,\"state/score\":0}}}")
-    op_count += 2u64
 
     ops.push_byte(93u8)
-    let patch_args = "{\"base\":${std.json.encode(base)},\"ops\":${ops.into_str_lossy()},\"requestKey\":${std.json.encode("${task}/edit")}}"
-    (patch_args, op_count, entity_count)
+    ops.into_str_lossy()
 }
 
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => std.json.Value.Null }
-    let base = match req.get_view("revision") {
-        .Some(v) => v.as_str() ?? "rev_0"
-        .None => match req.get_view("base") { .Some(v) => v.as_str() ?? "rev_0", .None => "rev_0" }
-    }
-    let task = match req.get_view("task") { .Some(v) => v.as_str() ?? "periastron", .None => "periastron" }
-    let gameplay = match req.get_view("gameplay") { .Some(v) => v.as_str() ?? "", .None => "" }
-    let staged: Vec<str> = match req.get_view("staged") {
-        .Some(v) => (try std.json.decode<Vec<str>>(std.json.encode(v.to_owned()))).ok() ?? []
-        .None => []
-    }
-    let modules = match req.get_view("modules") {
-        .Some(v) => (try std.json.decode<std.Map<str, str>>(std.json.encode(v.to_owned()))).ok() ?? std.Map.new<str, str>()
-        .None => std.Map.new<str, str>()
-    }
-    let (patch_args, op_count, entity_count) = build_ops(base, task, gameplay, staged, modules)
-    .Ok("{\"script\":\"examples/programs/periastron.venom\",\"name\":\"periastron\",\"opCount\":${op_count},\"entityCount\":${entity_count},\"routes\":[\"first-contact\",\"flight\"],\"calls\":[{\"op\":\"scene.query\",\"args\":{\"tag\":\"staged\",\"fields\":[\"id\"],\"limit\":128}},{\"op\":\"scene.patch\",\"args\":${patch_args}}]}")
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let project = restage(input, "")?
+    if project.ask is .Some(ask) { return .Ok(ask.clone()) }
+    let ops = build_ops(project.gameplay, project.staged, project.modules)
+    .Ok("{\"calls\":[{\"op\":\"scene.patch\",\"args\":{\"base\":\"$$revision\",\"requestKey\":\"$$task/edit\",\"ops\":${ops}}}],\"return\":{\"revision\":\"$$revision\"}}")
 }

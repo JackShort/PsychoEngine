@@ -429,6 +429,23 @@ priv fn preview_resolve_build_revision(svc: EngineService, build_id: str) -> Opt
     .None
 }
 
+/// The revision that a picture shows: the named one, else that of the named build, else `head`. An
+/// earlier picture also gives its stage as `build`, which leads to the revision that it showed.
+fn preview_revision(svc: EngineService, args: std.json.Value, head: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    if j_opt_str(args, "revision") is .Some(named) { return .Ok(named) }
+    let build = j_opt_str(args, "build") ?? ""
+    if build.is_empty() { return .Ok(head.clone()) }
+    if preview_resolve_build_revision(svc, build) is .Some(revision) { return .Ok(revision) }
+    if build.starts_with("stg_") {
+        for i in 0u64..svc.store.artifacts.len() {
+            if svc.store.artifacts.val_at_view(i) is .Some(shown) && shown.metadata_json.contains("\"${build}\"") {
+                return .Ok(shown.revision.clone())
+            }
+        }
+    }
+    .Err(EngineFault.new("unknown_build", "unknown build '${build}'"))
+}
+
 /// Encodes `%06d.png` clip frames (0-indexed) — optionally muxing `mix.wav` — into an MP4 or WebM
 /// file via `ffmpeg` and verifies its container header (`ftyp` / EBML).
 priv fn preview_encode_clip_video(

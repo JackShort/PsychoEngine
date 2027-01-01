@@ -104,8 +104,8 @@ test "mesh optimizer cache scoring and FIFO preserve reference face order" {
     }
 }
 
-test "mesh_simplify_parallel matches serial bit-for-bit across 1T, 2T, 4T, 8T" {
-    let side = 64u64
+/// A sheet with waves: places, normal and UV, triangles.
+priv fn wavy_sheet(side: u64) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
     let n = (side + 1u64) * (side + 1u64)
     let pos = Vec.with_capacity<f32>(n * 3u64)
     let attr = Vec.with_capacity<f32>(n * 5u64)
@@ -129,6 +129,47 @@ test "mesh_simplify_parallel matches serial bit-for-bit across 1T, 2T, 4T, 8T" {
             idx.push(a); idx.push(d); idx.push(c)
         }
     }
+    (move pos, move attr, move idx)
+}
+
+test "levels from one run are the mesh at each limit, whatever the threads" {
+    let (pos, attr, idx) = wavy_sheet(48u64)
+    let n = pos.len() / 3u64
+    let weights = [0.008f32, 0.008f32, 0.008f32, 0.05f32, 0.05f32]
+    let spec = MeshoptSimplifySpec {
+        target_index_count: 0u32, target_error: 0.01f32,
+        options: MESHOPT_OPT_REGULARIZE | MESHOPT_OPT_PERMISSIVE | MESHOPT_OPT_ERROR_ABSOLUTE,
+        vertex_stride: 12u32, vertex_count: n.to_u32(), attribute_count: 5u32,
+    }
+    let sizes = Vec.filled<f32>(n, 1.0f32)
+    let limits = [0.01f32, 0.02f32, 0.04f32, 0.08f32]
+    let levels = mesh_simplify_levels(idx.view_of(), pos.view_of(), attr.view_of(), weights, [], sizes.view_of(), limits, spec)
+    assert levels.len() == 4u64
+    // Nothing came before the first one, so a run of its own gives the same.
+    let (alone, info) = mesh_simplify(idx.view_of(), pos.view_of(), attr.view_of(), weights, [], spec)
+    assert levels[0u64].0 == alone && std.f32.to_bits(levels[0u64].1.surface_error) == std.f32.to_bits(info.surface_error)
+    for l in 1u64..4u64 {
+        // The errors are those to the source, so the later ones are about as good as a run of their own.
+        spec.target_error = limits[l]
+        let (direct, _) = mesh_simplify(idx.view_of(), pos.view_of(), attr.view_of(), weights, [], spec)
+        assert levels[l].0.len() < levels[l - 1u64].0.len() && levels[l].0.len() * 10u64 < direct.len() * 12u64
+        assert levels[l].1.result_error <= limits[l] && levels[l].1.surface_error >= levels[l - 1u64].1.surface_error
+    }
+    for tc in [2u64, 8u64] {
+        let again = std.sync.SimPool.with_threads<Vec<(Vec<u32>, MeshoptSimplifyResult)>>(tc, || {
+            mesh_simplify_levels(idx.view_of(), pos.view_of(), attr.view_of(), weights, [], sizes.view_of(), limits, spec, tc)
+        })
+        for l in 0u64..4u64 { assert again[l].0 == levels[l].0 }
+    }
+    // A loose piece goes with the first limit that reaches its size.
+    for s in 0u64..n { sizes[s] = 0.02f32 }
+    let gone = mesh_simplify_levels(idx.view_of(), pos.view_of(), attr.view_of(), weights, [], sizes.view_of(), limits, spec)
+    assert !gone[0u64].0.is_empty() && gone[1u64].0.is_empty() && gone[3u64].0.is_empty()
+}
+
+test "mesh_simplify_parallel matches serial bit-for-bit across 1T, 2T, 4T, 8T" {
+    let (pos, attr, idx) = wavy_sheet(64u64)
+    let n = pos.len() / 3u64
     let weights = [0.008f32, 0.008f32, 0.008f32, 0.05f32, 0.05f32]
     let spec = MeshoptSimplifySpec {
         target_index_count: 1200u32, target_error: 1.0f32,

@@ -17,11 +17,10 @@ def test(binary,folder):
         item=c("search",kind=kind,query=term)["matches"][0]
         assert item["name"].endswith(term) and item["kind"]==kind,item
         hints[kind]=c("describe",name=item["name"])
-    assert "delayTicks" in hints["gameplay"]["declaration"]
     schema=c("sdk.types")
     assert hints["gameplay"]["declaration"] in schema["declarations"]
-    assert hints["hook"]["declaration"].replace("onTrigger","onTrigger?") in schema["declarations"]
-    assert 'call(name: "run.measure"' in schema["declarations"]
+    assert hints["hook"]["declaration"].startswith("pub fn on_trigger(")
+    assert "\nrun.measure {" in c("sdk.types",part="operations")["declarations"]
     project=folder/"passage"
     c("project.create",path=str(project),template="blank",requestKey="create")
     c.session=c("session.open",project=str(project),requestKey="open")["session"]

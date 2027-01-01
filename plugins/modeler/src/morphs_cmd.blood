@@ -1,0 +1,342 @@
+/// `model.morphs`: joint sliders for a stored mesh with bones, from sculpts of its bent limbs that are stored beside it.
+namespace pe_modeler
+
+priv const MORPHS_FIX: str = "morphs: {\"kneeFlex\": {\"joint\": \"knee\", \"bent\": {\"60\": \"leg_60\", \"100\": \"leg_100\", \"130\": \"leg_130\"}}}"
+
+/// Everything of a set that joint sliders read, in the space of the model.
+priv struct RestSkin {
+    set: MeshSet
+    points: Vec<DVec3>
+    normals: Vec<DVec3>
+    /// The first point that stands at the same place.
+    same: Vec<u32>
+    /// The first point of each piece.
+    first: Vec<u64>
+    nodes: Vec<pe_math.Mat4>
+}
+priv fn RestSkin.of(set: MeshSet) -> RestSkin {
+    let rest = mesh_rest(set)
+    let out = RestSkin { set: move rest, points: [], normals: [], same: [], first: [], nodes: set.rig.at_rest() }
+    if set.correction is .Some(turn) { for i in 0..out.nodes.len() { out.nodes[i] = turn.mul_mat4(out.nodes[i]) } }
+    for p in out.set.pieces {
+        let base = out.points.len()
+        out.first.push(base)
+        for x in p.positions { out.points.push(x) }
+        for i in 0..p.positions.len() { out.normals.push(if i < p.normals.len() { p.normals[i] } else { DVec3.Y }) }
+    }
+    out.same = mesh_point_ids(out.points)
+    out
+}
+priv fn RestSkin.triangles_of(r: RestSkin, chosen: [bool]) -> Vec<[u32; 3]> {
+    let out = Vec.new<[u32; 3]>()
+    for i in 0..r.first.len() {
+        let base = r.first[i].to_u32()
+        if chosen[i] { for t in r.set.pieces[i].triangles { out.push([t[0] + base, t[1] + base, t[2] + base]) } }
+    }
+    out
+}
+/// How much of each point belongs to a node and all that hangs on it.
+priv fn RestSkin.follows(r: RestSkin, rig: world.Rig, node: u64) -> Vec<f64> {
+    let under = Vec.filled(rig.nodes.len(), false)
+    for i in node..rig.nodes.len() { under[i] = i == node || (rig.nodes[i].parent is .Some(up) && under[up]) }
+    let sum: Vec<f64> = Vec.with_capacity(r.points.len())
+    for p in r.set.pieces {
+        let joints: [u64] = match p.skin { .Some(s) if s < rig.skins.len() => rig.skins[s].joints.view_of(), _ => [] }
+        for v in 0..p.positions.len() {
+            let own = 0.0
+            if p.skin is .Some(_) && v < p.joints.len() && v < p.weights.len() {
+                let all = 0.0
+                for k in 0u64..4 {
+                    let w = p.weights[v][k].to_f64()
+                    let j = p.joints[v][k].to_u64()
+                    all += w
+                    if w > 0.0 && j < joints.len() && under[joints[j]] { own += w }
+                }
+                own = own / kernel.max(all, 1.0)
+            } else if p.node is .Some(n) && n < under.len() && under[n] { own = 1.0 }
+            sum.push(own)
+        }
+    }
+    sum
+}
+/// Points of the chosen pieces at one place get the same value, so that a seam stays closed.
+priv fn RestSkin.in_common(r: RestSkin, each: [f64], chosen: [bool]) -> Vec<f64> {
+    let (sum, n) = (Vec.filled(each.len(), 0.0f64), Vec.filled(each.len(), 0.0f64))
+    for i in 0..r.first.len() {
+        if !chosen[i] { continue }
+        for v in r.first[i]..r.first[i] + r.set.pieces[i].positions.len() { let k = r.same[v].to_u64(); sum[k] += each[v]; n[k] += 1.0 }
+    }
+    [if n[r.same[v].to_u64()] > 0.0 { sum[r.same[v].to_u64()] / n[r.same[v].to_u64()] } else { each[v] } for v in 0..each.len()]
+}
+
+/// A joint slider of a stored mesh, with its sculpts read.
+priv struct BentAsk {
+    ask: JointAsk
+    node: u64
+    pivot: DVec3
+    straight: Option<JointSculpt>
+    sculpts: Vec<JointSculpt>
+}
+
+/// A sculpt where the model has its joint. Mirrored, a left one serves the right side.
+priv fn sculpt_at(
+    mut ctx: pe_plugin.AuthorCtx, v: std.json.Value, angle: f64, joint: DVec3, at: DVec3, mirror: bool,
+) -> JointSculpt fails { pe_plugin.PluginError } {
+    let (name, set, _) = resolve_model_side(mut ctx, v)?
+    let out = JointSculpt { angle, name: "`$name`", points: [], triangles: [] }
+    for p in set.pieces {
+        let base = out.points.len().to_u32()
+        for x in p.positions {
+            let d = x - at
+            out.points.push(joint + (if mirror { DVec3.new(-d.x, d.y, d.z) } else { d }))
+        }
+        for t in p.triangles { out.triangles.push(if mirror { [t[0] + base, t[2] + base, t[1] + base] } else { [t[0] + base, t[1] + base, t[2] + base] }) }
+    }
+    out
+}
+
+priv fn bent_ask(mut ctx: pe_plugin.AuthorCtx, name: str, v: std.json.Value, rig: world.Rig, nodes: [pe_math.Mat4]) -> BentAsk fails { pe_plugin.PluginError } {
+    if name.is_empty() || name.len() > 256 { fail bad_joint(name, "a slider needs a name from 1 to 256 bytes.", MORPHS_FIX) }
+    let ask = joint_ask(name, v, ["bent", "straight", "pivot", "at", "mirror"], MORPHS_FIX)?
+    let node = match rig.node(ask.joint) {
+        .Some(n) => n
+        .None => {
+            let bones = Vec.new<str>()
+            for s in rig.skins { for j in s.joints { if !bones.contains(rig.nodes[j].name) { bones.push(rig.nodes[j].name.clone()) } } }
+            let list = if bones.is_empty() { "It has no bones." } else { "Its bones are ${std.text.join(bones, ", ")}." }
+            fail bad_joint(name, "the model has no single node `${ask.joint}`. $list", MORPHS_FIX)
+        }
+    }
+    if rig.nodes[node].parent is .None { fail bad_joint(name, "`${ask.joint}` hangs on no other bone, so nothing bends there.", "Name the joint between two bones, such as the knee.") }
+    let joint = match v.get_view("pivot") {
+        .Some(p) => match triple(p) { .Some(x) => x, .None => { fail bad_joint(name, "`pivot` is the place about which the joint bends, three numbers in metres.", "pivot: [0.118, 0.505, 0.023]") } }
+        .None => body_vec(nodes[node].w_axis.truncate().to_array())
+    }
+    let mirror = bool_arg(v, "mirror", false)
+    let at = match v.get_view("at") {
+        .Some(p) => match triple(p) { .Some(x) => x, .None => { fail bad_joint(name, "`at` is the place of the joint in the sculpts, three numbers in metres.", "at: [0.118, 0.505, 0.023]") } }
+        .None => if mirror { DVec3.new(-joint.x, joint.y, joint.z) } else { joint }
+    }
+    let .Some(.Object { keys, values }) = v.get_view("bent") else { fail bad_joint(name, "`bent` gives a stored model for each bend, by its angle in degrees.", MORPHS_FIX) }
+    let sides = Vec.new<(f64, u64)>()
+    for i in 0..keys.len() {
+        let .Ok(angle) = try std.num.parse_f64(keys[i]) else { fail bad_joint(name, "`${keys[i]}` is no angle.", MORPHS_FIX) }
+        sides.push((angle, i))
+    }
+    let angles = joint_angles(name, [s.0 for s in sides], MORPHS_FIX)?
+    let sculpts = Vec.new<JointSculpt>()
+    for angle in angles {
+        for s in sides { if s.0 == angle { sculpts.push(sculpt_at(mut ctx, values[s.1], angle, joint, at, mirror)?) } }
+    }
+    let straight: Option<JointSculpt> = match v.get_view("straight") { .Some(s) => .Some(sculpt_at(mut ctx, s, 0.0, joint, at, mirror)?), .None => .None }
+    BentAsk { ask: move ask, node, pivot: joint, straight: move straight, sculpts: move sculpts }
+}
+
+/// The pieces that a joint slider reads, and those that it moves.
+priv struct JointParts { read: Vec<bool>, moved: Vec<bool> }
+
+/// Skin that goes over from one bone to the other bends at the joint. Its hair moves with it and is not read. So does what
+/// is joined to it along a rim. A half that follows one bone alone, such as the stump of a cut limb, stays as it is.
+priv fn joint_parts(ask: JointAsk, r: RestSkin, share: [f64], limb: [f64]) -> JointParts fails { pe_plugin.PluginError } {
+    let name = ask.name
+    for o in ask.skin {
+        if r.set.pieces.any({ p => p.name == o || p.material_name == o }) { continue }
+        let known = Vec.new<str>()
+        for p in r.set.pieces { for n in [p.name.clone(), p.material_name.clone()] { if !known.contains(n) { known.push(n.clone()) } } }
+        fail bad_joint(name, "the model has no part or material `$o`. It has ${std.text.join(known, ", ")}.", "skin: [\"${known[0]}\"]")
+    }
+    let out = JointParts { read: [], moved: [] }
+    for i in 0..r.first.len() {
+        let bends = r.set.pieces[i].triangles.any({ t => t.any({ v => {
+            let k = r.first[i] + v.to_u64()
+            limb[k] > 0.5 && share[k] > BENDS_BETWEEN[0] && share[k] < BENDS_BETWEEN[1]
+        } }) })
+        let p = r.set.pieces[i]
+        let named = is_listed(ask.skin, p.name) || is_listed(ask.skin, p.material_name)
+        out.moved.push(bends || named)
+        out.read.push(if ask.skin.is_empty() { bends && !is_hair(p) } else { named })
+    }
+    if !out.moved.any({ m => m }) { fail bad_joint(name, "no part bends at `${ask.joint}`: each follows one bone alone.", "Give points near the joint a share of both bones, in the weights of the mesh.") }
+    if !out.read.any({ m => m }) { out.read = out.moved.clone() }
+    // What touches the bending skin along its own rim goes on from there.
+    let taken = Vec.filled(r.points.len(), false)
+    let take = |mut taken: Vec<bool>, i: u64| { for v in r.first[i]..r.first[i] + r.set.pieces[i].positions.len() { taken[r.same[v].to_u64()] = true } }
+    for i in 0..r.first.len() { if out.moved[i] { take(mut taken, i) } }
+    let rims: Vec<Option<Set<u32>>> = Vec.filled(r.first.len(), .None)
+    let more = true
+    while more {
+        more = false
+        for i in 0..r.first.len() {
+            let base = r.first[i]
+            let count = r.set.pieces[i].positions.len()
+            // Strands are nothing but rims.
+            if out.moved[i] || is_hair(r.set.pieces[i]) { continue }
+            let near = for v in base..base + count { if limb[v] > 0.5 && taken[r.same[v].to_u64()] { break true } } else { false }
+            if !near { continue }
+            if rims[i] is .None { rims[i] = .Some(r.rim(i)) }
+            let (touching, inside) = (0u64, 0u64)
+            let seen = Set.new<u32>()
+            for v in base..base + count {
+                let k = r.same[v]
+                if !taken[k.to_u64()] || !seen.insert(k) { continue }
+                touching += 1
+                if !(rims[i] is .Some(e) && e.contains(k)) { inside += 1 }
+            }
+            if touching == 0 || inside * 10 > touching { continue }
+            out.moved[i] = true
+            if ask.skin.is_empty() { out.read[i] = true }
+            take(mut taken, i)
+            more = true
+        }
+    }
+    out
+}
+priv fn is_hair(p: MeshPiece) -> bool {
+    p.coat is .Some(_) || p.tress is .Some(_) || (p.finish is .Some(f) && f.shading is .Some(s) && s.family == .Hair)
+}
+/// The places on the open edges of a piece.
+priv fn RestSkin.rim(r: RestSkin, i: u64) -> Set<u32> {
+    let sides = Map.new<u64, u64>()
+    for t in r.set.pieces[i].triangles {
+        for e in 0u64..3 {
+            let (a, b) = (r.same[r.first[i] + t[e].to_u64()], r.same[r.first[i] + t[(e + 1) % 3].to_u64()])
+            let key = (std.num.min(a, b).to_u64() << 32) | std.num.max(a, b).to_u64()
+            sides.insert(key, (sides.get_cloned(key) ?? 0u64) + 1)
+        }
+    }
+    let out = Set.new<u32>()
+    for k in 0..sides.len() {
+        let key = sides.keys_view()[k]
+        if sides.values_view()[k] == 1 { out.insert((key >> 32).to_u32()); out.insert((key & 0xffffffffu64).to_u32()) }
+    }
+    out
+}
+
+/// Lay a joint slider on a set. Returns how far it moves the skin at most.
+priv fn lay_joint(mut set: MeshSet, r: RestSkin, node: u64, name: str, chosen: [bool], share: [f64], limb: [f64], net: kernel.morph.Joint) -> f64 fails { pe_plugin.PluginError } {
+    let n = r.points.len()
+    let of = Vec.filled(n, false)
+    for i in 0..r.first.len() { if chosen[i] { for v in 0..r.set.pieces[i].positions.len() { of[r.first[i] + v] = true } } }
+    let by = [if of[i] && limb[i] > 0.0 { net.at(r.points[i]) * limb[i] } else { DVec3.ZERO } for i in 0..n]
+    let keep = [if of[i] { net.kept(r.points[i]) * limb[i] } else { 0.0 } for i in 0..n]
+    let fold = kernel.morph.Fold { hinge: net.hinge, bends: net.bends.clone(), share: [s for s in share], keep: move keep }
+    let lean = kernel.morph.leans(r.points, r.normals, r.triangles_of(chosen), by, fold)
+    let most = 0.0
+    let rest = set.rig.at_rest()
+    let blends = Vec.new<Option<MeshBlend>>()
+    for i in 0..set.pieces.len() {
+        let p = set.pieces[i]
+        let turn = art.mat3_from_mat4(mesh_rest_matrix(p, set.rig, rest, set.correction))
+        let size = std.f32.abs(turn.determinant())
+        if !chosen[i] || !(size > 1.0e-18f32) { blends.push(.None); continue }
+        let (back, scale) = (turn.inverse(), std.f64.cbrt(size.to_f64()))
+        let blend = MeshBlend { positions: Vec.with_capacity(p.positions.len()), normals: Vec.with_capacity(p.positions.len()) }
+        let live = false
+        for v in r.first[i]..r.first[i] + p.positions.len() {
+            let long = DVec3.length(by[v])
+            most = kernel.max(most, long)
+            // What moves less than a thousandth of a millimetre stays, and takes no room in the file.
+            let (still, calm) = (long < 1.0e-6, DVec3.length(lean[v]) < 1.0e-4)
+            live = live || !still || !calm
+            blend.positions.push(if still { [0.0f32; 3] } else { back.mul_vec3(pe_math.Vec3.from_array(body_row(by[v]))).to_array() })
+            blend.normals.push(if calm { [0.0f32; 3] } else { back.mul_vec3(pe_math.Vec3.from_array(body_row(lean[v] * scale))).to_array() })
+        }
+        blends.push(if live { .Some(move blend) } else { .None })
+    }
+    // All pieces of a node have the same shapes.
+    let touched = Vec.new<u64>()
+    for i in 0..blends.len() {
+        if blends[i] is .None { continue }
+        let .Some(own) = set.pieces[i].node else { fail bad_joint(name, "a piece of the skin stands on no node, so it can have no shapes.", "Give the mesh its bones with `joints` of model.mesh.") }
+        if !touched.contains(own) { touched.push(own) }
+    }
+    for own in touched {
+        let at = for i in 0..set.rig.morphs.len() { if set.rig.morphs[i].node >= own { break i } } else { set.rig.morphs.len() }
+        if at == set.rig.morphs.len() || set.rig.morphs[at].node != own {
+            // The rows stand in the order of their nodes.
+            set.rig.morphs.push(world.MorphRow { node: own, targets: [] })
+            for i in at..set.rig.morphs.len() - 1 { set.rig.morphs.swap(i, set.rig.morphs.len() - 1) }
+        }
+        let old: Option<u64> = for k in 0..set.rig.morphs[at].targets.len() { if set.rig.morphs[at].targets[k].name == name { break Option.Some(k) } } else { Option.None }
+        if old is .None { set.rig.morphs[at].targets.push(world.MorphTarget { name: name.clone(), weight: 0.0f32, wrinkle: [0.0f32; 4] }) }
+        for i in 0..set.pieces.len() {
+            if set.pieces[i].node != .Some(own) { continue }
+            let still = set.pieces[i].positions.len()
+            let blend = blends[i].take() ?? MeshBlend { positions: Vec.filled(still, [0.0f32; 3]), normals: Vec.filled(still, [0.0f32; 3]) }
+            if old is .Some(k) { set.pieces[i].morphs[k] = move blend } else { set.pieces[i].morphs.push(move blend) }
+        }
+    }
+    if touched.is_empty() { return 0.0 }
+    // The joint fills it by itself, as its parent sees the axis.
+    let up = set.rig.nodes[node].parent ?? 0u64
+    let axis = art.mat3_from_mat4(r.nodes[up]).inverse().mul_vec3(pe_math.Vec3.from_array(body_row(net.hinge.axis))).normalize()
+    let widest = net.bends[net.bends.len() - 1].angle
+    set.rig.bends = [b.clone() for b in set.rig.bends if b.name != name]
+    set.rig.bends.push(world.MorphBend { name: name.clone(), joint: node, axis: axis.to_array(), most: widest.to_f32() })
+    most
+}
+
+/// The cheaper levels that a stored model was given, to make them again.
+priv fn kept_levels(asset: std.json.Value, mf: art.ModelFile, triangles: u64) -> Vec<LevelWant> fails { pe_plugin.PluginError } {
+    if asset.get_view("settings") is .Some(s) && s.get_view("levels") is .Some(l) && l.get_view("wants") is .Some(w) { return parsed_levels(w.to_owned(), triangles)? }
+    if mf.model.detail is .None { return [] }
+    [LevelWant { triangles: .Some(mesh_set_from_model_file(mf, k).triangle_count()) } for k in 1u64..mf.model.steps.len() + 2]
+}
+
+/// Execute `model.morphs`.
+pub fn morphs_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
+    let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("invalid_request", "Arguments are not valid JSON.", "{}") }
+    let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.morphs needs `id`.", "{}") }
+    let dry_run = bool_arg(args, "dryRun", false)
+    let (asset, mf, _) = load_vmd1_asset(mut ctx, id)?
+    anchor_no_replace(asset, id)?
+    if asset.get_view("settings") is .Some(settings) && settings.get_view(RECORD_FIELD) is .Some(_) {
+        fail pe_plugin.refused("recipe_model", "`$id` is built from a recipe, which would lose the slider at its next build.", "{\"fix\":\"model.build takes joint sliders too: ${JOINT_RECIPE_FIX.replace("\"", "\\\"")}\"}")
+    }
+    let .Some(.Object { keys, values }) = args.get_view("morphs") else { fail bad_joint("", "`morphs` is an object with a name for each slider.", MORPHS_FIX) }
+    if keys.len() == 0 { fail bad_joint("", "`morphs` names no slider.", MORPHS_FIX) }
+    let set = mesh_set_from_model_file(mf, 0, true)
+    let r = RestSkin.of(set)
+    // Everything that asks the host for a model comes first.
+    let asks = Vec.new<BentAsk>()
+    for i in 0..keys.len() { asks.push(bent_ask(mut ctx, keys[i], values[i], set.rig, r.nodes)?) }
+    let draw = !(args.get_view("views") is .Some(.List { items }) && items.len() == 0)
+    let (rows, notices, previews, thumbs): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [])
+    for a in asks {
+        let ask = a.ask
+        let (own, whole) = (r.follows(set.rig, a.node), r.follows(set.rig, set.rig.nodes[a.node].parent ?? 0u64))
+        let parts = joint_parts(ask, r, own, whole)?
+        let (share, limb) = (r.in_common(own, parts.moved), r.in_common(whole, parts.moved))
+        let skin = kernel.morph.Skin { points: r.points.clone(), triangles: [], share: share.clone() }
+        skin.triangles = [t for t in r.triangles_of(parts.read) if t.all({ v => limb[v.to_u64()] > 0.5 })]
+        // Points of other limbs take no part.
+        for i in 0..skin.share.len() { if limb[i] <= 0.5 { skin.share[i] = 0.0 } }
+        let held = JointSkin { skin: move skin, at: a.pivot }
+        let net = joint_net(ask, held, a.straight, a.sculpts)?
+        let moves = lay_joint(mut set, r, a.node, ask.name, parts.moved, share, limb, net)?
+        let row = Fields.new()
+        row.put("name", ask.name)
+        let names = |of: [bool]| -> Vec<str> { [r.set.pieces[i].name.clone() for i in 0..of.len() if of[i]] }
+        row.put("read", names(parts.read))
+        row.put("moved", names(parts.moved))
+        joint_report(ask, net, moves, mut row, mut notices)
+        rows.push(row.text())
+        if moves == 0.0 { notices.push("Morph `${ask.name}` moves nothing, since the bones alone bring the skin onto the sculpts.") }
+        if draw { joint_sheet(mut ctx, id, ask, held, net, a.sculpts, mut previews, mut thumbs) }
+    }
+    let wants = kept_levels(asset, mf, set.triangle_count())?
+    let source = mf.model.source.clone()
+    let cooked = cook_layers(source, set, wants, [], .Some(move mf))?
+    for note in cooked.notices { notices.push(note.clone()) }
+    let out = Fields.new()
+    out.put("id", id)
+    out.put("digest", cooked.digest)
+    out.put("bytes", cooked.bytes.len())
+    out.raw("morphs", glb_list(rows))
+    if !cooked.levels.is_empty() { out.put("levels", cooked.levels) }
+    if !notices.is_empty() { out.put("notices", notices) }
+    if !previews.is_empty() { out.put("previews", previews); out.raw("thumbnails", glb_list(thumbs)) }
+    let hull: Option<str> = if asset.get_view("settings") is .Some(s) && s.get_view("levels") is .Some(l) && l.get_view("hull") is .Some(h) { .Some(h.encode()) } else { .None }
+    if dry_run { out.put("dryRun", true) } else { keep_cooked(mut ctx, id, asset, move cooked, wants, hull) }
+    out.text()
+}

@@ -1,26 +1,56 @@
-// Pure-Venom parallel-transport overhead camera motion preview (`examples/programs/cinema-motion.venom`, `caps: []`, `@deterministic`).
-// Previews a 24-frame overhead sweep over `center` using parallel transport stabilization (`up: [0, 0, -1]`)
-// without flipping at the zenith pole, emitting `sequence.sample` + `film.estimate` or `film.preview`.
+// Flies a camera straight over a point and keeps the horizon calm while it looks down: 24 frames with
+// `stabilization.mode` "transport" and a small roll. It samples the turn of the camera from frame to frame and pins
+// a plan. The sequence is not saved. Run cinema-arch.venom first, or name your own take:
+// {"take":"stroll","center":[0,1,6],"startTick":180}. "render":true draws a preview, which needs the authoring player.
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let build = match req.get_view("build") { .Some(v) => v.as_str() ?? "", .None => "" }
-    let rev = match req.get_view("revision") { .Some(v) => v.as_str() ?? "rev_0", .None => "rev_0" }
-    let render = match req.get_view("render") { .Some(v) => v.as_bool() ?? false, .None => false }
-    let center: Vec<f64> = match req.get_view("center") {
-        .Some(v) => (try std.json.decode<Vec<f64>>(std.json.encode(v.to_owned()))).ok() ?? [0.0, 1.0, 0.0]
-        .None => [0.0, 1.0, 0.0]
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
     }
-    let x = if center.len() >= 1u64 { center[0u64] } else { 0.0 }
-    let y = if center.len() >= 2u64 { center[1u64] } else { 1.0 }
-    let z = if center.len() >= 3u64 { center[2u64] } else { 0.0 }
+    here
+}
 
-    let tracks = "{\"eye\":{\"keys\":[{\"frame\":0,\"value\":[${x - 0.6},${y + 3.0},${z}]},{\"frame\":23,\"value\":[${x + 0.6},${y + 3.0},${z}]}]},\"target\":[${x},${y},${z}],\"roll\":{\"keys\":[{\"frame\":0,\"value\":0},{\"frame\":23,\"value\":0.09}]},\"focalMm\":32}"
-    let stab = "{\"version\":1,\"mode\":\"transport\",\"up\":[0,0,-1]}"
-    let seq = "{\"version\":1,\"fps\":[24,1],\"aspect\":[8,5],\"shots\":[{\"id\":\"overhead\",\"range\":[0,24],\"camera\":\"camera\",\"startTick\":0,\"tracks\":${tracks},\"stabilization\":${stab}}]}"
-    let cut_op = if render { "film.preview" } else { "film.estimate" }
+// A field of the input as JSON, or what the stage of cinema-arch.venom needs.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
 
-    .Ok("{\"script\":\"examples/programs/cinema-motion.venom\",\"center\":[${x},${y},${z}],\"render\":${render},\"calls\":[{\"op\":\"sequence.sample\",\"args\":{\"build\":${std.json.encode(build)},\"revision\":${std.json.encode(rev)},\"sequence\":${seq},\"frames\":[0,11,12,23],\"width\":640,\"height\":400,\"measures\":[\"trajectory\"]}},{\"op\":${std.json.encode(cut_op)},\"args\":{\"build\":${std.json.encode(build)},\"revision\":${std.json.encode(rev)},\"fps\":24,\"resolution\":[640,400],\"title\":\"Overhead\",\"sequence\":${seq}}}]}")
+// Which film to look at. `build` pins a finished build. Without it the project is taken as it is now.
+priv fn source(req: std.json.Value) -> str {
+    let build = match req.get_view("build") { .Some(v) => ",\"build\":${v.encode()}", .None => "" }
+    "\"take\":${pick(req, "take", "\"stroll\"")}${build}"
+}
+@deterministic
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    if at(req, "step").is_null() {
+        let center = std.json.Value.parse(pick(req, "center", "[0,1,6]")) catch { _ => return .Err("center is [x,y,z]") }
+        let x = at(center, "0").as_f64() ?? 0.0f64
+        let y = at(center, "1").as_f64() ?? 1.0f64
+        let z = at(center, "2").as_f64() ?? 0.0f64
+        let film = "{\"version\":1,\"title\":\"Overhead\",\"fps\":[24,1],\"aspect\":[8,5],\"shots\":[{\"id\":\"overhead\",\"range\":[0,24],\"startTick\":${pick(req, "startTick", "180")},
+            \"stabilization\":{\"version\":1,\"mode\":\"transport\",\"up\":[0,0,-1]},
+            \"tracks\":{\"focalMm\":32,\"target\":[${x},${y},${z}],
+                \"eye\":{\"keys\":[{\"frame\":0,\"value\":[${x - 0.6f64},${y + 7.0f64},${z}]},{\"frame\":23,\"value\":[${x + 0.6f64},${y + 7.0f64},${z}]}]},
+                \"roll\":{\"keys\":[{\"frame\":0,\"value\":0},{\"frame\":23,\"value\":0.09}]}}}]}"
+        let used = "\"sequence\":${film},${source(req)},\"width\":640,\"height\":400"
+        let cut = if at(req, "render").as_bool() ?? false { "film.preview" } else { "film.plan" }
+        return .Ok("{\"continue\":true,\"calls\":[
+            {\"op\":\"sequence.sample\",\"args\":{${used},\"range\":[0,24],\"stride\":1,\"measures\":[\"trajectory\"]}},
+            {\"op\":${std.json.encode(cut)},\"args\":{${used},${if cut == "film.preview" { "\"frames\":[0,11,12,23]," } else { "" }}\"requestKey\":\"$$task/overhead\"}}
+        ]}")
+    }
+    let .List { items } = at(req, "lastResults.0.result.rows") else { return .Err("The camera was not sampled") }
+    // The fastest turn of the camera, in radians a second. A horizon that flips would turn half around in one frame.
+    let fastest = 0.0f64
+    for i in 0u64..items.len() { fastest = std.f64.max(fastest, at(items[i], "views.0.trajectory.angularSpeedRadiansPerSecond").as_f64() ?? 0.0f64) }
+    if fastest > 3.0f64 { return .Err("The horizon flips: the camera turns ${fastest} radians a second") }
+    let plan = at(req, "lastResults.1.result.plan")
+    .Ok("{\"frames\":${items.len()},\"fastestTurn\":${fastest},\"plan\":${plan.encode()}}")
 }

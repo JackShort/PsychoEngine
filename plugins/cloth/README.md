@@ -1,6 +1,8 @@
 # Cloth
 
-Flags, sails, curtains and garments. Sheets and panels are simulated on the CPU at 60 Hz, so the game can cut them, push them and read their forces. Capes and other garments of a crowd run on the GPU and are only for the picture.
+Flags, sails, curtains and garments. Sheets and panels are simulated on the CPU at 60 Hz, so the game can cut them, push them and read their forces.
+
+**The players do not draw these sheets and garments yet.** A game script can use a sheet, but nobody sees it, and a garment has no effect at all. A capture says so in its `notices` as `cloth_left_out`. For cloth that shows, import a model with [`liveCloth`](../../docs/cloth.md).
 
 ## Use it
 
@@ -10,7 +12,7 @@ Flags, sails, curtains and garments. Sheets and panels are simulated on the CPU 
 
 ## Examples
 
-- [use.venom](examples/use.venom) hangs a sheet on a rail in the wind.
+- [use.venom](examples/use.venom) loads a sail with wind, cuts its seam and measures the opening.
 
 Run it with `script.run` in a blank project.
 

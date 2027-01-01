@@ -5,6 +5,10 @@ namespace pe_player_desktop
 /// A cold capture and every later warm view share the same streams for
 /// the lifetime of this painter, across residency, lighting and film passes.
 struct StillSkin {
+    // #if pe-atmosphere
+    /// The sky that the players show, and not the plain one of a game without the atmosphere plugin
+    sky: pe_atmosphere.PhysicalSkyProvider
+    // #endif pe-atmosphere
     // #if pe-deformer
     host: pe_deformer.DeformerHost = pe_deformer.DeformerHost.new()
     ml: pe_deformer.MlDeformerBridge = pe_deformer.MlDeformerBridge.new()
@@ -12,6 +16,25 @@ struct StillSkin {
     // #if pe-displacement
     finer: pe_displacement.DisplacementState = pe_displacement.DisplacementState.dormant()
     // #endif pe-displacement
+}
+
+fn StillSkin.of(env: world.Environment, compact: bool) -> StillSkin {
+    let _ = env
+    let _ = compact
+    StillSkin {
+        // #if pe-atmosphere
+        sky: pe_atmosphere.PhysicalSkyProvider.of(env, compact)
+        // #endif pe-atmosphere
+    }
+}
+
+/// Lights the next picture as the players do.
+priv fn StillSkin.light(mut skin: StillSkin, mut scene: pe_stage.RunningScene, a: world.Arcade, alpha: f32, lens: Option<world.Lens>) {
+    // #if pe-atmosphere
+    let seen = lens ?? a.camera.interpolated(a.previous_camera, alpha)
+    let eye = pe_math.Vec3.from_array(seen.eye).sub(pe_render.scene_origin(a).truncate())
+    scene.resolve_weather_with(mut skin.sky, a.weather.current(), a.water_y, eye, scene.resolved_sky_seconds(alpha), true)
+    // #endif pe-atmosphere
 }
 
 fn StillSkin.draw(
@@ -32,6 +55,7 @@ fn StillSkin.draw(
             settle, lens)
     }
     // #endif pe-displacement
+    skin.light(mut scene, a, if settle { 1.0f32 } else { pe_math.f32_clamp(alpha, 0.0f32, 1.0f32) }, lens)
     if settle { return scene.settle(mut k, a) }
     scene.draw_lens(mut k, a, alpha, lens, lens is .Some(_))
 }
@@ -42,6 +66,8 @@ fn StillSkin.draw_staged(
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
     settle: bool = false, lens: Option<world.Lens> = .None,
 ) -> Result<gpu.Fence, str> {
+    let whole = if settle { 1.0f32 } else { pe_math.f32_clamp(alpha, 0.0f32, 1.0f32) }
+    skin.light(mut scene, a, whole, lens)
     // #if pe-displacement
     skin.finer.check()?
     let finer = std.mem.replace(mut skin.finer, pe_displacement.DisplacementState.dormant())
@@ -55,7 +81,7 @@ fn StillSkin.draw_staged(
     }
     // #if pe-deformer
     if !scene.motion.deformer_opt_ins.is_empty() {
-        let seen = lens ?? a.camera.interpolated(a.previous_camera, if settle { 1.0f32 } else { pe_math.f32_clamp(alpha, 0.0f32, 1.0f32) })
+        let seen = lens ?? a.camera.interpolated(a.previous_camera, whole)
         let cut = scene.camera_jump(a, settle, seen.cut)
         let _ = prepare_deformers(mut skin.host, mut skin.ml, mut k, mut scene, cut)?
         let dispatched = skin.host.dispatch_count
@@ -150,7 +176,7 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     // #if pe-vegetation
     pe_vegetation_render.install_contacts(mut keeper, pack.project)
     // #endif pe-vegetation
-    let skin = StillSkin {}
+    let skin = StillSkin.of(pack.project.game.environment, tier.is_compact())
     let discover_skin_streams = false
     // #if pe-deformer
     discover_skin_streams = pack.project.plugin_enabled("deformer")

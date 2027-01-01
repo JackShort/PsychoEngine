@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """W7-P2 Differential Functional & Performance Parity Benchmark Suite:
-   `vegetation`, `vehicles`, and `cloth` plugins (Rust `origin/main` vs Venom `origin/venom`).
+   `vegetation`, `vehicles`, and `cloth` plugins (Rust `origin/rust` vs Venom `origin/main`).
 
 Drives BOTH Rust and Venom engines (Wasm `Game` via Node + Native CLI `engine`) on
 identical, non-trivial deterministic workloads across ABBA interleaved repeats using
@@ -1307,7 +1307,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description="Differential parity & performance suite for vegetation, vehicles, and cloth plugins (Rust vs Venom)."
     )
-    ap.add_argument("--rust-home", type=Path, required=True, help="Path to Rust origin/main bench checkout (with target/release/engine & target/client)")
+    ap.add_argument("--rust-home", type=Path, required=True, help="Path to Rust origin/rust bench checkout (with target/release/engine & target/client)")
     ap.add_argument("--rust-engine", type=Path, default=None, help="Optional override for Rust engine binary")
     ap.add_argument("--rust-client", type=Path, default=None, help="Optional override for Rust Wasm client directory")
     ap.add_argument("--venom-home", type=Path, default=None, help="Path to Venom repo root (defaults to workspace or /Users/aster/Documents/PsychoEngine)")

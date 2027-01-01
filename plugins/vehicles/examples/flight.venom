@@ -1,45 +1,191 @@
-// Pure-Venom authoring script converted from `plugins/vehicles/examples/flight.psy` (`caps: []`, `@deterministic`).
-// @use scene
-// @use aircraft
-// @use airfield
-// @use valley
+// A light aircraft takes off by itself and climbs to 40 metres. The plugin computes wings, propeller and wheels from the plan
+// of the preset `aircraft`. The game script is a small autopilot: it moves the rudders and the throttle and never the
+// aircraft. Hold W or S to climb or sink and A or D to turn. C changes the view. The route `circuit` turns right once.
+// Run it with script.run in a blank project. It plays the route and returns what the game script saw.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
+priv const GAME: str = r##"@derive(std.Json)
+struct Drive { target: str, throttle: f32, steer: f32, brake: f32, park: f32 }
+@derive(std.Json)
+struct Stick { target: str, mask: u32, values: Vec<[f32; 2]>, owner: u32 }
+@derive(std.Json)
+struct Which { target: str }
+@derive(std.Json)
+struct Report { contacts: u32 = 0u32 }
+@derive(std.Json)
+struct Accepted { accepted: bool = false }
+@derive(std.Json)
+struct Cam { eye: [f32; 3], target: [f32; 3], fov: f32, cut: bool }
+@derive(std.Json)
+pub struct State {
+    pub view: u64 = 0u64, pub contacts: u32 = 0u32, pub liftoff: u32 = 0u32, pub speed: f32 = 0.0f32
+    pub height: f32 = 0.0f32, pub bank: f32 = 0.0f32, pub at: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
 }
 
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+fn bound(v: f32, low: f32, high: f32) -> f32 { if v < low { low } else if v > high { high } else { v } }
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+/// Turns a vector by a unit quaternion.
+fn turned(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let x = 2.0f32 * (q[1] * v[2] - q[2] * v[1])
+    let y = 2.0f32 * (q[2] * v[0] - q[0] * v[2])
+    let z = 2.0f32 * (q[0] * v[1] - q[1] * v[0])
+    [v[0] + q[3] * x + q[1] * z - q[2] * y, v[1] + q[3] * y + q[2] * x - q[0] * z, v[2] + q[3] * z + q[0] * y - q[1] * x]
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let vehicles = f.plugin("vehicles")
+    let pose = f.pose("airframe")
+    let body = f.body("airframe")
+    let p = pose.translation
+    let (right, up, front) = (turned(pose.rotation, [1.0f32, 0.0f32, 0.0f32]), turned(pose.rotation, [0.0f32, 1.0f32, 0.0f32]), turned(pose.rotation, [0.0f32, 0.0f32, -1.0f32]))
+    if vehicles.query<Which, Report>(mut f, "telemetry", Which { target: "airframe" }) is .Some(told) { s.contacts = told.contacts }
+    let v = body.velocity
+    let speed = dot(v, v).sqrt()
+    let flying = s.contacts == 0u32 && f.tick > 10u32
+    if flying && s.liftoff == 0u32 { s.liftoff = f.tick }
+    let pitch = bound(front[1], -1.0f32, 1.0f32).asin()
+    let bank = bound(right[1], -1.0f32, 1.0f32).asin()
+    let (pitch_rate, bank_rate, yaw_rate) = (dot(body.angular_velocity, right), -dot(body.angular_velocity, front), dot(body.angular_velocity, up))
+    let height = p[1] - 0.778f32
+
+    // Above 31 m/s the nose comes up. Then the climb leads to 40 metres and the wings follow the stick.
+    let rotate = speed > 31.0f32
+    let climb = bound((40.0f32 - height) * 0.35f32, -3.0f32, 2.75f32) + 3.0f32 * f.input("moveY")
+    let turn = if rotate && height > 2.0f32 { -0.43f32 * f.input("moveX") } else { 0.0f32 }
+    let load = if speed > 30.5f32 { speed * speed } else { 930.0f32 }
+    let trim = bound(790.0f32 * 9.81f32 / (0.6125f32 * 16.6f32 * 4.23f32 * load * bank.cos()) - 0.085f32, -0.07f32, 0.13f32)
+    let nose = trim + climb.atan2(if speed > 20.0f32 { speed } else { 20.0f32 })
+    let slip = dot(v, right).atan2(if speed > 10.0f32 { speed } else { 10.0f32 })
+    let roll = if rotate { bound(2.8f32 * (bank - turn) + 0.5f32 * bank_rate, -1.0f32, 1.0f32) } else { 0.0f32 }
+    let lift = if rotate { bound(2.2f32 * (nose - pitch) + (trim - 0.021f32) * 3.05f32 - 0.48f32 * pitch_rate, -1.0f32, 1.0f32) } else { 0.0f32 }
+    let rudder = if rotate { bound(1.4f32 * slip + 0.4f32 * yaw_rate, -1.0f32, 1.0f32) } else { 0.0f32 }
+    let throttle = if height < 30.0f32 { 1.0f32 } else { bound(0.65f32 + 0.1f32 * (40.0f32 - speed) + 0.12f32 * climb, 0.0f32, 1.0f32) }
+
+    // The plan of the preset gives each part its place in this list and its sign.
+    let values: Vec<[f32; 2]> = Vec.filled<[f32; 2]>(12u64, [0.0f32, 0.0f32])
+    values[ELEVATOR] = [-lift, 0.0f32]
+    values[FIN] = [-rudder, 0.0f32]
+    values[PROP] = [throttle, 0.0f32]
+    values[WING_LEFT] = [roll, 0.0f32]
+    values[WING_RIGHT] = [-roll, 0.0f32]
+    vehicles.call(mut f, "stick", "setChannels", Stick { target: "airframe", mask: 31u32, values, owner: 1u32 })
+    let heading = front[0].atan2(-front[2])
+    let steer = if flying { 0.0f32 } else { bound(-0.12f32 * p[0] - 0.5f32 * heading, -0.18f32, 0.18f32) }
+    vehicles.call(mut f, "wheels", "drive", Drive { target: "airframe", throttle: 0.0f32, steer, brake: 0.0f32, park: 0.0f32 })
+    for key in ["stick", "wheels"] {
+        if f.result<Accepted>(key) is .Some(answer) && !answer.accepted { f.blame("The plugin refused ${key}") }
     }
-}
+    s.speed = speed
+    s.height = height
+    s.bank = bank
+    s.at = p
 
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/vehicles/examples/flight.venom\",\"name\":\"flight\",\"opCount\":2,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"scene.query\",\"args\":{\"tag\":\"staged\",\"fields\":[\"id\"],\"limit\":128}},{\"op\":\"vehicles.plan\",\"args\":{\"")
-    out.push_str("preset\":\"aircraft\"}}]}")
+    if f.pressed("view") { s.view = (s.view + 1u64) % 3u64 }
+    let places: [[f32; 3]; 3] = [[3.9f32, 3.1f32, 12.4f32], [-6.8f32, 2.6f32, -8.2f32], [-2.2f32, 1.9f32, 5.7f32]]
+    let at = places[s.view]
+    let (sin, cos) = (-heading.sin(), heading.cos())
+    f.camera(Cam {
+        eye: [p[0] + at[0] * cos + at[2] * sin, p[1] + at[1], p[2] + at[2] * cos - at[0] * sin]
+        target: [p[0], p[1] + 0.3f32, p[2]], fov: 47.0f32, cut: f.pressed("view")
+    })
+}
+"##
+
+priv const CALLS: str = r##"{
+  "calls": [
+    {
+      "op": "scene.patch",
+      "args": {
+        "base": "$revision", "requestKey": "$task/scene",
+        "ops": [
+          {"op": "game.set", "field": "name", "value": "First flight"},
+          {"op": "game.set", "field": "description", "value": "Take off in a light aircraft and fly a turn."},
+          {
+            "op": "game.set", "field": "environment",
+            "value": {"sun": [-0.42, 0.51, -0.77], "sunStrength": 3.8, "exposure": 1.1, "clouds": 0.23, "fog": 0.34, "wind": 0.18, "vegetation": 0}
+          },
+          {"op": "terrain.configure", "value": {"form": "flat", "water": "dry", "turf": "#809253"}},
+          {
+            "op": "game.set", "field": "play.controls",
+            "value": {"move": true, "look": false, "actions": [{"id": "view", "key": "KeyC", "button": 3, "label": "Camera"}]}
+          },
+          {
+            "op": "create", "id": "runway", "at": [0, 0, -300],
+            "components": {"Visual": {"kind": "box", "size": [14, 0.02, 700], "color": "#4a4c50", "roughness": 0.9}}
+          },
+          {
+            "op": "create", "id": "airframe", "at": [0, 0.778, 0],
+            "components": {
+              "Visual": {
+                "kind": "group",
+                "parts": [
+                  {"kind": "box", "size": [1, 1, 4.4], "translation": [0, 0.1, 0], "color": "#f0ead8", "bevel": 0.2},
+                  {"kind": "box", "size": [0.86, 0.5, 1.3], "translation": [0, 0.75, -0.2], "color": "#29475a", "bevel": 0.12},
+                  {"kind": "box", "size": [0.4, 0.5, 1.6], "translation": [0, 0.15, 2.7], "color": "#f0ead8", "bevel": 0.1},
+                  {"kind": "box", "size": [10.4, 0.12, 1.5], "translation": [0, 0.25, 0.1], "color": "#d95b32", "bevel": 0.04},
+                  {"kind": "box", "size": [3.2, 0.08, 0.8], "translation": [0, 0.2, 3.1], "color": "#d95b32", "bevel": 0.03},
+                  {"kind": "box", "size": [0.08, 1.2, 0.9], "translation": [0, 0.85, 3.12], "color": "#d95b32", "bevel": 0.03},
+                  {"kind": "cylinder", "size": [2, 0.02, 2], "translation": [0, 0.1, -2.35], "rotation": [0.7071, 0, 0, 0.7071], "color": "#30343a", "opacity": 0.35}
+                  WHEELS
+                ]
+              },
+              "Body": "$input.plan.body",
+              "PluginData": "$input.plan.pluginData"
+            }
+          },
+          {"op": "game.set", "field": "rules", "value": "game"},
+          {"op": "script.set", "id": "game", "source": "GAME"},
+          {"op": "route.set", "id": "circuit", "route": {"ticks": 1500, "seat": 0, "commands": [PRESSES]}}
+        ]
+      }
+    },
+    {"op": "vehicles.configure", "args": {"base": "$revision", "value": {}, "requestKey": "$task/plugin"}},
+    {"op": "run.start", "args": {"revision": "$revision", "requestKey": "$task/run"}},
+    INPUTS,
+    {"op": "run.step", "args": {"run": "$run", "expectedTick": 0, "ticks": 1500, "requestKey": "$task/step"}},
+    {"op": "play.inspect", "args": {"run": "$run"}}
+  ],
+  "return": {"revision": "$revision", "tick": "$last.tick", "state": "$last.state"}
+}"##
+
+/// The value at a path such as "plan.body", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
 }
 
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    if at(req, "lastResults").is_null() { return .Ok(r##"{"continue":true,"calls":[{"op":"vehicles.plan","args":{"preset":"aircraft"}}]}"##) }
+    let plan = at(req, "lastResults.0.result.plan")
+    let game = GAME.clone()
+    for (word, part) in [("ELEVATOR", "elevator"), ("FIN", "fin"), ("PROP", "prop"), ("WING_LEFT", "wingLeft"), ("WING_RIGHT", "wingRight")] {
+        game = game.replace("[${word}]", "[${at(plan, "actor.bindings.${part}.index").encode()}u64]")
+    }
+    let wheels = ""
+    if at(plan, "components.Vehicle.mounts") is .List { items } {
+        for i in 0u64..4u64 {
+            if i < items.len() {
+                let (x, y, z) = (at(items[i], "0").encode(), at(items[i], "1").as_f64() ?? 0.0, at(items[i], "2").encode())
+                wheels = "${wheels},{\"kind\":\"cylinder\",\"size\":[0.5,0.16,0.5],\"translation\":[${x},${y - 0.38},${z}],\"rotation\":[0,0,0.7071,0.7071],\"color\":\"#222426\"}"
+            }
+        }
+    }
+    let presses: Vec<str> = []
+    let inputs: Vec<str> = []
+    for (tick, held) in [(1000u32, "\"moveX\":1"), (1240u32, "")] {
+        let press = "{\"action\":\"input\",\"id\":\"at${tick}\",\"tick\":${tick},\"input\":{${held}}}"
+        inputs.push("{\"op\":\"run.input\",\"args\":{\"run\":\"$$run\",\"expectedTick\":0,\"requestKey\":\"$$task/${tick}\",\"command\":${press}}}")
+        presses.push(press)
+    }
+    .Ok(CALLS.replace("\"$$input.plan.body\"", at(plan, "body").encode()).replace("\"$$input.plan.pluginData\"", at(plan, "pluginData").encode())
+        .replace("WHEELS", wheels).replace("PRESSES", std.text.join(presses, ",")).replace("INPUTS", std.text.join(inputs, ","))
+        .replace("\"GAME\"", std.json.encode(game)))
 }

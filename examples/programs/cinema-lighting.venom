@@ -1,22 +1,94 @@
-// Pure-Venom portrait spotlight staging on a sealed replay (`examples/programs/cinema-lighting.venom`, `caps: []`).
-// Adds a subject-following warm `#ffe3cc` portrait spot (`position: [1.25, 0.54, 1.55]`,
-// `target: [0.03, -0.46, 0.04]`, lumens 42 -> 86, radius 3.8, inner 17, outer 32), validates,
-// samples endpoints, and pins a `film.plan`.
+// Adds a warm portrait light to one shot of a film. The light follows a subject and grows from the first frame of
+// the shot to the last. The program checks the timeline, samples both ends and pins a plan, without a render.
+// Run cinema-arch.venom first, or name your own film: {"sequence":"arch","take":"stroll","shot":"rail","subject":"face"}.
+// With "keep":true the light is saved in the sequence. Otherwise the project stays as it is.
 
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
+}
+
+// A field of the input as JSON, or what the stage of cinema-arch.venom needs.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
+
+// Which film to look at. `build` pins a finished build. Without it the project is taken as it is now.
+priv fn source(req: std.json.Value) -> str {
+    let build = match req.get_view("build") { .Some(v) => ",\"build\":${v.encode()}", .None => "" }
+    "\"take\":${pick(req, "take", "\"stroll\"")}${build}"
+}
+
+// A copy of an object with one field set.
+priv fn with(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = object else { return object.clone() }
+    let names: Vec<str> = []
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..keys.len() {
+        if keys[i] != key { names.push(keys[i].clone()); out.push(values[i].clone()) }
+    }
+    names.push(key.clone())
+    out.push(value.clone())
+    std.json.Value.Object { keys: names.items, values: out.items }
+}
+
+// The timeline with another version of one shot.
+priv fn with_shot(timeline: std.json.Value, id: str, shot: std.json.Value) -> std.json.Value {
+    let shots: Vec<std.json.Value> = []
+    if at(timeline, "shots") is .List { items } {
+        for i in 0u64..items.len() {
+            shots.push(if (at(items[i], "id").as_str() ?? "") == id { shot.clone() } else { items[i].clone() })
+        }
+    }
+    with(timeline, "shots", std.json.Value.List { items: shots.items })
+}
+
+priv fn find_shot(timeline: std.json.Value, id: str) -> std.json.Value {
+    if at(timeline, "shots") is .List { items } {
+        for i in 0u64..items.len() { if (at(items[i], "id").as_str() ?? "") == id { return items[i].clone() } }
+    }
+    std.json.Value.Null
+}
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let shot = cur.str_or("shot", "hero") catch { _ => "hero" }
-    let subject = cur.str_or("subject", "actor") catch { _ => "actor" }
-    let first = cur.u64_or("firstFrame", 0u64) catch { _ => 0u64 }
-    let last = cur.u64_or("lastFrame", 48u64) catch { _ => 48u64 }
-
-    let light_pos = Vec3.new(1.25f32, 0.54f32, 1.55f32)
-    let light_tgt = Vec3.new(0.03f32, -0.46f32, 0.04f32)
-
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"script\":\"examples/programs/cinema-lighting.venom\",\"shot\":\"${shot}\",\"portrait\":{\"follow\":\"${subject}\",\"lookAt\":\"${subject}\",\"color\":\"#ffe3cc\",\"tracks\":{\"position\":[${light_pos.x},${light_pos.y},${light_pos.z}],\"target\":[${light_tgt.x},${light_tgt.y},${light_tgt.z}],\"lumens\":{\"keys\":[{\"frame\":${first},\"value\":42},{\"frame\":${last},\"value\":86}]},\"radius\":3.8,\"inner\":17,\"outer\":32}},")
-    out.push_str("\"steps\":[{\"op\":\"sequence.validate\"},{\"op\":\"sequence.sample\",\"frames\":[${first},${last}]},{\"op\":\"film.plan\",\"requestKey\":\"cinema-lighting/portrait\"}]}")
-    .Ok(out.into_str_lossy())
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let step = at(req, "step").as_u64() ?? 0u64
+    let name = pick(req, "sequence", "\"arch\"")
+    if step == 0u64 {
+        return .Ok("{\"nextInput\":${input},\"calls\":[{\"op\":\"sequence.read\",\"args\":{\"sequence\":${name},\"revision\":\"$$revision\"}}]}")
+    }
+    if step == 2u64 {
+        let sample = at(req, "lastResults.1.result.rows")
+        return .Ok("{\"valid\":${at(req, "lastResults.0.result.valid").encode()},\"light\":[${at(sample, "0.views.0.camera.lighting.filmLights").encode()},${at(sample, "1.views.0.camera.lighting.filmLights").encode()}],\"plan\":${at(req, "lastResults.2.result.id").encode()},\"revision\":\"$$revision\"}")
+    }
+    let timeline = at(req, "lastResults.0.result.timeline")
+    let id = at(std.json.Value.parse("[${pick(req, "shot", "\"rail\"")}]") catch { _ => return .Err("shot is a name") }, "0").as_str() ?? ""
+    let shot = find_shot(timeline, id)
+    if shot.is_null() { return .Err("The sequence has no shot ${id}") }
+    let first = at(shot, "range.0").as_u64() ?? 0u64
+    let last = (at(shot, "range.1").as_u64() ?? 1u64) - 1u64
+    let subject = pick(req, "subject", "\"face\"")
+    let portrait = "{\"follow\":${subject},\"lookAt\":${subject},\"color\":\"#ffe3cc\",\"tracks\":{
+        \"position\":[-1.25,0.54,-1.55],\"target\":[0.03,-0.2,0.04],\"radius\":3.8,\"inner\":17,\"outer\":32,
+        \"lumens\":{\"keys\":[{\"frame\":${first},\"value\":42},{\"frame\":${last},\"value\":86}]}}}"
+    let lights = match shot.get_view("lights") { .Some(v) => v.to_owned(), .None => std.json.Value.parse("{}") catch { _ => std.json.Value.Null } }
+    let lit = with(lights, "portrait", std.json.Value.parse(portrait) catch { _ => return .Err("subject is a name") })
+    let film = with_shot(timeline, id, with(shot, "lights", lit)).encode()
+    let used = "\"sequence\":${film},${source(req)}"
+    let save = if at(req, "keep").as_bool() ?? false {
+        ",{\"op\":\"sequence.patch\",\"args\":{\"base\":\"$$revision\",\"sequence\":${name},\"timeline\":${film},\"requestKey\":\"$$task/light\"}}"
+    } else { "" }
+    .Ok("{\"continue\":true,\"calls\":[
+        {\"op\":\"sequence.validate\",\"args\":{${used}}},
+        {\"op\":\"sequence.sample\",\"args\":{${used},\"frames\":[${first},${last}],\"width\":640,\"height\":360}},
+        {\"op\":\"film.plan\",\"args\":{${used},\"preset\":\"preview\",\"shot\":${std.json.encode(id)},\"requestKey\":\"$$task/plan\"}}${save}
+    ]}")
 }

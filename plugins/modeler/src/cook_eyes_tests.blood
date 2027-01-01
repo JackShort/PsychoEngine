@@ -1,0 +1,62 @@
+/// An eye keeps its iris in the finished model, in the file for the game and in the exported one.
+namespace pe_modeler
+
+/// Two eyes of one material, beside a painted block or alone.
+priv fn eye_model(painted: bool) -> Option<kernel.Model> {
+    let rep = recipe.Report {}
+    provide { recipe.Recipe.Live(recipe.params_of("{}")) } {
+        let eye = recipe.material("eye", .Plain, recipe.MaterialMore { color: "#e9e4dc", iris: "#2a7a3c", surface: recipe.surface(.Eye, recipe.SurfaceMore {}) })
+        recipe.part("left", recipe.ellipsoid(0.03, 0.03, 0.03).shift([-0.05, 0.2, 0.0]), recipe.PartMore { material: eye })
+        recipe.part("right", recipe.ellipsoid(0.03, 0.03, 0.03).shift([0.05, 0.2, 0.0]), recipe.PartMore { material: eye })
+        if painted {
+            let brick = recipe.material("brick", .Brick, recipe.MaterialMore { color: "#9a5a44" })
+            recipe.part("block", recipe.box(0.2, 0.1, 0.1).shift([0.0, 0.05, 0.0]), recipe.PartMore { material: brick })
+        }
+        rep = recipe.report()
+    }
+    let .Some(doc) = rep.document else { return .None }
+    let cache = kernel.eval.Cache.new()
+    let .Ok((model, _)) = (try kernel.eval.evaluate(doc, mut cache)) else { return .None }
+    let made = move model
+    if (try finish_model(mut made, doc.finish, 512u32, std.BTreeMap.new(), .None)) is .Err(_) { return .None }
+    .Some(move made)
+}
+
+test "the game gets the iris of an eye, beside painted parts and without any" {
+    let .Some(draft) = Quality.of("draft") else { assert false; return }
+    for painted in [true, false] {
+        let .Some(m) = eye_model(painted) else { assert false; return }
+        let .Ok(cooked) = (try cook_kernel_model("eyes", m, draft)) else { assert false; return }
+        let set = mesh_set_from_model_file(cooked.file, 0u64)
+        let many = 0u64
+        for p in set.pieces {
+            if p.material_name != "eye" { continue }
+            many += 1
+            let .Some(f) = p.finish else { assert false; return }
+            let .Some(slot) = f.texture else { assert false; return }
+            let .Ok(span) = (try model_map_span(set.maps[slot.to_u64()].view_of(), slot)) else { assert false; return }
+            let .Ok(tile) = (try art.decode_material_tile(set.maps[slot.to_u64()].view_of(), span)) else { assert false; return }
+            let edge = tile.edge.to_u64()
+            let at = |u: f64, v: f64| -> [u8; 3] {
+                let o = ((v * edge.to_f64()).to_u64() * edge + (u * edge.to_f64()).to_u64()) * 4
+                [tile.color[o], tile.color[o + 1], tile.color[o + 2]]
+            }
+            assert at(0.5, 0.5)[1] < 40u8
+            let iris = at(0.6, 0.5)
+            assert iris[1] > iris[0] && iris[1] > iris[2]
+            assert at(0.75, 0.5)[0] > 200u8
+            // The point that looks forward lies in the middle of the picture.
+            let front = 0u64
+            for i in 0..p.positions.len() { if p.positions[i].z < p.positions[front].z { front = i } }
+            assert std.f32.abs(p.uvs[front][0] - 0.5f32) < 0.03f32 && std.f32.abs(p.uvs[front][1] - 0.5f32) < 0.03f32
+        }
+        assert many == 2
+    }
+}
+
+test "two eyes of one material share one picture, behind the shared one" {
+    let .Some(m) = eye_model(true) else { assert false; return }
+    let slots: Vec<u32> = []
+    for p in portable_recipe_mesh(m).pieces { if p.eye { if p.finish is .Some(f) { if f.texture is .Some(slot) { slots.push(slot) } } } }
+    assert slots.len() == 2 && slots[0] == slots[1] && slots[0] == 1u32
+}

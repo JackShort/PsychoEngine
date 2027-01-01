@@ -1,48 +1,46 @@
-// Pure-Venom authoring script converted from `plugins/vfx/examples/grid.psy` (`caps: []`, `@deterministic`).
-// Derived presentation only. The committed particles form a straight
-// line. An instance-local program lifts the visible line into a wave.
-// Run with {} or supply source and iterations. Pass the returned settings to the sheet topic for a picture.
+// Changes only the picture of an effect. The simulated particles stay in a straight line, and two display functions
+// lift the visible line into a wave: `tide` fills a small grid and `crest` reads it for each particle.
+// `reference` is what one particle looks like at tick 24. Nothing changes in the project. Pass `settings` to vfx.sheet
+// for a picture.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
+priv const TIDE: str = r##"function tide(p,inputs,dt){
+  const wave=sin(p.position.x*3.6+p.age*8)
+  return {field:vec4(wave*inputs.gain,wave,p.position.y,p.id)}
+}"##
 
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+priv const CREST: str = r##"function crest(p,inputs,dt){
+  const d=p.field.x
+  const color=vec4(1+p.field.y,0.5,1-p.field.y,p.tint.w)
+  return {position:p.position+vec3(0,d,0),tint:color}
+}"##
+
+priv const EFFECT: str = r##"{
+  "schema": 1, "id": "surf", "quality": "fixed",
+  "params": {"height": {"type": "number", "unit": "m", "min": 0, "max": 1, "default": 0.08}},
+  "emitters": [
+    {
+      "id": "foam", "capacity": 72, "spawn": {"bursts": [{"time": 0, "count": 36}]},
+      "shape": {"type": "line", "from": [-0.75, 1, 0], "to": [0.75, 1, 0]},
+      "init": {"life": 2, "width": 0.094, "velocity": [0.07, 0.03, 0], "tint": [0.03, 1.4, 1.8, 0.68]},
+      "render": [{"type": "sprite", "blend": "add", "emissive": true}],
+      "presentation": {
+        "id": "crest", "version": 1, "stage": "presentation",
+        "grid": {
+          "id": "tide", "version": 1, "stage": "grid", "plane": "xy",
+          "origin": [-1.8, 0.5, 0], "extent": [3.6, 1], "iterations": 2,
+          "inputs": {"gain": {"param": "height"}}, "writes": ["field"], "source": "$TIDE"
+        },
+        "writes": ["position", "tint"], "source": "$CREST"
+      }
     }
-}
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/vfx/examples/grid.venom\",\"name\":\"grid\",\"opCount\":1,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"vfx.previewDisplay\",\"args\":{\"effect\":{\"schema\":1,\"id\":\"surf\",\"quality\":\"fixed\",\"params\":{\"height\":{\"type\":")
-    out.push_str("\"number\",\"unit\":\"m\",\"min\":0,\"max\":1,\"default\":0.08}},\"emitters\":[{\"id\":\"foam\",\"capacity\":72,\"spawn\":{\"bursts\":[{\"time\":0,\"count\":36}]},\"shape\":{\"type\":\"line\",\"from\":[-0.75,1,0],\"to\":[0.75,1,0]},\"init\":{\"life\":2,\"width\":0")
-    out.push_str(".094,\"velocity\":[0.07,0.03,0],\"tint\":[0.03,1.4,1.8,0.68]},\"render\":[{\"type\":\"sprite\",\"blend\":\"add\",\"emissive\":true}],\"presentation\":{\"id\":\"crest\",\"version\":1,\"stage\":\"presentation\",\"grid\":{\"id\":\"tide\",\"version\":1,\"stage\"")
-    out.push_str(":\"grid\",\"plane\":\"xy\",\"origin\":[-1.8,0.5,0],\"extent\":[3.6,1],\"iterations\":2,\"inputs\":{\"gain\":{\"param\":\"height\"}},\"writes\":[\"field\"],\"source\":\"grid\"},\"writes\":[\"position\",\"tint\"],\"source\":\"@deterministic\\npub fn step(state")
-    out.push_str(": str, input: str) -> Result<str, str> {\\n    let _ = input\\n    // Pure-Venom fixed-step callback (plugins: none; methods: step)\\n    .Ok(state.clone())\\n}\"}}]},\"emitter\":\"foam\",\"instanceTick\":24,\"particle\":{\"position\":")
-    out.push_str("[-0.4,1,0],\"size\":0.094,\"tint\":[0.03,1.4,1.8,0.68]},\"params\":{\"height\":0.34}}}]}")
-}
+  ]
+}"##
 
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    let effect = EFFECT.replace("\"$$TIDE\"", std.json.encode(TIDE)).replace("\"$$CREST\"", std.json.encode(CREST))
+    .Ok("{\"calls\":[{\"op\":\"vfx.previewDisplay\",\"args\":{\"effect\":${effect},\"emitter\":\"foam\",\"instanceTick\":24,\"params\":{\"height\":0.34},
+            \"particle\":{\"position\":[-0.4,1,0],\"size\":0.094,\"tint\":[0.03,1.4,1.8,0.68]}}}],
+        \"return\":{\"digest\":\"$$last.report.digest\",\"program\":\"$$last.report.emitters.0.presentation\",\"reference\":\"$$last.report.displaySample\",
+        \"settings\":{\"effect\":${effect},\"seed\":7,\"target\":[0,1,0],\"vfov\":40,\"distancesM\":[3],\"seconds\":[0.2,0.4],\"resolution\":[448,320]}}}")
 }

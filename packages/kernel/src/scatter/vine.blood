@@ -1,0 +1,249 @@
+/// Vines: stems that grow from a root over a finished shape, cling to it and go around what is bare.
+///
+/// Places all over the surface become a net, in which each one knows its neighbours along the surface. Stems
+/// run along the cheapest ways through that net, from the roots to ends that lie evenly apart (after Xu and
+/// Mould, "Procedural Tree Modeling with Guiding Vectors", 2015). A way never leaves the surface, so it goes
+/// around a window by itself. `vine_stems.blood` makes stems and leaves of the ways.
+namespace kernel.scatter
+
+/// Places of the net within the distance at which shoots end.
+priv const FINE: f64 = 5.0
+/// Neighbours are at most so many steps of the net apart.
+priv const SIGHT: f64 = 2.2
+priv const NO_PLACE: u32 = 4_294_967_295
+
+/// The way from one place of the net to a neighbour, and its metres, more of them where it is hard to go.
+@derive(Copy)
+priv struct Link {
+    to: u32
+    cost: f64
+}
+priv struct Net {
+    /// The last ones are the roots.
+    spots: Vec<Spot>
+    links: Vec<Vec<Link>>
+    roots: u64
+}
+
+/// Stems as places that each hang on the one before it, which has a lower number.
+priv struct Tree {
+    spots: Vec<Spot>
+    /// Itself for a root.
+    back: Vec<u32>
+    /// The one after it on the same stem: of several, the one that carries most.
+    next: Vec<u32>
+    /// Metres of stem that it carries.
+    load: Vec<f64>
+}
+
+/// A vine on `over`, without `over` itself. `pool` has the shapes that say where it may grow.
+pub fn vine(over: kernel.Solid, roots: [[f64; 3]], growth: recipe.VineGrowth, leaves: [kernel.Solid], foliage: recipe.VineLeaves, seed: u32, pool: [kernel.Shape]) -> kernel.Solid fails { kernel.Fault } {
+    let bed = Bed { ground: kernel.coat.Ground.new(over), size: if over.bounds() is .Some(b) { DVec3.length(b.size()) } else { 0.0 } }
+    let limits = Limits {
+        on: areas_of(growth.on, over, pool)?, bare: areas_of(growth.bare, over, pool)?, facing: .None
+        above: growth.above ?? lowest(over, growth), below: growth.below ?? kernel.INFINITY, near: .None
+    }
+    let from = [DVec3.from_array(r) for r in roots]
+    let net = net_of(bed, limits, from, growth, seed.to_u64())?
+    let tree = tree_of(net, growth, seed.to_u64())?
+    settle(bed, limits, mut tree)
+    weigh(mut tree)
+    let stems = stems_of(bed, tree, growth.width)
+    let ground = if over.bounds() is .Some(b) { b.min.y } else { -kernel.INFINITY }
+    let all = foliage_of(stems, leaves, foliage, growth.width, ground, seed.to_u64())?
+    for s in stems { all.push(stem_solid(s, ground)) }
+    let total = 0u64
+    for s in all { total += s.triangles.len() }
+    if total > kernel.MAX_TRIANGLES {
+        fail kernel.Fault.new("too_many_triangles", "This vine has $total triangles, over the limit of ${kernel.MAX_TRIANGLES}.")
+            .with_fix("Use simpler leaves, or raise `leaf_every` or `every`.")
+    }
+    joined(all)?
+}
+
+/// Above the face that a shape stands on, which no vine gets under, unless it is told where to grow.
+priv fn lowest(over: kernel.Solid, growth: recipe.VineGrowth) -> f64 {
+    if !growth.on.is_empty() { return -kernel.INFINITY }
+    if over.bounds() is .Some(b) { b.min.y + 1.0e-6 } else { -kernel.INFINITY }
+}
+
+/// The places that a vine with these roots can get to, and the ways between them.
+priv fn net_of(bed: Bed, limits: Limits, from: [DVec3], growth: recipe.VineGrowth, seed: u64) -> Net fails { kernel.Fault } {
+    let ground = bed.ground
+    let grain = kernel.max(growth.every / FINE, growth.width * 1.5)
+    let until = areas_near(ground.solid, from, growth.reach)
+    let tries = kernel.coat.last_of(until) / (grain * grain) * TRIED
+    if tries > MOST_TRIES {
+        fail kernel.Fault.new("vine_too_fine", "The surface around the roots is too large for shoots that end ${kernel.short(growth.every)} m apart.")
+            .with_fix("every: ${kernel.short(growth.every * std.f64.sqrt(tries / MOST_TRIES) * 1.05)}")
+    }
+    let inside = |p: DVec3| -> bool { for r in from { if kernel.distance(r, p) <= growth.reach { break true } } else { false } }
+    let found = kernel.coat.spots_where(ground, until, kernel.coat.whole(std.f64.ceil(tries)), seed + 1, |r: kernel.coat.Root, p: DVec3| -> bool { inside(p) && allows(limits, ground, r, p) })
+    let all = [Spot { point: ground.point(r), normal: ground.normal(r), back: .None } for r in found]
+    let spots = [all[i].clone() for i in spaced(all, grain, seed)]
+    if spots.is_empty() {
+        fail kernel.Fault.new("vine_nowhere", "The vine finds no place to grow: within ${kernel.short(growth.reach)} m of its roots nothing of the surface is within all its limits.")
+            .with_fix("Look at the roots, and leave out one of on, bare, above and below to see which one is too tight.")
+    }
+    let open = spots.len()
+    for k in 0..from.len() {
+        let near = 0u64
+        for i in 1..open { if kernel.distance_squared(spots[i].point, from[k]) < kernel.distance_squared(spots[near].point, from[k]) { near = i } }
+        let start = if ground.nearest(from[k]) is .Some(seen) { seen.at } else { from[k] }
+        if kernel.distance(start, spots[near].point) > grain * SIGHT {
+            let at = [kernel.round(x * 1.0e3) / 1.0e3 for x in spots[near].point.to_array()]
+            fail kernel.Fault.new("vine_root", "Root ${k + 1} is ${kernel.short(kernel.distance(from[k], spots[near].point))} m from any surface that the vine may grow on.")
+                .with_fix("the nearest place for it is ${kernel.shown(at)}")
+        }
+        spots.push(Spot { point: start, normal: spots[near].normal, back: .None })
+    }
+    let links: Vec<Vec<Link>> = [[] for _ in spots]
+    let cells = Map.new<kernel.coat.Cell, Vec<u32>>()
+    for i in 0..spots.len() {
+        let cell = kernel.coat.cell_of(spots[i].point, grain * SIGHT)
+        let list = cells.remove(cell) ?? []
+        list.push(i.to_u32())
+        cells.insert(cell, move list)
+    }
+    let goal = if growth.toward is .Some(way) { kernel.unit_or_zero(DVec3.from_array(way)) * (growth.pull ?? 0.0) } else { DVec3.ZERO }
+    let hard = Hard { goal, wander: growth.wander ?? 0.0, every: growth.every, seed }
+    std.sync.SimPool.par_chunks_mut(mut links.slice_mut(0, links.len()), 64, |k: u64, mut slots: [Vec<Link>]| {
+        for s in 0..slots.len() { slots[s] = links_from(ground, limits, hard, spots, cells, grain * SIGHT, open, k * 64 + s) }
+    })
+    Net { spots: move spots, links: move links, roots: from.len() }
+}
+/// The [[kernel.coat.areas]] of a body, without the triangles that lie further than `reach` from all of `from`.
+priv fn areas_near(solid: kernel.Solid, from: [DVec3], reach: f64) -> Vec<f64> {
+    let sum: f64 = 0.0
+    let until: Vec<f64> = Vec.with_capacity(solid.triangles.len())
+    for t in 0..solid.triangles.len() {
+        let c = solid.corners(t)
+        let (low, high) = (kernel.min3(kernel.min3(c[0], c[1]), c[2]), kernel.max3(kernel.max3(c[0], c[1]), c[2]))
+        let near = for p in from { if DVec3.length(kernel.max3(kernel.max3(low - p, p - high), DVec3.ZERO)) <= reach { break true } } else { false }
+        if near { sum += DVec3.length(solid.cross(t)) / 2.0 }
+        until.push(sum)
+    }
+    until
+}
+
+/// What makes a way longer than its metres.
+@derive(Copy)
+priv struct Hard {
+    /// The way to grow, as long as it is strong.
+    goal: DVec3
+    wander: f64
+    every: f64
+    seed: u64
+}
+/// The same for both directions but for the pull.
+priv fn Hard.cost(h: Hard, a: Spot, b: Spot, i: u64, j: u64) -> f64 {
+    let run = b.point - a.point
+    let long = DVec3.length(run)
+    let n = kernel.normalize_or(a.normal + b.normal, a.normal)
+    // Only what the surface lets through of it: on level ground nothing pulls up.
+    let goal = h.goal - n * DVec3.dot(h.goal, n)
+    let against = DVec3.length(goal) - DVec3.dot(run, goal) / kernel.max(long, 1.0e-12)
+    let dice = kernel.coat.dice_of(h.seed << 32 ^ std.num.min(i, j) << 20 ^ std.num.max(i, j))
+    let rough = kernel.coat.chance(mut dice)
+    // Hills about as wide as a few shoots bend whole stems, and the dice only their steps.
+    let hill = kernel.max(kernel.organic.hills(kernel.over((a.point + b.point) * 0.5, h.every * 2.0), h.seed), 0.0)
+    long * (1.0 + 2.0 * against) * (1.0 + h.wander * (1.5 * rough * rough + 4.0 * hill))
+}
+/// The neighbours of place `i` that a stem can get to along the surface.
+priv fn links_from(ground: kernel.coat.Ground, limits: Limits, hard: Hard, spots: [Spot], cells: Map<kernel.coat.Cell, Vec<u32>>, sight: f64, open: u64, i: u64) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let a = spots[i]
+    let c = kernel.coat.cell_of(a.point, sight)
+    for x in -1i64..2i64 { for y in -1i64..2i64 { for z in -1i64..2i64 {
+        let .Some(list) = cells.lookup(kernel.coat.Cell { x: c.x + x, y: c.y + y, z: c.z + z }) else { continue }
+        for to in list {
+            let j = to.to_u64()
+            let b = spots[j]
+            let far = kernel.distance(a.point, b.point)
+            // The other side of something thin is no neighbour, but one around a corner is.
+            if j == i || far > sight || DVec3.dot(a.normal, b.normal) < -0.5 { continue }
+            // The middle is a third of the way off at a corner and half of it over a hole.
+            let middle = (a.point + b.point) * 0.5
+            let .Some(near) = ground.body.nearest(middle, far * 0.4 + 1.0e-9) else { continue }
+            if i < open && j < open && !allows(limits, ground, ground.root(near.triangle, near.point), near.point) { continue }
+            out.push(Link { to, cost: hard.cost(a, b, i, j) })
+        }
+    } } }
+    out
+}
+
+/// A place that the search has come to. The nearest comes first, and of two as near the earlier.
+@derive(Copy)
+priv struct Front {
+    cost: f64
+    place: u32
+}
+impl Ord for Front {
+    fn cmp(a: Front, b: Front) -> Ordering {
+        let o = unwrap.f64_total_cmp(b.cost, a.cost)
+        if o == .Equal { unwrap.u32_cmp(b.place, a.place) } else { o }
+    }
+    fn unordered(_v: Front) -> bool { false }
+}
+
+/// The ways to ends that lie `every` apart, all within `reach` of a root.
+priv fn tree_of(net: Net, growth: recipe.VineGrowth, seed: u64) -> Tree fails { kernel.Fault } {
+    let count = net.spots.len()
+    // What crooked ways cost more on the whole, so that `reach` stays what it says.
+    let reach = growth.reach * (1.0 + 0.55 * (growth.wander ?? 0.0))
+    let cost = Vec.filled<f64>(count, kernel.INFINITY)
+    let back = [i.to_u32() for i in 0..count]
+    let open = std.BinaryHeap.from_vec([Front { cost: 0.0, place: i.to_u32() } for i in count - net.roots..count])
+    for i in count - net.roots..count { cost[i] = 0.0 }
+    while open.pop() is .Some(top) {
+        let i = top.place.to_u64()
+        if top.cost > cost[i] { continue }
+        for l in net.links[i] {
+            let (j, through) = (l.to.to_u64(), top.cost + l.cost)
+            if through > reach || through >= cost[j] { continue }
+            cost[j] = through
+            back[j] = top.place
+            open.push(Front { cost: through, place: l.to })
+        }
+    }
+    let reached = [i for i in 0..count - net.roots if cost[i] < kernel.INFINITY]
+    let used = Vec.filled<bool>(count, false)
+    for k in spaced([net.spots[i].clone() for i in reached].view_of(), growth.every, seed ^ 0xe4d5) {
+        let i = reached[k]
+        while !used[i] {
+            used[i] = true
+            i = back[i].to_u64()
+        }
+    }
+    let order = [i for i in 0..count if used[i]]
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let o = unwrap.f64_total_cmp(cost[a], cost[b])
+        if o == .Equal { Ord.cmp(a, b) } else { o }
+    })
+    if order.len() < 2 {
+        fail kernel.Fault.new("vine_nowhere", "The vine cannot grow: no way along the surface leads from its roots to anywhere within ${kernel.short(growth.reach)} m.")
+            .with_fix("Move the roots onto the surface, or raise `reach`.")
+    }
+    let to = Vec.filled<u32>(count, NO_PLACE)
+    for k in 0..order.len() { to[order[k]] = k.to_u32() }
+    Tree {
+        spots: [net.spots[i].clone() for i in order], back: [to[back[i].to_u64()] for i in order]
+        next: Vec.filled<u32>(order.len(), NO_PLACE), load: Vec.filled<f64>(order.len(), 0.0)
+    }
+}
+
+/// What each place carries, and on which of its branches the stem goes on.
+priv fn weigh(mut t: Tree) {
+    let most = Vec.filled<f64>(t.spots.len(), 0.0)
+    for k in 0..t.spots.len() {
+        let i = t.spots.len() - 1 - k
+        let b = t.back[i].to_u64()
+        if b == i { continue }
+        let with = t.load[i] + kernel.distance(t.spots[i].point, t.spots[b].point)
+        t.load[b] += with
+        if with > most[b] {
+            most[b] = with
+            t.next[b] = i.to_u32()
+        }
+    }
+}

@@ -11,8 +11,8 @@ Cars, boats, aircraft, hovercraft and tugs built from wheels, engines, propeller
 ## Examples
 
 - [use.venom](examples/use.venom) drives a car across flat ground.
-- [boat.venom](examples/boat.venom) puts a motor boat on the water of the Ocean plugin. Its game script does nothing yet.
-- [drive.venom](examples/drive.venom) plans a sports car and [flight.venom](examples/flight.venom) an aircraft. They leave the project alone.
+- [boat.venom](examples/boat.venom) steers a launch with a propeller and a rudder across the water of the Ocean plugin.
+- [flight.venom](examples/flight.venom) lets a small autopilot take off with the preset `aircraft` and climb. The keys turn it.
 
 Run them with `script.run` in a blank project.
 

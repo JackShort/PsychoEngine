@@ -2,6 +2,8 @@
 
 Groups of people, birds or fish that keep formations, follow shared routes, queue at counters and give way to each other. Up to 256 members have a physical body, and 5,000 more can walk in lanes without one.
 
+**The players do not draw the walkers in lanes and the audience yet.** A member is an actor, so it shows the model that you give it.
+
 ## Use it
 
 - `crowds.configure` turns the plugin on for a project and `crowds.clear` removes it. `crowds.create` starts a group recipe, `crowds.plan` checks its capacity and `crowds.query` reads a run.

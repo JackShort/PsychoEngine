@@ -1,37 +1,74 @@
-// Pure-Venom attachment separation & IK residual measurement (`examples/programs/cinema-contact.venom`, `caps: []`).
-// Validates 1..=8 attachment checks (`distanceMeters`, `toleranceMeters` >= 0) and emits
-// `sequence.sample` with `screenBounds` measurement and Euclidean anchor distance verification.
+// Measures the distance between two points on actors in a frame of a film, such as a hand and the cup that it holds.
+// The points are entities or names from `bindings`. The program fails if a distance is off by more than its tolerance.
+// Run cinema-arch.venom first, or name your own film: {"sequence":"arch","take":"stroll","frame":144,
+// "checks":[{"a":"face","b":"friend","distanceMeters":1.664,"toleranceMeters":0.01}]}, with one to eight checks.
 
-@deterministic
-pub fn measure_separation(a: Vec3, b: Vec3, expected_m: f32, tol_m: f32) -> (f32, f32, bool) {
-    let dist = (a - b).length()
-    let err = if dist >= expected_m { dist - expected_m } else { expected_m - dist }
-    (dist, err, err <= tol_m)
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
 }
 
+// A field of the input as JSON, or what the stage of cinema-arch.venom needs.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
+
+// Which film to look at. `build` pins a finished build. Without it the project is taken as it is now.
+priv fn source(req: std.json.Value) -> str {
+    let build = match req.get_view("build") { .Some(v) => ",\"build\":${v.encode()}", .None => "" }
+    "\"take\":${pick(req, "take", "\"stroll\"")}${build}"
+}
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let checks_opt = cur.opt_field("checks") catch { _ => .None }
-    let count = 0u64
-    if checks_opt is .Some(cc) {
-        let iter = cc
-        while true {
-            let elem = iter.next_elem() catch { _ => .None }
-            if elem is .Some(ec) {
-                let expected = (ec.f64_or("distanceMeters", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-                let tol = (ec.f64_or("toleranceMeters", 0.01f64) catch { _ => 0.01f64 }).to_f32()
-                if expected < 0.0f32 || tol < 0.0f32 {
-                    return .Err("Distance and tolerance must be nonnegative metres")
-                }
-                count += 1u64
-            } else { break }
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    if at(req, "step").is_null() {
+        let checks = std.json.Value.parse(pick(req, "checks", "[{\"a\":\"face\",\"b\":\"friend\",\"distanceMeters\":1.664,\"toleranceMeters\":0.01}]")) catch { _ => return .Err("Expected checks") }
+        let .List { items } = checks else { return .Err("checks is a list") }
+        if items.len() == 0u64 || items.len() > 8u64 { return .Err("Give one to eight checks") }
+        let names: Vec<str> = []
+        for i in 0u64..items.len() {
+            for side in ["a", "b"] {
+                let name = at(items[i], side).encode()
+                if !names.contains(name) { names.push(name) }
+            }
+            if (at(items[i], "distanceMeters").as_f64() ?? -1.0f64) < 0.0f64 || (at(items[i], "toleranceMeters").as_f64() ?? 0.01f64) < 0.0f64 {
+                return .Err("distanceMeters and toleranceMeters are metres, 0 or more")
+            }
         }
+        return .Ok("{\"continue\":true,\"checks\":${checks.encode()},\"calls\":[{\"op\":\"sequence.sample\",\"args\":{\"sequence\":${pick(req, "sequence", "\"arch\"")},${source(req)},
+            \"frame\":${pick(req, "frame", "144")},\"subjects\":[${std.text.join(names, ",")}],\"measures\":[\"screenBounds\"]}}]}")
     }
-    if count < 1u64 || count > 8u64 {
-        return .Err("Supply a sequence source and one to eight attachment checks")
+    let kept = std.json.Value.parse(state) catch { _ => return .Err("Expected the state of the last step") }
+    let seen = at(req, "lastResults.0.result.rows.0.views.0.subjects")
+    let place = |name: std.json.Value| {
+        let found = std.json.Value.Null
+        if seen is .List { items } {
+            for i in 0u64..items.len() { if at(items[i], "id") == name { found = at(items[i], "worldAnchor") } }
+        }
+        found
     }
-    let (sample_d, sample_e, ok) = measure_separation(Vec3.ZERO, Vec3.ZERO, 0.0f32, 0.01f32)
-    .Ok("{\"script\":\"examples/programs/cinema-contact.venom\",\"op\":\"sequence.sample\",\"measures\":[\"screenBounds\"],\"checksCount\":${count},\"units\":\"m\",\"probe\":{\"distance\":${sample_d},\"error\":${sample_e},\"pass\":${ok}}}")
+    let .List { items } = at(kept, "checks") else { return .Err("Expected checks") }
+    let rows: Vec<str> = []
+    for i in 0u64..items.len() {
+        let (a, b) = (place(at(items[i], "a")), place(at(items[i], "b")))
+        if a.is_null() || b.is_null() { return .Err("Check ${i}: one of the two points is not in this frame") }
+        let sum = 0.0f64
+        for axis in ["0", "1", "2"] {
+            let d = (at(a, axis).as_f64() ?? 0.0f64) - (at(b, axis).as_f64() ?? 0.0f64)
+            sum += d * d
+        }
+        let distance = std.f64.sqrt(sum)
+        let error = std.f64.abs(distance - (at(items[i], "distanceMeters").as_f64() ?? 0.0f64))
+        if error > (at(items[i], "toleranceMeters").as_f64() ?? 0.01f64) { return .Err("Check ${i}: the points are ${distance} m apart, ${error} m off") }
+        rows.push("{\"distanceMeters\":${distance},\"errorMeters\":${error}}")
+    }
+    .Ok("{\"ok\":true,\"checks\":[${std.text.join(rows, ",")}]}")
 }
