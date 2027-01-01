@@ -389,7 +389,8 @@ fn PairWatch.measure(
         } else {
             if !box.intersects(t.bodies[p.b.to_u64()].here) { continue }
         }
-        near.push(p.pair)
+        let pair = t.pairs[k].pair
+        near.push(pair)
         let carry = false
         let shift = 0.0
         if p.known && !t.planar {
@@ -399,28 +400,17 @@ fn PairWatch.measure(
             carry = p.carried != NONE_U32 && way <= CARRIED_SHIFT && turn <= CARRIED_TURN
         }
         let swept = sweeps && p.ccd && t.outruns(p, rules)
-        if swept { toi.push(p.pair) }
+        if swept { toi.push(pair) }
         let margin = if swept || p.senses { PHYS_MARGIN } else { rules.spec }
         if p.known && !t.planar && p.apart - shift > margin + APART_SLACK { continue }
         carry = carry && p.margin >= margin
         looks.push(PairLook { at: k.to_u32(), margin, carry })
-        patches.push(WitnessedPatch { pair: p.pair, patch: Patch.empty(), swept })
-        load += if carry { 1u64 } else { pair_load(entries, bodies, p.pair) }
+        patches.push(WitnessedPatch { pair, patch: Patch.empty(), swept })
+        load += if carry { 1u64 } else { pair_load(entries, bodies, pair) }
     }
 
     let count = looks.len()
-    let threads = std.sync.SimPool.configured_threads()
-    if count >= 4u64 && threads > 1u64 && load >= PAIRS_SHARED_LOAD {
-        let share = std.num.max((count + threads * 4u64 - 1u64) / (threads * 4u64), 4u64)
-        let all = patches.slice_mut(0u64, count)
-        let own: view PairWatch = t
-        let asked = looks.view_of()
-        std.sync.SimPool.par_chunks_mut(mut all, share, |ci, mut chunk| {
-            for k in 0u64..chunk.len() { chunk[k].patch = own.look(entries, bodies, terrain, asked[ci * share + k]) }
-        })
-    } else {
-        for k in 0u64..count { patches[k].patch = t.look(entries, bodies, terrain, looks[k]) }
-    }
+    t.look_all(entries, bodies, terrain, looks.view_of(), load >= PAIRS_SHARED_LOAD, mut patches.slice_mut(0u64, count))
 
     // What touches stays, and everybody remembers what was measured.
     let kept = 0u64
@@ -428,7 +418,8 @@ fn PairWatch.measure(
         let look = looks[k]
         if look.carry { tally.carried += 1u64 } else {
             tally.measured += 1u64
-            t.remember(look, patches[k].patch)
+            let patch = patches[k].patch
+            t.remember(look, patch)
         }
         if patches[k].patch.count == 0u64 { continue }
         if kept != k { patches[kept] = patches[k] }
@@ -436,6 +427,23 @@ fn PairWatch.measure(
     }
     patches.truncate(kept)
     patches
+}
+
+/// Threads share the work if it is worth it.
+priv fn PairWatch.look_all(
+    t: PairWatch, entries: [std.Cow<BodyEntry>], bodies: [Rigid], terrain: Terrain,
+    looks: [PairLook], shared: bool, mut patches: [WitnessedPatch],
+) {
+    let count = looks.len()
+    let threads = std.sync.SimPool.configured_threads()
+    if shared && count >= 4u64 && threads > 1u64 {
+        let share = std.num.max((count + threads * 4u64 - 1u64) / (threads * 4u64), 4u64)
+        std.sync.SimPool.par_chunks_mut(mut patches, share, |ci, mut chunk| {
+            for k in 0u64..chunk.len() { chunk[k].patch = t.look(entries, bodies, terrain, looks[ci * share + k]) }
+        })
+    } else {
+        for k in 0u64..count { patches[k].patch = t.look(entries, bodies, terrain, looks[k]) }
+    }
 }
 
 @deterministic
