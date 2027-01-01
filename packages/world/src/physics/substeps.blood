@@ -164,13 +164,33 @@ priv fn kick_substep<W: pe_plugin.WaterField>(
     .Ok(())
 }
 
+/// Threads share this many bodies at a time
+priv const DRIFT_SHARE: u64 = 128u64
+
+/// Moves everybody by `dt` who does not ride on another, except those who have `moved` already, if it is not empty.
+/// Each goes its own way, so threads can share them.
+fn drift_all_free(entries: [std.Cow<BodyEntry>], mut bodies: [Rigid], moved: [bool], dt: f64) -> Result<(), str> {
+    let n = bodies.len()
+    let lost = std.sync.Atomic.new<bool>(false)
+    std.sync.SimPool.par_chunks_mut(mut bodies, DRIFT_SHARE, |ci, mut chunk| {
+        for k in 0u64..chunk.len() {
+            if !moved.is_empty() && moved[ci * DRIFT_SHARE + k] { continue }
+            if (chunk[k].frame is .Some(_)) && chunk[k].is_dynamic() { continue }
+            if chunk[k].drift_free(entries, dt) is .Err(_) { std.sync.Atomic.store<bool>(lost, true, std.sync.Ordering.Relaxed) }
+        }
+    })
+    if !std.sync.Atomic.load<bool>(lost, std.sync.Ordering.Relaxed) { return .Ok(()) }
+    // The first that left the world says so, whoever found it.
+    for i in 0u64..n {
+        if bodies[i].enabled && !bodies[i].sleeping && !(bodies[i].kind is .Static) { bodies[i].check_state_in(entries)? }
+    }
+    .Ok(())
+}
+
 /// Moves all bodies by a substep: first what others ride on, then the riders with it.
-@deterministic
 fn drift_substep(entries: [std.Cow<BodyEntry>], rules: TickRules, mut bodies: [Rigid]) -> Result<(), str> {
     let from = ridden_states(bodies)
-    for i in 0u64..bodies.len() {
-        if bodies[i].frame is .None || !bodies[i].is_dynamic() { bodies[i].drift_free(entries, rules.h)? }
-    }
+    drift_all_free(entries, mut bodies, [], rules.h)?
     if from.is_empty() { return .Ok(()) }
     let to = ridden_states(bodies)
     for i in 0u64..bodies.len() {
