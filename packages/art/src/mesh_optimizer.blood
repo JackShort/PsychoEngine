@@ -647,7 +647,7 @@ fn mesh_simplify(
     let .Some(st) = q_simplify_prepare(idx, pos, attr, weights, locks, spec) else { return q_invalid() }
     if st.ids.len() <= st.target { return q_result(move st.ids, 0.0f32, 0.0f32) }
     let work = QSimplifyWork.new(st)
-    q_simplify_run(mut st, mut work)
+    q_simplify_run(mut st, mut work, q_pick_alone)
     q_simplify_finish(move st, work.worst, work.off)
 }
 
@@ -658,28 +658,33 @@ priv struct QSimplifyWork {
     changes: Vec<u32>
     locked: Vec<bool>
     chunks: Vec<Vec<QCollapse>>
-    threads: u64
     worst: f32
     off: f32
     geometric_error: f32
 }
 
-priv fn QSimplifyWork.new(st: QSimplifyState, threads: u64 = 1u64) -> QSimplifyWork {
+priv fn QSimplifyWork.new(st: QSimplifyState) -> QSimplifyWork {
     QSimplifyWork {
         candidates: Vec.with_capacity<QCollapse>(st.capacity)
         order: Vec.filled<u32>(st.capacity, 0u32)
         changes: Vec.filled<u32>(st.n, 0u32)
         locked: Vec.filled<bool>(st.n, false)
-        chunks: [], threads, worst: 0.0f32, off: 0.0f32, geometric_error: 0.0f32,
+        chunks: [], worst: 0.0f32, off: 0.0f32, geometric_error: 0.0f32,
     }
 }
 
-/// Collapses edges until the target or the limit of `st` is reached. It can go on with a higher limit.
 @overflow(wrap)
-priv fn q_simplify_run(mut st: QSimplifyState, mut w: QSimplifyWork) {
+priv fn q_pick_alone(st: QSimplifyState, mut w: QSimplifyWork) {
+    q_pick(mut w.candidates, st.capacity, st.ids.view_of(), st.top, st.metric)
+}
+
+/// Collapses edges until the target or the limit of `st` is reached. It can go on with a higher limit. `pick` finds the
+/// next candidates, so that only those who want workers for this need any.
+@overflow(wrap)
+priv fn q_simplify_run(mut st: QSimplifyState, mut w: QSimplifyWork, pick: |QSimplifyState, mut QSimplifyWork| -> ()) {
     while st.ids.len() > st.target {
         st.adj.rebuild(st.ids.view_of(), st.top.root.view_of())
-        q_pick_parallel(mut w.candidates, st.capacity, st.ids.view_of(), st.top, st.metric, mut w.chunks, w.threads)
+        pick(st, mut w)
         if w.candidates.is_empty() { break }
         q_order(mut w.order, w.candidates.view_of())
         let goal = (st.ids.len() - st.target) / 3u64
@@ -708,7 +713,10 @@ pub fn mesh_simplify_levels(
     let levels = Vec.with_capacity<(Vec<u32>, MeshoptSimplifyResult)>(limits.len())
     if spec.options & MESHOPT_OPT_PRUNE != 0u32 || sizes.len() < spec.vertex_count.to_u64() { return levels }
     let .Some(st) = q_simplify_prepare(idx, pos, attr, weights, locks, spec) else { return levels }
-    let work = QSimplifyWork.new(st, threads)
+    let work = QSimplifyWork.new(st)
+    let pick = |s: QSimplifyState, mut w: QSimplifyWork| {
+        q_pick_parallel(mut w.candidates, s.capacity, s.ids.view_of(), s.top, s.metric, mut w.chunks, threads)
+    }
     let last = -1.0f32
     for limit in limits {
         if !(limit >= last) { break }
@@ -723,7 +731,7 @@ pub fn mesh_simplify_levels(
         }
         st.ids.truncate(kept)
         st.limit = if st.error_scale == 0.0f32 { std.f32.MAX } else { limit * limit / (st.error_scale * st.error_scale) }
-        q_simplify_run(mut st, mut work)
+        q_simplify_run(mut st, mut work, pick)
         let ids = Vec.with_capacity<u32>(st.ids.len())
         for id in st.ids.view_of() { ids.push(if st.source.is_empty() { id } else { st.source[id.to_u64()] }) }
         levels.push(q_result(move ids, std.f32.sqrt(work.worst) * st.error_scale, std.f32.sqrt(work.off) * st.error_scale))
@@ -739,8 +747,11 @@ pub fn mesh_simplify_parallel(
 ) -> (Vec<u32>, MeshoptSimplifyResult) {
     let .Some(st) = q_simplify_prepare(idx, pos, attr, weights, locks, spec) else { return q_invalid() }
     if st.ids.len() <= st.target { return q_result(move st.ids, 0.0f32, 0.0f32) }
-    let work = QSimplifyWork.new(st, std.sync.SimPool.configured_threads())
-    q_simplify_run(mut st, mut work)
+    let threads = std.sync.SimPool.configured_threads()
+    let work = QSimplifyWork.new(st)
+    q_simplify_run(mut st, mut work, |s: QSimplifyState, mut w: QSimplifyWork| {
+        q_pick_parallel(mut w.candidates, s.capacity, s.ids.view_of(), s.top, s.metric, mut w.chunks, threads)
+    })
     q_simplify_finish(move st, work.worst, work.off)
 }
 

@@ -42,35 +42,63 @@ priv fn cf_stones() -> (Vec<art.ModelVertex>, Vec<u32>) {
     (move vertices, move indices)
 }
 
-/// The part of the surface whose light is that of a face that looks another way, by 45 degrees or more.
-priv fn cf_wrong(vertices: [art.ModelVertex], indices: [u32]) -> f32 {
+/// The part of the surface whose light is more than 45 degrees off that of the source in the same place.
+priv fn cf_wrong(vertices: [art.ModelVertex], indices: [u32], source: [u32]) -> f32 {
+    let corner = |ids: [u32], i: u64| -> pe_math.Vec3 { pe_math.Vec3.from_array(vertices[ids[i].to_u64()].pos) }
+    let across = |ids: [u32], t: u64| -> pe_math.Vec3 {
+        corner(ids, t * 3u64 + 1u64).sub(corner(ids, t * 3u64)).cross(corner(ids, t * 3u64 + 2u64).sub(corner(ids, t * 3u64)))
+    }
     let all = 0.0f32
     let wrong = 0.0f32
     for t in 0u64..(indices.len() / 3u64) {
-        let corner = |k: u64| -> pe_math.Vec3 { pe_math.Vec3.from_array(vertices[indices[t * 3u64 + k].to_u64()].pos) }
-        let across = corner(1u64).sub(corner(0u64)).cross(corner(2u64).sub(corner(0u64)))
+        let way = across(indices, t)
+        let mid = corner(indices, t * 3u64).add(corner(indices, t * 3u64 + 1u64)).add(corner(indices, t * 3u64 + 2u64)).scale(1.0f32 / 3.0f32)
+        // Without the tree: the faces of a stone are flat, so the nearest one says what the light is.
+        let shown = pe_math.Vec3.zero()
+        let best = std.f32.MAX
+        for s in 0u64..(source.len() / 3u64) {
+            let own = across(source, s)
+            if own.dot(way) <= 0.0f32 { continue }
+            let off = closest_on_tri(mid, corner(source, s * 3u64), corner(source, s * 3u64 + 1u64), corner(source, s * 3u64 + 2u64)).sub(mid).length()
+            if off < best { best = off; shown = own }
+        }
         for k in 0u64..3u64 {
             let n = vertices[indices[t * 3u64 + k].to_u64()].normal
             let light = pe_math.Vec3.new(n[0u64].to_f32(), n[1u64].to_f32(), n[2u64].to_f32())
-            all += across.length()
-            if light.dot(across) < 0.707f32 * light.length() * across.length() { wrong += across.length() }
+            all += way.length()
+            if light.dot(shown) < 0.707f32 * light.length() * shown.length() { wrong += way.length() }
         }
     }
     wrong / all
 }
 
-test "what is left of a stone is lit the way its faces look" {
+test "what is left of a stone is lit like the stone" {
     let (stones, faces) = cf_stones()
-    assert cf_wrong(stones.view_of(), faces.view_of()) < 0.001f32
-    let .Some(draft) = build_cluster_draft_on(1u64, stones.view_of(), faces.view_of(), 200u64, ClusterSettings {}, 0u32, 0u32) else { assert false; return }
-    cluster_turn_faces(mut stones, faces.view_of(), mut draft)
+    let source = faces.view_of()
+    assert cf_wrong(stones.view_of(), source, source) < 0.001f32
+    let .Some(draft) = build_cluster_draft_on(1u64, stones.view_of(), source, 200u64, ClusterSettings {}, 0u32, 0u32) else { assert false; return }
+    cluster_turn_find(stones.view_of(), source, mut draft, 1u64)
+    // It is stored like this, and the same for any number of workers.
+    let stored = cluster_draft_write([.Some(move draft)])
+    let .Some(again) = build_cluster_draft_on(1u64, stones.view_of(), source, 200u64, ClusterSettings {}, 0u32, 0u32) else { assert false; return }
+    std.sync.SimPool.with_threads<()>(4u64, || { cluster_turn_find(stones.view_of(), source, mut again, 4u64) })
+    assert cluster_draft_write([.Some(move again)]) == stored
+    let .Some(read) = cluster_draft_read(stored.view_of(), 1u64, stones.len()) else { assert false; return }
+    let .Some(draft) = std.mem.take(mut read[0u64]) else { assert false; return }
+    assert cluster_draft_read(stored.view_of()[0u64..stored.len() - 1u64], 1u64, stones.len()) is .None
+    let before = 0.0f32
+    for (indices, _) in draft.apex { before = pe_math.f32_max(before, cf_wrong(stones.view_of(), indices.view_of(), source)) }
+    assert before > 0.1f32
+    let places = stones.len()
+    cluster_turn_faces(mut stones, mut draft)
+    assert stones.len() > places
     let coarser = 0u64
     for i in 0u64..draft.group.nodes.len() {
         if draft.group.nodes[i].children[1u64] == 0u32 { continue }
         coarser += 1u64
-        assert cf_wrong(stones.view_of(), draft.indices[i].view_of()) < 0.02f32
+        assert cf_wrong(stones.view_of(), draft.indices[i].view_of(), source) < 0.03f32
     }
     assert coarser > 5u64
     assert draft.apex.len() > 1u64
-    for (indices, _) in draft.apex { assert cf_wrong(stones.view_of(), indices.view_of()) < 0.02f32 }
+    for (indices, _) in draft.apex { assert cf_wrong(stones.view_of(), indices.view_of(), source) < 0.03f32 }
 }
