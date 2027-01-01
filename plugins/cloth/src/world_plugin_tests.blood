@@ -1443,6 +1443,60 @@ test "cloth_describe_create_compile_response_schema_rust_parity" {
     assert !jhas(dep, "probe")
 }
 
+/// Where a sheet hangs after wind blew it at a post for a while. With `named` its Fabric names the post as a
+/// support, and otherwise it meets the bodies of the scene.
+priv fn blown(post: world.Body, at: f32, named: bool) -> Vec<pe_math.Vec3> needs { std.test.Asserts } {
+    let none = Vec.new<pe_math.Vec3>()
+    let .Ok(args) = try std.json.Value.parse("{\"preset\":\"sheet\",\"shape\":{\"columns\":4,\"rows\":4},\"compact\":\"auto\"}") else { assert false; return none }
+    let .Ok(made) = try cook_tool("create", args) else { assert false; return none }
+    let .Some(.Object { keys, values }) = jget(made, "records") else { assert false; return none }
+    let sheet = world.Entity.new("curtain", "Curtain")
+    sheet.transform.translation = [0.0f32, 1.8f32, 0.0f32]
+    for i in 0u64..keys.len() {
+        let record = jclone(values[i])
+        if keys[i].contains("Surface") { jset(mut record, "sceneContact", jbool(!named)) }
+        if keys[i] == "Fabric" && named { jset(mut record, "supports", std.json.Value.parse("[\"post\"]") catch { _ => jnull() }) }
+        let _ = sheet.plugin_data.insert("cloth.${keys[i]}", jencode_canonical(record))
+    }
+    let game = world.Game.default("blown", "Blown")
+    game.terrain = .Some(world.Terrain.flat(0.0f32))
+    game.play = .Some(world.Play.default())
+    let _ = game.plugin_configs.insert("cloth", "{\"windCoupling\":1.0,\"substeps\":2,\"iterations\":2}")
+    let scene = world.SceneData.new("main")
+    let cam = world.Entity.new("camera", "camera")
+    cam.transform.translation = [0.0f32, 2.0f32, 6.0f32]
+    cam.camera = .Some(world.CameraSpec { target: [0.0f32, 0.0f32, 0.0f32], fov: 60.0f32, near_meters: .None, far_meters: .None })
+    scene.entities.push(move cam)
+    scene.entities.push(move sheet)
+    let stone = world.Entity.new("post", "Post")
+    stone.transform.translation = [0.0f32, 1.2f32, at]
+    stone.body = .Some(post.clone_body())
+    scene.entities.push(move stone)
+    let plugins = OneCloth.new(pe_math.Vec3.new(0.0f32, 0.0f32, 10.0f32), pe_math.Vec3.zero())
+    let .Ok(run) = world.Run.start_with(world.Project.new(move game, move scene), "", world.StillModule.new(), plugins, 13u32) else { assert false; return none }
+    assert run.step_n(40u32) is .Ok(_)
+    let .Some(cloth) = run.plugins.cloth else { assert false; return none }
+    let .Some(hanging) = cloth.state.sheets.get_view("curtain") else { assert false; return none }
+    hanging.x.clone()
+}
+
+test "cloth passes through a body that passes through the layer of the cloth" {
+    let post = world.Body.default()
+    post.kind = .Static
+    post.shape = .Capsule { radius: 0.25f32, half_height: 1.0f32 }
+    for named in [false, true] {
+        let alone = blown(post, 50.0f32, named)
+        let stopped = blown(post, 0.35f32, named)
+        assert !alone.is_empty() && stopped != alone
+        for (overlaps, group, through) in [(1u32, 0u32, true), (2u32, 0u32, false), (0u32, 7u32, false)] {
+            let other = post.clone_body()
+            other.overlaps = overlaps
+            other.group = group
+            std.test.assert_eq("named ${named}, overlaps ${overlaps}, group ${group}", blown(other, 0.35f32, named), if through { alone.clone() } else { stopped.clone() })
+        }
+    }
+}
+
 test "cloth_3d_ceiling_contact_and_spatial_atmosphere_volumes" {
     // 1. 3D cave/ceiling contact (`ClothTerrain.ceiling` -> `below: true`, inverted downward normal)
     let ceil = ClothTerrain.ceiling(1.5f32)

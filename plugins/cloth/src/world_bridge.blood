@@ -31,8 +31,7 @@ pub struct RigidBody {
     pub enabled: bool
     pub sensor: bool
     pub mass: f32
-    pub layer: u32
-    pub mask: u32
+    pub bits: pe_plugin.CollisionBits
     pub shape: RigidShape
 }
 
@@ -42,8 +41,7 @@ pub fn RigidBody.default_static_box(half_extents: [f32; 3]) -> RigidBody {
         enabled: true
         sensor: false
         mass: 0.0f32
-        layer: 1u32
-        mask: 0xffff_ffffu32
+        bits: pe_plugin.CollisionBits.default()
         shape: .Box { half_extents }
     }
 }
@@ -54,8 +52,7 @@ pub fn RigidBody.default_dynamic(mass: f32, shape: RigidShape) -> RigidBody {
         enabled: true
         sensor: false
         mass
-        layer: 1u32
-        mask: 0xffff_ffffu32
+        bits: pe_plugin.CollisionBits.default()
         shape
     }
 }
@@ -124,10 +121,7 @@ pub fn ClothPhysicsWorld.clone_world(w: ClothPhysicsWorld) -> ClothPhysicsWorld 
     }
     for i in 0u64..w.bodies.len() {
         if w.bodies.key_at(i) is .Some(k) && w.bodies.val_at_view(i) is .Some(v) {
-            let _ = out.bodies.insert(k.to_owned(), RigidBody {
-                kind: v.kind, enabled: v.enabled, sensor: v.sensor,
-                mass: v.mass, layer: v.layer, mask: v.mask, shape: v.shape,
-            })
+            let _ = out.bodies.insert(k.to_owned(), v.to_owned())
         }
     }
     for i in 0u64..w.poses.len() {
@@ -152,10 +146,7 @@ pub fn ClothPhysicsWorld.insert(mut w: ClothPhysicsWorld, id: str, body: RigidBo
 
 pub fn ClothPhysicsWorld.body(w: ClothPhysicsWorld, id: str) -> Option<RigidBody> {
     match w.bodies.get_view(id) {
-        .Some(v) => .Some(RigidBody {
-            kind: v.kind, enabled: v.enabled, sensor: v.sensor,
-            mass: v.mass, layer: v.layer, mask: v.mask, shape: v.shape,
-        })
+        .Some(v) => .Some(v.to_owned())
         .None => .None
     }
 }
@@ -211,8 +202,7 @@ pub fn ClothPhysicsWorld.apply(mut w: ClothPhysicsWorld, id: str, action: BodyAc
 pub fn world_physics_query_sphere(
     wp: world.Physics,
     ignore_id: str,
-    layer: u32,
-    mask: u32,
+    bits: pe_plugin.CollisionBits,
     center: pe_math.Vec3,
     disp: pe_math.Vec3,
     radius: f32,
@@ -220,14 +210,10 @@ pub fn world_physics_query_sphere(
 ) -> Option<SceneHit> {
     let void_t = world.Terrain.flat(0.0f32)
     void_t.form = .Void
-    let filter = world.QueryFilter {
-        layer: if layer == 0u32 { 0xffff_ffffu32 } else { layer }
-        mask: if layer == 0u32 { 0xffff_ffffu32 } else { mask }
-        ignore: if ignore_id.is_empty() { .None } else { .Some(ignore_id.clone()) }
-        sensors: false
-        terrain: false
-        limit: 4u64
-    }
+    let filter = if bits.layer == 0u32 { world.QueryFilter.default() } else { world.QueryFilter.of_bits(bits) }
+    filter.ignore = if ignore_id.is_empty() { .None } else { .Some(ignore_id.clone()) }
+    filter.terrain = false
+    filter.limit = 4u64
     let q = if sweep {
         world.PhysicsQuery.Sweep {
             shape: world.Shape.Sphere { radius }
@@ -264,15 +250,14 @@ pub fn world_physics_query_sphere(
 pub fn ClothPhysicsWorld.query_sphere(
     w: ClothPhysicsWorld,
     ignore_id: str,
-    layer: u32,
-    mask: u32,
+    bits: pe_plugin.CollisionBits,
     center: pe_math.Vec3,
     disp: pe_math.Vec3,
     radius: f32,
     sweep: bool,
 ) -> Option<SceneHit> {
     if w.world_physics is .Some(wp) {
-        return world_physics_query_sphere(wp, ignore_id, layer, mask, center, disp, radius, sweep)
+        return world_physics_query_sphere(wp, ignore_id, bits, center, disp, radius, sweep)
     }
     let best: Option<SceneHit> = .None
     for idx in 0u64..w.bodies.len() {
@@ -280,7 +265,7 @@ pub fn ClothPhysicsWorld.query_sphere(
         if id == ignore_id { continue }
         let .Some(body) = w.bodies.val_at_view(idx) else { continue }
         if !body.enabled || body.sensor { continue }
-        if layer != 0u32 && ((layer & body.mask) == 0u32 || (mask & body.layer) == 0u32) { continue }
+        if bits.layer != 0u32 && !bits.meets(body.bits) { continue }
         let .Some(pose) = w.pose(id.to_owned()) else { continue }
         if !pose.enabled { continue }
         let obs = obstacle_from_body_pose(body, pose)

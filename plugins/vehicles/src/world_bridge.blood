@@ -48,8 +48,7 @@ pub struct RigidBody {
     pub kind: BodyKind
     pub enabled: bool
     pub sensor: bool
-    pub layer: u32
-    pub mask: u32
+    pub bits: pe_plugin.CollisionBits
     pub terrain: bool
     pub mass: f32
     pub inertia: Option<[f32; 3]>
@@ -65,9 +64,6 @@ pub struct RigidBody {
     pub ccd: bool
     pub shape: RigidShape
     pub surface: Option<str>
-    /// The layers that it passes through, and its group, as in `world.Body`
-    pub overlaps: u32 = 0u32
-    pub group: u32 = 0u32
 }
 
 pub fn RigidBody.default_dynamic(mass: f32, shape: RigidShape) -> RigidBody {
@@ -75,8 +71,7 @@ pub fn RigidBody.default_dynamic(mass: f32, shape: RigidShape) -> RigidBody {
         kind: .Dynamic
         enabled: true
         sensor: false
-        layer: 1u32
-        mask: 0xffff_ffffu32
+        bits: pe_plugin.CollisionBits.default()
         terrain: true
         mass
         inertia: .None
@@ -100,8 +95,7 @@ pub fn RigidBody.default_static_box(half_extents: [f32; 3]) -> RigidBody {
         kind: .Static
         enabled: true
         sensor: false
-        layer: 1u32
-        mask: 0xffff_ffffu32
+        bits: pe_plugin.CollisionBits.default()
         terrain: true
         mass: 0.0f32
         inertia: .None
@@ -123,14 +117,13 @@ pub fn RigidBody.default_static_box(half_extents: [f32; 3]) -> RigidBody {
 pub fn RigidBody.clone_body(b: RigidBody) -> RigidBody {
     RigidBody {
         kind: b.kind, enabled: b.enabled, sensor: b.sensor,
-        layer: b.layer, mask: b.mask, terrain: b.terrain,
+        bits: b.bits, terrain: b.terrain,
         mass: b.mass, inertia: b.inertia, inertia_orientation: b.inertia_orientation,
         center_of_mass: b.center_of_mass, gravity_scale: b.gravity_scale,
         linear_damping: b.linear_damping, angular_damping: b.angular_damping,
         friction: b.friction, buoyancy: b.buoyancy, lock_rotation: b.lock_rotation,
         can_sleep: b.can_sleep, ccd: b.ccd, shape: b.shape,
         surface: match b.surface { .Some(s) => .Some(s.clone()), .None => .None },
-        overlaps: b.overlaps, group: b.group,
     }
 }
 
@@ -231,8 +224,7 @@ pub struct BodySnapshot {
     pub kind: BodyKind
     pub enabled: bool
     pub sensor: bool
-    pub layer: u32
-    pub mask: u32
+    pub bits: pe_plugin.CollisionBits
     pub terrain: bool
     pub translation: pe_math.Vec3
     pub rotation: [f32; 4]
@@ -243,25 +235,16 @@ pub struct BodySnapshot {
     pub gravity_scale: f32
     pub friction: f32
     pub buoyancy: f32
-    /// The layers that it passes through, and its group, as in `world.Body`
-    pub overlaps: u32 = 0u32
-    pub group: u32 = 0u32
 }
 
 /// What the suspension of this body finds on the layers of `mask`: all that is solid to the body, and not itself
 @deterministic
-pub fn BodySnapshot.filter(b: BodySnapshot, mask: u32) -> QueryFilter {
-    QueryFilter {
-        layer: b.layer
-        mask: b.mask & mask
-        ignore: .Some(b.id.clone())
-        sensors: false
-        terrain: true
-        limit: 8u64
-        overlaps: b.overlaps
-        own_layer: b.layer
-        group: b.group
-    }
+pub fn BodySnapshot.filter(b: BodySnapshot, mask: u32) -> world.QueryFilter {
+    let f = world.QueryFilter.of_bits(b.bits)
+    f.mask = b.bits.mask & mask
+    f.ignore = .Some(b.id.clone())
+    f.limit = 8u64
+    f
 }
 
 @deterministic
@@ -309,31 +292,18 @@ pub enum BodyAction {
     MassProperties { patch: MassPropertiesPatch }
 }
 
-pub struct QueryFilter {
-    pub layer: u32
-    pub mask: u32
-    pub ignore: Option<str>
-    pub sensors: bool
-    pub terrain: bool
-    pub limit: u64
-    /// The layers that the body which asks passes through, its own, and its group
-    pub overlaps: u32 = 0u32
-    pub own_layer: u32 = 0u32
-    pub group: u32 = 0u32
-}
-
 pub enum PhysicsQuery {
     Ray {
         origin: [f32; 3]
         direction: [f32; 3]
         distance: f32
-        filter: QueryFilter
+        filter: world.QueryFilter
     }
     SweepSphere {
         radius: f32
         translation: [f32; 3]
         displacement: [f32; 3]
-        filter: QueryFilter
+        filter: world.QueryFilter
     }
 }
 

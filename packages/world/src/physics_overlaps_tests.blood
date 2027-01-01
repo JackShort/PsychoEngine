@@ -298,6 +298,42 @@ test "filters come first, and the ground is never passed through" {
 /// its own group, and whether it passes.
 priv const PASSAGES: [(u32, u32, bool); 4] = [(0u32, 0u32, false), (FLESH, 0u32, true), (0u32, 7u32, true), (0u32, 8u32, false)]
 
+/// Whoever gives `CollisionBits` another field comes by here. Deal it values of its own.
+priv fn dealt(seed: u32) -> pe_plugin.CollisionBits {
+    let one_of = |salt: u32, of: [u32; 4]| -> u32 { of[pe_codec.digest_bytes(std.bytes.of_str("${seed} ${salt}"))[0u64].to_u64() % 4u64] }
+    pe_plugin.CollisionBits {
+        layer: one_of(1u32, [BLADE, FLESH, WALL, BLADE | WALL])
+        mask: one_of(2u32, [std.u32.MAX, std.u32.MAX, BLADE | FLESH, FLESH | WALL])
+        overlaps: one_of(3u32, [0u32, 0u32, FLESH, WALL])
+        group: one_of(4u32, [0u32, 0u32, 7u32, 8u32])
+    }
+}
+
+test "the solver, a question and a walker follow one rule, and no copy of a body loses a part of it" {
+    let solid = 0u32
+    for seed in 0u32..200u32 {
+        let (a, b) = (dealt(seed * 2u32), dealt(seed * 2u32 + 1u32))
+        let one = cube(1u32, [0.3f32, 0.3f32, 0.3f32])
+        one.set_bits(a)
+        let other = cube(1u32, [0.3f32, 0.3f32, 0.3f32])
+        other.set_bits(b)
+        assert one.bits() == a && one.clone_body().bits() == a && one.with_shape(.Sphere { radius: 1.0f32 }).bits() == a
+        let w = Physics.default()
+        w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+        assert w.insert("one", one, [0.0f32, 0.0f32, 0.0f32], LEVEL) is .Ok(_)
+        assert w.insert("other", other, [0.5f32, 0.0f32, 0.0f32], LEVEL) is .Ok(_)
+        w = kept(w)
+        assert w.entries[1u64].view().body.view().bits() == b && pe_walk.WalkBodies.look(w, 1u64).bits == b
+        let meets = a.meets(b)
+        std.test.assert_eq("${a} asks for ${b}", QueryFilter.of_bits(a).admits("other", other), meets)
+        assert w.step_at(no_ground(), -1000.0f32, 1u32) is .Ok(_)
+        let held = match event_of(w, "one", "other") { .Some(e) => !e.sensor, .None => false }
+        std.test.assert_eq("${a} touches ${b}", held, meets)
+        if meets { solid += 1u32 }
+    }
+    assert solid > 20u32 && solid < 180u32
+}
+
 test "a walking body passes through what it names and what shares its group, and a ray still finds it" {
     for (overlaps, group, through) in PASSAGES {
         let w = Physics.default()

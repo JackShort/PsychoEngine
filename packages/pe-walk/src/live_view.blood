@@ -113,7 +113,7 @@ pub fn Seen.text(s: Seen, actor: Option<str>) -> str {
 @derive(Copy)
 struct LiveBody {
     place: u32
-    bits: CollisionBits
+    bits: pe_plugin.CollisionBits
     /// Of its pose
     mark: BlockerMark
     /// Its box
@@ -123,7 +123,7 @@ struct LiveBody {
 /// All of them that collide with the same bodies, whatever their group
 @derive(Copy)
 struct LiveKind {
-    bits: CollisionBits
+    bits: pe_plugin.CollisionBits
     count: u64
     sum: BlockerMark
 }
@@ -212,7 +212,7 @@ pub fn NavMesh.live_bodies<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(me
     let at = 0u64
     for i in 0u64..physics.len() {
         let b = physics.look(i)
-        if !b.enabled || b.sensor || (b.mask & layers) == 0u32 || (b.layer & masks) == 0u32 { continue }
+        if !b.enabled || b.sensor || (b.bits.mask & layers) == 0u32 || (b.bits.layer & masks) == 0u32 { continue }
         if i < skip.len() && skip[i] { continue }
         let id = physics.name(i)
         let baked = if mesh.is_tiled {
@@ -224,7 +224,7 @@ pub fn NavMesh.live_bodies<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(me
         }
         if baked { continue }
         let mark = BlockerMark.from_pose(id, b.at, b.turn)
-        let bits = b.bits()
+        let bits = b.bits
         if bits.group != 0u32 {
             groups.push((bits.group, bodies.len().to_u32()))
             bits.group = 0u32
@@ -233,7 +233,7 @@ pub fn NavMesh.live_bodies<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(me
         if kind == kinds.len() { kinds.push(LiveKind { bits, count: 0u64, sum: BlockerMark.zero() }) }
         kinds[kind].count += 1u64
         kinds[kind].sum = kinds[kind].sum.plus(mark)
-        bodies.push(LiveBody { place: i.to_u32(), bits: b.bits(), mark, box: physics.bounds(i) })
+        bodies.push(LiveBody { place: i.to_u32(), bits: b.bits, mark, box: physics.bounds(i) })
         places.push(i.to_u32())
     }
     groups.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(b.1)))
@@ -269,7 +269,7 @@ pub fn LiveShared.collect<X, B: WalkBodies>(mesh: NavMesh, physics: B, all: Live
     let sum = BlockerMark.zero()
     let filter = profile.filter(NO_PLACE)
     for b in all.bodies {
-        if !filter.bits().meets(b.bits) { continue }
+        if !filter.bits.meets(b.bits) { continue }
         count += 1u64
         sum = sum.plus(b.mark)
         let NearBox { lo, hi } = b.box
@@ -309,8 +309,8 @@ pub fn LiveShared.collect<X, B: WalkBodies>(mesh: NavMesh, physics: B, all: Live
 /// itself, what shares its group, and what its body passes through besides
 @deterministic
 priv fn LiveShared.passed<X>(s: LiveShared<X>, f: NavQueryFilter) -> (u64, BlockerMark) {
-    let shared = s.filter.bits()
-    let more = f.overlaps & ~shared.overlaps
+    let shared = s.filter.bits
+    let more = f.bits.overlaps & ~shared.overlaps
     let count = 0u64
     let sum = BlockerMark.zero()
     if more != 0u32 {
@@ -326,15 +326,15 @@ priv fn LiveShared.passed<X>(s: LiveShared<X>, f: NavQueryFilter) -> (u64, Block
             sum = sum.plus(b.mark)
         }
     }
-    if f.group != 0u32 {
+    if f.bits.group != 0u32 {
         let groups = s.all.groups.view_of()
         let lo = 0u64
         let hi = groups.len()
         while lo < hi {
             let mid = lo + (hi - lo) / 2u64
-            if groups[mid].0 < f.group { lo = mid + 1u64 } else { hi = mid }
+            if groups[mid].0 < f.bits.group { lo = mid + 1u64 } else { hi = mid }
         }
-        while lo < groups.len() && groups[lo].0 == f.group {
+        while lo < groups.len() && groups[lo].0 == f.bits.group {
             alone(s.all.bodies[groups[lo].1.to_u64()], mut count, mut sum)
             lo += 1u64
         }
@@ -411,7 +411,7 @@ fn LiveView.whole<G, X, B>(v: LiveView<G, X, B>) -> Among<G, X, B> {
 @deterministic
 fn LiveView.in_way<G, X, B: WalkBodies>(v: LiveView<G, X, B>, id: str) -> bool {
     let .Some(place) = WalkBodies.find<B>(v.physics, id) else { return false }
-    v.shared.all.find(place.to_u32()) is .Some(b) && v.filter.bits().meets(b.bits)
+    v.shared.all.find(place.to_u32()) is .Some(b) && v.filter.bits.meets(b.bits)
 }
 
 /// For a question of one actor or of nobody: what `seen_by` needs, after the checks of the actor

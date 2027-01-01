@@ -419,10 +419,15 @@ pub fn Profile.filter(p: Profile, ignore: u32) -> NavQueryFilter {
         sensors: false
         ignore
         limit: 1u64
-        layer: p.layer
-        mask: p.mask
-        overlaps: p.overlaps
+        bits: p.bits()
     }
+}
+
+/// Those of everybody who walks with it. A group belongs to a body, never to a profile.
+@deterministic
+@inline
+pub fn Profile.bits(p: Profile) -> pe_plugin.CollisionBits {
+    pe_plugin.CollisionBits { layer: p.layer, mask: p.mask, overlaps: p.overlaps, group: 0u32 }
 }
 
 @deterministic
@@ -497,15 +502,15 @@ pub fn Profile.check_place<B: WalkBodies>(p: Profile, bodies: B, place: u64) -> 
     let height = 2.0f32 * (radius + round.half_height)
     if std.f32.abs(radius - p.radius) > 0.0001f32
         || std.f32.abs(height - p.height) > 0.0001f32
-        || b.layer != p.layer
-        || b.mask != p.mask
+        || b.bits.layer != p.layer
+        || b.bits.mask != p.mask
         || b.terrain != p.terrain
         || (height > 2.0f32 * radius && (std.f32.abs(b.turn[0u64]) + std.f32.abs(b.turn[2u64]) > 0.0001f32))
     {
         fail nav_err("${bodies.name(place)}: navigation profile must match Body height, radius, layer, mask, terrain and upright orientation")
     }
     // It may pass through more than its profile, but what the mesh leaves out must not stop it
-    if (p.overlaps & ~b.overlaps) != 0u32 {
+    if (p.overlaps & ~b.bits.overlaps) != 0u32 {
         fail nav_err("${bodies.name(place)}: Body overlaps must include the layers that the navigation profile overlaps")
     }
     [b.at[0u64], b.at[1u64] - height * 0.5f32, b.at[2u64]]
@@ -632,19 +637,6 @@ pub fn WalkConfig.new(bounds: [f32; 4], cell: f32) -> WalkConfig {
 }
 
 pub fn WalkConfig.clone_config(c: WalkConfig) -> WalkConfig {
-    let profiles = pe_codec.SortedMap.with_capacity<Profile>(c.profiles.len())
-    for i in 0u64..c.profiles.len() {
-        if c.profiles.key_at(i) is .Some(k) && c.profiles.val_at_view(i) is .Some(v) {
-            let pv = Profile {
-                radius: v.radius, height: v.height, step_height: v.step_height,
-                max_slope_degrees: v.max_slope_degrees, padding: v.padding,
-                support_radius: v.support_radius, wade_depth: v.wade_depth,
-                terrain: v.terrain, layer: v.layer, mask: v.mask,
-                traversal: v.traversal, medium: v.medium, volume: v.volume, overlaps: v.overlaps,
-            }
-            let _ = profiles.insert(k.to_owned(), pv)
-        }
-    }
     let links = Vec.with_capacity<NavLink>(c.links.len())
     for i in 0u64..c.links.len() { links.push(c.links[i].clone_link()) }
     let blockers = Vec.with_capacity<str>(c.blockers.len())
@@ -652,7 +644,7 @@ pub fn WalkConfig.clone_config(c: WalkConfig) -> WalkConfig {
     WalkConfig {
         bounds: c.bounds
         cell: c.cell
-        profiles: move profiles
+        profiles: c.profiles.clone_map()
         links: move links
         blockers: move blockers
         expansions_per_tick: c.expansions_per_tick
