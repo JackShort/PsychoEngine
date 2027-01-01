@@ -1,0 +1,226 @@
+/// `thin` of `model.mesh`: the mesh itself with the fewest triangles that stay within a distance of it.
+/// A cheaper level is for when the model is small on the screen. This one replaces the finest mesh, so it has
+/// to hold close up and in every pose:
+/// - A place that is flat at rest and folds with a slider counts as bent. The sliders enter the cost.
+/// - Open edges stay as they are, point by point, so that parts which meet there still meet.
+/// - Sheets of their own, such as stitches, all stay, however close they lie to what is under them.
+/// - Skin weights and sliders are read off the old surface at the new place, not taken from a neighbour.
+namespace pe_modeler
+
+/// Sums of all sliders, each with its own signs, that stand for every one of them. With signs that do not
+/// depend on each other, the mean square of a sum is the sum of the squares, so a few sums cost what hundreds
+/// of sliders would.
+const THIN_MIXES:u64=4u64
+
+priv fn thin_sign(slider:u64,mix:u64)->f32 {
+    let h=(slider+1u64).wrapping_mul(0x9e3779b97f4a7c15u64)^(mix+1u64).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    h=(h^(h>>29u64)).wrapping_mul(0x94d049bb133111ebu64)
+    if (h>>40u64)&1u64==0u64 {1.0f32} else {-1.0f32}
+}
+
+priv fn thin_moves(p:MeshPiece)->Vec<[f32;12]> {
+    if p.morphs.is_empty() {return []}
+    let share=1.0f32/std.f32.sqrt(THIN_MIXES.to_f32())
+    let out=Vec.filled<[f32;12]>(p.positions.len(),[0.0f32;12])
+    for s in 0u64..p.morphs.len() {
+        for m in 0u64..THIN_MIXES {
+            let sign=thin_sign(s,m)*share
+            for i in 0u64..out.len() {
+                let d=p.morphs[s].positions[i]
+                for k in 0u64..3u64 {out[i][m*3u64+k]+=sign*d[k]}
+            }
+        }
+    }
+    out
+}
+
+/// Points of an edge with a triangle on one side only may not move.
+@deterministic
+fn LevelsWeb.hold_open(mut w:LevelsWeb) {
+    for t in 0u64..w.triangles.len() {
+        let own=w.triangles[t]
+        if own[0]==LEVELS_NONE {continue}
+        for k in 0u64..3u64 {
+            let u=w.point[own[k].to_u64()]
+            let v=w.point[own[(k+1u64)%3u64].to_u64()]
+            if w.sides(u,v).len()==1u64 {w.stuck[u.to_u64()]=true;w.stuck[v.to_u64()]=true}
+        }
+    }
+}
+
+@inline @deterministic
+priv fn thin_part(x:f64,whole:f64)->f64 {if whole>0.0 {x/whole} else {0.0}}
+
+/// The shares of a triangle's corners in the place of it that is closest to `p`.
+@deterministic
+priv fn thin_shares(p:DVec3,a:DVec3,b:DVec3,c:DVec3)->[f64;3] {
+    let (ab,ac,ap)=(b-a,c-a,p-a)
+    let (d1,d2)=(DVec3.dot(ab,ap),DVec3.dot(ac,ap))
+    if d1<=0.0&&d2<=0.0 {return [1.0,0.0,0.0]}
+    let bp=p-b
+    let (d3,d4)=(DVec3.dot(ab,bp),DVec3.dot(ac,bp))
+    if d3>=0.0&&d4<=d3 {return [0.0,1.0,0.0]}
+    let vc=d1*d4-d3*d2
+    if vc<=0.0&&d1>=0.0&&d3<=0.0 {let t=thin_part(d1,d1-d3);return [1.0-t,t,0.0]}
+    let cp=p-c
+    let (d5,d6)=(DVec3.dot(ab,cp),DVec3.dot(ac,cp))
+    if d6>=0.0&&d5<=d6 {return [0.0,0.0,1.0]}
+    let vb=d5*d2-d1*d6
+    if vb<=0.0&&d2>=0.0&&d6<=0.0 {let t=thin_part(d2,d2-d6);return [1.0-t,0.0,t]}
+    let va=d3*d6-d5*d4
+    if va<=0.0&&d4-d3>=0.0&&d5-d6>=0.0 {let t=thin_part(d4-d3,(d4-d3)+(d5-d6));return [0.0,1.0-t,t]}
+    let whole=va+vb+vc
+    if !(whole>0.0) {return [1.0,0.0,0.0]}
+    [va/whole,vb/whole,vc/whole]
+}
+
+/// The four strongest of the influences that three corners bring along.
+priv fn thin_weights(p:MeshPiece,at:[u64;3],share:[f64;3])->([u16;4],[u8;4]) {
+    let sum=Vec.with_capacity<(u16,f32)>(12)
+    for k in 0u64..3u64 {
+        if share[k]<=0.0 {continue}
+        for j in 0u64..4u64 {
+            let part=p.weights[at[k]][j].to_f32()/255.0f32*share[k].to_f32()
+            if part<=0.0f32 {continue}
+            let bone=p.joints[at[k]][j]
+            let found=for n in 0u64..sum.len() {if sum[n].0==bone {break n}} else {sum.len()}
+            if found<sum.len() {sum[found]=(bone,sum[found].1+part)} else {sum.push((bone,part))}
+        }
+    }
+    let four=[(0u16,0.0f32);4]
+    for slot in 0u64..4u64 {
+        let best=for n in 0u64..sum.len() {if sum[n].1>0.0f32 {break n}} else {sum.len()}
+        if best==sum.len() {break}
+        for n in best+1u64..sum.len() {
+            if sum[n].1>sum[best].1||sum[n].1==sum[best].1&&sum[n].0<sum[best].0 {best=n}
+        }
+        four[slot]=sum[best]
+        sum[best]=(sum[best].0,0.0f32)
+    }
+    pack_weights_u8(four)
+}
+
+/// The piece with the triangles that are left. Everything a point carries comes from the old surface there.
+priv fn thin_piece(p:MeshPiece,mesh:LevelsMesh,nearest:[u32])->MeshPiece {
+    let out=level_blank(p)
+    out.pivot=p.pivot
+    let around:Vec<Vec<u32>> = [[] for _ in p.positions]
+    for t in 0u64..p.triangles.len() {
+        for k in 0u64..3u64 {around[p.triangles[t][k].to_u64()].push(t.to_u32())}
+    }
+    for i in 0u64..mesh.positions.len() {
+        let old=nearest[i].to_u64()
+        let at=kernel.single.wide(mesh.positions[i])
+        let corners=[old,old,old]
+        let share:[f64;3]=[1.0,0.0,0.0]
+        let least=kernel.distance_squared(at,p.positions[old])
+        if least>1.0e-16 {
+            // The old point nearest by, then the ring around it: a step or two ends at the closest triangle.
+            let centre=old
+            for step in 0u64..8u64 {
+                let moved=false
+                let here=centre
+                for t in around[here] {
+                    let tri=p.triangles[t.to_u64()]
+                    let c=[tri[0].to_u64(),tri[1].to_u64(),tri[2].to_u64()]
+                    let s=thin_shares(at,p.positions[c[0]],p.positions[c[1]],p.positions[c[2]])
+                    let on=p.positions[c[0]]*s[0]+p.positions[c[1]]*s[1]+p.positions[c[2]]*s[2]
+                    let far=kernel.distance_squared(at,on)
+                    if far<least*0.999999 {
+                        least=far;corners=c;share=s;moved=true
+                        centre=c[if s[0]>=s[1]&&s[0]>=s[2] {0u64} else if s[1]>=s[2] {1u64} else {2u64}]
+                    }
+                }
+                if !moved||centre==here {break}
+            }
+        }
+        out.positions.push(at)
+        out.normals.push(kernel.single.wide(mesh.normals[i]))
+        if !p.uvs.is_empty() {out.uvs.push(mesh.uvs[0].at[i])}
+        if !p.wind_weights.is_empty() {out.wind_weights.push(p.wind_weights[old])}
+        if !p.colors.is_empty() {
+            let c=[0u8;4]
+            for j in 0..4 {c[j]=std.f32.round(mesh.colors[i][j]*255.0f32).to_u8()}
+            out.colors.push(c)
+        }
+        if !p.weights.is_empty() {
+            let (j,w)=thin_weights(p,corners,share)
+            out.joints.push(j);out.weights.push(w)
+        }
+        for s in 0u64..p.morphs.len() {
+            let (d,n)=([0.0f32;3],[0.0f32;3])
+            for k in 0u64..3u64 {
+                if share[k]<=0.0 {continue}
+                let f=share[k].to_f32()
+                let (a,b)=(p.morphs[s].positions[corners[k]],p.morphs[s].normals[corners[k]])
+                for x in 0u64..3u64 {d[x]+=f*a[x];n[x]+=f*b[x]}
+            }
+            out.morphs[s].positions.push(d)
+            out.morphs[s].normals.push(n)
+        }
+    }
+    for t in mesh.triangles {out.triangles.push(t)}
+    out
+}
+
+/// Only the edges of what may go. A level for far away can lose a whole sheet that lies on another one.
+/// Seen close up that is a stitch, a button or a scab, and it has to stay.
+priv fn level_edges(all:[LevelItem])->Vec<LevelItem> {
+    let out=Vec.with_capacity<LevelItem>(all.len())
+    for item in all {if item.kind!=LEVEL_SHELL {level_push(mut out,item)}}
+    out
+}
+
+/// Each piece with as few triangles as stay within its own distance, in metres. Zero leaves a piece alone.
+priv fn thin_set(mut set:MeshSet,within:[f64]) {
+    let size=1.0e-8
+    for p in set.pieces {
+        if kernel.Bounds.of(p.positions.view_of()) is .Some(b) {size=kernel.max(size,b.size().length())}
+    }
+    for i in 0u64..set.pieces.len() {
+        if !(within[i]>0.0)||set.pieces[i].triangles.len()<64u64 {continue}
+        let one=MeshSet{pieces:[set.pieces[i].clone()],rig:set.rig.clone(),keys:set.keys.clone(),maps:set.maps.clone(),
+            correction:set.correction,strand_pixels:set.strand_pixels}
+        let (whole,piece,kinds,_)=level_whole(one)
+        whole.moves=thin_moves(one.pieces[0])
+        let web=LevelsWeb.new(move whole,kinds,piece,levels_costs(size))
+        web.hold_open()
+        let (queue,rest)=level_pending(web)
+        queue.open=level_edges(queue.open)
+        let _=level_continue(mut web,mut queue,rest,0u64,within[i])
+        let (mesh,nearest,_)=web.to_mesh()
+        if mesh.triangles.is_empty() {continue}
+        set.pieces[i]=thin_piece(one.pieces[0],mesh,nearest)
+    }
+}
+
+/// `thin` of the whole model, or of one entry of `pieces`, where it wins. `false` leaves an entry as it is. An
+/// entry with several materials became several pieces, each with its node. Those in `hangs` are cloth, which
+/// counts the points of its mesh, so what is asked of the whole model leaves them alone.
+priv fn thin_wishes(args:std.json.Value,pieces:[MeshPiece],hangs:[u64])->Option<Vec<f64>> fails {pe_plugin.PluginError} {
+    let all=thin_wish(args)? ?? 0.0
+    let own=Vec.new<Option<f64>>()
+    if args.get_view("pieces") is .Some(.List{items}) {
+        for i in 0u64..items.len() {own.push(thin_wish(items[i])?)}
+    }
+    let out=Vec.filled<f64>(pieces.len(),all)
+    for i in 0u64..pieces.len() {
+        let asked:Option<f64> = if pieces[i].node is .Some(n) && n<own.len() {own[n]} else {.None}
+        if asked is .Some(x) {out[i]=x}
+        let cloth=for k in hangs {if k==i {break true}} else {false}
+        if cloth {
+            if asked is .Some(x) && x>0.0 {
+                fail pe_plugin.refused("thin_cloth","`${pieces[i].name}` has anchoredCloth, which counts the points of its mesh, so thin cannot remove any.","{\"fix\":\"Leave thin out of this entry.\"}")
+            }
+            out[i]=0.0
+        }
+    }
+    for x in out {if x>0.0 {return .Some(out)}}
+    .None
+}
+priv fn thin_wish(v:std.json.Value)->Option<f64> fails {pe_plugin.PluginError} {
+    let .Some(wish)=v.get_view("thin") else {return .None}
+    if wish is .Bool{value:false} {return .Some(0.0)}
+    if wish.as_f64() is .Some(x) && x>0.0 && x<1.0 {return .Some(x)}
+    fail pe_plugin.refused("thin","thin is a distance in metres, such as 0.0005, or false.","{}")
+}
