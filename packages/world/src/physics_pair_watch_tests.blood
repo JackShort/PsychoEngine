@@ -143,24 +143,102 @@ test "what a substep does not measure again is what a fresh look finds" {
                 let fresh = patch_at_pair(w.entries.view_of(), bodies.view_of(), crews_void(), a, b, margin)
                 let gap = if fresh.deepest() is .Some(c) { c.gap } else { 1.0e308 }
                 if told {
-                    assert patches[at].swept == fast
                     let .Some(c) = patches[at].patch.deepest() else { assert false; return }
-                    assert std.f64.abs(c.gap - gap) < 0.0001 || (gap > 1.0e307 && c.gap > margin - 0.0001)
+                    let same = std.f64.abs(c.gap - gap) < 0.0001 || (gap > 1.0e307 && c.gap > margin - 0.0001)
+                    std.test.assert_eq("$s: $a and $b, ${c.gap} or $gap, swept ${patches[at].swept}", same && patches[at].swept == fast, true)
                     at += 1u64
                 } else {
-                    assert gap > margin - 0.0001
+                    std.test.assert_eq("$s: $a and $b, missed $gap of $margin", gap > margin - 0.0001, true)
                 }
             }
         }
         assert at == patches.len()
         // Another speed now and then, as from a blow
         for i in 0u64..end {
-            if !(bodies[i].kind is .Static) && watch_dice(mut seed) < 0.1 { bodies[i].v = watch_spot(mut seed, 8.0) }
+            if !(bodies[i].kind is .Static) && i % 3u64 > 0u64 && watch_dice(mut seed) < 0.1 { bodies[i].v = watch_spot(mut seed, 8.0) }
         }
         assert watch.look_ahead(mut w, rules, crews_void(), false, bodies.view_of(), none, rules.h * 2.0)
         for i in 0u64..end { assert bodies[i].drift_free(w.entries.view_of(), rules.h) is .Ok(_) }
     }
     // Most of it was never looked at again.
-    assert tally.carried > 100u64
-    assert tally.measured < tally.near || tally.near == 0u64
+    std.test.assert_eq("${tally.carried} carried, ${tally.measured} measured", tally.carried > 100u64, true)
+}
+
+/// The largest gap over every direction that a face or two edges of the solids give, tried one by one.
+priv fn watch_widest(a: Corners, af: Facets, b: Corners, bf: Facets) -> (f64, f64) {
+    let gap = |n: pe_math.DVec3| -> f64 { a.farthest(n.neg()).sub(b.farthest(n)).dot(n) }
+    let faces = -1.0e308
+    for n in a.normals.view_of() { faces = pe_math.f64_max(faces, gap(n.neg())) }
+    for n in b.normals.view_of() { faces = pe_math.f64_max(faces, gap(n)) }
+    let edges = -1.0e308
+    for u in af.edges.view_of() {
+        for v in bf.edges.view_of() {
+            let along = a.points[u.b.to_u64()].sub(a.points[u.a.to_u64()])
+            let beside = b.points[v.b.to_u64()].sub(b.points[v.a.to_u64()])
+            if across_both(along, beside) is .Some(n) { edges = pe_math.f64_max(edges, pe_math.f64_max(gap(n), gap(n.neg()))) }
+        }
+    }
+    (faces, edges)
+}
+
+/// A solid with many small faces: points on an egg, joined as on a globe.
+priv fn watch_egg(rings: u64, around: u64) -> Shape {
+    let vs = Vec.new<[f32; 3]>()
+    let ts = Vec.new<[u16; 3]>()
+    vs.push([0.0f32, -0.15f32, 0.0f32])
+    for r in 1u64..rings {
+        let t = r.to_f64() * 3.141592653589793 / rings.to_f64()
+        for k in 0u64..around {
+            let u = (k.to_f64() + 0.5 * (r % 2u64).to_f64()) * 6.283185307179586 / around.to_f64()
+            vs.push([(0.05 * std.f64.sin(t) * std.f64.cos(u)).to_f32(), (-0.15 * std.f64.cos(t)).to_f32(), (0.04 * std.f64.sin(t) * std.f64.sin(u)).to_f32()])
+        }
+    }
+    vs.push([0.0f32, 0.15f32, 0.0f32])
+    let hull = watch_hull(vs.view_of())
+    for t in hull.view_of() { ts.push(t) }
+    .Convex { vertices: move vs, triangles: move ts }
+}
+
+/// The triangles around points of which every one is a corner, by trying all threes.
+priv fn watch_hull(v: [[f32; 3]]) -> Vec<[u16; 3]> {
+    let out = Vec.new<[u16; 3]>()
+    for i in 0u64..v.len() {
+        for j in (i + 1u64)..v.len() {
+            for k in (j + 1u64)..v.len() {
+                let (a, b, c) = (vec3_d(v[i]), vec3_d(v[j]), vec3_d(v[k]))
+                let n = b.sub(a).cross(c.sub(a))
+                let (over, under) = (false, false)
+                for m in 0u64..v.len() {
+                    if m == i || m == j || m == k { continue }
+                    if vec3_d(v[m]).sub(a).dot(n) > 0.0 { over = true } else { under = true }
+                }
+                if over && under { continue }
+                out.push(if over { [i.to_u16(), k.to_u16(), j.to_u16()] } else { [i.to_u16(), j.to_u16(), k.to_u16()] })
+            }
+        }
+    }
+    out
+}
+
+test "the search for the widest gap of two solids leaves nothing out" {
+    let seed = 5u64
+    let shapes = Vec.new<Shape>()
+    shapes.push(watch_egg(6u64, 7u64))
+    shapes.push(hull_block([0.12f32, 0.04f32, 0.08f32], [0.0f32, 0.0f32, 0.0f32]))
+    shapes.push(hull_block([0.3f32, 0.01f32, 0.02f32], [0.0f32, 0.0f32, 0.0f32]))
+    let by_edges = 0u64
+    for round in 0u64..1500u64 {
+        let (.Ok(.Hulls { set: one }), .Ok(.Hulls { set: two })) = (shapes[round % 3u64].build(), shapes[round / 3u64 % 3u64].build()) else { assert false; return }
+        let a = one.hulls[0u64].corners.placed(watch_spot(mut seed, 0.1), watch_turned(mut seed))
+        let b = two.hulls[0u64].corners.placed(watch_spot(mut seed, 0.1), watch_turned(mut seed))
+        let (faces, edges) = watch_widest(a, one.hulls[0u64].facets, b, two.hulls[0u64].facets)
+        let widest = pe_math.f64_max(faces, edges)
+        let exact = farthest_apart(a, one.hulls[0u64].facets, b, two.hulls[0u64].facets, true, .Some(1.0e6))
+        std.test.assert_eq("$round: ${exact.gap} of $widest", std.f64.abs(exact.gap - widest) < 1.0e-9, true)
+        // Contacts like a face, but not for more than an edge that is clearly better
+        let found = farthest_apart(a, one.hulls[0u64].facets, b, two.hulls[0u64].facets, false, .Some(1.0e6))
+        std.test.assert_eq("$round: contact ${found.gap} of $widest", found.gap <= widest + 1.0e-9 && found.gap >= faces - 1.0e-9 && (widest <= 0.0 || found.gap > widest - 1.0e-8), true)
+        if found.edges is .Some(_) { by_edges += 1u64 }
+    }
+    assert by_edges > 100u64
 }

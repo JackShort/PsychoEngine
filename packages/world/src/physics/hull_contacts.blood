@@ -6,6 +6,8 @@ namespace world
 /// would jump between the two from tick to tick
 priv const FACE_SHARE: f64 = 0.98
 priv const FACE_LEAD: f64 = 1.0e-5
+/// What rounding may add to the gap at an edge
+priv const EDGE_SLACK: f64 = 1.0e-8
 /// How far the ground may rise into the middle of a face that lies on its corners, in metres
 priv const BULGE: f64 = 0.00025
 
@@ -23,7 +25,7 @@ priv struct HullAxis {
 
 /// The farthest corner in a direction, of equal ones the first.
 @deterministic
-priv fn Corners.farthest(c: Corners, dir: pe_math.DVec3) -> pe_math.DVec3 {
+fn Corners.farthest(c: Corners, dir: pe_math.DVec3) -> pe_math.DVec3 {
     let best = c.points[0u64]
     let d = dir.dot(best)
     for i in 1u64..c.points.len() {
@@ -58,6 +60,21 @@ priv fn across_both(u: pe_math.DVec3, v: pe_math.DVec3) -> Option<pe_math.DVec3>
 @inline(always)
 priv fn may_end(x: f64, y: f64, slack: f64) -> bool { x <= slack && y <= slack }
 
+/// The most that another solid can be away along a direction in which this one ends at the edge. `near` is any
+/// point of the other. Such a direction lies between the normals of the two faces, and for both of them the
+/// point tells how far away the other solid is at most.
+@deterministic
+@inline
+priv fn Corners.widest_at(c: Corners, e: HullEdge, near: pe_math.DVec3) -> f64 {
+    let m = c.normals[e.sides[0u64].to_u64()]
+    let n = c.normals[e.sides[1u64].to_u64()]
+    let way = near.sub(c.points[e.a.to_u64()])
+    let most = pe_math.f64_max(way.dot(m), way.dot(n))
+    // Between the two a direction is a mean of both, and that is shorter than 1.
+    let out = if most > 0.0 { most / pe_math.f64_max(0.5 * m.add(n).length(), 1.0e-9) } else { most }
+    out + EDGE_SLACK
+}
+
 /// Looks for a better direction among the normals of one solid. True if it found one that is
 /// `enough`, and the search is over.
 @deterministic
@@ -68,6 +85,8 @@ priv fn Corners.try_faces(
     for i in 0u64..r.normals.len() {
         let out = r.normals[i]
         let at = if exact { r.farthest(out) } else { r.points[rf.ring[rf.faces[i].first.to_u64()].to_u64()] }
+        // No point of the other solid is nearer than its nearest. Most faces look another way, and one point shows it.
+        if s.points[0u64].sub(at).dot(out) <= best.gap + tie { continue }
         let gap = s.farthest(out.neg()).sub(at).dot(out)
         if gap > best.gap + tie {
             best.gap = gap
@@ -95,25 +114,36 @@ priv fn farthest_apart(a: Corners, af: Facets, b: Corners, bf: Facets, exact: bo
     let tie = if exact { 0.0 } else { 1.0e-9 }
     let by_face = best.gap
     let least = FACE_SHARE * by_face + FACE_LEAD
+    // Of most edges one point of the other solid shows that no direction is better there, and often of all.
+    let close_a = a.farthest(best.n.neg())
+    let rivals = Vec.new<u32>()
+    let longest = 0.0
+    for j in 0u64..bf.edges.len() {
+        let most = b.widest_at(bf.edges[j], close_a)
+        if most <= edge_limit(best.gap + tie, least, exact, by_face, most) { continue }
+        let v = bf.edges[j]
+        longest = pe_math.f64_max(longest, b.points[v.b.to_u64()].sub(b.points[v.a.to_u64()]).length_squared())
+        rivals.push(j.to_u32())
+    }
+    if rivals.is_empty() { return best }
+    longest = std.f64.sqrt(longest)
+    let close_b = b.farthest(best.n)
     // Nearly every pair of edges is one where a solid goes on beyond its edge. That shows without the
     // length of the direction across both, from products that are the same for a whole row of pairs.
     // They may be off by the rounding of solids up to 100 km, and what is left gets the exact test.
-    let longest = 0.0
-    for v in bf.edges {
-        longest = pe_math.f64_max(longest, b.points[v.b.to_u64()].sub(b.points[v.a.to_u64()]).length_squared())
-    }
-    longest = std.f64.sqrt(longest)
     let ap = a.points.view_of()
     let bp = b.points.view_of()
     for i in 0u64..af.edges.len() {
         let u = af.edges[i]
+        let most = a.widest_at(u, close_b)
+        if most <= edge_limit(best.gap + tie, least, exact, by_face, most) { continue }
         let from_a = ap[u.a.to_u64()]
         let along = ap[u.b.to_u64()].sub(from_a)
         let left = ap[u.across[0u64].to_u64()].sub(from_a).cross(along)
         let right = ap[u.across[1u64].to_u64()].sub(from_a).cross(along)
         let slack = 4.0 * PHYS_EPS * along.length() * longest
-        for j in 0u64..bf.edges.len() {
-            let v = bf.edges[j]
+        for r in 0u64..rivals.len() {
+            let v = bf.edges[rivals[r].to_u64()]
             let from_b = bp[v.a.to_u64()]
             let beside = bp[v.b.to_u64()].sub(from_b)
             let x = left.dot(beside)
