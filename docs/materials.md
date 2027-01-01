@@ -707,12 +707,32 @@ The volume is a box. Its position is the centre of its underside and it reaches 
 
 The volume follows the nearest actor at or above its entity. When an actor disappears the leaves rise where it last stood. An enabled body can still press with its own mesh hidden, for example a foot below a skinned character. Disable the body to release it. An authored volume starts fully pressed, so nothing moves as a level opens.
 
-Game scripts move a volume by moving its actor. They can't add volumes or change their fields yet. A volume that jumps farther than its own footprint in one tick eases in at the new place while the old leaves rise. Position, rotation and the ease are interpolated between ticks.
+A game script adds, changes and removes volumes with `bends`. An authored volume has its entity's ID. In a compiled script:
+
+```rust
+@derive(std.Json)
+struct Rug { translation: [f32; 3], size: [f32; 3] }
+@derive(std.Json)
+struct Rugs { rug: Rug }
+@derive(std.Json)
+struct Put { set: Rugs }
+@derive(std.Json)
+struct Drop { remove: Vec<str> }
+
+f.bends(Put { set: Rugs { rug: Rug { translation: [4.0, 0.0, 2.0], size: [2.0, 0.6, 1.2] } } })
+f.bends(Drop { remove: ["rug"] })
+```
+
+A script that takes and gives JSON answers with `{"bends":{"set":{"pack":{"attach":"pack-base","size":[1.1,0.9,0.7]}}}}` or `{"bends":{"remove":["pack"]}}`.
+
+A new volume needs a `size`. The other fields are those of the table, with `translation` in place of `offset` and without `contactPlaneY`. With `attach` they are in the space of that actor, without it in the world. A field that is left out stays as it is, and `"attach":null` lets go of the actor. `remove` and `clear` ease out in place. A change of `size`, `edge`, `strength` or `flex` applies at once. A wrong name, field or value stops the tick with a message, and so does a list in place of the object.
+
+A volume that jumps farther than its own footprint in one tick eases in at the new place while the old leaves rise. Position, rotation and the ease are interpolated between ticks.
 
 ### Limits
 
-- A level holds 4,096 volumes. One more is a scene issue (`bendVolume.capacity`). A picture bends leaves for the 64 of them that matter most around the camera.
-- Volumes are read when a level starts, and those of a streamed cell when it loads.
+- A level holds 4,096 volumes, authored and scripted. One more is a scene issue (`bendVolume.capacity`) or stops the tick of the script. A picture bends leaves for the 64 of them that matter most around the camera.
+- Volumes are read when a level starts, and those of a streamed cell when it loads. One that a script changed or removed stays that way until the level starts anew.
 - The effect is visual. Bodies, queries and navigation do not see it. Volumes are part of the saved state and ease by tick, so a pause holds the leaves and a replay repeats them. A game without volumes keeps its state digest.
 - Colour, depth, motion vectors, sun and lamp shadows, both levels of detail and clustered geometry use the same displacement. Culling boxes grow by the press, and cached shadows are redrawn while a volume eases or moves.
 - Surfaces inside a volume, and up to 0.35 m past its soft edge, keep less temporal history while it eases or moves. Pressed leaves uncover ground at almost their own depth, and without this they would leave an after-image. Edges there are a little less smooth for those frames.

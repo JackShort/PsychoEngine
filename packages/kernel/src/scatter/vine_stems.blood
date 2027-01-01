@@ -1,0 +1,232 @@
+/// Stems and leaves of a vine, made from the ways that it grows.
+namespace kernel.scatter
+
+/// Times that the ways are smoothed.
+priv const ROUNDS: u64 = 4
+/// The thickness of a shoot's end, as a share of the root's.
+priv const END: f64 = 0.14
+/// How far the middle of a stem lies off the surface, in its own radii. The rest of it is in there.
+priv const OFF: f64 = 0.6
+/// Stems over this share of the root's thickness are old and have no leaves.
+priv const OLD: f64 = 0.75
+
+/// Takes the corners out of the ways, and keeps them on the surface. The roots and the ends stay.
+priv fn settle(bed: Bed, limits: Limits, mut t: Tree) {
+    weigh(mut t)
+    for _ in 0..ROUNDS {
+        let old = [s.point for s in t.spots]
+        for i in 0..t.spots.len() {
+            let (b, n) = (t.back[i].to_u64(), t.next[i])
+            if b == i || n == NO_PLACE { continue }
+            let .Some(seen) = bed.ground.nearest(old[i] * 0.5 + (old[b] + old[n.to_u64()]) * 0.25) else { continue }
+            if !allows(limits, bed.ground, seen.root, seen.at) { continue }
+            t.spots[i] = Spot { point: seen.at, normal: bed.ground.normal(seen.root), back: .None }
+        }
+    }
+    for i in 0..t.spots.len() { t.load[i] = 0.0; t.next[i] = NO_PLACE }
+}
+
+/// The middle line of a stem from where it starts to its end.
+priv struct Stem {
+    at: Vec<DVec3>
+    /// Away from the surface.
+    out: Vec<DVec3>
+    radius: Vec<f64>
+}
+
+/// One stem from each root and from each fork, whose thickest branch goes on as the same stem.
+priv fn stems_of(bed: Bed, t: Tree, width: f64) -> Vec<Stem> {
+    let most = 1.0e-12
+    for x in t.load { most = kernel.max(most, x) }
+    // As if each metre of shoot had its own share of the root (da Vinci's rule).
+    let thick = |i: u64| -> f64 { width / 2.0 * (END + (1.0 - END) * std.f64.sqrt(t.load[i] / most)) }
+    let out: Vec<Vec<u64>> = []
+    for i in 0..t.spots.len() {
+        let b = t.back[i].to_u64()
+        let root = b == i
+        if !root && t.next[b].to_u64() == i { continue }
+        let way: Vec<u64> = [b]
+        if !root { way.push(i) }
+        let last = i
+        while t.next[last] != NO_PLACE {
+            last = t.next[last].to_u64()
+            way.push(last)
+        }
+        if way.len() > 1 { out.push(move way) }
+    }
+    [stem_of(bed, t, way.view_of(), [if k == 0 && t.back[way[0]].to_u64() != way[0] { kernel.min(thick(way[1]), thick(way[0]) * 0.8) } else { thick(way[k]) } for k in 0..way.len()].view_of(), thick(way[0])) for way in out]
+}
+/// `first` is how thick the stem is that it starts on, or its own root.
+priv fn stem_of(bed: Bed, t: Tree, way: [u64], radius: [f64], first: f64) -> Stem {
+    let spots = [t.spots[i].clone() for i in way]
+    let thick = [r for r in radius]
+    // A straight step over an edge would run under it, so those get a place on the edge.
+    for _ in 0u32..3u32 {
+        let more: Vec<Spot> = [spots[0].clone()]
+        let wide: Vec<f64> = [thick[0]]
+        for i in 1..spots.len() {
+            let (a, b) = (spots[i - 1], spots[i])
+            let (middle, long) = ((a.point + b.point) * 0.5, kernel.distance(a.point, b.point))
+            let n = kernel.normalize_or(a.normal + b.normal, a.normal)
+            if bed.ground.body.ray(middle + n * long, -n, 0.0, long) is .Some(hit) {
+                if long - hit.distance > thick[i] * 0.3 && DVec3.dot(bed.ground.solid.normal(hit.triangle.to_u64()), n) > 0.0 {
+                    more.push(Spot { point: middle + n * (long - hit.distance), normal: n, back: .None })
+                    wide.push((thick[i - 1] + thick[i]) * 0.5)
+                }
+            }
+            more.push(b.clone())
+            wide.push(thick[i])
+        }
+        spots = move more
+        thick = move wide
+    }
+    let s = Stem { at: [], out: [], radius: [] }
+    for i in 0..spots.len() {
+        let sum = spots[i].normal * 2.0
+        if i > 0 { sum = sum + spots[i - 1].normal }
+        if i + 1 < spots.len() { sum = sum + spots[i + 1].normal }
+        let n = kernel.normalize_or(sum, spots[i].normal)
+        let at = spots[i].point + n * (OFF * if i == 0 { first } else { thick[i] })
+        if i > 0 && kernel.distance(at, s.at[s.at.len() - 1]) < thick[i] * 0.5 && i + 1 < spots.len() { continue }
+        s.at.push(at)
+        s.out.push(n)
+        s.radius.push(thick[i])
+    }
+    s
+}
+/// The way that a stem runs at one of its places.
+priv fn Stem.along(s: Stem, i: u64) -> DVec3 {
+    let (a, b) = (if i == 0 { 0u64 } else { i - 1 }, std.num.min(i + 1, s.at.len() - 1))
+    kernel.normalize_or(s.at[b] - s.at[a], DVec3.Y)
+}
+
+/// Whether it runs along the underside of something there, and not on a wall or on top.
+priv fn Stem.hangs(s: Stem, i: u64) -> bool { s.out[i].y < -0.5 }
+
+/// A round stem that runs out to a point, and that is flat where it would get below the height `ground`.
+priv fn stem_solid(s: Stem, ground: f64) -> kernel.Solid {
+    let sides = if s.radius[0] < 0.004 { 5u64 } else if s.radius[0] < 0.012 { 6u64 } else if s.radius[0] < 0.03 { 8u64 } else { 12u64 }
+    let out = kernel.Solid.empty()
+    let skin = out.surface(kernel.Surface.new("stem", .Curved))
+    let rows: Vec<Vec<u32>> = []
+    let side = kernel.any_orthonormal_vector(s.along(0))
+    let above = |p: DVec3, i: u64| -> DVec3 { if p.y < ground && !s.hangs(i) { DVec3.new(p.x, ground, p.z) } else { p } }
+    for i in 0..s.at.len() {
+        let way = s.along(i)
+        let flat = s.out[i] - way * DVec3.dot(s.out[i], way)
+        // Where it runs away from the surface, the side before shows how it is turned.
+        side = if DVec3.length(flat) > 0.3 { DVec3.normalize(flat) } else { kernel.normalize_or(side - way * DVec3.dot(side, way), kernel.any_orthonormal_vector(way)) }
+        let other = DVec3.cross(way, side)
+        let row: Vec<u32> = []
+        for k in 0..sides {
+            let (sin, cos) = kernel.place.sin_cos(360.0 * k.to_f64() / sides.to_f64())
+            row.push(out.point(above(s.at[i] + (side * cos + other * sin) * s.radius[i], i)))
+        }
+        rows.push(move row)
+    }
+    let last = s.at.len() - 1
+    let foot = out.point(above(s.at[0], 0))
+    let tip = out.point(above(s.at[last] + s.along(last) * (s.radius[last] * 2.0), last))
+    for k in 0..sides {
+        let j = (k + 1) % sides
+        out.triangle([foot, rows[0][j], rows[0][k]], skin)
+        for i in 0..last {
+            out.triangle([rows[i][k], rows[i][j], rows[i + 1][j]], skin)
+            out.triangle([rows[i][k], rows[i + 1][j], rows[i + 1][k]], skin)
+        }
+        out.triangle([rows[last][k], rows[last][j], tip], skin)
+    }
+    out
+}
+
+/// Leaves along all the stems, on their left and right in turn, with one at each end. None of those on a wall
+/// that stands at the height `ground` gets below it.
+priv fn foliage_of(stems: [Stem], leaves: [kernel.Solid], foliage: recipe.VineLeaves, width: f64, ground: f64, seed: u64) -> Vec<kernel.Solid> fails { kernel.Fault } {
+    let out: Vec<kernel.Solid> = []
+    if leaves.is_empty() { return out }
+    let sizes = [s.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ZERO } for s in leaves]
+    let long = 0.0
+    for b in sizes { long = kernel.max(long, b.size().z) }
+    let step = foliage.every ?? kernel.max(long * 0.55, 1.0e-4)
+    let total = 0.0
+    for s in stems { for i in 1..s.at.len() { total += kernel.distance(s.at[i - 1], s.at[i]) } }
+    if total / step > kernel.place.MAX_COPIES.to_f64() {
+        fail kernel.Fault.new("copy_count", "That makes ${(total / step).to_u64()} leaves, and one vine has at most ${kernel.place.MAX_COPIES}.")
+            .with_fix("leaf_every: ${kernel.short(total / kernel.place.MAX_COPIES.to_f64() * 1.05)}")
+    }
+    for j in 0..stems.len() {
+        let s = stems[j]
+        // From the end back, so that a shoot that grows longer keeps its looks there.
+        let (i, gone, number) = (s.at.len() - 1, 0.0f64, 0u64)
+        let want = 0.0
+        while i > 0 {
+            let part = kernel.distance(s.at[i - 1], s.at[i])
+            if want > gone + part {
+                gone += part
+                i -= 1
+                continue
+            }
+            let x = if part > 0.0 { (want - gone) / part } else { 0.0 }
+            let radius = s.radius[i] * (1.0 - x) + s.radius[i - 1] * x
+            if radius > width / 2.0 * OLD { break }
+            let dice = kernel.coat.dice_of(seed << 32 ^ j << 16 ^ number)
+            let item = std.num.min((kernel.coat.chance(mut dice) * leaves.len().to_f64()).to_u64(), leaves.len() - 1)
+            let young = kernel.min(0.5 + 0.5 * want / kernel.max(long * 4.0, 1.0e-9), 1.0)
+            let size = young * (1.0 + (foliage.vary ?? 0.0) * (kernel.coat.chance(mut dice) * 2.0 - 1.0))
+            let n = kernel.normalize_or(s.out[i] * (1.0 - x) + s.out[i - 1] * x, s.out[i])
+            let way = kernel.normalize_or(s.at[i] - s.at[i - 1], s.along(i))
+            let side: f64 = if number == 0 { 0.0 } else if number % 2 == 0 { 1.0 } else { -1.0 }
+            let sprout = Sprout {
+                way, out: n, side, lift: foliage.lift ?? 0.0, size, at: kernel.lerp(s.at[i], s.at[i - 1], x) + n * (radius * 0.5)
+                dice: [kernel.coat.chance(mut dice), kernel.coat.chance(mut dice), kernel.coat.chance(mut dice)]
+            }
+            if sprout.leaf(leaves[item], sizes[item], if s.hangs(i) { -kernel.INFINITY } else { ground }, radius * 0.5) is .Some(leaf) { out.push(leaf.clone()) }
+            number += 1
+            want += step * (0.75 + 0.5 * kernel.coat.chance(mut dice))
+        }
+    }
+    out
+}
+/// How a leaf grows out of a stem.
+priv struct Sprout {
+    /// The way of the stem, and the way out of its surface.
+    way: DVec3
+    out: DVec3
+    /// -1 and 1 for its sides, 0 for the leaf at its end.
+    side: f64
+    lift: f64
+    size: f64
+    at: DVec3
+    /// Chances for how it turns, lifts and tips.
+    dice: [f64; 3]
+}
+/// Where a leaf goes that fills this box. It points off to its side of the stem and hangs a little, or straight
+/// up if it is `rising`, and lifts its tip off the surface.
+priv fn Sprout.place(s: Sprout, box: kernel.Bounds, rising: bool) -> kernel.Affine {
+    let n = kernel.normalize_or(s.out - s.way * DVec3.dot(s.out, s.way), kernel.any_orthonormal_vector(s.way))
+    let down = -DVec3.Y + n * n.y
+    // The last one goes on as the shoot does.
+    let flat = if rising { kernel.normalize_or(-down, s.way) } else if s.side == 0.0 { s.way } else { kernel.normalize_or(s.way * 0.5 + DVec3.cross(n, s.way) * s.side + down * 0.7, s.way) }
+    let turned = kernel.Mat3.from_axis_angle(n, kernel.radians(s.dice[0] * 60.0 - 30.0)).vec(flat)
+    let tip = kernel.radians(s.lift * (0.5 + s.dice[1]))
+    let (sin, cos) = (kernel.sin(tip), kernel.cos(tip))
+    let front = turned * cos + n * sin
+    let up = kernel.Mat3.from_axis_angle(front, kernel.radians(s.dice[2] * 40.0 - 20.0)).vec(n * cos - turned * sin)
+    let matrix = kernel.Mat3.from_cols(DVec3.cross(up, -front), up, -front).scale(s.size)
+    kernel.Affine.new(matrix, s.at - matrix.vec(DVec3.new(box.center().x, box.min.y, box.max.z)))
+}
+/// The leaf at its place. One that would hang into the ground stands up. None if it still gets in there by more
+/// than `slack`, by which it can move and not leave its stem.
+priv fn Sprout.leaf(s: Sprout, leaf: kernel.Solid, box: kernel.Bounds, ground: f64, slack: f64) -> Option<kernel.Solid> {
+    for rising in [false, true] {
+        let out = leaf.clone()
+        out.transform(s.place(box, rising))
+        let under = if out.bounds() is .Some(b) { ground - b.min.y } else { 0.0 }
+        if under <= 0.0 { return .Some(out) }
+        if under <= slack {
+            out.transform(kernel.Affine.from_translation(DVec3.Y * under))
+            return .Some(out)
+        }
+    }
+    .None
+}

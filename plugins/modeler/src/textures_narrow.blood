@@ -1,0 +1,89 @@
+/// Strips of the texture that are narrower than a texel. Such a strip can lie between the middles of all the texels
+/// that it touches, and then none of them would be painted for it: a twig in front of a house would take the
+/// colour of whatever lies beside it in the texture.
+namespace pe_modeler
+
+/// A triangle less high than this many texels may miss some that it touches.
+priv const NARROW: f32 = 2.0
+/// How far from the middle of a texel such a triangle may be and still paint it, in texels. A place between the
+/// middles of four texels mixes all of them, and each of them is nearer than this.
+priv const BESIDE: f32 = 1.0
+
+/// A texel that no triangle painted, for which one lies near enough.
+@derive(Copy)
+priv struct Missed {
+    x: u64
+    y: u64
+    /// Place in the list of triangles.
+    tri: u64
+    /// The shares of its corners at the nearest place on it.
+    at: [f32; 3]
+}
+
+/// Whether it is less high than a texel or two.
+@deterministic
+fn AtlasTri.is_narrow(t: AtlasTri) -> bool {
+    let long = |ax: f32, ay: f32, bx: f32, by: f32| -> f32 { (ax - bx) * (ax - bx) + (ay - by) * (ay - by) }
+    let most = kernel.single.max(kernel.single.max(long(t.x0, t.y0, t.x1, t.y1), long(t.x1, t.y1, t.x2, t.y2)), long(t.x2, t.y2, t.x0, t.y0))
+    std.f32.abs(t.denom) < NARROW * std.f32.sqrt(most)
+}
+/// Counts the texels before its first ones too. A place less than half a texel into one mixes it with the one before.
+@deterministic
+fn AtlasTri.widen(mut t: AtlasTri) {
+    let first = |a: f32, b: f32, c: f32| -> u64 { std.num.max(std.f32.floor(kernel.single.min(a, kernel.single.min(b, c)) - 0.5f32).to_i64(), 0i64).to_u64() }
+    t.min_x = std.num.min(t.min_x, first(t.x0, t.x1, t.x2))
+    t.min_y = std.num.min(t.min_y, first(t.y0, t.y1, t.y2))
+}
+/// The shares of the corners at the place on its rim that is nearest to the middle of a texel, and how far away
+/// that is in texels.
+@deterministic
+priv fn AtlasTri.rim(t: AtlasTri, x: u64, y: u64) -> ([f32; 3], f32) {
+    let (px, py) = (x.to_f32() + 0.5f32, y.to_f32() + 0.5f32)
+    let (xs, ys) = ([t.x0, t.x1, t.x2], [t.y0, t.y1, t.y2])
+    let (best, least) = ([1.0f32, 0.0f32, 0.0f32], std.f32.INFINITY)
+    for i in 0u64..3 {
+        let j = (i + 1) % 3
+        let (dx, dy) = (xs[j] - xs[i], ys[j] - ys[i])
+        let along = kernel.single.share(((px - xs[i]) * dx + (py - ys[i]) * dy) / kernel.single.max(dx * dx + dy * dy, 1.0e-12f32))
+        let (ex, ey) = (xs[i] + dx * along - px, ys[i] + dy * along - py)
+        let far = ex * ex + ey * ey
+        if far >= least { continue }
+        least = far
+        best = [0.0f32; 3]
+        best[i] = 1.0f32 - along
+        best[j] = along
+    }
+    (best, std.f32.sqrt(least))
+}
+/// Where on the triangle a texel looks, and how far past its rim that is, in texels. None when the triangle has
+/// nothing to say about it.
+@deterministic
+fn AtlasTri.reaches(t: AtlasTri, x: u64, y: u64, narrow: bool) -> Option<([f32; 3], f32)> {
+    let at = t.at(x, y)
+    if at[0] >= BLEED && at[1] >= BLEED && at[2] >= BLEED { return .Some((at, 0.0f32)) }
+    if !narrow { return .None }
+    let (rim, far) = t.rim(x, y)
+    if far <= BESIDE { .Some((rim, far)) } else { .None }
+}
+/// The texels in rows `top` to `end` that none of these triangles painted and that a narrow one touches, with the
+/// nearest of those. In order.
+fn missed(tris: [AtlasTri], ids: [u64], top: u64, end: u64, edge: u64, painted: |u64, u64| -> bool) -> Vec<Missed> {
+    let best = Map.new<u64, (f32, u64, [f32; 3])>()
+    for id in ids {
+        let tri = tris[id]
+        if !tri.is_narrow() { continue }
+        for y in std.num.max(tri.min_y, top)..std.num.min(tri.max_y + 1, end) { for x in tri.min_x..tri.max_x + 1 {
+            if painted(x, y) { continue }
+            let (at, far) = tri.rim(x, y)
+            if far > BESIDE { continue }
+            let name = y * edge + x
+            if best.get_cloned(name) is .Some(old) { if old.0 <= far { continue } }
+            best.insert(name, (far, id, at))
+        } }
+    }
+    let names: Vec<u64> = best.keys_view().to_vec()
+    names.sort()
+    let out: Vec<Missed> = []
+    for name in names { if best.get_cloned(name) is .Some((_, tri, at)) { out.push(Missed { x: name % edge, y: name / edge, tri, at }) } }
+    out
+}

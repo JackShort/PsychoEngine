@@ -110,34 +110,7 @@ priv fn vm_eval_ast(prog: VmProgram, id: u32, mut env: VmEnv, ctx: HookCtx) -> V
         .Arith { op, l, r } => {
             let lv = vm_eval_ast(prog, l, mut env, ctx)
             let rv = vm_eval_ast(prog, r, mut env, ctx)
-            if op == 43u8 || op == 45u8 {
-                match (lv, rv) {
-                    (.Int { v: x }, .Int { v: y }) => .Int { v: if op == 43u8 { x + y } else { x - y } }
-                    (.Float32 { v: x }, .Float32 { v: y }) => .Float32 { v: if op == 43u8 { x + y } else { x - y } }
-                    _ => .Float64 { v: if op == 43u8 { lv.as_f64() + rv.as_f64() } else { lv.as_f64() - rv.as_f64() } }
-                }
-            } else {
-                match (lv, rv) {
-                    (.Int { v: x }, .Int { v: y }) => {
-                        if op == 42u8 { .Int { v: x * y } }
-                        else if op == 47u8 && y != 0i64 { .Int { v: x / y } }
-                        else if op == 37u8 && y != 0i64 { .Int { v: x % y } }
-                        else { .Int { v: 0i64 } }
-                    }
-                    (.Float32 { v: x }, .Float32 { v: y }) => {
-                        if op == 42u8 { .Float32 { v: x * y } }
-                        else if op == 47u8 && y != 0.0f32 { .Float32 { v: x / y } }
-                        else { .Float32 { v: 0.0f32 } }
-                    }
-                    _ => {
-                        let x = lv.as_f64()
-                        let y = rv.as_f64()
-                        if op == 42u8 { .Float64 { v: x * y } }
-                        else if op == 47u8 && y != 0.0f64 { .Float64 { v: x / y } }
-                        else { .Float64 { v: 0.0f64 } }
-                    }
-                }
-            }
+            vm_arith(op, lv, rv, mut env)
         }
         .Not { inner } => .Bool { v: !vm_eval_ast(prog, inner, mut env, ctx).as_bool() }
         .Neg { inner } => {
@@ -145,6 +118,7 @@ priv fn vm_eval_ast(prog: VmProgram, id: u32, mut env: VmEnv, ctx: HookCtx) -> V
             match v {
                 .Int { v: n } => .Int { v: -n }
                 .Float32 { v: f } => .Float32 { v: -f }
+                .Vec3 { x, y, z } => .Vec3 { x: -x, y: -y, z: -z }
                 _ => .Float64 { v: -v.as_f64() }
             }
         }
@@ -158,6 +132,15 @@ priv fn vm_eval_ast(prog: VmProgram, id: u32, mut env: VmEnv, ctx: HookCtx) -> V
             else if fn_kind == VM_CALL_ABS32 { .Float32 { v: std.f32.abs(av.as_f32()) } }
             else if fn_kind == VM_CALL_UTF8 {
                 if av is .Fail { .Fail } else { .Str { v: vm_val_to_str(av, mut env, ctx) } }
+            } else if fn_kind == VM_CALL_ENCODE {
+                if av is .Str { v } { .Str { v: std.json.encode(v) } }
+                else if vm_is_whole(av) && !(av is .Vec3 { .. }) && !(av is .Struct { .. }) { vm_eval_member_val(prog, move av, VM_MEM_RAW, "", VmSpan {}, mut env, ctx) }
+                else { .Str { v: vm_val_to_str(av, mut env, ctx) } }
+            } else if fn_kind == VM_CALL_PARSE && !(av is .StateStr) && !(av is .InputStr) {
+                match json_parse(vm_val_to_str(av, mut env, ctx)) {
+                    .Ok(v) => .Cursor { val: move v, is_input: false, iter_idx: 0u64 }
+                    .Err(_) => .Fail
+                }
             } else {
                 match av {
                     .StateStr => .StateCursor
@@ -206,6 +189,13 @@ priv fn vm_eval_ast(prog: VmProgram, id: u32, mut env: VmEnv, ctx: HookCtx) -> V
             }
             let rv = vm_eval_ast(prog, recv, mut env, ctx)
             vm_eval_member_val(prog, move rv, kind, field, args, mut env, ctx)
+        }
+        .Missing => .Fail
+        .Is { inner, some, slot } => {
+            let v = vm_eval_ast(prog, inner, mut env, ctx)
+            let there = !(v is .Fail)
+            if there && some && slot != VM_NO_SLOT { env.slots[slot.to_u64()] = move v }
+            .Bool { v: there == some }
         }
     }
 }
@@ -371,6 +361,12 @@ priv fn vm_eval_member_slot(
             }
         }
         return env.slots[slot].clone_val()
+    }
+    if kind == VM_MEM_NEXT {
+        return match env.next_elem(slot) {
+            .Some(item) => .Cursor { val: move item, is_input: false, iter_idx: 0u64 }
+            .None => .Fail
+        }
     }
     if kind == VM_MEM_X {
         return match env.slots[slot] {
@@ -577,6 +573,30 @@ priv fn vm_eval_member_val(
     if kind == VM_MEM_TO_F64 { return .Float64 { v: recv.as_f64() } }
     if kind == VM_MEM_TO_INT { return .Int { v: recv.as_i64() } }
     if kind == VM_MEM_IS_EMPTY { return .Bool { v: vm_val_to_str(recv, mut env, ctx).is_empty() } }
+    if kind >= VM_MEM_CONTAINS && kind <= VM_MEM_TRIM {
+        let text = vm_val_to_str(recv, mut env, ctx)
+        if kind == VM_MEM_TRIM { return .Str { v: text.trim() } }
+        let what = vm_val_to_str(vm_eval_ast(prog, prog.arg_ids[args.start.to_u64()], mut env, ctx), mut env, ctx)
+        if kind == VM_MEM_CONTAINS { return .Bool { v: text.contains(what) } }
+        if kind == VM_MEM_STARTS { return .Bool { v: text.starts_with(what) } }
+        if kind == VM_MEM_ENDS { return .Bool { v: text.ends_with(what) } }
+        let with = vm_val_to_str(vm_eval_ast(prog, prog.arg_ids[args.start.to_u64() + 1u64], mut env, ctx), mut env, ctx)
+        return .Str { v: text.replace(what, with) }
+    }
+    if kind == VM_MEM_LEN || kind == VM_MEM_IS_NULL {
+        let ask = |v: std.json.Value| -> VmVal { if kind == VM_MEM_LEN { .Int { v: v.len().to_i64() } } else { .Bool { v: v.is_null() } } }
+        match recv {
+            .StateCursor => return ask(env.state_val)
+            .InputCursor => {
+                let _ = env.ensure_input_val(ctx)
+                let .Some(iv) = env.input_val else { return .Fail }
+                return ask(iv)
+            }
+            .Cursor { val, .. } => return ask(val)
+            .Fail => return .Fail
+            _ => return if kind == VM_MEM_LEN { .Int { v: vm_val_to_str(recv, mut env, ctx).len().to_i64() } } else { .Bool { v: false } }
+        }
+    }
     if kind == VM_MEM_INTO_STR {
         return match move recv {
             .Bytes { buf } => .Str { v: buf.into_str() }
@@ -658,31 +678,6 @@ priv fn vm_eval_member_val(
         }
     }
     move recv
-}
-
-priv fn vm_parse_number(s: str) -> VmVal {
-    let suffixes: [str; 10] = ["u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8", "f32", "f64"]
-    let clean = s.clone()
-    let is_f32 = false
-    let is_f64 = false
-    for i in 0u64..10u64 {
-        let suf = suffixes[i]
-        if clean.ends_with(suf) {
-            let cb: [u8] = clean
-            clean = vm_slice_str(cb, 0u64, cb.len() - suf.len())
-            if i == 8u64 { is_f32 = true }
-            if i == 9u64 { is_f64 = true }
-            break
-        }
-    }
-    let clean_no_under = clean.replace("_", "")
-    if is_f32 {
-        .Float32 { v: (std.num.parse_f64(clean_no_under) catch { _ => 0.0f64 }).to_f32() }
-    } else if is_f64 || clean_no_under.contains(".") || clean_no_under.contains("e") || clean_no_under.contains("E") {
-        .Float64 { v: std.num.parse_f64(clean_no_under) catch { _ => 0.0f64 } }
-    } else {
-        .Int { v: std.num.parse_i64(clean_no_under) catch { _ => 0i64 } }
-    }
 }
 
 priv fn vm_opt_vec3(obj: std.json.Value, key: str) -> Option<[f32; 3]> {

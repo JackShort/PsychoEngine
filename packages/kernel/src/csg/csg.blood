@@ -14,10 +14,15 @@ priv fn unlabelled(_: u64) -> Option<str> { .None }
 priv fn as_item(i: u64) -> Role { Role.Item(i) }
 
 /// Surfaces keep their names, kinds and materials in every operation here. Flush surfaces with the
-/// same description become one.
+/// same description become one. What is clear stays a body of its own, see `panes`.
 pub fn union(items: [kernel.Solid]) -> kernel.Solid fails { kernel.Fault } {
     if items.is_empty() { fail kernel.Fault.new("empty_input", "A union needs at least one solid.").with_fix("pass the shapes to join") }
-    let bench = Bench.new(items, unlabelled, as_item)?
+    for s in items { for f in s.surfaces { if f.clear { return union_clear(items)? } } }
+    fuse(items, [i for i in 0..items.len()])?
+}
+/// The same for solids of one kind. `numbers` tell messages which ones they are.
+priv fn fuse(items: [kernel.Solid], numbers: [u64]) -> kernel.Solid fails { kernel.Fault } {
+    let bench = Bench.new(items, unlabelled, |i: u64| -> Role { Role.Item(numbers[i]) })?
     bench.finish(bench.combine(boolean.Op.Add)?, boolean.Op.Add)
 }
 
@@ -76,6 +81,7 @@ pub fn cut_together(all: [kernel.Solid], labels: [Option<str>], mut known: Optio
 
 pub fn intersect(items: [kernel.Solid]) -> kernel.Solid fails { kernel.Fault } {
     if items.is_empty() { fail kernel.Fault.new("empty_input", "An intersection needs at least one solid.").with_fix("pass the shapes to intersect") }
+    for i in 0..items.len() { if layers(items[i]) is .Some(both) { return intersect_layers(items, i, both)? } }
     let bench = Bench.new(items, unlabelled, as_item)?
     let out = bench.combine(boolean.Op.Intersect)?
     if out.is_empty() || out.volume() <= SKIN * out.surface() {
@@ -105,6 +111,7 @@ pub fn slice(of: kernel.Solid, point: DVec3, normal: DVec3, label: Option<str>) 
         far = kernel.max(far, kernel.distance(p, point))
     }
     if low >= -kernel.WELD || high <= kernel.WELD { fail slice_missed(of, point, up, low, high) }
+    if layers(of) is .Some(both) { return slice_layers(both, point, normal, up, label)? }
     let block = half_space(point, up, far * 2.0 + 1.0, label ?? "cut")
     let bench = Bench.new([of.clone(), block], unlabelled, |i: u64| -> Role { if i == 0 { Role.Body } else { Role.Item(1) } })?
     bench.finish(bench.combine(boolean.Op.Intersect)?, boolean.Op.Intersect)
@@ -144,8 +151,13 @@ pub fn heal(of: kernel.Solid) -> kernel.Solid fails { kernel.Fault } { union([of
 /// Shared volume of two solids in cubic metres. Zero when they only touch.
 pub fn overlap_volume(a: kernel.Solid, b: kernel.Solid) -> f64 fails { kernel.Fault } {
     if a.is_empty() || b.is_empty() { return 0.0 }
-    let bench = Bench.new([a.clone(), b.clone()], unlabelled, as_item)?
-    shared(bench.items[0], bench.items[1])?
+    let (ours, theirs) = (bodies(a), bodies(b))
+    let all: Vec<kernel.Solid> = [s.clone() for s in ours]
+    for s in theirs { all.push(s.clone()) }
+    let bench = Bench.new(all, unlabelled, as_item)?
+    let sum = 0.0f64
+    for i in 0..ours.len() { for j in ours.len()..all.len() { sum += shared(bench.items[i], bench.items[j])? } }
+    sum
 }
 priv fn shared(a: boolean.Mesh, b: boolean.Mesh) -> f64 fails { kernel.Fault } {
     if !a.bounds.overlaps(b.bounds) { return 0.0 }

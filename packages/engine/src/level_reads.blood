@@ -146,58 +146,10 @@ priv fn lv_is_stamped_id(id: str) -> bool {
     parsed is .Some(_)
 }
 
-priv fn lv_trace_segment_cells(size: u32, origin: world.CellCoord, seg: std.json.Value) -> Result<(f32, Vec<world.CellCoord>), EngineFault> {
-    let .Some(fv) = seg.get_view("from") else { return .Err(level_fault("segment needs from:[x,y,z] and to:[x,y,z]")) }
-    let .Some(tv) = seg.get_view("to") else { return .Err(level_fault("segment needs from:[x,y,z] and to:[x,y,z]")) }
-    let .Some(from) = lv_parse_f32_3(fv) else { return .Err(level_fault("segment.from needs [x, y, z]")) }
-    let .Some(to) = lv_parse_f32_3(tv) else { return .Err(level_fault("segment.to needs [x, y, z]")) }
-    let dx = to[0u64] - from[0u64]
-    let dy = to[1u64] - from[1u64]
-    let dz = to[2u64] - from[2u64]
-    let length = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
-    let step_m = pe_math.f32_max(size.to_f32() * 0.25f32, 1.0f32)
-    let steps = std.num.min(std.num.max(std.f32.ceil(length / step_m).to_u64(), 1u64), 4096u64)
-    let visited = Vec.new<world.CellCoord>()
-    for s in 0u64..(steps + 1u64) {
-        let t = s.to_f32() / steps.to_f32()
-        let pt: [f32; 3] = [from[0u64] + dx * t, from[1u64] + dy * t, from[2u64] + dz * t]
-        if world.CellAddress.new(origin, pt, size) is .Ok(addr) {
-            let seen = false
-            for k in 0u64..visited.len() { if visited[k] == addr.cell { seen = true; break } }
-            if !seen { visited.push(addr.cell) }
-        }
-    }
-    .Ok((length, move visited))
-}
-
-priv fn lv_trace_segment(sw: StreamedCellWorld, size: u32, origin: world.CellCoord, seg: std.json.Value) -> Result<std.json.Value, EngineFault> {
-    let (length, visited) = lv_trace_segment_cells(size, origin, seg)?
-    let cells_json = Vec.with_capacity<std.json.Value>(visited.len())
-    for k in 0u64..visited.len() {
-        let row = empty_object()
-        set_member(mut row, "cell", lv_cell_array(visited[k]))
-        set_member(mut row, "name", text_value(sw.cell_name(visited[k])))
-        cells_json.push(move row)
-    }
-    let out = empty_object()
-    set_member(mut out, "length", std.json.Value.from_f64(length.to_f64()))
-    set_member(mut out, "cells", list_value(move cells_json))
-    .Ok(move out)
-}
-
-priv fn lv_trace_segment_plain(size: u32, origin: world.CellCoord, seg: std.json.Value) -> Result<std.json.Value, EngineFault> {
-    let (length, visited) = lv_trace_segment_cells(size, origin, seg)?
-    let cells_json = Vec.with_capacity<std.json.Value>(visited.len())
-    for k in 0u64..visited.len() {
-        let row = empty_object()
-        set_member(mut row, "cell", lv_cell_array(visited[k]))
-        set_member(mut row, "name", text_value(lv_cell_key(visited[k])))
-        cells_json.push(move row)
-    }
-    let out = empty_object()
-    set_member(mut out, "length", std.json.Value.from_f64(length.to_f64()))
-    set_member(mut out, "cells", list_value(move cells_json))
-    .Ok(move out)
+/// A line across a streamed world. Every cell inside of the extent has a name.
+priv fn lv_trace_segment(sw: StreamedCellWorld, origin: world.CellCoord, line: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let grid = world.CellGrid.new(sw.size)
+    crossed_cells(grid, origin, .None, line, |c| if sw.has_cell(c) { .Some(sw.cell_name(c)) } else { .None })
 }
 
 priv fn inspect_streamed_levels(p: Project, map: LevelMap, revision: str, args: std.json.Value) -> Result<str, EngineFault> {
@@ -258,7 +210,7 @@ priv fn inspect_streamed_levels(p: Project, map: LevelMap, revision: str, args: 
             set_member(mut out, "live", lv_stream_opening(sw, cell, at))
         }
         if args.get_view("segment") is .Some(seg_v) && !seg_v.is_null() {
-            set_member(mut out, "segment", lv_trace_segment(sw, sw.size, cell, seg_v)?)
+            set_member(mut out, "segment", lv_trace_segment(sw, cell, seg_v)?)
         }
         return .Ok(std.json.encode<std.json.Value>(out))
     }
@@ -346,7 +298,7 @@ priv fn inspect_streamed_levels(p: Project, map: LevelMap, revision: str, args: 
     set_member(mut out, "opening", lv_stream_opening(sw, sw.initial_cell, focus_pt))
     set_member(mut out, "catalog", move catalog)
     if args.get_view("segment") is .Some(seg_v) && !seg_v.is_null() {
-        set_member(mut out, "segment", lv_trace_segment(sw, sw.size, sw.initial_cell, seg_v)?)
+        set_member(mut out, "segment", lv_trace_segment(sw, sw.initial_cell, seg_v)?)
     }
     set_member(mut out, "stamps", list_value(move sw.stamps))
     if j_opt_bool(args, "source", false) { set_member(mut out, "source", map.config.clone()) }
@@ -454,26 +406,15 @@ fn inspect_levels(p: Project, revision: str, args: std.json.Value) -> Result<str
         .Some(v) if !v.is_null() => .Some(v.to_owned())
         _ => .None
     }
-    let grid_size = match map.config.get_view("cells") {
-        .Some(c) => j_opt_u64(c, "size", 64u64)?.to_u32()
-        .None => 64u32
-    }
+    let cells = LevelWindows.of(p)?
+    if seg_opt is .Some(_) && cells is .None { return .Err(level_fault("segment needs play.levels.cells")) }
     let names = match map.config.get_view("scenes") { .Some(scenes) => member_names(scenes), .None => Vec.new<str>() }
     pe_codec.sort_strings(mut names)
     let rows = Vec.new<std.json.Value>()
     for i in 0u64..names.len() {
         if only is .Some(name) && name != names[i] { continue }
         let row = map.level_row(p, names[i])?
-        if seg_opt is .Some(seg) {
-            let origin = match map.config.get_view("cells") {
-                .Some(c) => match c.get_view("origins") {
-                    .Some(o) => match o.get_view(names[i]) { .Some(ov) => lv_parse_i32_3(ov) ?? world.CellCoord.zero(), .None => world.CellCoord.zero() }
-                    .None => world.CellCoord.zero()
-                }
-                .None => world.CellCoord.zero()
-            }
-            set_member(mut row, "segment", lv_trace_segment_plain(grid_size, origin, seg)?)
-        }
+        if cells is .Some(w) { w.describe(map, names[i], seg_opt, mut row)? }
         rows.push(move row)
     }
     if only is .Some(name) && rows.is_empty() { return .Err(EngineFault.new("not_found", "there is no level '${name}'")) }
@@ -525,6 +466,11 @@ priv fn LevelMap.level_row(map: LevelMap, p: Project, level: str) -> Result<std.
     for count in [("entities", active.scene.entities.len()), ("roots", roots), ("actors", actors), ("bodies", bodies), ("colliders", colliders), ("lights", lights)] {
         set_member(mut out, count.0, std.json.Value.from_u64(count.1))
     }
+    let bake = own.get_view("navigation") is .Some(nav) && !nav.is_null()
+    let walk = empty_object()
+    set_member(mut walk, "configured", std.json.Value.Bool { value: bake || value_below(file_value(p.files, "game.json")?, ["play", "navigation"]).len() != 0u64 })
+    set_member(mut walk, "own", std.json.Value.Bool { value: bake })
+    set_member(mut out, "navigation", move walk)
     set_member(mut out, "assets", texts_value(assets.view_of()))
     set_member(mut out, "scripts", texts_value(p.scripts.keys_cloned().view_of()))
     set_member(mut out, "folder", text_value(if level == map.initial { "" } else { level_folder(level) }))
@@ -581,6 +527,8 @@ fn list_members(p: Project, revision: str, args: std.json.Value) -> Result<str, 
     }
     let level = j_req_str(args, "id")?
     let _ = map.definition(level)?
+    let cells = LevelWindows.of(p)?
+    let places: Option<pe_codec.SortedMap<([f32; 3], world.CellAddress)>> = match cells { .Some(w) => .Some(w.addresses(level)?), .None => .None }
     let rows = Vec.new<str>()
     for i in 0u64..p.scene.entities.len() {
         let e = p.scene.entities[i]
@@ -603,6 +551,13 @@ fn list_members(p: Project, revision: str, args: std.json.Value) -> Result<str, 
             ("visual", has.contains("Prop") || has.contains("Visual")),
         ] { set_member(mut row, mark.0, std.json.Value.Bool { value: mark.1 }) }
         set_member(mut row, "body", match body { .Some(kind) => text_value(kind), .None => std.json.Value.Null })
+        if places is .Some(found) && found.get_view(e.id) is .Some(place) {
+            let address = empty_object()
+            set_member(mut address, "cell", lv_cell_array(place.1.cell))
+            set_member(mut address, "local", numbers_value(place.1.local))
+            set_member(mut row, "address", move address)
+            set_member(mut row, "translation", numbers_value(place.0))
+        }
         rows.push(std.json.encode<std.json.Value>(row))
     }
     let page = paginate_rows(rows.view_of(), "${revision}:level:${level}", j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?

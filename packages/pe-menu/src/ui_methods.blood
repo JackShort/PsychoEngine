@@ -1,0 +1,254 @@
+/// The methods of texts and numbers, and the functions of `Math` and `Number`.
+namespace pe_menu
+
+/// The characters of a text.
+priv fn ui_letters(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let b: [u8] = text
+    let i = 0u64
+    while i < b.len() {
+        let next = std.num.min<u64>(i + std.text.scalar_len(b[i]), b.len())
+        out.push(std.text.from_utf8_lossy(b[i..next]))
+        i = next
+    }
+    out
+}
+
+/// The part of a text between two places. Places count as in JavaScript, where most characters take one and an emoji takes two.
+priv fn text_part(text: str, from: u64, to: u64) -> str {
+    let b: [u8] = text
+    if from >= to { return "" }
+    if std.text.is_ascii(text) { return if from >= b.len() { "" } else { std.text.from_utf8_lossy(b[from..std.num.min<u64>(to, b.len())]) } }
+    let (i, at) = (0u64, 0u64)
+    let start = b.len()
+    let end = b.len()
+    while i < b.len() {
+        if at >= from && start == b.len() { start = i }
+        if at >= to { end = i; break }
+        let bytes = std.text.scalar_len(b[i])
+        at += if bytes == 4u64 { 2u64 } else { 1u64 }
+        i += bytes
+    }
+    if start >= end { "" } else { std.text.from_utf8_lossy(b[start..end]) }
+}
+
+/// The first place of `part` in a text, not before `from`, or -1.
+priv fn text_index(text: str, part: str, from: u64) -> f64 {
+    let head = text_part(text, 0u64, from).len()
+    if std.text.find_sub_in(text, head, text.len(), part) is .Some(at) { return interface.count_utf16_units(text[0u64..at].clone()).to_f64() }
+    -1.0
+}
+
+priv fn text_last_index(text: str, part: str) -> f64 {
+    let last = -1.0
+    let from = 0u64
+    while from + part.len() <= text.len() && std.text.find_sub_in(text, from, text.len(), part) is .Some(at) {
+        last = interface.count_utf16_units(text[0u64..at].clone()).to_f64()
+        from = at + 1u64
+    }
+    last
+}
+
+/// `text` with enough of `fill` for `width` characters, in front or behind.
+priv fn pad_text(text: str, width: f64, fill: str, front: bool) -> Option<str> {
+    let has = interface.count_utf16_units(text)
+    if !(width > has.to_f64()) || fill.is_empty() { return .Some(text.clone()) }
+    if width > 65536.0 { return .None }
+    let missing = width.to_u64() - has
+    let more = std.bytes.Bytes.with_capacity(missing)
+    while more.len() < missing * 4u64 { more.push_str(fill) }
+    let pad = text_part(more.into_str_lossy(), 0u64, missing)
+    .Some(if front { "${pad}${text}" } else { "${text}${pad}" })
+}
+
+/// What a method of a text gives. Nothing if a text has no such method here.
+fn UiEvalCtx.text_method(mut ctx: UiEvalCtx, v: str, method: str, args: [UiVal]) -> Option<UiVal> {
+    let word = |i: u64| -> str { if i < args.len() { uival_str(args[i]) } else { "undefined" } }
+    let n = interface.count_utf16_units(v)
+    .Some(match method {
+        "replace" | "replaceAll" => {
+            if args.len() > 1u64 && ui_can_call(args[1u64]) { return .Some(ctx.fail_with("`${method}()` takes a text here and not a function")) }
+            let (from, to) = (word(0u64), word(1u64))
+            if method == "replaceAll" && !from.is_empty() { return .Some(.Str { v: v.replace(from, to) }) }
+            match std.text.find_sub_in(v, 0u64, v.len(), from) {
+                .Some(at) => .Str { v: "${v[0u64..at]}${to}${v[(at + from.len())..v.len()]}" }
+                .None => .Str { v: v.clone() }
+            }
+        }
+        "includes" => .Bool { v: v.contains(word(0u64)) }
+        "startsWith" => {
+            let (from, _) = ui_range(n, args, 1u64)
+            .Bool { v: text_part(v, from, n).starts_with(word(0u64)) }
+        }
+        "endsWith" => .Bool { v: v.ends_with(word(0u64)) }
+        "indexOf" => {
+            let (from, _) = ui_range(n, args, 1u64)
+            .Num { v: text_index(v, word(0u64), from) }
+        }
+        "lastIndexOf" => .Num { v: text_last_index(v, word(0u64)) }
+        "toUpperCase" => .Str { v: std.text.upper(v) }
+        "toLowerCase" => .Str { v: std.text.lower(v) }
+        "slice" => {
+            let (from, to) = ui_range(n, args, 0u64)
+            .Str { v: text_part(v, from, to) }
+        }
+        "substring" => {
+            // A place below 0 is 0 here, and the smaller one of the two comes first
+            let a = if args.is_empty() { 0.0 } else { std.f64.max(uival_num(args[0u64]), 0.0) }
+            let b = if args.len() < 2u64 || (args[1u64] is .Undefined) { n.to_f64() } else { std.f64.max(uival_num(args[1u64]), 0.0) }
+            let (from, to) = (std.f64.min(std.f64.min(a, b), n.to_f64()), std.f64.min(std.f64.max(a, b), n.to_f64()))
+            .Str { v: text_part(v, from.to_u64(), to.to_u64()) }
+        }
+        "charAt" => {
+            let at = ui_place(if args.is_empty() { .Num { v: 0.0 } } else { args[0u64].clone_val() })
+            .Str { v: match at { .Some(i) => text_part(v, i, i + 1u64), .None => "" } }
+        }
+        "at" => {
+            let at = if args.is_empty() { 0.0 } else { std.f64.trunc(uival_num(args[0u64])) }
+            ui_index(.Str { v: v.clone() }, .Num { v: if at < 0.0 { at + n.to_f64() } else { at } }) ?? UiVal.Undefined
+        }
+        "split" => {
+            if args.is_empty() || (args[0u64] is .Undefined) { return .Some(ui_text_list([v.clone()].to_vec())) }
+            let sep = word(0u64)
+            let parts = if sep.is_empty() { ui_letters(v) } else { std.text.split(v, sep) }
+            if args.len() > 1u64 && ui_place(args[1u64]) is .Some(most) { parts.truncate(most) }
+            ui_text_list(parts)
+        }
+        "trim" => .Str { v: std.text.trim(v) }
+        "trimStart" => .Str { v: v.trim_start() }
+        "trimEnd" => .Str { v: v.trim_end() }
+        "padStart" | "padEnd" => {
+            let fill = if args.len() < 2u64 || (args[1u64] is .Undefined) { " " } else { word(1u64) }
+            let .Some(made) = pad_text(v, if args.is_empty() { 0.0 } else { uival_num(args[0u64]) }, fill, method == "padStart") else {
+                return .Some(ctx.fail_with("`${method}()` cannot make a text of more than 65536 characters"))
+            }
+            .Str { v: made }
+        }
+        "repeat" => {
+            let count = if args.is_empty() { 0.0 } else { uival_num(args[0u64]) }
+            if !(count >= 0.0 && count * v.len().to_f64() <= 65536.0) { return .Some(ctx.fail_with("`repeat(${fmt_js_num(count)})` is not possible with this text")) }
+            let buf = std.bytes.Bytes.with_capacity(v.len() * count.to_u64())
+            for _ in 0u64..count.to_u64() { buf.push_str(v) }
+            .Str { v: buf.into_str_lossy() }
+        }
+        "concat" => {
+            let buf = std.bytes.Bytes.with_capacity(v.len() + 16u64)
+            buf.push_str(v)
+            for i in 0u64..args.len() { buf.push_str(uival_str(args[i])) }
+            .Str { v: buf.into_str_lossy() }
+        }
+        "toString" => .Str { v: v.clone() }
+        _ => return .None
+    })
+}
+
+fn UiEvalCtx.number_method(mut ctx: UiEvalCtx, v: f64, method: str, args: [UiVal]) -> Option<UiVal> {
+    if method == "toFixed" {
+        let digits = if args.is_empty() { 0.0 } else { uival_num(args[0u64]) }
+        if !(digits >= 0.0 && digits <= 18.0) { return .Some(ctx.fail_with("toFixed takes 0 to 18 digits here")) }
+        if !(std.f64.abs(v) < 1.0e21) { return .Some(.Str { v: fmt_js_num(v) }) }
+        return .Some(.Str { v: std.text.fmt_f64_fixed(if v == 0.0 { 0.0 } else { v }, digits.to_u64()) })
+    }
+    if method == "toString" && args.is_empty() { return .Some(.Str { v: fmt_js_num(v) }) }
+    .None
+}
+
+/// `parseInt`: the whole number at the beginning of a text, or NaN.
+priv fn ui_parse_int(text: str, radix: f64) -> f64 {
+    let t = std.text.trim(text)
+    let b: [u8] = t
+    let i = 0u64
+    let minus = b.len() > 0u64 && b[0u64] == '-'
+    if minus || (b.len() > 0u64 && b[0u64] == '+') { i = 1u64 }
+    let base = if radix >= 2.0 && radix <= 36.0 { std.f64.trunc(radix) } else { 10.0 }
+    if i + 1u64 < b.len() && b[i] == '0' && (b[i + 1u64] == 'x' || b[i + 1u64] == 'X') && (radix == 0.0 || radix == 16.0) { i += 2u64; base = 16.0 }
+    let begun = i
+    let value = 0.0
+    while i < b.len() {
+        let c = std.text.ascii_lower(b[i])
+        let digit = if std.text.is_ascii_digit(c) { (c - '0').to_f64() } else if std.text.is_ascii_alpha(c) { (c - 'a').to_f64() + 10.0 } else { 99.0 }
+        if digit >= base { break }
+        value = value * base + digit
+        i += 1u64
+    }
+    if i == begun { std.f64.NAN } else if minus { -value } else { value }
+}
+
+/// `parseFloat`: the number at the beginning of a text, or NaN.
+priv fn ui_parse_float(text: str) -> f64 {
+    let t = std.text.trim(text)
+    let b: [u8] = t
+    let end = 0u64
+    let i = if b.len() > 0u64 && (b[0u64] == '-' || b[0u64] == '+') { 1u64 } else { 0u64 }
+    let point = false
+    while i < b.len() && (std.text.is_ascii_digit(b[i]) || (b[i] == '.' && !point)) {
+        if b[i] == '.' { point = true }
+        i += 1u64
+        end = i
+    }
+    if i + 1u64 < b.len() && end > 0u64 && (b[i] == 'e' || b[i] == 'E') {
+        let k = if b[i + 1u64] == '-' || b[i + 1u64] == '+' { i + 2u64 } else { i + 1u64 }
+        while k < b.len() && std.text.is_ascii_digit(b[k]) { k += 1u64; end = k }
+    }
+    if end == 0u64 { std.f64.NAN } else { ui_text_num(t[0u64..end].clone()) }
+}
+
+/// The functions of numbers that every interface knows. Nothing for a name that is none of them.
+fn ui_number_fn(name: str, args: [UiVal]) -> Option<UiVal> {
+    let num = |i: u64| -> f64 { if i >= args.len() { std.f64.NAN } else { uival_num(args[i]) } }
+    let a = num(0u64)
+    .Some(.Num { v: match name {
+        "Math.min" | "Math.max" => {
+            let least = name == "Math.min"
+            let best = if least { std.f64.INFINITY } else { -std.f64.INFINITY }
+            for i in 0u64..args.len() {
+                let v = num(i)
+                if std.f64.is_nan(v) { return .Some(.Num { v }) }
+                if (least && v < best) || (!least && v > best) { best = v }
+            }
+            best
+        }
+        "Math.floor" => std.f64.floor(a)
+        "Math.ceil" => std.f64.ceil(a)
+        // A half goes up, also below 0
+        "Math.round" => if a - std.f64.floor(a) >= 0.5 { std.f64.floor(a) + 1.0 } else { std.f64.floor(a) }
+        "Math.trunc" => std.f64.trunc(a)
+        "Math.abs" => std.f64.abs(a)
+        "Math.sign" => if a > 0.0 { 1.0 } else if a < 0.0 { -1.0 } else { a }
+        "Math.sqrt" => std.f64.sqrt(a)
+        "Math.cbrt" => if a < 0.0 { -std.f64.pow(-a, 1.0 / 3.0) } else { std.f64.pow(a, 1.0 / 3.0) }
+        "Math.pow" => std.f64.pow(a, num(1u64))
+        "Math.exp" => std.f64.exp(a)
+        "Math.log" => std.f64.ln(a)
+        "Math.log2" => std.f64.log2(a)
+        "Math.log10" => std.f64.log10(a)
+        "Math.sin" => std.f64.sin(a)
+        "Math.cos" => std.f64.cos(a)
+        "Math.tan" => std.f64.tan(a)
+        "Math.asin" => std.f64.asin(a)
+        "Math.acos" => std.f64.acos(a)
+        "Math.atan" => std.f64.atan(a)
+        "Math.atan2" => std.f64.atan2(a, num(1u64))
+        "Math.hypot" => {
+            let sum = 0.0
+            for i in 0u64..args.len() { sum += num(i) * num(i) }
+            std.f64.sqrt(sum)
+        }
+        "parseInt" | "Number.parseInt" => ui_parse_int(if args.is_empty() { "" } else { uival_str(args[0u64]) }, if args.len() > 1u64 { num(1u64) } else { 0.0 })
+        "parseFloat" | "Number.parseFloat" => ui_parse_float(if args.is_empty() { "" } else { uival_str(args[0u64]) })
+        _ => {
+            // Only a number can be NaN for `Number.isNaN`, and any value for `isNaN`
+            let is_num = args.len() > 0u64 && (args[0u64] is .Num { .. })
+            let missing = args.is_empty() || (args[0u64] is .Undefined)
+            let yes = match name {
+                "isNaN" => missing || std.f64.is_nan(a)
+                "isFinite" => !missing && std.f64.is_finite(a)
+                "Number.isNaN" => is_num && std.f64.is_nan(a)
+                "Number.isFinite" => is_num && std.f64.is_finite(a)
+                "Number.isInteger" => is_num && std.f64.is_finite(a) && std.f64.floor(a) == a
+                _ => return .None
+            }
+            return .Some(.Bool { v: yes })
+        }
+    } })
+}
