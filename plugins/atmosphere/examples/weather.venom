@@ -1,43 +1,164 @@
-// Pure-Venom authoring script converted from `plugins/atmosphere/examples/weather.psy` (`caps: []`, `@deterministic`).
-// @use scene
-// A rain front crosses a harbour, with lightning when you ask for it.
+// A rain front crosses a harbour in 20 seconds. Space sends lightning and C changes the camera. The thunder follows the
+// flash as late as sound needs for the way. The route `front` waits for the rain and strikes once.
+// Run it with script.run in a blank project. It plays the route and returns what the game script saw.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
+priv const GAME: str = r##"@derive(std.Json)
+struct Front { id: u32, cloud: bool, field: u32, value: [f32; 3], duration: u32, easing: u32 }
+@derive(std.Json)
+struct Bolt {
+    id: u32, startTick: u32, point: [f32; 3], height: f32, intensity: f32, attack: u32, decay: u32, seed: u32
+    listener: [f32; 3], speed: f32
+}
+@derive(std.Json)
+struct Accepted { accepted: bool = false }
+@derive(std.Json)
+struct All {}
+@derive(std.Json)
+struct Flash { found: bool = false, id: u32 = 0u32, thunderTick: u32 = 0u32 }
+@derive(std.Json)
+struct At { point: [f32; 3] }
+@derive(std.Json)
+struct Air { rain: f32 = 0.0f32 }
+@derive(std.Json)
+struct Loud { gain: f32 }
+@derive(std.Json)
+struct Cam { eye: [f32; 3], target: [f32; 3], fov: f32, cut: bool }
+@derive(std.Json)
+pub struct State {
+    pub view: u64 = 0u64, pub strikes: u32 = 0u32, pub heard: u32 = 0u32, pub flash: u32 = 0u32, pub due: u32 = 0u32
+    pub rain: f32 = 0.0f32
 }
 
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let sky = f.plugin("atmosphere")
+    if f.pressed("view") { s.view = (s.view + 1u64) % 3u64 }
+    let eyes: [[f32; 3]; 3] = [[14.0f32, 5.5f32, 17.0f32], [-6.0f32, 3.6f32, 2.2f32], [34.0f32, 16.0f32, 46.0f32]]
+    let targets: [[f32; 3]; 3] = [[2.0f32, 3.0f32, -4.0f32], [14.0f32, 3.0f32, -1.0f32], [0.0f32, 14.0f32, -10.0f32]]
+    f.camera(Cam { eye: eyes[s.view], target: targets[s.view], fov: 54.0f32, cut: f.pressed("view") })
+
+    // The front starts in the west. 8192 is the bit for the centre of a region.
+    if f.tick == 1u32 {
+        sky.call(mut f, "front", "transition", Front {
+            id: 1u32, cloud: false, field: 8192u32, value: [240.0f32, 40.0f32, 0.0f32], duration: 1200u32, easing: 0u32
+        })
     }
+    if f.pressed("strike") {
+        s.strikes += 1u32
+        sky.call(mut f, "bolt", "strike", Bolt {
+            id: 10u32 + s.strikes, startTick: f.tick + 1u32, point: [4.0f32, 0.0f32, -60.0f32], height: 80.0f32
+            intensity: 0.93f32, attack: 1u32, decay: 16u32, seed: 8u32 + s.strikes, listener: eyes[s.view], speed: 343.0f32
+        })
+    }
+    for key in ["front", "bolt"] {
+        if f.result<Accepted>(key) is .Some(answer) && !answer.accepted { f.blame("The plugin refused ${key}") }
+    }
+    if sky.query<All, Flash>(mut f, "events", All {}) is .Some(e) && e.found && e.id != s.flash {
+        s.flash = e.id
+        s.due = e.thunderTick
+    }
+    if s.due > 0u32 && f.tick >= s.due {
+        f.sound("thunder", Loud { gain: 0.8f32 })
+        s.heard += 1u32
+        s.due = 0u32
+    }
+    if sky.query<At, Air>(mut f, "sample", At { point: [0.0f32, 2.0f32, 0.0f32] }) is .Some(air) { s.rain = air.rain }
 }
+"##
 
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/atmosphere/examples/weather.venom\",\"name\":\"weather\",\"opCount\":4,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"scene.query\",\"args\":{\"tag\":\"staged\",\"fields\":[\"id\"],\"limit\":128}},{\"op\":\"atmosphere.create\",\"")
-    out.push_str("args\":{\"preset\":\"harbour\"}},{\"op\":\"atmosphere.compile\",\"args\":{\"start\":1,\"count\":1}},{\"op\":\"atmosphere.describe\",\"args\":{}}]}")
+// A pier of planks on posts, and a shed where the preset has its sheltered surface. Heights in `at` count from the ground,
+// which lies three metres under the water.
+priv fn harbour() -> str {
+    let timber = "#6b4c33"
+    let pier: Vec<str> = []
+    for i in 0u32..26u32 {
+        let color = if i % 3u32 == 0u32 { "#7c5b3f" } else { timber }
+        pier.push("{\"kind\":\"box\",\"size\":[0.92,0.12,7.6],\"translation\":[${i.to_f32() - 7.0f32},1.94,0],\"color\":\"${color}\"}")
+    }
+    for i in 0u32..18u32 {
+        let x = (i / 2u32).to_f32() * 3.0f32 - 6.6f32
+        let z = if i % 2u32 == 0u32 { "-3.4" } else { "3.4" }
+        pier.push("{\"kind\":\"cylinder\",\"size\":[0.34,5,0.34],\"translation\":[${x},-0.1,${z}],\"color\":\"#3d2d22\",\"segments\":12}")
+    }
+    let shed: Vec<str> = ["{\"kind\":\"box\",\"size\":[8.4,0.22,6.8],\"translation\":[12,5.3,0],\"color\":\"#4b5a61\",\"metallic\":0.6,\"roughness\":0.45}"]
+    for at in ["8.2,3.6,-3", "8.2,3.6,3", "15.8,3.6,-3", "15.8,3.6,3"] {
+        shed.push("{\"kind\":\"box\",\"size\":[0.24,3.3,0.24],\"translation\":[${at}],\"color\":\"${timber}\"}")
+    }
+    for at in ["10,2.5,1.6", "11.2,2.5,1.9", "13.4,2.5,-1.8"] {
+        shed.push("{\"kind\":\"box\",\"size\":[1,1,1],\"translation\":[${at}],\"color\":\"#93703f\",\"bevel\":0.03}")
+    }
+    let made: Vec<str> = []
+    for (id, parts) in [("pier", pier), ("shed", shed)] {
+        made.push("{\"op\":\"create\",\"id\":\"${id}\",\"at\":[0,3,0],\"components\":{\"Visual\":{\"kind\":\"group\",\"parts\":[${std.text.join(parts, ",")}]}}}")
+    }
+    std.text.join(made, ",")
 }
 
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    let calls = r##"{
+  "calls": [
+    {"op": "atmosphere.create", "args": {"preset": "harbour"}},
+    {"op": "atmosphere.compile", "args": {"source": "$calls.0.source", "start": 1, "count": 1}},
+    {"op": "atmosphere.configure", "args": {"base": "$revision", "value": "$calls.1.pluginConfig", "requestKey": "$task/plugin"}},
+    {"op": "atmosphere.describe", "args": {}},
+    {
+      "op": "scene.patch",
+      "args": {
+        "base": "$revision", "requestKey": "$task/scene",
+        "ops": [
+          {"op": "game.set", "field": "name", "value": "Harbour front"},
+          {"op": "game.set", "field": "description", "value": "Watch a rain front cross the harbour."},
+          {
+            "op": "game.set", "field": "environment",
+            "value": {
+              "sun": [-0.62, 0.34, -0.7], "sunStrength": 1.6, "exposure": 1.1, "vegetation": 0,
+              "clouds": 0.7, "fog": 0.35, "wind": 0.8, "waterY": 0
+            }
+          },
+          {"op": "terrain.configure", "value": {"form": "flat", "water": "sea", "elevation": -3, "waterColor": "#28454d"}},
+          {
+            "op": "game.set", "field": "play.controls",
+            "value": {
+              "move": false, "look": false,
+              "actions": [
+                {"id": "strike", "key": "Space", "button": 0, "label": "Lightning"},
+                {"id": "view", "key": "KeyC", "button": 3, "label": "Camera"}
+              ]
+            }
+          },
+          {"op": "game.set", "field": "play.audio", "value": {"graphs": {"thunder": "$calls.3.audioPresets.thunder"}}},
+          {
+            "op": "create", "id": "lamp", "at": [12, 7.8, 0],
+            "components": {"Light": {"color": "#ffc47a", "lumens": 1400, "radius": 12}}
+          },
+          HARBOUR,
+          {"op": "game.set", "field": "rules", "value": "game"},
+          {"op": "script.set", "id": "game", "source": "GAME"},
+          {
+            "op": "route.set", "id": "front",
+            "route": {
+              "ticks": 840, "seat": 0,
+              "commands": [
+                {"action": "input", "id": "a", "tick": 600, "input": {"strike": 1}},
+                {"action": "input", "id": "b", "tick": 602, "input": {}}
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {"op": "run.start", "args": {"revision": "$revision", "requestKey": "$task/run"}},
+    {
+      "op": "run.input",
+      "args": {
+        "run": "$run", "expectedTick": 0, "requestKey": "$task/strike",
+        "command": {"action": "input", "id": "a", "tick": 600, "input": {"strike": 1}}
+      }
+    },
+    {"op": "run.step", "args": {"run": "$run", "expectedTick": 0, "ticks": 840, "requestKey": "$task/step"}},
+    {"op": "play.inspect", "args": {"run": "$run"}}
+  ],
+  "return": {"revision": "$revision", "tick": "$last.tick", "state": "$last.state"}
+}"##
+    .Ok(calls.replace("HARBOUR", harbour()).replace("\"GAME\"", std.json.encode(GAME)))
 }

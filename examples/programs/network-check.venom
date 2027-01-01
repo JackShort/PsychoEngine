@@ -1,83 +1,68 @@
-// Pure-Venom two-client rollback & fault-injection network check (`examples/programs/network-check.venom`, `caps: []`, `@deterministic`).
-// Opens a 2-seat Periastron session (pilot + lossy systems peer), checks local prediction vs server state,
-// verifies rollback convergence after delayed input, injects a presentation fault at tick 18, and audits repair.
+// Plays Periastron with two clients on one ship and checks that both end in the same world. The input of the pilot comes
+// nine ticks late, so the pilot sees it first and the others correct themselves. Then one value of the pilot's picture is
+// changed at tick 18. The comparison must name exactly that value, and the world must be right again afterwards.
+// Input: {"build":"..."} with the id of a finished browser build of examples/periastron. "keepOpen":true leaves the room open.
 
-@deterministic
-pub fn verify_prediction(pred_tick: u64, pred_digest: str, actual_digest: str, pred_move_x: i64, actual_status: str) -> Result<bool, str> {
-    if pred_tick != 1u64 || pred_digest == actual_digest || pred_move_x != 900i64 || actual_status != "missing" {
-        return .Err("Expected local prediction before the input reached the server")
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
     }
-    .Ok(true)
+    here
 }
-
 @deterministic
-pub fn verify_convergence(confirmed_tick: u64, converged: bool, rollbacks: u64, mismatches: u64) -> Result<bool, str> {
-    if confirmed_tick != 16u64 || !converged || rollbacks == 0u64 || mismatches != 0u64 {
-        return .Err("Clients did not converge after the delayed input")
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    if (at(req, "step").as_u64() ?? 0u64) == 0u64 {
+        if (at(req, "build").as_str() ?? "").is_empty() { return .Err("Give the build of Periastron") }
+        let room = "\"network\":\"$$calls.0.network\""
+        let join = "${room},\"handshake\":\"$$calls.0.handshake\""
+        let fields = "\"fields\":[\"/play/controls/moveX\",\"/play/poses/flight/translation\"]"
+        let close = if at(req, "keepOpen").as_bool() ?? false { "" } else { ",{\"op\":\"network.close\",\"args\":{${room},\"requestKey\":\"$$task/close\"}}" }
+        return .Ok("{\"continue\":true,\"calls\":[
+            {\"op\":\"network.open\",\"args\":{\"build\":${at(req, "build").encode()},\"seed\":41,\"snapshotTicks\":2,\"maxPrediction\":8,\"lagTicks\":30,\"seats\":[
+                {\"axes\":[\"moveX\",\"moveY\",\"lookX\",\"lookY\",\"lift\",\"boost\"],\"entities\":[\"flight\"]},{\"axes\":[\"track\",\"fire\"]}],\"requestKey\":\"$$task/open\"}},
+            {\"op\":\"network.join\",\"args\":{${join},\"client\":\"pilot\",\"seat\":0,\"interest\":{\"ids\":[\"flight\",\"foe0\"]},\"requestKey\":\"$$task/pilot\"}},
+            {\"op\":\"network.join\",\"args\":{${join},\"client\":\"systems\",\"seat\":1,\"interest\":{\"ids\":[\"foe1\"]},\"link\":{\"seed\":127,\"latency\":1,\"jitter\":1,\"loss\":0.24,\"retry\":2},\"requestKey\":\"$$task/systems\"}},
+            {\"op\":\"network.input\",\"args\":{${room},\"client\":\"pilot\",\"tick\":1,\"sequence\":1,\"delayTicks\":9,\"input\":{\"moveX\":0.9,\"lift\":0.5},\"requestKey\":\"$$task/late\"}},
+            {\"op\":\"network.input\",\"args\":{${room},\"client\":\"systems\",\"tick\":1,\"sequence\":1,\"input\":{\"track\":1,\"fire\":1},\"requestKey\":\"$$task/fire\"}},
+            {\"op\":\"network.advance\",\"args\":{${room},\"ticks\":1,\"requestKey\":\"$$task/first\"}},
+            {\"op\":\"network.inspect\",\"args\":{${room},\"client\":\"pilot\",\"view\":\"predicted\",${fields}}},
+            {\"op\":\"network.inspect\",\"args\":{${room},${fields}}},
+            {\"op\":\"network.advance\",\"args\":{${room},\"ticks\":15,\"settle\":true,\"requestKey\":\"$$task/sync\"}},
+            {\"op\":\"network.history\",\"args\":{${room},\"client\":\"pilot\",\"kind\":\"rollback\"}},
+            {\"op\":\"network.compare\",\"args\":{${room}}},
+            {\"op\":\"network.input\",\"args\":{${room},\"client\":\"pilot\",\"tick\":17,\"input\":{},\"requestKey\":\"$$task/release\"}},
+            {\"op\":\"network.inject\",\"args\":{${room},\"client\":\"pilot\",\"tick\":18,\"entity\":\"flight\",\"field\":\"translation.x\",\"add\":0.125,\"requestKey\":\"$$task/change\"}},
+            {\"op\":\"network.advance\",\"args\":{${room},\"ticks\":12,\"settle\":true,\"requestKey\":\"$$task/repair\"}},
+            {\"op\":\"network.compare\",\"args\":{${room}}},
+            {\"op\":\"network.recording\",\"args\":{${room}}},
+            {\"op\":\"network.recording\",\"args\":{${room},\"client\":\"pilot\"}}${close}
+        ]}")
     }
-    .Ok(true)
-}
-
-@deterministic
-pub fn verify_repair(
-    converged: bool,
-    mismatches: u64,
-    first_tick: u64,
-    first_entity: str,
-    first_system: str,
-    first_component: str,
-    first_field: str,
-    same_integrity: bool,
-    same_event_hash: bool,
-) -> Result<bool, str> {
-    if !converged
-        || mismatches != 1u64
-        || first_tick != 18u64
-        || first_entity != "flight"
-        || first_system != "presentation"
-        || first_component != "Transform"
-        || first_field != "translation.x"
-        || !same_integrity
-        || !same_event_hash
-    {
-        return .Err("First divergent field or repaired ledger differs")
+    let reply = |i: u64, path: str| at(req, "lastResults.${i}.result.${path}")
+    let word = |i: u64, path: str| reply(i, path).as_str() ?? ""
+    let count = |i: u64, path: str| reply(i, path).as_u64() ?? 0u64
+    let ok = |i: u64, path: str| reply(i, path).as_bool() ?? false
+    // A field name has slashes and no dots, so it is one key of `fields`.
+    let ahead = reply(6u64, "fields./play/controls/moveX.value").as_i64() ?? 0i64
+    if count(6u64, "world.tick") != 1u64 || reply(6u64, "world.digest") == reply(7u64, "world.digest") || ahead != 900i64 || word(7u64, "fields./play/controls/moveX.status") != "missing" {
+        return .Err("The pilot must see the own input before the server has it")
     }
-    .Ok(true)
-}
-
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let build = match req.get_view("build") { .Some(v) => v.as_str() ?? "", .None => "" }
-    let task = match req.get_view("task") { .Some(v) => v.as_str() ?? "network-check", .None => "network-check" }
-    let keep_open = match req.get_view("keepOpen") { .Some(v) => v.as_bool() ?? false, .None => false }
-    let tag = "${task}/net/"
-    let fields = "[\"/play/controls/moveX\",\"/play/poses/flight/translation\"]"
-
-    let calls = std.bytes.Bytes.with_capacity(4096u64)
-    calls.push_str("[{\"op\":\"network.open\",\"args\":{\"build\":${std.json.encode(build)},\"seed\":41,\"snapshotTicks\":2,\"maxPrediction\":8,\"lagTicks\":30,\"seats\":[{\"axes\":[\"moveX\",\"moveY\",\"lookX\",\"lookY\",\"lift\",\"boost\"],\"entities\":[\"flight\"]},{\"axes\":[\"track\",\"fire\"]}],\"requestKey\":${std.json.encode("${tag}open")}}}")
-    calls.push_str(",{\"op\":\"network.join\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"seat\":0,\"handshake\":\"$$room.handshake\",\"interest\":{\"ids\":[\"flight\",\"foe0\"]},\"requestKey\":${std.json.encode("${tag}pilot")}}}")
-    calls.push_str(",{\"op\":\"network.join\",\"args\":{\"network\":\"$$room.network\",\"client\":\"systems\",\"seat\":1,\"handshake\":\"$$room.handshake\",\"interest\":{\"ids\":[\"foe1\"]},\"link\":{\"seed\":127,\"latency\":1,\"jitter\":1,\"loss\":0.24,\"retry\":2},\"requestKey\":${std.json.encode("${tag}systems")}}}")
-    calls.push_str(",{\"op\":\"network.input\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"tick\":1,\"sequence\":1,\"delayTicks\":9,\"input\":{\"moveX\":0.9,\"lift\":0.5},\"requestKey\":${std.json.encode("${tag}delay")}}}")
-    calls.push_str(",{\"op\":\"network.input\",\"args\":{\"network\":\"$$room.network\",\"client\":\"systems\",\"tick\":1,\"sequence\":1,\"input\":{\"track\":1,\"fire\":1},\"requestKey\":${std.json.encode("${tag}remote")}}}")
-    calls.push_str(",{\"op\":\"network.advance\",\"args\":{\"network\":\"$$room.network\",\"ticks\":1,\"requestKey\":${std.json.encode("${tag}first")}}}")
-    calls.push_str(",{\"op\":\"network.inspect\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"view\":\"predicted\",\"fields\":${fields}}}")
-    calls.push_str(",{\"op\":\"network.inspect\",\"args\":{\"network\":\"$$room.network\",\"fields\":${fields}}}")
-    calls.push_str(",{\"op\":\"network.advance\",\"args\":{\"network\":\"$$room.network\",\"ticks\":15,\"settle\":true,\"requestKey\":${std.json.encode("${tag}sync")}}}")
-    calls.push_str(",{\"op\":\"network.history\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"kind\":\"rollback\"}}")
-    calls.push_str(",{\"op\":\"network.compare\",\"args\":{\"network\":\"$$room.network\"}}")
-    calls.push_str(",{\"op\":\"network.recording\",\"args\":{\"network\":\"$$room.network\"}}")
-    calls.push_str(",{\"op\":\"network.input\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"tick\":17,\"input\":{},\"requestKey\":${std.json.encode("${tag}release")}}}")
-    calls.push_str(",{\"op\":\"network.inject\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"tick\":18,\"entity\":\"flight\",\"field\":\"translation.x\",\"add\":0.125,\"requestKey\":${std.json.encode("${tag}diagnostic")}}}")
-    calls.push_str(",{\"op\":\"network.advance\",\"args\":{\"network\":\"$$room.network\",\"ticks\":12,\"settle\":true,\"requestKey\":${std.json.encode("${tag}repair")}}}")
-    calls.push_str(",{\"op\":\"network.compare\",\"args\":{\"network\":\"$$room.network\"}}")
-    calls.push_str(",{\"op\":\"network.recording\",\"args\":{\"network\":\"$$room.network\"}}")
-    calls.push_str(",{\"op\":\"network.recording\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\"}}")
-    if !keep_open {
-        calls.push_str(",{\"op\":\"network.close\",\"args\":{\"network\":\"$$room.network\",\"requestKey\":${std.json.encode("${tag}close")}}}")
+    if count(8u64, "confirmedTick") != 16u64 || !ok(8u64, "converged") || count(9u64, "total") == 0u64 || count(10u64, "mismatches") != 0u64 {
+        return .Err("The clients did not agree after the late input")
     }
-    calls.push_byte(93u8)
-
-    .Ok("{\"script\":\"examples/programs/network-check.venom\",\"build\":${std.json.encode(build)},\"keepOpen\":${keep_open},\"calls\":${calls.into_str_lossy()}}")
+    let first = reply(14u64, "first")
+    let named = "${at(first, "tick").as_u64() ?? 0u64} ${at(first, "entity").as_str() ?? ""} ${at(first, "component").as_str() ?? ""} ${at(first, "field").as_str() ?? ""}"
+    if count(14u64, "mismatches") != 1u64 || named != "18 flight Transform translation.x" { return .Err("The comparison names another value: ${first.encode()}") }
+    if !ok(13u64, "converged") || reply(15u64, "recording.integrity") != reply(16u64, "recording.integrity") || reply(15u64, "eventHash") != reply(16u64, "eventHash") {
+        return .Err("The world was not right again after the change")
+    }
+    .Ok("{\"network\":${reply(0u64, "network").encode()},\"build\":${reply(0u64, "build").encode()},\"rollback\":${reply(9u64, "rows.0").encode()},\"first\":${first.encode()},
+        \"after\":{\"tick\":${reply(13u64, "confirmedTick").encode()},\"digest\":${reply(13u64, "server.digest").encode()},\"recording\":${reply(16u64, "recording.integrity").encode()}}}")
 }

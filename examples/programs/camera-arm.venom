@@ -1,43 +1,61 @@
-// Pure-Venom read-only camera path proposal (`examples/programs/camera-arm.venom`, `caps: []`).
-// Validates fps in (0, 240], converts nonnegative integer shot frames to seconds, and emits a
-// `view.arm` planning request for visual review before applying tracks to a separate timeline.
+// Tests the camera path of one shot against the geometry of the level and proposes places that keep clear of walls.
+// It turns frame numbers into seconds and calls view.arm, which changes nothing. Without input it takes a path that
+// runs into the arch of cinema-arch.venom, so run that first, or give your own: {"build":"workspace","fps":24,
+// "frames":[{"frame":0,"eye":[3,2,0],"target":[0,1,0]},{"frame":12,"eye":[3,2,1],"target":[0,1,1]}]}.
+// `radius`, `padding`, `minimum`, `rate`, `level` and `ignore` go to view.arm as they are.
+// Look at the pictures from the corrected places as well, also between the frames.
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let build = cur.str_or("build", "") catch { _ => "" }
-    let fps = cur.f64_or("fps", 24.0f64) catch { _ => 24.0f64 }
-    if !(fps > 0.0f64 && fps <= 240.0f64) {
-        return .Err("Expected fps in (0, 240] and at least one frame")
+// Behind somebody who walks through the arch, high enough to meet its lintel.
+priv const PATH: str = r##"[
+  {"frame": 0, "eye": [0, 3.6, 8], "target": [0, 1.4, 3]}, {"frame": 24, "eye": [0, 3.6, 6], "target": [0, 1.4, 1]},
+  {"frame": 48, "eye": [0, 3.6, 4], "target": [0, 1.4, -1]}, {"frame": 72, "eye": [0, 3.6, 2], "target": [0, 1.4, -3]},
+  {"frame": 96, "eye": [0, 3.6, 0], "target": [0, 1.4, -5]}, {"frame": 120, "eye": [0, 3.6, -2], "target": [0, 1.4, -7]}
+]"##
+
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
     }
+    here
+}
 
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"op\":\"view.arm\",\"build\":\"${build}\",\"fps\":${fps},\"samples\":[")
-    let count = 0u64
-    let frames_opt = cur.opt_field("frames") catch { _ => .None }
-    if frames_opt is .Some(fc) {
-        let iter = fc
-        while true {
-            let elem = iter.next_elem() catch { _ => .None }
-            if elem is .Some(ec) {
-                let cut = ec.bool_or("cut", false) catch { _ => false }
-                let frame = ec.i64_or("frame", -1i64) catch { _ => -1i64 }
-                if cut || frame < 0i64 {
-                    return .Err("Use nonnegative integer frames from one shot. Split on cuts.")
-                }
-                let seconds = frame.to_f64() / fps
-                if count > 0u64 { out.push_byte(44u8) }
-                out.push_str("{\"frame\":${frame},\"seconds\":${seconds}}")
-                count += 1u64
-            } else {
-                break
-            }
+// A field of the input as JSON, or what is used without it.
+priv fn pick(req: std.json.Value, key: str, or: str) -> str {
+    match req.get_view(key) { .Some(v) => v.encode(), .None => or }
+}
+@deterministic
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let path = if at(req, "frames").is_null() { std.json.Value.parse(PATH) catch { _ => std.json.Value.Null } } else { at(req, "frames") }
+    if at(req, "step").is_null() {
+        let fps = match req.get_view("fps") { .Some(v) => v.as_f64() ?? 0.0f64, .None => 24.0f64 }
+        if !(fps > 0.0f64 && fps <= 240.0f64) { return .Err("fps is above 0 and at most 240") }
+        let .List { items } = path else { return .Err("frames is a list") }
+        let samples: Vec<str> = []
+        for i in 0u64..items.len() {
+            let .Some(frame) = at(items[i], "frame").as_u64() else { return .Err("frames[${i}] needs a frame of 0 or more") }
+            if at(items[i], "eye").is_null() || at(items[i], "target").is_null() { return .Err("frames[${i}] needs eye and target") }
+            if at(items[i], "cut").as_bool() ?? false { return .Err("Give the frames of one shot. Split them at a cut.") }
+            samples.push("{\"seconds\":${frame.to_f64() / fps},\"eye\":${at(items[i], "eye").encode()},\"target\":${at(items[i], "target").encode()}}")
+        }
+        if samples.is_empty() { return .Err("Give at least one frame") }
+        let more = ""
+        for key in ["level", "radius", "padding", "minimum", "rate", "ignore"] {
+            if req.get_view(key) is .Some(v) { more = "${more},\"${key}\":${v.encode()}" }
+        }
+        return .Ok("{\"nextInput\":${input},\"calls\":[{\"op\":\"view.arm\",\"args\":{\"build\":${pick(req, "build", "\"workspace\"")},\"samples\":[${std.text.join(samples, ",")}]${more}}}]}")
+    }
+    let rows: Vec<str> = []
+    if at(req, "lastResults.0.result.rows") is .List { items } {
+        for i in 0u64..items.len() {
+            rows.push("{\"frame\":${at(path, "${i}.frame").encode()},\"eye\":${at(items[i], "eye").encode()},\"target\":${at(items[i], "target").encode()},\"unresolved\":${at(items[i], "unresolved").encode()}}")
         }
     }
-    if count == 0u64 {
-        return .Err("Expected fps and at least one frame")
-    }
-    out.push_str("],\"review\":\"Check the result from the corrected viewpoints, including intermediate frames.\"}")
-    .Ok(out.into_str_lossy())
+    .Ok("{\"summary\":${at(req, "lastResults.0.result.summary").encode()},\"frames\":[${std.text.join(rows, ",")}]}")
 }

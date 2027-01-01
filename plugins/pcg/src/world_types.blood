@@ -159,62 +159,20 @@ pub fn Body.from_json(v: std.json.Value) -> Body fails { PcgError } {
     b
 }
 
-@derive(Copy, Eq, Show)
+/// A shading as the engine reads it, so that every family and field of it stays.
+@derive(Eq)
 pub struct ShadingSpec {
-    pub family: u8   // 0=standard, 1=clearcoat, 2=sheen, 3=subsurface, 4=anisotropic, 5=iridescent, 6=transmission
-    pub weight: f32
-    pub roughness: f32
+    pub json: std.json.Value
 }
 
-pub fn ShadingSpec.valid(s: ShadingSpec) -> bool {
-    s.family <= 6u8
-        && std.f32.is_finite(s.weight) && s.weight >= 0.0f32 && s.weight <= 1.0f32
-        && std.f32.is_finite(s.roughness) && s.roughness >= 0.0f32 && s.roughness <= 1.0f32
-}
-
-pub fn ShadingSpec.family_name(f: u8) -> str {
-    if f == 1u8 { return "clearcoat" }
-    if f == 2u8 { return "sheen" }
-    if f == 3u8 { return "subsurface" }
-    if f == 4u8 { return "anisotropic" }
-    if f == 5u8 { return "iridescent" }
-    if f == 6u8 { return "transmission" }
-    "standard"
-}
+pub fn ShadingSpec.clone_shading(s: ShadingSpec) -> ShadingSpec { ShadingSpec { json: jclone(s.json) } }
 
 pub fn ShadingSpec.from_json(v: std.json.Value) -> ShadingSpec fails { PcgError } {
-    let fname = jget_str(v, "family") ?? "standard"
-    let family: u8 = if fname == "standard" { 0u8 }
-        else if fname == "clearcoat" { 1u8 }
-        else if fname == "sheen" { 2u8 }
-        else if fname == "subsurface" { 3u8 }
-        else if fname == "anisotropic" { 4u8 }
-        else if fname == "iridescent" { 5u8 }
-        else if fname == "transmission" { 6u8 }
-        else { fail pcg_err("Invalid shading family $fname") }
-    let weight = jget_f32(v, "weight") ?? 0.0f32
-    let roughness = jget_f32(v, "roughness") ?? 0.5f32
-    let s = ShadingSpec { family, weight, roughness }
-    if !s.valid() { fail pcg_err("Invalid shading parameters") }
-    s
-}
-
-pub fn ShadingSpec.to_json(s: ShadingSpec) -> std.json.Value {
-    let o = JObj.with_capacity(3u64)
-    o.push_unique("family", jstr(ShadingSpec.family_name(s.family)))
-    o.push_unique("roughness", jf32(s.roughness))
-    o.push_unique("weight", jf32(s.weight))
-    o.build()
-}
-
-pub fn push_shading_canonical(mut out: std.bytes.Bytes, s: ShadingSpec) {
-    out.push_str("{\"family\":")
-    push_jstr_canonical(mut out, ShadingSpec.family_name(s.family))
-    out.push_str(",\"roughness\":")
-    push_f32_canonical(mut out, s.roughness)
-    out.push_str(",\"weight\":")
-    push_f32_canonical(mut out, s.weight)
-    out.push_byte(125u8)
+    let issues = Vec.new<world.Issue>()
+    let .Some(f) = world.Fields.of(jclone(v), "shading", mut issues) else { fail pcg_err("shading must be an object") }
+    let s = world.Shading.read(move f, mut issues)
+    if !issues.is_empty() { fail pcg_err("${issues[0u64].path} ${issues[0u64].message}") }
+    ShadingSpec { json: parse_json_str(s.to_json())? }
 }
 
 @derive(Eq)
@@ -285,7 +243,7 @@ pub fn Visual.clone_visual(v: Visual) -> Visual {
         opacity: v.opacity
         emission: v.emission
         casts_shadow: v.casts_shadow
-        shading: v.shading
+        shading: match v.shading { .Some(x) => .Some(x.clone_shading()), .None => .None }
         material: match v.material { .Some(m) => .Some(m.clone()), .None => .None }
         uv_meters: v.uv_meters
         asset: match v.asset { .Some(a) => .Some(a.clone()), .None => .None }
@@ -348,7 +306,7 @@ pub fn Visual.to_json(v: Visual) -> std.json.Value {
     if v.rotation != UNIT_QUAT_F32 { o.push_unique("rotation", jvec4(v.rotation)) }
     if v.roughness != 0.55f32 { o.push_unique("roughness", jf32(v.roughness)) }
     if v.scale != [1.0f32, 1.0f32, 1.0f32] { o.push_unique("scale", jvec3(v.scale)) }
-    if v.shading is .Some(sh) { o.push_unique("shading", sh.to_json()) }
+    if v.shading is .Some(sh) { o.push_unique("shading", jclone(sh.json)) }
     if v.size != [1.0f32, 1.0f32, 1.0f32] { o.push_unique("size", jvec3(v.size)) }
     if v.translation != [0.0f32, 0.0f32, 0.0f32] { o.push_unique("translation", jvec3(v.translation)) }
     if !v.uv.is_empty() {
@@ -432,7 +390,7 @@ pub fn push_visual_canonical(mut out: std.bytes.Bytes, v: Visual) {
         out.push_str(",\"scale\":"); push_vec3_canonical(mut out, v.scale)
     }
     if v.shading is .Some(sh) {
-        out.push_str(",\"shading\":"); push_shading_canonical(mut out, sh)
+        out.push_str(",\"shading\":"); push_json_canonical(mut out, sh.json)
     }
     if v.size != [1.0f32, 1.0f32, 1.0f32] {
         out.push_str(",\"size\":"); push_vec3_canonical(mut out, v.size)

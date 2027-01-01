@@ -54,25 +54,25 @@ Set `"viewmodel": true` on any `Visual` node — either on individual geometry o
 
 Configure viewmodel projection and visibility on the scene `Camera` component, per-tick `changes.camera`, or per-view `changes.views` (`SeatView`).
 
-```ts
-// Gameplay step: wide 95° world camera with distortion-free 60° weapon FOV and 1 cm near clip.
-return {
-  camera: {
-    eye,
-    target,
-    fov: aiming ? 45 : 95,
-    viewmodelFov: aiming ? 50 : 60,
-    viewmodelNearMeters: 0.01,
-    viewmodel: !thirdPerson,
-  },
-  actors: {
-    fp_rifle: {
-      translation: weaponWorldPos,
-      rotation: weaponWorldQuat,
-      visible: !thirdPerson,
-    },
-  },
-};
+```venom
+// A wide view of 95° for the world, 60° for the weapon without distortion, and a near plane of 1 cm.
+@derive(std.Json)
+struct Eye { eye: [f32; 3], target: [f32; 3], fov: f32, viewmodelFov: f32, viewmodelNearMeters: f32, viewmodel: bool }
+
+fn show(s: State, mut f: pe.Frame) {
+    let aiming = f.input("aim") > 0.0f32
+    f.camera(Eye {
+        eye: s.eye
+        target: s.target
+        fov: if aiming { 45.0f32 } else { 95.0f32 }
+        viewmodelFov: if aiming { 50.0f32 } else { 60.0f32 }
+        viewmodelNearMeters: 0.01f32
+        viewmodel: !s.third_person
+    })
+    f.set_translation("fp_rifle", s.weapon_at)
+    f.set_rotation("fp_rifle", s.weapon_turn)
+    f.set_visible("fp_rifle", !s.third_person)
+}
 ```
 
 ### Camera / View Fields

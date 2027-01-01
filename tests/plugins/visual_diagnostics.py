@@ -292,7 +292,7 @@ def _check_material_reference(observation, reference):
 
 
 def light_study(client, out, setup, pinned):
-    # Pure-Venom light-study & material reference program (mirrors `examples/programs/lib/diagnostics.venom`).
+    # Pure-Venom light-study & material reference program (see also `examples/programs/light-study.venom`).
     setups = [
         dict(label="Morning", sun=[-.7, 1, .9], strength=3.5),
         dict(label="Copper rim", sun=[.8, .4, -.6], strength=5,

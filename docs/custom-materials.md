@@ -263,8 +263,8 @@ For one number, `f.set_material_param("reactor_core", "GlassShield", "intensity"
 
 Iterate on material look-dev in `render.capture` or `render.sweep` without committing project revisions, re-cooking meshes/textures, or recompiling WGSL shaders by passing `candidate.materialParams` and/or `candidate.materialInstances`:
 
-- **`candidate.materialParams`** (up to 64 materials, up to 16 params each): overrides declared parameter values on existing `MaterialInstance`s or Master `Material` defaults temporarily in the private preview worker. Every override is validated against the master's `ParamSpec` (type, `min`/`max`, and cooked `"surface"` asset existence).
-- **`candidate.materialInstances`** (up to 64 instances): overlays data fields on an existing `MaterialInstance` (`color`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `maxDisplacementMeters`, `shading`, `baseSurface`, `blend`, `cutoff`, `twoSided`, `unlit`, and key-by-key `params` where `null` clears an override back to the parent default; `parent` cannot change), or defines a temporary preview instance by supplying `parent` referencing an existing Master `Material`. WGSL fields (`surface`, `mask`, `vertex`, `functions`) are not accepted in preview candidates so every trial stays on the zero-compile `ReloadTier::Materials` uniform-only fast path.
+- **`candidate.materialParams`** overrides declared parameter values on existing `MaterialInstance`s or Master `Material` defaults temporarily in the private preview worker. Every override is validated against the master's `ParamSpec` (type and `min`/`max`).
+- **`candidate.materialInstances`** overlays data fields on an existing `MaterialInstance` (`color`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `maxDisplacementMeters`, `shading`, `baseSurface`, `blend`, `cutoff`, `twoSided`, `unlit`, and key-by-key `params` where `null` clears an override back to the parent default; `parent` cannot change), or defines a temporary preview instance by supplying `parent` referencing an existing Master `Material`. WGSL fields (`surface`, `mask`, `vertex`, `functions`) are not accepted in preview candidates so every trial stays on the zero-compile `ReloadTier::Materials` uniform-only fast path.
 
 ```sh
 # Try a patina intensity and instance properties with zero commits and zero shader recompiles.
@@ -280,7 +280,7 @@ pe --session "$SID" render.capture --camera hero_cam --resolution '[640,360]' --
 }'
 ```
 
-Repeat it with other values and keys, for example 0.5 and 0.9. `image.id` in the answer names the picture and `candidate` the trial.
+Repeat it with other values and keys, for example 0.5 and 0.9. `image.id` in the answer names the picture and `candidate` what it tried. A candidate can also hold `scripts`, `state` and `exposure`. The native player draws it, and nothing of it is saved.
 
 ## WGSL authoring contract
 
@@ -362,7 +362,7 @@ struct VertexOutput {
 }
 ```
 
-- **Bounds & GPU clamping (`maxDisplacementMeters`):** Valid in `[0.0, 1000.0]` on `Material` and overridable on `MaterialInstance` and, up to `64.0`, on preview `candidate.materialInstances` (zero recompile). When `> 0.0`, the vertex shader clamps `length(o.offset)` to `maxDisplacementMeters` (preserving direction) and the CPU inflates frustum and shadow culling bounds by the same margin so displaced vertices never pop out of view or clip shadows. Always set `maxDisplacementMeters` to at least your maximum expected displacement when authoring `vertex` WPO.
+- **Bounds & GPU clamping (`maxDisplacementMeters`):** Valid in `[0.0, 1000.0]` on `Material` and overridable on `MaterialInstance` and on preview `candidate.materialInstances`. When `> 0.0`, the vertex shader clamps `length(o.offset)` to `maxDisplacementMeters` (preserving direction) and the CPU inflates frustum and shadow culling bounds by the same margin so displaced vertices never pop out of view or clip shadows. Always set `maxDisplacementMeters` to at least your maximum expected displacement when authoring `vertex` WPO.
 - **Exact TAA velocity vectors:** The `visual` vertex pass (both thin G-buffer and forward) automatically evaluates `oe_custom_vertex` twice — once for the current frame and once for the previous frame (using previous transform/morph state and previous-frame `seconds`, with identical `maxDisplacementMeters` clamping) — producing exact per-vertex motion vectors (packed into `gbuf1.x` as FP16 velocity for deferred opaque Masters) for TAA and motion blur without ghosting.
 - **Depth prepass parity:** `visual_depth` applies the exact same `oe_custom_vertex` displacement algebra so the main forward pass matches the depth prepass under `Equal` depth testing cleanly.
 - **Shadows & dynamic cache invalidation:** Shadow caster vertex passes (`visual_near`, `visual_far`, and local shadow atlas passes) run the same WPO offset so displaced silhouettes cast accurate animated shadows, and active WPO objects automatically invalidate dynamic shadow caches so stale shadows never linger.

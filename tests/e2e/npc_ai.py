@@ -31,9 +31,9 @@ def exercise(binary, temp):
         assert not proc.returncode, (op, proc.stdout[:1200], proc.stderr[:500])
         return json.loads(proc.stdout)
 
-    # Verify schema discovery & TypeScript declarations include Area 2 surfaces (global ops, no session).
+    # What scripts can use has the functions for spots and policies (global ops, no session).
     types = call("sdk.types")["declarations"]
-    for sym in ["claimSpot", "releaseSpot", "SpotsQuery", "NpcPolicyCursor"]:
+    for sym in ["Frame.claim_spot", "Frame.release_spot", "Frame.npc", "Frame.remember"]:
         assert sym in types, f"missing {sym} in sdk.types"
     assert call("schema.describe", name="Policy")["name"] == "Policy"
     assert call("schema.describe", name="Spot")["name"] == "Spot"

@@ -11,7 +11,8 @@ Open water with wind waves, swell, breaking surf on a beach, foam, spray and ves
 
 ## Examples
 
-- [use.venom](examples/use.venom) floats a hull.
+- [use.venom](examples/use.venom) reads the surface of an open sea.
+- [shore.venom](examples/shore.venom) lets waves run up a beach with a sandbar and rocks, with keys for the wind, the tide and ripples.
 - [boat.venom](../vehicles/examples/boat.venom) of the Vehicles plugin puts a boat with a hull of this plugin on the water.
 
 Run them with `script.run` in a blank project.

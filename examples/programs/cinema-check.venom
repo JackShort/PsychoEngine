@@ -1,34 +1,54 @@
-// Pure-Venom Periastron four-frame cinema proof (`examples/programs/cinema-check.venom`, `caps: []`, `@deterministic`).
-// Constructs the 24000/1001 fps two-shot proof sequence (drift + travel), validates 8008 samples,
-// cut boundary, and repeated frame-3 determinism, plus optional film.preview + film.replay audit.
+// A short check of film timing on the Periastron example: four frames at 24000/1001 a second, the first two with the
+// game's own camera and a change of speed, the last two beside the ship. It checks the length of the sound, the cut
+// and that a frame comes out the same after a jump. Run it with script.run in a session on examples/periastron.
+// {"take":"first-contact"} is the recorded route. "preview":true draws the frames, which needs the authoring player.
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let build = match req.get_view("build") { .Some(v) => v.as_str() ?? "", .None => "" }
-    let route = match req.get_view("take") { .Some(v) => v.as_str() ?? "first-contact", .None => "first-contact" }
-    let task = match req.get_view("task") { .Some(v) => v.as_str() ?? "cinema-check", .None => "cinema-check" }
-    let want_preview = match req.get_view("preview") { .Some(v) => v.as_bool() ?? false, .None => false }
+priv const FILM: str = r##"{
+  "version": 1, "title": "Passing lights", "sensorMm": 36, "aspect": [16, 9], "fps": [24000, 1001], "shutter": 144,
+  "bindings": {"pilot": {"entity": "flight", "socket": "center", "screen": [0.5, 0.5]}, "escort": {"entity": "foe0", "socket": "center"}},
+  "shots": [
+    {"id": "drift", "range": [0, 2], "camera": "game", "tracks": {
+      "speed": {"keys": [{"frame": 0, "value": 0.5}, {"frame": 2, "value": 1.5}]}}},
+    {"id": "travel", "range": [2, 4], "follow": "pilot", "lookAt": "pilot", "focusOn": "pilot", "focusFrom": "escort", "tracks": {
+      "eye": {"interpolation": "cubic", "keys": [{"frame": 2, "value": [4, 2, 8]}, {"frame": 4, "value": [5, 3, 7]}]},
+      "target": [0, 0, 0], "focalMm": 36, "aperture": 2.4,
+      "focusMix": {"keys": [{"frame": 2, "value": 0}, {"frame": 3, "value": 1}]},
+      "gain.master": {"keys": [{"frame": 2, "value": 0.65}, {"frame": 3, "value": 0.9}]}}}
+  ]
+}"##
 
-    // Verify supplied check/trace/replay results if caller passes them back.
-    if req.get_view("check") is .Some(chk) {
-        let valid = match chk.get_view("valid") { .Some(v) => v.as_bool() ?? false, .None => false }
-        let samples = match chk.get_view("samples") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-        if !valid || samples != 8008u64 {
-            return .Err("Unexpected clock, cut or repeated camera sample")
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
         }
-        return .Ok("{\"ok\":true,\"samples\":8008,\"take\":${std.json.encode(route)}}")
+        here = move next
     }
-
-    let sequence = "{\"version\":1,\"title\":\"Passing lights\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":[24000,1001],\"shutter\":144,\"bindings\":{\"pilot\":{\"entity\":\"flight\",\"socket\":\"center\",\"screen\":[0.5,0.5]},\"escort\":{\"entity\":\"foe0\",\"socket\":\"center\"}},\"shots\":[{\"id\":\"drift\",\"range\":[0,2],\"camera\":\"game\",\"tracks\":{\"speed\":{\"keys\":[{\"frame\":0,\"value\":0.5},{\"frame\":2,\"value\":1.5}]}}},{\"id\":\"travel\",\"range\":[2,4],\"follow\":\"pilot\",\"lookAt\":\"pilot\",\"focusOn\":\"pilot\",\"focusFrom\":\"escort\",\"tracks\":{\"eye\":{\"interpolation\":\"cubic\",\"keys\":[{\"frame\":2,\"value\":[4,2,8]},{\"frame\":4,\"value\":[5,3,7]}]},\"target\":[0,0,0],\"focalMm\":36,\"aperture\":2.4,\"focusMix\":{\"keys\":[{\"frame\":2,\"value\":0},{\"frame\":3,\"value\":1}]},\"gain.effects\":{\"keys\":[{\"frame\":2,\"value\":0.65},{\"frame\":3,\"value\":0.18}]}},\"actors\":{\"flight\":{\"tracks\":{\"tint\":[0.76,0.97,1],\"emission\":0.13}}}}],\"markers\":[{\"frame\":2,\"label\":\"Passing lights\"}],\"cues\":[{\"frame\":2,\"cue\":\"chime\",\"gain\":0.65},{\"frame\":2,\"cue\":\"chime\",\"gain\":0.17,\"offsetSamples\":137,\"caption\":\"Echo\"}]}"
-    let src = "\"build\":${std.json.encode(build)},\"take\":${std.json.encode(route)},\"sequence\":${sequence}"
-    let calls = std.bytes.Bytes.with_capacity(2048u64)
-    calls.push_str("[{\"op\":\"sequence.validate\",\"args\":{${src}}},{\"op\":\"sequence.sample\",\"args\":{${src},\"width\":320,\"height\":180,\"frames\":[3,1,2,3],\"subjects\":[\"pilot\"],\"measures\":[\"composition\",\"trajectory\",\"focus\"]}}")
-    if want_preview {
-        calls.push_str(",{\"op\":\"film.preview\",\"args\":{${src},\"width\":320,\"height\":180,\"frames\":[3,1,2,3],\"subjects\":[\"pilot\"],\"measures\":[\"visibility\",\"focus\",\"composition\"],\"temporal\":1,\"spatial\":1,\"contactSheet\":{\"columns\":2,\"width\":320,\"labels\":[\"frame\",\"shot\",\"timecode\"],\"overlays\":[\"safe\",\"anchors\"]},\"requestKey\":${std.json.encode("${task}/proof")}}}")
-        calls.push_str(",{\"op\":\"film.replay\",\"args\":{\"plan\":\"$$proof.plan\",\"limit\":0}}")
+    here
+}
+@deterministic
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    if at(req, "step").is_null() {
+        let build = match req.get_view("build") { .Some(v) => ",\"build\":${v.encode()}", .None => "" }
+        let take = match req.get_view("take") { .Some(v) => v.encode(), .None => "\"first-contact\"" }
+        let used = "\"sequence\":${FILM},\"take\":${take}${build},\"width\":320,\"height\":180"
+        let frames = "\"frames\":[3,1,2,3],\"subjects\":[\"pilot\"]"
+        let draw = if at(req, "preview").as_bool() ?? false {
+            ",{\"op\":\"film.preview\",\"args\":{${used},${frames},\"measures\":[\"visibility\",\"focus\",\"composition\"],\"temporal\":1,\"spatial\":1,\"contactSheet\":{\"columns\":2,\"width\":320,\"labels\":[\"frame\",\"shot\",\"timecode\"],\"overlays\":[\"safe\",\"anchors\"]},\"requestKey\":\"$$task/proof\"}}"
+        } else { "" }
+        return .Ok("{\"continue\":true,\"calls\":[
+            {\"op\":\"sequence.validate\",\"args\":{${used}}},
+            {\"op\":\"sequence.sample\",\"args\":{${used},${frames},\"measures\":[\"composition\",\"trajectory\",\"focus\"]}}${draw}
+        ]}")
     }
-    calls.push_byte(93u8)
-    .Ok("{\"script\":\"examples/programs/cinema-check.venom\",\"take\":${std.json.encode(route)},\"expectedSamples\":8008,\"preview\":${want_preview},\"calls\":${calls.into_str_lossy()}}")
+    let checked = at(req, "lastResults.0.result")
+    let rows = at(req, "lastResults.1.result.rows")
+    // Four frames of 1001/24000 s are 8008 samples at 48 kHz, and frame 2 is the only cut.
+    if at(checked, "samples").as_u64() != .Some(8008u64) || at(checked, "cuts").encode() != "[0,2]" { return .Err("Unexpected clock or cut: ${checked.encode()}") }
+    if at(rows, "0.views.0").encode() != at(rows, "3.views.0").encode() { return .Err("Frame 3 is another one after a jump") }
+    .Ok("{\"ok\":true,\"samples\":8008,\"cuts\":[0,2],\"pilot\":${at(rows, "0.views.0.subjects.0.worldAnchor").encode()},\"preview\":${at(req, "lastResults.2.result.plan").encode()}}")
 }

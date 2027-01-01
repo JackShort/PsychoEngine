@@ -4,7 +4,7 @@ A take may move between scenes, return to an earlier scene or restart a room. Us
 
 ## Inspect the cut
 
-Run [cinema-levels.venom](../examples/programs/cinema-levels.venom) through `script.run` with `build`, either `recording` or a named `take`, a `sequence` and a half-open `range`. It returns the sampled camera path. Give the script the `rows`, the `sampleCount` and the `range` of that answer as its input and it lists each change in the path and verifies that no view rows are missing. Supply `revision` to evaluate the original sequence after a branch head changes.
+Run [cinema-levels.venom](../examples/programs/cinema-levels.venom) through `script.run` in a session on `examples/witchlight`. It samples every frame and lists each one in which the picture starts anew, with its shot, tick and level, and fails if frames are missing. For your own film give a `take`, a `sequence` and if you like a half-open `range`. Supply `revision` to evaluate the original sequence after a branch head changes.
 
 ```sh
 SEQUENCE='{

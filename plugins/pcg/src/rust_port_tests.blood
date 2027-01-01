@@ -1398,3 +1398,43 @@ test "author_ctx_full_lifecycle_vmd1_fit_sweep_query_interior_layer_validates_wi
     assert reading.project.scene.prefabs.contains("cabinPrefab")
     assert reading.project.scene.entities.len() >= 5u64
 }
+
+priv fn rp_scene(h: PcgHarness) -> std.json.Value fails { PcgError } {
+    parse_json_str(match h.records.get_view("scenes/main.scene.json") { .Some(t) => t.to_owned(), .None => "" })?
+}
+
+test "an edit keeps everything that the scene has beside it" {
+    let net = "{\"Transform\":{\"translation\":[0,3,0]},\"Driver\":{\"receive\":false},\"Visual\":{\"kind\":\"group\",\"parts\":[{\"kind\":\"cylinder\",\"segments\":5,\"gi\":false,\"shading\":{\"family\":\"fabric\",\"weight\":1,\"roughness\":0.18,\"ior\":1.5,\"sheen\":{\"weight\":0.5,\"roughness\":0.3,\"color\":[1,1,1]}}}]}}"
+    let scene = |parts: str| "{\"schema\":1,\"id\":\"main\",\"entities\":[{\"id\":\"net\",\"name\":\"net\",\"tags\":[],\"components\":${parts}}],\"prefabs\":{\"tree\":{\"tree\":{\"components\":${parts},\"children\":{\"leaf\":{\"components\":${parts}}}}}}}"
+    let piece = "{\"id\":\"piece\",\"recipe\":{\"mesh\":{\"positions\":[[0,0,0],[1,0,0],[0,0,1],[0,1,0]],\"indices\":[0,1,2,0,2,3,0,3,1,1,3,2]},\"collision\":true,\"appearance\":{\"color\":\"COLOR\",\"shading\":{\"family\":\"fabric\"}}}}"
+    let h = PcgHarness.new("{\"scene\":\"main\"}", scene(net))
+    let _ = h.call(pe_plugin.GrantSet.all(), "r1", "geometry.generate", piece.replace("COLOR", "#ff0000"))?
+    let after = rp_scene(h)?
+    let want = jencode_canonical(parse_json_str(net)?)
+    let .Some(.List { items }) = jget(after, "entities") else { assert false; return }
+    assert items.len() == 2u64
+    assert jencode_canonical(jget(items[0u64], "components") ?? jnull()) == want
+    assert jencode_canonical(jget(jget(jget(after, "prefabs") ?? jnull(), "tree") ?? jnull(), "tree") ?? jnull()).contains(want)
+
+    // The piece takes a field from its owner that the recipe does not know, and keeps it when it is made anew.
+    let text = jencode_canonical(after)
+    assert text.contains("\"family\":\"fabric\"") && text.contains("\"kind\":\"static\"")
+    let _ = h.records.insert("scenes/main.scene.json", text.replace("\"kind\":\"static\"", "\"ccd\":true,\"kind\":\"static\""))
+    let _ = h.call(pe_plugin.GrantSet.all(), "r2", "geometry.generate", piece.replace("COLOR", "#00ff00"))?
+    let again = jencode_canonical(rp_scene(h)?)
+    assert again.contains("\"ccd\":true") && again.contains("#00ff00")
+
+    // A layer changes the brushes of the terrain and leaves its materials alone.
+    let _ = h.records.insert("game.json", "{\"scene\":\"main\",\"terrain\":{\"form\":\"hills\",\"surfaces\":{\"ground\":{\"material\":\"grass\",\"meters\":2}}}}")
+    let _ = h.call(pe_plugin.GrantSet.all(), "r3", "geometry.layer", "{\"id\":\"hill\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[9,9],\"radius\":4,\"add\":1}}}")?
+    let game = match h.records.get_view("game.json") { .Some(t) => t.to_owned(), .None => "" }
+    assert game.contains("\"surfaces\":{\"ground\":{\"material\":\"grass\"") && game.contains("\"radius\":4")
+
+    // What cannot be read stops the edit instead of getting lost.
+    let odd = PcgHarness.new("{\"scene\":\"main\"}", scene(net.replace("fabric", "velvet")))
+    let said = match (try odd.call(pe_plugin.GrantSet.all(), "r1", "geometry.generate", piece.replace("COLOR", "#ff0000"))) {
+        .Err(.ValidationFailed { reason }) => reason
+        _ => ""
+    }
+    assert said.contains("would lose entity net")
+}

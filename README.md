@@ -115,7 +115,7 @@ Every mutation checks its base revision and requires a fresh `requestKey` (reuse
 
 ### Run a pure-Venom script (`pe run *.venom`)
 
-Psychoscript is retired. Write boilerplate-free, compile-time confined `.venom` scripts (`caps: []`, `@deterministic`) exposing `pub fn run(state: str, input: str) -> Result<str, str>` (or `pub fn step(...)` for gameplay modules) and execute them directly with `./pe run`:
+Write boilerplate-free, compile-time confined `.venom` scripts (`caps: []`, `@deterministic`) exposing `pub fn run(state: str, input: str) -> Result<str, str>` (or `pub fn step(...)` for gameplay modules) and execute them directly with `./pe run`:
 
 ```blood
 /// Confined pure-Venom script (`caps: []`, `@deterministic`, `--fuel` metered).

@@ -197,7 +197,7 @@ On the prepared witch content from `877c49866221c5455350`, each pass sampled 549
 With an updated client on the same moving-deck fixture, WebGPU measured 214 full-weight forefeet over 204 ticks. The maximum angle dropped from 0.37184 to 0.000598 radians. All eight saved native checkpoints and the rewind replay matched. This checks a support plane and majority-weight shoe vertices. It does not guarantee garment clearance, full triangle contact on uneven terrain or support under separate toes.
 ## Checking two movement policies
 
-Use `models.prepare` with `settings.locomotion` on a rig that already has clips and skinning. Give it a new ID. `verify_indexed` in the [indexing helper](../examples/programs/lib/locomotion.venom) checks the source digest and recipe before you use an existing result again. Commit subsequent changes against the returned revision.
+Use `models.prepare` with `settings.locomotion` on a rig that already has clips and skinning. Give it a new ID. The program [index-locomotion.venom](../examples/programs/index-locomotion.venom) does this with `{"source":"source-actor","id":"walker"}`. If the ID is there already, it checks the source and its settings instead. Commit subsequent changes against the returned revision.
 
 Use graph mode for ordinary travel and select explicit clips for casts and celebrations. This lets the graph match the measured movement of the actor. A manual walk at a constant playback rate produced noticeable ground slip when the actor was moving much faster than the recorded stride.
 

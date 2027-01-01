@@ -54,7 +54,7 @@ def test(binary):
                 base=created["revision"],recipe={},id="denied",requestKey="write")))
             assert api["isError"] and "capability_denied" in api["content"][0]["text"],api
             active=c("toolset.schemas",session=first,limit=128)
-            assert 'call(name: "geometry.generate"' in active["declarations"]
+            assert '\ngeometry.generate {"base": str' in "\n"+active["declarations"]
             assert "runtime.query" not in active["declarations"]
             first_schema=next(r for r in active["rows"] if r["name"]=="geometry.generate")
             assert first_schema["inputSchema"]==direct["geometry_generate"]["inputSchema"]

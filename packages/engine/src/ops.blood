@@ -154,6 +154,10 @@ priv fn format_patch_ops(ops: [OpSpec]) -> str {
 pub fn validate_patch_op(op_val: std.json.Value) -> Result<(), EngineFault> {
     let op_name = j_req_str(op_val, "op")?
     let .Some(spec) = find_patch_op(op_name) else {
+        // Someone who knows the command by its name only has to call it in another place.
+        if published_command(op_name) is .Some(_) || find_core_command(op_name) is .Some(_) {
+            return .Err(EngineFault.new("unknown_operation", "'${op_name}' is a command of its own, not an operation of scene.patch. Call it before or after the patch. In one script.run both are taken back if either fails"))
+        }
         return .Err(EngineFault.new("unknown_operation", "unknown scene.patch operation '${op_name}'"))
     }
     let has_entity = spec.has_field("entity")
@@ -277,7 +281,7 @@ pub fn extra_core_commands() -> Vec<CommandSpec> {
     out.push(ops_cmd("publish.plan", "export", .Some(.Read), "read", "build session", "List the files, MIME types and rollback entry. Never uploads or publishes.", true, "build files:array"))
 
     // Routes, extended run observation/mutation, QA playtest
-    out.push(ops_cmd("route.play", "qa", .Some(.Execute), "test", "revision? build? route:any runner? seed?:integer ticks?:integer requestKey session", "Run a named test route or inline input recording with assertions in native Rust, browser Wasm or the desktop player.", true, "verdict evidence status:object"))
+    out.push(ops_cmd("route.play", "qa", .Some(.Execute), "test", "revision? build? route:any runner? seed?:integer ticks?:integer requestKey session", "Run a named test route or inline input recording with assertions in the engine, the browser player or the desktop player.", true, "verdict evidence status:object"))
     out.push(ops_cmd("run.intervene", "run", .Some(.Execute), "run", "run expectedTick:integer changes:object requestKey session", "Edit an experimental fork at a committed tick. Supports gravity, freeze, actors, components, camera, state and weather. Experimental ledgers cannot be used as player recordings.", true, "run tick:integer digest intervention:object"))
     out.push(ops_cmd("run.interventions", "run", .Some(.Execute), "read", "run cursor? limit?:integer session", "Read the current experiment ledger, including checksums, changes and ticks.", true, "rows:array total:integer experiment:boolean"))
     out.push(ops_cmd("run.measure", "run", .Some(.Execute), "read", "run probes:array from?:integer to?:integer every?:integer raw?:boolean start?:integer limit?:integer session", "Measure batches of entity or world fields over replay. JSON pointer fields, optional tests, reductions, extrema, matched ticks and paginated raw samples.", true, "tick:integer summary:object rows:array"))
@@ -292,7 +296,7 @@ pub fn extra_core_commands() -> Vec<CommandSpec> {
     out.push(ops_cmd("qa.playtest", "qa", .Some(.Execute), "job", "revision? build? seeds?:any ticks?:integer stagnationWindow?:integer actionEvery?:integer exploreUi?:boolean exploreNavigation?:boolean checkAudio?:boolean workers?:integer persist?:boolean minimize?:boolean background?:boolean seat?:any requestKey session", "Play the game and its scripts with random input for several seeds, without a window. Finds ticks that fail, states that no longer change, buttons without a handler and sounds that stop a tick, each with the shortest input that shows it. See docs/qa.md.", true, "mode revision verdict summary:object coverage:object seeds:array findings:array persisted:array execution:object id state"))
 
     // Preview, visual diagnostics, GI, forward & residency profiling
-    out.push(ops_cmd("render.sweep", "preview", .Some(.Execute), "capture", "requestKey revision? build? backend? series:array columns?:integer resolution?:array warmup?:integer profile? jitter?:boolean candidate?:object session", "Compare up to 256 labelled views. Each series specifies independent seed, seat, commands, optional state, samples [{tick,camera,label}]. A candidate may replace scripts (64 MiB together), state, plugin input bindings, exposure, materialParams or materialInstances on this private instance without committing or recompiling shaders. Set backend to auto (default), native or browser.", true, "build revision backend profile reloaded:any image:object previews:array tiles:array"))
+    out.push(ops_cmd("render.sweep", "preview", .Some(.Execute), "capture", "requestKey revision? build? backend? series:array columns?:integer resolution?:array warmup?:integer profile? jitter?:boolean candidate?:object session", "Compare up to 256 labelled views. Each series plays the game with its own seed, seat, commands and opening state, and has samples [{tick,camera,label}]. A candidate tries other scripts, state, exposure, materialParams or materialInstances in the pictures alone and saves nothing. The native player draws it.", true, "build revision backend profile reloaded:any image:object previews:array tiles:array"))
     out.push(ops_cmd("render.export", "preview", .Some(.Execute), "capture", "manifest path requestKey session", "Export one captured frame with previews, numeric buffers and metadata to a fresh private project .engine/captures subdirectory.", true, "path files:array"))
     out.push(ops_cmd("render.close", "preview", .Some(.Execute), "capture", "session", "Release this session's private preview renderer.", true, "closed:boolean"))
     out.push(ops_cmd("view.capture", "diagnostics", .Some(.Execute), "test", "build shot? camera?:object tick?:integer profile? width?:integer height?:integer warmup?:integer debug?:integer requestKey session", "Capture a labelled browser frame, with a named camera or explicit eye and target.", true, "verdict evidence"))
@@ -405,77 +409,25 @@ pub fn guide_for_host(host: EnginePluginHost, topic: str) -> Result<str, EngineF
     .Err(EngineFault.new("unknown_topic", "unknown guide topic '${name}'"))
 }
 
+/// The functions of a behavior that the engine calls. The list `hooks` of a behavior has the names on the left.
 const OPS_HOOKS: [(str, str, str); 17] = [
-    ("hook.onSpawn", "onSpawn(c: BehaviorContext): void", "Initialize the binding at first dispatch before onStart."),
-    ("hook.onStart", "onStart(c: BehaviorContext): void", "Start once after initialization."),
-    ("hook.onEnable", "onEnable(c: BehaviorContext): void", "Run when a binding becomes active."),
-    ("hook.onDisable", "onDisable(c: BehaviorContext): void", "Run when deactivated, including before destruction of an active binding."),
-    ("hook.onDestroy", "onDestroy(c: BehaviorContext): void", "Finalize before a pooled slot is retired."),
-    ("hook.onTick", "onTick(c: BehaviorContext): void", "Run a scheduled update at the behavior's tick interval."),
-    ("hook.onBatch", "onBatch(frame: BatchFrame, due: BehaviorContext[]): void", "Process stable ordered rows scheduled for this tick. Requires batch mode in the behavior definition."),
-    ("hook.onMessage", "onMessage(c: BehaviorContext, message: Message): void", "Process a targeted or broadcast event from the previous commit."),
-    ("hook.onTimer", "onTimer(c: BehaviorContext, timer: TimerEvent): void", "Receive a scheduled timer before the next update."),
-    ("hook.onContact", "onContact(c: BehaviorContext, event: Contact): void", "Receive committed physical or sensor overlaps. Check begin, stay and end before updating state."),
-    ("hook.onTrigger", "onTrigger(c: BehaviorContext, event: Contact): void", "Receive committed physical or sensor overlaps. Check begin, stay and end before updating state."),
-    ("hook.onReload", "onReload(c: BehaviorContext): void", "Reconcile persistent state after a compatible module change."),
-    ("hook.onMarker", "onMarker(c: BehaviorContext, marker: string): void", "Respond to a crossed animation marker by name."),
-    ("hook.onSequence", "onSequence(c: BehaviorContext, event: SequenceEvent): void", "Hear of the start, markers, skip, stop and end of a sequence, also outside the behavior's tick interval."),
-    ("hook.migrate", "migrate(oldState: Data, fromVersion: number, version: number): Data", "Return schema-compatible state during reload. A failed migration leaves the original run intact."),
-    ("hook.onDecide", "onDecide(c: BehaviorContext): void", "Update the behavior on its scheduled decision tick."),
-    ("hook.onDecideBatch", "onDecideBatch(frame: BatchFrame, due: BehaviorContext[]): void", "Process stable ordered rows scheduled for this tick. Requires batch mode in the behavior definition."),
-]
-
-const OPS_GAMEPLAY_SYMBOLS: [(str, str, str); 50] = [
-    ("gameplay.span", "span<T>(name: string, work: () => T): T", "Measure a synchronous workload on the host. Returns the workload result. Names up to 48 characters. Spans nest to depth 12."),
-    ("gameplay.gauge", "gauge(name: string, value: number, unit?: string): void", "Sample a numeric value on an instrumented invocation, with a stable unit. No observation is returned to gameplay."),
-    ("gameplay.counter", "counter(name: string, delta?: number, unit?: string): void", "Report a counter delta. Defaults to one count. The harness accumulates deltas for the selected range."),
-    ("gameplay.track", "track(name: string, value: string|number|boolean, unit?: string): void", "Track a value or label of at most 96 bytes. Diagnostics are outside the save."),
-    ("gameplay.valid", "valid(ref: Target): boolean", "Test whether an ID or generation-checked reference still resolves. Check after destruction or pooling."),
-    ("gameplay.ref", "ref(target: Target): Handle", "Resolve a live entity to an ID, world and generation. Stale references are rejected."),
-    ("gameplay.draw", "draw(stream?: string): number", "Next deterministic per-binding random value in [0,1). The default stream is main. The cursor survives save and rewind."),
-    ("gameplay.read", "read<K extends string = string>(target: Target, component?: K): ComponentValue<K>", "Read a component or actor from the committed input view. A missing or unreadable component gives null."),
-    ("gameplay.readMany", "readMany<K extends string = string>(targets: Target[], component?: K): ComponentValue<K>[]", "Read the same field on a batch of live targets in the supplied order."),
-    ("gameplay.query", "query(filter?: Selection): SelectionResult", "Select by component, tag, layer, bounds or distance in metres. Aggregate up to eight numeric paths before limiting the rows."),
-    ("gameplay.write", "write(target: Target, key: string, value: unknown): void", "Validate a write to a built-in field group or an existing typed component at commit. A second writer for the same field fails the tick."),
-    ("gameplay.add", "add(target: Target, key: string, value: unknown): void", "Attach a custom component. Declare a schema and write permission. Fails if already present."),
-    ("gameplay.remove", "remove(target: Target, key: string): void", "Remove an existing custom component. Built-in components remain fixed."),
-    ("gameplay.change", "change(target: Target, patch: ActorChange): void", "Set transform, visibility, animation, billboard (face the camera), sortOffset (metres for the order of see-through things), runtime material overrides, light, emitter, body motion or a flight along a known way."),
-    ("gameplay.spawn", "spawn(pool: string, pose?: ActorChange, components?: Data): Handle", "Allocate a prepared prefab slot. Returns a handle for messaging this tick. Live reads start next tick."),
-    ("gameplay.destroy", "destroy(target?: Target): void", "Retire a controlled pool instance at commit. The default target is this behavior's owner. Old handles become stale."),
-    ("gameplay.enable", "enable(target: Target, binding: string, enabled?: boolean): void", "Enable or disable a binding. The value defaults to true. Activation hooks run at dispatch."),
-    ("gameplay.schedule", "schedule(key: string, delayTicks: number, data?: unknown, intervalTicks?: number): void", "Start or replace an owner-scoped timer. Delay 0-36,000 ticks at 60 Hz. Zero schedules the next tick. Interval defaults to zero for one shot."),
-    ("gameplay.cancel", "cancel(key: string): void", "Cancel this owner's timer. A cancellation records whether a timer existed."),
-    ("gameplay.send", "send(target: Target, name: string, data?: unknown, binding?: string): void", "Send a schema-checked event to a binding or world for the next dispatch."),
-    ("gameplay.emit", "emit(name: string, data?: unknown): void", "Broadcast an SDK message to declared subscribers. Data defaults to null."),
-    ("gameplay.scene", "scene<Q extends SceneQuery | readonly [SceneQuery, ...SceneQuery[]] | readonly SceneQuery[]>(query: Q): SceneReply<Q>", "Read the committed physics, animated hit-region, bone, navigation and scored-spot view immediately."),
-    ("gameplay.plugin", "plugin(id: string): NativePlugin", "Call a compiled plugin that the project enables with its configure command."),
-    ("gameplay.request", "request(key: string, query: Data): void", "Enqueue a physics, terrain, path, reachability, sight, route or scored spots request. Points are metres."),
-    ("gameplay.event", "event(kind: string, detail?: unknown): void", "Append a game.* telemetry event. Limit 64 events per step and 1 KiB per payload."),
-    ("gameplay.sound", "sound(cue: string, options?: Data): void", "Schedule an audible cue. Limit 32 sounds per tick, 512 bytes each. This is separate from NPC hearing."),
-    ("gameplay.soundClock", "soundClock(): { tick:number, sample:number, samplesPerTick:number, rate:number }", "Return the simulation mix clock at the start of this tick."),
-    ("gameplay.soundValue", "soundValue(name:string): number | null", "Read a declared, smoothed global audio parameter at tick start."),
-    ("gameplay.soundParameter", "soundParameter(name:string, value:number, offsetSamples?:number): void", "Set an audio parameter at a sample within this tick."),
-    ("gameplay.soundEvent", "soundEvent(event:string, options?:Data): void", "Trigger a declared layered event. Select variations when each layer is due."),
-    ("gameplay.stopSound", "stopSound(instance:string, offsetSamples?:number): void", "Stop a continuous graph instance at this sample offset."),
-    ("gameplay.moveSound", "moveSound(instance:string, at:[number,number,number], options?:{velocity?:[number,number,number], offsetSamples?:number}): void", "Move a playing continuous graph instance."),
-    ("gameplay.soundCursor", "soundCursor(instance: string): SoundCursor | null", "Read a named sound in original source sample frames at this tick."),
-    ("gameplay.soundControl", "soundControl(instance: string, action: 'pause'|'resume'|'stop'|'rate'|'seek', options?: Data): void", "Control a tracked WAV or graph cue previously started by c.sound(cue,{instance})."),
-    ("gameplay.joint", "joint(id: string): JointReading | null", "Read a named physics joint as committed at tick start."),
-    ("gameplay.tuneJoint", "tuneJoint(id: string, patch: JointChange): void", "Change joint-level properties or kind fields on a named joint before this tick's physics step."),
-    ("gameplay.addJoint", "addJoint(id: string, spec: JointChange): void", "Create a named runtime physics joint between two existing bodies before this tick's physics step."),
-    ("gameplay.removeJoint", "removeJoint(id: string): void", "Remove a named physics joint before this tick's physics step."),
-    ("gameplay.playSequence", "playSequence(name: string, options?: SequenceOptions): void", "Play a sequence of game.play.sequences from the next tick on."),
-    ("gameplay.skipSequence", "skipSequence(): void", "End the sequence that plays and leave what watching it to the end leaves."),
-    ("gameplay.stopSequence", "stopSequence(): void", "Stop the sequence that plays where it is."),
-    ("gameplay.sequence", "sequence(): SequenceState | null", "Read the sequence that plays at this tick."),
-    ("gameplay.finish", "finish(win: boolean, reason: string): void", "Finish once with a nonempty 1-256 byte reason and a win or loss."),
-    ("gameplay.remember", "remember(key: string, value: unknown, options?: Data): void", "Store a typed NPC fact at the current committed tick under the declared expiry policy."),
-    ("gameplay.forget", "forget(key: string): void", "Remove a remembered fact."),
-    ("gameplay.shareFact", "shareFact(key: string, to: string): void", "Share an existing fact subject to the NPC profile and permissions."),
-    ("gameplay.emitSound", "emitSound(category: string, intensity?: number, options?: Data): void", "Emit an inaudible gameplay stimulus for nearby listening agents. Intensity defaults to one."),
-    ("gameplay.decide", "decide(selected: string, options?: Data): void", "Record a behavior choice with named conditions and rejected alternatives."),
-    ("gameplay.claimSpot", "claimSpot(spot: string, options?: { priority?: number, leaseTicks?: number, preempt?: boolean }): void", "Reserve a declared or entity-owned Spot deterministically with generation-safe ownership, optional lease duration and priority tie-breaking."),
-    ("gameplay.releaseSpot", "releaseSpot(spot?: string): void", "Release one claimed spot, or omit spot to release all spots held by this actor."),
+    ("hook.onSpawn", "pub fn on_spawn(mut me: pe.Own<State, Params>, mut f: pe.Frame)", "Set up the state of an actor that a pool gave out, before on_start."),
+    ("hook.onStart", "pub fn on_start(mut me: pe.Own<State, Params>, mut f: pe.Frame)", "Runs once, before the first on_tick."),
+    ("hook.onEnable", "pub fn on_enable(mut me: pe.Own<State, Params>, mut f: pe.Frame)", "The binding becomes active."),
+    ("hook.onDisable", "pub fn on_disable(mut me: pe.Own<State, Params>, mut f: pe.Frame)", "The binding becomes inactive, also before the actor goes."),
+    ("hook.onDestroy", "pub fn on_destroy(mut me: pe.Own<State, Params>, mut f: pe.Frame)", "The last word of an instance. It may only send, play sounds and write to the log."),
+    ("hook.onTick", "pub fn on_tick(mut me: pe.Own<State, Params>, mut f: pe.Frame)", "Runs in every tick, or as often as the interval of the behavior says."),
+    ("hook.onBatch", "pub fn on_batch(mut all: Vec<pe.Own<State, Params>>, mut f: pe.Frame)", "In place of on_tick, one call for all instances of a behavior in batch mode. Call f.speak_for(all[i].owner) before reading or writing as one of them."),
+    ("hook.onMessage", "pub fn on_message(mut me: pe.Own<State, Params>, mut f: pe.Frame, move message: pe.Message)", "An event that the behavior subscribes to, sent in the tick before."),
+    ("hook.onTimer", "pub fn on_timer(mut me: pe.Own<State, Params>, mut f: pe.Frame, move timer: pe.Timer)", "A timer of f.schedule is due. It comes before on_tick."),
+    ("hook.onContact", "pub fn on_contact(mut me: pe.Own<State, Params>, mut f: pe.Frame, move contact: pe.Contact)", "The body of the actor touches another one, still touches it or lets go. Look at the phase of the contact."),
+    ("hook.onTrigger", "pub fn on_trigger(mut me: pe.Own<State, Params>, mut f: pe.Frame, move contact: pe.Contact)", "The same as on_contact for a sensor."),
+    ("hook.onReload", "pub fn on_reload(mut me: pe.Own<State, Params>, mut f: pe.Frame)", "A script was exchanged while the game runs, and the state was kept or migrated."),
+    ("hook.onMarker", "pub fn on_marker(mut me: pe.Own<State, Params>, mut f: pe.Frame, move marker: pe.Note)", "The animation of the actor passes a named marker."),
+    ("hook.onSequence", "pub fn on_sequence(mut me: pe.Own<State, Params>, mut f: pe.Frame, move event: pe.Note)", "A sequence starts, reaches a marker, is skipped, stops or ends."),
+    ("hook.migrate", "pub fn migrate(old: std.json.Value, from: u32) -> State", "Makes the state of a new version of the script from an old one. If it fails, the game goes on as before."),
+    ("hook.onDecide", "pub fn on_decide(mut me: pe.Own<State, Params>, mut f: pe.Frame)", "Runs as often as the decision interval of the behavior says."),
+    ("hook.onDecideBatch", "pub fn on_decide_batch(mut all: Vec<pe.Own<State, Params>>, mut f: pe.Frame)", "In place of on_decide, one call for all instances of a behavior in batch mode."),
 ]
 
 const OPS_ERRORS: [(str, str); 17] = [
@@ -602,14 +554,14 @@ pub fn describe_core_topic_json(host: EnginePluginHost, name: str) -> Result<str
             return .Ok(std.json.encode<std.json.Value>(out))
         }
     }
-    for i in 0u64..OPS_GAMEPLAY_SYMBOLS.len() {
-        let (gname, decl, summ) = OPS_GAMEPLAY_SYMBOLS[i]
-        if gname == name {
+    if name.starts_with("gameplay.") {
+        for symbol in gameplay_topics() {
+            if symbol.name != name { continue }
             let out = empty_object()
-            set_member(mut out, "name", text_value(gname))
+            set_member(mut out, "name", text_value(name))
             set_member(mut out, "kind", text_value("gameplay"))
-            set_member(mut out, "declaration", text_value(decl))
-            set_member(mut out, "summary", text_value(summ))
+            set_member(mut out, "declaration", text_value(symbol.text))
+            set_member(mut out, "summary", text_value(symbol.about))
             set_member(mut out, "schemaDigest", text_value(digest))
             return .Ok(std.json.encode<std.json.Value>(out))
         }
@@ -641,6 +593,18 @@ pub fn describe_core_topic_json(host: EnginePluginHost, name: str) -> Result<str
         return .Ok(std.json.encode<std.json.Value>(out))
     }
     if component_topic(host, name)? is .Some(told) { return .Ok(told) }
+    if name == "profile.gpu" { return .Ok(profile_gpu_describe_json(host)) }
+    // Only a person can agree to the terms, so this one is no operation.
+    if name == "fab.accept" && host.commands.contains("fab.policy") {
+        let out = empty_object()
+        set_member(mut out, "name", text_value(name))
+        set_member(mut out, "kind", text_value("terminal"))
+        set_member(mut out, "summary", text_value("Record that a person accepts the Fab agreement for this project. It asks them in their terminal, so a script, an MCP client or redirected input cannot use it. Show them the prompt of fab.policy first."))
+        set_member(mut out, "usage", text_value("pe fab.accept --session ID"))
+        set_member(mut out, "guide", text_value("fab"))
+        set_member(mut out, "schemaDigest", text_value(digest))
+        return .Ok(std.json.encode<std.json.Value>(out))
+    }
     if find_core_command(name) is .Some(c) {
         return .Ok(catalog_description(host, c, digest))
     }

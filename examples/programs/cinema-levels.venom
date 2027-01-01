@@ -1,90 +1,72 @@
-// Pure-Venom paginated level-transition & dissolve discontinuity inspector (`examples/programs/cinema-levels.venom`, `caps: []`, `@deterministic`).
-// Scans `sequence.sample` trajectory rows (or paginated artifact pages) to extract hard cuts,
-// dissolve view weights, and level transition ticks while verifying exact page offsets & row counts.
+// Lists where the picture of a film starts anew: each cut, and each change of level that the take makes.
+// Every row has the frame, the shot, the tick of the game, the level and the tick in which that level opened.
+// Run it with script.run in a session on examples/witchlight, whose take `ascent` goes from the wood to the summit.
+// For your own film give {"take":"...","sequence":"name"} or a timeline, and `range` as [first, end).
 
-@derive(std.Json)
-pub struct CutPoint {
-    pub frame: i64 = 0i64
-    pub view: str = ""
-    pub tick: u64 = 0u64
-    pub level: str = ""
-    pub entered: u64 = 0u64
-    pub hard: bool = false
-    pub weight: f64 = 1.0
+priv const ASCENT: str = r##"{"version": 1, "fps": [24, 1], "shutter": 180, "aspect": [16, 9],
+  "shots": [{"id": "ascent", "range": [0, 56], "startTick": 220, "camera": "game"}]}"##
+
+// The value at a path such as "rows.0.views", or null.
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for key in path.split(".") {
+        let next = match here {
+            .List { items } => { let i = std.num.parse_u64(key) ?? 0u64; if i < items.len() { items[i].clone() } else { std.json.Value.Null } }
+            _ => match here.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        }
+        here = move next
+    }
+    here
 }
-
 @deterministic
-pub fn collect_cuts(rows: std.json.Value, range_start: i64) -> (u64, Vec<CutPoint>) {
-    let cuts: Vec<CutPoint> = []
-    let count = 0u64
-    match rows {
-        .List { items } => {
-            count = items.len()
-            for i in 0u64..items.len() {
-                let row = items[i]
-                let frame = match row.get_view("frame") { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
-                if row.get_view("views") is .Some(vv) {
-                    match vv.to_owned() {
-                        .List { items: views } => {
-                            for j in 0u64..views.len() {
-                                let vw = views[j]
-                                let disc = match vw.get_view("trajectory") {
-                                    .Some(tr) => match tr.get_view("discontinuity") { .Some(d) => d.as_bool() ?? false, .None => false }
-                                    .None => false
-                                }
-                                if disc || frame == range_start {
-                                    let shot = match vw.get_view("shot") { .Some(v) => v.as_str() ?? "", .None => "" }
-                                    let hard = match vw.get_view("cut") { .Some(v) => v.as_bool() ?? false, .None => false }
-                                    let weight = match vw.get_view("weight") { .Some(v) => v.as_f64() ?? 1.0, .None => 1.0 }
-                                    let (tick, level, entered) = match vw.get_view("camera") {
-                                        .Some(cam) => (
-                                            match cam.get_view("tick") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 },
-                                            match cam.get_view("level") { .Some(v) => v.as_str() ?? "", .None => "" },
-                                            match cam.get_view("levelSince") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 },
-                                        )
-                                        .None => (0u64, "", 0u64)
-                                    }
-                                    cuts.push(CutPoint { frame, view: shot, tick, level, entered, hard, weight })
-                                }
-                            }
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    if at(req, "step").is_null() {
+        let sequence = match req.get_view("sequence") { .Some(v) => v.encode(), .None => ASCENT }
+        let take = match req.get_view("take") { .Some(v) => v.encode(), .None => "\"ascent\"" }
+        let used = "\"sequence\":${sequence},\"take\":${take}"
+        for key in ["build", "revision"] {
+            if req.get_view(key) is .Some(v) { used = "${used},\"${key}\":${v.encode()}" }
+        }
+        return .Ok("{\"continue\":true,\"used\":${std.json.encode(used)},\"range\":${at(req, "range").encode()},\"calls\":[{\"op\":\"sequence.validate\",\"args\":{${used}}}]}")
+    }
+    let kept = std.json.Value.parse(state) catch { _ => return .Err("Expected the state of the last step") }
+    let from = at(kept, "range.0").as_u64() ?? 0u64
+    if at(req, "step").as_u64() == .Some(1u64) {
+        let end = at(kept, "range.1").as_u64() ?? (at(req, "lastResults.0.result.frames").as_u64() ?? 0u64)
+        if end <= from { return .Err("range is [first, end)") }
+        // An answer with hundreds of frames is long, so each call takes 64 of them.
+        let calls: Vec<str> = []
+        let first = from
+        while first < end {
+            let last = std.num.min(first + 64u64, end)
+            calls.push("{\"op\":\"sequence.sample\",\"args\":{${at(kept, "used").as_str() ?? ""},\"range\":[${first},${last}],\"stride\":1,\"measures\":[\"trajectory\"]}}")
+            first = last
+        }
+        return .Ok("{\"continue\":true,\"range\":[${from},${end}],\"calls\":[${std.text.join(calls, ",")}]}")
+    }
+    let starts: Vec<str> = []
+    let frames = 0u64
+    let before = ""
+    if at(req, "lastResults") is .List { items: answers } {
+        for a in 0u64..answers.len() {
+            if at(answers[a], "result.rows") is .List { items: rows } {
+                frames += rows.len()
+                for r in 0u64..rows.len() {
+                    if at(rows[r], "views") is .List { items: views } {
+                        for v in 0u64..views.len() {
+                            let camera = at(views[v], "camera")
+                            let level = "\"level\":${at(camera, "level").encode()},\"since\":${at(camera, "levelSince").encode()}"
+                            let place = "${at(views[v], "shot").encode()}${level}"
+                            if place == before || views.len() > 1u64 { continue }
+                            before = place
+                            starts.push("{\"frame\":${at(rows[r], "frame").encode()},\"shot\":${at(views[v], "shot").encode()},\"tick\":${at(camera, "tick").encode()},${level}}")
                         }
-                        _ => {}
                     }
                 }
             }
         }
-        _ => {}
     }
-    (count, move cuts)
-}
-
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
-    let range_arr: Vec<i64> = match req.get_view("range") {
-        .Some(v) => (try std.json.decode<Vec<i64>>(std.json.encode(v.to_owned()))).ok() ?? [0i64, 0i64]
-        .None => [0i64, 0i64]
-    }
-    let range_start = if range_arr.len() > 0u64 { range_arr[0u64] } else { 0i64 }
-
-    // If caller provides sampled rows directly, inspect & verify exact sampleCount.
-    if req.get_view("rows") is .Some(rv) {
-        let (frames, cuts) = collect_cuts(rv.to_owned(), range_start)
-        if req.get_view("sampleCount") is .Some(scv) {
-            let expected = scv.as_u64() ?? frames
-            if frames != expected { return .Err("Missing view rows") }
-        }
-        return .Ok("{\"frames\":${frames},\"pages\":0,\"cuts\":${std.json.encode(cuts)}}")
-    }
-
-    let args = std.bytes.Bytes.with_capacity(512u64)
-    args.push_str("{\"measures\":[\"trajectory\"]")
-    for k in ["build", "revision", "recording", "take", "sequence", "range"] {
-        if req.get_view(k) is .Some(kv) {
-            if !kv.is_null() { args.push_str(",${std.json.encode(k)}:${std.json.encode(kv.to_owned())}") }
-        }
-    }
-    args.push_byte(125u8)
-    .Ok("{\"script\":\"examples/programs/cinema-levels.venom\",\"calls\":[{\"op\":\"sequence.sample\",\"args\":${args.into_str_lossy()}}]}")
+    if frames != (at(kept, "range.1").as_u64() ?? 0u64) - from { return .Err("Frames are missing in the answer") }
+    .Ok("{\"frames\":${frames},\"starts\":[${std.text.join(starts, ",")}]}")
 }

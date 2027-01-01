@@ -2,8 +2,8 @@
 
     scripts/with-env python3 -B tests/e2e/ui_trial.py --engine target/release/engine
 
-The same command runs against the Rust reference executable. --out keeps the
-UI snapshots, measured layout, semantic tree, command tapes and draw reports.
+--out keeps the UI snapshots, measured layout, semantic tree, command tapes and
+draw reports.
 """
 import argparse
 import json
@@ -247,6 +247,8 @@ def main():
             project = folder / "project"
             client = Client(args.engine.resolve(), folder / "state")
             client.env["ENGINE_RESIDENT"] = "0"
+            # The engine finds its fonts beside itself. With others the text gets another width, and the digests differ.
+            client.env.pop("ENGINE_HOME", None)
             client("project.create", path=str(project), template="blank", requestKey="create")
             client.session = client("session.open", project=str(project), requestKey="open")["session"]
             try:
