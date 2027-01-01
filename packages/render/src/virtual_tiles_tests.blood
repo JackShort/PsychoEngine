@@ -151,3 +151,32 @@ test "virtual_tiles: fresh capture clears atlas mappings and rejects earlier fee
     let _ = vt.state.rebuild_dirty()
     assert vt.state.lookup(0u32, 0u32, 0u32, 0u32) == 0u32
 }
+
+/// Which of the two ways to read a buffer the commands ask for
+priv fn asks(e: pe_gpu_abi.CommandEncoder, wanted: u32) -> u64 {
+    let (at, found) = (0u64, 0u64)
+    while at < e.stream.cmds.len() {
+        let header = e.stream.cmds[at]
+        if header & 0xffffu32 == wanted { found += 1u64 }
+        at += std.num.max((header >> 16u32).to_u64(), 1u64)
+    }
+    found
+}
+
+test "virtual_tiles: a live picture asks for its tiles and never waits for the answer" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let l = art.MaterialLayer.default_slot(0u32, "floor", art.MAT_FLAG_MODEL)
+    l.virtual_edge = .Some(4096u32)
+    let vt = VirtualTiles.new(mut k, [move l], .Bc7, 64u64 << 20u64, 8192u32)?
+    let target = k.image(.Textures, "feedback", pe_gpu_abi.ImageDesc {
+        width: 64u32, height: 64u32, layers: 1u32, mips: 1u32, format: pe_gpu_abi.FMT_R32UINT, usage: gpu.TEX_SAMPLED
+    })?
+    let seen = k.dev.create_image_view(target, pe_gpu_abi.ViewDesc {})?
+    for wait in [false, true] {
+        let e = pe_gpu_abi.CommandEncoder.new()
+        vt.encode(mut k, mut e, seen, [64u32, 64u32], VT_STRIDE, true, true, wait)?
+        assert asks(e, pe_gpu_abi.OP_MAP_ASYNC) == if wait { 1u64 } else { 0u64 }
+        assert asks(e, pe_gpu_abi.OP_READ_LATER) == if wait { 0u64 } else { 1u64 }
+    }
+    assert vt.busy[0u64] && vt.busy[1u64] && !vt.busy[2u64]
+}
