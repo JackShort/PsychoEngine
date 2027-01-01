@@ -1,0 +1,113 @@
+/// Wide faces of a large model that repeat a sharp picture of their own, for `finish(repeat: true)`.
+///
+/// One picture for a whole house gives each brick a few texels. So the walls and floors of a plain material leave it
+/// and show a square of their pattern again and again, laid out in metres. Only small pieces stay in the shared
+/// picture, which gets sharper by that. What only one place shows does not fit in a picture that repeats: layers,
+/// dirt, brushed grain and signs keep their faces in the shared one, and wear leaves the wide faces alone.
+namespace pe_modeler
+
+/// A face at least this wide and this long repeats a picture, in metres.
+priv const REPEAT_LEAST: [f64; 2] = [0.08, 0.25]
+/// Pictures that one model can repeat, each for one material.
+priv const REPEAT_MOST: u64 = 8
+/// Texels along a side of one, unless the quality allows fewer.
+priv const REPEAT_EDGE: u32 = 1024
+
+/// The metres that the picture of a pattern covers. Whole bricks and whole threads fit in it.
+@deterministic
+priv fn repeat_span(kind: u8) -> [f32; 2] {
+    if kind == 1u8 { [1.76f32, 1.8f32] } else if kind == 4u8 { [1.2566371f32; 2] } else { [1.8f32; 2] }
+}
+
+/// Whether the recipe asks for pictures that repeat.
+priv fn repeat_asked(settings: Map<str, std.json.Value>) -> bool { settings.get_cloned("repeat") is .Some(.Bool { value }) && value }
+/// Whether a material shows something that only one place has.
+priv fn repeat_bound(model: kernel.Model, compiled: [CompiledMaterial], m: u64) -> bool {
+    !compiled[m].layers.is_empty() || compiled[m].dirt > 0.0f32 || model.materials[m].anisotropy is .Some(_)
+}
+/// Which materials may repeat a picture: the ones that cover most, without anything that only one place shows.
+priv fn repeating_materials(model: kernel.Model, settings: Map<str, std.json.Value>, compiled: [CompiledMaterial], textured: [bool]) -> Vec<bool> {
+    let out = Vec.filled<bool>(compiled.len(), false)
+    if !repeat_asked(settings) { return out }
+    let area = Vec.filled<f64>(compiled.len(), 0.0)
+    for p in model.parts { for t in 0..p.solid.triangles.len() {
+        if p.paint(p.solid.owner[t].to_u64()) is .Some(m) { area[m.to_u64()] += DVec3.length(p.solid.cross(t)) * 0.5 }
+    } }
+    for _ in 0..REPEAT_MOST {
+        let best: Option<u64> = .None
+        for m in 0..compiled.len() {
+            if out[m] || !textured[m] || area[m] <= 0.0 || repeat_bound(model, compiled, m) { continue }
+            if best is .None || (best is .Some(b) && area[m] > area[b]) { best = .Some(m) }
+        }
+        if best is .Some(m) { out[m] = true } else { break }
+    }
+    out
+}
+/// Why wide faces stay in the shared picture although the recipe asked for more, or nothing.
+priv fn repeat_held(model: kernel.Model, settings: Map<str, std.json.Value>, compiled: [CompiledMaterial], textured: [bool], used: [bool], masks: bool) -> Option<str> {
+    if !repeat_asked(settings) { return .None }
+    if masks { return .Some("Exported masks need every face in one picture, so wide faces do not repeat a sharp one of their own. Leave masks out of finish(), or repeat out.") }
+    let names = ["\"${model.materials[m].name}\"" for m in 0..compiled.len() if used[m] && textured[m] && repeat_bound(model, compiled, m)]
+    if names.is_empty() { return .None }
+    .Some("Layers, dirt and brushed grain need a place in the shared picture, so wide faces of ${std.text.join(names, ", ")} do not repeat a sharp one of their own. Give those faces a material without them, or a shared_material().")
+}
+
+/// Whether all faces of a chart are wide, flat enough to lay a picture on, and of a material that repeats one.
+priv fn repeat_loose(part: kernel.Part, chart: unwrap.Chart, repeats: [bool], weight: f64) -> bool {
+    if !part.decals.is_empty() { return false }
+    let (low, high) = (DVec2.splat(kernel.INFINITY), DVec2.splat(-kernel.INFINITY))
+    for side in chart.outline { for p in side {
+        low = DVec2.new(kernel.min(low.x, p.x), kernel.min(low.y, p.y))
+        high = DVec2.new(kernel.max(high.x, p.x), kernel.max(high.y, p.y))
+    } }
+    let (x, y) = ((high.x - low.x) / weight, (high.y - low.y) / weight)
+    if kernel.min(x, y) < REPEAT_LEAST[0] || kernel.max(x, y) < REPEAT_LEAST[1] { return false }
+    for t in chart.triangles { if part.paint(part.solid.owner[t.to_u64()].to_u64()) is .Some(m) && repeats[m.to_u64()] { continue } else { return false } }
+    true
+}
+
+/// The picture of one material. Opposite sides meet, because each side fades into the pattern beyond the other.
+priv fn repeat_picture(compiled: [CompiledMaterial], bare: kernel.preview.Look, material: u64, edge: u64) -> kernel.finish.Image {
+    let kind = compiled[material].preset_kind
+    let span = repeat_span(kind)
+    let step = [span[0] / edge.to_f32(), span[1] / edge.to_f32()]
+    // Cloth is woven in the ground plane, everything else stands upright.
+    let at = |u: f32, v: f32| -> (kernel.finish.Raw, f32) {
+        let p = if kind == 4u8 { DVec3.new(u.to_f64(), 0.0, v.to_f64()) } else { DVec3.new(u.to_f64(), -v.to_f64(), 0.0) }
+        sample_material_compiled(compiled, bare, material, p, MaskSite.NONE)
+    }
+    let mix = |a: kernel.finish.Raw, b: kernel.finish.Raw, t: f32| -> kernel.finish.Raw {
+        kernel.finish.Raw {
+            color: kernel.single.lerp(a.color, b.color, t), rough: a.rough + (b.rough - a.rough) * t, metal: a.metal + (b.metal - a.metal) * t
+            height: a.height + (b.height - a.height) * t, sky: 1.0f32, glow: kernel.single.lerp(a.glow, b.glow, t)
+        }
+    }
+    let tall = |s: (kernel.finish.Raw, f32)| -> kernel.finish.Raw { let r = s.0; r.height = pe_math.f32_max(s.1, 0.0f32); r }
+    let none = kernel.finish.Raw { color: Vec3.ZERO, rough: 0.0f32, metal: 0.0f32, height: 0.0f32, sky: 1.0f32, glow: Vec3.ZERO }
+    let raw = Vec.filled<kernel.finish.Raw>(edge * edge, none)
+    std.sync.SimPool.par_chunks_mut<kernel.finish.Raw>(mut raw.slice_mut(0u64, edge * edge), edge * 8, |k: u64, mut own: [kernel.finish.Raw]| {
+        for i in 0..own.len() {
+            let (u, v) = (((i % edge).to_f32() + 0.5f32) * step[0], ((k * 8 + i / edge).to_f32() + 0.5f32) * step[1])
+            let (a, b) = (kernel.single.share(4.0f32 * u / span[0]), kernel.single.share(4.0f32 * v / span[1]))
+            let here = tall(at(u, v))
+            if a < 1.0f32 { here = mix(tall(at(u + span[0], v)), here, a) }
+            if b < 1.0f32 {
+                let beyond = tall(at(u, v + span[1]))
+                if a < 1.0f32 { beyond = mix(tall(at(u + span[0], v + span[1])), beyond, a) }
+                here = mix(beyond, here, b)
+            }
+            own[i] = here
+        }
+    })
+    let seen = raw.view_of()
+    let normals = Vec.filled<Vec3>(edge * edge, Vec3.Z)
+    std.sync.SimPool.par_chunks_mut<Vec3>(mut normals.slice_mut(0u64, edge * edge), edge * 8, |k: u64, mut own: [Vec3]| {
+        for i in 0..own.len() {
+            let (x, y) = (i % edge, k * 8 + i / edge)
+            let gx = (seen[y * edge + (x + 1) % edge].height - seen[y * edge + (x + edge - 1) % edge].height) * 1.6f32
+            let gy = (seen[(y + 1) % edge * edge + x].height - seen[(y + edge - 1) % edge * edge + x].height) * 1.6f32
+            own[i] = kernel.single.normalize_or(Vec3.new(-gx, -gy, 1.0f32), Vec3.Z)
+        }
+    })
+    kernel.finish.Image.new(edge, seen, normals.view_of(), |_i: u64| -> bool { true })
+}
