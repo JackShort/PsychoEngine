@@ -53,7 +53,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [quests.md](quests.md) | Ordered stages, counted objectives, prerequisites, timers, and status queries via the `quest` kit. |
 | [dialogue.md](dialogue.md) | Branching conversations with condition checks and inventory/quest effects via the `dialogue` kit. |
 | [npc.md](npc.md) | NPC vision/hearing/proximity perception, typed fact memory, declarative state/utility policies, and claimable spots. |
-| [navigation.md](navigation.md) | Baked 3D navmeshes, agent profiles, dynamic blocker rebaking, jump/drop/climb & fly/swim links, and crowd avoidance. |
+| [navigation.md](navigation.md) | Baked 3D navmeshes, agent profiles, dynamic blocker rebaking, jump/drop/climb & fly/swim links, crowd avoidance, and one search that many walkers share. |
 | [scene-queries.md](scene-queries.md) | Synchronous in-tick `f.scene` queries for rays, overlaps, sweeps, terrain, water, atmosphere, routes, bone/hit-region reads, and scored spots. |
 | [hit-regions.md](hit-regions.md) | Gameplay-accessible animated skeletal hit regions (`PhysicsConfig.hitRegions`, `filter.hitRegions`, `Hit.region`/`Hit.bone`) and direct bone queries. |
 | [camera-collision.md](camera-collision.md) | Runtime presentation-only spring arm (`camera.arm`) with mesh collision avoidance and multi-subject framing. |
@@ -106,7 +106,8 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | --- | --- |
 | [audio.md](audio.md) | Deterministic 48 kHz procedural sound graphs, cues, buses, voice limits, convolution/algorithmic reverb, and `audio.render`. |
 | [spatial-audio.md](spatial-audio.md) | 3D positional audio (`graphMix.spatial`): binaural HRTF, distance curves, air absorption, Doppler, physics occlusion, diffraction, reverb zones, and portals. |
-| [continuous-audio.md](continuous-audio.md) | Continuous streaming DSP graphs, real-time audio parameters (`f.sound_parameter`), and `f.move_sound`/`f.stop_sound`. |
+| [sound-graph-nodes.md](sound-graph-nodes.md) | Clocks, counters, chance, triggered envelopes, maths, mixers, stereo delays and granular nodes for sound graphs, and controls that follow another node. |
+| [continuous-audio.md](continuous-audio.md) | Continuous streaming DSP graphs, real-time audio parameters for all sounds or one (`f.sound_parameter`, `f.tune_sound`), triggers, and `f.move_sound`/`f.stop_sound`. |
 | [sample-reader.md](sample-reader.md) | Play imported PCM16 WAV and streamed ADPCM/FLAC assets inside procedural audio graphs via `sample` nodes. |
 | [sound-cursors.md](sound-cursors.md) | Deterministic simulation-owned playback cursors (`f.sound_cursor`, `f.sound_control`) with seek, pause, and rate control. |
 | [audio-loops.md](audio-loops.md) | Author seamless beat-length music and ambience loops with the Audio plugin package. |

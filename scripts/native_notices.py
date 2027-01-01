@@ -154,7 +154,7 @@ def render(book, root=ROOT, runtime=()):
         "Curated Native C-FFI Libraries (ffi/*)",
         "======================================",
         "Isolated behind allow_ffi: true boundaries under ffi/*.",
-        "Optional author-only codecs and optional TLS/QUIC backends are included for full attribution.",
+        "Optional author-only codecs and optional TLS backends are included for full attribution.",
         "",
     ]
     for lib in ffi_libs:

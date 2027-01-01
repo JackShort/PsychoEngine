@@ -107,9 +107,10 @@ pub fn BankFilter.process(mut f: BankFilter, inp: [f32; 2], hz: f32, sin_tbl: Ba
 
 /// Control lane matching `origin/main:dsp.rs::Lane` (with `span`, `ahead`, `holds`, `rewind`).
 pub struct BankLane {
-    kind: u8 // 0=Fixed, 1=Parameter, 2=Curve
-    fixed: f32
-    slot: u64
+    kind: u8 // 0=Fixed, 1=Parameter, 2=Curve, 3=Signal of another node
+    fixed: f32 // for a signal: the least that it may be
+    slot: u32
+    most: f32 = 0.0f32 // of a signal
     scale: f32
     bias: f32
     keys: Vec<(u32, f32)>
@@ -117,32 +118,53 @@ pub struct BankLane {
 }
 
 pub fn BankLane.fixed_val(v: f32) -> BankLane {
-    BankLane { kind: 0u8, fixed: v, slot: 0u64, scale: 1.0f32, bias: 0.0f32, keys: Vec.new<(u32, f32)>(), index: 0u64 }
+    BankLane { kind: 0u8, fixed: v, slot: 0u32, scale: 1.0f32, bias: 0.0f32, keys: Vec.new<(u32, f32)>(), index: 0u64 }
 }
 
 pub fn BankLane.from_control(c: Control) -> BankLane {
     match c {
         .Fixed { value } => BankLane.fixed_val(value)
-        .Parameter { slot, scale, bias, .. } => BankLane { kind: 1u8, fixed: 0.0f32, slot, scale, bias, keys: Vec.new<(u32, f32)>(), index: 0u64 }
+        .Parameter { slot, scale, bias, .. } => BankLane { kind: 1u8, fixed: 0.0f32, slot: slot.to_u32(), scale, bias, keys: Vec.new<(u32, f32)>(), index: 0u64 }
         .Curve { keys } => {
             let copy = Vec.with_capacity<(u32, f32)>(keys.len())
             for i in 0u64..keys.len() { copy.push(keys[i]) }
-            BankLane { kind: 2u8, fixed: 0.0f32, slot: 0u64, scale: 1.0f32, bias: 0.0f32, keys: move copy, index: 0u64 }
+            BankLane { kind: 2u8, fixed: 0.0f32, slot: 0u32, scale: 1.0f32, bias: 0.0f32, keys: move copy, index: 0u64 }
         }
+        // `BankPlan.lane` knows which slot the node writes. Alone it rests at its bias.
+        .Signal { bias, lo, hi, .. } => BankLane.fixed_val(std.f32.clamp(bias, lo, hi))
     }
 }
 
 pub fn BankLane.clone_lane(l: BankLane) -> BankLane {
     let copy = Vec.with_capacity<(u32, f32)>(l.keys.len())
     for i in 0u64..l.keys.len() { copy.push(l.keys[i]) }
-    BankLane { kind: l.kind, fixed: l.fixed, slot: l.slot, scale: l.scale, bias: l.bias, keys: move copy, index: l.index }
+    BankLane { kind: l.kind, fixed: l.fixed, slot: l.slot, scale: l.scale, bias: l.bias, keys: move copy, index: l.index, most: l.most }
+}
+
+/// The value at sample `i`, also of a lane that follows a node.
+@inline(always)
+@overflow(wrap)
+pub fn BankLane.heard(mut l: BankLane, i: u32, params: [f32], slots: [[f32; 2]]) -> f32 {
+    if l.kind == 0u8 { return l.fixed }
+    if l.kind != 3u8 { return l.at(i, params) }
+    let s = slots[l.slot.to_u64()]
+    let v = (s[0u64] + s[1u64]) * 0.5f32 * l.scale + l.bias
+    if v < l.fixed { l.fixed } else if v > l.most { l.most } else { v }
+}
+
+/// [[BankLane.heard]] in a graph with such lanes, else the plain value.
+@inline(always)
+@overflow(wrap)
+fn BankLane.now(mut l: BankLane, wired: bool, i: u32, params: [f32], slots: [[f32; 2]]) -> f32 {
+    if wired { l.heard(i, params, slots) } else { l.at(i, params) }
 }
 
 @inline(always)
 @overflow(wrap)
 pub fn BankLane.at(mut l: BankLane, i: u32, params: [f32]) -> f32 {
     if l.kind == 0u8 { return l.fixed }
-    if l.kind == 1u8 { return params[l.slot] * l.scale + l.bias }
+    if l.kind == 1u8 { return params[l.slot.to_u64()] * l.scale + l.bias }
+    if l.kind == 3u8 { return std.f32.clamp(l.bias, l.fixed, l.most) }
     let keys = l.keys.view_of()
     let n = keys.len()
     while l.index + 1u64 < n && keys[l.index + 1u64].0 <= i { l.index += 1u64 }
@@ -167,10 +189,11 @@ pub fn BankLane.curve_at_const(l: BankLane, t: u32) -> f32 {
 pub fn BankLane.span(l: BankLane, i: u32, j: u32, now: [f32], then_p: [f32]) -> [f32; 2] {
     if l.kind == 0u8 { return [l.fixed, l.fixed] }
     if l.kind == 1u8 {
-        let a = now[l.slot] * l.scale + l.bias
-        let b = then_p[l.slot] * l.scale + l.bias
+        let a = now[l.slot.to_u64()] * l.scale + l.bias
+        let b = then_p[l.slot.to_u64()] * l.scale + l.bias
         return [std.f32.min(a, b), std.f32.max(a, b)]
     }
+    if l.kind == 3u8 { return [l.fixed, l.most] }
     let lo = l.curve_at_const(i)
     let hi = lo
     let vj = l.curve_at_const(j)

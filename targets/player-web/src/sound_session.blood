@@ -135,7 +135,8 @@ priv fn WebSoundBank.ensure_live(mut b: WebSoundBank) {
     }
     let reverb = pe_math.f32_clamp(plan.reverb.to_f32(), 0.0f32, 1.0f32)
     b.plan_reverb = reverb
-    b.conductor = sound.Conductor.new(move plan, sound.SoundPrefs.new(), WEB_AUDIO_RATE)
+    let banked = plan.needs_bank()
+    b.conductor = sound.Conductor.new(move plan, sound.SoundPrefs.new(), WEB_AUDIO_RATE, banked)
     b.mixer = sound.Mixer.new(WEB_AUDIO_RATE, reverb)
     if sound.parse_audio_spatial_mode(b.config_json) is .Some(sm) {
         b.conductor.set_spatial_mode(sm)
@@ -148,6 +149,12 @@ priv fn WebSoundBank.ensure_live(mut b: WebSoundBank) {
     if b.live_samples {
         for i in 0u64..b.bank.sample_names.len() {
             let _ = b.conductor.load_bank_sample(b.bank.sample_names[i], b.bank.sample_assets[i])
+        }
+    }
+    if banked {
+        match b.bank.again(b.config_json, web_dsp_library_provider()) {
+            .Ok(copy) => b.conductor.install_device_graph(move copy)
+            .Err(e) => { b.last_err = e }
         }
     }
     b.conductor.scene(.Playing, 0u32)
@@ -210,6 +217,13 @@ pub fn WebSoundBank.bind_sample(mut b: WebSoundBank, id: str, bytes: [u8]) -> Re
     // GraphBank has checked the codec, sample budgets and all graph intervals.
     // Use precisely the validated asset. A rejected binding must not affect the mixer.
     b.ensure_live()
+    if b.conductor.plan.needs_bank() {
+        // The mixer's graph bank takes its recordings when it is made.
+        b.live_samples = true
+        b.live_ready = false
+        b.ensure_live()
+        return .Ok(())
+    }
     let i = b.bank.sample_assets.len() - 1u64
     let _ = b.conductor.load_bank_sample(id, b.bank.sample_assets[i])
     let _ = b.mixer.obey(mut b.conductor.orders)

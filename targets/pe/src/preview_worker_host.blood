@@ -27,7 +27,7 @@ priv struct PwhWorker {
 }
 
 priv enum PwhSpawned {
-    Ready { raw: i32, worker: PwhWorker }
+    Ready { fd: std.os.Fd, worker: PwhWorker }
     /// What an outdated one named as its sources.
     Outdated { said: str }
     Failed
@@ -216,7 +216,7 @@ fn start_outliving_process(cmd: std.sys.Command) -> Option<(u64, u64)> needs { s
     let windows = std.os.target() is .Windows
     let launcher = std.sys.command(if windows { cmd.program.clone() } else { "/bin/sh" })
     if !windows {
-        for word in ["-c", "\"$$@\" </dev/null >/dev/null 2>&1 & echo $$!", "sh"] { std.sys.arg(mut launcher, word.clone()) }
+        for word in ["-c", "\"$$@\" </dev/null >/dev/null 2>&1 & echo $$!", "sh"] { std.sys.arg(mut launcher, word) }
         std.sys.arg(mut launcher, cmd.program)
     }
     for i in 0u64..cmd.args.len() { std.sys.arg(mut launcher, cmd.args[i]) }
@@ -276,23 +276,20 @@ priv fn pwh_inject_fields(req_json: str, channel: str, watch_dir: str) -> str {
     jb.into_str()
 }
 
-priv fn pwh_send_all(fd_raw: i32, data: [u8], deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn pwh_send_all(fd: std.os.Fd, data: [u8], deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
     provide { std.sys.Poll.Live } {
         let tx = std.bytes.Bytes.with_capacity(data.len())
         tx.push_bytes(data)
         let off = 0u64
         let poller = std.sys.Poll.open() catch { _ => return false }
         defer {
-            let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+            let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
             let _ = try std.sys.Poll.close(mut poller)
         }
-        let registered = (try std.sys.Poll.register(mut poller, fd_raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))).is_ok()
+        let registered = (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))).is_ok()
         let events = Vec.with_capacity<std.sys.PollEvent>(4u64)
         while off < tx.len() {
-            let fd = std.os.from_raw(fd_raw)
-            let res = try std.sys.Net.send_from(fd, tx, off)
-            let _ = std.os.into_raw(move fd)
-            match res {
+            match try std.sys.Net.send_from(fd, tx, off) {
                 .Ok(n) if n > 0u64 => off += n
                 .Ok(_) => return false
                 .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
@@ -313,25 +310,22 @@ priv fn pwh_send_all(fd_raw: i32, data: [u8], deadline_ns: u64) -> bool needs { 
     }
 }
 
-/// Waits for the answer on `fd_raw` for as long as `patience` allows.
-priv fn pwh_follow(fd_raw: i32, patience: engine.PreviewWorkerPatience) -> PwhReply needs { std.sys.Net, std.sys.Clock } {
+/// Waits for the answer on `fd` for as long as `patience` allows.
+priv fn pwh_follow(fd: std.os.Fd, patience: engine.PreviewWorkerPatience) -> PwhReply needs { std.sys.Net, std.sys.Clock } {
     provide { std.sys.Poll.Live } {
         let chunk = std.bytes.Bytes.with_capacity(65536u64)
         let poller = std.sys.Poll.open() catch { _ => return .Gone }
         defer {
-            let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+            let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
             let _ = try std.sys.Poll.close(mut poller)
         }
-        let registered = (try std.sys.Poll.register(mut poller, fd_raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
+        let registered = (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
         let events = Vec.with_capacity<std.sys.PollEvent>(4u64)
         let watch = engine.WorkerWatch.start(patience, std.perf.now_ns())
         loop {
             let now = std.perf.now_ns()
             chunk.clear()
-            let fd = std.os.from_raw(fd_raw)
-            let got = try std.sys.Net.recv_upto(fd, mut chunk, 65536u64)
-            let _ = std.os.into_raw(move fd)
-            match got {
+            match try std.sys.Net.recv_upto(fd, mut chunk, 65536u64) {
                 .Ok(n) => {
                     if n == 0u64 { return .Gone }
                     if watch.hear(chunk.view_of(), std.perf.now_ns()) is .Some(fault) { return .Overdue { fault } }
@@ -352,7 +346,7 @@ priv fn pwh_follow(fd_raw: i32, patience: engine.PreviewWorkerPatience) -> PwhRe
     }
 }
 
-priv fn pwh_try_connect_existing(meta_path: str, expected_fp: str) -> Option<(i32, PwhWorker)>
+priv fn pwh_try_connect_existing(meta_path: str, expected_fp: str) -> Option<(std.os.Fd, PwhWorker)>
 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let .Some(worker) = pwh_read_worker(meta_path) else {
         let _ = try std.sys.Fs.remove(meta_path)
@@ -360,7 +354,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     }
     if worker.port != 0u16 && !worker.channel.is_empty() {
         if worker.fingerprint == expected_fp {
-            if pwh_connect_loopback(worker.port) is .Some(fd) { return .Some((std.os.into_raw(move fd), worker)) }
+            if pwh_connect_loopback(worker.port) is .Some(fd) { return .Some((move fd, worker)) }
             // It has ended, or it no longer listens and would run on for nobody
             pwh_end_worker(meta_path, worker)
             return .None
@@ -415,15 +409,13 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let worker = PwhWorker { channel: "run-${cid}", dir: sock_dir.clone(), fingerprint: fp.clone(), pid, group }
 
     let deadline_ns = std.perf.now_ns() + PWH_STARTUP_TIMEOUT_NS
-    let connected_raw = -1i32
-    loop {
+    let fd = loop {
         let ptxt_opt: Option<str> = try std.sys.Fs.read_text(port_path)
         if ptxt_opt is .Some(ptxt) {
             if pwh_parse_port_str(ptxt) is .Some(p) {
                 if pwh_connect_loopback(p) is .Some(fd) {
                     worker.port = p
-                    connected_raw = std.os.into_raw(move fd)
-                    break
+                    break move fd
                 }
             }
         }
@@ -436,13 +428,12 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
 
     let said = (std.sys.Fs.read_text("${sock_dir}/sources") catch { _ => "" }).trim()
     if !own_sources.is_empty() && said != own_sources {
-        let cfd = std.os.from_raw(connected_raw)
-        std.sys.Net.close_quiet(move cfd)
+        std.sys.Net.close_quiet(move fd)
         pwh_end_worker(meta_path, worker)
         return .Outdated { said }
     }
     pwh_write_worker(meta_path, worker)
-    .Ready { raw: connected_raw, worker }
+    .Ready { fd: move fd, worker }
 }
 
 /// What a cold worker with these sources would have written and ended with.
@@ -502,25 +493,22 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
 
     // Try up to 2 attempts: attempt 0 may reuse a warm worker; if it closed idle on race, attempt 1 spawns fresh.
     for attempt in 0u32..2u32 {
-        let existing: Option<(i32, PwhWorker)> = if attempt == 0u32 { pwh_try_connect_existing(meta_path, fp) } else { .None }
-        let (fd_raw, worker, reused) = match existing {
-            .Some((f, w)) => (f, w, true)
+        let existing: Option<(std.os.Fd, PwhWorker)> = if attempt == 0u32 { pwh_try_connect_existing(meta_path, fp) } else { .None }
+        let (fd, worker, reused) = match move existing {
+            .Some((f, w)) => (move f, w, true)
             .None => match pwh_spawn_warm_worker(player_bin, width_str, height_str, gmem_opt, meta_dir, meta_path, fp, own_sources) {
-                .Ready { raw, worker: w } => (raw, w, false)
+                .Ready { fd: f, worker: w } => (move f, w, false)
                 .Outdated { said } => return .Ok(.Some(pwh_answered(said)))
                 .Failed => return .Ok(.None)
             }
         }
 
-        let sfd = std.os.from_raw(fd_raw)
-        let _ = try std.sys.Net.set_nonblocking(sfd, true)
-        let _ = std.os.into_raw(move sfd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
 
         let wire = "${pwh_inject_fields(req_raw, worker.channel, watch_dir)}\n"
-        let sent = pwh_send_all(fd_raw, std.bytes.of_str(wire).view_of(), std.perf.now_ns() + patience.silence_ns)
-        let reply = if sent { pwh_follow(fd_raw, patience) } else { PwhReply.Gone }
-        let close_fd = std.os.from_raw(fd_raw)
-        std.sys.Net.close_quiet(move close_fd)
+        let sent = pwh_send_all(fd, std.bytes.of_str(wire).view_of(), std.perf.now_ns() + patience.silence_ns)
+        let reply = if sent { pwh_follow(fd, patience) } else { PwhReply.Gone }
+        std.sys.Net.close_quiet(move fd)
 
         match move reply {
             .Line { text } => {

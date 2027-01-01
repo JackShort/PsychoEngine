@@ -44,7 +44,7 @@ pub fn EventCall.clone_call(c: EventCall) -> EventCall {
 priv enum ScheduledAction {
     Packet { json: str }
     Select { call: EventCall, layer_idx: u64 }
-    SetParam { name: str, value: f32 }
+    SetParam { name: str, value: f32, instance: str }
     StopStream { instance: str }
 }
 
@@ -56,6 +56,8 @@ priv struct ScheduledItem {
 
 priv struct NamedRamp {
     name: str
+    /// The sound whose own value it is, or an empty text for the shared one
+    instance: str
     ramp: ParamRamp
 }
 
@@ -101,13 +103,13 @@ pub fn SoundTimeline.clone_timeline(t: SoundTimeline) -> SoundTimeline {
         let act = match t.pending[i].action {
             .Packet { json } => ScheduledAction.Packet { json: json.clone() }
             .Select { call, layer_idx } => ScheduledAction.Select { call: call.clone_call(), layer_idx }
-            .SetParam { name, value } => ScheduledAction.SetParam { name: name.clone(), value }
+            .SetParam { name, value, instance } => ScheduledAction.SetParam { name: name.clone(), value, instance: instance.clone() }
             .StopStream { instance } => ScheduledAction.StopStream { instance: instance.clone() }
         }
         pend.push(ScheduledItem { sample: t.pending[i].sample, seq: t.pending[i].seq, action: move act })
     }
     let ramps = Vec.with_capacity<NamedRamp>(t.ramps.len())
-    for i in 0u64..t.ramps.len() { ramps.push(NamedRamp { name: t.ramps[i].name.clone(), ramp: t.ramps[i].ramp }) }
+    for i in 0u64..t.ramps.len() { ramps.push(NamedRamp { name: t.ramps[i].name.clone(), instance: t.ramps[i].instance.clone(), ramp: t.ramps[i].ramp }) }
     let hist = Vec.with_capacity<LayerChoice>(t.history.len())
     for i in 0u64..t.history.len() { hist.push(LayerChoice { key: t.history[i].key.clone(), draws: t.history[i].draws, previous: t.history[i].previous.clone() }) }
     let streams = Vec.with_capacity<ActiveStreamEntry>(t.streams.len())
@@ -121,7 +123,7 @@ pub fn SoundTimeline.clone_timeline(t: SoundTimeline) -> SoundTimeline {
 pub fn SoundTimeline.parameter_value(t: SoundTimeline, bank: SoundEventBank, name: str, sample: u64) -> Option<f32> {
     let .Some(slot) = find_parameter(bank.parameters.view_of(), name) else { return .None }
     for i in 0u64..t.ramps.len() {
-        if t.ramps[i].name == name { return .Some(t.ramps[i].ramp.value(sample)) }
+        if t.ramps[i].name == name && t.ramps[i].instance.is_empty() { return .Some(t.ramps[i].ramp.value(sample)) }
     }
     .Some(bank.parameters[slot].default)
 }
@@ -134,17 +136,17 @@ priv fn SoundTimeline.matches_cond(t: SoundTimeline, bank: SoundEventBank, cond:
     true
 }
 
-priv fn SoundTimeline.set_ramp(mut t: SoundTimeline, name: str, ramp: ParamRamp) {
+fn SoundTimeline.set_ramp(mut t: SoundTimeline, name: str, instance: str, ramp: ParamRamp) {
     for i in 0u64..t.ramps.len() {
-        if t.ramps[i].name == name {
+        if t.ramps[i].name == name && t.ramps[i].instance == instance {
             t.ramps[i].ramp = ramp
             return
         }
     }
-    t.ramps.push(NamedRamp { name: name.clone(), ramp })
+    t.ramps.push(NamedRamp { name: name.clone(), instance: instance.clone(), ramp })
 }
 
-priv fn SoundTimeline.has_stream(t: SoundTimeline, id: str) -> bool {
+fn SoundTimeline.has_stream(t: SoundTimeline, id: str) -> bool {
     for i in 0u64..t.streams.len() { if t.streams[i].instance == id { return true } }
     false
 }
@@ -155,6 +157,7 @@ priv fn SoundTimeline.remove_stream(mut t: SoundTimeline, id: str) -> bool {
             let last = t.streams.len() - 1u64
             if i != last { t.streams.swap(i, last) }
             t.streams.truncate(last)
+            t.drop_settings(id)
             return true
         }
     }
@@ -253,7 +256,7 @@ pub fn SoundTimeline.enqueue(mut t: SoundTimeline, bank: SoundEventBank, base: u
         let .Some(val) = sound_number(v, "value") else { return .Err("expected audio parameter number") }
         let vf = val.to_f32()
         if !bank.parameters[slot].accepts(vf) { return .Err("invalid parameter change ${pname}") }
-        t.push_action(sample, ScheduledAction.SetParam { name: pname, value: vf })
+        t.push_action(sample, ScheduledAction.SetParam { name: pname, value: vf, instance: setting_instance(v)? })
         return .Ok(())
     }
 
@@ -278,6 +281,9 @@ pub fn SoundTimeline.enqueue(mut t: SoundTimeline, bank: SoundEventBank, base: u
         if !is_sound_name(inst) || inst == "constructor" || inst == "prototype" || v.get_view("action") is .Some(_) {
             return .Err("invalid continuous graph instance")
         }
+        let _ = sound_settings(v, bank.parameters.view_of())?
+    } else if v.get_view("parameters") is .Some(_) {
+        return .Err("only a continuous graph takes parameters")
     } else if v.get_view("instance") is .Some(_) {
         if sample != base { return .Err("tracked cursor commands use whole ticks") }
     } else if !is_sound_name(cue) {
@@ -468,17 +474,7 @@ fn SoundTimeline.step_with_transport(
         let sample = t.pending[idx].sample
         let offset = if sample > base { sample - base } else { 0u64 }
         let emitted: Option<str> = match t.pending[idx].action {
-            .SetParam { name, value } => {
-                let .Some(slot) = find_parameter(bank.parameters.view_of(), name) else {
-                    return .Err("scheduled parameter ${name} was removed")
-                }
-                let p = bank.parameters[slot]
-                if !p.accepts(value) { return .Err("scheduled parameter out of range") }
-                let from = t.parameter_value(bank, name, sample) ?? p.default
-                let frames = std.f32.round(p.smooth_ms * 48.0f32).to_u32()
-                t.set_ramp(name, ParamRamp { start: sample, from, to: value, frames })
-                .Some("{\"parameter\":${std.json.encode<str>(name)},\"value\":${value}}")
-            }
+            .SetParam { name, value, instance } => .Some(t.turn_parameter(bank, name, value, instance, sample)?)
             .StopStream { instance } => {
                 if !t.remove_stream(instance) {
                     return .Err("unknown continuous sound instance ${instance}")
@@ -499,6 +495,7 @@ fn SoundTimeline.step_with_transport(
                         if t.streams.len() >= 4096u64 || cursors.contains_instance(inst) {
                             return .Err("stream conflicts with cursor or exceeds voice limit")
                         }
+                        t.start_settings(bank, pv, inst, sample)?
                         t.streams.push(ActiveStreamEntry { instance: inst, cue })
                     } else {
                         result.push(cursors.command(sources, tick, move pv)?)
@@ -569,17 +566,8 @@ pub fn SoundTimeline.inspect_json(t: SoundTimeline, bank: SoundEventBank, tick: 
     j.raw("{\"rate\":48000,\"samplesPerTick\":800,\"tick\":"); j.u32_val(tick)
     j.raw(",\"committedRange\":["); j.u64_val(start); j.byte(44u8); j.u64_val(start + TIMELINE_STRIDE); j.byte(93u8)
     j.raw(",\"parameters\":"); j.raw(t.parameters_json(bank, tick + 1u32))
-    j.raw(",\"ramps\":{")
-    for i in 0u64..t.ramps.len() {
-        if i > 0u64 { j.byte(44u8) }
-        j.key(t.ramps[i].name)
-        j.raw("{\"start\":"); j.u64_val(t.ramps[i].ramp.start)
-        j.raw(",\"from\":"); j.f32_val(t.ramps[i].ramp.from)
-        j.raw(",\"to\":"); j.f32_val(t.ramps[i].ramp.to)
-        j.raw(",\"frames\":"); j.u32_val(t.ramps[i].ramp.frames)
-        j.byte(125u8)
-    }
-    j.raw("},\"streams\":{")
+    t.ramps_json(mut j)
+    j.raw(",\"streams\":{")
     for i in 0u64..t.streams.len() {
         if i > 0u64 { j.byte(44u8) }
         j.key(t.streams[i].instance)
@@ -618,9 +606,10 @@ pub fn SoundTimeline.snapshot_json(t: SoundTimeline) -> str {
             .Packet { json } => {
                 j.raw(",\"kind\":\"packet\",\"json\":"); j.str_val(json)
             }
-            .SetParam { name, value } => {
+            .SetParam { name, value, instance } => {
                 j.raw(",\"kind\":\"param\",\"name\":"); j.str_val(name)
                 j.raw(",\"value\":"); j.f32_val(value)
+                if !instance.is_empty() { j.raw(",\"instance\":"); j.str_val(instance) }
             }
             .StopStream { instance } => {
                 j.raw(",\"kind\":\"stop\",\"instance\":"); j.str_val(instance)
@@ -645,6 +634,7 @@ pub fn SoundTimeline.snapshot_json(t: SoundTimeline) -> str {
     for i in 0u64..t.ramps.len() {
         if i > 0u64 { j.byte(44u8) }
         j.raw("{\"name\":"); j.str_val(t.ramps[i].name)
+        if !t.ramps[i].instance.is_empty() { j.raw(",\"instance\":"); j.str_val(t.ramps[i].instance) }
         j.raw(",\"start\":"); j.u64_val(t.ramps[i].ramp.start)
         j.raw(",\"from\":"); j.f32_val(t.ramps[i].ramp.from)
         j.raw(",\"to\":"); j.f32_val(t.ramps[i].ramp.to)
@@ -693,6 +683,7 @@ pub fn SoundTimeline.from_snapshot_json(raw: str) -> Result<SoundTimeline, str> 
                 ScheduledAction.SetParam {
                     name: sound_text(it, "name") ?? ""
                     value: (sound_number(it, "value") ?? 0.0f64).to_f32()
+                    instance: sound_text(it, "instance") ?? ""
                 }
             } else if kind == "stop" {
                 ScheduledAction.StopStream { instance: sound_text(it, "instance") ?? "" }
@@ -723,7 +714,7 @@ pub fn SoundTimeline.from_snapshot_json(raw: str) -> Result<SoundTimeline, str> 
                 to: (sound_number(it, "to") ?? 0.0f64).to_f32()
                 frames: (sound_number(it, "frames") ?? 0.0f64).to_u32()
             }
-            tl.ramps.push(NamedRamp { name, ramp })
+            tl.ramps.push(NamedRamp { name, instance: sound_text(it, "instance") ?? "", ramp })
         }
     }
     if sound_part(v, "history") is .List { items } {

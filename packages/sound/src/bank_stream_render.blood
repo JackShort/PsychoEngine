@@ -57,20 +57,7 @@ priv fn BankStream.apply_pending(mut s: BankStream, b: GraphBank) {
                     }
                 }
             }
-            .Set { slot, target, elapsed } => {
-                let vs = s.voices.view_of_mut()
-                let ramps_v = s.ramps.view_of()
-                let pvals = s.pass_vals.view_of_mut()
-                for i in 0u64..vs.len() {
-                    if vs[i].hush.rest == .Asleep { vs[i].pass(s.cursor, ramps_v, mut pvals) }
-                }
-                let length = std.f32.round(b.parameters[slot].smooth_ms * 48.0f32).to_u32()
-                let el = if elapsed < length.to_u64() { elapsed.to_u32() } else { length }
-                s.ramps[slot] = StreamParamRamp { initial: s.ramps[slot].at(s.cursor), target, start: s.cursor, length: length - el }
-                s.targets[slot] = target
-                s.stirred = true
-                s.edits += 1u64
-            }
+            .Set { slot, target, elapsed, instance } => s.set_parameter(b, slot, target, elapsed, instance)
         }
     }
     if pop_count > 0u64 {
@@ -124,7 +111,7 @@ priv fn BankStream.voice_sound(
         if sc.is_empty() { return .Ok(false) }
         let sp = v.spatial.items.slice_mut(0u64, 1u64)
         let pitch = v.start.binding.pitch * sp[0u64].rate_now()
-        let dry = dsp[0u64].frame(plan, pos_idx, values, pitch, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)?
+        let dry = dsp[0u64].frame(plan, pos_idx, values, pitch, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long, b.grains.view_of())?
         let g = v.start.binding.gain
         if !ambi.is_empty() && sp[0u64].source.panning.is_ambisonics() {
             let _ = sp[0u64].frame_ambisonics(sc[0u64], [dry[0u64] * g, dry[1u64] * g], v.start.binding.bus, mut rooms, b.irs.view_of(), b.sin_tbl, mut ambi[bi])
@@ -135,7 +122,7 @@ priv fn BankStream.voice_sound(
         placed[bi][1u64] += out[1u64]
         return .Ok(true)
     }
-    let out = dsp[0u64].frame(plan, pos_idx, values, v.start.binding.pitch, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)?
+    let out = dsp[0u64].frame(plan, pos_idx, values, v.start.binding.pitch, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long, b.grains.view_of())?
     if v.start.at is .Some(_) {
         out = v.position(at).apply(out, mut v.filter, b.sin_tbl)
     }
@@ -170,7 +157,7 @@ priv fn BankStream.voice_idle(
         v.shot.travelled += v.shot.step(ratio)
     } else if !asleep && !v.dsp.is_empty() {
         let dsp_sl = v.dsp.view_of_mut()
-        let d = dsp_sl[0u64].frame(b.plans[v.start.plan_idx], pos_idx, values, v.start.binding.pitch * ratio, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)?
+        let d = dsp_sl[0u64].frame(b.plans[v.start.plan_idx], pos_idx, values, v.start.binding.pitch * ratio, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long, b.grains.view_of())?
         dry = [d[0u64] * g, d[1u64] * g]
     }
     if asleep { return .Ok(()) }
@@ -204,7 +191,7 @@ priv fn BankStream.voice_look(
             v.peak_amp = b.cache[v.shot.clip_idx].after(v.shot.travelled)
         } else if !v.dsp.is_empty() {
             let dsp_sl = v.dsp.view_of_mut()
-            let (pa, pr) = dsp_sl[0u64].estimate(b.plans[v.start.plan_idx], idx, values, targets)
+            let (pa, pr) = dsp_sl[0u64].estimate(b.plans[v.start.plan_idx], idx, values, targets, b.grains.view_of())
             v.peak_amp = pa
             v.peak_ring = pr
         } else {
@@ -277,7 +264,7 @@ priv fn BankStream.voice_rise(
             let clocks = dsp_sl[0u64].save_clocks()
             dsp_sl[0u64].rewind(idx, n, age, before, pitch)
             for k in 0u32..n {
-                let x = dsp_sl[0u64].frame(plan, idx - n + k, before, pitch, 1.0f32, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)?
+                let x = dsp_sl[0u64].frame(plan, idx - n + k, before, pitch, 1.0f32, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long, b.grains.view_of())?
                 if k + QUIET_EARS >= n {
                     let sub_age = age - (n - k)
                     let sub_at = at - (n - k).to_u64()
@@ -350,6 +337,7 @@ pub fn BankStream.frame_into(
             vals[p] = ramps_v[p].at(at)
         }
     }
+    if !s.own.is_empty() { s.step_own(at) }
     frame = [[0.0f32; 2]; 5]
     if !s.back_idx.is_empty() {
         s.back_lvl.clear()
@@ -368,6 +356,7 @@ pub fn BankStream.frame_into(
     let vals_v = s.values.view_of()
     let tgts_v = s.targets.view_of()
     let ramps_v = s.ramps.view_of()
+    let own_v = s.own.view_of()
     let pvals_mut = s.pass_vals.view_of_mut()
     let ambi_mut = s.ambi_buses.view_of_mut()
     let voices = s.voices.view_of_mut()
@@ -377,7 +366,8 @@ pub fn BankStream.frame_into(
         let look = due || (resting && (edge || (stirred && !voices[i].has_shot)))
         if resting {
             if look {
-                voices[i].pass(at, ramps_v, mut pvals_mut)
+                let own = voices[i].own.to_u64()
+                voices[i].pass(at, if own == 0u64 { ramps_v } else { own_v[own - 1u64].ramps.view_of() }, mut pvals_mut)
             } else if voices[i].hush.rest == .Asleep && voices[i].release is .None && !voices[i].has_shot {
                 continue
             }
@@ -405,19 +395,22 @@ pub fn BankStream.frame_into(
                 sp[0u64].retarget(sc_v[0u64], head.at(next), there, vel, at, (next - at).to_u32())
             }
         }
+        let own = voices[i].own.to_u64()
+        let vals_i = if own == 0u64 { vals_v } else { own_v[own - 1u64].values.view_of() }
         if look && s.rests {
             let lvl = s.gains.at(voices[i].start.binding.bus) * s.gains.master
             let fl = quiet_floor(s.limit)
-            if BankStream.voice_look(mut voices[i], b, at, vals_v, tgts_v, lvl, fl, due || stirred) is .Some((bl, br)) {
+            let tgts_i = if own == 0u64 { tgts_v } else { own_v[own - 1u64].targets.view_of() }
+            if BankStream.voice_look(mut voices[i], b, at, vals_i, tgts_i, lvl, fl, due || stirred) is .Some((bl, br)) {
                 s.back_lvl.push(bl); s.back_idx.push(i); s.back_rest.push(br)
                 continue
             }
         }
         if (look || resting) && voices[i].hush.rest != .Awake {
-            BankStream.voice_idle(mut voices[i], b, s.sinc, sc_v, at, vals_v, gate, mut rooms)?
+            BankStream.voice_idle(mut voices[i], b, s.sinc, sc_v, at, vals_i, gate, mut rooms)?
             continue
         }
-        let alive = BankStream.voice_sound(mut voices[i], b, s.sinc, sc_v, at, gate, vals_v, mut rooms, mut ambi_mut, mut frame, mut placed)?
+        let alive = BankStream.voice_sound(mut voices[i], b, s.sinc, sc_v, at, gate, vals_i, mut rooms, mut ambi_mut, mut frame, mut placed)?
         if !alive {
             removed_any = true
             if i < 64u64 { rm_mask = rm_mask | (1u64 << i) } else { s.remove_scratch[i] = true }
@@ -444,16 +437,18 @@ pub fn BankStream.frame_into(
             let rest = s.back_rest[bi]
             let gate = voices[vi].gate(voices[vi].age(at), at) ?? 0.0f32
             let n = voices[vi].behind(at)
+            let own = voices[vi].own.to_u64()
+            let vals_i = if own == 0u64 { vals_v } else { own_v[own - 1u64].values.view_of() }
             if !voices[vi].has_shot && !(voices[vi].start.at is .None) && (n > s.spare || (voices[vi].late && !edge)) {
                 voices[vi].late = true
             } else {
                 s.spare = if s.spare > n { s.spare - n } else { 0u32 }
-                BankStream.voice_rise(mut voices[vi], b, s.sinc, sc_v, at, rest, bef_v)?
+                BankStream.voice_rise(mut voices[vi], b, s.sinc, sc_v, at, rest, if own == 0u64 { bef_v } else { own_v[own - 1u64].before.view_of() })?
             }
             if voices[vi].hush.rest == .Awake {
-                let _ = BankStream.voice_sound(mut voices[vi], b, s.sinc, sc_v, at, gate, vals_v, mut rooms, mut ambi_mut, mut frame, mut placed)?
+                let _ = BankStream.voice_sound(mut voices[vi], b, s.sinc, sc_v, at, gate, vals_i, mut rooms, mut ambi_mut, mut frame, mut placed)?
             } else {
-                BankStream.voice_idle(mut voices[vi], b, s.sinc, sc_v, at, vals_v, gate, mut rooms)?
+                BankStream.voice_idle(mut voices[vi], b, s.sinc, sc_v, at, vals_i, gate, mut rooms)?
             }
         }
     }
@@ -484,6 +479,7 @@ pub fn BankStream.frame_into(
             }
         }
         if write != nv { s.voices.truncate(write) }
+        s.tidy_own()
     }
 
     let st_x = 0.0f32
@@ -649,6 +645,7 @@ pub fn BankStream.report_json(s: BankStream, b: GraphBank) -> str {
                 j.raw(rj)
             }
         }
+        s.own_json(b, i, mut j)
         j.byte(125u8)
     }
     j.raw("],\"stolen\":")
@@ -657,18 +654,17 @@ pub fn BankStream.report_json(s: BankStream, b: GraphBank) -> str {
     j.u64_val(s.dropped)
     j.raw(",\"lastDrop\":")
     match s.last_drop { .Some(ld) => j.str_val(ld), .None => j.raw("null") }
+    if s.missed > 0u64 {
+        j.raw(",\"missedParameters\":")
+        j.u64_val(s.missed)
+        j.raw(",\"lastMissed\":")
+        j.str_val(s.last_missed)
+    }
     j.raw(",\"parameters\":{")
     for i in 0u64..b.parameters.len() {
         if i > 0u64 { j.byte(44u8) }
         j.key(b.parameters[i].name)
-        let r = s.ramps[i]
-        j.raw("{\"value\":")
-        j.f32_val(r.at(s.cursor))
-        j.raw(",\"target\":")
-        j.f32_val(r.target)
-        j.raw(",\"endSample\":")
-        j.u64_val(r.start + r.length.to_u64())
-        j.byte(125u8)
+        s.ramps[i].report(s.cursor, mut j)
     }
     j.raw("},\"peak\":")
     j.f32_val(s.peak)

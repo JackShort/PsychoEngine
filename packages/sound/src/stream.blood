@@ -38,13 +38,15 @@ pub enum StreamOp {
         elapsed: u32
         cue: str = ""
         spatial: Option<BankEmitter> = .None
+        /// Parameters that only this sound hears, from its first sample
+        settings: Vec<SoundSetting> = Vec.new<SoundSetting>()
     }
     /// Smoothly release a running continuous graph instance by name.
     Stop { instance: str, at_sample: u64 }
     /// Move a running continuous graph instance to a new 3D position / velocity.
     Move { instance: str, at: Option<[f64; 3]>, velocity: [f32; 3], at_sample: u64 }
-    /// Set a continuous audio parameter with smooth linear ramp (`smoothMs`).
-    SetParam { name: str, value: f32, at_sample: u64 }
+    /// Set a continuous audio parameter with smooth linear ramp (`smoothMs`), for all sounds or for one instance.
+    SetParam { name: str, value: f32, at_sample: u64, instance: str = "" }
     /// Apply measured acoustic obstruction (`gain`, `cutoff_hz`) to a voice/instance.
     Obstruct { target: str, gain: f32, cutoff_hz: f32 }
     /// Update listener pose and velocity for 3D continuous/spatial voices.
@@ -79,6 +81,8 @@ priv struct ContinuousVoice {
     fresh: bool
     replaced: bool
     done: bool
+    /// Parameters that only this voice hears
+    own: Vec<VoiceSetting>
 }
 
 /// The device mixer already returns wet room lanes separately. Direct paths
@@ -320,9 +324,13 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
             s.sample_names.push(move name)
             s.sample_clips.push(move clip)
         }
-        .Start { graph, instance, voice_name, bus, gain, pitch, priority, range, at, velocity, start_sample, elapsed, cue, spatial } => {
+        .Start { graph, instance, voice_name, bus, gain, pitch, priority, range, at, velocity, start_sample, elapsed, cue, spatial, settings } => {
             let _ = cue
             let .Some(pidx) = s.find_plan(graph) else {
+                s.dropped += 1u64
+                return
+            }
+            if s.plans[pidx].in_bank {
                 s.dropped += 1u64
                 return
             }
@@ -358,6 +366,12 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
                 s.dropped += 1u64
                 return
             }
+            let own = Vec.new<VoiceSetting>()
+            for i in 0u64..settings.len() {
+                let .Some(slot) = find_parameter(s.param_specs.view_of(), settings[i].name) else { continue }
+                let to = settings[i].value
+                set_voice(mut own, slot, ParamRamp { start: since, from: to, to, frames: 0u32 }, to, since, 0u32)
+            }
             let fade_frames = graph_frames(plan.fade)
             let ctrl = match spatial { .Some(em) => em.over(plan.spatial.controls), .None => plan.spatial.controls }
             s.voices.push(ContinuousVoice {
@@ -368,7 +382,7 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
                 path: BankSpatialRenderer.new(s.scene, ctrl, range,
                     if plan.continuous { 1000.0f32 } else { bv3_arr(velocity).length() },
                     if plan.continuous { 1000.0f32 } else { 60.0f32 })
-                fresh: true, replaced: false, done: false
+                fresh: true, replaced: false, done: false, own: move own
             })
             s.starts += 1u64
         }
@@ -391,14 +405,19 @@ pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
                 }
             }
         }
-        .SetParam { name, value, at_sample } => {
+        .SetParam { name, value, at_sample, instance } => {
             if find_parameter(s.param_specs.view_of(), name) is .Some(slot) {
                 let p = s.param_specs[slot]
                 if p.accepts(value) {
                     let start = if at_sample > s.cursor { at_sample } else { s.cursor }
-                    let from = s.ramps[slot].value(start)
-                    let frames = std.f32.round(p.smooth_ms * 48.0f32).to_u32()
-                    s.ramps[slot] = ParamRamp { start, from, to: value, frames }
+                    let shared = s.ramps[slot]
+                    if instance.is_empty() {
+                        s.ramps[slot] = ParamRamp { start, from: shared.value(start), to: value, frames: p.glide() }
+                    }
+                    for i in 0u64..s.voices.len() {
+                        if instance.is_empty() || s.voices[i].replaced || s.voices[i].instance != instance { continue }
+                        set_voice(mut s.voices[i].own, slot, shared, value, start, p.glide())
+                    }
                 }
             }
         }
@@ -530,7 +549,16 @@ fn ContinuousStream.step_sample_48k(mut s: ContinuousStream) {
 
         let pos_idx = age + s.voices[v].elapsed
         let eff_pitch = std.f32.clamp(s.voices[v].pitch * doppler, 0.125f32, 8.0f32)
+        // Its own values take the place of the shared ones for this voice, and then those come back.
+        for k in 0u64..s.voices[v].own.len() {
+            let o = s.voices[v].own[k]
+            s.param_values[o.slot] = o.ramp.value(at)
+        }
         let (raw, ok) = s.voices[v].dsp.frame(s.plans[pidx], pos_idx, s.param_values.view_of(), eff_pitch, gate, s.sample_clips.view_of())
+        for k in 0u64..s.voices[v].own.len() {
+            let slot = s.voices[v].own[k].slot
+            s.param_values[slot] = s.ramps[slot].value(at)
+        }
         if !ok {
             s.voices[v].done = true
             continue

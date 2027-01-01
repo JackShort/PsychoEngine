@@ -130,6 +130,8 @@ pub struct SoundAsk {
     pub velocity: Option<[f32; 3]>
     pub voice_name: str
     pub spatial: Option<BankEmitter> = .None
+    /// Parameters that only this sound hears, from its start
+    pub settings: Vec<SoundSetting>
     pub raw: str
 }
 
@@ -141,7 +143,7 @@ pub fn SoundAsk.new(cue: str) -> SoundAsk {
         }
         action: "", instance: ""
         event: "", event_id: "", sample: .None, parameter: "", param_value: .None
-        stop: "", move_id: "", velocity: .None, voice_name: "", spatial: .None, raw: ""
+        stop: "", move_id: "", velocity: .None, voice_name: "", spatial: .None, settings: Vec.new<SoundSetting>(), raw: ""
     }
 }
 
@@ -150,7 +152,7 @@ pub fn SoundAsk.copied(a: SoundAsk) -> SoundAsk {
         cue: a.cue.clone(), shape: a.shape, action: a.action.clone(), instance: a.instance.clone()
         event: a.event.clone(), event_id: a.event_id.clone(), sample: a.sample
         parameter: a.parameter.clone(), param_value: a.param_value, stop: a.stop.clone(), move_id: a.move_id.clone()
-        velocity: a.velocity, voice_name: a.voice_name.clone(), spatial: a.spatial, raw: a.raw.clone()
+        velocity: a.velocity, voice_name: a.voice_name.clone(), spatial: a.spatial, settings: settings_copied(a.settings.view_of()), raw: a.raw.clone()
     }
 }
 
@@ -189,6 +191,10 @@ priv fn ask_of(v: std.json.Value) -> SoundAsk {
     } else {
         match BankEmitter.parse(sp_part) { .Ok(em) => .Some(em), .Err(_) => .None }
     }
+    let settings = Vec.new<SoundSetting>()
+    if sound_part(v, "parameters") is .Object { keys, values } {
+        for i in 0u64..keys.len() { if values[i].as_f64() is .Some(n) { put_setting(mut settings, keys[i], n.to_f32()) } }
+    }
     SoundAsk {
         cue: sound_text(v, "cue") ?? ""
         shape: AskShape {
@@ -208,7 +214,7 @@ priv fn ask_of(v: std.json.Value) -> SoundAsk {
         move_id: sound_text(v, "move") ?? ""
         velocity: vel
         voice_name: sound_text(v, "voice") ?? ""
-        spatial
+        spatial, settings: move settings
         raw: ""
     }
 }
@@ -350,7 +356,9 @@ priv fn read_sound_plan_linked(text: str, v: std.json.Value) -> Result<SoundPlan
     if graphs is .Object { keys, values } {
         for i in 0u64..keys.len() {
             p.graphs.push(keys[i].clone())
-            if GraphPlan.compile(keys[i], values[i], p.parameters.view_of()) is .Ok(plan) {
+            let params = p.parameters.view_of()
+            let compiled = if graph_needs_bank(values[i]) { GraphPlan.of_bank(keys[i], values[i], params) } else { GraphPlan.compile(keys[i], values[i], params) }
+            if move compiled is .Ok(plan) {
                 if plan.spatial.model == .Range && p.graph_mix.default_spatial.model != .Range {
                     plan.spatial.model = p.graph_mix.default_spatial.model
                     plan.spatial.min_dist = p.graph_mix.default_spatial.min_dist
@@ -493,6 +501,22 @@ pub fn extract_audio_spatial_mode(audio_json: str) -> Option<SpatialMode> {
         }
     }
     .None
+}
+
+/// Whether the mixer needs a graph bank, which alone runs some nodes and the pulses of triggers.
+pub fn SoundPlan.needs_bank(p: SoundPlan) -> bool {
+    for i in 0u64..p.graph_plans.len() { if p.graph_plans[i].in_bank { return true } }
+    for i in 0u64..p.parameters.len() { if p.parameters[i].trigger { return !p.graph_plans.is_empty() } }
+    false
+}
+
+/// Whether a sound can start with these values of its own.
+fn SoundPlan.takes_settings(p: SoundPlan, list: [SoundSetting], continuous: bool) -> bool {
+    for i in 0u64..list.len() {
+        let .Some(slot) = find_parameter(p.parameters.view_of(), list[i].name) else { return false }
+        if !continuous || !p.parameters[slot].accepts(list[i].value) { return false }
+    }
+    true
 }
 
 pub fn SoundPlan.find_graph_plan(p: SoundPlan, name: str) -> Option<u64> {

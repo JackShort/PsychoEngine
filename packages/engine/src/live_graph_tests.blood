@@ -1,0 +1,131 @@
+/// A game with the clock, envelope and trigger nodes, and a parameter that only one sound hears: set, played and rendered.
+namespace engine
+
+priv const LIVE_GRAPH_AUDIO: str = r#"{"reverb":0,"parameters":{"rpm":{"default":0,"min":0,"max":1,"smoothMs":60},"hit":{"trigger":true}},
+"cues":{"car":{"graph":"motor","bus":"effects"}},"graphs":{"motor":{"continuous":true,"gain":0.3,"output":"out","nodes":[
+{"id":"beat","type":"clock","bpm":{"parameter":"rpm","scale":300,"bias":200},"triggerOnSubdivisions":true},
+{"id":"puff","type":"adsr","trigger":"beat","attack":0.002,"decay":0.03,"sustain":0.3,"release":0.02,"hold":0.02},
+{"id":"knock","type":"adsr","trigger":{"parameter":"hit"},"attack":0.001,"decay":0.05,"sustain":0,"release":0.01},
+{"id":"tone","type":"oscillator","wave":"sawtooth","hz":{"parameter":"rpm","scale":200,"bias":80}},
+{"id":"body","type":"multiFilter","input":"tone","hz":{"node":"puff","scale":2000,"bias":300},"q":1.2},
+{"id":"out","type":"mixer","inputs":[{"input":"body"},{"input":"rattle","gain":0.5}]},
+{"id":"rattle","type":"math","op":"multiply","a":"hiss","b":"knock"},{"id":"hiss","type":"noise","color":"pink"}]}}}"#
+
+priv const LIVE_GRAPH_SCRIPT: str = r##"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let t = std.json.Cursor.new(input).u64_or("tick", 0u64) catch { _ => 0u64 }
+    let sounds = if t == 1u64 {
+        r#"{"cue":"car","instance":"a","parameters":{"rpm":0.2}},{"cue":"car","instance":"b"}"#
+    } else if t == 4u64 {
+        r#"{"parameter":"rpm","value":1,"instance":"a","offsetSamples":40}"#
+    } else if t == 6u64 {
+        r#"{"parameter":"hit","value":1}"#
+    } else if t == 9u64 {
+        r#"{"parameter":"rpm","value":0.5}"#
+    } else { "" }
+    .Ok("{\"state\":{},\"sounds\":[${sounds}]}")
+}
+"##
+
+test "a game plays the new graph nodes, and one sound follows a value of its own" {
+    let svc = EngineService.local("/tmp/svc-live-graph", Project.blank("live-graph", "Live graph"))
+    let (sess, info) = match svc.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+    let sid = sess.id.clone()
+    let head = j_opt_str(object_value(info), "revision") ?? ""
+    let source = JsonOut.with_capacity(2048u64)
+    source.push_str(LIVE_GRAPH_SCRIPT)
+    let ops = "[{\"op\":\"game.set\",\"field\":\"play.audio\",\"value\":${LIVE_GRAPH_AUDIO}},{\"op\":\"game.set\",\"field\":\"play.sdk\",\"value\":{\"version\":1,\"actorView\":\"none\"}},{\"op\":\"script.set\",\"id\":\"game\",\"source\":${source.into_str()}}]"
+    let rev = match svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${head}\",\"ops\":${ops},\"requestKey\":\"a\"}") {
+        .Ok(s) => j_opt_str(object_value(s), "revision") ?? ""
+        .Err(e) => { std.test.assert_eq("patch: ${e.message}", e.code, ""); return }
+    }
+
+    // What is wrong with a graph is said when it is set.
+    let refused = |nodes: str| -> str {
+        match svc.call("audio.set", "{\"session\":\"${sid}\",\"base\":\"${rev}\",\"id\":\"bad\",\"value\":{\"continuous\":true,\"nodes\":[${nodes}]},\"dryRun\":true}") { .Ok(_) => "accepted", .Err(e) => e.message.clone() }
+    }
+    assert refused("{\"id\":\"c\",\"type\":\"counter\",\"trigger\":{\"parameter\":\"hit\"}}") == "accepted"
+    assert refused("{\"id\":\"c\",\"type\":\"counter\"}").contains("needs trigger")
+    assert refused("{\"id\":\"c\",\"type\":\"counter\",\"trigger\":{\"parameter\":\"nobody\"}}").contains("nobody")
+    assert refused("{\"id\":\"c\",\"type\":\"clock\"},{\"id\":\"n\",\"type\":\"counter\",\"trigger\":\"c.nowhere\"}").contains("nowhere")
+
+    let run = match svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"requestKey\":\"b\"}") {
+        .Ok(s) => j_opt_str(object_value(s), "run") ?? ""
+        .Err(e) => { std.test.assert_eq("start: ${e.message}", e.code, ""); return }
+    }
+    if svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run}\",\"ticks\":24,\"expectedTick\":0,\"requestKey\":\"c\"}") is .Err(e) { std.test.assert_eq("step: ${e.message}", e.code, ""); return }
+    let pcm = |key: str, extra: str| -> Vec<i16> {
+        match svc.call("audio.render", "{\"session\":\"${sid}\",\"run\":\"${run}\",\"requestKey\":\"${key}\"${extra}}") {
+            .Ok(s) => svc_test_read_wav_pcm16(mut svc, sid, j_opt_str(value_below(object_value(s), ["artifact"]), "id") ?? "")
+            .Err(e) => { std.test.assert_eq("render: ${e.message}", e.code, ""); Vec.new<i16>() }
+        }
+    }
+    let full = pcm("d", "")
+    assert full.len() == 25u64 * 1600u64
+    let loud = 0i32
+    for i in 0u64..full.len() { loud = std.num.max(loud, full[i].to_i32()) }
+    assert loud > 1000i32
+    // A render that begins later has the same values by then, those of a too.
+    let tail = pcm("e", ",\"fromTick\":12")
+    assert tail.len() == 13u64 * 1600u64
+    for i in 0u64..tail.len() { assert tail[i] == full[12u64 * 1600u64 + i] }
+}
+
+/// The JSON blocks of a page, in order.
+priv fn page_examples(page: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let parts = page.split("```json\n")
+    for i in 1u64..parts.len() { out.push(parts[i].split("\n```")[0u64].clone()) }
+    move out
+}
+
+test "the examples of the page on graph nodes can be heard" {
+    provide { std.sys.SystemFs } {
+        let page = std.sys.Fs.read_text("docs/sound-graph-nodes.md") catch { _ => { assert false; return } }
+        let examples = page_examples(page)
+        assert examples.len() == 2u64
+        // This project has no recording, so the grains are cut from a tone.
+        let grains = examples[1u64].replace("\"file\":\"leaves\"", "\"hz\":300")
+        assert grains != examples[1u64]
+        let audio = "{\"reverb\":0,\"parameters\":{\"cutoff\":{\"min\":200,\"max\":6000,\"default\":900,\"smoothMs\":40}},\"graphs\":{\"arp\":${examples[0u64]},\"grains\":${grains}}}"
+        let svc = EngineService.local("/tmp/svc-graph-page", Project.blank("graph-page", "Graph page"))
+        let (sess, info) = match svc.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        let sid = sess.id.clone()
+        let head = j_opt_str(object_value(info), "revision") ?? ""
+        if svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${head}\",\"ops\":[{\"op\":\"game.set\",\"field\":\"play.audio\",\"value\":${audio}}],\"requestKey\":\"a\"}") is .Err(e) {
+            std.test.assert_eq("patch: ${e.message}", e.code, ""); return
+        }
+        for cue in ["arp", "grains"] {
+            let mix = "{\"samples\":48000,\"events\":[{\"sample\":0,\"cue\":\"${cue}\",\"instance\":\"one\"}]}"
+            let pcm = match svc.call("audio.render", "{\"session\":\"${sid}\",\"requestKey\":\"${cue}\",\"mix\":${mix}}") {
+                .Ok(s) => svc_test_read_wav_pcm16(mut svc, sid, j_opt_str(value_below(object_value(s), ["artifact"]), "id") ?? "")
+                .Err(e) => { std.test.assert_eq("${cue}: ${e.message}", e.code, ""); return }
+            }
+            assert pcm.len() == 96000u64
+            // Both go on playing: the last quarter of the second is as alive as the first.
+            for part in [0u64, 72000u64] {
+                let loud = 0i32
+                for i in part..part + 24000u64 { loud = std.num.max(loud, pcm[i].to_i32()) }
+                assert loud > 300i32
+            }
+        }
+    }
+}
+
+test "a trigger parameter needs no range and has no glide" {
+    let checked = |spec: str| -> str {
+        let v = std.json.Value.parse("{\"parameters\":{\"hit\":${spec}}}") catch { _ => { return "unreadable" } }
+        match validate_audio_plugin_config(v) { .Ok(_) => "accepted", .Err(e) => e.message.clone() }
+    }
+    assert checked("{\"trigger\":true}") == "accepted"
+    assert checked("{\"trigger\":true,\"min\":0,\"max\":4,\"default\":0}") == "accepted"
+    assert checked("{\"trigger\":true,\"smoothMs\":5}").contains("smoothMs")
+    assert checked("{\"trigger\":1}") != "accepted"
+    assert checked("{}") != "accepted" && checked("{\"trigger\":false}") != "accepted"
+}

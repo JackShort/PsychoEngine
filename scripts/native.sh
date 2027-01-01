@@ -7,6 +7,8 @@ if [ "${_PE_WITH_ENV:-0}" != "1" ]; then
   exec "$ROOT/scripts/with-env" "$0" "$@"
 fi
 cd "$ROOT"
+# A player with an older copy of the shaders would draw the old picture without a word.
+for texts in shader_texts cloud_text particle_shader_texts; do python3 -B "scripts/$texts.py" --check; done
 python3 -B scripts/native_libraries.py
 scripts/wgpu.sh
 exec python3 -B scripts/native_player.py "$@"

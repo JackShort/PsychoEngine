@@ -34,6 +34,21 @@ priv fn run_test_recipe_source(source: str, input_json: str) -> str {
             let wood=recipe.material("oak",.Oak)
             recipe.part("brush",recipe.box(0.4,0.3,0.25).paint(wood),recipe.PartMore{coats:[tuft]})
             recipe.finish(recipe.FinishMore{atlas:256u32,levels:[recipe.far(640u32),recipe.far(96u32)]})
+        } else if source == "COAT_BARE" || source == "COAT_MIXED" {
+            // Nothing is painted in the first, so no picture of the model's own comes before the coats'. In the
+            // second two kinds of fur share one, since only what shines through differs.
+            let fur=recipe.coat(.Fur,recipe.CoatMore{length:0.06,width:0.04,cover:1.5,triangles:1500,seed:9})
+            let leaves=recipe.coat(.Leaves,recipe.CoatMore{length:0.06,width:0.04,cover:1.5,triangles:4000,seed:4})
+            let block=recipe.box(0.4,0.3,0.25)
+            if source=="COAT_BARE" {
+                recipe.part("beast",block,recipe.PartMore{coats:[fur]})
+                recipe.part("bush",block.shift([1.0,0.0,0.0]),recipe.PartMore{coats:[leaves]})
+            } else {
+                recipe.part("dull",block.paint(recipe.material("oak",.Oak)),recipe.PartMore{coats:[fur]})
+                recipe.part("bright",block.shift([1.0,0.0,0.0]).paint(recipe.material("steel",.Steel)),recipe.PartMore{coats:[fur]})
+                recipe.part("bush",block.shift([2.0,0.0,0.0]).paint(recipe.material("earth",.Oak)),recipe.PartMore{coats:[leaves]})
+                recipe.finish(recipe.FinishMore{atlas:256u32})
+            }
         } else if source == "WHEELS_FIRST" {
             let centers:[ [f64;3];4]=[[-0.5,0.2,-0.8],[0.5,0.2,-0.8],[-0.5,0.2,0.8],[0.5,0.2,0.8]]
             for i in 0..4u64 {
@@ -223,7 +238,7 @@ fn ModelerLab.call_raw(mut lab: ModelerLab, op: str, args_json: str) -> Result<s
     let snap = lab.revisions.get_cloned(target_rev) ?? (lab.revisions.get_cloned(lab.head) ?? Map.new<str, str>())
     let dry = bool_arg(args, "dryRun", false)
 
-    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), target_rev.clone())
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), target_rev)
     ctx.actor = "maker"
     for i in 0u64..snap.len() {
         let path = snap.keys_view()[i]
@@ -1305,6 +1320,33 @@ test "model_coats_have_complete_cards_shared_pictures_and_far_levels" {
     let out=lab.call_json("model.export",r#"{"id":"brush"}"#)
     let .Some(.List{items:levels})=out.get_view("levels") else {assert false;return}
     assert levels.len()==2 && (levels[0].as_f64() ?? 0.0)==640.0 && (levels[1].as_f64() ?? 0.0)==8.0
+}
+
+
+test "every coat shows its own picture when the model has none or coats share one" {
+    let lab=ModelerLab.new()
+    for (source,pages) in [("COAT_BARE",2u64),("COAT_MIXED",3u64)] {
+        let _ = lab.call_json("model.build","{\"id\":\"${source.lower()}\",\"source\":\"$source\",\"views\":[]}")
+        let .Some(bytes)=lab.blobs.get_cloned("${lab.asset_digest(source.lower())}.model") else {assert false;return}
+        let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
+        assert file.maps.len()==pages
+        let fur=Vec.new<u32>()
+        let leaves=Vec.new<u32>()
+        for p in file.model.pieces {
+            let .Some(slot)=p.material.texture else {continue}
+            assert slot.to_u64()<file.maps.len()
+            // Each packet names the place that it was written for.
+            assert (try model_map_span(file.maps[slot.to_u64()].view_of(),slot)) is .Ok(_)
+            let bush=file.model.pieces[file.model.pieces.len()-1].material
+            if p.material.cutoff==0.0f32 {continue}
+            if p.material.average==bush.average {leaves.push(slot)} else {fur.push(slot)}
+        }
+        assert !fur.is_empty() && !leaves.is_empty()
+        for a in fur {
+            assert a==fur[0]
+            for b in leaves {assert a!=b}
+        }
+    }
 }
 
 

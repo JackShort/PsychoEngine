@@ -2,7 +2,13 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_CUSTOM_GBUF_PART_1: str = r#"                else{out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));}
+priv const WGSL_CUSTOM_GBUF_PART_1: str = r#"                let b_dir=select(ahead.xyz,(dy*dux-dx*duy)*sgn,is_local&&abs(det)>1e-12);
+                let t=normalize(t_dir-n*dot(t_dir,n)+vec3f(1e-12,0.,0.));
+                let b=normalize(b_dir-n*dot(b_dir,n)+vec3f(1e-12,0.,0.));
+                let d=s.detail*more.z;
+                let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x-b*d.y);
+                if is_fluid{wet_normal=bent;}
+                else{out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));}
             }
             if more.x>0.{light=tint.rgb*baked(u32(more.x)-1u,uv,span).base;}
         }
@@ -286,6 +292,21 @@ fn gbuf_words(v:Varying,t:Told,dndu:vec3f,dndv:vec3f)->CustomGbufOut{
         pack_oct2x8(t.gn)|((u32(round(reactive*255.))&255u)<<16u)|((flags&255u)<<24u),
     );
     return CustomGbufOut(g0,g1);
+}
+
+
+
+@fragment fn custom_pane(v:Varying)->@location(0) vec4f{
+    let bent=pane_round(v.p,v.n);
+    coverage_test(v);
+    let t=told_surface(v,slopes(v));
+    let closed=(v.custom_mat.z&CLOSED_PIECE)!=0u;
+    var opacity=sat(v.albedo.a*select(1.,t.veil,v.data.y>.5));
+    if t.alpha>=0.{opacity=sat(t.alpha);}
+    var passed=vec3f(1.-opacity);
+    if t.layer.family==2u{passed=pane_passes(v.p,v.n,bent,t.base,opacity,t.layer.weight,t.layer.reflectance,closed);}
+    /*OE_CUSTOM_PASSED*/
+    return vec4f(passed,pane_reach(v.p));
 }
 
 

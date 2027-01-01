@@ -1,7 +1,7 @@
 // Match game UI layout points to actual rendered pixels on a high-DPI surface.
-// scripts/with-env node tests/e2e/ui-density.mjs --content=bench-courtyard
+// scripts/with-env node tests/e2e/ui-density.mjs
 import assert from 'node:assert/strict'
-import {fixture} from '../runtime/harness.mjs'
+import {authored,fixture} from '../runtime/harness.mjs'
 
 const opts=Object.fromEntries(process.argv.slice(2).map(s=>s.replace(/^--/,'').split('=')))
 const width=640,height=384
@@ -45,4 +45,4 @@ await fixture(async(page,errors)=>{
     assert.equal(count,48*24*k*k)
   }
   console.log('UI density and layer clear passed',frames)
-},{content:'bench-courtyard',...opts,width,height})
+},{...authored('bench-courtyard'),...opts,width,height})

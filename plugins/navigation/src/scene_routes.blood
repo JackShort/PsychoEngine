@@ -1,0 +1,65 @@
+/// Queries of a script that spend from a budget for the tick: `route`, `check` and `flow`.
+namespace pe_navigation
+
+/// What a query of a script does to the state of the plugin. A search for a route debits the same budget as the
+/// followers of the script, so it works on theirs, and the plugin gets its own back even after a refused query.
+/// A shared field has a budget of its own.
+pub fn linked_route<O: world.PluginServices>(
+    mut state: SimState, method: str, query: std.json.Value,
+    at: world.PluginTick, others: O, mut game: world.Arcade,
+) -> Result<str, str> {
+    if method == "flow" {
+        return match try state.attend_flow(query, at.tick) {
+            .Ok(_) => .Ok("")
+            .Err(.InvalidCommand { reason }) => .Err(move reason)
+            .Err(.ValidationFailed { reason }) => .Err(move reason)
+            .Err(e) => .Err("navigation: ${e}")
+        }
+    }
+    let .Some(agents) = game.navigation.take() else { return .Err("route queries need play.navigation") }
+    std.mem.swap(mut state.agents, mut agents)
+    let result = scene_route(mut state, method, query, at, others, game)
+    std.mem.swap(mut state.agents, mut agents)
+    game.navigation = .Some(move agents)
+    result
+}
+
+/// Searches and followers share the live mesh and one expansion allowance.
+/// Keep the repair frontier when multiple queries happen in one tick.
+pub fn scene_route<O: world.PluginServices>(
+    mut state: SimState, method: str, query: std.json.Value,
+    at: world.PluginTick, others: O, game: world.Arcade,
+) -> Result<str, str> {
+    let .Some(k) = state.keeper.take() else { return .Err("route queries need play.navigation") }
+    let water: world.WalkWater<O> = world.WalkWater { services: others, water_y: at.water_y, supplied: world.PluginServices.has_water(others) }
+    let result = try run_scene_route(mut k, mut state, method, query, at.tick, water, game)
+    state.keeper = .Some(move k)
+    match result {
+        .Ok(text) => .Ok(move text)
+        .Err(.ValidationFailed { reason }) => .Err(move reason)
+        .Err(.InvalidCommand { reason }) => .Err(move reason)
+        .Err(e) => .Err("navigation: ${e}")
+    }
+}
+
+priv fn run_scene_route<O: world.PluginServices>(
+    mut k: pe_walk.MeshKeeper, mut state: SimState, method: str, query: std.json.Value,
+    tick: u32, water: world.WalkWater<O>, game: world.Arcade,
+) -> str fails { pe_plugin.PluginError } {
+    state.agents.begin(tick)
+    let prior = k.repair.epoch
+    k.step(game.terrain, game.physics, water, tick) catch { e => fail nav_refused(e) }
+    if k.repair.epoch != prior {
+        let mesh = k.mesh()
+        let grid = WalkabilityGrid.from_mesh(mesh, game.terrain, game.physics, state.profile_name) catch { e => fail nav_refused(e) }
+        state.nav.grid = .Some(std.Cow.new(move grid))
+        state.nav.mesh_revision = .Some(mesh.revision.clone())
+    }
+    state.agents.queries += 1u64
+    if method == "check" { return scene_check_json(k.mesh(), game.terrain, game.physics, query)? }
+    let available = k.mesh().config.expansions_per_tick.saturating_sub(state.agents.spent)
+    let frame = if query.get_view("toLevel") is .Some(_) { game.navigation_frame() } else { pe_walk.LevelFrame.empty() }
+    let (response, expanded) = scene_route_json(k.mesh(), game.terrain, game.physics, query, state.profile_name, available, frame)?
+    state.agents.spent += expanded
+    move response
+}

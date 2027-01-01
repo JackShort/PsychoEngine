@@ -273,6 +273,12 @@ def build(args):
     p = plan(args)
     if args.dry_run:
         return p
+    require(
+        args.prepare_only or not p["triple"].endswith("-windows-gnu"),
+        "This compiler makes programs for Windows with Microsoft's libraries only, which are not here. Run "
+        "scripts/native.sh or scripts/build.sh on a Windows PC. To export games for Windows from here, copy that "
+        "PC's target/native folder to target/native/windows-x64",
+    )
     output = Path(p["output"])
     if not args.prepare_only and not args.check:
         require(

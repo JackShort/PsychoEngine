@@ -7,7 +7,6 @@ priv struct WebTickState {
     owner: u64
     epoch: u32
     linked: Vec<world.CompiledProgramModule<pe_linked.Program>> = []
-    last_state_json: str = ""
     pending: world.Ahead<WebGameplayModule, WebPluginSet>
 }
 
@@ -16,7 +15,6 @@ priv struct WebTickRecord {
     epoch: u32
     linked: bool
     updates: Vec<world.WorkerCheckpoint<pe_linked.ProgramState>> = []
-    saved_state: Option<str> = .None
     row: world.AheadRow<WebGameplayModule, WebPluginSet>
 }
 
@@ -40,7 +38,6 @@ pub fn pe_tick_begin(handle: u64) -> u64 {
     let state = WebTickState { owner: handle, epoch: gl[0].scene_epoch, pending: move pending }
     if !gl[0].linked.is_empty() {
         state.linked.push(gl[0].linked[0].clone_module())
-        state.last_state_json = gl[0].run.module.inner.state_json.clone()
     }
     let job = std.Box.new(move state)
     match std.hot.try_box_new_shared<std.Box<WebTickState>>(move job) {
@@ -97,25 +94,13 @@ priv fn calculate_row(mut job: WebTickState, mut packet: WebTickRecord) -> bool 
         if !packet.updates.is_empty() { return false }
         let linked = std.mem.take(mut job.linked)
         let updates = Vec.new<world.WorkerCheckpoint<pe_linked.ProgramState>>()
-        let saved = Vec.new<str>()
-        let prior = std.mem.take(mut job.last_state_json)
         job.pending.calculate_with(mut packet.row,
             { mut state, mut script, mut plugins, mut walk, move commands =>
                 let result = state.step_linked_shadow<WebGameplayModule, WebPluginSet, pe_linked.Program, pe_linked.ProgramState>(
                     mut script, mut plugins, mut walk, commands.view_of(), mut linked[0], mut updates,
                     { mut p => p.worker_state() })
-                if result is .Ok(_) && script.inner.state_json != prior {
-                    saved.push(script.inner.state_json.clone())
-                }
                 (move commands, move result)
             }, true)
-        if (try saved.pop()) is .Ok(text) {
-            job.last_state_json = text.clone()
-            packet.saved_state = .Some(move text)
-        } else {
-            job.last_state_json = move prior
-            packet.saved_state = .None
-        }
         job.linked = move linked
         packet.updates = move updates
     } else {
@@ -138,12 +123,7 @@ priv fn install_row(mut game: WebGameSession, handle: u64, move record: WebTickR
     if handle != record.owner || game.scene_epoch != record.epoch ||
         record.linked == game.linked.is_empty() { return 0 }
     if record.linked && record.row.prepared() && record.updates.len() != 1u64 { return 0 }
-    let result = game.run.publish_row_with(move record.row, move record.saved_state,
-        { mut script, move json =>
-            script.prev_state_json = json.clone()
-            script.inner.state_json = move json
-        })
-    match move result {
+    match game.run.publish_row(move record.row) {
         .Ok(published) => {
             if !published { return 0i32 }
             if record.linked {

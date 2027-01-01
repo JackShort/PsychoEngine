@@ -337,6 +337,12 @@ fn model_fields(o:ptr<function,Varying>,instance:ModelInstance){
 @vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
     return visual_point(inst,corner);
 }
+// The same in the view of a lamp, for what it shines through. See custom_pane.
+@vertex fn visual_pane(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
+    var v=visual_point(inst,corner);
+    v.pos=f.sun_near*vec4f(v.p,1.);
+    return v;
+}
 fn visual_point(inst:u32,corner:u32)->Varying{
     let instance=model_instances[inst];
     let v=model_decode(corner,true,true,true,(instance.refs.y&JOINT_MASK)!=0u);
@@ -1002,6 +1008,21 @@ fn gbuf_words(v:Varying,t:Told,dndu:vec3f,dndv:vec3f)->CustomGbufOut{
         pack_oct2x8(t.gn)|((u32(round(reactive*255.))&255u)<<16u)|((flags&255u)<<24u),
     );
     return CustomGbufOut(g0,g1);
+}
+
+// What a surface lets through of the light of a lamp, as its code says or as glass
+// of its colour does. As pane_tint in main.wgsl.
+@fragment fn custom_pane(v:Varying)->@location(0) vec4f{
+    let bent=pane_round(v.p,v.n);
+    coverage_test(v);
+    let t=told_surface(v,slopes(v));
+    let closed=(v.custom_mat.z&CLOSED_PIECE)!=0u;
+    var opacity=sat(v.albedo.a*select(1.,t.veil,v.data.y>.5));
+    if t.alpha>=0.{opacity=sat(t.alpha);}
+    var passed=vec3f(1.-opacity);
+    if t.layer.family==2u{passed=pane_passes(v.p,v.n,bent,t.base,opacity,t.layer.weight,t.layer.reflectance,closed);}
+    /*OE_CUSTOM_PASSED*/
+    return vec4f(passed,pane_reach(v.p));
 }
 
 // A translucent layer that lies on opaque surfaces: snow, dust, paint. It draws

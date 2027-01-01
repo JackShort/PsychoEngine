@@ -66,7 +66,7 @@ def run(engine, reference, work):
 
     def local(ext, key, settings):
         return client('asset.import', base=head(), id=key, path='assets/test.' + ext,
-                      settings=settings, author='engine test', license='CC0', requestKey=key)
+                      settings=settings, author='engine test', license='CC0', distribute=True, requestKey=key)
 
     unchanged = head()
     (assets/'test.ogg').write_bytes(b'OggS' + bytes(80))
@@ -143,16 +143,16 @@ def run(engine, reference, work):
     source_index.parent.mkdir(parents=True, exist_ok=True)
     source_index.write_text(json.dumps([dict(digest=source_digest, file='test.wav',
                                            uid='local-test', seller='engine test', license='CC0')]))
-    params = dict(id='take', kind='audio', digest=source_digest, file='test.wav', settings=settings)
+    params = dict(id='take', kind='audio', digest=source_digest, settings=dict(file='test.wav', **settings))
     before=head()
-    client('fab.import', base=before, dryRun=True, requestKey='dry', **params)
-    assert before==head()
-    rec = client('fab.import', base=before, requestKey='published', **params)['details']['asset']
-    assert rec['distribute'] and rec['format']=='wav' and rec['license']=='CC0 1.0'
-    assert rec['author']=='engine test'
-    assert rec['settings']['provenance']['digest']==source_digest
-    assert rec['settings']['audio']['frames']==3200
-    assert (project/'.engine/blobs'/rec['digest']).read_bytes()==content
+    # Only a person can agree to the terms of the marketplace, with `pe fab.accept`. Nobody did here.
+    for dry in (True, False):
+        try:
+            client('fab.import', base=before, dryRun=dry, requestKey=f'terms-{dry}', **params)
+            raise AssertionError('imported without an agreement')
+        except RuntimeError as exc:
+            assert 'fab_consent_required' in str(exc), str(exc)
+        assert before==head()
     archive=BytesIO()
     with ZipFile(archive, mode='w', compression=ZIP_DEFLATED) as z:
         z.writestr('choices/test.wav',wav)
@@ -161,7 +161,7 @@ def run(engine, reference, work):
     chosen=dict(file='choices/test.wav',**settings)
     _, selected=request(engine,'test.zip',archive.getvalue(),chosen)
     assert selected==content
-    print('PCM edit, Fab dry-run, catalogue provenance, archive selection and reload passed')
+    print('PCM edit, refusal without an agreement, archive selection and reload passed')
 
 
 if __name__ == '__main__':

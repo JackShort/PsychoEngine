@@ -49,7 +49,8 @@ function createRecordingMockGpu({ submitBusyMs = 0, timestampQuery = false, fail
   function makeBuffer(desc) {
     const id = nextObjId++
     const data = new Uint8Array(Math.max(1, desc?.size ?? 64))
-    let mapped = false
+    let mapped = Boolean(desc?.mappedAtCreation)
+    const ranges = []
     const buf = {
       __id: id,
       __kind: 'buffer',
@@ -63,10 +64,14 @@ function createRecordingMockGpu({ submitBusyMs = 0, timestampQuery = false, fail
       },
       getMappedRange(offset = 0, size = data.byteLength - offset) {
         if (!mapped) throw new Error('Buffer not mapped')
-        return data.slice(offset, offset + size).buffer
+        const range = data.slice(offset, offset + size)
+        ranges.push([offset, range])
+        return range.buffer
       },
       unmap() {
         log.push(['buffer.unmap', id])
+        // What was written into a mapped range is in the buffer from here on.
+        for (const [at, range] of ranges.splice(0)) data.set(range, at)
         mapped = false
       },
       destroy() {
@@ -597,7 +602,7 @@ test('real OS submit worker thread overlaps 3.5 ms GPU submit with next frame CP
     }
     const device = {
       features, limits, lost: new Promise(() => {}),
-      createBuffer: () => ({ mapAsync: async () => {}, getMappedRange: () => new ArrayBuffer(64), unmap() {}, destroy() {} }),
+      createBuffer: () => ({ mapAsync: async () => {}, getMappedRange: (_, size = 64) => new ArrayBuffer(size), unmap() {}, destroy() {} }),
       createTexture: () => ({ createView: () => ({}), destroy() {} }),
       createSampler: () => ({}),
       createShaderModule: () => ({}),
@@ -974,7 +979,7 @@ const ordersWorker = `
   const answer = name => {
     if (name === 'submit') return () => sleep(Atomics.load(orders, 0))
     if (name === 'mapAsync' || name === 'popErrorScope') return async () => null
-    if (name === 'getMappedRange') return () => new ArrayBuffer(64)
+    if (name === 'getMappedRange') return (_, size = 64) => new ArrayBuffer(size)
     return () => { sleep(Atomics.load(orders, 1)); return thing }
   }
   const thing = new Proxy({}, { get: (_, name) => name === 'then' ? undefined : name === 'width' ? 320 : name === 'height' ? 180 : answer(name) })

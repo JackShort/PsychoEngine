@@ -27,6 +27,7 @@ priv struct StreamStartCmd {
     velocity: Bv3
     clip_idx: Option<u64>
     elapsed: u32
+    settings: Vec<StreamSetting>
     live_cost: u64
     delay_frames: u32
 }
@@ -72,7 +73,7 @@ priv enum StreamTarget {
 priv enum StreamCmd {
     Start { cmd: StreamStartCmd }
     Stop { instance: str }
-    Set { slot: u64, target: f32, elapsed: u64 }
+    Set { slot: u64, target: f32, elapsed: u64, instance: str }
     Listener { key: SpatialKey }
     Move { instance: str, at: Option<Bv3>, velocity: Bv3 }
     Obstruct { target: StreamTarget, row: [f32; 4], diff: Option<BankDiffractionPath> }
@@ -114,6 +115,8 @@ priv struct StreamPlaying {
     peak_ring: u32
     stands: u64
     recent: Vec<[f32; 2]>
+    /// One more than its row in `BankStream.own`, or 0 if it hears the shared parameters
+    own: u32
 }
 
 @inline(always)
@@ -185,6 +188,7 @@ pub struct BankStream {
     before: Vec<f32>
     targets: Vec<f32>
     pass_vals: Vec<f32>
+    own: Vec<StreamOwn>
     remove_scratch: Vec<bool>
     back_lvl: Vec<f32>
     back_idx: Vec<u64>
@@ -211,6 +215,9 @@ pub struct BankStream {
     pub dropped: u64
     pub high_water: u64
     pub last_drop: Option<str>
+    /// Changes for an instance that did not play
+    pub missed: u64
+    pub last_missed: str
     pub peak: f32
     pub clipped: u64
     sinc: SincTables
@@ -246,7 +253,7 @@ pub fn BankStream.new(b: GraphBank) -> BankStream {
     let h0 = listener.still()
     BankStream {
         cursor: 0u64, ramps: move ramps, values: move values, before: move before, targets: move targets
-        pass_vals: Vec.filled<f32>(np, 0.0f32)
+        pass_vals: Vec.filled<f32>(np, 0.0f32), own: Vec.new<StreamOwn>()
         remove_scratch: Vec.with_capacity<bool>(b.routing.voices)
         back_lvl: Vec.with_capacity<f32>(b.routing.voices)
         back_idx: Vec.with_capacity<u64>(b.routing.voices)
@@ -258,7 +265,7 @@ pub fn BankStream.new(b: GraphBank) -> BankStream {
         head: StreamGlide { from: h0, to: h0, turn: 0u64, span: 0u64 }
         heard: .None, shifted: .None
         starts: 0u64, stops: 0u64, edits: 0u64, stolen: 0u64, dropped: 0u64, high_water: 0u64
-        last_drop: .None, peak: 0.0f32, clipped: 0u64
+        last_drop: .None, missed: 0u64, last_missed: "", peak: 0.0f32, clipped: 0u64
         sinc: SincTables.new()
         spatial_mode, ambi_buses: move ambi_buses
     }
@@ -310,9 +317,11 @@ pub fn BankStream.sync_zones(mut s: BankStream, b: GraphBank) {
     }
 }
 
+/// A command that comes too late is due now. The queue waits for its first command, so one in the past would
+/// hold up all that follow.
 fn BankStream.push_pending(mut s: BankStream, sample: u64, move cmd: StreamCmd) {
     let n = s.pending_at.len()
-    s.pending_at.push(sample)
+    s.pending_at.push(if sample < s.cursor { s.cursor } else { sample })
     s.pending_cmd.push(move cmd)
     // Stable insertion sort from the back so time ties retain submission order!
     let i = n
@@ -429,12 +438,13 @@ priv fn parse_stream_event_at(cursor: u64, has_scene: bool, mut b: GraphBank, e:
             .Some(v) => bv3(v[0u64].to_f32(), v[1u64].to_f32(), v[2u64].to_f32())
             .None => bv3_zero()
         }
+        let settings = b.own_settings(pi, sound_settings(e, b.parameters.view_of())?.view_of())?
         let el_raw = (sound_number(e, "elapsed") ?? 0.0f64).to_u64()
         let elapsed = if el_raw > 0xffff_fffeu64 { 0xffff_fffeu32 } else { el_raw.to_u32() }
         return .Ok((sample, StreamCmd.Start {
             cmd: StreamStartCmd {
                 binding: move base, plan_idx: pi, instance: inst, voice: has_voice
-                at: at_opt, velocity: vel, clip_idx, elapsed
+                at: at_opt, velocity: vel, clip_idx, elapsed, settings: move settings
                 live_cost: b.plans[pi].live_cost, delay_frames: b.plans[pi].delay_frames
             }
         }))
@@ -449,7 +459,7 @@ priv fn parse_stream_event_at(cursor: u64, has_scene: bool, mut b: GraphBank, e:
         let vf = pval.to_f32()
         if !b.parameters[slot].accepts(vf) { return .Err("audio parameter ${pname} outside bounds") }
         let elapsed = (sound_number(e, "elapsed") ?? 0.0f64).to_u64()
-        return .Ok((sample, StreamCmd.Set { slot, target: vf, elapsed }))
+        return .Ok((sample, StreamCmd.Set { slot, target: vf, elapsed, instance: setting_instance(e)? }))
     }
 
     .Err("expected a stream cue, a stop, or a parameter and value")
@@ -588,7 +598,10 @@ fn BankStream.admit(mut s: BankStream, b: GraphBank, move start: StreamStartCmd)
         }
     }
     s.voices.truncate(write)
+    s.tidy_own()
 
+    let settings = std.mem.replace(mut start.settings, Vec.new<StreamSetting>())
+    let elapsed = start.elapsed
     let plan = b.plans[start.plan_idx]
     let fade = bank_frames(plan.fade)
     let to = s.listener.locate(start.at, start.binding.range)
@@ -618,6 +631,9 @@ fn BankStream.admit(mut s: BankStream, b: GraphBank, move start: StreamStartCmd)
             if start.elapsed > 0u32 {
                 let pvals = Vec.with_capacity<f32>(s.ramps.len())
                 for k in 0u64..s.ramps.len() { pvals.push(s.ramps[k].at(s.cursor)) }
+                for k in 0u64..settings.len() {
+                    if !b.parameters[settings[k].slot].trigger { pvals[settings[k].slot] = settings[k].value }
+                }
                 v.skip(start.elapsed, pvals.view_of(), start.binding.pitch)
             }
             dsp.push(move v)
@@ -628,8 +644,9 @@ fn BankStream.admit(mut s: BankStream, b: GraphBank, move start: StreamStartCmd)
         start: move start, replaced: false, dsp: move dsp, has_shot, shot, since: s.cursor, release: .None
         fade, filter: BankFilter.new(.Lowpass, FRAC_1_SQRT_2), from: to, to, turn: s.cursor
         spatial: move spatial, origin: orig, moved: s.cursor, hush: BankHush.new(), late: false
-        peak_amp: 0.0f32, peak_ring: 0u32, stands: s.cursor, recent: Vec.new<[f32; 2]>()
+        peak_amp: 0.0f32, peak_ring: 0u32, stands: s.cursor, recent: Vec.new<[f32; 2]>(), own: 0u32
     })
+    s.start_own(b, settings.view_of(), elapsed)
     s.starts += 1u64
     s.stolen += steals
     if s.voices.len() > s.high_water { s.high_water = s.voices.len() }

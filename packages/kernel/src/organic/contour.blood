@@ -189,6 +189,14 @@ priv fn Contour.crossing(c: Contour, grid: Grid, cell: Cell, e: u64) -> Option<C
     c.crossings[n.to_u64() * 3 + axis]
 }
 
+/// How many places the mesh leaves open because two blocks disagree on which side of the surface a node lies. None
+/// for a field whose `at`, `relevant` and `loose` keep what `Distance` asks of them.
+@deterministic
+pub fn Contour.gaps(c: Contour, grid: Grid) -> u64 {
+    let out = 0u64
+    for i in 0..c.crossings.len() { if c.crossings[i] is .Some(_) && c.quad(grid, i / 3, i % 3) is .None { out += 1 } }
+    out
+}
 /// Points and triangles, with every point put where `seat` says. It gets the crossings around the point and the
 /// lowest corner of its cell.
 @deterministic
@@ -208,7 +216,8 @@ pub fn Contour.mesh_by(c: Contour, grid: Grid, seat: |[Crossing], DVec3| -> DVec
     for i in 0..c.cells.len() {
         for axis in 0u64..3u64 {
             let .Some(x) = c.crossings[i * 3 + axis] else { continue }
-            for t in halve(c.quad(grid, i, axis), points, x.value.normal) { triangles.push(t) }
+            let .Some(q) = c.quad(grid, i, axis) else { continue }
+            for t in halve(q, points, x.value.normal) { triangles.push(t) }
         }
     }
     (move points, move triangles)
@@ -219,9 +228,9 @@ pub fn Contour.mesh(c: Contour, grid: Grid) -> (Vec<DVec3>, Vec<[u32; 3]>) {
     c.mesh_by(grid, |ring: [Crossing], low: DVec3| -> DVec3 { meet(ring, low, grid.cell) })
 }
 /// The four vertices around the crossed edge along `axis` from the lowest corner of a cell, counter-clockwise
-/// from outside.
+/// from outside. None where one of its cells does not know of the surface.
 @deterministic
-priv fn Contour.quad(c: Contour, grid: Grid, i: u64, axis: u64) -> [u32; 4] {
+priv fn Contour.quad(c: Contour, grid: Grid, i: u64, axis: u64) -> Option<[u32; 4]> {
     let at = c.cells[i].at
     let (u, v) = ((axis + 1) % 3, (axis + 2) % 3)
     let out: [u32; 4] = [0, 0, 0, 0]
@@ -229,13 +238,15 @@ priv fn Contour.quad(c: Contour, grid: Grid, i: u64, axis: u64) -> [u32; 4] {
     for k in 0u64..4u64 {
         let (du, dv) = (if k == 1 || k == 2 { 1u64 } else { 0u64 }, if k >= 2 { 1u64 } else { 0u64 })
         let low = du << u | dv << v
-        let .Some(n) = c.cell(grid, at.less(corner(low))) else { continue }
+        let .Some(n) = c.cell(grid, at.less(corner(low))) else { return .None }
         let cell = c.cells[n.to_u64()]
-        out[k] = cell.first + cell.sheets.of[edge_between(low, low | 1u64 << axis)]
+        let sheet = cell.sheets.of[edge_between(low, low | 1u64 << axis)]
+        if sheet == BARE { return .None }
+        out[k] = cell.first + sheet
     }
     let block = grid.blocks[c.cells[i].block.to_u64()]
-    if block.value(at.less(block.at)) >= 0.0 { return [out[0], out[3], out[2], out[1]] }
-    out
+    if block.value(at.less(block.at)) >= 0.0 { return .Some([out[0], out[3], out[2], out[1]]) }
+    .Some(out)
 }
 
 /// Cut a quad along the diagonal that follows the surface better.

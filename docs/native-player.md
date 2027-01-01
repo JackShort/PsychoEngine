@@ -25,7 +25,7 @@ For a project on disk, export in one step:
 
 Give the program the game's own icon, version and company in [`game.release`](#icon-version-and-company). `--icon assets/other.png` takes another icon for one export, and `--app` on macOS wraps the program in an [application bundle](#application-bundle).
 
-In an agent session, build as for the web and call `export.native` with an unused path beneath `dist/`, and optionally the build ID, `target`, `icon` and `app`. Without a build ID it takes the newest build of the revision. A build made with another version of the engine doesn't play: with its ID the export is refused, and without one the export makes a new build first. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
+In an agent session, build as for the web and call `export.native` with an unused path beneath `dist/`, and optionally the build ID, `target`, `icon`, `app` and `zip`, the path of an archive of the folder. Without a build ID it takes the newest build of the revision. A build made with another version of the engine doesn't play: with its ID the export is refused, and without one the export makes a new build first. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
 
 | Field | Meaning |
 | --- | --- |
@@ -43,13 +43,13 @@ In an agent session, build as for the web and call `export.native` with an unuse
 
 ## Export for Windows from a Mac
 
-Build the Windows player once. It needs [Zig](https://ziglang.org), which links it (`brew install zig`), and the graphics library [built for Windows](cross-build.md#inspect-and-prepare) in `ffi/wgpu/lib`.
+Build the Windows player once, on a Windows PC and from the same sources. The compiler makes programs for Windows with Microsoft's libraries only, so a Mac cannot build it.
 
 ```sh
-./scripts/native.sh --target windows-x64
+./scripts/native.sh
 ```
 
-The game then runs on PCs with a Vulkan driver. For Direct3D 12 as well, unpack a DXC release and name its folder in the same command: `PSYCHOENGINE_DXC_DIR=path/to/unpacked-dxc ./scripts/native.sh --target windows-x64`. A Mac has no copy of its own. See [Direct3D 12](#direct3d-12-and-its-shader-compiler).
+Copy the PC's `target/native/` folder to `target/native/windows-x64/` on the Mac. The copy is complete with the player, the notices, the receipt and the [shader compiler for Direct3D 12](#direct3d-12-and-its-shader-compiler).
 
 Then name the platform when you export:
 
@@ -70,7 +70,6 @@ Copy the whole folder to a Windows 10 or 11 PC and open the `.exe`. Its `content
 | Player | How to get it |
 | --- | --- |
 | This machine | `scripts/native.sh` writes it to `target/native/`. |
-| `windows-x64`, on a Mac | `scripts/native.sh --target windows-x64` writes it to `target/native/windows-x64/`. |
 | Any other | Run `scripts/native.sh` on such a machine, then copy its `target/native/` folder to `target/native/<target>/` here. The copy is complete with the player, the notices and the receipt. |
 
 `ENGINE_NATIVE_PLAYER=/path/to/psychoengine-player` names a player kept elsewhere, with its notices and receipt beside it. It is used for the platform it runs on, and is the default when no `target` is given.
@@ -404,7 +403,7 @@ Stack of the main thread, innermost call first
 
 **What is left out.** The text holds neither the player's name nor the PC's. Of each path only the last part stays, or its place under a label such as `<game data>`. The dump holds the addresses on the threads' stacks and the names of the loaded libraries. Its other values, folders and text are filtered out. It still is a piece of the game's memory, so ask for it only when the text is not enough.
 
-**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. `scripts/native.sh` keeps them beside the player, in `psychoengine_player.pdb` on Windows and in `psychoengine-player.symbols` on a Mac. That file is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses the file of another build:
+**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. `scripts/native.sh` keeps them beside the player, in `psychoengine_player.pdb` on Windows and, with `--symbols`, in `psychoengine-player.symbols` on a Mac. A release build always keeps them. That file is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses the file of another build:
 
 ```sh
 ./scripts/with-env python3 -B scripts/crash_symbols.py REPORT.txt --symbols psychoengine-player.symbols
@@ -599,7 +598,7 @@ The first launch of a game compiles its shaders, which takes most of that launch
 `tests/e2e/windows_export.py` checks an export for Windows without starting it. On a Mac it needs both players, exports one build for the Mac and for Windows and compares them: the content must be byte-identical. On Windows it checks the PC's own player. The Windows program must be a windowed x64 one that imports only system libraries, with the player's own sections unchanged and the game's icon and name added. A player with the wrong bytes, version or platform must be refused.
 
 ```sh
-./scripts/with-env python3 -B tests/e2e/windows_export.py --engine target/release/engine --client target/client
+./scripts/with-env python3 -B tests/e2e/windows_export.py
 ```
 
 `tests/e2e/desktop_windows.py` runs on Windows and asks Windows about an exported game. It starts it from cmd, both PowerShells and Git Bash and reads the text and exit codes, on a console, captured and in a file. It reads and closes the message box, reads the icon and the details as Explorer does, and starts the game with no shader cached while it asks whether the window answers. It also plays a route, a game whose name Windows reserves, and one in a path past 260 characters. `WINDOWS_GAME` runs the same checks on a game exported on another machine:

@@ -19,6 +19,8 @@ pub struct SustainedParamSpec {
     pub min_val: f32
     pub max_val: f32
     pub smooth_ms: f32
+    /// A pulse, which leaves nothing behind
+    pub trigger: bool = false
 }
 
 /// What the schedule needs of the game's sounds: which of them last, and how fast their parameters move.
@@ -49,6 +51,7 @@ pub fn SustainedBank.from_json(v: std.json.Value) -> SustainedBank fails { Cinem
                 min_val: jread_f32(p, "min", 0.0f32, "audio.parameters")?
                 max_val: jread_f32(p, "max", 1.0f32, "audio.parameters")?
                 smooth_ms: jread_f32(p, "smoothMs", 0.0f32, "audio.parameters")?
+                trigger: jread_bool(p, "trigger", false, "audio.parameters")?
             }
             let _ = bank.parameters.insert(keys[i].clone(), spec)
         }
@@ -257,6 +260,8 @@ priv struct SustainedVoice {
     origin: Option<pe_math.DVec3>
     velocity: pe_math.DVec3
     moved: u64
+    /// The parameters that only this sound hears
+    own: pe_codec.SortedMap<SustainedRamp>
 }
 
 priv fn SustainedVoice.place(v: SustainedVoice, at: u64) -> Option<pe_math.DVec3> {
@@ -298,16 +303,23 @@ priv fn SustainedPlaying.apply(mut st: SustainedPlaying, bank: SustainedBank, ro
         let .Some(spec) = bank.parameters.get_view(id) else {
             fail cin_err("unknown film graph parameter")
         }
-        let initial = match st.params.get_view(id) {
+        if spec.trigger { return }
+        let shared = match st.params.get_view(id) {
             .Some(p) => p.level(at)
             .None => spec.default_val
         }
         let val_opt: Option<f64> = match jget(e, "value") { .Some(v) => v.as_f64(), .None => .None }
         let .Some(val_f64) = val_opt else { fail cin_err("missing parameter value") }
         let length = std.f64.round(spec.smooth_ms.to_f64() * 48.0).to_u64()
-        let _ = st.params.insert(id.clone(), SustainedRamp {
-            initial, value: val_f64.to_f32(), at, length
-        })
+        if jget(e, "instance") is .Some(.Str { value: whose }) {
+            if st.voices.remove(whose) is .Some(s) {
+                let initial = match s.own.get_view(id) { .Some(p) => p.level(at), .None => shared }
+                let _ = s.own.insert(id.clone(), SustainedRamp { initial, value: val_f64.to_f32(), at, length })
+                let _ = st.voices.insert(whose.clone(), move s)
+            }
+        } else {
+            let _ = st.params.insert(id.clone(), SustainedRamp { initial: shared, value: val_f64.to_f32(), at, length })
+        }
     } else {
         let origin = jread_opt_dvec3(e, "at")?
         let velocity = match jread_opt_dvec3(e, "velocity")? { .Some(v) => v, .None => pe_math.DVec3.zero() }
@@ -327,9 +339,18 @@ priv fn SustainedPlaying.apply(mut st: SustainedPlaying, bank: SustainedBank, ro
                 _ => jread_str(e, "cue", "", "sustained")?
             }
             if vid.is_empty() { fail cin_err("missing cue in sustained event") }
+            let own = pe_codec.SortedMap.new<SustainedRamp>()
+            if jget(e, "parameters") is .Some(.Object { keys, values }) {
+                for i in 0u64..keys.len() {
+                    let .Some(spec) = bank.parameters.get_view(keys[i]) else { fail cin_err("unknown film graph parameter") }
+                    let .Some(v) = values[i].as_f64() else { fail cin_err("missing parameter value") }
+                    if spec.trigger { continue }
+                    let _ = own.insert(keys[i].clone(), SustainedRamp { initial: v.to_f32(), value: v.to_f32(), at, length: 0u64 })
+                }
+            }
             let _ = st.voices.insert(vid, SustainedVoice {
                 start_at: row.at, start_tick: row.tick, start_id: row.id.clone(),
-                start_data: jclone(e), origin, velocity, moved: at
+                start_data: jclone(e), origin, velocity, moved: at, own: move own
             })
         }
     }
@@ -422,12 +443,36 @@ priv fn SustainedPlaying.rejoin(
             let place_opt = SustainedVoice {
                 start_at: voice.start_at, start_tick: voice.start_tick, start_id: "",
                 start_data: jnull(), origin: voice.origin, velocity: voice.velocity, moved: voice.moved
+                own: pe_codec.SortedMap.new<SustainedRamp>()
             }.place(from)
             if place_opt is .Some(at_pos) {
                 jset(mut pkt, "at", jvec3_f64(at_pos.to_array()))
                 jset(mut pkt, "velocity", jvec3_f64(voice.velocity.to_array()))
             }
+            // It comes back with the values that it has by then, and goes on from there.
+            let _ = jremove(mut pkt, "parameters")
+            if !voice.own.is_empty() {
+                let now = JObj.new()
+                for k in 0u64..voice.own.len() {
+                    if voice.own.key_at(k) is .Some(name) && voice.own.val_at_view(k) is .Some(ramp) { now.put(name.to_owned(), jf64(ramp.level(from).to_f64())) }
+                }
+                jset(mut pkt, "parameters", now.build())
+            }
             out.push(move pkt)
+            for k in 0u64..voice.own.len() {
+                if voice.own.key_at(k) is .Some(name) && voice.own.val_at_view(k) is .Some(ramp) {
+                    let gone = if from >= ramp.at { from - ramp.at } else { 0u64 }
+                    if gone >= ramp.length { continue }
+                    let to = JObj.new()
+                    to.put("sample", ju64(sample))
+                    to.put("id", jstr("target-${sample}-${id}-${name}"))
+                    to.put("parameter", jstr(name.to_owned()))
+                    to.put("instance", jstr(id.to_owned()))
+                    to.put("value", jf64(ramp.value.to_f64()))
+                    to.put("sourceElapsed", ju64(gone))
+                    out.push(to.build())
+                }
+            }
         }
     }
 }

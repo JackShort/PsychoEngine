@@ -294,11 +294,9 @@ test "w12c6_desktop_play_session_enhanced_input_auto_bind_and_step" {
     }
 }
 
-test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
+test "w12c6_desktop_multiplayer_live_encrypted_rollback_and_voip_roundtrip" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
-        let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
-            pe.ffi.net_tls.loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32,
-        ) else {
+        let .Ok(srv) = pe.ffi.net_tls.DatagramPort.open(pe.ffi.net_tls.loopback_v4(0u16)) else {
             assert false
             return
         }
@@ -307,7 +305,7 @@ test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
 
         let root = "tests/fixtures/first-game"
         let read = read_folder(root)
-        let data_dir = test_folder.fresh("mp-quic")
+        let data_dir = test_folder.fresh("mp-line")
         let session = PlaySession.open(root, read, data_dir, "w12c6-mp", 2_000_000_000u64)
         defer { PlaySession.release(move session) }
         assert session.has_started()
@@ -316,18 +314,18 @@ test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
         defer { SoundOutput.close(move speaker) }
         session.begin_sound(mut speaker)
 
-        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", "invite", 1u16, mut speaker, "crate") is .Ok(())
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}#${srv.pin}", "invite", 1u16, mut speaker, "crate") is .Ok(())
         defer { session.close_multiplayer_client() }
 
-        // Complete QUIC handshake and observe client's `"hello"` datagram on the server!
+        // Greet, and observe the client's `"hello"` datagram on the server!
         let srv_conn_id: u64 = 0u64
         let saw_hello = false
         for _ in 0u32..800u32 {
-            let _ = srv.poll(16u32)
             let _ = session.pump_multiplayer_transport(mut speaker, 10u32)
-            if srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-                srv_conn_id = rx.conn_id
-                let txt = std.text.from_utf8_lossy(rx.data.view_of())
+            let heard = srv.take(16u64, 10u64)
+            if !heard.is_empty() {
+                srv_conn_id = heard[0u64].conn
+                let txt = std.text.from_utf8_lossy(heard[0u64].data.view_of())
                 if txt.contains("\"type\":\"hello\"") {
                     saw_hello = true
                     break
@@ -336,7 +334,7 @@ test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
         }
         assert saw_hello && srv_conn_id != 0u64
 
-        // Predict a local multiplayer tick and queue 960 samples of 48 kHz mic PCM -> pump QUIC!
+        // Predict a local multiplayer tick and queue 960 samples of 48 kHz mic PCM -> pump the line!
         assert session.predict_multiplayer_tick("{}", mut speaker) is .Ok(1u32)
         let mic: [f32; 960] = [0.0f32; 960]
         for i in 0u64..960u64 {
@@ -348,9 +346,9 @@ test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
         let saw_voip = false
         for _ in 0u32..400u32 {
             let _ = session.pump_multiplayer_transport(mut speaker, 20u32)
-            let _ = srv.poll(16u32)
-            while srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-                let d = rx.data.view_of()
+            let heard = srv.take(16u64, 20u64)
+            for hi in 0u64..heard.len() {
+                let d = heard[hi].data.view_of()
                 if d.len() >= 16u64 && d[0u64] == pe_network.VOIP_MAGIC_0 && d[1u64] == pe_network.VOIP_MAGIC_1 && d[2u64] == pe_network.VOIP_MAGIC_2 && d[3u64] == pe_network.VOIP_MAGIC_3 {
                     saw_voip = true
                 } else if std.text.from_utf8_lossy(d).contains("\"type\":\"input\"") {
@@ -364,18 +362,17 @@ test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
         // Server sends back an authoritative JSON snapshot + a remote-seat spatial VOIP wire packet!
         let auth_json = "{\"type\":\"authority\",\"tick\":1,\"ackSeq\":1,\"digest\":\"${session.digest()}\",\"poses\":{\"crate\":{\"at\":[0.0,3.95,0.0],\"rotation\":[0.0,0.0,0.0,1.0]}}}"
         let auth_bytes: [u8] = auth_json
-        assert srv.send_datagram(srv_conn_id, auth_bytes) is .Ok(_)
+        assert srv.say(srv_conn_id, auth_bytes, 20u64)
 
         let remote_cap = pe_network.VoipMicCapture.new(pe_network.VoipCaptureConfig.default(2u16))
         let remote_pkts = remote_cap.push_sdl3_capture_pcm(mic)
         assert !remote_pkts.is_empty()
         let .Ok(voip_wire) = (try pe_network.encode_voip_packet(remote_pkts[0u64])) else { assert false; return }
-        assert srv.send_datagram(srv_conn_id, voip_wire.view_of()) is .Ok(_)
+        assert srv.say(srv_conn_id, voip_wire.view_of(), 20u64)
 
         let reconciled_ok = false
         let voip_rx_ok = false
         for _ in 0u32..400u32 {
-            let _ = srv.poll(16u32)
             let _ = session.pump_multiplayer_transport(mut speaker, 40u32)
             if session.multiplayer is .Some(mp) {
                 reconciled_ok = mp.authority_frames_reconciled >= 1u64
@@ -517,16 +514,14 @@ test "w12d3_desktop_play_session_voip_mic_headless_safe_lifecycle" {
         assert session.poll_voip_mic() == 0u64
         assert session.voip_mic is .None
 
-        let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
-            pe.ffi.net_tls.loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32,
-        ) else { assert false; return }
+        let .Ok(srv) = pe.ffi.net_tls.DatagramPort.open(pe.ffi.net_tls.loopback_v4(0u16)) else { assert false; return }
         defer { srv.close() }
 
         let speaker = SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new())
         defer { SoundOutput.close(move speaker) }
         session.begin_sound(mut speaker)
 
-        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", "invite", 0u16, mut speaker, "crate") is .Ok(())
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}#${srv.pin}", "invite", 0u16, mut speaker, "crate") is .Ok(())
         defer { session.close_multiplayer_client() }
 
         // Headless-safe lazy mic open: never crashes when SDL audio isn't initialized or no mic exists.
@@ -534,7 +529,7 @@ test "w12d3_desktop_play_session_voip_mic_headless_safe_lifecycle" {
         assert session.voip_mic_enabled && session.voip_mic_tried
         if !opened { assert session.voip_mic is .None }
 
-        // Polling mic + queueing explicit PCM -> pumps cleanly over QUIC!
+        // Polling mic + queueing explicit PCM -> pumps cleanly over the line!
         let _ = session.poll_voip_mic()
         let pcm: [f32; 960] = [0.0f32; 960]
         for i in 0u64..960u64 {
@@ -543,10 +538,10 @@ test "w12d3_desktop_play_session_voip_mic_headless_safe_lifecycle" {
         assert session.queue_voip_mic_pcm(pcm)
         let saw_voip = false
         for _ in 0u32..500u32 {
-            let _ = srv.poll(16u32)
             let _ = session.pump_multiplayer_transport(mut speaker, 20u32)
-            while srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-                let d = rx.data.view_of()
+            let heard = srv.take(16u64, 20u64)
+            for hi in 0u64..heard.len() {
+                let d = heard[hi].data.view_of()
                 if d.len() >= 16u64 && d[0u64] == pe_network.VOIP_MAGIC_0 && d[1u64] == pe_network.VOIP_MAGIC_1 && d[2u64] == pe_network.VOIP_MAGIC_2 && d[3u64] == pe_network.VOIP_MAGIC_3 {
                     saw_voip = true
                 }
@@ -612,11 +607,9 @@ test "w12d3_desktop_graphless_project_ray_acoustics_spatial_mode" {
     }
 }
 
-test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopback" {
+test "w12d3_desktop_play_session_encrypted_input_to_room_host_state_reconcile_loopback" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
-        let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
-            pe.ffi.net_tls.loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32,
-        ) else { assert false; return }
+        let .Ok(srv) = pe.ffi.net_tls.DatagramPort.open(pe.ffi.net_tls.loopback_v4(0u16)) else { assert false; return }
         defer { srv.close() }
 
         // The room as `network.listen` hosts it, in the middle of a game that has not started again yet
@@ -643,18 +636,21 @@ test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopbac
         defer { SoundOutput.close(move speaker) }
         session.begin_sound(mut speaker)
 
-        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", " ", 0u16, mut speaker, "crate") is .Err(_)
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}#${srv.pin}", " ", 0u16, mut speaker, "crate") is .Err(_)
         let invitation = rt.invitation_of("alice") ?? ""
+        // Nobody sends an invitation to a host whose certificate they do not know
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", invitation, 0u16, mut speaker, "crate") is .Err(unnamed) && unnamed.contains("certificate")
         // The host knows the seat, whatever the player believes
-        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", invitation, 7u16, mut speaker, "crate") is .Ok(())
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}#${srv.pin}", invitation, 7u16, mut speaker, "crate") is .Ok(())
         defer { session.close_multiplayer_client() }
 
-        let serve = |mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams| {
-            let _ = srv.poll(16u32)
-            while srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-                if port.answer(mut rt, "${rx.conn_id}", rx.conn_id, "quic-wt", rx.data.view_of(), 1u64) is .Some(reply) {
+        let serve = |mut srv: pe.ffi.net_tls.DatagramPort, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams| {
+            let heard = srv.take(16u64, 1u64)
+            for hi in 0u64..heard.len() {
+                let conn = heard[hi].conn
+                if port.answer(mut rt, "${conn}", conn, "datagram", heard[hi].data.view_of(), 1u64) is .Some(reply) {
                     let text: [u8] = reply
-                    let _ = srv.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, text)
+                    let _ = srv.say(conn, text, 1u64)
                 }
             }
         }
@@ -663,7 +659,7 @@ test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopbac
         for _ in 0u32..400u32 {
             now_ms += 1u32
             let _ = session.pump_multiplayer_transport(mut speaker, now_ms)
-            serve(mut rt, mut port)
+            serve(mut srv, mut rt, mut port)
         }
         let waits = |s: PlaySession| -> bool { match s.multiplayer { .Some(mp) => mp.waits, .None => true } }
         assert waits(session) && session.ui.notice.contains("Waiting")
@@ -675,7 +671,7 @@ test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopbac
         for _ in 0u32..20_000u32 {
             now_ms += 1u32
             let _ = session.pump_multiplayer_transport(mut speaker, now_ms)
-            serve(mut rt, mut port)
+            serve(mut srv, mut rt, mut port)
             if waits(session) { continue }
             // One tick here and one there, and then the packets
             assert session.predict_multiplayer_tick("{\"moveX\":1.0,\"jump\":1.0}", mut speaker) is .Ok(_)
@@ -683,7 +679,7 @@ test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopbac
             ticks += 1u32
             for _ in 0u32..20u32 {
                 let _ = session.pump_multiplayer_transport(mut speaker, now_ms)
-                serve(mut rt, mut port)
+                serve(mut srv, mut rt, mut port)
             }
             if ticks == 80u32 { break }
         }
@@ -706,7 +702,7 @@ test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopbac
         for _ in 0u32..200u32 {
             now_ms += 1u32
             let _ = session.pump_multiplayer_transport(mut speaker, now_ms)
-            serve(mut rt, mut port)
+            serve(mut srv, mut rt, mut port)
         }
         assert waits(session)
 

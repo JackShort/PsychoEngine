@@ -1,0 +1,145 @@
+/// The parameters of a single playing sound. A parameter has one shared value that every graph hears. A named
+/// instance can have its own value for some of them, which lasts until it stops.
+namespace sound
+
+/// A parameter and the value that one instance gives it
+pub struct SoundSetting {
+    pub name: str
+    pub value: f32
+}
+
+pub fn SoundSetting.copied(s: SoundSetting) -> SoundSetting { SoundSetting { name: s.name.clone(), value: s.value } }
+
+pub fn settings_copied(list: [SoundSetting]) -> Vec<SoundSetting> {
+    let out = Vec.with_capacity<SoundSetting>(list.len())
+    for i in 0u64..list.len() { out.push(list[i].copied()) }
+    out
+}
+
+/// The value replaces one that is there.
+pub fn put_setting(mut list: Vec<SoundSetting>, name: str, value: f32) {
+    for i in 0u64..list.len() {
+        if list[i].name == name { list[i].value = value; return }
+    }
+    list.push(SoundSetting { name: name.clone(), value })
+}
+
+/// The member `parameters` of a start, `{"rpm": 0.4}`, with every value checked against its declaration
+pub fn sound_settings(v: std.json.Value, params: [AudioParameter]) -> Result<Vec<SoundSetting>, str> {
+    let out = Vec.new<SoundSetting>()
+    let part = sound_part(v, "parameters")
+    if part is .Null { return .Ok(move out) }
+    let .Object { keys, values } = part else { return .Err("parameters must be an object of numbers") }
+    for i in 0u64..keys.len() {
+        let .Some(slot) = find_parameter(params, keys[i]) else { return .Err("unknown audio parameter ${keys[i]}") }
+        let .Some(n) = values[i].as_f64() else { return .Err("expected a number for audio parameter ${keys[i]}") }
+        if !params[slot].accepts(n.to_f32()) { return .Err("audio parameter ${keys[i]} outside bounds") }
+        put_setting(mut out, keys[i], n.to_f32())
+    }
+    .Ok(move out)
+}
+
+/// Which instance a change of a parameter is for, or an empty text for the shared value
+pub fn setting_instance(v: std.json.Value) -> Result<str, str> {
+    if v.get_view("instance") is .None { return .Ok("") }
+    let .Some(id) = sound_text(v, "instance") else { return .Err("invalid stream ID") }
+    if !is_sound_name(id) { return .Err("invalid stream ID") }
+    .Ok(id)
+}
+
+/// How long a change takes, in samples of 48,000 a second
+pub fn AudioParameter.glide(p: AudioParameter) -> u32 { std.f32.round(p.smooth_ms * 48.0f32).to_u32() }
+
+// --- In the timeline
+
+/// The value that an instance hears, which is the shared one unless it has its own
+pub fn SoundTimeline.instance_value(t: SoundTimeline, bank: SoundEventBank, instance: str, name: str, sample: u64) -> Option<f32> {
+    if !instance.is_empty() {
+        for i in 0u64..t.ramps.len() {
+            if t.ramps[i].instance == instance && t.ramps[i].name == name { return .Some(t.ramps[i].ramp.value(sample)) }
+        }
+    }
+    t.parameter_value(bank, name, sample)
+}
+
+/// A change that is due, and the packet that tells the mixer. A trigger leaves nothing behind.
+fn SoundTimeline.turn_parameter(mut t: SoundTimeline, bank: SoundEventBank, name: str, value: f32, instance: str, sample: u64) -> Result<str, str> {
+    let .Some(slot) = find_parameter(bank.parameters.view_of(), name) else {
+        return .Err("scheduled parameter ${name} was removed")
+    }
+    let p = bank.parameters[slot]
+    if !p.accepts(value) { return .Err("scheduled parameter out of range") }
+    if !instance.is_empty() && !t.has_stream(instance) { return .Err("unknown continuous sound instance ${instance}") }
+    if !p.trigger {
+        let from = t.instance_value(bank, instance, name, sample) ?? p.default
+        t.set_ramp(name, instance, ParamRamp { start: sample, from, to: value, frames: p.glide() })
+    }
+    let whose = if instance.is_empty() { "" } else { ",\"instance\":${std.json.encode<str>(instance)}" }
+    .Ok("{\"parameter\":${std.json.encode<str>(name)},\"value\":${value}${whose}}")
+}
+
+/// A sound starts with its own values at once.
+fn SoundTimeline.start_settings(mut t: SoundTimeline, bank: SoundEventBank, packet: std.json.Value, instance: str, sample: u64) -> Result<(), str> {
+    let list = sound_settings(packet, bank.parameters.view_of())?
+    for i in 0u64..list.len() {
+        let slot = find_parameter(bank.parameters.view_of(), list[i].name) ?? 0u64
+        if bank.parameters[slot].trigger { continue }
+        t.set_ramp(list[i].name, instance, ParamRamp { start: sample, from: list[i].value, to: list[i].value, frames: 0u32 })
+    }
+    .Ok(())
+}
+
+/// The own values of an instance end with it.
+fn SoundTimeline.drop_settings(mut t: SoundTimeline, instance: str) {
+    let kept = 0u64
+    for i in 0u64..t.ramps.len() {
+        if t.ramps[i].instance == instance { continue }
+        if kept != i { t.ramps.swap(kept, i) }
+        kept += 1u64
+    }
+    t.ramps.truncate(kept)
+}
+
+priv fn SoundJson.ramp_val(mut j: SoundJson, r: ParamRamp) {
+    j.raw("{\"start\":"); j.u64_val(r.start)
+    j.raw(",\"from\":"); j.f32_val(r.from)
+    j.raw(",\"to\":"); j.f32_val(r.to)
+    j.raw(",\"frames\":"); j.u32_val(r.frames)
+    j.byte(125u8)
+}
+
+/// The shared ramps by name, and those of each instance under its ID if there are any
+fn SoundTimeline.ramps_json(t: SoundTimeline, mut j: SoundJson) {
+    j.raw(",\"ramps\":{")
+    let first = true
+    let own = false
+    for i in 0u64..t.ramps.len() {
+        if !t.ramps[i].instance.is_empty() { own = true; continue }
+        if !first { j.byte(44u8) }
+        first = false
+        j.key(t.ramps[i].name)
+        j.ramp_val(t.ramps[i].ramp)
+    }
+    j.byte(125u8)
+    if !own { return }
+    j.raw(",\"instanceParameters\":{")
+    first = true
+    for s in 0u64..t.streams.len() {
+        let id = t.streams[s].instance
+        let any = false
+        for i in 0u64..t.ramps.len() {
+            if t.ramps[i].instance != id { continue }
+            if any { j.byte(44u8) } else {
+                if !first { j.byte(44u8) }
+                first = false
+                j.key(id)
+                j.byte(123u8)
+            }
+            any = true
+            j.key(t.ramps[i].name)
+            j.ramp_val(t.ramps[i].ramp)
+        }
+        if any { j.byte(125u8) }
+    }
+    j.byte(125u8)
+}

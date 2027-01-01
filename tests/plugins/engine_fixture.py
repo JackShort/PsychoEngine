@@ -134,11 +134,12 @@ class Project:
 
 
 @contextmanager
-def fixture(name,template="blank",capabilities=None):
+def fixture(name,template="blank",capabilities=None,client=None):
+    """An engine and a new project. `client` is the web player for a test that cannot do without one."""
     parser = ArgumentParser()
     parser.add_argument("--engine", type=Path, default=ROOT/"target/release/engine")
     parser.add_argument("--trace", type=Path, default=ROOT/"target/release/engine")
-    parser.add_argument("--client", type=Path)
+    parser.add_argument("--client", type=Path, default=client)
     parser.add_argument("--browser", action="store_true")
     args = parser.parse_args()
     if args.browser and not args.client:

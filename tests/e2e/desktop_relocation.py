@@ -29,7 +29,8 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     if fire && !prev {
         east = !east
         let where = if east { "east" } else { "west" }
-        change = ",\"level\":{\"to\":\"${where}\"}"
+        // A level opens with fresh state, apart from what the request carries over.
+        change = ",\"level\":{\"to\":\"${where}\",\"carry\":{\"state\":[\"prev\",\"east\"]}}"
     }
     .Ok("{\"state\":{\"prev\":${fire},\"east\":${east}},\"camera\":{\"eye\":[0,6,9],\"target\":[0,0,0],\"fov\":60}${change}}")
 }

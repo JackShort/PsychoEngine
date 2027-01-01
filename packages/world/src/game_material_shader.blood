@@ -42,6 +42,8 @@ pub struct MasterShader {
     pub shadow_mask: str
     /// How much a layer hides, for its soft shadow
     pub haze: str
+    /// What its surface lets through of the light of a lamp, if it says so
+    pub passed: str
     pub vertex_visual: str
     pub vertex_depth: str
     pub vertex_shadow: str
@@ -75,6 +77,7 @@ pub fn MasterShader.apply(m: MasterShader, shader: str) -> str {
     // A bind or fitted mask also clips its transparent material overlay.
     text = std.text.replace(text, "/*OE_CUSTOM_BLEND_MASK*/", if m.mask_space == .World { "" } else { m.mask.clone() })
     text = std.text.replace(text, "/*OE_CUSTOM_HAZE*/", m.haze)
+    text = std.text.replace(text, "/*OE_CUSTOM_PASSED*/", m.passed)
     text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", m.vertex_visual)
     text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", m.vertex_depth)
     text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", m.vertex_shadow)
@@ -143,9 +146,10 @@ priv fn fragment_point(space: MaskSpace, shadow: bool) -> str {
     if !shadow && space == .Bind { "v.vertex_mask.yzw" } else { "v.local_p" }
 }
 
-priv fn surface_hook(space: MaskSpace) -> str {
-    if space == .World { return DRAW_SURFACE }
-    std.text.replace(DRAW_SURFACE, "opening_place(v.p)", fragment_point(space, false))
+priv fn surface_hook(space: MaskSpace, tints: bool) -> str {
+    let hook = if tints { std.text.replace(DRAW_SURFACE, "        base = clamp(", "        oe_passed = oe_cm_out.transmission;\n        base = clamp(") } else { DRAW_SURFACE.clone() }
+    if space == .World { return hook }
+    std.text.replace(hook, "opening_place(v.p)", fragment_point(space, false))
 }
 
 /// Keep both native alpha tests. Only the input position and cutoff of the
@@ -197,6 +201,7 @@ pub fn MaterialLibrary.shader_of(l: MaterialLibrary, id: str) -> MasterShader fa
         push_function(mut decls, name, f, expand_repeats(f.body)?)
     }
     push_params(mut decls, "OEParams", "oe_unpack_params", layout)
+    if m.tints() { decls.push(PASSED_LIGHT) }
     if surface is .Some(c) { decls.push("fn oe_custom_surface(p: MaterialInput, params: OEParams) -> MaterialOutput {\n${c}\n}\n") }
     if mask is .Some(c) { decls.push("fn oe_custom_mask(p: MaterialInput, params: OEParams) -> f32 {\n${c}\n}\n") }
     if vertex is .Some(c) { decls.push("fn oe_custom_vertex(v: VertexInput, params: OEParams) -> VertexOutput {\n${c}\n}\n") }
@@ -223,9 +228,9 @@ pub fn MaterialLibrary.shader_of(l: MaterialLibrary, id: str) -> MasterShader fa
         mask_space: m.mask_space
         id: id.clone(), fingerprint, has_surface: surface is .Some(_), has_mask: mask is .Some(_), has_vertex, reads
         decls: move decls
-        surface: if surface is .Some(_) { surface_hook(m.mask_space) } else { DRAW_PLAIN }
+        surface: if surface is .Some(_) { surface_hook(m.mask_space, m.tints()) } else { DRAW_PLAIN }
         mask: if cuts { mask_test(m.mask_space, threshold, call, false) } else { "" }
-        shadow_mask, haze
+        shadow_mask, haze, passed: if m.tints() { PASSED } else { "" }
         vertex_visual: if has_vertex { MOVE_VISUAL } else { "" }
         vertex_depth: if has_vertex { MOVE_DEPTH } else { "" }
         vertex_shadow: if has_vertex { MOVE_SHADOW } else { "" }
@@ -263,6 +268,7 @@ pub fn MaterialLibrary.apply_all(l: MaterialLibrary, shader: str) -> str {
         let .Some(f) = l.functions.get_view(name) else { continue }
         push_function(mut decls, name, f, expanded_or_same(f.body))
     }
+    decls.push(PASSED_LIGHT)
     let surfaces = ""
     let masks = ""
     let number = 0u32

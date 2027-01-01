@@ -1,6 +1,9 @@
-"""Test measured browser colors against the grade.inspect API on all transports."""
+"""Test measured browser colors against the grade.inspect API on all transports.
+
+Without a folder it makes the scene and measures it with grading.mjs first.
+"""
 from pathlib import Path
-import json,sys,uuid
+import json,subprocess,sys,uuid
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"scripts"))
 from author import Client,root,record
 from toolsets import Bridge
@@ -55,4 +58,9 @@ def test(folder):
         assert all(r["maxCodeError"]<=2 for r in rows),"Display prediction exceeds 2 sRGB codes"
     print("Verified 128 points and 384 channels across two profiles",receipt["build"])
 if __name__=="__main__":
-    test(Path(sys.argv[1]).resolve())
+    if len(sys.argv)>1:test(Path(sys.argv[1]).resolve())
+    else:
+        from authored_scene import authored
+        with authored("grading") as made:
+            subprocess.run(["node","tests/e2e/grading.mjs",str(made)],cwd=root,check=True,timeout=300)
+            test(made)

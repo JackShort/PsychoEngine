@@ -904,6 +904,86 @@ struct Quad {
   var o:Quad;o.pos=vec4f(uv*vec2f(2.,-2.)+vec2f(-1.,1.),0.,1.);o.uv=uv;return o;
 }
 
+// Tinted glass. `tone` is what passes a flat piece head on, as a share of each
+// colour. How much of its absorption glass of this weight shows:
+fn glass_depth(weight:f32)->f32{return mix(.18,.43,weight);}
+// How much longer than straight across a ray is in flat glass that it meets
+// at the cosine `c`.
+fn glass_slant(c:f32,reflectance:f32)->f32{
+    let root=sqrt(reflectance);
+    return inverseSqrt(max(.04,1.-(1.-c*c)*sq((1.-root)/(1.+root))));
+}
+// What a face lets straight through of light that goes `across` times the depth
+// of the glass and meets it at the cosine `c`. Each face of a closed piece takes
+// its part of what the depth absorbs, and the way in alone what the glass holds
+// back.
+fn glass_passes(tone:vec3f,weight:f32,reflectance:f32,c:f32,across:f32,closed:bool,into:bool)->vec3f{
+    let kept=pow(clamp(tone,vec3f(.05),vec3f(.995)),vec3f(glass_depth(weight)*across));
+    let fresnel=reflectance+(1.-reflectance)*pow(1.-c,5.);
+    return kept*(select(weight,1.,closed&&!into)*(1.-fresnel)/select(1.+fresnel,1.,closed));
+}
+// Set in custom_mat.z of a piece that light takes the colour of, if what enters it
+// has to leave it again. Match instance_rows.
+const CLOSED_PIECE:u32=2147483648u;
+// How far along the axis of a lamp's view a point lies, as a share of the range,
+// or through the map of the sun, whose frame has zero in place of the range. A
+// half has few steps near one, so the share counts through all halves from the
+// least normal one to one, which keeps the order. `packed` in local_blit.wgsl
+// reads it.
+fn pane_reach(p:vec3f)->f32{
+    let at=f.sun_near*vec4f(p,1.);
+    return unpack2x16float(1024u+u32(sat(select(at.w*f.sun.w,at.z,f.sun.w==0.))*14335.)).x;
+}
+// What all panes before a texel of the near map of the sun let through of each
+// colour, and how deep in the map the nearest of them is: `pack_sun_panes` in
+// local_blit.wgsl packed it into the bits of a depth. No glass is a depth of one.
+fn sun_pane_unpack(depth:f32)->vec4f{
+    let bits=bitcast<u32>(depth)-0x800000u;
+    if bits>=0x3f000000u{return vec4f(1.,1.,1.,8.);}
+    let c=vec3f(f32((bits>>24u)&31u),f32((bits>>18u)&63u),f32((bits>>13u)&31u))/vec3f(31.,63.,31.);
+    return vec4f(c*c,f32(bits&8191u)*(1./8191.));
+}
+// How much deeper than the glass that it finds so many texels away a point has to
+// be to lie behind it. Otherwise glass that the sun meets at a slant would stand
+// before itself.
+fn sun_pane_near(texels:f32)->f32{return 2.*texels*f.cascade_pitch[0]/max(f.cascade_depth.x,1e-3);}
+// The colour that the sun has at `p` behind tinted glass, from the four texels
+// around it. The maps of the sun have a third layer for it once such glass
+// stands in the near one: see sun_panes.blood.
+fn sun_glass_near(map:texture_depth_2d_array,p:vec3f)->vec3f{
+    if textureNumLayers(map)<3u{return vec3f(1.);}
+    let at=f.sun_near*vec4f(p,1.);
+    let uv=at.xy*vec2f(.5,-.5)+.5;
+    if any(uv<vec2f(.008))||any(uv>vec2f(.992)){return vec3f(1.);}
+    let texel=uv*f32(textureDimensions(map).x)-.5;
+    let corner=floor(texel);
+    let w=texel-corner;
+    let here=at.z-sun_pane_near(1.);
+    var sum=vec3f(0.);
+    for(var k=0u;k<4u;k++){
+        let c=vec2f(f32(k&1u),f32(k>>1u));
+        let pane=sun_pane_unpack(textureLoad(map,vec2i(corner+c),2,0));
+        let share=mix(1.-w,w,c);
+        sum+=share.x*share.y*select(vec3f(1.),pane.rgb,here>pane.a);
+    }
+    return sum;
+}
+// How much a model bends at a point: one over the radius in metres.
+fn pane_round(p:vec3f,normal:vec3f)->f32{
+    let n=normalize(normal+vec3f(1e-15));
+    return max(length(dpdx(n)),length(dpdy(n)))/max(max(length(dpdx(p)),length(dpdy(p))),1e-6);
+}
+// The same at a point of a model that the lamp at `f.eye` shines on.
+fn pane_passes(p:vec3f,normal:vec3f,bent:f32,tone:vec3f,opacity:f32,weight:f32,reflectance:f32,closed:bool)->vec3f{
+    let n=normalize(normal+vec3f(1e-15));
+    let facing=dot(n,normalize(f.eye.xyz-p+vec3f(1e-15)));
+    let c=max(abs(facing),.05);
+    let slant=glass_slant(c,reflectance);
+    // The rim of a round piece is thinner, which makes up for the slant.
+    let across=select(slant,.5*mix(slant,1.,smoothstep(.05,.4,bent)),closed);
+    return mix(vec3f(1.),glass_passes(tone,weight,reflectance,c,across,closed,facing>0.),opacity);
+}
+
 // Model vertices, packed in groups of up to 1024. `Head` in
 // crates/art/src/visual/pack.rs describes the 16 words of a group's header.
 // An index holds the group's first block of 64 words and the vertex in it.

@@ -52,7 +52,7 @@ pub fn live_audio_events(args: std.json.Value, frames: u64) -> Result<std.json.V
         for j in 0u64..keys.len() {
             let k = keys[j]
             match k {
-                "offset" | "gain" | "bus" | "pitch" | "instance" | "at" | "range" | "priority" | "value" | "repeat" => {}
+                "offset" | "gain" | "bus" | "pitch" | "instance" | "at" | "range" | "priority" | "value" | "repeat" | "parameters" => {}
                 "cue" | "parameter" | "stop" => count += 1u64
                 _ => return .Err(audio_request_error("unknown audition event field ${k}"))
             }
@@ -67,13 +67,22 @@ pub fn live_audio_events(args: std.json.Value, frames: u64) -> Result<std.json.V
         if !cue {
             for j in 0u64..keys.len() {
                 let k = keys[j]
-                if k != "offset" && k != "parameter" && k != "value" && k != "stop" {
+                // `instance` says whose parameter it is. A stop already names its sound.
+                let whose = k == "instance" && row.get_view("parameter") is .Some(_)
+                if k != "offset" && k != "parameter" && k != "value" && k != "stop" && !whose {
                     return .Err(audio_request_error("unexpected control fields"))
                 }
             }
         }
         if (row.get_view("parameter") is .Some(_)) != (row.get_view("value") is .Some(_)) {
             return .Err(audio_request_error("a parameter needs a numeric value"))
+        }
+        if row.get_view("parameters") is .Some(own) {
+            let .Object { keys: names, values } = own else { return .Err(audio_request_error("parameters must be an object of numbers")) }
+            for j in 0u64..names.len() {
+                let _ = check_id(names[j])?
+                if values[j].as_f64() is .None { return .Err(audio_request_error("a parameter needs a numeric value")) }
+            }
         }
         if row.get_view("bus") is .Some(_) && !live_bus(j_req_str(row,"bus")?) {
             return .Err(audio_request_error("invalid event bus"))
@@ -175,7 +184,7 @@ priv fn audition_graph(
             row.push("sha256",text_value(hash))
             row.push("bytes",std.json.Value.from_u64(bytes.len()))
             let item = row.finish()
-            set_member(mut overrides,file.clone(),item.clone())
+            set_member(mut overrides,file,item.clone())
             rows.push(move item)
             data.push_bytes(bytes.view_of())
         } else {
@@ -257,16 +266,16 @@ pub fn live_audition_candidate(
         if node is .Null { return .Err(audio_request_error("missing preview graph in revision")) }
         if sound.GraphBank.compile_with_provider(std.json.encode<std.json.Value>(audio), svc.plugins.dsp_library) is .Err(why) { return .Err(audio_request_error(why)) }
         let graphs = std.json.object()
-        graphs.push(id.clone(),node)
+        graphs.push(id,node)
         let selected = std.json.object()
         selected.push("graph",text_value(id))
         let cues = std.json.object()
-        cues.push(cue.clone(),selected.finish())
+        cues.push(cue,selected.finish())
         let bank = std.json.object()
         bank.push("graphs",graphs.finish())
         bank.push("cues",cues.finish())
         for k in ["parameters","voiceLimits"] {
-            if audio.get_view(k) is .Some(v) { bank.push(k.clone(),v.to_owned()) }
+            if audio.get_view(k) is .Some(v) { bank.push(k,v.to_owned()) }
         }
         set_member(mut info,"kind",text_value("graph"))
         set_member(mut info,"graph",text_value(id))

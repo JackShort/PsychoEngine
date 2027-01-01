@@ -2,7 +2,7 @@
 namespace pe_render
 
 priv fn asked_pages(seen: u64, needed: [[u32; 2]]) -> PageDemand {
-    let d = PageDemand { seen, needed: Vec.filled<u64>(64u64, 0u64) }
+    let d = PageDemand { seen, needed: Vec.filled<u64>(256u64, 0u64) }
     for n in needed { d.needed[n[0u64].to_u64()] = n[1u64].to_u64() }
     d
 }
@@ -279,6 +279,29 @@ test "both halves of a pool follow a smaller budget" {
     assert p.crowd(busy, []) > 1.2f32
 }
 
+test "handy pages do not keep a pool from getting smaller" {
+    // As in a game: each frame throws out what is too much, goes one step on, and takes pages that are only handy, in turn.
+    // The bytes have room for more pages of many triangles, and the indices of the smaller pool do not.
+    let size = |page: u32| -> [u32; 2] { if page < 72u32 { [10u32, 10u32] } else { [2u32, 90u32] } }
+    let p = PagePool.new(200u64 * 440u64, 40u64, [size(page) for page in 32u32..232u32])
+    for page in 32u32..232u32 { assert p.admit(page, size(page)[0u64], size(page)[1u64], 1u64, asked_pages(1u64, [])).is_some() }
+    // The view needs every fourth page of many triangles.
+    let d = asked_pages(100u64, [[72u32 + k * 4u32, 99u32] for k in 0u32..40u32])
+    p.retarget(100u64 * 440u64)
+    let gone = p.trim(d).len()
+    let (first, frames, next) = (gone, 0u32, 0u32)
+    while frames < 200u32 {
+        frames += 1u32
+        if p.fit(all_open()) is .Swap(want) { p.swapped(want); break }
+        for _ in 0u32..4u32 {
+            next = (next + 1u32) % 160u32
+            let _ = p.admit_spare(72u32 + next, 2u32, 90u32, 1u64)
+        }
+        gone += p.trim(d).len()
+    }
+    std.test.assert_eq("sizes, pages that left at first and later, in ${frames} frames", [p.resizes, first, gone - first], [1u64, first, 0u64])
+}
+
 test "a pool that grows toward few indices takes no vertices that it cannot use" {
     let quiet = asked_pages(100u64, [])
     for most in 60u32..241u32 {
@@ -435,12 +458,16 @@ priv fn pages_come_and_go(frames: u64, tell: bool, mut h: u64) -> (PagePool, u64
     (move p, time)
 }
 
-test "pages come, go and slide as in Rust" {
+/// While the budget stays, this is what Rust did. On the way to a smaller size fewer pages come and go.
+test "pages come, go and slide the same way each time" {
     let h = 0xcbf29ce484222325u64
+    let _ = pages_come_and_go(59u64, true, mut h)
+    assert h == 0xfba618ebf566751cu64
+    h = 0xcbf29ce484222325u64
     let (p, _) = pages_come_and_go(600u64, true, mut h)
-    assert h == 0xbaab21558b8583dbu64
-    assert [p.evictions, p.compactions, p.returns, p.deferred, p.resizes] == [8930u64, 964u64, 5541u64, 1819u64, 1u64]
-    assert [p.moved_bytes, p.used, p.peak, p.budget, p.count()] == [341553628u64, 16399668u64, 28112444u64, 16437902u64, 283u64]
+    assert h == 0xa854c2a4fef92ba1u64
+    assert [p.evictions, p.compactions, p.returns, p.deferred, p.resizes] == [8958u64, 951u64, 5564u64, 1794u64, 1u64]
+    assert [p.moved_bytes, p.used, p.peak, p.budget, p.count()] == [338602620u64, 16371188u64, 28112444u64, 16437902u64, 281u64]
     assert page_budget_within(48u64, [3_000_000_000u64, 7_000_000_001u64], [70_001u64, 200_003u64], [900_000_000u64, 1_300_000_007u64]) == 31937942951u64
     assert page_budget_within(44u64, [10u64, 10u64], [1u64, 1u64], [20u64, 20u64]) == std.u64.MAX
 }

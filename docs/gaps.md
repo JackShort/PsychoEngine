@@ -112,6 +112,16 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 - **Faint grain behind deeply tinted glass.** Tinted glass covers a share of the texels of a shadow map (`even_dots` in `crates/render/src/shaders/main.wgsl`). `sun_soft` in `light.wgsl` turns them into an even shade with 8 search taps and 12 comparisons, whose pattern turns from pixel to pixel and frame to frame. What a pixel misses, the filter over time would settle, but it keeps next to no history of glass (`out.motion` of `fn transparent` in `main.wgsl` marks it with .93). Clear panes cast no shadow and are not affected. A seat behind panes of colour (0.25, 0.3, 0.3) in a low sun stands out by 1.3% from pixel to pixel while the car is at rest, and by 0.4% while it drives. It takes an enlarged picture to see it. Since 25 December the panes show less light of their own, so the same grain is a larger share: 0.74% instead of 0.62% behind the panes with a lamp. More history for glass would settle it. *Check:* `the_sun_and_a_lamp_reach_the_seat_of_a_closed_car` in `crates/render/src/glass_tests.rs` measures the same with a lamp. *Small, optional.*
 - **Hills past 128 m.** The ground past the detailed sheet has a point every 8 m at first and every 64 m at the end, so a car on `form:"hills"` can sink or float by up to the relief there. This ground is made at export, so finer rings would have to be made while playing. [Mesh terrain](terrain.md) draws the ground that bodies stand on. *Medium, optional: use mesh terrain for large hills.*
 
+### Plugins that simulate but draw nothing
+
+`python3 tests/plugins/plugin_packages.py` plays the example of every plugin and compares a picture with one of the same scene without the plugin. Three of them change no pixel, in the browser and natively. The tree, the sail and the effect are all there in the simulation.
+
+- **Effects made of emitters,** such as the preset `campfire`. `desktop_visible_vfx` in `targets/player-desktop/src/effects_draw.blood` lets only an effect with a particle graph through (`vfx_state_has_niagara`), and the browser player does the same. The mesh and the flipbook that an effect brings along are missing for the same reason.
+- **Cloth from a `cloth.Fabric`,** and a model with `liveCloth`, whose flag hangs still. `tests/e2e/first_use.py` waits for that flag and fails until it moves.
+- **Trees of a `vegetation.Plot`.**
+
+The shaders are in the folders of the plugins. What is missing is the way from the simulation to them. *Large, each on its own.*
+
 ## Streaming and materials
 
 ### ER-51 · More than 256 distinct materials in a browser
@@ -368,6 +378,7 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 *Seen on an RTX 4090 Laptop (`HANDOFF_WINDOWS_WAVE4.md`, `windows-parity-wave4`, `venom-v9` vs Rust `origin/main@54cb97b91`). The Visual C++ runtime packaging gap and `tests/e2e/windows_export.py` are resolved (`b4b2fd826`), and warm `01. Rendering` now beats Rust (`138.6 ms` vs `173.6 ms`, `-20.16%`).*
 
 - **A collapse ends differently from Rust on Windows x86_64 (root-caused to Rust `origin/main`).** 2×2 cross-simulation proves Venom's runtime destruction and physics are 100% bit-exact across macOS ARM64 and Windows x86_64 (matching macOS ARM64 Rust: `69,230` tris, `vol=6143.922`, tick-90 `(79, 58, 0)`, tick-240 `(120, 43, 0)`). The divergence occurs solely in Rust `origin/main` on Windows, where MSVC `/O2` compiles `meshopt-0.6.2`'s `simplifier.cpp` with baseline SSE2 (0 FMA instructions) instead of FMA contraction (`PureQemMeshopt` / Apple Clang ARM64). Needs a `meshopt` FMA/pure-Rust fix in `origin/main`. *Small (Rust `origin/main`).*
+- **A Mac cannot build the Windows player.** The compiler knows Windows only with Microsoft's C library (`TargetSpec` in its `compiler/codegen/target_profile.blood`), and a Mac has neither that nor the Windows SDK. The archived engine linked one with Zig's MinGW files. It needs an `x86_64-pc-windows-gnu` target in the compiler with MinGW's start files, stack probe and thread locals, and `ffi/*` libraries built for it. Until then a PC builds the player ([how](native-player.md#export-for-windows-from-a-mac)), and `tests/e2e/windows_export.py` runs on a Mac once a copy of it is there. *Medium, needs a PC to try the result.*
 - **Warm DDGI lighting captures are 117 ms behind Rust on RTX 4090 D3D12.** With the warm preview worker on `venom-v9` + Wave 4, `06. Lighting` (`ddgi_capture_p50_ms`) dropped from `1,928 ms` to `580.5 ms` against Rust's `463.1 ms` (`+25.37%`, `PASS` parity, `23.7` vs `37.0 MiB` RSS). *Small.*
 
 ## Not checked yet

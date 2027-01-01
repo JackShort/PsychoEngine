@@ -13,8 +13,10 @@ priv struct AheadCommit<M, P> {
     state: SimState
     /// The change of the bodies that the tick began with. One that the run got since is not in it.
     bodies: u64
-    /// Missing if the host brings the rules of the tick itself
+    /// Missing if only the state of the rules goes back to the run
     module: Option<M>
+    /// That state, if the tick changed it
+    rules: Option<str>
     plugins: P
     walk: WalkGround
     step: SimStep
@@ -50,6 +52,8 @@ pub struct Ahead<M, P> {
     /// The change of the bodies that the next tick begins with
     bodies: u64
     shadow_module: M
+    /// The state of the rules after the last row that left the module behind
+    told_rules: str
     shadow_plugins: P
     shadow_walk: WalkGround
     step_budget: u64
@@ -151,6 +155,7 @@ pub fn Run.detached_ahead<M: GameplayModule + std.Storable, P: PluginSet + std.S
         shadow_state: r.state.clone()
         bodies: r.state.play.physics.body_revision
         shadow_module: r.module.clone_module()
+        told_rules: r.module.snapshot_state_json()
         shadow_plugins: PluginSet.duplicate(r.plugins)
         shadow_walk: r.walk.duplicate()
         step_budget: r.step_budget
@@ -246,8 +251,8 @@ pub fn Ahead.stage<M: GameplayModule, P: PluginSet>(
 pub fn Ahead.calculate_with<M: GameplayModule, P: PluginSet>(
     mut a: Ahead<M, P>, mut row: AheadRow<M, P>,
     step: |mut SimState, mut M, mut P, mut WalkGround, move Vec<Command>| -> (Vec<Command>, Result<SimStep, str>) from {},
-    // Linked hosts can apply only the changed world state JSON on the owner,
-    // avoiding per-tick deep cloning and synchronous drop of script metadata.
+    // A linked program has its rules on both sides, so a row takes only their changed state along,
+    // and no copy of the module with all that it knows of its scripts.
     keep_module: bool = false,
 ) {
     if !a.follows(row) { return }
@@ -262,12 +267,6 @@ pub fn Ahead.calculate_with<M: GameplayModule, P: PluginSet>(
     row.outcome = a.finished(move commands, move result, keep_module && !row.staged)
 }
 
-/// The validated public report of the detached tick, without a copy of
-/// the module's code, schemas or private state.
-pub fn Ahead.report<M: GameplayModule, P: PluginSet>(a: Ahead<M, P>) -> str {
-    a.shadow_module.snapshot_state_json()
-}
-
 /// Hands over a copy of the tick. The next one goes on from the same state, and the two share all
 /// that it leaves as it is.
 priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
@@ -277,12 +276,21 @@ priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
         .Ok(st) => {
             if !(ahead.shadow_state.result is .None) { ahead.stopped = true }
             if ahead.timing { ahead.shadow_state.play.metrics.stamp(5u64) }
-            let next_module: Option<M> = if keep_module { .None } else { .Some(ahead.shadow_module.clone_module()) }
+            let next_module: Option<M> = .None
+            let rules: Option<str> = .None
+            if keep_module {
+                let told = ahead.shadow_module.snapshot_state_json()
+                if told != ahead.told_rules {
+                    rules = .Some(told.clone())
+                    ahead.told_rules = move told
+                }
+            } else { next_module = .Some(ahead.shadow_module.clone_module()) }
             let now = ahead.shadow_state.play.physics.body_revision
             let commit = AheadCommit {
                 state: ahead.shadow_state.clone()
                 bodies: std.mem.replace(mut ahead.bodies, now)
                 module: move next_module
+                rules: move rules
                 plugins: PluginSet.duplicate(ahead.shadow_plugins)
                 walk: ahead.shadow_walk.clone()
                 step: move st
@@ -342,16 +350,6 @@ pub fn Run.valid_ahead_row<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: 
 /// Publish once, transferring ownership of the completed state. A command
 /// arriving after submission invalidates that result and all its successors.
 pub fn Run.publish_row<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, move row: AheadRow<M, P>) -> Result<bool, str> {
-    r.publish_row_with(move row, .None, { mut _m, move _report => () })
-}
-
-/// For a host that keeps its original module, move the worker's validated
-/// report into that module after every rejection check and before the
-/// periodic checkpoint sees it. An unchanged report needs no transfer.
-pub fn Run.publish_row_with<M: GameplayModule, P: PluginSet + std.Storable>(
-    mut r: Run<M, P>, move row: AheadRow<M, P>, move report: Option<str>,
-    install: |mut M, move str| -> () from {},
-) -> Result<bool, str> {
     let tick = row.tick
     if !r.valid_ahead_row(tick, row.stamp) || r.inputs.after(tick) != row.through { return .Ok(false) }
     match move row.outcome {
@@ -359,7 +357,10 @@ pub fn Run.publish_row_with<M: GameplayModule, P: PluginSet + std.Storable>(
         .Failed { error } => .Err(r.stop_before_commit(error))
         .Ready { commit } => {
             if !r.has_bodies_of(commit) { return .Ok(false) }
-            if move report is .Some(json) { install(mut r.module, move json) }
+            // Before the commit, which may keep this state to seek from.
+            if commit.rules is .Some(text) && r.module.restore_state_json(text) is .Err(e) {
+                return .Err(r.stop_before_commit(e.message()))
+            }
             r.accept_prepared(tick, move commit)
             .Ok(true)
         }
@@ -376,7 +377,7 @@ priv fn Run.has_bodies_of<M: GameplayModule, P: PluginSet>(r: Run<M, P>, commit:
 priv fn Run.accept_prepared<M: GameplayModule, P: PluginSet + std.Storable>(
     mut r: Run<M, P>, tick: u32, move commit: AheadCommit<M, P>,
 ) {
-    let AheadCommit { state, bodies: _, module, plugins, walk, step, cmds } = move commit
+    let AheadCommit { state, bodies: _, module, rules: _, plugins, walk, step, cmds } = move commit
     if state.play.metrics.timing { state.play.metrics.resumed = profile_clock_ns() }
     r.paused_error = .None
     let old_state = std.mem.replace(mut r.state, move state)

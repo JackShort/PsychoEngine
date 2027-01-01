@@ -269,7 +269,7 @@ test('Studio models preflight real mesh bounds, gate collider reuse, replace the
   const pair={fromBuild,build:next}
   const incompatible=await pe('models.preflight',pair)
   assert.deepEqual(incompatible.models[0].colliders,['seat'])
-  assert.deepEqual(incompatible.models[0].maxExtentChange,[0,1.1,0])
+  assert.deepEqual(incompatible.models[0].maxExtentChange,[0,Math.fround(1.1),0])
   assert.equal(incompatible.models[0].triangles,12)
   assert.equal(incompatible.compatible,false)
   assert.deepEqual(incompatible.changed.map(x=>x.id),['office-chair'])

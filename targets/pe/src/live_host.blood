@@ -98,7 +98,7 @@ fn LiveHost.has_sockets(h: LiveHost) -> bool { h.door >= 0i32 || !h.players.is_e
 /// One look at all games: starts what was asked for, carries questions and answers, and notices what
 /// has ended or takes too long.
 fn LiveHost.turn(mut h: LiveHost, mut svc: engine.EngineService, mut poller: std.sys.Poller, now_ns: u64)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random } {
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random } {
     while svc.live.games.next_start() is .Some(id) {
         if h.start(mut svc, mut poller, id) is .Err(why) { svc.live.games.end_game(id, why) }
     }
@@ -123,7 +123,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std
 }
 
 /// The service ends. Whoever still waits for a game hears that. Nothing starts after this.
-fn LiveHost.stop(mut h: LiveHost, mut svc: engine.EngineService, mut poller: std.sys.Poller) needs { std.sys.Process, std.sys.Net, std.sys.Poll } {
+fn LiveHost.stop(mut h: LiveHost, mut svc: engine.EngineService, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll } {
     svc.live.games.has_host = false
     for i in 0u64..svc.live.games.games.len() {
         let id = svc.live.games.games[i].id.clone()
@@ -143,7 +143,7 @@ fn LiveHost.stop(mut h: LiveHost, mut svc: engine.EngineService, mut poller: std
 }
 
 /// After `stop`. The compiler wants to see where the processes stay.
-fn LiveHost.end(move h: LiveHost, mut poller: std.sys.Poller) needs { std.sys.Process, std.sys.Net, std.sys.Poll } {
+fn LiveHost.end(move h: LiveHost, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll } {
     let LiveHost { program: _, repo_root: _, own_sources: _, door: _, port: _, players, strangers: _ } = move h
     for one in move players { stop_player(move one, mut poller) }
 }
@@ -152,14 +152,14 @@ priv fn has_ended(l: engine.LiveGames, game: str) -> bool {
     match l.place_of(game) { .Some(at) => l.games[at].state is .Ended, .None => true }
 }
 
-priv fn hang_up_live(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Net, std.sys.Poll } {
+priv fn hang_up_live(mut poller: std.sys.Poller, raw: i32) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     if raw < 0i32 { return }
     let _ = try std.sys.Poll.deregister(mut poller, raw)
     raw_fd_close_quiet(raw)
 }
 
 /// Whatever the player has started itself goes with it.
-priv fn stop_player(move one: LivePlayer, mut poller: std.sys.Poller) needs { std.sys.Process, std.sys.Net, std.sys.Poll } {
+priv fn stop_player(move one: LivePlayer, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll } {
     let LivePlayer { game: _, program: _, token: _, child, raw, has_called: _, hung_up_at_ns: _, rx: _, looked: _, tx: _, sent: _, log: _ } = move one
     hang_up_live(mut poller, raw)
     child.abort()
@@ -167,7 +167,7 @@ priv fn stop_player(move one: LivePlayer, mut poller: std.sys.Poller) needs { st
 
 /// Starts the player of a game. It calls back later.
 priv fn LiveHost.start(mut h: LiveHost, mut svc: engine.EngineService, mut poller: std.sys.Poller, game: str) -> Result<(), engine.EngineFault>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random } {
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let .Some(at) = svc.live.games.place_of(game) else { return .Ok(()) }
     let program = ""
     let args = Vec.new<str>()
@@ -222,7 +222,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std
     .Ok(())
 }
 
-priv fn LiveHost.open_door(mut h: LiveHost, mut poller: std.sys.Poller) -> Result<(), engine.EngineFault> needs { std.sys.Net, std.sys.Poll } {
+priv fn LiveHost.open_door(mut h: LiveHost, mut poller: std.sys.Poller) -> Result<(), engine.EngineFault> needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     if h.door >= 0i32 { return .Ok(()) }
     let lopts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 16i32, v6_only: .None }
     let door = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), lopts) catch {
@@ -246,7 +246,7 @@ priv fn watch_live(mut poller: std.sys.Poller, raw: i32) -> bool needs { std.sys
 
 /// Takes new callers and gives those that say the token of a player to it. All others are hung up on.
 priv fn LiveHost.let_in(mut h: LiveHost, mut games: engine.LiveGames, mut poller: std.sys.Poller, now_ns: u64)
-needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if h.door < 0i32 { return }
     loop {
         let door = std.os.from_raw(h.door)
@@ -297,7 +297,7 @@ priv fn LiveHost.player_with(h: LiveHost, line: str) -> Option<(u64, str)> {
 }
 
 /// Takes what has come, up to more than `most`. False if the other end has hung up.
-priv fn receive_live(raw: i32, mut rx: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } {
+priv fn receive_live(raw: i32, mut rx: std.bytes.Bytes, most: u64) -> bool needs { std.os.Libc, std.sys.Net } {
     while rx.len() <= most {
         let got = raw_fd_recv(raw, mut rx, 65536u64)
         match got {
@@ -318,7 +318,7 @@ priv fn live_line_end(bytes: [u8], from: u64) -> Option<u64> {
 
 /// Carries what is to be carried for one player, and tells its game if it has ended.
 priv fn LivePlayer.look(mut p: LivePlayer, mut games: engine.LiveGames, mut poller: std.sys.Poller, now_ns: u64, own_sources: str)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } {
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } {
     if has_ended(games, p.game) { return }
     // Asked before reading: whatever a player said before its end is then there to be read.
     let ended: Option<std.sys.Exit> = p.child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
@@ -339,7 +339,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } {
     games.end_game(p.game, engine.failed_player(p.program, said, fault, own_sources))
 }
 
-priv fn LivePlayer.hear(mut p: LivePlayer, mut games: engine.LiveGames, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn LivePlayer.hear(mut p: LivePlayer, mut games: engine.LiveGames, mut poller: std.sys.Poller, now_ns: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     if !p.has_called { return }
     if p.raw >= 0i32 && !receive_live(p.raw, mut p.rx, engine.LONGEST_LIVE_LINE) { p.lose(mut poller, now_ns) }
     loop {
@@ -354,7 +354,7 @@ priv fn LivePlayer.hear(mut p: LivePlayer, mut games: engine.LiveGames, mut poll
 }
 
 /// Sends what the game has for it, as much as the connection takes.
-priv fn LivePlayer.say(mut p: LivePlayer, mut games: engine.LiveGames, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn LivePlayer.say(mut p: LivePlayer, mut games: engine.LiveGames, mut poller: std.sys.Poller, now_ns: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     if !p.has_called { return }
     let .Some(at) = games.place_of(p.game) else { return }
     for i in 0u64..games.games[at].outbox.len() {
@@ -379,7 +379,7 @@ priv fn LivePlayer.say(mut p: LivePlayer, mut games: engine.LiveGames, mut polle
     }
 }
 
-priv fn LivePlayer.lose(mut p: LivePlayer, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn LivePlayer.lose(mut p: LivePlayer, mut poller: std.sys.Poller, now_ns: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     hang_up_live(mut poller, p.raw)
     p.raw = -1i32
     p.hung_up_at_ns = .Some(now_ns)

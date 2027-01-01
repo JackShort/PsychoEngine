@@ -44,9 +44,11 @@ test "of several wishes the last one counts" {
 test "a change that never comes ends with a reason, and the mode is the one that can be seen" {
     let s = ModeSwitch.new(.Windowed, true)
     let _ = s.request(.Fullscreen, 0u64)
-    assert s.look(.Windowed, 4999u64 * MODE_TEST_MS, false, true) is .None
+    // The game loads for nine seconds before it looks, and that is nobody's fault.
+    assert s.look(.Windowed, 9000u64 * MODE_TEST_MS, false, true) is .None
+    assert s.look(.Windowed, 13_999u64 * MODE_TEST_MS, false, true) is .None
     assert s.pending() == .Some(.Fullscreen)
-    assert s.look(.Windowed, 5000u64 * MODE_TEST_MS, false, true) is .None
+    assert s.look(.Windowed, 14_000u64 * MODE_TEST_MS, false, true) is .None
     assert s.pending() is .None && s.mode == .Windowed
     std.test.assert_eq("reason", s.error, "Window change timed out")
 
@@ -86,6 +88,32 @@ test "a Mac has to rest before its next step" {
     assert s.look(.Windowed, 1700u64 * MODE_TEST_MS, true, true) == .Some(.Borderless)
     assert s.look(.Borderless, 1701u64 * MODE_TEST_MS, true, false) is .None
     assert s.mode == .Borderless && s.pending() is .None
+}
+
+test "a Mac that lost the wish is asked again, and one that is under way is left alone" {
+    let s = ModeSwitch.new(.Windowed, true)
+    assert s.request(.Borderless, 0u64) == .Some(.Borderless)
+    assert s.look(.Windowed, 100u64 * MODE_TEST_MS, true, true) is .None
+    assert s.look(.Windowed, 1599u64 * MODE_TEST_MS, true, true) is .None
+    assert s.look(.Windowed, 1600u64 * MODE_TEST_MS, true, true) == .Some(.Borderless)
+    assert s.look(.Windowed, 1700u64 * MODE_TEST_MS, true, true) is .None
+    assert s.look(.Borderless, 2200u64 * MODE_TEST_MS, true, false) is .None
+    assert s.mode == .Borderless && s.pending() is .None && s.error.is_empty()
+
+    // Other systems need no second time, and a Mac is not asked forever.
+    for slow in [false, true] {
+        let w = ModeSwitch.new(.Windowed, true)
+        let _ = w.request(.Borderless, 0u64)
+        let asked = 0u32
+        for i in 0u64..60u64 {
+            if w.look(.Windowed, i * 100u64 * MODE_TEST_MS, slow, true) is .Some(step) {
+                assert step == .Borderless
+                asked += 1u32
+            }
+        }
+        assert asked == (if slow { 3u32 } else { 0u32 })
+        std.test.assert_eq("reason", w.error, "Window change timed out")
+    }
 }
 
 test "Enter alone stays a key of the game" {

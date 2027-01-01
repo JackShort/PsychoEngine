@@ -1,0 +1,305 @@
+/// Shared fields: one search outward from a goal that tells any number of feet where to walk.
+namespace pe_walk
+
+priv fn room_of(bounds: str, more: str) -> WalkConfig fails { NavError, std.json.Bad } {
+    WalkConfig.from_json_value(std.json.decode<std.json.Value>("{\"bounds\":${bounds},\"cell\":0.5${more}}")?)?
+}
+
+priv fn block(mut p: NavPhysics, id: str, at: [f32; 3], half: [f32; 3]) fails { NavError } {
+    p.insert(id, NavBody.default_static_box(half), at, UNIT_QUAT)?
+}
+
+priv fn asked(to: [f32; 3], feet: [[f32; 3]]) -> FieldAsk {
+    FieldAsk { profile: "walk", name: "", to, feet: feet.to_vec(), budget: MAX_EXPANSIONS }
+}
+
+priv fn heard(mut b: FieldBook, m: NavMesh, a: FieldAsk, tick: u32) -> Vec<FieldStep> fails { NavError } {
+    b.attend(m, a, tick)?
+    b.answer(m, a)?
+}
+
+priv fn for_part(a: [f32; 3], b: [f32; 3], part: f32, k: u64) -> f32 { a[k] + (b[k] - a[k]) * part }
+
+priv fn plan_gap(a: [f32; 3], b: [f32; 3]) -> f32 { gap([a[0u64], 0.0f32, a[2u64]], [b[0u64], 0.0f32, b[2u64]]) }
+
+/// A point that walks where it is told, 8 cm in a tick, until the goal is near. Gives the length of its way, or
+/// fails where it loses it.
+priv fn strolled(mut b: FieldBook, m: NavMesh, from: [f32; 3], to: [f32; 3], mut tick: u32) -> f32 fails { NavError } {
+    let foot = from
+    let length = 0.0f32
+    for _ in 0u32..4000u32 {
+        tick += 1u32
+        let s = heard(mut b, m, asked(to, [foot]), tick)?[0u64]
+        if s.status != FIELD_READY { fail nav_err("status ${s.status} at ${foot[0u64]} ${foot[1u64]} ${foot[2u64]}") }
+        let far = plan_gap(foot, s.next)
+        if far <= 0.08f32 && s.next == to { return length + far }
+        let part = pe_math.f32_min(0.08f32 / pe_math.f32_max(far, 0.0001f32), 1.0f32)
+        length += far * part
+        foot = [for_part(foot, s.next, part, 0u64), for_part(foot, s.next, part, 1u64), for_part(foot, s.next, part, 2u64)]
+    }
+    fail nav_err("it did not arrive, and stands at ${foot[0u64]} ${foot[1u64]} ${foot[2u64]}")
+}
+
+test "a shared field gives each foot its way and distance over open floor" {
+    let p = NavPhysics.new()
+    let m = NavMesh.bake(room_of("[-16,-16,16,16]", "")?, NavTerrain.flat_dry(), -2.0f32, p)?
+    let b = FieldBook.new()
+    let goal: [f32; 3] = [0.1f32, 0.0f32, -0.2f32]
+    let feet: Vec<[f32; 3]> = []
+    for i in 0u64..48u64 {
+        let a = i.to_f32() * 0.1309f32
+        feet.push([pe_math.libm_cos_f32(a) * 14.0f32, 0.0f32, pe_math.libm_sin_f32(a) * 14.0f32])
+    }
+    let steps = heard(mut b, m, asked(goal, feet.view_of()), 1u32)?
+    assert steps.len() == 48u64
+    for i in 0u64..48u64 {
+        let s = steps[i]
+        let far = plan_gap(feet[i], goal)
+        assert s.status == FIELD_READY
+        // It looks three metres ahead, and hardly misses the straight line
+        let ahead = plan_gap(feet[i], s.next)
+        std.test.assert_eq("${i}: ${feet[i][0u64]} ${feet[i][2u64]} to ${s.next[0u64]} ${s.next[2u64]} is ${ahead}", ahead > 2.8f32 && ahead < 3.01f32, true)
+        assert ahead + plan_gap(s.next, goal) < far + 0.12f32
+        assert s.remaining > far - 0.3f32 && s.remaining < far * 1.03f32
+    }
+    // Near the goal it is the goal itself
+    let near = heard(mut b, m, asked(goal, [[1.0f32, 0.0f32, 1.0f32], goal]), 2u32)?
+    assert near[0u64].next == goal && near[1u64].next == goal && near[1u64].remaining == 0.0f32
+}
+
+test "a shared field leads round walls, and no longer than a route" {
+    let t = NavTerrain.flat_dry()
+    let p = NavPhysics.new()
+    block(mut p, "pier", [0.0f32, 1.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32])?
+    block(mut p, "wall", [3.0f32, 1.0f32, -2.0f32], [0.2f32, 1.0f32, 4.0f32])?
+    block(mut p, "post", [-3.6f32, 1.0f32, 1.3f32], [0.3f32, 1.0f32, 0.3f32])?
+    let m = NavMesh.bake(room_of("[-6,-6,6,6]", "")?, t, -2.0f32, p)?
+    let b = FieldBook.new()
+    let tick = 0u32
+    for from in [[-5.0f32, 0.0f32, 0.3f32], [4.4f32, 0.0f32, -4.6f32], [-1.7f32, 0.0f32, -5.1f32]] {
+        for to in [[4.6f32, 0.0f32, -3.0f32], [-4.8f32, 0.0f32, 2.9f32], [1.8f32, 0.0f32, 0.4f32]] {
+            let length = strolled(mut b, m, from, to, mut tick)?
+            let ask = RouteRequest.from_point("walk", from, to)
+            let route = m.route(t, p, ask, MAX_EXPANSIONS)?
+            let .Some(cost) = route.cost_m else { assert false; return }
+            assert length < cost * 1.02f32 + 0.5f32
+        }
+    }
+}
+
+/// A floor at 0 and a deck at 2.4 m over a part of it, which twelve steps lead up to. A block that nothing leads
+/// up to stands in a corner.
+priv fn two_floors() -> NavMesh fails { NavError, std.json.Bad } {
+    let p = NavPhysics.new()
+    block(mut p, "deck", [3.0f32, 2.3f32, 0.0f32], [3.0f32, 0.1f32, 3.0f32])?
+    for i in 0u32..12u32 {
+        let high = (i + 1u32).to_f32() * 0.1f32
+        block(mut p, "step${i}", [-5.75f32 + i.to_f32() * 0.5f32, high, 2.0f32], [0.25f32, high, 1.0f32])?
+    }
+    block(mut p, "block", [-6.5f32, 0.75f32, -6.5f32], [1.5f32, 0.75f32, 1.5f32])?
+    NavMesh.bake(room_of("[-8,-8,8,8]", "")?, NavTerrain.flat_dry(), -2.0f32, p)?
+}
+
+test "a shared field knows the floors apart and leads over the stairs" {
+    let m = two_floors()?
+    let b = FieldBook.new()
+    let up: [f32; 3] = [3.0f32, 2.4f32, -1.0f32]
+    // One stands right under the goal
+    let under: [f32; 3] = [3.0f32, 0.0f32, -1.0f32]
+    let s = heard(mut b, m, asked(up, [under]), 1u32)?[0u64]
+    assert s.status == FIELD_READY && s.next[1u64] == 0.0f32 && s.remaining > 15.0f32
+    let tick = 1u32
+    let climbed = strolled(mut b, m, under, up, mut tick)?
+    assert climbed > 14.0f32 && climbed < s.remaining * 1.03f32
+    // And down again
+    assert strolled(mut b, m, up, under, mut tick)? < s.remaining * 1.05f32
+}
+
+test "a shared field reaches every cell that the edges of the floor lead from, and no other" {
+    let m = two_floors()?
+    let layer = m.layer_view("walk")?
+    for to in [[3.0f32, 2.4f32, -1.0f32], [-6.5f32, 1.5f32, -6.5f32], [-4.0f32, 0.0f32, -3.0f32]] {
+        let leads = Vec.filled<bool>(layer.len(), false)
+        let .Some(goal) = layer.pick(to) else { assert false; return }
+        leads[goal.to_u64()] = true
+        let more = true
+        while more {
+            more = false
+            for i in 0u64..layer.len() {
+                if leads[i] { continue }
+                for e in layer.edges(i.to_u32()) { if leads[e.to.to_u64()] { leads[i] = true; more = true; break } }
+            }
+        }
+        let feet: Vec<[f32; 3]> = [layer.at(i.to_u32()) for i in 0u64..layer.len()]
+        let b = FieldBook.new()
+        let said = heard(mut b, m, asked(to, feet.view_of()), 1u32)?
+        for i in 0u64..layer.len() { assert said[i].status == (if leads[i] { FIELD_READY } else { FIELD_DISCONNECTED }) }
+    }
+}
+
+test "a shared field says which foot is beside the floor and which has no way" {
+    let p = NavPhysics.new()
+    block(mut p, "pier", [0.0f32, 1.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32])?
+    let m = NavMesh.bake(room_of("[-6,-6,6,6]", "")?, NavTerrain.flat_dry(), -2.0f32, p)?
+    let b = FieldBook.new()
+    let goal: [f32; 3] = [4.25f32, 0.0f32, 0.0f32]
+    // Nowhere to go as long as the goal was never on the floor
+    assert heard(mut b, m, asked([0.0f32, 9.0f32, 0.0f32], [goal]), 1u32)?[0u64].status == FIELD_OFF_MESH
+    let feet: [[f32; 3]; 5] = [[-1.1f32, 0.0f32, 0.2f32], [0.0f32, 0.0f32, 0.0f32], [-4.0f32, 0.8f32, 0.0f32], [-4.0f32, 2.0f32, 0.0f32], [-4.0f32, -0.5f32, 0.0f32]]
+    let s = heard(mut b, m, asked(goal, feet), 2u32)?
+    // Against the pier, in it, in the middle of a jump, too high, and under the floor
+    assert [x.status for x in s] == [FIELD_READY, FIELD_OFF_MESH, FIELD_READY, FIELD_OFF_MESH, FIELD_OFF_MESH]
+    assert s[0u64].next[0u64] < -1.3f32 && s[1u64].next == feet[1u64] && s[1u64].remaining == 0.0f32
+    // While the goal is in the air or off the floor, its last place stands
+    assert heard(mut b, m, asked([4.25f32, 9.0f32, 0.0f32], feet), 3u32)? == s
+
+    let m2 = two_floors()?
+    let b2 = FieldBook.new()
+    for tick in 1u32..200u32 {
+        let to: [f32; 3] = [-4.0f32 + tick.to_f32() * 0.05f32, 0.0f32, -3.0f32]
+        let ask = asked(to, [[-6.5f32, 1.5f32, -6.5f32], [-3.0f32, 0.0f32, -7.0f32]])
+        ask.budget = 200u64
+        let s = heard(mut b2, m2, ask, tick)?
+        // The whole floor takes a few ticks once. After that it is known to be apart, wherever the goal goes.
+        assert s[0u64].status == (if tick < 30u32 && s[0u64].status == FIELD_PLANNING { FIELD_PLANNING } else { FIELD_DISCONNECTED })
+        assert s[1u64].status == FIELD_READY || tick < 30u32
+    }
+}
+
+test "a shared field answers from the old place while the new one grows" {
+    let m = NavMesh.bake(room_of("[-20,-20,20,20]", "")?, NavTerrain.flat_dry(), -2.0f32, NavPhysics.new())?
+    let b = FieldBook.new()
+    let feet: [[f32; 3]; 2] = [[-4.0f32, 0.0f32, 0.0f32], [19.0f32, 0.0f32, 19.0f32]]
+    let first = 0u32
+    let old = 0u32
+    for tick in 1u32..400u32 {
+        // 5 m/s back and forth
+        let x = std.f32.abs((tick % 240u32).to_f32() - 120.0f32) * 0.0833f32 - 5.0f32
+        let to: [f32; 3] = [x, 0.0f32, -6.0f32]
+        let ask = asked(to, feet)
+        ask.budget = 300u64
+        let s = heard(mut b, m, ask, tick)?
+        if tick > 40u32 { assert s[0u64].status == FIELD_READY }
+        if s[1u64].status == FIELD_READY && first == 0u32 { first = tick }
+        if first > 0u32 {
+            assert s[1u64].status == FIELD_READY
+            // It is at most as far off as the goal went while a search ran
+            assert std.f32.abs(s[1u64].remaining - plan_gap(feet[1u64], to)) < 3.5f32
+        }
+        // One call more in the same tick works no more
+        let before = b.save()
+        assert heard(mut b, m, ask, tick)? == s && b.save() == before
+        if tick > 200u32 && s[1u64].status == FIELD_READY { old += 1u32 }
+    }
+    std.test.assert_eq("${first} ${old}", first > 40u32 && first < 100u32 && old == 199u32, true)
+}
+
+test "what a shared field says does not hang on how its work was split, nor on a saved game" {
+    let m = two_floors()?
+    let feet: Vec<[f32; 3]> = []
+    let layer = m.layer_view("walk")?
+    for i in 0u64..layer.len() { if i % 7u64 == 0u64 { feet.push(layer.at(i.to_u32())) } }
+    let goal: [f32; 3] = [3.3f32, 2.4f32, 1.2f32]
+    let whole = FieldBook.new()
+    let said = heard(mut whole, m, asked(goal, feet.view_of()), 1u32)?
+    let split = FieldBook.new()
+    for tick in 1u32..4000u32 {
+        let ask = asked(goal, feet.view_of())
+        ask.budget = 1u64 + (tick % 5u32).to_u64()
+        split.attend(m, ask, tick)?
+    }
+    assert split.answer(m, asked(goal, feet.view_of()))? == said
+
+    // A game that is saved in the middle and loaded goes on like the one that ran on
+    let run = FieldBook.new()
+    let loaded = FieldBook.new()
+    for tick in 1u32..120u32 {
+        let ask = asked([-4.0f32 + tick.to_f32() * 0.07f32, 0.0f32, -2.0f32], feet.view_of())
+        ask.budget = 90u64
+        let kept = run.clone()
+        let still_says = if tick > 1u32 { kept.answer(m, ask)? } else { [] }
+        let s = heard(mut run, m, ask, tick)?
+        // The copy from before the tick knows nothing of it
+        if tick > 1u32 { assert kept.answer(m, ask)? == still_says }
+        if tick == 1u32 || tick % 9u32 == 0u32 {
+            let bytes = run.save()
+            loaded = FieldBook.load(bytes.view_of())?
+            assert loaded.save() == bytes
+        } else { assert heard(mut loaded, m, ask, tick)? == s && loaded.save() == run.save() }
+    }
+    assert (try FieldBook.load(run.save().slice(0u64, 40u64))) is .Err(_)
+}
+
+test "a copy of a shared field costs the same for a small and a large floor" {
+    let counts: Vec<u64> = []
+    for bounds in ["[-4,-4,4,4]", "[-20,-20,20,20]"] {
+        let m = NavMesh.bake(room_of(bounds, "")?, NavTerrain.flat_dry(), -2.0f32, NavPhysics.new())?
+        let b = FieldBook.new()
+        let _ = heard(mut b, m, asked([1.0f32, 0.0f32, 1.0f32], [[-3.0f32, 0.0f32, -3.0f32]]), 1u32)?
+        let before = std.perf.heap_allocs()
+        let shared = std.Cow.new(b.clone())
+        counts.push(std.perf.heap_allocs() - before)
+        assert shared.view().fields.len() == 1u64
+    }
+    std.test.assert_eq("heap requests", counts[0u64], counts[1u64])
+}
+
+test "a repaired floor gives a shared field new ways, and nobody walks through the old ones" {
+    let t = NavTerrain.flat_dry()
+    let p = NavPhysics.new()
+    // A wall across the room with a gap at one end, and a gate in it that is shut
+    block(mut p, "left", [0.0f32, 1.0f32, -3.5f32], [0.2f32, 1.0f32, 2.5f32])?
+    block(mut p, "right", [0.0f32, 1.0f32, 2.5f32], [0.2f32, 1.0f32, 1.5f32])?
+    block(mut p, "gate", [0.0f32, 1.0f32, 0.0f32], [0.2f32, 1.0f32, 1.0f32])?
+    let k = MeshKeeper.new(NavMesh.bake(room_of("[-6,-6,6,6]", "")?, t, -2.0f32, p)?)
+    let b = FieldBook.new()
+    let goal: [f32; 3] = [4.0f32, 0.0f32, 0.0f32]
+    let feet: [[f32; 3]; 2] = [[-1.0f32, 0.0f32, 0.1f32], [-5.0f32, 0.0f32, -4.0f32]]
+    // It is a long way round the end
+    let shut = heard(mut b, k.mesh(), asked(goal, feet), 1u32)?
+    assert shut[0u64].status == FIELD_READY && shut[0u64].remaining > 8.0f32
+    p.apply("gate", .Enabled { enabled: false })?
+    let tick = 1u32
+    let _ = settle(mut k, t, p, mut tick)?
+    let wide = heard(mut b, k.mesh(), asked(goal, feet), tick + 1u32)?
+    assert wide[0u64].status == FIELD_READY && wide[0u64].next[0u64] > 1.0f32 && wide[0u64].remaining < 5.3f32
+    // It falls shut. With little work in a tick the old field still answers, but not where the floor is gone.
+    p.apply("gate", .Enabled { enabled: true })?
+    let asked_little = asked(goal, feet)
+    asked_little.budget = 20u64
+    let waited = 0u32
+    for _ in 0u32..120u32 {
+        tick += 1u32
+        k.step(t, p, still(t), tick)?
+        let s = heard(mut b, k.mesh(), asked_little, tick + 1u32)?
+        if s[0u64].status == FIELD_PLANNING { waited += 1u32; continue }
+        assert s[0u64].status == FIELD_READY
+        // Never to the far side of the gate
+        if k.mesh().version > 1u64 { assert s[0u64].next[0u64] < 0.0f32 }
+    }
+    assert waited > 0u32 && waited < 60u32
+    assert b.answer(k.mesh(), asked_little)? == shut
+    let fresh = FieldBook.new()
+    let whole = heard(mut fresh, k.mesh(), asked(goal, feet), 1u32)?
+    assert whole == shut
+}
+
+test "a shared field refuses what it cannot answer" {
+    let m = NavMesh.bake(room_of("[-4,-4,4,4]", ",\"profiles\":{\"walk\":{},\"fly\":{\"medium\":\"fly\"}}")?, NavTerrain.flat_dry(), -2.0f32, NavPhysics.new())?
+    let b = FieldBook.new()
+    for change in 0u32..4u32 {
+        let ask = asked([1.0f32, 0.0f32, 1.0f32], [[0.0f32, 0.0f32, 0.0f32]])
+        if change == 0u32 { ask.profile = "fly" }
+        if change == 1u32 { ask.profile = "crawl" }
+        if change == 2u32 { ask.look_ahead = -1.0f32 }
+        if change == 3u32 { ask.feet = [[std.f32.NAN, 0.0f32, 0.0f32]] }
+        assert (try b.attend(m, ask, 1u32)) is .Err(_) && (try b.answer(m, ask)) is .Err(_)
+    }
+    // More names than there is room for: the one that was asked longest ago goes
+    for i in 0u32..12u32 {
+        let ask = asked([1.0f32, 0.0f32, 1.0f32], [[0.0f32, 0.0f32, 0.0f32]])
+        ask.name = "goal ${i}"
+        assert heard(mut b, m, ask, i + 1u32)?[0u64].status == FIELD_READY
+    }
+    assert b.fields.len() == FIELDS && b.fields[0u64].name == "goal 4"
+}

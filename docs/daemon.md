@@ -239,7 +239,7 @@ The protocol, the pipe address check and the descriptor text, then the named pip
 ./scripts/with-env venom test --release targets/pe/src/pipe_channel_tests.blood
 ```
 
-Cross-compile the Windows CLI and inspect the result without running it (see [cross-build](cross-build.md)):
+On a Windows PC, build the Windows CLI and inspect the result without running it (see [cross-build](cross-build.md)):
 
 ```sh
 ./scripts/with-env python3 -B scripts/cross_build.py \

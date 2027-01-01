@@ -2,6 +2,10 @@
 /// shared budget and page order are still assigned by the current cook.
 namespace engine
 
+/// Clusters are stored after each round of so many indices. A large level takes minutes, and what was
+/// finished when somebody stopped it is there the next time.
+priv const SHELF_ROUND_INDICES: u64 = 3_000_000u64
+
 fn cook_shelved_scene(
     mut shelf: CookPartsShelf,
     project: world.Project,
@@ -52,32 +56,35 @@ fn cook_shelved_scene(
                 }
             }
         }
-        let pending = scene.make_drafts()
-        let np = pending.len()
-        if np >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
-            let encoded = Vec.with_capacity<Option<Vec<u8>>>(np)
-            for _ in 0u64..np { encoded.push(.None) }
-            std.sync.SimPool.par_chunks_mut<Option<Vec<u8>>>(mut encoded.items.slice_mut(0u64, np), 1u64, |pi: u64, mut slot: [Option<Vec<u8>>]| {
-                let idx = pending[pi]
-                if scene.encode_draft(idx) is .Some(bytes) {
-                    let framed = Vec.with_capacity<u8>(SHELF_DIGEST_LEN + bytes.len())
-                    for _ in 0u64..SHELF_DIGEST_LEN { framed.push(0u8) }
-                    framed.push_bytes(bytes.view_of())
-                    slot[0u64] = .Some(move framed)
-                }
-            })
-            for pi in 0u64..np {
-                let idx = pending[pi]
-                if std.mem.take(mut encoded[pi]) is .Some(framed) {
-                    if shelf_put_preframed(folder, keys[idx], move framed) is .Ok(()) {
-                        shelf.mark_used(keys[idx])
-                        shelf.stores += 1u64
+        loop {
+            let pending = scene.make_drafts(SHELF_ROUND_INDICES)
+            if pending.is_empty() { break }
+            let np = pending.len()
+            if np >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+                let encoded = Vec.with_capacity<Option<Vec<u8>>>(np)
+                for _ in 0u64..np { encoded.push(.None) }
+                std.sync.SimPool.par_chunks_mut<Option<Vec<u8>>>(mut encoded.items.slice_mut(0u64, np), 1u64, |pi: u64, mut slot: [Option<Vec<u8>>]| {
+                    let idx = pending[pi]
+                    if scene.encode_draft(idx) is .Some(bytes) {
+                        let framed = Vec.with_capacity<u8>(SHELF_DIGEST_LEN + bytes.len())
+                        for _ in 0u64..SHELF_DIGEST_LEN { framed.push(0u8) }
+                        framed.push_bytes(bytes.view_of())
+                        slot[0u64] = .Some(move framed)
+                    }
+                })
+                for pi in 0u64..np {
+                    let idx = pending[pi]
+                    if std.mem.take(mut encoded[pi]) is .Some(framed) {
+                        if shelf_put_preframed(folder, keys[idx], move framed) is .Ok(()) {
+                            shelf.mark_used(keys[idx])
+                            shelf.stores += 1u64
+                        }
                     }
                 }
-            }
-        } else {
-            for i in pending {
-                if scene.encode_draft(i) is .Some(bytes) { shelf.keep(keys[i], bytes.view_of()) }
+            } else {
+                for i in pending {
+                    if scene.encode_draft(i) is .Some(bytes) { shelf.keep(keys[i], bytes.view_of()) }
+                }
             }
         }
     }

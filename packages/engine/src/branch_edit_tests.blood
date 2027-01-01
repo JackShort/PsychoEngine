@@ -53,3 +53,26 @@ priv fn branch_edit_trial() -> Result<(),EngineFault> {
 test "branch edit validates base, preserves staged parent and reverses one side" {
     if branch_edit_trial() is .Err(why) { std.test.assert_eq("branch merge",why.message,"") }
 }
+
+// The worker of a script opens a store with one revision in it, so an older one is not in it at all.
+test "an edit on a base that is not the newest revision is a conflict, whether or not that base is known" {
+    let all = pe_plugin.GrantSet.all()
+    let svc = EngineService.with_actor_and_grants("maker", all, "/projects/late", Project.blank("late", "Late"))
+    let Result.Ok((sess, _)) = svc.store.open_session("maker", .Some("main"), "main", all, all) else { assert false; return }
+    for op in ["scene.patch", "tx.stage", "terrain.configure"] {
+        let rest = if op == "terrain.configure" { "\"value\":{\"form\":\"flat\"}" } else { "\"ops\":[{\"op\":\"create\",\"id\":\"late\"}]" }
+        let ask = "{\"session\":\"${sess.id}\",\"base\":\"r_0123456789abcdef\",$rest"
+        match svc.call(op, "$ask,\"requestKey\":\"$op\"}") {
+            .Err(e) => std.test.assert_eq(op, e.code, "revision_conflict")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "a command without a session reads the one branch of a script's worker" {
+    let all = pe_plugin.GrantSet.all()
+    let svc = EngineService.with_actor_and_grants("maker", all, "/projects/late", Project.blank("late", "Late"))
+    assert svc.store.bind_script_worker("job", "r_7", "private-1", "s_1", "maker", all) is .Ok(_)
+    assert svc.store.branch_head("main") is .Err(_)
+    assert svc.store.default_head() is .Ok(head) && head == "r_7"
+}

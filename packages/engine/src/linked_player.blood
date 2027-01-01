@@ -18,6 +18,8 @@ struct LinkedPlayer {
     ready: bool
     /// What `PE_LINK_GAME` has to name for a build. Nothing if the packages were not found.
     packages: Option<str>
+    /// The folder of a player that has the game and comes from other sources than this engine
+    outdated: Option<str>
 }
 
 priv fn LinkedKind.sources(kind: LinkedKind) -> str {
@@ -66,12 +68,14 @@ needs { std.sys.Env, std.sys.Fs } {
         .None => .None
     }
     let product = world.linked_product(binding, p.game.player_features)
+    let outdated: Option<str> = .None
     for candidate in [folder.clone(), stock] {
         if kind.fits(candidate, product, own) {
-            return .Ok(.Some(LinkedPlayer { kind: kind.clone(), binding, folder: candidate.clone(), ready: true, packages }))
+            return .Ok(.Some(LinkedPlayer { kind: kind.clone(), binding, folder: candidate.clone(), ready: true, packages, outdated }))
         }
+        if outdated is .None && kind.fits(candidate, product, "") { outdated = .Some(candidate.clone()) }
     }
-    .Ok(.Some(LinkedPlayer { kind: kind.clone(), binding, folder, ready: false, packages }))
+    .Ok(.Some(LinkedPlayer { kind: kind.clone(), binding, folder, ready: false, packages, outdated }))
 }
 
 /// Whether the player in this folder has this game and was built from the sources of this engine
@@ -103,6 +107,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let own = sources ?? l.kind.sources()
     let which = l.kind.label()
     let .Some(packages) = l.packages else {
+        if l.outdated is .Some(at) {
+            return .Err(EngineFault.new(OUTDATED_PLAYER, "The ${which} player in '${at}' has the code of '${p.game.id}', but it was not built from the same sources as this engine. Build both again from the same checkout"))
+        }
         return .Err(EngineFault.new("invalid_project", "The rules of '${p.game.id}' are in packages that are not here. Put their link.json into the folder of the project, or name it with PE_LINK_GAME=<link.json>"))
     }
     let script = match l.kind { .Web => "wasm.sh", .Desktop => "native.sh" }

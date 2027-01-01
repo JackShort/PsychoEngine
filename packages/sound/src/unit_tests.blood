@@ -1,0 +1,257 @@
+/// What the nodes of `unit_ops.blood` give, sample by sample.
+namespace sound
+
+priv fn unit_clip(nodes: str, seconds: str) -> Vec<[f32; 2]> {
+    let text = "{\"graphs\":{\"g\":{\"duration\":${seconds},\"gain\":1,\"fade\":0,\"nodes\":[${nodes}]}}}"
+    let out = Vec.new<[f32; 2]>()
+    let .Ok(b) = GraphBank.compile(text) else { assert false; return move out }
+    let .Ok(i) = b.ensure_clip("g") else { assert false; return move out }
+    for k in 0u64..b.cache[i].samples.len() { out.push(b.cache[i].samples[k]) }
+    move out
+}
+
+priv fn unit_error(nodes: str) -> str {
+    match move GraphBank.compile("{\"graphs\":{\"g\":{\"duration\":0.1,\"nodes\":[${nodes}]}}}") {
+        .Ok(_) => "accepted"
+        .Err(e) => e
+    }
+}
+
+/// The samples on which the left side goes up from zero.
+priv fn rises(pcm: [[f32; 2]]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let was = false
+    for i in 0u64..pcm.len() {
+        let up = pcm[i][0u64] > 0.0f32
+        if up && !was { out.push(i) }
+        was = up
+    }
+    move out
+}
+
+priv fn unit_near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+
+test "a clock fires on its beats, swings its steps and tells where it is" {
+    let beats = rises(unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":120}", "1.1").view_of())
+    assert beats.len() == 3u64 && beats[0u64] == 0u64 && beats[1u64] == 24000u64 && beats[2u64] == 48000u64
+
+    // 120 bpm in halves is 12000 samples a step. Swing 0.5 puts each second one at 18000.
+    let swung = rises(unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":120,\"subdivisionsPerBeat\":2,\"swing\":0.5,\"triggerOnSubdivisions\":true}", "0.9").view_of())
+    assert swung.len() == 4u64 && swung[1u64] == 18000u64 && swung[2u64] == 24000u64 && swung[3u64] == 42000u64
+
+    let late = rises(unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":120,\"fireOnStart\":false}", "1.1").view_of())
+    assert late.len() == 2u64 && late[0u64] == 24000u64
+
+    let step = unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":600,\"beatsPerBar\":2,\"subdivisionsPerBeat\":2},{\"id\":\"o\",\"type\":\"math\",\"op\":\"add\",\"a\":\"c.step\",\"b\":{\"node\":\"c.bar\",\"scale\":10}}", "0.5")
+    // A beat lasts 4800 samples, a step 2400 and a bar 9600.
+    assert step[0u64][0u64] == 0.0f32 && step[2400u64][0u64] == 1.0f32 && step[7200u64][0u64] == 3.0f32
+    assert step[9599u64][0u64] == 3.0f32 && step[9600u64][0u64] == 10.0f32 && step[12000u64][0u64] == 11.0f32
+    let phase = unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":600,\"subdivisionsPerBeat\":1},{\"id\":\"o\",\"type\":\"math\",\"op\":\"add\",\"a\":\"c.phase\",\"b\":0}", "0.2")
+    assert unit_near(phase[1200u64][0u64], 0.25f32, 1.0e-4f32) && unit_near(phase[3600u64][0u64], 0.75f32, 1.0e-4f32)
+}
+
+test "a clock takes its tempo from a curve, stops and starts again" {
+    // 120 bpm, then 240 from 0.5 s on.
+    let t = rises(unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":{\"keys\":[[0,120],[0.5,120],[0.50003,240]]}}", "1.1").view_of())
+    assert t.len() == 4u64 && t[1u64] == 24000u64 && t[2u64] > 35990u64 && t[2u64] < 36010u64
+    let gated = rises(unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":600,\"enabled\":{\"keys\":[[0,1],[0.25,1],[0.25003,0],[0.5,0],[0.50003,1]]}}", "0.7").view_of())
+    // It pauses where it is, so the beats after the gap come 12000 samples later.
+    assert gated.len() == 5u64 && gated[2u64] == 9600u64 && gated[3u64] > 26390u64 && gated[3u64] < 26410u64
+    let again = rises(unit_clip("{\"id\":\"r\",\"type\":\"clock\",\"bpm\":100,\"fireOnStart\":false},{\"id\":\"c\",\"type\":\"clock\",\"bpm\":120,\"reset\":\"r\"}", "1.2").view_of())
+    assert again.len() == 4u64 && again[1u64] == 24000u64 && again[2u64] == 28800u64 && again[3u64] == 52800u64
+}
+
+test "a counter counts, goes round and starts over" {
+    let c = unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":600},{\"id\":\"n\",\"type\":\"counter\",\"trigger\":\"c\",\"start\":5,\"step\":2,\"count\":3}", "0.5")
+    let want: [f32; 5] = [5.0f32, 7.0f32, 9.0f32, 5.0f32, 7.0f32]
+    for k in 0u64..5u64 { assert c[k * 4800u64][0u64] == want[k] && c[k * 4800u64 + 4799u64][0u64] == want[k] }
+    let w = rises(unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":600},{\"id\":\"n\",\"type\":\"counter\",\"trigger\":\"c\",\"count\":3},{\"id\":\"o\",\"type\":\"gain\",\"input\":\"n.wrapped\"}", "0.7").view_of())
+    assert w.len() == 2u64 && w[0u64] == 14400u64 && w[1u64] == 28800u64
+}
+
+test "chance splits its triggers by the odds, and the same seed always alike" {
+    let graph = |odds: str, port: str| -> str {
+        "{\"id\":\"c\",\"type\":\"clock\",\"bpm\":600,\"subdivisionsPerBeat\":10,\"triggerOnSubdivisions\":true},{\"id\":\"p\",\"type\":\"chance\",\"trigger\":\"c\",\"probability\":${odds},\"seed\":9},{\"id\":\"o\",\"type\":\"gain\",\"input\":\"${port}\"}"
+    }
+    let yes = rises(unit_clip(graph("0.3", "p"), "10").view_of())
+    let no = rises(unit_clip(graph("0.3", "p.missed"), "10").view_of())
+    assert yes.len() + no.len() == 1000u64
+    assert yes.len() > 250u64 && yes.len() < 350u64
+    let again = rises(unit_clip(graph("0.3", "p"), "10").view_of())
+    assert again.len() == yes.len()
+    for i in 0u64..yes.len() { assert again[i] == yes[i] }
+    assert rises(unit_clip(graph("0", "p"), "1").view_of()).is_empty()
+    assert rises(unit_clip(graph("1", "p"), "1").view_of()).len() == 100u64
+}
+
+test "a trigger delay holds several triggers and lets go of them on a reset" {
+    let d = rises(unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":600},{\"id\":\"d\",\"type\":\"triggerDelay\",\"trigger\":\"c\",\"seconds\":0.25}", "0.5").view_of())
+    assert d.len() == 3u64 && d[0u64] == 12000u64 && d[1u64] == 16800u64 && d[2u64] == 21600u64
+    let r = rises(unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":600},{\"id\":\"r\",\"type\":\"clock\",\"triggers\":[{\"beat\":0.45}]},{\"id\":\"d\",\"type\":\"triggerDelay\",\"trigger\":\"c\",\"seconds\":0.25,\"reset\":\"r\"}", "0.5").view_of())
+    // The reset at 10800 drops the three that wait.
+    assert r.is_empty()
+}
+
+test "an envelope rises, falls, holds and lets go, and starts again from where it is" {
+    let shape = unit_clip("{\"id\":\"e\",\"type\":\"adsr\",\"trigger\":1,\"attack\":0.1,\"decay\":0.1,\"sustain\":0.5,\"release\":0.2,\"hold\":0.1}", "0.6")
+    assert unit_near(shape[2399u64][0u64], 0.5f32, 1.0e-3f32) && unit_near(shape[4799u64][0u64], 1.0f32, 1.0e-3f32)
+    assert unit_near(shape[7199u64][0u64], 0.75f32, 1.0e-3f32) && unit_near(shape[12000u64][0u64], 0.5f32, 1.0e-3f32)
+    assert unit_near(shape[19200u64][0u64], 0.25f32, 1.0e-3f32) && shape[24010u64][0u64] == 0.0f32
+    let done = rises(unit_clip("{\"id\":\"e\",\"type\":\"adsr\",\"trigger\":1,\"attack\":0.1,\"decay\":0.1,\"sustain\":0.5,\"release\":0.2,\"hold\":0.1},{\"id\":\"o\",\"type\":\"gain\",\"input\":\"e.done\"}", "0.6").view_of())
+    assert done.len() == 1u64 && done[0u64] > 23990u64 && done[0u64] < 24010u64
+
+    let gate = unit_clip("{\"id\":\"e\",\"type\":\"adsr\",\"gate\":{\"keys\":[[0,1],[0.2,1],[0.20003,0]]},\"attack\":0,\"decay\":0,\"sustain\":0.8,\"release\":0.1}", "0.4")
+    assert gate[0u64][0u64] == 0.8f32 && gate[9000u64][0u64] == 0.8f32
+    assert unit_near(gate[12000u64][0u64], 0.4f32, 1.0e-3f32) && gate[14500u64][0u64] == 0.0f32
+
+    // The second trigger comes in the middle of the release. The level goes on from there.
+    let twice = unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":200},{\"id\":\"e\",\"type\":\"adsr\",\"trigger\":\"c\",\"attack\":0.1,\"decay\":0,\"sustain\":1,\"release\":0.4,\"hold\":0}", "0.5")
+    assert twice[14399u64][0u64] > 0.4f32 && unit_near(twice[14400u64][0u64], twice[14399u64][0u64], 1.0e-3f32)
+    for i in 1u64..twice.len() { assert unit_near(twice[i][0u64], twice[i - 1u64][0u64], 1.0e-3f32) }
+
+    let bent = unit_clip("{\"id\":\"e\",\"type\":\"adsr\",\"trigger\":1,\"attack\":0.1,\"decay\":0.1,\"sustain\":0.5,\"release\":0.2,\"curve\":\"exponential\"}", "0.3")
+    assert unit_near(bent[2399u64][0u64], 0.9047f32, 1.0e-3f32) && unit_near(bent[7199u64][0u64], 0.5379f32, 1.0e-3f32)
+}
+
+test "maths on signals" {
+    let one = |op: str| -> f32 { unit_clip("{\"id\":\"o\",\"type\":\"math\",${op}}", "0.01")[5u64][0u64] }
+    assert one("\"op\":\"add\",\"a\":2,\"b\":3") == 5.0f32
+    assert one("\"op\":\"subtract\",\"a\":2,\"b\":3") == -1.0f32
+    assert one("\"op\":\"multiply\",\"a\":2,\"b\":3") == 6.0f32
+    assert one("\"op\":\"divide\",\"a\":3,\"b\":2") == 1.5f32
+    assert one("\"op\":\"divide\",\"a\":3,\"b\":0") == 0.0f32
+    assert one("\"op\":\"min\",\"a\":3,\"b\":2") == 2.0f32 && one("\"op\":\"max\",\"a\":3,\"b\":2") == 3.0f32
+    assert one("\"op\":\"clamp\",\"a\":9,\"min\":-1,\"max\":4") == 4.0f32
+    assert one("\"op\":\"mapRange\",\"a\":5,\"inMin\":0,\"inMax\":10,\"outMin\":100,\"outMax\":200") == 150.0f32
+    assert one("\"op\":\"mapRange\",\"a\":20,\"inMin\":0,\"inMax\":10,\"outMin\":100,\"outMax\":200") == 200.0f32
+    assert one("\"op\":\"mapRange\",\"a\":20,\"inMin\":0,\"inMax\":10,\"outMin\":100,\"outMax\":200,\"clamp\":false") == 300.0f32
+    assert unit_near(one("\"op\":\"midiToHz\",\"a\":69"), 440.0f32, 1.0e-3f32) && unit_near(one("\"op\":\"midiToHz\",\"a\":81,\"tuning\":432"), 864.0f32, 1.0e-2f32)
+}
+
+test "the outputs of a filter share the sound out, and follow a node" {
+    let tone = "{\"id\":\"t\",\"type\":\"oscillator\",\"wave\":\"sawtooth\",\"hz\":110}"
+    let filter = "{\"id\":\"f\",\"type\":\"multiFilter\",\"input\":\"t\",\"hz\":900,\"q\":2}"
+    let dry = unit_clip(tone, "0.1")
+    let low = unit_clip("${tone},${filter}", "0.1")
+    let high = unit_clip("${tone},${filter},{\"id\":\"o\",\"type\":\"gain\",\"input\":\"f.highpass\"}", "0.1")
+    let band = unit_clip("${tone},${filter},{\"id\":\"o\",\"type\":\"gain\",\"input\":\"f.bandpass\"}", "0.1")
+    let notch = unit_clip("${tone},${filter},{\"id\":\"o\",\"type\":\"gain\",\"input\":\"f.notch\"}", "0.1")
+    let plain = unit_clip("${tone},{\"id\":\"f\",\"type\":\"filter\",\"input\":\"t\",\"hz\":900,\"q\":2}", "0.1")
+    for i in 0u64..dry.len() {
+        assert unit_near(low[i][0u64] + high[i][0u64] + band[i][0u64], dry[i][0u64], 1.0e-4f32)
+        assert unit_near(low[i][0u64] + high[i][0u64], notch[i][0u64], 1.0e-4f32)
+        assert low[i][0u64] == plain[i][0u64]
+    }
+    let fixed = unit_clip("${tone},{\"id\":\"f\",\"type\":\"filter\",\"input\":\"t\",\"hz\":900}", "0.1")
+    let held = unit_clip("${tone},{\"id\":\"k\",\"type\":\"math\",\"op\":\"add\",\"a\":1,\"b\":1},{\"id\":\"f\",\"type\":\"filter\",\"input\":\"t\",\"hz\":{\"node\":\"k\",\"scale\":300,\"bias\":300}}", "0.1")
+    for i in 0u64..fixed.len() { assert fixed[i][0u64] == held[i][0u64] }
+}
+
+test "a stereo delay has its own time for each side" {
+    let hit = "{\"id\":\"c\",\"type\":\"clock\",\"triggers\":[{\"beat\":0}]}"
+    let d = unit_clip("${hit},{\"id\":\"d\",\"type\":\"stereoDelay\",\"input\":\"c\",\"left\":0.01,\"right\":0.02,\"feedback\":0.5,\"mix\":1}", "0.1")
+    assert d[0u64][0u64] == 0.0f32 && d[480u64][0u64] == 1.0f32 && d[480u64][1u64] == 0.0f32 && d[960u64][1u64] == 1.0f32
+    assert d[960u64][0u64] == 0.5f32 && d[1920u64][1u64] == 0.5f32
+    // 10.5 samples lie halfway between two.
+    let half = unit_clip("${hit},{\"id\":\"d\",\"type\":\"stereoDelay\",\"input\":\"c\",\"left\":0.00021875,\"feedback\":0,\"mix\":1}", "0.01")
+    assert unit_near(half[10u64][0u64], 0.5f32, 1.0e-3f32) && unit_near(half[11u64][0u64], 0.5f32, 1.0e-3f32)
+    let pong = unit_clip("${hit},{\"id\":\"l\",\"type\":\"gain\",\"input\":\"c\",\"pan\":-1},{\"id\":\"d\",\"type\":\"stereoDelay\",\"input\":\"l\",\"left\":0.01,\"feedback\":0.5,\"mix\":1,\"pingPong\":true}", "0.1")
+    assert pong[480u64][0u64] > 1.0f32 && pong[480u64][1u64] == 0.0f32 && pong[960u64][0u64] == 0.0f32 && pong[960u64][1u64] > 0.5f32
+}
+
+test "a mixer places its inputs and a shaper bends them" {
+    let two = "{\"id\":\"a\",\"type\":\"math\",\"op\":\"add\",\"a\":1,\"b\":0},{\"id\":\"b\",\"type\":\"math\",\"op\":\"add\",\"a\":0.5,\"b\":0}"
+    let m = unit_clip("${two},{\"id\":\"m\",\"type\":\"mixer\",\"gain\":2,\"inputs\":[{\"input\":\"a\",\"gain\":0.5,\"pan\":-1},{\"input\":\"b\",\"pan\":1}]}", "0.01")
+    assert unit_near(m[3u64][0u64], 1.41421356f32, 1.0e-5f32) && unit_near(m[3u64][1u64], 1.41421356f32, 1.0e-5f32)
+    let mono = unit_clip("${two},{\"id\":\"m\",\"type\":\"mixer\",\"inputs\":[\"a\",\"b\"]},{\"id\":\"o\",\"type\":\"gain\",\"input\":\"m.mono\"}", "0.01")
+    assert mono[3u64][0u64] == 1.5f32
+    let s = |mode: str| -> f32 { unit_clip("${two},{\"id\":\"s\",\"type\":\"shaper\",\"input\":\"b\",\"mode\":\"${mode}\",\"drive\":2}", "0.01")[3u64][0u64] }
+    assert unit_near(s("tanh"), 0.76159416f32, 1.0e-5f32) && s("soft") == 0.5f32 && s("cubic") == 1.0f32
+}
+
+test "an oscillator starts over on a sync and has a width" {
+    let w = unit_clip("{\"id\":\"t\",\"type\":\"oscillator\",\"wave\":\"square\",\"hz\":100,\"width\":0.25}", "1")
+    let up = 0u64
+    for i in 0u64..w.len() { if w[i][0u64] > 0.0f32 { up += 1u64 } }
+    assert up > 11800u64 && up < 12200u64
+    let plain = unit_clip("{\"id\":\"t\",\"type\":\"oscillator\",\"hz\":137}", "0.2")
+    let same = unit_clip("{\"id\":\"t\",\"type\":\"oscillator\",\"hz\":137,\"sync\":0}", "0.2")
+    for i in 0u64..plain.len() { assert unit_near(plain[i][0u64], same[i][0u64], 1.0e-5f32) }
+    let synced = unit_clip("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":600},{\"id\":\"t\",\"type\":\"oscillator\",\"hz\":137,\"sync\":\"c\"}", "0.3")
+    for i in 0u64..4800u64 { assert synced[i][0u64] == synced[i + 4800u64][0u64] && synced[i][0u64] == synced[i + 9600u64][0u64] }
+}
+
+test "a synced triangle stays centred from any phase" {
+    for phase in ["0", "0.25", "0.5"] {
+        // 50 Hz, started over at 300 samples into the eleventh wave
+        let w = unit_clip("{\"id\":\"t\",\"type\":\"oscillator\",\"wave\":\"triangle\",\"hz\":50,\"phase\":${phase},\"sync\":{\"keys\":[[0,0],[0.206229,0],[0.20625,1]]}}", "0.5")
+        for part in [0u64, 9900u64] {
+            let sum = 0.0
+            let lo = 0.0f32
+            let hi = 0.0f32
+            for i in part..part + 9600u64 {
+                sum += w[i][0u64].to_f64()
+                lo = std.f32.min(lo, w[i][0u64])
+                hi = std.f32.max(hi, w[i][0u64])
+            }
+            assert std.f64.abs(sum / 9600.0) < 0.002 && hi > 0.98f32 && hi <= 1.0f32 && lo < -0.98f32 && lo >= -1.0f32
+        }
+        assert unit_near(w[9899u64][0u64], w[299u64][0u64], 0.001f32)
+        for i in 0u64..9600u64 { assert unit_near(w[9900u64 + i][0u64], w[i][0u64], 0.001f32) }
+    }
+}
+
+test "grains start on a clock and say what is wrong" {
+    let wired = unit_clip("{\"id\":\"c\",\"type\":\"quartz\",\"bpm\":120},{\"id\":\"g\",\"type\":\"granular\",\"trigger\":\"c\",\"hz\":330,\"grainDuration\":0.04,\"voices\":16,\"seed\":7}", "0.75")
+    let one = unit_clip("{\"id\":\"g\",\"type\":\"quartzGranular\",\"bpm\":120,\"hz\":330,\"grainDuration\":0.04,\"voices\":16,\"seed\":7}", "0.75")
+    let peak = |pcm: [[f32; 2]], from: u64, to: u64| -> f32 {
+        let m = 0.0f32
+        for i in from..to { m = std.f32.max(m, std.f32.abs(pcm[i][0u64])) }
+        m
+    }
+    assert peak(wired.view_of(), 0u64, 1920u64) > 0.3f32 && peak(wired.view_of(), 2000u64, 24000u64) == 0.0f32
+    assert peak(wired.view_of(), 24000u64, 25900u64) > 0.3f32
+    for i in 0u64..wired.len() { assert wired[i][0u64] == one[i][0u64] && wired[i][1u64] == one[i][1u64] }
+
+    assert unit_error("{\"id\":\"c\",\"type\":\"clock\",\"tempo\":3}").contains("unknown field tempo")
+    assert unit_error("{\"id\":\"n\",\"type\":\"counter\"}").contains("needs trigger")
+    assert unit_error("{\"id\":\"e\",\"type\":\"adsr\"}").contains("needs a trigger or a gate")
+    assert unit_error("{\"id\":\"g\",\"type\":\"gain\",\"input\":\"g\"}").contains("cycle")
+    assert unit_error("{\"id\":\"a\",\"type\":\"math\",\"op\":\"add\",\"a\":\"b\",\"b\":1},{\"id\":\"b\",\"type\":\"math\",\"op\":\"add\",\"a\":\"a\",\"b\":1}").contains("cycle")
+    assert unit_error("{\"id\":\"c\",\"type\":\"clock\"},{\"id\":\"o\",\"type\":\"gain\",\"input\":\"c.tempo\"}").contains("missing input c.tempo")
+    assert unit_error("{\"id\":\"c\",\"type\":\"clock\",\"bpm\":5}").contains("must be in 10")
+}
+
+test "grains read a recording, and the clip preview plays a graph with the new nodes" {
+    let cfg = "{\"graphs\":{\"g\":{\"duration\":0.5,\"gain\":1,\"fade\":0,\"nodes\":[{\"id\":\"c\",\"type\":\"clock\",\"bpm\":240},{\"id\":\"n\",\"type\":\"granular\",\"file\":\"tone\",\"trigger\":\"c\",\"grainDuration\":0.05,\"seed\":3},{\"id\":\"m\",\"type\":\"mixer\",\"inputs\":[\"n\"]}]}}}"
+    let wav = build_mono_pcm16_wav(48000u32, 9600u64, 500.0)
+    let .Ok(b) = GraphBank.compile(cfg) else { assert false; return }
+    assert b.ensure_clip("g") is .Err(_)
+    assert b.sample_ids().len() == 1u64 && b.bind_sample("tone", wav.view_of()) is .Ok(())
+    let .Ok(i) = b.ensure_clip("g") else { assert false; return }
+    assert b.cache[i].levels.peak > 0.1f32
+
+    let .Ok(plan) = SoundPlan.read(cfg) else { assert false; return }
+    assert plan.needs_bank() && plan.graph_plans.len() == 1u64 && plan.graph_plans[0u64].samples == 24000u32
+    assert plan.sample_files.len() == 1u64 && plan.sample_files[0u64] == "tone"
+    let .Ok(om) = OfflineMixer.new(cfg, 48000.0) else { assert false; return }
+    assert om.load_file("tone", wav.view_of()) is .Ok(_)
+    om.start(1u32, GUARD_SAMPLES)
+    let news = [SoundNews { tick: 1i64, kind: "audio", detail: "{\"cue\":\"g\"}" }]
+    om.tick(1u32, 0u64, SoundScene.new(), news, Vec.new<NamedSound>(), true)
+    let pcm = om.render_frames(12000u64)
+    let peak = 0.0f32
+    for k in 0u64..pcm.len() { peak = std.f32.max(peak, std.f32.abs(pcm[k])) }
+    assert peak > 0.05f32
+}
+
+test "a library node has new nodes in its body, and a graph reads its port" {
+    let .Ok(audio) = try std.json.Value.parse(r#"{"graphs":{"g":{"duration":0.2,"fade":0,"gain":1,"nodes":[{"id":"lfo","type":"clock","bpm":600},{"id":"p","type":"plugin","plugin":"x","node":"ping","inputs":{"when":"lfo"},"controls":{"level":{"node":"lfo.phase","scale":0.5}}}]}}}"#) else { assert false; return }
+    let .Ok(lib) = try std.json.Value.parse(r#"{"version":1,"nodes":{"ping":{"inputs":["when"],"controls":{"level":{"default":1,"min":0,"max":1}},"output":"m","nodes":[{"id":"e","type":"adsr","trigger":"when","attack":0,"decay":0.01,"sustain":0},{"id":"t","type":"oscillator","hz":{"node":"e.value","scale":100,"bias":300}},{"id":"m","type":"mixer","inputs":[{"input":"t","gain":"e"},{"input":"t","gain":{"control":"level"}}]}]}}}"#) else { assert false; return }
+    let libs = pe_codec.SortedMap.new<std.json.Value>()
+    let _ = libs.insert("x", move lib)
+    let linked = match linked_config_with(audio, libs) { .Ok(v) => move v, .Err(e) => { std.test.assert_eq("link", e, ""); return } }
+    let b = match move GraphBank.compile(linked.encode()) { .Ok(v) => move v, .Err(e) => { std.test.assert_eq("bank", e, ""); return } }
+    let .Ok(i) = b.ensure_clip("g") else { assert false; return }
+    assert b.cache[i].levels.peak > 0.2f32
+}
