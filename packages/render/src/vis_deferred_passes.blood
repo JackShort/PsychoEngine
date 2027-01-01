@@ -90,7 +90,7 @@ pub fn MaterialBinnedVisResolve.prepare_deferred(
         }
 
         // 4. Stage A Scenery G-Buffer @group(0) (includes `lights` for lamp meshes & `clusters` for decals)
-        let sc_entries = df_pick_entries(inputs.reads.view_of(), [0u32, 8u32, 9u32, 10u32, 11u32, 12u32, 28u32, 29u32])
+        let sc_entries = df_pick_entries(inputs.reads.view_of(), df.scenery_gbuf_reads.view_of())
         let sc_key = df_entries_digest(sc_entries.view_of())
         if df.scenery_gbuf_bg is .None || df.scenery_gbuf_key != sc_key {
             if df.scenery_gbuf_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
@@ -99,11 +99,7 @@ pub fn MaterialBinnedVisResolve.prepare_deferred(
         }
 
         // 5. Stage B1 Sun CSM/VSM @group(0) & @group(1)
-        let sun_entries = if df.vsm_forward_bound {
-            df_pick_entries(inputs.reads.view_of(), [0u32, 3u32, 37u32, 39u32, 64u32, 65u32, 66u32, 67u32, 68u32])
-        } else {
-            df_pick_entries(inputs.reads.view_of(), [0u32, 3u32, 37u32, 39u32])
-        }
+        let sun_entries = df_pick_entries(inputs.reads.view_of(), df.sun_reads.view_of())
         let sun_key = df_entries_digest(sun_entries.view_of())
         if df.sun_g0_bg is .None || df.sun_g0_key != sun_key {
             if df.sun_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
@@ -122,7 +118,7 @@ pub fn MaterialBinnedVisResolve.prepare_deferred(
 
         // 6. Stage B2a Mapped Shadow-Atlas Lamps (ZERO BVH!) & Stage B2b Traced Lamps (with exact mapped-lamp OOB fallback!)
         if df.lamps_mapped_pipe is .Some(lmp) {
-            let lm_entries = df_pick_entries(inputs.reads.view_of(), [0u32, 28u32, 29u32, 33u32, 34u32, 44u32, 45u32, 46u32])
+            let lm_entries = df_pick_entries(inputs.reads.view_of(), df.lamps_mapped_reads.view_of())
             let lm_key = df_entries_digest(lm_entries.view_of())
             if df.lamps_mapped_g0_bg is .None || df.lamps_mapped_g0_key != lm_key {
                 if df.lamps_mapped_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
@@ -140,11 +136,7 @@ pub fn MaterialBinnedVisResolve.prepare_deferred(
             }
         }
         if df.lamps_traced_pipe is .Some(lrp) {
-            let lr_entries = if df.signals.strip_traces {
-                df_pick_entries(inputs.reads.view_of(), [0u32, 23u32, 28u32, 29u32, 44u32, 45u32, 46u32, 47u32])
-            } else {
-                df_pick_entries(inputs.reads.view_of(), [0u32, 13u32, 23u32, 28u32, 29u32, 44u32, 45u32, 46u32, 47u32])
-            }
+            let lr_entries = df_pick_entries(inputs.reads.view_of(), df.lamps_traced_reads.view_of())
             let lr_key = df_entries_digest(lr_entries.view_of())
             if df.lamps_traced_g0_bg is .None || df.lamps_traced_g0_key != lr_key {
                 if df.lamps_traced_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
@@ -165,18 +157,7 @@ pub fn MaterialBinnedVisResolve.prepare_deferred(
 
         // 6b. Stage B2b Split Traced & Local-Box Reflections @group(0) & @group(1)
         // Full 4-cascade `df_hit_umbra` + `df_hit_lamps` parity with ZERO `sun_soft`/`lamp_soft` PCSS bloat!
-        let refl_wanted: Vec<u32> = [0u32, 3u32, 6u32, 22u32, 23u32, 32u32, 37u32, 39u32, 47u32]
-        if !df.signals.strip_traces { refl_wanted.push(13u32) }
-        if !df.signals.strip_lamps {
-            refl_wanted.push(28u32)
-            refl_wanted.push(29u32)
-            refl_wanted.push(33u32)
-            refl_wanted.push(34u32)
-            refl_wanted.push(44u32)
-            refl_wanted.push(45u32)
-            refl_wanted.push(46u32)
-        }
-        let refl_entries = df_pick_entries(inputs.reads.view_of(), refl_wanted.view_of())
+        let refl_entries = df_pick_entries(inputs.reads.view_of(), df.refl_reads.view_of())
         let refl_key = df_entries_digest(refl_entries.view_of())
         if df.refl_g0_bg is .None || df.refl_g0_key != refl_key {
             if df.refl_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
@@ -194,8 +175,8 @@ pub fn MaterialBinnedVisResolve.prepare_deferred(
             df.refl_g1_depth_id = inputs.depth_view.id
         }
 
-        // 7. Stage B3 Lean 6-Binding Full-Fidelity GI + IBL + Clearcoat + SSS + Hair + Sheen + Fog @group(0) & @group(1)
-        let gi_entries = df_pick_entries(inputs.reads.view_of(), [0u32, 6u32, 22u32, 23u32, 39u32, 47u32])
+        // 7. Stage B3 Lean Full-Fidelity GI + IBL + Clearcoat + SSS + Hair + Sheen + Fog @group(0) & @group(1)
+        let gi_entries = df_pick_entries(inputs.reads.view_of(), df.gi_reads.view_of())
         let gi_key = df_entries_digest(gi_entries.view_of())
         if df.gi_g0_bg is .None || df.gi_g0_key != gi_key {
             if df.gi_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
@@ -436,7 +417,7 @@ pub fn MaterialBinnedVisResolve.encode_deferred_stage_b(
         enc.end_compute_pass()
     }
 
-    // Pass B3a: Lean 6-Binding GI + IBL + Clearcoat + Aerial Fog (reads depth as texture, no depth attachment!)
+    // Pass B3a: Lean GI + IBL + Clearcoat + Aerial Fog (reads depth as texture, no depth attachment!)
     let gi_g1_opt = if did_lamps { df.gi_g1_bg_lit } else { df.gi_g1_bg_nolamp }
     enc.begin_wide_pass(
         "deferred_gi_ibl",
