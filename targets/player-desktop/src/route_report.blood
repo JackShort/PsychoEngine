@@ -4,13 +4,14 @@ namespace pe_player_desktop
 /// The ticks of one row of `pace` if the route names no other number: ten seconds of play
 priv const PACE_TICKS: u64 = 600u64
 
-/// How long each tick of a route took. A game that fills up slowly is judged by its last rows, not by the mean.
+/// How long each tick of a route took, and what its bodies did. A game that fills up slowly is judged by its last rows, not by the mean.
 struct RoutePace {
     ticks_ns: Vec<u64>
+    physics: Vec<world.PhysicsTally>
     row: u64
 }
 
-fn RoutePace.new() -> RoutePace { RoutePace { ticks_ns: [], row: PACE_TICKS } }
+fn RoutePace.new() -> RoutePace { RoutePace { ticks_ns: [], physics: [], row: PACE_TICKS } }
 
 /// Rows of as many ticks as `paceTicks` of the route says
 fn route_pace(route: std.json.Value) -> RoutePace {
@@ -33,9 +34,13 @@ fn write_moment(route: std.json.Value, report_path: str, arcade: world.Arcade, t
     .Ok(())
 }
 
-fn RoutePace.add(mut p: RoutePace, ns: u64) { p.ticks_ns.push(ns) }
+fn RoutePace.add(mut p: RoutePace, ns: u64, physics: world.PhysicsTally) {
+    p.ticks_ns.push(ns)
+    p.physics.push(physics)
+}
 
-/// `,"pace":[{"from":1,"to":600,"medianMs":..,"p95Ms":..,"maxMs":..}]`, or nothing without ticks
+/// `,"pace":[{"from":1,"to":600,"medianMs":..,"p95Ms":..,"maxMs":..,"physics":{"near":..,…}}]`, or nothing without ticks.
+/// The counts of `physics` are those of a tick, on average.
 fn RoutePace.push(p: RoutePace, mut jb: world.JsonBuf) {
     if p.ticks_ns.is_empty() { return }
     jb.push_raw(",\"pace\":[")
@@ -53,6 +58,15 @@ fn RoutePace.push(p: RoutePace, mut jb: world.JsonBuf) {
             jb.push_raw(",\"${name}\":")
             jb.push_f64(row[at].to_f64() / 1_000_000.0f64)
         }
+        jb.push_raw(",\"physics\":{")
+        for c in 0u64..11u64 {
+            let sum = 0u64
+            for t in from..to { sum += p.physics[t].named()[c].1 }
+            if c > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw("\"${p.physics[from].named()[c].0}\":")
+            jb.push_f64((sum * 10u64 / (to - from)).to_f64() / 10.0)
+        }
+        jb.push_byte(125u8)
         jb.push_byte(125u8)
         from = to
     }
