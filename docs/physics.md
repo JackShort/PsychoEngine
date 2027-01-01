@@ -165,6 +165,8 @@ Everything passes through a sensor. `overlaps` does this for chosen layers only:
 
 `layer`, `mask` and `group` come first: a pair that they rule out reports nothing. Terrain is never overlapped. Use `terrain: false` for that. A character that moves with `moveAndSlide` and the wheels of a vehicle pass through the same bodies. Queries such as rays ignore `overlaps` and find the body.
 
+An actor with a `Mover` heeds the `layer`, `mask` and `overlaps` of its own body too. What the body passes through is no wall, floor or ceiling to the mover. To stand on the terrain, the mask needs the `terrainLayer`. The mover climbs bodies on its `climbLayer` even if its mask leaves them out or it overlaps them.
+
 Change the mask with `f.set_overlaps(who, layers)`, or with the action of the same name between other actions. The change holds until the next one, also when a pool gives the actor out again. Setting a new mask wakes the body and what rests with it. Setting the same mask again does nothing, so a script may call it every tick.
 
 A pair that touches while it changes goes on with `stay`, and its `sensor` says what it is from that tick on. There is no extra `end` and `begin`. An `end` has the `sensor` of the last touch. A pair that becomes solid starts without stored impulses and is pushed apart if it is still deep inside. Wait for its `end` if that is not wanted.

@@ -1,0 +1,129 @@
+/// A mover heeds the layers of its own body: what that body passes through is no wall, floor or ceiling to it.
+namespace world
+
+priv const HERO_LAYER: u32 = 2u32
+priv const LIMB_LAYER: u32 = 4u32
+priv const STONE_LAYER: u32 = 8u32
+priv const VINE_LAYER: u32 = 16u32
+
+/// A mover's body and a slab, as some pair of them that is solid or passes.
+priv struct Meeting {
+    name: str
+    solid: bool
+    hero: Body
+    slab: Body
+}
+
+priv fn meeting(name: str, solid: bool) -> Meeting {
+    let cfg = MoverConfig.default()
+    let hero = Body.default()
+    hero.kind = .Kinematic
+    hero.shape = .Capsule { radius: cfg.capsule_radius, half_height: cfg.standing_half_height }
+    hero.layer = HERO_LAYER
+    let slab = Body.default()
+    slab.kind = .Static
+    slab.layer = LIMB_LAYER
+    Meeting { name: name.clone(), solid, hero, slab }
+}
+
+priv fn meetings() -> Vec<Meeting> {
+    let all = [meeting("solid", true), meeting("other overlap", true), meeting("own overlap", false)]
+    let list = all.to_vec()
+    list[1u64].hero.overlaps = STONE_LAYER
+    list[2u64].hero.overlaps = LIMB_LAYER
+    let m = meeting("slab's overlap", false)
+    m.slab.overlaps = HERO_LAYER
+    list.push(move m)
+    let m = meeting("own mask", false)
+    m.hero.mask = 0xffffffffu32 - LIMB_LAYER
+    list.push(move m)
+    let m = meeting("slab's mask", false)
+    m.slab.mask = 0xffffffffu32 - HERO_LAYER
+    list.push(move m)
+    list
+}
+
+/// A world with the slab, and a mover that stands at `feet`.
+priv fn meet(m: Meeting, half: [f32; 3], at: [f32; 3], feet: [f32; 3]) -> (Physics, MoverState) needs { std.test.Asserts } {
+    let w = Physics.default()
+    let slab = m.slab.clone_body()
+    slab.shape = .Box { half_extents: half }
+    assert w.insert("slab", slab, at, IDENTITY_QUAT) is .Ok(_)
+    let state = MoverState.from_feet(MoverConfig.default(), feet, 0.0f32)
+    assert w.insert("hero", m.hero, state.position, IDENTITY_QUAT) is .Ok(_)
+    (w, state)
+}
+
+priv fn seen(w: Physics, state: MoverState) -> MoverWorldProbe {
+    MoverWorldProbe.from_physics_for_state(
+        w, Terrain.flat(0.0f32), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32], state, [0.0f32, 0.0f32, 0.0f32], .Some("hero"),
+    )
+}
+
+test "a mover stops at a wall only if its body collides with it" {
+    for m in meetings().view_of() {
+        let (w, state) = meet(m, [3.0f32, 2.0f32, 0.1f32], [0.0f32, 2.0f32, 1.5f32], [0.0f32, 0.0f32, 0.0f32])
+        for _ in 0u32..120u32 {
+            let ahead = MoverInput.default()
+            ahead.move_dir = [0.0f32, 0.0f32, 1.0f32]
+            assert state.step_in_physics(
+                mut w, Terrain.flat(0.0f32), .Some("hero"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+                ahead, RootMotionDelta.none(), 1.0f32 / 60.0f32,
+            ) is .Ok(_)
+        }
+        std.test.assert_eq("stopped: ${m.name}", state.position[2u64] < 1.4f32, m.solid)
+        std.test.assert_eq("behind it: ${m.name}", state.position[2u64] > 2.0f32, !m.solid)
+    }
+}
+
+test "a mover stands on and ducks under only what its body collides with" {
+    for m in meetings().view_of() {
+        let (w, state) = meet(m, [2.0f32, 0.1f32, 2.0f32], [0.0f32, 2.9f32, 0.0f32], [0.0f32, 3.0f32, 0.0f32])
+        std.test.assert_eq("floor: ${m.name}", seen(w, state).ground.grounded, m.solid)
+        let (w, state) = meet(m, [2.0f32, 0.1f32, 2.0f32], [0.0f32, 1.5f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        let under = seen(w, state)
+        std.test.assert_eq("ceiling: ${m.name}", under.ground.headroom_blocked, m.solid)
+        // The ground itself still carries it
+        assert under.ground.grounded && std.f32.abs(under.ground.ground_y) < 0.001f32
+    }
+}
+
+test "a mover climbs what climbLayer names even if its body passes through that" {
+    for (layer, overlaps, mask, found) in [
+        (LIMB_LAYER, 0u32, 0xffffffffu32, true), (LIMB_LAYER, LIMB_LAYER, 0xffffffffu32, false),
+        (VINE_LAYER, VINE_LAYER, 0xffffffffu32, true), (VINE_LAYER, 0u32, HERO_LAYER, true),
+    ] {
+        let m = meeting("climb", false)
+        m.hero.overlaps = overlaps
+        m.hero.mask = mask
+        m.slab.layer = layer
+        m.slab.surface = .Some("climbable")
+        let (w, state) = meet(m, [3.0f32, 2.0f32, 0.1f32], [0.0f32, 2.0f32, 0.5f32], [0.0f32, 0.0f32, 0.0f32])
+        std.test.assert_eq("layer $layer, overlaps $overlaps, mask $mask", seen(w, state).climb.detected, found)
+    }
+}
+
+test "a planted foot finds all solid ground but what the body passes through" {
+    for m in meetings().view_of() {
+        let (w, _) = meet(m, [2.0f32, 0.1f32, 2.0f32], [0.0f32, 0.1f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        let sole = pe_math.Vec3.new(0.0f32, 0.1f32, 0.0f32)
+        let .Ok(.Some(on)) = cast_support_surface("hero", Terrain.flat(0.0f32), w, w.query_index(), sole, LocomotionRequest {}) else { assert false; return }
+        // The body of an actor that no physics moves often only tells what may hit it, so its mask says nothing of the floor
+        std.test.assert_eq("foot: ${m.name}", on.id == "slab", m.solid || m.name.ends_with("mask"))
+    }
+}
+
+test "a body that asks between two ticks leaves out what it passes through as well" {
+    for m in meetings().view_of() {
+        let (w, _) = meet(m, [2.0f32, 0.1f32, 2.0f32], [0.0f32, 3.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        for subtick in [Option<f32>.None, .Some(0.5f32)] {
+            let filter = w.filter_of(.Some("hero"))
+            filter.subtick = subtick
+            let .Ok(hits) = w.query(Terrain.flat(0.0f32), .Ray {
+                origin: [0.0f32, 5.0f32, 0.0f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 10.0f32, filter: move filter
+            }) else { assert false; return }
+            std.test.assert_eq("ray: ${m.name}", hits[0u64].id == "slab", m.solid)
+            assert hits[hits.len() - 1u64].id == GROUND_ID
+        }
+    }
+}

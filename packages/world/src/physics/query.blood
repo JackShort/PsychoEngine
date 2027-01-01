@@ -16,6 +16,10 @@ pub struct QueryFilter {
     pub hit_regions: bool = false
     /// Optional intra-tick interpolation fraction in `0.0..=1.0` (`0.0` = previous committed pose, `1.0` = current).
     pub subtick: Option<f32> = .None
+    /// The layers that the body which asks passes through, and its own, see `QueryFilter.of_body`. Without them a
+    /// body is found whatever it passes through.
+    pub overlaps: u32 = 0u32
+    pub own_layer: u32 = 0u32
 }
 
 pub fn QueryFilter.default() -> QueryFilter {
@@ -41,12 +45,35 @@ pub fn QueryFilter.clone_filter(f: QueryFilter) -> QueryFilter {
         limit: f.limit
         hit_regions: f.hit_regions
         subtick: f.subtick
+        overlaps: f.overlaps
+        own_layer: f.own_layer
     }
+}
+
+/// What a body finds that asks for itself: all that holds it up or stands in its way, and nothing that either passes
+/// through. It finds itself too, unless `ignore` names it.
+pub fn QueryFilter.of_body(b: Body) -> QueryFilter {
+    let f = QueryFilter.default()
+    f.layer = b.layer
+    f.mask = b.mask
+    f.overlaps = b.overlaps
+    f.own_layer = b.layer
+    f
+}
+
+/// The same for a body of this world, which does not find itself. Without a body of that name everything is found.
+pub fn Physics.filter_of(w: Physics, body: Option<str>) -> QueryFilter {
+    let .Some(id) = body else { return QueryFilter.default() }
+    let (known, place) = w.find_body(id)
+    let f = if known { QueryFilter.of_body(w.entries[place].view().body.view()) } else { QueryFilter.default() }
+    f.ignore = .Some(id.clone())
+    f
 }
 
 pub fn QueryFilter.admits(f: QueryFilter, id: str, body: Body) -> bool {
     if (body.layer & f.mask) == 0u32 || (body.mask & f.layer) == 0u32 { return false }
     if body.sensor && !f.sensors { return false }
+    if ((f.overlaps & body.layer) | (body.overlaps & f.own_layer)) != 0u32 { return false }
     if f.ignore is .Some(left_out) { if left_out == id { return false } }
     true
 }
@@ -111,6 +138,8 @@ fn Asked.new(shape: Shape, move built: std.Cow<Built>, p: pe_math.DVec3, q: pe_m
 fn Asked.filter(mut a: Asked, w: Physics, f: QueryFilter) {
     a.layer = f.layer
     a.mask = f.mask
+    a.overlaps = f.overlaps
+    a.own_layer = f.own_layer
     a.sensors = f.sensors
     a.ground = f.terrain
     if f.ignore is .Some(id) {
@@ -132,7 +161,7 @@ fn Asked.probe(a: Asked, plane: Option<Plane>) -> QueryProbe {
 
 /// Whether the body that asks passes through the other one, or the other through it.
 @inline(always)
-priv fn Asked.passes(a: Asked, b: Body) -> bool { ((a.overlaps & b.layer) | (b.overlaps & a.own_layer)) != 0u32 }
+fn Asked.passes(a: Asked, b: Body) -> bool { ((a.overlaps & b.layer) | (b.overlaps & a.own_layer)) != 0u32 }
 
 /// What the solid meets of one body. When `indexed` is true and `!a.led`, the query index
 /// already tested exact current bounds for all non-kinematic bodies.
