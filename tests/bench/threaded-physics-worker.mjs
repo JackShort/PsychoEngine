@@ -17,7 +17,7 @@ self.onmessage = async ({data}) => {
   }
 }
 
-async function measure({people, turns, ticks, threads, draw, busy}) {
+async function measure({people, route, turns, ticks, threads, draw, busy}) {
   for (let i = 0; i < busy; i++) new Worker('./worker.mjs', {type:'module'}).postMessage({busy:true})
   const module = await WebAssembly.compileStreaming(fetch('player_bg.wasm'))
   const {memory, exports:e} = p.initSync({module})
@@ -37,9 +37,14 @@ async function measure({people, turns, ticks, threads, draw, busy}) {
     }
   }
   await until(() => p.pe_cpu_async() && Atomics.load(cpu, HELPERS) === 4 && Atomics.load(cpu, RETIRING) && (most === 1 || Atomics.load(cpu, CREW) === most - 1))
-  const world = jointedCrowd(people)
-  const text = JSON.stringify(world)
-  const rows = threads.map(n => ({threads:n, tick:[], physics:[], rest:[], draw:[], crewed:0, game:new p.Game(text, new Uint8Array()), pending:new p.PendingTick()}))
+  const text = route ? await (await fetch('world.json')).text() : JSON.stringify(jointedCrowd(people))
+  const code = new Uint8Array(route ? await (await fetch('orders.venom')).arrayBuffer() : 0)
+  const world = JSON.parse(text)
+  const rows = threads.map(n => ({threads:n, tick:[], physics:[], rest:[], draw:[], crewed:0, game:new p.Game(text, code), pending:new p.PendingTick()}))
+  if (route) for (const {game} of rows) {
+    game.reset(route.seed, route.seat)
+    for (const command of route.commands) game.command(JSON.stringify(command))
+  }
   const renderer = draw ? await connect(rows[0].game) : null
   for (let turn = 0; turn < turns; turn++) {
     // Each turn begins with another thread count, so that none always follows the same one
