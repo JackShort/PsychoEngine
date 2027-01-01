@@ -64,9 +64,12 @@ priv fn level_pop(mut heap:Vec<LevelItem>)->Option<LevelItem> {
     .Some(top)
 }
 
+/// How much an error at this point counts, as a square.
+priv fn level_weight(w:LevelsWeb,p:u32)->f64 {if w.weight.is_empty() {1.0} else {w.weight[p.to_u64()]}}
+
 priv fn level_offer(mut queue:Vec<LevelItem>,w:LevelsWeb,u:u32,v:u32) {
     if w.plan(u,v) is .Some(plan) {
-        level_push(mut queue,LevelItem{u,v,stamp:[w.stamp[u.to_u64()],w.stamp[v.to_u64()]],cost:plan.cost})
+        level_push(mut queue,LevelItem{u,v,stamp:[w.stamp[u.to_u64()],w.stamp[v.to_u64()]],cost:plan.cost*level_weight(w,u)})
     }
 }
 
@@ -228,11 +231,20 @@ priv fn level_error(w:LevelsWeb,plan:LevelsPlan,sides:[u32])->(f64,Vec<(u32,Vec<
     (most,move result)
 }
 
+/// The same for a whole shell, whose points all belong to one part.
+priv fn level_shell_weight(w:LevelsWeb,faces:[u32])->f64 {
+    for t in faces {
+        let corner=w.triangles[t.to_u64()][0]
+        if corner!=LEVELS_NONE {return level_weight(w,w.point[corner.to_u64()])}
+    }
+    1.0
+}
+
 priv fn level_pending(w:LevelsWeb)->(LevelQueue,LevelRest) {
     let rest=level_rest(w)
     let queue=LevelQueue{open:[],gone:Vec.filled<bool>(rest.parts.len(),false),parked:[],again:0.0,spent:0.0}
     for i in 0..rest.parts.len() {
-        let cost=level_reach2(rest,i.to_u32(),queue.gone)
+        let cost=level_reach2(rest,i.to_u32(),queue.gone)*level_shell_weight(w,rest.parts[i].faces)
         level_push(mut queue.open,LevelItem{kind:LEVEL_SHELL,u:i.to_u32(),cost})
     }
     for k in 0..w.points.len() {
@@ -261,7 +273,7 @@ priv fn level_continue(mut w:LevelsWeb,mut queue:LevelQueue,rest:LevelRest,most:
 
         if edge.kind==LEVEL_SHELL {
             // A surface that lay just underneath may have gone by now.
-            let cost=level_reach2(rest,edge.u,queue.gone)
+            let cost=level_reach2(rest,edge.u,queue.gone)*level_shell_weight(w,rest.parts[edge.u.to_u64()].faces)
             if cost>edge.cost*1.0001 {
                 level_push(mut queue.open,LevelItem{kind:LEVEL_SHELL,u:edge.u,cost})
                 continue
@@ -281,7 +293,7 @@ priv fn level_continue(mut w:LevelsWeb,mut queue:LevelQueue,rest:LevelRest,most:
             let .Some(list)=level_crumb(w,edge.u) else {continue}
             if !w.spares(list) {continue}
             let (far,heirs)=level_missed(w,list)
-            let cost=kernel.max(far,level_extent2(w,list))
+            let cost=kernel.max(far,level_extent2(w,list))*level_weight(w,edge.u)
             if cost>edge.cost*1.0001 {
                 level_push(mut queue.open,LevelItem{kind:LEVEL_CRUMB,u:edge.u,cost})
                 continue
@@ -297,7 +309,7 @@ priv fn level_continue(mut w:LevelsWeb,mut queue:LevelQueue,rest:LevelRest,most:
         let sides=w.sides(plan.kept,plan.gone)
         let .Some((extra,spots))=level_sound(w,plan,sides,rest.charts) else {queue.parked.push((edge.u,edge.v));continue}
         let (deviation,witnesses)=level_error(w,plan,sides)
-        let real=(plan.cost+deviation+spots)*extra
+        let real=(plan.cost+deviation+spots)*extra*level_weight(w,edge.u)
         if real>error*error || real>edge.cost*1.0001 && !queue.open.is_empty() && queue.open[0].cost<real {
             let more=edge
             more.cost=real
@@ -311,7 +323,7 @@ priv fn level_continue(mut w:LevelsWeb,mut queue:LevelQueue,rest:LevelRest,most:
         for p in changed {
             for q in w.next(p) {level_offer(mut queue.open,w,std.num.min(p,q),std.num.max(p,q))}
             if changed.len()>1 && level_crumb(w,p) is .Some(list) {
-                level_push(mut queue.open,LevelItem{kind:LEVEL_CRUMB,u:p,cost:level_extent2(w,list)})
+                level_push(mut queue.open,LevelItem{kind:LEVEL_CRUMB,u:p,cost:level_extent2(w,list)*level_weight(w,p)})
             }
         }
         queue.spent=kernel.max(queue.spent,edge.cost)
