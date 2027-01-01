@@ -11,8 +11,10 @@
 #   1. Already installed with matching `compiler` stamp -> instant no-op.
 #   2. Prebuilt release tarball when `sha256.<platform>=<64hex>` is pinned in scripts/venom.pin -> ~3s.
 #   3. Matching installed compiler (library-only pin bump) -> builds only std-store (~5-15s).
-#   4. 1-stage cached bootstrap using the newest installed Venom as VENOM_SEED (~10-70s;
-#      auto-falls back to 2-stage upstream Blood with --opt 1 stage1 when needed).
+#   4. 1-stage cached bootstrap using the newest installed Venom as VENOM_SEED
+#      (auto-falls back to 2-stage upstream Blood with --opt 1 stage1 when needed), and then a build of the
+#      compiler with a profile of its own work. Takes about ten minutes, once per version. VENOM_PGO=0
+#      leaves the profile out: one to three minutes, and a compiler that is a fifth slower at `check`.
 set -eu
 die() { printf 'get-venom.sh: %s\n' "$*" >&2; exit 1; }
 
