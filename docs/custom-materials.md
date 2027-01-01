@@ -1,6 +1,6 @@
 # Custom programmable materials
 
-PsychoEngine provides first-class **Master Materials** (`Material`), zero-compile **Material Instances** (`MaterialInstance`), and reusable WGSL **Material Functions** (`MaterialFunction`) stored directly in the project (`materials`, `materialInstances`, `materialFunctions`). Authored materials participate natively in PBR shading (opaque and masked Masters via a decoupled 32 B/sample thin G-buffer + unified lighting pass; translucent, `Deep`/`Living`/`Hair`, and specialized surfaces via lazy forward shading), World Position Offset (`vertex`) displacement, clearcoat/sheen slabs, shadows, alpha cutouts, translucency, virtual textures, and deterministic 60 Hz gameplay overrides — and materials without shader code can be stored as texture assets with `material.bake`.
+PsychoEngine provides first-class **Master Materials** (`Material`), zero-compile **Material Instances** (`MaterialInstance`), and reusable WGSL **Material Functions** (`MaterialFunction`) stored directly in the project (`materials`, `materialInstances`, `materialFunctions`). Authored materials participate natively in PBR shading (opaque and masked Masters via a decoupled 32 B/sample thin G-buffer + unified lighting pass; translucent, `Deep`/`Living`/`Hair`, and specialized surfaces via lazy forward shading), World Position Offset (`vertex`) displacement, clearcoat/sheen slabs, shadows, alpha cutouts, translucency, virtual textures, and deterministic 60 Hz gameplay overrides — and materials that hold still can be stored as texture assets with `material.bake`.
 
 Run `pe guide materials` for a quick interactive summary, or `pe describe material.<op>` for exact JSON schemas. For built-in PBR surface families (`clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`), relief maps, and per-actor overrides, see [Surface response](materials.md). For full-screen compute and linear post-processing chains, see [Author a WebGPU pass](graphics.md).
 
@@ -28,7 +28,7 @@ All material authoring operations are available through `pe`, MCP (`material_*`)
 | `material.instance` | Create or replace a data-only `MaterialInstance` in `materialInstances` inheriting from `parent` (zero shader compile). |
 | `material.function` | Create or replace a reusable WGSL `MaterialFunction` in `materialFunctions`. |
 | `material.presets` | List or install the starter library of 4 `MaterialFunction`s and 9 programmable `Material`s (including 3 WPO presets: `wind_flag`, `magma_wave`, `breathing_membrane`). |
-| `material.bake` | Store a `Material` or `MaterialInstance` without `surface` or `mask` code as a project `"surface"` texture asset (`512`, `1024`, `2048`, `4096` or `8192`, optional `virtual: true` and cutout flags). |
+| `material.bake` | Store a `Material` or `MaterialInstance` as a project `"surface"` texture asset (`512`, `1024`, `2048`, `4096` or `8192`, optional `virtual: true` and cutout flags). One with `surface` or `mask` code needs the native player and a graphics card. |
 | `material.inspect` | Inspect stored `materials`, `materialInstances`, and `materialFunctions`, including resolved parameter values, packed `paramLayout`, references, and static op costs. |
 | `material.remove` | Remove a `Material`, `MaterialInstance`, or `MaterialFunction`. Rejects removal if another material, instance, terrain layer, or entity still references it unless updated together in `scene.patch`. |
 
@@ -116,20 +116,22 @@ Save it as `bronze.venom` and run it with `pe --session "$SID" script.run bronze
 
 `material.bake` stores a `Material` or `MaterialInstance` as a `"surface"` texture asset in `assets`, in one revision with its file:
 
-- **What it takes:** `color`, `roughness`, `metallic`, `opacity`, `wetness`, and the pictures of `baseSurface` with their normals. `tileScale` repeats those pictures.
-- **What it refuses:** a material with its own `surface` or `mask` code. That code runs on the graphics card only, so the operation answers `unsupported_material`. Keep such a material live, or make its textures in another program and import them with `asset.import`. The built-in presets such as `procedural_brick` have code, too.
+- **What it takes:** `color`, `roughness`, `metallic`, `opacity`, and the pictures of `baseSurface` with their normals. `tileScale` repeats those pictures. `wetness` says how wet the scene is, 0 if left out, and the material's own `wetness` scales it as it does in rain.
+- **Shader code:** the native player (`./scripts/native.sh`) paints a material with `surface` or `mask` code on the graphics card. It compiles this one shader and draws no scene. Params, `MaterialFunction`s, `surface` params, `oe_*` helpers and derivatives (`dpdx`, `dpdy`, `fwidth`) work as in a scene, and `o.opacity` becomes the alpha. `p.seconds` is 0, `p.position` is `(u, 0, v)` and `p.vertex_color` is white. `o.ao` darkens the color, as it does for an imported surface.
+- **Without a player or a card:** a material with code is refused with `missing_player` or `no_graphics_card`, and nothing is stored. The other materials need neither.
+- **Directions:** `p.uv` is `(0, 0)` in the upper left corner of the texture, `u` grows to the right and `v` downwards. On a [decal](lighting-depth.md#decals) `u` grows along the box's +X and `v` along its +Z, so on a wall that the box's −Z points up, `v = 0` is at the top.
 - **What it leaves out:** emission, and the shape from `vertex` code. The answer says `unavailable` if the material glows. Set `emission` on the material that uses the baked surface.
 - **Resolution and virtual streaming:** `edge` is `512` (default), `1024`, `2048`, `4096` or `8192`. Pass `virtual: true` with `1024` or `2048` to stream bordered tiles through the [virtual texture cache](virtual-texturing.md). `4096` and `8192` always stream as virtual tiles.
 - **Cutouts:** a `blend: "masked"` material gets the cutout flag with its `cutoff`, and smaller levels that keep its coverage. The baked surface then works on foliage cards and terrain `cover`.
 
-Bake when several looks of one imported surface have to serve as `"surface"` assets, such as for terrain layers and decals, or when you want 4K tile streaming. Keep a material live when it has code, moves, or changes from gameplay.
+Bake when a look has to serve as a `"surface"` asset, such as for terrain layers and decals, when its code costs too much in each frame, or when you want 4K tile streaming. Keep a material live when it moves, changes from gameplay, or depends on the view or on its place in the world.
 
 ```sh
 # Store a darker, wet version of an imported brick surface as a 2K virtual surface
 pe --session "$SID" material.set --base "$REV" --id wet_brick \
   --material '{"baseSurface":"brick","color":"#8a8a8a","roughness":0.7,"wetness":0.6}' --key wet-brick-1
 pe --session "$SID" material.bake --base "$REV2" --id wet_brick_tex --material wet_brick \
-  --edge 2048 --virtual true --key bake-wet-brick-1
+  --edge 2048 --virtual true --wetness 1 --key bake-wet-brick-1
 ```
 
 Once baked, assign `"wet_brick_tex"` anywhere a `"surface"` asset is accepted — `Visual.material`, `Terrain.surfaces`, decals, or another material's `baseSurface` / `surface` parameter.

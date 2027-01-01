@@ -1,0 +1,103 @@
+namespace engine
+
+const STRIPES: str = "{\"blend\":\"translucent\",\"params\":{\"wide\":{\"kind\":\"scalar\",\"default\":8}},\"surface\":\"var o=oe_surface(p); o.base=vec3f(step(.5,fract(p.uv.x*params.wide))); o.opacity=p.uv.y; return o;\"}"
+
+/// Stands for a host with a graphics card: it paints red on the left, green on the right, with opacity growing downwards.
+priv layer PaintingErrands: Errands needs { Errands } {
+    fn paint(_root: str, job: MaterialPaint) -> Result<PaintedPlanes, EngineFault> {
+        if !job.shader.contains("params.wide") || job.params.is_empty() || job.params[0u64] != 8.0f32 { return .Err(EngineFault.new("wrong_job", "the shader or its values are not those of the material")) }
+        let side = job.edge.to_u64()
+        let bytes = side * side * 4u64
+        let (color, response, light) = (Vec.with_capacity<u8>(bytes), Vec.with_capacity<u8>(bytes), Vec.with_capacity<u8>(bytes))
+        for y in 0u64..side {
+            for x in 0u64..side {
+                let left = x < side / 2u64
+                for b in [if left { 200u8 } else { 0u8 }, if left { 0u8 } else { 200u8 }, 0u8, (y * 255u64 / (side - 1u64)).to_u8()] { color.push(b) }
+                for b in [178u8, 128u8, 77u8, 0u8] { response.push(b) }
+                for b in [0u8, 0u8, 0u8, 255u8] { light.push(b) }
+            }
+        }
+        .Ok(PaintedPlanes { color: move color, response: move response, light: move light })
+    }
+    fn keep(_root: str, _file: pe_plugin.KeptFile) -> Result<(), EngineFault> { .Ok(()) }
+    ..
+}
+
+priv fn striped_service() -> (EngineService, str) needs { std.sys.Fs, std.test.Asserts } {
+    let p = changed_game("game.json", "\"play\": {", "\"play\": {")
+    assert p.put_record("materials/stripes.json", .Some(STRIPES)) is .Ok(_)
+    let svc = EngineService.local("stripes", p)
+    let opened = match svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\"]}") { .Ok(o) => o, .Err(f) => f.message }
+    (move svc, j_opt_str(object_value(opened), "session") ?? "")
+}
+
+priv fn asked_bake(session: str, base: str, key: str, more: str) -> str {
+    "{\"session\":\"${session}\",\"base\":\"${base}\",\"requestKey\":\"${key}\",\"material\":\"stripes\",\"id\":\"striped\",\"edge\":1024${more}}"
+}
+
+test "material.bake keeps what a graphics card has painted, and answers with the revision" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Errands.Folderless } {
+        let (svc, session) = striped_service()
+        let before = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+        provide { PaintingErrands } {
+            // A trial changes nothing
+            let tried = match svc.run("material.bake", asked_bake(session, before, "try", ",\"dryRun\":true")) { .Ok(j) => object_value(j), .Err(f) => { std.test.assert_eq("dry run: ${f.code}: ${f.message}", false, true); return } }
+            assert svc.store.branch_head("main") is .Ok(r) && r == before
+            assert (try tried.get("details")).is_ok()
+            let done = match svc.run("material.bake", asked_bake(session, before, "keep", "")) { .Ok(j) => object_value(j), .Err(f) => { std.test.assert_eq("bake: ${f.code}: ${f.message}", false, true); return } }
+            let revision = j_opt_str(done, "revision") ?? ""
+            assert !revision.is_empty() && revision != before
+            let details = done.get("details")?
+            std.test.assert_eq("edge", j_opt_f64(details, "edge", 0.0), 1024.0)
+            assert j_opt_bool(details, "hasAlpha", false) && !j_opt_bool(details, "hasEmission", true)
+            let kept = match svc.store.read_revision(revision) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+            assert kept.assets.get_view("striped") is .Some(a) && a.format == "surface"
+            // The same request again is the same answer, and no second revision
+            assert svc.run("material.bake", asked_bake(session, before, "keep", "")) is .Ok(_)
+            assert svc.store.branch_head("main") is .Ok(r) && r == revision
+        }
+    }
+}
+
+test "the bytes of a baked surface have the painted pattern, its opacity and its response" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Errands.Folderless } {
+        let p = changed_game("game.json", "\"play\": {", "\"play\": {")
+        assert p.put_record("materials/stripes.json", .Some(STRIPES)) is .Ok(_)
+        assert drawing_code(p, "stripes") is .Ok(.Some(_))
+        // One in a single piece, and one in tiles, which is read back in its finest level
+        for (edge, tiled) in [(512u32, false), (1024u32, true)] {
+            let opts = BakeMaterialOptions { edge, wetness: 0.0f32, tile_scale: 1.0f32, virtual_texture: tiled, slot: .None }
+            let planes = provide { PaintingErrands } {
+                match painted_material_planes("", p, "stripes", pe_codec.SortedMap.new<BakeSurfaceInput>(), opts) { .Ok(v) => move v, .Err(f) => { std.test.assert_eq("planes: ${f.message}", false, true); return } }
+            }
+            assert planes.default_flags & art.MAT_FLAG_ALPHA != 0u32
+            let baked = match add_baked_surface(mut p, "striped", "stripes", opts, planes) { .Ok(b) => move b, .Err(f) => { std.test.assert_eq("cook: ${f.message}", false, true); return } }
+            let raw = baked.mat1_bytes.view_of()
+            let read = match BakeSurfaceInput.read(raw, edge) { .Ok(s) => move s, .Err(f) => { std.test.assert_eq("read: ${f.message}", false, true); return } }
+            assert read.width == edge && baked.is_virtual == tiled
+            let at = |u: f32, v: f32| -> u64 { ((v * read.height.to_f32()).to_u64() * read.width.to_u64() + (u * read.width.to_f32()).to_u64()) * 4u64 }
+            let (left, right) = (at(0.25f32, 0.75f32), at(0.75f32, 0.75f32))
+            assert read.color[left] > 180u8 && read.color[left + 1u64] < 25u8
+            assert read.color[right] < 25u8 && read.color[right + 1u64] > 180u8
+            let (top, bottom) = (read.color[at(0.5f32, 0.1f32) + 3u64], read.color[at(0.5f32, 0.9f32) + 3u64])
+            assert top < 40u8 && bottom > 215u8
+            // The normal leans along u, the roughness stays
+            assert read.response[left] > 165u8 && read.response[left] < 190u8
+            assert read.response[left + 2u64] > 65u8 && read.response[left + 2u64] < 90u8
+        }
+    }
+}
+
+test "a material written in WGSL is refused without a graphics card, and never becomes one flat colour" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Errands.Folderless } {
+        let (svc, session) = striped_service()
+        let head = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+        assert svc.run("material.bake", asked_bake(session, head, "k", "")) is .Err(EngineFault { code: "no_graphics_card", .. })
+        assert svc.store.branch_head("main") is .Ok(r) && r == head
+        let p = match svc.store.read_revision(head) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let none = pe_codec.SortedMap.new<BakeSurfaceInput>()
+        assert bake_material_planes(p, "stripes", none, BakeMaterialOptions.default_with(512u32)) is .Err(EngineFault { code: "unsupported_material", .. })
+        // The service alone has no files to keep a surface in, and says so
+        assert svc.call("material.bake", asked_bake(session, head, "k2", "")) is .Err(EngineFault { code: "no_folder", .. })
+    }
+}
