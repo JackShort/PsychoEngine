@@ -1,5 +1,6 @@
-// The two ways to hand work to idle workers in the threaded browser player: ranges that the caller
-// joins (PreparePool.par_chunks_mut) and stages beside the caller's own (PreparePool.alongside).
+// The ways to hand work to other workers in the threaded browser player: ranges that the caller
+// joins (PreparePool.par_chunks_mut), stages beside the caller's own (PreparePool.alongside), and
+// the parallel calls of std.sync.SimPool, which the crew of the simulation answers.
 // Compiles packages/pe-codec/src/web_prepare.blood through scripts/wasm_stage.py --custom-threads
 // and runs it on Node.js worker_threads that share a WebAssembly.Memory.
 import assert from 'node:assert/strict'
@@ -13,14 +14,15 @@ import {fileURLToPath} from 'node:url'
 import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const ACTIVE = 1, CLOSING = 2, SERVED = 4
+const ACTIVE = 1, CLOSING = 2, SERVED = 4, CREWED = 37
+const PULSE = 192, READY = 193, MOST = 194, PARKED = 195
 
 function enter(mod, memory, thread) {
   const e = new WebAssembly.Instance(mod, {env: {memory}}).exports
   e.__stack_pointer.value = thread.stack
   e.__wasm_init_tls(thread.tls)
   e.pe_thread_lane(thread.role)
-  return {e, cpu: new Int32Array(memory.buffer, e.pe_thread_control(), 192)}
+  return {e, cpu: new Int32Array(memory.buffer, e.pe_thread_control(), 224)}
 }
 
 if (!isMainThread) {
@@ -31,6 +33,23 @@ if (!isMainThread) {
     let value = 0n
     try { value = e[run.name](...run.args) } catch { failed = true; e.pe_prepare_stopped() }
     parentPort.postMessage({failed, value})
+  } else if (thread.role === 5) {
+    Atomics.add(cpu, READY, 1)
+    let faults = 0
+    while (!Atomics.load(cpu, CLOSING)) {
+      const pulse = Atomics.load(cpu, PULSE)
+      try {
+        e.pe_crew_help()
+        Atomics.add(cpu, PARKED, 1)
+        Atomics.wait(cpu, PULSE, pulse)
+        Atomics.sub(cpu, PARKED, 1)
+      } catch {
+        faults++
+        e.pe_prepare_stopped()
+      }
+    }
+    Atomics.sub(cpu, READY, 1)
+    parentPort.postMessage({faults})
   } else {
     Atomics.add(cpu, ACTIVE, 1)
     Atomics.notify(cpu, ACTIVE)
@@ -103,6 +122,80 @@ pub fn t_stages(rounds: u64, upto: u64) -> u64 {
     let sum = 0u64
     for i in 0u64..rounds { sum += stages(i % 3u64 == 1u64, upto) }
     sum
+}
+
+priv struct Isle { at: u64, marks: Vec<u64> }
+
+// As an island of the physics: a job with room of its own that it gives back to the caller.
+priv fn Isle.solve(mut isle: Isle, rounds: u64) {
+    let sum = isle.at
+    for i in 0u64..rounds {
+        sum = (sum ^ (sum << 7u64) ^ i).wrapping_mul(6364136223846793005u64)
+        if i % 64u64 == 0u64 { isle.marks.push(sum) }
+    }
+    let said = "\${sum} after \${rounds}"
+    isle.at = sum ^ said.len()
+}
+
+priv fn isles(n: u64) -> Vec<Isle> {
+    let all: Vec<Isle> = []
+    for i in 0u64..n { all.push(Isle { at: i + 1u64, marks: [] }) }
+    all
+}
+
+priv fn told(all: Vec<Isle>) -> u64 {
+    let sum = 0u64
+    for isle in all {
+        sum = sum.wrapping_mul(31u64) ^ isle.at
+        for m in isle.marks { sum = sum.wrapping_mul(31u64) ^ m }
+    }
+    sum
+}
+
+@export("t_pool")
+pub fn t_pool(ticks: u64, n: u64, rounds: u64) -> u64 {
+    let out = 0u64
+    for tick in 0u64..ticks {
+        let all = isles(n)
+        std.sync.SimPool.par_chunks_mut<Isle>(mut all.items.slice_mut(0u64, n), 1u64, |at: u64, mut part: [Isle]| {
+            part[0u64].solve(rounds + at % 5u64 * 64u64)
+            // Inside of a job everything stays on its thread
+            if at % 7u64 == 0u64 {
+                std.sync.SimPool.par_chunks_mut<u64>(mut part[0u64].marks, 2u64, |k: u64, mut two: [u64]| {
+                    for i in 0u64..two.len() { two[i] ^= k + tick }
+                })
+            }
+        })
+        let seen = std.sync.Atomic.new<u64>(0u64)
+        std.sync.SimPool.par_ranges(n * 64u64, 16u64, |lo: u64, hi: u64| {
+            for i in lo..hi { let _ = std.sync.Atomic.fetch_add<u64>(seen, i * i, std.sync.Ordering.Relaxed) }
+        })
+        out = out.wrapping_mul(31u64) ^ told(all) ^ std.sync.Atomic.load<u64>(seen, std.sync.Ordering.Relaxed)
+    }
+    out
+}
+
+// Threads that the caller may count on, and in the higher half the most that a job of it may
+@export("t_width")
+pub fn t_width(n: u64) -> u64 {
+    let inner = Vec.filled<u64>(n, 0u64)
+    std.sync.SimPool.par_chunks_mut<u64>(mut inner.items.slice_mut(0u64, n), 1u64, |_: u64, mut one: [u64]| {
+        one[0u64] = std.sync.SimPool.configured_threads()
+    })
+    let most = 0u64
+    for w in inner { most = std.num.max(most, w) }
+    std.sync.SimPool.configured_threads() | (most << 32u64)
+}
+
+@export("t_pool_fault")
+pub fn t_pool_fault(at: u64) -> u64 {
+    let all = isles(64u64)
+    let blank: Vec<u64> = []
+    std.sync.SimPool.par_chunks_mut<Isle>(mut all.items.slice_mut(0u64, 64u64), 1u64, |i: u64, mut part: [Isle]| {
+        part[0u64].solve(4096u64)
+        if i == at { part[0u64].at = blank[i] }
+    })
+    told(all)
 }
 
 @export("t_fault")
@@ -223,8 +316,9 @@ function build() {
   return new WebAssembly.Module(bytes)
 }
 
-/** `helpers` idle workers, and one more that runs `name(...args)` as the drawing thread or the simulation. */
-async function run(mod, helpers, role, name, args, {verifyAfter = false} = {}) {
+/** `helpers` idle workers, and one more that runs `name(...args)` as the drawing thread or the simulation.
+ * `crew` more belong to the simulation, which uses at most `most` threads. */
+async function run(mod, helpers, role, name, args, {verifyAfter = false, crew = 0, most = 0, then = ['t_stages', [3n, 200n]]} = {}) {
   const memory = new WebAssembly.Memory({initial: 256, maximum: 65536, shared: true})
   const main = new WebAssembly.Instance(mod, {env: {memory}}).exports
   main.__wasm_call_ctors?.()
@@ -234,29 +328,32 @@ async function run(mod, helpers, role, name, args, {verifyAfter = false} = {}) {
     return {role, stack: (main.blood_alloc(size, 16) >>> 0) + size,
       tls: main.blood_alloc(Math.max(16, main.__tls_size.value), Math.max(16, main.__tls_align.value)) >>> 0}
   }
-  const cpu = new Int32Array(memory.buffer, main.pe_thread_control(), 192)
+  const cpu = new Int32Array(memory.buffer, main.pe_thread_control(), 224)
+  Atomics.store(cpu, MOST, most)
   const start = data => {
     const w = new Worker(fileURLToPath(import.meta.url), {workerData: {mod, memory, ...data}})
     return new Promise((done, fail) => { w.once('message', done); w.once('error', fail) })
   }
-  const crew = Array.from({length: helpers}, () => start({thread: thread(2)}))
-  while (Atomics.load(cpu, ACTIVE) < helpers) await new Promise(r => setTimeout(r, 2))
+  const idle = [...Array(helpers).fill(2), ...Array(crew).fill(5)].map(role => start({thread: thread(role)}))
+  while (Atomics.load(cpu, ACTIVE) < helpers || Atomics.load(cpu, READY) < crew) await new Promise(r => setTimeout(r, 2))
   const told = await start({thread: thread(role), run: {name, args}})
   // In Venom v17, a thread whose export trapped keeps its per-thread entry lock set (`04adb4e03`)
   // and refuses further calls; verify on a fresh caller thread that the shared lanes and helper
   // workers still work cleanly afterwards.
   let after = 0n
   if (verifyAfter) {
-    const followUp = await start({thread: thread(role), run: {name: 't_stages', args: [3n, 200n]}})
+    const followUp = await start({thread: thread(role), run: {name: then[0], args: then[1]}})
     assert.equal(followUp.failed, false, 'lanes must work again afterwards')
     after = followUp.value
   }
-  const served = Atomics.load(cpu, SERVED)
+  const served = Atomics.load(cpu, SERVED), crewed = Atomics.load(cpu, CREWED)
   Atomics.store(cpu, CLOSING, 1)
-  Atomics.add(cpu, 0, 1)
-  Atomics.notify(cpu, 0)
-  const faults = (await Promise.all(crew)).reduce((n, c) => n + c.faults, 0)
-  return {...told, after, served, faults}
+  for (const pulse of [0, PULSE]) {
+    Atomics.add(cpu, pulse, 1)
+    Atomics.notify(cpu, pulse)
+  }
+  const faults = (await Promise.all(idle)).reduce((n, c) => n + c.faults, 0)
+  return {...told, after, served, crewed, faults, bytes: memory.buffer.byteLength}
 }
 
 if (isMainThread) {
@@ -273,6 +370,50 @@ if (isMainThread) {
       assert.equal(got.value, alone.value, `${helpers} workers, role ${role}`)
       assert.ok(got.served > 0, 'the workers did something')
       assert.equal(got.faults, 0)
+    }
+  })
+
+  test('SimPool gives the same bits on one thread and with a crew', async () => {
+    const args = [40n, 96n, 3000n]
+    const alone = await run(mod, 0, 1, 't_pool', args)
+    assert.equal(alone.failed, false)
+    assert.equal(alone.crewed, 0)
+    for (const crew of [1, 3, 7]) {
+      const got = await run(mod, 2, 1, 't_pool', args, {crew})
+      assert.deepEqual([got.failed, got.value, got.faults], [false, alone.value, 0], `a crew of ${crew}`)
+      assert.ok(got.crewed >= crew, 'the crew took part')
+      assert.equal(got.served, 0, 'no draw helper did')
+    }
+    // The drawing thread, and a simulation that runs there, have the draw helpers.
+    const drawn = await run(mod, 3, 0, 't_pool', args, {crew: 2})
+    assert.deepEqual([drawn.value, drawn.crewed], [alone.value, 0])
+    assert.ok(drawn.served > 0)
+  })
+
+  test('a crew that works for hours takes no more memory', async () => {
+    const [short, long] = [await run(mod, 0, 1, 't_pool', [200n, 96n, 1n], {crew: 3}), await run(mod, 0, 1, 't_pool', [30000n, 96n, 1n], {crew: 3})]
+    assert.equal(long.failed, false)
+    assert.ok(long.crewed > 10000)
+    assert.ok(long.bytes <= short.bytes + 4194304, `${short.bytes} bytes, then ${long.bytes}`)
+  })
+
+  test('the simulation counts its crew up to the limit, and a job counts itself', async () => {
+    for (const [helpers, crew, most, role, width] of [
+      [3, 0, 0, 1, 1], [3, 5, 0, 1, 6], [3, 5, 1, 1, 1], [3, 5, 4, 1, 4], [3, 5, 9, 1, 6], [3, 5, 2, 0, 4],
+    ]) {
+      const got = await run(mod, helpers, role, 't_width', [64n], {crew, most})
+      const inside = width > 1 ? 1n : BigInt(width)
+      assert.equal(got.value, BigInt(width) | inside << 32n, JSON.stringify({helpers, crew, most, role}))
+    }
+    assert.equal((await run(mod, 2, 1, 't_pool', [10n, 64n, 2000n], {crew: 5, most: 1})).crewed, 0)
+  })
+
+  test('a job of SimPool that fails ends the tick and leaves a crew that works again', async () => {
+    const then = ['t_pool', [5n, 32n, 500n]]
+    const sound = (await run(mod, 0, 1, ...then)).value
+    for (const crew of [0, 1, 4]) for (const at of [0n, 31n, 63n]) {
+      const got = await run(mod, 0, 1, 't_pool_fault', [at], {crew, verifyAfter: true, then})
+      assert.deepEqual([got.failed, got.after], [true, sound], `a crew of ${crew}, fault ${at}`)
     }
   })
 

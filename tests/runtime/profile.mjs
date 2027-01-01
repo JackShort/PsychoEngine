@@ -293,7 +293,8 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
   const scale=fixed?1:args.scale??'auto'
   const frameLimit=args.frameLimit??'auto'
   if(frameLimit!=='auto'&&(!portable||![30,40,60,90,120].includes(frameLimit)))throw Error('Fixed frameLimit requires a supported cap and portable UI')
-  report.settings={warm,duration,link,scale,frameLimit,route:args.actions?'custom':workload.name||'play',
+  const threads=args.threads??null
+  report.settings={warm,duration,link,scale,frameLimit,threads,route:args.actions?'custom':workload.name||'play',
     project:manifest.project,startNode,schedule,motion:true,portable,protocol:3,
     ...(captureAt.length&&{captureAt})}
   if(replay){
@@ -302,7 +303,8 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
     Object.assign(report.settings,{route:'recording',startNode:null,replay:report.replay.sha256,fixedStep:!!args.fixedStep})
   }
   if(own&&args.profile&&!portable)throw Error('An explicit quality profile requires a portable interface')
-  await page.addInitScript(({profile,scale,frameLimit,own,fixed,explicit})=>{
+  await page.addInitScript(({profile,scale,frameLimit,threads,own,fixed,explicit})=>{
+     if(threads)localStorage.setItem('game.simulation.threads',String(threads))
      if(!own){
         if(frameLimit!=='auto')localStorage.setItem('game.renderer.cadence',String(frameLimit))
         localStorage.setItem('game.renderer.profile',profile)
@@ -333,7 +335,7 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
             }
          }
      }).observe({type:'mark',buffered:true})
-  },{profile:report.profile,scale,frameLimit,own,fixed,explicit:args.profile})
+  },{profile:report.profile,scale,frameLimit,threads,own,fixed,explicit:args.profile})
   let cold
   const load=async()=>{
     const bytes=transfer.bytes
