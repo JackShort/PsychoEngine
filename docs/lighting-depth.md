@@ -363,7 +363,7 @@ Blood, soot, tracks and other marks that no rule changes or takes away again go 
 
 A stain takes `translation`, `rotation`, `size`, `color`, `opacity`, `shape`, `edge`, `roughness` and `texture`. It paints what faces its local +Y, on everything there that takes decals, and stays in place for good. `clear` wipes all of them. Anything that fades, moves with an actor or is changed later is a `spawn`. Of a texture only the color and the alpha count. The film makes its own relief.
 
-Each square has 128 texels a side and takes 66 KiB. Texels are 4 mm up to 14 m from the eye, 16 mm up to 56 m and 64 mm up to 224 m. Squares go to the nearest paint first, and what has no fine square shows the next larger texels, so a small budget softens the far paint and drops none. At most 24 squares and 4096 stains are painted per picture, nearest first, so a level that opens with many of them fills in over the first pictures.
+Each square has 128 texels a side and takes 66 KiB. Texels are 4 mm up to 14 m from the eye, 16 mm up to 56 m and 64 mm up to 224 m. Squares go to the nearest paint first, and what has no fine square shows the next larger texels, so a small budget softens the far paint and drops none. A picture paints only the parts of the squares that got new stains, in up to 256 squares, and no more in all than 24 whole squares hold. It takes up at most 4096 stains. Both go nearest first, so a level that opens with many of them fills in over the first pictures.
 
 ### Limits
 
