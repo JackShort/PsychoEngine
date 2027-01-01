@@ -27,6 +27,8 @@ pub struct TraceCover {
     pub opacity: Option<f32>
     /// Whether a program of its own draws it
     pub programmable: bool
+    /// The colour that it says it reflects, linear
+    pub reflects: Option<[f32; 3]> = .None
 }
 
 /// Whether light passes, as far as the cover tells. The opacity of a program that blends is known
@@ -143,6 +145,11 @@ priv fn TracePart.stops_light(p: TracePart, own: art.RayFinish, cover: Option<Tr
 
 priv fn TracePart.cover_of(p: TracePart, piece: u64) -> Option<TraceCover> { if piece < p.covers.len() { p.covers[piece] } else { .None } }
 
+/// The colour that a piece says it reflects, whatever its textures and vertices hold.
+priv fn TracePart.told_color(p: TracePart, piece: u64) -> Option<pe_math.Vec3> {
+    match p.cover_of(piece) { .Some(c) => match c.reflects { .Some(rgb) => .Some(pe_math.Vec3.from_array(rgb)), .None => .None }, .None => .None }
+}
+
 /// Whether the triangles of a piece can stand for it.
 pub fn TracePart.traceable(p: TracePart, piece: u64, own: art.RayPiece) -> bool {
     own.rigid() && p.stops_light(own.coarse_material(), p.cover_of(piece))
@@ -204,6 +211,16 @@ priv fn TracePart.look_of(p: TracePart, m: art.RayFinish) -> PieceLook {
     }
 }
 
+/// The same for a piece that says what it reflects: no map and no factor changes that.
+priv fn PieceLook.told(l: PieceLook) -> PieceLook {
+    let out = l
+    out.material = .None
+    out.factor = pe_math.Vec3.one()
+    out.average = pe_math.Vec3.one()
+    out.layers = false
+    out
+}
+
 /// The mean of three vertex colours.
 @inline priv fn corner_color(m: art.RayFinish, layers: bool, stream: art.VisualStream, v: [u64; 3]) -> pe_math.Vec3 {
     let sum = pe_math.Vec3.zero()
@@ -237,12 +254,13 @@ priv fn TracePart.surfaces(
         if !pieces[k] { continue }
         let .Some(run) = model.run(k, stream, coarse) else { continue }
         let m = model.pieces[k].coarse_material()
-        let look = p.look_of(m)
+        let told = p.told_color(k)
+        let look = if told is .Some(_) { p.look_of(m).told() } else { p.look_of(m) }
         for t in 0u64..run.triangles() {
             let v = run.corners(stream, t)
             let at = out.len()
-            let s = look.surface(at, corner_color(m, look.layers, stream, v), stream, v, triangles[at].two_sided)
-            if !(p.override_layer is .None) {
+            let s = look.surface(at, told ?? corner_color(m, look.layers, stream, v), stream, v, triangles[at].two_sided)
+            if told is .Some(_) || !(p.override_layer is .None) {
                 triangles[at].albedo = s.base_albedo.mul(s.fallback_average)
                 triangles[at].emission = art.ray_emission(s.base_glow.mul(s.fallback_emissive), triangles[at].albedo)
             }
@@ -266,6 +284,8 @@ priv fn TracePart.joints(p: TracePart, model: art.RaySource, stream: art.VisualS
         let look = p.look_of(m)
         // The mean of the map counts, whatever the vertex colours mean.
         if p.imported && p.override_layer is .None { look.average = pe_math.Vec3.from_array(m.average) }
+        let told = p.told_color(k)
+        if told is .Some(_) { look = look.told() }
         for t in 0u64..run.triangles() {
             let v = run.corners(stream, t)
             let a = pe_math.Vec3.from_array(stream.vertices[v[0u64]].pos)
@@ -281,7 +301,7 @@ priv fn TracePart.joints(p: TracePart, model: art.RaySource, stream: art.VisualS
             let place = known.ensure(joint, out.len())
             let at = known.values_view()[place]
             if at == out.len() { out.push(JointRays { joint, triangles: [], surfaces: [], bounds: art.RayBox.empty() }) }
-            let s = look.surface(out[at].triangles.len(), corner_color(m, false, stream, v), stream, v, false)
+            let s = look.surface(out[at].triangles.len(), told ?? corner_color(m, false, stream, v), stream, v, false)
             let albedo = s.base_albedo.mul(s.fallback_average)
             let emission = art.ray_emission(s.base_glow.mul(s.fallback_emissive), albedo)
             let found = art.RayTriangle { points: [a, b, c], albedo, emission, two_sided: false }.facing(normal)
@@ -345,6 +365,10 @@ priv fn TracePart.tree_key(p: TracePart, pieces: [bool]) -> Vec<u32> {
     for i in 0u64..pieces.len() {
         if i % 32u64 == 0u64 { key.push(0u32) }
         if pieces[i] { key[5u64 + i / 32u64] |= 1u32 << (i % 32u64).to_u32() }
+    }
+    for i in 0u64..pieces.len() {
+        if !pieces[i] { continue }
+        if p.told_color(i) is .Some(rgb) { for bits in [i.to_u32(), std.f32.to_bits(rgb.x), std.f32.to_bits(rgb.y), std.f32.to_bits(rgb.z)] { key.push(bits) } }
     }
     key
 }
