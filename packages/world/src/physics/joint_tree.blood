@@ -74,6 +74,10 @@ priv struct TreeLink {
     pub inverse: [[f64; 8]; 8]
     pub carry: [[f64; 8]; 6]
     pub rest: [f64; 8]
+    /// How the parent gives way before this link holds it
+    loose: [[f64; 6]; 6]
+    /// Its rows are not those that it was prepared with
+    stale: bool
 }
 
 @deterministic
@@ -277,6 +281,8 @@ pub struct JointTree {
     pub ready_bias: bool
     pub inertia: Vec<pe_math.DMat3>
     pub mass_scratch: Vec<[[f64; 6]; 6]>
+    /// Bodies whose `mass_scratch` is not that of the last time
+    moved: Vec<bool>
     pub push_scratch: Vec<[f64; 6]>
 }
 
@@ -294,6 +300,7 @@ pub fn JointTree.new() -> JointTree {
         ready_bias: false
         inertia: Vec.new<pe_math.DMat3>()
         mass_scratch: Vec.new<[[f64; 6]; 6]>()
+        moved: Vec.new<bool>()
         push_scratch: Vec.new<[f64; 6]>()
     }
 }
@@ -438,7 +445,7 @@ priv fn JointTree.plan(mut jt: JointTree, nb: u64) {
                     held: h, index: k.to_u32(), parent, child,
                     to_parent: [[0.0; 6]; 8], to_child: [[0.0; 6]; 8],
                     soft: [[0.0; 8]; 8], inverse: [[0.0; 8]; 8],
-                    carry: [[0.0; 8]; 6], rest: [0.0; 8],
+                    carry: [[0.0; 8]; 6], rest: [0.0; 8], loose: [[0.0; 6]; 6], stale: true,
                 })
             }
         }
@@ -515,17 +522,15 @@ priv fn fold_tree_link(mut link: TreeLink, mut mass: [[[f64; 6]; 6]]) -> bool {
 }
 
 @deterministic
-priv fn prepare_tree_link(mut link: TreeLink, rows: [JointRow], bodies: [SolverBody], bias: bool, mut mass: [[[f64; 6]; 6]]) -> bool {
-    let n = link.held.count
+priv fn link_rows_into(mut link: TreeLink, rows: [JointRow], bodies: [SolverBody], bias: bool) {
     let parent = link.parent
     let child = link.child
-    for r in 0u64..n {
+    for r in 0u64..link.held.count {
         let rk = link.held.rows[r].to_u64()
         link.to_parent[r] = side6_at(rows, rk, parent)
         if child != TREE_NOBODY { link.to_child[r] = side6_at(rows, rk, child) }
     }
     block_softness_into(link.held, rows, bodies, bias, mut link.soft)
-    fold_tree_link(mut link, mut mass)
 }
 
 @deterministic
@@ -661,74 +666,90 @@ priv fn tree_link_apply(
     solver_vel_store(mut bodies, bi, vb)
 }
 
+/// Gets the links ready for the rows that push now. If only some of them push with other rows than the last
+/// time, the links beyond them stay as they are.
 @deterministic
 fn JointTree.prepare(mut jt: JointTree, rows: [JointRow], bodies: [SolverBody], bias: bool) -> bool {
+    let whole = !jt.ready_has || jt.ready_bias != bias
+    let changed = whole
     if jt.must_gather(rows, bias) {
         jt.gather(rows, bodies, bias)
-        let exact_eq = jt.held.len() == jt.planned.len()
-        if exact_eq {
-            for i in 0u64..jt.held.len() {
-                if !(jt.held[i] == jt.planned[i]) { exact_eq = false; break }
-            }
+        let same_joints = jt.held.len() == jt.planned.len()
+        for i in 0u64..jt.held.len() {
+            if !same_joints { break }
+            let x: view HeldJoint = jt.held[i]
+            let y: view HeldJoint = jt.planned[i]
+            same_joints = x.joint == y.joint && x.pair.a == y.pair.a && x.pair.b == y.pair.b
+                && x.moves_a == y.moves_a && x.moves_b == y.moves_b
         }
-        if !exact_eq {
-            let same_topo = jt.held.len() == jt.planned.len()
-            if same_topo {
-                for i in 0u64..jt.held.len() {
-                    let x = jt.held[i]
-                    let y = jt.planned[i]
-                    if x.joint != y.joint || x.pair.a != y.pair.a || x.pair.b != y.pair.b
-                        || x.moves_a != y.moves_a || x.moves_b != y.moves_b
-                    {
-                        same_topo = false; break
-                    }
-                }
+        if same_joints {
+            for i in 0u64..jt.links.len() {
+                let k = jt.links[i].index.to_u64()
+                if jt.held[k] == jt.planned[k] { continue }
+                jt.links[i].held = jt.held[k]
+                jt.links[i].stale = true
+                changed = true
             }
+        } else {
+            jt.plan(bodies.len())
+            whole = true
+            changed = true
+        }
+        if changed {
             jt.planned.clear()
             for i in 0u64..jt.held.len() { jt.planned.push(jt.held[i]) }
-            if same_topo {
-                for i in 0u64..jt.links.len() {
-                    jt.links[i].held = jt.held[jt.links[i].index.to_u64()]
-                }
-            } else {
-                jt.plan(bodies.len())
-            }
-            jt.ready_has = false
         }
     }
     if jt.links.is_empty() { return false }
-    if jt.ready_has && jt.ready_bias == bias { return true }
+    if !changed { return true }
     jt.ready_has = false
     let nb = bodies.len()
     while jt.mass_scratch.len() < nb { jt.mass_scratch.push([[0.0; 6]; 6]) }
+    while jt.moved.len() < nb { jt.moved.push(false) }
+    for i in 0u64..nb { jt.moved[i] = whole }
     let nlinks = jt.links.len()
     let mass_sl = jt.mass_scratch.slice_mut(0u64, nb)
     let links_sl = jt.links.slice_mut(0u64, nlinks)
-    let inertia_s = jt.inertia.view_of()
-    for li in 0u64..nlinks {
-        let ids: [u32; 2] = [links_sl[li].parent, links_sl[li].child]
-        for ii in 0u64..2u64 {
-            let bid = ids[ii]
-            if bid == TREE_NOBODY { continue }
-            let bi = bid.to_u64()
-            let inv_i = inertia_s[bi]
-            let mi = bodies[bi].mass_inv
-            mass_sl[bi][0u64] = [mi, 0.0, 0.0, 0.0, 0.0, 0.0]
-            mass_sl[bi][1u64] = [0.0, mi, 0.0, 0.0, 0.0, 0.0]
-            mass_sl[bi][2u64] = [0.0, 0.0, mi, 0.0, 0.0, 0.0]
-            mass_sl[bi][3u64] = [0.0, 0.0, 0.0, inv_i.x_axis.x, inv_i.y_axis.x, inv_i.z_axis.x]
-            mass_sl[bi][4u64] = [0.0, 0.0, 0.0, inv_i.x_axis.y, inv_i.y_axis.y, inv_i.z_axis.y]
-            mass_sl[bi][5u64] = [0.0, 0.0, 0.0, inv_i.x_axis.z, inv_i.y_axis.z, inv_i.z_axis.z]
+    if whole {
+        for li in 0u64..nlinks {
+            give_way(mut mass_sl, bodies, jt.inertia.view_of(), links_sl[li].parent)
+            give_way(mut mass_sl, bodies, jt.inertia.view_of(), links_sl[li].child)
         }
     }
     let li = nlinks
     while li > 0u64 {
         li -= 1u64
-        if !prepare_tree_link(mut links_sl[li], rows, bodies, bias, mut mass_sl) { return false }
+        let parent = links_sl[li].parent.to_u64()
+        let child = links_sl[li].child
+        let moved = jt.moved[parent] || (child != TREE_NOBODY && jt.moved[child.to_u64()])
+        if !whole && !moved && !links_sl[li].stale { continue }
+        // What the links after this one leave of the parent is the same as the last time.
+        if !jt.moved[parent] { mass_sl[parent] = links_sl[li].loose }
+        jt.moved[parent] = true
+        links_sl[li].loose = mass_sl[parent]
+        if whole || links_sl[li].stale { link_rows_into(mut links_sl[li], rows, bodies, bias) }
+        links_sl[li].stale = false
+        if !fold_tree_link(mut links_sl[li], mut mass_sl) { return false }
     }
     jt.ready_has = true
     jt.ready_bias = bias
     true
+}
+
+/// How a body gives way to a push and a twist as long as no joint holds it.
+@deterministic
+@inline
+priv fn give_way(mut mass: [[[f64; 6]; 6]], bodies: [SolverBody], inertia: [pe_math.DMat3], body: u32) {
+    if body == TREE_NOBODY { return }
+    let i = body.to_u64()
+    let m = bodies[i].mass_inv
+    let t = inertia[i]
+    mass[i][0u64] = [m, 0.0, 0.0, 0.0, 0.0, 0.0]
+    mass[i][1u64] = [0.0, m, 0.0, 0.0, 0.0, 0.0]
+    mass[i][2u64] = [0.0, 0.0, m, 0.0, 0.0, 0.0]
+    mass[i][3u64] = [0.0, 0.0, 0.0, t.x_axis.x, t.y_axis.x, t.z_axis.x]
+    mass[i][4u64] = [0.0, 0.0, 0.0, t.x_axis.y, t.y_axis.y, t.z_axis.y]
+    mass[i][5u64] = [0.0, 0.0, 0.0, t.x_axis.z, t.y_axis.z, t.z_axis.z]
 }
 
 /// Leaves in `rest` of each link what its rows have to push in addition.

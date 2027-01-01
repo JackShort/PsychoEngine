@@ -13,73 +13,75 @@ struct JointAssembly {
     pub busy: bool
 }
 
+/// Ready for other joints, or for the same ones in the next substep. Then its plan is still good.
 @deterministic
-priv fn divide_assemblies(states: [JointState], moving: [SolverBody], most: u64) -> Option<Vec<JointAssembly>> {
-    if states.is_empty() { return .Some(Vec.new<JointAssembly>()) }
+priv fn JointAssembly.reuse(mut a: JointAssembly) {
+    a.states.clear()
+    a.places.clear()
+    a.busy = false
+    a.ws.clear()
+    a.ws.passed = 0u64
+    a.ws.exact = 0u64
+}
+
+/// Puts the joints that hang together into one of `out` each, which keep their memory from before. False if one
+/// of them gets `most` joints or more. Then there are none.
+@deterministic
+priv fn divide_assemblies(states: [JointState], moving: [SolverBody], most: u64, mut out: Vec<JointAssembly>) -> bool {
+    if states.is_empty() { out.clear(); return true }
     let nb = moving.len()
     let bonds = JointBonds.new(nb)
     for i in 0u64..states.len() {
         let _ = bonds.join(states[i].pair, moving)
     }
-    let owner = Vec.with_capacity<u32>(nb)
-    for _ in 0u64..nb { owner.push(NONE_U32) }
-    let assemblies = Vec.new<JointAssembly>()
+    let owner = Vec.filled<u32>(nb, NONE_U32)
+    let count = 0u64
     for i in 0u64..states.len() {
         let st = states[i]
         let key_b = if moving[st.pair.a.to_u64()].dynamic { st.pair.a } else { st.pair.b }
         let root_b = bonds.root(key_b).to_u64()
-        let own = owner[root_b]
-        if own == NONE_U32 {
-            let idx = assemblies.len().to_u32()
-            owner[root_b] = idx
-            assemblies.push(JointAssembly {
-                states: Vec.new<JointState>()
-                ws: JointWorkspace.new()
-                bodies: Vec.new<SolverBody>()
-                places: Vec.new<u32>()
-                busy: false
-            })
-            own = idx
+        if owner[root_b] == NONE_U32 {
+            owner[root_b] = count.to_u32()
+            if count < out.len() {
+                out[count].reuse()
+            } else {
+                out.push(JointAssembly {
+                    states: Vec.new<JointState>()
+                    ws: JointWorkspace.new()
+                    bodies: Vec.new<SolverBody>()
+                    places: Vec.new<u32>()
+                    busy: false
+                })
+            }
+            count += 1u64
         }
-        assemblies[own.to_u64()].states.push(st)
+        out[owner[root_b].to_u64()].states.push(st)
     }
-    for i in 0u64..assemblies.len() {
-        if assemblies[i].states.len() >= most { return .None }
+    out.truncate(count)
+    for i in 0u64..count {
+        if out[i].states.len() >= most { out.clear(); return false }
     }
-    let count = assemblies.len()
-    if count > 1u64 {
-        for ai in 0u64..count {
-            let pl = Vec.new<u32>()
-            for si in 0u64..assemblies[ai].states.len() {
-                pl.push(assemblies[ai].states[si].pair.a)
-                pl.push(assemblies[ai].states[si].pair.b)
-            }
-            // Insertion sort & dedup `pl`
-            for i in 1u64..pl.len() {
-                let k = pl[i]
-                let j = i
-                while j > 0u64 && pl[j - 1u64] > k { pl[j] = pl[j - 1u64]; j -= 1u64 }
-                pl[j] = k
-            }
-            let dedup = Vec.with_capacity<u32>(pl.len())
-            for i in 0u64..pl.len() {
-                if i == 0u64 || pl[i] != pl[i - 1u64] { dedup.push(pl[i]) }
-            }
-            for si in 0u64..assemblies[ai].states.len() {
-                let pa = assemblies[ai].states[si].pair.a
-                let pb = assemblies[ai].states[si].pair.b
-                let la: u32 = 0u32
-                let lb: u32 = 0u32
-                for k in 0u64..dedup.len() {
-                    if dedup[k] == pa { la = k.to_u32() }
-                    if dedup[k] == pb { lb = k.to_u32() }
-                }
-                assemblies[ai].states[si].pair = LocalPair { a: la, b: lb }
-            }
-            assemblies[ai].places = move dedup
+    if count == 1u64 { return true }
+    // The bodies of each in order, and the pairs by their places there
+    let place = Vec.filled<u32>(nb, 0u32)
+    for ai in 0u64..count {
+        let mine = Vec.with_capacity<u32>(out[ai].states.len() * 2u64)
+        for si in 0u64..out[ai].states.len() {
+            mine.push(out[ai].states[si].pair.a)
+            mine.push(out[ai].states[si].pair.b)
+        }
+        std.slice.sort_unstable(mut mine)
+        for i in 0u64..mine.len() {
+            if i > 0u64 && mine[i] == mine[i - 1u64] { continue }
+            place[mine[i].to_u64()] = out[ai].places.len().to_u32()
+            out[ai].places.push(mine[i])
+        }
+        for si in 0u64..out[ai].states.len() {
+            let pair = out[ai].states[si].pair
+            out[ai].states[si].pair = LocalPair { a: place[pair.a.to_u64()], b: place[pair.b.to_u64()] }
         }
     }
-    .Some(move assemblies)
+    true
 }
 
 @deterministic
@@ -339,15 +341,6 @@ fn prepare_small_island(
     }
 }
 
-@deterministic
-fn divide_small_joints(sc: SmallIslandScratch) -> Vec<JointAssembly> {
-    if sc.joint_states.is_empty() { return Vec.new<JointAssembly>() }
-    match divide_assemblies(sc.joint_states.view_of(), sc.moving.view_of(), 1000000000u64) {
-        .Some(a) => move a
-        .None => Vec.new<JointAssembly>()
-    }
-}
-
 /// Builds the rows of the joints for a substep. Joints and contacts begin with their last forces.
 @deterministic
 fn start_small_solve(
@@ -588,7 +581,8 @@ priv fn prepare_and_solve_small_island(
     let inv_h = 1.0 / h
     let nc = sc.contacts.len()
     let nm = sc.moving.len()
-    let assemblies = divide_small_joints(sc)
+    let assemblies = Vec.new<JointAssembly>()
+    let _ = divide_assemblies(sc.joint_states.view_of(), sc.moving.view_of(), 1000000000u64, mut assemblies)
 
     for s in 0u64..substeps {
         // 1. Velocity kick
