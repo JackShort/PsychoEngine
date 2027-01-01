@@ -597,14 +597,10 @@ priv fn sorted_map_from_pairs<V: std.Storable>(move keys_in: Vec<str>, move vals
     pe_codec.SortedMap.from_sorted(move ks, move vs)
 }
 
-priv fn hydrate_game_into_project(mut p: PcgProject, game_val: std.json.Value) {
+priv fn hydrate_game_into_project(mut p: PcgProject, game_val: std.json.Value) fails { PcgError } {
     // 1. Authoritative `world.Terrain` parsed directly from `game.terrain`
     if jget(game_val, "terrain") is .Some(tv) && tv.is_object() {
-        let wt = match world.Terrain.from_text(jencode_canonical(tv)) {
-            .Ok(v) => v
-            .Err(_) => world.Terrain.default()
-        }
-        p.terrain = Terrain.from_world(wt)
+        p.terrain = Terrain.from_game(tv)?
     }
 
     // 2. Environment `waterY`, `budgets` (`profile` & `world`), and `pluginConfigs` (including `ocean` hydrology!)
@@ -635,7 +631,7 @@ priv fn hydrate_entities_val(
     mut p: PcgProject,
     mut raw_entities: pe_codec.SortedMap<std.json.Value>,
     mut initial_entities: pe_codec.SortedMap<Entity>,
-) {
+) fails { PcgError } {
     if ents_val is .List { items } {
         let re_ks = Vec.with_capacity<str>(items.len())
         let re_vs = Vec.with_capacity<std.json.Value>(items.len())
@@ -643,22 +639,43 @@ priv fn hydrate_entities_val(
         let ie_vs = Vec.with_capacity<Entity>(items.len())
         for i in 0u64..items.len() {
             let ev = items[i]
-            if (try Entity.from_json(ev)) is .Ok(ent) {
-                re_ks.push(ent.id.clone()); re_vs.push(jclone(ev))
-                ie_ks.push(ent.id.clone()); ie_vs.push(ent.clone_entity())
-                p.entities.push(move ent)
+            // Without it the scene would be written back without this entity
+            let ent = Entity.from_json(ev) catch {
+                PcgError { message } => fail pcg_err("Cannot read entity ${jget_str(ev, "id") ?? "number ${i}"}: $message")
             }
+            re_ks.push(ent.id.clone()); re_vs.push(jclone(ev))
+            ie_ks.push(ent.id.clone()); ie_vs.push(ent.clone_entity())
+            p.entities.push(move ent)
         }
         raw_entities = sorted_map_from_pairs(move re_ks, move re_vs)
         initial_entities = sorted_map_from_pairs(move ie_ks, move ie_vs)
     }
 }
 
+/// The components of the root of a prefab, and its tree if it has one.
+priv fn read_prefab(name: str, v: std.json.Value) -> (Components, Option<PrefabTree>) fails { PcgError } {
+    let tree = PrefabTree.from_scene_json(v) catch {
+        PcgError { message } => fail pcg_err("Cannot read prefab $name: $message")
+    }
+    if move tree is .Some(t) {
+        let root = match t.components { .Some(c) => c.clone_components(), .None => Components.default() }
+        return (move root, .Some(move t))
+    }
+    let root = Components.from_scene(v) catch {
+        PcgError { message } => fail pcg_err("Cannot read prefab $name: $message")
+    }
+    (move root, .None)
+}
+
+priv fn read_prefab_text(name: str, text: str) -> (Components, Option<PrefabTree>) fails { PcgError } {
+    read_prefab(name, parse_json_str(text)?)?
+}
+
 priv fn hydrate_prefabs_val(
     prefs_val: std.json.Value,
     mut p: PcgProject,
     mut raw_prefabs: pe_codec.SortedMap<std.json.Value>,
-) {
+) fails { PcgError } {
     if prefs_val is .Object { keys, values } {
         let n = min_u64(keys.len(), values.len())
         let rp_ks = Vec.with_capacity<str>(n); let rp_vs = Vec.with_capacity<std.json.Value>(n)
@@ -668,13 +685,9 @@ priv fn hydrate_prefabs_val(
             let k = keys[i]
             let pv = values[i]
             rp_ks.push(k.clone()); rp_vs.push(jclone(pv))
-            if (try PrefabTree.from_scene_json(pv)) is .Ok(.Some(tree)) {
-                let root_c = match tree.components { .Some(c) => c.clone_components(), .None => Components.default() }
-                pf_ks.push(k.clone()); pf_vs.push(move root_c)
-                pt_ks.push(k.clone()); pt_vs.push(move tree)
-            } else if (try Components.from_json(pv)) is .Ok(comps) {
-                pf_ks.push(k.clone()); pf_vs.push(move comps)
-            }
+            let (root, tree) = read_prefab(k, pv)?
+            pf_ks.push(k.clone()); pf_vs.push(move root)
+            if move tree is .Some(t) { pt_ks.push(k.clone()); pt_vs.push(move t) }
         }
         raw_prefabs = sorted_map_from_pairs(move rp_ks, move rp_vs)
         p.prefabs = sorted_map_from_pairs(move pf_ks, move pf_vs)
@@ -695,9 +708,7 @@ priv fn hydrate_instances_val(
             let k = keys[i]
             let iv = values[i]
             ri_ks.push(k.clone()); ri_vs.push(jclone(iv))
-            if (try InstanceRecord.from_scene_json(iv)) is .Ok(rec) {
-                pi_ks.push(k.clone()); pi_vs.push(move rec)
-            }
+            pi_ks.push(k.clone()); pi_vs.push(InstanceRecord.from_scene_json(iv))
         }
         raw_instances = sorted_map_from_pairs(move ri_ks, move ri_vs)
         p.instances = sorted_map_from_pairs(move pi_ks, move pi_vs)

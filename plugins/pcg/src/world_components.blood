@@ -1,0 +1,346 @@
+/// The other components of an entity, and the entity: `Light`, `Prop`, `Components` and `Entity`.
+namespace pe_pcg
+
+// ============================================================================
+// Light, Prop, Components, Entity
+// ============================================================================
+
+@derive(Eq)
+pub struct Light {
+    pub color: str
+    pub lumens: f32
+    pub radius: f32
+    /// Its spot, source, shadow and the other fields of the core's light
+    pub kept: Kept = Kept.none()
+}
+
+pub fn Light.clone_light(l: Light) -> Light {
+    Light { color: l.color.clone(), lumens: l.lumens, radius: l.radius, kept: l.kept.clone_kept() }
+}
+
+pub fn Light.to_json(l: Light) -> std.json.Value {
+    let o = JObj.with_capacity(3u64)
+    o.push_unique("color", jstr(l.color))
+    o.push_unique("lumens", jf32(l.lumens))
+    o.push_unique("radius", jf32(l.radius))
+    l.kept.write_into(mut o)
+    o.build()
+}
+
+pub fn push_light_canonical(mut out: std.bytes.Bytes, l: Light) {
+    if !l.kept.is_empty() { push_json_canonical(mut out, l.to_json()); return }
+    out.push_str("{\"color\":")
+    push_jstr_canonical(mut out, l.color)
+    out.push_str(",\"lumens\":")
+    push_f32_canonical(mut out, l.lumens)
+    out.push_str(",\"radius\":")
+    push_f32_canonical(mut out, l.radius)
+    out.push_byte(125u8)
+}
+
+pub fn Light.from_json(v: std.json.Value) -> Light fails { PcgError } {
+    let color = jget_str(v, "color") ?? "#ffffff"
+    let lumens = jget_f32(v, "lumens") ?? 100.0f32
+    let radius = jget_f32(v, "radius") ?? 8.0f32
+    if !valid_color(color) || !std.f32.is_finite(lumens) || lumens < 0.0f32 || !std.f32.is_finite(radius) || radius <= 0.0f32 {
+        fail pcg_err("Invalid Light parameters")
+    }
+    Light { color, lumens, radius, kept: Kept.beside(v, ["color", "lumens", "radius"]) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Prop {
+    pub variant: u32
+}
+
+@derive(Eq)
+pub struct Components {
+    pub transform: Transform
+    pub visual: Option<Visual>
+    pub body: Option<Body>
+    pub light: Option<Light>
+    pub prop: Option<Prop>
+    pub has_camera: bool
+    /// The components that pcg does not know, like `Driver`, and the fields of `Camera` and `Prop` that it has no
+    /// use for. In a scene also a Visual, a Body or a Light that it cannot read, while its own field is none
+    pub kept: Kept
+}
+
+pub fn Components.default() -> Components {
+    Components {
+        transform: Transform.default()
+        visual: .None
+        body: .None
+        light: .None
+        prop: .None
+        has_camera: false
+        kept: Kept.none()
+    }
+}
+
+pub fn Components.clone_components(c: Components) -> Components {
+    Components {
+        transform: c.transform
+        visual: match c.visual { .Some(v) => .Some(v.clone_visual()), .None => .None }
+        body: match c.body { .Some(b) => .Some(b.clone_body()), .None => .None }
+        light: match c.light { .Some(l) => .Some(l.clone_light()), .None => .None }
+        prop: c.prop
+        has_camera: c.has_camera
+        kept: c.kept.clone_kept()
+    }
+}
+
+pub fn Components.to_json(c: Components) -> std.json.Value {
+    let o = JObj.with_capacity(6u64)
+    if c.body is .Some(b) { o.push_unique("Body", b.to_json()) }
+    if c.has_camera { o.push_unique("Camera", jobj_empty()) }
+    if c.light is .Some(l) { o.push_unique("Light", l.to_json()) }
+    if c.prop is .Some(p) {
+        let po = JObj.with_capacity(1u64)
+        po.push_unique("variant", ju32(p.variant))
+        o.push_unique("Prop", po.build())
+    }
+    o.push_unique("Transform", c.transform.to_json())
+    if c.visual is .Some(v) { o.push_unique("Visual", v.to_json()) }
+    c.kept.write_into(mut o)
+    o.build()
+}
+
+pub fn push_components_canonical(mut out: std.bytes.Bytes, c: Components) {
+    if !c.kept.is_empty() { push_json_canonical(mut out, c.to_json()); return }
+    out.push_byte(123u8)
+    let first = true
+    if c.body is .Some(b) {
+        out.push_str("\"Body\":"); push_json_canonical(mut out, b.to_json()); first = false
+    }
+    if c.has_camera {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"Camera\":{}"); first = false
+    }
+    if c.light is .Some(l) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"Light\":"); push_light_canonical(mut out, l); first = false
+    }
+    if c.prop is .Some(p) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"Prop\":{\"variant\":${p.variant}}"); first = false
+    }
+    if !first { out.push_byte(44u8) }
+    out.push_str("\"Transform\":"); push_transform_canonical(mut out, c.transform)
+    if c.visual is .Some(v) {
+        out.push_str(",\"Visual\":"); push_visual_canonical(mut out, v)
+    }
+    out.push_byte(125u8)
+}
+
+/// Components that somebody gives to a command. Each one that pcg knows has to be right.
+pub fn Components.from_json(v: std.json.Value) -> Components fails { PcgError } { read_components(v, false)? }
+
+/// The components of an entity or a prefab in a scene. A Visual, Body or Light that pcg cannot read stays as it is,
+/// for the core may know more than pcg does.
+pub fn Components.from_scene(v: std.json.Value) -> Components fails { PcgError } { read_components(v, true)? }
+
+priv const TRANSFORM_FIELDS: [str; 3] = ["translation", "rotation", "scale"]
+
+priv fn read_components(v: std.json.Value, of_scene: bool) -> Components fails { PcgError } {
+    let c = Components.default()
+    let .Object { keys, values } = v else { return c }
+    for i in 0u64..min_u64(keys.len(), values.len()) {
+        let name = keys[i]
+        let value = values[i]
+        match name {
+            "Transform" => {
+                if of_scene {
+                    let rest = json_beside(value, TRANSFORM_FIELDS)
+                    c.transform = Transform.from_json(known_part(value, TRANSFORM_FIELDS))?
+                    c.kept.put_inside("Transform", move rest)
+                } else {
+                    c.transform = Transform.from_json(value)?
+                }
+            }
+            "Visual" => match try Visual.from_json(value) {
+                .Ok(x) => if !(value is .Null) { c.visual = .Some(move x) }
+                .Err(why) => if of_scene { c.kept.put(name, jclone(value)) } else { fail why }
+            }
+            "Body" => match try { if of_scene { Body.from_scene(value)? } else { Body.from_json(value)? } } {
+                .Ok(x) => if !(value is .Null) { c.body = .Some(move x) }
+                .Err(why) => if of_scene { c.kept.put(name, jclone(value)) } else { fail why }
+            }
+            "Light" => match try Light.from_json(value) {
+                .Ok(x) => if !(value is .Null) { c.light = .Some(move x) }
+                .Err(why) => if of_scene { c.kept.put(name, jclone(value)) } else { fail why }
+            }
+            _ => c.set_other(name, value)
+        }
+    }
+    c
+}
+
+/// Takes a component that pcg does not read, or of which it reads only a part. Null takes it away.
+priv fn Components.set_other(mut c: Components, name: str, value: std.json.Value) {
+    if name == "Prop" {
+        c.prop = if value is .Null { .None } else {
+            .Some(Prop { variant: (jget_u64(value, "variant") ?? 0u64).to_u32() })
+        }
+        c.kept.put_inside(name, json_beside(value, ["variant"]))
+    } else if name == "Camera" {
+        c.has_camera = !(value is .Null)
+        c.kept.put_inside(name, json_beside(value, []))
+    } else if value is .Null {
+        c.kept.forget(name)
+    } else {
+        c.kept.put(name, jclone(value))
+    }
+}
+
+/// The fields of an object that are among `known`.
+priv fn known_part(v: std.json.Value, known: [str]) -> std.json.Value {
+    let o = JObj.new()
+    for i in 0u64..known.len() {
+        if jget(v, known[i]) is .Some(value) { o.push_unique(known[i].clone(), move value) }
+    }
+    o.build()
+}
+
+/// Applies a component override patch (e.g. `{"Light": {"color": "#ffaa00"}}`) to `c`.
+pub fn apply_component_override(mut c: Components, patch: std.json.Value) fails { PcgError } {
+    let .Object { keys, values } = patch else { return }
+    let before = c.to_json()
+    for i in 0u64..min_u64(keys.len(), values.len()) {
+        let name = keys[i]
+        let change = values[i]
+        match name {
+            "Transform" => { c.transform = Transform.from_json(merge_shallow_json(c.transform.to_json(), change))? }
+            "Visual" => {
+                let base = jget(before, name) ?? Visual.default().to_json()
+                c.visual = .Some(Visual.from_json(merge_shallow_json(base, change))?)
+                c.kept.forget(name)
+            }
+            "Body" => {
+                let base = jget(before, name) ?? Body.default().to_json()
+                c.body = .Some(Body.from_json(merge_shallow_json(base, change))?)
+                c.kept.forget(name)
+            }
+            "Light" => {
+                let base = jget(before, name) ?? Light { color: "#ffffff", lumens: 100.0f32, radius: 8.0f32 }.to_json()
+                c.light = .Some(Light.from_json(merge_shallow_json(base, change))?)
+                c.kept.forget(name)
+            }
+            _ => c.set_other(name, merge_shallow_json(jget(before, name) ?? jobj_empty(), change))
+        }
+    }
+}
+
+priv fn merge_shallow_json(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    match patch {
+        .Object { keys, values } => {
+            let out = jclone(base)
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                out = jset(out, keys[i], jclone(values[i]))
+            }
+            out
+        }
+        _ => jclone(patch)
+    }
+}
+
+@derive(Eq)
+pub struct Entity {
+    pub id: str
+    pub name: str
+    pub parent: Option<str>
+    pub tags: Vec<str>
+    pub components: Components
+    /// Fields beside the five above
+    pub kept: Kept = Kept.none()
+}
+
+pub fn Entity.clone_entity(e: Entity) -> Entity {
+    let tags = Vec.with_capacity<str>(e.tags.len())
+    for i in 0u64..e.tags.len() { tags.push(e.tags[i].clone()) }
+    Entity {
+        id: e.id.clone()
+        name: e.name.clone()
+        parent: match e.parent { .Some(p) => .Some(p.clone()), .None => .None }
+        tags: move tags
+        components: e.components.clone_components()
+        kept: e.kept.clone_kept()
+    }
+}
+
+pub fn Entity.has_tag(e: Entity, tag: str) -> bool {
+    for i in 0u64..e.tags.len() {
+        if e.tags[i] == tag { return true }
+    }
+    false
+}
+
+pub fn Entity.to_json(e: Entity) -> std.json.Value {
+    let o = JObj.with_capacity(5u64)
+    o.push_unique("components", e.components.to_json())
+    o.push_unique("id", jstr(e.id))
+    o.push_unique("name", jstr(e.name))
+    if e.parent is .Some(p) { o.push_unique("parent", jstr(p)) }
+    o.push_unique("tags", jstr_list(e.tags.view_of()))
+    e.kept.write_into(mut o)
+    o.build()
+}
+
+pub fn push_entity_canonical(mut out: std.bytes.Bytes, e: Entity) {
+    if !e.kept.is_empty() { push_json_canonical(mut out, e.to_json()); return }
+    out.push_str("{\"components\":")
+    push_components_canonical(mut out, e.components)
+    out.push_str(",\"id\":")
+    push_jstr_canonical(mut out, e.id)
+    out.push_str(",\"name\":")
+    push_jstr_canonical(mut out, e.name)
+    if e.parent is .Some(p) {
+        out.push_str(",\"parent\":")
+        push_jstr_canonical(mut out, p)
+    }
+    out.push_str(",\"tags\":")
+    push_str_list_canonical(mut out, e.tags.view_of())
+    out.push_byte(125u8)
+}
+
+pub fn encode_entity_canonical(e: Entity) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    push_entity_canonical(mut out, e)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn entity_has_large_buffers(e: Entity) -> bool {
+    // A component that pcg does not know may hold some
+    if !e.components.kept.is_empty() { return true }
+    if e.components.visual is .Some(v) {
+        if !v.positions.is_empty() || !v.normals.is_empty() || !v.uv.is_empty() || !v.indices.is_empty() || !v.parts.is_empty() {
+            return true
+        }
+    }
+    if e.components.body is .Some(b) {
+        if !b.uvs.is_empty() || !b.triangle_surfaces.is_empty() || !b.triangle_sections.is_empty() { return true }
+        match b.shape {
+            .Convex { .. } | .Mesh { .. } | .Compound { .. } => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+/// An entity of a scene.
+pub fn Entity.from_json(v: std.json.Value) -> Entity fails { PcgError } {
+    let .Some(id) = jget_str(v, "id") else { fail pcg_err("Entity requires id") }
+    let name = jget_str(v, "name") ?? id.clone()
+    let parent = jget_str(v, "parent")
+    let tags = match jget(v, "tags") {
+        .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>()
+        .None => Vec.new<str>()
+    }
+    let comps = match jget(v, "components") {
+        .Some(cv) => Components.from_scene(cv)?
+        .None => Components.default()
+    }
+    let kept = Kept.beside(v, ["id", "name", "parent", "tags", "components"])
+    Entity { id, name, parent, tags: move tags, components: move comps, kept: move kept }
+}

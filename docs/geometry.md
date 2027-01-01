@@ -99,6 +99,8 @@ Use `action:"override"` with an input to retain an artist's edit through regener
 
 Dirty bounds include a margin for terrain normals. Layer edits rebuild affected recipe outputs and keep disjoint ones intact. Changes to global terrain parameters can invalidate every output. Direct terrain operations remain available after the generated prefix. A three-way merge preserves hand-edited output fields. Deleted entities stay suppressed until `restoreRemoved:true`. `geometry.remove` drops the recipe and unchanged output entities, retaining modified ones as reported orphans.
 
+Every command writes back what it does not work with. A `Body` keeps its damping, `ccd`, `gravityScale`, centre of mass and every other field, and components of other plugins stay with their entity. This also holds in prefabs, their copies and the terrain. A field or a component that you add to a generated entity counts as a hand edit, so a rebuild keeps it and `geometry.remove` leaves the entity as an orphan. If a command cannot read an entity, a prefab or the terrain, it refuses, names it and writes nothing.
+
 ## Reproducible scatter and instancing
 
 `geometry.random` takes a `state` with unsigned 32-bit `seed`, named `stream` and optional `cursor`. Request `count` and a `distribution` of type `uniform`, `integer`, `normal`, `weighted` or `noise`. Uniform values use a half-open interval. Integer endpoints are inclusive. Normal inputs are `mean` and `deviation`. Weighted draws return indices into `weights`. Noise takes XZ `points`, `wavelength`, `octaves`, `lacunarity` and `persistence`. It consumes no random words. Store `next` to resume an ordinary stream at the exact word offset.

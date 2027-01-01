@@ -1,6 +1,11 @@
 /// Loads a scene into a project, and writes the changed scene back.
 namespace pe_pcg
 
+/// Says what is wrong with a scene that is right as JSON.
+priv fn unreadable_scene(scene_name: str, why: str) -> pe_plugin.PluginError {
+    pe_plugin.PluginError.ValidationFailed { reason: "scenes/${scene_name}.scene.json: $why" }
+}
+
 priv fn hydrate_project_from_scene_text(
     game_val: std.json.Value,
     scene_name: str,
@@ -11,7 +16,9 @@ priv fn hydrate_project_from_scene_text(
     only_target_recipe: Option<str>,
 ) -> HydratedProject fails { pe_plugin.PluginError } {
     let p = PcgProject.blank()
-    hydrate_game_into_project(mut p, game_val)
+    hydrate_game_into_project(mut p, game_val) catch {
+        PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+    }
 
     let raw_top_fields = pe_codec.SortedMap.new<str>()
     let raw_entities_json: Option<str> = .None
@@ -44,7 +51,9 @@ priv fn hydrate_project_from_scene_text(
                     let ev = parse_json_str(raw_v) catch {
                         PcgError { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in scenes/${scene_name}.scene.json" }
                     }
-                    hydrate_entities_val(ev, mut p, mut raw_entities, mut initial_entities)
+                    hydrate_entities_val(ev, mut p, mut raw_entities, mut initial_entities) catch {
+                        PcgError { message } => fail unreadable_scene(scene_name, message)
+                    }
                 }
             } else if k == "instances" {
                 had_instances = true
@@ -83,15 +92,11 @@ priv fn hydrate_project_from_scene_text(
                             let pk = pks[pi]
                             let pv_raw = pvs[pi]
                             rps_ks.push(pk.clone()); rps_vs.push(pv_raw.clone())
-                            if (try parse_json_str(pv_raw)) is .Ok(pv) {
-                                if (try PrefabTree.from_scene_json(pv)) is .Ok(.Some(tree)) {
-                                    let root_c = match tree.components { .Some(c) => c.clone_components(), .None => Components.default() }
-                                    pf_ks.push(pk.clone()); pf_vs.push(move root_c)
-                                    pt_ks.push(pk.clone()); pt_vs.push(move tree)
-                                } else if (try Components.from_json(pv)) is .Ok(comps) {
-                                    pf_ks.push(pk.clone()); pf_vs.push(move comps)
-                                }
+                            let (root, tree) = read_prefab_text(pk, pv_raw) catch {
+                                PcgError { message } => fail unreadable_scene(scene_name, message)
                             }
+                            pf_ks.push(pk.clone()); pf_vs.push(move root)
+                            if move tree is .Some(t) { pt_ks.push(pk.clone()); pt_vs.push(move t) }
                         }
                         raw_prefabs_str = sorted_map_from_pairs(move rps_ks, move rps_vs)
                         p.prefabs = sorted_map_from_pairs(move pf_ks, move pf_vs)
@@ -100,7 +105,9 @@ priv fn hydrate_project_from_scene_text(
                         let pv = parse_json_str(raw_v) catch {
                             PcgError { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in scenes/${scene_name}.scene.json" }
                         }
-                        hydrate_prefabs_val(pv, mut p, mut raw_prefabs)
+                        hydrate_prefabs_val(pv, mut p, mut raw_prefabs) catch {
+                            PcgError { message } => fail unreadable_scene(scene_name, message)
+                        }
                     }
                 }
             } else if k == "recipes" {
@@ -163,7 +170,9 @@ priv fn hydrate_project_from_scene_text(
                     if skip_entities_instances {
                         raw_entities_json = .Some(jencode_canonical(v))
                     } else {
-                        hydrate_entities_val(v, mut p, mut raw_entities, mut initial_entities)
+                        hydrate_entities_val(v, mut p, mut raw_entities, mut initial_entities) catch {
+                            PcgError { message } => fail unreadable_scene(scene_name, message)
+                        }
                     }
                 } else if k == "instances" {
                     had_instances = true
@@ -180,7 +189,9 @@ priv fn hydrate_project_from_scene_text(
                     }
                 } else if k == "prefabs" {
                     had_prefabs = true
-                    hydrate_prefabs_val(v, mut p, mut raw_prefabs)
+                    hydrate_prefabs_val(v, mut p, mut raw_prefabs) catch {
+                        PcgError { message } => fail unreadable_scene(scene_name, message)
+                    }
                 } else if k == "recipes" {
                     had_recipes = true
                     if v is .Object { keys: rks_in, values: rvs_in } {
@@ -239,25 +250,6 @@ priv fn hydrate_project_from_scene_text(
         skip_entities_instances
         scene_len_hint: scene_txt.len()
     }
-}
-
-priv fn merge_entity_with_raw(ent: Entity, raw_opt: Option<std.json.Value>) -> std.json.Value {
-    let fresh = ent.to_json()
-    let .Some(raw) = raw_opt else { return fresh }
-    // Preserve any unknown components on `raw.components` (e.g. `Camera`, `Driver`, `PluginData`)
-    let out = fresh
-    if jget(raw, "components") is .Some(.Object { keys: rks, values: rvs }) {
-        let comps = jget(out, "components") ?? jobj_empty()
-        let n = min_u64(rks.len(), rvs.len())
-        for i in 0u64..n {
-            let ck = rks[i]
-            if ck != "Transform" && ck != "Visual" && ck != "Body" && ck != "Light" && ck != "Prop" {
-                comps = jset(comps, ck, jclone(rvs[i]))
-            }
-        }
-        out = jset(out, "components", move comps)
-    }
-    out
 }
 
 priv fn serialize_updated_scene_str(h: HydratedProject) -> str {
@@ -373,11 +365,7 @@ priv fn serialize_updated_scene_str(h: HydratedProject) -> str {
                             continue
                         }
                     }
-                    if h.raw_entities.get_view(e.id) is .Some(rv) {
-                        push_json_canonical(mut out, merge_entity_with_raw(e, .Some(jclone(rv))))
-                    } else {
-                        push_entity_canonical(mut out, e)
-                    }
+                    push_entity_canonical(mut out, e)
                 }
                 out.push_byte(93u8)
             }
@@ -584,16 +572,22 @@ priv fn pcg_apply_biome_edit(mut project: PcgProject, args: std.json.Value, bspe
     let prefix = "${name}_biome_"
     // Remove prior entities emitted by this recipe id cleanly
     let kept = Vec.with_capacity<Entity>(project.entities.len())
+    let prior = pe_codec.SortedMap.new<Entity>()
     for i in 0u64..project.entities.len() {
         if !str_starts_with(project.entities[i].id, prefix) {
             kept.push(project.entities[i].clone_entity())
+        } else {
+            let _ = prior.insert(project.entities[i].id.clone(), project.entities[i].clone_entity())
         }
     }
     let spawn_n = min_u64(batch.instances.len(), max_spawn)
     for i in 0u64..spawn_n {
         let inst = batch.instances[i]
         let eid = "${prefix}${i}"
+        // What somebody added to an entity stays with it, only its place and its look are made anew
         let comps = Components.default()
+        let rest = Kept.none()
+        if prior.get_view(eid) is .Some(old) { comps = old.components.clone_components(); rest = old.kept.clone_kept() }
         comps.transform = inst.transform
         let vis = Visual.default()
         vis.kind = "box"
@@ -610,6 +604,7 @@ priv fn pcg_apply_biome_edit(mut project: PcgProject, args: std.json.Value, bspe
             parent: .None
             tags: move tags
             components: move comps
+            kept: move rest
         })
     }
     project.entities = move kept
@@ -636,12 +631,18 @@ priv fn pcg_apply_vegetation_generate(mut project: PcgProject, args: std.json.Va
     let name = check_pcg_id(raw_id)?
     let veg_res = evaluate_vegetation_json(vspec, false)?
     let kept = Vec.with_capacity<Entity>(project.entities.len())
+    // What somebody added to the entity stays with it, only its place and its look are made anew
+    let comps = Components.default()
+    let rest = Kept.none()
     for i in 0u64..project.entities.len() {
         if project.entities[i].id != name {
             kept.push(project.entities[i].clone_entity())
+        } else {
+            comps = project.entities[i].components.clone_components()
+            comps.transform = Transform.default()
+            rest = project.entities[i].kept.clone_kept()
         }
     }
-    let comps = Components.default()
     let vis = Visual.default()
     vis.kind = "box"
     vis.size = [2.0f32, 8.0f32, 2.0f32]
@@ -655,6 +656,7 @@ priv fn pcg_apply_vegetation_generate(mut project: PcgProject, args: std.json.Va
         parent: .None
         tags: move tags
         components: move comps
+        kept: move rest
     })
     project.entities = move kept
 

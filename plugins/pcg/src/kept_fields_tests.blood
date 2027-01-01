@@ -1,0 +1,355 @@
+/// A command that changes one thing in a scene leaves all the rest as it was, also what only the core knows.
+/// Every test goes through the commands and looks at the scene that they write.
+namespace pe_pcg
+
+priv const TETRA: str = r##"{"type":"convex","vertices":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],"triangles":[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]}"##
+
+priv const FURTHER: str = r##"{"type":"convex","vertices":[[2,0,0],[3,0,0],[2,1,0],[2,0,1]],"triangles":[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]}"##
+
+/// What bodies of every shape may have.
+priv const COMMON: str = r##""friction":0.25,"restitution":0.5,"layer":4,"mask":65535,"overlaps":8,"group":3,"sensor":true,"enabled":false,"terrain":false,"gravityScale":0.25,"linearDamping":0.125,"angularDamping":0.75,"velocity":[1,2,3],"ccd":false,"canSleep":false,"buoyancy":0.5,"surface":"oak""##
+
+/// What only this test knows, as if a later core had added it.
+priv const LATER: str = r##""later":{"list":[1,{"deep":true}],"name":"x"}"##
+
+priv fn solid_body() -> str {
+    "{\"kind\":\"dynamic\",\"shape\":{\"type\":\"compound\",\"parts\":[$TETRA,$FURTHER]},\"mass\":5,\"inertia\":[2,2.5,3],\"inertiaOrientation\":[0,0,0,1],\"centerOfMass\":[0.25,0.5,0.25],\"lockRotation\":true,\"partSurfaces\":[\"glass\",null],$COMMON"
+}
+
+priv fn mesh_body() -> str {
+    "{\"kind\":\"kinematic\",\"shape\":{\"type\":\"mesh\",\"vertices\":[[0,0,0],[0,0,1],[1,0,0],[1,0,1]],\"triangles\":[[0,1,2],[2,1,3]]},\"surfaces\":[\"snow\",\"ice\"],\"triangleSurfaces\":[0,1],\"triangleSections\":[0,1],\"separateSections\":false,\"uvs\":[[0,0],[0,1],[1,0],[1,1]],\"frame\":\"hull\",\"angularVelocity\":[0.5,0,1],$COMMON"
+}
+
+/// All fields but the shape and those that belong to one shape alone.
+priv fn plain_fields() -> str {
+    "{\"mass\":5,\"inertia\":[2,2.5,3],\"inertiaOrientation\":[0,0,0,1],\"centerOfMass\":[0.25,0.5,0.25],\"frame\":\"hull\",\"lockRotation\":true,$COMMON,$LATER}"
+}
+
+priv fn parsed(text: str) -> std.json.Value fails { PcgError } {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail pcg_err("not JSON: $text") }
+}
+
+/// Names each field of `was` that `now` does not have with the same value.
+priv fn lost(was: std.json.Value, now: std.json.Value, path: str, mut out: Vec<str>) {
+    match (was, now) {
+        (.Object { keys, values }, .Object { .. }) => {
+            for i in 0u64..keys.len() {
+                match jget(now, keys[i]) {
+                    .Some(v) => lost(values[i], v, "$path.${keys[i]}", mut out)
+                    .None => out.push("$path.${keys[i]} is gone")
+                }
+            }
+        }
+        (.List { items }, .List { items: others }) => {
+            if items.len() != others.len() { out.push("$path has another length"); return }
+            for i in 0u64..items.len() { lost(items[i], others[i], "$path[$i]", mut out) }
+        }
+        (.Number { .. }, .Number { .. }) => if j_as_f32(was) != j_as_f32(now) { out.push("$path is another number") }
+        _ => if !jeq(was, now) { out.push("$path is ${jencode_canonical(now)}") }
+    }
+}
+
+priv fn nothing_lost(what: str, all: Vec<str>) needs { std.test.Asserts } {
+    std.test.assert_eq("$what: ${std.text.join(all, "; ")}", all.len(), 0u64)
+}
+
+priv fn kept_harness(scene_rest: str) -> PcgHarness {
+    PcgHarness.new(
+        r##"{"schema":1,"id":"kept","name":"Kept","scene":"main","seed":1,"tickLimit":600,"rules":"rules","environment":{"waterY":-2},"terrain":{"form":"flat","surfaces":{"ground":{"material":"grass","meters":2}}}}"##,
+        "{\"schema\":1,\"scene\":\"main\",$scene_rest}",
+    )
+}
+
+priv fn PcgHarness.edit(mut h: PcgHarness, cmd: str, args: str) -> std.json.Value
+    needs { std.test.Asserts } fails { PcgError } {
+    match h.refusal_or(cmd, args) {
+        .Ok(out) => parsed(out)?
+        .Err(why) => { std.test.assert_eq("$cmd: $why", false, true); fail pcg_err(why) }
+    }
+}
+
+/// What a command answers, or why it refuses.
+priv fn PcgHarness.refusal_or(mut h: PcgHarness, cmd: str, args: str) -> Result<str, str> {
+    match try h.call(pe_plugin.GrantSet.all(), "r1", cmd, args) {
+        .Ok(out) => .Ok(out)
+        .Err(pe_plugin.PluginError.ValidationFailed { reason }) => .Err(reason)
+        .Err(pe_plugin.PluginError.InvalidCommand { reason }) => .Err(reason)
+        .Err(_) => .Err("$cmd was refused")
+    }
+}
+
+priv fn PcgHarness.scene_json(h: PcgHarness) -> std.json.Value fails { PcgError } {
+    parsed((h.records.get_view("scenes/main.scene.json") ?? "").to_owned())?
+}
+
+priv fn PcgHarness.entity(h: PcgHarness, id: str) -> std.json.Value fails { PcgError } {
+    if jget(h.scene_json()?, "entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() { if jget_str(items[i], "id") == .Some(id.clone()) { return jclone(items[i]) } }
+    }
+    fail pcg_err("there is no entity $id")
+}
+
+priv fn PcgHarness.component(h: PcgHarness, id: str, name: str) -> std.json.Value fails { PcgError } {
+    jget(jget(h.entity(id)?, "components") ?? jnull(), name) ?? fail pcg_err("$id has no $name")
+}
+
+/// Edits an entity by hand: the fields of `change` go over those of its component.
+priv fn PcgHarness.by_hand(mut h: PcgHarness, id: str, name: str, change: str) fails { PcgError } {
+    let scene = h.scene_json()?
+    let .Some(.List { items }) = jget(scene, "entities") else { fail pcg_err("no entities") }
+    let out = Vec.new<std.json.Value>()
+    for i in 0u64..items.len() {
+        if jget_str(items[i], "id") != .Some(id.clone()) { out.push(jclone(items[i])); continue }
+        let all = jget(items[i], "components") ?? jobj_empty()
+        // Without a name the change is for the entity itself
+        let own = if name.is_empty() { jclone(items[i]) } else { jget(all, name) ?? jobj_empty() }
+        if parsed(change)? is .Object { keys, values } {
+            for k in 0u64..keys.len() { own = jset(own, keys[k], jclone(values[k])) }
+        }
+        if name.is_empty() { out.push(move own) } else { out.push(jset(items[i], "components", jset(all, name, move own))) }
+    }
+    let _ = h.records.insert("scenes/main.scene.json", jencode_canonical(jset(scene, "entities", jlist(move out))))
+}
+
+/// The bodies that have to be in the scene, by their entity.
+priv struct Expected { bodies: pe_codec.SortedMap<str> }
+
+priv fn Expected.check(x: Expected, h: PcgHarness, after: str) needs { std.test.Asserts } fails { PcgError } {
+    for i in 0u64..x.bodies.len() {
+        let id = (x.bodies.key_at(i) ?? "").to_owned()
+        let all = Vec.new<str>()
+        lost(parsed((x.bodies.val_at_view(i) ?? "").to_owned())?, h.component(id, "Body")?, "Body", mut all)
+        nothing_lost("$id after $after", all)
+    }
+}
+
+test "the bodies of these tests have every field of the core's body" {
+    // A field that the core gains stops the compiler here. Give it to one of the two bodies then.
+    let b = world.Body.default()
+    let whole = world.Body {
+        kind: b.kind, shape: b.shape.clone(), enabled: b.enabled, sensor: b.sensor, layer: b.layer, mask: b.mask
+        overlaps: b.overlaps, group: b.group, terrain: b.terrain, mass: b.mass, inertia: b.inertia
+        inertia_orientation: b.inertia_orientation, center_of_mass: b.center_of_mass, friction: b.friction
+        restitution: b.restitution, gravity_scale: b.gravity_scale, linear_damping: b.linear_damping
+        angular_damping: b.angular_damping, velocity: b.velocity, angular_velocity: b.angular_velocity
+        lock_rotation: b.lock_rotation, ccd: b.ccd, can_sleep: b.can_sleep, buoyancy: b.buoyancy
+        surface: .None, part_surfaces: [], surfaces: [], triangle_surfaces: [], triangle_sections: []
+        separate_sections: b.separate_sections, uvs: [], frame: .None
+    }
+    assert whole == b
+    let names = [
+        "kind", "shape", "enabled", "sensor", "layer", "mask", "overlaps", "group", "terrain", "mass", "inertia",
+        "inertiaOrientation", "centerOfMass", "friction", "restitution", "gravityScale", "linearDamping",
+        "angularDamping", "velocity", "angularVelocity", "lockRotation", "ccd", "canSleep", "buoyancy",
+        "surface", "partSurfaces", "surfaces", "triangleSurfaces", "triangleSections", "separateSections",
+        "uvs", "frame",
+    ]
+    let solid = parsed("${solid_body()}}")?
+    let mesh = parsed("${mesh_body()}}")?
+    for i in 0u64..names.len() {
+        std.test.assert_eq(names[i], jhas(solid, names[i]) || jhas(mesh, names[i]), true)
+    }
+    // And the core takes them as they are
+    for body in [solid, mesh] {
+        let issues = Vec.new<world.Issue>()
+        let read = world.Body.from_json(jclone(body), "Body", mut issues)
+        for issue in issues { std.test.assert_eq("${issue.path}: ${issue.message}", false, true) }
+        assert read is .Some(_)
+    }
+}
+
+test "every command writes a body back with all of its fields" {
+    let solid = "${solid_body()},$LATER}"
+    let mesh = "${mesh_body()},$LATER}"
+    let plain = plain_fields()
+    let h = kept_harness("\"entities\":[{\"id\":\"rock\",\"name\":\"Rock\",\"components\":{\"Transform\":{},\"Visual\":{\"kind\":\"box\"}}}],\"prefabs\":{\"post\":{\"Transform\":{},\"Body\":$solid},\"gate\":{\"tree\":{\"components\":{\"Transform\":{},\"Body\":$mesh},\"children\":{\"bar\":{\"at\":[0,2,0],\"components\":{\"Transform\":{},\"Body\":$solid}}}}}}")
+    let x = Expected { bodies: pe_codec.SortedMap.new<str>() }
+
+    // Copies of a body that the recipe gives, and then the same copies in other places
+    for z in [0u32, 30u32] {
+        let _ = h.edit("geometry.instance", "{\"id\":\"grove\",\"recipe\":{\"transforms\":[{\"translation\":[20,0,$z]},{\"translation\":[24,0,$z]}],\"visual\":{\"kind\":\"box\"},\"body\":$solid}}")?
+        for n in 0u32..2u32 { let _ = x.bodies.insert("grove--$n", solid.clone()) }
+        x.check(h, "geometry.instance")?
+        let _ = h.edit("geometry.instance", "{\"id\":\"posts\",\"recipe\":{\"transforms\":[{\"translation\":[-20,0,$z]}],\"prefab\":\"post\"}}")?
+        let _ = x.bodies.insert("posts--0", solid.clone())
+        x.check(h, "geometry.instance of a prefab")?
+    }
+
+    // Prefabs that a graph spreads out, one of them with a tree, and both with a changed mass
+    for seed in [5u32, 6u32] {
+        let _ = h.edit("geometry.pcg", "{\"id\":\"town\",\"recipe\":{\"seed\":$seed,\"nodes\":[{\"id\":\"at\",\"type\":\"sample\",\"bounds\":[40,40,60,60],\"count\":2,\"spacing\":4},{\"id\":\"gates\",\"type\":\"spawnPrefab\",\"input\":\"at\",\"prefab\":\"gate\",\"overrides\":{\"bar\":{\"Body\":{\"mass\":7}}}}]}}")?
+        for n in 0u32..2u32 {
+            let _ = x.bodies.insert("town--$n", mesh.clone())
+            let _ = x.bodies.insert("town--$n--bar", solid.replace("\"mass\":5", "\"mass\":7"))
+        }
+        x.check(h, "geometry.pcg")?
+    }
+
+    // Solids that are fitted to another entity, with a body that says everything but the shape
+    for kind in ["hull", "box"] {
+        let _ = h.edit("geometry.fit", "{\"id\":\"solid\",\"recipe\":{\"entity\":\"rock\",\"settings\":{\"kind\":\"$kind\"},\"body\":$plain}}")?
+        let _ = x.bodies.insert("solid--0", plain.clone())
+        x.check(h, "geometry.fit")?
+    }
+
+    // A mesh whose body somebody has changed by hand
+    let trail = |width: u32| -> str {
+        "{\"id\":\"trail\",\"recipe\":{\"sweep\":{\"curve\":{\"points\":[[0,0.2,-6],[0,0.2,6]],\"conform\":true},\"profile\":[[-$width,0],[$width,0]],\"segments\":4},\"collision\":true}}"
+    }
+    let _ = h.edit("geometry.generate", trail(1u32))?
+    h.by_hand("trail", "Body", plain)?
+    let _ = x.bodies.insert("trail", plain.clone())
+    let _ = h.edit("geometry.generate", trail(2u32))?
+    x.check(h, "geometry.generate")?
+
+    // Rooms with a fixture that has a body, as a prefab and as a copy of it
+    let rooms = |id: str| -> str {
+        "{\"id\":\"cabin\",\"prefab\":\"cabin\",\"blueprint\":{\"floors\":[{\"rooms\":[{\"id\":\"hall\",\"bounds\":[-3,-3,3,3]}]}],\"fixtures\":[{\"id\":\"stove\",\"at\":[1,0,1],\"components\":{\"Body\":$solid}}]},\"instantiate\":{\"id\":\"$id\",\"at\":[90,0,0],\"overrides\":{\"fixture_stove\":{\"Body\":{\"mass\":9}}}}}"
+    }
+    for id in ["cabin_a", "cabin_b"] {
+        let _ = h.edit("geometry.interior", rooms(id))?
+        let _ = x.bodies.insert("$id--fixture_stove", solid.replace("\"mass\":5", "\"mass\":9"))
+        x.check(h, "geometry.interior")?
+    }
+
+    // Ground that rises below all of it, so that every recipe runs again
+    let _ = h.edit("geometry.layer", r##"{"id":"hill","input":{"type":"brush","value":{"center":[0,0],"radius":200,"core":0.5,"add":3}}}"##)?
+    x.check(h, "geometry.layer")?
+
+    // And without one of the recipes the rest stays
+    let _ = h.edit("geometry.remove", "{\"id\":\"posts\"}")?
+    let _ = x.bodies.remove("posts--0")
+    x.check(h, "geometry.remove")?
+
+    // The prefabs came through all of this as well
+    let prefabs = jget(h.scene_json()?, "prefabs") ?? jnull()
+    let all = Vec.new<str>()
+    lost(parsed("{\"post\":{\"Body\":$solid},\"gate\":{\"tree\":{\"components\":{\"Body\":$mesh},\"children\":{\"bar\":{\"components\":{\"Body\":$solid}}}}}}")?, prefabs, "prefabs", mut all)
+    nothing_lost("prefabs", all)
+}
+
+test "a larger copy of a body has its centre of mass further out and more inertia" {
+    let h = kept_harness("\"entities\":[]")
+    let _ = h.edit("geometry.instance", "{\"id\":\"big\",\"recipe\":{\"transforms\":[{\"scale\":[2,2,2]}],\"visual\":{\"kind\":\"box\"},\"body\":${solid_body()}}}}")?
+    let all = Vec.new<str>()
+    lost(parsed("{\"mass\":5,\"centerOfMass\":[0.5,1,0.5],\"inertia\":[8,10,12],\"angularDamping\":0.75}")?, h.component("big--0", "Body")?, "Body", mut all)
+    nothing_lost("a copy of twice the size", all)
+}
+
+/// Components that pcg knows in part, not at all, or takes for wrong.
+priv const WHOLE_LOOKS: str = r##"{"Transform":{"translation":[1,0,2],"later":1},"Visual":{"kind":"model","asset":"tree","clip":"sway","speed":0.5,"materials":{"bark":"oak"},"visible":false,"shading":{"family":"skin","weight":0.5,"roughness":0.25,"skinSpecular":0.5,"coat":{"weight":0.5}},"parts":[{"kind":"cylinder","segments":24,"bevel":0.125}]},"Light":{"color":"#ffeedd","lumens":80,"radius":0.03125,"shadow":"map","spot":{"inner":10,"outer":30}},"Prop":{"kind":"torch","variant":4,"tint":"#aabbcc","size":[1,2,1]},"Camera":{"target":[0,1,0],"fov":50},"Driver":{"data":{"speed":3}},"Custom":{"health":{"points":5}}}"##
+
+/// A look, a body and a light that only a later core understands.
+priv const LATER_LOOKS: str = r##"{"Transform":{"translation":[5,0,5]},"Visual":{"kind":"box","shading":{"family":"later"}},"Body":{"kind":"later","shape":{"type":"later","size":2}},"Light":{"color":"later","lumens":80,"radius":4}}"##
+
+test "every other component keeps its fields in prefabs, in copies and after changes by hand" {
+    let scenery = WHOLE_LOOKS.replace(",\"Camera\":{\"target\":[0,1,0],\"fov\":50}", "")
+    let h = kept_harness("\"entities\":[{\"id\":\"later\",\"name\":\"Later\",\"components\":$LATER_LOOKS,\"note\":\"mine\"},{\"id\":\"whole\",\"name\":\"Whole\",\"components\":$WHOLE_LOOKS}],\"prefabs\":{\"flat\":$scenery,\"tree\":{\"tree\":{\"prefab\":\"flat\",\"components\":$LATER_LOOKS,\"children\":{\"leaf\":{\"at\":[0,2,0],\"note\":\"leaf\",\"components\":$WHOLE_LOOKS}}}}},\"instances\":{\"whole\":{\"prefab\":\"flat\",\"nodes\":{\"\":\"whole\"},\"original\":{},\"removed\":[\"twig\"]}}")
+    let before = h.scene_json()?
+    let (later, whole) = (h.entity("later")?, h.entity("whole")?)
+    let places = |x: u32| -> str {
+        "{\"id\":\"grove\",\"recipe\":{\"transforms\":[{\"translation\":[$x,0,0]}],\"prefab\":\"flat\"}}"
+    }
+    let _ = h.edit("geometry.instance", places(3u32))?
+    // By hand the copy gets a component and a field that pcg does not know
+    h.by_hand("grove--0", "SoftBody", "{\"cells\":4}")?
+    h.by_hand("grove--0", "Visual", "{\"wetness\":0.5}")?
+    let _ = h.edit("geometry.instance", places(6u32))?
+    let _ = h.edit("geometry.pcg", "{\"id\":\"town\",\"recipe\":{\"nodes\":[{\"id\":\"at\",\"type\":\"sample\",\"bounds\":[40,40,60,60],\"count\":1},{\"id\":\"trees\",\"type\":\"spawnPrefab\",\"input\":\"at\",\"prefab\":\"tree\",\"overrides\":{\"leaf\":{\"Driver\":{\"hidden\":true},\"Light\":{\"lumens\":90}}}}]}}")?
+
+    let all = Vec.new<str>()
+    lost(later, h.entity("later")?, "later", mut all)
+    lost(whole, h.entity("whole")?, "whole", mut all)
+    for part in ["prefabs", "instances"] {
+        lost(jget(before, part) ?? jnull(), jget(h.scene_json()?, part) ?? jnull(), part, mut all)
+    }
+    for name in ["Visual", "Light", "Driver", "Custom"] {
+        lost(jget(parsed(scenery)?, name) ?? jnull(), h.component("grove--0", name)?, "grove--0.$name", mut all)
+    }
+    lost(parsed("{\"kind\":\"torch\",\"tint\":\"#aabbcc\",\"size\":[1,2,1]}")?, h.component("grove--0", "Prop")?, "grove--0.Prop", mut all)
+    lost(parsed("{\"cells\":4}")?, h.component("grove--0", "SoftBody")?, "grove--0.SoftBody", mut all)
+    lost(parsed("{\"wetness\":0.5}")?, h.component("grove--0", "Visual")?, "grove--0.Visual", mut all)
+    for name in ["Visual", "Body", "Light"] {
+        lost(jget(parsed(LATER_LOOKS)?, name) ?? jnull(), h.component("town--0", name)?, "town--0.$name", mut all)
+    }
+    lost(parsed("{\"data\":{\"speed\":3},\"hidden\":true}")?, h.component("town--0--leaf", "Driver")?, "leaf.Driver", mut all)
+    lost(parsed("{\"lumens\":90,\"radius\":0.03125,\"shadow\":\"map\"}")?, h.component("town--0--leaf", "Light")?, "leaf.Light", mut all)
+    lost(parsed("{\"target\":[0,1,0],\"fov\":50}")?, h.component("town--0--leaf", "Camera")?, "leaf.Camera", mut all)
+    nothing_lost("what is gone", all)
+}
+
+test "an entity that is made anew keeps what somebody gave to it" {
+    let h = kept_harness("\"entities\":[]")
+    let meadow = r##"{"id":"meadow","biomeConfig":{"seed":99,"tileSize":20,"tiles":[[0,0]],"biomes":[{"id":"meadow","priority":5,"elevationBand":[-5,10],"slopeBand":[0,30],"species":[{"speciesId":"birch","prefab":"birch_tree","minSpacing":6.0,"density":0.95}]}]}}"##
+    let pine = r##"{"id":"pine","recipe":{"vegetation":{"preset":"pine","seed":314,"age":0.9,"lods":true}}}"##
+    let plain = "{\"kind\":\"static\",\"shape\":{\"type\":\"sphere\",\"radius\":2},${plain_fields()[1u64..plain_fields().len()]}"
+    for _ in 0u32..2u32 {
+        let _ = h.edit("geometry.pcg", meadow)?
+        let _ = h.edit("geometry.generate", pine)?
+        for id in ["meadow_biome_0", "pine"] {
+            h.by_hand(id, "Body", plain)?
+            h.by_hand(id, "Driver", "{\"hidden\":true}")?
+            h.by_hand(id, "", "{\"note\":\"mine\"}")?
+        }
+    }
+    let _ = h.edit("geometry.pcg", meadow)?
+    let _ = h.edit("geometry.generate", pine)?
+    for id in ["meadow_biome_0", "pine"] {
+        let all = Vec.new<str>()
+        lost(parsed(plain)?, h.component(id, "Body")?, "Body", mut all)
+        lost(parsed("{\"hidden\":true}")?, h.component(id, "Driver")?, "Driver", mut all)
+        lost(parsed("{\"note\":\"mine\"}")?, h.entity(id)?, "entity", mut all)
+        nothing_lost(id, all)
+    }
+}
+
+test "a layer of the ground leaves the surfaces of the terrain alone" {
+    let h = kept_harness("\"entities\":[]")
+    let _ = h.edit("geometry.layer", r##"{"id":"hill","input":{"type":"brush","value":{"center":[0,0],"radius":4,"add":2}}}"##)?
+    let game = parsed((h.records.get_view("game.json") ?? "").to_owned())?
+    let all = Vec.new<str>()
+    lost(parsed("{\"surfaces\":{\"ground\":{\"material\":\"grass\",\"meters\":2}}}")?, jget(game, "terrain") ?? jnull(), "terrain", mut all)
+    nothing_lost("the terrain", all)
+}
+
+test "brushes, paths and heights of the terrain keep fields that a later core adds" {
+    // The core of today refuses such a field, so this reads past it
+    let later = parsed(r##"{"form":"flat","paths":[{"points":[[20,0],[20,9]],"width":2,"later":1}],"brushes":[{"center":[30,0],"radius":3,"add":1,"later":{"a":2}}],"field":{"origin":[0,0],"spacing":1,"columns":2,"rows":2,"cm":[0,0,0,0],"later":[3]},"surfaces":{"ground":{"material":"grass","meters":2}}}"##)?
+    let p = PcgProject.blank()
+    p.terrain = Terrain.from_json(parsed(r##"{"form":"flat","paths":[{"points":[[20,0],[20,9]],"width":2}],"brushes":[{"center":[30,0],"radius":3,"add":1}],"field":{"origin":[0,0],"spacing":1,"columns":2,"rows":2,"cm":[0,0,0,0]}}"##)?)?
+    p.terrain.keep_rest(later)
+    // The layer comes before both, and then it goes again
+    let _ = edit_op(mut p, "geometry.layer", parsed(r##"{"id":"hill","input":{"type":"brush","value":{"center":[0,0],"radius":4,"add":2}}}"##)?)?
+    let _ = edit_op(mut p, "geometry.layer", parsed(r##"{"id":"way","input":{"type":"path","value":{"points":[[0,0],[9,0]],"width":1}}}"##)?)?
+    assert p.terrain.brushes.len() == 2u64 && p.terrain.paths.len() == 2u64
+    for id in ["hill", "way"] { let _ = edit_op(mut p, "geometry.layer", parsed("{\"id\":\"$id\",\"action\":\"remove\"}")?)? }
+    let all = Vec.new<str>()
+    lost(later, p.terrain.to_json(), "terrain", mut all)
+    nothing_lost("the terrain", all)
+}
+
+test "a scene that pcg cannot read is refused and stays as it was" {
+    for (entity, says) in [
+        ("{\"id\":\"broken\",\"components\":{\"Transform\":{\"translation\":[1]}}}", "entity broken")
+        ("{\"name\":\"nobody\"}", "entity number 1")
+    ] {
+        let h = kept_harness("\"entities\":[{\"id\":\"rock\",\"components\":{}},$entity]")
+        let before = (h.records.get_view("scenes/main.scene.json") ?? "").to_owned()
+        match h.refusal_or("geometry.instance", r##"{"id":"grove","recipe":{"transforms":[{}],"visual":{"kind":"box"}}}"##) {
+            .Ok(_) => assert false
+            .Err(why) => std.test.assert_eq(why, why.contains(says), true)
+        }
+        assert (h.records.get_view("scenes/main.scene.json") ?? "").to_owned() == before
+    }
+}
+
+test "a fit stays up to date when only a field changes that pcg does not read" {
+    let h = kept_harness("\"entities\":[{\"id\":\"rock\",\"name\":\"Rock\",\"components\":{\"Visual\":{\"kind\":\"box\"}}}]")
+    let _ = h.edit("geometry.fit", r##"{"id":"solid","recipe":{"entity":"rock","settings":{"kind":"hull"}}}"##)?
+    h.by_hand("rock", "Visual", "{\"receivesDecals\":false}")?
+    let out = h.edit("geometry.inspect", "{\"id\":\"solid\"}")?
+    std.test.assert_eq("stale", jencode_canonical(jget(out, "stale") ?? jnull()), "[]")
+    h.by_hand("rock", "Visual", "{\"size\":[2,1,1]}")?
+    out = h.edit("geometry.inspect", "{\"id\":\"solid\"}")?
+    std.test.assert_eq("stale", jencode_canonical(jget(out, "stale") ?? jnull()), "[\"rock: Visual changed\"]")
+}
