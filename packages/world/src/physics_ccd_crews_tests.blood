@@ -1,0 +1,93 @@
+/// A crowd in one substep: each crew keeps its own time, and a blow goes as far as it pushes.
+namespace world
+
+priv fn crews_world(substeps: u8) -> Physics {
+    let w = Physics.default()
+    w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+    w.config.substeps = substeps
+    w
+}
+
+priv fn crews_void() -> Terrain {
+    let terrain = Terrain.default()
+    terrain.form = .Void
+    terrain
+}
+
+priv fn crews_ball(speed: f32, bounce: f32) -> Body {
+    let ball = Body.default()
+    ball.kind = .Dynamic
+    ball.ccd = true
+    ball.lock_rotation = true
+    ball.shape = .Sphere { radius: 0.05f32 }
+    ball.restitution = bounce
+    ball.friction = 0.0f32
+    ball.velocity = [speed, 0.0f32, 0.0f32]
+    ball
+}
+
+priv fn crews_wall() -> Body {
+    let wall = Body.default()
+    wall.kind = .Static
+    wall.shape = .Box { half_extents: [0.025f32, 0.5f32, 0.04f32] }
+    wall.restitution = 1.0f32
+    wall.friction = 0.0f32
+    wall
+}
+
+test "CCD lets a neighbour fly on while a body runs out of impacts" {
+    let w = crews_world(1u8)
+    assert w.insert("left", crews_wall(), [-0.08f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("right", crews_wall(), [0.08f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    // Hundreds of impacts a tick in a gap of 10 mm.
+    assert w.insert("ball", crews_ball(200.0f32, 1.0f32), [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    // Its box reaches into the one of the ball, so both may meet. It hits a wall of its own late in the tick.
+    assert w.insert("beside", crews_ball(24.0f32, 1.0f32), [0.0f32, 0.0f32, 0.1004f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("far", crews_wall(), [0.375f32, 0.0f32, 0.1004f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.step(crews_void(), 0.0f32) is .Ok(_)
+    let .Some(ball) = w.pose("ball") else { assert false; return }
+    assert std.f32.abs(ball.translation[0u64]) < 0.0051f32
+    assert std.f32.abs(ball.velocity[0u64]) > 190.0f32
+    // 0.3 m to its wall and 0.1 m back
+    let .Some(beside) = w.pose("beside") else { assert false; return }
+    assert std.f32.abs(beside.translation[0u64] - 0.2f32) < 0.001f32
+    assert std.f32.abs(beside.velocity[0u64] + 24.0f32) < 0.01f32
+}
+
+test "CCD hands a blow on through all who stand in a row" {
+    let w = crews_world(1u8)
+    assert w.insert("first", crews_ball(60.0f32, 0.0f32), [-0.5f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    for i in 0u64..3u64 {
+        assert w.insert("row_$i", crews_ball(0.0f32, 0.0f32), [i.to_f32() * 0.1f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    assert w.step(crews_void(), 0.0f32) is .Ok(_)
+    let sum = 0.0f32
+    for name in ["first", "row_0", "row_1", "row_2"] {
+        let .Some(p) = w.pose(name) else { assert false; return }
+        sum += p.velocity[0u64]
+    }
+    assert std.f32.abs(sum - 60.0f32) < 0.01f32
+    // 0.4 m until they meet, 0.6 m left for the blow. All four go on together at a quarter of the speed.
+    let .Some(last) = w.pose("row_2") else { assert false; return }
+    assert last.velocity[0u64] > 10.0f32
+    assert last.translation[0u64] > 0.2f32 + 0.1f32
+}
+
+test "CCD gives the same impact whoever flies beside it" {
+    let hit = |crowd: u64| -> Option<Pose> {
+        let w = crews_world(2u8)
+        let _ = w.insert("wall", crews_wall(), [0.4f32, 0.0f32, 0.0f32], IDENTITY_QUAT)
+        let _ = w.insert("ball", crews_ball(90.0f32, 0.5f32), [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT)
+        let _ = w.insert("met", crews_ball(-70.0f32, 0.5f32), [0.3f32, 0.01f32, 0.0f32], IDENTITY_QUAT)
+        for i in 0u64..crowd {
+            let y = -2.0f32 + i.to_f32() * 0.1002f32
+            let _ = w.insert("by_$i", crews_ball(80.0f32 + i.to_f32(), 0.5f32), [-0.2f32, y, 0.1003f32], IDENTITY_QUAT)
+        }
+        for _ in 0u64..3u64 { if w.step(crews_void(), 0.0f32) is .Err(_) { return .None } }
+        w.pose("ball")
+    }
+    let .Some(alone) = hit(0u64) else { assert false; return }
+    let .Some(crowded) = hit(40u64) else { assert false; return }
+    assert alone.velocity[0u64] < 60.0f32
+    assert alone.translation == crowded.translation && alone.velocity == crowded.velocity
+}
