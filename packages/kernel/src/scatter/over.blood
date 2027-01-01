@@ -84,7 +84,7 @@ priv fn spots_over(bed: Bed, places: recipe.ScatterPlaces, seed: u64, pool: [ker
         allows(limits, ground, r, p)
     })
     let spots = [Spot { point: ground.point(r), normal: ground.normal(r), back: .None } for r in found]
-    if every is .Some(d) { spots = spaced(spots, d, seed) }
+    if every is .Some(d) { spots = [spots[i].clone() for i in spaced(spots, d, seed)] }
     if count is .Some(most) {
         if most.to_u64() > kernel.place.MAX_COPIES { fail too_many(most.to_u64(), .None) }
         let kept = kernel.coat.thin([s.point for s in spots].view_of(), [s.normal for s in spots].view_of(), all * share, most.to_u64())
@@ -98,10 +98,10 @@ priv fn spots_over(bed: Bed, places: recipe.ScatterPlaces, seed: u64, pool: [ker
     spots
 }
 
-/// Those of many places that a dart thrown in any order would keep: none is nearer than `every` to one
+/// The numbers of those of many places that a dart thrown in any order would keep: none is nearer than `every` to one
 /// before it (Cook, "Stochastic Sampling in Computer Graphics", 1986). Two sides of something thin do not
 /// see each other.
-priv fn spaced(spots: [Spot], every: f64, seed: u64) -> Vec<Spot> {
+priv fn spaced(spots: [Spot], every: f64, seed: u64) -> Vec<u64> {
     let order = [i for i in 0..spots.len()]
     let dice = kernel.coat.dice_of(seed ^ 0x5ca7)
     for left in 1..order.len() {
@@ -112,24 +112,24 @@ priv fn spaced(spots: [Spot], every: f64, seed: u64) -> Vec<Spot> {
         order[j] = last
     }
     let near = Map.new<kernel.coat.Cell, Vec<u64>>()
-    let out: Vec<Spot> = []
+    let out: Vec<u64> = []
     for i in order {
         let s = spots[i]
-        if crowded(near, out, s, every) { continue }
+        if crowded(near, spots, s, every) { continue }
         let cell = kernel.coat.cell_of(s.point, every)
         let list = near.remove(cell) ?? []
-        list.push(out.len())
+        list.push(i)
         near.insert(cell, move list)
-        out.push(s)
+        out.push(i)
     }
     out
 }
-/// Whether one of `kept` is too near. `near` has their numbers by cubes of `every`.
-priv fn crowded(near: Map<kernel.coat.Cell, Vec<u64>>, kept: [Spot], s: Spot, every: f64) -> bool {
+/// Whether one that was kept is too near. `near` has their numbers by cubes of `every`.
+priv fn crowded(near: Map<kernel.coat.Cell, Vec<u64>>, spots: [Spot], s: Spot, every: f64) -> bool {
     let c = kernel.coat.cell_of(s.point, every)
     for x in -1i64..2i64 { for y in -1i64..2i64 { for z in -1i64..2i64 {
         let .Some(list) = near.lookup(kernel.coat.Cell { x: c.x + x, y: c.y + y, z: c.z + z }) else { continue }
-        for j in list { if kernel.distance_squared(kept[j].point, s.point) < every * every && DVec3.dot(kept[j].normal, s.normal) > 0.0 { return true } }
+        for j in list { if kernel.distance_squared(spots[j].point, s.point) < every * every && DVec3.dot(spots[j].normal, s.normal) > 0.0 { return true } }
     } } }
     false
 }
