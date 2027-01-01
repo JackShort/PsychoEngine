@@ -195,6 +195,77 @@ test "characters without a group or overlaps find the same as ever, but for what
 }
 
 // ---------------------------------------------------------------------------
+// A foot that lands
+// ---------------------------------------------------------------------------
+
+/// How high over the ground the left foot of a stride comes down, in metres. It carries no weight yet, and the stride
+/// alone would hold it at 0.05.
+priv fn landed_by<T, P: AnimPhysicsApi<T>>(physics: P, terrain: T, limbs: [str], mask: u32) -> f32 fails { AnimError } {
+    let st = AnimationState.with_config(7u32, AnimationConfig.default())?
+    let rig = make_canonical_rig()
+    let rest = rig.bind_vec()
+    let ankle = rig.chains_vec()[0u64][2u64].to_u64()
+    let _ = st.rigs.insert("rig", move rig)
+    let post = PostureComponent.default()
+    post.rig = .Some("rig")
+    post.ground_mask = mask
+    let _ = st.postures.insert("hero", move post)
+    let mover = MoverComponent.default()
+    mover.state[0u64][0u64] = 1.0f32
+    let _ = st.movers.insert("hero", move mover)
+    let stride = MotionDetailsComponent.default()
+    stride.pose = clone_vec_v4(rest.view_of())
+    stride.pose[ankle][1u64] = rest[ankle][1u64] + 0.05f32
+    stride.correction[1u64][0u64] = 1.0f32
+    let _ = st.motion_details.insert("hero", move stride)
+    let adapted = AdaptationComponent.default()
+    adapted.landmarks = [ankle.to_u32() + 1u32]
+    adapted.owned = 1u32
+    adapted.apply_contacts = true
+    let _ = st.adaptations.insert("hero", move adapted)
+    let puppets = pe_codec.SortedMap.new<PuppetComponent>()
+    if limbs.len() > 0u64 { let _ = puppets.insert("hero", puppet_of(limbs)) }
+    st.body_room.update_api<T, P, pe_codec.SortedMap<AnimPresentation>>(
+        1u32, DT_60HZ, [0.0f32, -9.81f32, 0.0f32], st.rigs, mut st.postures, physics, terrain, hero_pose(),
+        mut st.adaptations, st.movers, st.motion_details, puppets,
+    )?
+    let .Some(solved) = st.postures.get_view("hero") else { fail anim_err("no posture was solved") }
+    solved.achieved[ankle][1u64] - rest[ankle][1u64]
+}
+
+/// The same in centimetres
+priv fn landed(things: [Thing], limbs: [str], mask: u32) -> i32 needs { std.test.Asserts } fails { AnimError } {
+    let w = world_of(things)
+    let a = landed_by<world.Terrain, world.Physics>(w, world.Terrain.flat(0.0f32), limbs, mask)?
+    let b = landed_by<AnimTerrain, AnimPhysics>(small_of(w), AnimTerrain.flat(0.0f32), limbs, mask)?
+    std.test.assert_eq("the small physics: $b, not $a", std.f32.abs(a - b) < 1.0e-3f32, true)
+    (a * 100.0f32).round().to_i32()
+}
+
+test "a foot lands on what the character collides with and on nothing else" {
+    for p in pairs() {
+        let high = if p.hero.meets(p.step) { 20i32 } else { 5i32 }
+        let on = landed(on_step(p.hero, p.step, 0.14f32).view_of(), [], ALL)?
+        std.test.assert_eq("${p.what}: $on", on, high)
+    }
+    // The mask of the component still says what is ground
+    let hero = bits(SELF, ALL, LOOSE, 0u32)
+    let step = bits(SOLID, ALL, 0u32, 0u32)
+    std.test.assert_eq("mask", landed(on_step(hero, step, 0.14f32).view_of(), [], 1u32)?, 5i32)
+    // Without a group or overlaps the masks of the two bodies are not asked
+    let plain = bits(SELF, ALL ^ SOLID, 0u32, 0u32)
+    std.test.assert_eq("plain", landed(on_step(plain, step, 0.14f32).view_of(), [], ALL)?, 20i32)
+}
+
+test "a foot does not land on the character itself" {
+    let own = bits(SELF, ALL, LOOSE, 0u32)
+    let things = on_step(own, bits(SOLID, ALL, 0u32, 0u32), 0.14f32)
+    things.push(limb("shin", own, [0.14f32, 0.3f32, 0.07f32]))
+    std.test.assert_eq("its shin", landed(things.view_of(), ["hero", "shin"], ALL)?, 20i32)
+    std.test.assert_eq("a stranger's shin", landed(things.view_of(), [], ALL)? > 30i32, true)
+}
+
+// ---------------------------------------------------------------------------
 // A fallen puppet
 // ---------------------------------------------------------------------------
 
