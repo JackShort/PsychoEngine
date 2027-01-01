@@ -527,6 +527,9 @@ Single `.venom` files, multi-file `scripts/` trees, multi-package `package.blood
 pe play ./my-game --edit
 target/native/psychoengine-player ./my-game
 
+# Type-check its code in about a second, without a build. `--lint` adds the linter, `--json` prints one value:
+pe check ./my-game
+
 # Optional explicit override when packages live outside the project folder:
 PE_DEV_GAME=/abs/path/to/link.json target/native/psychoengine-player ./my-game
 target/native/psychoengine-player ./my-game --dev-game /abs/path/to/link.json
@@ -542,6 +545,7 @@ pe export --project ./my-game --target web --output ./out
 - A player named with `PE_WEB_CLIENT`, `ENGINE_NATIVE_PLAYER` or `--player` is used as it is, and refused if it holds another game.
 - Such a player needs the sources of the engine, so an installed release without them says so. A desktop player of a game in packages is built on the system it is for.
 - An export compiles for speed: `scripts/wasm.sh release` for a page, and `scripts/native.sh` with `PE_NATIVE_OPT=3` for a desktop game.
+- `pe check ./my-game` type-checks the same packages against the sources of this engine and builds nothing. An error names the file in the project. It works for plain scripts too, and exits with 1 when something is refused.
 - By hand it is `PE_LINK_GAME=/abs/path/to/my-game ./scripts/native.sh` or `./scripts/wasm.sh release`. `PE_PLAYER_OUT` and `PE_CLIENT_OUT` name another folder for the result.
 
 **Security & confinement boundary:** Unsealed project directories auto-discover only pure-Venom sources inside the project (`caps: []`, no `ffi:`/`allow_ffi:`, confined script APIs). Sealed exports (`manifest.json`), shipped stamped native exports, and statically linked `PE_LINK_GAME` builds never auto-discover local files — statically linked and stamped players always take priority and never consult `PE_DEV_GAME`, while sealed exports accept only an explicit developer-controlled `--dev-game` / `PE_DEV_GAME` override.

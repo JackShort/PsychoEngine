@@ -714,6 +714,7 @@ def _collect_scripts_auto(scripts_root):
                 rel = child.relative_to(scripts_root).as_posix()
                 text = child.read_text(encoding="utf-8")
                 raw.append({
+                    "place": child,
                     "rel_path": rel,
                     "stem": _strip_script_ext(rel),
                     "content": text,
@@ -842,6 +843,8 @@ class Link:
         self.menu_namespace = None
         self.level = False
         self.files = {}
+        # Where each of them is in the project
+        self.places = {}
         self.features = os.environ.get("_PE_LINK_FEATURES", "")
         if self.features not in ("", _WITNESS_TAG):
             raise ValueError(f"Unsupported linked player features: {self.features}")
@@ -944,6 +947,7 @@ class Link:
             for source in [manifest, *sources]:
                 data = source.read_bytes()
                 self.files[f"{name}/{source.relative_to(root).as_posix()}"] = data
+                self.places[f"{name}/{source.relative_to(root).as_posix()}"] = source
                 if name == self.package and source != manifest:
                     s = inspect_venom_source(data.decode("utf-8"))
                     if s["declared_ns"] is None or s["declared_ns"] == self.namespace:
@@ -973,6 +977,7 @@ class Link:
         for src in sources:
             text = src.read_text(encoding="utf-8")
             self.files[f"{name}/{src.relative_to(root).as_posix()}"] = text.encode("utf-8")
+            self.places[f"{name}/{src.relative_to(root).as_posix()}"] = src
             s = inspect_venom_source(text)
             if s["declared_ns"]:
                 if first_ns is None:
@@ -1061,7 +1066,7 @@ class Link:
             if menu_pkg is not None:
                 keep.update(_package_closure(pkg_by_name, menu_pkg["name"]))
             for pname in sorted(keep):
-                self.files.update(pkg_by_name[pname]["files"])
+                self._take(pkg_by_name[pname])
             game_summary = empty_summary()
             for fname, raw_bytes in sorted(game_pkg["files"].items()):
                 if fname.endswith(".blood") and "/src/" in fname:
@@ -1073,6 +1078,12 @@ class Link:
 
         # Tier 4: single-file / multi-file `scripts/` auto-package
         self._init_from_scripts_auto(project_root, meta, pkg_by_name, menu_pkg)
+
+    def _take(self, package):
+        """Adds a package that was found in the folders of the project."""
+        self.files.update(package["files"])
+        for name in package["files"]:
+            self.places[name] = package["root"] / name.split("/", 1)[1]
 
     def _init_from_scripts_auto(self, project_root, meta, pkg_by_name, menu_pkg):
         self.origin = "scripts-auto"
@@ -1102,6 +1113,7 @@ class Link:
                 text = cand.read_text(encoding="utf-8")
                 clean = play_script.replace("\\", "/")
                 raw_files.append({
+                    "place": cand,
                     "rel_path": clean,
                     "stem": _strip_script_ext(clean),
                     "content": text,
@@ -1186,10 +1198,11 @@ class Link:
             rel = rf["rel_path"]
             staged_name = f"scripts/src/{rel}" if rel.endswith(".blood") else f"scripts/src/{rel}.blood"
             self.files[staged_name] = staged_text.encode("utf-8")
+            self.places[staged_name] = rf["place"]
 
         if menu_pkg is not None:
             for pname in _package_closure(pkg_by_name, menu_pkg["name"]):
-                self.files.update(pkg_by_name[pname]["files"])
+                self._take(pkg_by_name[pname])
 
         self._apply_summary(combined_main)
 
