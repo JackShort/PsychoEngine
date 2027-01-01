@@ -82,13 +82,103 @@ pub fn Grid.new<F: Distance>(field: F, bounds: kernel.Bounds, cell: f64) -> Grid
         if last { break }
     }
     let made: Vec<Option<Block>> = [.None for _ in 0..open.len()]
-    each(mut made, 16, |i: u64, mut s: Scratch| -> Option<Block> { sampled(field, open[i], origin, cell, mut s) })
+    each(mut made, 16, |i: u64, mut s: Scratch| -> Option<Block> { sampled(field, open[i], origin, cell, false, mut s) })
     let blocks: Vec<Block> = []
     while (try made.pop()).ok() is .Some(b) { if b is .Some(own) { blocks.push(move own) } }
     blocks.reverse()
     let find = Map.with_capacity<(i64, i64, i64), u32>(blocks.len())
     for i in 0..blocks.len() { find.insert((blocks[i].at.x, blocks[i].at.y, blocks[i].at.z), i.to_u32()) }
-    Grid { cell, origin, blocks: move blocks, find: move find }
+    let grid = Grid { cell, origin, blocks: move blocks, find: move find }
+    grid.settle(field)
+    grid
+}
+
+/// Neighbours share the nodes between them, but each block knows only the shapes near itself and reckons its
+/// own distances. Where the surface runs just through such a node, they can disagree about its side, and the
+/// mesh would have a crack there. So the first block that has a node has the say for all. And where the surface
+/// touches a place that holds no block, because it was not seen to go in there, one is made.
+@deterministic
+priv fn Grid.settle<F: Distance>(mut g: Grid, field: F) {
+    // Nobody knows which shapes matter in a place where nothing was seen, so a late block looks at all of them.
+    let everything = [Item { source: i, hint: NONE } for i in Distance.everything(field)]
+    // It can show its neighbours something in turn, so there are a few rounds.
+    for _ in 0..8 {
+        let told: Vec<Vec<Word>> = [[] for _ in g.blocks]
+        each(mut told, 32, |i: u64, mut _s: Scratch| -> Vec<Word> { g.heard(i.to_u32()) })
+        let calm = true
+        let wanted: Vec<Room> = []
+        for i in 0..told.len() {
+            for w in told[i] {
+                if w.node == NONE {
+                    if g.index(w.at) is .Some(_) { continue }
+                    // Only a place to note for now: the blocks are still in use.
+                    g.find.insert((w.at.x, w.at.y, w.at.z), NONE)
+                    wanted.push(Room { at: w.at, items: everything.clone() })
+                } else { g.blocks[i].values[w.node.to_u64()] = w.value }
+                calm = false
+            }
+        }
+        if calm { return }
+        let made: Vec<Option<Block>> = [.None for _ in wanted]
+        each(mut made, 4, |i: u64, mut s: Scratch| -> Option<Block> { sampled(field, wanted[i], g.origin, g.cell, true, mut s) })
+        made.reverse()
+        while (try made.pop()).ok() is .Some(b) {
+            if b is .Some(own) {
+                g.find.insert((own.at.x, own.at.y, own.at.z), g.blocks.len().to_u32())
+                g.blocks.push(move own)
+            }
+        }
+    }
+}
+/// What the neighbours of a block tell it: the value of a node, or with no node a place beside it that the
+/// surface goes on into and that has no block.
+@derive(Copy)
+priv struct Word {
+    node: u32
+    value: f64
+    at: Spot
+}
+@deterministic
+priv fn Grid.heard(g: Grid, own: u32) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let b = g.blocks[own.to_u64()]
+    // Who has the say so far for each node, by its place in the order.
+    let judge = Vec.filled<u32>(ALL_NODES, own)
+    let values = b.values.clone()
+    let gaps: Vec<Spot> = []
+    for dz in -1i64..2 { for dy in -1i64..2 { for dx in -1i64..2 {
+        if dx == 0 && dy == 0 && dz == 0 { continue }
+        let .Some(j) = g.index(b.at.plus(Spot.new(dx, dy, dz).times(SIDE))) else {
+            if dx == 0 || dy == 0 || dz == 0 { gaps.push(Spot.new(dx, dy, dz)) }
+            continue
+        }
+        if j >= own { continue }
+        let other = g.blocks[j.to_u64()]
+        for node in nodes_towards(dx, dy, dz) {
+            let k = ((node.z * NODES + node.y) * NODES + node.x).to_u64()
+            if judge[k] <= j { continue }
+            judge[k] = j
+            values[k] = other.value(Spot.new(node.x - dx * SIDE, node.y - dy * SIDE, node.z - dz * SIDE))
+        }
+    } } }
+    for k in 0u64..ALL_NODES { if values[k] != b.values[k] { out.push(Word { node: k.to_u32(), value: values[k], at: b.at }) } }
+    for d in gaps {
+        let (inside, outside) = (false, false)
+        for node in nodes_towards(d.x, d.y, d.z) {
+            if values[((node.z * NODES + node.y) * NODES + node.x).to_u64()] < 0.0 { inside = true } else { outside = true }
+        }
+        if inside && outside { out.push(Word { node: NONE, value: 0.0, at: b.at.plus(d.times(SIDE)) }) }
+    }
+    out
+}
+/// The nodes of a block that it shares with the one in this direction.
+@deterministic
+priv fn nodes_towards(dx: i64, dy: i64, dz: i64) -> Vec<Spot> {
+    let span = |d: i64| -> (i64, i64) { if d == 0 { (0i64, NODES) } else if d < 0 { (0i64, 1i64) } else { (SIDE, NODES) } }
+    let ((x0, x1), (y0, y1), (z0, z1)) = (span(dx), span(dy), span(dz))
+    let out: Vec<Spot> = Vec.with_capacity(25)
+    for z in z0..z1 { for y in y0..y1 { for x in x0..x1 { out.push(Spot.new(x, y, z)) } } }
+    out
 }
 
 /// A place whose distance is known.
@@ -97,9 +187,9 @@ priv struct Known {
     at: DVec3
     distance: f64
 }
-/// The distances in one block, or none if the surface does not pass through it.
+/// The distances in one block, or none if the surface does not pass through it and it is not `wanted` anyway.
 @deterministic
-priv fn sampled<F: Distance>(field: F, room: Room, origin: DVec3, cell: f64, mut scratch: Scratch) -> Option<Block> {
+priv fn sampled<F: Distance>(field: F, room: Room, origin: DVec3, cell: f64, wanted: bool, mut scratch: Scratch) -> Option<Block> {
     let items = [i.source for i in room.items]
     // The distance at one node says which side its neighbours are on. Only nodes of cells that the surface
     // crosses need more. Most blocks are done with their middle.
@@ -109,7 +199,7 @@ priv fn sampled<F: Distance>(field: F, room: Room, origin: DVec3, cell: f64, mut
     // What a distance says about places around it.
     let loose = Distance.loose(field, items)
     let safe = |distance: f64| -> f64 { (std.f64.abs(distance) - loose) * STEADY }
-    if safe(middle) > half * cell * ROOT_3 { return .None }
+    if !wanted && safe(middle) > half * cell * ROOT_3 { return .None }
     let known: Vec<Known> = [Known { at: center, distance: middle }]
     let values: Vec<f64> = Vec.with_capacity(ALL_NODES)
     let (inside, outside) = (false, false)
@@ -130,7 +220,7 @@ priv fn sampled<F: Distance>(field: F, room: Room, origin: DVec3, cell: f64, mut
             }
         }
     }
-    if inside && outside { .Some(Block { at: room.at, values: move values, items: move items }) } else { .None }
+    if wanted || inside && outside { .Some(Block { at: room.at, values: move values, items: move items }) } else { .None }
 }
 
 /// The number of the block at a place.
