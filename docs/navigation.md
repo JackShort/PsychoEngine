@@ -2,7 +2,7 @@
 
 A scripted level can bake walkable polygons from terrain and static Body geometry. Each agent profile sets its footprint, step height, grade, headroom and collision filters. The engine tracks moving obstacles separately. Planning proposes a corridor. A held `navigate` intent walks it through the same capsule controller, contact resolution and moving support logic as gameplay.
 
-Followers also [steer round each other](#followers-that-share-space), use [jumps, drops, climbs and ladders](#jumps-drops-climbs-and-ladders), keep their routes when [baked geometry moves](#when-baked-geometry-moves), [fly or swim through a volume](#flying-and-swimming) and follow a goal [into another level](#destinations-in-another-level).
+Followers also [steer round each other](#followers-that-share-space), use [jumps, drops, climbs and ladders](#jumps-drops-climbs-and-ladders), keep their routes when [baked geometry moves](#when-baked-geometry-moves), [fly or swim through a volume](#flying-and-swimming) and follow a goal [into another level](#destinations-in-another-level). For a crowd that walks with its own legs, [one search serves everybody](#many-walkers-one-goal).
 
 For a same-tick controller preview and route checks inside a binding, see [Synchronous gameplay queries](scene-queries.md).
 
@@ -249,6 +249,64 @@ Limits to know about:
 - A static body that was not in the bake, such as one enabled for the first time during the run, stays a live blocker. It closes routes but adds no floor.
 - With `rebakePerTick:0` a moved baked body is an error, as it was before this feature.
 
+## Many walkers, one goal
+
+A hundred enemies that follow one player need no route each. `flow` runs one search outward from the goal and tells every walker where to go from it. It takes foot points, not actors, so it suits fighters that walk with their own legs. A walker needs no body, no follower and no state of its own.
+
+```venom
+@derive(std.Json)
+struct Chase { to: [f32; 3], feet: Vec<[f32; 3]>, lookAhead: f32, profile: str }
+@derive(Copy, std.Pod)
+@repr(C)
+struct Step { next: [f32; 3], remaining: f32, status: u32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let ask = Chase { to: s.player, feet: s.feet, lookAhead: 3.0f32, profile: "walk" }
+    let steps = f.plugin("navigation").rows<Chase, Step>(mut f, "flow", ask)
+    for i in 0u64..steps.len() {
+        if steps[i].status == 0u32 { s.walk_towards(i, steps[i].next, steps[i].remaining) }
+    }
+}
+```
+
+Ask once in a tick with all feet. The answers come in the same order.
+
+| Field | Meaning |
+| --- | --- |
+| `to`, `feet` | The goal and the foot points, in metres. A point up to 0.6 m beside the floor and on its height belongs to the nearest cell. |
+| `profile` | A walking profile, `walk` by default. |
+| `lookAhead` | `next` is the furthest point of the way within this distance that is reached on a straight line over joined floor. 3 m by default. |
+| `budget` | Cells that the search settles in a tick at most, 2,048 by default. It is apart from `expansionsPerTick`. |
+| `name` | Tells two goals of one profile apart. Up to 8 fields are kept. Another one replaces the field that was asked longest ago. |
+
+| `status` | In rows | Meaning |
+| --- | --- | --- |
+| `ready` | 0 | Walk to `next`. `remaining` is the distance to the goal along the floor. |
+| `planning` | 1 | The search has not come this far yet. |
+| `disconnected` | 2 | No floor leads from here to the goal. |
+| `offMesh` | 3 | The foot is not on the floor, or the goal never was. |
+
+`query` answers the same as text: `{"steps":[{"status":"ready","next":[x,y,z],"remaining":4.2},{"status":"planning"}]}`. Rows are cheaper. Without a way, `next` in a row is the foot itself.
+
+- A goal within one cell costs no new search. When it enters another cell, a new search grows from there, while the old one goes on answering with the way to where the goal was. Each walker changes over as soon as the new search has reached it, the nearest first. A walker that sees the goal within `lookAhead` walks straight at it.
+- A search ends when it has reached everybody who asked, so a crowd near its goal costs little in a large level. Only a walker that no floor connects makes it go through all the floor that leads to the goal. That is done once and remembered until the floor changes.
+- Floor that a [repair](#when-baked-geometry-moves) touches is forgotten at once and a new search begins.
+- The field knows the baked floor with its steps and one-way drops in height. It does not know live bodies, other walkers, doors, platforms and generated jumps. Keep walkers apart in their own steering, or use [followers](#followers-that-share-space).
+- It reads the bake of a level. It is not made for streamed worlds.
+- The same questions give the same answers on every machine. A snapshot keeps where each search stood and runs it again after a restore. Only a search on floor that was repaired before the snapshot may come back with slightly different distances.
+
+Measured in a release build on an Apple M3 Max that was busy with other work, as the shortest of five equal runs for each tick. 100 walkers follow a goal that moves at 5 m/s through a castle with several floors, 60 by 60 m and 50 by 110 m, with `cell:0.35`, `lookAhead:3` and the default `budget`. The times include the copy that a run keeps of the last tick.
+
+| Level | Floor cells | Walkers | Mean | Worst tick |
+| --- | --- | --- | --- | --- |
+| Four floors and a pool | 66,000 | on all floors | 0.20 ms | 0.38 ms |
+| Four floors and a pool | 66,000 | on the floor of the goal | 0.24 ms | 0.41 ms |
+| Long halls | 70,000 | everywhere | 0.25 ms | 0.37 ms |
+
+About 0.05 ms of it is the 100 answers. To read the question from the script and hand back the rows takes another 0.02 ms. A new search reaches the farthest walkers after 26 ticks there. The first search of a level also reads the floor from the mesh, so they wait 90 ticks for it. A larger `budget` in the first tick does all of that at once, in 10 to 15 ms.
+
+Whether floors are joined depends on `cell` and `stepHeight`. The stairs of the first level have steps 0.20 m high and 0.28 to 0.46 m deep. A cell of 0.35 m joined all its floors, and one of 0.4 or 0.5 m did not. The table `regions` of `navigation.inspect` shows it.
+
 ## Flying and swimming
 
 A profile with `medium:"fly"` or `medium:"swim"` routes through a volume. Its layer is a lattice of open cells in place of floors. Every cell is a pose the whole body fits in, joined to its neighbours across faces and edges.
@@ -361,4 +419,4 @@ In the engine, `NavMesh.is_tiled` tells a tiled region from an ordinary bake. In
 
 For a sealed build, call `view.diagnose` with `overlays:["navigation"]` and `navigation:{profile:"walk",actor:"courier",to:[4.25,0,0.25]}`. The player projects the level polygons in green, portals in cyan, live blockers or closed links in red, available links in violet and the proposed path in gold. Use `ceiling` to hide upper floors. Read `view.records` on the returned `evidence` ID with table `navigation` for per-row occupancy and `path` for the XYZ waypoints. Each column contains `1` if any visible floor is free, `0` if its floors are all blocked and `-` if no floor is sampled. Omit the profile to request the legacy XZ ground overlay. `navigation.path` also retains its planar terrain estimator for existing games.
 
-Run `./scripts/with-env venom test --release plugins/navigation/src/world_plugin_tests.blood packages/pe-walk/src/walk_tests.blood packages/pe-walk/src/repair_tests.blood`. The first file covers a follower round a pier, route and ticket checks, a proof and a restored snapshot. `walk_tests.blood` has a directional door, jumps, drops and climbs, a flyer over a wall and two walkers that meet. `repair_tests.blood` has a wall that is removed and one that arrives, also across the seams of a tiled mesh. Stairs, looking ahead and a crowded yard are in `packages/world/src/walk_steps_tests.blood`.
+Run `./scripts/with-env venom test --release plugins/navigation/src/world_plugin_tests.blood packages/pe-walk/src/walk_tests.blood packages/pe-walk/src/repair_tests.blood packages/pe-walk/src/field_tests.blood`. The first file covers a follower round a pier, route and ticket checks, a proof and a restored snapshot. `walk_tests.blood` has a directional door, jumps, drops and climbs, a flyer over a wall and two walkers that meet. `repair_tests.blood` has a wall that is removed and one that arrives, also across the seams of a tiled mesh. `field_tests.blood` has walkers that share a field over open floor, round walls, on stairs and through a gate that shuts. Stairs, looking ahead and a crowded yard are in `packages/world/src/walk_steps_tests.blood`.

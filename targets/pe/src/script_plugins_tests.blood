@@ -68,6 +68,49 @@ pub fn step(mut s: State, mut f: pe.Frame) {
     }
 }
 
+test "a script sends many walkers to one goal through a field that they share" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, engine.Errands.Folderless } {
+        // Six points without a body walk round the crate to a goal that moves. The text and the rows say the same.
+        let source = r###"@derive(std.Json)
+pub struct State { pub at: Vec<[f32; 3]> = [], pub ready: u32 = 0, pub same: u32 = 0, pub near: u32 = 0, pub told: str = "" }
+
+@derive(std.Json)
+struct Many { to: [f32; 3], feet: Vec<[f32; 3]>, lookAhead: f32, profile: str }
+@derive(std.Json)
+struct Step { status: str, next: Option<[f32; 3]> = .None, remaining: Option<f32> = .None }
+@derive(std.Json)
+struct Steps { steps: Vec<Step> }
+@derive(Copy, std.Pod)
+@repr(C)
+struct Row { next: [f32; 3], remaining: f32, status: u32 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if f.tick == 1u32 { s.at = [[-4.0f32 + i.to_f32() * 0.3f32, 0.0f32, -4.0f32] for i in 0u32..6u32] }
+    let to: [f32; 3] = [4.0f32, 0.0f32, 2.0f32 - (f.tick % 60u32).to_f32() * 0.05f32]
+    let many = Many { to, feet: s.at, lookAhead: 2.0f32, profile: "walk" }
+    let walk = f.plugin("navigation")
+    let rows = walk.rows<Many, Row>(mut f, "flow", many)
+    let .Some(text) = walk.query<Many, Steps>(mut f, "flow", many) else { s.told = "no answer"; return }
+    if rows.len() != 6u64 || text.steps.len() != 6u64 { s.told = "${rows.len()} rows and ${text.steps.len()} steps"; return }
+    s.near = 0u32
+    for i in 0u64..6u64 {
+        let r = rows[i]
+        if r.status == 0u32 { s.ready += 1u32 }
+        if text.steps[i].status == "ready" && text.steps[i].next == .Some(r.next) && text.steps[i].remaining == .Some(r.remaining) { s.same += 1u32 }
+        let x = r.next[0] - s.at[i][0]
+        let z = r.next[2] - s.at[i][2]
+        let far = std.f32.sqrt(x * x + z * z)
+        let part = if far > 0.05f32 { 0.05f32 / far } else { 1.0f32 }
+        s.at[i] = [s.at[i][0] + x * part, r.next[1], s.at[i][2] + z * part]
+        if r.remaining < 0.5f32 { s.near += 1u32 }
+    }
+}
+"###
+        let state = state_with_plugins("", source, 300u32)
+        std.test.assert_eq(state, state.ends_with("\"ready\":1800,\"same\":1800,\"near\":6,\"told\":\"\"}"), true)
+    }
+}
+
 test "queries by name of a script reach the plugins" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, engine.Errands.Folderless } {
         let source = r###"@derive(std.Json)

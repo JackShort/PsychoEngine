@@ -1,0 +1,292 @@
+/// Shared fields: many walkers ask for the way to one goal, and one search outward from it answers them all.
+///
+/// The search goes on for a bounded number of cells in a tick, and only until it has reached everybody who asked.
+/// When the goal moves to another cell, the search that is there keeps answering while a new one grows from the
+/// new place. Whoever the new one has reached hears from it at once.
+namespace pe_walk
+
+/// So many fields at a time. One more takes the place of the one that nobody asked for longest.
+const FIELDS: u64 = 8u64
+/// A foot this far beside the floor still belongs to it
+pub const FIELD_REACH: f32 = 0.6f32
+/// Cells that a field settles in a tick if the question does not say
+pub const FIELD_BUDGET: u64 = 2048u64
+pub const FIELD_LOOK_AHEAD: f32 = 3.0f32
+/// Reading a page of rows from the mesh takes about as long as settling so many cells
+const PAGE_WORK: u64 = 128u64
+/// How often a search looks up whether everybody has an answer
+const FIELD_STRIDE: u64 = 128u64
+const NO_TICK: u32 = 0xffff_ffffu32
+
+pub const FIELD_READY: u32 = 0u32
+pub const FIELD_PLANNING: u32 = 1u32
+pub const FIELD_DISCONNECTED: u32 = 2u32
+pub const FIELD_OFF_MESH: u32 = 3u32
+
+/// A question for a shared field
+pub struct FieldAsk {
+    pub profile: str
+    /// Tells two goals of one profile apart
+    pub name: str
+    pub to: [f32; 3]
+    pub look_ahead: f32 = FIELD_LOOK_AHEAD
+    pub budget: u64 = FIELD_BUDGET
+    pub feet: Vec<[f32; 3]>
+}
+
+/// What a foot hears: where to walk, how far the goal is along the floor, and one of the numbers above. Without
+/// a way it is its own place.
+@derive(Copy, Eq, std.Pod) @repr(C)
+pub struct FieldStep {
+    pub next: [f32; 3]
+    pub remaining: f32
+    pub status: u32
+}
+
+struct FieldFloor {
+    profile: str
+    ground: std.Cow<FieldGround>
+}
+
+struct SharedField {
+    name: str
+    profile: str
+    /// The search from where the goal was last
+    new: Option<std.Cow<FieldSearch>>
+    /// The one before, for those whom the new one has not reached
+    old: Option<std.Cow<FieldSearch>>
+    /// The floor that leads to the goal, from the last search that had to go through all of it
+    land: Option<std.Cow<FieldLand>>
+    /// The tick of the last question, and the work done in it
+    tick: u32
+    spent: u64
+    /// Somebody waits for the new search: in this tick, and in the one before
+    waits: bool
+    waited: bool
+    /// It began in this tick
+    began: bool
+}
+
+fn SharedField.fresh(name: str, profile: str) -> SharedField {
+    SharedField { name: name.clone(), profile: profile.clone(), new: .None, old: .None, land: .None, tick: NO_TICK, spent: 0u64, waits: false, waited: false, began: false }
+}
+
+pub struct FieldBook {
+    floors: Vec<FieldFloor>
+    fields: Vec<SharedField>
+    /// What a saved game tells, until somebody asks again
+    notes: Option<FieldNotes>
+}
+
+pub fn FieldBook.new() -> FieldBook { FieldBook { floors: Vec.new<FieldFloor>(), fields: Vec.new<SharedField>(), notes: .None } }
+
+@deterministic
+pub fn FieldAsk.validate(a: FieldAsk) fails { NavError } {
+    if !finite_point(a.to) { fail nav_err("a shared field needs a finite goal") }
+    if !std.f32.is_finite(a.look_ahead) || a.look_ahead < 0.0f32 || a.look_ahead > 100.0f32 { fail nav_err("lookAhead of a shared field must be within 0..=100 m") }
+    if a.budget == 0u64 || a.budget > MAX_EXPANSIONS { fail nav_err("budget of a shared field must be within 1..=${MAX_EXPANSIONS}") }
+    for p in a.feet { if !finite_point(p) { fail nav_err("a shared field needs finite feet") } }
+}
+
+/// The floor of a walking profile
+fn field_layer(mesh: NavMesh, profile: str) -> view NavLayer from { mesh } fails { NavError } {
+    let layer = mesh.layer_view(profile)?
+    if !layer.profile.medium.is_walk() { fail nav_err("a shared field needs a walking profile, and ${profile} is none") }
+    layer
+}
+
+/// Works on the field for as long as the budget of this tick lasts. The answers are in `answer`.
+@deterministic
+pub fn FieldBook.attend(mut b: FieldBook, mesh: NavMesh, ask: FieldAsk, tick: u32) fails { NavError } {
+    ask.validate()?
+    let layer = field_layer(mesh, ask.profile)?
+    b.recall(mesh)
+    let floor = b.floor(mesh, layer, ask.profile)
+    let at = b.field(ask)
+    if b.fields[at].tick != tick {
+        b.fields[at].tick = tick
+        b.fields[at].spent = 0u64
+        b.fields[at].waited = b.fields[at].waits
+        b.fields[at].waits = false
+        b.fields[at].began = false
+    }
+    if layer.footing(ask.to, FIELD_REACH) is .Some((goal, place)) { b.fields[at].follow(goal, [place[0u64], layer.at(goal)[1u64], place[1u64]], layer.len()) }
+    let .Some(new) = b.fields[at].new.take() else { return }
+    let purse = ask.budget.saturating_sub(b.fields[at].spent)
+    let had = purse
+    // The first foot without an answer. Those before it have one, and keep it.
+    let next = 0u64
+    while true {
+        while next < ask.feet.len() {
+            let waits = match layer.footing(ask.feet[next], FIELD_REACH) {
+                .Some((cell, _)) => !new.view().knows(cell) && !b.fields[at].cut_off(new.view().goal, cell)
+                .None => false
+            }
+            if waits { break }
+            next += 1u64
+        }
+        if next == ask.feet.len() || new.view().done() { break }
+        if purse == 0u64 { b.fields[at].waits = true; break }
+        let own = new.edit()
+        let most = own[0u64].settled + FIELD_STRIDE
+        if own[0u64].stretch(b.floors[floor].ground.view(), most, mut purse) is .Needs { page } {
+            let ground = b.floors[floor].ground.edit()
+            ground[0u64].fill(layer, page)
+            purse = purse.saturating_sub(PAGE_WORK)
+        }
+    }
+    b.fields[at].spent += had - purse
+    if new.view().done() && !b.fields[at].on_land(new.view().goal) { b.fields[at].land = .Some(std.Cow.new(new.view().land())) }
+    b.fields[at].new = .Some(move new)
+}
+
+/// Begins anew if the goal is on another cell or the floor changed, once everybody has an answer
+@deterministic
+fn SharedField.follow(mut f: SharedField, goal: u32, to: [f32; 3], cells: u64) {
+    if f.began || f.goes_on(goal) { return }
+    // One that did not get to everybody before the floor changed is worth less than the one before it
+    if f.new is .Some(_) && (!f.waited || f.old is .None) { std.mem.swap(mut f.new, mut f.old) }
+    f.new = .Some(std.Cow.new(FieldSearch.begin(goal, to, cells)))
+    f.began = true
+}
+
+/// Whether the search that is there is the right one, or has to get to somebody first
+@deterministic
+fn SharedField.goes_on(f: SharedField, goal: u32) -> bool {
+    let .Some(shared) = f.new else { return false }
+    let last: view std.Cow<FieldSearch> = shared
+    !last.view().worn && (last.view().goal == goal || f.waited)
+}
+
+@deterministic
+fn SharedField.on_land(f: SharedField, cell: u32) -> bool {
+    let .Some(shared) = f.land else { return false }
+    let land: view std.Cow<FieldLand> = shared
+    land.view().has(cell)
+}
+
+/// Whether no way leads from a cell to the goal. If one did, it would also lead on to an earlier goal that the
+/// goal of now leads to.
+@deterministic
+fn SharedField.cut_off(f: SharedField, goal: u32, cell: u32) -> bool { f.on_land(goal) && !f.on_land(cell) }
+
+/// The place of the floor of a profile, up to date with the mesh
+@deterministic
+fn FieldBook.floor(mut b: FieldBook, mesh: NavMesh, layer: NavLayer, profile: str) -> u64 {
+    let at = for i in 0u64..b.floors.len() { if b.floors[i].profile == profile { break i } } else { b.floors.len() }
+    if at == b.floors.len() {
+        b.floors.push(FieldFloor { profile: profile.clone(), ground: std.Cow.new(FieldGround.of(mesh, layer)) })
+        return at
+    }
+    if b.floors[at].ground.view().revision == mesh.revision { return at }
+    let first = b.floors[at].ground.view().behind(mesh)
+    let number = mesh.profile_no(profile) ?? 0u32
+    if first == mesh.changes.len() {
+        // Another mesh, or one that changed too often since
+        b.floors[at].ground = std.Cow.new(FieldGround.of(mesh, layer))
+        for i in 0u64..b.fields.len() {
+            if b.fields[i].profile != profile { continue }
+            b.fields[i].new = .None
+            b.fields[i].old = .None
+            b.fields[i].land = .None
+        }
+        return at
+    }
+    for i in first..mesh.changes.len() {
+        let touched = mesh.changes[i].cells[number.to_u64()].view_of()
+        let ground = b.floors[at].ground.edit()
+        ground[0u64].renew(mesh, layer, touched)
+        for k in 0u64..b.fields.len() {
+            if b.fields[k].profile != profile { continue }
+            b.fields[k].wear(touched, layer.len())
+        }
+    }
+    at
+}
+
+@deterministic
+fn SharedField.wear(mut f: SharedField, touched: [u32], cells: u64) {
+    f.land = .None
+    if f.new.take() is .Some(s) {
+        let own = s.edit()
+        own[0u64].wear(touched, cells)
+        f.new = .Some(move s)
+    }
+    if f.old.take() is .Some(s) {
+        let own = s.edit()
+        own[0u64].wear(touched, cells)
+        f.old = .Some(move s)
+    }
+}
+
+@deterministic
+fn FieldBook.find(b: FieldBook, ask: FieldAsk) -> u64 {
+    for i in 0u64..b.fields.len() { if b.fields[i].name == ask.name && b.fields[i].profile == ask.profile { return i } }
+    b.fields.len()
+}
+
+@deterministic
+fn FieldBook.field(mut b: FieldBook, ask: FieldAsk) -> u64 {
+    let at = b.find(ask)
+    if at < b.fields.len() { return at }
+    if at == FIELDS {
+        at = 0u64
+        for i in 1u64..FIELDS { if b.fields[i].tick < b.fields[at].tick { at = i } }
+        let _ = b.fields.try_remove(at)
+        at = FIELDS - 1u64
+    }
+    b.fields.push(SharedField.fresh(ask.name, ask.profile))
+    at
+}
+
+/// The answer for each foot, in their order, from what the searches know now
+@deterministic
+pub fn FieldBook.answer(b: FieldBook, mesh: NavMesh, ask: FieldAsk) -> Vec<FieldStep> fails { NavError } {
+    ask.validate()?
+    let layer = field_layer(mesh, ask.profile)?
+    let out = Vec.with_capacity<FieldStep>(ask.feet.len())
+    let at = b.find(ask)
+    let floor = for i in 0u64..b.floors.len() { if b.floors[i].profile == ask.profile { break i } } else { b.floors.len() }
+    if at == b.fields.len() || floor == b.floors.len() || b.floors[floor].ground.view().revision != mesh.revision {
+        for foot in ask.feet { out.push(FieldStep { next: foot, remaining: 0.0f32, status: if layer.footing(foot, FIELD_REACH) is .Some(_) { FIELD_PLANNING } else { FIELD_OFF_MESH } }) }
+        return out
+    }
+    let ground: view FieldGround = b.floors[floor].ground.view()
+    let room = pe_math.f32_max(layer.profile.padding, LEAN_ROOM)
+    let goal: Option<(FieldPoint, [f32; 3])> = match layer.footing(ask.to, FIELD_REACH) {
+        .Some((cell, place)) => {
+            let on = place[0u64] == ask.to[0u64] && place[1u64] == ask.to[2u64]
+            .Some((FieldPoint { cell, at: place }, if on { ask.to } else { [place[0u64], layer.at(cell)[1u64], place[1u64]] }))
+        }
+        .None => .None
+    }
+    let look = pe_math.f32_max(ask.look_ahead, ground.steps[2u64])
+    for foot in ask.feet { out.push(b.fields[at].step(layer, ground, goal, foot, look, room)) }
+    out
+}
+
+@deterministic
+fn SharedField.step(f: SharedField, layer: NavLayer, g: FieldGround, goal: Option<(FieldPoint, [f32; 3])>, foot: [f32; 3], look: f32, room: f32) -> FieldStep {
+    let stay = FieldStep { next: foot, remaining: 0.0f32, status: FIELD_OFF_MESH }
+    let .Some((cell, place)) = layer.footing(foot, FIELD_REACH) else { return stay }
+    let .Some(shared) = f.new else { return stay }
+    let new: view std.Cow<FieldSearch> = shared
+    let from = FieldPoint { cell, at: place }
+    let beside = place[0u64] != foot[0u64] || place[1u64] != foot[2u64]
+    // A goal that lies open before the foot needs no field, so the last steps follow it without delay
+    if !beside && goal is .Some((end, to)) && g.has(cell) && g.has(end.cell) {
+        let x = to[0u64] - foot[0u64]
+        let z = to[2u64] - foot[2u64]
+        if x * x + z * z <= look * look && g.sees(from, end, room) { return FieldStep { next: to, remaining: gap(foot, to), status: FIELD_READY } }
+    }
+    for turn in 0u64..2u64 {
+        let side: view Option<std.Cow<FieldSearch>> = if turn == 0u64 { f.new } else { f.old }
+        let .Some(held) = side else { continue }
+        let s: view FieldSearch = held.view()
+        if !s.knows(cell) { continue }
+        let to = if goal is .Some((end, at)) && end.cell == s.goal { at } else { s.to }
+        if s.ahead(g, foot, from, to, look, room) is .Some(a) { return FieldStep { next: a.at, remaining: a.left, status: FIELD_READY } }
+    }
+    let apart = (new.view().done() && !new.view().worn && !new.view().knows(cell)) || f.cut_off(new.view().goal, cell)
+    FieldStep { next: foot, remaining: 0.0f32, status: if apart { FIELD_DISCONNECTED } else { FIELD_PLANNING } }
+}

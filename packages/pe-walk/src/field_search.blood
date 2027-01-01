@@ -1,0 +1,192 @@
+/// A search outward from a goal that gives each cell its distance to it along the floor and the way to go on.
+///
+/// The distance of a cell comes from two of its neighbours at a time: the straight line to the place between them
+/// from which the rest is shortest. So the ways run at any angle, and walkers that come from afar do not gather
+/// on the lines of the grid. Cells come in order of their distance, in steps of a little less than a cell.
+namespace pe_walk
+
+const FIELD_SLOTS: u64 = 16u64
+const FAR: f32 = std.f32.INFINITY
+
+// How a cell goes on, in one number: the way in the lowest three bits, whether the neighbour that it leans to is
+// the next one round the cell, by how much of 255 parts, and whether all this is final.
+const WAY_MASK: u16 = 7u16
+const LEANS_ON: u16 = 8u16
+const LEAN_AT: u16 = 4u16
+const SETTLED: u16 = 0x8000u16
+
+struct FieldSearch {
+    goal: u32
+    /// The place that the walkers go to, on the floor of the goal
+    to: [f32; 3]
+    /// Metres along the floor
+    cost: Vec<f32>
+    ways: Vec<u16>
+    /// The cells that wait, by distance: a slot holds those of one step, and the last one those further off too
+    slots: Vec<Vec<u32>>
+    /// The step of distance that is under way, and how many of its cells are through
+    step: u64
+    through: u64
+    waiting: u64
+    settled: u64
+    /// The floor changed since it began, so it only answers until another one does
+    worn: bool
+}
+
+/// The cells from which a way leads to a goal, a bit for each
+struct FieldLand {
+    goal: u32
+    words: Vec<u64>
+}
+
+@deterministic
+fn FieldLand.has(l: FieldLand, cell: u32) -> bool {
+    let word = cell.to_u64() / 64u64
+    word < l.words.len() && (l.words[word] >> (cell.to_u64() % 64u64)) & 1u64 == 1u64
+}
+
+/// What ended a stretch of a search
+@derive(Copy)
+enum FieldStretch {
+    /// Every cell that leads to the goal has its distance
+    Done
+    /// The work of this stretch is used up
+    Spent
+    /// The rows of this page are needed first
+    Needs { page: u64 }
+}
+
+@deterministic
+fn FieldSearch.begin(goal: u32, to: [f32; 3], cells: u64) -> FieldSearch {
+    let s = FieldSearch {
+        goal, to
+        cost: Vec.filled<f32>(cells, FAR)
+        ways: Vec.filled<u16>(cells, 0u16)
+        slots: Vec.from_fn<Vec<u32>>(FIELD_SLOTS, |_i| Vec.new<u32>())
+        step: 0u64, through: 0u64, waiting: 1u64, settled: 0u64, worn: false
+    }
+    s.cost[goal.to_u64()] = 0.0f32
+    s.slots[0u64].push(goal)
+    s
+}
+
+@deterministic @inline
+fn FieldSearch.knows(s: FieldSearch, cell: u32) -> bool {
+    cell.to_u64() < s.ways.len() && s.ways[cell.to_u64()] & SETTLED != 0u16
+}
+
+@deterministic @inline
+fn FieldSearch.done(s: FieldSearch) -> bool { s.waiting == 0u64 }
+
+/// All that a search reached which is done
+@deterministic
+fn FieldSearch.land(s: FieldSearch) -> FieldLand {
+    let words = Vec.with_capacity<u64>(s.ways.len() / 64u64 + 1u64)
+    let word = 0u64
+    for i in 0u64..s.ways.len() {
+        word |= ((s.ways[i] >> 15u16) & 1u16).to_u64() << (i % 64u64)
+        if i % 64u64 == 63u64 { words.push(word); word = 0u64 }
+    }
+    words.push(word)
+    FieldLand { goal: s.goal, words: move words }
+}
+
+/// Forgets the cells that a repair touched. `cells` is how many the layer has now.
+@deterministic
+fn FieldSearch.wear(mut s: FieldSearch, touched: [u32], cells: u64) {
+    s.worn = true
+    while s.cost.len() < cells { s.cost.push(FAR); s.ways.push(0u16) }
+    for id in touched {
+        s.cost[id.to_u64()] = FAR
+        s.ways[id.to_u64()] = 0u16
+    }
+}
+
+/// Goes on until `most` cells are settled in all, the purse is empty or something is missing. Where it stops
+/// makes no difference to what comes out.
+@deterministic
+fn FieldSearch.stretch(mut s: FieldSearch, g: FieldGround, most: u64, mut purse: u64) -> FieldStretch {
+    let width = pe_math.f32_min(g.steps[0u64], g.steps[1u64]) * 0.7f32
+    let per_metre = 1.0f32 / width
+    while s.waiting > 0u64 {
+        if purse == 0u64 || s.settled >= most { return .Spent }
+        let slot = s.step % FIELD_SLOTS
+        if s.through >= s.slots[slot].len() {
+            s.slots[slot].clear()
+            s.through = 0u64
+            s.step += 1u64
+            continue
+        }
+        let n = s.slots[slot][s.through].to_u64()
+        if s.ways[n] & SETTLED != 0u16 {
+            s.through += 1u64
+            s.waiting -= 1u64
+            continue
+        }
+        let here = s.cost[n]
+        let step = (here * per_metre).to_u64()
+        if step > s.step {
+            s.through += 1u64
+            s.slots[std.num.min(step, s.step + FIELD_SLOTS - 1u64) % FIELD_SLOTS].push(n.to_u32())
+            continue
+        }
+        if !g.has(n.to_u32()) { return .Needs { page: n / FIELD_PAGE } }
+        let row = g.cell(n.to_u32())
+        for c in row.near { if c != NO_CELL && !g.has(c) { return .Needs { page: c.to_u64() / FIELD_PAGE } } }
+        s.through += 1u64
+        s.waiting -= 1u64
+        s.ways[n] |= SETTLED
+        s.settled += 1u64
+        purse -= 1u64
+        for way in 0u32..8u32 {
+            if !row.leads_in(way) { continue }
+            let c = row.near[way.to_u64()].to_u64()
+            if s.ways[c] & SETTLED != 0u16 { continue }
+            let (cost, on) = s.offer(g, row, here, way, c.to_u32())
+            let old = s.cost[c]
+            if cost >= old { continue }
+            s.cost[c] = cost
+            s.ways[c] = on
+            let at = std.num.min((cost * per_metre).to_u64(), s.step + FIELD_SLOTS - 1u64)
+            if old != FAR && std.num.min((old * per_metre).to_u64(), s.step + FIELD_SLOTS - 1u64) == at { continue }
+            s.slots[at % FIELD_SLOTS].push(c.to_u32())
+            s.waiting += 1u64
+        }
+    }
+    .Done
+}
+
+/// The distance of `c` by way of its neighbour `n`, whose own is `here`, and how `c` goes on then. If `n` lies
+/// beside `c` along an axis, the line may end between `n` and a neighbour across the corner that is nearer to
+/// the goal. `row` is that of `n`, and `way` leads from `n` to `c`.
+@deterministic @inline
+fn FieldSearch.offer(s: FieldSearch, g: FieldGround, row: FieldCell, here: f32, way: u32, c: u32) -> (f32, u16) {
+    let back = way ^ 4u32
+    let from = g.cell(c)
+    let length = g.length(row, way, from)
+    let best = here + length
+    let on = back.to_u16()
+    if way & 1u32 == 1u32 { return (best, on) }
+    for side in [1u32, 7u32] {
+        let corner = (back + side) & 7u32
+        if !from.leads_out(corner) { continue }
+        let b = from.near[corner.to_u64()]
+        let b_at = b.to_u64()
+        if s.ways[b_at] & SETTLED == 0u16 { continue }
+        let gain = here - s.cost[b_at]
+        if gain <= 0.0f32 { continue }
+        // Between `n` and `b` the distance falls evenly by `gain`
+        let across = g.length(row, (back + 2u32 * side) & 7u32, g.cell(b))
+        let rest = across * across - gain * gain
+        if rest <= 0.0f32 { continue }
+        let root = std.f32.sqrt(rest)
+        let lean = gain * length / (root * across)
+        // Straight to `b` is shorter, and it has offered that itself
+        if lean >= 1.0f32 { continue }
+        let cost = here + length * root / across
+        if cost >= best { continue }
+        best = cost
+        on = back.to_u16() | (if side == 1u32 { LEANS_ON } else { 0u16 }) | ((lean * 255.0f32).to_u16() << LEAN_AT)
+    }
+    (best, on)
+}
