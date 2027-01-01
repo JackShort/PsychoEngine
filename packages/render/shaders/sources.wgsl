@@ -488,6 +488,9 @@ fn lamp_glass(index:u32,v_idx:u32,q:vec3f,radius:f32,spot:bool)->vec3f{
     if pos.w<=0.{return vec3f(1.);}
     let ndc=pos.xy/pos.w;
     let here=pos.w/view.lens.z;
+    // How much farther than the glass it has to be for each unit to the side where
+    // it finds that glass. Otherwise glass at a slant would stand before itself.
+    let slant=2.*here*view.lens.w;
     let side=f32(textureDimensions(local_depth).x);
     let unit=2./view.lens.x;
     var sum=vec3f(0.);
@@ -512,9 +515,10 @@ fn lamp_glass(index:u32,v_idx:u32,q:vec3f,radius:f32,spot:bool)->vec3f{
         var near=0.;var found=0.;
         var turn=start;
         for(var k=0u;k<8u;k++){
-            let pane=pane_tap(view.rect.xyz,.5*unit,beside,ndc+turn*(reach*disk_reach(k,.125)),side);
+            let far=reach*disk_reach(k,.125);
+            let pane=pane_tap(view.rect.xyz,.5*unit,beside,ndc+turn*far,side);
             turn=golden_turn(turn);
-            if here>pane.a{near+=pane.a;found+=1.;}
+            if here>pane.a+slant*far{near+=pane.a;found+=1.;}
         }
         let disk=min(radius*wide*max(0.,here*found/max(near,1e-6)-1.),reach);
         if disk>unit{
@@ -523,9 +527,10 @@ fn lamp_glass(index:u32,v_idx:u32,q:vec3f,radius:f32,spot:bool)->vec3f{
             let per=1./f32(taps);
             turn=start;
             for(var k=0u;k<taps;k++){
-                let pane=pane_tap(view.rect.xyz,.5*unit,beside,ndc+turn*(disk*disk_reach(k,per)),side);
+                let far=disk*disk_reach(k,per);
+                let pane=pane_tap(view.rect.xyz,.5*unit,beside,ndc+turn*far,side);
                 turn=golden_turn(turn);
-                sum+=select(vec3f(1.),pane.rgb,here>pane.a);
+                sum+=select(vec3f(1.),pane.rgb,here>pane.a+slant*far);
             }
             return sum*per;
         }
@@ -539,7 +544,7 @@ fn lamp_glass(index:u32,v_idx:u32,q:vec3f,radius:f32,spot:bool)->vec3f{
         let c=vec2f(f32(k&1u),f32(k>>1u));
         let pane=pane_unpack(textureLoad(local_depth,vec2i(low+clamp(corner+c,vec2f(0.),vec2f(view.lens.x-1.))),0,0));
         let share=mix(1.-w,w,c);
-        sum+=share.x*share.y*select(vec3f(1.),pane.rgb,here>pane.a);
+        sum+=share.x*share.y*select(vec3f(1.),pane.rgb,here>pane.a+slant*unit);
     }
     return sum;
 }

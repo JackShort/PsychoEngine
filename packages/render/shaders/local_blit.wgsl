@@ -40,7 +40,7 @@ struct Cover { @builtin(position) pos:vec4f, @location(0) @interpolate(flat) lay
     return textureLoad(atlas,vec2i(s.xy+floor(floor(c.pos.xy)*s.z)),0,0);
 }
 // What the panes before a lamp let through, and how far along the axis of its
-// view the nearest of them is, as a share of the range. See lamp_panes.blood.
+// view the nearest of them is: see pane_reach in global.wgsl and lamp_panes.blood.
 @group(0) @binding(4) var panes:texture_2d<f32>;
 // Both in the bits of a depth, which `pane_unpack` in sources.wgsl reads: six
 // for the root of each colour, eleven for the distance, and one in front that
@@ -62,7 +62,8 @@ fn packed(c:Cover,sun:bool)->f32{
     let steps=select(vec3f(63.),vec3f(31.,63.,31.),sun);
     let rgb=vec3u(floor(sqrt(clamp(pane.rgb,vec3f(0.),vec3f(1.)))*steps+(f32(order)+.5)/16.));
     let most=select(2047.,8191.,sun);
-    let far=u32(clamp(ceil(pane.a*most+.25),0.,most));
-    if sun{return bitcast<f32>(0x800000u+(rgb.r<<24u|rgb.g<<18u|rgb.b<<13u|far));}
-    return bitcast<f32>(0x800000u+(rgb.r<<23u|rgb.g<<17u|rgb.b<<11u|far));
+    // Never less than it is, or glass would stand before itself.
+    let far=u32(min(ceil((f32(pack2x16float(pane.aa)&0xffffu)-1023.)*most/14335.),most));
+    if sun{return bitcast<f32>(0x800000u+((rgb.r<<24u)|(rgb.g<<18u)|(rgb.b<<13u)|far));}
+    return bitcast<f32>(0x800000u+((rgb.r<<23u)|(rgb.g<<17u)|(rgb.b<<11u)|far));
 }

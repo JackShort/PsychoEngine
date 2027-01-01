@@ -1446,11 +1446,12 @@ fn id_wanted(v:Varying)->bool{
    return tag>=f.mask.x&&tag<=f.mask.y&&(f.mask.z!=1u||v.props.z==9u||v.props.z==25u);
 }
 // What a built-in surface lets through of the light of a lamp, and how far along
-// the axis of the lamp's view it lies, as a share of the range. See lamp_panes.blood:
+// the axis of the lamp's view it lies, as pane_reach says. See lamp_panes.blood:
 // the frame of this pass has the lamp in `f.eye`, its view in `f.sun_near` and one
 // over its range in `f.sun.w`, or the sun far away and zero.
 @fragment fn pane_tint(v:Varying)->@location(0) vec4f{
     let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+    let bent=pane_round(v.p,v.n);
     let coverage=model_alpha(v.props.z,v.uv,ds,dt)*oe_mask_alpha(v.vertex_mask);
     var tone=v.albedo.rgb;
     let slot=v.props.z-64u;
@@ -1461,7 +1462,7 @@ fn id_wanted(v:Varying)->bool{
     let opacity=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
     let layer=coating(v.props.w);
     var passed=vec3f(1.-opacity);
-    if layer.family==2u{passed=pane_passes(v.p,v.n,tone,opacity,layer.weight,layer.reflectance,(v.custom_mat.z&CLOSED_PIECE)!=0u);}
+    if layer.family==2u{passed=pane_passes(v.p,v.n,bent,tone,opacity,layer.weight,layer.reflectance,(v.custom_mat.z&CLOSED_PIECE)!=0u);}
     if coverage<v.dye.w{discard;}
     return vec4f(passed,pane_reach(v.p));
 }

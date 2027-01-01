@@ -465,9 +465,10 @@ fn sun_glass(p:vec3f)->vec3f{
       // How far the glass is that the disk sees from here.
       var near=0.;var found=0.;
       for(var k=0u;k<8u;k++){
-         let pane=sun_pane(uv+turn*(disk_reach(k,.125)*most/(metres*side)),side);
+         let far=disk_reach(k,.125)*most/metres;
+         let pane=sun_pane(uv+turn*(far/side),side);
          turn=golden_turn(turn);
-         if at.z>pane.a{near+=pane.a;found+=1.;}
+         if at.z>pane.a+sun_pane_near(far){near+=pane.a;found+=1.;}
       }
       if found>0.{disk=min(most,(at.z-near/found)*f.cascade_depth.x*f.soft.x);}
    }
@@ -476,9 +477,10 @@ fn sun_glass(p:vec3f)->vec3f{
       let per=1./f32(taps);
       turn=start;
       for(var k=0u;k<taps;k++){
-         let pane=sun_pane(uv+turn*(disk_reach(k,per)*disk/(metres*side)),side);
+         let far=disk_reach(k,per)*disk/metres;
+         let pane=sun_pane(uv+turn*(far/side),side);
          turn=golden_turn(turn);
-         through+=select(vec3f(1.),pane.rgb,at.z>pane.a);
+         through+=select(vec3f(1.),pane.rgb,at.z>pane.a+sun_pane_near(far));
       }
       through*=per;
    }else{through=sun_glass_near(sun_pair,p);}
