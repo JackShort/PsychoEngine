@@ -156,6 +156,9 @@ pub fn needs_bullet_toi(
     let overlaps = 0u32
     let ccd_overlaps = 0u32
     let ccd_layers = 0u32
+    // Where the swept sensors are, and which layers they look for
+    let sensor_layers = 0u32
+    let sensor_mask = 0u32
     let ccd_idx = Vec.new<u64>()
     let ccd_bnd = Vec.new<f64>()
     let fast_non = Vec.new<u64>()
@@ -168,6 +171,10 @@ pub fn needs_bullet_toi(
         if r.ccd {
             ccd_overlaps = ccd_overlaps | r.overlaps
             ccd_layers = ccd_layers | r.layer
+            if r.sensor {
+                sensor_layers = sensor_layers | r.layer
+                sensor_mask = sensor_mask | r.mask
+            }
             let bound = ccd_travel_bound(entries, bodies, r, rules.gravity, dt)
             if bound > threshold { return true }
             ccd_idx.push(i)
@@ -223,9 +230,13 @@ pub fn needs_bullet_toi(
         }
     }
 
+    // The solver looks ahead and holds solids apart. A pair that passes through is only seen where it stands at the
+    // end of the tick, so a swept body near one has to sweep, whichever of the two is the sensor.
     if any_sensor || overlaps != 0u32 {
+        let fastest = 0.0
         let ccd_boxes = Vec.with_capacity<Bounds>(ccd_idx.len())
         for k in 0u64..ccd_idx.len() {
+            fastest = pe_math.f64_max(fastest, ccd_bnd[k])
             let r = bodies[ccd_idx[k]]
             let acc = estimated_accel(bodies, r, rules.gravity)
             let d = r.v.scale(dt).add(acc.scale(0.5 * dt * dt))
@@ -234,15 +245,17 @@ pub fn needs_bullet_toi(
         for s in 0u64..end {
             let rs = bodies[s]
             let passes = ((rs.overlaps & ccd_layers) | (rs.layer & ccd_overlaps)) != 0u32
+                || ((rs.layer & sensor_mask) != 0u32 && (rs.mask & sensor_layers) != 0u32)
             if !rs.enabled || (!rs.sensor && !passes) { continue }
             let sbnd = ccd_travel_bound(entries, bodies, rs, rules.gravity, dt)
+            if sbnd <= PHYS_MARGIN && fastest <= PHYS_MARGIN { continue }
             let acc = estimated_accel(bodies, rs, rules.gravity)
             let ds = rs.v.scale(dt).add(acc.scale(0.5 * dt * dt))
             let bs = rigid_swept_bounds(entries, rs, ds, rs.w.scale(dt)).grow(PHYS_MARGIN)
             for k in 0u64..ccd_idx.len() {
                 let i = ccd_idx[k]
                 if i == s || (ccd_bnd[k] <= PHYS_MARGIN && sbnd <= PHYS_MARGIN) { continue }
-                if !rs.sensor && !bodies[i].overlaps_layer(rs) { continue }
+                if !bodies[i].senses(rs) { continue }
                 let pair = ccd_canon(i, s)
                 if ccd_boxes[k].intersects(bs) && ccd_pairs_collide(bodies[i], rs, pair, excluded) {
                     return true
