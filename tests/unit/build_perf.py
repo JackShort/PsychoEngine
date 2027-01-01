@@ -215,7 +215,7 @@ class CachePrunerTests(unittest.TestCase):
                         self.assertTrue(busy_file.is_file())
 
                     # Auto-prune skips immediately while stamp is fresh
-                    skipped = release_env.prune_blood_cache(cache, max_gb=0.000001, auto=True)
+                    skipped = release_env.prune_blood_cache(cache, max_gb=0.000001, auto=True, env={})
                     self.assertEqual(skipped["skipped"], "recent")
 
     def test_the_limit_of_the_cache_follows_the_room_on_the_disk(self):
