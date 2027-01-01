@@ -178,7 +178,7 @@ def _find_compiler(env_var, clang_name, fallback_unix, need_msg):
     else:
         exe = clang_name + ".exe"
         usual = Path(os.environ.get("ProgramFiles", "")) / "LLVM/bin" / exe
-        tools = tools_beside_checkout()
+        tools = main_checkout().parent / "PsychoEngine-tools"
         bundled = next((p for p in sorted(tools.glob(f"llvm-*/bin/{exe}"), reverse=True) if p.is_file()), None) if tools.is_dir() else None
         tool = (
             shutil.which(clang_name)

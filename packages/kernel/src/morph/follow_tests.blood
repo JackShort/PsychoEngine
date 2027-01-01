@@ -1,0 +1,83 @@
+/// What a slider promises: its points end on the shape it stands for, and nothing folds.
+namespace kernel.morph
+
+priv fn solid_of(steps: [str]) -> kernel.Solid {
+    let pool: Vec<kernel.Shape> = []
+    for text in steps {
+        let .Some(op) = (try std.json.decode<recipe.Op>(text.replace("'", "\""))).ok() else {
+            assert text == "an operation that can be read"
+            return kernel.Solid.empty()
+        }
+        match try kernel.run(op, pool.view_of()) {
+            .Ok(m) => pool.push(m.shape.clone())
+            .Err(e) => { assert e.display() == text; return kernel.Solid.empty() }
+        }
+    }
+    pool[pool.len() - 1].solid.clone()
+}
+/// The solid with its points moved.
+priv fn at_full(from: kernel.Solid, way: Move) -> kernel.Solid {
+    let out = from.clone()
+    for i in 0..out.points.len() { out.points[i] = out.points[i] + way.by[i] }
+    out
+}
+priv fn upper_arm(bulk: f64) -> kernel.Solid {
+    solid_of([
+        "{'op':'capsule','radius':0.035,'height':0.3}"
+        "{'op':'sphere','radius':${0.042 * bulk}}"
+        "{'op':'transform','of':1,'scale':[1,1.9,1],'moveBy':[0,0.02,${0.022 * bulk}]}"
+        "{'op':'blend','items':[0,2],'radius':0.012,'cell':0.004}"
+    ])
+}
+
+test "a slider between two meshes with the same triangles goes from point to point" {
+    let (a, b) = (solid_of(["{'op':'box','size':[0.2,0.1,0.3]}"]), solid_of(["{'op':'box','size':[0.3,0.1,0.3]}"]))
+    let way = follow(a, b, DVec3.new(0.0, 0.5, 0.0))
+    let moved = at_full(a, way)
+    for i in 0..a.points.len() { assert kernel.distance(moved.points[i], b.points[i] + DVec3.new(0.0, 0.5, 0.0)) < 1.0e-12 }
+    assert way.off == 0.0 && way.folded == 0 && way.most > 0.5
+}
+
+test "a free form follows its muscle and does not fold" {
+    let plain = upper_arm(1.0)
+    for bulk in [0.8f64, 1.25] {
+        let goal = upper_arm(bulk)
+        assert plain.points.len() != goal.points.len()
+        let way = follow(plain, goal, DVec3.ZERO)
+        // The points end within a third of a cell of the other form.
+        assert way.folded == 0 && way.most > 0.008 && way.most < 0.04
+        assert way.off < 0.0012
+        let moved = at_full(plain, way)
+        assert std.f64.abs(moved.volume() / goal.volume() - 1.0) < 0.01
+        // No triangle shrinks to nothing on the way.
+        for t in 0..plain.triangles.len() { assert DVec3.length(moved.cross(t)) > 0.05 * DVec3.length(plain.cross(t)) }
+    }
+}
+
+test "the rims of a rounder cylinder stay rims" {
+    let a = solid_of(["{'op':'cylinder','radius':0.1,'height':0.2,'segments':24}"])
+    let b = solid_of(["{'op':'cylinder','radius':0.14,'height':0.3,'segments':40}"])
+    let way = follow(a, b, DVec3.ZERO)
+    let moved = at_full(a, way)
+    for i in 0..a.points.len() {
+        let (p, q) = (a.points[i], moved.points[i])
+        if std.f64.abs(p.y) > 0.0999 { assert std.f64.abs(std.f64.abs(q.y) - 0.15) < 1.0e-6 }
+        if DVec3.new(p.x, 0.0, p.z).length() > 0.0999 { assert DVec3.new(q.x, 0.0, q.z).length() > 0.139 }
+    }
+    assert way.folded == 0
+}
+
+test "normals turn with their faces, and hard edges stay hard" {
+    let a = solid_of(["{'op':'box','size':[0.2,0.2,0.2]}"])
+    let shaded = kernel.shade.shade(a)
+    // Shear it: the top goes sideways by its own height.
+    let by = [DVec3.new(p.y, 0.0, 0.0) for p in a.points]
+    let normals = turned(shaded, by)
+    for v in 0..normals.len() {
+        let old = shaded.normals[v]
+        let want = if std.f64.abs(old.x) > 0.5 { DVec3.normalize_or_zero(DVec3.new(old.x, -old.x, 0.0)) } else { old }
+        assert kernel.distance(normals[v], want) < 1.0e-9
+    }
+    let still = turned(shaded, Vec.filled(a.points.len(), DVec3.ZERO))
+    for v in 0..still.len() { assert kernel.distance(still[v], shaded.normals[v]) < 1.0e-9 }
+}

@@ -910,7 +910,7 @@ fn glass_passes(tone:vec3f,weight:f32,reflectance:f32,c:f32,across:f32,closed:bo
 }
 // Set in custom_mat.z of a piece that light takes the colour of, if what enters it
 // has to leave it again. Match instance_rows.
-const CLOSED_PIECE:u32=1073741824u;
+const CLOSED_PIECE:u32=2147483648u;
 // How far along the axis of a lamp's view a point lies, as a share of the range,
 // or through the map of the sun, whose frame has zero in place of the range.
 fn pane_reach(p:vec3f)->f32{

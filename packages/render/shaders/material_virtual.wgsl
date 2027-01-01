@@ -107,7 +107,7 @@ fn virtual_color_level(slot:u32,p:vec2f,level:u32,span:f32)->vec4f{
 // Where parallax moves the maps' reads when the view reaches the bottom of
 // the relief, as surface_detail in main.wgsl computes it.
 fn virtual_shift(v:Varying,height:f32,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->vec2f{
-    if height<=0.||(f.shading.x&SHADE_PARALLAX)==0u{ return vec2f(0.); }
+    if height<=0.||(v.props.x&REAL_RELIEF)!=0u||(f.shading.x&SHADE_PARALLAX)==0u{ return vec2f(0.); }
     let gn=normalize(v.n+vec3f(1e-15));
     let V=normalize(f.eye.xyz-v.p);
     let nv=dot(V,gn);

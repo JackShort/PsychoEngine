@@ -28,6 +28,8 @@ pub struct CutSetup {
     pub native: bool = true
     /// The most bytes that one binding of the card holds
     pub binding: u64
+    /// Indices behind the output that a plugin may write: for the camera, then for the casters
+    pub refined: [u32; 2] = [0u32; 2]
 }
 
 pub struct Cuts {
@@ -70,6 +72,8 @@ pub struct Cuts {
     pub output: u64
     /// The part of it that may be granted: all of it unless a test lowers it
     pub cap: u64
+    /// See `CutSetup.refined`
+    tail: [u64; 2]
     limited: Option<u64> = .None
     /// Multiplies the pixel limit while the cut wants more than the output holds. It is read back,
     /// so it lags by a few frames.
@@ -140,6 +144,7 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
     let flat = flat_cut(groups, jobs, limits)?
     let sizing = flat.sizing
     let output = sizing.output(setup.budget)
+    let tail = [setup.refined[0u64].to_u64(), setup.refined[1u64].to_u64()]
     let used: Vec<bool> = Vec.filled<bool>(groups.len(), false)
     for j in jobs.rows { used[j.index] = true }
     for i in reserved { used[i] = true }
@@ -151,7 +156,7 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
     if last == 0u32 { fail CutRefused { why: "cluster hierarchy requires detail pages" } }
     if last >= limits.max_page_id { fail CutRefused { why: "cluster page id $last exceeds limit ${limits.max_page_id - 1u32}" } }
     let nodes_count = flat.records.len()
-    let need = std.num.max(std.num.max(nodes_count * 64u64, output * 4u64), std.num.max(cut_choice_bytes(nodes_count), CUT_QUEUE_HEADER + std.num.max(nodes_count, 1u64) * CUT_QUEUE_CLUSTER))
+    let need = std.num.max(std.num.max(nodes_count * 64u64, (output + std.num.max(tail[0u64], tail[1u64])) * 4u64), std.num.max(cut_choice_bytes(nodes_count), CUT_QUEUE_HEADER + std.num.max(nodes_count, 1u64) * CUT_QUEUE_CLUSTER))
     if need > setup.binding {
         fail CutRefused { why: "cluster buffers (${tenths_of_mib(need)} MiB) exceed adapter storage binding limit (${tenths_of_mib(setup.binding)} MiB)" }
     }
@@ -192,7 +197,7 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
         reject: k.dev.create_compute_pipeline(0u32, module, "test_depth", false)?
     }
     // As much again as the output holds at most.
-    let kept = CutKept.new(mut k.dev, module, groups, used, count, std.num.min(output, setup.binding / 4u64 - output))?
+    let kept = CutKept.new(mut k.dev, module, groups, used, count, std.num.min(output, setup.binding / 4u64 - output - std.num.max(tail[0u64], tail[1u64])))?
     k.let_go([module.lease])
     for i in 0u64..flat.floors.len() { flat.floors[i].range[3u64] = kept.entry(jobs.rows[i].index) }
     // Notes, which they need, are of the native player alone.
@@ -250,7 +255,7 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
     let made = Cuts {
         room, bounds: CutBounds { limits, binding: setup.binding, budget: setup.budget }, pages: move pages, draws_from: move draws_from
         nodes_end: nodes_count, committed: offsets.clone(), offsets: move offsets, committed_extent: extent.clone(), extent: move extent
-        prototype: setup.prototype, native: setup.native, sizing, rest_of: move rest_of, rests: move rests, skins: move skins, output, cap: output, feedback, programs
+        prototype: setup.prototype, native: setup.native, sizing, rest_of: move rest_of, rests: move rests, skins: move skins, output, cap: output, tail, feedback, programs
         nodes: k.filled(.Geometry, "cluster bounds, errors and links", CUT_TABLE, std.pod.vec_as_bytes<CutRecord>(flat.records))?
         blocks: k.filled(.Geometry, "cluster block bounds", CUT_TABLE, std.pod.vec_as_bytes<CutBlock>(hung))?
         floors: k.filled(.Geometry, "cluster floors", CUT_TABLE, std.pod.vec_as_bytes<CutFloor>(flat.floors))?
@@ -259,7 +264,7 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
         addresses: k.filled(.Geometry, "verified geometry pages", gpu.BUF_STORAGE, std.pod.vec_as_bytes<KeptSpan>(address))?
         status: k.buffer(.Geometry, "cluster cut decisions", cut_choice_bytes(flat.records.len()), CUT_TABLE)?
         commands: cut_draws(mut k, rows)?
-        compacted: cut_output(mut k, kept.room + output)?
+        compacted: cut_output(mut k, kept.room + output + tail[0u64])?
         sw_queue: k.buffer(.Geometry, "sw visbuffer cluster queue", CUT_QUEUE_HEADER + flat.records.len() * CUT_QUEUE_CLUSTER, gpu.BUF_STORAGE | gpu.BUF_VERTEX | gpu.BUF_COPY_SRC)?
         // That of the camera, then that of the casters.
         ring: [
@@ -393,7 +398,7 @@ pub fn Cuts.afresh(mut c: Cuts) {
 /// the bytes of the shared output once more.
 pub fn Cuts.keep_first(mut c: Cuts, mut k: Keeper, keep: bool) fails { KeepError, pe_gpu_abi.AbiError } {
     c.ready_clumps(mut k, keep)?
-    let bytes = (c.kept.room + c.output) * 4u64
+    let bytes = (c.kept.room + c.output + c.tail[0u64]) * 4u64
     let fits = if c.again is .Some(a) { keep && a.indices.size == bytes && a.draws.size == c.commands.size } else { !keep }
     if fits { return }
     if c.again is .Some(a) {
@@ -418,12 +423,12 @@ fn Cuts.ready_clumps(mut c: Cuts, mut k: Keeper, keep: bool) fails { KeepError, 
     let .Some(clumps) = std.mem.take(mut c.clumps) else { return }
     let front = c.kept.room + c.output
     let rows = c.grants.size / CUT_GRANT
-    let free = std.u64.saturating_sub(c.bounds.binding / 4u64, front)
+    let free = std.u64.saturating_sub(c.bounds.binding / 4u64, front + c.tail[0u64])
     let all = c.sizing.whole
     clumps.room = if !keep { 0u64 } else if clumps.held() > 0u64 { std.num.min(std.num.min(all, 2u64 * c.output), free) } else { std.num.min(clumps.room, free) }
     let fresh = false
-    if c.compacted.size != (front + clumps.room) * 4u64 {
-        let next = cut_output(mut k, front + clumps.room)?
+    if c.compacted.size != (front + clumps.room + c.tail[0u64]) * 4u64 {
+        let next = cut_output(mut k, front + clumps.room + c.tail[0u64])?
         c.kept.carry(mut k, c.compacted, next)?
         k.release_buffer(.Geometry, c.compacted)
         c.compacted = next
@@ -461,6 +466,12 @@ pub fn Cuts.latest(c: Cuts) -> (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer) {
 
 /// Where the first run of a picture writes, and what is found late with it.
 pub fn Cuts.first_run(c: Cuts) -> (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer) { (c.compacted, c.commands) }
+
+/// Pixels that a triangle of this row may be off, as the last `prepare` left it.
+fn Cuts.pixel_limit(c: Cuts, row: u64) -> f32 {
+    if c.pixels >= 0.0f32 { return c.pixels }
+    (if row < c.floor_rows.len() { c.floor_rows[row].upper[3u64] } else { 1.0f32 }) * pe_math.f32_max(c.scale(), 1.0f32)
+}
 
 /// Buffers were replaced, so what was bound is stale.
 pub fn Cuts.unbind(mut c: Cuts, mut k: Keeper) {

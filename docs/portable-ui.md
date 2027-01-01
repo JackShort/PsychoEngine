@@ -307,7 +307,7 @@ The official spatial players expose independent display and graphics settings on
 - `ambientOcclusion` (`auto`, `off`, `low`, `high`): disables horizon AO or selects 12-tap (`low`) vs 24-tap (`high`) sampling (bounded by Compact/Mobile).
 - `reflections` (`auto`, `low`, `medium`, `high`): controls traced mesh reflections, glossy pass, and glass refraction.
 - `geometry` (`auto`, `low`, `medium`, `high`): scales clustered mesh LOD error (`3.0×`, `1.75×`, `1.0×`).
-- `surfaceDetail` (`auto`, `low`, `medium`, `high`): controls parallax occlusion, decals, subsurface scattering, hair strands, layer blending, wrinkles, and anisotropy.
+- `surfaceDetail` (`auto`, `low`, `medium`, `high`): controls parallax occlusion, displacement, decals, subsurface scattering, hair strands, layer blending, wrinkles, and anisotropy.
 - `postProcess` (`auto`, `low`, `medium`, `high`) plus individual toggles `bloom`, `motionBlur`, `depthOfField`, and `tsrSharpening` (`auto`, `off`, `on`, or boolean): individual toggles take precedence over `postProcess` when not `"auto"`.
 
 Explicit per-group overrides take precedence over automatic shading relief while leaving untouched `"auto"` groups free to adapt dynamically. A feature outside the active tier's ceiling (such as mesh tracing on Compact or bokeh DoF on Mobile) is never forced on.

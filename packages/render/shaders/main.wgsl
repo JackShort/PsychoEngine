@@ -553,7 +553,7 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
     let primary_slot=instance_primary_slot(instance);
     let glow_slot=instance_glow_slot(instance);
-    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
+    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u)|((instance.custom_mat.z&ROW_REAL_RELIEF)>>10u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
     // Motion relative to the shadow map, independent of camera travel
     // and procedural wind. Current and previous poses already include skin.
     let travel=rest_p-rest_old;
@@ -1530,6 +1530,9 @@ const NO_DECALS=16777216u;
 // share of its pixels that stay. Match instance_rows.
 const SOLID_FADE=536870912u;
 const STRAIGHT_GLASS=268435456u;
+// The heights of the piece move its surface: a bit of its row, and of props.x.
+const ROW_REAL_RELIEF=1073741824u;
+const REAL_RELIEF=1048576u;
 // The air does not tint this material (`noFog`).
 const NO_FOG=128u;
 // Set in custom_mat.z of glass that draws its far or its near faces only.
@@ -1831,7 +1834,7 @@ fn eval_blend_mask(slab_z:u32,mask_map:f32,h:f32,ny:f32,vertex_r:f32,world_p:vec
 }
 // `gn` is the surface's own normal, `bend_x` and `bend_y` how it turns
 // across the pixel, and `px` the reciprocal clip W.
-fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32,blend_byte:u32,blend_weight_mode:bool,world_p:vec3f,vertex_r:f32,slab_z:u32)->Detail{
+fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32,blend_byte:u32,blend_weight_mode:bool,world_p:vec3f,vertex_r:f32,slab_z:u32,real:bool)->Detail{
     var out=Detail(uv0,1.,1.,vec4f(0.),0.,0.,0.,gn,0.,0u);
     let features=f.shading.x;
     // How u and v change along the surface, in units per metre.
@@ -1887,7 +1890,7 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
     let is_skin=(link.y&0x80000000u)!=0u;
     let height=select(f32(link.y&255u)*HEIGHT_STEP_M,0.,is_skin);
     let nv=dot(V,gn);
-    if height>0.&&nv>0.&&(features&SHADE_PARALLAX)!=0u&&layer.family!=7u{
+    if height>0.&&nv>0.&&!real&&(features&SHADE_PARALLAX)!=0u&&layer.family!=7u{
         // Grazing-angle horizon fade prevents stretching/swimming near silhouettes.
         let horizon_fade=smoothstep(.06,.32,nv);
         let eff_height=height*horizon_fade;
@@ -2243,7 +2246,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,skin:bool,deep:bool,dx:vec3f,
    var veil=1.;
    var detail=Detail(v.uv,1.,1.,vec4f(0.),0.,0.,0.,v.n,0.,0u);
    if deep&&model_slot&&kind<MODEL_LAYER_END{
-       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,blend_byte,blend_weight_mode,v.p,v.blend_v,v.slab.z);
+       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,blend_byte,blend_weight_mode,v.p,v.blend_v,v.slab.z,(v.props.x&REAL_RELIEF)!=0u);
        ao*=detail.occlusion;
    }
    let uv=detail.uv;
@@ -3616,7 +3619,7 @@ fn shown_model(v:Varying,facing:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x
    }
    if v.props.z>=MODEL_LAYER_END{return o;}
    let slot=v.props.z-64u;
-   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z);
+   let detail=surface_detail(slot,Coating(0u,0.,0.,.04),v.uv,facing,o.V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,flags&255u,(flags&2048u)!=0u,v.p,v.blend_v,v.slab.z,(v.props.x&REAL_RELIEF)!=0u);
    o.ao=detail.occlusion;o.uv=detail.uv;
    if surfaces.layer[slot].x<=0.{return o;}
    let sample=baked_grad(slot,o.uv,ds,dt);

@@ -1,0 +1,361 @@
+/// Sliders of a model: one recipe with two sets of values, as a move of every point of its surface.
+///
+/// Two surfaces of one recipe are close relatives, but their meshes need not match point for point. Where they
+/// do, each point goes to its partner. Where they do not, as with free forms that come from a grid, each point
+/// walks along with the surface that lies between the two: where `(1 - t) a + t b` is 0 for their signed
+/// distances, as t goes from 0 to 1. It never leaves that surface, so neighbours stay neighbours.
+///
+/// Distances know nothing of rims. So both surfaces are first cut into regions along their sharp edges. A region
+/// follows its partner alone, and the points of a rim go to the rim between the same two regions.
+namespace kernel.morph
+
+priv const STEPS: u64 = 8
+priv const NONE: u32 = 0xffff_ffff
+/// Faces that turn by more than this at an edge do not share a region: 50 degrees.
+priv const SHARP: f64 = 0.64
+/// How often neighbours even out their moves on a free form.
+priv const EVEN: u64 = 4
+
+/// A slider: where the points of each part go at full weight.
+pub struct Morph {
+    pub name: str
+    /// As many as the model has parts. None for one that stays as it is.
+    pub parts: Vec<Option<Move>>
+}
+pub struct Move {
+    /// One for each point of the solid, in the space of its part.
+    pub by: Vec<DVec3>
+    /// The furthest that a point goes.
+    pub most: f64
+    /// The furthest that the moved surface is from the one it stands for.
+    pub off: f64
+    /// Triangles that turned over on the way.
+    pub folded: u64
+}
+
+/// The triangles of a solid between its sharp edges.
+priv struct Regions {
+    /// The region of each triangle.
+    of: Vec<u32>
+    bodies: Vec<kernel.check.Body>
+    /// The area that each named surface has of each region, twice.
+    names: Vec<Map<str, f64>>
+    areas: Vec<f64>
+    middles: Vec<DVec3>
+}
+@derive(Copy)
+priv struct Rim {
+    a: DVec3
+    b: DVec3
+    sides: [u32; 2]
+}
+
+@deterministic
+priv fn root_of(mut up: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while up[at.to_u64()] != at {
+        up[at.to_u64()] = up[up[at.to_u64()].to_u64()]
+        at = up[at.to_u64()]
+    }
+    at
+}
+
+@deterministic
+priv fn Regions.of_solid(s: kernel.Solid, whole: kernel.check.Body) -> Regions {
+    let n = s.triangles.len()
+    let up = [t.to_u32() for t in 0..n]
+    for t in 0..n {
+        for k in 0u64..3 {
+            let other = whole.across[t][k]
+            if other == NONE || DVec3.dot(whole.normals[t], whole.normals[other.to_u64()]) < SHARP { continue }
+            let (a, b) = (root_of(mut up, t.to_u32()), root_of(mut up, other))
+            if a != b { up[std.num.max(a, b).to_u64()] = std.num.min(a, b) }
+        }
+    }
+    let number = Vec.filled(n, NONE)
+    let of = Vec.with_capacity<u32>(n)
+    let count = 0u32
+    for t in 0..n {
+        let r = root_of(mut up, t.to_u32()).to_u64()
+        if number[r] == NONE { number[r] = count; count += 1 }
+        of.push(number[r])
+    }
+    let bodies: Vec<kernel.check.Body> = []
+    let names: Vec<Map<str, f64>> = []
+    let areas: Vec<f64> = []
+    let middles: Vec<DVec3> = []
+    let own: Vec<Vec<u64>> = [[] for _ in 0..count]
+    for t in 0..n { own[of[t].to_u64()].push(t) }
+    for list in own {
+        let piece = kernel.Solid.empty()
+        let _ = piece.surface(kernel.Surface.new("region", unwrap.SurfaceKind.Free))
+        let place = Map.new<u32, u32>()
+        let shares = Map.new<str, f64>()
+        let (area, middle) = (0.0f64, DVec3.ZERO)
+        for t in list {
+            let tri = [0u32; 3]
+            for k in 0u64..3 {
+                let p = s.triangles[t][k]
+                tri[k] = match place.get_cloned(p) {
+                    .Some(i) => i
+                    .None => { let i = piece.point(s.points[p.to_u64()]); place.insert(p, i); i }
+                }
+            }
+            piece.triangle(tri, 0)
+            let c = s.corners(t)
+            let own = DVec3.length(s.cross(t))
+            area += own
+            middle = middle + (c[0] + c[1] + c[2]) * (own / 3.0)
+            let name = s.surfaces[s.owner[t].to_u64()].name
+            shares.insert(name.clone(), (shares.get_cloned(name) ?? 0.0) + own)
+        }
+        if area > 0.0 { middle = middle * (1.0 / area) }
+        bodies.push(kernel.check.Body.new(piece))
+        names.push(move shares)
+        areas.push(area)
+        middles.push(middle)
+    }
+    Regions { of: move of, bodies: move bodies, names: move names, areas: move areas, middles: move middles }
+}
+
+/// How much of two regions has the same names, from 0 to 1, and a little for lying close.
+@deterministic
+priv fn alike(a: Regions, i: u64, b: Regions, j: u64, wide: f64) -> f64 {
+    let same = 0.0
+    if a.areas[i] > 0.0 && b.areas[j] > 0.0 {
+        for k in 0..a.names[i].len() {
+            let other = b.names[j].get_cloned(a.names[i].keys_view()[k]) ?? 0.0
+            same += kernel.min(a.names[i].values_view()[k] / a.areas[i], other / b.areas[j])
+        }
+    }
+    same + 0.5 * (1.0 - kernel.min(DVec3.length(a.middles[i] - b.middles[j]) / wide, 1.0))
+}
+/// The partner of each region of `a`, or none if the two solids are not cut alike.
+@deterministic
+priv fn partners(a: Regions, b: Regions, wide: f64) -> Option<Vec<u32>> {
+    let n = a.bodies.len()
+    // Many small regions are a rough surface and no design with rims.
+    if n != b.bodies.len() || n < 2 || n > 256 { return .None }
+    let out = Vec.filled(n, NONE)
+    let taken = Vec.filled(n, false)
+    for _ in 0..n {
+        let best = (-1.0f64, 0u64, 0u64)
+        for i in 0..n {
+            if out[i] != NONE { continue }
+            for j in 0..n {
+                if taken[j] { continue }
+                let s = alike(a, i, b, j, wide)
+                if s > best.0 { best = (s, i, j) }
+            }
+        }
+        if best.0 < 0.6 { return .None }
+        out[best.1] = best.2.to_u32()
+        taken[best.2] = true
+    }
+    .Some(out)
+}
+
+/// The sharp edges between two regions.
+@deterministic
+priv fn rims(s: kernel.Solid, whole: kernel.check.Body, r: Regions) -> Vec<Rim> {
+    let out: Vec<Rim> = []
+    for t in 0..s.triangles.len() {
+        for k in 0u64..3 {
+            let other = whole.across[t][k]
+            if other == NONE || other.to_u64() < t { continue }
+            let (i, j) = (r.of[t], r.of[other.to_u64()])
+            if i == j { continue }
+            let tri = s.triangles[t]
+            out.push(Rim { a: s.points[tri[k].to_u64()], b: s.points[tri[(k + 1) % 3].to_u64()], sides: [std.num.min(i, j), std.num.max(i, j)] })
+        }
+    }
+    out
+}
+@deterministic
+priv fn on_segment(p: DVec3, a: DVec3, b: DVec3) -> DVec3 {
+    let way = b - a
+    let long = way.length_squared()
+    if long <= 0.0 { return a }
+    a + way * kernel.clamp(DVec3.dot(p - a, way) / long, 0.0, 1.0)
+}
+
+/// The way out of a body at a place, as long as 1.
+@deterministic
+priv fn way_out(b: kernel.check.Body, p: DVec3, near: kernel.check.Near) -> DVec3 {
+    if std.f64.abs(near.signed) < 1.0e-7 { return b.normals[near.triangle.to_u64()] }
+    (p - near.point) * (1.0 / near.signed)
+}
+/// The nearest place of a body, knowing that it is not further than `known`.
+@deterministic
+priv fn seek(b: kernel.check.Body, p: DVec3, known: f64) -> Option<kernel.check.Near> {
+    if b.nearest(p, known * 1.0001 + 1.0e-9) is .Some(n) { return .Some(n) }
+    b.nearest(p, kernel.INFINITY)
+}
+/// Where a point of `a` ends on `b`.
+@deterministic
+priv fn walk(a: kernel.check.Body, b: kernel.check.Body, start: DVec3) -> DVec3 {
+    let at = start
+    let .Some(from) = b.nearest(start, kernel.INFINITY) else { return start }
+    let (known_a, known_b) = (0.0f64, std.f64.abs(from.signed))
+    if known_b < 1.0e-9 { return start }
+    for s in 1u64..=STEPS {
+        let t = s.to_f64() / STEPS.to_f64()
+        let .Some(na) = seek(a, at, known_a) else { return start }
+        let .Some(nb) = seek(b, at, known_b) else { return start }
+        let value = (1.0 - t) * na.signed + t * nb.signed
+        let slope = way_out(a, at, na) * (1.0 - t) + way_out(b, at, nb) * t
+        let steep = slope.length_squared()
+        // Where the two surfaces face each other there is no slope to follow, only the way over.
+        let step = if steep > 0.04 { slope * (-value / steep) } else { (nb.point - at) * (1.0 / (STEPS - s + 1).to_f64()) }
+        // One step may not overtake what is left.
+        let long = DVec3.length(step)
+        let most = std.f64.abs(nb.signed) + std.f64.abs(na.signed)
+        if long > most { step = step * (most / long) }
+        at = at + step
+        known_a = std.f64.abs(na.signed) + long
+        known_b = std.f64.abs(nb.signed) + long
+    }
+    match seek(b, at, known_b) { .Some(n) => n.point, .None => start }
+}
+
+/// How the points of `from` move to make it `to`, which stands `shift` away from it.
+@deterministic
+pub fn follow(from: kernel.Solid, to: kernel.Solid, shift: DVec3) -> Move {
+    let goal = to.clone()
+    for i in 0..goal.points.len() { goal.points[i] = goal.points[i] + shift }
+    let n = from.points.len()
+    if n == goal.points.len() && from.triangles == goal.triangles {
+        return measured(from, [goal.points[i] - from.points[i] for i in 0..n], .None)
+    }
+    if n == 0 || goal.triangles.is_empty() { return measured(from, Vec.filled(n, DVec3.ZERO), .None) }
+    let (a, b) = (kernel.check.Body.new(from), kernel.check.Body.new(goal))
+    let wide = if from.bounds() is .Some(box) { kernel.max(DVec3.length(box.size()), 1.0e-6) } else { 1.0 }
+    let (ra, rb) = (Regions.of_solid(from, a), Regions.of_solid(goal, b))
+    let pairs = partners(ra, rb, wide)
+    // The region of each point, `NONE` on a rim.
+    let home = Vec.filled(n, NONE)
+    let ends = Vec.filled(n, DVec3.ZERO)
+    let rim = Vec.filled(n, false)
+    if pairs is .Some(to_b) {
+        let around: Vec<Vec<u32>> = [[] for _ in 0..n]
+        for t in 0..from.triangles.len() {
+            for p in from.triangles[t] { if !around[p.to_u64()].contains(ra.of[t]) { around[p.to_u64()].push(ra.of[t]) } }
+        }
+        let lines = rims(goal, b, rb)
+        for p in 0..n {
+            if around[p].is_empty() { continue }
+            if around[p].len() == 1 { home[p] = around[p][0]; continue }
+            rim[p] = true
+            let sides = [to_b[r.to_u64()] for r in around[p]]
+            ends[p] = rim_end(from.points[p], sides, lines, b)
+        }
+    } else { home = Vec.filled(n, 0) }
+    let place = kernel.check.each<DVec3>(n, 128, |p: u64| -> DVec3 {
+        if rim[p] { return ends[p] }
+        if home[p] == NONE { return from.points[p] }
+        if pairs is .Some(to_b) { return walk(ra.bodies[home[p].to_u64()], rb.bodies[to_b[home[p].to_u64()].to_u64()], from.points[p]) }
+        walk(a, b, from.points[p])
+    })
+    let by = [place[p] - from.points[p] for p in 0..n]
+    // On a free form neighbours share the way they go along the surface, so no triangle shrinks to nothing.
+    let free = Vec.filled(n, true)
+    for t in 0..from.triangles.len() {
+        if from.surfaces[from.owner[t].to_u64()].kind == .Free { continue }
+        for p in from.triangles[t] { free[p.to_u64()] = false }
+    }
+    for _ in 0..EVEN {
+        let next = kernel.check.each<DVec3>(n, 128, |p: u64| -> DVec3 {
+            if rim[p] || !free[p] || home[p] == NONE { return by[p] }
+            let near = a.neighbours(p.to_u32())
+            if near.is_empty() { return by[p] }
+            let sum = DVec3.ZERO
+            for q in near { sum = sum + by[q.to_u64()] }
+            let at = from.points[p] + by[p] * 0.5 + sum * (0.5 / near.len().to_f64())
+            let body = if pairs is .Some(to_b) { rb.bodies[to_b[home[p].to_u64()].to_u64()] } else { b }
+            match body.nearest(at, kernel.INFINITY) { .Some(found) => found.point - from.points[p], .None => by[p] }
+        })
+        by = move next
+    }
+    measured(from, move by, .Some(b))
+}
+/// The end of a point where regions meet: a corner between the same ones, or else the nearest place of their rim.
+@deterministic
+priv fn rim_end(p: DVec3, sides: [u32], lines: [Rim], whole: kernel.check.Body) -> DVec3 {
+    let best = (kernel.INFINITY, p)
+    if sides.len() > 2 {
+        // A corner is an end of rims between every two of its regions.
+        for l in lines {
+            for q in [l.a, l.b] {
+                let d = kernel.distance_squared(p, q)
+                if d >= best.0 { continue }
+                let met: Vec<u32> = []
+                for m in lines { if m.a == q || m.b == q { for s in m.sides { if !met.contains(s) { met.push(s) } } } }
+                if sides.all({ s => met.contains(s) }) { best = (d, q) }
+            }
+        }
+        if best.0 < kernel.INFINITY { return best.1 }
+    }
+    for l in lines {
+        if !sides.any({ s => s == l.sides[0] }) || !sides.any({ s => s == l.sides[1] }) { continue }
+        let q = on_segment(p, l.a, l.b)
+        let d = kernel.distance_squared(p, q)
+        if d < best.0 { best = (d, q) }
+    }
+    if best.0 < kernel.INFINITY { return best.1 }
+    match whole.nearest(p, kernel.INFINITY) { .Some(near) => near.point, .None => p }
+}
+
+/// The move with what it amounts to. `goal` is the surface that it should reach, none if it does so by design.
+@deterministic
+priv fn measured(from: kernel.Solid, move by: Vec<DVec3>, goal: Option<kernel.check.Body>) -> Move {
+    let most = 0.0
+    for d in by { most = kernel.max(most, d.length_squared()) }
+    let out = Move { by: move by, most: std.f64.sqrt(most), off: 0.0, folded: 0 }
+    let .Some(b) = goal else { return out }
+    let moved = from.clone()
+    for i in 0..moved.points.len() { moved.points[i] = moved.points[i] + out.by[i] }
+    let own = kernel.check.Body.new(moved)
+    let there = kernel.check.each<(f64, bool)>(moved.triangles.len(), 128, |t: u64| -> (f64, bool) {
+        let c = moved.corners(t)
+        let .Some(near) = b.nearest((c[0] + c[1] + c[2]) * (1.0 / 3.0), kernel.INFINITY) else { return (0.0, false) }
+        let turned = DVec3.length(moved.cross(t)) > 1.0e-12 && DVec3.dot(own.normals[t], b.normals[near.triangle.to_u64()]) < 0.0
+        (std.f64.abs(near.signed), turned)
+    })
+    let back = kernel.check.each<f64>(b.points.len(), 128, |p: u64| -> f64 {
+        match own.nearest(b.points[p], kernel.INFINITY) { .Some(near) => std.f64.abs(near.signed), .None => 0.0 }
+    })
+    for (d, turned) in there { out.off = kernel.max(out.off, d); if turned { out.folded += 1 } }
+    for d in back { out.off = kernel.max(out.off, d) }
+    out
+}
+
+/// The normals of a shaded solid after a move, one for each of its vertices. Each turns as the faces around it do, so hard
+/// edges stay hard and smooth ones smooth.
+@deterministic
+pub fn turned(shaded: kernel.shade.Shaded, by: [DVec3]) -> Vec<DVec3> {
+    let n = shaded.positions.len()
+    let before = Vec.filled(n, DVec3.ZERO)
+    let after = Vec.filled(n, DVec3.ZERO)
+    for tri in shaded.triangles {
+        let p = [shaded.positions[tri[k].to_u64()] for k in 0u64..3]
+        let q = [p[k] + by[shaded.point[tri[k].to_u64()].to_u64()] for k in 0u64..3]
+        let c = DVec3.cross(p[1] - p[0], p[2] - p[0])
+        let d = DVec3.cross(q[1] - q[0], q[2] - q[0])
+        for k in 0u64..3 {
+            before[tri[k].to_u64()] = before[tri[k].to_u64()] + c
+            after[tri[k].to_u64()] = after[tri[k].to_u64()] + d
+        }
+    }
+    let out = Vec.with_capacity<DVec3>(n)
+    for v in 0..n {
+        let (a, b) = (DVec3.normalize_or_zero(before[v]), DVec3.normalize_or_zero(after[v]))
+        let old = shaded.normals[v]
+        if a == DVec3.ZERO || b == DVec3.ZERO { out.push(old); continue }
+        // The shortest turn from `a` to `b`.
+        let axis = DVec3.cross(a, b)
+        let c = DVec3.dot(a, b)
+        if c < -0.999 { out.push(b); continue }
+        out.push(kernel.normalize_or(old * c + DVec3.cross(axis, old) + axis * (DVec3.dot(axis, old) / (1.0 + c)), old))
+    }
+    out
+}

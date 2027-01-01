@@ -61,6 +61,11 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | XPBD small cloths `sim_xpbd` (`xpbd_small_cloths`, 256 invocations per workgroup) | 0 | 0 | 7 | 0 | 0 | 0 B |
 | Cluster refinement `assess` / `rank_cut` / `allocate` / `test_depth` | 0–2 | 0 | 3–5 | 0 | 0–1 | 8,560 B |
 | Cluster refinement `pack_cut` (HW compaction + SW queue) | 0 | 0 | 8 | 0 | 0 | 0 B |
+| Finer triangles `name_refined` (core) | 0 | 0 | 3 | 0 | 0 | 0 B |
+| Displacement `plan` / `pick_split` / `pick_dice` / `place` | 0 | 0 | 4 / 2 / 1 / 2 | 0 | 1 | 144 B |
+| Displacement `gather` / `measure` | 0 | 0 | 6 | 0 | 2 | 32,256 B |
+| Displacement `split` / `count` | 0 | 0 | 4 | 0 | 1 | 144 B |
+| Displacement `dice` | 3 | 1 | 7 | 0 | 2 | 32,256 B |
 | VisBuffer `vis_raster_depth` | 0 | 0 | 6 | 0 | 1 | 8,560 B |
 | VisBuffer `vis_raster_payload` | 0 | 0 | 7 | 0 | 1 | 8,560 B |
 | VisBuffer `vis_unpack` | 0 | 0 | 7 | 2 | 1 | 8,560 B |

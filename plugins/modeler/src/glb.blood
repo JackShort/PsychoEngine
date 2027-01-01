@@ -173,14 +173,19 @@ pub fn export_model(mut ctx:pe_plugin.AuthorCtx,args_json:str)->str fails {pe_pl
     cached_export_model(mut cache, mut ctx, args_json)?
 }
 
+/// A .glb beneath `dist`, told from the project on or as a whole path. The host checks that it is in the project.
+fn is_export_path(path: str) -> bool {
+    let beneath = path.starts_with("dist/") || (std.path.is_abs_in(std.path.host_flavor(), path) && path.contains("/dist/"))
+    beneath && std.text.lower(path).ends_with(".glb") && !path.contains("/../") && !path.contains("\\")
+}
+
 fn cached_export_model(
     mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, args_json: str,
 ) -> str fails { pe_plugin.PluginError } {
     let args=std.json.Value.parse(args_json) catch {_=>fail pe_plugin.refused("invalid_request","Arguments must be JSON.","{}")}
     let .Some(id)=text_arg(args,"id") else {fail pe_plugin.refused("invalid_request","model.export needs `id`.","{}")}
     let path=text_arg(args,"path") ?? "dist/${id}.glb"
-    if (!path.starts_with("dist/") && !(path.starts_with("/") && path.contains("/dist/"))) ||
-       !std.text.lower(path).ends_with(".glb") || path.contains("/../") || path.contains("\\") {
+    if !is_export_path(path) {
         fail pe_plugin.refused("bad_export_path","`$path` is not a .glb beneath dist.","{\"fix\":\"path: dist/models/lamp.glb\"}")
     }
     let budget=glb_budget(args)?
@@ -190,7 +195,7 @@ fn cached_export_model(
     let (asset,mf,_)=load_vmd1_asset(mut ctx,id)?
     if asset.get_view("settings") is .Some(settings) && settings.get_view(RECORD_FIELD) is .Some(value) {
         let record=Record.read(id,std.json.encode(value))?
-        let rebuilt=cached_rebuild(mut cache, mut ctx,record,.None)?
+        let rebuilt=cached_rebuild(mut cache, mut ctx,record,.None,true,true)?
         let (facts,_,_,_)=model_facts_with_history(rebuilt.model, .Some(record.clone()))
         if Record.describe(rebuilt.model,facts).digest!=record.digest {
             fail pe_plugin.refused("model_changed","This engine builds `$id` differently. Run model.build again before exporting.","{}")

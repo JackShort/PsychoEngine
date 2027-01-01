@@ -2,6 +2,245 @@
 /// `scripts/recipe_texts.py` writes this file. Change those, then run it.
 namespace pe_modeler
 
+priv const GUIDE_MODEL_JOINTS: str = r###"A positive angle about `UP` turns the front toward the left by the right-hand rule. Measure limits from the modelled pose and inspect both endpoints with `poses`. A scalar on a ball joint leans about x. Use a clip with `rotate: [x, 0.0, z]` to lean in another direction. A clip moves an unjointed part around its nearest ancestor joint, or the origin if none exists. Parts attached to a placed, articulated assembly follow its runtime bodies. Give a moving part a joint or attach it to its moving parent.
+
+`screw(UP, neck.at("top"), 0.004, limits: [0.0, 1800.0])` rises 20 mm in five turns. A placed screw uses a hinge, a slider, an intermediate body and the generated `turn_screws` function. The returned game script shows where to set a speed in radians per second. The slider follows the rotation with one tick of delay. An axial push alone leaves the screw angle unchanged.
+
+`model.build {id, place: {as: "door_1", at: [0, 0, 2]}}` groups rigidly connected pieces into bodies. The base is fixed unless `fixed: false`. Joint IDs take the form `door_1.leaf`. Read the angle in radians and travel in metres from `f.joint` in a game script. Send a typed patch with `f.tune_joint`. A joint can start with `physics: [setting("motorSpeed", 1.0f64), setting("maxTorque", 20.0f64)]`. A zero motor speed with positive torque holds an angle. Use `maxForce` for a slider. A spring takes stiffness, damping and its rest angle or travel. Release a holding motor when the spring takes over.
+
+The build reports resistance under `holds` and mass estimates under `weighs`. Solid volume and the material preset determine the estimated mass. For a hollow object use `part("door", shape, mass: 32.0)` to specify kilograms at model scale. A scene override of `Body.mass` takes priority. Repeat `place` with just `as` to update an existing placement. The result lists conflicts with manual scene edits.
+
+See `model reach` for rods that extend between parts and `model linkage` for joints that follow one another.
+
+## model
+
+Declare parameters once. A moving part names a parent and a joint. Give each socket, part, bone and clip a stable name so revisions can refer to it.
+
+```text
+param(name: str, value: f64, o: ParamMore = ParamMore {}) -> f64
+param_word(name: str, value: str, o: WordMore = WordMore {}) -> str
+param_flag(name: str, value: bool, o: FlagMore = FlagMore {}) -> bool
+budget(o: BudgetMore)
+detail(part: str, times: f64) -> Detail
+far(triangles: u32, o: FarMore = FarMore {}) -> Far
+finish(o: FinishMore)
+setting<T: std.Json>(name: str, value: T) -> Setting
+hinge<W: Where>(axis: [f64; 3], at: W, o: JointMore = JointMore {}) -> Joint
+slider(axis: [f64; 3], o: JointMore = JointMore {}) -> Joint
+spin(axis: [f64; 3], o: JointMore = JointMore {}) -> Joint
+screw<W: Where>(axis: [f64; 3], at: W, pitch: f64, o: JointMore) -> Joint
+ball<W: Where>(at: W, o: BallMore = BallMore {}) -> Joint
+Joint.about<W: Where>(j: Joint, at: W) -> Joint
+reach(start: Spot, end: Spot, o: ReachMore = ReachMore {}) -> Reaching
+socket<W: Where>(name: str, at: W, o: SocketMore = SocketMore {}) -> Socket
+lettering<W: Where>(text: str, at: W, height: f64, o: DecalMore = DecalMore {}) -> Decal
+sign<W: Where>(sign: Sign, at: W, height: f64, o: DecalMore = DecalMore {}) -> Decal
+picture<W: Where>(file: str, at: W, height: f64, o: DecalMore = DecalMore {}) -> Decal
+toward(way: [f64; 3]) -> CoatWay
+toward_at(at: [f64; 3], way: [f64; 3]) -> CoatWay
+flow_along(points: Vec<[f64; 3]>) -> Vec<CoatWay>
+patch(surface: str) -> CoatRegion
+patch_inside<S: Solids>(shape: S) -> CoatRegion
+coat(kind: CoatKind, o: CoatMore = CoatMore {}) -> Coat
+coat_of<S: Solids>(piece: S, o: CoatMore = CoatMore {}) -> Coat
+part<S: Solids>(name: str, shape: S, o: PartMore = PartMore {}) -> Part
+Part.piece(p: Part, name: str) -> Part
+piece<S: Solids>(name: str, shape: S, o: PartMore = PartMore {}) -> Piece
+assembly<S: Solids>(base: S, pieces: Vec<Piece>, o: PartMore = PartMore {}) -> Shape
+key(time: f64, value: f64, o: KeyMore = KeyMore {}) -> Key
+pose(time: f64, o: PoseMore) -> Key
+track(part: str, keys: Vec<Key>) -> Track
+clip(name: str, tracks: Vec<Track>, o: ClipMore = ClipMore {})
+bone(name: str, tail: [f64; 3], o: BoneMore) -> Bone
+rig(bones: Vec<Bone>, o: RigMore = RigMore {})
+
+struct ParamMore { min: f64 = UNSET, max: f64 = UNSET, vary: f64 = UNSET, step: f64 = UNSET, about: str = "" }
+
+struct WordMore { options: Vec<str> = [], vary: bool = false, about: str = "" }
+
+struct FlagMore { vary: bool = false, about: str = "" }
+
+struct BudgetMore {
+    triangles: u32 = 0
+    materials: u32 = 0
+    /// Metres that the whole model takes up.
+    size: [f64; 3] = UNSET3
+    /// It is held in the hand, so it may be as fine as something seen from close by.
+    held: bool = false
+}
+
+struct FarMore {
+    /// Metres that it may be off. Whichever is met first ends the version.
+    error: f64 = UNSET
+    /// Bake the finest version into pictures of its own, 512, 1024 or 2048 texels along a side.
+    maps: u32 = 0
+    /// A single skin around everything.
+    shell: bool = false
+}
+
+struct FinishMore {
+    /// Texels along a side of the pictures: 256, 512, 1024, 2048 or 4096.
+    atlas: u32 = 0
+    /// For every material that says none of its own.
+    wear: f64 = UNSET
+    dirt: f64 = UNSET
+    /// Off, the materials stay without pictures.
+    bake: bool = true
+    /// Pictures that repeat over large flat surfaces, instead of one for each place.
+    repeat: bool = false
+    /// Pack edges, corners and hollows as pictures for the game's materials. The widths are metres.
+    masks: bool = false
+    edges: f64 = UNSET
+    corners: f64 = UNSET
+    cavities: f64 = UNSET
+    detail: Vec<Detail> = []
+    /// Cheaper versions, finest first. Without it the build chooses them.
+    levels: Vec<Far> = []
+}
+
+struct JointMore {
+    /// Least and most, with 0 between them: the pose that the part is modelled in.
+    limits: [f64; 2] = UNSET2
+    /// The part or piece whose joint this one moves with: as far as that one does,
+    follows: str = ""
+    /// so many times as far, -1 the other way round,
+    times: f64 = UNSET
+    /// by pairs of its value and this one's, `[[0.0, 0.0], [90.0, 45.0]]`,
+    values: Vec<[f64; 2]> = []
+    /// or so that a part with a reach does not get longer.
+    keeps: str = ""
+    physics: Vec<Setting> = []
+}
+
+struct BallMore { lean: f64 = UNSET, physics: Vec<Setting> = [] }
+
+struct ReachMore {
+    /// Grow with the distance. 0 draws a plain part longer, more repeats its pattern after so many
+    /// metres.
+    stretch: f64 = UNSET
+}
+
+struct SocketMore { accepts: Vec<str> = [] }
+
+enum Collider {
+    /// As the engine sees fit.
+    Auto
+    Box
+    Sphere
+    Capsule
+    Hull
+    Hulls
+    /// It touches nothing.
+    None
+    /// A simpler shape.
+    Is(Shape)
+    /// A hull, box or other kind around a simpler shape.
+    Around(ColliderKind, Shape)
+    /// Several simpler shapes that do not overlap: `.Shapes([a, b])`.
+    Shapes(Vec<Shape>)
+    /// Several of any kind.
+    Each(Vec<Collider>)
+}
+
+struct DecalMore {
+    /// Metres. Without it, as wide as the height asks for.
+    width: f64 = 0.0
+    /// Right and up from the spot, as seen from outside.
+    offset: [f64; 2] = [0.0, 0.0]
+    /// Degrees, counterclockwise.
+    angle: f64 = 0.0
+    /// Metres that it is engraved. Below 0 it stands out.
+    depth: f64 = UNSET
+    color: str = ""
+    glow: str = ""
+    strength: f64 = UNSET
+}
+
+struct CoatMore {
+    /// Metres.
+    length: f64 = UNSET
+    width: f64 = UNSET
+    /// How many lie over one another.
+    cover: f64 = UNSET
+    /// Degrees that a piece stands up at its root, and that it turns down again on its way.
+    lift: f64 = UNSET
+    bend: f64 = UNSET
+    /// The way the tips point: `flow: [toward(BACK)]`, `[toward_at([0.0, 1.0, 0.0], BACK), ...]`, or
+    /// [[flow_along]] a line of points.
+    flow: Vec<CoatWay> = []
+    /// Along the limbs instead.
+    along_limbs: bool = false
+    /// Where it grows, and where it does not: `[patch("top"), patch_inside(shape)]`.
+    on: Vec<CoatRegion> = []
+    bare: Vec<CoatRegion> = []
+    /// How much they differ, from 0 to 1.
+    vary: f64 = UNSET
+    /// Instead of the paint below, and what the tips fade to.
+    color: str = ""
+    tip: str = ""
+    roughness: f64 = UNSET
+    triangles: u64 = 0
+    seed: u32 = 0
+}
+
+struct PartMore {
+    /// Another part, by name. Without it: what it was placed on or hinged to. `NOTHING` for none.
+    parent: str = ""
+    joint: Joint = Joint {}
+    reach: Reaching = Reaching {}
+    material: Material = Material {}
+    sockets: Vec<Socket> = []
+    collider: Collider = .Auto
+    /// Parts it may overlap. What it sinks into is one already.
+    touches: Vec<str> = []
+    decals: Vec<Decal> = []
+    coats: Vec<Coat> = []
+    /// The bone that carries it whole.
+    bone: str = ""
+    /// Kilograms, if it is not solid material.
+    mass: f64 = UNSET
+}
+
+enum Ease { Linear, Smooth, Step }
+
+struct PoseMore {
+    /// Metres that it moves, degrees that it turns and factors that it grows.
+    shift: [f64; 3] = UNSET3
+    rotate: [f64; 3] = UNSET3
+    scale: [f64; 3] = UNSET3
+    /// For bones, in the place of rotate. The bone points at a place,
+    aim: [f64; 3] = UNSET3
+    /// or its front looks there,
+    look: [f64; 3] = UNSET3
+    /// or its tail goes there and the bone above bends along, with the joint toward `pole`.
+    reach: [f64; 3] = UNSET3
+    pole: [f64; 3] = UNSET3
+    /// Degrees about its own length, with aim and reach.
+    roll: f64 = UNSET
+    ease: Ease = .Linear
+}
+
+struct KeyMore { ease: Ease = .Linear }
+
+struct ClipMore {
+    /// Without it, up to the last key.
+    seconds: f64 = UNSET
+    loops: bool = false
+}
+
+struct BoneMore {
+    /// Without it, where the parent ends.
+    head: [f64; 3] = UNSET3
+    parent: str = ""
+    /// How far it pulls the skin along.
+    radius: f64 = UNSET
+    /// Two of them, `name_right` as given and `name_left`. What hangs on a pair is one too.
+    mirror: bool = false
+}
+
+struct RigMore { skin: Vec<str> = [] }
+```"###
+
 priv const GUIDE_MODEL_MATERIALS: str = r###"Quick previews show colors in the sun of a new project. Test the installed model in its scene with the intended light. For metal, provide a reflection probe covering the room or a sky image. Placement adds a probe to an empty scene. Transparent glass and materials with opacity below 0.6 can use an explicit shadow setting. See `model shading` for skin, hair and other special surfaces and `model coats` for geometric fur and feathers.
 
 ## materials

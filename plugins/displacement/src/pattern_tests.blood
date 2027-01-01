@@ -1,0 +1,97 @@
+/// Patterns must cover their triangle once and put the points of an edge where its other side expects them.
+namespace pe_displacement
+
+/// Twice the area of a triangle whose corners are these shares, positive if it goes around as the whole does.
+priv fn share_area(a: [u32; 3], b: [u32; 3], c: [u32; 3]) -> i64 {
+    let at = |p: [u32; 3], k: u64| p[k].to_i64()
+    let (bx, by) = (at(b, 1u64) - at(a, 1u64), at(b, 2u64) - at(a, 2u64))
+    let (cx, cy) = (at(c, 1u64) - at(a, 1u64), at(c, 2u64) - at(a, 2u64))
+    bx * cy - by * cx
+}
+
+/// Whether points on the edge between corners `from` and `to` are `parts` equal steps.
+priv fn edge_is_even(p: Pattern, from: u64, to: u64, parts: u32) -> bool {
+    let other = 3u64 - from - to
+    let found: Vec<u32> = []
+    for one in p.points { if one[other] == 0u32 { found.push(one[to]) } }
+    found.sort_unstable()
+    if found.len() != parts.to_u64() + 1u64 { return false }
+    for k in 0u32..parts + 1u32 {
+        let wanted = std.f64.round(k.to_f64() * PATTERN_WHOLE.to_f64() / parts.to_f64()).to_u32()
+        // Counted from the other end it has to be the same point.
+        let back = PATTERN_WHOLE - std.f64.round((parts - k).to_f64() * PATTERN_WHOLE.to_f64() / parts.to_f64()).to_u32()
+        if found[k.to_u64()] != wanted || wanted != back { return false }
+    }
+    true
+}
+
+/// Every inner side belongs to two triangles in opposite directions, every outer one to a single triangle.
+priv fn is_closed(p: Pattern, outer: u64) -> bool {
+    let sides: Vec<(u32, u32)> = []
+    for t in p.triangles { for k in 0u64..3u64 { sides.push((t[k], t[(k + 1u64) % 3u64])) } }
+    sides.sort_unstable()
+    let alone = 0u64
+    for i in 0u64..sides.len() {
+        if i > 0u64 && sides[i] == sides[i - 1u64] { return false }
+        if (sides.binary_search((sides[i].1, sides[i].0)) ?? sides.len()) == sides.len() { alone += 1u64 }
+    }
+    alone == outer
+}
+
+test "every pattern covers its triangle once and meets its neighbours" {
+    let most = [0u64, 0u64]
+    for a in 1u32..PATTERN_MOST + 1u32 {
+        for b in 1u32..a + 1u32 {
+            for c in 1u32..b + 1u32 {
+                let p = Pattern.new(a, b, c)
+                assert p.points.len() <= 256u64
+                most = [std.num.max(most[0u64], p.points.len()), std.num.max(most[1u64], p.triangles.len())]
+                let sum = 0i64
+                for t in p.triangles {
+                    let own = share_area(p.points[t[0u64].to_u64()], p.points[t[1u64].to_u64()], p.points[t[2u64].to_u64()])
+                    assert own > 0i64
+                    sum += own
+                }
+                assert sum == PATTERN_WHOLE.to_i64() * PATTERN_WHOLE.to_i64()
+                assert edge_is_even(p, 0u64, 1u64, a) && edge_is_even(p, 0u64, 2u64, b) && edge_is_even(p, 1u64, 2u64, c)
+                assert is_closed(p, (a + b + c).to_u64())
+            }
+        }
+    }
+    assert most == [153u64, 256u64]
+}
+
+test "the table names every pattern and fits its fields" {
+    let words = pattern_table()
+    assert words.len() < 1u64 << 20u64
+    let next = PATTERN_HEAD
+    let count = 0u64
+    for a in 1u32..PATTERN_MOST + 1u32 {
+        for b in 1u32..a + 1u32 {
+            for c in 1u32..b + 1u32 {
+                let p = Pattern.new(a, b, c)
+                let at = PATTERN_CODES.to_u64() + 2u64 * pattern_key(a, b, c)
+                let (points, triangles) = (words[at], words[at + 1u64])
+                assert (points & 0xfffffu32).to_u64() == next && (points >> 20u32).to_u64() == p.points.len()
+                next += p.points.len()
+                assert (triangles & 0xfffffu32).to_u64() == next && (triangles >> 20u32).to_u64() == p.triangles.len()
+                next += p.triangles.len()
+                count += 1u64
+            }
+        }
+    }
+    assert count == 816u64 && next == words.len()
+}
+
+test "an edge is cut finely enough for its length" {
+    assert pattern_factors(0u32) == [1u32, 1u32]
+    let before = [1u32, 1u32]
+    for code in 1u32..PATTERN_CODES {
+        let of = pattern_factors(code)
+        let parts = std.f64.exp2(code.to_f64() / 16.0)
+        assert of[0u64] >= before[0u64] && of[1u64] >= before[1u64] && of[0u64] <= PATTERN_MOST && of[1u64] <= PATTERN_MOST
+        // What is left of an edge after the split can be diced as finely as it asks for.
+        if parts <= 256.0 { assert parts / of[1u64].to_f64() <= 16.001 }
+        before = of
+    }
+}
