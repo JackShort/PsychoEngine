@@ -1,6 +1,6 @@
 """Traced probe rays in the desktop player: native ray queries against the software walk.
 
-Exports each authored folder with `engine export --target native`, plays it in a window
+Exports each authored folder (bench-courtyard and v030-showcase when none is named) with `engine export --target native`, plays it in a window
 from its own camera with PSYCHOENGINE_RAY_QUERY=on and off, alternating the two in
 ROUNDS rounds, and reads the pass timestamps the player keeps in its telemetry. Where the
 adapter offers ray queries the hardware run must use them for every placement, draw the
@@ -120,11 +120,10 @@ def play(binary, work, switch=None):
     return states[-1], list(rows.values())
 
 
-def main():
-    assert sys.argv[1:], __doc__
+def main(folders):
     results = {}
     shutil.rmtree(OUT, ignore_errors=True)
-    for folder in map(Path, sys.argv[1:]):
+    for folder in folders:
         author = json.loads((folder/"author.json").read_text())
         project = Path(author["project"])
         shutil.rmtree(project/"dist/native", ignore_errors=True)
@@ -186,4 +185,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:]:
+        main([Path(name) for name in sys.argv[1:]])
+    else:
+        from authored_scene import authored
+        with authored("bench-courtyard") as courtyard, authored("v030-showcase") as showcase:
+            main([courtyard, showcase])

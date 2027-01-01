@@ -276,6 +276,13 @@ def main():
     if elsewhere:
         entries = [e for e in entries if e[0] not in elsewhere]
         print(f"Need Windows, not run: {', '.join(elsewhere)}", file=sys.stderr)
+    # `needs` names files that no ordinary build makes, each with the command that does.
+    for name, meta in list(entries):
+        for path, command in meta.get("needs", {}).items():
+            if not args.dry_run and not (ROOT / path).exists():
+                entries = [e for e in entries if e[0] != name]
+                print(f"Needs {path}, not run: {name}. Make it with: {command}", file=sys.stderr)
+                break
     if not entries and not run_venom:
         print("No tests matched selection.", file=sys.stderr)
         return 2
@@ -342,7 +349,7 @@ def main():
         ) as tmp:
             tmp_path = Path(tmp)
 
-            def _run_one(name, cmd):
+            def _run_one(name, cmd, seconds=0):
                 state_dir = tmp_path / (name.replace("/", "_").replace(".", "_") + "-state")
                 state_dir.mkdir(parents=True, exist_ok=True)
                 env = {
@@ -351,7 +358,8 @@ def main():
                     "PYTHONDONTWRITEBYTECODE": "1",
                 }
                 t0 = time.monotonic()
-                code, out, everything = run(cmd, env, args.timeout)
+                # `seconds` in the manifest is for a test that takes longer than most.
+                code, out, everything = run(cmd, env, max(args.timeout, seconds))
                 return code, out, everything, time.monotonic() - t0
 
             def _run_node_batch(batch):
@@ -401,8 +409,8 @@ def main():
                 with ThreadPoolExecutor(max_workers=max(1, pool_size)) as pool:
                     batch_fut = pool.submit(_run_node_batch, batch_node) if batch_node else None
                     fut_by_name = {
-                        name: pool.submit(_run_one, name, cmd)
-                        for name, _, cmd in submit_order
+                        name: pool.submit(_run_one, name, cmd, meta.get("seconds", 0))
+                        for name, meta, cmd in submit_order
                     }
                     item_futs = [(name, meta, fut_by_name[name]) for name, meta, _ in parallel_items]
 
@@ -442,7 +450,7 @@ def main():
                         _report_single(name, meta, code, out, everything, dt)
 
             for name, meta, cmd in serial_items:
-                code, out, everything, dt = _run_one(name, cmd)
+                code, out, everything, dt = _run_one(name, cmd, meta.get("seconds", 0))
                 if not _report_single(name, meta, code, out, everything, dt) and args.fail_fast:
                     break
 

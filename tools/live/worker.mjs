@@ -244,12 +244,22 @@ import * as observedPlayerTypes from './player.js'
   function capture(){
     // convertToBlob snapshots the worker's actual output surface at this draw.
     // The cost of asynchronous PNG conversion does not hold the next simulation tick.
-    return output.convertToBlob({type:'image/png'}).then(async blob=>{
+    let {width,height}=output
+    // The thread that draws may own that surface. It copies what it drew last, which is this draw.
+    const copied=renderer?.usesSubmitThread?renderer.copyPresentedBitmap?.():null
+    const encoded=copied?Promise.resolve(copied).then(picture=>{
+      ({width,height}=picture)
+      const canvas=new OffscreenCanvas(width,height)
+      canvas.getContext('2d',{alpha:false}).drawImage(picture,0,0)
+      picture.close()
+      return canvas.convertToBlob({type:'image/png'})
+    }):output.convertToBlob({type:'image/png'})
+    return encoded.then(async blob=>{
       if(blob.size>20*1024*1024)throw Error('frame exceeds capture limit')
       const bytes=new Uint8Array(await blob.arrayBuffer())
       let binary=''
       for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192))
-      return {png:btoa(binary),bytes:bytes.length,width:output.width,height:output.height}
+      return {png:btoa(binary),bytes:bytes.length,width,height}
     })
   }
   function inspectNow(q,entry,ledger,report){
