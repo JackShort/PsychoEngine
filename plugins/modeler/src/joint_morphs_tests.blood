@@ -1,0 +1,159 @@
+/// Joint sliders, for a mesh with bones of its own and for a recipe.
+namespace pe_modeler
+
+priv const TUBE_ROWS: u64 = 61
+priv const TUBE_COLS: u64 = 24
+
+/// A leg around the y axis with its knee at 0, from row to row of 10 mm, as lists of numbers. Bent, it goes around the knee
+/// in an arc, as flesh does. `held` binds it: 0 has no bones, 1 both of them, 2 the upper one alone.
+priv fn leg_lists(degrees: f64, from: u64, to: u64, held: u64) -> str {
+    let angle = kernel.radians(degrees)
+    let bow = 0.06
+    let (places, faces, joints, weights): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [])
+    for r in from..to + 1 {
+        let y = -0.3 + 0.01 * r.to_f64()
+        let t = kernel.clamp(y / bow, -1.0, 1.0)
+        let share = if held == 2 { 0.0 } else { 0.5 - 0.5 * t * (1.5 - 0.5 * t * t) }
+        let way = kernel.Mat3.from_axis_angle(DVec3.X, kernel.clamp((bow - y) / (2.0 * bow), 0.0, 1.0) * angle)
+        let middle = DVec3.new(0.0, y, 0.0)
+        if degrees > 0.0 && y < bow {
+            let wide = bow * kernel.cos(angle / 2.0) / kernel.sin(angle / 2.0)
+            middle = if y > -bow { DVec3.new(0.0, bow, -wide) + way.vec(DVec3.Z * wide) } else { way.vec(middle) }
+        }
+        for c in 0..TUBE_COLS {
+            let a = kernel.TAU * c.to_f64() / TUBE_COLS.to_f64()
+            let p = middle + way.vec(DVec3.new(kernel.sin(a), 0.0, kernel.cos(a))) * 0.05
+            places.push("${kernel.fixed(p.x, 7)},${kernel.fixed(p.y, 7)},${kernel.fixed(p.z, 7)}")
+            joints.push("[0,1,0,0]")
+            weights.push("[${1.0 - share},$share,0,0]")
+            if r == from { continue }
+            let (i, k) = ((r - from) * TUBE_COLS + c, (r - from) * TUBE_COLS + (c + 1) % TUBE_COLS)
+            faces.push("${i},${i - TUBE_COLS},${k - TUBE_COLS},${i},${k - TUBE_COLS},$k")
+        }
+    }
+    let bound = if held == 0 { "" } else { ",\"joints\":[${std.text.join(joints, ",")}],\"weights\":[${std.text.join(weights, ",")}]" }
+    "{\"positions\":[${std.text.join(places, ",")}],\"triangles\":[${std.text.join(faces, ",")}]$bound}"
+}
+/// A leg with its skin cut into two pieces above the knee, and the stump of its upper half inside. Beside it, its sculpts.
+priv fn leg_lab(more: str) -> ModelerLab {
+    let lab = ModelerLab.new()
+    let bones = "[{\"name\":\"thigh\",\"head\":[0,0.3,0]},{\"name\":\"shin\",\"parent\":\"thigh\",\"head\":[0,0,0]}]"
+    let pieces = "[{\"name\":\"skin\",\"mesh\":${leg_lists(0.0, 0, 38, 1)}},{\"name\":\"upper\",\"mesh\":${leg_lists(0.0, 38, 60, 1)}},{\"name\":\"stump\",\"mesh\":${leg_lists(0.0, 28, 60, 2)}}]"
+    let _ = lab.call_json("model.mesh", "{\"id\":\"leg\",\"joints\":$bones,\"pieces\":$pieces$more}")
+    for d in [60.0f64, 100.0, 130.0] {
+        let _ = lab.call_json("model.mesh", "{\"id\":\"leg_${kernel.fixed(d, 0)}\",\"mesh\":${leg_lists(d, 0, TUBE_ROWS - 1, 0)}}")
+    }
+    lab
+}
+priv const KNEE: str = r#"{"id":"leg","morphs":{"knee":{"joint":"shin","bent":{"60":"leg_60","100":"leg_100","130":"leg_130"}}},"views":[]}"#
+priv fn list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match v.get_view(key) { .Some(.List { items }) => [items[i].clone() for i in 0u64..items.len()], _ => [] }
+}
+/// The bends of the first slider in an answer get better, and say how full it is.
+priv fn check_bends(answer: std.json.Value) {
+    let rows = list_of(answer, "morphs")
+    assert rows.len() == 1
+    let bends = list_of(rows[0], "bends")
+    assert bends.len() == 3
+    for (i, full) in [(0u64, 0.1105f64), (1, 0.397), (2, 0.9759)] {
+        let b = bends[i]
+        assert std.f64.abs(j_f64(b, "value") - full) < 0.001
+        let (before, after) = (j_f64(j_obj(b, "before"), "nine"), j_f64(j_obj(b, "after"), "nine"))
+        assert before > 2.0 && after < before * (if i == 0 { 0.9 } else { 0.55 })
+        assert b.get_view("hidden") is .Some(h) && f64_arg(h, "share", 0.0) > 0.0 && (text_arg(h, "where") ?? "").contains("fold")
+    }
+}
+
+test "a stored mesh with bones gets a slider that its knee fills by itself" {
+    let lab = leg_lab(",\"levels\":[900]")
+    let told = lab.call_json("model.morphs", KNEE)
+    check_bends(told)
+    let row = list_of(told, "morphs")[0]
+    let names = |key: str| -> str { std.text.join([n.encode() for n in list_of(row, key)], " ") }
+    // The stump belongs to one bone, so it is not read and does not move. The upper skin goes on from the lower.
+    assert names("read") == "\"skin\" \"upper\"" && names("moved") == "\"skin\" \"upper\""
+    assert row.get_view("axis") is .Some(a) && a.encode().starts_with("[1")
+
+    let .Some(native) = lab.blobs.get_cloned("${lab.asset_digest("leg")}.model") else { assert false; return }
+    let file = art.ModelFile.read(native) catch { _ => { assert false; return } }
+    for level in 0u64..2 {
+        let set = mesh_set_from_model_file(file, level, true)
+        assert set.rig.bends.len() == 1 && set.rig.bends[0].name == "knee" && set.rig.nodes[set.rig.bends[0].joint].name == "shin"
+        let most = 0.0f32
+        let held = Map.new<str, [f32; 3]>()
+        for p in set.pieces {
+            if p.name == "stump" { assert p.morphs.is_empty(); continue }
+            assert p.morphs.len() == 1 && p.morphs[0].positions.len() == p.positions.len() && p.morphs[0].normals.len() == p.positions.len()
+            for v in 0u64..p.positions.len() {
+                let by = p.morphs[0].positions[v]
+                for x in by { most = std.num.max(most, std.f32.abs(x)) }
+                // Both sides of the cut go the same way.
+                let key = "${kernel.fixed(p.positions[v].x, 5)} ${kernel.fixed(p.positions[v].y, 5)} ${kernel.fixed(p.positions[v].z, 5)}"
+                if held.get_cloned(key) is .Some(other) { for k in 0u64..3 { assert std.f32.abs(other[k] - by[k]) < 2.0e-5f32 } } else { held.insert(key, by) }
+            }
+        }
+        assert most > 0.01f32
+    }
+    let out = lab.call_json("model.export", r#"{"id":"leg","path":"dist/leg.glb"}"#)
+    let .Some(bytes) = lab.blobs.get_cloned("${j_str(out, "digest")}.glb") else { assert false; return }
+    assert std.text.from_utf8_lossy(bytes[20..20 + art.read_u32_le(bytes, 12).to_u64()]).contains("\"knee\"")
+
+    // The same name makes it anew, another one comes beside it, and the levels stay.
+    let _ = lab.call_json("model.morphs", KNEE)
+    assert stored_names(lab, "leg") == ["0:knee", "1:knee"]
+    let _ = lab.call_json("model.morphs", KNEE.replace("\"knee\":", "\"knee2\":"))
+    let .Some(set) = stored_set(lab, "leg") else { assert false; return }
+    assert slider_names(set) == ["0:knee", "0:knee2", "1:knee", "1:knee2"] && set.rig.bends.len() == 2
+    let .Some(again) = lab.blobs.get_cloned("${lab.asset_digest("leg")}.model") else { assert false; return }
+    let after = art.ModelFile.read(again) catch { _ => { assert false; return } }
+    assert after.model.detail is .Some(_)
+}
+
+test "a joint slider that cannot be made says what to change" {
+    let lab = leg_lab("")
+    let _ = lab.call_json("model.mesh", r#"{"id":"stiff","mesh":{"positions":[0,0,0,1,0,0,0,1,0,0,0,1],"triangles":[0,2,1,0,1,3,0,3,2,1,2,3]}}"#)
+    for (change, by, want) in [
+        ("\"shin\"", "\"shinn\"", "shin"), ("\"shin\"", "\"thigh\"", "hangs on no other bone"), ("\"joint\"", "\"jiont\"", "jiont")
+        ("\"60\"", "\"95\"", "mm away"), ("\"60\"", "\"1\"", "degrees"), ("\"bent\"", "\"axis\":[-1,0,0],\"bent\"", "mm away")
+        ("\"bent\"", "\"pivot\":[0,0.12,0],\"bent\"", "goes over"), ("\"bent\"", "\"skin\":[\"sock\"],\"bent\"", "stump")
+        ("\"id\":\"leg\"", "\"id\":\"stiff\"", "no bones")
+    ] {
+        match lab.call_raw("model.morphs", KNEE.replace(change, by)) {
+            .Err(.Refused { code, message, details, .. }) => { assert code == "bad_joint_morph"; if !"$message $details".contains(want) { assert "$message $details" == want } }
+            _ => { assert change == "refused" }
+        }
+    }
+    let _ = lab.call_json("model.build", r#"{"id":"made","source":"JOINT_LEG","views":[]}"#)
+    match lab.call_raw("model.morphs", KNEE.replace("\"id\":\"leg\"", "\"id\":\"made\"")) {
+        .Err(.Refused { code, .. }) => { assert code == "recipe_model" }
+        _ => { assert false }
+    }
+}
+
+test "a recipe that bends gets a joint slider by the name of its bone" {
+    let lab = ModelerLab.new()
+    let ask = r#"{"id":"leg","source":"JOINT_LEG","morphs":{"knee":{"joint":"shin","bend":"bend","angles":[60,100,130]},"fat":{"bulk":1.2}},"views":[]}"#
+    let told = lab.call_json("model.build", ask)
+    let rows = list_of(told, "morphs")
+    assert rows.len() == 2 && text_arg(rows[0], "joint") == .Some("shin") && rows[1].get_view("params") is .Some(_)
+    for b in list_of(rows[0], "bends") { assert j_f64(j_obj(b, "after"), "nine") < 0.8 * j_f64(j_obj(b, "before"), "nine") }
+    let .Some(native) = lab.blobs.get_cloned("${lab.asset_digest("leg")}.model") else { assert false; return }
+    let file = art.ModelFile.read(native) catch { _ => { assert false; return } }
+    for level in 0u64..2 {
+        let set = mesh_set_from_model_file(file, level, true)
+        assert set.rig.bends.len() == 1 && set.rig.bends[0].name == "knee" && set.rig.nodes[set.rig.bends[0].joint].name.contains("shin")
+        assert set.pieces.any({ p => p.morphs.len() == 2 && p.morphs[0].positions.any({ x => std.f32.abs(x[2]) > 0.01f32 }) })
+    }
+    // A rebuild keeps both, and what is wrong is told before anything is built.
+    let _ = lab.call_json("model.build", r#"{"id":"leg","params":{"bulk":1.05},"views":[]}"#)
+    let .Some(set) = stored_set(lab, "leg") else { assert false; return }
+    assert set.rig.bends.len() == 1
+    for (change, by, want) in [
+        ("\"shin\"", "\"shank\"", "thigh, shin"), ("\"bend\":\"bend\"", "\"bend\":\"bent\"", "bent"), ("[60,100,130]", "[]", "bends"), ("\"angles\"", "\"reach\":-1,\"angles\"", "reach")
+    ] {
+        match lab.call_raw("model.build", ask.replace(change, by)) {
+            .Err(.Refused { message, .. }) => { assert message.contains(want) }
+            _ => { assert change == "refused" }
+        }
+    }
+}

@@ -206,6 +206,8 @@ For a mesh with two targets, this `models.prepare` setting authors a weight clip
 
 The cooker preserves vertex identity through simplification, UV seams, subdivision and re-rigging. Retargeting copies weights by matching target names on explicitly mapped or uniquely named mesh nodes. Unmatched destination shapes keep their rest weights. Review `retarget.unmatchedMorphs` or use `strict:true`. Compatible live swaps preserve each node’s target order, names and rest weights.
 
+A model can also say which joint fills a shape as it bends, such as the one that keeps a bent knee round. `model.morphs` makes such [joint sliders](modeler.md#joint-sliders). `morphs:false` removes them with the shapes, and an override on the actor comes before them.
+
 The player applies position and normal offsets in bind space before skinning, including in shadow and visibility passes. It retains previous weights for motion vectors. Signed displacement ranges expand culling and indirect-light proxy boxes. Collision fitting samples the rest weights. Animated morphs leave runtime colliders unchanged.
 
 ## Keep source credits through a custom cooker

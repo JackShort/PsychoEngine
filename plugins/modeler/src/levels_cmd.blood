@@ -194,47 +194,42 @@ pub fn levels_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { p
     if args.get_view("hull") is .Some(hull) {
         hull_json=fitted_levels(mesh_set_from_model_file(cooked.file,wants.len()),hull)?
     }
-    let byte_len = cooked.bytes.len()
-
-    if !dry_run {
-        let dig = ctx.keep("model", move cooked.bytes)
-        // Preserve existing settings while updating `levels` (and optional `hull`).
-        let old_settings = match asset_val.get_view("settings") { .Some(sv) => sv.to_owned(), .None => std.json.object().finish() }
-        let sf = Fields.new()
-        if old_settings is .Object { keys, values } {
-            for i in 0u64..keys.len() {
-                if keys[i] != "levels" { sf.raw(keys[i], std.json.encode(values[i])) }
-            }
-        }
-        let lvls_wrap = Fields.new()
-        lvls_wrap.put("rows", cooked.levels)
-        lvls_wrap.raw("wants",level_requests(wants))
-        if hull_json is .Some(hj) {lvls_wrap.raw("hull",hj)}
-        sf.raw("levels",lvls_wrap.text())
-
-        let af = Fields.new()
-        af.put("digest", dig)
-        af.put("format", "model")
-        af.put("source", "assets/data/${dig}.model")
-        af.put("license", text_arg(asset_val, "license") ?? "Original work made for this project")
-        let raw_author = text_arg(asset_val, "author") ?? ctx.actor.clone()
-        af.put("author", if raw_author.trim().is_empty() { "modeler" } else { raw_author })
-        af.put("distribute", bool_arg(asset_val, "distribute", true))
-        af.put("bytes", byte_len)
-        af.raw("settings", sf.text())
-        ctx.write("assets/${id}.asset.json", af.text())
-        ctx.lean = true
-    }
-
     let out = Fields.new()
     out.put("id", id)
     out.put("digest", cooked.digest)
-    out.put("bytes", byte_len)
+    out.put("bytes", cooked.bytes.len())
     out.put("levels", cooked.levels)
     if hull_json is .Some(hj) { out.raw("hull", hj) }
     if !notices.is_empty() { out.put("notices", notices) }
-    if dry_run { out.put("dryRun", true) }
+    if dry_run { out.put("dryRun", true) } else { keep_cooked(mut ctx, id, asset_val, move cooked, wants, hull_json) }
     out.text()
+}
+
+/// Store a model that was cooked again. Its asset keeps every setting but the levels.
+priv fn keep_cooked(mut ctx: pe_plugin.AuthorCtx, id: str, asset: std.json.Value, move cooked: CookedModel, wants: Vec<LevelWant>, hull: Option<str>) {
+    let bytes = cooked.bytes.len()
+    let digest = ctx.keep("model", move cooked.bytes)
+    let settings = Fields.new()
+    let levels = Fields.new()
+    levels.put("rows", cooked.levels)
+    levels.raw("wants", level_requests(wants))
+    if hull is .Some(h) { levels.raw("hull", h) }
+    if asset.get_view("settings") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { if keys[i] != "levels" { settings.raw(keys[i], std.json.encode(values[i])) } }
+    }
+    settings.raw("levels", levels.text())
+    let af = Fields.new()
+    af.put("digest", digest)
+    af.put("format", "model")
+    af.put("source", "assets/data/${digest}.model")
+    af.put("license", text_arg(asset, "license") ?? "Original work made for this project")
+    let author = text_arg(asset, "author") ?? ctx.actor.clone()
+    af.put("author", if author.trim().is_empty() { "modeler" } else { author })
+    af.put("distribute", bool_arg(asset, "distribute", true))
+    af.put("bytes", bytes)
+    af.raw("settings", settings.text())
+    ctx.write("assets/${id}.asset.json", af.text())
+    ctx.lean = true
 }
 
 // ============================================================================

@@ -1,0 +1,136 @@
+/// What the slider of a joint promises: a limb that bones pinch ends on the limb that was sculpted bent.
+namespace kernel.morph
+
+/// From here to the joint the middle line of a bent tube is round.
+priv const BOW: f64 = 0.06
+
+/// A tube around the y axis with its joint at 0. It is bent like flesh, along an arc, and keeps its width. Both ends stay open.
+priv fn tube(radius: f64, angle: f64, shift: DVec3) -> Skin {
+    let out = Skin { points: [], triangles: [], share: [] }
+    let (rows, cols) = (121u64, 48u64)
+    for r in 0..rows {
+        let y = -0.3 + 0.005 * r.to_f64()
+        // From 1 below the joint to 0 above it, within 60 mm.
+        let t = kernel.clamp(y / 0.06, -1.0, 1.0)
+        let share = 0.5 - 0.5 * t * (1.5 - 0.5 * t * t)
+        // Bent, the middle line goes around the joint in an arc between its two straight halves.
+        let turn = kernel.clamp((BOW - y) / (2.0 * BOW), 0.0, 1.0) * angle
+        let middle = DVec3.new(0.0, y, 0.0)
+        if angle > 0.0 && y < BOW {
+            let wide = BOW * kernel.cos(angle / 2.0) / kernel.sin(angle / 2.0)
+            let way = kernel.Mat3.from_axis_angle(DVec3.X, turn)
+            middle = if y > -BOW { DVec3.new(0.0, BOW, -wide) + way.vec(DVec3.Z * wide) } else { way.vec(middle) }
+        }
+        for c in 0..cols {
+            let a = kernel.TAU * c.to_f64() / cols.to_f64()
+            let out_of = kernel.Mat3.from_axis_angle(DVec3.X, turn).vec(DVec3.new(kernel.sin(a), 0.0, kernel.cos(a)))
+            out.points.push(middle + out_of * radius + shift)
+            out.share.push(share)
+        }
+        if r == 0 { continue }
+        for c in 0..cols {
+            let (a, b) = ((r * cols + c).to_u32(), (r * cols + (c + 1) % cols).to_u32())
+            let (d, e) = (a - cols.to_u32(), b - cols.to_u32())
+            out.triangles.push([a, d, e])
+            out.triangles.push([a, e, b])
+        }
+    }
+    out
+}
+priv fn body_of(s: Skin) -> kernel.check.Body { loose_body(s.points, s.triangles) }
+priv fn limb_at(at: DVec3) -> Limb { Limb { hinge: Hinge { at, axis: DVec3.X }, up: DVec3.Y, reach: [0.16, 0.16] } }
+priv fn bends_of(radius: f64, shift: DVec3) -> Vec<(Bend, kernel.check.Body)> {
+    [(Bend { angle: kernel.radians(a), value: v }, body_of(tube(radius, kernel.radians(a), shift))) for (a, v) in [(60.0f64, 0.1105f64), (100.0, 0.3967), (130.0, 0.9759)]]
+}
+priv fn made(skin: Skin, straight: Option<kernel.check.Body>, sculpts: [(Bend, kernel.check.Body)]) -> Option<Joint> {
+    match try bend(skin, limb_at(DVec3.ZERO), straight, sculpts) { .Ok(j) => .Some(move j), .Err(e) => { assert e.display() == ""; .None } }
+}
+
+test "turning with the bones and back leads to the start" {
+    let h = Hinge { at: DVec3.new(0.1, 0.5, 0.02), axis: DVec3.normalize_or_zero(DVec3.new(1.0, 0.1, -0.2)) }
+    let v = DVec3.new(0.03, -0.2, 0.05)
+    for share in [0.0f64, 0.3, 0.5, 1.0] { for angle in [0.0f64, 1.0, 2.3] {
+        assert kernel.distance(h.unturn(h.turn(v, share, angle), share, angle), v) < 1.0e-12
+    } }
+    // The whole of it is a turn by the right hand rule.
+    assert kernel.distance(Hinge { at: DVec3.ZERO, axis: DVec3.X }.pose(-DVec3.Y, 1.0, kernel.PI / 2.0), -DVec3.Z) < 1.0e-12
+}
+
+test "a joint slider brings a pinched limb onto the bent sculpts" {
+    let skin = tube(0.05, 0.0, DVec3.ZERO)
+    let .Some(j) = made(skin, .None, bends_of(0.05, DVec3.ZERO)) else { return }
+    assert j.seen.len() == 3
+    for s in j.seen {
+        assert s.shown > 1000 && s.missing * 100 < s.shown
+        // At a small bend the slider is nearly empty, and the wide ones have the larger say in it.
+        assert s.after.nine < (if s.bend.value < 0.2 { 0.75 } else { 0.4 }) * s.before.nine && s.after.nine < 0.006
+        // What the fold hides stays inside the sculpt, as far as the slider is full.
+        assert s.pokes[1] < (if s.bend.value < 0.2 { 0.8 * s.pokes[0] } else { 0.0005 })
+    }
+    // Deep in the fold nothing can be seen, and the answer tells where.
+    let last = j.seen[2]
+    assert last.folded > 0 && last.fold[0] < 0.0 && last.fold[1] > 0.0 && last.fold[2] < 2.0
+    // It ends within its reach, and leaves another limb alone.
+    for y in [-0.17f64, 0.17, 0.25] { assert j.at(DVec3.new(0.0, y, 0.05)) == DVec3.ZERO }
+    assert j.at(DVec3.new(0.25, 0.0, 0.0)) == DVec3.ZERO
+    assert DVec3.length(j.at(DVec3.new(0.0, 0.0, 0.05))) > 0.01
+}
+
+test "a model with a width of its own takes the bend of the sculpt and keeps its width" {
+    let skin = tube(0.056, 0.0, DVec3.ZERO)
+    let .Some(j) = made(skin, .Some(body_of(tube(0.05, 0.0, DVec3.ZERO))), bends_of(0.05, DVec3.ZERO)) else { return }
+    for s in j.seen { assert s.after.nine < (if s.bend.value < 0.2 { 0.75 } else { 0.45 }) * s.before.nine && s.after.nine < 0.0065 }
+    // Far from the joint the sleeve stays as wide as it was.
+    assert DVec3.length(j.at(DVec3.new(0.0, 0.15, 0.056))) < 0.001
+}
+
+test "a joint without skin or a turn about the limb is refused" {
+    let skin = tube(0.05, 0.0, DVec3.ZERO)
+    let goals = bends_of(0.05, DVec3.ZERO)
+    let twist = Limb { hinge: Hinge { at: DVec3.ZERO, axis: DVec3.Y }, up: DVec3.Y, reach: [0.16, 0.16] }
+    assert (try bend(skin, twist, .None, goals)) is .Err(e) && e.code == "bad_joint" && !e.fix.is_empty()
+    assert (try bend(skin, limb_at(DVec3.new(1.0, 0.0, 0.0)), .None, goals)) is .Err(e) && e.code == "bad_joint" && !e.fix.is_empty()
+}
+
+test "the light follows the folded skin, and both sides of a seam alike" {
+    let skin = tube(0.05, 0.0, DVec3.ZERO)
+    let .Some(j) = made(skin, .None, bends_of(0.05, DVec3.ZERO)) else { return }
+    // Cut it into two meshes that share no points, along a seam of pictures.
+    let (points, share, triangles): (Vec<DVec3>, Vec<f64>, Vec<[u32; 3]>) = ([], [], [])
+    for t in 0..skin.triangles.len() {
+        let own = [0u32; 3]
+        for k in 0u64..3 {
+            let v = skin.triangles[t][k].to_u64()
+            own[k] = points.len().to_u32()
+            points.push(skin.points[v])
+            share.push(skin.share[v])
+        }
+        triangles.push(own)
+    }
+    let normals = [DVec3.normalize_or_zero(DVec3.new(p.x, 0.0, p.z)) for p in points]
+    let by = [j.at(p) for p in points]
+    let fold = Fold { hinge: j.hinge, bends: j.bends.clone(), share: share.clone(), keep: [j.kept(p) for p in points] }
+    let lean = leans(points, normals, triangles, by, fold)
+    let first = Map.new<Mark, u64>()
+    for i in 0..points.len() {
+        let key = Mark.of(points[i])
+        if first.get_cloned(key) is .Some(k) { assert lean[i] == lean[k] && by[i] == by[k] } else { first.insert(key, i) }
+    }
+    // At the widest bend the normals stand on the skin much better than those that the bones alone turn.
+    let b = j.bends[2]
+    let (bare, full, n) = (0.0f64, 0.0f64, 0.0f64)
+    for t in triangles {
+        let v = [t[k].to_u64() for k in 0u64..3]
+        // Inside the fold the skin runs into itself, and nobody sees it.
+        if fold.keep[v[0]] < 0.999 || points[v[0]].z < 0.0 { continue }
+        let p = [j.hinge.pose(points[i] + by[i] * b.value, share[i], b.angle) for i in v]
+        let real = DVec3.normalize_or_zero(DVec3.cross(p[1] - p[0], p[2] - p[0]))
+        for i in v {
+            bare += DVec3.dot(real, DVec3.normalize_or_zero(j.hinge.turn(normals[i], share[i], b.angle)))
+            full += DVec3.dot(real, DVec3.normalize_or_zero(j.hinge.turn(normals[i] + lean[i] * b.value, share[i], b.angle)))
+            n += 1.0
+        }
+    }
+    assert full / n > 0.985
+    assert 1.0 - full / n < 0.4 * (1.0 - bare / n)
+}

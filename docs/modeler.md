@@ -24,7 +24,7 @@ pub fn model() needs { Recipe } {
 pe --session "$SID" model.build --base "$REV" --id cupboard --path recipes/cupboard.venom --key cupboard-1
 ```
 
-Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model scattering`, `model forms`, `model lines`, `model variants`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
+Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model scattering`, `model forms`, `model lines`, `model variants`, `model morphs`, `model joint sliders`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
 
 ## Build
 
@@ -40,7 +40,7 @@ Read `pe guide model` for the way to work and `pe guide "model api"` for every f
 | `restore` | Bring one part back from an earlier revision. |
 | `place` | Put the model in the scene with working physics. |
 | `variants` | Make this many more models from the recipe, up to 24. An object takes `count`, `seed`, `prefabs` and `body`. `true` makes the stored ones anew. |
-| `morphs` | Sliders for the model: a name for each, with the parameters that it changes. They stay until the next `morphs`. `false` removes them. |
+| `morphs` | Sliders for the model: a name for each, with the parameters that it changes, or with a bone and the parameter that bends the shape there. They stay until the next `morphs`. `false` removes them. |
 | `quality` | `draft`, `standard`, `high` or `ultra`. Limits textures to 512, 1024, 2048 or 4096 pixels and sets how much detail the distant version keeps. |
 | `strict` | Refuse to save a model that has a problem. |
 | `author`, `license`, `distribute` | The asset's rights. A new model belongs to the session's actor and may be distributed. A rebuild keeps what was set. |
@@ -185,6 +185,37 @@ The scene gets a prefab for each, with its colliders as one fixed body. `spawnPr
 - On free forms neighbours then even out their moves along the surface, so no triangle shrinks to nothing.
 
 Normals turn as the faces around them do. The result fills the same morph targets as those of `model.mesh`, so levels, export and games need nothing new. `off` and `folded` in the answer measure how well a slider reaches its shape.
+
+### Joint sliders
+
+Bones send every point the straight way between the places that each of them wants it at. Around a bent elbow or knee that pinches the skin like a hose. A joint slider corrects it: one blend shape, found from the same limb sculpted bent at a few angles.
+
+A recipe names the bone, the parameter that bends its shape, and the angles in degrees:
+
+`model.build {id: "leg", morphs: {kneeFlex: {joint: "shin", bend: "bend", angles: [60, 100, 130]}}}`
+
+[`model.morphs`](../plugins/modeler/src/morphs_cmd.blood) does the same for a stored mesh with bones, such as an imported character, from sculpts that are stored models:
+
+```json
+{"name":"model.morphs","args":{"base":"r_…","id":"athlete","requestKey":"knee-1","morphs":{
+  "kneeFlex":{"joint":"knee","bent":{"60":"leg_60","100":"leg_100","130":"leg_130"}}
+}}}
+```
+
+It reads the mesh's own skin weights, keeps its other shapes and textures, and makes its levels again with the slider in them. Optional fields are `pivot`, the place about which the joint bends if its node stands elsewhere, `at`, the same place in the sculpts, `mirror` for sculpts of the other side, `straight`, the unbent sculpt if the mesh has another shape than it, and for both commands `axis`, `reach` and `skin`. `pe guide "model joint sliders"` explains them.
+
+[`bend`](../packages/kernel/src/morph/bend.blood) finds the slider:
+
+- A net of rings around the limb, 64 places in each, is laid along its middle line. Each place is posed as the weights of the skin say. A ray from the posed middle line finds the surface of the sculpt, and undoing the pose gives the move that leads there.
+- One move serves all angles. It is the best one by weighted least squares, in which each place also leans on its neighbours so that the skin stays smooth. A bend up to 60 degrees counts four times as much as one of 130, since the slider is nearly empty there.
+- Skin inside the fold is hidden. The answer says how much and where. It goes along with its neighbours and is held inside every sculpt, so that it does not come out at the side. `out` says how far it still does, in millimetres.
+- Right beside the fold a sculpt has less say. It often has a soft web between both halves of the limb, which two halves that lie on each other cannot have.
+- The move fades out towards both ends of the reach. Points at one place move alike, so a seam between two parts stays closed.
+- [`leans`](../packages/kernel/src/morph/bend_light.blood) finds the normals from the folded surface, and takes them back through the bones.
+
+The model file keeps which joint fills the slider, about which axis, and up to which angle ([`MorphBend`](../packages/world/src/rig_bends.blood)). The engine measures the turn of the joint against its rest about that axis, after clips, IK and everything else that poses the model. With h = cos(angle / 2), the slider is full by (1 − h) / (1.4 · max(0.4, h)), at most 1: 0.11 at 60 degrees, 0.40 at 100 and 0.98 at 130. It stays as it is beyond the widest sculpt. A game that sets the shape itself, in `animation.morphs` or as an expression control, keeps it.
+
+A GLB takes the slider along as an ordinary shape. It has no place for the joint that fills it.
 
 ## Inspect
 
