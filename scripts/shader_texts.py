@@ -239,6 +239,24 @@ VERBATIM_PLUGINS = {
     "vfx": ("shaders", "*.wgsl", {}, None),
 }
 
+# Plugins with other names for their texts, which keep the comments as well: what the name of a file becomes.
+NAMED_PLUGINS = {
+    "cloth": lambda stem: "WGSL_CLOTH_" + stem.removeprefix("CLOTH_"),
+    "crowds": lambda stem: stem + "_WGSL",
+    "vegetation": lambda stem: "RAW_WGSL_" + stem,
+}
+
+
+def named_outputs(plugin):
+    """Return `(src_dir, wgsl_files)` for a plugin of NAMED_PLUGINS."""
+    src_dir = ROOT / "plugins" / plugin / "src"
+    items = []
+    for path in sorted((ROOT / "plugins" / plugin / "shaders").glob("*.wgsl")):
+        stem = path.stem.replace("-", "_")
+        items.append((stem.lower(), NAMED_PLUGINS[plugin](stem.upper()), path.relative_to(ROOT).as_posix(),
+                      path.read_text(encoding="utf-8")))
+    return src_dir, split_shader_files(src_dir, "wgsl_", f"pe_{plugin}", items, "scripts/shader_texts.py", how="")
+
 
 def verbatim_outputs(plugin):
     """Return `(src_dir, wgsl_files)` for a plugin of VERBATIM_PLUGINS."""
@@ -302,8 +320,8 @@ if __name__ == "__main__":
 
     sync_generated_dir(ROOT / "packages/world/src", "game_material_stdlib*.blood", material_library(),
                        check_only, "python3 scripts/shader_texts.py")
-    for plugin in VERBATIM_PLUGINS:
-        src_dir, wgsl_files = verbatim_outputs(plugin)
+    for plugin in (*VERBATIM_PLUGINS, *NAMED_PLUGINS):
+        src_dir, wgsl_files = (named_outputs if plugin in NAMED_PLUGINS else verbatim_outputs)(plugin)
         sync_generated_dir(src_dir, "wgsl_*.blood", wgsl_files, check_only, "python3 scripts/shader_texts.py")
 
     files = [(OUT, render_shim)]

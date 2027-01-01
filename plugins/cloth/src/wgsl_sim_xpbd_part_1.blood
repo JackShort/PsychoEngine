@@ -1,7 +1,36 @@
-/// The second half of the solver shader: contacts, constraints, hair and poses.
+/// Chunk 2/3 of `plugins/cloth/shaders/sim_xpbd.wgsl`.
+/// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_cloth
 
-priv const WGSL_CLOTH_SIM_XPBD_PART_1: str = r#"// Crew-wide 2-pass spatial-hash self-collision & multi-layer garment ordering kernels.
+priv const WGSL_CLOTH_SIM_XPBD_PART_1: str = r#"            let sc_fric_keep = 1.0 - clamp(params.damping_fric.y, 0.0, 1.0) * 0.5;
+            for (var i = lane; i < own.counts.x; i += LANES) {
+                let ni = first + i;
+                var n = nodes[ni];
+                if (n.pos_inv_mass.w > 0.0) {
+                    let corr = n.vel_contact.xyz;
+                    let c2 = dot(corr, corr);
+                    if (c2 > 1e-14) {
+                        let u = corr * inverseSqrt(c2);
+                        let old_disp = n.pos_inv_mass.xyz - n.prev_pos_t.xyz;
+                        let old_vn = dot(old_disp, u);
+                        let new_disp = (old_disp - u * old_vn) * sc_fric_keep + u * max(old_vn, 0.0);
+                        let new_pos = n.pos_inv_mass.xyz + corr;
+                        n.pos_inv_mass = vec4f(new_pos, n.pos_inv_mass.w);
+                        n.prev_pos_t = vec4f(new_pos - new_disp, n.prev_pos_t.w);
+                        nodes[ni] = n;
+                    }
+                }
+            }
+            storageBarrier();
+        }
+        for (var i = lane; i < own.counts.x; i += LANES) {
+            collide_and_finalize(first + i, f32(substeps - s - 1u) / f32(substeps), 1.0 / f32(substeps), first_collider);
+        }
+        storageBarrier();
+    }
+}
+
+// Crew-wide 2-pass spatial-hash self-collision & multi-layer garment ordering kernels.
 // Pass 0: clear spatial-hash bucket heads.
 @compute @workgroup_size(64)
 fn xpbd_hash_clear(@builtin(global_invocation_id) gid: vec3u) {
@@ -693,29 +722,4 @@ fn sample_guide_disp(strand_idx: u32, t_param: f32) -> vec3f {
 fn xpbd_emit_hair_deltas(@builtin(global_invocation_id) gid: vec3u) {
     let i = gid.x;
     if (i >= emit_params.counts.x) {
-        return;
-    }
-    let aux_base = i * 4u;
-    let guides = emit_aux[aux_base];
-    let t_param = bitcast<vec4f>(emit_aux[aux_base + 1u]);
-    let weights = bitcast<vec4f>(emit_aux[aux_base + 2u]);
-    let slot_info = emit_aux[aux_base + 3u];
-    let strand_count = emit_params.counts.w;
-    var disp = vec3f(0.0);
-    if (weights.x > 0.0 && guides.x < strand_count) {
-        disp = disp + (sample_guide_disp(guides.x, t_param.x) * weights.x);
-    }
-    if (weights.y > 0.0 && guides.y < strand_count) {
-        disp = disp + (sample_guide_disp(guides.y, t_param.y) * weights.y);
-    }
-    if (weights.z > 0.0 && guides.z < strand_count) {
-        disp = disp + (sample_guide_disp(guides.z, t_param.z) * weights.z);
-    }
-    if (weights.w > 0.0 && guides.w < strand_count) {
-        disp = disp + (sample_guide_disp(guides.w, t_param.w) * weights.w);
-    }
-    let dst = emit_params.counts.y + (slot_info.x * 8u);
-    write_delta_vec4(dst, vec4f(disp, 1.0));
-    write_delta_vec4(dst + 4u, vec4f(0.0));
-}
 "#
