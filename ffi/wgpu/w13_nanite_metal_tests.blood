@@ -1,8 +1,8 @@
-/// Tests on the card of the software rasters of clusters:
-///   `W13-METAL-0`: every variant of `vis_raster.wgsl` and the merge pass compile.
-///   `W13-METAL-2`: the rasters agree with the plain-code reference on depth and payload, over a
-///      closed sheet, a pile with ties, back faces and large triangles.
-///   `W13-METAL-5`: a large triangle stays whole and merges into a lit picture by depth.
+/// Tests on the card of the software raster of clusters:
+///   `W13-METAL-0`: `vis_raster.wgsl` compiles with and without subgroups.
+///   `W13-METAL-2`: the passes that a picture runs agree with the plain-code reference on depth and
+///      payload, over a closed sheet, a pile with ties, back faces and large triangles, with room for
+///      every packet and with room for almost none.
 namespace pe.ffi.wgpu
 
 priv fn w13_2_append_report(line: str) needs { std.sys.Env, std.sys.Fs } {
@@ -103,63 +103,17 @@ struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
 """
 }
 
-test "W13-METAL-0: Offline Tint + Metal WGSL validation for dual-variant single-pass SW raster" {
-    // 1. Struct layout sizes lockstep across Blood @gpu_layout and WGSL
-    assert std.GpuLayout.gpu_size<pe_render.VisMergeParamsGpu>() == 48u64
-
-    // 2. EVERY VisRasterVariant config MUST emit 100% Tint-valid portable WGSL:
-    //    ZERO `enable shader_int64_atomic;`, ZERO `atomic<u64>`, ZERO racy CAS loops!
-    let variants: [pe_render.VisRasterVariant; 8] = [
-        pe_render.VisRasterVariant { subgroups: false, single_pass_packed: true, int64_atomic: false },
-        pe_render.VisRasterVariant { subgroups: false, single_pass_packed: false, int64_atomic: false },
-        pe_render.VisRasterVariant { subgroups: false, single_pass_packed: true, int64_atomic: true },
-        pe_render.VisRasterVariant { subgroups: false, single_pass_packed: false, int64_atomic: true },
-        pe_render.VisRasterVariant { subgroups: true, single_pass_packed: true, int64_atomic: false },
-        pe_render.VisRasterVariant { subgroups: true, single_pass_packed: false, int64_atomic: false },
-        pe_render.VisRasterVariant { subgroups: true, single_pass_packed: true, int64_atomic: true },
-        pe_render.VisRasterVariant { subgroups: true, single_pass_packed: false, int64_atomic: true },
-    ]
-    let vis_sources = Vec.with_capacity<str>(8u64)
-    for vi in 0u64..8u64 {
-        let v_cfg = variants[vi]
-        let src = pe_render.vis_raster_shader_wgsl_variant(v_cfg)?
-        assert !src.contains("shader_int64_atomic")
-        assert !src.contains("atomic<u64>")
-        assert !src.contains("vis_commit_single_pass")
-        assert !src.contains("/*OE_VIS64_")
-        assert !src.contains("/*OE_VIS_PACKED_MODE")
-        assert src.contains("vis_raster_sw_depth") && src.contains("vis_raster_sw_payload")
-        assert src.contains("vis_raster_single_pass_packed")
-        if v_cfg.subgroups {
-            assert src.contains("enable subgroups;")
-        } else {
-            assert !src.contains("enable subgroups;")
-        }
+test "W13-METAL-0: the raster of clusters compiles with and without subgroups" {
+    let plain = pe_render.vis_raster_shader_wgsl_for(false)?
+    let wide = pe_render.vis_raster_shader_wgsl_for(true)?
+    assert !plain.contains("enable subgroups;") && wide.contains("enable subgroups;")
+    for src in [plain.clone(), wide] {
         assert pe_render.find_wgsl_hidden_builtins(src).is_empty()
         assert pe_render.find_wgsl_unclear_operators(src).is_empty()
         assert pe_render.find_wgsl_lost_stores(src).is_empty()
-        vis_sources.push(move src)
     }
+    provide { WgslRaw } { w13_2_tint_check(plain) }
 
-    let merge_wgsl = pe_render.vis_merge_to_color_wgsl()
-    assert pe_render.find_wgsl_hidden_builtins(merge_wgsl).is_empty()
-    assert pe_render.find_wgsl_unclear_operators(merge_wgsl).is_empty()
-    assert pe_render.find_wgsl_lost_stores(merge_wgsl).is_empty()
-
-    // 3. Offline Dawn Tint validation (strict parse + typecheck + uniformity) on ALL portable variants and the merge pass!
-    //    (Note: `WgslRaw.specialize` runs in portable baseline Tint without `subgroups`; all 4 `subgroups: true`
-    //    variants are compiled end-to-end through Dawn Tint + Metal MSL right below in Step 4!)
-    provide { WgslRaw } {
-        for vi in 0u64..8u64 {
-            if !variants[vi].subgroups {
-                w13_2_tint_check(vis_sources[vi])
-            }
-        }
-        w13_2_tint_check(merge_wgsl)
-    }
-
-    // 4. Real Metal GPU pipeline compilation for ALL 8 VisRasterVariant configs (including `subgroups: true`
-    //    and `int64_atomic: true`), plus `ModelVisibility.new` when `FEAT_SHADER_INT64_ATOMIC` is advertised!
     provide { WgpuRaw, std.sys.Env.Snapshot, card_turn.Shared } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
@@ -174,35 +128,20 @@ test "W13-METAL-0: Offline Tint + Metal WGSL validation for dual-variant single-
             features: 0u32, name_len: 0u32, name: [0u8; 96],
         }
         assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
-        let has_sg = (info.features & FEAT_SUBGROUPS) != 0u32
         let k = pe_render.Keeper.new(128u32, 128u32, 128u64 << 20u64)
-        k.dev.set_features(info.features | pe_render.FEAT_SHADER_INT64_ATOMIC)
-
-        let compiled_variants = 0u32
-        for vi in 0u64..8u64 {
-            if variants[vi].subgroups && !has_sg { continue }
-            let sm = k.dev.create_shader_module("w13_var", vis_sources[vi])?
-            let p0 = k.dev.create_compute_pipeline(0u32, sm, "vis_raster_depth_cached", false)?
-            let p1 = k.dev.create_compute_pipeline(0u32, sm, "vis_raster_sw_depth", false)?
-            let p2 = k.dev.create_compute_pipeline(0u32, sm, "vis_raster_sw_payload", false)?
-            let p3 = k.dev.create_compute_pipeline(0u32, sm, "vis_raster_single_pass_packed", false)?
-            k.let_go([p0.lease, p1.lease, p2.lease, p3.lease, sm.lease])
-            compiled_variants += 1u32
+        // Every pipeline of a picture, as the card offers it and as a card without subgroups does.
+        for features in [info.features, info.features & (~FEAT_SUBGROUPS)] {
+            k.dev.set_features(features)
+            let stub = k.dev.create_shader_module("w13_stub", w13_2_stub_vis_wgsl())?
+            let vis = pe_render.ModelVisibility.new(mut k, [128u32, 128u32], pe_render.Signals {}, stub, pe_render.FWD_ABSENT_ALL)?
+            assert vis.subgroups == ((features & FEAT_SUBGROUPS) != 0u32)
+            vis.leave(mut k)
+            k.let_go([stub.lease])
+            let done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+            w13_2_exec_checked(ctx, mut k.dev)
+            assert k.dev.complete_fence(done)
+            assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
         }
-        assert compiled_variants == (if has_sg { 8u32 } else { 4u32 })
-
-        let stub = k.dev.create_shader_module("w13_stub", w13_2_stub_vis_wgsl())?
-        let vis = pe_render.ModelVisibility.new(mut k, [128u32, 128u32], pe_render.Signals {}, stub, pe_render.FWD_ABSENT_ALL)?
-        assert !vis.int64_atomic && !vis.merge.is_allocated()
-        let (vd, vp) = vis.vis_buffers()
-        assert vd.id == vis.depth.id && vp.id == vis.payload.id
-        vis.leave(mut k)
-        k.let_go([stub.lease])
-        let f0 = k.submit(pe_gpu_abi.CommandEncoder.new())?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(f0)
-        assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
-        w13_2_append_report("[W13-METAL-0 Shaders & PSOs] compiled_variants=${compiled_variants}/8 tint_portable=4/4 merge_tint=PASS metal_pso_with_i64_feat=PASS leaks=0")
     }
 }
 
@@ -221,19 +160,7 @@ priv fn w13_2_run(mut e: pe_gpu_abi.CommandEncoder, name: str, pipe: pe_gpu_abi.
     e.end_compute_pass()
 }
 
-/// The resources that the cluster passes read, without the targets that they write.
-priv fn w13_2_cluster_reads(
-    frame: pe_gpu_abi.Buffer, queue: pe_gpu_abi.Buffer, indices: pe_gpu_abi.Buffer, instances: pe_gpu_abi.Buffer,
-    joints: pe_gpu_abi.Buffer, cfg: pe_gpu_abi.Buffer, vertices: pe_gpu_abi.Buffer,
-) -> Vec<pe_gpu_abi.BindGroupEntry> {
-    [
-        pe_render.whole(0u32, frame), pe_render.whole(1u32, queue), pe_render.whole(3u32, indices),
-        pe_render.whole(4u32, instances), pe_render.whole(5u32, joints), pe_render.whole(17u32, cfg),
-        pe_render.whole(60u32, vertices),
-    ]
-}
-
-test "W13-METAL-2: the software rasters of clusters agree with the plain-code reference" {
+test "W13-METAL-2: the software raster of clusters agrees with the plain-code reference" {
     provide { WgpuRaw, std.sys.Env.Snapshot, card_turn.Shared } {
         let no_path: [u8; 0] = []
         let ctx = WgpuRaw.context_create(
@@ -306,13 +233,13 @@ test "W13-METAL-2: the software rasters of clusters agree with the plain-code re
                 })
             }
         }
-        let want = pe_render.vis_raster_ref_cpu(tris.view_of(), w, h, true)
-        assert want.drawn_tris == 234u32 && want.culled_tris == 32u32
+        let want = pe_render.vis_raster_ref_cpu(tris.view_of(), w, h)
+        assert want.drawn_tris == 266u32 && want.culled_tris == 0u32
 
         let stub = k.dev.create_shader_module("w13_2_stub", w13_2_stub_vis_wgsl())?
         let vis = pe_render.ModelVisibility.new(mut k, [w, h], pe_render.Signals {}, stub, pe_render.FWD_ABSENT_ALL)?
-        vis.set_micro_disp_config(mut k, pe_render.SwMicroDispConfigGpu.disabled().with_backface_cull(true))?
-        let (vd, vp_buf) = vis.vis_buffers()
+        vis.set_micro_disp_config(mut k, pe_render.SwMicroDispConfigGpu.disabled())?
+        let (vd, vp_buf) = (vis.depth, vis.payload)
         let frame_bytes = w13_2_make_global_frame_bytes(eye, pe_math.Vec3.zero(), w, h)
         let frame_buf = k.filled(.Rest, "w13_2_frame", gpu.BUF_UNIFORM, frame_bytes.view_of())?
         let vtx = w13_2_pack_plain_model_words(corners.view_of())
@@ -331,89 +258,91 @@ test "W13-METAL-2: the software rasters of clusters agree with the plain-code re
         let depth_rb = k.buffer(.Rest, "w13_2_depth_rb", vd.size, gpu.BUF_MAP_READ)?
         let pay_rb = k.buffer(.Rest, "w13_2_pay_rb", vp_buf.size, gpu.BUF_MAP_READ)?
 
-        let auto = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
-        let depth_reads = w13_2_cluster_reads(frame_buf, queue_buf, idx_buf, inst_buf, joint_buf, vis.sw_cfg, vtx_buf)
-        depth_reads.push(pe_render.whole(6u32, vd))
-        let depth_bg = k.dev.create_bind_group(vis.raster_sw_depth.id, auto, 0u32, depth_reads.view_of())?
-        depth_reads.push(pe_render.whole(16u32, vis.args))
-        let packed_bg = k.dev.create_bind_group(vis.raster_single_pass_packed.id, auto, 0u32, depth_reads.view_of())?
-        depth_reads.push(pe_render.whole(7u32, vp_buf))
-        let payload_bg = k.dev.create_bind_group(vis.raster_sw_payload.id, auto, 0u32, depth_reads.view_of())?
+        // Room for one packet of 64 bytes and two of 16.
+        let few = k.buffer(.Rest, "w13_2_few", pe_render.SW_PACKET_HEAD_BYTES + 128u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
 
-        // Depth first, then the payload of what is nearest.
-        let enc = pe_gpu_abi.CommandEncoder.new()
-        enc.clear_buffer(vd, 0u32, vd.size.to_u32())
-        enc.clear_buffer(vp_buf, 0u32, vp_buf.size.to_u32())
-        w13_2_run(mut enc, "w13_2_depth", vis.raster_sw_depth, depth_bg, clusters)
-        w13_2_run(mut enc, "w13_2_payload", vis.raster_sw_payload, payload_bg, clusters)
-        enc.copy_buffer_to_buffer(vd, 0u32, depth_rb, 0u32, vd.size.to_u32())
-        enc.copy_buffer_to_buffer(vp_buf, 0u32, pay_rb, 0u32, vp_buf.size.to_u32())
-        enc.read_later(1310u32, depth_rb, 0u32, vd.size.to_u32())
-        enc.read_later(1311u32, pay_rb, 0u32, vp_buf.size.to_u32())
-        let fa = k.submit(enc)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(fa)
-        let got_depth = w13_2_take_bytes(ctx, 1310u32, vd.size)
-        let got_pay = w13_2_take_bytes(ctx, 1311u32, vp_buf.size)
+        for (tight, packets) in [(false, vis.sw_packets), (true, few)] {
+            let auto = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
+            let reads: Vec<pe_gpu_abi.BindGroupEntry> = [
+                pe_render.whole(0u32, frame_buf), pe_render.whole(1u32, queue_buf), pe_render.whole(3u32, idx_buf),
+                pe_render.whole(4u32, inst_buf), pe_render.whole(5u32, joint_buf), pe_render.whole(6u32, vd),
+                pe_render.whole(17u32, vis.sw_cfg), pe_render.whole(19u32, vis.sw_height_alpha), pe_render.whole(60u32, vtx_buf),
+            ]
+            reads.push(pe_render.whole(18u32, packets))
+            let depth_bg = k.dev.create_bind_group(vis.raster_depth_cached.id, auto, 0u32, reads.view_of())?
+            reads.truncate(9u64)
+            reads.push(pe_render.whole(7u32, vp_buf))
+            let left_bg = k.dev.create_bind_group(vis.raster_payload_left.id, auto, 0u32, reads.view_of())?
+            let payload_bg = k.dev.create_bind_group(vis.raster_payload_cached.id, auto, 0u32, [
+                pe_render.whole(0u32, frame_buf), pe_render.whole(6u32, vd), pe_render.whole(7u32, vp_buf),
+                pe_render.whole(16u32, vis.args), pe_render.whole(17u32, vis.sw_cfg), pe_render.whole(18u32, packets),
+                pe_render.whole(19u32, vis.sw_height_alpha),
+            ])?
 
-        // Both in one word: 20 bits of depth and 12 of the triangle.
-        let enc_p = pe_gpu_abi.CommandEncoder.new()
-        enc_p.clear_buffer(vd, 0u32, vd.size.to_u32())
-        w13_2_run(mut enc_p, "w13_2_packed", vis.raster_single_pass_packed, packed_bg, clusters)
-        enc_p.copy_buffer_to_buffer(vd, 0u32, depth_rb, 0u32, vd.size.to_u32())
-        enc_p.read_later(1312u32, depth_rb, 0u32, vd.size.to_u32())
-        let fp = k.submit(enc_p)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(fp)
-        let got_packed = w13_2_take_bytes(ctx, 1312u32, vd.size)
+            // As `Painter.record_visibility` runs them.
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            enc.clear_buffer(vd, 0u32, vd.size.to_u32())
+            enc.clear_buffer(vp_buf, 0u32, vp_buf.size.to_u32())
+            enc.clear_buffer(packets, 0u32, pe_render.SW_PACKET_HEAD_BYTES.to_u32())
+            w13_2_run(mut enc, "w13_2_depth", vis.raster_depth_cached, depth_bg, clusters)
+            w13_2_run(mut enc, "w13_2_payload", vis.raster_payload_cached, payload_bg, pe_render.VIS_RASTER_WORKGROUPS)
+            w13_2_run(mut enc, "w13_2_left", vis.raster_payload_left, left_bg, clusters)
+            enc.copy_buffer_to_buffer(vd, 0u32, depth_rb, 0u32, vd.size.to_u32())
+            enc.copy_buffer_to_buffer(vp_buf, 0u32, pay_rb, 0u32, vp_buf.size.to_u32())
+            enc.read_later(1310u32, depth_rb, 0u32, vd.size.to_u32())
+            enc.read_later(1311u32, pay_rb, 0u32, vp_buf.size.to_u32())
+            let fa = k.submit(enc)?
+            w13_2_exec_checked(ctx, mut k.dev)
+            assert k.dev.complete_fence(fa)
+            let got_depth = w13_2_take_bytes(ctx, 1310u32, vd.size)
+            let got_pay = w13_2_take_bytes(ctx, 1311u32, vp_buf.size)
+            // The last word says whether a cluster was left for the third pass.
+            assert read_u32_le(got_pay.view_of(), vp_buf.size - 4u64) == (if tight { 1u32 } else { 0u32 })
 
-        let covered = 0u64
-        let same = 0u64
-        let same_packed = 0u64
-        let stray = 0u64
-        let pile = 0u64
-        let pile_torn = 0u64
-        let nearest = pe_render.vis_pack_payload(1u32, 29u32)
-        for i in 0u64..(w.to_u64() * h.to_u64()) {
-            let (d, p, word) = (read_u32_le(got_depth.view_of(), i * 4u64), read_u32_le(got_pay.view_of(), i * 4u64), read_u32_le(got_packed.view_of(), i * 4u64))
-            let (rd, rp) = (want.depth[i], want.payload[i])
-            if rd == 0u32 {
-                if d != 0u32 || p != 0u32 || word != 0u32 { stray += 1u64 }
-                continue
+            let covered = 0u64
+            let same = 0u64
+            let stray = 0u64
+            let pile = 0u64
+            let pile_torn = 0u64
+            let nearest = pe_render.vis_pack_payload(1u32, 29u32)
+            for i in 0u64..(w.to_u64() * h.to_u64()) {
+                let (d, p) = (read_u32_le(got_depth.view_of(), i * 4u64), read_u32_le(got_pay.view_of(), i * 4u64))
+                let (rd, rp) = (want.depth[i], want.payload[i])
+                if rd == 0u32 {
+                    if d != 0u32 || p != 0u32 { stray += 1u64 }
+                    continue
+                }
+                covered += 1u64
+                let off = if d >= rd { d - rd } else { rd - d }
+                if p == rp && off <= 8u32 { same += 1u64 }
+                // Of the four that tie in the pile, the largest payload wins at every pixel.
+                if rp == nearest {
+                    pile += 1u64
+                    if (p >> 10u32) == 2u32 && p != nearest { pile_torn += 1u64 }
+                }
             }
-            covered += 1u64
-            let off = if d >= rd { d - rd } else { rd - d }
-            if p == rp && off <= 8u32 { same += 1u64 }
-            let .Some((cluster, tri)) = pe_render.vis_unpack_payload(rp) else { assert false; return }
-            let (d20, slot) = pe_render.vis_unpack_depth20_slot12(word)
-            let r20 = (rd >> 11u32) & 0x000f_ffffu32
-            let off20 = if d20 >= r20 { d20 - r20 } else { r20 - d20 }
-            if off20 <= 1u32 && slot == ((((cluster << 6u32) ^ tri) + 1u32) & 0x0fffu32) { same_packed += 1u64 }
-            // Of the four that tie in the pile, the largest payload wins at every pixel.
-            if rp == nearest {
-                pile += 1u64
-                if (p >> 10u32) == 2u32 && p != nearest { pile_torn += 1u64 }
+            w13_2_append_report("[W13-METAL-2 Cluster raster] tight=${tight} covered=${covered} same=${same} stray=${stray} pile=${pile} torn=${pile_torn}")
+            // Edges may differ by a pixel where the card rounds another way.
+            assert covered > 25_000u64 && same * 1000u64 >= covered * 995u64
+            assert stray * 1000u64 <= covered * 5u64
+            assert pile > 2000u64 && pile_torn == 0u64
+            // The sheet is closed: no pixel well inside it stays empty.
+            let a = w13_2_on_screen(vp, pe_math.vec3(-2.0f32, 2.0f32, 0.0f32), w, h)
+            let b = w13_2_on_screen(vp, pe_math.vec3(-0.125f32, 0.125f32, 0.0f32), w, h)
+            for y in (a[1u64].to_u32() + 1u32)..b[1u64].to_u32() {
+                for x in (a[0u64].to_u32() + 1u32)..b[0u64].to_u32() {
+                    let at = (y * w + x).to_u64() * 4u64
+                    assert read_u32_le(got_depth.view_of(), at) != 0u32 && read_u32_le(got_pay.view_of(), at) != 0u32
+                }
             }
+            k.let_go([depth_bg.lease, payload_bg.lease, left_bg.lease])
         }
-        // Edges may differ by a pixel where the card rounds another way.
-        assert covered > 25_000u64 && same * 1000u64 >= covered * 995u64 && same_packed * 1000u64 >= covered * 995u64
-        assert stray * 1000u64 <= covered * 5u64
-        assert pile > 2000u64 && pile_torn == 0u64
-        // The sheet is closed: no pixel well inside it stays empty.
-        let a = w13_2_on_screen(vp, pe_math.vec3(-2.0f32, 2.0f32, 0.0f32), w, h)
-        let b = w13_2_on_screen(vp, pe_math.vec3(-0.125f32, 0.125f32, 0.0f32), w, h)
-        for y in (a[1u64].to_u32() + 1u32)..b[1u64].to_u32() {
-            for x in (a[0u64].to_u32() + 1u32)..b[0u64].to_u32() {
-                assert read_u32_le(got_depth.view_of(), (y * w + x).to_u64() * 4u64) != 0u32
-            }
-        }
-        w13_2_append_report("[W13-METAL-2 Cluster raster] covered=${covered} same=${same} packed=${same_packed} stray=${stray} pile=${pile} torn=${pile_torn}")
 
         vis.leave(mut k)
         k.release_buffer(.Geometry, vtx_buf)
         k.release_buffer(.Geometry, idx_buf)
-        for one in [frame_buf, inst_buf, joint_buf, queue_buf, depth_rb, pay_rb] { k.release_buffer(.Rest, one) }
-        k.let_go([depth_bg.lease, packed_bg.lease, payload_bg.lease, stub.lease])
+        for one in [frame_buf, inst_buf, joint_buf, queue_buf, few, depth_rb, pay_rb] { k.release_buffer(.Rest, one) }
+        k.let_go([stub.lease])
         let fend = k.submit(pe_gpu_abi.CommandEncoder.new())?
         w13_2_exec_checked(ctx, mut k.dev)
         assert k.dev.complete_fence(fend)
@@ -450,239 +379,4 @@ priv fn w13_2_pack_plain_model_words(positions: [pe_math.Vec3]) -> Vec<u8> {
         out.push(((v >> 24u32) & 0xffu32).to_u8())
     }
     out
-}
-
-priv fn w13_2_f16_to_f32(bits: u32) -> f32 {
-    let sign = (bits >> 15u32) & 1u32
-    let exp = (bits >> 10u32) & 0x1fu32
-    let frac = bits & 0x3ffu32
-    if exp == 0u32 {
-        if frac == 0u32 { return 0.0f32 }
-        let v = (frac.to_f32() / 1024.0f32) * (1.0f32 / 16384.0f32)
-        return if sign != 0u32 { -v } else { v }
-    }
-    if exp == 31u32 { return 0.0f32 }
-    std.f32.from_bits((sign << 31u32) | ((exp + 112u32) << 23u32) | (frac << 13u32))
-}
-
-priv fn w13_2_read_rgba16f_rgb(b: [u8], off: u64) -> [f32; 3] {
-    let w0 = read_u32_le(b, off)
-    let w1 = read_u32_le(b, off + 4u64)
-    [
-        w13_2_f16_to_f32(w0 & 0xffffu32),
-        w13_2_f16_to_f32((w0 >> 16u32) & 0xffffu32),
-        w13_2_f16_to_f32(w1 & 0xffffu32),
-    ]
-}
-
-test "W13-METAL-5: >64px Large-Tri Non-Drop and Live Vis-to-Color Merge" {
-    provide { WgpuRaw, std.sys.Env.Snapshot, card_turn.Shared } {
-        let no_path: [u8; 0] = []
-        let ctx = WgpuRaw.context_create(
-            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
-            0u32, 0u64, 0u64, 0u32, FEAT_SUBGROUPS, MEMORY_HINT_PERFORMANCE,
-        )
-        if ctx == 0u64 { assert false; return }
-        defer { WgpuRaw.context_destroy(ctx) }
-
-        let info = PeWgpuAdapterInfo {
-            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
-            features: 0u32, name_len: 0u32, name: [0u8; 96],
-        }
-        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
-
-        let (w, h) = (256u32, 256u32)
-        let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
-        // Deliberately advertise `FEAT_SHADER_INT64_ATOMIC` to prove zero invalid WGSL regressions!
-        k.dev.set_features(info.features | pe_render.FEAT_SHADER_INT64_ATOMIC)
-
-        let stub = k.dev.create_shader_module("w13_5_stub", w13_2_stub_vis_wgsl())?
-        let vis = pe_render.ModelVisibility.new(mut k, [w, h], pe_render.Signals {}, stub, pe_render.FWD_ABSENT_ALL)?
-        let eye = pe_math.vec3(0.0f32, 0.0f32, 5.0f32)
-        let tgt = pe_math.Vec3.zero()
-        let frame_bytes = w13_2_make_global_frame_bytes(eye, tgt, w, h)
-        let frame_buf = k.filled(.Rest, "w13_5_frame", gpu.BUF_UNIFORM, frame_bytes.view_of())?
-        let depth_rb = k.buffer(.Rest, "w13_5_depth_rb", vis.depth.size, gpu.BUF_MAP_READ)?
-        let pay_rb = k.buffer(.Rest, "w13_5_pay_rb", vis.payload.size, gpu.BUF_MAP_READ)?
-
-        let (vd, vp_buf) = vis.vis_buffers()
-
-        // -------------------------------------------------------------------
-        // Part A: >64px Large-Triangle Non-Drop Proof across `sw_queue` (`vis_raster_sw_depth`/`payload`)
-        // -------------------------------------------------------------------
-        let big_vtx = w13_2_pack_plain_model_words([
-            pe_math.vec3(-1.4f32, -1.4f32, 1.2f32),
-            pe_math.vec3(1.4f32, -1.4f32, 1.2f32),
-            pe_math.vec3(0.0f32, 1.4f32, 1.2f32),
-        ])
-        let big_vtx_buf = k.filled(.Geometry, "w13_5_big_vtx", gpu.BUF_STORAGE, big_vtx.view_of())?
-        let big_idx_words: Vec<pe_render.VisBinWordGpu> = [
-            pe_render.VisBinWordGpu { word: 0u32 },
-            pe_render.VisBinWordGpu { word: 1u32 },
-            pe_render.VisBinWordGpu { word: 2u32 },
-        ]
-        let big_idx_buf = k.filled(.Geometry, "w13_5_big_idx", gpu.BUF_STORAGE, std.pod.vec_as_bytes<pe_render.VisBinWordGpu>(big_idx_words))?
-        let big_inst: Vec<pe_render.ModelInstanceGpu> = [pe_render.ModelInstanceGpu.identity(0u32, 1u32)]
-        let big_inst_buf = k.filled(.Rest, "w13_5_big_inst", gpu.BUF_STORAGE, std.pod.vec_as_bytes<pe_render.ModelInstanceGpu>(big_inst))?
-        let big_jnt: Vec<pe_render.ModelJointGpu> = [pe_render.ModelJointGpu.identity()]
-        let big_jnt_buf = k.filled(.Rest, "w13_5_big_jnt", gpu.BUF_STORAGE, std.pod.vec_as_bytes<pe_render.ModelJointGpu>(big_jnt))?
-        let swq_buf = k.buffer(.Rest, "w13_5_big_swq", 32u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
-        let swq_hdr: Vec<pe_render.SwQueueHeader> = [pe_render.SwQueueHeader { dispatch_x: 1u32, dispatch_y: 1u32, dispatch_z: 1u32, count: 1u32 }]
-        let swq_item: Vec<pe_render.SwCluster> = [pe_render.SwCluster { first_index: 0u32, tri_count: 1u32, instance: 0u32, packed: pe_render.VIS_PLAIN_INDEX_BIT }]
-        k.dev.queue_write_buffer(swq_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwQueueHeader>(swq_hdr))?
-        k.dev.queue_write_buffer(swq_buf, 16u32, std.pod.vec_as_bytes<pe_render.SwCluster>(swq_item))?
-
-        vis.set_micro_disp_config(mut k, pe_render.SwMicroDispConfigGpu.disabled())?
-        let bg_sw_d = k.dev.create_bind_group(vis.raster_sw_depth.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: frame_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: swq_buf.id, offset: 0u32, size: swq_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: big_idx_buf.id, offset: 0u32, size: big_idx_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: big_inst_buf.id, offset: 0u32, size: big_inst_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: big_jnt_buf.id, offset: 0u32, size: big_jnt_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vd.id, offset: 0u32, size: vd.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 17u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis.sw_cfg.id, offset: 0u32, size: vis.sw_cfg.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 60u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: big_vtx_buf.id, offset: 0u32, size: big_vtx_buf.size.to_u32() },
-        ])?
-        let bg_sw_p = k.dev.create_bind_group(vis.raster_sw_payload.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: frame_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: swq_buf.id, offset: 0u32, size: swq_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: big_idx_buf.id, offset: 0u32, size: big_idx_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: big_inst_buf.id, offset: 0u32, size: big_inst_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: big_jnt_buf.id, offset: 0u32, size: big_jnt_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vd.id, offset: 0u32, size: vd.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vp_buf.id, offset: 0u32, size: vp_buf.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 16u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis.args.id, offset: 0u32, size: vis.args.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 17u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vis.sw_cfg.id, offset: 0u32, size: vis.sw_cfg.size.to_u32() },
-            pe_gpu_abi.BindGroupEntry { binding: 60u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: big_vtx_buf.id, offset: 0u32, size: big_vtx_buf.size.to_u32() },
-        ])?
-        let enc_big = pe_gpu_abi.CommandEncoder.new()
-        enc_big.clear_buffer(vd, 0u32, vd.size.to_u32())
-        enc_big.clear_buffer(vp_buf, 0u32, vp_buf.size.to_u32())
-        enc_big.begin_compute_pass("w13_5_big_sw_depth")
-        enc_big.set_compute_pipeline(vis.raster_sw_depth)
-        enc_big.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg_sw_d, [])
-        enc_big.dispatch_workgroups(1u32, 1u32, 1u32)
-        enc_big.end_compute_pass()
-        enc_big.begin_compute_pass("w13_5_big_sw_payload")
-        enc_big.set_compute_pipeline(vis.raster_sw_payload)
-        enc_big.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg_sw_p, [])
-        enc_big.dispatch_workgroups(1u32, 1u32, 1u32)
-        enc_big.end_compute_pass()
-        enc_big.copy_buffer_to_buffer(vd, 0u32, depth_rb, 0u32, vd.size.to_u32())
-        enc_big.copy_buffer_to_buffer(vp_buf, 0u32, pay_rb, 0u32, vp_buf.size.to_u32())
-        enc_big.read_later(1356u32, depth_rb, 0u32, vd.size.to_u32())
-        enc_big.read_later(1357u32, pay_rb, 0u32, vp_buf.size.to_u32())
-        let fbig = k.submit(enc_big)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(fbig)
-        let big_dep = w13_2_take_bytes(ctx, 1356u32, vd.size)
-        let big_pay = w13_2_take_bytes(ctx, 1357u32, vp_buf.size)
-        let big_sw_px = 0u64
-        for idx in 0u64..(w.to_u64() * h.to_u64()) {
-            let d = read_u32_le(big_dep.view_of(), idx * 4u64)
-            let p = read_u32_le(big_pay.view_of(), idx * 4u64)
-            if d != 0u32 && p == pe_render.vis_pack_payload(0u32, 0u32) { big_sw_px += 1u64 }
-        }
-        // Triangle spans ~160x160 px (> 64 px!), area ~ 12,000+ pixels -> MUST NOT be dropped!
-        assert big_sw_px > 9000u64
-
-        // -------------------------------------------------------------------
-        // Part B: Live `encode_merge_vis_to_color`
-        //   - Pre-renders a close blue occluder (`z = 0.90`) on the LEFT half (`x < 128`) and dark
-        //     background (`z = 0.0`) on the RIGHT half of `(color_img, depth_img)`.
-        //   - Merges the large triangle of part A (straddling `x = 128`) straight
-        //     from `ModelVisibility`'s live buffers into `(color_view, depth_view)` via Reverse-Z!
-        //   - Proves: left half stays blue (depth-occluded), right half gets real HDR shaded color,
-        //     background stays untouched, and 0 GPU leaks!
-        // -------------------------------------------------------------------
-        let (color_img, color_view) = k.seen(.Rest, "w13_5_hdr_color", pe_gpu_abi.ImageDesc {
-            width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT,
-            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
-        }, pe_gpu_abi.VIEW_2D)?
-        let (scene_depth_img, scene_depth_view) = k.seen(.Rest, "w13_5_scene_depth", pe_gpu_abi.ImageDesc {
-            width: w, height: h, format: pe_gpu_abi.FMT_DEPTH32FLOAT,
-            usage: gpu.TEX_RENDER_ATTACHMENT,
-        }, pe_gpu_abi.VIEW_2D)?
-        let occ_wgsl = r#"
-struct OccOut { @location(0) c: vec4f, @builtin(frag_depth) d: f32 }
-@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
-    let x = select(-1.0, 3.0, vi == 1u);
-    let y = select(-1.0, 3.0, vi == 2u);
-    return vec4f(x, y, 0.0, 1.0);
-}
-@fragment fn fs(@builtin(position) p: vec4f) -> OccOut {
-    if p.x < 128.0 { return OccOut(vec4f(0.05, 0.15, 0.90, 1.0), 0.90); }
-    return OccOut(vec4f(0.02, 0.02, 0.02, 1.0), 0.0);
-}
-"#
-        let occ_sm = k.dev.create_shader_module("w13_5_occ", occ_wgsl)?
-        let occ_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
-            label: "w13_5_occ"
-            vertex: occ_sm, vertex_entry: "vs"
-            fragment: .Some(occ_sm), fragment_entry: "fs"
-            targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }]
-            depth: .Some(pe_gpu_abi.DepthState { format: pe_gpu_abi.FMT_DEPTH32FLOAT, write: true, compare: pe_gpu_abi.CMP_ALWAYS })
-        })?
-        let row_bytes = w * 8u32
-        let color_rb = k.buffer(.Rest, "w13_5_color_rb", row_bytes.to_u64() * h.to_u64(), gpu.BUF_MAP_READ)?
-
-        let enc_m = pe_gpu_abi.CommandEncoder.new()
-        enc_m.begin_wide_pass(
-            "w13_5_seed_scene",
-            [pe_gpu_abi.PassColor { view: color_view.id, load: pe_gpu_abi.LOAD_CLEAR }],
-            .Some(pe_gpu_abi.PassDepth { view: scene_depth_view.id, load: pe_gpu_abi.LOAD_CLEAR }),
-            pe_gpu_abi.PassExtra {},
-        )
-        enc_m.set_render_pipeline(occ_pipe)
-        enc_m.set_viewport(0.0f32, 0.0f32, w.to_f32(), h.to_f32(), 0.0f32, 1.0f32)
-        enc_m.draw(3u32, 1u32, 0u32, 0u32)
-        enc_m.end_render_pass()
-        // Merge live `ModelVisibility` buffers directly onto `(color_view, scene_depth_view)`!
-        vis.encode_merge_vis_to_color(
-            mut k, mut enc_m, color_view, scene_depth_view,
-            pe_math.vec3(0.4f32, 0.7f32, 0.6f32), 2.5f32, false,
-        )?
-        enc_m.copy_image(
-            .Image { image: color_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
-            .Texels { buffer: color_rb.id, offset: 0u32, row_bytes, rows: h },
-            [w, h, 1u32],
-        )
-        enc_m.read_later(1360u32, color_rb, 0u32, row_bytes * h)
-        let fm = k.submit(enc_m)?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(fm)
-
-        let hdr_px = w13_2_take_bytes(ctx, 1360u32, row_bytes.to_u64() * h.to_u64())
-        // Left side inside triangle (x=108, y=160): occluded by z=0.90 scene wall -> stays blue (B > 0.8, R < 0.1)!
-        let left_rgb = w13_2_read_rgba16f_rgb(hdr_px.view_of(), ((160u32 * w + 108u32) * 8u32).to_u64())
-        assert left_rgb[2u64] > 0.80f32 && left_rgb[0u64] < 0.12f32
-        // Right side inside triangle (x=148, y=160): visible surface -> real shaded HDR!
-        let right_rgb = w13_2_read_rgba16f_rgb(hdr_px.view_of(), ((160u32 * w + 148u32) * 8u32).to_u64())
-        assert (right_rgb[0u64] + right_rgb[1u64] + right_rgb[2u64]) > 0.50f32
-        // Uncovered right background (x=240, y=240): preserved untouched (~0.02)!
-        let bg_rgb = w13_2_read_rgba16f_rgb(hdr_px.view_of(), ((240u32 * w + 240u32) * 8u32).to_u64())
-        assert bg_rgb[0u64] < 0.05f32 && bg_rgb[1u64] < 0.05f32 && bg_rgb[2u64] < 0.05f32
-
-        w13_2_append_report(
-            "[W13-METAL-5 LargeTri & LiveMerge] large_gt64px: sw_queue=${big_sw_px}px | merge_hdr_vis=PASS leaks=0",
-        )
-
-        vis.leave(mut k)
-        k.release(.Rest, color_img)
-        k.release(.Rest, scene_depth_img)
-        k.release_buffer(.Rest, frame_buf)
-        k.release_buffer(.Rest, depth_rb)
-        k.release_buffer(.Rest, pay_rb)
-        k.release_buffer(.Geometry, big_vtx_buf)
-        k.release_buffer(.Geometry, big_idx_buf)
-        k.release_buffer(.Rest, big_inst_buf)
-        k.release_buffer(.Rest, big_jnt_buf)
-        k.release_buffer(.Rest, swq_buf)
-        k.release_buffer(.Rest, color_rb)
-        k.let_go([color_view.lease, scene_depth_view.lease, bg_sw_d.lease, bg_sw_p.lease, occ_pipe.lease, occ_sm.lease, stub.lease])
-        let fend = k.submit(pe_gpu_abi.CommandEncoder.new())?
-        w13_2_exec_checked(ctx, mut k.dev)
-        assert k.dev.complete_fence(fend)
-        assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
-    }
 }
