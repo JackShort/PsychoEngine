@@ -140,7 +140,7 @@ A graph declares `{ seed, nodes: [...] }` evaluated in topological order (up to 
 
 * **Floors & rooms:** Define `floors` (`level`, `rooms`, `walls`, `autoWalls`) plus top-level `storeyHeight`, `wallThickness`, `slabThickness`, `roof`, `materials`, and `fixtures`. Rooms specify `[minX, minZ, maxX, maxZ]` `bounds` on XZ; explicit walls accept `openings` (`kind: "door" | "window"`, `at`, `width`, `height`, `sillHeight`, optional nested `prefab` + `prefabOverrides`).
 * **Connected staircases:** Declare `stairs` connecting `fromFloor` to `toFloor` with `from`, `to`, `width`, `stepHeight`, optional `railings`, and `collider` (`"ramp"` for smooth capsule traversal or `"steps"`). The generator automatically cuts the matching stairwell opening out of the destination floor's slab so characters walk continuously from floor 0 up through doorways to upper storeys (verifiable via `navigation.prove`).
-* **Packaging & live propagation:** `geometry.interior` stores the compiled hierarchy as a named `PrefabTree` (`prefab`) and can optionally `instantiate` it immediately with per-instance `overrides`. Editing the floorplan refreshes all instances live via 3-way inheritance while preserving artist tweaks to doors, lights, and materials.
+* **Packaging & live propagation:** `geometry.interior` stores the compiled hierarchy as a named `PrefabTree` (`prefab`) and can optionally `instantiate` it immediately with per-instance `overrides`, by the path of a part. A path that the prefab does not have is refused. Editing the floorplan refreshes all instances live via 3-way inheritance while preserving artist tweaks to doors, lights, and materials.
 
 ## Collision fitting
 

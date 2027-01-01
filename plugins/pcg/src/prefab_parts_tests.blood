@@ -89,6 +89,28 @@ test "rooms have all parts of the prefabs that stand in them" {
     lost_nothing(h, "cabin_a--fixture_light--base--foot", r##"{"Visual":{"kind":"box"},"Custom":{"steel":false}}"##)?
 }
 
+test "an interior refuses what it is told about parts that it does not have" {
+    let cabin = |overrides: str| -> str {
+        "{\"id\":\"cabin\",\"prefab\":\"cabin\",\"blueprint\":{\"floors\":[{\"rooms\":[{\"id\":\"hall\",\"bounds\":[-3,-3,3,3]}]}],\"fixtures\":[{\"id\":\"light\",\"at\":[1,0,1],\"prefab\":\"street\"}]},\"instantiate\":{\"id\":\"cabin_a\",\"overrides\":$overrides}}"
+    }
+    let h = nested_harness()
+    let before = h.scene_json()?
+    for (overrides, says) in [
+        (r##"{"fixture_light/bulb":{"Light":{"lumens":5}},"fixture_light/bulbs":{"Light":{"lumens":5}}}"##, "unknown prefab override target fixture_light/bulbs")
+        (r##"{"bulb":{"Light":{"lumens":5}}}"##, "unknown prefab override target bulb")
+        (r##"[{"Light":{"lumens":5}}]"##, "instantiate.overrides must be an object")
+    ] {
+        match h.refusal_or("geometry.interior", cabin(overrides)) {
+            .Ok(_) => std.test.assert_eq("made: $says", false, true)
+            .Err(why) => std.test.assert_eq(why, why.contains(says), true)
+        }
+        assert jeq(h.scene_json()?, before)
+    }
+    // The first part has two names, as in the core
+    let _ = h.edit("geometry.interior", cabin(r##"{"root":{"Custom":{"owner":"me"}},"fixture_light":null}"##))?
+    lost_nothing(h, "cabin_a", r##"{"Custom":{"owner":"me"}}"##)?
+}
+
 test "copies of a prefab have what its root takes from another one" {
     let h = nested_harness()
     let _ = h.edit("geometry.instance", r##"{"id":"row","recipe":{"transforms":[{"translation":[9,0,0]}],"prefab":"street"}}"##)?

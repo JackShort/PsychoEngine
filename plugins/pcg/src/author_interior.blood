@@ -5,6 +5,20 @@ namespace pe_pcg
 // Multi-Storey Interior Authoring (`interior.rs`)
 // ============================================================================
 
+/// What `instantiate` gives single parts of the prefab, by their path. As in the core, `root` is the first part too, unless one has that name.
+priv fn own_of_parts(overrides: std.json.Value, parts: [ExpandedPrefabNode]) -> pe_codec.SortedMap<std.json.Value> fails { PcgError } {
+    let own = pe_codec.SortedMap.new<std.json.Value>()
+    if overrides is .Null { return own }
+    let .Object { keys, values } = overrides else { fail pcg_err("instantiate.overrides must be an object") }
+    for i in 0u64..keys.len() {
+        let has = |path: str| -> bool { for part in parts { if part.path == path { return true } }; false }
+        let path = if keys[i] == "root" && !has("root") { "" } else { keys[i].clone() }
+        if !has(path) { fail pcg_err("instantiate.overrides: unknown prefab override target ${keys[i]}") }
+        if !(values[i] is .Null) { let _ = own.insert(move path, jclone(values[i])) }
+    }
+    own
+}
+
 pub fn interior_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value fails { PcgError } {
     let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("geometry.interior requires id") }
     let name = check_pcg_id(raw_id)?
@@ -40,8 +54,8 @@ pub fn interior_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Va
         let at = match jget(iv, "at") { .Some(av) => j_as_vec3_f32(av) ?? [0.0f32, 0.0f32, 0.0f32], .None => [0.0f32, 0.0f32, 0.0f32] }
         let rot = match jget(iv, "rotation") { .Some(rv) => j_as_vec4_f32(rv) ?? [0.0f32, 0.0f32, 0.0f32, 1.0f32], .None => [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
         let scl = match jget(iv, "scale") { .Some(sv) => j_as_vec3_f32(sv) ?? [1.0f32, 1.0f32, 1.0f32], .None => [1.0f32, 1.0f32, 1.0f32] }
-        let overrides_opt = jget(iv, "overrides")
         let expanded = p.expand_prefab(prefab_name)?
+        let own = own_of_parts(jget(iv, "overrides") ?? jnull(), expanded)?
         let node_ids = pe_codec.SortedMap.new<str>()
         for ni in 0u64..expanded.len() {
             let n = expanded[ni]
@@ -59,11 +73,7 @@ pub fn interior_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Va
             let tcopy = Vec.with_capacity<str>(n.tags.len())
             for ti in 0u64..n.tags.len() { tcopy.push(n.tags[ti].clone()) }
             let ent = Entity { id: eid.clone(), name: n.name.clone(), parent: move par, tags: move tcopy, components: move c }
-            if overrides_opt is .Some(ov_map) && ov_map.is_object() {
-                if jget(ov_map, n.path) is .Some(ov_patch) && !(ov_patch is .Null) {
-                    apply_pcg_override(mut ent, ov_patch)?
-                }
-            }
+            if own.get_view(n.path) is .Some(patch) { apply_pcg_override(mut ent, patch)? }
             p.entities.push(move ent)
             let _ = node_ids.insert(n.path.clone(), move eid)
         }
