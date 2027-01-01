@@ -158,6 +158,26 @@ pub fn JobQueue.latest_previous_build(q: JobQueue, root: str) -> Option<(str, st
     .None
 }
 
+/// The newest finished build of what `revision` holds: of itself, or of another revision with the same content.
+pub fn JobQueue.build_of(q: JobQueue, st: ProjectStore, revision: str) -> Option<str> {
+    let .Some(asked) = st.revisions.get_view(revision) else { return .None }
+    let same = |other: str| other == revision || (match st.revisions.get_view(other) { .Some(r) => r.tree == asked.tree, .None => false })
+    let i = q.seal_order.len()
+    while i > 0u64 {
+        i -= 1u64
+        if q.seals.get_view(q.seal_order[i]) is .Some(seal) && same(seal.revision) { return .Some(seal.build_id.clone()) }
+    }
+    // A build that came out the same as an earlier one keeps its seal. Only the job says whose it is as well.
+    i = q.order.len()
+    while i > 0u64 {
+        i -= 1u64
+        let .Some(job) = q.jobs.get_view(q.order[i]) else { continue }
+        if job.operation != "build.create" || !(job.state is .Succeeded) || !same(job.revision) { continue }
+        if job.result_json is .Some(text) && parse_json_obj(text) is .Ok(result) && j_opt_str(result, "build") is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
 /// Fallback disk scan for the newest valid build under `<root>/.engine/builds/` matching `WIRE_FORMAT`
 /// when `pe __job` runs without an explicit `previousBuild` pointer.
 pub fn find_latest_build_dir_on_disk(root: str) -> Option<(str, str)> needs { std.sys.Fs } {

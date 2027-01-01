@@ -73,7 +73,7 @@ async function loadScene(q){
         return JSON.stringify(copy)
       }
       if(stable(next)!==stable(world))return false
-      const updated=new g.constructor(text,Uint8Array.from(atob(code),c=>c.charCodeAt(0)))
+      const updated=openGame(text,Uint8Array.from(atob(code),c=>c.charCodeAt(0)))
       const initial=updated.save()
       g.free()
       window.g=updated
@@ -347,7 +347,7 @@ async function resetSeries({seed,seat=0,commands=[],state,code}){
     const scene=structuredClone(world)
     if(!scene.game.play)throw Error("Changing initial state requires a scripted game")
     scene.game.play.state=state
-    const next=new g.constructor(JSON.stringify(scene),Uint8Array.from(atob(code),c=>c.charCodeAt(0)))
+    const next=openGame(JSON.stringify(scene),Uint8Array.from(atob(code),c=>c.charCodeAt(0)))
     window.baseGame=g
     window.g=next
   }

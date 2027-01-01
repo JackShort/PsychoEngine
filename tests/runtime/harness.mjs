@@ -296,12 +296,20 @@ export async function initFixture(page,config){
       .map(name=>fetchItem(prefix+'scenery/'+name+'.mesh'))).then(async files=>new Uint8Array(await new Blob(files).arrayBuffer()))
     const start=performance.now()
     const list=fetchItem('scenery.json',true)
-    const [{default:init,Game,Renderer,prepare_background,prepare_virtual_page},world,code,meta,base]=await Promise.all([
+    const [{default:init,Game,Renderer,instantiateGameWasm,prepare_background,prepare_virtual_page},world,code,meta,base]=await Promise.all([
        import('./'+client+'/player.js'),fetchItem('world.json',true),fetchItem(orders),
        list,list.then(text=>fetchFoundation('',JSON.parse(text).pages))
     ])
     const wasm=await init()
-    const g=new Game(world,code)
+    // As the page of a game does: without its compiled script, none of the game's rules run.
+    const manifest=await fetchItem('manifest.json',true).then(JSON.parse,()=>null)
+    const rules=manifest?.gameWasm?await instantiateGameWasm(await fetchItem(manifest.gameWasm)):null
+    window.openGame=(text,bytes)=>{
+      const game=new Game(text,bytes)
+      if(rules)game.attachGameWasm(rules)
+      return game
+    }
+    const g=openGame(world,code)
     const t1=performance.now()
     // `options` is the optional trailing JSON of Renderer.connect, such as {textures:'astc'}.
     // A capture waits for its textures, so it keeps them whole like a film. A

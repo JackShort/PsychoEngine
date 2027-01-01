@@ -115,7 +115,8 @@ def check_history(p):
         rows = p.call("scene.query", revision=rev, fields=["id"])["rows"]
         assert {r["id"] for r in rows} & {"first", "second"} == expected, (rev, rows)
     p.call("run.step", run=row["result"]["run"], expectedTick=0, ticks=2, requestKey="after-publish")
-    race = queued(p, text, "stale-base", revision=original, ok=False)
+    late = program({"calls": [{"op": "scene.patch", "args": {"base": original, "ops": [{"op": "create", "id": "late"}]}}]})
+    race = queued(p, late, "stale-base", ok=False)
     assert "revision_conflict" in json.dumps(race), race
     invalid = program({"calls": [{"op": "script.checkpoint", "args": {"percent": 101}}]})
     assert "0..100" in json.dumps(queued(p, invalid, "bad-checkpoint", ok=False))
