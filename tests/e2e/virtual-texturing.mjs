@@ -505,7 +505,8 @@ async function play({build,camera}){
     const errors=[]
     page.on('pageerror',e=>errors.push(String(e)))
     page.on('console',m=>{if(m.type()==='error')errors.push(m.text())})
-    await page.route('**/runtime.mjs',route=>route.fulfill({contentType:'text/javascript',body:runtime+'\n;('+probe.toString()+')()\n'}))
+    await page.route('**/runtime.mjs',async route=>route.fulfill({response:await route.fetch(),
+      body:runtime+'\n;('+probe.toString()+')()\n'}))
     await page.goto(host.url)
     const r=await page.evaluate(play,{build:state.build,camera:views.grid})
     results.runtime={ms:r.ms,frames:r.frames,transfer:r.transfer,resident:r.report.residentTiles,uploads:r.report.uploads,
