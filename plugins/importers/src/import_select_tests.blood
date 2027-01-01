@@ -49,3 +49,53 @@ test "an import takes the file, scene, nodes and clips that its settings name" {
     let first = import_selected_model("a.gltf", raw.view_of(), "{\"allNodes\":true}", ImportLimits.default())?
     assert again.digest == first.digest
 }
+
+/// A glTF file with a node for each name. Those after the first `meshes` ones have no mesh.
+priv fn named_nodes(names: [str], meshes: u64) -> Vec<u8> {
+    let roots = Vec.new<str>()
+    let nodes = Vec.new<str>()
+    for i in 0u64..names.len() {
+        roots.push("${i}")
+        nodes.push(if i < meshes { "{\"name\":\"${names[i]}\",\"mesh\":0}" } else { "{\"name\":\"${names[i]}\"}" })
+    }
+    let out = Vec.new<u8>()
+    push_bytes(mut out, "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[${std.text.join(roots, ",")}]}],\"nodes\":[${std.text.join(nodes, ",")}],")
+    push_bytes(mut out, r##""meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}]}"##)
+    move out
+}
+
+priv fn usual(names: [str]) -> str { picked("a.gltf", named_nodes(names, names.len()).view_of(), "{}") }
+
+test "an import leaves out a baked level only if the scene has the object in a finer one" {
+    // The only level of an object stays, whatever its number is
+    std.test.assert_eq("only", usual(["Rock_LOD2_TIER2_000"]), "Rock_LOD2_TIER2_000")
+    std.test.assert_eq("only parts", usual(["Rock_LOD2_TIER2_000", "Rock_LOD2_TIER2_001"]), "Rock_LOD2_TIER2_000 Rock_LOD2_TIER2_001")
+    std.test.assert_eq("finest there is", usual(["Rock_LOD3", "Rock_LOD1", "Rock_LOD2"]), "Rock_LOD1")
+    std.test.assert_eq("two objects", usual(["Rock_LOD0", "Rock_LOD1", "Tree_LOD1", "Tree_LOD2"]), "Rock_LOD0 Tree_LOD1")
+    std.test.assert_eq("no level", usual(["Rock", "rock_lod_1", "RockLOD2", "SM_LOD1_Gate", "SM_Gate"]), "Rock SM_Gate")
+    std.test.assert_eq("lod1 and lod10", usual(["Rock_LOD10", "Rock_LOD1", "Tree_LOD10", "Tree_LOD9"]), "Rock_LOD1 Tree_LOD9")
+
+    // What follows the level can differ between levels. What stands before it names the object
+    std.test.assert_eq("tiers", usual(["Rock_LOD0_TIER1_000", "Rock_LOD1_TIER2_001", "Rock_LOD2_TIER3_002"]), "Rock_LOD0_TIER1_000")
+    std.test.assert_eq("numbers", usual(["Rock_01_LOD0", "Rock_02_LOD1", "Rock_02_LOD2", "Rock_LOD1"]), "Rock_01_LOD0 Rock_02_LOD1 Rock_LOD1")
+    std.test.assert_eq("same number", usual(["Rock_01", "Rock_LOD1_01", "Rock_LOD1_02"]), "Rock_01 Rock_LOD1_02")
+    std.test.assert_eq("words", usual(["head_lod0_mesh", "head_lod1_mesh", "head_lod1_teeth"]), "head_lod0_mesh head_lod1_teeth")
+    std.test.assert_eq("no levels", usual(["Clod_1", "Clod_2", "Explode"]), "Clod_1 Clod_2 Explode")
+    std.test.assert_eq("long number", usual(["Rock_LOD99999999999999999999999", "Rock_LOD5"]), "Rock_LOD5")
+
+    // Neither a node without a mesh nor a collision mesh is a finer level
+    let names = ["Rock_LOD1", "UCX_Rock", "Rock_LOD2", "Rock", "Rock_LOD0"]
+    let raw = named_nodes(names, 3u64)
+    std.test.assert_eq("no mesh", picked("a.gltf", raw.view_of(), "{}"), "Rock_LOD1")
+    std.test.assert_eq("all", picked("a.gltf", raw.view_of(), "{\"allNodes\":true}"), "Rock_LOD1 UCX_Rock Rock_LOD2")
+    std.test.assert_eq("named", picked("a.gltf", raw.view_of(), "{\"nodes\":\"Rock_LOD2\"}"), "Rock_LOD2")
+    assert picked("a.gltf", raw.view_of(), "{\"excludeNodes\":\"Rock_LOD1\"}").contains("no mesh")
+    assert picked("a.gltf", named_nodes(["UCX_Rock"], 1u64).view_of(), "{}").contains("UCX_Tree")
+
+    // The same from a ZIP with an import from the catalogue, and in an FBX file
+    let archive = build_stored_zip([("rock.gltf", named_nodes(["Rock_LOD2_TIER2_000", "Rock_LOD3_TIER3_000"], 2u64))])
+    let (member, scene) = fab_choose_model("rock.zip", archive.view_of(), std.json.object().finish())?
+    assert member == "rock.gltf" && scene.meshes.len() == 1u64
+    let panel: str = ORIGIN_MAIN_FBX_PANEL
+    std.test.assert_eq("fbx", picked("a.fbx", std.text.replace(panel, "Model::Panel", "Model::Panel_LOD2"), "{\"clips\":[]}"), "Panel_LOD2")
+}

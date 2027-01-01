@@ -22,7 +22,7 @@ An OBJ carries no unit or up axis. The importer assumes metres and Y up. Set `me
 |---|---|
 | `v`, `vt`, `vn` | Positions, the first two texture coordinates and normals. V is flipped to the cooked convention. `v x y z r g b` adds an opaque vertex colour. |
 | `f` | Triangles, quads and polygons up to 4,096 corners, with one-based or negative relative indices. Polygons up to 32 corners are ear clipped in their own plane, so concave outlines stay inside their boundary. Larger ones use a fan and add a warning. |
-| `o`, `g` | Each distinct name becomes one rigid node at the origin. `nodes`, `excludeNodes` and `allNodes` select by that name or by its order of first use. Collision and LOD name prefixes are skipped by default, as for other formats. |
+| `o`, `g` | Each distinct name becomes one rigid node at the origin. All of them are imported, also collision meshes and baked levels: `nodes`, `excludeNodes` and `allNodes` select in glTF, GLB and FBX files only. |
 | `s` | Faces without `vn` get generated normals. Inside a smoothing group they average across shared positions. With `s off`, or no `s` statement, each triangle is faceted. |
 | `usemtl`, `mtllib` | One material per name. Up to 16 libraries and 1,024 materials. A missing library or undefined material adds a warning and uses a grey default. |
 | `Kd`, `d`, `Tr`, `Ke` | Base colour, opacity and emission. Opacity below one selects alpha blending. |
