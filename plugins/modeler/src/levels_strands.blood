@@ -35,6 +35,7 @@ priv struct Strands {
 }
 
 /// A vertex beside those of the finest mesh: all that `like` has, in another place.
+@derive(Copy)
 priv struct StrandVertex {
     like:u32
     place:[f32;3]
@@ -301,83 +302,93 @@ priv fn strands_rows(file:art.ModelFile)->Option<Vec<u32>> {
     .Some(move owner)
 }
 
-/// The vertices of a model laid out anew
-priv struct StrandRows {
+/// The vertices of a model in their last order
+priv struct LevelRows {
     vertices:Vec<art.ModelVertex>
     deltas:Vec<art.MorphDelta>
     /// The blend shapes of each piece that has any
     spans:Vec<Option<art.MorphSpan>>
-    /// Where each old vertex went
+    /// Where each vertex went
     moved:Vec<u32>
-    /// Where the new vertices of each piece begin
-    begin:Vec<u32>
 }
 
-/// Every used vertex in its old order, with the new ones of a piece behind its own. A piece with blend
-/// shapes needs all of its vertices in one row, so those of later pieces move.
-priv fn strands_rows_with(file:art.ModelFile,owner:[u32],used:[bool],more:[Vec<StrandVertex>])->StrandRows {
-    let stream: view art.VisualStream=file.stream
-    let old=owner.len()
-    let out=StrandRows{
-        vertices:Vec.with_capacity<art.ModelVertex>(old),deltas:[],spans:[.None for _ in 0..more.len()]
-        moved:Vec.filled<u32>(old,std.u32.MAX),begin:Vec.filled<u32>(more.len(),0u32)
-    }
-    let added=|m:StrandVertex|->art.ModelVertex {
-        let v=stream.vertices[m.like.to_u64()]
-        v.pos=m.place
-        v
-    }
-    let at=0u64
-    while at<old {
-        let i=owner[at].to_u64()
-        let row:Option<art.MorphSpan> = if i<more.len() {file.model.pieces[i].morph.clone()} else {.None}
-        let .Some(span)=row else {
-            if used[at] {
-                out.moved[at]=out.vertices.len().to_u32()
-                out.vertices.push(stream.vertices[at])
-            }
-            at+=1
-            continue
+/// The coarsest mesh that uses each vertex: 1 for the finest or the rays, one more for each level, 0 for
+/// none. `all` counts the added vertices too.
+priv fn level_classes(file:art.ModelFile,all:u64)->Vec<u32> {
+    let out=Vec.filled<u32>(all,0u32)
+    let end=file.model.own_end()
+    for v in file.stream.indices.view_of()[0..end] {out[v.to_u64()]=1u32}
+    for v in file.stream.traced {out[v.to_u64()]=1u32}
+    for n in 0..file.model.steps.len() {
+        for r in file.model.steps[n].ranges {
+            for v in file.stream.indices.view_of()[r[0].to_u64()..r[0].to_u64()+r[1].to_u64()] {out[v.to_u64()]=n.to_u32()+2u32}
         }
-        let first=out.vertices.len().to_u32()
-        let from=Vec.with_capacity<u32>(span.vertices.to_u64()+more[i].len())
-        for _ in 0..span.vertices {
-            if used[at] {
-                out.moved[at]=out.vertices.len().to_u32()
-                out.vertices.push(stream.vertices[at])
-                from.push(at.to_u32())
-            }
-            at+=1
-        }
-        out.begin[i]=out.vertices.len().to_u32()
-        for m in more[i] {
-            out.vertices.push(added(m))
-            from.push(m.like)
-        }
-        out.spans[i]=.Some(morph_span(mut out.deltas,first,from.len().to_u32(),span.scales.clone(),|t:u64,mut values:Vec<art.MorphDelta>| {
-            for v in from {values.push(span.delta_at(stream,t,v))}
-        }))
-    }
-    for i in 0..more.len() {
-        if out.spans[i] is .Some(_) {continue}
-        out.begin[i]=out.vertices.len().to_u32()
-        for m in more[i] {out.vertices.push(added(m))}
     }
     out
 }
 
-/// Gives pieces more vertices and drops those that neither the finest mesh nor the rays use, as the
-/// strands of earlier levels. Returns where each old vertex went and where the new ones of each piece
-/// begin. `owner` comes from `strands_rows`.
-priv fn strands_add(mut file:art.ModelFile,owner:[u32],more:[Vec<StrandVertex>])->(Vec<u32>,Vec<u32>) {
-    let used=Vec.filled<bool>(owner.len(),false)
-    for v in file.stream.indices {used[v.to_u64()]=true}
-    for v in file.stream.traced {used[v.to_u64()]=true}
-    let any=for m in more {if !m.is_empty() {break true}} else {false}
-    if !any && (for u in used {if !u {break false}} else {true}) {
-        return ([v.to_u32() for v in 0..owner.len()],Vec.filled<u32>(more.len(),0u32))
+/// Puts the vertices of each piece in a row, those of the coarsest levels first. A level then needs no more
+/// than the beginning of a row. `more` are the added ones of each piece, which count on behind the old.
+priv fn level_rows(file:art.ModelFile,owner:[u32],more:[Vec<StrandVertex>])->LevelRows {
+    let stream: view art.VisualStream=file.stream
+    let old=owner.len()
+    let whose=owner.to_vec()
+    let extra=Vec.new<StrandVertex>()
+    for i in 0..more.len() {for m in more[i] {
+        whose.push(i.to_u32())
+        extra.push(m)
+    }}
+    let class=level_classes(file,whose.len())
+    // One without blend shapes belongs to the first piece that uses it.
+    let count=file.model.pieces.len()
+    for i in 0..count {
+        let give=|first:u32,n:u32| {
+            for v in stream.indices.view_of()[first.to_u64()..first.to_u64()+n.to_u64()] {
+                if whose[v.to_u64()]==std.u32.MAX {whose[v.to_u64()]=i.to_u32()}
+            }
+        }
+        give(file.model.pieces[i].first,file.model.pieces[i].count)
+        for s in file.model.steps {give(s.ranges[i][0],s.ranges[i][1])}
     }
-    let StrandRows{vertices,deltas,spans,moved,begin}=strands_rows_with(file,owner,used,more)
+    let classes=file.model.steps.len()+2
+    let lists=[Vec.new<u32>() for _ in 0..(count+1)*classes]
+    for v in 0..whose.len() {
+        if class[v]==0u32 {continue}
+        let piece=std.num.min(whose[v].to_u64(),count)
+        lists[piece*classes+classes-1-class[v].to_u64()].push(v.to_u32())
+    }
+    let out=LevelRows{
+        vertices:Vec.with_capacity<art.ModelVertex>(whose.len()),deltas:[],spans:[.None for _ in 0..count]
+        moved:Vec.filled<u32>(whose.len(),std.u32.MAX)
+    }
+    for i in 0..count+1 {
+        let first=out.vertices.len().to_u32()
+        let from=Vec.new<u32>()
+        for list in lists.view_of()[i*classes..(i+1)*classes] {
+            for v in list {
+                let at=v.to_u64()
+                out.moved[at]=out.vertices.len().to_u32()
+                let like=if at<old {v} else {extra[at-old].like}
+                let vertex=stream.vertices[like.to_u64()]
+                if at>=old {vertex.pos=extra[at-old].place}
+                out.vertices.push(vertex)
+                from.push(like)
+            }
+        }
+        if i==count {break}
+        let p: view art.Piece=file.model.pieces[i]
+        let .Some(span)=p.morph else {continue}
+        out.spans[i]=.Some(morph_span(mut out.deltas,first,from.len().to_u32(),span.scales.clone(),|t:u64,mut values:Vec<art.MorphDelta>| {
+            for v in from {values.push(span.delta_at(stream,t,v))}
+        }))
+    }
+    out
+}
+
+/// Takes the added vertices of each piece into a model whose lists of triangles count on them already, and
+/// drops those that nothing uses, as the strands of earlier levels. `owner` comes from `strands_rows`.
+priv fn levels_order(mut file:art.ModelFile,owner:[u32],more:[Vec<StrandVertex>]) {
+    let LevelRows{vertices,deltas,spans,moved}=level_rows(file,owner,more)
     for i in 0..spans.len() {if spans[i].take() is .Some(s) {file.model.pieces[i].morph=.Some(s)}}
     for i in 0..file.stream.indices.len() {file.stream.indices[i]=moved[file.stream.indices[i].to_u64()]}
     for i in 0..file.stream.traced.len() {file.stream.traced[i]=moved[file.stream.traced[i].to_u64()]}
@@ -396,7 +407,6 @@ priv fn strands_add(mut file:art.ModelFile,owner:[u32],more:[Vec<StrandVertex>])
     file.model.vertex_count=vertices.len().to_u32()
     file.stream.vertices=move vertices
     file.stream.deltas=move deltas
-    (move moved,move begin)
 }
 
 /// The strands of a piece on every rung of a ladder of pixels across the whole model.
