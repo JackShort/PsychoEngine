@@ -59,6 +59,8 @@ priv struct CcdMover {
     w: pe_math.DVec3
     /// From the centre of mass to the farthest point
     reach: f64
+    /// Half the width where it is thinnest
+    core: f64
 }
 
 @deterministic
@@ -77,6 +79,23 @@ priv fn ccd_mover(entries: [std.Cow<BodyEntry>], r: Rigid) -> CcdMover {
         v: if still { pe_math.DVec3.zero() } else { r.v }
         w: if still { pe_math.DVec3.zero() } else { r.w }
         reach: ccd_angular_reach(entries, r) + round
+        core: body_core(b.shape, e.built.view())
+    }
+}
+
+/// Half the width of a body where it is thinnest. Nothing gets to the other side of a mesh as long as its middle does not.
+@deterministic
+fn body_core(shape: Shape, built: Built) -> f64 {
+    if built is .Hulls { set } { return set.core }
+    match shape {
+        .Sphere { radius } => radius.to_f64()
+        .Capsule { radius, .. } => radius.to_f64()
+        .Box { half_extents } => {
+            let h = vec3_d(half_extents)
+            pe_math.f64_min(h.x, pe_math.f64_min(h.y, h.z))
+        }
+        .Mesh { .. } => F64_INF
+        _ => 0.0
     }
 }
 
@@ -110,17 +129,17 @@ fn ccd_pair_outruns(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terrai
 /// The same for two bodies of different islands, with the speeds before and after their impacts.
 @deterministic
 priv fn ccd_ends_outrun(
-    entries: [std.Cow<BodyEntry>], bodies: [Rigid], a: MemberState, b: MemberState, toi: [BodyPair], pair: BodyPair, dt: f64, ahead: f64,
+    entries: [std.Cow<BodyEntry>], bodies: [Rigid], a: MemberState, b: MemberState, toi: [BodyPair], watch: PairWatch, pair: BodyPair, dt: f64,
 ) -> bool {
     let ra: view Rigid = bodies[a.index]
     let rb: view Rigid = bodies[b.index]
-    if holds_body_pair(toi, pair) || ccd_pair_outruns(entries, ra, rb, false, dt, ahead) { return true }
+    if holds_body_pair(toi, pair) || ccd_pair_outruns(entries, ra, rb, false, dt, watch.looked(pair)) { return true }
     let changed = !dvec3_eq(ra.v, a.v) || !dvec3_eq(ra.w, a.w) || !dvec3_eq(rb.v, b.v) || !dvec3_eq(rb.w, b.w)
     if !changed { return false }
     let from = ccd_mover(entries, ra)
     let to = ccd_mover(entries, rb)
-    let from_end = CcdMover { center: a.p, v: a.v, w: a.w, reach: from.reach }
-    let to_end = CcdMover { center: b.p, v: b.v, w: b.w, reach: to.reach }
+    let from_end = CcdMover { center: a.p, v: a.v, w: a.w, reach: from.reach, core: from.core }
+    let to_end = CcdMover { center: b.p, v: b.v, w: b.w, reach: to.reach, core: to.core }
     from_end.travel(to_end, dt) > CCD_GIVE || from_end.travel(to, dt) > CCD_GIVE || from.travel(to_end, dt) > CCD_GIVE
 }
 

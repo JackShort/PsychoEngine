@@ -127,6 +127,7 @@ test "what a substep does not measure again is what a fresh look finds" {
     let watch = PairWatch.new()
     assert watch.begin(mut w, rules, crews_void(), false, bodies.view_of(), none)
     let tally = PhysicsTally {}
+    let longer = 0u64
     for s in 0u64..40u64 {
         if s > 0u64 { assert watch.follow(mut w, rules, crews_void(), false, bodies.view_of(), none, rules.h * 2.0) }
         let near = Vec.new<BodyPair>()
@@ -138,8 +139,14 @@ test "what a substep does not measure again is what a fresh look finds" {
                 let pair = BodyPair { a, b }
                 let told = at < patches.len() && patches[at].pair == pair
                 if !bodies[a].is_dynamic() && !bodies[b].is_dynamic() { assert !told; continue }
-                let fast = (bodies[a].ccd || bodies[b].ccd) && ccd_pair_outruns(w.entries.view_of(), bodies[a], bodies[b], false, rules.h, rules.spec_cfg)
-                let margin = if fast || bodies[a].senses(bodies[b]) { PHYS_MARGIN } else { rules.spec }
+                let (ma, mb) = (ccd_mover(w.entries.view_of(), bodies[a]), ccd_mover(w.entries.view_of(), bodies[b]))
+                let way = if bodies[a].ccd || bodies[b].ccd { ma.travel(mb, rules.h) } else { 0.0 }
+                // Thick bodies are left to the solver although they are fast
+                let bears = pe_math.f64_max(rules.spec_cfg, pe_math.f64_min(pe_math.f64_min(ma.core, mb.core), MAX_EXTENDED_SPECULATIVE))
+                let senses = bodies[a].senses(bodies[b])
+                let fast = (bodies[a].ccd || bodies[b].ccd) && (senses || (way > rules.spec_cfg && way * QUICKER > bears))
+                let margin = if fast || senses { PHYS_MARGIN } else if way > rules.spec_cfg { pe_math.f64_max(rules.spec, way * QUICKER) } else { rules.spec }
+                if margin > rules.spec { longer += 1u64 }
                 let fresh = patch_at_pair(w.entries.view_of(), bodies.view_of(), crews_void(), a, b, margin)
                 let gap = if fresh.deepest() is .Some(c) { c.gap } else { 1.0e308 }
                 if told {
@@ -162,6 +169,7 @@ test "what a substep does not measure again is what a fresh look finds" {
     }
     // Most of it was never looked at again.
     std.test.assert_eq("${tally.carried} carried, ${tally.measured} measured", tally.carried > 100u64, true)
+    std.test.assert_eq("$longer with a longer look", longer > 100u64, true)
 }
 
 /// The largest gap over every direction that a face or two edges of the solids give, tried one by one.

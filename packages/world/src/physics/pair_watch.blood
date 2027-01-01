@@ -17,6 +17,8 @@ priv const CARRIED_SHIFT: f64 = 0.001
 priv const CARRIED_TURN: f64 = 0.004
 /// The distance of curved solids comes from a search that ends near the exact number.
 priv const APART_SLACK: f64 = 0.0005
+/// A substep may make two bodies this much faster than they were when it began.
+priv const QUICKER: f64 = 1.25
 
 /// Where the origin of a body is, and how it is turned.
 @derive(Copy)
@@ -158,6 +160,10 @@ priv struct WatchedPair {
     senses: bool
     /// Nothing can push either
     unmoved: bool
+    /// How far the solver may look ahead for the two. Until then what hits is the place that is nearest now.
+    bears: f64
+    /// How far it did in this substep, if their boxes came that near
+    looked: f64
     /// Measured in this tick, with contacts up to `margin`
     known: bool = false
     margin: f64 = 0.0
@@ -188,6 +194,8 @@ priv struct PairLook {
 struct PairWatch {
     /// In a flat world nothing is remembered from one substep to the next.
     planar: bool
+    /// The speculative distance
+    ahead: f64
     /// The mobile ones first
     bodies: Vec<WatchedBody>
     /// The rooms of the mobile ones
@@ -205,7 +213,7 @@ struct PairWatch {
 
 fn PairWatch.new() -> PairWatch {
     PairWatch {
-        planar: false
+        planar: false, ahead: 0.0
         bodies: Vec.new<WatchedBody>(), rooms: Vec.new<BroadInterval>(), seats: Vec.new<u32>()
         pairs: Vec.new<WatchedPair>(), carried: Vec.new<CarriedPatch>()
         mobile_tree: QueryBvh.empty(), fixed_tree: QueryBvh.empty()
@@ -218,6 +226,7 @@ fn PairWatch.begin(mut t: PairWatch, mut w: Physics, rules: TickRules, terrain: 
     let end = bodies.len() - 1u64
     let whole = w.keeps_fixed_tree(is_partial, end)
     t.planar = w.config.plane is .Some(_)
+    t.ahead = rules.spec_cfg
     let fixed = Vec.new<BroadInterval>()
     t.seats = Vec.filled<u32>(bodies.len(), NONE_U32)
     for i in 0u64..end {
@@ -270,9 +279,12 @@ priv fn PairWatch.pair_of(mut t: PairWatch, entries: [std.Cow<BodyEntry>], bodie
     }
     let a = t.seats[p.a]
     let b = t.seats[p.b]
+    let core = t.bodies[a.to_u64()].mover.core
+    if !ground { core = pe_math.f64_min(core, t.bodies[b.to_u64()].mover.core) }
+    let bears = if t.ahead > 0.0 { pe_math.f64_max(t.ahead, pe_math.f64_min(core, MAX_EXTENDED_SPECULATIVE)) } else { 0.0 }
     WatchedPair {
         pair: p, a, b, ccd: bodies[p.a].ccd || bodies[p.b].ccd, senses: bodies[p.a].senses(bodies[p.b])
-        unmoved: !bodies[p.a].is_dynamic() && !bodies[p.b].is_dynamic()
+        unmoved: !bodies[p.a].is_dynamic() && !bodies[p.b].is_dynamic(), bears, looked: t.ahead
         // Of a wall and a stone, the stone has less reach, so its turns tell less than those of the wall.
         seen: t.bodies[a.to_u64()].now, from_b: !ground && t.bodies[a.to_u64()].reach < t.bodies[b.to_u64()].reach
     }
@@ -349,15 +361,29 @@ priv fn PairWatch.let_out(mut t: PairWatch, mut w: Physics, rules: TickRules, te
     true
 }
 
-/// Whether two watched bodies may cover more than the solver looks ahead. See `ccd_pair_outruns`.
+/// How far two watched bodies may come together within the substep, at most.
 @deterministic
 @inline
-priv fn PairWatch.outruns(t: PairWatch, p: WatchedPair, rules: TickRules) -> bool {
+priv fn PairWatch.way(t: PairWatch, p: WatchedPair, rules: TickRules) -> f64 {
     let a: view WatchedBody = t.bodies[p.a.to_u64()]
-    if rules.spec_cfg <= 0.0 || p.senses || a.rides { return true }
-    if p.b == NONE_U32 { return (a.mover.v.length() + a.mover.w.length() * a.mover.reach) * rules.h > rules.spec_cfg }
+    if rules.spec_cfg <= 0.0 || p.senses || a.rides { return F64_INF }
+    if p.b == NONE_U32 { return (a.mover.v.length() + a.mover.w.length() * a.mover.reach) * rules.h }
     let b: view WatchedBody = t.bodies[p.b.to_u64()]
-    b.rides || a.mover.travel(b.mover, rules.h) > rules.spec_cfg
+    if b.rides { F64_INF } else { a.mover.travel(b.mover, rules.h) }
+}
+
+/// How far the solver looked ahead for a pair in this substep.
+@deterministic
+fn PairWatch.looked(t: PairWatch, pair: BodyPair) -> f64 {
+    let lo = 0u64
+    let hi = t.pairs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let p = t.pairs[mid].pair
+        if p.a == pair.a && p.b == pair.b { return t.pairs[mid].looked }
+        if p.a < pair.a || (p.a == pair.a && p.b < pair.b) { lo = mid + 1u64 } else { hi = mid }
+    }
+    t.ahead
 }
 
 /// How far the two have moved against each other at most since they were measured, and the sine of half their turn.
@@ -381,14 +407,16 @@ fn PairWatch.measure(
     let patches = Vec.new<WitnessedPatch>()
     let load = 0u64
     for k in 0u64..t.pairs.len() {
+        let far = pe_math.f64_max(rules.spec, t.pairs[k].bears)
+        if !t.comes_near(t.pairs[k], terrain, far) { continue }
+        // As far as their thickness allows, the solver looks as far ahead as the two can go.
+        let way = if sweeps && t.pairs[k].ccd { t.way(t.pairs[k], rules) } else { 0.0 }
+        let reach = rules.spec
+        let swept = way > rules.spec_cfg && way * QUICKER > t.pairs[k].bears
+        if way > rules.spec_cfg && !swept { reach = pe_math.f64_max(reach, way * QUICKER) }
+        t.pairs[k].looked = if way > rules.spec_cfg && !swept { reach } else { rules.spec_cfg }
+        if reach < far && !t.comes_near(t.pairs[k], terrain, reach) { continue }
         let p: view WatchedPair = t.pairs[k]
-        let a: view WatchedBody = t.bodies[p.a.to_u64()]
-        let box = a.here.grow(rules.spec)
-        if p.b == NONE_U32 {
-            if terrain.is_flat_plane() && box.min.y > terrain.elevation.to_f64() + PHYS_MARGIN { continue }
-        } else {
-            if !box.intersects(t.bodies[p.b.to_u64()].here) { continue }
-        }
         let pair = t.pairs[k].pair
         near.push(pair)
         let carry = false
@@ -396,12 +424,11 @@ fn PairWatch.measure(
         if p.known && !t.planar {
             let (way, turn) = t.moved(p)
             shift = way
-            if p.apart - way > rules.spec + APART_SLACK { continue }
+            if p.apart - way > reach + APART_SLACK { continue }
             carry = p.carried != NONE_U32 && way <= CARRIED_SHIFT && turn <= CARRIED_TURN
         }
-        let swept = sweeps && p.ccd && t.outruns(p, rules)
         if swept { toi.push(pair) }
-        let margin = if swept || p.senses { PHYS_MARGIN } else { rules.spec }
+        let margin = if swept || p.senses { PHYS_MARGIN } else { reach }
         if p.known && !t.planar && p.apart - shift > margin + APART_SLACK { continue }
         carry = carry && p.margin >= margin
         looks.push(PairLook { at: k.to_u32(), margin, carry })
@@ -427,6 +454,15 @@ fn PairWatch.measure(
     }
     patches.truncate(kept)
     patches
+}
+
+/// Whether the boxes of a pair are within `far`.
+@deterministic
+@inline
+priv fn PairWatch.comes_near(t: PairWatch, p: WatchedPair, terrain: Terrain, far: f64) -> bool {
+    let box = t.bodies[p.a.to_u64()].here.grow(far)
+    if p.b == NONE_U32 { return !terrain.is_flat_plane() || box.min.y <= terrain.elevation.to_f64() + PHYS_MARGIN }
+    box.intersects(t.bodies[p.b.to_u64()].here)
 }
 
 /// Threads share the work if it is worth it.
@@ -506,7 +542,7 @@ fn PairWatch.may_meet(
         let ra: view Rigid = bodies[p.pair.a]
         let rb: view Rigid = bodies[p.pair.b]
         if dvec3_eq(ra.v, rb.v) && dvec3_is_zero(ra.w) && dvec3_is_zero(rb.w) { continue }
-        if !t.outruns(p, rules) && !holds_body_pair(toi, p.pair) { continue }
+        if t.way(p, rules) <= p.looked && !holds_body_pair(toi, p.pair) { continue }
         if !ground && p.known && p.apart > 0.0 && !t.planar {
             let (way, _) = t.moved(p)
             if p.apart - way - a.mover.travel(t.bodies[p.b.to_u64()].mover, rules.h) > PHYS_MARGIN + APART_SLACK { continue }
