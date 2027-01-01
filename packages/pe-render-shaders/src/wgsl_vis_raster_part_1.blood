@@ -2,39 +2,7 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_VIS_RASTER_PART_1: str = r#"            let e2_dx = t.p0.y - t.p1.y; let e2_dy = t.p1.x - t.p0.x;
-            let p_start = vec2f(f32(t.min_px.x) + 0.5, f32(t.min_px.y) + 0.5);
-            var w0_row = edge_fn(t.p1, t.p2, p_start);
-            var w1_row = edge_fn(t.p2, t.p0, p_start);
-            var w2_row = edge_fn(t.p0, t.p1, p_start);
-            for (var py = t.min_px.y; py <= t.max_px.y; py++) {
-                var w0 = w0_row;
-                var w1 = w1_row;
-                var w2 = w2_row;
-                let row_off = u32(py) * stride;
-                for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                    let in0 = (w0 > 0.) || ((w0 == 0.) && tl0);
-                    let in1 = (w1 > 0.) || ((w1 == 0.) && tl1);
-                    let in2 = (w2 > 0.) || ((w2 == 0.) && tl2);
-                    if in0 && in1 && in2 {
-                        let l0 = w0 * t.inv_area;
-                        let l1 = w1 * t.inv_area;
-                        let l2 = (1. - l0) - l1;
-                        let z = l0 * t.z0 + l1 * t.z1 + l2 * t.z2;
-                        if (z > 0.) && (z <= 1.) {
-                            let z_bits = bitcast<u32>(z);
-                            let idx = row_off + u32(px);
-                            if atomicLoad(&vis_depth[idx]) < z_bits {
-                                atomicMax(&vis_depth[idx], z_bits);
-                            }
-                        }
-                    }
-                    w0 += e0_dx;
-                    w1 += e1_dx;
-                    w2 += e2_dx;
-                }
-                w0_row += e0_dy;
-                w1_row += e1_dy;
+priv const WGSL_VIS_RASTER_PART_1: str = r#"                w1_row += e1_dy;
                 w2_row += e2_dy;
             }
         }
@@ -622,7 +590,6 @@ fn prepare_sw_tri_raster(
     z2_raw: f32,
     dim_i: vec2i,
     backface_cull: bool,
-    route_large_to_hw: bool,
 ) -> SwTriRasterSetup {
     var out: SwTriRasterSetup;
     out.status = 2u;
@@ -650,10 +617,6 @@ fn prepare_sw_tri_raster(
     let max_px = min(dim_i - vec2i(1), vec2i(floor(hi - 0.5)));
     if (min_px.x > max_px.x) || (min_px.y > max_px.y) { return out; }
     let span = (max_px - min_px) + vec2i(1);
-    if route_large_to_hw && ((span.x > SW_SINGLE_PASS_MAX_BBOX_EDGE) || (span.y > SW_SINGLE_PASS_MAX_BBOX_EDGE)) {
-        out.status = 1u;
-        return out;
-    }
 
     let tl0 = is_top_left(p1, p2);
     let tl1 = is_top_left(p2, p0);
@@ -685,9 +648,8 @@ fn rasterize_tri_depth_pass(
     dim_i: vec2i,
     stride: u32,
     backface_cull: bool,
-    route_large_to_hw: bool,
 ) -> u32 {
-    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull, route_large_to_hw);
+    let s = prepare_sw_tri_raster(p0_raw, p1_raw, p2_raw, z0_raw, z1_raw, z2_raw, dim_i, backface_cull);
     if s.status != 0u { return s.status; }
 
     let tl0 = (s.tl_mask & 1u) != 0u;
@@ -722,4 +684,42 @@ fn rasterize_tri_depth_pass(
                     }
                 }
                 w0 += e0_dx;
+                w1 += e1_dx;
+                w2 += e2_dx;
+            }
+            w0_row += e0_dy;
+            w1_row += e1_dy;
+            w2_row += e2_dy;
+        }
+        return 0u;
+    }
+
+
+    let tx_min = s.min_px.x >> 3u;
+    let ty_min = s.min_px.y >> 3u;
+    let tx_max = s.max_px.x >> 3u;
+    let ty_max = s.max_px.y >> 3u;
+    for (var ty = ty_min; ty <= ty_max; ty++) {
+        let y0 = max(s.min_px.y, ty << 3u);
+        let y1 = min(s.max_px.y, (ty << 3u) + 7);
+        let fy0 = f32(y0) + 0.5;
+        let fy1 = f32(y1) + 0.5;
+        for (var tx = tx_min; tx <= tx_max; tx++) {
+            let x0 = max(s.min_px.x, tx << 3u);
+            let x1 = min(s.max_px.x, (tx << 3u) + 7);
+            let fx0 = f32(x0) + 0.5;
+            let fx1 = f32(x1) + 0.5;
+
+            let r0 = edge_fn(s.p1, s.p2, vec2f(select(fx0, fx1, e0_dx > 0.), select(fy0, fy1, e0_dy > 0.)));
+            if (r0 < 0.) || ((r0 == 0.) && (!tl0)) { continue; }
+            let r1 = edge_fn(s.p2, s.p0, vec2f(select(fx0, fx1, e1_dx > 0.), select(fy0, fy1, e1_dy > 0.)));
+            if (r1 < 0.) || ((r1 == 0.) && (!tl1)) { continue; }
+            let r2 = edge_fn(s.p0, s.p1, vec2f(select(fx0, fx1, e2_dx > 0.), select(fy0, fy1, e2_dy > 0.)));
+            if (r2 < 0.) || ((r2 == 0.) && (!tl2)) { continue; }
+
+            let a0 = edge_fn(s.p1, s.p2, vec2f(select(fx1, fx0, e0_dx > 0.), select(fy1, fy0, e0_dy > 0.)));
+            let a1 = edge_fn(s.p2, s.p0, vec2f(select(fx1, fx0, e1_dx > 0.), select(fy1, fy0, e1_dy > 0.)));
+            let a2 = edge_fn(s.p0, s.p1, vec2f(select(fx1, fx0, e2_dx > 0.), select(fy1, fy0, e2_dy > 0.)));
+            let all_inside = (a0 > 0.) && (a1 > 0.) && (a2 > 0.);
+
 "#

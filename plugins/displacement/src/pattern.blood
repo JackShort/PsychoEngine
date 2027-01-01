@@ -1,0 +1,129 @@
+/// How a triangle is cut into smaller ones when each of its edges says into how many parts.
+///
+/// A pattern belongs to three such numbers, the largest first. Its first corner lies between the two
+/// larger edges, its second and third at the ends of the smallest. Rows run across from the largest edge to
+/// the middle one, and the last row is the smallest edge. The points on an edge depend on its number alone, so
+/// two triangles that share an edge share its points, whatever their other edges ask for.
+///
+/// The shaders read all patterns from one table, see `common.wgsl`.
+namespace pe_displacement
+
+/// The most parts of an edge. The indices of a pattern still fit into bytes then.
+pub const PATTERN_MOST: u32 = 16u32
+/// What the shares of the three corners of a point add up to
+pub const PATTERN_WHOLE: u32 = 32_768u32
+/// Codes of an edge's length: sixteen for each doubling
+pub const PATTERN_CODES: u32 = 256u32
+/// Words before the first point: one for each code, then two for each three numbers
+const PATTERN_HEAD: u64 = 8_448u64
+
+pub struct Pattern {
+    /// The shares of the three corners
+    pub points: Vec<[u32; 3]> = []
+    pub triangles: Vec<[u32; 3]> = []
+}
+
+/// `at` of `of` parts, in shares. It is the same counted from the other end.
+@inline
+@deterministic
+priv fn part_share(at: u32, of: u32) -> u32 { (2u32 * at * PATTERN_WHOLE + of) / (2u32 * of) }
+
+@deterministic
+priv fn Pattern.point(mut p: Pattern, b: u32, c: u32) -> u32 {
+    p.points.push([PATTERN_WHOLE - b - c, b, c])
+    (p.points.len() - 1u64).to_u32()
+}
+
+@deterministic
+priv fn Pattern.triangle(mut p: Pattern, a: u32, b: u32, c: u32) {
+    if a != b && b != c && a != c { p.triangles.push([a, b, c]) }
+}
+
+/// The pattern for edges of `a`, `b` and `c` parts, of which none is larger than the one before.
+@deterministic
+pub fn Pattern.new(a: u32, b: u32, c: u32) -> Pattern {
+    let p = Pattern {}
+    let above: Vec<u32> = [p.point(0u32, 0u32)]
+    let before = 0u32
+    // Whether the last row lies along the largest edge
+    let flat = true
+    for r in 1u32..a + 1u32 {
+        // Where the row begins on the middle edge. It may be where the last one did.
+        let at = (2u32 * r * b + a) / (2u32 * a)
+        let (left, right) = (part_share(at, b), part_share(r, a))
+        if at == 0u32 {
+            // The middle edge has no corner that high up. The row only takes this one along.
+            above.push(p.point(right, 0u32))
+            continue
+        }
+        let parts = std.num.max((2u32 * c * r + a) / (2u32 * a), 1u32)
+        let row: Vec<u32> = []
+        for k in 0u32..parts + 1u32 {
+            if k == 0u32 && at == before { row.push(above[0u64]) }
+            else if k == 0u32 { row.push(p.point(0u32, left)) }
+            else if k == parts { row.push(p.point(right, 0u32)) }
+            else {
+                let toward = part_share(k, parts)
+                let across = PATTERN_WHOLE - toward
+                let half = PATTERN_WHOLE / 2u32
+                row.push(p.point((toward * right + half) / PATTERN_WHOLE, (across * left + half) / PATTERN_WHOLE))
+            }
+        }
+        let (m, n) = (above.len() - 1u64, row.len() - 1u64)
+        let (i, j) = (0u64, 0u64)
+        while i < m || j < n {
+            // A flat row has to be done before the last corner of this one, which lies along with it.
+            let waits = flat && j + 1u64 == n
+            if j < n && (i == m || !waits && (2u64 * j + 1u64) * m <= (2u64 * i + 1u64) * n) {
+                p.triangle(above[i], row[j + 1u64], row[j])
+                j += 1u64
+            } else {
+                p.triangle(above[i], above[i + 1u64], row[j])
+                i += 1u64
+            }
+        }
+        above = move row
+        before = at
+        flat = false
+    }
+    p
+}
+
+/// Into how many parts an edge of this code is diced, and into how many it is split before that.
+@deterministic
+pub fn pattern_factors(code: u32) -> [u32; 2] {
+    let parts = std.f32.exp2(code.to_f32() / 16.0f32)
+    let most = PATTERN_MOST.to_f32()
+    [
+        pe_math.f32_clamp(std.f32.round(parts), 1.0f32, most).to_u32()
+        pe_math.f32_clamp(std.f32.ceil(parts / most), 1.0f32, most).to_u32()
+    ]
+}
+
+/// The place of three numbers in the table, the largest first.
+@inline
+@deterministic
+fn pattern_key(a: u32, b: u32, c: u32) -> u64 { ((a - 1u32) | (b - 1u32) << 4u32 | (c - 1u32) << 8u32).to_u64() }
+
+/// All patterns, as `common.wgsl` reads them.
+@deterministic
+pub fn pattern_table() -> Vec<u32> {
+    let words = Vec.filled<u32>(PATTERN_HEAD, 0u32)
+    for code in 0u32..PATTERN_CODES {
+        let of = pattern_factors(code)
+        words[code.to_u64()] = of[0u64] | of[1u64] << 8u32
+    }
+    for a in 1u32..PATTERN_MOST + 1u32 {
+        for b in 1u32..a + 1u32 {
+            for c in 1u32..b + 1u32 {
+                let p = Pattern.new(a, b, c)
+                let at = PATTERN_CODES.to_u64() + 2u64 * pattern_key(a, b, c)
+                words[at] = words.len().to_u32() | p.points.len().to_u32() << 20u32
+                for one in p.points { words.push(one[1u64] | one[2u64] << 16u32) }
+                words[at + 1u64] = words.len().to_u32() | p.triangles.len().to_u32() << 20u32
+                for one in p.triangles { words.push(one[0u64] | one[1u64] << 8u32 | one[2u64] << 16u32) }
+            }
+        }
+    }
+    words
+}

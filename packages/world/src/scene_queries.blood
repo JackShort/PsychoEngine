@@ -2,7 +2,7 @@
 /// a frozen tick. The script desk checks access before entering either bridge.
 namespace world
 
-fn Arcade.script_scene<P: PluginSet>(
+pub fn Arcade.script_scene<P: PluginSet>(
     mut a: Arcade, mut plugins: P, at: PluginTick, query: std.json.Value, actors: [ScriptActor] = [],
 ) -> Result<str, str> {
     let casts = SceneCasts {}
@@ -43,9 +43,50 @@ fn SceneCasts.scene<P: PluginSet>(
     if kind == "spots" {
         return PluginSet.scene_spots(plugins, query, at, a, actors)
     }
+    if kind != "ray" && kind != "sweep" && kind != "overlap" {
+        return .Err(if kind.is_empty() { "a query needs a type, one of ${SCENE_KINDS}" } else { "unknown query type ${kind}. Use one of ${SCENE_KINDS}" })
+    }
     let hits = casts.ask(a, scene_physics_question(query)?)?
     .Ok(hits_json(hits.view_of()))
 }
+
+/// Answers the queries by name that need more than the bodies, such as `water`, `route` and `spots`. The
+/// plugins have finished the tick. A sample has the time of the next one, in which the script reads it.
+fn Arcade.answer_other_queries<P: PluginSet>(mut a: Arcade, mut plugins: P, at: PluginTick) -> Result<(), str> {
+    if a.runtime.queries_json.is_empty() { return .Ok(()) }
+    let raw = std.mem.replace(mut a.runtime.queries_json, "")
+    let .Ok(.Object { keys, values }) = json_parse(raw) else { return .Ok(()) }
+    let answers = std.json.object()
+    if json_parse(a.hits_json) is .Ok(.Object { keys: have, values: told }) {
+        for i in 0u64..have.len() { answers.push(have[i], told[i].clone()) }
+    }
+    let waiting = std.json.object()
+    let any_waits = false
+    let later = at
+    later.tick = at.tick + 1u32
+    for i in 0u64..keys.len() {
+        let kind = if values[i].get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+        let when = if kind == "water" || kind == "atmosphere" { later } else { at }
+        let text = match PluginSet.host_scene(mut plugins, values[i], when, mut a) {
+            .Ok(.Some(t)) => {
+                if t.is_empty() { waiting.push(keys[i], values[i].clone()); any_waits = true; continue }
+                t.clone()
+            }
+            .Ok(.None) => match a.script_scene(mut plugins, when, values[i]) {
+                .Ok(t) => t.clone()
+                .Err(why) => return .Err("the query ${keys[i]}: ${why}")
+            }
+            .Err(why) => return .Err("the query ${keys[i]}: ${why}")
+        }
+        let .Ok(answer) = json_parse(text) else { return .Err("the query ${keys[i]} has an answer that is no JSON") }
+        answers.push(keys[i], answer)
+    }
+    a.hits_json = std.json.encode<std.json.Value>(answers.finish())
+    if any_waits { a.runtime.queries_json = std.json.encode<std.json.Value>(waiting.finish()) }
+    .Ok(())
+}
+
+priv const SCENE_KINDS: str = "ray, sweep, overlap, terrain, water, atmosphere, bone, hitRegions, previewMove, route, routeCheck, spots, dataTable, curveTable, physicsField"
 
 fn Arcade.scene_rig(a: Arcade, kind: str, query: std.json.Value) -> Result<str, str> {
     let .Some(av) = query.get_view("actor") else { return .Err("${kind} needs an actor") }

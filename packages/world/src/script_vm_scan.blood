@@ -127,16 +127,10 @@ priv fn vm_fast_valid_json(text: str) -> bool {
     i == b.len()
 }
 
-priv fn vm_extract_named_fn_body(src: str, sig_prefix: str) -> Option<(str, str)> {
-    let lines = src.split("\n")
-    let cleaned = std.bytes.Bytes.with_capacity(src.len())
-    for i in 0u64..lines.len() {
-        let line = vm_strip_line_comment(lines[i])
-        cleaned.push_str(line)
-        cleaned.push_byte(10u8)
-    }
-    let text = cleaned.into_str_lossy()
-    let b: [u8] = text
+/// The parameters and the body of a function, in the plain form that the interpreter reads, and the
+/// line of the source on which the body begins.
+priv fn vm_extract_named_fn_body(plain: str, sig_prefix: str) -> Option<(str, str, u32)> {
+    let b: [u8] = plain
     let n = b.len()
     let .Some(start) = vm_find_substr(b, sig_prefix, 0u64) else { return .None }
     let open_p = start + sig_prefix.len() - 1u64
@@ -146,7 +140,7 @@ priv fn vm_extract_named_fn_body(src: str, sig_prefix: str) -> Option<(str, str)
     while brace < n && b[brace] != 123u8 { brace += 1u64 }
     if brace >= n { return .None }
     let .Some(end) = vm_matching_delim(b, brace, 123u8, 125u8) else { return .None }
-    .Some((params_str, std.text.from_utf8_lossy(b[(brace + 1u64)..end])))
+    .Some((params_str, std.text.from_utf8_lossy(b[(brace + 1u64)..end]), 1u32 + vm_lines_in(b, 0u64, brace)))
 }
 
 priv fn vm_strip_line_comment(line: str) -> str {
@@ -186,24 +180,47 @@ priv fn vm_find_substr(hay: [u8], needle: str, from: u64) -> Option<u64> {
     .None
 }
 
+priv fn vm_lines_in(b: [u8], from: u64, to: u64) -> u32 {
+    let lines = 0u32
+    for i in from..to { if b[i] == 10u8 { lines += 1u32 } }
+    lines
+}
+
+/// The place after a text that begins at `at`. A `${...}` in it can hold texts of its own.
+priv fn vm_skip_str(b: [u8], at: u64) -> u64 {
+    let i = at + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 { return i + 1u64 }
+        if c == 92u8 { i += 2u64; continue }
+        if c == 36u8 && i + 1u64 < b.len() {
+            if b[i + 1u64] == 36u8 { i += 2u64; continue }
+            if b[i + 1u64] == 123u8 && vm_matching_delim(b, i + 1u64, 123u8, 125u8) is .Some(end) { i = end + 1u64; continue }
+        }
+        i += 1u64
+    }
+    b.len()
+}
+
+/// Goes one place on, or over a whole text, and counts the brackets that are open.
+priv fn vm_advance(b: [u8], i: u64, mut open: i32) -> u64 {
+    let c = b[i]
+    if c == 34u8 { return vm_skip_str(b, i) }
+    if c == 40u8 || c == 123u8 || c == 91u8 { open += 1i32 }
+    else if c == 41u8 || c == 125u8 || c == 93u8 { open -= 1i32 }
+    i + 1u64
+}
+
 priv fn vm_matching_delim(b: [u8], open_at: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
     let depth: i32 = 0i32
-    let in_str = false
-    let esc = false
     let i = open_at
     while i < b.len() {
         let c = b[i]
-        if in_str {
-            if esc { esc = false }
-            else if c == 92u8 { esc = true }
-            else if c == 34u8 { in_str = false }
-        } else {
-            if c == 34u8 { in_str = true }
-            else if c == open_ch { depth += 1i32 }
-            else if c == close_ch {
-                depth -= 1i32
-                if depth == 0i32 { return .Some(i) }
-            }
+        if c == 34u8 { i = vm_skip_str(b, i); continue }
+        if c == open_ch { depth += 1i32 }
+        else if c == close_ch {
+            depth -= 1i32
+            if depth == 0i32 { return .Some(i) }
         }
         i += 1u64
     }
@@ -243,70 +260,66 @@ priv fn vm_starts_word_at(b: [u8], pos: u64, word: str) -> bool {
     true
 }
 
-priv fn vm_find_top_byte(b: [u8], from: u64, target: u8) -> Option<u64> {
-    let p: i32 = 0i32
-    let br: i32 = 0i32
-    let sq: i32 = 0i32
-    let in_str = false
-    let esc = false
-    let i = from
+/// Whether a word stands alone at `pos`.
+priv fn vm_word_at(b: [u8], pos: u64, word: str) -> bool {
+    (pos == 0u64 || !vm_is_ident_char(b[pos - 1u64])) && vm_starts_word_at(b, pos, word)
+}
+
+priv fn vm_find_top_word(b: [u8], word: str) -> Option<u64> {
+    let open: i32 = 0i32
+    let i: u64 = 0u64
     while i < b.len() {
-        let c = b[i]
-        if in_str {
-            if esc { esc = false }
-            else if c == 92u8 { esc = true }
-            else if c == 34u8 { in_str = false }
-        } else {
-            if c == 34u8 { in_str = true }
-            else if c == target && p == 0i32 && br == 0i32 && sq == 0i32 { return .Some(i) }
-            else if c == 40u8 { p += 1i32 }
-            else if c == 41u8 { p -= 1i32 }
-            else if c == 123u8 { br += 1i32 }
-            else if c == 125u8 { br -= 1i32 }
-            else if c == 91u8 { sq += 1i32 }
-            else if c == 93u8 { sq -= 1i32 }
-        }
-        i += 1u64
+        if open == 0i32 && vm_word_at(b, i, word) { return .Some(i) }
+        i = vm_advance(b, i, mut open)
     }
     .None
 }
 
-priv fn vm_find_statement_end(b: [u8], from: u64) -> u64 {
-    let p: i32 = 0i32
-    let br: i32 = 0i32
-    let sq: i32 = 0i32
-    let in_str = false
-    let esc = false
+priv fn vm_find_top_byte(b: [u8], from: u64, target: u8) -> Option<u64> {
+    let open: i32 = 0i32
     let i = from
     while i < b.len() {
-        let c = b[i]
-        if in_str {
-            if esc { esc = false }
-            else if c == 92u8 { esc = true }
-            else if c == 34u8 { in_str = false }
-        } else {
-            if c == 34u8 { in_str = true }
-            else if (c == 10u8 || c == 59u8) && p == 0i32 && br == 0i32 && sq == 0i32 {
-                if c == 10u8 {
-                    let nx = i + 1u64
-                    while nx < b.len() && (b[nx] == 32u8 || b[nx] == 9u8 || b[nx] == 10u8 || b[nx] == 13u8) { nx += 1u64 }
-                    if vm_starts_word_at(b, nx, "else") {
-                        i += 1u64
-                        continue
-                    }
-                }
-                return i
-            }
-            else if c == 40u8 { p += 1i32 }
-            else if c == 41u8 { p -= 1i32 }
-            else if c == 123u8 { br += 1i32 }
-            else if c == 125u8 { br -= 1i32 }
-            else if c == 91u8 { sq += 1i32 }
-            else if c == 93u8 { sq -= 1i32 }
+        if open == 0i32 && b[i] == target { return .Some(i) }
+        i = vm_advance(b, i, mut open)
+    }
+    .None
+}
+
+/// Whether an expression goes on in the line that begins at `next`, after the line that ends at `end`.
+priv fn vm_goes_on(b: [u8], end: u64, next: u64) -> bool {
+    if next >= b.len() { return false }
+    let last = vm_prev_non_ws(b, end)
+    for c in [43u8, 45u8, 42u8, 47u8, 37u8, 60u8, 61u8, 38u8, 124u8] { if last == c { return true } }
+    if last == 63u8 && vm_ends_with_text(b, end, "??") { return true }
+    for word in ["else", "catch", "is"] { if vm_starts_word_at(b, next, word) { return true } }
+    let c = b[next]
+    let after = if next + 1u64 < b.len() { b[next + 1u64] } else { 0u8 }
+    if c == 46u8 { return (after >= 97u8 && after <= 122u8) || after == 46u8 }
+    c == 43u8 || c == 45u8 || c == 42u8 || c == 47u8 || c == 37u8 || c == 60u8 || c == 62u8 || c == 63u8
+        || c == 38u8 || c == 124u8 || (c == 33u8 && after == 61u8)
+}
+
+priv fn vm_ends_with_text(b: [u8], end: u64, text: str) -> bool {
+    vm_slice_str(b, 0u64, end).trim().ends_with(text)
+}
+
+priv fn vm_find_statement_end(b: [u8], from: u64) -> u64 {
+    let open: i32 = 0i32
+    let i = from
+    while i < b.len() {
+        if open == 0i32 {
+            if b[i] == 59u8 { return i }
+            if b[i] == 10u8 && !vm_goes_on(b, i, vm_skip_blank(b, i)) { return i }
         }
-        i += 1u64
+        i = vm_advance(b, i, mut open)
     }
     b.len()
+}
+
+priv fn vm_skip_blank(b: [u8], pos: u64) -> u64 {
+    let i = pos
+    vm_fast_skip_ws(b, mut i)
+    i
 }
 
 priv fn vm_ends_with_word(b: [u8], end_excl: u64, word: str) -> bool {
@@ -327,34 +340,18 @@ priv fn vm_ends_with_word(b: [u8], end_excl: u64, word: str) -> bool {
 /// Finds the `{` that opens an `if` / `while` block body, skipping any `catch { ... }` block
 /// inside the header condition.
 priv fn vm_find_block_open(b: [u8], from: u64) -> Option<u64> {
-    let p: i32 = 0i32
-    let sq: i32 = 0i32
-    let in_str = false
-    let esc = false
+    let open: i32 = 0i32
     let i = from
     while i < b.len() {
-        let c = b[i]
-        if in_str {
-            if esc { esc = false }
-            else if c == 92u8 { esc = true }
-            else if c == 34u8 { in_str = false }
-        } else {
-            if c == 34u8 { in_str = true }
-            else if c == 40u8 { p += 1i32 }
-            else if c == 41u8 { p -= 1i32 }
-            else if c == 91u8 { sq += 1i32 }
-            else if c == 93u8 { sq -= 1i32 }
-            else if c == 123u8 && p == 0i32 && sq == 0i32 {
-                if vm_ends_with_word(b, i, "catch") {
-                    if vm_matching_delim(b, i, 123u8, 125u8) is .Some(end_c) {
-                        i = end_c + 1u64
-                        continue
-                    }
-                }
-                return .Some(i)
+        if b[i] == 123u8 && open == 0i32 {
+            if !vm_ends_with_word(b, i, "catch") { return .Some(i) }
+            if vm_matching_delim(b, i, 123u8, 125u8) is .Some(end_c) {
+                i = end_c + 1u64
+                continue
             }
+            return .Some(i)
         }
-        i += 1u64
+        i = vm_advance(b, i, mut open)
     }
     .None
 }

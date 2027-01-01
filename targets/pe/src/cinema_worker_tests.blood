@@ -3,16 +3,23 @@ namespace pe
 test "cinema worker failures quote the final cause, hide host folders and close the channel" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
         let root = test_folder.fresh("cinema-worker")
-        let script = "${root}/worker"
+        let windows = std.os.target() is .Windows
+        let script = if windows { "${root}/worker.cmd" } else { "${root}/worker" }
         let channel = "${root}/channel"
         // More than either the process pipe or the tail. The first diagnostic
         // is noise. The useful one immediately precedes the exit.
-        let body = "#!/bin/sh\nprintf '%s\\n' 'irrelevant startup warning' >&2\nprintf '%140000s\\n' ' ' >&2\nprintf '%s\\n' 'lost /home/another-person/project/shot.exr' >&2\nexit 23\n"
+        let body = if windows {
+            "@echo off\r\necho irrelevant startup warning 1>&2\r\nfor /L %%i in (1,1,1400) do echo ${std.text.repeat(" ", 100u64)}. 1>&2\r\necho lost /home/another-person/project/shot.exr 1>&2\r\nexit 23\r\n"
+        } else {
+            "#!/bin/sh\nprintf '%s\\n' 'irrelevant startup warning' >&2\nprintf '%140000s\\n' ' ' >&2\nprintf '%s\\n' 'lost /home/another-person/project/shot.exr' >&2\nexit 23\n"
+        }
         assert (try std.sys.Fs.write(script, std.bytes.of_str(body))).is_ok()
-        let chmod = std.sys.command("/bin/chmod")
-        std.sys.arg(mut chmod, "+x")
-        std.sys.arg(mut chmod, script)
-        assert (try std.sys.Process.run_status(chmod)).is_ok()
+        if !windows {
+            let chmod = std.sys.command("/bin/chmod")
+            std.sys.arg(mut chmod, "+x")
+            std.sys.arg(mut chmod, script)
+            assert (try std.sys.Process.run_status(chmod)).is_ok()
+        }
         match CinemaWarmNativeWorker.spawn(script,channel,32u32,32u32) {
             .Ok(w) => {
                 let workers = Vec.new<CinemaWarmNativeWorker>()

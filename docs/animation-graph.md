@@ -1,8 +1,10 @@
 # Animation graphs
 
-An animation graph is an authored state machine that chooses and blends a character's clips from gameplay parameters. It lives in the project under `play.animation.graphs`, next to the game's other authored data. An actor binds a graph by name. The fixed 60 Hz simulation then owns every clock, transition and crossfade, and stores the whole cursor in the actor's state. A seek, a restored snapshot and a replay all reproduce it exactly.
+An animation graph is an authored state machine that chooses and blends a character's clips from gameplay parameters. It lives in the project under `play.animation.graphs`, next to the game's other authored data.
 
-Each tick the simulation resolves the graph to a short list of weighted clip samples (or a single destination sample plus cut-boundary metadata for `inertialize` transitions). The headless evaluator and the WebGPU player evaluate that state and need no graph definition. Layers, morphs, corrective facial expressions, look targets, two-bone IK, multi-effector FBIK, post-pose rig constraints, plugin joint writes and active/partial-body ragdolls apply on top in deterministic order.
+The engine stores graphs and checks them against models. The simulation does not play them yet. A script that sets `animation.graph` or `animation.graphParams` stops the tick with a message, and so does `animation.ragdoll`. What this page says about a running graph and about the blend of a ragdoll is how they are meant to work.
+
+What works for every clip that a script plays: [fades and inertialization](#inertialization-transitions), layers, morphs, expressions, look targets, two-bone IK, [full-body IK](#full-body-ik-animationfbik), [rig constraints](#rig-constraints-animationconstraints), and [markers and root motion](#what-a-script-hears-of-a-clip).
 
 ## Author a state machine
 
@@ -65,7 +67,7 @@ A transition needs at least one condition or an exit time. The first listed tran
 
 ## Drive it from gameplay
 
-The engine stores a graph and checks it against a model. The simulation does not play graphs for scripts yet: a gameplay script that sets `animation.graph` changes nothing. See [the status of the port](port-status.md). Until then keep the state in the script, and choose the clip and the `fade` of each change yourself. This module does what the graph above describes, for a driven entity `hero`.
+The simulation does not play graphs yet, and a gameplay script that sets `animation.graph` stops the tick. See [the status of the port](port-status.md). Until then keep the state in the script, and choose the clip and the `fade` of each change yourself. This module does what the graph above describes, for a driven entity `hero`.
 
 ```venom
 @derive(std.Json)
@@ -85,7 +87,30 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 }
 ```
 
-The rest of this section describes the request and the cursor of a graph. Both belong to a `Driver` or `Body` with a direct top-level model `Visual`.
+### What a script hears of a clip
+
+A model that was imported or prepared knows the length, the markers and the root motion of its clips, see [cues and displacement](models.md#cues-and-displacement). For an actor with such a model as its direct `Visual`, `f.read<str, T>(who, "Animation")` has these fields beside the `animation` that the script sent. In scripts that take JSON they are in `actors.<id>`.
+
+| Field | Meaning |
+|---|---|
+| `clip`, `clipTime`, `clipDuration` | The clip, the time on it and its length, in seconds of the clip. |
+| `clipEnded` | Whether a clip that does not repeat holds its last frame. |
+| `rootDelta` | How far the root went in the last tick, in world axes. It is there if the clip has root motion. |
+| `markers` | The names of the markers that the clock passed in the last tick, in this order. It is absent if there were none. |
+
+A behavior gets the markers of its actor in `on_marker`, one call for each. `f.data<str>(note.data)` is the name.
+
+```venom
+pub fn on_marker(mut me: pe.Own<State, pe.Plain>, mut f: pe.Frame, n: pe.Note) {
+    if f.data<str>(n.data) is .Some(name) && name == "footL" { me.state.steps += 1u32 }
+}
+```
+
+A marker on the end of a tick is told once, and one on the seam of a loop once per loop. A script that starts a clip or sets its `seconds` skips what lies between, except a marker exactly at the new time. A clip that fades out and the clips of layers tell nothing.
+
+### The request and the cursor of a graph
+
+This describes the request and the cursor of a graph. Both belong to a `Driver` or `Body` with a direct top-level model `Visual`.
 
 | Request field | Meaning |
 |---|---|
@@ -191,7 +216,7 @@ Events are part of the saved cursor for one tick. A seek or a restored snapshot 
 
 ## Ragdoll blending
 
-A ragdoll is a physics pose blended over the animated one. This engine splits it in two. Physics simulates bodies and constraints and reports where each bone is. The animation side, described here, blends those bones in, holds them when the simulation lets go, and blends back out through a get-up state of the graph. The animation side is tested with synthetic poses. [The rules between the two](#what-physics-provides) are below, and [the physics guide](physics.md#switch-an-animated-character-into-its-ragdoll) describes the ragdolls under `game.play.physics.ragdolls`. The simulation does not start this blend yet, and a script that sets `animation.ragdoll` changes nothing.
+A ragdoll is a physics pose blended over the animated one. This engine splits it in two. Physics simulates bodies and constraints and reports where each bone is. The animation side, described here, blends those bones in, holds them when the simulation lets go, and blends back out through a get-up state of the graph. The animation side is tested with synthetic poses. [The rules between the two](#what-physics-provides) are below, and [the physics guide](physics.md#switch-an-animated-character-into-its-ragdoll) describes the ragdolls under `game.play.physics.ragdolls`. The simulation does not start this blend yet, and a script that sets `animation.ragdoll` stops the tick. Until then link the bodies and switch them on with `f.set_enabled`, and the model follows them at once.
 
 A physics pose is a list of bones in world space.
 
@@ -273,7 +298,7 @@ The pose that physics hands over follows these rules.
 4. The bodies go when the ragdoll's `phase` becomes `recovering` or the ragdoll is gone. The animation side holds the last pose by itself.
 5. The bones are a deterministic result of the physics step. They are stored in state and hashed with it.
 
-Model scale must be uniform, and bone scale is never driven. Entity-level ragdoll defaults can also be authored directly on the scene entity under `components.Ragdoll` (with `drive`, `weights`, `impactTrigger`, `blendIn` and `blendOut`) as described in [the physics guide](physics.md#active-powered-ragdolls-partial-body-blending-and-impact-triggers).
+Model scale must be uniform, and bone scale is never driven. `components.Ragdoll` of an entity is stored for the defaults of a ragdoll and has no effect yet.
 
 ## Inertialization transitions
 
@@ -281,43 +306,38 @@ Setting `mode:"inertialize"` on a graph transition or `enter` request, `transiti
 
 At the cut tick the simulation records the outgoing and incoming cut-boundary clip descriptors (`serial`, `elapsed`, `duration`, `from`, `to`, and up to two chained `prior` cuts for rapid interruptions). After the cut, only the destination clip evaluates each frame. The evaluator computes the initial local translation, rotation (via portable `glam` log/exp axis-angle maps), scale and morph offsets plus velocities once per cut boundary, caches them keyed by the cut signature, and decays them smoothly to zero over `duration` with zero overshoot on approach. Because the cut boundary and elapsed time live in serializable actor state, seeking, restoring snapshots and native vs WebAssembly runs produce bit-identical poses.
 
-## Multi-effector full-body IK (`animation.fbik`)
+## Full-body IK (`animation.fbik`)
 
-`animation.fbik` runs a deterministic damped FABRIK/CCD full-body solver after two-bone `ik`, supporting up to 128 effectors and 1,024 bone angular limits with pelvis shift and twist so multi-limb goals (two-handed weapon/prop grips, planted feet, torso reach) stay cohesive without limb-to-torso popping.
+`animation.fbik` bends chains of bones toward goals after the two-bone `ik`, with the FABRIK method. The chains are solved in their order, so a later one starts from what the earlier ones left.
 
 ```json
 {
   "fbik": {
     "root": "hips",
     "iterations": 10,
-    "damping": 0.65,
-    "pelvisShift": 0.35,
-    "pelvisTwist": 0.45,
     "effectors": [
-      {"node":"hand_l","chainRoot":"hips","target":[-0.3,1.4,0.5],"pole":[-0.4,1.2,-0.3],"weight":1},
-      {"node":"hand_r","chainRoot":"hips","target":[0.3,1.4,0.5],"pole":[0.4,1.2,-0.3],"weight":1}
-    ],
-    "limits": [
-      {"node":"spine","swing":0.5,"twistAxis":[0,1,0],"twist":[-0.4,0.4],"stiffness":0.3},
-      {"node":"elbow_l","hingeAxis":[0,1,0],"hinge":[-0.05,2.2]}
+      {"node":"hand_l","target":[-0.3,1.4,0.5],"weight":1},
+      {"node":"hand_r","chainRoot":"chest","target":[0.3,1.4,0.5]}
     ]
   }
 }
 ```
 
-Pass `{"fbik":{"enabled":false}}` to clear it. `iterations` ranges `1..=32`, `damping` `0.05..=1`, `pelvisShift` `0..=2` m, `pelvisTwist` `0..=π/2` rad, `weight` `0..=1`, and each effector accepts optional `chainRoot`, `rotation` (unit XYZW), `rotationWeight`, `pole`, `pull` and `priority` (`0..=10`).
+A chain goes from `chainRoot`, or else `root`, down to `node`. Its first bone stays where it is. `target` is a place in the world, `weight` lies in `0..=1` and `iterations` in `1..=64`, 8 by default. A `weight` beside `root` scales all of them. A list of `{chain, target, weight, iterations}` does the same with the names of the nodes of each chain, or only its first and last. `{"fbik":{"enabled":false}}` clears it.
 
-## Post-pose rig constraints (`animation.constraints`)
+There are no limits of joints, no poles, no rotation of the effector and no shift of the pelvis. `limits`, `pole`, `rotation`, `pull`, `priority`, `damping`, `pelvisShift` and `pelvisTwist` stop the tick with a message. For an elbow or a knee with a pole use `ik`, and to limit a bone use the constraint `cone`.
 
-`animation.constraints` is an ordered, flat stack of up to 32 deterministic post-pose rig constraints evaluated right after `fbik` (and before post-IK plugin writes and ragdoll blending):
+## Rig constraints (`animation.constraints`)
+
+`animation.constraints` is a list of corrections that are applied in their order after `fbik`.
 
 | `type` | Fields | Behaviour |
 |---|---|---|
-| `aim` | `node`, `target` (`[x,y,z]` or `{node, offset?}`), `axis`, `upAxis?`, `worldUp?`, `limit`, `weight` | Swings `node`'s local `axis` toward `target` with optional up-axis twist stabilization. |
-| `parentSpace` | `node`, `parent` (rig node or `"@world"`), `offsetTranslation`, `offsetRotation`, `translate`, `rotate`, `scale`, `weight` | Dynamically reparents `node` into another node's frame (or world space) without modifying rig hierarchy. |
-| `twist` | `node`, `source`, `axis`, `factor` (`-2..=2`), `additive`, `weight` | Extracts twist about `axis` from `source`'s delta relative to rest and distributes a fraction onto `node` (forearm/upperarm twist bones). |
-| `copyTransform` | `node`, `source`, `space` (`local` or `model`), `translate`, `rotate`, `scale`, `additive`, `weight` | Copies or adds `source`'s transform to `node` in local or model space. |
-| `clamp` | `node`, `minTranslation?`, `maxTranslation?`, `minScale?`, `maxScale?`, `maxSwing?`, `twistAxis?`, `twist?`, `weight` | Clamps local translation, scale, cone swing and axial twist relative to rest pose. |
+| `aim` | `node`, `target`, `axis`, `limit`, `weight` | Turns the `axis` of `node`, `[0,0,1]` by default, toward another node of the model, at most by `limit` radians. For a place in the world use `look`. |
+| `cone` | `node`, `limit`, `weight` | Holds the turn of `node` from its rest pose within `limit` radians, π/2 by default. |
+| `copyRotation` | `node`, `source`, `weight` | Turns `node` from its rest pose as `source` is turned from its own. A `weight` below 1 gives a twist bone its share. |
+
+`parentSpace`, `twist`, `copyTransform` and `clamp` are not supported and stop the tick with a message.
 
 ## Corrective and combination facial expressions (`animation.expressions`)
 

@@ -1,0 +1,116 @@
+/// What the plugin keeps on the card, and when. The triangles themselves are looked at on a real card by
+/// `gpu_displacement_tests.blood` of the desktop player.
+namespace pe_displacement
+
+/// A device with everything that the renderer would hand over.
+priv struct StageRoom { dev: pe_gpu_abi.GpuDevice, ctx: pe_render.PainterStageCtx, base: u64 }
+
+priv fn storage(mut d: pe_gpu_abi.GpuDevice, label: str, size: u64) -> pe_gpu_abi.Buffer fails { pe_gpu_abi.AbiError } {
+    buffer(mut d, label, size, gpu.BUF_STORAGE)?
+}
+
+priv fn stage_room(cast: bool, native: bool = true) -> StageRoom fails { pe_gpu_abi.AbiError } {
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 1u64)
+    let layout = pe_render.plugin_frame_layout(mut dev)?
+    let block = storage(mut dev, "frame", 512u64)?
+    let group = dev.create_bind_group(layout.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [pe_render.whole(0u32, block)])?
+    let image = dev.create_image("colour", pe_gpu_abi.ImageDesc { width: 64u32, height: 64u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT })?
+    let view = dev.create_image_view(image, pe_gpu_abi.ViewDesc { format: pe_gpu_abi.FMT_RGBA16FLOAT, dimension: pe_gpu_abi.VIEW_2D })?
+    let room = displacement_room(false)
+    let side = |indices: pe_gpu_abi.Buffer, draws: pe_gpu_abi.Buffer, found: pe_gpu_abi.Buffer, i: u64| -> pe_render.RefineSide {
+        pe_render.RefineSide { indices, draws, found, first_index: 300u32, index_room: room.indices[i], first_block: 10u32, blocks: room.blocks[i] }
+    }
+    let of = |i: u64| (300u64 + room.indices[i].to_u64()) * 4u64
+    let seen = side(storage(mut dev, "indices", of(0u64))?, storage(mut dev, "draws", 4096u64)?, storage(mut dev, "found", 4096u64)?, 0u64)
+    let shade = side(storage(mut dev, "caster indices", of(1u64))?, storage(mut dev, "caster draws", 4096u64)?, storage(mut dev, "caster found", 4096u64)?, 1u64)
+    let maps = storage(mut dev, "stands in for the textures", 256u64)?
+    let work = pe_render.RefineWork {
+        jobs: storage(mut dev, "jobs", 4096u64)?, count: 3u32, triangles: 1000u32, native, tier: .Standard, vertices: storage(mut dev, "vertices", 65536u64)?
+        seen, cast: if cast { .Some(shade) } else { .None }
+        maps: pe_render.RefineMaps { sampler: pe_render.whole(9u32, maps), layers: pe_render.whole(10u32, maps), sizes: pe_render.whole(12u32, maps), finer: .None }
+        clip: pe_math.Mat4.identity(), eye: pe_math.Vec3.zero(), pixels: 700.0f32
+    }
+    let ctx = pe_render.PainterStageCtx {
+        stage: .MeshRefine, frame_layout: layout, frame_group: group, frame_buf: block, color_image: image, color_view: view
+        motion_view: view, depth_view: view, width: 64u32, height: 64u32, turn: 0u64
+        pass_ctx: pe_plugin.RenderPassCtx { color_view_id: view.id, depth_view_id: view.id, width: 64u32, height: 64u32, origin: pe_math.Vec3.zero() }
+        path_shown: false, refine: .Some(work)
+    }
+    let base = dev.leases.live_count()
+    StageRoom { dev: move dev, ctx, base }
+}
+
+/// The bind groups that it keeps
+priv fn DisplacementState.bound(s: DisplacementState) -> Vec<gpu.ResourceId> {
+    let .Some(gear) = s.gear else { return [] }
+    let out: Vec<gpu.ResourceId> = []
+    for side in gear.sides { for one in side.groups { out.push(one.lease) } }
+    out
+}
+
+/// One picture of the plugin. Answers how many dispatches it recorded.
+priv fn StageRoom.picture(mut r: StageRoom, mut s: DisplacementState, stage: pe_plugin.RenderStage) -> u64 fails { pe_gpu_abi.AbiError } {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let ctx = r.ctx
+    ctx.stage = stage
+    s.encode_stage(stage, ctx, mut e, mut r.dev)
+    let n = e.stream.compute_dispatches.to_u64()
+    let fence = r.dev.queue_submit(e)?
+    let _ = r.dev.complete_fence(fence)
+    n
+}
+
+test "nothing is on the card until a picture has pieces for it" {
+    let r = stage_room(true)?
+    let s = DisplacementState.dormant()
+    for stage in [pe_plugin.RenderStage.PreCompute, .VertexDeform, .PreShadow, .Opaque, .PostLinear, .Overlay] {
+        assert r.picture(mut s, stage)? == 0u64
+    }
+    let work = r.ctx.refine
+    r.ctx.refine = .None
+    assert r.picture(mut s, .MeshRefine)? == 0u64
+    let .Some(empty) = work else { assert false; return }
+    empty.count = 0u32
+    r.ctx.refine = .Some(empty)
+    assert r.picture(mut s, .MeshRefine)? == 0u64
+    assert !s.has_gpu() && s.pieces == 0u32 && r.dev.leases.live_count() == r.base
+}
+
+test "finer triangles are made for the eye and for shadows, and leave nothing behind" {
+    for (cast, native) in [(false, true), (true, true), (true, false)] {
+        let r = stage_room(cast, native)?
+        let s = DisplacementState.dormant()
+        let sides = if cast { 2u64 } else { 1u64 }
+        assert r.picture(mut s, .MeshRefine)? == 9u64 * sides
+        assert s.check() is .Ok(()) && s.has_gpu() && s.pieces == 3u32
+        let held = r.dev.leases.live_count()
+        // What was bound stays bound.
+        let groups = s.bound()
+        assert r.picture(mut s, .MeshRefine)? == 9u64 * sides
+        assert r.dev.leases.live_count() == held && s.bound() == groups
+        // A buffer that grew has another lease. Its passes are bound anew, and the old ones go.
+        let .Some(work) = r.ctx.refine else { assert false; return }
+        assert r.dev.retire_resource(work.vertices.lease)
+        work.vertices = storage(mut r.dev, "more vertices", 131072u64)?
+        r.ctx.refine = .Some(work)
+        assert r.picture(mut s, .MeshRefine)? == 9u64 * sides
+        assert r.dev.leases.live_count() == held && s.bound() != groups
+        s.retire(mut r.dev)
+        assert !s.has_gpu() && s.pieces == 0u32
+        let _ = r.picture(mut s, .Overlay)?
+        std.test.assert_eq("leases that are left", r.dev.leases.live_count(), r.base)
+        // It comes back when it is needed.
+        assert r.picture(mut s, .MeshRefine)? == 9u64 * sides && s.has_gpu()
+    }
+}
+
+test "a game can switch the plugin off, and a browser gets half the room" {
+    let p = world.Project.new(world.Game.default("d", "D"), world.SceneData.new("main"))
+    let .Some(room) = room_for(p, true) else { assert false; return }
+    let .Some(small) = room_for(p, false) else { assert false; return }
+    for i in 0u64..2u64 { assert room.blocks[i] == 2u32 * small.blocks[i] && room.indices[i] == 2u32 * small.indices[i] }
+    // Vertices of a group are numbered by its first block, which has to fit beside ten bits.
+    assert room.blocks[0u64] + room.blocks[1u64] < 1u32 << 21u32
+    let _ = p.game.plugin_configs.insert("displacement", "{\"enabled\":false}")
+    assert room_for(p, true) is .None
+}

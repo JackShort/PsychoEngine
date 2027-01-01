@@ -487,7 +487,7 @@ Set `markers` and `rootMotion` at import or preparation. For example, use the fo
 }
 ```
 
-A game script reads the base clip as `f.text(f.look(id).clip)` and its clock as `f.look(id).seconds`. The simulation does not pass markers or root displacement to scripts yet, so compare that clock with the marker times, as the example above does. Root motion samples the selected translation axes in corrected model space. `strip:true` converts the visual clip to in-place motion on those axes, and the script moves the actor. A string `rootMotion:"pelvis"` uses XZ, 60 Hz and stripping. Sampling is limited to 4,096 intervals per clip and 65,536 total samples.
+A game script reads the base clip as `f.text(f.look(id).clip)` and its clock as `f.look(id).seconds`. `f.read<str, T>(id, "Animation")` has the markers that the clip passed in the last tick, its `rootDelta` in world axes, `clipTime` and `clipEnded`, see [what a script hears of a clip](animation-graph.md#what-a-script-hears-of-a-clip). Root motion samples the selected translation axes in corrected model space. `strip:true` converts the visual clip to in-place motion on those axes, and the script moves the actor. A string `rootMotion:"pelvis"` uses XZ, 60 Hz and stripping. Sampling is limited to 4,096 intervals per clip and 65,536 total samples.
 
 ## Replace content without losing the run
 

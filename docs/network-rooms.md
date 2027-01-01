@@ -262,7 +262,7 @@ pe host --project /srv/games/arena --bind 0.0.0.0:7777 --public-url https://play
 pe host --project /srv/games/arena --rooms 4 --mode projected --package dist/arena
 ```
 
-Pass `--tls-cert FILE` and `--tls-key FILE` (PEM) to serve `https://` and `wss://` directly. Without them the server speaks plain HTTP and WebSocket. You can also put a reverse proxy with TLS in front of it and pass its address as `--public-url`.
+Pass `--tls-cert FILE` and `--tls-key FILE` (PEM) to serve `https://` and `wss://` directly. Without them the server speaks plain HTTP and WebSocket. You can also put a reverse proxy with TLS in front of it and pass its address as `--public-url`. A `pe` built without a TLS library, as on Windows by default, refuses a certificate with `tls_unavailable`. Use the proxy there.
 
 In multi-room mode (`--rooms N` or `--rooms-file FILE`), one shared listener mounts each room at `/<slug>/...` (`/<slug>/ws`, `/<slug>/transport.json`) and serves a live discovery index at `GET /rooms.json` and readiness probe at `GET /healthz` (returning `503` once draining starts). A page that cannot use a WebSocket sends its messages to `POST /<slug>/messages` with its invitation as `Authorization: Bearer`.
 

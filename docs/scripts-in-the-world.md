@@ -58,7 +58,7 @@ The scripts see the world from before the tick, with the input of the tick.
 | `VALUE_UI_EVENTS` | `uiEvents` | | `VALUE_SEQUENCE_EVENTS` | one entry of `sequenceEvents`, a row for each |
 | `VALUE_XR` | `xr` | | `VALUE_HITS` | `hits` |
 
-`VALUE_RESULTS` and `VALUE_MARKERS` are not to be filled: the store and `markers` do it.
+`VALUE_RESULTS` needs only the answers to `f.queries`, a row for each with its name as the key. The store does the rest. `VALUE_MARKERS` is not to be filled: `markers` does it.
 
 ## 3. The tick
 

@@ -87,15 +87,14 @@ pub fn step(mut _s: State, mut f: pe.Frame) {
 
 For a collision-aware controller, send its desired velocity to animation and let the movement system decide how far to travel. For a root-motion action, submit the displacement of the clip to the [character sweep](physics.md) before moving a solid kinematic body. The selector itself never moves a body. A phase jump suppresses markers and root displacement from skipped portions of the clip.
 
-This example runs a non-looping `walk` action with stripped XZ movement. The simulation does not pass the root displacement to scripts yet, so the script takes it from the clip's clock. It uses the previous playback interval even on the tick when the clip reaches its end. The final displacement therefore reaches the sweep. Keeping the animation clock independent of the achieved distance allows a blocked action to finish.
+This example runs a non-looping `walk` action with stripped XZ movement. `rootDelta` is what the root of the clip went in the last tick, in world axes, also on the tick when the clip reaches its end. The final displacement therefore reaches the sweep. Keeping the animation clock independent of the achieved distance allows a blocked action to finish.
 
 ```venom
-/// The length of the clip and how far it goes, from the last row of its motion table.
-const LENGTH: f32 = 1.1f32
-const DISTANCE: f32 = 1.2f32
+@derive(std.Json)
+pub struct State { pub done: bool = false }
 
 @derive(std.Json)
-pub struct State { pub seconds: f32 = 0.0f32, pub done: bool = false }
+struct Played { clipEnded: bool, rootDelta: [f32; 3] }
 
 @derive(std.Json)
 struct Rest { velocity: [f32; 3] }
@@ -112,13 +111,10 @@ struct Sweep { displacement: [f32; 3], stepHeight: f32 }
 struct Move { r#type: str, value: Sweep }
 
 pub fn step(mut s: State, mut f: pe.Frame) {
-    let guide = f.look("guide")
-    if f.text(guide.clip) == "walk" && !s.done {
-        let ahead = DISTANCE * (guide.seconds - s.seconds) / LENGTH
-        let actions: Vec<Move> = [Move { r#type: "moveAndSlide", value: Sweep { displacement: [0.0f32, 0.0f32, ahead], stepHeight: 0.0f32 } }]
+    if !s.done && f.text(f.look("guide").clip) == "walk" && f.read<str, Played>("guide", "Animation") is .Some(walk) {
+        let actions: Vec<Move> = [Move { r#type: "moveAndSlide", value: Sweep { displacement: walk.rootDelta, stepHeight: 0.0f32 } }]
         f.set_field("guide", "actions", actions)
-        s.seconds = guide.seconds
-        s.done = guide.seconds >= LENGTH
+        s.done = walk.clipEnded
     }
     if s.done {
         f.set_field("guide", "animation", Resting { locomotion: Rest { velocity: [0.0f32, 0.0f32, 0.0f32] } })
