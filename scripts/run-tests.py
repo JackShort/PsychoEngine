@@ -272,6 +272,10 @@ def main():
     if by_hand:
         entries = [e for e in entries if e[0] not in by_hand]
         print(f"Need arguments, not run: {', '.join(by_hand)}", file=sys.stderr)
+    elsewhere = [name for name, meta in entries if "windows" in meta["requires"] and sys.platform != "win32"]
+    if elsewhere:
+        entries = [e for e in entries if e[0] not in elsewhere]
+        print(f"Need Windows, not run: {', '.join(elsewhere)}", file=sys.stderr)
     if not entries and not run_venom:
         print("No tests matched selection.", file=sys.stderr)
         return 2
