@@ -93,7 +93,7 @@ priv fn CcdMover.travel(a: CcdMover, b: CcdMover, dt: f64) -> f64 {
 /// its speculative distance, so a slower pair needs no sweep, however thin its bodies are.
 @deterministic
 fn ccd_pair_outruns(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terrain: bool, dt: f64, ahead: f64) -> bool {
-    if ahead <= 0.0 || a.sensor || b.sensor || (a.frame is .Some(_)) || (b.frame is .Some(_)) { return true }
+    if ahead <= 0.0 || a.senses(b) || (a.frame is .Some(_)) || (b.frame is .Some(_)) { return true }
     let ma = ccd_mover(entries, a)
     if is_terrain {
         return (ma.v.length() + ma.w.length() * ma.reach) * dt > ahead
@@ -149,6 +149,10 @@ pub fn needs_bullet_toi(
     let dt = rules.tick_dt
     let threshold = 0.5 * rules.spec_cfg
     let any_sensor = false
+    // The layers that bodies pass through: those of all, those of the swept ones, and where the swept ones are
+    let overlaps = 0u32
+    let ccd_overlaps = 0u32
+    let ccd_layers = 0u32
     let ccd_idx = Vec.new<u64>()
     let ccd_bnd = Vec.new<f64>()
     let fast_non = Vec.new<u64>()
@@ -157,7 +161,10 @@ pub fn needs_bullet_toi(
         let r = bodies[i]
         if !r.enabled { continue }
         if r.sensor { any_sensor = true }
+        overlaps = overlaps | r.overlaps
         if r.ccd {
+            ccd_overlaps = ccd_overlaps | r.overlaps
+            ccd_layers = ccd_layers | r.layer
             let bound = ccd_travel_bound(entries, bodies, r, rules.gravity, dt)
             if bound > threshold { return true }
             ccd_idx.push(i)
@@ -213,7 +220,7 @@ pub fn needs_bullet_toi(
         }
     }
 
-    if any_sensor {
+    if any_sensor || overlaps != 0u32 {
         let ccd_boxes = Vec.with_capacity<Bounds>(ccd_idx.len())
         for k in 0u64..ccd_idx.len() {
             let r = bodies[ccd_idx[k]]
@@ -223,7 +230,8 @@ pub fn needs_bullet_toi(
         }
         for s in 0u64..end {
             let rs = bodies[s]
-            if !rs.enabled || !rs.sensor { continue }
+            let passes = ((rs.overlaps & ccd_layers) | (rs.layer & ccd_overlaps)) != 0u32
+            if !rs.enabled || (!rs.sensor && !passes) { continue }
             let sbnd = ccd_travel_bound(entries, bodies, rs, rules.gravity, dt)
             let acc = estimated_accel(bodies, rs, rules.gravity)
             let ds = rs.v.scale(dt).add(acc.scale(0.5 * dt * dt))
@@ -231,6 +239,7 @@ pub fn needs_bullet_toi(
             for k in 0u64..ccd_idx.len() {
                 let i = ccd_idx[k]
                 if i == s || (ccd_bnd[k] <= PHYS_MARGIN && sbnd <= PHYS_MARGIN) { continue }
+                if !rs.sensor && !bodies[i].overlaps_layer(rs) { continue }
                 let pair = ccd_canon(i, s)
                 if ccd_boxes[k].intersects(bs) && ccd_pairs_collide(bodies[i], rs, pair, excluded) {
                     return true
@@ -388,7 +397,7 @@ priv fn ccd_lookup(
 /// establish a time bound. Keep all sensor and inter-island pairs in order.
 @deterministic
 priv fn ccd_late_solid(entries: [std.Cow<BodyEntry>], bodies: [Rigid], pair: BodyPair) -> bool {
-    if pair.b + 1u64 == bodies.len() || bodies[pair.a].sensor || bodies[pair.b].sensor {
+    if pair.b + 1u64 == bodies.len() || bodies[pair.a].senses(bodies[pair.b]) {
         return false
     }
     let moving_a = bodies[pair.a].is_dynamic()
@@ -453,7 +462,7 @@ priv fn ccd_cast_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terr
     let be: view BodyEntry = entries[b.entry_idx.to_u64()].view()
     let bb: view Body = be.body.view()
     let bbt: view Built = be.built.view()
-    let protective = !a.sensor && !b.sensor && (a.is_dynamic() || b.is_dynamic())
+    let protective = !a.senses(b) && (a.is_dynamic() || b.is_dynamic())
     cast_moving_in(ab.shape, abt, rigid_motion(a, dt), bb.shape, bbt, rigid_motion(b, dt), plane, solved, limit, protective)
 }
 

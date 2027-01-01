@@ -95,6 +95,7 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,1
 | `shape` | Sphere of radius 0.5 | Local geometry. Mesh, convex and compound shapes can have offset vertices |
 | `enabled`, `sensor` | true, false | Disabled bodies disappear from collision and queries. Sensors generate contact events with zero impulse. |
 | `layer`, `mask` | 1, 4294967295 | Membership bits and accepted bits. Both `a.layer & b.mask` and `b.layer & a.mask` must be nonzero. Layer zero is invalid. |
+| `overlaps` | 0 | Layers that the body [passes through](#pass-through-some-layers) while it still reports contacts there |
 | `group` | 0 | Bodies sharing a nonzero group never collide with each other, whatever their layers. A ragdoll uses one group for its parts. |
 | `terrain` | true | Include the terrain layer if accepted by the mask. The `void` landform has no ground. |
 | `mass` | 1 | Kilograms, 0.001 to 1,000,000 |
@@ -130,7 +131,7 @@ Primitive dimensions range from 0.001 to 1,000 m. A capsule may have zero `halfH
 
 ## Motion and contacts
 
-A gameplay tick reads the last committed actors, searches and contacts. It changes actors by stable ID. Direct changes are `f.set_velocity`, `f.set_angular_velocity`, `f.impulse`, `f.force`, `f.torque` and `f.set_enabled`. On a kinematic body `f.set_translation` or `f.set_rotation` requests one tick of continuous motion unless `f.set_snap(who, true)` is called too. On a dynamic body `f.set_translation` teleports. Velocity and accumulated forces persist through an explicit teleport. `f.set_visible` changes rendering independently of `f.set_enabled`.
+A gameplay tick reads the last committed actors, searches and contacts. It changes actors by stable ID. Direct changes are `f.set_velocity`, `f.set_angular_velocity`, `f.impulse`, `f.force`, `f.torque`, `f.set_enabled` and `f.set_overlaps`. On a kinematic body `f.set_translation` or `f.set_rotation` requests one tick of continuous motion unless `f.set_snap(who, true)` is called too. On a dynamic body `f.set_translation` teleports. Velocity and accumulated forces persist through an explicit teleport. `f.set_visible` changes rendering independently of `f.set_enabled`.
 
 For precise ordering, supply a list of actions with `f.set_field(who, "actions", list)`, as in the example above. The host applies explicit transforms, a single optional [mass property change](mass-properties.md), remaining array entries in order, then the direct physical changes. A later velocity, teleport or target replaces a pending motion request. A change can include up to 32 physical actions.
 
@@ -146,6 +147,7 @@ For precise ordering, supply a list of actions with `f.set_field(who, "actions",
 | `wheel` | Suspension request below | Apply one wheel’s forces to a solid dynamic chassis |
 | `enabled` | Boolean | Disable or re-enable the body. Disabling clears pending drives and forces. |
 | `collisionFilter` | `{"layer":2,"mask":7,"group":4}` (all optional) | Update collision layer (nonzero), mask, and/or non-colliding group at runtime. |
+| `overlaps` | A mask of layers | Set the layers that the body [passes through](#pass-through-some-layers). Zero makes it solid to all again. |
 | `bodyScale` | Three positive numbers | Set absolute XYZ factors for a 3D collision shape about its local origin. |
 | `collisionShape` | A solid shape or `null` | Replace the collision geometry of a dynamic 3D body or restore its original geometry. |
 | `wake` | Omit `value` | Clear the sleep timer |
@@ -155,6 +157,16 @@ For precise ordering, supply a list of actions with `f.set_field(who, "actions",
 `play.inspect.contacts` contains one observation per pair touched during the tick. Each carries `a`, `b`, `phase`, `sensor`, `point`, `normal`, `penetration` and `impulse`, plus optional rich impact metadata omitted when zero or absent: `tangentImpulse` (cumulative tangential friction impulse magnitude in N·s), `closingSpeed` (pre-solve closing speed along the normal in m/s), `tangentSpeed` (pre-solve tangential slip speed in m/s), `partA`/`partB` (zero-based compound part indices), and `surfaceA`/`surfaceB` (resolved physical surface identifiers on each body or `@terrain`). Body IDs are sorted. Ground is always `b = "@terrain"`. The normal points from B toward A. The point lies midway between the deepest contact witnesses. Impulse sums normal response across the tick. The next call of a script has the same contacts in `f.contacts()`, as a list of `pe.Contact`. There `me` is the actor of a behavior, or A in the world script, and `other` is the one it touches.
 
 `begin` means newly touched, `stay` means also touched during the preceding tick, and `end` means the first tick with no touch. A fast sensor traversal can therefore begin and end on consecutive ticks. `run.events` records `contact.begin`, `contact.end`, `trigger.begin` and `trigger.end`. Static pairs are skipped. Resting contacts have a 0.25 mm tolerance. The solver suppresses bounce below a closing speed of 0.5 m/s.
+
+### Pass through some layers
+
+Everything passes through a sensor. `overlaps` does this for chosen layers only: it is a mask of the layers that a body passes through. Two bodies overlap when either of them names the layer of the other. Such a pair reports `begin`, `stay` and `end` with its point, normal, `closingSpeed` and `tangentSpeed`, with `sensor: true` and an impulse of zero. Nothing holds it apart, rubs on it or stops it on its way, and its contacts reach `on_trigger` instead of `on_contact`. All other pairs of the body stay solid. A blade can pass through bodies on one layer and report each of them, while it still stops at walls and at other blades. With `ccd` it also reports the bodies that it passes between two ticks.
+
+`layer`, `mask` and `group` come first: a pair that they rule out reports nothing. Terrain is never overlapped. Use `terrain: false` for that. A character that moves with `moveAndSlide` and the wheels of a vehicle pass through the same bodies. Queries such as rays ignore `overlaps` and find the body.
+
+Change the mask with `f.set_overlaps(who, layers)`, or with the action of the same name between other actions. The change holds until the next one, also when a pool gives the actor out again. Setting a new mask wakes the body and what rests with it. Setting the same mask again does nothing, so a script may call it every tick.
+
+A pair that touches while it changes goes on with `stay`, and its `sensor` says what it is from that tick on. There is no extra `end` and `begin`. An `end` has the `sensor` of the last touch. A pair that becomes solid starts without stored impulses and is pushed apart if it is still deep inside. Wait for its `end` if that is not wanted.
 
 ### Locate a contact on a moving body
 

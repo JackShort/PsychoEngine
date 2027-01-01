@@ -1,0 +1,404 @@
+/// A body that passes through the layers it names, reports what it passes, and stays solid to all others.
+namespace world
+
+priv const BLADE: u32 = 2u32
+priv const FLESH: u32 = 4u32
+priv const WALL: u32 = 8u32
+
+priv fn no_ground() -> Terrain {
+    let t = Terrain.default()
+    t.form = .Void
+    t
+}
+
+priv fn cube(layer: u32, half: [f32; 3]) -> Body {
+    let b = Body.default()
+    b.shape = .Box { half_extents: half }
+    b.layer = layer
+    b
+}
+
+priv fn blade(speed: f32) -> Body {
+    let b = cube(BLADE, [0.1f32, 0.1f32, 0.1f32])
+    b.overlaps = FLESH
+    b.velocity = [speed, 0.0f32, 0.0f32]
+    b
+}
+
+/// A blade that flies from the left at a box at the origin, without gravity.
+priv fn cut_scene(speed: f32, ccd: bool) -> Physics needs { std.test.Asserts } {
+    let w = Physics.default()
+    w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let b = blade(speed)
+    b.ccd = ccd
+    assert w.insert("blade", b, [-1.0f32, 0.0f32, 0.0f32], LEVEL) is .Ok(_)
+    assert w.insert("flesh", cube(FLESH, [0.2f32, 1.0f32, 1.0f32]), [0.0f32, 0.0f32, 0.0f32], LEVEL) is .Ok(_)
+    w
+}
+
+priv fn event_of(w: Physics, a: str, b: str) -> Option<ContactEvent> {
+    for i in 0u64..w.events.len() {
+        if w.events[i].a == a && w.events[i].b == b { return .Some(w.events[i].clone()) }
+    }
+    .None
+}
+
+/// A world goes on in the same way after its state was written and read.
+priv fn kept(w: Physics) -> Physics needs { std.test.Asserts } {
+    let text = w.snapshot_json()
+    let .Ok(back) = Physics.from_snapshot_json(text) else {
+        assert false
+        return w.clone_physics()
+    }
+    assert back.snapshot_json() == text
+    back
+}
+
+test "a slow blade goes through a body and reports it from its first touch to its last" {
+    let w = cut_scene(6.0f32, false)
+    let begun = 0u32
+    let stayed = 0u32
+    let ended = 0u32
+    for tick in 1u32..30u32 {
+        assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_)
+        if event_of(w, "blade", "flesh") is .Some(e) {
+            assert e.sensor && e.impulse == 0.0f32 && e.tangent_impulse == 0.0f32
+            match e.phase {
+                .Begin => {
+                    begun += 1u32
+                    assert std.f32.abs(e.closing_speed - 6.0f32) < 0.01f32 && e.normal[0u64] < -0.99f32
+                }
+                .Stay => stayed += 1u32
+                .End => ended += 1u32
+            }
+        }
+        w = kept(w)
+    }
+    assert begun == 1u32 && stayed > 3u32 && ended == 1u32
+    let .Some(b) = w.pose("blade") else { assert false; return }
+    let .Some(f) = w.pose("flesh") else { assert false; return }
+    assert b.velocity == [6.0f32, 0.0f32, 0.0f32] && b.angular_velocity == [0.0f32, 0.0f32, 0.0f32]
+    assert std.f32.abs(b.translation[0u64] - (-1.0f32 + 29.0f32 * 6.0f32 / 60.0f32)) < 0.001f32
+    assert f.translation == [0.0f32, 0.0f32, 0.0f32] && f.velocity == [0.0f32, 0.0f32, 0.0f32]
+}
+
+test "a blade that skips a body within one substep still reports it, and is not held up" {
+    // 240 m/s is a metre a substep, and the two are 0.6 m thick together
+    for swapped in [false, true] {
+        let w = cut_scene(240.0f32, true)
+        if swapped {
+            // It makes no difference which of the two names the other
+            assert w.apply("blade", .Overlaps { layers: 0u32 }) is .Ok(_)
+            assert w.apply("flesh", .Overlaps { layers: BLADE }) is .Ok(_)
+        }
+        let begun = 0u32
+        let ended = 0u32
+        for tick in 1u32..5u32 {
+            assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_)
+            if event_of(w, "blade", "flesh") is .Some(e) {
+                assert e.sensor && e.impulse == 0.0f32
+                if e.phase is .Begin { begun += 1u32; assert e.closing_speed > 200.0f32 }
+                if e.phase is .End { ended += 1u32 }
+            }
+        }
+        assert begun == 1u32 && ended == 1u32
+        let .Some(b) = w.pose("blade") else { assert false; return }
+        let .Some(f) = w.pose("flesh") else { assert false; return }
+        assert b.velocity == [240.0f32, 0.0f32, 0.0f32]
+        assert std.f32.abs(b.translation[0u64] - 15.0f32) < 0.01f32
+        assert f.translation == [0.0f32, 0.0f32, 0.0f32] && f.velocity == [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+test "a swept blade misses no sheet, however thin both are and however fast it is" {
+    for speed in [0.3f32, 0.9f32, 2.0f32, 5.0f32, 11.0f32, 47.0f32, 300.0f32] {
+        let w = Physics.default()
+        w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+        let edge = blade(speed)
+        edge.ccd = true
+        edge.shape = .Box { half_extents: [0.001f32, 0.1f32, 0.1f32] }
+        // So that it meets the last sheet within the ticks below, and the first not in a resting tick
+        let sheet = cube(FLESH, [0.001f32, 1.0f32, 1.0f32])
+        let gap = speed * 0.07f32
+        assert w.insert("blade", edge, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+        for i in 1u32..4u32 { assert w.insert("sheet$i", sheet, [gap * i.to_f32() + 0.01f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_) }
+        let begun = 0u32
+        let ended = 0u32
+        for tick in 1u32..30u32 {
+            assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_)
+            for i in 0u64..w.events.len() {
+                assert w.events[i].sensor
+                if w.events[i].phase is .Begin { begun += 1u32; assert std.f32.abs(w.events[i].closing_speed - speed) < 0.001f32 }
+                if w.events[i].phase is .End { ended += 1u32 }
+            }
+        }
+        std.test.assert_eq("begun at ${speed} m/s", begun, 3u32)
+        std.test.assert_eq("ended at ${speed} m/s", ended, 3u32)
+        let .Some(b) = w.pose("blade") else { assert false; return }
+        // A stored speed is a multiple of 2⁻²⁰ m/s
+        assert std.f32.abs(b.velocity[0u64] - speed) < 0.0001f32 && b.velocity[1u64] == 0.0f32 && b.velocity[2u64] == 0.0f32
+    }
+}
+
+test "a blade that passes through a body stops at the wall behind it in the same step" {
+    for speed in [12.0f32, 240.0f32] {
+        let w = cut_scene(speed, true)
+        let wall = cube(WALL, [0.05f32, 2.0f32, 2.0f32])
+        wall.kind = .Static
+        assert w.insert("wall", wall, [1.0f32, 0.0f32, 0.0f32], LEVEL) is .Ok(_)
+        let passed = false
+        let struck = false
+        let same = false
+        for tick in 1u32..30u32 {
+            assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_)
+            let now = false
+            if event_of(w, "blade", "flesh") is .Some(e) { assert e.sensor; passed = true; now = true }
+            if event_of(w, "blade", "wall") is .Some(e) && !(e.phase is .End) {
+                assert !e.sensor
+                if e.impulse > 0.0f32 { struck = true }
+                if now { same = true }
+            }
+            let .Some(b) = w.pose("blade") else { assert false; return }
+            assert b.translation[0u64] < 0.87f32
+        }
+        assert passed && struck && (speed < 100.0f32 || same)
+        let .Some(f) = w.pose("flesh") else { assert false; return }
+        assert f.translation == [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+/// A box that rests on a fixed platform.
+priv fn resting(kind: BodyKind) -> Physics needs { std.test.Asserts } {
+    let w = Physics.default()
+    let platform = cube(WALL, [2.0f32, 0.1f32, 2.0f32])
+    platform.kind = kind
+    assert w.insert("platform", platform, [0.0f32, 0.0f32, 0.0f32], LEVEL) is .Ok(_)
+    assert w.insert("box", cube(FLESH, [0.2f32, 0.2f32, 0.2f32]), [0.0f32, 0.3f32, 0.0f32], LEVEL) is .Ok(_)
+    w
+}
+
+test "a pair that changes between solid and passing goes on with stay, and its sensor flag follows" {
+    let w = resting(.Kinematic)
+    for tick in 1u32..11u32 { assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_) }
+    let .Some(solid) = event_of(w, "box", "platform") else { assert false; return }
+    assert solid.phase is .Stay && !solid.sensor && solid.impulse > 0.0f32
+
+    // The stored impulses are still those of a solid pair until the next step
+    assert w.apply("box", .Overlaps { layers: WALL }) is .Ok(_)
+    w = kept(w)
+    assert w.step_at(no_ground(), -1000.0f32, 11u32) is .Ok(_)
+    let .Some(through) = event_of(w, "box", "platform") else { assert false; return }
+    assert through.phase is .Stay && through.sensor && through.impulse == 0.0f32
+    assert w.contact_impulses.len() == 0u64
+    let .Some(falling) = w.pose("box") else { assert false; return }
+    assert falling.velocity[1u64] < -0.1f32 && !falling.grounded
+
+    assert w.apply("box", .Overlaps { layers: 0u32 }) is .Ok(_)
+    w = kept(w)
+    let begun = 0u32
+    for tick in 12u32..40u32 {
+        assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_)
+        let .Some(e) = event_of(w, "box", "platform") else { assert false; return }
+        assert e.phase is .Stay && !e.sensor
+        if e.phase is .Begin { begun += 1u32 }
+    }
+    assert begun == 0u32
+    let .Some(back) = w.pose("box") else { assert false; return }
+    assert back.grounded && std.f32.abs(back.translation[1u64] - 0.3f32) < 0.01f32
+
+    // An end keeps what the last touch was, also when the mask has changed since
+    assert w.apply("box", .Overlaps { layers: WALL }) is .Ok(_)
+    let ended = false
+    for tick in 40u32..100u32 {
+        assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_)
+        if event_of(w, "box", "platform") is .Some(e) && e.phase is .End {
+            assert e.sensor && !ended
+            ended = true
+            assert w.apply("box", .Overlaps { layers: 0u32 }) is .Ok(_)
+            w = kept(w)
+        }
+    }
+    assert ended
+}
+
+test "a new mask wakes what rests, and the same mask again wakes nobody" {
+    for kind in [BodyKind.Static, BodyKind.Kinematic] {
+        for who in ["platform", "box"] {
+            let w = resting(kind)
+            for tick in 1u32..100u32 { assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_) }
+            let .Some(asleep) = w.pose("box") else { assert false; return }
+            assert asleep.sleeping
+            let before = w.fingerprint()
+            let version = w.body_revision
+            assert w.apply(who, .Overlaps { layers: 0u32 }) is .Ok(_)
+            assert w.fingerprint() == before && w.body_revision == version
+            assert w.apply(who, .Overlaps { layers: if who == "box" { WALL } else { FLESH } }) is .Ok(_)
+            assert w.body_revision != version
+            let all = w.visits_all()
+            for tick in 100u32..130u32 {
+                assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_)
+                assert all.step_at(no_ground(), -1000.0f32, tick) is .Ok(_)
+                assert w.digest_u64() == all.digest_u64()
+            }
+            let .Some(fallen) = w.pose("box") else { assert false; return }
+            assert !fallen.sleeping && fallen.translation[1u64] < -0.5f32
+        }
+    }
+}
+
+test "a blade inside a sleeping body leaves it asleep" {
+    let w = resting(.Static)
+    for tick in 1u32..100u32 { assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_) }
+    let b = blade(3.0f32)
+    b.gravity_scale = 0.0f32
+    assert w.insert("blade", b, [-1.0f32, 0.3f32, 0.0f32], LEVEL) is .Ok(_)
+    let met = 0u32
+    for tick in 100u32..140u32 {
+        assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_)
+        if event_of(w, "blade", "box") is .Some(e) { assert e.sensor; met += 1u32 }
+        let .Some(box) = w.pose("box") else { assert false; return }
+        assert box.sleeping || tick < 102u32
+    }
+    assert met > 5u32
+}
+
+test "filters come first, and the ground is never passed through" {
+    let w = cut_scene(6.0f32, true)
+    assert w.apply("flesh", .CollisionFilter { layer: .None, mask: .Some(WALL), group: .None }) is .Ok(_)
+    for tick in 1u32..30u32 {
+        assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_)
+        assert w.events.is_empty()
+    }
+    let g = Physics.default()
+    let b = blade(0.0f32)
+    b.overlaps = std.u32.MAX
+    let flat = Terrain.flat(0.0f32)
+    assert g.insert("blade", b, [0.0f32, 0.5f32, 0.0f32], LEVEL) is .Ok(_)
+    for tick in 1u32..60u32 { assert g.step_at(flat, -1000.0f32, tick) is .Ok(_) }
+    let .Some(p) = g.pose("blade") else { assert false; return }
+    assert p.grounded && std.f32.abs(p.translation[1u64] - 0.1f32) < 0.01f32
+    let .Some(e) = event_of(g, "blade", GROUND_ID) else { assert false; return }
+    assert !e.sensor
+}
+
+test "a walking body passes through what it names, and a ray still finds it" {
+    for through in [false, true] {
+        let w = Physics.default()
+        let hero = cube(BLADE, [0.2f32, 0.5f32, 0.2f32])
+        hero.kind = .Kinematic
+        hero.overlaps = if through { FLESH } else { 0u32 }
+        assert w.insert("hero", hero, [0.0f32, 0.0f32, 0.0f32], LEVEL) is .Ok(_)
+        let post = cube(FLESH, [0.2f32, 1.0f32, 1.0f32])
+        post.kind = .Static
+        assert w.insert("post", post, [1.0f32, 0.0f32, 0.0f32], LEVEL) is .Ok(_)
+        for tick in 1u32..40u32 {
+            let m = CharacterMove.default()
+            m.displacement = [0.05f32, 0.0f32, 0.0f32]
+            assert w.apply("hero", .MoveAndSlide { request: m }) is .Ok(_)
+            assert w.step_at(no_ground(), -1000.0f32, tick) is .Ok(_)
+        }
+        let .Some(p) = w.pose("hero") else { assert false; return }
+        assert if through { p.translation[0u64] > 1.9f32 } else { p.translation[0u64] < 0.61f32 }
+        let filter = QueryFilter.default()
+        filter.layer = BLADE
+        let .Ok(hits) = w.query(no_ground(), .Ray { origin: [1.0f32, 5.0f32, 0.0f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 10.0f32, filter }) else { assert false; return }
+        assert hits.len() == 1u64 && hits[0u64].id == "post"
+    }
+}
+
+test "only a body that passes through something says so in its text" {
+    let w = resting(.Static)
+    let before = w.snapshot_json()
+    let (_, at) = w.find_body("box")
+    let plain = hash_body(w.entries[at].view().body.view())
+    assert !before.contains("overlaps")
+    assert w.apply("box", .Overlaps { layers: 5u32 }) is .Ok(_)
+    assert w.snapshot_json().contains("\"mask\":4294967295,\"overlaps\":5,\"terrain\"")
+    assert hash_body(w.entries[at].view().body.view()) != plain
+    assert w.apply("box", .Overlaps { layers: 0u32 }) is .Ok(_)
+    assert w.snapshot_json() == before
+    assert hash_body(w.entries[at].view().body.view()) == plain
+
+    let issues = Vec.new<Issue>()
+    let .Ok(good) = json_parse("{\"overlaps\":4294967295}") else { assert false; return }
+    assert Body.from_json(move good, "Body", mut issues) is .Some(b) && b.overlaps == std.u32.MAX && issues.is_empty()
+    for text in ["{\"overlaps\":-1}", "{\"overlaps\":4294967296}", "{\"overlaps\":1.5}", "{\"overlaps\":\"flesh\"}"] {
+        let .Ok(bad) = json_parse(text) else { assert false; return }
+        issues.clear()
+        assert Body.from_json(move bad, "Body", mut issues) is .None && issues.len() == 1u64
+    }
+    let .Ok(action) = json_parse("{\"type\":\"overlaps\",\"value\":6}") else { assert false; return }
+    issues.clear()
+    assert BodyAction.from_json(move action, "actions[0]", mut issues) is .Some(.Overlaps { layers }) && layers == 6u32
+}
+
+// --- The setter of a script
+
+priv struct CutterState { begun: u32 = 0u32, ended: u32 = 0u32, solid: u32 = 0u32 }
+priv fn cutter_start() -> CutterState { CutterState {} }
+priv fn cutter_step(mut s: CutterState, mut f: pe.Frame) {
+    for c in f.contacts() {
+        if !c.sensor { s.solid += 1u32 }
+        if c.sensor && c.phase == pe.PHASE_BEGIN { s.begun += 1u32 }
+        if c.sensor && c.phase == pe.PHASE_END { s.ended += 1u32 }
+    }
+    f.set_overlaps("blade", if f.tick < 40u32 { FLESH } else { 0u32 })
+    if f.tick == 1u32 { f.set_velocity("blade", [6.0f32, 0.0f32, 0.0f32]) }
+    if f.tick == 40u32 { f.set_velocity("blade", [-6.0f32, 0.0f32, 0.0f32]) }
+}
+priv fn cutter_report(s: CutterState) -> str { "{\"begun\":${s.begun},\"ended\":${s.ended},\"solid\":${s.solid}}" }
+priv struct Cutter { root: pe.World<CutterState> }
+impl pe.Game for Cutter {
+    fn enter(mut g: Cutter, move l: pe.Lent) -> i64 {
+        g.root.enter_recorded(move l, cutter_start, cutter_step, cutter_report)
+    }
+}
+impl GameFork for Cutter { fn fork_game(g: Cutter) -> Cutter { g.clone() } }
+priv fn cutter_guest(p: Project) -> Result<CompiledProgramModule<pe.BuiltIn<Cutter>>, str> {
+    CompiledProgramModule.start<pe.BuiltIn<Cutter>>(p, pe.BuiltIn.new<Cutter>(Cutter { root: pe.World.new<CutterState>() }), [], 42u32)
+}
+
+priv fn cutter_project() -> Result<Project, str> {
+    let game = r##"{"schema":1,"id":"cut","name":"Cut","scene":"main","seed":42,"tickLimit":300,"rules":"game","environment":{},"terrain":{"form":"void"},"play":{"physics":{"gravity":[0,0,0]}}}"##
+    let scene = r##"{"schema":1,"scene":"main","entities":[
+        {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"blade","name":"Blade","components":{"Transform":{"translation":[-1,0,0]},"Driver":{},"Body":{"shape":{"type":"box","halfExtents":[0.1,0.1,0.1]},"layer":2,"overlaps":1,"terrain":false}}},
+        {"id":"flesh","name":"Flesh","components":{"Transform":{"translation":[0,0,0]},"Body":{"shape":{"type":"box","halfExtents":[0.2,1,1]},"layer":4,"terrain":false}}}
+    ]}"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "")
+    let reading = read_project_playable(texts)
+    if reading.issues.len() > 0u64 { return .Err("${reading.issues[0].path}: ${reading.issues[0].message}") }
+    .Ok(move reading.project)
+}
+
+priv fn cutter_trip() -> Result<str, str> {
+    let p = cutter_project()?
+    let r = Run.start(p, "", VenomScriptModule.for_script("", "game"), 42u32)?
+    r.simulation = p.program_identity()
+    let (found, at) = r.state.play.physics.find_body("blade")
+    if !found || r.state.play.physics.entries[at].view().body.view().overlaps != 1u32 { return .Err("the scene's own mask is lost") }
+    let m = cutter_guest(p)?
+    for tick in 1u32..40u32 {
+        r.step_recorded(mut m)?
+        if r.state.play.physics.entries[at].view().body.view().overlaps != FLESH { return .Err("no mask after ${tick}") }
+    }
+    let .Some(flesh) = r.state.play.physics.pose("flesh") else { return .Err("no flesh") }
+    if flesh.translation != [0.0f32, 0.0f32, 0.0f32] { return .Err("the blade moved what it passed") }
+    for _ in 40u32..80u32 { r.step_recorded(mut m)? }
+    let .Some(hit) = r.state.play.physics.pose("flesh") else { return .Err("no flesh") }
+    if hit.velocity[0u64] >= 0.0f32 { return .Err("the blade is not solid again") }
+    let replay = r.replay_text(r.recording_text())?
+    let again = cutter_guest(p)?
+    if !replay.advance_recorded(mut again, 200u32)? { return .Err("the replay is not done") }
+    if replay.finish()?.digest() != r.digest() { return .Err("the replay differs") }
+    m.saved_world_state()
+}
+
+test "a script sets what a body passes through, every tick and in a replay" {
+    match cutter_trip() {
+        .Ok(seen) => assert seen.starts_with("{\"begun\":1,\"ended\":1,\"solid\":") && !seen.ends_with(":0}")
+        .Err(why) => std.test.assert_eq("cutter", why, "")
+    }
+}
