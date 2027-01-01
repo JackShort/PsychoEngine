@@ -90,7 +90,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [material-detail.md](material-detail.md) | Optional 1K and 2K material detail streaming (`settings.textureEdge`) for hero models and terrain. |
 | [graphics-memory.md](graphics-memory.md) | Separate memory pools for textures, geometry and shadows, and how the quality tier is chosen. |
 | [virtual-texturing.md](virtual-texturing.md) | On-demand GPU tile streaming for 4K material sources via virtual texturing. |
-| [blender-lightmaps.md](blender-lightmaps.md) | How a file carries UV2 lightmaps from Blender. This engine does not import them. |
+| [blender-lightmaps.md](blender-lightmaps.md) | Bake and import UV2 lightmaps from Blender through glTF (`asset.import` with `lightmap: true`). |
 | [fab.md](fab.md) | Search, inspect, consent to, acquire, import, and audit free Fab catalog assets with provenance tracking. |
 | [characters.md](characters.md) | Assemble modular characters from bodies, rigid socket props, and skinned outfits (`models.assemble`/`models.cast`). |
 | [metahuman.md](metahuman.md) | Import Epic MetaHuman characters with `.dna` facial rigs, corrective expressions, and LOD sections. |

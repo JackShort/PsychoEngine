@@ -3,6 +3,11 @@
 /// common attribution and budget checks.
 namespace pe_importers
 
+/// A stored model keeps the one pair of UVs that it is drawn with, so its second set is gone.
+priv fn lightmap_refusal(setting: str) -> pe_plugin.PluginError {
+    pe_plugin.refused("invalid_request", "settings.${setting}: a stored model keeps the lightmap that it was imported with. Choose it with asset.import, from the file", "{}")
+}
+
 fn prepare_model(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
     ctx.require_grant(.Stage, "models.prepare")?
     let id = mo_json_str(args, "id", "")
@@ -17,7 +22,13 @@ fn prepare_model(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> std.json
         .None => std.json.object().finish()
     }
     if !recipe.is_object() { fail pe_plugin.refused("invalid_request", "settings must be an object", "{}") }
-    for key in ["keepFoliage", "maps", "lightmap", "vertexColors", "skinMapEdge"] {
+    if recipe.get_view("lightmap") is .Some(v) && !(v is .Null) { fail lightmap_refusal("lightmap") }
+    if recipe.get_view("materials") is .Some(.Object { keys: names, values: rows }) {
+        for i in 0u64..names.len() {
+            if rows[i].get_view("lightmap") is .Some(v) && !(v is .Null) { fail lightmap_refusal("materials.${names[i]}.lightmap") }
+        }
+    }
+    for key in ["keepFoliage", "maps", "vertexColors", "skinMapEdge"] {
         if recipe.get_view(key) is .Some(v) && !(v is .Null) {
             fail pe_plugin.refused("invalid_request", "settings.${key}: this engine does not support it", "{}")
         }
