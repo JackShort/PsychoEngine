@@ -33,6 +33,7 @@ const PT_FLIP:u32=16u;   // wound inside out
 const PT_LEAF:u32=32u;   // normals that do not follow the face
 const PT_SKIN:u32=64u;
 const PT_MIRROR:u32=128u; // placed by a transform that mirrors
+const PT_TINTS:u32=512u;  // its code may say what light goes through it
 const PT_BODY:u32=256u;   // of a closed body, for a bake: nothing sees its inside
 
 // How a surface answers light, whatever material code it came from.
@@ -134,13 +135,6 @@ fn pt_masked(v:Varying,coverage:f32)->bool{
 /*OE_CUSTOM_MATERIAL_MASK*/
     return false;
 }
-fn pt_glass_depth(weight:f32)->f32{return mix(.18,.43,weight);}
-// How much longer than straight across a ray is in flat glass that it meets
-// at the cosine `c`.
-fn pt_glass_slant(c:f32,reflectance:f32)->f32{
-    let root=sqrt(reflectance);
-    return inverseSqrt(max(.04,1.-(1.-c*c)*sq((1.-root)/(1.+root))));
-}
 // How far texture coordinates move across `width` metres of a triangle.
 fn pt_uv_span(tri:PathTriangle,width:f32)->f32{
     let a=bitcast<u32>(tri.a.w)*PT_TRIANGLE;
@@ -197,16 +191,11 @@ fn pt_open(at_tri:PathTriangle,bary:vec2f,d:vec3f,width:f32,glass:bool)->vec3f{
         let c=max(abs(dot(normalize(cross(e1,e2)+vec3f(1e-20)),d)),.05);
         var tone=color.rgb;
         if kind<MODEL_LAYER_END&&loaded(kind-64u){tone*=baked(kind-64u,at,cone).base;}
-        // Each face of a solid takes half of what its thickness absorbs, and
-        // the way in alone what the glass holds back.
         let solid=(flags&PT_SOLID)!=0u;
         let into=(dot(cross(e1,e2),d)<0.)!=((flags&PT_FLIP)!=0u);
-        var across=pt_glass_slant(c,layer.reflectance);
+        var across=glass_slant(c,layer.reflectance);
         if solid{across=select(.5,.5*across,at_tri.c.w>0.);}
-        let kept=pow(clamp(tone,vec3f(.05),vec3f(.995)),vec3f(pt_glass_depth(layer.weight)*across));
-        let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-c,5.);
-        let clear=select(layer.weight,1.,solid&&!into);
-        return mix(vec3f(1.),kept*clear*(1.-fresnel)/select(1.+fresnel,1.,solid),opacity);
+        return mix(vec3f(1.),glass_passes(tone,layer.weight,layer.reflectance,c,across,solid,into),opacity);
     }
     return vec3f(1.-opacity);
 }
@@ -451,7 +440,7 @@ fn pt_surface(q:PathPoint,d:vec3f,first:bool,inside:bool)->PathSurface{
     }
     if family==2u&&m.layer.weight>0.{
         s.glass=m.layer.weight;s.glass_f0=m.layer.reflectance;
-        s.depth=pt_glass_depth(s.glass);
+        s.depth=glass_depth(s.glass);
         // main.wgsl blurs what shows through by the layer's own roughness: dirt
         // and wear in the texture dull the reflection alone.
         s.blur=clamp(sq(m.layer.rough),.0016,1.);

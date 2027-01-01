@@ -157,6 +157,7 @@ fn LampPlan.schedule(mut p: LampPlan) {
     // Those that gave their tile away come before all others that show nothing.
     let room = turns.empty
     for i in 0u64..count { if p.entries[i].at_once { room = less_or_zero(room, 1u64) } }
+    p.draw_panes(count)
     let slot = 0u64
     for i in 0u64..count {
         p.entries[i].valid = false
@@ -224,16 +225,70 @@ fn LampPlan.schedule(mut p: LampPlan) {
         if right { p.entries[i].exact = p.generation }
         if state == .Cached { p.hits += 1u64 }
         if late { p.held += 1u64 }
+        // Without the picture of its panes the face would show their light white.
+        let pane: Option<LampKey> = if p.entries[i].panes == 0u64 { .None } else { p.entries[i].pane_kept(p.hold) }
+        if p.entries[i].panes != 0u64 && (pane is .None || p.views.len() + 2u64 > LAMP_VIEWS) {
+            p.entries[i].state = .Proxy
+            p.waiting_for_depth += 1u64
+            p.waiting += 1u64
+            continue
+        }
         p.entries[i].valid = true
         let index = face_slot(key.lamp, key.face)
         p.face_words[index / 2u64] |= (p.views.len().to_u32() + 1u32) << (16u64 * (index % 2u64)).to_u32()
         if key.lamp.to_u64() >= LAMP_UNIFORM_LAMPS { p.overflow_faces_used = true }
-        p.views.push(LampViewGpu.from_tile(
+        let view = LampViewGpu.from_tile(
             from.clip, ShadowTile { x: tile.x, y: tile.y, size: tile.size }, p.edge,
             p.entries[i].near, p.entries[i].range, p.entries[i].half,
+        )
+        let .Some(seen) = pane else { p.views.push(view); continue }
+        let .Some(beside) = p.entries[i].pane_tile else { p.views.push(view); continue }
+        // Its panes follow it, as they were drawn.
+        view.tile |= SHADOW_TILE_PANES
+        p.views.push(view)
+        p.views.push(LampViewGpu.from_tile(
+            seen.clip, ShadowTile { x: beside.x, y: beside.y, size: beside.size }, p.edge,
+            p.entries[i].near, seen.stand.range, seen.stand.half,
         ))
+        p.pane_views += 1u64
     }
     p.slots_used = slot
+}
+
+@derive(Copy)
+priv struct PaneTurn { at: u64, bare: bool, drawn: u64 }
+
+/// Choose which faces draw their panes: all that have nothing to show, then those that show
+/// them as they were, the oldest first. A face has few of them, so whether they move makes
+/// no difference, and none are kept apart.
+priv fn LampPlan.draw_panes(mut p: LampPlan, requested: u64) {
+    let due: Vec<PaneTurn> = []
+    for i in 0u64..requested {
+        let e = p.entries[i]
+        if e.panes == 0u64 { continue }
+        let .Some(tile) = e.pane_tile else { continue }
+        let kept = e.pane_kept(p.hold)
+        if kept == Option.Some(e.pane_wanted(tile)) { continue }
+        due.push(PaneTurn { at: i, bare: kept is .None, drawn: e.pane_drawn })
+    }
+    if due.is_empty() { return }
+    due.sort_by { a, b => if a.bare != b.bare { if a.bare { .Less } else { .Greater } } else { a.drawn.cmp(b.drawn) } }
+    let take = std.num.min(due.len(), p.budget.empty)
+    for n in 0u64..take {
+        let i = due[n].at
+        let .Some(tile) = p.entries[i].pane_tile else { continue }
+        let now = p.entries[i].pane_wanted(tile)
+        p.pane_draws.push(LampDraw {
+            slot: p.pane_draws.len(), tile
+            clip: now.clip
+            axis: now.stand.axis
+            volume: LampVolume.new(now.clip, now.stand.origin, now.stand.range, now.stand.half)
+            origin: now.stand.origin, range: now.stand.range
+        })
+        p.entries[i].pane_shown = .Some(now)
+        p.entries[i].pane_drawn = p.generation
+    }
+    p.waiting += due.len() - take
 }
 
 /// Mirror the most important valid faces of the first 64 lamps into
@@ -282,7 +337,9 @@ priv fn LampPlan.exported(p: LampPlan, face: LampLayer) -> Option<u64> {
 }
 
 /// All requested faces using a proxy, including tiles waiting for depth.
-pub fn LampPlan.fallback(p: LampPlan) -> u64 { p.requested - p.views.len() }
+pub fn LampPlan.fallback(p: LampPlan) -> u64 { p.requested - p.shown() }
+/// How many faces show their shadow map.
+priv fn LampPlan.shown(p: LampPlan) -> u64 { p.views.len() - p.pane_views }
 pub fn LampPlan.free_texels(p: LampPlan) -> u64 { p.tiles.free_texels() }
 
 priv fn write_shadow_modes_report(mut w: std.json.Writer, p: LampPlan, proxy_uses_mesh_tracing: bool) {
@@ -293,8 +350,8 @@ priv fn write_shadow_modes_report(mut w: std.json.Writer, p: LampPlan, proxy_use
     w.field_u64("proxy", p.mode_counts[0u64])
     w.field_u64("map", p.mode_counts[1u64])
     w.field_u64("none", p.mode_counts[2u64])
-    w.field_u64("mappedViews", p.views.len())
-    w.field_u64("fallbackFaces", std.u64.saturating_sub(p.requested, p.views.len()))
+    w.field_u64("mappedViews", p.shown())
+    w.field_u64("fallbackFaces", std.u64.saturating_sub(p.requested, p.shown()))
     w.field_bool("mapsEnabled", p.maps_enabled)
     w.field_bool("proxyUsesMeshTracing", proxy_uses_mesh_tracing)
     w.end_object()
@@ -352,7 +409,9 @@ pub fn LampPlan.report_json(p: LampPlan) -> str {
     w.field_u64("emptyBudget", p.budget.empty)
     w.field_u64("compositionBudget", p.budget.composed)
     w.field_u64("requests", p.requested)
-    w.field_u64("views", p.views.len())
+    w.field_u64("views", p.shown())
+    w.field_u64("glassViews", p.pane_views)
+    w.field_u64("glassDrawn", p.pane_draws.len())
     w.field_u64("cached", p.hits)
     w.field_u64("held", p.held)
     w.field_u64("updated", p.updates.len())
@@ -405,6 +464,7 @@ pub fn LampPlan.report_json(p: LampPlan) -> str {
         w.field_u64("ageFrames", e.age.to_u64())
         w.field_u64("swayFrames", if e.valid { p.generation - e.exact } else { 0u64 })
         w.field_bool("actors", e.actors != 0u64)
+        w.field_u64("glassTexels", if e.pane_tile is .Some(g) { g.size.to_u64() } else { 0u64 })
         w.field_bool("clusters", e.cut)
         w.field_u64("cutTurn", e.look.turn)
         let state_str = match e.state {

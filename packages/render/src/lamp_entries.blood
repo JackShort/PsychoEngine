@@ -124,6 +124,9 @@ pub struct LampCaster {
     /// How far any of it got since the last frame, at most, in metres. Only
     /// moving casters are asked for it.
     pub step: f32
+    /// Whether light goes through it and takes its colour. It stands in the
+    /// picture of the panes then, and not in the depth.
+    pub pane: bool = false
 }
 
 /// Which cut a face draws its clustered casters from.
@@ -259,6 +262,26 @@ pub struct LampEntry {
     /// Where the lamp stands, and whether the frame moved since it was drawn.
     priv origin: pe_math.Vec3
     priv carried: bool
+    /// Stamp of the panes that the light of the face goes through this frame,
+    /// or zero, and the tile with their colours and the distance of the nearest.
+    pub panes: u64
+    pub pane_tile: Option<LampTile>
+    /// The panes under that tile, and the generation that drew them.
+    priv pane_shown: Option<LampKey>
+    priv pane_drawn: u64
+}
+
+/// What the picture of its panes must match this frame.
+fn LampEntry.pane_wanted(e: LampEntry, tile: LampTile) -> LampKey {
+    LampKey { group: e.panes ^ tile.place(), sway: 0u64, ..e.key }
+}
+
+/// The picture of its panes that the face can show. With `hold` it may be a little behind them.
+fn LampEntry.pane_kept(e: LampEntry, hold: bool) -> Option<LampKey> {
+    let .Some(tile) = e.pane_tile else { return .None }
+    let .Some(k) = e.pane_shown else { return .None }
+    let now = e.pane_wanted(tile)
+    if k == now || (hold && k.serves(now)) { .Some(k) } else { .None }
 }
 
 /// What the static depth in `tile` must match this frame.
@@ -297,6 +320,9 @@ fn LampEntry.forget(mut e: LampEntry) {
     e.shown = .None
 }
 
+/// Whether the face has any place in the atlas.
+fn LampEntry.placed(e: LampEntry) -> bool { e.tile is .Some(_) || e.pane_tile is .Some(_) }
+
 /// One face to draw this frame. `slot` names its pose uniform.
 @derive(Copy)
 pub struct LampDraw {
@@ -305,6 +331,9 @@ pub struct LampDraw {
     pub clip: pe_math.Mat4
     pub axis: pe_math.Vec3
     pub volume: LampVolume
+    /// Where the lamp stands and how far it reaches. Only panes are drawn with them.
+    pub origin: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub range: f32 = 0.0f32
 }
 
 /// The space one lamp face draws, to leave out the casters outside it.

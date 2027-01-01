@@ -61,18 +61,27 @@ pub fn LampPlan.plan(mut p: LampPlan, lamps: [art.RadianceLight], camera: LampCa
 priv fn LampPlan.size_for_requests(mut p: LampPlan, requests: [LampRequest]) {
     let largest = p.budget.largest.to_u64()
     let n = std.num.min(requests.len(), LAMP_VIEWS)
-    let (demand, kept) = (0u64, 0u64)
+    let (demand, kept, panes) = (0u64, 0u64, 0u64)
     for i in 0u64..n {
         let r = requests[i]
         let want = r.want
-        demand += lamp_area(largest, want)
-        let level = want
+        demand += lamp_area(largest, want) * r.tiles()
+        let (level, pane) = (want, want)
         if p.faces_at.get(r.key.lamp, r.key.face) is .Some(at) {
             if p.entries[at].tile is .Some(t) { level = std.num.min(t.level + 1u32, want) }
+            if p.entries[at].pane_tile is .Some(t) { pane = std.num.min(t.level + 1u32, want) }
         }
         kept += lamp_area(largest, level)
+        if r.panes != 0u64 {
+            kept += lamp_area(largest, pane)
+            panes += 1u64
+        }
     }
-    p.finish_size(demand, kept, n)
+    if p.fixed && panes > 0u64 && !p.glazed {
+        p.glazed = true
+        p.resize = p.film_edge()
+    }
+    p.finish_size(demand, kept, n + panes)
 }
 
 priv fn LampPlan.finish_size(mut p: LampPlan, demand: u64, kept: u64, count: u64) {
@@ -110,15 +119,17 @@ pub fn LampPlan.apply_resize(mut p: LampPlan) -> Option<Vec<LampMove>> {
     let tiles = LampTiles.new(edge, std.num.min(p.budget.largest, edge), p.budget.levels())
     let moves: Vec<LampMove> = []
     let largest = std.num.min(p.budget.largest, edge).to_u64()
-    // The level that each entry gets, and `levels` for none.
+    // The level that the tile of each entry gets, then the one of its panes, and
+    // `levels` for none.
     let none = p.budget.levels()
     let level: Vec<u32> = []
     for i in 0u64..p.entries.len() {
         level.push(match p.entries[i].tile { .Some(t) => t.level, .None => none })
+        level.push(match p.entries[i].pane_tile { .Some(t) => t.level, .None => none })
         // What waits to take over finds its place in the new one.
         p.entries[i].next = .None
     }
-    let requested = p.seen_now()
+    let requested = p.seen_now() * 2u64
     let total = 0u64
     for i in 0u64..requested {
         if level[i] != none { total += lamp_area(largest, level[i]) }
@@ -127,7 +138,7 @@ pub fn LampPlan.apply_resize(mut p: LampPlan) -> Option<Vec<LampMove>> {
     let i = requested
     while i > 0u64 && total > whole {
         i -= 1u64
-        if level[i] != none && level[i] < p.entries[i].want {
+        if level[i] != none && level[i] < p.entries[i / 2u64].want {
             total -= lamp_area(largest, level[i]) - lamp_area(largest, level[i] + 1u32)
             level[i] += 1u32
         }
@@ -136,11 +147,21 @@ pub fn LampPlan.apply_resize(mut p: LampPlan) -> Option<Vec<LampMove>> {
     // that order, square tiles of halving sizes pack a quadtree fully.
     for parked in 0u32..2u32 {
         for l in 0u32..none {
-            let (from, to) = if parked == 0u32 { (0u64, requested) } else { (requested, p.entries.len()) }
-            for i in from..to {
-                if level[i] != l { continue }
+            let (from, to) = if parked == 0u32 { (0u64, requested) } else { (requested, level.len()) }
+            for at in from..to {
+                if level[at] != l { continue }
+                let (i, pane) = (at / 2u64, at % 2u64 == 1u64)
+                let new: Option<LampTile> = if moves.len() < 2u64 * LAMP_VIEWS { tiles.take(l) } else { .None }
+                if pane {
+                    let .Some(old) = p.entries[i].pane_tile else { continue }
+                    p.entries[i].pane_tile = new
+                    let .Some(tile) = new else { p.entries[i].pane_shown = .None; continue }
+                    let turn = old.place() ^ tile.place()
+                    if p.entries[i].pane_shown is .Some(k) { p.entries[i].pane_shown = .Some(LampKey { group: k.group ^ turn, ..k }) }
+                    moves.push(LampMove { from: old, to: tile, pane: true })
+                    continue
+                }
                 let .Some(old) = p.entries[i].tile else { continue }
-                let new: Option<LampTile> = if moves.len() < LAMP_VIEWS { tiles.take(l) } else { .None }
                 match new {
                     .Some(tile) => {
                         // Reuse keys name the tile's place: follow it.
@@ -318,6 +339,7 @@ priv fn LampPlan.ask_lamp(
     let stamps: [u64; 6] = [0u64; 6]
     let sways: [u64; 6] = [if wind { p.generation } else { 0u64 }; 6]
     let cut: [bool; 6] = [false; 6]
+    let panes: [u64; 6] = [0u64; 6]
     p.nearby.touching(origin, range, mut out.near)
     for n in 0u64..out.near.len() {
         let c = casters[out.near[n].to_u64()]
@@ -332,6 +354,10 @@ priv fn LampPlan.ask_lamp(
         while mask != 0u32 {
             let face = trailing_zeros_u32(mask).to_u64()
             mask &= mask - 1u32
+            if c.pane {
+                panes[face] = std.num.max(wrap_add(panes[face], spread_stamp(stamp ^ sway)), 1u64)
+                continue
+            }
             stamps[face] = wrap_add(stamps[face], stamp)
             sways[face] = wrap_add(sways[face], sway)
             if c.cut { cut[face] = true }
@@ -349,6 +375,10 @@ priv fn LampPlan.ask_lamp(
         while mask != 0u32 {
             let face = trailing_zeros_u32(mask).to_u64()
             mask &= mask - 1u32
+            if c.pane {
+                panes[face] = chain_stamp(panes[face], c.stamp, c.sway)
+                continue
+            }
             moving[face] = chain_stamp(moving[face], c.stamp, c.sway)
             steps[face] = pe_math.f32_max(steps[face], c.step)
             if c.cut { cut[face] = true }
@@ -373,7 +403,7 @@ priv fn LampPlan.ask_lamp(
             key, origin, axis, range, half
             importance: importance * (1.3f32 + axis.dot(ahead)) * stays
             scale, want
-            actors: moving[face], step: steps[face], cut: cut[face]
+            actors: moving[face], step: steps[face], cut: cut[face], panes: panes[face]
         })
     }
 }
@@ -381,11 +411,12 @@ priv fn LampPlan.ask_lamp(
 priv fn park_entries(mut old: Vec<LampEntry>) {
     let keep = 0u64
     for i in 0u64..old.len() {
-        if old[i].tile is .None { continue }
+        if !old[i].placed() { continue }
         if i != keep { old.swap(i, keep) }
         old[keep].valid = false
         old[keep].state = .Proxy
         old[keep].actors = 0u64
+        old[keep].panes = 0u64
         keep += 1u64
     }
     old.truncate(keep)
@@ -417,6 +448,7 @@ priv fn LampPlan.allocate(mut p: LampPlan, move requests: Vec<LampRequest>) {
                 let before = e.key.clip
                 if e.drawn is .Some(k) { if k.clip == before { e.drawn = .Some(LampKey { clip: r.key.clip, stand: r.key.stand, ..k }) } }
                 if e.shown is .Some(k) { if k.clip == before { e.shown = .Some(LampKey { clip: r.key.clip, stand: r.key.stand, ..k }) } }
+                if e.pane_shown is .Some(k) { if k.clip == before { e.pane_shown = .Some(LampKey { clip: r.key.clip, stand: r.key.stand, ..k }) } }
             }
         }
         e.origin = r.origin
@@ -448,6 +480,7 @@ priv fn LampPlan.allocate(mut p: LampPlan, move requests: Vec<LampRequest>) {
         e.want = r.want
         e.actors = r.actors
         e.cut = r.cut
+        e.panes = r.panes
         e.seen = p.generation
         e.drift += r.step * r.scale
         next.push(move e)
@@ -477,35 +510,62 @@ priv fn LampPlan.allocate(mut p: LampPlan, move requests: Vec<LampRequest>) {
             break
         }
     }
+    let changed = 0u64
     for i in 0u64..next.len() {
-        if next[i].tile is .Some(_) { continue }
-        loop {
-            let level = next[i].want
-            while level < p.budget.levels() && next[i].tile is .None {
-                next[i].tile = p.tiles.take(level)
-                level += 1u32
-            }
-            if next[i].tile is .Some(_) { break }
-            // Free the space of a parked face, then that of tiles which wait to
-            // take over, and then of the least important request.
-            if !old.is_empty() {
-                p.drop_last(mut old)
-                continue
-            }
-            if p.settle(mut next) || p.shrink_one(mut next) { continue }
-            let j = next.len()
-            while j > i + 1u64 && next[j - 1u64].tile is .None { j -= 1u64 }
-            if j <= i + 1u64 { break }
-            if next[j - 1u64].tile is .Some(t) { p.tiles.give(t) }
-            next[j - 1u64].tile = .None
-            next[j - 1u64].at_once = false
-            next[j - 1u64].forget()
-            p.evicted += 1u64
-        }
+        if next[i].tile is .None { next[i].tile = p.find_tile(mut old, mut next, i) }
+        p.place_panes(mut old, mut next, i, mut changed)
     }
     park_entries(mut old)
     for e in move old { next.push(move e) }
     p.entries = move next
+}
+
+/// A tile for what the face at `i` wants, or a smaller one.
+priv fn LampPlan.find_tile(mut p: LampPlan, mut old: Vec<LampEntry>, mut next: Vec<LampEntry>, i: u64) -> Option<LampTile> {
+    loop {
+        for level in next[i].want..p.budget.levels() {
+            if p.tiles.take(level) is .Some(t) { return .Some(t) }
+        }
+        // Free the space of a parked face, then that of tiles which wait to
+        // take over, and then of the least important request.
+        if !old.is_empty() {
+            p.drop_last(mut old)
+            continue
+        }
+        if p.settle(mut next) || p.shrink_one(mut next) { continue }
+        let j = next.len()
+        while j > i + 1u64 && !next[j - 1u64].placed() { j -= 1u64 }
+        if j <= i + 1u64 { return .None }
+        if next[j - 1u64].tile is .Some(t) { p.tiles.give(t) }
+        next[j - 1u64].tile = .None
+        next[j - 1u64].at_once = false
+        next[j - 1u64].forget()
+        p.give_panes(mut next[j - 1u64])
+        p.evicted += 1u64
+    }
+}
+
+/// Finds the face at `i` a tile for its panes, if it has any. One much smaller or larger than it
+/// wants goes for another, whose picture the same frame draws: no more of them than it can.
+priv fn LampPlan.place_panes(mut p: LampPlan, mut old: Vec<LampEntry>, mut next: Vec<LampEntry>, i: u64, mut changed: u64) {
+    if next[i].panes == 0u64 || next[i].tile is .None {
+        p.give_panes(mut next[i])
+        return
+    }
+    if next[i].pane_tile is .Some(t) {
+        let want = next[i].want
+        if t.level <= want + 1u32 && want <= t.level + 1u32 && !(p.regrow && t.level > want) { return }
+        if changed >= p.budget.empty / 2u64 { return }
+        changed += 1u64
+        p.give_panes(mut next[i])
+    }
+    next[i].pane_tile = p.find_tile(mut old, mut next, i)
+}
+
+priv fn LampPlan.give_panes(mut p: LampPlan, mut e: LampEntry) {
+    if e.pane_tile is .Some(t) { p.tiles.give(t) }
+    e.pane_tile = .None
+    e.pane_shown = .None
 }
 
 /// Leaves these faces with the tiles whose depth they show, and tells
@@ -527,6 +587,12 @@ priv fn LampPlan.shrink_one(mut p: LampPlan, mut faces: Vec<LampEntry>) -> bool 
     let i = faces.len()
     while i > 0u64 {
         i -= 1u64
+        if faces[i].pane_tile is .Some(t) && t.level + 1u32 < faces[i].want {
+            p.tiles.give(t)
+            faces[i].pane_tile = p.tiles.take(faces[i].want)
+            faces[i].pane_shown = .None
+            return true
+        }
         let .Some(t) = faces[i].tile else { continue }
         if t.level + 1u32 >= faces[i].want { continue }
         p.tiles.give(t)
@@ -544,6 +610,7 @@ priv fn LampPlan.drop_last(mut p: LampPlan, mut old: Vec<LampEntry>) {
         p.tiles.give(t)
         p.evicted += 1u64
     }
+    p.give_panes(mut old[last])
     old.truncate(last)
 }
 
@@ -564,6 +631,7 @@ priv fn LampPlan.new_entry(p: LampPlan, r: LampRequest) -> LampEntry {
         state: .Proxy
         origin: r.origin
         carried: false
+        panes: 0u64, pane_tile: .None, pane_shown: .None, pane_drawn: 0u64
     }
 }
 
@@ -574,9 +642,12 @@ priv fn LampPlan.fit(p: LampPlan, mut requests: Vec<LampRequest>) {
     let largest = std.num.min(p.budget.largest, p.edge).to_u64()
     let last = p.budget.levels() - 1u32
     let n = std.num.min(requests.len(), LAMP_VIEWS)
-    let limit = ((p.edge.to_u64() * p.edge.to_u64()).to_f64() / lamp_fill(n)).to_u64()
-    let total = 0u64
-    for i in 0u64..n { total += lamp_area(largest, requests[i].want) }
+    let (total, tiles) = (0u64, 0u64)
+    for i in 0u64..n {
+        total += lamp_area(largest, requests[i].want) * requests[i].tiles()
+        tiles += requests[i].tiles()
+    }
+    let limit = ((p.edge.to_u64() * p.edge.to_u64()).to_f64() / lamp_fill(tiles)).to_u64()
     while total > limit {
         let level = last
         for i in 0u64..n { level = std.num.min(level, requests[i].want) }
@@ -585,7 +656,7 @@ priv fn LampPlan.fit(p: LampPlan, mut requests: Vec<LampRequest>) {
         while i > 0u64 && total > limit {
             i -= 1u64
             if requests[i].want == level {
-                total -= lamp_area(largest, level) - lamp_area(largest, level + 1u32)
+                total -= (lamp_area(largest, level) - lamp_area(largest, level + 1u32)) * requests[i].tiles()
                 requests[i].want += 1u32
             }
         }

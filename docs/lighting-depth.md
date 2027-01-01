@@ -87,13 +87,13 @@ A shaded point reads the finest level containing it. Each level follows the came
 
 A lamp wholly within a finer level can skip the coarser ones. Lamps beyond the last level share its edge cells. In a full cell the live renderer favors lights with higher power divided by squared distance to the cell center. If distant lights disappear, inspect the overflow report while moving the focus. A larger grid takes longer to build but may shorten the light list for a pixel.
 
-In crowded froxels with more than two active proxy-shadowed lights on interactive standard opaque surfaces, `main.wgsl::lamp_light` upgrades proxy shadow evaluation to **stochastic two-reservoir importance sampling (RIS)**: lights are ranked by unshadowed contribution (`power × attenuation × NdotL`) using spatio-temporal blue-noise/PCG jitter and at most two candidates trace full triangle-BVH / hardware ray-query shadows per pixel with unbiased `1 / pdf` weighting. Unshadowed and shadow-mapped lights in the same cell evaluate deterministically, and diagnostic views (`lampIrradiance`), offline film, compact, skin, and hair stay deterministic.
+Where more than two lights reach a point, interactive standard draws shade those with proxy shadows (`lamp_next` in `light.wgsl`) first as if nothing were in their way. Then the strongest at that point trace their shadows against the triangles, one after another, and the light that does not arrive is taken back. Once the lights that are left send less than 20 percent of the light the point surely has, nobody looks for their shadows. Between 20 and 40 percent a shadow fades in, so no edge shows where the tracing ends. Nothing is drawn by lot, so the picture holds still without any help from temporal antialiasing. Up to eight such lights at a point have shadows from triangles, and weaker ones have those of the boxes. Diagnostic views (`lampIrradiance`), offline film, compact, skin and hair look for the shadow of each light as they come to it.
 
-`shading.lightClusters` gives levels, `heightSlices`, `heightSliceSizesM`, `cellSizesM`, `stochasticManyLightRis`, the number of list entries, the largest cell and `overflow`. During overflow, `partialLightSlots` and `omittedLightSlots` list zero-based light indices that lost some or all of their cells. `lightOverflow` and the plugin light statuses now describe these cells. The 3D froxel cluster buffer takes 1,216 KiB of GPU memory and the light buffer 64 KiB.
+`shading.lightClusters` gives levels, `heightSlices`, `heightSliceSizesM`, `cellSizesM`, the number of list entries, the largest cell and `overflow`. During overflow, `partialLightSlots` and `omittedLightSlots` list zero-based light indices that lost some or all of their cells. `lightOverflow` and the plugin light statuses now describe these cells. The 3D froxel cluster buffer takes 1,216 KiB of GPU memory and the light buffer 64 KiB.
 
 Clusters add no pass. Their cost is the extra lamps that each pixel evaluates inside the forward, indirect and composite passes. To measure it, draw the same frame with `shading: {lightClusters: false}`, which restores the earlier 2D fixed grid: one level, eight lights per cell and the first 64 lights. Compare `forwardMs` in `shading.lightClusters.timing`, or the forward pass in the public trace.
 
-Prior 2D-column baseline measurements on an integrated Radeon 890M at 1280 × 720 in the standard profile: the level lookup itself added no measurable forward time where both paths held the same single lamp (2.38 ms either way); twelve lamps over one spot took 3.41 ms against 2.97 ms for eight; a street lit by light 113 took 1.70 ms against 1.52 ms. GPU frame timings for 3D height-stratified froxels and 2-reservoir stochastic RIS have not yet been re-measured on hardware.
+Prior 2D-column baseline measurements on an integrated Radeon 890M at 1280 × 720 in the standard profile: the level lookup itself added no measurable forward time where both paths held the same single lamp (2.38 ms either way); twelve lamps over one spot took 3.41 ms against 2.97 ms for eight; a street lit by light 113 took 1.70 ms against 1.52 ms. The same figures for cells stacked in height have not been measured.
 
 ### Limits
 
@@ -177,9 +177,30 @@ The penumbra follows the mean blocker distance, so where a near and a distant ca
 
 ## Shadows of glass
 
-A pane of the `glass` [family](materials.md#setting-a-layer) shades what is behind it by the light that it keeps, for the sun and for lamps with a shadow map. Clear glass, smooth or frosted, casts no shadow and is left out of the shadow maps. So is any glass that lets at least four fifths of the light through, which includes a faint tint. A deeper tint, or a lower layer `weight`, casts a deeper shadow. The shadow is grey, also behind coloured glass, and has the same depth from every direction.
+A pane of the `glass` [family](materials.md#setting-a-layer) shades what is behind it by the light that it keeps, for the sun and for lamps with a shadow map. Their light also takes its colour.
 
-A shadow map holds one depth per texel, so tinted glass is drawn into a share of the texels. They are spread evenly over each block of 4 × 4, and the soft filter turns them into an even shade. The four fixed taps of the compact profile would show them as a grid. There, glass that casts less than half a shadow casts none, and any other casts a full one.
+### Coloured light behind glass
+
+The sun and a lamp with `shadow: "map"` light what stands behind tinted glass in the colour of the glass, so a stained window lays its picture on the floor. This covers all surfaces, skin and hair, and the beam in fog and mist. What stands before the pane keeps the colour of the light. Several panes one behind the other multiply. The sun, and a lamp with a [`source`](local-shadows.md#light-sources) of some size, blur the picture with the distance from the glass, by the same disk as the edge of a shadow.
+
+There is nothing to switch on. The colour of a piece is that of its view through the glass: its `color`, texture and vertex colours, by the layer `weight`, and deeper at a slant. A [material of your own](custom-materials.md#light-that-passes) can set the share of each colour in its code. A piece that casts no shadow, with `castsShadow: false` or as clear glass, leaves the light as it is.
+
+Each face of a lamp that such glass stands before gets a second tile in the [shadow atlas](local-shadows.md#shadow-atlas), as large as its own. It holds the share of red, green and blue that passes, each in 64 steps by its root, and the distance of the nearest pane in 2,048 steps of the lamp's range. It is drawn again when a pane before the face changes or moves, and kept otherwise. Without tinted glass before a mapped lamp there is no tile, no pass and no image for it.
+
+The sun has the colours in the view of its [near cascade](#sun-shadow-cascades), in a third layer of the same size, with one step in two less for red and blue and 8,192 steps of the map's depth for the distance. The layer is there once tinted glass has stood in that view. It is drawn when the view or a pane in it moves. Beyond the near cascade such glass casts the grey shadow described below, and the border fades from one to the other.
+
+These still have no colour:
+
+- Lamps without a shadow map, and the shadow maps that [render plugins](../PLUGINS.md) read.
+- Light that a pane reflects or scatters, and light that comes to it from other surfaces.
+- What stands between two panes before one lamp takes the colour of both.
+- Code with a pattern that moves by `p.seconds` alone keeps the picture that it had when its tile was drawn. Move it with a parameter.
+
+### In shadow maps
+
+Clear glass, smooth or frosted, casts no shadow and is left out of the shadow maps. So is any glass that lets at least four fifths of the light through, which includes a faint tint. A deeper tint, or a lower layer `weight`, casts a deeper shadow.
+
+A shadow map holds one depth per texel, so where the sun's light takes no colour, beyond its near cascade, tinted glass is drawn into a share of the texels. That shadow is grey, also behind coloured glass, and has the same depth from every direction. They are spread evenly over each block of 4 × 4, and the soft filter turns them into an even shade. The four fixed taps of the compact profile would show them as a grid. There, glass that casts less than half a shadow casts none, and any other casts a full one.
 
 Shadows used to follow the angle between a pane and the sun, for lamps too, and random texels made them. A closed car with a seat behind clear panes showed the difference. The first two rows give the light on the seat, compared with panes that cast no shadow. The last two give how far a pixel of the panes stands out from its neighbours on average, for panes with a layer weight of 0.65:
 
@@ -190,7 +211,7 @@ Shadows used to follow the angle between a pane and the sun, for lamps too, and 
 | Panes of weight 0.65, low sun, car at rest | 0.9% | 0.4% |
 | Panes of weight 0.65, low sun, car driving | 1.2% | 0.7% |
 
-Lamps without a shadow map see glass as a box that takes away the light the glass keeps, 13% for clear glass and more for a tint. So does bounce light. `castsShadow: false` still takes any pane out of the shadow maps. Behind deeply tinted glass a [faint grain](gaps.md#smaller-rendering-items) can remain.
+Lamps without a shadow map see glass as a box that takes away the light the glass keeps, 13% for clear glass and more for a tint. So does bounce light. `castsShadow: false` still takes any pane out of the shadow maps. Where the shadow of such glass is grey, a faint grain can remain in it.
 
 ## Refraction
 
