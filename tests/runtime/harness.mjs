@@ -422,8 +422,14 @@ export async function initFixture(page,config){
     async function follow(camera,lens,start,bare=false){
       const g=window.g,tick=g.tick(),before=way
       way=null
-      // The player of an older build can't.
-      if(!r.filmHistoryStep)return
+      // This player can't, so the picture says what it leaves out.
+      if(!r.filmHistoryStep){
+        const fluids=!bare&&!!window.world.game.pluginConfigs?.fluids,models=r.filmSimulates?.()
+        if(tick>0&&(fluids||models))window.stillNotices=[{kind:'past_left_out',
+          message:`The browser does not play up to the moment of a picture what runs on the graphics card, so ${[fluids&&'fire and smoke',models&&'live cloth and hair'].filter(Boolean).join(' and ')} there look as if the game had just begun.`,
+          hint:fluids?'Take the picture with backend native.':'Look at it in a running player.'}]
+        return
+      }
       const plugins=!bare&&r.filmHistory(g),models=r.filmSimulates()
       if(!plugins&&!models)return
       const from=Math.max(start??before?.from??restBefore(tick),levelAt().entered)

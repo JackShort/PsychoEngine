@@ -511,7 +511,7 @@ async function capture(q){
   if(q.pathTrace)throw Error('Only the native preview worker traces pictures')
   const status=await loadScene(q),page=current=active.page
   // The warm renderer is reused. Set the presentation-only debug pass for this request alone.
-  await page.evaluate(on=>{r.set_debug_draw?.(on);r.interface_close?.()},q.debugDraw===true)
+  await page.evaluate(on=>{window.stillNotices=null;r.set_debug_draw?.(on);r.interface_close?.()},q.debugDraw===true)
   if(q.op==='diagnose'||q.mode==='diagnose')return runDiagnose(q,status,page)
   if(q.series)return sweep(q,status,page)
   const digest=await page.evaluate(pose,{tick,recording:q.recording})
@@ -568,7 +568,8 @@ async function capture(q){
   },{images,width,height})
   fs.writeFileSync(path.join(work,'image.png'),sheet??images[0],'base64')
   fs.writeFileSync(path.join(work,'thumb.jpg'),thumb,'base64')
-  return {...status,frames,fps,tick,digest,warmup,lenses,resolution:[width,height],...(virtualTiles.length&&{virtualTiles}),...(streamedCells.length&&{streamedCells}),...(audioReport?{audioReport}:{})}
+  const notices=await page.evaluate(()=>window.stillNotices)
+  return {...status,...(notices&&{notices}),frames,fps,tick,digest,warmup,lenses,resolution:[width,height],...(virtualTiles.length&&{virtualTiles}),...(streamedCells.length&&{streamedCells}),...(audioReport?{audioReport}:{})}
 }
 async function shutdown(){
   if(closing)return
