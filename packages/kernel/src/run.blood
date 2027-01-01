@@ -25,6 +25,18 @@ priv fn Made.of(move shape: Shape) -> Made { Made { shape: move shape, remark: .
 /// `pool` has the shape of every step so far, at the number of the step. Operations that read
 /// several take the pool and the numbers, so that no mesh is copied.
 pub fn run(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
+    if makes_skin(op) {
+        let inputs = op.inputs()
+        if (for r in inputs { if kernel.csg.layers(pool[r.to_u64()].solid) is .Some(_) { break true } } else { false }) {
+            let own: Vec<Shape> = []
+            for r in inputs {
+                let s = pool[r.to_u64()].clone()
+                if kernel.csg.layers(s.solid) is .Some(both) { s.solid = both.joined()? }
+                own.push(s)
+            }
+            return run(op.with_inputs([i.to_u32() for i in 0..own.len()]), own)?
+        }
+    }
     let made = make(op, pool)?
     // Everything that changes the form loses its formulas.
     if !(op is .Transform { .. } | .Place { .. } | .Reach { .. } | .Follow { .. } | .Mirror { .. } | .Array { .. } | .Paint { .. } | .Rename { .. } | .Mark { .. }) {
@@ -32,6 +44,12 @@ pub fn run(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
     }
     if !(op is .Paint { .. } | .Rename { .. } | .Mark { .. }) { trust(op, made.shape.solid)? }
     made
+}
+
+/// Whether a step makes a new skin around all that it is given. Glass and its frame get one together.
+@deterministic
+priv fn makes_skin(op: recipe.Op) -> bool {
+    op is .Shell { .. } | .Subdivide { .. } | .Reduce { .. } | .Displace { .. } | .Trace { .. } | .Blend { .. } | .Inflate { .. } | .Soften { .. } | .Lattice { .. } | .Warp { .. }
 }
 
 priv fn make(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
@@ -146,13 +164,20 @@ priv fn make(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
             s.transform(kernel.place.since_home(pool[to.to_u64()])?)
             Made.of(move s)
         }
-        .Paint { of, material, surfaces, bare, grain } => {
+        .Paint { of, material, surfaces, bare, grain, clear } => {
             let s = pool[of.to_u64()].clone()
+            let was = kernel.csg.layers(s.solid)
             for i in surfaces_named(s.solid, surfaces, "paint")? {
                 if (bare ?? false) && s.solid.surfaces[i].material is .Some(_) { continue }
                 s.solid.surfaces[i].material = .Some(material)
+                s.solid.surfaces[i].clear = clear ?? false
                 s.solid.surfaces[i].grain = match grain { .Some(a) => .Some(axis_vector(a)), .None => .None }
             }
+            // A pane that is painted over is joined with its frame.
+            if was is .Some(both) { if kernel.csg.layers(s.solid) is .None {
+                let (hard, pane) = kernel.csg.split_by(s.solid, both.of)
+                s.solid = kernel.csg.union([hard, pane])?
+            } }
             Made.of(move s)
         }
         .Rename { of, surfaces, name } => {
@@ -186,7 +211,14 @@ priv fn make(op: recipe.Op, pool: [Shape]) -> Made fails { Fault } {
             // A bevel with a shape of its own needs steps to show it, and one with steps is round.
             let steps = segments ?? (if (shape ?? 0.0) != 0.0 { 6 } else { 1 })
             let settings = kernel.bevel.Settings { width, segments: steps, shape: shape ?? (if steps > 1 { 1.0 } else { 0.0 }) }
-            let (solid, used) = kernel.bevel.fitted(own.solid, kernel.edges.select(own.solid, edges)?.view_of(), settings, fit ?? 1.0)?
+            let chains = kernel.edges.select(own.solid, edges)?
+            let (solid, used) = if kernel.csg.layers(own.solid) is .Some(both) {
+                // Each body by itself, because where two touch they are in each other's way.
+                let (hard, a) = kernel.bevel.fitted(both.hard, both.edges(own.solid, chains, false), settings, fit ?? 1.0)?
+                let (clear, b) = kernel.bevel.fitted(both.clear, both.edges(own.solid, chains, true), settings, fit ?? 1.0)?
+                hard.append(clear)
+                (hard, kernel.min(a, b))
+            } else { kernel.bevel.fitted(own.solid, chains, settings, fit ?? 1.0)? }
             Made { shape: own.with_solid(move solid), remark: if used < width { .Some(Remark.Narrowed(used)) } else { .None } }
         }
         .Subdivide { of, levels, keep, hold } => {
@@ -238,6 +270,7 @@ pub fn cut_again(of: Shape, pool: [Shape], op: recipe.Op, known: Option<kernel.c
 }
 priv fn cut(of: Shape, pool: [Shape], tools: Vec<u32>, label: Option<str>, known: Option<kernel.csg.Read>) -> Shape fails { Fault } {
     some(tools.view_of(), "cut")?
+    if kernel.csg.layers(of.solid) is .Some(both) { return cut_layers(of, both, pool, tools, label)? }
     let kept = of.marks.clone()
     add_marks(mut kept, pool, tools, label)
     let all: Vec<Solid> = [of.solid.clone()]
@@ -245,6 +278,40 @@ priv fn cut(of: Shape, pool: [Shape], tools: Vec<u32>, label: Option<str>, known
     let solid = kernel.csg.cut_again(all.view_of(), label, known)?
     kernel.inherit.close(mut solid)
     Shape { solid: move solid, marks: move kept, exact: [] }
+}
+/// The same where some of it is clear and some is not. Each tool cuts one of them or both.
+priv fn cut_layers(of: Shape, both: kernel.csg.Layers, pool: [Shape], tools: Vec<u32>, label: Option<str>) -> Shape fails { Fault } {
+    let left: Vec<Solid> = [both.hard.clone(), both.clear.clone()]
+    for t in tools {
+        let (next, missed): (Vec<Solid>, Option<Fault>) = ([], .None)
+        let count = left.len()
+        let misses = 0u64
+        for body in left {
+            match move (try cut(Shape.of(body.clone()), pool, [t], label, .None)) {
+                .Ok(s) => {
+                    let own = s.solid.clone()
+                    // What a painted tool leaves in a pane is glass too, or the pane would be none any more.
+                    if body.surfaces.all({ f => f.clear }) { kernel.csg.glaze(mut own, body, .None) }
+                    next.push(own)
+                }
+                .Err(e) => {
+                    if e.code == "cut_missed" {
+                        next.push(body.clone())
+                        misses += 1
+                        if missed is .None { missed = .Some(e.clone()) }
+                    } else if e.code != "cut_removed_everything" || count == 1 { fail e.clone() }
+                }
+            }
+        }
+        if misses == count { if missed is .Some(e) { fail e.clone() } }
+        if next.is_empty() { fail Fault.new("cut_removed_everything", "The tools cover the whole solid, so nothing is left.").with_fix("make the tool smaller, or swap `from` and the tool") }
+        left = move next
+    }
+    let marks = of.marks.clone()
+    add_marks(mut marks, pool, tools, label)
+    let solid = Solid.empty()
+    for body in left { solid.append(body) }
+    Shape { solid: move solid, marks: move marks, exact: [] }
 }
 /// A tool with its unpainted faces marked.
 pub fn opened(from: Solid, tool: Solid) -> Solid {

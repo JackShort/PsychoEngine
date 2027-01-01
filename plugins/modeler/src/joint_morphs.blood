@@ -1,0 +1,296 @@
+/// Sliders that put the skin of a bent joint right, made from sculpts of the bent shape. What they have in common,
+/// whether the model comes from a recipe or is a mesh with bones of its own.
+namespace pe_modeler
+
+priv const MOST_BENDS: u64 = 8
+
+/// What was asked of a joint slider.
+struct JointAsk {
+    name: str
+    /// The node or bone that bends.
+    joint: str
+    /// Metres to the side that bends and to the side that stays.
+    reach: Option<[f64; 2]> = .None
+    axis: Option<DVec3> = .None
+    /// The parts or materials that the sculpts show. Empty for all that bend there.
+    skin: Vec<str> = []
+}
+/// Skin with a share between these goes over from one bone to the other.
+const BENDS_BETWEEN: [f64; 2] = [0.05, 0.95]
+/// The skin of a limb at rest, in the space of the model, and the place where the joint bends it.
+struct JointSkin {
+    skin: kernel.morph.Skin
+    at: DVec3
+}
+/// The same limb sculpted bent, where the model has it.
+struct JointSculpt {
+    /// Degrees.
+    angle: f64
+    name: str
+    points: Vec<DVec3>
+    triangles: Vec<[u32; 3]>
+}
+
+priv fn bad_joint(name: str, message: str, fix: str) -> pe_plugin.PluginError {
+    explained(kernel.Fault.new("bad_joint_morph", "Morph `$name`: $message").with_fix(fix))
+}
+
+/// The options that both kinds of model share. `known` are the names of the others.
+fn joint_ask(name: str, v: std.json.Value, known: [str], fix: str) -> JointAsk fails { pe_plugin.PluginError } {
+    let .Object { keys, .. } = v else { fail bad_joint(name, "a joint slider is an object.", fix) }
+    for i in 0u64..keys.len() {
+        if !is_listed(["joint", "reach", "axis", "skin"], keys[i]) && !is_listed(known, keys[i]) { fail bad_joint(name, "a joint slider has no `${keys[i]}`. It takes joint, ${std.text.join([w.clone() for w in known], ", ")}, axis, reach and skin.", fix) }
+    }
+    let ask = JointAsk { name: name.clone(), joint: text_arg(v, "joint") ?? "" }
+    if ask.joint.is_empty() { fail bad_joint(name, "`joint` names the bone that bends.", fix) }
+    if v.get_view("axis") is .Some(a) {
+        let .Some(way) = triple(a) else { fail bad_joint(name, "`axis` is a direction of three numbers.", "axis: [1, 0, 0]") }
+        if DVec3.length(way) < 1.0e-6 { fail bad_joint(name, "`axis` has no length.", "axis: [1, 0, 0]") }
+        ask.axis = .Some(DVec3.normalize_or_zero(way))
+    }
+    if v.get_view("reach") is .Some(r) {
+        let both: Option<[f64; 2]> = (try std.json.decode<[f64; 2]>(r.encode())).ok()
+        if r.as_f64() is .Some(x) { both = .Some([x, x]) }
+        let .Some(ends) = both else { fail bad_joint(name, "`reach` is a length in metres, or two: past the joint, and before it.", "reach: 0.15") }
+        if !(ends[0] > 0.0 && ends[1] > 0.0 && ends[0] < 1000.0 && ends[1] < 1000.0) { fail bad_joint(name, "`reach` has to be longer than 0.", "reach: 0.15") }
+        ask.reach = .Some(ends)
+    }
+    if v.get_view("skin") is .Some(list) {
+        let .Ok(names) = try std.json.decode<Vec<str>>(list.encode()) else { fail bad_joint(name, "`skin` is a list of names.", "skin: [\"leg\"]") }
+        ask.skin = move names
+    }
+    ask
+}
+/// Angles that a slider can be made from, from small to large.
+fn joint_angles(name: str, move angles: Vec<f64>, fix: str) -> Vec<f64> fails { pe_plugin.PluginError } {
+    if angles.is_empty() || angles.len() > MOST_BENDS { fail bad_joint(name, "it needs from 1 to $MOST_BENDS bends, not ${angles.len()}. Three are a good number.", fix) }
+    angles.sort_by { a, b => unwrap.f64_total_cmp(a, b) }
+    for i in 0u64..angles.len() {
+        if !(angles[i] >= 5.0 && angles[i] <= 170.0) { fail bad_joint(name, "a bend is from 5 to 170 degrees, not ${angles[i]}. The straight shape is the model itself.", fix) }
+        if i > 0 && angles[i] - angles[i - 1] < 1.0 { fail bad_joint(name, "two bends are the same.", fix) }
+    }
+    angles
+}
+
+/// Up to this many places tell where the bones take a limb.
+priv const PROBES: u64 = 400
+/// How far the limb lies from a sculpt on average when the joint bends it about an axis. Only skin that follows the joint
+/// altogether is asked.
+priv fn joint_miss(probes: [DVec3], hinge: kernel.morph.Hinge, angle: f64, body: kernel.check.Body) -> f64 {
+    let far = kernel.check.each<f64>(probes.len(), 16, |i: u64| -> f64 {
+        let p = hinge.pose(probes[i], 1.0, angle)
+        match body.nearest(p, kernel.INFINITY) { .Some(n) => kernel.distance(n.point, p), .None => kernel.INFINITY }
+    })
+    let sum = 0.0
+    for d in far { sum += d }
+    sum / kernel.max(far.len().to_f64(), 1.0)
+}
+
+/// Find the slider of a joint: how far it reaches, what the joint turns about, and the move of the skin.
+fn joint_net(
+    ask: JointAsk, limb: JointSkin, straight: Option<JointSculpt>, sculpts: [JointSculpt],
+) -> kernel.morph.Joint fails { pe_plugin.PluginError } {
+    let name = ask.name
+    let skin: view kernel.morph.Skin = limb.skin
+    if skin.triangles.is_empty() { fail bad_joint(name, "no skin hangs on `${ask.joint}` and the bone above it.", "Name the bone that the skin is bound to.") }
+    let (up, past, before, turning) = joint_way(limb)
+    if past < 1.0e-4 { fail bad_joint(name, "no skin follows `${ask.joint}` altogether.", "Name the joint itself, such as the knee, and not the end of the limb.") }
+    if before < 1.0e-4 { fail bad_joint(name, "all of the skin follows `${ask.joint}`, so it does not bend.", "Name the joint itself, such as the knee, and not the top of the limb.") }
+    let usual = 0.4 * kernel.min(past, before)
+    let reach = ask.reach ?? [usual, usual]
+    let (probes, wide) = joint_probes(limb, up, reach[0])
+    // A joint away from the skin that bends is the likely reason for whatever does not fit.
+    let seen = turning ?? limb.at
+    let off = kernel.distance(seen, limb.at)
+    let astray = off > 0.25 * kernel.min(past, before)
+    let elsewhere = bad_joint(name, "`${ask.joint}` stands at ${kernel.shown(tidy3(limb.at))}, ${kernel.fixed(off * 1000.0, 0)} mm from where the skin goes over from one bone to the other, so the limb does not meet the sculpts when it bends there.", "`pivot` is the place about which the joint bends. The skin does so around ${kernel.shown(tidy3(seen))}.")
+    if probes.len() < 12 && astray { fail elsewhere }
+    if probes.len() < 12 { fail bad_joint(name, "too little skin follows `${ask.joint}` altogether to tell where a bend takes it.", "Give `reach` up to where the skin follows the joint alone.") }
+    let bodies = [kernel.morph.loose_body(s.points, s.triangles) for s in sculpts]
+    let last = sculpts.len() - 1
+    let axis = match ask.axis {
+        .Some(a) => a
+        .None => {
+            let best = (kernel.INFINITY, DVec3.X)
+            for way in [DVec3.X, DVec3.Y, DVec3.Z, -DVec3.X, -DVec3.Y, -DVec3.Z] {
+                if std.f64.abs(DVec3.dot(way, up)) > 0.7 { continue }
+                let miss = joint_miss(probes, kernel.morph.Hinge { at: limb.at, axis: way }, kernel.radians(sculpts[last].angle), bodies[last])
+                if miss < best.0 { best = (miss, way) }
+            }
+            best.1
+        }
+    }
+    let hinge = kernel.morph.Hinge { at: limb.at, axis }
+    for i in 0u64..sculpts.len() {
+        let miss = joint_miss(probes, hinge, kernel.radians(sculpts[i].angle), bodies[i])
+        if miss > 0.4 * wide {
+            if astray { fail elsewhere }
+            fail bad_joint(name, "bent by ${sculpts[i].angle} degrees about ${kernel.shown(tidy3(axis))}, `${ask.joint}` takes the limb ${kernel.fixed(miss * 1000.0, 0)} mm away from ${sculpts[i].name}.", "Check the angle. `at` says where the joint is in the sculpt, and `axis` what it turns about, by the right hand rule.")
+        }
+    }
+    let goals: Vec<(kernel.morph.Bend, kernel.check.Body)> = []
+    let at = 0u64
+    for b in move bodies {
+        let angle = kernel.radians(sculpts[at].angle)
+        goals.push((kernel.morph.Bend { angle, value: world.bend_fill(angle) }, move b))
+        at += 1
+    }
+    let plain: Option<kernel.check.Body> = match straight { .Some(s) => .Some(kernel.morph.loose_body(s.points, s.triangles)), .None => .None }
+    kernel.morph.bend(skin, kernel.morph.Limb { hinge, up, reach }, plain, goals) catch { e => fail bad_joint(name, e.message, e.fix) }
+}
+/// The way of a limb from the skin that bends to the skin that stays, how far both go on from the joint, and the middle of
+/// the skin that belongs to both alike.
+priv fn joint_way(limb: JointSkin) -> (DVec3, f64, f64, Option<DVec3>) {
+    let used = Vec.filled(limb.skin.points.len(), false)
+    for t in limb.skin.triangles { for v in t { used[v.to_u64()] = true } }
+    let (past, before) = (0.0f64, 0.0f64)
+    for i in 0u64..used.len() {
+        if !used[i] { continue }
+        let d = kernel.distance(limb.skin.points[i], limb.at)
+        if limb.skin.share[i] > 0.98 { past = kernel.max(past, d) } else if limb.skin.share[i] < 0.02 { before = kernel.max(before, d) }
+    }
+    let near = kernel.min(past, before)
+    let (low, high, half) = (DVec3.ZERO, DVec3.ZERO, DVec3.ZERO)
+    let (below, above, both) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0u64..used.len() {
+        let p = limb.skin.points[i]
+        if !used[i] { continue }
+        let s = limb.skin.share[i]
+        if s > 0.3 && s < 0.7 { half = half + p; both += 1.0 }
+        if kernel.distance(p, limb.at) > near { continue }
+        if s > 0.98 { low = low + p; below += 1.0 } else if s < 0.02 { high = high + p; above += 1.0 }
+    }
+    let way = high * (1.0 / kernel.max(above, 1.0)) - low * (1.0 / kernel.max(below, 1.0))
+    (kernel.normalize_or(way, DVec3.Y), past, before, if both > 0.0 { .Some(half * (1.0 / both)) } else { .None })
+}
+/// Some skin past the bend, and how far it is from the middle of the limb.
+priv fn joint_probes(limb: JointSkin, up: DVec3, reach: f64) -> (Vec<DVec3>, f64) {
+    let all: Vec<DVec3> = []
+    for i in 0u64..limb.skin.points.len() {
+        let h = -DVec3.dot(limb.skin.points[i] - limb.at, up)
+        if limb.skin.share[i] > 0.98 && h > 0.4 * reach && h < 1.2 * reach { all.push(limb.skin.points[i]) }
+    }
+    let step = std.num.max(all.len() / PROBES, 1u64)
+    let some = [all[i] for i in 0u64..all.len() if i % step == 0]
+    let middle = DVec3.ZERO
+    for p in some { middle = middle + p }
+    middle = middle * (1.0 / kernel.max(some.len().to_f64(), 1.0))
+    let wide = 0.0
+    for p in some { wide += DVec3.length(kernel.reject_from(p - middle, up)) }
+    (move some, wide / kernel.max(some.len().to_f64(), 1.0))
+}
+
+/// Where a place of the net is, in words.
+priv fn joint_place(joint: str, at: [f64; 2]) -> str {
+    let (h, turn) = (kernel.round(at[0] * 1000.0), std.f64.abs(kernel.degrees(at[1])))
+    let side = if turn < 50.0 { "on the inner side of the bend" } else if turn > 130.0 { "on the outer side" } else { "at the side" }
+    if h == 0.0 { "right at `$joint`, $side" } else { "${kernel.fixed(std.f64.abs(h), 0)} mm ${if h < 0.0 { "past" } else { "before" }} `$joint`, $side" }
+}
+priv fn joint_fit(f: kernel.morph.Fit) -> str {
+    let mm = |x: f64| -> f64 { kernel.round(x * 10000.0) / 10.0 }
+    let o = Fields.new()
+    o.put("middle", mm(f.middle))
+    o.put("nine", mm(f.nine))
+    o.put("most", mm(f.most))
+    o.text()
+}
+/// What the answer says about a slider, without its name.
+fn joint_report(ask: JointAsk, net: kernel.morph.Joint, moves: f64, mut row: Fields, mut notices: Vec<str>) {
+    row.put("joint", ask.joint)
+    row.put("axis", tidy3(net.hinge.axis))
+    let reach = net.reach()
+    row.put("reach", [tidy(reach[0]), tidy(reach[1])])
+    row.put("moves", tidy(moves))
+    let rows: Vec<str> = []
+    for s in net.seen {
+        let degrees = kernel.round(kernel.degrees(s.bend.angle) * 100.0) / 100.0
+        let o = Fields.new()
+        o.put("angle", degrees)
+        o.put("value", kernel.round(s.bend.value * 10000.0) / 10000.0)
+        o.raw("before", joint_fit(s.before))
+        o.raw("after", joint_fit(s.after))
+        o.put("worst", joint_place(ask.joint, s.after.at))
+        let all = (s.shown + s.folded + s.missing).to_f64()
+        if s.folded > 0 {
+            let h = Fields.new()
+            h.put("share", kernel.round(s.folded.to_f64() / all * 1000.0) / 1000.0)
+            h.put("where", "inside the fold, from ${kernel.fixed(s.fold[1] * 1000.0, 0)} mm before `${ask.joint}` to ${kernel.fixed(-s.fold[0] * 1000.0, 0)} mm past it, up to ${kernel.fixed(kernel.degrees(s.fold[2]), 0)} degrees around from the middle of the inner side")
+            h.put("out", kernel.round(s.pokes[1] * 10000.0) / 10.0)
+            o.raw("hidden", h.text())
+        }
+        rows.push(o.text())
+        if s.missing.to_f64() > 0.03 * all { notices.push("Morph `${ask.name}`: bent by $degrees degrees, the sculpt has no surface where ${kernel.fixed(s.missing.to_f64() / all * 100.0, 0)} percent of the skin should be. Sculpt the limb longer, or give a shorter reach.") }
+        if s.after.nine >= s.before.nine && s.before.nine > 0.0005 { notices.push("Morph `${ask.name}` does not bring the skin closer to the sculpt at $degrees degrees. Sculpt the bends so that each leads on to the next.") }
+    }
+    row.raw("bends", glb_list(rows))
+    row.put("unit", "mm")
+}
+
+/// A limb as a solid for the quick picture, with what lies further from the joint left out.
+priv fn joint_tile(points: [DVec3], triangles: [[u32; 3]], at: DVec3, far: f64, eye: DVec3, target: DVec3, name: str, edge: u32) -> Picture {
+    let ids = mesh_point_ids(points)
+    let solid = kernel.Solid.empty()
+    let own = solid.surface(kernel.Surface.new("skin", unwrap.SurfaceKind.Free))
+    for p in points { let _ = solid.point(p) }
+    for t in triangles {
+        let c = [ids[t[0].to_u64()], ids[t[1].to_u64()], ids[t[2].to_u64()]]
+        if c[0] == c[1] || c[1] == c[2] || c[2] == c[0] { continue }
+        if c.any({ v => kernel.distance(points[v.to_u64()], at) > far }) { continue }
+        solid.triangle(c, own)
+    }
+    let piece = MeshPiece {
+        name: name.clone(), node: .None, material_index: 0u32, material_name: "skin", color: [0.58f32, 0.36f32, 0.26f32, 1.0f32], roughness: 0.6f32, metallic: 0.0f32
+        positions: move solid.points, normals: [], uvs: [], colors: [], joints: [], weights: [], triangles: move solid.triangles
+    }
+    let shot = PreviewShot.named("camera")
+    shot.label = name.clone()
+    shot.custom_eye = .Some(eye)
+    shot.custom_target = .Some(target)
+    shot.fov_deg = 12.0
+    render_model_tile(preview_model_of_set(MeshSet { pieces: [move piece], rig: world.Rig.none(), keys: [], maps: [] }), shot, edge, edge, [])
+}
+/// Each bend in a row: the sculpt, the model with its bones alone, and with the slider. First from the side, then from
+/// the outer side of the bend.
+fn joint_sheet(
+    mut ctx: pe_plugin.AuthorCtx, id: str, ask: JointAsk, limb: JointSkin, net: kernel.morph.Joint, sculpts: [JointSculpt],
+    mut previews: Vec<str>, mut thumbs: Vec<str>,
+) {
+    let ends = net.reach()
+    let reach = kernel.max(ends[0], ends[1])
+    let far = 2.4 * reach
+    let moved = [net.at(p) for p in limb.skin.points]
+    let (axis, up) = (net.hinge.axis, net.along)
+    let tiles: Vec<Picture> = []
+    for i in 0u64..sculpts.len() {
+        let b = net.bends[i]
+        let pose = |full: f64| -> Vec<DVec3> { [net.hinge.pose(limb.skin.points[v] + moved[v] * full, limb.skin.share[v], b.angle) for v in 0u64..moved.len()] }
+        let (bare, full) = (pose(0.0), pose(b.value))
+        // The middle between both halves of the limb, and the way out of the bend.
+        let down = net.hinge.turn(-up, 1.0, b.angle)
+        let out = kernel.normalize_or(-(up + down), DVec3.cross(axis, up))
+        let target = limb.at - out * (0.4 * reach)
+        // A picture 2.4 times as wide as the reach, through a lens of 12 degrees.
+        let away = reach * 11.4
+        for eye in [axis, kernel.normalize_or(out + axis * 0.55, out)] {
+            let from = target + eye * away
+            let at = kernel.fixed(sculpts[i].angle, 0)
+            tiles.push(joint_tile(sculpts[i].points, sculpts[i].triangles, limb.at, far, from, target, "$at sculpt", 360))
+            tiles.push(joint_tile(bare, limb.skin.triangles, limb.at, far, from, target, "$at bones", 360))
+            tiles.push(joint_tile(full, limb.skin.triangles, limb.at, far, from, target, "$at ${ask.name}", 360))
+        }
+    }
+    let (_, path, thumb) = keep_preview_picture(mut ctx, picture_grid(tiles, 6), "$id ${ask.name}")
+    previews.push(path)
+    thumbs.push(thumb)
+}
+
+/// The joint sliders of a recipe model as the rig has them, so that each bone fills its own. Every skin has a copy of the
+/// bones, and the copies move alike.
+fn joint_bends(model: kernel.Model, mut rig: world.Rig) {
+    for m in model.morphs {
+        let .Some((bone, net)) = m.joint else { continue }
+        if !m.parts.any({ p => p is .Some(_) }) { continue }
+        let .Some(skin) = rig.skins.get_view(0) else { continue }
+        rig.bends.push(world.MorphBend { name: m.name.clone(), joint: skin.joints[bone], axis: body_row(net.hinge.axis), most: net.bends[net.bends.len() - 1].angle.to_f32() })
+    }
+}

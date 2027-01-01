@@ -34,7 +34,7 @@ test "stock_22_plugins_register_zero_collisions_and_exact_totals" {
     assert summary.total_schemas == host.schemas.len()
     // Every single registered plugin command MUST be indexed in host.owners for MCP discovery!
     assert host.commands_names().len() == summary.total_commands
-    assert summary.total_commands == 271u64 // 267 stock + 2 pe-physics-debugger + 2 pe-insights
+    assert summary.total_commands == 272u64 // 268 stock + 2 pe-physics-debugger + 2 pe-insights
     assert summary.total_schemas == 116u64 // 114 stock + 2 diagnostic plugin default config schemas
 
     // Check stock commands alongside the diagnostic CLI plugins.
@@ -224,14 +224,14 @@ test "mcp_jsonrpc_dispatches_all_22_plugins_and_enforces_grants" {
         }
         let bundle = StockPluginBundle.new(filter)
 
-        // Run full MCP self-test (initialize + tools/list verifying ALL 27 plugins / 271 cmds + live dispatches + Grant check)
+        // Run full MCP self-test (initialize + tools/list verifying ALL 27 plugins / 272 cmds + live dispatches + Grant check)
         let report = match run_mcp_self_test(mut svc, bundle, reg, []) {
             .Ok(r) => r
             .Err(_) => { assert false; return }
         }
         assert report.contains("\"ok\":true")
         assert report.contains("\"pluginsRegistered\":27")
-        assert report.contains("\"pluginCommandsRegistered\":271")
+        assert report.contains("\"pluginCommandsRegistered\":272")
         assert report.contains("\"allPluginCommandsExposed\":true")
         assert report.contains("\"missingCommands\":0")
         assert report.contains("\"model.inspect\"")
@@ -1259,12 +1259,18 @@ test "direct_cli_and_resident_wait_for_transient_jobs_lock_without_project_in_us
 
             // Non-waiting `open_project_database` sees the active holder immediately (`hold.ours == false`)
             let svc_nowait = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("hl", "HL"))
-            let db_nw = match open_project_database(root, mut svc_nowait) {
-                .Ok(d) => move d
+            let db_nw: Option<engine.SqliteProjectStore> = match open_project_database(root, mut svc_nowait) {
+                .Ok(d) => .Some(move d)
                 .Err(_) => { child.abort(); assert false; return }
             }
             assert !svc_nowait.jobs.hold.ours
-            close_project_database(db_nw, mut svc_nowait)
+
+            // A single command may still read. But a session of its would end with it, so it must not hand out the ID.
+            assert save_command(db_nw, mut svc_nowait) is .None
+            assert svc_nowait.run("session.open", "{\"requestKey\":\"hl-lost\"}") is .Ok(_)
+            assert save_changes(db_nw, mut svc_nowait) is .None
+            assert save_command(db_nw, mut svc_nowait) is .Some(engine.EngineFault { code: "project_in_use", .. })
+            if db_nw is .Some(d) { close_project_database(d, mut svc_nowait) }
 
             // Waiting `open_project_database_waiting` waits cleanly for the 180ms holder to release & acquires `hold.ours == true`!
             let svc_wait = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("hl", "HL"))

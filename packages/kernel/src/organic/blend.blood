@@ -64,6 +64,30 @@ pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], ask: Melting) -> 
         let s = pool[all[i].to_u64()].solid
         s.surfaces[s.owner[triangle.to_u64()].to_u64()].name.clone()
     }
+    // A shape to remove that touches nothing is a mistake. The shapes alone tell it, before any surface is made.
+    let solids: Vec<u32> = [i.to_u32() for i in 0..field.solid]
+    let apart: Vec<f64> = Vec.filled<f64>(minus.len(), 0.0)
+    each(mut apart, 1, |k: u64, mut scratch: Scratch| -> f64 {
+        let nearest = kernel.INFINITY
+        let tool = field.sources[items.len() + k]
+        // One that holds a whole shape is far from every surface, and removes it all the same.
+        for i in 0..items.len() {
+            if samples[i].is_empty() { continue }
+            let first = samples[i][0]
+            if tool.body.nearest(first.point, kernel.INFINITY) is .Some(n) { if n.signed < 0.0 { return 0.0 } }
+        }
+        for p in samples[items.len() + k] { nearest = kernel.min(nearest, Distance.at(field, p.point, solids, mut scratch).distance) }
+        nearest
+    })
+    let missed: Vec<u64> = [k for k in 0u64..minus.len() if apart[k] > cut]
+    if !missed.is_empty() {
+        let k = missed[0]
+        let surfaces = pool[minus[k].to_u64()].solid.surfaces
+        let own = if surfaces.is_empty() { "" } else { surfaces[0].name.clone() }
+        let more = if missed.len() == 1 { "" } else { " So do ${missed.len() - 1} more: ${std.text.join(["${missed[i] + 1}" for i in 1..missed.len()], ", ")}." }
+        fail kernel.Fault.new("blend_missed", "`minus` shape ${k + 1} (`$own`) is ${length_text(apart[k])} away from the solid, so it removes nothing.$more")
+            .with_fix("Move it into the solid, or leave it out.")
+    }
     let grid = Grid.new<Field>(field, bounds, size)
     let (points, triangles) = Contour.new<Field>(field, grid).mesh(grid)
     if triangles.is_empty() {
@@ -86,36 +110,20 @@ pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], ask: Melting) -> 
     })
     let made = kernel.check.Body.new(out)
     let gone: Vec<Vec<Probe>> = [[] for _ in all]
-    each(mut gone, 1, |i: u64, mut _s: Scratch| -> Vec<Probe> { lost(field, samples[i], made, size) })
+    each(mut gone, 1, |i: u64, mut _s: Scratch| -> Vec<Probe> { lost(field, field.sources[i], samples[i], i >= items.len(), made, size) })
     let worst: Option<(u64, f64)> = .None
     for i in 0..gone.len() {
         if gone[i].is_empty() { continue }
-        let thick = median([p.thickness for p in gone[i]])
-        if worst is .Some((_, least)) { if unwrap.f64_total_cmp(thick, least) != Ordering.Less { continue } }
-        worst = .Some((i, thick))
+        let left = median([p.left for p in gone[i]])
+        if worst is .Some((_, least)) { if unwrap.f64_total_cmp(left, least) != Ordering.Less { continue } }
+        worst = .Some((i, left))
     }
-    if worst is .Some((i, thick)) {
-        let triangle = 0u32
-        let thinnest_yet = kernel.INFINITY
-        for k in 0..gone[i].len() {
-            if k == 0 || unwrap.f64_total_cmp(gone[i][k].thickness, thinnest_yet) == Ordering.Less {
-                triangle = gone[i][k].triangle
-                thinnest_yet = gone[i][k].thickness
-            }
-        }
-        fail too_thin(name(i, triangle), thick, i >= items.len(), size, area)
-    }
-    // A shape to remove that touches nothing is a mistake.
-    let solids: Vec<u32> = [i.to_u32() for i in 0..field.solid]
-    for k in 0u64..minus.len() {
-        let scratch = Scratch.new()
-        let nearest = kernel.INFINITY
-        for p in samples[items.len() + k] { nearest = kernel.min(nearest, Distance.at(field, p.point, solids, mut scratch).distance) }
-        if !(nearest > cut) { continue }
-        let surfaces = pool[minus[k].to_u64()].solid.surfaces
-        let own = if surfaces.is_empty() { "" } else { surfaces[0].name.clone() }
-        fail kernel.Fault.new("blend_missed", "`minus` shape ${k + 1} (`$own`) is ${length_text(nearest)} away from the solid, so it removes nothing.")
-            .with_fix("Move it into the solid, or leave it out.")
+    if worst is .Some((i, left)) {
+        let at = gone[i][0]
+        for p in gone[i] { if unwrap.f64_total_cmp(p.left, at.left) == Ordering.Less { at = p } }
+        // Most of the shape is gone there, so its own thickness says nothing.
+        if left < 0.9 * median([p.thickness for p in gone[i]]) { fail thin_wall(name(i, at.triangle), at, left, i >= items.len(), size, area) }
+        fail too_thin(name(i, at.triangle), left, i >= items.len(), size, area)
     }
     out
 }
@@ -172,6 +180,18 @@ priv fn too_thin(name: str, thick: f64, tool: bool, size: f64, area: f64) -> ker
     kernel.Fault.new("blend_too_thin", "$what `$name` is only ${length_text(thick)} thick, and cells of ${length_text(size)} are too coarse to keep it.").with_fix(fix)
 }
 
+/// What is left beside something removed is thinner than a cell can hold.
+@deterministic
+priv fn thin_wall(name: str, at: Probe, left: f64, tool: bool, size: f64, area: f64) -> kernel.Fault {
+    let p = at.point
+    let place = "[${kernel.fixed(p.x, 4)}, ${kernel.fixed(p.y, 4)}, ${kernel.fixed(p.z, 4)}]"
+    let what = if tool { "beside the hole made by `$name`" } else { "of `$name` beside what `minus` removes" }
+    let need = left / 2.0
+    let finer = if need >= std.f64.sqrt(area / MOST_CELLS) * 1.05 { ", or keep it with `cell: ${neat(need)}`" } else { "" }
+    kernel.Fault.new("blend_too_thin", "Near $place a wall of only ${length_text(left)} is left $what, and cells of ${length_text(size)} are too coarse to keep it.")
+        .with_fix("Move or shrink the `minus` shape there until the wall is thicker, or make it cut right through$finer.")
+}
+
 /// Add the surfaces of a solid as free ones to a list where each stands once, and tell the number that each has
 /// there.
 @deterministic
@@ -180,7 +200,7 @@ priv fn take_surfaces(mut list: Vec<kernel.Surface>, solid: kernel.Solid) -> Vec
     for x in solid.surfaces {
         let at = 0u64
         while at < list.len() && !(list[at].name == x.name && list[at].material == x.material) { at += 1 }
-        if at == list.len() { list.push(kernel.Surface { name: x.name.clone(), kind: unwrap.SurfaceKind.Free, material: x.material, grain: x.grain, crease: .None }) }
+        if at == list.len() { list.push(kernel.Surface { name: x.name.clone(), kind: unwrap.SurfaceKind.Free, material: x.material, grain: x.grain, crease: .None, clear: x.clear }) }
         own.push(at.to_u32())
     }
     own

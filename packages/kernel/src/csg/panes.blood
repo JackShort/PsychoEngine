@@ -1,0 +1,149 @@
+/// What is seen through, like glass, stays a body of its own beside what is not. Joined like all else, a pane would
+/// lose the faces by which it meets its frame, and through the pane one would look into the hollow frame.
+namespace kernel.csg
+
+/// What the face of a pane is called that lies against something solid.
+priv const SEAT: str = "seat"
+
+/// The two kinds of bodies in one solid, each closed. They touch and share no volume.
+pub struct Layers {
+    pub hard: kernel.Solid
+    pub clear: kernel.Solid
+    /// For each triangle of the solid, whether it belongs to the clear one.
+    pub of: Vec<bool>
+}
+/// None when all of a solid is of one kind. A body that is clear only in places counts as hard.
+pub fn layers(s: kernel.Solid) -> Option<Layers> {
+    let of = clear_ones(s)
+    let n = [b for b in of if b].len()
+    if n == 0 || n == of.len() { return .None }
+    let (hard, clear) = split_by(s, of)
+    .Some(Layers { hard, clear, of })
+}
+/// Both as one body, as if nothing were clear.
+pub fn Layers.joined(both: Layers) -> kernel.Solid fails { kernel.Fault } { fuse([both.hard.clone(), both.clear.clone()], [0, 1])? }
+/// Those of the edges of a solid that belong to one of its bodies, as edges of that body.
+pub fn Layers.edges(both: Layers, solid: kernel.Solid, chains: [kernel.edges.Chain], clear: bool) -> Vec<kernel.edges.Chain> {
+    let body = if clear { both.clear.clone() } else { both.hard.clone() }
+    // The number of each triangle in its own body.
+    let (own, n) = (Vec.filled(both.of.len(), 0u32), 0u32)
+    for t in 0..both.of.len() { if both.of[t] == clear { own[t] = n; n += 1 } }
+    let out: Vec<kernel.edges.Chain> = []
+    for c in chains {
+        if c.edges.is_empty() || both.of[c.edges[0].left.to_u64()] != clear { continue }
+        let edges: Vec<kernel.edges.Edge> = []
+        for e in c.edges {
+            let (left, right) = (own[e.left.to_u64()], own[e.right.to_u64()])
+            let point = |v: u32| -> u32 {
+                let (was, now) = (solid.triangles[e.left.to_u64()], body.triangles[left.to_u64()])
+                if was[0] == v { now[0] } else if was[1] == v { now[1] } else { now[2] }
+            }
+            edges.push(kernel.edges.Edge { ends: [point(e.ends[0]), point(e.ends[1])], left, right, angle: e.angle, convex: e.convex })
+        }
+        let first = edges[0]
+        out.push(kernel.edges.Chain { surfaces: [body.owner[first.left.to_u64()], body.owner[first.right.to_u64()]], edges: move edges, closed: c.closed, convex: c.convex })
+    }
+    out
+}
+/// The triangles for which `of` is false, and the others.
+pub fn split_by(s: kernel.Solid, of: [bool]) -> (kernel.Solid, kernel.Solid) {
+    let (hard, clear) = (s.clone(), s.clone())
+    hard.retain(|t: u64, _c: [u32; 3]| -> bool { !of[t] })
+    clear.retain(|t: u64, _c: [u32; 3]| -> bool { of[t] })
+    (hard, clear)
+}
+/// For each triangle, whether it belongs to a body that is clear all over. Points do not tell bodies apart, since
+/// two that touch may share some.
+priv fn clear_ones(s: kernel.Solid) -> Vec<bool> {
+    let out = Vec.filled(s.triangles.len(), false)
+    if s.surfaces.all({ f => !f.clear }) { return out }
+    let ids = [t for t in 0..s.triangles.len() if s.surfaces[s.owner[t].to_u64()].clear]
+    let skin = s.clone()
+    skin.retain(|t: u64, _c: [u32; 3]| -> bool { s.surfaces[s.owner[t].to_u64()].clear })
+    for shell in skin.shells() {
+        let body = kernel.Solid.empty()
+        body.points = skin.points.clone()
+        body.triangles = [skin.triangles[t.to_u64()] for t in shell]
+        if body.holes() > 0 { continue }
+        for t in shell { out[ids[t.to_u64()]] = true }
+    }
+    out
+}
+
+/// A union of which some is clear.
+priv fn union_clear(items: [kernel.Solid]) -> kernel.Solid fails { kernel.Fault } {
+    let (hard, clear): (Vec<kernel.Solid>, Vec<kernel.Solid>) = ([], [])
+    let (hard_of, clear_of): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..items.len() {
+        // The fault about an empty one is the same for all.
+        if items[i].is_empty() { return fuse(items, [k for k in 0..items.len()])? }
+        let (a, b) = split_by(items[i], clear_ones(items[i]))
+        if !a.is_empty() { hard.push(a); hard_of.push(i) }
+        if !b.is_empty() { clear.push(b); clear_of.push(i) }
+    }
+    if hard.is_empty() || clear.is_empty() { return fuse(items, [k for k in 0..items.len()])? }
+    let out = fuse(hard, hard_of)?
+    let panes = free_of(fuse(clear, clear_of)?, out)?
+    out.append(panes)
+    out
+}
+/// A clear solid without the hard one that stands in it, if anything is left.
+priv fn free_of(clear: kernel.Solid, hard: kernel.Solid) -> kernel.Solid fails { kernel.Fault } {
+    let bench = Bench.new([clear.clone(), hard.clone()], unlabelled, as_item)?
+    let left = bench.combine(boolean.Op.Subtract)?
+    if left.is_empty() { return kernel.Solid.empty() }
+    let out = bench.finish(left, boolean.Op.Subtract)
+    glaze(mut out, clear, .Some(SEAT))
+    out
+}
+/// Makes all faces of a solid of what the clear one is made of. Those that were not are then called `name`.
+pub fn glaze(mut s: kernel.Solid, from: kernel.Solid, name: Option<str>) {
+    let own = for f in from.surfaces { if f.clear { break f.material } } else { .None }
+    for i in 0..s.surfaces.len() {
+        if s.surfaces[i].clear { continue }
+        s.surfaces[i].clear = true
+        s.surfaces[i].material = own
+        s.surfaces[i].grain = .None
+        if name is .Some(n) { s.surfaces[i].name = n.clone(); s.surfaces[i].seat = true }
+    }
+}
+
+/// An intersection whose item `at` has both kinds of bodies.
+priv fn intersect_layers(items: [kernel.Solid], at: u64, both: Layers) -> kernel.Solid fails { kernel.Fault } {
+    let out = kernel.Solid.empty()
+    let apart: Option<kernel.Fault> = .None
+    for clear in [false, true] {
+        let all: Vec<kernel.Solid> = [s.clone() for s in items]
+        all[at] = if clear { both.clear.clone() } else { both.hard.clone() }
+        match move (try intersect(all)) {
+            .Ok(s) => {
+                let own = s.clone()
+                if clear && items.len() > 1 { glaze(mut own, both.clear, .None) }
+                out.append(own)
+            }
+            .Err(e) => {
+                if e.code != "intersect_empty" { fail e.clone() }
+                apart = .Some(e.clone())
+            }
+        }
+    }
+    if out.is_empty() { if apart is .Some(e) { fail e.clone() } }
+    out
+}
+/// The same slice of both kinds of bodies. The plane passes through the solid, but maybe not through each of them.
+priv fn slice_layers(both: Layers, point: DVec3, normal: DVec3, up: DVec3, label: Option<str>) -> kernel.Solid fails { kernel.Fault } {
+    let out = kernel.Solid.empty()
+    for clear in [false, true] {
+        let own = if clear { both.clear.clone() } else { both.hard.clone() }
+        let (low, high) = (kernel.INFINITY, -kernel.INFINITY)
+        for p in own.points {
+            low = kernel.min(low, DVec3.dot(p - point, up))
+            high = kernel.max(high, DVec3.dot(p - point, up))
+        }
+        if high <= kernel.WELD { continue }
+        out.append(if low >= -kernel.WELD { own } else { slice(own, point, normal, label)? })
+    }
+    out
+}
+/// The bodies of a solid, one of each kind.
+priv fn bodies(s: kernel.Solid) -> Vec<kernel.Solid> { if layers(s) is .Some(both) { [both.hard.clone(), both.clear.clone()] } else { [s.clone()] } }

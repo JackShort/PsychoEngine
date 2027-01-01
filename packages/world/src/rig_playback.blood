@@ -93,7 +93,7 @@ priv fn rig_layer(r: Rig, tracks: RigTracks, mut dst: RigPose, layer: ClipLayer,
 /// Mesh parts often share target ordering. Check the last matching slot
 /// first, falling back to a name search when a part has a different layout.
 @budget(max_heap_allocs: 0)
-priv fn rig_named_weight(r: Rig, mut dst: RigPose, target: str, weight: f32, mix: f32) -> bool {
+fn rig_named_weight(r: Rig, mut dst: Vec<Vec<f32>>, target: str, weight: f32, mix: f32) -> bool {
     let hit = false
     let slot = 0u64
     for i in 0u64..r.morphs.len() {
@@ -103,16 +103,16 @@ priv fn rig_named_weight(r: Rig, mut dst: RigPose, target: str, weight: f32, mix
             while slot < targets.len() && targets[slot].name != target { slot += 1u64 }
             if slot == targets.len() { continue }
         }
-        let base = dst.weights[i][slot]
+        let base = dst[i][slot]
         let value = if mix == 1.0f32 { weight } else { base + (weight - base) * mix }
-        dst.weights[i][slot] = pe_math.f32_clamp(value, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
+        dst[i][slot] = pe_math.f32_clamp(value, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
         hit = true
     }
     hit
 }
 
 priv fn rig_morph(r: Rig, mut dst: RigPose, m: MorphControl) -> bool {
-    if m.node == "*" { return rig_named_weight(r, mut dst, m.target, m.weight, m.mix) }
+    if m.node == "*" { return rig_named_weight(r, mut dst.weights, m.target, m.weight, m.mix) }
     let .Some(node) = r.node(m.node) else { return false }
     for i in 0u64..r.morphs.len() {
         if r.morphs[i].node != node { continue }
@@ -210,7 +210,7 @@ priv fn apply_animation_clips(mut out: RigPose, r: Rig, tracks: RigTracks, a: An
         if rig_morph(r, mut out, m) { stats.morphs += 1u64 } else { stats.unresolved += 1u64 }
     }
     for weight in a.expressions {
-        if rig_named_weight(r, mut out, weight.name, weight.value, 1.0f32) {
+        if rig_named_weight(r, mut out.weights, weight.name, weight.value, 1.0f32) {
             stats.expressions += 1u64
         } else {
             stats.unresolved += 1u64
@@ -271,6 +271,7 @@ pub fn RigPose.controlled(mut out: RigPose, r: Rig, tracks: RigTracks, actor: Ac
         let av = ab.view()
         if av.locomotion is .Some(gait) { rig_measure_plants(r, out, gait, model, mut stats) }
     }
+    if !r.bends.is_empty() { out.follow_bends(r, if actor.animation is .Some(ab) { .Some(ab.view()) } else { .None }) }
     out.palette(r)
     stats
 }
