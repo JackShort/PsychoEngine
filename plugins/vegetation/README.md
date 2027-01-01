@@ -6,7 +6,7 @@ The players and pictures draw a tuft of leaves for each plot, which grows and sh
 
 ## Use it
 
-- `vegetation.configure` turns the plugin on for a project and `vegetation.clear` removes it. `vegetation.create` resolves the recipe of a species or a biome, and `vegetation.compile` turns it into a growth profile or a scatter of plants. `vegetation.site` tells how well a place suits each kind of plant.
+- `vegetation.configure` turns the plugin on for a project and `vegetation.clear` removes its settings. Entities with a plot, a stand or a trampler keep it on, so remove those too if no plants should be left. `vegetation.create` resolves the recipe of a species or a biome, and `vegetation.compile` turns it into a growth profile or a scatter of plants. `vegetation.site` tells how well a place suits each kind of plant.
 - Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
 - In the game script, `f.plugin("vegetation")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 
