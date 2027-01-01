@@ -1,0 +1,56 @@
+/// `qa.playtest` on a game with a compiled script, asked as a client asks for it.
+namespace engine
+
+priv const TRIED_GAME: str = r##"{"schema":1,"id":"tried","name":"Tried","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},
+  "terrain":{"form":"flat"},"play":{"state":{},"controls":{"move":false,"actions":[{"id":"jump","key":"Space"}]},"ui":{},"audio":{},"sdk":{"version":1}}}"##
+
+priv const TRIED_SCENE: str = r##"{"schema":1,"scene":"main","entities":[
+  {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}}]}"##
+
+/// The report of a playtest of this script, and the service that it ran in.
+priv fn tried(source: str, more: str) -> (EngineService, str, str)
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, Errands, std.test.Asserts } {
+    let texts = pe_codec.SortedMap.new<str>()
+    let _ = texts.insert("game.json", TRIED_GAME.clone())
+    let _ = texts.insert("scenes/main.scene.json", TRIED_SCENE.clone())
+    let _ = texts.insert("scripts/game.venom", source.clone())
+    let (svc, sid) = service_playing(Project.of_files(files_of(texts)) catch { why => { assert why.message == ""; Project.blank("tried", "Tried") } })
+    let args = "{\"session\":\"${sid}\",\"requestKey\":\"try\",\"seeds\":[5],\"ticks\":120${more}}"
+    let report = svc.run_compiled_op_with_host("", "qa.playtest", args) catch { why => "${why.code}: ${why.message}" }
+    (move svc, sid, report)
+}
+
+test "a playtest plays the script of a game and sees that its state goes on" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, Errands.Folderless } {
+        let busy = r###"@derive(std.Json)
+pub struct State { pub turns: u64 = 0u64 }
+
+pub fn step(mut s: State, mut f: pe.Frame) { s.turns += 1u64 }
+"###
+        let (_, _, fine) = tried(busy, ",\"stagnationWindow\":20")
+        std.test.assert_eq("a busy game", part_of(fine, "verdict"), "pass")
+        let (_, _, stuck) = tried(busy.replace("s.turns += 1u64", "if s.turns < 30u64 { s.turns += 1u64 }"), ",\"stagnationWindow\":20")
+        std.test.assert_eq("a game that stops", part_of(stuck, "verdict"), "warn")
+        assert stuck.contains("\"kind\":\"soft_lock\"") && stuck.contains("\"failureTick\":50,")
+    }
+}
+
+test "a playtest finds the input that stops a script, and keeps the run" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, Errands.Folderless } {
+        let source = r###"@derive(std.Json)
+pub struct State { pub jumps: u64 = 0u64, pub last: u64 = 0u64 }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let heights = [3u64, 5u64]
+    if f.pressed("jump") { s.last = heights[s.jumps]; s.jumps += 1u64 }
+}
+"###
+        let (svc, sid, report) = tried(source, ",\"stagnationWindow\":0,\"persist\":true")
+        std.test.assert_eq("the verdict of ${report}", part_of(report, "verdict"), "fail")
+        assert report.contains("\"kind\":\"script_fault\"") && report.contains("\"verified\":true") && report.contains("\"trimmedInputs\":5,")
+        let .Some(.List { items }) = object_value(report).get_view("persisted") else { assert false; return }
+        let run = items[0u64].as_str() ?? ""
+        let seen = svc.run_compiled_op_with_host("", "play.inspect", "{\"session\":\"${sid}\",\"run\":\"${run}\"}") catch { why => why.message }
+        assert seen.contains("\"jumps\":2")
+    }
+}
