@@ -1,0 +1,58 @@
+/// How much of a garment's mesh a picture has to move.
+///
+/// Levels that share the vertices of the finest one use ever fewer of them, and the cooker puts those of the
+/// coarse levels first. So the vertices before one number are enough for a level and for all coarser ones, such
+/// as the shadows draw.
+namespace pe_cloth_render
+
+/// For each coarser level of a piece how many vertices from `first` on reach past all that it and the levels
+/// after it draw. Empty for a model whose levels have vertices of their own.
+fn level_spans(model: view art.Model, piece: u64, indices: [u32], first: u32) -> Vec<u32> {
+    if !(model.detail is .None) { return [] }
+    let out = Vec.filled<u32>(model.steps.len(),0u32)
+    let most = 0u32
+    let level = out.len()
+    while level > 0u64 {
+        level -= 1u64
+        if piece >= model.steps[level].ranges.len() { return [] }
+        let range = model.steps[level].ranges[piece]
+        let at = range[0u64].to_u64()
+        let end = at+range[1u64].to_u64()
+        if end > indices.len() { return [] }
+        for k in indices[at..end] {
+            if k < first { return [] }
+            most = std.num.max(most,k-first+1u32)
+        }
+        out[level] = most
+    }
+    out
+}
+
+/// The vertices of a mesh of `count` that this level needs. `step` counts from one, zero is the finest.
+fn level_span(spans: [u32], step: u8, count: u32) -> u32 {
+    if step == 0u8 || step.to_u64() > spans.len() { return count }
+    std.num.min(spans[step.to_u64()-1u64],count)
+}
+
+/// The vertices of a garment's first mesh that this level needs.
+fn LiveSurfaces.span(m: LiveSurfaces, fabric: u64, step: u8, count: u32) -> u32 {
+    match m.fabric[fabric].anchored_wrap {
+        .Some(slot) if slot < m.anchors.len() => level_span(m.anchors[slot].spans,step,count)
+        _ => level_span(m.fabric[fabric].spans,step,count)
+    }
+}
+
+test "a level needs the vertices of all levels after it" {
+    let model = art.Model.none()
+    model.steps = [
+        art.ModelStep { below:100.0f32, ranges:[[6u32,3u32]] }, art.ModelStep { below:50.0f32, ranges:[[9u32,3u32]] }
+        art.ModelStep { below:20.0f32, ranges:[[12u32,0u32]] }
+    ]
+    let indices: Vec<u32> = [7u32,8u32,9u32,7u32,9u32,12u32,7u32,8u32,9u32,7u32,8u32,10u32]
+    let spans = level_spans(model,0u64,indices,7u32)
+    assert spans == [4u32,4u32,0u32]
+    assert [level_span(spans,k,6u32) for k in [0u8,1u8,2u8,3u8,4u8]] == [6u32,4u32,4u32,0u32,6u32]
+    assert level_span(spans,1u8,2u32) == 2u32
+    assert level_spans(model,0u64,indices,8u32).is_empty()
+    assert level_spans(model,0u64,indices.view_of()[0u64..8u64],7u32).is_empty()
+}
