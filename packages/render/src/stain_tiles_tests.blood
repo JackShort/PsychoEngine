@@ -1,0 +1,96 @@
+namespace pe_render
+
+priv fn smear(x: f32, y: f32, z: f32, size: f32) -> world.Stain {
+    world.Stain { position: [x, y, z], size: [size, 0.05f32, size], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], paint: 0xf00b085cu32, look: 0u32 }
+}
+
+priv fn feed_of(stains: [world.Stain]) -> StainFeed {
+    let log = world.StainLog {}
+    log.looks.push(world.StainLook { disc: true })
+    for s in stains { log.add(s) }
+    StainFeed { log: std.Cow.new(move log), slots: [.None] }
+}
+
+priv fn stain_store(mut k: Keeper, bytes: u64) -> (StainTiles, pe_gpu_abi.Buffer) fails { KeepError, pe_gpu_abi.AbiError } {
+    let room = StainRoom.within(bytes, 1000u64, 1u64 << 27u64)
+    let cells = k.buffer(.Rest, "light clusters", room.end(1000u64) * 4u64, gpu.BUF_STORAGE)?
+    let (_, seen) = k.seen(.Rest, "surfaces", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: HDR, usage: SEEN }, pe_gpu_abi.VIEW_2D_ARRAY)?
+    let samplers = Samplers.new(mut k.dev)?
+    (StainTiles.new(mut k, room, cells, seen, samplers.tile)?, cells)
+}
+
+priv fn StainTiles.shows_first(t: StainTiles, x: i32) -> bool {
+    for c in t.cells { if c.level == 0u32 && c.at == [0i32, x, 0i32] { return c.shown } }
+    false
+}
+
+test "a project without lasting paint has no room for it, and one with it stays within its limit" {
+    assert StainRoom.within(0u64, 1000u64, 1u64 << 27u64) == StainRoom {} && StainRoom {}.end(1000u64) == 1000u64
+    assert StainRoom.within(60_000u64, 1000u64, 1u64 << 27u64).tiles == 0u32
+    for mib in [1u64, 16u64, 48u64, 1024u64] {
+        let r = StainRoom.within(mib * 1048576u64, 1000u64, 1u64 << 27u64)
+        assert r.tiles > 0u32 && r.head == 1024u32 && r.mask.to_u64() + 1u64 >= r.tiles.to_u64() * 4u64
+        assert (r.end(1000u64) - r.head.to_u64()) * 4u64 <= mib * 1048576u64 && r.end(1000u64) * 4u64 <= 1u64 << 27u64
+    }
+}
+
+test "a stain lies on the plane that faces its brush" {
+    let floor = stain_box(smear(1.0f32, 2.0f32, 3.0f32, 0.4f32))
+    assert floor.axis == 2u32 && floor.centre == [3.0f32, 1.0f32, 2.0f32]
+    assert std.f32.abs(floor.reach[0u64] - 0.2f32) < 0.0001f32
+    assert std.f32.abs(floor.reach[2u64] - 0.025f32) < 0.0001f32
+    // Turned a quarter about Z the brush looks along -X.
+    let s = smear(0.0f32, 1.0f32, 0.0f32, 0.4f32)
+    s.rotation = [0.0f32, 0.0f32, 0.70710678f32, 0.70710678f32]
+    assert stain_box(s).axis == 1u32
+}
+
+test "paint is laid once, more of it joins, and a still eye costs nothing" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let (t, cells) = stain_store(mut k, 16u64 * 1048576u64)?
+    let all: Vec<world.Stain> = [smear(0.2f32, 0.0f32, 0.2f32, 0.1f32)]
+    t.follow(mut k, feed_of(all.view_of()), pe_math.vec3(0.0f32, 1.7f32, 0.0f32), cells, [])?
+    // A floor right between two cells is painted in both, in three sizes of texel.
+    assert t.cells.len() == 6u64 && t.jobs == 6u32 && !t.fresh
+    for c in t.cells { assert c.shown && c.painted == 1u64 }
+    let table = t.table()
+    assert table[3u64] == 1u32
+    let held = 0u64
+    for i in 0u64..t.room.mask.to_u64() + 1u64 { if table[64u64 + i * 4u64 + 1u64] != 0u32 { held += 1u64 } }
+    assert held == 6u64
+    let before = k.dev.stream.payload.len()
+    t.follow(mut k, feed_of(all.view_of()), pe_math.vec3(0.1f32, 1.7f32, 0.0f32), cells, [])?
+    assert t.jobs == 0u32 && k.dev.stream.payload.len() == before
+    all.push(smear(0.25f32, 0.0f32, 0.2f32, 0.1f32))
+    t.follow(mut k, feed_of(all.view_of()), pe_math.vec3(0.1f32, 1.7f32, 0.0f32), cells, [])?
+    assert t.cells.len() == 6u64 && t.jobs == 6u32 && t.rows[3u64].of == 0u32
+}
+
+test "what has no room keeps its larger texels, and comes back with the eye" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let (t, cells) = stain_store(mut k, 1u64 * 1048576u64)?
+    let all: Vec<world.Stain> = [smear(0.25f32 + i.to_f32() * 0.512f32, 0.1f32, 0.25f32, 0.1f32) for i in 0u64..20u64]
+    let feed = feed_of(all.view_of())
+    for _ in 0u64..3u64 { t.follow(mut k, feed, pe_math.vec3(0.0f32, 1.7f32, 0.0f32), cells, [])? }
+    assert t.shows_first(0i32) && !t.shows_first(19i32)
+    for c in t.cells { if c.level > 0u32 { assert c.shown } }
+    for _ in 0u64..3u64 { t.follow(mut k, feed, pe_math.vec3(10.0f32, 1.7f32, 0.0f32), cells, [])? }
+    assert !t.shows_first(0i32) && t.shows_first(19i32)
+    for i in 0u64..t.owners.len() { if t.owners[i] is .Some(no) { assert t.cells[no.to_u64()].tile == .Some(i.to_u32()) } }
+}
+
+test "every program that shows surfaces can show stains, and has nothing of them without" {
+    let of = ForwardText { detail: true, tiles: true, pictures: true }
+    let s = Signals { indirect: true, glossy: true }
+    for head in [0u32, 4096u32] {
+        s.stains = head
+        for text in [
+            linked_text(lit_host(of, s, .None)?, TextOptions { lighting: true })?, thin_host(of, s, .None)?
+            deferred_link_wgsl(s, false)?, vis_gbuf_resolve_live_wgsl(0u32, head)?
+        ] {
+            assert text_has(text, "fn stain_over(") == (head != 0u32) && text_has(text, "stain_over(p") == false || head != 0u32
+            assert !text_has(text, "STAIN_WORDS") && !text_has(text, "STAIN_HEAD")
+        }
+    }
+    verify_linked_wgsl_module("stains", WGSL_STAINS, ["paint"])
+}

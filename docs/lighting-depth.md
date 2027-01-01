@@ -323,7 +323,7 @@ pe --session "$SID" scene.patch --base "$REV" --key sign-1 --ops '[
 
 Decals follow their entities. A running game moves, hides and fades a decal with the presented pose of its entity, parents included, and its `opacity` multiplies the entity's own. Where decals overlap, a later one in scene order paints over an earlier one.
 
-**Runtime attached, bone-tracked, and skinned decals.** Gameplay scripts can spawn and update up to 2,048 deterministic runtime decals via `decals: { spawn, set, remove, clear }`. When `attach` names an entity, three optional flags control surface-locked projection:
+**Runtime attached, bone-tracked, and skinned decals.** Gameplay scripts can spawn and update up to 2,048 deterministic runtime decals via `decals: { spawn, set, remove, clear }`. Marks that stay for good go in [`stain`](#lasting-paint). When `attach` names an entity, three optional flags control surface-locked projection:
 
 - `bone`: names an animated rig bone or socket (`1–128` bytes) on `attach` so the decal follows that bone's interpolated world transform.
 - `targetOnly`: restricts projection strictly to fragments belonging to the attached entity (zero spillover onto adjacent floors, walls, props, or colliding characters).
@@ -348,6 +348,22 @@ Decals are found in two nested 64 × 64 grids of 4 m and 16 m columns around the
 `renderer.report().shading.decals` gives the count of decals in the scene, how many are `active` this frame and how many of those are `textured`, `cellLimit`, `cellSizesM`, the `largestCell`, `assignments`, the entries in use of the `poolLimit`, `overflow`, the entries left out because a column or the pool was full, and `missingSurfaces`. `shading.decalMaps` says whether textures are used and lists the channels a texture supplies.
 
 Decals add no pass. Each shaded pixel looks up its column and tests every decal listed there, so the cost is inside the forward pass and grows with the decals that share a column. To measure it, draw the same frame with `shading: {decals: false}` and compare `forwardMs` in `shading.decals.timing`. On an integrated Radeon 890M at 1280 × 720, the fixture's decal view, with at most three decals in a cell, took 0.08 to 0.11 ms longer in a forward pass of 1.8 to 2.1 ms, in either profile. A floor under sixteen overlapping decals took 0.6 to 0.9 ms longer in the standard profile on a 2.6 ms forward pass, and eight of them 0.3 ms longer in the compact profile on 2.1 ms. The figures are medians of paired differences between alternating blocks of frames, since this GPU lowers its clock under CPU load and then every figure grows about 2.5 times. A textured decal costs a little more than a flat one: on an Apple M3 Max at 1280 × 720, the fixture's sign, over about an eighth of the frame, took 0.11 ms longer than the same decal with `decalMaps: false` in the standard profile and 0.07 ms longer in the compact profile, medians of twelve paired blocks of 48 frames, against a forward pass of 2.2 to 2.6 ms. Textured decals are on in every profile; the Mobile profile draws them as Compact does. `tests/e2e/material-depth-timing.mjs --shots decals --paired` repeats the measurement.
+
+#### Lasting paint
+
+Blood, soot, tracks and other marks that no rule changes or takes away again go in the `stain` list of the same batch. The game keeps them in a log, which costs a tick nothing. The renderer paints each one once into squares of the plane it lies on, so a picture costs the same with fifty stains or fifty thousand, and stains that overlap join into one film: more paint in a spot makes it thicker, darker, smoother and better at hiding what is below, never a second edge. The project sets graphics memory aside first, and without that a batch with `stain` is refused:
+
+```json
+"budgets": {"world": {"stainMiB": 48}}
+```
+
+```json
+{"stain":[{"translation":[2.1,0,4.3],"size":[0.3,0.06,0.24],"texture":"splat","color":"#5c080b","opacity":0.95,"roughness":0.4}]}
+```
+
+A stain takes `translation`, `rotation`, `size`, `color`, `opacity`, `shape`, `edge`, `roughness` and `texture`. It paints what faces its local +Y, on everything there that takes decals, and stays in place for good. `clear` wipes all of them. Anything that fades, moves with an actor or is changed later is a `spawn`. Of a texture only the color and the alpha count. The film makes its own relief.
+
+Each square has 128 texels a side and takes 66 KiB. Texels are 4 mm up to 14 m from the eye, 16 mm up to 56 m and 64 mm up to 224 m. Squares go to the nearest paint first, and what has no fine square shows the next larger texels, so a small budget softens the far paint and drops none. At most 24 squares and 4096 stains are painted per picture, nearest first, so a level that opens with many of them fills in over the first pictures.
 
 ### Limits
 

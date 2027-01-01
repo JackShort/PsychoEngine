@@ -1,0 +1,421 @@
+/// Lasting paint on the world: blood, soot, tracks. A stain is painted once into a square of the plane
+/// that it lies on, so a picture costs the same however many there are, and where two meet they
+/// become one.
+///
+/// The squares lie behind the other tables of the light clusters, which every program that shows
+/// surfaces reads already. Each covers 128 texels a side of 4, 16 or 64 mm, with a border of one.
+/// What is near has the smallest. Squares that no longer fit are dropped and painted anew from the
+/// log when the eye comes back. Nothing of this is there unless `game.budgets.world.stainMiB` is.
+namespace pe_render
+
+/// Texels along a side of a tile, its border included
+pub const STAIN_ROW: u64 = 130u64
+pub const STAIN_TILE_WORDS: u64 = 16900u64
+const STAIN_LEVELS: u64 = 3u64
+/// Tiles and marks that one picture paints at most
+const STAIN_JOBS: u64 = 24u64
+const STAIN_JOB_MARKS: u64 = 4096u64
+/// New stains that one picture sorts into their places
+const STAIN_INTAKE: u64 = 4096u64
+/// Metres from the eye up to which each size of texel is wanted. The shaders hold the same.
+const STAIN_REACH: [f32; 3] = [14.0f32, 56.0f32, 224.0f32]
+/// How far paint reaches past the cells that its box touches, for a floor right between two
+const STAIN_PAST: f32 = 0.04f32
+
+/// Where the tiles lie, counted in words from the start of the light clusters.
+@derive(Copy, Eq, Show)
+pub struct StainRoom {
+    /// Nothing at 0
+    pub head: u32 = 0u32
+    pub mask: u32 = 0u32
+    pub first: u32 = 0u32
+    pub tiles: u32 = 0u32
+}
+
+/// As many tiles as `bytes` hold behind `words` other ones, in a buffer of `most` bytes.
+pub fn StainRoom.within(bytes: u64, words: u64, most: u64) -> StainRoom {
+    if bytes == 0u64 { return StainRoom {} }
+    let head = (words + 63u64) / 64u64 * 64u64
+    let all = std.num.min(bytes, if most > head * 4u64 { most - head * 4u64 } else { 0u64 }) / 4u64
+    let tiles = all / STAIN_TILE_WORDS
+    let slots = 256u64
+    while slots < tiles * 4u64 { slots *= 2u64 }
+    while tiles > 0u64 && 64u64 + slots * 4u64 + tiles * STAIN_TILE_WORDS > all { tiles -= 1u64 }
+    if tiles == 0u64 { return StainRoom {} }
+    StainRoom { head: head.to_u32(), mask: (slots - 1u64).to_u32(), first: (head + 64u64 + slots * 4u64).to_u32(), tiles: tiles.to_u32() }
+}
+
+/// Words that the buffer needs with them.
+pub fn StainRoom.end(r: StainRoom, words: u64) -> u64 {
+    if r.tiles == 0u32 { words } else { r.first.to_u64() + r.tiles.to_u64() * STAIN_TILE_WORDS }
+}
+
+/// What the picture takes from the game: the log, and the surface of each of its looks.
+pub struct StainFeed {
+    log: std.Cow<world.StainLog>
+    slots: Vec<Option<u32>>
+}
+
+priv struct StainCell {
+    at: [i32; 3]
+    axis: u32
+    level: u32
+    /// Places in the log, in order
+    marks: Vec<u32> = []
+    tile: Option<u32> = .None
+    painted: u64 = 0u64
+    /// Whether the shaders may read its tile
+    shown: bool = false
+    /// Distance from the eye as a share of the reach of its level
+    far: f32 = 0.0f32
+}
+
+pub struct StainTiles {
+    room: StainRoom
+    cells: Vec<StainCell> = []
+    index: std.Map<u64, u32> = std.Map.new<u64, u32>()
+    /// The cell that has each tile
+    owners: Vec<Option<u32>>
+    seen: u64 = 0u64
+    wiped: u32 = 0u32
+    shift: [f32; 3] = [0.0f32; 3]
+    eye: Option<pe_math.Vec3> = .None
+    /// Some tile lacks paint that its cell has
+    due: bool = false
+    /// The card still has to learn who has which tile
+    fresh: bool = true
+    rows: Vec<CellWord> = []
+    jobs: u32 = 0u32
+    pipe: pe_gpu_abi.ComputePipeline
+    group: pe_gpu_abi.BindGroup
+    work: pe_gpu_abi.Buffer
+}
+
+pub fn StainTiles.new(mut k: Keeper, room: StainRoom, cells: pe_gpu_abi.Buffer, surfaces: pe_gpu_abi.ImageView, smooth: pe_gpu_abi.Sampler) -> StainTiles fails { KeepError, pe_gpu_abi.AbiError } {
+    let module = k.dev.create_shader_module("stains", WGSL_STAINS)?
+    let pipe = k.dev.create_compute_pipeline(0u32, module, "paint", false)?
+    let work = k.buffer(.Rest, "new stains", (STAIN_JOBS * 3u64 + STAIN_JOB_MARKS * 5u64) * 16u64, gpu.BUF_STORAGE)?
+    StainTiles {
+        room, owners: Vec.filled<Option<u32>>(room.tiles.to_u64(), .None), pipe, work
+        group: k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, cells), whole(1u32, work), view(2u32, surfaces), sampler(3u32, smooth)])?
+    }
+}
+
+priv fn stain_side(level: u64) -> f32 { [0.512f32, 2.048f32, 8.192f32][level] }
+priv fn stain_rise(level: u64) -> f32 { [0.512f32, 1.024f32, 2.048f32][level] }
+
+/// A stain as the plane sees it: two ways along it, then the way out.
+@derive(Copy)
+priv struct StainBox {
+    axis: u32
+    centre: [f32; 3]
+    /// Half the box along each of the three
+    reach: [f32; 3]
+    /// From a point of the plane into the box, which ends at 1
+    rows: [[f32; 4]; 3]
+}
+
+/// The plane is the one of six that faces the brush most.
+fn stain_box(s: world.Stain) -> StainBox {
+    let q = pe_math.Quat.from_array(s.rotation)
+    let turn = if q.is_finite() && q.length_squared() > 0.00000001f32 { q.normalize() } else { pe_math.Quat.identity() }
+    let ways = [
+        turn.mul_vec3(pe_math.vec3(1.0f32, 0.0f32, 0.0f32)).to_array()
+        turn.mul_vec3(pe_math.vec3(0.0f32, 1.0f32, 0.0f32)).to_array()
+        turn.mul_vec3(pe_math.vec3(0.0f32, 0.0f32, 1.0f32)).to_array()
+    ]
+    let out = 0u64
+    for d in 1u64..3u64 { if std.f32.abs(ways[1u64][d]) > std.f32.abs(ways[1u64][out]) + 0.0001f32 { out = d } }
+    let order = [(out + 1u64) % 3u64, (out + 2u64) % 3u64, out]
+    let b = StainBox { axis: (2u64 * out).to_u32() + (if ways[1u64][out] < 0.0f32 { 1u32 } else { 0u32 }), centre: [0.0f32; 3], reach: [0.0f32; 3], rows: [[0.0f32; 4]; 3] }
+    for i in 0u64..3u64 { b.centre[i] = s.position[order[i]] }
+    for w in 0u64..3u64 {
+        let half = pe_math.f32_max(0.5f32 * std.f32.abs(s.size[w]), 0.0005f32)
+        let back = 0.0f32
+        for i in 0u64..3u64 {
+            let way = ways[w][order[i]]
+            b.rows[w][i] = way / half
+            back -= way / half * b.centre[i]
+            b.reach[i] += std.f32.abs(way) * half
+        }
+        b.rows[w][3u64] = back
+    }
+    b
+}
+
+priv fn stain_key(at: [i32; 3], axis: u32, level: u32) -> u64 {
+    let part = |v: i32| -> u64 { (v & 0xffffi32).to_u32().to_u64() }
+    part(at[0u64]) | (part(at[1u64]) << 16u64) | (part(at[2u64]) << 32u64) | (axis.to_u64() << 48u64) | (level.to_u64() << 51u64)
+}
+
+/// Notes a stain in every cell that its paint may reach.
+priv fn StainTiles.sort_in(mut t: StainTiles, s: world.Stain, place: u32) {
+    let b = stain_box(s)
+    for level in 0u64..STAIN_LEVELS {
+        let side = stain_side(level)
+        let rise = stain_rise(level)
+        let lo = [0i32; 3]
+        let hi = [0i32; 3]
+        for i in 0u64..3u64 {
+            let cell = if i == 2u64 { rise } else { side }
+            // A tile holds one texel of its neighbours.
+            let more = b.reach[i] + (if i == 2u64 { STAIN_PAST } else { side / 64.0f32 })
+            lo[i] = std.f32.floor((b.centre[i] - more) / cell).to_i32()
+            hi[i] = std.f32.floor((b.centre[i] + more) / cell).to_i32()
+        }
+        for x in lo[0u64]..hi[0u64] + 1i32 {
+            for y in lo[1u64]..hi[1u64] + 1i32 {
+                for z in lo[2u64]..hi[2u64] + 1i32 {
+                    let key = stain_key([x, y, z], b.axis, level.to_u32())
+                    let no = match t.index.lookup(key) {
+                        .Some(n) => n.to_u64()
+                        .None => {
+                            let n = t.cells.len()
+                            t.cells.push(StainCell { at: [x, y, z], axis: b.axis, level: level.to_u32() })
+                            t.index.insert(key, n.to_u32())
+                            t.eye = .None
+                            n
+                        }
+                    }
+                    t.cells[no].marks.push(place)
+                    if t.cells[no].tile is .Some(_) { t.due = true }
+                }
+            }
+        }
+    }
+}
+
+priv fn StainTiles.forget(mut t: StainTiles) {
+    t.cells.clear()
+    t.index.clear()
+    for i in 0u64..t.owners.len() { t.owners[i] = .None }
+    t.seen = 0u64
+    t.eye = .None
+    t.due = false
+    t.fresh = true
+}
+
+/// Gives the tiles to the cells that are nearest for the size of their texels, so that what has no
+/// tile of its own is at least there with larger ones.
+priv fn StainTiles.share_out(mut t: StainTiles, eye: pe_math.Vec3) {
+    let e = eye.sub(pe_math.Vec3.from_array(t.shift)).to_array()
+    let order: Vec<u64> = []
+    for i in 0u64..t.cells.len() {
+        let level = t.cells[i].level.to_u64()
+        let out = (t.cells[i].axis / 2u32).to_u64()
+        let sum = 0.0f32
+        for j in 0u64..3u64 {
+            let cell = if j == 2u64 { stain_rise(level) } else { stain_side(level) }
+            let at = e[(out + 1u64 + j) % 3u64]
+            let lo = t.cells[i].at[j].to_f32() * cell
+            let gap = pe_math.f32_max(0.0f32, pe_math.f32_max(lo - at, at - lo - cell))
+            sum += gap * gap
+        }
+        let far = std.f32.sqrt(sum) / STAIN_REACH[level]
+        t.cells[i].far = far
+        if far < 1.1f32 { order.push((far * 1000000.0f32).to_u64() << 32u64 | i) }
+    }
+    if order.len() > t.owners.len() { order.sort() }
+    let wanted = std.num.min(order.len(), t.owners.len())
+    let keeps = Vec.filled<bool>(t.owners.len(), false)
+    for i in 0u64..wanted { if t.cells[order[i] & 0xffff_ffffu64].tile is .Some(tile) { keeps[tile.to_u64()] = true } }
+    let free = 0u64
+    for i in 0u64..wanted {
+        let no = order[i] & 0xffff_ffffu64
+        if t.cells[no].tile is .Some(_) { continue }
+        while keeps[free] { free += 1u64 }
+        if t.owners[free] is .Some(old) {
+            t.cells[old.to_u64()].tile = .None
+            if t.cells[old.to_u64()].shown { t.fresh = true }
+            t.cells[old.to_u64()].shown = false
+        }
+        t.owners[free] = .Some(no.to_u32())
+        t.cells[no].tile = .Some(free.to_u32())
+        t.cells[no].painted = 0u64
+        t.cells[no].shown = false
+        t.due = true
+        free += 1u64
+    }
+}
+
+priv fn stain_bits(v: f32) -> u32 { std.f32.to_bits(v) }
+
+/// One mark for a texel of `texel` metres. What is smaller than that is spread over it.
+priv fn StainTiles.mark(mut t: StainTiles, s: world.Stain, look: world.StainLook, slot: Option<u32>, texel: f32) {
+    let size = s
+    let share = 1.0f32
+    for w in [0u64, 2u64] {
+        let least = 1.5f32 * texel
+        let now = std.f32.abs(s.size[w])
+        if now < least {
+            share *= now / least
+            size.size[w] = least
+        }
+    }
+    let b = stain_box(size)
+    for v in [b.centre[0u64], b.centre[1u64], b.reach[0u64], b.reach[1u64]] { t.rows.push(CellWord { of: stain_bits(v) }) }
+    for w in 0u64..3u64 { for i in 0u64..4u64 { t.rows.push(CellWord { of: stain_bits(b.rows[w][i]) }) } }
+    let opacity = (s.paint >> 24u32).to_f32() * share
+    // Square roots, as the surfaces are kept
+    let paint = 0u32
+    for i in 0u32..3u32 {
+        let v = ((s.paint >> (8u32 * i)) & 255u32).to_f32() / 255.0f32
+        paint |= std.f32.round(std.f32.sqrt(v) * 255.0f32).to_u32() << (8u32 * i)
+    }
+    t.rows.push(CellWord { of: paint | (std.f32.round(opacity).to_u32() << 24u32) })
+    t.rows.push(CellWord { of: (match slot { .Some(n) => n + 1u32, .None => 0u32 }) | (if look.disc { 0x8000_0000u32 } else { 0u32 }) })
+    t.rows.push(CellWord { of: stain_bits(look.edge) })
+    t.rows.push(CellWord { of: stain_bits(look.roughness ?? 0.55f32) })
+}
+
+/// Chooses what this picture paints. A mark waits for its surface, whose row starts with nothing until
+/// it is on the card.
+priv fn StainTiles.fill_jobs(mut t: StainTiles, feed: StainFeed, surfaces: [[f32; 4]]) {
+    t.rows.clear()
+    t.jobs = 0u32
+    if !t.due { return }
+    let order: Vec<u64> = []
+    for i in 0u64..t.owners.len() {
+        let .Some(no) = t.owners[i] else { continue }
+        let c = t.cells[no.to_u64()]
+        if c.painted < c.marks.len() || !c.shown { order.push((c.far * 1000000.0f32).to_u64() << 32u64 | no.to_u64()) }
+    }
+    t.due = !order.is_empty()
+    if order.len() > STAIN_JOBS { order.sort() }
+    let log: view world.StainLog = feed.log.view()
+    let heads: Vec<CellWord> = []
+    let marks = 0u64
+    for i in 0u64..std.num.min(order.len(), STAIN_JOBS) {
+        if marks == STAIN_JOB_MARKS { break }
+        let no = order[i] & 0xffff_ffffu64
+        let level = t.cells[no].level.to_u64()
+        let texel = stain_side(level) / 128.0f32
+        let from = t.cells[no].painted
+        let to = std.num.min(t.cells[no].marks.len(), from + STAIN_JOB_MARKS - marks)
+        let waits = false
+        for m in from..to {
+            let s = log.at(t.cells[no].marks[m].to_u64())
+            if feed.slots[s.look.to_u64()] is .Some(slot) { if surfaces[slot.to_u64()][0u64] <= 0.0f32 { waits = true; break } }
+        }
+        if waits { continue }
+        for m in from..to {
+            let s = log.at(t.cells[no].marks[m].to_u64())
+            t.mark(s, log.looks[s.look.to_u64()], feed.slots[s.look.to_u64()], texel)
+        }
+        let tile = (t.cells[no].tile ?? 0u32).to_u64()
+        for v in [(t.room.first.to_u64() + tile * STAIN_TILE_WORDS).to_u32(), marks.to_u32(), (to - from).to_u32(), if from == 0u64 { 1u32 } else { 0u32 }] {
+            heads.push(CellWord { of: v })
+        }
+        let at = t.cells[no].at
+        let rise = stain_rise(level)
+        for v in [(at[0u64].to_f32() * 128.0f32 - 0.5f32) * texel, (at[1u64].to_f32() * 128.0f32 - 0.5f32) * texel, texel, 0.0f32, at[2u64].to_f32() * rise, rise, STAIN_PAST, 0.0f32] {
+            heads.push(CellWord { of: stain_bits(v) })
+        }
+        marks += to - from
+        t.jobs += 1u32
+        t.cells[no].painted = to
+        if to == t.cells[no].marks.len() && !t.cells[no].shown {
+            t.cells[no].shown = true
+            t.fresh = true
+        }
+    }
+    if t.jobs == 0u32 { return }
+    // The marks lie behind the jobs.
+    let skip = t.jobs * 3u32
+    for i in 0u64..t.jobs.to_u64() { heads[12u64 * i + 1u64].of = skip + 5u32 * heads[12u64 * i + 1u64].of }
+    for i in 0u64..t.rows.len() { heads.push(t.rows[i]) }
+    t.rows = move heads
+}
+
+/// Who has which tile, as `stain_tile` of the shaders looks it up.
+fn StainTiles.table(t: StainTiles) -> Vec<u32> {
+    let slots = t.room.mask.to_u64() + 1u64
+    let out = Vec.filled<u32>(64u64 + slots * 4u64, 0u32)
+    out[0u64] = t.room.mask
+    out[1u64] = t.room.head + 64u32
+    out[2u64] = t.room.first
+    for i in 0u64..3u64 { out[4u64 + i] = stain_bits(t.shift[i]) }
+    for tile in 0u64..t.owners.len() {
+        let .Some(no) = t.owners[tile] else { continue }
+        let c = t.cells[no.to_u64()]
+        if !c.shown { continue }
+        let a = (c.at[0u64] & 0xffffi32).to_u32() | ((c.at[1u64] & 0xffffi32).to_u32() << 16u32)
+        let b = (c.at[2u64] & 0xffffi32).to_u32() | (c.axis << 16u32) | (c.level << 19u32) | 0x8000_0000u32
+        let h = a.wrapping_mul(0x9e37_79b1u32) ^ b.wrapping_mul(0x85eb_ca77u32)
+        h ^= h >> 15u32
+        for i in 0u32..8u32 {
+            let at = 64u64 + (h.wrapping_add(i) & t.room.mask).to_u64() * 4u64
+            if out[at + 1u64] != 0u32 { continue }
+            out[at] = a
+            out[at + 1u64] = b
+            out[at + 2u64] = tile.to_u32()
+            out[3u64] = 1u32
+            break
+        }
+    }
+    out
+}
+
+/// Brings the tiles up to the log, and sends what the card needs for that. Nothing happens in a picture
+/// with no new stain and an eye that stays close to where it was.
+fn StainTiles.follow(mut t: StainTiles, mut k: Keeper, feed: StainFeed, eye: pe_math.Vec3, cells: pe_gpu_abi.Buffer, surfaces: [[f32; 4]]) fails { pe_gpu_abi.AbiError } {
+    let log: view world.StainLog = feed.log.view()
+    if log.wiped != t.wiped || log.count < t.seen {
+        t.forget()
+        t.wiped = log.wiped
+    }
+    if log.shift != t.shift {
+        t.shift = log.shift
+        t.eye = .None
+        t.fresh = true
+    }
+    let until = std.num.min(log.count, t.seen + STAIN_INTAKE)
+    for i in t.seen..until { t.sort_in(log.at(i), i.to_u32()) }
+    t.seen = until
+    let stays = match t.eye { .Some(e) => e.sub(eye).length() < 0.5f32, .None => false }
+    if !stays && !t.cells.is_empty() {
+        t.share_out(eye)
+        t.eye = .Some(eye)
+    }
+    t.fill_jobs(feed, surfaces)
+    if t.jobs > 0u32 { k.dev.queue_write_buffer(t.work, 0u32, std.pod.vec_as_bytes(t.rows))? }
+    if t.fresh {
+        k.dev.queue_write_words_late(cells, t.room.head * 4u32, t.table().view_of())?
+        t.fresh = false
+    }
+}
+
+/// Before the first pass that shows a surface.
+fn StainTiles.record(t: StainTiles, mut e: pe_gpu_abi.CommandEncoder) {
+    if t.jobs == 0u32 { return }
+    e.begin_compute_pass("new stains")
+    e.set_compute_pipeline(t.pipe)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, t.group, [])
+    e.dispatch_workgroups(13u32, 13u32, t.jobs)
+    e.end_compute_pass()
+}
+
+/// Takes what the game painted since the last picture, and puts it into the tiles before any surface
+/// shows them.
+fn Painter.follow_stains(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture) fails { pe_gpu_abi.AbiError } {
+    if t.extras.stains is .None { return }
+    let .Some(feed) = p.air.stains else { return }
+    let .Some(tiles) = t.extras.stains else { return }
+    tiles.follow(mut k, feed, p.lens.eye, t.light.lamps.cells, t.wear.rows.view_of())?
+    tiles.record(mut e)
+}
+
+/// What a shader does behind its decals. Lamps, glass and pieces that take no decals stay clean.
+const STAIN_ON_LIT: str = "if takes_light&&allow_light&&built!=15u&&layer.family!=2u&&(v.custom_mat.z&NO_DECALS)==0u{let dry=base;if stain_over(v.p,gn,&base,&rough,&metal,&n)>0.{repaint*=base/max(dry,vec3f(.02));}}"
+const STAIN_ON_CUSTOM: str = "if !custom_unlit&&allow_light&&layer.family!=2u&&(v.custom_mat.z&NO_DECALS)==0u{_=stain_over(v.p,gn,&base,&rough,&metal,&n);}"
+const STAIN_ON_SCENERY: str = "if (allow_light && (built != 15u)) { _ = stain_over(v.p, gn, &base, &rough, &metal, &n); }"
+const STAIN_ON_MODEL: str = "if (allow_light && (layer.family != 2u) && ((instance.custom_mat.z & DF_NO_DECALS) == 0u)) { let dry = base; if (stain_over(p, gn, &base, &rough, &metal, &n) > 0.0) { repaint *= base / max(dry, vec3f(0.02)); } }"
+
+/// A shader that shows surfaces with the code that puts stains on them. `words` names the light
+/// clusters there, and `over` is what it does behind its decals.
+fn with_stains(move text: str, head: u32, words: str, over: str) -> str fails { ShaderError } {
+    if head == 0u32 { return move text }
+    let code = put_code(WGSL_STAIN_READ, "STAIN_WORDS", words, count_marks(WGSL_STAIN_READ, "STAIN_WORDS"))?
+    code = put_code(code, "STAIN_HEAD", "${head}u", count_marks(code, "STAIN_HEAD"))?
+    put_code(put_code(text, "/*OE_STAIN_DECL*/", code, 1u64)?, "/*OE_STAINS*/", over, 1u64)?
+}
