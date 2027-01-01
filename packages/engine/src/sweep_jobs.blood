@@ -97,6 +97,20 @@ pub fn ProjectStore.sweep_source(st: ProjectStore, sid: str, args_json: str) -> 
     .Ok(out.into_str())
 }
 
+/// Adds the text of a revision of the host to the copy of a worker, next to a revision that it has.
+pub fn ProjectStore.take_revision(mut st: ProjectStore, beside: str, id: str, text: str) -> Result<(), EngineFault> {
+    let .Some(base) = st.revisions.get_view(beside) else { return .Err(EngineFault.new("unknown_revision", "unknown revision '${beside}'")) }
+    let copy = base.clone_rev()
+    copy.id = id.clone()
+    copy.sequence = st.next_seq
+    st.next_seq += 1u64
+    copy.tree = st.pieces.put(text)
+    if st.revisions.insert(id.clone(), move copy) is .Some(_) { return .Err(EngineFault.new("revision_conflict", "revision '${id}' is there already")) }
+    st.revision_order.push(id.clone())
+    st.touch(.Revision, id)
+    .Ok(())
+}
+
 pub fn ProjectStore.open_sweep_source(
     mut st: ProjectStore, sid: str, revision: str, input: std.json.Value, args: std.json.Value,
 ) -> Result<str, EngineFault> {
@@ -114,17 +128,9 @@ pub fn ProjectStore.open_sweep_source(
     if v.get_view("programs") is .Some(.Object { keys, values }) {
         for i in 0u64..keys.len() {
             let .Some(text) = values[i].as_str_view() else { return .Err(missing_sweep_base()) }
-            let .Some(base) = st.revisions.get_view(revision) else { return .Err(missing_sweep_base()) }
-            let copy = base.clone_rev()
-            copy.id = keys[i].clone()
-            copy.sequence = st.next_seq
-            st.next_seq += 1u64
-            copy.tree = st.pieces.put(text)
-            if st.revisions.insert(keys[i].clone(), move copy) is .Some(_) { return .Err(missing_sweep_base()) }
-            st.revision_order.push(keys[i].clone())
             // A variant may fork before a reload. Its persisted record then
             // references this historical revision in the worker's journal.
-            st.touch(.Revision, keys[i])
+            if st.take_revision(revision, keys[i], text) is .Err(_) { return .Err(missing_sweep_base()) }
         }
     }
     st.save_run_record(id, sid, revision, record, false)
