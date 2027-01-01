@@ -509,8 +509,8 @@ pub fn cook_model_clusters<O: art.MeshoptSeam>(
     let src_verts = if has_detail { data.detail.vertices.view_of() } else { data.stream.vertices.view_of() }
     let src_inds = if has_detail { data.detail.indices.view_of() } else { data.stream.indices.view_of() }
 
-    // The corners of displaced pieces get marks once their clusters are known.
-    let marked: Vec<art.ModelVertex> = if displaced_model(data.model) { src_verts.to_vec() } else { [] }
+    // The clusters get corners of their own where they need them, and those of displaced pieces get marks.
+    let worn: Vec<art.ModelVertex> = src_verts.to_vec()
     let still: Vec<u64> = []
     let wraps: Vec<u64> = []
 
@@ -553,10 +553,15 @@ pub fn cook_model_clusters<O: art.MeshoptSeam>(
             still.push(pi)
             continue
         }
+        // Heights fade out along the edges of a piece, and only the corners of the source know these. So a displaced
+        // piece gets new ones where the heights are gone.
+        let turned_from = 0.0f32
         if piece.material.displacement is .Some(how) {
-            if displaced_draft(mut draft, mut marked, piece_inds, how) { wraps.push(pi) }
+            if displaced_draft(mut draft, mut worn, piece_inds, how) { wraps.push(pi) }
+            turned_from = displaced_limit(how)
         }
-        let worn_verts = if marked.is_empty() { src_verts } else { marked.view_of() }
+        cluster_turn_faces(mut worn, piece_inds, mut draft, turned_from)
+        let worn_verts = worn.view_of()
         draft.group.slot = slot
         if !next_budget.reserve(draft.group, placements) { return .Ok("placed buffer budget") }
         let start = foundation.indices.len().to_u32()
@@ -687,6 +692,8 @@ pub fn cook_prototype_clusters<O: art.MeshoptSeam>(
     let .Some(draft) = build_cluster_draft_with(opt, high.verts.view_of(), high.indices.view_of(), low.indices.len() / 3u64, options, slot, 0u32) else {
         return .Ok(.Err("no reducible cluster"))
     }
+    let worn: Vec<art.Vertex> = high.verts.view_of().to_vec()
+    cluster_turn_faces(mut worn, high.indices.view_of(), mut draft)
     let mat_seen = Vec.filled<bool>(256u64, false)
     for vi in 0u64..high.verts.len() { mat_seen[high.verts[vi].finish[2u64].to_u64()] = true }
     for m in 0u64..256u64 { if mat_seen[m] { draft.group.materials.push(m.to_u32()) } }
@@ -697,9 +704,9 @@ pub fn cook_prototype_clusters<O: art.MeshoptSeam>(
     let rest = PackedSceneryBuf.new()
     for i in 0u64..draft.group.nodes.len() {
         if i < draft.group.roots.to_u64() {
-            root.set_node(high.verts.view_of(), draft.indices[i].view_of(), mut draft.group.nodes[i], 0u32, base)
+            root.set_node(worn.view_of(), draft.indices[i].view_of(), mut draft.group.nodes[i], 0u32, base)
         } else {
-            rest.set_node(high.verts.view_of(), draft.indices[i].view_of(), mut draft.group.nodes[i], page, page_first)
+            rest.set_node(worn.view_of(), draft.indices[i].view_of(), mut draft.group.nodes[i], page, page_first)
         }
     }
     next_b.vertices += root.vertices.len() + rest.vertices.len()

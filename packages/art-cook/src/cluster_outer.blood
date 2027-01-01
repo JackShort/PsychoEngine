@@ -16,6 +16,9 @@ pub trait ClusterVertex {
     fn cv_influences(v: Self) -> [(u16, u8); 4]
     fn cv_eq_exact(v: Self, other: Self) -> bool
     fn cv_hash64(v: Self) -> u64
+    /// The same vertex with another normal. The texture runs `along` there, or as before if that is zero. Neither has to
+    /// be a unit vector.
+    fn cv_turned(v: Self, way: pe_math.Vec3, along: pe_math.Vec3) -> Self
 }
 
 @deterministic
@@ -58,6 +61,19 @@ priv fn fnv_mix_u32(h: u64, v: u32) -> u64 {
 }
 
 impl ClusterVertex for art.ModelVertex {
+    fn cv_turned(v: Self, way: pe_math.Vec3, along: pe_math.Vec3) -> Self {
+        let to = v
+        to.normal = vertex_normal(way, v.normal[3u64])
+        if art.tangent_decode(v.tangent) is .Some((before, hand)) {
+            let n = way.normalize_or_zero()
+            let flat = |t: pe_math.Vec3| -> pe_math.Vec3 { t.sub(n.scale(t.dot(n))) }
+            let new = flat(along)
+            if new.length() < 1e-3f32 * along.length() || along.length() == 0.0f32 { new = flat(before) }
+            let code = art.tangent_encode(new, hand)
+            if code[3u64] != 0i8 { to.tangent = code }
+        }
+        to
+    }
     fn cv_place(v: Self) -> [f32; 3] { v.pos }
     fn cv_attributes(v: Self) -> [f32; 5] {
         [
@@ -113,7 +129,18 @@ impl ClusterVertex for art.ModelVertex {
     }
 }
 
+@deterministic
+priv fn vertex_normal(way: pe_math.Vec3, mark: i8) -> [i8; 4] {
+    let n = way.normalize_or_zero().scale(127.0f32)
+    [std.f32.round(n.x).to_i8(), std.f32.round(n.y).to_i8(), std.f32.round(n.z).to_i8(), mark]
+}
+
 impl ClusterVertex for art.Vertex {
+    fn cv_turned(v: Self, way: pe_math.Vec3, _along: pe_math.Vec3) -> Self {
+        let to = v
+        to.normal = vertex_normal(way, v.normal[3u64])
+        to
+    }
     fn cv_place(v: Self) -> [f32; 3] { v.pos }
     fn cv_attributes(v: Self) -> [f32; 5] {
         [
