@@ -96,6 +96,8 @@ struct Incident{
 // (far/gas). Adding 64 (`LAMP_ALLOW_MEGA`) keeps clustered lamps active under
 // `SHADE_MEGA_LIGHTS` for translucent, water, and plugin surfaces. A rectangle
 // or tube returns the direction and radiance that reproduce its irradiance.
+// Adding `LAMP_SEEN` leaves the shadow out, which `lamp_next` looks for.
+const LAMP_SEEN:u32=128u;
 fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)->Incident{
     var result:Incident;
     if (((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&((mode&(8u|16u|LAMP_ALLOW_MEGA))==0u)&&(!on_glass)){return result;}
@@ -128,12 +130,13 @@ fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)
     let mapping=lamp_entry_mode(entry);
     let force_mesh=(mode&32u)!=0u;
     var transmittance=1.;
-    if mapping!=2u||lamp_enclosed(entry){
+    if (mode&LAMP_SEEN)!=0u{
+        if lamp_enclosed(entry){transmittance=lamp_reach(entry&0xffffu,p+side*.05-light.pos_radius.xyz,light.pos_radius.w);}
+    }else if mapping!=2u||lamp_enclosed(entry){
         // Skip expensive proxy/triangle tracing for dim edge-of-radius
         // contributions that cannot visibly change the shaded pixel, and
         // engage triangle tracing (MESH_LAMPS) only when bright enough to
-        // matter over box proxies. RIS-selected lights set force_mesh (32u)
-        // to trace unbiased full mesh shadows without floor culling.
+        // matter over box proxies. Adding 32 traces triangles however dim it is.
         let proxy_path=mapping==0u||mapping==3u;
         let trace_floor=select(max(.004,.025*floor_irrad),0.,force_mesh);
         if !(proxy_path&&irrad<trace_floor){
@@ -145,81 +148,91 @@ fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)
     }
     return Incident(wi,flux*transmittance,select(facing,ndl,plain),kind);
 }
-fn ris_pcg(v:u32)->u32{
-    let s=v*747796405u+2891336453u;
-    let w=((s>>((s>>28u)+4u))^s)*277803737u;
-    return (w>>22u)^w;
+// The lamps around a point, one after another. Where they are many, those that no depth map serves shine at
+// first as if nothing were in their way. Then the strongest of them look for what is, against the triangles,
+// and the light that does not arrive is taken back. Once those that are left send less than `CROWD_REST` of
+// the light that the point surely has, their shadows would hardly show, and nobody looks for them. Up to
+// twice that share a shadow fades in, so that no edge tells where the looking ends.
+const CROWD:u32=8u;
+const CROWD_REST:f32=.2;
+struct LampWalk{
+    // The lamp to shade next, how much of its light to add, and the mode for `lamp_sample_at`
+    lamp:u32,share:f32,mode:u32,
+    crowded:bool,
+    at:u32,steps:u32,
+    // The crowd: how many it has, how many have their shadow, and one it has no room for, counted from 1
+    count:u32,next:u32,spare:u32,
+    // The light of those that have no shadow yet
+    left:f32,
+    // Its lamps, the strongest first: the light of each as a half float above its number
+    held:array<u32,CROWD>,
 }
-// Spatio-temporal hardware-simdgroup-aligned blue-noise RIS helpers.
-// On steady temporal frames (`f.settings.y == 0u`), aligns to 8x4 pixel tiles
-// matching 32-lane GPU fragment simdgroups so all 32 lanes trace the exact same
-// proxy lamp BVH rays in lockstep, while advancing the per-tile seed every frame
-// so TSR stays 100% unbiased. On cuts/stills (`f.settings.y != 0u`), stays 1x1.
-fn ris_coord(px:vec2f)->vec2u{
-    let raw=vec2u(max(vec2f(0.),floor(px)));
-    return select(raw,raw>>vec2u(3u,2u),f.settings.y==0u);
+fn lamp_walk(steps:u32,crowded:bool)->LampWalk{
+    var w:LampWalk;
+    w.steps=steps;w.crowded=crowded;
+    return w;
 }
-fn ris_base_seed(q:vec2u,frame:u32)->u32{
-    return (q.x*1664525u)^(q.y*1013904223u)^(frame*374761393u);
-}
-fn ris_base_ign(q:vec2u,frame:u32)->f32{
-    return fract(52.9829189*fract(dot(vec2f(q),vec2f(.06711056,.00583715)))+f32(frame&1023u)*.6180339887);
-}
-fn ris_step(seed:u32,ign:f32,salt:u32)->vec2f{
-    let h0=ris_pcg(seed^(salt*668265263u));
-    let h1=ris_pcg(h0^0x9e3779b9u);
-    return vec2f(fract(ign+f32(h0&0x00ffffffu)*(1./16777216.)),fract(ign+.5+f32(h1&0x00ffffffu)*(1./16777216.)));
-}
-fn ris_pair(px:vec2f,frame:u32,salt:u32)->vec2f{
-    let q=ris_coord(px);
-    return ris_step(ris_base_seed(q,frame),ris_base_ign(q,frame),salt);
-}
-// Unshadowed RIS proposal weight (proportional to power * attenuation * NdotL)
-// with full conservative support for every visible-side point, spot, rect, tube,
-// and sphere light. Uses closed-form solid-angle / line irradiance instead of
-// duplicating `area_poly` (4x atan2) and `lamp_profile` inside the RIS candidate
-// loop while keeping exact area/profile shading in `lamp_sample_at` for the
-// selected reservoirs (100% unbiased).
-fn lamp_unshadowed_weight(index:u32,p:vec3f,n:vec3f)->f32{
-    if (((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass)){return 0.;}
-    let light=lights[index];
-    if light.color_watts.w<=0.{return 0.;}
-    let d=light.pos_radius.xyz-p;let dd=dot(d,d);
-    let r2=sq(light.pos_radius.w);
-    if dd>=r2||dd<.000001{return 0.;}
-    let kind=select(0u,lamp_kind(light),oe_has(oe_lamp_shapes)&&(f.shading.x&AREA_BIT)!=0u);
-    let inv_d=inverseSqrt(dd);
-    if kind==1u{
-        let cos_l=-dot(d,light.direction.xyz)*inv_d;
-        if cos_l<=0.{return 0.;}
-        let hx=light.direction.w;let hy=light.cone.w;
-        let reach=hx+hy;
-        let dn=dot(d,n);
-        if dn<=-reach{return 0.;}
-        let vis=sat((dn+reach)/max(2.*reach,1e-4));
-        let eff_ndl=max(dn*inv_d,vis*.5*reach*inv_d);
-        let m=min(4.*cos_l*inv_d*inverseSqrt(dd+hx*hx+hy*hy),2.*PI/max(hx*hy,1e-4));
-        let flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/r2))*m);
-        let peak=max(flux.x,max(flux.y,flux.z))*eff_ndl;
-        if peak<=1e-4{return 0.;}
-        return max(1e-4,luma(flux)*eff_ndl);
+// Moves on to the next lamp, or tells that there is none. `lit` is the light that the point surely has, and
+// `scale` the share of a lamp's light that counts for it.
+fn lamp_next(w:ptr<function,LampWalk>,list:LampList,p:vec3f,gn:vec3f,lit:f32,scale:f32)->bool{
+    var sure=lit;
+    loop{
+        var depth=1.;
+        var held=0u;
+        let spare=(*w).spare!=0u;
+        if spare{
+            (*w).lamp=(*w).spare-1u;(*w).spare=0u;
+        }else if (*w).at<(*w).steps{
+            let i=(*w).at;
+            (*w).at=i+1u;
+            (*w).lamp=lamp_at(list,select(i,i-list.count,i>=list.count));
+            (*w).share=1.;(*w).mode=0u;
+            if (*w).crowded{
+                let mapping=lamp_mode((*w).lamp);
+                if mapping==0u||mapping==3u{(*w).mode=LAMP_SEEN;}
+            }
+            return true;
+        }else{
+            let rest=CROWD_REST*sure;
+            if (*w).next>=(*w).count||(*w).left<=rest{break;}
+            depth=min(1.,(*w).left/max(rest,1e-9)-1.);
+            held=(*w).held[(*w).next];
+            (*w).lamp=held&0xffffu;
+        }
+        // Lamps whose light arrives need no second look, so they pass in here.
+        let start=p+gn*.025;
+        (*w).share=depth*(traced_proxy_visibility(start,lights[(*w).lamp].pos_radius.xyz-start,!spare)-1.);
+        (*w).mode=LAMP_SEEN;
+        if !spare{
+            let light=unpack2x16float(held>>16u).x;
+            (*w).next++;
+            (*w).left=max(0.,(*w).left-light);
+            sure+=light*(1.+(*w).share)*scale;
+        }
+        if (*w).share<0.{return true;}
     }
-    if kind==2u{
-        let span=tube_span(d,light.direction.xyz*light.direction.w,n,true);
-        if span.fraction<=0.{return 0.;}
-        let m=span.fraction*area_line(span.e0,span.e1,n,light.cone.w);
-        let flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/r2))*m);
-        let peak=max(flux.x,max(flux.y,flux.z));
-        if peak<=1e-4{return 0.;}
-        return max(1e-4,luma(flux));
-    }
-    if dot(d,n)<=0.{return 0.;}
-    let wi=d*inv_d;
-    let flux=oe_source_power(light,wi,dd);
-    let ndl=sat(dot(wi,n));
-    let peak=max(flux.x,max(flux.y,flux.z))*ndl;
-    if peak<=1e-4{return 0.;}
-    return max(1e-4,luma(flux)*ndl);
+    return false;
+}
+// Tells the walk what the lamp it came to sends. One whose shadow is still to come finds its place in the
+// crowd. If that is full, the weakest leaves it and makes do with the boxes. The surface without its relief
+// counts too, so that pixels that are shaded together mostly follow the same ray at the same time.
+fn lamp_told(w:ptr<function,LampWalk>,sample:Incident,gn:vec3f){
+    if (*w).mode!=LAMP_SEEN||(*w).share<=0.{return;}
+    let half=pack2x16float(vec2f(min(60000.,luma(sample.radiance)*max(sample.cosine,dot(sample.wi,gn))),0.));
+    if half==0u{return;}
+    let mine=(half<<16u)|(*w).lamp;
+    (*w).left+=unpack2x16float(half).x;
+    var at=(*w).count;
+    if at==CROWD{
+        at--;
+        let last=(*w).held[at];
+        let out=min(mine,last);
+        (*w).spare=(out&0xffffu)+1u;
+        (*w).left-=unpack2x16float(out>>16u).x;
+        if out==mine{return;}
+    }else{(*w).count=at+1u;}
+    for(;at>0u&&(*w).held[at-1u]<mine;at--){(*w).held[at]=(*w).held[at-1u];}
+    (*w).held[at]=mine;
 }
 fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{return lamp_sample_at(index,p,n,side,mode,0.);}
 // Water, storm particles, and plugin surfaces are never shaded by opaque MegaLights,

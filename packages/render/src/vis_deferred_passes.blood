@@ -120,7 +120,7 @@ pub fn MaterialBinnedVisResolve.prepare_deferred(
             df.sun_g1_depth_id = inputs.depth_view.id
         }
 
-        // 6. Stage B2a Mapped Shadow-Atlas Lamps (ZERO BVH!) & Stage B2b RIS Proxy Lamps (with exact mapped-lamp OOB fallback!)
+        // 6. Stage B2a Mapped Shadow-Atlas Lamps (ZERO BVH!) & Stage B2b Traced Lamps (with exact mapped-lamp OOB fallback!)
         if df.lamps_mapped_pipe is .Some(lmp) {
             let lm_entries = df_pick_entries(inputs.reads.view_of(), [0u32, 28u32, 29u32, 33u32, 34u32, 44u32, 45u32, 46u32])
             let lm_key = df_entries_digest(lm_entries.view_of())
@@ -139,27 +139,27 @@ pub fn MaterialBinnedVisResolve.prepare_deferred(
                 df.lamps_mapped_g1_depth_id = inputs.depth_view.id
             }
         }
-        if df.lamps_ris_pipe is .Some(lrp) {
+        if df.lamps_traced_pipe is .Some(lrp) {
             let lr_entries = if df.signals.strip_traces {
                 df_pick_entries(inputs.reads.view_of(), [0u32, 23u32, 28u32, 29u32, 44u32, 45u32, 46u32, 47u32])
             } else {
                 df_pick_entries(inputs.reads.view_of(), [0u32, 13u32, 23u32, 28u32, 29u32, 44u32, 45u32, 46u32, 47u32])
             }
             let lr_key = df_entries_digest(lr_entries.view_of())
-            if df.lamps_ris_g0_bg is .None || df.lamps_ris_g0_key != lr_key {
-                if df.lamps_ris_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
-                df.lamps_ris_g0_bg = .Some(device.create_bind_group(lrp.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, lr_entries.view_of())?)
-                df.lamps_ris_g0_key = lr_key
+            if df.lamps_traced_g0_bg is .None || df.lamps_traced_g0_key != lr_key {
+                if df.lamps_traced_g0_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+                df.lamps_traced_g0_bg = .Some(device.create_bind_group(lrp.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, lr_entries.view_of())?)
+                df.lamps_traced_g0_key = lr_key
             }
-            if df.lamps_ris_g1_bg is .None || df.lamps_ris_g1_depth_id != inputs.depth_view.id {
-                if df.lamps_ris_g1_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
-                df.lamps_ris_g1_bg = .Some(device.create_bind_group(lrp.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [
+            if df.lamps_traced_g1_bg is .None || df.lamps_traced_g1_depth_id != inputs.depth_view.id {
+                if df.lamps_traced_g1_bg is .Some(old) { let _ = device.retire_resource(old.lease) }
+                df.lamps_traced_g1_bg = .Some(device.create_bind_group(lrp.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [
                     view(0u32, inputs.depth_view), view(1u32, df.gbuf_albedo_view),
                     view(2u32, df.gbuf_normal_view), view(3u32, df.gbuf_emissive_view),
                     view(4u32, df.gbuf_extra_view), view(6u32, df.sun_vis_view),
                     whole(14u32, df.gbuf_ext_buf),
                 ])?)
-                df.lamps_ris_g1_depth_id = inputs.depth_view.id
+                df.lamps_traced_g1_depth_id = inputs.depth_view.id
             }
         }
 
@@ -364,7 +364,7 @@ pub fn MaterialBinnedVisResolve.encode_deferred_stage_a(
 
 /// Encodes Stage B of the Full-Fidelity Split Deferred Lighting pipeline:
 ///   1. `"deferred_sun_csm_vsm"`: CSM PCSS / VSM sun shadow visibility -> `sun_vis`
-///   2. `"deferred_lamps"`: full clustered lamps (RIS, LTC area, PCSS, BVH) -> `lamp_rad`
+///   2. `"deferred_lamps"`: full clustered lamps (strongest first, LTC area, PCSS, BVH) -> `lamp_rad`
 ///      (skipped cleanly when `run_lamps == false`, e.g. MegaLights active or 0 lamps!)
 ///   3. `"deferred_gi_ibl"`: DDGI + IBL + Sun BRDF + Clearcoat + Reflections + Fog + Signals
 ///      into `color_targets`, followed immediately in the same render pass by `draw_after_gi`
@@ -410,9 +410,9 @@ pub fn MaterialBinnedVisResolve.encode_deferred_stage_b(
             did_lamps = true
         }
         if did_lamps {
-            if df.lamps_ris_pipe is .Some(lrp) && df.lamps_ris_g0_bg is .Some(r0) && df.lamps_ris_g1_bg is .Some(r1) {
+            if df.lamps_traced_pipe is .Some(lrp) && df.lamps_traced_g0_bg is .Some(r0) && df.lamps_traced_g1_bg is .Some(r1) {
                 enc.begin_wide_pass(
-                    "deferred_lamps_ris",
+                    "deferred_lamps_traced",
                     [pe_gpu_abi.PassColor { view: df.lamp_rad_view.id, load: pe_gpu_abi.LOAD_KEEP }],
                     .None,
                     pe_gpu_abi.PassExtra {},
@@ -480,8 +480,8 @@ priv fn vis_deferred_retire(df: VisDeferredState, mut device: pe_gpu_abi.GpuDevi
     if df.gi_g0_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
     if df.refl_g1_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
     if df.refl_g0_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
-    if df.lamps_ris_g1_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
-    if df.lamps_ris_g0_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.lamps_traced_g1_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
+    if df.lamps_traced_g0_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
     if df.lamps_mapped_g1_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
     if df.lamps_mapped_g0_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
     if df.sun_g1_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
@@ -496,7 +496,7 @@ priv fn vis_deferred_retire(df: VisDeferredState, mut device: pe_gpu_abi.GpuDevi
     if df.classify_bg is .Some(b) { let _ = device.retire_resource(b.lease) }
     let _ = device.retire_resource(df.gi_ibl_pipe.lease)
     let _ = device.retire_resource(df.refl_pipe.lease)
-    if df.lamps_ris_pipe is .Some(p) { let _ = device.retire_resource(p.lease) }
+    if df.lamps_traced_pipe is .Some(p) { let _ = device.retire_resource(p.lease) }
     if df.lamps_mapped_pipe is .Some(p) { let _ = device.retire_resource(p.lease) }
     let _ = device.retire_resource(df.sun_csm_vsm_pipe.lease)
     for i in 0u64..7u64 { let _ = device.retire_resource(df.resolve_gbuf_pipes[i].lease) }
