@@ -29,10 +29,6 @@ pub const SW_CFG_WIND_OVERRIDE: u32     = 2u32
 pub const SW_CFG_VOXEL_TEMPORAL: u32    = 4u32
 pub const SW_CFG_BACKFACE_CULL: u32     = 8u32
 pub const SW_CFG_HIER_TILE_CULL: u32    = 16u32
-pub const SW_CFG_RASTER_LARGE_SW: u32   = 32u32
-
-/// Maximum single-pass SW triangle bounding-box edge in pixels (`<= 64 px` -> SW, `> 64 px` -> HW indirect unless `SW_CFG_RASTER_LARGE_SW` is set).
-pub const SW_SINGLE_PASS_MAX_BBOX_EDGE: i32 = 64i32
 
 /// Optional GPU capability bit for native 64-bit integer atomics.
 /// Disjoint from `pe_gpu_abi.FEAT_*` bits 0..14 and `COLOR_BYTES_SHIFT` bits 24..31.
@@ -346,72 +342,9 @@ pub struct FoliageVoxelQueueHeader {
     pub count: u32
 }
 
-/// Exact 64-byte (1 GPU cache line) `std430` screen-space micro-triangle matching `vis_raster.wgsl::SwMicroTri`.
-@repr(C, nopad)
-@align(16)
-@pod
-@gpu_layout(std430)
-@derive(abi.C, abi.Wgsl)
-pub struct SwMicroTriGpu {
-    pub p0_z0: simd<f32, 4>    // (p0.x, p0.y, z0, inv_w0)
-    pub p1_z1: simd<f32, 4>    // (p1.x, p1.y, z1, inv_w1)
-    pub p2_z2: simd<f32, 4>    // (p2.x, p2.y, z2, inv_w2)
-    pub tri_meta: simd<u32, 4> // (vis_id, instance_mat, normal_oct, flags)
-}
-
-/// Exact 16-byte `std430` header matching `vis_raster.wgsl::SwMicroTriQueue`.
-@repr(C, nopad)
-@align(4)
-@pod
-@gpu_layout(std430)
-@derive(abi.C, abi.Wgsl)
-pub struct SwMicroTriQueueHeader {
-    pub dispatch_x: u32
-    pub dispatch_y: u32
-    pub dispatch_z: u32
-    pub count: u32
-}
-
-/// Exact 32-byte `std430` HW overflow indirect draw record + SW telemetry matching `vis_raster.wgsl::SwHwIndirectArgs`.
-@repr(C, nopad)
-@align(4)
-@pod
-@gpu_layout(std430)
-@derive(abi.C, abi.Wgsl)
-pub struct SwHwIndirectArgsGpu {
-    pub index_count: u32
-    pub instance_count: u32
-    pub first_index: u32
-    pub base_vertex: i32
-    pub first_instance: u32
-    pub overflow_tris: u32
-    pub sw_raster_tris: u32
-    pub culled_tris: u32
-}
-
-pub fn SwHwIndirectArgsGpu.empty() -> SwHwIndirectArgsGpu {
-    SwHwIndirectArgsGpu {
-        index_count: 0u32, instance_count: 1u32, first_index: 0u32, base_vertex: 0i32
-        first_instance: 0u32, overflow_tris: 0u32, sw_raster_tris: 0u32, culled_tris: 0u32
-    }
-}
-
 pub fn SwMicroDispConfigGpu.with_backface_cull(cfg: SwMicroDispConfigGpu, enabled: bool) -> SwMicroDispConfigGpu {
     let gm = std.simd.u32x4.to_array(cfg.grid_meta)
     let flags = if enabled { gm[3u64] | SW_CFG_BACKFACE_CULL } else { gm[3u64] & (~SW_CFG_BACKFACE_CULL) }
-    SwMicroDispConfigGpu {
-        params: cfg.params
-        wind_ctrl: cfg.wind_ctrl
-        grid_meta: u32x4(gm[0u64], gm[1u64], gm[2u64], flags)
-        origin_scale: cfg.origin_scale
-    }
-}
-
-/// Enables or disables direct SW rasterization of `> 64 px` micro-triangles (when no HW indirect
-/// fallback draw pass is attached, setting `enabled = true` guarantees zero dropped triangles).
-pub fn SwMicroDispConfigGpu.with_raster_large_sw(cfg: SwMicroDispConfigGpu, enabled: bool) -> SwMicroDispConfigGpu {
-    let gm = std.simd.u32x4.to_array(cfg.grid_meta)
-    let flags = if enabled { gm[3u64] | SW_CFG_RASTER_LARGE_SW } else { gm[3u64] & (~SW_CFG_RASTER_LARGE_SW) }
     SwMicroDispConfigGpu {
         params: cfg.params
         wind_ctrl: cfg.wind_ctrl

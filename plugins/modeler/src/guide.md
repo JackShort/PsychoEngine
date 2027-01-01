@@ -21,6 +21,7 @@ Make a model with `model.build`, then check its shape, dimensions and materials 
 - `place: {"as": "chair_1", "at": [0, 0, 2], "turn": 90}` puts it in the scene with colliders and working joints. The height in `at` counts from the ground there, also on terrain from `terrain.build`. Grass of the ground stays out of its floor by a `Clearing` component. A model with bones gets a kinematic capsule for `moveAndSlide` and plays its first clip, or `"clip": "walk"`.
 - `update: true` moves a model to the newest version of the libraries it uses.
 - `variants: 6` makes six more models from the recipe, with other values for the parameters that may vary, and a prefab for each: guide `model variants`.
+- `morphs: {"heavy": {"bulk": 1.2}}` gives the model a slider that a game can move, from other values of its parameters: guide `model morphs`.
 - `quality`: `draft`, `standard`, `high` or `ultra` textures. `draft` also leaves out the fine bumps of `displace`, so rough models rebuild faster. It stays until you name another.
 - `ms` in the answer says where the time went. Most of a large model goes to `textures` and `levels`. Both are kept with the project while the shapes, masks and level settings stay, so a build that only changes colours is quick, also from a new command. Settle the shapes with `quality: "draft"` or `only` first.
 
@@ -360,7 +361,7 @@ pub fn model() needs { Recipe } {
 ```
 
 - **`blend(shapes, radius, radii: […])`**: one radius for each shape. A seam takes the smaller of its two, so `radius` is for the body and a small one keeps a nose, an eyelid or a nail crisp. `minus: [shape]` melts a hollow in, and `minus_radius` is how soft its rim gets.
-- **`soften(radius)`** rounds every edge, those that stand out and those that go in. `inner: 0.0` leaves the ones that go in sharp, `soften(0.0, inner: 0.01)` rounds only those. The radius must stay under half the thinnest wall and half the narrowest gap, or the build says what fits.
+- **`soften(radius)`** rounds every edge, those that stand out and those that go in. `inner: 0.0` leaves the ones that go in sharp, `soften(0.0, inner: 0.01)` rounds only those. The radius must stay under half the thinnest wall and half the narrowest gap, or the build says what fits. `fills: true` lets the second kind close narrow gaps instead, as skin does over two muscles.
 - **`inflate(by)`** grows the shape by that much on every side, or shrinks it by a number below 0. Outer corners get round when it grows. For padding, snow or a glove: `hand.inflate(0.004)`. For a sheet around something, cut the original out of it.
 - **`lattice(kind, size, wall)`** leaves only a lattice inside the shape, one repeat every `size`. `.Gyroid`, `.Diamond` and `.Bubbles` are curved sheets, `.Bars` and `.Braces` round bars. For bone, sponge, coral, foam and printed parts. Keep `wall` between a twentieth and a fifth of `size`. Its surface is called `lattice`, and the outer faces keep their names. It is by far the heaviest of these: a repeat takes some thousand triangles, so give it large repeats and `reduce` it. For a solid core, fill only a shell and add the core.
 - Seams, cracks, veins, weld beads and other lines thinner than all of these are `carve` and `raise`, in `guide "model lines"`.
@@ -447,6 +448,30 @@ pub fn model() needs { Recipe } {
 
 - Copies of one model share its mesh and textures, and each variant has its own. Four to eight are enough for a field: turned and scaled, nobody finds the same one twice.
 
+## morphs
+
+One sculpt can carry its lean, its heavy and its flexed form as sliders, which a game moves while it runs. The recipe needs nothing new: a slider is a name with other values for its parameters.
+
+```venom
+pub fn model() needs { Recipe } {
+    let bulk = param("bulk", 1.0, min: 0.6, max: 1.5)
+    let bone = capsule(0.035, 0.3)
+    let belly = ellipsoid(0.08 * bulk, 0.17, 0.08 * bulk).center_at([0.0, 0.02, 0.022 * bulk])
+    part("arm", blend([bone, belly], 0.012, cell: 0.004).on(ground()), material: material("skin", .Skin))
+    budget(held: true)
+}
+```
+
+```json
+{"name": "model.build", "args": {"base": "r_…", "id": "arm", "path": "recipes/arm.venom", "morphs": {"lean": {"bulk": 0.8}, "heavy": {"bulk": 1.25}}, "requestKey": "arm-1"}}
+```
+
+- **What happens**: the build runs the recipe once more for each name and moves the model's own points onto that shape. The triangles, materials, bones and seams stay as they are, and every cheaper level gets the sliders too. Hair of a `coat` goes where its skin goes.
+- **In a game** they are ordinary morph targets of the part, as those of `model.mesh`: 0 is the model, 1 the other values. Several add up, so judge two together before a game mixes them.
+- **They stay** until a build says `morphs` again, also after a change of the recipe. `morphs: false` lets go of them. Variants get the same ones.
+- **What the answer says**: `moves` is how far the furthest point goes and `off` how far the result is from the shape that these values make, both in metres. `folded` counts triangles that turned over. A picture shows the model and each slider at 1.
+- **What a slider cannot do**: add triangles, parts, holes or fingers. Every part must exist for all values. Where a muscle rises out of nothing, give the model enough triangles there, or choose the middle form as the model and make both ends sliders.
+
 ## layers
 
 `wear` and `dirt` are enough for most things. Use layers when you want to say what lies on what, such as paint over primer over steel:
@@ -467,7 +492,7 @@ pub fn model() needs { Recipe } {
 - `on_edges(mm(8.0))`, `on_corners` and `on_cavities` take a width. Edges are outer ones, corners inner ones, and cavities are places that see little of the sky. `strength` is the share that is covered: `on_edges(mm(8.0), strength: 0.5)` leaves half of each edge bare.
 - `on_below(0.1)` and `on_above(0.6)` count from the model's lowest point, and `width` is how softly they end. `on_slope(UP)` takes faces that look up, `on_slope(FRONT, angle: 30.0)` those within 30 degrees of a side. `on_near("pipe", width: cm(3.0))` follows another part.
 - `amount` thins the whole layer. `soft: 1.0` fades where 0 breaks off in chips, `uneven: 0.0` removes the noise and `thick: mm(1.0)` raises it.
-- On a large model such as a house, wide walls and floors repeat a sharp image of their own. A material with layers or `brushed` can not, and turns blurry there. Give wide faces a plain material, where `dirt` still gathers but edges do not wear, and small parts the layered one. The build says when this happens.
+- On a large model such as a house, `finish(repeat: true)` lets wide walls and floors repeat a sharp image of their own. A material with layers, `dirt` or `brushed` can not, and turns blurry there. Give wide faces a plain material, whose edges do not wear there, and small parts the layered one. The build says when this happens. `masks` needs every face in one image and turns it off.
 - To let an under-layer show around the bare metal, give it the narrower `on_edges`.
 
 Look before you tune: `model.inspect {id, mask: "coat"}` draws in white where a layer lies, `{id, layer: "coat"}` what it looks like alone, and `{id, mask: "edges"}` a mask of the shape. A layer that shows nowhere is reported by the build.
@@ -476,7 +501,7 @@ Old brick needs no layer. `material("hearth", .Brick, mortar: "#6b6258", wear: 0
 
 Brushed metal: `brushed: 0.7` stretches highlights along the grain, on every face alike. The previews do not draw it. The game does.
 
-`finish(masks: true)` adds one more texture to the model for a shader of your own: edges in red, corners and cavities in green, height in blue, up in alpha. It costs a texture, so leave it out unless something reads it.
+`finish(masks: true)` adds one more texture to the model for a shader of your own: edges in red, corners and cavities in green, height in blue, up in alpha. `edges`, `corners` and `cavities` in `finish()` set how wide they are. Otherwise edges and corners are two hundredths of the model's size and 3 cm at most, and cavities a tenth and 40 cm at most. The answer names the picture as `masks.file`, and an exported file carries it as well. It lies like the model's other textures, so a shader reads it at `p.uv`. Faces with a `shared_material` have no place in it. It costs a texture, so leave it out unless something reads it.
 
 ## shared
 

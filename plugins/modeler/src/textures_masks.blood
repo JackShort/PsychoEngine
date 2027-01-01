@@ -1,0 +1,741 @@
+/// Where wear, dirt and layers lie: the masks of a recipe, measured on the finished shape at every texel that needs
+/// them. A model that asks for none pays for none.
+///
+/// How closed in a place is follows Miller, "Efficient Algorithms for Local and Global Accessibility Shading"
+/// (1994). Dirt that gathers where the shape lets it follows Wong, Ng and Heng, "A Geometry Dependent Texture
+/// Generation Framework for Simulating Surface Imperfections" (1997).
+namespace pe_modeler
+
+/// Different masks in the layers of one model. There is room for one to look at and three to pack beside them.
+priv const MOST_MASKS: u64 = 8
+/// Bits of a material's needs, above those of its masks.
+priv const NEEDS_WEAR: u32 = 0x1_0000
+priv const NEEDS_DIRT: u32 = 0x2_0000
+/// How far the noise strays from its middle, for the share that it covers.
+priv const SPREAD: f32 = 0.0825
+
+/// Something measured on the shape, 0 to 1 at every point. Lengths are metres.
+@derive(Copy)
+priv enum Measure {
+    Edges(f32)
+    Corners(f32)
+    Cavities(f32)
+    /// Another part, by its place in the model.
+    Near { part: u64, width: f32 }
+    /// Above the lowest point of the model.
+    Height { at: f32, width: f32, below: bool }
+    /// Faces within an angle of a direction, in radians.
+    Slope { way: Vec3, angle: f32 }
+    /// The height as a share of the model's own, and level tops. Only to look at.
+    Tall
+    Level
+}
+priv fn Measure.name(m: Measure) -> str {
+    match m {
+        .Edges(w) => "edges $w"
+        .Corners(w) => "corners $w"
+        .Cavities(w) => "cavities $w"
+        .Near { part, width } => "near $part $width"
+        .Height { at, width, below } => "height $at $width $below"
+        .Slope { way, angle } => "slope ${way.x} ${way.y} ${way.z} $angle"
+        .Tall => "tall"
+        .Level => "level"
+    }
+}
+/// How wide a mask along the folds of the shape is, for edges and corners.
+priv fn Measure.along(m: Measure) -> Option<f32> {
+    match m {
+        .Edges(w) => .Some(w)
+        .Corners(w) => .Some(w)
+        _ => .None
+    }
+}
+/// A mask of a layer: its place in the model's list, and how much of it counts.
+@derive(Copy)
+priv struct MaskTerm { measure: u64, strength: f32 }
+
+priv struct MaskPlan {
+    measures: Vec<Measure>
+    names: Vec<str>
+}
+fn MaskPlan.new() -> MaskPlan { MaskPlan { measures: [], names: [] } }
+fn MaskPlan.add(mut p: MaskPlan, move m: Measure) -> u64 {
+    let name = m.name()
+    for i in 0..p.names.len() { if p.names[i] == name { return i } }
+    p.names.push(move name)
+    p.measures.push(move m)
+    p.measures.len() - 1
+}
+
+/// The masks of the shape itself, by the names that `model.inspect` takes.
+priv const SHAPE_MASKS: [str; 5] = ["edges", "corners", "cavities", "height", "slope"]
+
+/// What a texel of this material has to know about the shape.
+fn CompiledMaterial.needs(m: CompiledMaterial) -> u32 {
+    let out = (if m.wear > 0.0f32 { NEEDS_WEAR } else { 0u32 }) | (if m.dirt > 0.0f32 { NEEDS_DIRT } else { 0u32 })
+    for l in m.layers {
+        for t in l.on { out |= 1u32 << t.measure.to_u32() }
+        for t in l.except { out |= 1u32 << t.measure.to_u32() }
+    }
+    out
+}
+
+/// How wide the masks of a whole model are when nobody says. Along edges and corners it is two hundredths of its
+/// size, but a house wears no wider than a chest does, so 3 cm at most.
+priv fn mask_width(model: kernel.Model) -> f32 { kernel.single.min(cavity_width(model) * 0.2f32, 0.03f32) }
+/// How far away something may close a place in: a tenth of the model's size.
+priv fn cavity_width(model: kernel.Model) -> f32 {
+    if model.bounds() is .Some(b) { kernel.clamp(kernel.max_element(b.size()) * 0.1, 0.015, 0.4).to_f32() } else { 0.05f32 }
+}
+/// The mask of the shape that `model.inspect` asks to see.
+priv fn seen_mask(only: Option<kernel.finish.Only>, model: kernel.Model, mut plan: MaskPlan) -> Option<u64> {
+    let .Some(.Mask(name)) = only else { return .None }
+    let width = mask_width(model)
+    if name == "edges" { .Some(plan.add(.Edges(width))) }
+    else if name == "corners" { .Some(plan.add(.Corners(width))) }
+    else if name == "cavities" { .Some(plan.add(.Cavities(cavity_width(model)))) }
+    else if name == "height" { .Some(plan.add(.Tall)) }
+    else if name == "slope" { .Some(plan.add(.Level)) }
+    else { .None }
+}
+/// The measures that go into the packed picture of `finish(masks: true)`: edges, corners and cavities.
+priv fn packed_masks(settings: Map<str, std.json.Value>, model: kernel.Model, mut plan: MaskPlan) -> Option<[u64; 3]> {
+    let .Some(asked) = settings.get_cloned("masks") else { return .None }
+    if asked is .Bool { value } { if !value { return .None } }
+    let width = mask_width(model).to_f64()
+    let edges = plan.add(.Edges(f64_arg(asked, "edges", width).to_f32()))
+    let corners = plan.add(.Corners(f64_arg(asked, "corners", width).to_f32()))
+    .Some([edges, corners, plan.add(.Cavities(f64_arg(asked, "cavities", cavity_width(model).to_f64()).to_f32()))])
+}
+
+/// The masks in `on` or `except` of a layer. The recipe has checked them already.
+priv fn mask_terms(layer: std.json.Value, key: str, model: kernel.Model, at: str, mut plan: MaskPlan, mut widest: f32) -> Vec<MaskTerm> fails { kernel.Fault } {
+    let out: Vec<MaskTerm> = []
+    let .Some(.Object { keys, values }) = layer.get_view(key) else { return out }
+    for i in 0u64..keys.len() {
+        let kind = keys[i]
+        let v = values[i]
+        let width = f64_arg(v, "width", 0.05).to_f32()
+        let measure = if kind == "edges" { widest = kernel.single.max(widest, width); Measure.Edges(width) }
+            else if kind == "corners" { widest = kernel.single.max(widest, width); Measure.Corners(width) }
+            else if kind == "cavities" { Measure.Cavities(width) }
+            else if kind == "height" {
+                let below = v.get_view("below") is .Some(_)
+                Measure.Height { at: f64_arg(v, if below { "below" } else { "above" }, 0.0).to_f32(), width, below }
+            } else if kind == "slope" {
+                let way = Vec3.new(0.0f32, 1.0f32, 0.0f32)
+                if v.get_view("way") is .Some(.List { items }) {
+                    if items.len() == 3u64 { way = Vec3.new((items[0].as_f64() ?? 0.0).to_f32(), (items[1].as_f64() ?? 1.0).to_f32(), (items[2].as_f64() ?? 0.0).to_f32()) }
+                }
+                Measure.Slope { way: kernel.single.normalize_or(way, Vec3.Y), angle: kernel.radians(f64_arg(v, "angle", 45.0)).to_f32() }
+            } else if kind == "near" {
+                let name = text_arg(v, "part") ?? ""
+                widest = kernel.single.max(widest, width)
+                let .Some(part) = model.find(name) else {
+                    fail kernel.Fault.new("bad_mask", "$at follows the part `$name`, which the model does not have.").with_fix("Name a part of this model in on_near().")
+                }
+                Measure.Near { part, width }
+            } else { fail kernel.Fault.new("bad_mask", "$at has no mask `$kind`. There is edges, corners, cavities, height, slope and near.") }
+        out.push(MaskTerm { measure: plan.add(move measure), strength: f64_arg(v, "strength", 1.0).to_f32() })
+        if plan.measures.len() > MOST_MASKS {
+            fail kernel.Fault.new("too_many_masks", "$at brings the model to ${plan.measures.len()} different masks. The limit is $MOST_MASKS.").with_fix("Give masks of one kind the same width. They then count once.")
+        }
+    }
+    out
+}
+
+// Noise that fades out what the texture cannot hold.
+
+/// How much of a wave of this length a picture with this texel size can show.
+@inline @deterministic
+priv fn wave_holds(length: f32, texel: f32) -> f32 { kernel.finish.smooth(1.6f32, 4.0f32, length / texel) }
+/// Gradient noise after Perlin, "Improving Noise" (2002), about -1 to 1, one wave per unit.
+@deterministic
+priv fn wave(p: DVec3, seed: u32) -> f32 {
+    let base = DVec3.new(std.f64.floor(p.x), std.f64.floor(p.y), std.f64.floor(p.z))
+    let f = kernel.single.of(p - base)
+    let u = f * f * f * (f * (f * 6.0f32 - Vec3.splat(15.0f32)) + Vec3.splat(10.0f32))
+    let salt = seed.wrapping_mul(0x27d4_eb2fu32)
+    let x = base.x.to_i32().to_u32().wrapping_mul(0x9e37_79b1u32)
+    let y = base.y.to_i32().to_u32().wrapping_mul(0x85eb_ca77u32)
+    let z = base.z.to_i32().to_u32().wrapping_mul(0xc2b2_ae3du32)
+    let (z0, z1) = (z ^ salt, z.wrapping_add(0xc2b2_ae3du32) ^ salt)
+    let up = y.wrapping_add(0x85eb_ca77u32)
+    let near = wave_side(x, y ^ z0, f.x, f.y, f.z, u.x)
+    near = near + (wave_side(x, up ^ z0, f.x, f.y - 1.0f32, f.z, u.x) - near) * u.y
+    let far = wave_side(x, y ^ z1, f.x, f.y, f.z - 1.0f32, u.x)
+    far = far + (wave_side(x, up ^ z1, f.x, f.y - 1.0f32, f.z - 1.0f32, u.x) - far) * u.y
+    near + (far - near) * u.z
+}
+/// The two corners of the lattice along x.
+@inline @deterministic
+priv fn wave_side(x: u32, rest: u32, a: f32, b: f32, c: f32, t: f32) -> f32 {
+    let low = wave_slope(x ^ rest, a, b, c)
+    low + (wave_slope(x.wrapping_add(0x9e37_79b1u32) ^ rest, a - 1.0f32, b, c) - low) * t
+}
+/// How high a corner of the lattice pulls a point at this distance from it: towards one of the twelve edges of a cube.
+@inline @deterministic
+priv fn wave_slope(hash: u32, x: f32, y: f32, z: f32) -> f32 {
+    let h = (hash ^ (hash >> 15u32)).wrapping_mul(0x2c1b_3c6du32)
+    h = (h ^ (h >> 12u32)).wrapping_mul(0x297a_2d39u32)
+    h = h ^ (h >> 15u32)
+    let way = h >> 28u32 & 3u32
+    let a = if way == 1u32 { y } else if way == 2u32 { z } else { x }
+    let b = if way == 1u32 { z } else if way == 2u32 { x } else { y }
+    (if h & 1u32 == 0u32 { a } else { -a }) + (if h & 2u32 == 0u32 { b } else { -b })
+}
+/// Waves, each half as long and `keep` as strong as the one before. The first is `length` long. About -1 to 1.
+@deterministic
+priv fn wave_cloud(p: DVec3, length: f32, octaves: u64, keep: f32, seed: u64, texel: f32) -> f32 {
+    let (sum, total, strength, long) = (0.0f32, 0.0f32, 1.0f32, length)
+    // Boards and walls run along the axes. Hills in rows along them would show as dots at equal distances.
+    let at = DVec3.new(p.x * 0.601697826 - p.y * 0.305641976 + p.z * 0.737931371, p.x * 0.748106134 + p.y * 0.539320449 - p.z * 0.386614363, p.y * 0.784676007 - p.x * 0.279815901 + p.z * 0.553160579)
+    for k in 0..octaves {
+        let shown = wave_holds(long, texel)
+        if shown > 0.0f32 { sum += wave(at * (1.0 / long.to_f64()) + DVec3.splat(k.to_f64() * 7.31), (seed + k * 101).to_u32()) * strength * shown }
+        total += strength
+        strength *= keep
+        long *= 0.5f32
+    }
+    sum / total * 1.55f32
+}
+@inline @deterministic
+priv fn wave_haze(p: DVec3, length: f32, octaves: u64, keep: f32, seed: u64, texel: f32) -> f32 { kernel.single.share(wave_cloud(p, length, octaves, keep, seed, texel) * 0.5f32 + 0.5f32) }
+/// How much such waves typically change over one texel.
+@deterministic
+priv fn wave_change(length: f32, octaves: u64, keep: f32, texel: f32) -> f32 {
+    let (sum, total, strength, long) = (0.0f32, 0.0f32, 1.0f32, length)
+    for _ in 0..octaves {
+        let one = strength * wave_holds(long, texel) / long
+        sum += one * one
+        total += strength
+        strength *= keep
+        long *= 0.5f32
+    }
+    std.f32.sqrt(sum) / total * 1.6f32 * texel
+}
+/// A step from 0 to 1 between two values, no steeper than the picture can show.
+@inline @deterministic
+priv fn wave_rim(a: f32, b: f32, x: f32, change: f32) -> f32 {
+    let (middle, half) = ((a + b) * 0.5f32, (b - a) * 0.5f32)
+    let wide = std.f32.sqrt(half * half + change * change)
+    kernel.finish.smooth(middle - wide, middle + wide, x)
+}
+
+// What a texel knows.
+
+@derive(Copy)
+priv struct MaskSite {
+    /// One for each mask of the plan.
+    marks: [f32; 12]
+    /// How near a worn edge and a dirty corner is, how open the place is, how far up it looks.
+    edge: f32
+    crease: f32
+    sky: f32
+    up: f32
+    /// Metres above the lowest point of the model.
+    ground: f32
+    texel: f32
+    reach: f32
+    /// How many texels wide the band of wear is.
+    rub: f32
+}
+const MaskSite.NONE: MaskSite = MaskSite { marks: [0.0f32; 12], edge: 0.0f32, crease: 0.0f32, sky: 1.0f32, up: 0.0f32, ground: 1.0e6f32, texel: 0.01f32, reach: 0.01f32, rub: 0.0f32 }
+
+/// How far wear has gone here, 0 to 1. Edges go first, in uneven bites as large as the band is wide, on a slower
+/// rhythm of busy and quiet stretches.
+@deterministic
+priv fn worn_share(wear: f32, s: MaskSite, p: DVec3) -> f32 {
+    if s.edge <= 0.0f32 { return 0.0f32 }
+    let bite = wave_cloud(p, s.reach * 2.4f32, 5, 0.72f32, 31, s.texel)
+    let busy = wave_cloud(p, s.reach * 14.0f32, 3, 0.6f32, 32, s.texel)
+    let step = 1.5f32 * wave_change(s.reach * 2.4f32, 5, 0.72f32, s.texel) * 0.75f32
+    // The share of a sharp edge that is bare. The noise is close to a bell curve, so its logistic twin gives the
+    // threshold for a share.
+    let share = kernel.single.clamp(pe_math.libm_pow_f32(wear, 1.1f32), 1.0e-4f32, 0.995f32)
+    let least = 0.55f32 * SPREAD * pe_math.libm_log_f32((1.0f32 - share) / share)
+    // Rounder edges hold out longer, the more so on new things. The band also grows wider.
+    let sure = (s.edge - 1.0f32) * (1.0f32 + 0.8f32 * (1.0f32 - wear)) - least + 0.5f32 * wear
+    let even = share * (1.0f32 + busy * 0.5f32) * s.edge * s.edge
+    // Single bites on a hair line would look like dots, so it shows how much of it is bare on average.
+    let clear = kernel.finish.smooth(2.0f32, 6.0f32, s.rub * 1.4f32 * kernel.single.share(0.15f32 + 1.15f32 * wear))
+    let bare = even + (wave_rim(0.0f32, 0.12f32, sure + bite * 0.75f32 + busy * 0.6f32, step) - even) * clear
+    kernel.single.share(bare * kernel.finish.smooth(0.0f32, 0.12f32, s.edge))
+}
+/// How much of the surface dirt hides. It gathers in corners, in sheltered places, on ledges and where the ground
+/// splashes, and noise only makes that uneven.
+@deterministic
+priv fn dirty_share(dirt: f32, s: MaskSite, p: DVec3) -> f32 {
+    let broad = wave_haze(p, 0.2f32, 3, 0.5f32, 41, s.texel)
+    let grain = wave_haze(p, 0.014f32, 5, 0.75f32, 43, s.texel)
+    let shelter = kernel.finish.smooth(0.1f32, 0.85f32, 1.0f32 - s.sky) * (0.7f32 + 0.5f32 * kernel.single.max(s.up, 0.0f32))
+    let ledge = 0.3f32 * kernel.finish.smooth(0.5f32, 0.95f32, s.up)
+    let low = (1.0f32 - kernel.finish.smooth(0.0f32, splash_height(dirt), s.ground)) * (0.35f32 + 0.5f32 * dirt)
+    let place = 1.0f32 - (1.0f32 - kernel.single.share(s.crease)) * (1.0f32 - kernel.single.share(shelter)) * (1.0f32 - low) * (1.0f32 - ledge)
+    let thick = 3.0f32 * dirt * (place + 0.25f32 * dirt * broad) * (0.65f32 + 0.7f32 * broad) * (0.45f32 + 1.1f32 * grain)
+    // Specks that fall at random hide this much of what lies below them.
+    (1.0f32 - pe_math.libm_exp_f32(-thick)) * 0.95f32
+}
+/// Dust turns pale on dark things, grime turns pale things dark.
+@deterministic
+priv fn mud_on(color: Vec3) -> Vec3 {
+    kernel.single.lerp(kernel.preview.hex(0x6b6357), kernel.preview.hex(0x4a4036), kernel.finish.smooth(0.02f32, 0.15f32, (color.x + color.y + color.z) / 3.0f32))
+}
+/// How far up from the ground dirt splashes, in metres.
+@inline @deterministic
+priv fn splash_height(dirt: f32) -> f32 { 0.05f32 + 0.3f32 * dirt }
+
+/// Turn a share of the surface into places that are covered and bare, so that on average just that share is
+/// covered. Nothing stays nothing and all stays all.
+@deterministic
+priv fn ragged_share(share: f32, layer: CompiledLayer, p: DVec3, texel: f32) -> f32 {
+    if share <= 0.001f32 { return 0.0f32 }
+    if share >= 0.999f32 { return 1.0f32 }
+    let size = kernel.single.max(layer.bite, texel * 2.5f32)
+    // Bites on a slower rhythm of thick and thin stretches.
+    let n = wave_cloud(p, size, 5, 0.7f32, 71, texel) + 0.75f32 * wave_cloud(p, size * 5.3f32, 2, 0.5f32, 72, texel)
+    let odds = n / (SPREAD * 1.93f32)
+    let even = 0.5f32 + (1.0f32 / (1.0f32 + pe_math.libm_exp_f32(-odds)) - 0.5f32) * layer.uneven
+    let step = wave_change(size, 5, 0.7f32, texel) * even * (1.0f32 - even) / (SPREAD * 1.93f32)
+    let hard = wave_rim(-0.06f32, 0.06f32, share - even, step)
+    // What settled has no rim. It lies thicker here and thinner there, and reaches further where it is thick.
+    let thin = 1.0f32 / (1.0f32 + (1.0f32 - share) / share * pe_math.libm_exp_f32(0.5f32 * odds * layer.uneven))
+    hard + (thin - hard) * layer.soft
+}
+@inline @deterministic
+priv fn any_mask(terms: [MaskTerm], marks: [f32; 12]) -> f32 {
+    let bare = 1.0f32
+    for t in terms { bare *= 1.0f32 - marks[t.measure] * t.strength }
+    1.0f32 - bare
+}
+/// How much of a texel a layer with masks covers.
+@deterministic
+priv fn masked_cover(layer: CompiledLayer, s: MaskSite, p: DVec3) -> f32 {
+    let there = ragged_share((if layer.on.is_empty() { 1.0f32 } else { any_mask(layer.on, s.marks) }) * layer.amount, layer, p, s.texel)
+    if there <= 0.0f32 || layer.except.is_empty() { return there }
+    there * (1.0f32 - ragged_share(any_mask(layer.except, s.marks), layer, p, s.texel))
+}
+
+// Measuring.
+
+/// One place in each small square of the texture, for each chart in it, from which rays go out. Shadow changes
+/// slowly, so the texels between take what the places around them saw that face the same way.
+@derive(Copy)
+priv struct Probe {
+    chart: u32
+    p: Vec3
+    n: Vec3
+    open: [f32; 12]
+    /// How far away the nearest other piece is, as far as that matters in this square.
+    gap: f32
+}
+priv struct Marks {
+    plan: Vec<Measure>
+    forms: Vec<Option<kernel.finish.Form>>
+    /// Folds as far as wear and dirt reach, for each part.
+    rub: Vec<Option<kernel.finish.Edges>>
+    /// The same for the width of each mask, for each part. Empty for masks of another kind.
+    bands: Vec<Vec<Option<kernel.finish.Edges>>>
+    near: Vec<Option<kernel.finish.Scene>>
+    sky: Option<kernel.finish.Sky>
+    /// The distances that the probes look at. The first is that of dirt, when `shade` is set.
+    fars: Vec<f32>
+    shade: bool
+    /// For each mask, which of those it reads.
+    hollow: Vec<u64>
+    probes: Vec<Probe>
+    /// Where those of each square start, and whether some place around it sees less than everything.
+    starts: Vec<u32>
+    shut: Vec<bool>
+    cell: u64
+    across: u64
+    world: Vec<Vec3>
+    floor: f32
+    tall: f32
+    /// The widest reach of a corner that another piece can make.
+    touch: f32
+    /// Whether anything wears off or gets dirty.
+    worn: bool
+}
+
+/// The shape of every part that wears something to measure.
+priv fn mask_forms(model: kernel.Model, needs: [u32], every: u32) -> Vec<Option<kernel.finish.Form>> {
+    kernel.check.each<Option<kernel.finish.Form>>(model.parts.len(), 1, |i: u64| -> Option<kernel.finish.Form> {
+        let p = model.parts[i]
+        let mine = if every != 0 { !p.solid.triangles.is_empty() } else { for m in p.paints() { if m is .Some(k) { if needs[k.to_u64()] != 0 { break true } } } else { false } }
+        if mine { .Some(kernel.finish.Form.new(p.solid, p.paints())) } else { .None }
+    })
+}
+/// The same without the edges that lie in or against something else.
+priv fn bared_forms(forms: [Option<kernel.finish.Form>], sky: kernel.finish.Sky, world: [Vec3]) -> Vec<Option<kernel.finish.Form>> {
+    kernel.check.each<Option<kernel.finish.Form>>(forms.len(), 1, |part: u64| -> Option<kernel.finish.Form> {
+        let .Some(own) = forms[part] else { return .None }
+        let at = world[part]
+        let f = own.clone()
+        f.bury(|p: Vec3, way: Vec3, reach: f32| -> f32 { sky.free(part, p + at, way, reach) })
+        .Some(move f)
+    })
+}
+/// The folds of each part in a grid, for a width or as far as wear gets. `texels` has the size of one for each part.
+/// Where a band is a few texels wide the grid also holds what lies just past it, so that one question tells whether
+/// a texel is near an edge at all. For a thinner one the squares are as wide as a texel. Smaller ones would be many
+/// on a house, and larger ones would hold a whole roof.
+priv fn mask_grids(forms: [Option<kernel.finish.Form>], width: Option<f32>, texels: [f32]) -> Vec<Option<kernel.finish.Edges>> {
+    kernel.check.each<Option<kernel.finish.Edges>>(forms.len(), 1, |i: u64| -> Option<kernel.finish.Edges> {
+        let .Some(f) = forms[i] else { return .None }
+        if texels[i] <= 0.0f32 { return .None }
+        let (wide, more) = (width ?? f.furthest(), texels[i] * SPREADS)
+        .Some(kernel.finish.Edges.new(f, if more <= wide { wide + more } else { kernel.single.max(wide, texels[i] * 0.5f32) }))
+    })
+}
+priv fn mask_scene(solid: kernel.Solid, at: Vec3) -> kernel.finish.Scene {
+    let faces: Vec<[Vec3; 3]> = []
+    for t in 0..solid.triangles.len() {
+        let c = solid.corners(t)
+        faces.push([kernel.single.of(c[0]) + at, kernel.single.of(c[1]) + at, kernel.single.of(c[2]) + at])
+    }
+    kernel.finish.Scene.new(faces)
+}
+
+/// Every part that wears something to measure, and what its surroundings hide.
+fn Marks.new(model: kernel.Model, plan: MaskPlan, needs: [u32], every: u32) -> Marks {
+    let all = every
+    for n in needs { all |= n }
+    let world = [kernel.single.of(w.translation) for w in model.rest()]
+    let bounds = model.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ONE }
+    let worn = all & (NEEDS_WEAR | NEEDS_DIRT) != 0
+    let shade = all & NEEDS_DIRT != 0
+    let (folds, hides, smooth, touch): (bool, bool, bool, f32) = (worn, shade, shade, 0.0f32)
+    // The distances that the rays look at, and which of them a mask reads. Edges and corners of one width share a grid.
+    let fars: Vec<f32> = []
+    let hollow: Vec<u64> = []
+    if shade { fars.push(if model.bounds() is .Some(b) { kernel.max_element(b.size()).to_f32() * 0.3f32 } else { 0.3f32 }) }
+    for i in 0..plan.measures.len() {
+        let k = i
+        match plan.measures[i] {
+            .Edges(_) => { folds = true }
+            .Corners(w) => { folds = true; hides = true; touch = kernel.single.max(touch, w) }
+            .Cavities(w) => { hides = true; k = fars.len(); fars.push(w) }
+            .Slope { .. } => { smooth = true }
+            .Level => { smooth = true }
+            _ => {}
+        }
+        if plan.measures[i].along() is .Some(w) { for j in 0..i { if plan.measures[j].along() == .Some(w) { k = j; break } } }
+        hollow.push(k)
+    }
+    let forms: Vec<Option<kernel.finish.Form>> = if all != 0 && (folds || hides || smooth) { mask_forms(model, needs, every) } else { [.None for _ in model.parts] }
+    // An edge that something else covers is no edge, so wear asks for the surroundings too.
+    let sky: Option<kernel.finish.Sky> = if all != 0 && (folds || hides) {
+        .Some(kernel.finish.Sky.new(model, world, [model.look(.Some(k.to_u32())).clear() for k in 0..model.materials.len()], forms))
+    } else { .None }
+    if sky is .Some(s) { forms = bared_forms(forms, s, world) }
+    if hides { for f in forms { if f is .Some(own) { touch = kernel.single.max(touch, own.reach) } } }
+    let near: Vec<Option<kernel.finish.Scene>> = [if all != 0 && m is .Near { part, .. } { .Some(mask_scene(model.parts[part].solid, world[part])) } else { .None } for m in plan.measures]
+    Marks {
+        plan: plan.measures.clone(), forms: move forms, rub: [], bands: [[] for _ in plan.measures], near: move near, sky: move sky, fars: move fars, shade, hollow: move hollow
+        probes: [], starts: [], shut: [], cell: 1, across: 1, world: move world, floor: bounds.min.y.to_f32(), tall: kernel.max(bounds.size().y, 1.0e-6).to_f32(), touch, worn
+    }
+}
+/// Whether texels of two equal parts come out the same where they stand. Only then may they share them.
+fn Marks.alike(m: Marks, model: kernel.Model, needs: [u32], every: u32, i: u64, j: u64, mut stamps: Map<u64, Vec<f32>>) -> bool {
+    let all = every
+    for p in model.parts[i].paints() { if p is .Some(k) { if k.to_u64() < needs.len() { all |= needs[k.to_u64()] } } }
+    if all == 0 { return true }
+    for k in 0..m.plan.len() {
+        if all >> k.to_u32() & 1 == 0 && every == 0 { continue }
+        // What stands around decides these, and it is not the same around two places.
+        match m.plan[k] {
+            .Corners(_) | .Cavities(_) | .Near { .. } | .Height { .. } | .Tall => return false
+            _ => {}
+        }
+    }
+    if all & NEEDS_DIRT == 0 { return true }
+    let .Some(s) = m.sky else { return true }
+    if std.f32.abs(m.world[i].y - m.world[j].y) > 1.0e-5f32 {
+        for k in [i, j] { if model.parts[k].solid.bounds() is .Some(b) { if b.min.y.to_f32() + m.world[k].y - m.floor < splash_height(1.0f32) { return false } } }
+    }
+    for k in [i, j] { if !stamps.contains(k) { stamps.insert(k, s.stamp(k, model.parts[k].solid, m.world[k])) } }
+    if stamps.get_view(i) is .Some(a) && stamps.get_view(j) is .Some(b) { kernel.finish.alike(a.view_of(), b.view_of()) } else { false }
+}
+
+/// Sort the edges by place and send the rays. `sharp` is how fine a texture this is for.
+/// How many texels wide the squares are that share one look around, at most `most`. A shingle of a house is a texel or
+/// two wide. In a larger square one look would speak for all of it, and it may fall on the end that others cover.
+priv fn look_cell(tris: [AtlasTri], needs: [u32], every: u32, most: u64) -> u64 {
+    let charts = 0u64
+    for t in tris { charts = std.num.max(charts, t.chart.to_u64() + 1) }
+    let area = Vec.filled(charts, 0.0f32)
+    let ends: Vec<[u64; 4]> = Vec.filled(charts, [0xffff_ffffu64, 0u64, 0xffff_ffffu64, 0u64])
+    for t in tris {
+        if every | (if t.mat_idx < needs.len() { needs[t.mat_idx] } else { 0u32 }) == 0 { continue }
+        let c = t.chart.to_u64()
+        area[c] += std.f32.abs(t.denom) * 0.5f32
+        let e = ends[c]
+        ends[c] = [std.num.min(e[0], t.min_x), std.num.max(e[1], t.max_x), std.num.min(e[2], t.min_y), std.num.max(e[3], t.max_y)]
+    }
+    let cell = most
+    while cell > 1 {
+        let (all, narrow) = (0.0f32, 0.0f32)
+        for c in 0..charts {
+            if area[c] <= 0.0f32 { continue }
+            let e = ends[c]
+            let long = std.num.max(e[1] - e[0], e[3] - e[2]) + 1
+            all += area[c]
+            if area[c] < long.to_f32() * cell.to_f32() { narrow += area[c] }
+        }
+        // Nails and beads are small everywhere. Only where they make up much of the model it pays to look closer.
+        if narrow <= all * 0.2f32 { break }
+        cell /= 2
+    }
+    cell
+}
+fn Marks.look(mut m: Marks, tris: [AtlasTri], bands: [Vec<u64>], band_h: u64, edge: u64, needs: [u32], every: u32, sharp: bool) {
+    if every == 0 && (for n in needs { if n != 0 { break false } } else { true }) { return }
+    let texels = Vec.filled(m.world.len(), 0.0f32)
+    for t in tris { texels[t.part_idx] = t.texel }
+    if m.worn { m.rub = mask_grids(m.forms, .None, texels) }
+    for i in 0..m.plan.len() { if m.hollow[i] == i && m.plan[i].along() is .Some(w) { m.bands[i] = mask_grids(m.forms, .Some(w), texels) } }
+    let .Some(sky) = m.sky else { return }
+    if m.fars.is_empty() && m.touch <= 0.0f32 { return }
+    let most = std.num.min(std.num.max(edge / (if sharp { 256u64 } else { 128u64 }), 1u64), band_h)
+    m.cell = look_cell(tris, needs, every, most)
+    m.across = edge / m.cell
+    let cell = m.cell
+    let across = m.across
+    let hollow = m.shade || !m.fars.is_empty()
+    // More looks side by side need fewer rays each, since every texel mixes those around it.
+    let way = kernel.finish.ways(std.num.max((if sharp { 48u64 } else { 24u64 }) * m.cell / most, 12u64))
+    let rows = kernel.check.each<Vec<(u64, Probe)>>(bands.len(), 1, |b: u64| -> Vec<(u64, Probe)> {
+        // For each square, the texel of every chart in it that lies most central.
+        let best = Map.new<u64, (f32, u64, u64, u64)>()
+        for id in bands[b] {
+            let tri = tris[id]
+            let need = every | (if tri.mat_idx < needs.len() { needs[tri.mat_idx] } else { 0u32 })
+            if need == 0 { continue }
+            let (top, end) = (std.num.max(tri.min_y, b * band_h), std.num.min(tri.max_y + 1, (b + 1) * band_h))
+            if top >= end { continue }
+            for row in top / cell..(end - 1) / cell + 1 { for col in tri.min_x / cell..tri.max_x / cell + 1 {
+                let mine: Option<(f32, u64, u64)> = .None
+                for y in std.num.max(top, row * cell)..std.num.min(end, (row + 1) * cell) {
+                    for x in std.num.max(tri.min_x, col * cell)..std.num.min(tri.max_x + 1, (col + 1) * cell) {
+                        let (dx, dy) = ((x % cell).to_f32() * 2.0f32 - cell.to_f32() + 1.0f32, (y % cell).to_f32() * 2.0f32 - cell.to_f32() + 1.0f32)
+                        let d = dx * dx + dy * dy
+                        if mine is .Some(old) { if old.0 < d { continue } }
+                        let at = tri.at(x, y)
+                        if at[0] < BLEED || at[1] < BLEED || at[2] < BLEED { continue }
+                        // A texel past the rim gets paint too, but one inside knows better.
+                        if at[0] < 0.0f32 || at[1] < 0.0f32 || at[2] < 0.0f32 { d += 1.0e6f32 }
+                        if mine is .Some(old) { if old.0 < d { continue } }
+                        mine = .Some((d, x, y))
+                    }
+                }
+                let .Some((d, x, y)) = mine else { continue }
+                let name = (row * across + col) << 32 | tri.chart.to_u64()
+                // Of equal parts in one place the last is painted, so it is also the one that looks.
+                if best.get_cloned(name) is .Some(old) { if old.0 < d { continue } }
+                best.insert(name, (d, id, x, y))
+            } }
+        }
+        let names: Vec<u64> = best.keys_view().to_vec()
+        names.sort()
+        let out: Vec<(u64, Probe)> = []
+        for name in names {
+            let .Some((_, id, x, y)) = best.get_cloned(name) else { continue }
+            let tri = tris[id]
+            let part = tri.part_idx
+            let at = tri.at(x, y)
+            let p = tri.place(at) + m.world[part]
+            let n = tri.face()
+            let probe = Probe { chart: tri.chart, p, n, open: [1.0f32; 12], gap: std.f32.INFINITY }
+            if hollow { probe.open = sky.open(part, p, n, hash3(x.to_i32(), y.to_i32(), 11i32), way, m.fars) }
+            if m.touch > 0.0f32 {
+                let piece = if m.forms[part] is .Some(f) { f.of[tri.t] } else { 0u32 }
+                let reach = m.touch + tri.texel * cell.to_f32() * 1.5f32
+                let near = sky.touch(part, piece, p, n, reach)
+                if near > 0.0f32 { probe.gap = (1.0f32 - near) * reach }
+            }
+            out.push((name >> 32, move probe))
+        }
+        out
+    })
+    // Each row of squares is in order, and so are the rows, unless a band of the texture cuts them.
+    let all: Vec<(u64, Probe)> = []
+    for row in move rows { for item in move row { all.push(item) } }
+    let count = Vec.filled(across * across + 1, 0u32)
+    for item in all { count[item.0 + 1] += 1 }
+    for i in 0..across * across { count[i + 1] += count[i] }
+    let next = count.clone()
+    let order = Vec.filled(all.len(), 0u32)
+    for i in 0..all.len() { order[next[all[i].0].to_u64()] = i.to_u32(); next[all[i].0] += 1 }
+    m.probes = [all[i.to_u64()].1 for i in order]
+    m.shut = Vec.filled(across * across, false)
+    for item in all {
+        let q = item.1
+        let open = q.gap >= std.f32.INFINITY
+        for k in 0..m.fars.len() { open = open && q.open[k] >= 1.0f32 }
+        if open { continue }
+        let (cx, cy) = (item.0 % across, item.0 / across)
+        for gy in cy.saturating_sub(2)..std.num.min(cy + 3, across) { for gx in cx.saturating_sub(2)..std.num.min(cx + 3, across) { m.shut[gy * across + gx] = true } }
+    }
+    m.starts = move count
+}
+/// How open a texel is, for each distance, and how far away other pieces are at least.
+@deterministic
+priv fn Marks.around(m: Marks, tri: AtlasTri, x: u64, y: u64, p: Vec3, n: Vec3) -> ([f32; 12], f32) {
+    let out = [1.0f32; 12]
+    let (cx, cy) = (x / m.cell, y / m.cell)
+    if m.probes.is_empty() || !m.shut[cy * m.across + cx] { return (out, std.f32.INFINITY) }
+    // Two and a half squares away a probe says nothing more.
+    let wide = tri.texel * m.cell.to_f32() * 2.5f32
+    let scale = 1.0f32 / kernel.single.max(wide * wide, 1.0e-18f32)
+    let (sum, total, clear) = ([0.0f32; 12], 1.0e-6f32, 0.0f32)
+    for gy in cy.saturating_sub(2)..std.num.min(cy + 3, m.across) {
+        // The squares of a row lie side by side in the list.
+        let row = gy * m.across
+        for i in m.starts[row + cx.saturating_sub(2)].to_u64()..m.starts[row + std.num.min(cx + 3, m.across)].to_u64() {
+            let q = m.probes[i]
+            if q.chart != tri.chart { continue }
+            let far = (q.p - p).length_squared()
+            // What is this far from the probe is at most that much nearer to the texel.
+            clear = kernel.single.max(clear, q.gap - std.f32.sqrt(far))
+            let near = kernel.single.max(1.0f32 - far * scale, 0.0f32)
+            let same = kernel.single.max(q.n.dot(n), 0.0f32)
+            let w = near * near * near * near * same * same * same + 1.0e-5f32 * same + 1.0e-9f32
+            for k in 0..m.fars.len() { sum[k] += q.open[k] * w }
+            total += w
+        }
+    }
+    // Every chart that is painted here has a probe in this square.
+    for k in 0..m.fars.len() { out[k] = kernel.single.share(sum[k] / total) }
+    (out, clear)
+}
+/// How far past its rim a triangle is painted, as a share of its height.
+priv const BLEED: f32 = -0.05
+/// No grid.
+priv const ROOMLESS: u64 = 0xffff
+/// The widest that one texel looks around itself, in texels.
+priv const SPREADS: f32 = 1.45
+/// How near a texel is to an outer edge and to an inner corner: `gain` times what the grid says and 1 at most,
+/// averaged over the texel for a band narrower than a few of them. `over` is half that average's width, in texels.
+@deterministic
+priv fn AtlasTri.spread(t: AtlasTri, e: kernel.finish.Edges, f: kernel.finish.Form, q: Vec3, width: f32, over: f32, gain: f32) -> [f32; 2] {
+    let texel = t.texel
+    let piece = f.of[t.t]
+    let n = if width > texel * 6.0f32 { 1u64 } else if width > texel * 1.5f32 { 3u64 } else { 4u64 }
+    if n == 1 {
+        let near = e.at(f, q, piece, width)
+        return [kernel.single.min(near[0] * gain, 1.0f32), kernel.single.min(near[1] * gain, 1.0f32)]
+    }
+    // Most texels have no edge near them, and one question tells.
+    let around = width + texel * over * SPREADS
+    if around <= e.reach {
+        let near = e.at(f, q, piece, around)
+        if near[0] <= 0.0f32 && near[1] <= 0.0f32 { return near }
+    }
+    let sum = [0.0f32; 2]
+    for i in 0..n { for j in 0..n {
+        let (u, v) = (((2 * i + 1).to_f32() / n.to_f32() - 1.0f32) * over, ((2 * j + 1).to_f32() / n.to_f32() - 1.0f32) * over)
+        let one = e.at(f, q + t.right * u + t.up * v, piece, width)
+        sum[0] += kernel.single.min(one[0] * gain, 1.0f32)
+        sum[1] += kernel.single.min(one[1] * gain, 1.0f32)
+    } }
+    [sum[0] / (n * n).to_f32(), sum[1] / (n * n).to_f32()]
+}
+/// Everything that a texel's material asks for.
+@deterministic
+fn Marks.read(m: Marks, tri: AtlasTri, x: u64, y: u64, at: [f32; 3], need: u32) -> MaskSite {
+    let s = MaskSite.NONE
+    let part = tri.part_idx
+    let q = tri.place(at)
+    let p = q + m.world[part]
+    let texel = tri.texel
+    s.texel = texel
+    s.ground = p.y - m.floor
+    let n = tri.face()
+    if m.forms[part] is .Some(f) { if f.normal(tri.t, at) is .Some(own) { n = kernel.single.normalize_or(own, n) } }
+    s.up = n.y
+    let (open, clear) = m.around(tri, x, y, p, n)
+    if m.shade { s.sky = open[0] }
+    // Where another piece stands against the surface, a texel stands for its whole width.
+    let touch = |reach: f32| -> f32 {
+        let wide = kernel.single.max(reach, texel * 0.75f32)
+        if clear >= wide { return 0.0f32 }
+        let .Some(sky) = m.sky else { return 0.0f32 }
+        let piece = if m.forms[part] is .Some(f) { f.of[tri.t] } else { 0u32 }
+        sky.touch(part, piece, p, n, wide) * kernel.single.min(1.0f32, reach / wide)
+    }
+    if need & (NEEDS_WEAR | NEEDS_DIRT) != 0 {
+        if m.forms[part] is .Some(f) && m.rub[part] is .Some(e) {
+            let (reach, on) = (f.reach_at(tri.t), f.bands[tri.t])
+            s.reach = f.reach
+            s.rub = reach / texel
+            // A texel stands for twice its width, so that a line thinner than a texel keeps one strength wherever
+            // it falls between their middles.
+            let near = tri.spread(e, f, q, reach, 1.0f32, 1.0f32)
+            s.edge = kernel.single.max(near[0], on[0])
+            if need & NEEDS_DIRT != 0 {
+                let own = kernel.single.max(near[1] * near[1], on[1])
+                let other = touch(f.reach)
+                s.crease = 1.0f32 - (1.0f32 - own) * (1.0f32 - other * other)
+            }
+        }
+    }
+    // Edges and corners of one width come from one look.
+    let (last, along) = (ROOMLESS, [0.0f32; 2])
+    for k in 0..m.plan.len() {
+        if need >> k.to_u32() & 1 == 0 { continue }
+        if m.plan[k].along() is .Some(width) && last != m.hollow[k] { last = m.hollow[k]; along = m.along(tri, q, last, width) }
+        s.marks[k] = match m.plan[k] {
+            .Edges(_) => along[0]
+            .Corners(width) => 1.0f32 - (1.0f32 - along[1]) * (1.0f32 - kernel.single.share(2.0f32 * touch(width)))
+            .Cavities(_) => kernel.finish.smooth(0.04f32, 0.55f32, 1.0f32 - open[m.hollow[k]])
+            .Near { width, .. } => if m.near[k] is .Some(scene) {
+                let wide = kernel.single.max(width, texel * 0.75f32)
+                if scene.closest(p, wide) is .Some(c) { kernel.single.share(2.0f32 * (1.0f32 - c.distance / wide)) * width / wide } else { 0.0f32 }
+            } else { 0.0f32 }
+            .Height { at: line, width, below } => {
+                let up = kernel.finish.smooth(line - width * 0.5f32, line + width * 0.5f32, s.ground)
+                if below { 1.0f32 - up } else { up }
+            }
+            .Slope { way, angle } => 1.0f32 - kernel.finish.smooth(angle - 0.13f32, angle + 0.13f32, pe_math.libm_acos_f32(kernel.single.clamp(n.dot(way), -1.0f32, 1.0f32)))
+            .Tall => kernel.single.share(s.ground / m.tall)
+            .Level => kernel.single.share(n.y)
+        }
+    }
+    s
+}
+/// The bands along edges and in corners, from grid `k`: whole up to half their width and gone at the end of it.
+@deterministic
+priv fn Marks.along(m: Marks, tri: AtlasTri, q: Vec3, k: u64, width: f32) -> [f32; 2] {
+    let .Some(f) = m.forms[tri.part_idx] else { return [0.0f32; 2] }
+    let .Some(e) = m.bands[k][tri.part_idx] else { return [0.0f32; 2] }
+    let near = tri.spread(e, f, q, f.band(tri.t, width), 0.5f32, 2.0f32)
+    let own = f.bands[tri.t]
+    [kernel.single.max(near[0], kernel.single.share(2.0f32 * own[0])), kernel.single.max(near[1], kernel.single.share(2.0f32 * own[1]))]
+}
+/// The packed picture for a shader: edges, corners and cavities, height, up. Gaps between the charts take the
+/// colour beside them, as in every other texture of the model.
+fn Marks.pack(m: Marks, list: [u64; 3], tris: [AtlasTri], bands: [Vec<u64>], band_h: u64, edge: u64) -> Vec<u8> {
+    let need = 1u32 << list[0].to_u32() | 1u32 << list[1].to_u32() | 1u32 << list[2].to_u32()
+    let texels: Vec<([u8; 4], bool)> = Vec.filled(edge * edge, ([0u8; 4], false))
+    std.sync.SimPool.par_chunks_mut(mut texels.slice_mut(0u64, edge * edge), band_h * edge, |b: u64, mut own: [([u8; 4], bool)]| {
+        let top = b * band_h
+        for id in bands[b] {
+            let tri = tris[id]
+            for y in std.num.max(tri.min_y, top)..std.num.min(tri.max_y + 1, top + band_h) {
+                for x in tri.min_x..tri.max_x + 1 {
+                    let at = tri.at(x, y)
+                    if at[0] < BLEED || at[1] < BLEED || at[2] < BLEED { continue }
+                    let s = m.read(tri, x, y, at, need)
+                    let hollow = 1.0f32 - (1.0f32 - s.marks[list[1]]) * (1.0f32 - s.marks[list[2]])
+                    own[(y - top) * edge + x] = ([kernel.single.byte(s.marks[list[0]]), kernel.single.byte(hollow), kernel.single.byte(s.ground / m.tall), kernel.single.byte(s.up)], true)
+                }
+            }
+        }
+    })
+    let colors: Vec<[u8; 4]> = [t.0 for t in texels]
+    kernel.finish.bleed(edge, mut colors, |i: u64| -> bool { texels[i].1 })
+    let out: Vec<u8> = Vec.with_capacity(edge * edge * 4)
+    for c in colors { for v in c { out.push(v) } }
+    out
+}

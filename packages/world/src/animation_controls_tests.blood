@@ -1,0 +1,51 @@
+/// Which controls of bones a script can send, and what it is told of the others.
+namespace world
+
+test "an animation says what it cannot do" {
+    let why = |text: str| -> str { let l = ActorPose.new(Presentation.default()).look; match l.apply_animation_json(text) { .Ok(_) => "", .Err(e) => e.clone() } }
+    assert why("{\"graph\":{\"id\":\"hero\"}}").contains("animation.graph: the simulation does not play animation graphs")
+    assert why("{\"ragdoll\":{\"active\":true}}").contains("animation.ragdoll: the simulation does not blend ragdolls")
+    assert why("{\"rotoscope\":1}").contains("unknown field animation.rotoscope")
+    assert why("{\"fbik\":{\"root\":\"hips\",\"pelvisShift\":0.2,\"effectors\":[]}}").contains("animation.fbik.pelvisShift is not supported")
+    assert why("{\"constraints\":[{\"type\":\"twist\",\"node\":\"arm\",\"source\":\"hand\"}]}").contains("twist is not supported")
+    assert why("{\"constraints\":[{\"type\":\"aim\",\"node\":\"arm\",\"target\":[1,2,3]}]}").contains("Use animation.look")
+    // What a script reads it may send back
+    assert why("{\"fade\":0.2,\"graph\":null,\"clip\":\"walk\",\"clipTime\":0.5,\"markers\":[\"left\"]}") == ""
+}
+
+/// Four nodes in a row, one metre apart
+priv fn arm_rig() -> Rig {
+    let nodes: Vec<RigNode> = []
+    for i in 0u64..4u64 {
+        let rest = BoneTrs.identity()
+        if i > 0u64 { rest.translation = [0.0f32, 1.0f32, 0.0f32] }
+        nodes.push(RigNode { name: ["hips", "spine", "arm", "hand"][i].clone(), parent: if i == 0u64 { .None } else { .Some(i - 1u64) }, rest, matrix: .None })
+    }
+    Rig { nodes, skins: [], clips: [], packed: [], morphs: [] }
+}
+
+test "a body reaches with the effectors that a script sends, and a bone stays in its cone" {
+    let rig = arm_rig()
+    let keys = RigTracks { exact: [], packed: [] }
+    let reach = |text: str| -> RigPose {
+        let look = ActorPose.new(Presentation.default()).look
+        assert look.apply_animation_json(text) is .Ok(_)
+        let pose = rig.pose(keys, .None, 0.0f32, false)
+        let _ = pose.controlled(rig, keys, look, pe_math.Mat4.identity(), 1.0f32, false)
+        pose
+    }
+    let hand = |p: RigPose| -> pe_math.Vec3 { p.nodes[3u64].w_axis.truncate() }
+    let goal = pe_math.Vec3.new(1.5f32, 1.5f32, 0.0f32)
+    let body = reach("{\"fbik\":{\"root\":\"hips\",\"iterations\":30,\"effectors\":[{\"node\":\"hand\",\"target\":[1.5,1.5,0]}]}}")
+    assert hand(body).sub(goal).length() < 0.01f32
+    // The same as a chain, by all of its names or by its ends
+    for chain in ["\"hips\",\"spine\",\"arm\",\"hand\"", "\"hips\",\"hand\""] {
+        let same = reach("{\"fbik\":[{\"chain\":[${chain}],\"iterations\":30,\"target\":[1.5,1.5,0]}]}")
+        assert hand(same) == hand(body)
+    }
+    let near = reach("{\"fbik\":{\"root\":\"hips\",\"effectors\":[{\"node\":\"hand\",\"chainRoot\":\"arm\",\"target\":[1,2,0]}]}}")
+    assert hand(near).sub(pe_math.Vec3.new(1.0f32, 2.0f32, 0.0f32)).length() < 0.001f32
+    let held = reach("{\"fbik\":{\"root\":\"hips\",\"effectors\":[{\"node\":\"hand\",\"chainRoot\":\"arm\",\"target\":[1,2,0]}]},\"constraints\":[{\"type\":\"cone\",\"node\":\"arm\",\"limit\":0.5}]}")
+    let angle = 2.0f32 * std.f32.acos(std.num.min(1.0f32, std.f32.abs(held.locals[2u64].rotation[3u64])))
+    assert std.f32.abs(angle - 0.5f32) < 0.01f32
+}

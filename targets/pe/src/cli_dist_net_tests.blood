@@ -209,6 +209,9 @@ priv fn make_signed_dist_version(prefix: str, ver: str, with_installer: bool) ->
     if with_installer {
         let inst_sh = "#!/bin/sh\nset -e\nTARGET=\"$${1:-0.3.0}\"\nTARGET=\"$${TARGET#v}\"\nmkdir -p \"$$PSYCHOENGINE_HOME/versions/$$TARGET/bin\"\nPREV=\"$$(sed -n '1p' \"$$PSYCHOENGINE_HOME/active\" 2>/dev/null || true)\"\nprintf '%s\\n%s\\n' \"$$TARGET\" \"$$PREV\" > \"$$PSYCHOENGINE_HOME/active\"\n"
         let _ = try std.sys.Fs.write("${vdir}/scripts/install.sh", std.bytes.of_str(inst_sh))
+        // What `pe install` runs on Windows
+        let inst_ps = "param([string]$$Version='0.3.0')\n$$ErrorActionPreference='Stop'\n$$Target=$$Version -replace '^v',''\n$$Root=$$env:PSYCHOENGINE_HOME\n[void][IO.Directory]::CreateDirectory(\"$$Root/versions/$$Target/bin\")\n$$Before=if([IO.File]::Exists(\"$$Root/active\")){[IO.File]::ReadAllLines(\"$$Root/active\")[0]}else{''}\n[IO.File]::WriteAllText(\"$$Root/active\",$$Target+[char]10+$$Before+[char]10)\n"
+        let _ = try std.sys.Fs.write("${vdir}/scripts/install.ps1", std.bytes.of_str(inst_ps))
     }
 
     let manifest = "{\"schema\":\"psychoengine.distribution.v1\",\"version\":\"${ver}\",\"files\":{\"${bin_rel}\":{\"bytes\":${bin_bytes.len()},\"sha256\":\"${bin_sha}\"},\"docs/sdk.md\":{\"bytes\":${sdk_bytes.len()},\"sha256\":\"${sdk_sha}\"},\"skills/psychoengine/SKILL.md\":{\"bytes\":${skill_bytes.len()},\"sha256\":\"${skill_sha}\"},\"DISPATCHER\":{\"bytes\":${disp_bytes.len()},\"sha256\":\"${disp_sha}\"}}}"
@@ -431,12 +434,17 @@ test "cli_dist_net_multiroom_host_ws_isolation_and_sigterm_drain" {
         assert r1_bad.contains("\"status\":403") && r1_bad.contains("join code")
         std.sys.Net.close_quiet(move ws1)
 
-        // Deliver REAL OS SIGTERM to self (caught by Signals.open) -> drains cleanly!
-        let pid = std.sys.Process.pid()
-        let kill_cmd = std.sys.command("/bin/kill")
-        std.sys.arg(mut kill_cmd, "-TERM")
-        std.sys.arg(mut kill_cmd, "${pid}")
-        let _ = try std.sys.Process.run_status(kill_cmd)
+        if std.os.target() is .Windows {
+            // No process can send another this signal there, so this is what follows one.
+            srv.trigger_drain("drained")
+        } else {
+            // Deliver REAL OS SIGTERM to self (caught by Signals.open) -> drains cleanly!
+            let pid = std.sys.Process.pid()
+            let kill_cmd = std.sys.command("/bin/kill")
+            std.sys.arg(mut kill_cmd, "-TERM")
+            std.sys.arg(mut kill_cmd, "${pid}")
+            let _ = try std.sys.Process.run_status(kill_cmd)
+        }
         let keep = srv.step(50u64)
         let _ = keep
         assert srv.draining
@@ -844,12 +852,20 @@ test "cli_dist_net_flags_session_before_socket_and_http_security" {
         assert (try std.sys.Fs.write("${serve_dir}/.engine/history.sqlite", std.bytes.of_str("SECRET_DB"))).is_ok()
         assert (try std.sys.Fs.write("${serve_dir}/.git/config", std.bytes.of_str("SECRET_GIT"))).is_ok()
         assert (try std.sys.Fs.write("${serve_dir}/.env", std.bytes.of_str("API_KEY=123"))).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${tmp}/outside")).is_ok()
         assert (try std.sys.Fs.write("${tmp}/outside.txt", std.bytes.of_str("OUTSIDE_SECRET"))).is_ok()
-        let ln_cmd = std.sys.command("/bin/ln")
-        std.sys.arg(mut ln_cmd, "-s")
-        std.sys.arg(mut ln_cmd, "${tmp}/outside.txt")
-        std.sys.arg(mut ln_cmd, "${serve_dir}/escape.txt")
-        let _ = try std.sys.Process.run_status(ln_cmd)
+        assert (try std.sys.Fs.write("${tmp}/outside/escape.txt", std.bytes.of_str("OUTSIDE_SECRET"))).is_ok()
+        if std.os.target() is .Windows {
+            // A link needs rights there that not everybody has. A junction does the same for a folder.
+            let link = std.sys.command("cmd.exe")
+            for word in ["/d", "/c", "mklink", "/J", "${serve_dir}/escape".replace("/", "\\"), "${tmp}/outside".replace("/", "\\")] { std.sys.arg(mut link, word) }
+            let .Ok(made) = try std.sys.Process.run_status(link) else { assert false; return }
+            assert made.status is std.sys.Exit.Code { code: 0u8 }
+        } else {
+            assert (try std.sys.Fs.symlink("${tmp}/outside", "${serve_dir}/escape")).is_ok()
+            assert (try std.sys.Fs.symlink("${tmp}/outside.txt", "${serve_dir}/escape.txt")).is_ok()
+        }
+        assert (try std.sys.Fs.read("${serve_dir}/escape/escape.txt")).is_ok()
 
         // Allowed regular file returns 200 OK
         let ok_w = serve_one_http_request(serve_dir, "GET /player_bg.wasm?v=1 HTTP/1.1\r\nHost: 127.0.0.1:4178\r\n\r\n")
@@ -864,7 +880,7 @@ test "cli_dist_net_flags_session_before_socket_and_http_security" {
             "/%2egit/config",
             "/../outside.txt",
             "/sub/%2e%2e/%2e%2e/outside.txt",
-            "/escape.txt",
+            if std.os.target() is .Windows { "/escape/escape.txt" } else { "/escape.txt" },
         ]
         for i in 0u64..8u64 {
             let fp = forbidden_paths[i]

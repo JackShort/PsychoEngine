@@ -133,9 +133,16 @@ pub fn encode_surface_mat1_stream(
     texture_edge: u32,
     virtual_req: bool,
 ) -> Result<Vec<u8>, EngineFault> {
+    let whole = art.MaterialTile { slot, edge: planes.edge, flags, color: planes.color.clone(), response: planes.response.clone() }
+    if (flags & art.MAT_FLAG_ALPHA) != 0u32 {
+        // What lies under no opacity must not run into the coarser levels
+        art.pad_tile(mut whole.color.items.slice_mut(0u64, whole.color.len()), mut whole.response.items.slice_mut(0u64, whole.response.len()), planes.edge.to_u64())
+    }
+    let levels = art.tile_build_levels(whole)
     encode_surface_levels(planes.edge, slot, flags, texture_edge, virtual_req, |n: u32| -> (Vec<u8>, Vec<u8>) {
-        (resize_rgba8_square(planes.color.view_of(), planes.edge, n),
-         resize_rgba8_square(planes.response.view_of(), planes.edge, n))
+        for l in levels { if l.edge == n { return (l.color.clone(), l.response.clone()) } }
+        (art.vt_resize_rgba_triangle(planes.color.view_of(), planes.edge, planes.edge, n, n),
+         art.vt_resize_rgba_triangle(planes.response.view_of(), planes.edge, planes.edge, n, n))
     })
 }
 
@@ -268,27 +275,30 @@ pub fn bake_project_material_mlb1(
     })
 }
 
-/// The assets with the pictures that a bake of `mat_id` reads: its `baseSurface`, if it has one.
+/// The assets with the pictures that a bake of `mat_id` reads: its `baseSurface`, if it has one, and those
+/// that its shader code reads.
 priv fn surfaces_to_bake(p: Project, mat_id: str) -> Result<Vec<AssetRecord>, EngineFault> {
     let out = Vec.new<AssetRecord>()
     let .Some(res) = shelf_of(p).resolve(mat_id)? else { return .Ok(move out) }
-    let .Some(id) = j_opt_str(res, "baseSurface") else { return .Ok(move out) }
-    if id.is_empty() { return .Ok(move out) }
-    match p.assets.get_view(id) {
-        .Some(asset) => out.push(asset.clone_asset())
-        .None => return .Err(EngineFault.new("missing_surface", "missing referenced surface asset '${id}'"))
+    let ids = if drawing_code(p, mat_id)? is .Some(_) { painted_library(p).surfaces_of(mat_id) } else { [j_opt_str(res, "baseSurface") ?? ""].to_vec() }
+    for id in ids {
+        if id.is_empty() { continue }
+        match p.assets.get_view(id) {
+            .Some(asset) => out.push(asset.clone_asset())
+            .None => return .Err(EngineFault.new("missing_surface", "missing referenced surface asset '${id}'"))
+        }
     }
     .Ok(move out)
 }
 
 /// Reads them from the files of the project.
 priv fn collect_material_inputs(
-    p: Project, mat_id: str, root_opt: Option<str>, inline_blobs: pe_codec.SortedMap<Vec<u8>>,
+    p: Project, mat_id: str, opts: BakeMaterialOptions, root_opt: Option<str>, inline_blobs: pe_codec.SortedMap<Vec<u8>>,
 ) -> Result<pe_codec.SortedMap<BakeSurfaceInput>, EngineFault> needs { std.sys.Fs } {
     let out = pe_codec.SortedMap.new<BakeSurfaceInput>()
     for asset in surfaces_to_bake(p, mat_id)? {
         if inline_blobs.get_view(asset.id) is .Some(bytes) {
-            let _ = out.insert(asset.id.clone(), BakeSurfaceInput.from_mat1(bytes.view_of())?)
+            let _ = out.insert(asset.id.clone(), BakeSurfaceInput.read(bytes.view_of(), finest_useful(opts))?)
             continue
         }
         let .Some(root) = root_opt else {
@@ -301,12 +311,13 @@ priv fn collect_material_inputs(
         if pe_codec.digest(bytes.view_of()) != asset.digest {
             return .Err(EngineFault.new("corrupt_asset", "surface asset '${asset.id}' digest mismatch"))
         }
-        let _ = out.insert(asset.id.clone(), BakeSurfaceInput.from_mat1(bytes.view_of())?)
+        let _ = out.insert(asset.id.clone(), BakeSurfaceInput.read(bytes.view_of(), finest_useful(opts))?)
     }
     .Ok(move out)
 }
 
-/// `material.bake`: cooks a material into a surface of the project, in one revision with its file.
+/// `material.bake`: cooks a material into a surface of the project, in one revision with its file. A graphics
+/// card paints one that has shader code. The others are worked out here.
 fn EngineService.bake_material(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
     let op = "material.bake"
     let args = parse_json_obj(args_json)?
@@ -325,16 +336,22 @@ fn EngineService.bake_material(mut svc: EngineService, args_json: str) -> Result
     }
     let base = j_req_str(args, "base")?
     let old = svc.store.read_revision(base)?
+    let clean_id = check_bake(old, id, opts)?
     let inputs = pe_codec.SortedMap.new<BakeSurfaceInput>()
     for asset in surfaces_to_bake(old, material)? {
         match Errands.run(svc.store.root_label, .Stored { digest: asset.digest.clone(), format: asset.format.clone() }) {
-            .Bytes { bytes } => { let _ = inputs.insert(asset.id.clone(), BakeSurfaceInput.from_mat1(bytes.view_of())?) }
+            .Bytes { bytes } => { let _ = inputs.insert(asset.id.clone(), BakeSurfaceInput.read(bytes.view_of(), finest_useful(opts))?) }
             .Refused { code, message, details: _ } => return .Err(EngineFault.new(code, message))
             _ => return .Err(EngineFault.new("missing_surface", "the file of surface '${asset.id}' is not stored with the project"))
         }
     }
     let next = old.clone_project()
-    let baked = bake_into_project(mut next, id, material, opts, inputs)?
+    let planes = if drawing_code(old, material)? is .Some(_) {
+        painted_material_planes(svc.store.root_label, old, material, inputs, opts)?
+    } else {
+        bake_material_planes(old, material, inputs, opts)?
+    }
+    let baked = add_baked_surface(mut next, clean_id, material, opts, planes)?
     let limit = source_allowance(old).max_file_bytes
     if baked.mat1_bytes.len() > limit {
         return .Err(EngineFault.new("file_too_large", "the baked surface has ${baked.mat1_bytes.len()} bytes, over game.budgets.assets.maxFileBytes (${limit}). Use a lower edge"))
@@ -348,7 +365,7 @@ fn EngineService.bake_material(mut svc: EngineService, args_json: str) -> Result
     svc.save_with_files(sess, op, args, args_json, base, old, next, kept, details)
 }
 
-/// Bakes a material into a surface of `p` and writes its file into the folder `root_opt`.
+/// Bakes a material without shader code into a surface of `p` and writes its file into the folder `root_opt`.
 pub fn bake_project_material(
     root_opt: Option<str>,
     mut p: Project,
@@ -358,7 +375,7 @@ pub fn bake_project_material(
     dry_run: bool,
     inline_blobs: pe_codec.SortedMap<Vec<u8>>,
 ) -> Result<BakedProjectMaterial, EngineFault> needs { std.sys.Fs } {
-    let baked = bake_into_project(mut p, out_id, mat_id, opts, collect_material_inputs(p, mat_id, root_opt, inline_blobs)?)?
+    let baked = bake_into_project(mut p, out_id, mat_id, opts, collect_material_inputs(p, mat_id, opts, root_opt, inline_blobs)?)?
     if !dry_run && root_opt is .Some(root) {
         let full = resolve_project_path(root, canonical_asset_source(baked.digest, "surface"))?
         if rsplit_once_byte(full, 47u8) is .Some((par, _)) {
@@ -373,11 +390,18 @@ pub fn bake_project_material(
     .Ok(move baked)
 }
 
-/// Resolves the properties of a material and its `baseSurface`, computes the planes, encodes them as a
-/// `MAT1` surface (with `MVP1` pages if asked) and as `MLB1` GPU blocks, and adds the asset to `p`.
+/// Resolves the properties of a material without shader code and its `baseSurface`, computes the planes, and
+/// adds the surface to `p`.
 fn bake_into_project(
     mut p: Project, out_id: str, mat_id: str, opts: BakeMaterialOptions, inputs: pe_codec.SortedMap<BakeSurfaceInput>,
 ) -> Result<BakedProjectMaterial, EngineFault> {
+    let clean_id = check_bake(p, out_id, opts)?
+    let planes = bake_material_planes(p, mat_id, inputs, opts)?
+    add_baked_surface(mut p, clean_id, mat_id, opts, planes)
+}
+
+/// The ID for a baked surface, if it is free and the surface can have this edge.
+priv fn check_bake(p: Project, out_id: str, opts: BakeMaterialOptions) -> Result<str, EngineFault> {
     let clean_id = check_id(out_id)?
     if p.materials.contains(clean_id) || p.material_instances.contains(clean_id) {
         return .Err(EngineFault.new("invalid_request", "baked surface ID '${clean_id}' collides with an existing material or materialInstance"))
@@ -386,8 +410,14 @@ fn bake_into_project(
     if !valid_edge {
         return .Err(EngineFault.new("invalid_request", BAKE_EDGES))
     }
+    .Ok(clean_id)
+}
 
-    let planes = bake_material_planes(p, mat_id, inputs, opts)?
+/// Encodes the planes of a material as a `MAT1` surface (with `MVP1` pages if asked) and as `MLB1` GPU blocks,
+/// and adds the asset to `p`.
+fn add_baked_surface(
+    mut p: Project, clean_id: str, mat_id: str, opts: BakeMaterialOptions, planes: BakedSurfacePlanes,
+) -> Result<BakedProjectMaterial, EngineFault> {
     let (slot, flags) = surface_slot_binding(p, clean_id, opts.slot, planes.default_flags)?
     let content = encode_surface_mat1_stream(planes, slot, flags, opts.edge, opts.virtual_texture)?
 
@@ -466,7 +496,7 @@ fn bake_into_project(
     let _ = import_asset_bytes(mut p, clean_id, "surface", content.view_of(), "material.bake", "MIT", true, settings_json)?
 
     .Ok(BakedProjectMaterial {
-        id: clean_id
+        id: clean_id.clone()
         baked_from: mat_id.clone()
         edge: opts.edge
         slot

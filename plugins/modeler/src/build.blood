@@ -149,8 +149,9 @@ pub fn rebuild_record_model(
 fn cached_rebuild(
     mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx,
     rec: Record, only_layer: Option<kernel.finish.Only>,
-    dress: bool = true,
+    dress: bool = true, sliders: bool = false,
 ) -> RebuiltModel fails { pe_plugin.PluginError } {
+    let morphs = if sliders { morph_docs(mut ctx, rec, [])? } else { Vec.new<MorphDoc>() }
     let params_json = std.json.encode(rec.params)
     let rep = stored_recipe(mut ctx,rec.source,params_json,rec.libraries)?
     let .Some(own) = rep.document else {
@@ -176,6 +177,7 @@ fn cached_rebuild(
     let decal_pngs = if dress { decal_bytes(mut ctx,doc,rec.images,still)? } else { std.BTreeMap.new<str, Vec<u8>>() }
 
     let (model, _) = kernel.eval.evaluate(doc, mut cache) catch { e => fail explained(e) }
+    add_morphs(mut model, morphs, mut cache)?
     let missing = settle_shared(mut ctx, mut model, .Some(rec.clone()))?
     if dress {
         let q = Quality.of(rec.quality) ?? (Quality.of("standard") ?? Quality { texture: 1024u32, coarse: 10u64 })
@@ -324,6 +326,8 @@ struct BuildBrief {
     kept: Map<str, Kept>
     images: Map<str, str>
     decal_pngs: std.BTreeMap<str, Vec<u8>>
+    morphs: Map<str, Map<str, std.json.Value>>
+    morph_docs: Vec<MorphDoc>
     notices: Vec<str>
     /// More settings to keep with the asset, as JSON.
     extras: Map<str, str>
@@ -483,6 +487,9 @@ fn prepare_build(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, seed: Optio
 
     // 7. Load the pictures visible in the finished document, including restored pieces.
     let decal_pngs=decal_bytes(mut ctx,doc,image_digests,active_kept)?
+    let morphs = morphs_asked(args, before_record, own_doc.params)?
+    let asked = Record { source: source.clone(), params: params.clone(), morphs: morphs.clone(), kept: active_kept.clone(), libraries: program.pins.clone(), images: image_digests.clone(), quality: quality_name.clone() }
+    let sliders = morph_docs(mut ctx, asked, only_parts)?
     let extras = Map.new<str, str>()
     if before_loaded is .Some(bl) {
         for name in VARIANT_MARKS {
@@ -492,7 +499,7 @@ fn prepare_build(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, seed: Optio
     BuildBrief {
         args: args.clone(), id, dry_run, strict, only_parts, style, start_at, before_loaded, before_record, merged: seed is .Some(_)
         source, quality_name, quality, params, libraries: program.pins.clone(), rep, own_doc, doc, kept: active_kept, images: image_digests
-        decal_pngs, notices, extras, variant: .None
+        decal_pngs, morphs, morph_docs: move sliders, notices, extras, variant: .None
     }
 }
 
@@ -502,13 +509,15 @@ fn finish_build(
 ) -> BuiltAsset fails { pe_plugin.PluginError } {
     let BuildBrief {
         args, id, dry_run, strict, only_parts, style, start_at, before_loaded, before_record, merged, source, quality_name, quality,
-        params, libraries, rep, own_doc, doc, kept: active_kept, images: image_digests, decal_pngs, notices, extras, variant,
+        params, libraries, rep, own_doc, doc, kept: active_kept, images: image_digests, decal_pngs, morphs, morph_docs: sliders, notices, extras, variant,
     } = move brief
     let full = only_parts.is_empty()
     mark("shapes")
     let shapes_at = std.perf.now_ns()
     // 8. Evaluate geometry via `packages/kernel`!
     let (model, eval_stats) = kernel.eval.evaluate(doc, mut cache) catch { e => fail explained(e) }
+    if !sliders.is_empty() { mark("morphs") }
+    add_morphs(mut model, sliders, mut cache)?
     mark("checks")
     let check_at = std.perf.now_ns()
     let gone = settle_shared(mut ctx, mut model, before_record)?
@@ -541,6 +550,7 @@ fn finish_build(
     let record = Record.describe(model, facts)
     record.source = source.clone()
     record.params = params.clone()
+    record.morphs = morphs.clone()
     record.kept = active_kept.clone()
     record.images = image_digests.clone()
     record.libraries=libraries.clone()
@@ -569,6 +579,7 @@ fn finish_build(
         previews.push(ppath)
         thumbs.push(tjson)
     }
+    morph_report(mut ctx, id, model, record, !shots.is_empty(), mut out, mut notices, mut previews, mut thumbs)?
     if args.get_view("reference") is .Some(r) {
         compare_reference(mut ctx,id,model,quality,r,style,false,mut out,mut previews,mut thumbs)?
     }
@@ -640,13 +651,27 @@ fn finish_build(
         out.put("bytes", byte_len)
         if !cooked.levels.is_empty() { out.put("levels", cooked.levels) }
 
+        // The masks are a picture beside the model, laid out like its own textures, for a shader of the project.
+        let masks_file: Option<str> = .None
+        if model.finish is .Some(f) { if f.masks_png() is .Some(png) {
+            let size = f.size()
+            let digest = if dry_run { pe_codec.digest(png.view_of()) } else { ctx.keep("png", move png) }
+            let named = Fields.new()
+            named.put("file", "assets/data/${digest}.png")
+            named.put("size", size)
+            named.put("channels", kernel.finish.MASKS)
+            out.raw("masks", named.text())
+            masks_file = .Some("${digest}.png")
+        } }
+
         // Check whether model record & VMD1 bytes are unchanged (so `EngineService.save_edit` emits `unchanged: true`!).
         let same_as_before = match before_loaded {
             .Some(bl) => !merged && bl.record.digest == record.digest && bl.vmd_digest == cooked.digest
+                && (if masks_file is .Some(file) { bl.files.contains(file) } else { true })
                 && (text_arg(args,"author") ?? bl.author.clone()) == bl.author
                 && (text_arg(args,"license") ?? bl.license.clone()) == bl.license
                 && bool_arg(args,"distribute",bl.distribute) == bl.distribute
-                && same_json(bl.record.kept, record.kept) && same_json(bl.record.images, record.images)
+                && same_json(bl.record.kept, record.kept) && same_json(bl.record.morphs, record.morphs) && same_json(bl.record.images, record.images)
                 && bl.record.source == record.source && same_json(bl.record.params, record.params)
                 && bl.record.quality == record.quality && args.get_view("place") is .None
                 && same_marks(bl.asset_json, extras)
@@ -699,6 +724,8 @@ fn finish_build(
                     let ifn = "${image}.png"
                     if !attached_files.contains(ifn) { attached_files.push(move ifn) }
                 }
+
+                if masks_file is .Some(file) { if !attached_files.contains(file) { attached_files.push(file.clone()) } }
 
                 let raw_author = text_arg(args, "author") ?? (match before_loaded { .Some(bl) => bl.author.clone(), .None => ctx.actor.clone() })
                 let author = if raw_author.trim().is_empty() { "modeler" } else { raw_author }

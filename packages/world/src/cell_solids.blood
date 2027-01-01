@@ -118,15 +118,25 @@ priv fn cell_solid_bound(e: Entity, i: u64, owner: str, tiled: bool, half: f32) 
     .Ok(CellSolidBound { index: i, rotation, bounds, triangles, vertices })
 }
 
-/// Input is the complete authored project and the active level's physical
-/// bodies. Validate every level first so activation can never drop a shape.
-pub fn Project.install_cell_solids(p: Project, mut physics: Physics, ground: Terrain, level: str) -> Result<(), str> {
-    let .Some(play) = p.game.play else { return .Ok(()) }
-    let .Some(plan) = play.levels else { return .Ok(()) }
-    let .Some(raw) = plan.cells_json else { return .Ok(()) }
+/// The solids that a level collides with by `cells.collision`
+priv struct CellSolids {
+    target: str
+    owners: Vec<str>
+    /// Selected bodies of the level itself
+    local: Vec<CellSolidBound>
+    /// Those of its neighbors in the order of their IDs, each with its place in the frame of the level
+    near: Vec<(CellSolidBound, [f32; 3])>
+}
+
+/// Input is the complete authored project. Validate every level first so
+/// activation can never drop a shape.
+priv fn Project.cell_solids(p: Project, level: str) -> Result<Option<CellSolids>, str> {
+    let .Some(play) = p.game.play else { return .Ok(.None) }
+    let .Some(plan) = play.levels else { return .Ok(.None) }
+    let .Some(raw) = plan.cells_json else { return .Ok(.None) }
     let .Ok(cells) = json_parse(raw) else { return .Err("invalid levels.cells JSON") }
-    let .Some(collision) = cells.get_view("collision") else { return .Ok(()) }
-    if collision.is_null() { return .Ok(()) }
+    let .Some(collision) = cells.get_view("collision") else { return .Ok(.None) }
+    if collision.is_null() { return .Ok(.None) }
     if plan.streamed { return .Err("cells.stream cannot be combined with cells.collision") }
     let .Some(grid) = plan.build_cell_grid()? else { return .Err("cells.collision requires a level grid") }
     let spec = CellSolidSpec.read(collision, grid.size)?
@@ -191,11 +201,20 @@ pub fn Project.install_cell_solids(p: Project, mut physics: Physics, ground: Ter
             return .Err("cells.collision on ${name} exceeds the physics body limit (${cap})")
         }
     }
-    for shape in local[current].bodies { physics.bind_cell(p.scene.entities[shape.index].id, target)? }
     pe_codec.sort_by_indexed(mut near, |a: (CellSolidBound, [f32; 3]), b: (CellSolidBound, [f32; 3])| -> Ordering {
         pe_codec.cmp_str_bytes(p.scene.entities[a.0.index].id, p.scene.entities[b.0.index].id)
     })
-    for item in near {
+    let own: Vec<CellSolidBound> = [shape for shape in local[current].bodies]
+    .Ok(.Some(CellSolids { target: move target, owners: move owners, local: move own, near: move near }))
+}
+
+/// The bodies of the active level are in `physics` already.
+pub fn Project.install_cell_solids(p: Project, mut physics: Physics, ground: Terrain, level: str) -> Result<(), str> {
+    let .Some(play) = p.game.play else { return .Ok(()) }
+    let .Some(plan) = play.levels else { return .Ok(()) }
+    let .Some(found) = p.cell_solids(level)? else { return .Ok(()) }
+    for shape in found.local { physics.bind_cell(p.scene.entities[shape.index].id, found.target)? }
+    for item in found.near {
         let index = item.0.index
         let e = p.scene.entities[index]
         let .Some(body) = e.body else { return .Err("missing cell body ${e.id}") }
@@ -203,14 +222,34 @@ pub fn Project.install_cell_solids(p: Project, mut physics: Physics, ground: Ter
         if ground.field is .Some(f) && f.window is .Some(_) {
             at[1] += ground.height(at[0], at[2])
         } else {
-            let source = p.scene_ground(plan, owners[index])?
+            let source = p.scene_ground(plan, found.owners[index])?
             let x = e.transform.translation
             at[1] += source.height(x[0], x[2])
         }
         physics.insert(e.id, body, at, item.0.rotation)?
-        physics.bind_cell(e.id, owners[index])?
+        physics.bind_cell(e.id, found.owners[index])?
     }
     .Ok(())
+}
+
+/// What a level takes from its neighbors by `cells.collision`, for an author.
+pub struct CellSolidUse {
+    pub local: u64
+    pub triangles: u64 = 0u64
+    pub vertices: u64 = 0u64
+    /// The entity, its level and its place in the frame of the level that borrows it
+    pub borrowed: Vec<(str, str, [f32; 3])> = []
+}
+
+pub fn Project.cell_solid_use(p: Project, level: str) -> Result<Option<CellSolidUse>, str> {
+    let .Some(found) = p.cell_solids(level)? else { return .Ok(.None) }
+    let out = CellSolidUse { local: found.local.len() }
+    for item in found.near {
+        out.triangles += item.0.triangles
+        out.vertices += item.0.vertices
+        out.borrowed.push((p.scene.entities[item.0.index].id.clone(), found.owners[item.0.index].clone(), item.1))
+    }
+    .Ok(.Some(move out))
 }
 
 pub fn Physics.cell_owner(w: Physics, id: str) -> Option<str> {

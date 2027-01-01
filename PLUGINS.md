@@ -80,7 +80,7 @@ Hard architectural invariants enforced across the workspace:
 | Simulation | `pe_plugin` (`sim.blood`, `state.blood`, `ids.blood`) | `SimPlugin<S>`, `PluginState`, `PluginStateStore`, `SimRegistry`, `SimTickCtx`, `SimPhase` (`PrePhysics`, `Animation`, `PostPhysics`), `CarryInfo`, `PluginId`, `WorldPos`, `shift_place` |
 | Cross-domain services (5) | `pe_plugin` (`services.blood`) | Typed traits + zero-coupling effect services: `WaterField` / `WaterService`, `AtmosphereField` / `AtmosphereService`, `LightFeed` / `LightService`, `NavProvider` / `NavService`, `PoseProvider` / `PoseService` |
 | Compiler attributes & derives | Venom compiler (pinned in [`scripts/venom.pin`](scripts/venom.pin)) | `@deterministic`, `--fp-strict`, `--fuel`, `@component`, `@state`, `@world_coord`, `@pod`, `@gpu_layout(std140 \| std430)`, `@derive(abi.C, abi.Wgsl)`, `@derive(std.SoA4)` + `std.sync.SimPool` |
-| Rendering | `pe_plugin` (`render.blood`) + `pe_gpu_abi` | `RenderPlugin<S, R>`, `RenderStage` (`0..=8`), `FrameView`, `RenderPassCtx`, `RenderRegistry` over unified native `wgpu` / 36-opcode Wasm WebGPU command stream |
+| Rendering | `pe_plugin` (`render.blood`) + `pe_gpu_abi` | `RenderPlugin<S, R>`, `RenderStage` (`0..=9`), `FrameView`, `RenderPassCtx`, `RenderRegistry` over unified native `wgpu` / 36-opcode Wasm WebGPU command stream |
 | Authoring | `pe_plugin` (`author.blood`) | `AuthorPlugin`, `CommandDef`, `CommandEffect`, `CommandRegistry`, `SchemaDef`, `SchemaRegistry`, `AuthorCtx`, `Grant` / `GrantSet` (`Read`, `Stage`, `Commit`, `Execute`, `Acquire`, `Native`) + static `GrantRead`..`GrantNative` services |
 
 ### Simulation (`SimPlugin<S>`, `PluginState`, `@deterministic`)
@@ -128,7 +128,7 @@ pub struct WaveParamsGpu {
 
 - **`@pod`** guarantees safe zero-copy byte serialization (`std.pod.*`) with no padding holes or `unsafe` casts.
 - **`@gpu_layout(std140 | std430)`** + **`@derive(abi.C, abi.Wgsl)`** verifies exact alignment, stride, and field offsets against `@group(0)` (`packages/render/shaders/global.wgsl`, `Frame` = `38,848 B`) and plugin `.wgsl` buffers during `venom check`.
-- **`RenderPlugin<S, R>`** declares its `RenderStage` hook points (`PreCompute`, `VertexDeform`, `PreShadow`, `Opaque`, `SkyAndAtmosphere`, `Water`, `Translucent`, `PostLinear`, `Overlay`), uploads typed uniforms in `prepare(...)`, and records compute/render passes in `encode(...)` against `pe_gpu_abi.CommandEncoder` — executing identically on native `wgpu` (`player-desktop`) and the 36-opcode linear-memory WebGPU command stream (`player-web` + `web/player.mjs`).
+- **`RenderPlugin<S, R>`** declares its `RenderStage` hook points (`PreCompute`, `VertexDeform`, `MeshRefine`, `PreShadow`, `Opaque`, `SkyAndAtmosphere`, `Water`, `Translucent`, `PostLinear`, `Overlay`), uploads typed uniforms in `prepare(...)`, and records compute/render passes in `encode(...)` against `pe_gpu_abi.CommandEncoder` — executing identically on native `wgpu` (`player-desktop`) and the 36-opcode linear-memory WebGPU command stream (`player-web` + `web/player.mjs`).
 
 ### Authoring (`AuthorPlugin` & typed `Grant` capabilities)
 
@@ -191,6 +191,7 @@ The following IDs come from the [CLI registry](targets/pe/src/plugin_catalog.blo
 | `pe-destruction` | `plugins/destruction` | `destruction` | `plugins/destruction/` (`5`) | `17 / 10` | Structural fracture graphs, support paths, rigid-body handoff, cosmetic debris |
 | `pe-sdf` | [plugins/sdf](plugins/sdf) | `sdf` | — | `0 / 0` | Object-local distance fields, skinned surface extraction and segment queries |
 | `pe-deformer` | [plugins/deformer](plugins/deformer) | `deformer` | — | `0 / 0` | [Dual-quaternion skinning](docs/models.md#dual-quaternion-skinning), soft body surfaces and ML deformation on selected figures |
+| `pe-displacement` | [plugins/displacement](plugins/displacement) | `displacement` | `plugins/displacement/` (`4`) | `0 / 0` | [Displacement](docs/materials.md#displacement): finer triangles on the graphics card for surfaces that their height maps move |
 | `pe-crowds` | `plugins/crowds` | `crowds` | `plugins/crowds/` (`4`) | `9 / 2` | Crowd steering, formations, flow fields, reservation queues, pedestrian districts, GPU crowds |
 
 #### Group B — Optional runtime & networking plugins (4)

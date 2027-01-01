@@ -1,0 +1,330 @@
+/// Finer triangles that a plugin makes on the card of pieces that are drawn as clusters.
+///
+/// The cut picks triangles of every piece as always. Then `RenderStage.MeshRefine` runs, once for each
+/// picture that has a piece for it. Its plugin reads the triangles that the cut picked for the jobs in
+/// `RefineWork`, writes vertices and indices of its own into the room behind those of the models and of
+/// the cut, and says for each job how many indices it wrote and where they begin. A small pass then lets the
+/// draws of the cut name those, so no pass that draws has to know about it. What the plugin leaves out shows
+/// what the cut picked.
+///
+/// Without a plugin there is no `SceneRefine`, no room, and no piece is looked at.
+namespace pe_render
+
+/// Pieces of one picture that can get finer triangles.
+pub const REFINE_JOBS: u64 = 2_048u64
+/// Bytes of an answer: how many indices a job got, and where they begin.
+priv const REFINE_FOUND: u64 = 8u64
+/// Pixels that heights have to move a surface at least to be worth finer triangles. A plugin flattens
+/// what stays below half the pixel limit of the cut, so nothing jumps where this begins.
+priv const RAISE_FROM: f32 = 0.5f32
+
+/// The job shows in the picture, or only throws a shadow into it.
+pub const REFINE_SEEN: u32 = 1u32
+pub const REFINE_CASTS: u32 = 2u32
+/// Its normals follow the heights, since the normal map does not hold them.
+pub const REFINE_SHADES: u32 = 4u32
+
+/// How much a plugin may write for a picture: first for what shows, then for the maps of shadows.
+@derive(Copy, Eq, Show)
+pub struct RefineRoom {
+    /// Blocks of `MODEL_BLOCK` bytes behind the vertices of the models
+    pub blocks: [u32; 2]
+    pub indices: [u32; 2]
+}
+
+pub fn RefineRoom.bytes(r: RefineRoom) -> u64 {
+    (r.blocks[0u64].to_u64() + r.blocks[1u64].to_u64()) * MODEL_BLOCK + (r.indices[0u64].to_u64() + r.indices[1u64].to_u64()) * 4u64
+}
+
+/// A piece whose heights move its surface, as `Job` in the shaders of a plugin. Lengths are in the
+/// coordinates of its mesh.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct RefineJob {
+    /// Rows of the matrix from its mesh to the world
+    pub place: [[f32; 4]; 3]
+    /// Which draw of the cut is its own
+    pub row: u32
+    /// The layer of the arrays whose alpha has the heights
+    pub relief: u32
+    pub flags: u32
+    /// Its vertices lie on multiples of two to this power
+    pub grid: i32
+    /// Scale, then offset, of its texture coordinates
+    pub uv: [f32; 4]
+    /// Between the lowest and the highest point
+    pub height: f32
+    /// The share of the height that leaves the surface where it is
+    pub centre: f32
+    /// Repeats of the texture for each unit of length
+    pub spread: f32
+    /// Pixels that a triangle of the cut may be off
+    pub limit: f32
+    /// Farthest that a point moves
+    pub reach: f32
+    /// How much longer the matrix makes anything at most
+    pub stretch: f32
+    /// Metres from the eye to the nearest point it can have
+    pub near: f32
+    pub spare: u32 = 0u32
+}
+
+/// The same while the lists of a picture are made.
+pub struct RaisedPiece {
+    /// Its number among the clustered ones
+    pub job: u32
+    pub relief: u32
+    pub seen: bool
+    pub casts: bool
+    pub place: pe_math.Mat4
+    pub uv: [f32; 4]
+    pub how: art.Displacement
+    pub near: f32
+    /// The largest coordinate that a point of it can have
+    pub size: f32
+}
+
+/// What the cut picked for one eye, and where the finer triangles go.
+pub struct RefineSide {
+    /// Indices of the triangles that the cut picked. The room for finer ones is behind them, in the same buffer.
+    pub indices: pe_gpu_abi.Buffer
+    /// Five words for each row, as an indexed indirect draw has them
+    pub draws: pe_gpu_abi.Buffer
+    /// Two words for each job, all zero when the stage begins: indices written, and the first of them
+    pub found: pe_gpu_abi.Buffer
+    pub first_index: u32
+    pub index_room: u32
+    /// Of `RefineWork.vertices`
+    pub first_block: u32
+    pub blocks: u32
+}
+
+/// The textures of the surfaces, bound as the shaders of the engine bind them: the sampler at 9, all layers
+/// at 10, their sizes at 12, and those with finer levels at 35 and 36.
+pub struct RefineMaps {
+    pub sampler: pe_gpu_abi.BindGroupEntry
+    pub layers: pe_gpu_abi.BindGroupEntry
+    pub sizes: pe_gpu_abi.BindGroupEntry
+    pub finer: Option<[pe_gpu_abi.BindGroupEntry; 2]>
+}
+
+/// What a plugin needs for `RenderStage.MeshRefine`.
+pub struct RefineWork {
+    /// `RefineJob`, the nearest first
+    pub jobs: pe_gpu_abi.Buffer
+    pub count: u32
+    /// The most triangles that the cut can pick for all of them
+    pub triangles: u32
+    /// Not for a browser, whose dispatches cannot take their size from a buffer
+    pub native: bool
+    pub tier: QualityTier
+    /// Vertices of the models, packed as `global.wgsl` reads them
+    pub vertices: pe_gpu_abi.Buffer
+    pub seen: RefineSide
+    /// For the maps of shadows, if this picture draws one
+    pub cast: Option<RefineSide>
+    pub maps: RefineMaps
+    pub clip: pe_math.Mat4
+    pub eye: pe_math.Vec3
+    /// Pixels that a metre fills at one metre's distance
+    pub pixels: f32
+}
+
+/// Two to this power is the step of a grid of 24 bits with a sign that holds `size`.
+fn refine_grid(size: f32) -> i32 {
+    let bits = std.f32.to_bits(pe_math.f32_max(size, 0.000001f32))
+    ((bits >> 23u32) & 255u32).to_i32() - 127i32 + 1i32 - 23i32
+}
+
+/// Whether moving by a whole number of repeats still does so after this scale.
+@inline
+priv fn whole_scale(uv: [f32; 4]) -> bool { std.f32.round(uv[0u64]) == uv[0u64] && std.f32.round(uv[1u64]) == uv[1u64] }
+
+/// Notes a piece that is drawn as clusters if its heights move its surface by enough to see, and says so. Then
+/// its row must not fake them. Everything else that moves the surface, or makes holes in it, keeps the
+/// triangles of the cut.
+fn ActorLists.raise(mut l: ActorLists, now: view PartNow, info: PartEmit, model: DrawModel, i: u64, made: view MadePiece, sent: view PieceSent) -> bool {
+    let piece: view ModelPiece = model.pieces[i]
+    let .Some(how) = piece.raised else { return false }
+    let (.Some(job), .Some(relief)) = (info.job, made.relief) else { return false }
+    let casts = sent.hits.near || sent.hits.sun != 0u32
+    if !(sent.hits.visible || casts) || info.held || made.clear || made.masked || made.foliage || made.wind || made.bulges || made.strand
+        || made.custom_masked || made.row.custom[0u64] != 0u32 || sent.morph != 0u32 || sent.simulated || piece.skinned
+    { return false }
+    let repeat = made.row.response[2u64]
+    let uv = [made.row.uv[0u64] * repeat, made.row.uv[1u64] * repeat, made.row.uv[2u64], made.row.uv[3u64]]
+    if how.wraps && !whole_scale(uv) { return false }
+    let reach = pe_math.f32_max(how.reach()[0u64], how.reach()[1u64]) * how.unit
+    let near = pe_math.f32_max(sent.bounds.center().distance(now.eye) - sent.bounds.radius(), 0.05f32)
+    if reach * cut_stretch(sent.place) * now.view_px < RAISE_FROM * near { return false }
+    let size = pe_math.f32_max(piece.rest.lo.abs().max_element(), piece.rest.hi.abs().max_element())
+    l.raised.push(RaisedPiece { job, relief, seen: sent.hits.visible, casts, place: sent.place, uv, how, near, size })
+    true
+}
+
+/// What the scene holds for the plugin.
+pub struct SceneRefine {
+    room: RefineRoom
+    first_block: u32
+    jobs: pe_gpu_abi.Buffer
+    found: [pe_gpu_abi.Buffer; 2]
+    program: pe_gpu_abi.ComputePipeline
+    mirror: SentMirror = SentMirror.new(1024u64)
+    upload: Vec<RefineJob> = []
+    order: Vec<(u32, u32)> = []
+    /// By the draws that it changes
+    bound: Vec<(gpu.ResourceId, pe_gpu_abi.BindGroup)> = []
+    clip: pe_math.Mat4 = pe_math.Mat4.identity()
+    eye: pe_math.Vec3 = pe_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pixels: f32 = 0.0f32
+    triangles: u32 = 0u32
+    /// Pieces of the last picture that did not fit into the jobs
+    pub left_out: u64 = 0u64
+}
+
+/// `first_block` is where the room behind the vertices of the models begins, see `ModelPages.refined`.
+pub fn SceneRefine.new(mut k: Keeper, room: RefineRoom, first_block: u32) -> SceneRefine fails { KeepError, pe_gpu_abi.AbiError } {
+    let module = k.dev.create_shader_module("draws of refined pieces", WGSL_REFINED_DRAWS)?
+    let program = k.dev.create_compute_pipeline(0u32, module, "name_refined", false)?
+    k.let_go([module.lease])
+    let use_found = gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC
+    SceneRefine {
+        room, first_block, program
+        jobs: k.buffer(.Geometry, "pieces to refine", REFINE_JOBS * std.Pod.pod_size<RefineJob>(), gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+        found: [
+            k.buffer(.Geometry, "refined draws", REFINE_JOBS * REFINE_FOUND, use_found)?
+            k.buffer(.Geometry, "refined draws of casters", REFINE_JOBS * REFINE_FOUND, use_found)?
+        ]
+    }
+}
+
+pub fn SceneRefine.give_back(mut r: SceneRefine, mut k: Keeper) {
+    r.unbind(mut k)
+    for b in ([r.jobs, r.found[0u64], r.found[1u64]]) { k.release_buffer(.Geometry, b) }
+    k.let_go([r.program.lease])
+}
+
+priv fn SceneRefine.unbind(mut r: SceneRefine, mut k: Keeper) {
+    k.let_go([one.1.lease for one in r.bound])
+    r.bound.clear()
+}
+
+/// Pieces of this picture that the plugin gets.
+pub fn SceneRefine.count(r: SceneRefine) -> u64 { r.upload.len() }
+
+/// Takes what the lists found for this picture. The nearest come first, so that they get what room there is.
+fn SceneRefine.take(mut r: SceneRefine, mut k: Keeper, raised: [RaisedPiece], cut: Cuts, sight: Sight, eye: pe_math.Vec3) fails { pe_gpu_abi.AbiError } {
+    r.upload.clear()
+    r.left_out = 0u64
+    r.triangles = 0u32
+    if raised.is_empty() { return }
+    r.clip = sight.clip
+    r.eye = eye
+    r.pixels = sight.pixels
+    r.order.clear()
+    for i in 0u64..raised.len() { r.order.push((ordered_bits(raised[i].near), i.to_u32())) }
+    r.order.sort_unstable_by({ a: (u32, u32), b: (u32, u32) => a.cmp(b) })
+    for (_, at) in r.order {
+        if r.upload.len() == REFINE_JOBS {
+            r.left_out = raised.len() - REFINE_JOBS
+            break
+        }
+        let one: view RaisedPiece = raised[at.to_u64()]
+        let how = one.how
+        r.triangles += cut.elements[one.job.to_u64()].capacity / 3u32
+        r.upload.push(RefineJob {
+            place: place_rows(one.place), row: one.job, relief: one.relief
+            flags: (if one.seen { REFINE_SEEN } else { 0u32 }) | (if one.casts { REFINE_CASTS } else { 0u32 }) | (if how.shade { REFINE_SHADES } else { 0u32 })
+            grid: refine_grid(one.size), uv: one.uv, height: how.height * how.unit, centre: how.centre, spread: how.spread
+            limit: cut.pixel_limit(one.job.to_u64()), reach: pe_math.f32_max(how.reach()[0u64], how.reach()[1u64]) * how.unit
+            stretch: cut_stretch(one.place), near: one.near
+        })
+    }
+    r.mirror.send(mut k.dev, r.jobs, std.pod.vec_as_bytes<RefineJob>(r.upload))?
+}
+
+fn SceneRefine.side(r: SceneRefine, of: u64, pair: (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)) -> RefineSide {
+    let first = if of == 0u64 { r.first_block } else { r.first_block + r.room.blocks[0u64] }
+    let room = r.room.indices[of]
+    RefineSide {
+        indices: pair.0, draws: pair.1, found: r.found[of], first_index: (pair.0.size / 4u64).to_u32() - room, index_room: room
+        first_block: first, blocks: r.room.blocks[of]
+    }
+}
+
+/// Lets the draws of a run of the cut name the finer triangles that `found` says there are.
+priv fn SceneRefine.name(mut r: SceneRefine, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, of: u64, draws: pe_gpu_abi.Buffer) fails { pe_gpu_abi.AbiError } {
+    let group: Option<pe_gpu_abi.BindGroup> = .None
+    for one in r.bound { if one.0 == draws.lease { group = .Some(one.1) } }
+    if group is .None {
+        // Draws of the first run, the second and the casters. More of them means that some are stale.
+        if r.bound.len() == 3u64 { r.unbind(mut k) }
+        let made = k.dev.create_bind_group(r.program.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, r.jobs), whole(1u32, r.found[of]), whole(2u32, draws)])?
+        r.bound.push((draws.lease, made))
+        group = .Some(made)
+    }
+    let .Some(own) = group else { return }
+    e.begin_wide_compute("name refined triangles", .None)
+    e.set_compute_pipeline(r.program)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, own, [])
+    e.dispatch_workgroups(((r.upload.len() + 63u64) / 64u64).to_u32(), 1u32, 1u32)
+    e.end_compute_pass()
+}
+
+/// Whether the scene can have finer triangles, so that a host has to call the plugin that makes them.
+@inline
+pub fn Painter.has_refine(t: Painter) -> bool { !t.scene.is_empty() && !t.scene[0u64].refine.is_empty() }
+
+/// Pieces of the last picture that a plugin could give finer triangles, and those that did not fit.
+pub fn Painter.refined(t: Painter) -> (u64, u64) {
+    if !t.has_refine() { return (0u64, 0u64) }
+    let r: view SceneRefine = t.scene[0u64].refine[0u64]
+    (r.count(), r.left_out)
+}
+
+/// Whether this picture has pieces for the plugin.
+@inline
+fn SceneModels.refines(m: SceneModels) -> bool { !m.refine.is_empty() && !m.refine[0u64].upload.is_empty() && !m.cuts.is_empty() }
+
+/// What the plugin gets, after the first run of the cut. `reads` are the textures that surfaces read.
+fn SceneModels.refine_work(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, reads: [pe_gpu_abi.BindGroupEntry], tier: QualityTier) -> Option<RefineWork> {
+    let r: view SceneRefine = m.refine[0u64]
+    let cut: view Cuts = m.cuts[0u64].cut
+    let at = |binding: u32| -> Option<pe_gpu_abi.BindGroupEntry> {
+        for i in 0u64..reads.len() { if reads[i].binding == binding { return .Some(reads[i]) } }
+        .None
+    }
+    let (.Some(sampler), .Some(layers), .Some(sizes)) = (at(9u32), at(10u32), at(12u32)) else { return .None }
+    let finer: Option<[pe_gpu_abi.BindGroupEntry; 2]> = match (at(35u32), at(36u32)) { (.Some(a), .Some(b)) => .Some([a, b]), _ => .None }
+    let cast: Option<RefineSide> = .None
+    e.clear_buffer(r.found[0u64], 0u32, 0u32)
+    if cut.casts() {
+        if cut.caster_pair() is .Some(pair) {
+            e.clear_buffer(r.found[1u64], 0u32, 0u32)
+            cast = .Some(r.side(1u64, pair))
+        }
+    }
+    .Some(RefineWork {
+        jobs: r.jobs, count: r.upload.len().to_u32(), triangles: r.triangles, native: cut.native, tier, vertices: m.geometry.vertices, seen: r.side(0u64, cut.first_run()), cast
+        maps: RefineMaps { sampler, layers, sizes, finer }, clip: r.clip, eye: r.eye, pixels: r.pixels
+    })
+}
+
+/// After the plugin has written, and after each later run of the cut, which begins anew.
+fn SceneModels.name_refined(mut m: SceneModels, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, again: bool) fails { pe_gpu_abi.AbiError } {
+    if !m.refines() { return }
+    let (first, latest) = (m.cuts[0u64].cut.first_run(), m.cuts[0u64].cut.latest())
+    if !again {
+        m.refine[0u64].name(mut k, mut e, 0u64, first.1)?
+        if m.cuts[0u64].cut.casts() { if m.cuts[0u64].cut.caster_pair() is .Some(pair) { m.refine[0u64].name(mut k, mut e, 1u64, pair.1)? } }
+        return
+    }
+    if latest.0.id != first.0.id {
+        // The second run has indices of its own, and draws of the first may still follow.
+        let bytes = m.refine[0u64].room.indices[0u64] * 4u32
+        let from = first.0.size.to_u32() - bytes
+        e.copy_buffer_to_buffer(first.0, from, latest.0, latest.0.size.to_u32() - bytes, bytes)
+    }
+    m.refine[0u64].name(mut k, mut e, 0u64, latest.1)?
+}

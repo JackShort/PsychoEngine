@@ -1,0 +1,186 @@
+/// Brings the text of a script into the plain form that the interpreter reads.
+namespace world
+
+/// The same script without comments, with every raw text and every text block as an ordinary text in
+/// quotes, and with characters as their numbers. Each line keeps its number.
+priv fn vm_plain_source(src: str) -> str {
+    let b: [u8] = src
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+    let i: u64 = 0u64
+    vm_plain_code(b, mut i, mut out, false)
+    out.into_str_lossy()
+}
+
+/// Copies code up to the end, or up to the bracket that closes a `${...}`.
+priv fn vm_plain_code(b: [u8], mut i: u64, mut out: std.bytes.Bytes, in_hole: bool) {
+    let open: i32 = 0i32
+    while i < b.len() {
+        let c = b[i]
+        if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 47u8 {
+            while i < b.len() && b[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if c == 34u8 {
+            if vm_is_block_quote(b, i) { vm_plain_block(b, mut i, mut out) } else { vm_plain_text(b, mut i, mut out) }
+            continue
+        }
+        if c == 114u8 && (i == 0u64 || !vm_is_ident_char(b[i - 1u64])) && vm_raw_marks(b, i) is .Some(marks) {
+            vm_plain_raw(b, mut i, marks, mut out)
+            continue
+        }
+        if c == 39u8 && vm_char_number(b, i) is .Some((number, next)) {
+            out.push_str("${number}")
+            i = next
+            continue
+        }
+        if c == 123u8 { open += 1i32 }
+        if c == 125u8 {
+            if in_hole && open == 0i32 { return }
+            open -= 1i32
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+}
+
+priv fn vm_is_block_quote(b: [u8], i: u64) -> bool {
+    i + 2u64 < b.len() && b[i] == 34u8 && b[i + 1u64] == 34u8 && b[i + 2u64] == 34u8
+}
+
+/// An ordinary text, with the code in each `${...}` in its plain form too.
+priv fn vm_plain_text(b: [u8], mut i: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(34u8)
+    i += 1u64
+    while i < b.len() && b[i] != 34u8 { vm_plain_piece(b, mut i, mut out) }
+    out.push_byte(34u8)
+    i += 1u64
+}
+
+/// One character, escape or `${...}` of a text.
+priv fn vm_plain_piece(b: [u8], mut i: u64, mut out: std.bytes.Bytes) {
+    let c = b[i]
+    let next = if i + 1u64 < b.len() { b[i + 1u64] } else { 0u8 }
+    if (c == 92u8 || (c == 36u8 && next == 36u8)) && i + 1u64 < b.len() {
+        out.push_byte(c)
+        out.push_byte(next)
+        i += 2u64
+        return
+    }
+    out.push_byte(c)
+    i += 1u64
+    if c != 36u8 || next != 123u8 { return }
+    out.push_byte(123u8)
+    i += 1u64
+    vm_plain_code(b, mut i, mut out, true)
+    if i < b.len() { out.push_byte(125u8); i += 1u64 }
+}
+
+/// How many `#` stand before the quote of a raw text. `r#name` is a name and no text.
+priv fn vm_raw_marks(b: [u8], at: u64) -> Option<u64> {
+    let i = at + 1u64
+    while i < b.len() && b[i] == 35u8 { i += 1u64 }
+    if i < b.len() && b[i] == 34u8 { .Some(i - at - 1u64) } else { .None }
+}
+
+/// In a raw text each character stands for itself.
+priv fn vm_plain_raw(b: [u8], mut i: u64, marks: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(34u8)
+    i += marks + 2u64
+    while i < b.len() {
+        if b[i] == 34u8 {
+            let k = 0u64
+            while k < marks && i + 1u64 + k < b.len() && b[i + 1u64 + k] == 35u8 { k += 1u64 }
+            if k == marks { i += marks + 1u64; break }
+        }
+        if b[i] == 34u8 || b[i] == 92u8 || b[i] == 36u8 { out.push_byte(92u8) }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    out.push_byte(34u8)
+}
+
+/// A text between two `"""`. It begins in the next line, and the blanks before the last quotes are
+/// left out of each line. A `\` at the end of a line keeps the numbers of the lines and says nothing.
+priv fn vm_plain_block(b: [u8], mut i: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(34u8)
+    i += 3u64
+    let end = i
+    while end < b.len() && !vm_is_block_quote(b, end) { end += if b[end] == 92u8 { 2u64 } else { 1u64 } }
+    if end > b.len() { end = b.len() }
+    let margin = 0u64
+    while end > i + margin && (b[end - margin - 1u64] == 32u8 || b[end - margin - 1u64] == 9u8) { margin += 1u64 }
+    let last = end - margin
+    if last > i && b[last - 1u64] == 10u8 { last -= 1u64 }
+    while i < last && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 13u8) { i += 1u64 }
+    if i < last && b[i] == 10u8 { out.push_byte(92u8) }
+    let at_start = false
+    while i < last {
+        if at_start {
+            let k = 0u64
+            while k < margin && i < last && (b[i] == 32u8 || b[i] == 9u8) { i += 1u64; k += 1u64 }
+            at_start = false
+            continue
+        }
+        at_start = b[i] == 10u8
+        if b[i] == 34u8 { out.push_byte(92u8); out.push_byte(34u8); i += 1u64; continue }
+        vm_plain_piece(b, mut i, mut out)
+    }
+    if last + margin < end { out.push_byte(92u8); out.push_byte(10u8) }
+    out.push_byte(34u8)
+    i = end + 3u64
+}
+
+/// The number of a character such as `'a'` or `'\n'`, and the place after it.
+priv fn vm_char_number(b: [u8], at: u64) -> Option<(u32, u64)> {
+    if at + 2u64 >= b.len() { return .None }
+    if b[at + 1u64] == 92u8 {
+        let (number, next) = vm_escape(b, at + 1u64)
+        return if next < b.len() && b[next] == 39u8 { .Some((number, next + 1u64)) } else { .None }
+    }
+    if b[at + 1u64] < 128u8 && b[at + 2u64] == 39u8 { .Some((b[at + 1u64].to_u32(), at + 3u64)) } else { .None }
+}
+
+/// The character of an escape that begins at `at`, and the place after it.
+priv fn vm_escape(b: [u8], at: u64) -> (u32, u64) {
+    let c = if at + 1u64 < b.len() { b[at + 1u64] } else { 92u8 }
+    let next = at + 2u64
+    if c == 110u8 { return (10u32, next) }
+    if c == 116u8 { return (9u32, next) }
+    if c == 114u8 { return (13u32, next) }
+    if c == 48u8 { return (0u32, next) }
+    let (from, digits) = if c == 120u8 { (next, 2u64) } else if c == 117u8 && next < b.len() && b[next] == 123u8 { (next + 1u64, 6u64) } else { return (c.to_u32(), next) }
+    let number = 0u32
+    let i = from
+    while i < b.len() && i < from + digits {
+        let d = b[i]
+        let v = if d >= 48u8 && d <= 57u8 { d - 48u8 } else if d >= 97u8 && d <= 102u8 { d - 87u8 } else if d >= 65u8 && d <= 70u8 { d - 55u8 } else { break }
+        number = number * 16u32 + v.to_u32()
+        i += 1u64
+    }
+    if c == 117u8 && i < b.len() && b[i] == 125u8 { i += 1u64 }
+    (number, i)
+}
+
+/// The constants that a script has outside of its functions, each with its expression.
+priv fn vm_constants(plain: str) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    if !plain.contains("const ") { return out }
+    let b: [u8] = plain
+    let open: i32 = 0i32
+    let i: u64 = 0u64
+    while i < b.len() {
+        if open == 0i32 && vm_word_at(b, i, "const") {
+            let end = vm_find_statement_end(b, i)
+            let line = vm_slice_str(b, i + 5u64, end)
+            let lb: [u8] = line
+            if vm_find_top_byte(lb, 0u64, 61u8) is .Some(eq) {
+                let name = vm_slice_str(lb, 0u64, eq).split(":")[0u64].trim()
+                if vm_is_ident_name(name) { let _ = out.insert(name, vm_slice_str(lb, eq + 1u64, lb.len()).trim()) }
+            }
+            i = end
+            continue
+        }
+        i = vm_advance(b, i, mut open)
+    }
+    out
+}

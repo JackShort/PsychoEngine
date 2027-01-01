@@ -40,6 +40,7 @@ Read `pe guide model` for the way to work and `pe guide "model api"` for every f
 | `restore` | Bring one part back from an earlier revision. |
 | `place` | Put the model in the scene with working physics. |
 | `variants` | Make this many more models from the recipe, up to 24. An object takes `count`, `seed`, `prefabs` and `body`. `true` makes the stored ones anew. |
+| `morphs` | Sliders for the model: a name for each, with the parameters that it changes. They stay until the next `morphs`. `false` removes them. |
 | `quality` | `draft`, `standard`, `high` or `ultra`. Limits textures to 512, 1024, 2048 or 4096 pixels and sets how much detail the distant version keeps. |
 | `strict` | Refuse to save a model that has a problem. |
 | `author`, `license`, `distribute` | The asset's rights. A new model belongs to the session's actor and may be distributed. A rebuild keeps what was set. |
@@ -113,11 +114,11 @@ A model stores the version, licence and digest of each library it used, with the
 
 Materials become one shared set of textures for the whole model: colour, normal, roughness and metal, and light where something glows. The size follows from the model: enough to look sharp when it fills a view 700 pixels wide, or 1,400 pixels for `ultra`. It is worked out from the area to cover and the finest decal, never from an earlier build, so the same recipe always gives the same size. `changes.texture` says when an edit moved it. `quality` caps it. `finish(atlas: 2048)` in the recipe asks for a size instead. The answer gives the size as `texture`, and why. `finish(bake: false)` leaves plain colours. The pictures from `model.build` show the same textures that are saved.
 
-On a large model, such as a house, the shared set would be coarse up close. Its large plain faces of brick, wood, plaster, concrete, stone, fabric and the like then repeat an image of their own at full sharpness, in register with their neighbours. Dirt and shade there come from vertex colours, and edges do not wear. Small pieces, signs and bodies with bones stay in the shared set. `finish(repeat: false)` keeps everything in it.
+On a large model, such as a house, the shared set is coarse up close. With `finish(repeat: true)` its large plain faces repeat an image of their own at full sharpness, in register with their neighbours. Edges do not wear there. Small pieces, signs, bodies with bones, and materials with layers, dirt or `brushed` stay in the shared set, which gets sharper because it holds less. Exported masks need every face in one image, so `masks` turns this off.
 
 Every pattern has a real size, which `guide "model materials"` lists in millimetres. When the textures have no room for one, `texture` in the answer says how much larger it is drawn, or that it hardly shows and which `scale` would.
 
-A material can carry up to six layers, such as paint over primer over steel. Each uses a preset or a colour and lies where masks of the finished shape let it: near outer edges or inner corners, in cavities, by height, by slope, or near a named part. The masks are measured on the model, so a changed shape wears in the right places without new numbers. A model uses at most eight different ones. Everything is painted into the shared textures, so layers cost nothing to draw, and materials with layers do not repeat an image of their own on a large model. `finish(masks: true)` also exports the masks as one linear RGBA texture: edges in red, corners and cavities in green, height from the bottom to the top in blue, and up in alpha. The GLB names it in the material's `extras.modeler.masks`. It is off by default, because it costs a texture.
+A material can carry up to six layers, such as paint over primer over steel. Each uses a preset or a colour and lies where masks of the finished shape let it: near outer edges or inner corners, in cavities, by height, by slope, or near a named part. The masks are measured on the model, so a changed shape wears in the right places without new numbers. A model uses at most eight different ones. Everything is painted into the shared textures, so layers cost nothing to draw, and materials with layers do not repeat an image of their own on a large model. `finish(masks: true)` also exports the masks as one linear RGBA texture: edges in red, corners and cavities in green, height from the bottom to the top in blue, and up in alpha. `edges`, `corners` and `cavities` in `finish()` set their widths in metres. Otherwise edges and corners are 2% of the model's size and at most 3 cm, and cavities 10% and at most 40 cm. No band is wider than a quarter of the piece it lies on. The build keeps it as a PNG in `assets/data` and names it as `masks.file` in the answer, and the GLB names it in the material's `extras.modeler.masks`. It is laid out like the model's own textures, so faces with a material of the project have no place in it. It is off by default, because it costs a texture.
 
 `anisotropy` stretches highlights as on brushed metal. The recipe's `rotation` counts from the grain of each piece, or from its longest side. The model keeps the direction in one image for all its materials, so it does not turn where the texture is cut, and dirt and paint over the metal are not brushed. The engine puts it in the relief map that the baked shade already uses.
 
@@ -174,6 +175,16 @@ let mossy = param_flag("mossy", true, vary: true)
 `model.build {id: "boulder", variants: 6}` saves `boulder` and `boulder_v1` to `boulder_v6`, each an ordinary recipe model with its own values, and shows all of them in one picture at the same scale. The values come from the `seed`, spread evenly over their ranges, and the first ones stay the same when more are asked for. The shapes of all are made before any textures, so a value that breaks the model is found early.
 
 The scene gets a prefab for each, with its colliders as one fixed body. `spawnPrefab` in a [placement graph](geometry.md#composable-pcg-graphs-geometrypcg) takes them as `prefabs` and chooses one for each point. Everything happens while authoring: a game holds ordinary models and entities. A later build without `variants` leaves them as they are and says so. Building with fewer leaves the surplus models in the project.
+
+## Morphs
+
+`model.build {id: "arm", morphs: {lean: {bulk: 0.8}, heavy: {bulk: 1.25}}}` gives one model sliders between forms of its recipe. For each name the recipe runs once more with those values, and [`follow`](../packages/kernel/src/morph/follow.blood) finds where every point of the model goes:
+
+- Two solids with the same triangles go from point to point.
+- Otherwise both are cut into regions along edges sharper than 50 degrees. Each point walks in eight steps with the surface between the two signed distances, inside its own region. Points on a rim go to the rim between the same two regions.
+- On free forms neighbours then even out their moves along the surface, so no triangle shrinks to nothing.
+
+Normals turn as the faces around them do. The result fills the same morph targets as those of `model.mesh`, so levels, export and games need nothing new. `off` and `folded` in the answer measure how well a slider reaches its shape.
 
 ## Inspect
 

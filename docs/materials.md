@@ -7,7 +7,7 @@ The renderer shares a material table across browser play and offline frames. Slo
 For authored procedural shaders, reusable PBR presets, and texture baking, PsychoEngine provides first-class **`Material`** (Master Material), zero-compile **`MaterialInstance`** (data-only child variant), and reusable WGSL **`MaterialFunction`** assets managed through `material.set`, `material.instance`, `material.function`, `material.presets`, `material.validate`, `material.inspect`, and `material.remove`.
 
 - Bind any `"surface"`, `Material`, or `MaterialInstance` ID via `Visual.material`, per-slot `Visual.materials` (`"*"`, piece index, or authored `material_name`), procedural geometry (`geometry.generate`, `geometry.interior`, `geometry.instance`, `geometry.pcg`), terrain (`Terrain.surfaces`), or at model import time via `settings.materials.<slot>.material` (authored slot names stay stable across rebuilds).
-- Store a material or instance as a `"surface"` texture asset (512–8192, optional `virtual: true` tile streaming and cutout flags) with `material.bake`. It works for materials without `surface` or `mask` code.
+- Store a material or instance as a `"surface"` texture asset (512–8192, optional `virtual: true` tile streaming and cutout flags) with `material.bake`. The native player paints those with `surface` or `mask` code on the graphics card.
 - Animate named custom material parameters at 60 Hz globally via `materialParams` or per actor/slot via `actors.<id>.materials.<slot>.params`.
 
 See [Custom programmable materials](custom-materials.md) (or run `pe guide materials`) for the complete WGSL contract, built-in `oe_*` stdlib, starter presets, and budgets.
@@ -131,7 +131,7 @@ A model material can carry three channels besides colour, normal, roughness and 
 | Channel | From | Used for |
 | --- | --- | --- |
 | Occlusion | glTF `occlusionTexture` (red), an `_ao` member of a map archive, or `maps.occlusion` | Indirect diffuse light and environment reflections. The sun and lamps are not occluded by it. |
-| Height | `extras.psychoengine.height` as `{"index":N}` on the glTF material, or `maps.height` / `materials.<name>.height` naming an image. Red is read, white is the top. | Parallax |
+| Height | `extras.psychoengine.height` as `{"index":N}` on the glTF material, or `maps.height` / `materials.<name>.height` naming an image. Red is read, white is the top. | Parallax, or [displacement](#displacement) |
 | Anisotropy | `KHR_materials_anisotropy`, or an `anisotropy` setting | [Anisotropy](#anisotropy) |
 | Blend mask | The `mask` of a `layer` setting | [Two-layer blend](#two-layer-blend) |
 | Scattering and cavity | `scattering` and `cavity` maps on skin | [Skin](#skin) |
@@ -146,11 +146,31 @@ The relief map takes one more slot (see [what uses them](delivery.md#check-the-a
 
 **Parallax.** The standard profile marches the view through the height field: 8 steps seen head on, up to 32 at a grazing angle, and never more steps than the relief spans pixels. It then traces 8 steps toward the sun and darkens the point by the relief that rises over that ray, softly, so a low sun leaves the shadow of each brick in the joint beside it. The compact profile moves the texture once, by the height under the pixel, and casts no shadow. Neither runs where the whole relief spans less than half a pixel on screen. A view more grazing than 78° moves the texture no further than at 78°. Colour, normal, roughness and metalness are all read at the moved point.
 
-`renderer.report().shading` reports `occlusionMaps` and `parallax` with its `method` (`occlusion`, `offset` or `off`), `steps`, `shadowSteps` and `minimumPx`. A draw switches each off with `shading: {occlusionMaps: false}` or `{parallax: false}`. `graphics.forwardPrograms` in the report, and `metrics.graphics.forwardPrograms` on the presented player, counts opaque pieces by program, `plain`, `deep`, `living`, `hair` and `coat`, and lists in `clusters` the programs that draw clustered placements. Each program draws only its own placements from the shared cut.
+`renderer.report().shading` reports `occlusionMaps` and `parallax` with its `method` (`occlusion`, `offset` or `off`), `steps`, `shadowSteps` and `minimumPx`, and `displacement` with the `pieces` that got finer triangles. A draw switches each off with `shading: {occlusionMaps: false}`, `{parallax: false}` or `{displacement: false}`. `graphics.forwardPrograms` in the report, and `metrics.graphics.forwardPrograms` on the presented player, counts opaque pieces by program, `plain`, `deep`, `living`, `hair` and `coat`, and lists in `clusters` the programs that draw clustered placements. Each program draws only its own placements from the shared cut.
+
+### Displacement
+
+Parallax only moves what is painted on a surface. With `displacement` the heights move the surface itself: stones stand out of the outline of a wall, cover what is behind them and throw shadows. The plugin `pe-displacement` cuts the triangles that a picture draws into finer ones on the graphics card, only as fine as they show on the screen, and moves their corners. Nothing is stored in the asset for it, and the detail follows the camera.
+
+```json
+{"visual":true,"materials":{"Wall":{"height":"wall_height.png","heightMm":24,"displacement":true},
+  "Rubble":{"height":"rubble_height.png","displacement":{"heightMm":180,"centre":0.5}}}}
+```
+
+- `true` moves the surface by the material's `heightMm`. An object can name its own `heightMm`, from 0 to 1,000, and `centre`, the height from 0 to 1 that stays where the model has its surface. It defaults to 0, so everything goes outward. With 0.5, dark goes inward as far as white goes outward.
+- `displacement` beside `materials` holds for every material of the model that has a height map. A glTF material can carry it in `extras.psychoengine`.
+- The material needs a height map. A normal map should hold the same shape, since light goes by it. Without one, light goes by the slopes of the heights.
+- The importer turns such a model into [clusters](clustered-geometry.md), whatever its size, and cuts triangles longer than a metre. The import report lists `relief.materials.<name>.displacement`.
+- Corners lie 4 pixels apart at the Standard tier, 3 at High and 2 at Ultra, and never closer than the texels of the heights. A picture that asks for more triangles than there is room for gets coarser everywhere and loses nothing.
+- `shading: {displacement: false}` switches it off for one draw, the setting `surfaceDetail` below `high` for a player, and `"pluginConfigs":{"displacement":{"enabled":false}}` in `game.json` for a game. The material then draws with parallax.
+
+The graphics card holds about 64 MB for it, half of that in a browser, and only in a level that has such a material. A picture without a displaced piece in view does no work for it. On a laptop RTX 4090 that ran at 780 MHz, a picture of 1600×900 that displaced stone fills took 10.5 ms at Standard, 12.8 ms at High and 13.6 ms at Ultra, where parallax took 5.8 ms. Most of that is the shading of small triangles, so use it where outlines and depth show, and leave parallax on what lies far away or is nearly flat.
+
+What keeps its parallax: the Compact and Mobile profiles, scattered scenery, transparent and cutout materials, skin and hair, material programs, wind, and pieces with a skin or blend shapes. Physics, traced rays and bounced light use the surface without its heights, so give a tall relief a collision shape of its own. Where the two sides of an edge read different places of the texture, as at the corner of a box, the heights fade out to keep the surface closed. A texture that runs on around the corner keeps them.
 
 ### Limits
 
-Parallax moves the texture, not the surface: silhouettes stay flat, the depth buffer and shadows cast on other surfaces keep the flat surface, and a cutout's edge is tested where the surface is, not where its texture moved. A cluster cut draws all its pieces with the most detailed program any of them needs. Surface assets imported on their own keep occlusion in their colour; only model materials get a relief map. The anisotropy direction travels in the lossy response channel and can turn by a few degrees. A bundle keeps one relief map per colour map, so two materials that share a colour map must share their relief map, second layer and heights too; the build names the asset that breaks this.
+Parallax moves the texture, not the surface: silhouettes stay flat, the depth buffer and shadows cast on other surfaces keep the flat surface, and a cutout's edge is tested where the surface is, not where its texture moved. [Displacement](#displacement) has none of these limits. A cluster cut draws all its pieces with the most detailed program any of them needs. Surface assets imported on their own keep occlusion in their colour; only model materials get a relief map. The anisotropy direction travels in the lossy response channel and can turn by a few degrees. A bundle keeps one relief map per colour map, so two materials that share a colour map must share their relief map, second layer and heights too; the build names the asset that breaks this.
 
 ### With other features
 
@@ -632,7 +652,7 @@ A character GLB needs nothing new to import. Everything below is optional, and a
 | `_FLOW` on a hair primitive | `VEC3` of floats, the mesh's own space before any node transform, any length | Root-to-tip direction at the vertex. It follows skinning. A vector with no part in the surface leaves the vertex to its UVs. | Direction from the UVs |
 | `_THICKNESS` on a skin primitive | `SCALAR` float, metres whatever the node's scale | Depth of body under the vertex, stored from 0.5 to 64 mm. Zero leaves the vertex to be measured. | Measured at the rest pose |
 | `_WIND_WEIGHT` on a standard or foliage primitive | `SCALAR` float, 0 to 1 | Opt-in bend weight for wind sway driven by `weather.wind` (0 = anchored root/wood, 1 = flexible crown tip). Stored in the fourth normal byte and evaluated across color, motion vectors, depth prepass and shadows. | Height above `rootHeight` when `wind` is enabled; rigid without `wind` |
-| `extras.psychoengine` on a material | Object with `version` 1 | The material's own `shading`, `groom`, `wind`, `wetness`, `loadEarly`, `relief` and `heightMm`, and a `height` texture as `{"index":N}` | The import settings |
+| `extras.psychoengine` on a material | Object with `version` 1 | The material's own `shading`, `groom`, `wind`, `wetness`, `loadEarly`, `relief`, `heightMm` and `displacement`, and a `height` texture as `{"index":N}` | The import settings |
 | `KHR_materials_anisotropy` on a material | Strength, rotation and texture | [Anisotropy](#anisotropy) on the standard and clearcoat families | Round highlights |
 
 Positions are in metres on glTF's axes. Material names are matched exactly.
@@ -646,7 +666,7 @@ A material can carry its own settings, so a character keeps its skin and hair wh
    "groom":{"strands":4000,"widthMm":0.08}}}}
 ```
 
-`shading`, `groom`, `wind`, `wetness`, `loadEarly`, `relief` and `heightMm` take the forms that `settings.materials.<name>` takes. Each is used unless the import names the same key for that material, so `"groom":false` in the import settings leaves a carried groom out and keeps the carried shading. Carried settings come before a `shading` set for the whole model. A file of another version, or one with a key this version does not know, is refused by name, so nothing is read by half. The import report lists `carried` with the `version` and the `materials` that supplied something.
+`shading`, `groom`, `wind`, `wetness`, `loadEarly`, `relief`, `heightMm` and `displacement` take the forms that `settings.materials.<name>` takes. Each is used unless the import names the same key for that material, so `"groom":false` in the import settings leaves a carried groom out and keeps the carried shading. Carried settings come before a `shading` set for the whole model. A file of another version, or one with a key this version does not know, is refused by name, so nothing is read by half. The import report lists `carried` with the `version` and the `materials` that supplied something.
 
 [Scattering and cavity maps](#skin) and the regions of [wrinkle maps](#wrinkle-maps) have a place in skin's relief map, the wrinkle maps have slots of their own, and a file carries them all as it carries the rest. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. A mask over skin for a second layer such as makeup has none: the [two-layer blend](#two-layer-blend) puts its mask in the relief map's green, which skin's wrinkle regions now hold, and the program for skin does not draw a second layer. Paint freckles, lips, scars and cosmetics into the base colour and roughness.
 
@@ -687,12 +707,32 @@ The volume is a box. Its position is the centre of its underside and it reaches 
 
 The volume follows the nearest actor at or above its entity. When an actor disappears the leaves rise where it last stood. An enabled body can still press with its own mesh hidden, for example a foot below a skinned character. Disable the body to release it. An authored volume starts fully pressed, so nothing moves as a level opens.
 
-Game scripts move a volume by moving its actor. They can't add volumes or change their fields yet. A volume that jumps farther than its own footprint in one tick eases in at the new place while the old leaves rise. Position, rotation and the ease are interpolated between ticks.
+A game script adds, changes and removes volumes with `bends`. An authored volume has its entity's ID. In a compiled script:
+
+```rust
+@derive(std.Json)
+struct Rug { translation: [f32; 3], size: [f32; 3] }
+@derive(std.Json)
+struct Rugs { rug: Rug }
+@derive(std.Json)
+struct Put { set: Rugs }
+@derive(std.Json)
+struct Drop { remove: Vec<str> }
+
+f.bends(Put { set: Rugs { rug: Rug { translation: [4.0, 0.0, 2.0], size: [2.0, 0.6, 1.2] } } })
+f.bends(Drop { remove: ["rug"] })
+```
+
+A script that takes and gives JSON answers with `{"bends":{"set":{"pack":{"attach":"pack-base","size":[1.1,0.9,0.7]}}}}` or `{"bends":{"remove":["pack"]}}`.
+
+A new volume needs a `size`. The other fields are those of the table, with `translation` in place of `offset` and without `contactPlaneY`. With `attach` they are in the space of that actor, without it in the world. A field that is left out stays as it is, and `"attach":null` lets go of the actor. `remove` and `clear` ease out in place. A change of `size`, `edge`, `strength` or `flex` applies at once. A wrong name, field or value stops the tick with a message, and so does a list in place of the object.
+
+A volume that jumps farther than its own footprint in one tick eases in at the new place while the old leaves rise. Position, rotation and the ease are interpolated between ticks.
 
 ### Limits
 
-- A level holds 4,096 volumes. One more is a scene issue (`bendVolume.capacity`). A picture bends leaves for the 64 of them that matter most around the camera.
-- Volumes are read when a level starts, and those of a streamed cell when it loads.
+- A level holds 4,096 volumes, authored and scripted. One more is a scene issue (`bendVolume.capacity`) or stops the tick of the script. A picture bends leaves for the 64 of them that matter most around the camera.
+- Volumes are read when a level starts, and those of a streamed cell when it loads. One that a script changed or removed stays that way until the level starts anew.
 - The effect is visual. Bodies, queries and navigation do not see it. Volumes are part of the saved state and ease by tick, so a pause holds the leaves and a replay repeats them. A game without volumes keeps its state digest.
 - Colour, depth, motion vectors, sun and lamp shadows, both levels of detail and clustered geometry use the same displacement. Culling boxes grow by the press, and cached shadows are redrawn while a volume eases or moves.
 - Surfaces inside a volume, and up to 0.35 m past its soft edge, keep less temporal history while it eases or moves. Pressed leaves uncover ground at almost their own depth, and without this they would leave an after-image. Edges there are a little less smooth for those frames.

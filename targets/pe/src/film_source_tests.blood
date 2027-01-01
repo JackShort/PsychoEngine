@@ -1,0 +1,50 @@
+namespace pe
+
+test "the process that draws a film knows the game of its build, which is older than its own" {
+    let before = engine.Project.blank("film-source", "Before")
+    let after = engine.Project.blank("film-source", "After")
+    let host = engine.EngineService.local("film-source", before)
+    let worker = engine.EngineService.local("film-source", after)
+    let .Ok(made_from) = host.store.branch_head("main") else { assert false; return }
+    let build = "fedcba98765432100123"
+    let _ = host.jobs.sealed_builds.insert(build.clone(), engine.SealedBuildSnapshot {
+        build_id: build.clone(), revision: made_from.clone(), manifest_json: "", manifest_sha256: "", parts: .None, template: "", originals_only: false, created: 0u64
+    })
+    let .Ok(args) = engine.parse_json_obj("{\"build\":\"${build}\"}") else { assert false; return }
+    assert resolve_cinema_build_revision(worker, "newest", args) is .Err(_)
+
+    let .Ok(field) = film_source_field(host, "film.direct", made_from, args) else { assert false; return }
+    let .Ok(input) = engine.parse_json_obj("{\"job\":\"one\"${field}}") else { assert false; return }
+    assert take_film_source(mut worker, input) is .Ok(())
+    let drawn = match resolve_cinema_build_revision(worker, "newest", args) { .Ok(r) => r, .Err(f) => f.code.clone() }
+    std.test.assert_eq("the revision", drawn, made_from)
+    let name = match worker.store.read_revision(drawn) { .Ok(p) => p.game.name.clone(), .Err(f) => f.code.clone() }
+    std.test.assert_eq("the game", name, "Before")
+    let head = match worker.store.branch_head("main") { .Ok(r) => match worker.store.read_revision(r) { .Ok(p) => p.game.name.clone(), .Err(f) => f.code.clone() }, .Err(f) => f.code.clone() }
+    std.test.assert_eq("the newest state stays", head, "After")
+}
+
+test "a film without a build needs nothing else, and one of an unknown build is refused before it is queued" {
+    let host = engine.EngineService.local("film-source", engine.Project.blank("film-source", "Film"))
+    let .Ok(head) = host.store.branch_head("main") else { assert false; return }
+    for (op, args, wanted) in [
+        ("film.direct", "{}", "")
+        ("film.direct", "{\"build\":\"workspace\"}", "")
+        ("film.encode", "{\"build\":\"fedcba98765432100123\"}", "")
+        ("film.direct", "{\"build\":\"fedcba98765432100123\"}", "unknown_build")
+        ("film.render", "{\"plan\":\"nothing\"}", "")
+    ] {
+        let .Ok(value) = engine.parse_json_obj(args) else { assert false; return }
+        let told = match film_source_field(host, op, head, value) { .Ok(field) => field, .Err(f) => f.code.clone() }
+        std.test.assert_eq("${op} ${args}", told, wanted)
+    }
+}
+
+test "a film in the browser does not guess a build" {
+    provide { std.sys.SystemFs } {
+        for build in ["", "workspace"] {
+            let told = match cinema_locate_sealed_build(".", build) { .Ok(_) => "", .Err(f) => f.message.clone() }
+            assert told.contains("name one in 'build'")
+        }
+    }
+}
