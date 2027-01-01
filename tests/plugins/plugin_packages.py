@@ -70,6 +70,8 @@ DRAWN = {"atmosphere": .005, "cloth": .01, "fluids": .04, "ocean": .3, "vegetati
 # The same between two stills of a fire or of a flag, one at the start.
 GROWN = {"fluids": .05, "cloth": .02}
 CLEAR = {"ocean": "water.clear"}
+# A plot keeps its plants when the settings of the plugin are gone.
+PLANTED = {"vegetation": "oak"}
 
 
 def examples():
@@ -107,6 +109,7 @@ def look(project, name, made, digest):
             assert shot["digest"] == digest, "the picture shows another game than the run"
             cleared = call(CLEAR.get(name, name + ".clear"), base=made["revision"], requestKey="clear")
             ops = [{"op": "script.set", "id": "game", "source": "@deterministic\npub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state.clone()) }"}]
+            ops += [{"op": "remove", "entity": PLANTED[name]}] if name in PLANTED else []
             empty = call("scene.patch", base=cleared["revision"], ops=ops, requestKey="empty")["revision"]
             # The build of the full game is still there, and must not stand in for this one
             call("render.capture", reject="has none", revision=empty, tick=made["tick"], backend="browser",
