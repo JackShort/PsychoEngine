@@ -131,7 +131,12 @@ priv fn find_decks<W: pe_plugin.WaterField>(w: Physics, field: W, is_partial: bo
     out
 }
 
-/// Gravity, forces and water for the length of substep `s`.
+/// Whether water lifts it.
+@deterministic
+@inline
+priv fn Rigid.floats(r: Rigid) -> bool { r.enabled && r.is_dynamic() && r.buoyancy > 0.0f32 }
+
+/// Gravity, forces and water for the length of substep `s`. Nobody knows yet what the bodies stand on in it.
 priv fn kick_substep<W: pe_plugin.WaterField>(
     entries: [std.Cow<BodyEntry>], rules: TickRules, terrain: Terrain, field: W, decks: [Deck], s: u64, mut bodies: [Rigid],
 ) -> Result<(), str> {
@@ -149,42 +154,53 @@ priv fn kick_substep<W: pe_plugin.WaterField>(
             .Gone => .None
         })
     }
-    for i in 0u64..bodies.len() {
-        if bodies[i].frame is .Some(fi) {
-            bodies[i].kick_in_frame(entries, frames[fi], rules.gravity, rules.h)?
-            continue
-        }
-        let floats = bodies[i].enabled && bodies[i].is_dynamic() && bodies[i].buoyancy > 0.0f32
-        if floats && seconds is .Some(at) {
-            bodies[i].kick_in_water(entries, rules.gravity, terrain, field, places.view_of(), at, rules.h)?
+    let ridden = frames.view_of()
+    let swims = !(seconds is .None)
+    each_body(entries, mut bodies, |_i, mut r| {
+        let done: Result<(), str> = if r.frame is .Some(fi) {
+            r.kick_in_frame(entries, ridden[fi], rules.gravity, rules.h)
+        } else if swims && r.floats() {
+            .Ok(())
         } else {
-            bodies[i].kick_free_in(entries, rules.gravity, terrain, rules.water_y, rules.h)?
+            r.kick_free_in(entries, rules.gravity, terrain, rules.water_y, rules.h)
         }
+        r.has_support = false
+        r.supported_up = false
+        done
+    })?
+    let .Some(at) = seconds else { return .Ok(()) }
+    for i in 0u64..bodies.len() {
+        if (bodies[i].frame is .Some(_)) || !bodies[i].floats() { continue }
+        bodies[i].kick_in_water(entries, rules.gravity, terrain, field, places.view_of(), at, rules.h)?
     }
     .Ok(())
 }
 
 /// Threads share this many bodies at a time
-priv const DRIFT_SHARE: u64 = 128u64
+const DRIFT_SHARE: u64 = 128u64
 
-/// Moves everybody by `dt` who does not ride on another, except those who have `moved` already, if it is not empty.
-/// Each goes its own way, so threads can share them.
-fn drift_all_free(entries: [std.Cow<BodyEntry>], mut bodies: [Rigid], moved: [bool], dt: f64) -> Result<(), str> {
-    let n = bodies.len()
+/// Takes a step with every body. Each looks at no other, so threads can share them. Says what is wrong with the first
+/// that left the world, whoever found it.
+priv fn each_body(entries: [std.Cow<BodyEntry>], mut bodies: [Rigid], step: |u64, mut Rigid| -> Result<(), str> from {}) -> Result<(), str> {
     let lost = std.sync.Atomic.new<bool>(false)
     std.sync.SimPool.par_chunks_mut(mut bodies, DRIFT_SHARE, |ci, mut chunk| {
         for k in 0u64..chunk.len() {
-            if !moved.is_empty() && moved[ci * DRIFT_SHARE + k] { continue }
-            if (chunk[k].frame is .Some(_)) && chunk[k].is_dynamic() { continue }
-            if chunk[k].drift_free(entries, dt) is .Err(_) { std.sync.Atomic.store<bool>(lost, true, std.sync.Ordering.Relaxed) }
+            if step(ci * DRIFT_SHARE + k, mut chunk[k]) is .Err(_) { std.sync.Atomic.store<bool>(lost, true, std.sync.Ordering.Relaxed) }
         }
     })
     if !std.sync.Atomic.load<bool>(lost, std.sync.Ordering.Relaxed) { return .Ok(()) }
-    // The first that left the world says so, whoever found it.
-    for i in 0u64..n {
+    for i in 0u64..bodies.len() {
         if bodies[i].enabled && !bodies[i].sleeping && !(bodies[i].kind is .Static) { bodies[i].check_state_in(entries)? }
     }
     .Ok(())
+}
+
+/// Moves everybody by `dt` who does not ride on another, except those who have `moved` already, if it is not empty.
+fn drift_all_free(entries: [std.Cow<BodyEntry>], mut bodies: [Rigid], moved: [bool], dt: f64) -> Result<(), str> {
+    each_body(entries, mut bodies, |i, mut r| {
+        if (!moved.is_empty() && moved[i]) || ((r.frame is .Some(_)) && r.is_dynamic()) { return .Ok(()) }
+        r.drift_free(entries, dt)
+    })
 }
 
 /// Moves all bodies by a substep: first what others ride on, then the riders with it.
@@ -369,11 +385,6 @@ priv fn run_substep_after_kick(
     let nb_all = bodies.len()
     let n_links = links.len()
     let nothing: [u32; 0] = []
-    for i in 0u64..nb_all {
-        bodies[i].has_support = false
-        bodies[i].supported_up = false
-    }
-
     let left = sp.rules.h * (sp.rules.substeps - s).to_f64()
     let all_here = if s == 0u64 {
         watch.begin(mut w, sp.rules, terrain, sp.is_partial, bodies.view_of(), excluded)
@@ -458,7 +469,7 @@ priv fn run_substep_after_kick(
     if sp.any_ccd {
         if !watch.look_ahead(mut w, sp.rules, terrain, sp.is_partial, bodies.view_of(), excluded, left) { return .Ok(false) }
         if !travel_islands(
-            mut w, sp.rules, terrain, sp.is_partial, links, excluded, toi.view_of(), watch,
+            mut w, sp.rules, terrain, sp.is_partial, links, excluded, toi.view_of(), mut watch,
             mut bodies.slice_mut(0u64, nb_all), mut unseen,
             // #if pe-contact-witnesses
             mut finds.witnesses,

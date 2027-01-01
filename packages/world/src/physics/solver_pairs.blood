@@ -179,6 +179,50 @@ fn examine_pairs(
     patches
 }
 
+/// The remembered contacts of one body as the first of a pair. Pairs come in order, so most of them ask for the same
+/// body as the one before, and its name is looked up only once.
+@derive(Copy)
+priv struct CachedRow {
+    body: u64 = NO_PLACE
+    lo: u64 = 0u64
+    hi: u64 = 0u64
+}
+
+/// The place of the contacts of `body`, which is called `a`, with the one that is called `b`, in all of them or only
+/// in `some`. Both are in the order of the names.
+@deterministic
+priv fn CachedRow.find(mut row: CachedRow, all: [std.Cow<CachedManifold>], some: [u32], only_some: bool, body: u64, a: str, b: str) -> u32 {
+    let n = if only_some { some.len() } else { all.len() }
+    let at = |k: u64| -> u64 { if only_some { some[k].to_u64() } else { k } }
+    if row.body != body {
+        let lo = 0u64
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let m: view CachedManifold = all[at(mid)].view()
+            if pe_codec.cmp_str_bytes(m.a, a) is .Less { lo = mid + 1u64 } else { hi = mid }
+        }
+        while hi < n {
+            let m: view CachedManifold = all[at(hi)].view()
+            if m.a != a { break }
+            hi += 1u64
+        }
+        row = CachedRow { body, lo, hi }
+    }
+    let lo = row.lo
+    let hi = row.hi
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let m: view CachedManifold = all[at(mid)].view()
+        match pe_codec.cmp_str_bytes(m.b, b) {
+            .Equal => return at(mid).to_u32()
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+    NONE_U32
+}
+
 /// What the bodies of a tick, or of a part of it, have to do with each other.
 struct Touches {
     pub touches: Vec<TouchItem>
@@ -211,6 +255,7 @@ fn collect_touches(
     let has_resting_support = Vec.with_capacity<bool>(bodies.len())
     for _ in 0u64..bodies.len() { has_resting_support.push(false) }
 
+    let row = CachedRow {}
     for k in 0u64..nc {
         let wp: view WitnessedPatch = patches[k]
         let i = wp.pair.a
@@ -250,11 +295,9 @@ fn collect_touches(
             continue
         }
         let .Some(c) = wp.patch.deepest() else { continue }
-        let cached = if bodies[j].entry_idx == NONE_U32 {
-            find_cached_manifold_subset(cached_manifolds, some, only_some, entries[bodies[i].entry_idx.to_u64()].view().id, GROUND_ID)
-        } else {
-            find_cached_manifold_subset(cached_manifolds, some, only_some, entries[bodies[i].entry_idx.to_u64()].view().id, entries[bodies[j].entry_idx.to_u64()].view().id)
-        }
+        let other = bodies[j].entry_idx
+        let other_id: view str = if other == NONE_U32 { GROUND_ID } else { entries[other.to_u64()].view().id }
+        let cached = row.find(cached_manifolds, some, only_some, i, entries[bodies[i].entry_idx.to_u64()].view().id, other_id)
         if c.gap <= PHYS_MARGIN {
             // The deck that a sleeper rides on does not wake it
             if bodies[j].kind is .Kinematic && (!dvec3_is_zero(bodies[j].v) || !dvec3_is_zero(bodies[j].w)) && bodies[i].frame != .Some(j) {

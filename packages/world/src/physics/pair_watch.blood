@@ -23,6 +23,8 @@ priv const QUICKER: f64 = 1.25
 /// and no more than so many times the speculative distance.
 priv const THICK_SHARE: f64 = 0.75
 priv const THICK_LOOK: f64 = 4.0
+/// Threads share this many bodies at a time
+priv const WATCH_SHARE: u64 = 64u64
 
 /// Where the origin of a body is, and how it is turned.
 @derive(Copy)
@@ -66,6 +68,10 @@ priv struct WatchedBody {
     /// Around the body as it is, and around its way through the substep
     here: Bounds
     ahead: Bounds
+    /// Where it may go without another look at the trees, if it can move
+    room: Bounds
+    /// It has left that
+    strays: bool
     mover: CcdMover
     /// It rides on another body
     rides: bool
@@ -77,7 +83,19 @@ priv fn WatchedBody.new(entries: [std.Cow<BodyEntry>], body: u64, r: Rigid) -> W
     let box = rigid_bounds(entries, r)
     WatchedBody {
         body, stood: now, box, reach: turning_reach(entries, r), now, here: box, ahead: box.grow(PHYS_MARGIN)
+        room: box, strays: false
         mover: ccd_mover(entries, r), rides: r.frame is .Some(_)
+    }
+}
+
+/// Nothing is known of this one yet.
+@deterministic
+priv fn WatchedBody.blank(body: u64) -> WatchedBody {
+    let none = Bounds { min: pe_math.DVec3.zero(), max: pe_math.DVec3.zero() }
+    let now = Stand { o: pe_math.DVec3.zero(), q: pe_math.DQuat.identity() }
+    WatchedBody {
+        body, stood: now, box: none, reach: 0.0, now, here: none, ahead: none, room: none, strays: false
+        mover: CcdMover { center: now.o, v: now.o, w: now.o, reach: 0.0, core: 0.0 }, rides: false
     }
 }
 
@@ -107,10 +125,17 @@ priv fn WatchedBody.swept(s: WatchedBody, com: f64, way: pe_math.DVec3, dt: f64)
 
 /// Room for what is left of the tick.
 @deterministic
-priv fn WatchedBody.room(s: WatchedBody, bodies: [Rigid], rules: TickRules, left: f64) -> Bounds {
+priv fn WatchedBody.room_for(s: WatchedBody, bodies: [Rigid], rules: TickRules, left: f64) -> Bounds {
     let r: view Rigid = bodies[s.body]
     let way = s.mover.v.scale(left).add(estimated_accel(bodies, r, rules.gravity).scale(0.5 * left * left))
     s.swept(r.com.length(), way, left).grow(rules.spec + ROOM_GIVE).union_b(s.ahead)
+}
+
+/// Takes a step with every watched body. Each looks only at itself, so threads can share them.
+priv fn each_watched(mut all: [WatchedBody], step: |mut WatchedBody| -> () from {}) {
+    std.sync.SimPool.par_chunks_mut(mut all, WATCH_SHARE, |_i, mut chunk| {
+        for k in 0u64..chunk.len() { step(mut chunk[k]) }
+    })
 }
 
 /// The contacts of two bodies, each seen from its body.
@@ -216,6 +241,8 @@ struct PairWatch {
     mobile_tree: QueryBvh
     /// Over the fixed bodies of a tick that is not over all bodies
     fixed_tree: QueryBvh
+    /// Who hangs together, once a substep has to know. That stays so for the whole tick.
+    crews: Option<Crews>
 }
 
 fn PairWatch.new() -> PairWatch {
@@ -223,7 +250,7 @@ fn PairWatch.new() -> PairWatch {
         planar: false, ahead: 0.0
         bodies: Vec.new<WatchedBody>(), rooms: Vec.new<BroadInterval>(), seats: Vec.new<u32>()
         pairs: Vec.new<WatchedPair>(), carried: Vec.new<CarriedPatch>()
-        mobile_tree: QueryBvh.empty(), fixed_tree: QueryBvh.empty()
+        mobile_tree: QueryBvh.empty(), fixed_tree: QueryBvh.empty(), crews: .None
     }
 }
 
@@ -243,11 +270,19 @@ fn PairWatch.begin(mut t: PairWatch, mut w: Physics, rules: TickRules, terrain: 
             if !whole { fixed.push(BroadInterval { index: i, bounds: rigid_bounds(w.entries.view_of(), r).grow(PHYS_MARGIN) }) }
             continue
         }
-        let s = WatchedBody.new(w.entries.view_of(), i, r)
         t.seats[i] = t.bodies.len().to_u32()
-        t.rooms.push(BroadInterval { index: i, bounds: s.room(bodies, rules, rules.tick_dt) })
-        t.bodies.push(s)
+        t.bodies.push(WatchedBody.blank(i))
     }
+    {
+        let entries = w.entries.view_of()
+        let n = t.bodies.len()
+        each_watched(mut t.bodies.slice_mut(0u64, n), |mut s| {
+            s = WatchedBody.new(entries, s.body, bodies[s.body])
+            s.room = s.room_for(bodies, rules, rules.tick_dt)
+        })
+    }
+    t.rooms = Vec.with_capacity<BroadInterval>(t.bodies.len())
+    for k in 0u64..t.bodies.len() { t.rooms.push(BroadInterval { index: t.bodies[k].body, bounds: t.bodies[k].room }) }
     if is_partial && w.reach_left_out(bodies, t.rooms.view_of(), rules.tick_dt) { return false }
     if !whole { t.fixed_tree = fixed_interval_tree(fixed.view_of()) }
 
@@ -310,37 +345,49 @@ priv fn PairWatch.pair_of(mut t: PairWatch, entries: [std.Cow<BodyEntry>], bodie
 /// Takes over where the bodies are at the start of a substep, `left` before the end of the tick. Those that
 /// left their room get another one. False as in `begin`.
 fn PairWatch.follow(mut t: PairWatch, mut w: Physics, rules: TickRules, terrain: Terrain, is_partial: bool, bodies: [Rigid], excluded: [BodyPair], left: f64) -> bool {
-    let strays = Vec.new<u64>()
-    for k in 0u64..t.rooms.len() {
-        t.bodies[k].follow(bodies[t.bodies[k].body])
-        t.bodies[k].ahead = t.bodies[k].here
-        if !t.rooms[k].bounds.holds(t.bodies[k].here.grow(rules.spec)) { strays.push(k) }
-    }
-    strays.is_empty() || t.let_out(mut w, rules, terrain, is_partial, bodies, excluded, left, strays.view_of())
+    let n = t.rooms.len()
+    each_watched(mut t.bodies.slice_mut(0u64, n), |mut s| {
+        s.follow(bodies[s.body])
+        s.ahead = s.here
+        s.strays = !s.room.holds(s.here.grow(rules.spec))
+    })
+    t.let_out(mut w, rules, terrain, is_partial, bodies, excluded, left)
 }
 
 /// Takes over where the bodies go with the speeds that the solver gave them. False as in `begin`.
 fn PairWatch.look_ahead(mut t: PairWatch, mut w: Physics, rules: TickRules, terrain: Terrain, is_partial: bool, bodies: [Rigid], excluded: [BodyPair], left: f64) -> bool {
-    let strays = Vec.new<u64>()
-    for k in 0u64..t.rooms.len() {
-        let r: view Rigid = bodies[t.bodies[k].body]
-        t.bodies[k].lead(r)
-        t.bodies[k].ahead = t.bodies[k].swept(r.com.length(), t.bodies[k].mover.v.scale(rules.h), rules.h).grow(PHYS_MARGIN)
-        if !t.rooms[k].bounds.holds(t.bodies[k].ahead) { strays.push(k) }
-    }
-    strays.is_empty() || t.let_out(mut w, rules, terrain, is_partial, bodies, excluded, left, strays.view_of())
+    let n = t.rooms.len()
+    each_watched(mut t.bodies.slice_mut(0u64, n), |mut s| {
+        let r: view Rigid = bodies[s.body]
+        s.lead(r)
+        s.ahead = s.swept(r.com.length(), s.mover.v.scale(rules.h), rules.h).grow(PHYS_MARGIN)
+        s.strays = !s.room.holds(s.ahead)
+    })
+    t.let_out(mut w, rules, terrain, is_partial, bodies, excluded, left)
 }
 
-/// Gives bodies another room and adds the pairs that they have there.
+/// Gives those that left their room another one and adds the pairs that they have there. False as in `begin`.
 @inline(never)
-priv fn PairWatch.let_out(mut t: PairWatch, mut w: Physics, rules: TickRules, terrain: Terrain, is_partial: bool, bodies: [Rigid], excluded: [BodyPair], left: f64, strays: [u64]) -> bool {
-    let rooms = Vec.with_capacity<BroadInterval>(strays.len())
-    for k in strays {
-        let i = t.bodies[k].body
-        let ahead = t.bodies[k].ahead
-        t.bodies[k] = WatchedBody.new(w.entries.view_of(), i, bodies[i])
-        t.bodies[k].ahead = ahead
-        t.rooms[k].bounds = t.bodies[k].room(bodies, rules, left)
+priv fn PairWatch.let_out(mut t: PairWatch, mut w: Physics, rules: TickRules, terrain: Terrain, is_partial: bool, bodies: [Rigid], excluded: [BodyPair], left: f64) -> bool {
+    let n = t.rooms.len()
+    let any = false
+    for k in 0u64..n { any = any || t.bodies[k].strays }
+    if !any { return true }
+    {
+        let entries = w.entries.view_of()
+        each_watched(mut t.bodies.slice_mut(0u64, n), |mut s| {
+            if !s.strays { return }
+            let ahead = s.ahead
+            s = WatchedBody.new(entries, s.body, bodies[s.body])
+            s.ahead = ahead
+            s.room = s.room_for(bodies, rules, left)
+            s.strays = true
+        })
+    }
+    let rooms = Vec.new<BroadInterval>()
+    for k in 0u64..n {
+        if !t.bodies[k].strays { continue }
+        t.rooms[k].bounds = t.bodies[k].room
         rooms.push(t.rooms[k])
     }
     if is_partial && w.reach_left_out(bodies, rooms.view_of(), rules.tick_dt) { return false }
