@@ -8,7 +8,9 @@ import {Game,initSync} from '../../web/player.mjs'
 const wasm=readFileSync(new URL('../../target/client/player_bg.wasm',import.meta.url))
 const module=new WebAssembly.Module(wasm)
 const {exports:e}=initSync({module})
-const scene={game:{seed:1,scene:'main',tickLimit:2000},scene:{scene:'main',entities:[]}}
+// Only a game with a script takes controls.
+const scene={game:{seed:1,scene:'main',tickLimit:2000,rules:'game',play:{state:{}}},scene:{scene:'main',entities:[
+  {id:'eye',components:{Transform:{translation:[0,2,6]},Camera:{target:[0,2,0],fov:45}}}]},scripts:{game:''}}
 
 test('Studio timing is optional, scoped to profiled steps, drained once and outside gameplay state',t=>{
   assert.deepEqual(WebAssembly.Module.imports(module),[])

@@ -149,6 +149,18 @@ class Libraries(unittest.TestCase):
                 box.addfile(info, io.BytesIO(raw))
         return out.getvalue()
 
+    def test_the_compilers_are_looked_for_beside_the_main_checkout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            bundled = home / "PsychoEngine-tools/llvm-23/bin/clang++.exe"
+            bundled.parent.mkdir(parents=True)
+            bundled.write_bytes(b"")
+            with unittest.mock.patch.object(libs, "main_checkout", lambda: home / "checkout"), \
+                    unittest.mock.patch.dict(libs.os.environ, {"ProgramFiles": folder}), \
+                    unittest.mock.patch.object(libs.shutil, "which", lambda name: None):
+                libs.os.environ.pop("CXX", None)
+                self.assertEqual(libs.compiler()[0], str(bundled))
+
     def test_windows_brotli_builds_checks_repairs_and_keeps_meshoptimizer_receipt(self):
         prefix = "brotli-1.1.0"
         hdr = b"#pragma once\nint BrotliEncoderCompress(void);\n"

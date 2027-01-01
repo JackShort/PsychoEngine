@@ -21,21 +21,42 @@ pub fn JobHold.alone() -> JobHold { JobHold { raw: -1i32, ours: true, version: "
 
 /// Tries to become the service that changes the project at `root`, without waiting. This comes before
 /// anything is written there.
-pub fn JobHold.take(root: str) -> JobHold needs { std.sys.Fs } {
+pub fn JobHold.take(root: str) -> JobHold needs { std.sys.Fs } { ProjectLock.take(root).keep() }
+
+/// What came of asking for a project, until it is clear whether the service stays: then `keep` makes
+/// a `JobHold` of it, and otherwise `leave` lets another service have the project at once.
+linear struct ProjectLock {
+    fd: Option<std.os.Fd>
+    ours: bool
+}
+
+fn ProjectLock.take(root: str) -> ProjectLock needs { std.sys.Fs } {
     let _ = try std.sys.Fs.make_dir_all("${root}/.engine")
-    let fd = std.sys.Fs.open("${root}/.engine/jobs.lock", std.sys.OpenHow.ReadWriteCreateNoFollow) catch { _ => return JobHold.alone() }
+    let fd = std.sys.Fs.open("${root}/.engine/jobs.lock", std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+        _ => return ProjectLock { fd: .None, ours: true }
+    }
     match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
-        .Ok(_) => JobHold { raw: std.os.into_raw(move fd), ours: true, version: "" }
+        .Ok(_) => ProjectLock { fd: .Some(move fd), ours: true }
         .Err(e) => {
             std.sys.Fs.close_quiet(move fd)
             // Where files cannot be locked at all, a single service must still be able to work.
-            JobHold { raw: -1i32, ours: !(e.kind is .WouldBlock), version: "" }
+            ProjectLock { fd: .None, ours: !(e.kind is .WouldBlock) }
         }
     }
 }
 
+fn ProjectLock.keep(move l: ProjectLock) -> JobHold {
+    let ProjectLock { fd, ours } = move l
+    JobHold { raw: match move fd { .Some(open) => std.os.into_raw(move open), .None => -1i32 }, ours, version: "" }
+}
+
+fn ProjectLock.leave(move l: ProjectLock) needs { std.sys.Fs } {
+    let ProjectLock { fd, .. } = move l
+    if move fd is .Some(open) { std.sys.Fs.close_quiet(move open) }
+}
+
 /// Lets another service have the project. What this one has changed must be saved before.
-pub fn JobHold.give_back(mut h: JobHold) needs { std.sys.Fs } {
+pub fn JobHold.give_back(mut h: JobHold) needs { std.sys.Fs, std.os.Libc } {
     if h.raw >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(h.raw)) }
     h.raw = -1i32
     h.ours = false
@@ -75,17 +96,17 @@ pub fn EngineService.check_unsaved(svc: EngineService) -> Option<EngineFault> {
 /// Opens the database of a project for this service, which goes on with what is saved there. Without
 /// the lock it only reads.
 pub fn EngineService.open_history(mut svc: EngineService, root: str) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
-    let hold = JobHold.take(root)
+    let hold = ProjectLock.take(root)
     let actor = svc.actor.clone()
     let opened = if hold.ours { SqliteProjectStore.open(root, .None, actor, .Full) } else { SqliteProjectStore.look(root, actor, .Full) }
     let db = match move opened {
         .Ok(d) => move d
         .Err(f) => {
-            hold.give_back()
+            hold.leave()
             return .Err(f)
         }
     }
-    svc.jobs.hold = move hold
+    svc.jobs.hold = hold.keep()
     let folder = db.folder()
     let store = std.mem.replace(mut db.store, ProjectStore.empty())
     svc.go_on_with(move store, move folder)
@@ -103,7 +124,7 @@ priv fn EngineService.go_on_with(mut svc: EngineService, move store: ProjectStor
 /// For a service without the lock: takes the project over if nobody has it any more, or reads what the
 /// other one has saved. Its own sessions stay, and are saved when it takes over. Says whether the
 /// project is now its own.
-pub fn SqliteProjectStore.watch(db: SqliteProjectStore, mut svc: EngineService) -> Result<bool, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+pub fn SqliteProjectStore.watch(db: SqliteProjectStore, mut svc: EngineService) -> Result<bool, EngineFault> needs { std.os.Libc, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     if svc.jobs.hold.ours { return .Ok(true) }
     let before = svc.jobs.hold.version.clone()
     let ours = db.watch_jobs(mut svc.jobs)?
@@ -135,7 +156,7 @@ priv fn SqliteProjectStore.read_again(db: SqliteProjectStore, mut svc: EngineSer
 }
 
 /// The part of [[SqliteProjectStore.watch]] that is about the lock and the jobs.
-pub fn SqliteProjectStore.watch_jobs(db: SqliteProjectStore, mut q: JobQueue) -> Result<bool, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+pub fn SqliteProjectStore.watch_jobs(db: SqliteProjectStore, mut q: JobQueue) -> Result<bool, EngineFault> needs { std.os.Libc, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     if q.hold.ours { return .Ok(true) }
     let version = run_sql(db.handle, "PRAGMA data_version;")?
     let hold = JobHold.take(db.root)

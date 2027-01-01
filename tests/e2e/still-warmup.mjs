@@ -2,12 +2,12 @@
 // generated bench-courtyard export with --root, --client and --content.
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {fixture} from '../runtime/harness.mjs'
+import {authored,fixture} from '../runtime/harness.mjs'
 const opts=Object.fromEntries(process.argv.slice(2).map(s=>s.replace(/^--/,'').split('=')))
 const source=readFileSync(new URL('../../tools/preview.mjs',import.meta.url),'utf8')
 const section=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)))
 const player=section('function installReplay()', '// Run the interface')+
-  section('function lensOf(spec)', 'function wavHeader(samples)')
+  section('function lensOf(spec,', 'function wavHeader(samples)')
 await fixture(async(page,errors)=>{
   const result=await page.evaluate(async player=>{
     const launch=new Function(player+';installReplay();installLevels(false);return drawView')
@@ -55,4 +55,4 @@ await fixture(async(page,errors)=>{
   assert(presented.slice(-8).every(frame=>!frame.busy)||presented.length===129)
   assert.equal(clip.length,1)
   assert(!clip[0].cut&&!clip[0].settle)
-},{width:192,height:128,content:'bench-courtyard',...opts})
+},{width:192,height:128,...authored('bench-courtyard'),...opts})

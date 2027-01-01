@@ -20,7 +20,7 @@ import shutil
 import subprocess
 
 import sys as _sys; _sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins"))
-from engine_fixture import fixture
+from engine_fixture import ROOT, fixture
 from levels_stream import author, WIDTH
 from desktop_player import PLAYER, BROWSER_ONLY
 from debug_draw import decode
@@ -178,8 +178,7 @@ def tamper(folder, name):
 
 if __name__ == "__main__":
     assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
-    with fixture("desktop-stream") as (p, _):
-        assert p.client, "the desktop check needs --client"
+    with fixture("desktop-stream", client=ROOT/"target/client") as (p, _):
         p.env["ENGINE_NATIVE_PLAYER"] = str(PLAYER)
         out = Path(os.environ.get("STREAM_REPORT", p.temp/"evidence"))
         out.mkdir(parents=True, exist_ok=True)

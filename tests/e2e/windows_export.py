@@ -364,8 +364,8 @@ if __name__ == "__main__":
     assert sys.platform in ("darwin", "win32"), "only a Mac and a Windows PC build the Windows player"
     for path in (HOST, CROSS / "psychoengine-player.exe"):
         assert path.is_file(), "build both players: scripts/native.sh, then scripts/native.sh --target windows-x64"
-    with fixture("windows-export") as (p, _):
-        assert "ENGINE_HOME" in p.env, "pass --client target/client, so the test has an engine folder of its own without a Windows player"
+    # With a web player the test has an engine folder of its own, without a Windows player.
+    with fixture("windows-export", client=ROOT / "target/client") as (p, _):
         p.env.pop("ENGINE_NATIVE_PLAYER", None)
         if MAC:
             p.env["ENGINE_NATIVE_PLAYER"] = str(HOST)

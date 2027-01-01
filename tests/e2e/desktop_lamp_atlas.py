@@ -60,7 +60,7 @@ def run(player, work):
             assert all(l["position"][1] < -50 for l in lights), lights[0]
         sizes = {row["id"]: row["bytes"] for row in graphics["allocations"]}
         # Eight live composition slots. A standalone still takes all 144.
-        assert sizes["local shadow pose"] == 8 * 38848, sizes["local shadow pose"]
+        assert sizes["local shadow pose"] == 8 * 77728, sizes["local shadow pose"]
         depths[name] = sizes["local shadow depth"]
     assert depths == {"near": 2048**2 * 4, "hold": 2048**2 * 4, "far": 512**2 * 4}, depths
     return depths

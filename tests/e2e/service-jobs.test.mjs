@@ -55,7 +55,7 @@ test('a build is made by a process of its own and is the one of pe pack',{timeou
   await fs.cp(path.join(ROOT,'tests/fixtures/first-game'),project,{recursive:true,filter:from=>path.basename(from)!=='.engine'})
   let service=await serve(project)
   try{
-    const {session}=await service.ask('session.open',{})
+    const {session}=await service.ask('session.open',{project,requestKey:'open'})
     const build=async requestKey=>{
       const job=await service.ask('build.create',{session,requestKey})
       assert.ok(job.id,JSON.stringify(job))
@@ -135,7 +135,7 @@ test('a project that may not be passed on is not built, and the job says why',{t
     license:'All rights reserved',author:'Somebody',distribute:false,bytes:6,settings:{cue:'start'}}))
   const service=await serve(project)
   try{
-    const {session}=await service.ask('session.open',{})
+    const {session}=await service.ask('session.open',{project,requestKey:'open'})
     const job=await service.ask('build.create',{session,requestKey:'one'})
     const end=await service.ask('job.wait',{session,job:job.id,timeoutMs:60_000})
     assert.equal(end.state,'failed',JSON.stringify(end))
@@ -155,7 +155,7 @@ test('a build outlives a service that is killed right after it took it',{timeout
   await fs.cp(path.join(ROOT,'tests/fixtures/first-game'),project,{recursive:true,filter:from=>path.basename(from)!=='.engine'})
   let service=await serve(project)
   try{
-    const {session}=await service.ask('session.open',{})
+    const {session}=await service.ask('session.open',{project,requestKey:'open'})
     const job=await service.ask('build.create',{session,requestKey:'one'})
     assert.ok(job.id,JSON.stringify(job))
     const gone=new Promise(resolve=>service.child.once('exit',resolve))

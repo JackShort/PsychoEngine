@@ -226,6 +226,52 @@ def cleanup_publish_locks(*paths):
             pass
 
 
+# The compiler keeps 10 GiB of everything by default, of all checkouts together. One checkout whose tests have run
+# takes 20 to 30, so each run threw out what the next one needed.
+CACHE_LEAST_GB = 12
+CACHE_MOST_GB = 40
+UNUSED_ATOMIC_DAYS = 7
+
+
+def cache_max_gb(cache, env=None):
+    """How many GiB the compiler's cache may take: more where the disk has room. 0 is no limit.
+
+    It shrinks as the disk fills up, so the cache gives back space that something else needs.
+    `scripts/with-env` has the same rule in shell.
+    """
+    e = os.environ if env is None else env
+    for name in ("PE_CACHE_MAX_GB", "BLOOD_CACHE_MAX_GB"):
+        said = e.get(name, "").strip().lower()
+        if said in ("0", "off", "none"):
+            return 0
+        try:
+            if said and float(said) > 0:
+                return float(said)
+        except ValueError:
+            pass
+    try:
+        free = shutil.disk_usage(cache).free >> 30
+    except OSError:
+        return CACHE_LEAST_GB
+    return min(CACHE_MOST_GB, CACHE_LEAST_GB + free // 2)
+
+
+def _drop_unused_atomic(target, now, dry_run):
+    """Delete the caches of the threaded web player (`wasm_stage.py`) that compilers of the past left behind."""
+    freed = 0
+    for folder in sorted(target.glob("atomic-*")):
+        try:
+            used = max(p.stat().st_mtime for p in (folder, folder / "objs", folder / ".prune.lock") if p.exists())
+        except (OSError, ValueError):
+            continue
+        if folder.is_symlink() or not folder.is_dir() or now - used < UNUSED_ATOMIC_DAYS * 86400:
+            continue
+        freed += _dir_size_bytes(folder)
+        if not dry_run:
+            shutil.rmtree(folder, ignore_errors=True)
+    return freed
+
+
 def _dir_size_bytes(path):
     total = 0
     for folder, _, files in os.walk(path):
@@ -248,13 +294,12 @@ def prune_blood_cache(
 ):
     """Safely prune Blood's cache when it exceeds `max_gb`, never touching locked workspaces."""
     e = dict(os.environ if env is None else env)
-    if max_gb is None:
-        try:
-            max_gb = float(e.get("PE_CACHE_MAX_GB", "12"))
-        except ValueError:
-            max_gb = 12.0
-    max_bytes = max(1, int(max_gb * (1 << 30)))
     target = Path(cache_dir) if cache_dir is not None else blood_cache_dir(e, create=False)
+    unlimited = False
+    if max_gb is None:
+        max_gb = cache_max_gb(target, e)
+        unlimited = max_gb == 0
+    max_bytes = max(1, int(max_gb * (1 << 30)))
     result = {
         "cacheDir": str(target),
         "maxBytes": max_bytes,
@@ -265,7 +310,7 @@ def prune_blood_cache(
         "skipped": None,
         "method": [],
     }
-    if auto and e.get("PE_CACHE_AUTO_PRUNE", "1") == "0":
+    if unlimited or (auto and e.get("PE_CACHE_AUTO_PRUNE", "1") == "0"):
         result["skipped"] = "disabled"
         return result
     if not target.is_dir():
@@ -283,7 +328,12 @@ def prune_blood_cache(
         except OSError:
             pass
 
-    before = _dir_size_bytes(target)
+    unused = _drop_unused_atomic(target, now, dry_run)
+    if unused:
+        result["freedBytes"] = unused
+        result["method"].append("unused-atomic")
+        result["pruned"] = True
+    before = _dir_size_bytes(target) - (unused if dry_run else 0)
     result["totalBytes"] = before
     if before <= max_bytes:
         if not dry_run:
@@ -307,7 +357,7 @@ def prune_blood_cache(
             result["pruned"] = True
 
     after = before if dry_run else _dir_size_bytes(target)
-    freed = max(0, before - after)
+    freed = unused + max(0, before - after)
 
     # 2. If store subtrees still exceed budget, safely prune the high-growth buckets
     # that `venom cache prune` does not reclaim yet (`k2-cache/**/close-cache`,
@@ -449,6 +499,8 @@ def tool_environment(env):
         elif sys.platform == "darwin" and not env.get("BLOOD_CC") and not env.get("BLOOD_DEV_CC"):
             env["BLOOD_DEV_CC"] = "libllvm"
     env["BLOOD_CACHE_DIR"] = str(blood_cache_dir(env))
+    if not env.get("BLOOD_CACHE_MAX_GB"):
+        env["BLOOD_CACHE_MAX_GB"] = str(int(cache_max_gb(env["BLOOD_CACHE_DIR"], env)))
     return env
 
 

@@ -134,7 +134,7 @@ priv fn PreviewWorkerPool.try_connect_existing(
     mut pool: PreviewWorkerPool,
     session_id: str,
     fp: str,
-) -> Result<Option<(i32, str)>, EngineFault>
+) -> Result<Option<(std.os.Fd, str)>, EngineFault>
 needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
     let .Some(idx) = pool.find_slot(session_id) else { return .Ok(.None) }
     let same_bin = pool.slots[idx].player_fingerprint == fp
@@ -150,7 +150,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
     }
     let sock_path = "${pool.slots[idx].channel_dir}/gpu"
     match try std.sys.Unix.connect(sock_path) {
-        .Ok(fd) => .Ok(.Some((std.os.into_raw(move fd), pool.slots[idx].channel_id.clone())))
+        .Ok(fd) => .Ok(.Some((move fd, pool.slots[idx].channel_id.clone())))
         .Err(_) => {
             let dead = pool.slots.swap_remove(idx) catch { _ => return .Err(EngineFault.new("preview_worker_failed", "worker table error")) }
             dismiss_worker_slot(move dead)
@@ -166,7 +166,7 @@ priv fn PreviewWorkerPool.spawn_and_connect(
     extra_args: [str],
     fp: str,
     patience: PreviewWorkerPatience,
-) -> Result<(i32, str), EngineFault>
+) -> Result<(std.os.Fd, str), EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     pool.seq += 1u64
     let cid = "pw_${std.sys.Process.pid()}_${pool.seq}"
@@ -212,7 +212,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std
                 child: move child
                 stderr_tail: move err_tail
             })
-            return .Ok((std.os.into_raw(move live_fd), cid))
+            return .Ok((move live_fd, cid))
         }
         let err_buf = std.bytes.Bytes.with_capacity(2048u64)
         let eg = child.read_stderr_within(mut err_buf, 0u64) catch { _ => 0u64 }
@@ -254,11 +254,11 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std
     let fp = match player_program_fingerprint(player_bin) { .Some(f) => f, .None => player_bin.clone() }
 
     // 1. Reuse already-warm worker if binary fingerprint matches & socket connects, else spawn fresh
-    let (raw_fd, channel_id) = match pool.try_connect_existing(session_id, fp)? {
-        .Some(pair) => pair
+    let existing = pool.try_connect_existing(session_id, fp)?
+    let (fd, channel_id) = match move existing {
+        .Some((open, id)) => (move open, move id)
         .None => pool.spawn_and_connect(session_id, player_bin, extra_args, fp, patience)?
     }
-    let fd = std.os.from_raw(raw_fd)
 
     // 2. Inject channel id into work payload, write request line, and follow heartbeats to reply
     let line_to_send = inject_channel_into_work_json(work_json, channel_id)

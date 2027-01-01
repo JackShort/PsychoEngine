@@ -404,7 +404,7 @@ Stack of the main thread, innermost call first
 
 **What is left out.** The text holds neither the player's name nor the PC's. Of each path only the last part stays, or its place under a label such as `<game data>`. The dump holds the addresses on the threads' stacks and the names of the loaded libraries. Its other values, folders and text are filtered out. It still is a piece of the game's memory, so ask for it only when the text is not enough.
 
-**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. `scripts/native.sh` keeps them beside the player, in `psychoengine_player.pdb` on Windows and in `psychoengine-player.symbols` on a Mac. That file is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses the file of another build:
+**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. `scripts/native.sh` keeps them beside the player, in `psychoengine_player.pdb` on Windows and, with `--symbols`, in `psychoengine-player.symbols` on a Mac. A release build always keeps them. That file is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses the file of another build:
 
 ```sh
 ./scripts/with-env python3 -B scripts/crash_symbols.py REPORT.txt --symbols psychoengine-player.symbols
@@ -599,7 +599,7 @@ The first launch of a game compiles its shaders, which takes most of that launch
 `tests/e2e/windows_export.py` checks an export for Windows without starting it. On a Mac it needs both players, exports one build for the Mac and for Windows and compares them: the content must be byte-identical. On Windows it checks the PC's own player. The Windows program must be a windowed x64 one that imports only system libraries, with the player's own sections unchanged and the game's icon and name added. A player with the wrong bytes, version or platform must be refused.
 
 ```sh
-./scripts/with-env python3 -B tests/e2e/windows_export.py --engine target/release/engine --client target/client
+./scripts/with-env python3 -B tests/e2e/windows_export.py
 ```
 
 `tests/e2e/desktop_windows.py` runs on Windows and asks Windows about an exported game. It starts it from cmd, both PowerShells and Git Bash and reads the text and exit codes, on a console, captured and in a file. It reads and closes the message box, reads the icon and the details as Explorer does, and starts the game with no shader cached while it asks whether the window answers. It also plays a route, a game whose name Windows reserves, and one in a path past 260 characters. `WINDOWS_GAME` runs the same checks on a game exported on another machine:

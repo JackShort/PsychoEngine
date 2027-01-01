@@ -137,6 +137,7 @@ priv fn EnginePluginHost.cache_arguments(mut host: EnginePluginHost, name: str) 
     if !host.argument_checks.contains(name) {
         let spec = if host.commands.get_view(name) is .Some(def) { linked_command(host, def) }
         else if find_core_command(name) is .Some(core) { move core }
+        else if name == "profile.gpu" { profile_gpu_command_spec() }
         else { return false }
         let rules = CommandArguments.read(host, spec)
         let _ = host.argument_checks.insert(name.clone(), move rules)
@@ -196,6 +197,17 @@ test "command payload aliases are canonical before validation and replay" {
     assert guide == r#"{"topic":"model"}"#
     let preview = r#"{"session":"id","base":"r","ops":[],"dryRun":true}"#
     assert host.prepare_arguments("scene.patch", preview) == .Ok(preview.clone())
+}
+
+test "profile.gpu takes only the switches that it has" {
+    let host = EnginePluginHost.new()
+    let .Err(unknown) = host.prepare_arguments("profile.gpu", r#"{"fogg":false}"#) else { assert false; return }
+    assert unknown.code == "unknown_argument" && unknown.detail_json.contains(r#""field":"fogg""#)
+    let .Err(bad) = host.prepare_mcp_call(object_value(r#"{"name":"profile.gpu","args":{"fog":"off"}}"#)) else { assert false; return }
+    assert bad.code == "bad_type"
+    // The host reads these three, so the signature has to have them.
+    let all = r#"{"vsm":true,"megaLights":true,"svgfRealtime":true}"#
+    assert host.prepare_arguments("profile.gpu", all) == .Ok(all.clone())
 }
 
 test "command diagnostics preserve signature order and caller order independently" {

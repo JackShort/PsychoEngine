@@ -1,8 +1,8 @@
 // The courtyard fixture has a driven box named runner. Move it into the
 // near field of both tracked eyes, without ticking or moving the simulation.
-// node tests/e2e/presentation-preview.mjs --content=bench-courtyard
+// node tests/e2e/presentation-preview.mjs
 import assert from 'node:assert/strict'
-import {fixture} from '../runtime/harness.mjs'
+import {authored,fixture} from '../runtime/harness.mjs'
 
 const opts=Object.fromEntries(process.argv.slice(2).map(a=>a.replace(/^--/,'').split('=')))
 const width=960,height=480
@@ -18,9 +18,13 @@ await fixture(async page=>{
       position:[x,0,0],orientation,tangents:[-1,1,-1,1],rect:[i*.5,0,.5,1]
     }))
     const frame=async(extra={})=>{
-      await new Promise(requestAnimationFrame)
       const options={eye,target,alpha:1,seconds:g.tick()/60,scale:1,debug:0,jitter:false,cut:true,clearGi:true,...extra}
-      if(!r.draw(g,JSON.stringify(options)))throw Error('not presented')
+      // The light in the first picture after a cut is rough, so compare what it settles to.
+      for(let turn=0;turn<12;turn++){
+        await new Promise(requestAnimationFrame)
+        if(turn)options.cut=options.clearGi=false
+        if(!r.draw(g,JSON.stringify(options)))throw Error('not presented')
+      }
       const pics=[]
       for(let i=0;i<(options.stereo?.length||1);i++)pics.push(await r.viewPixels(i,false))
       return pics
@@ -66,4 +70,4 @@ await fixture(async page=>{
   }
   assert.match(result.invalid[0]??'',/lookPreview/)
   assert.match(result.invalid[1]??'',/xrHands/)
-},{width,height,content:opts.content??'bench-courtyard',client:opts.client??'client'})
+},{width,height,...authored('bench-courtyard'),...opts})
