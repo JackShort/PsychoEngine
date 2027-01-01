@@ -3,7 +3,8 @@ namespace world
 
 /// What a call may use, while it runs. It lies in a box, since the script only holds a number for it.
 struct ScriptDesk<W> {
-    world: W
+    /// In a box, or the whole world would move to and fro with every question.
+    world: std.Box<W>
     plan: ScriptPlan
     components: Vec<pe_codec.SortedMap<str>>
     methods: Vec<ScriptMethod>
@@ -26,6 +27,11 @@ struct DeskOutcome<W> {
     code: i64
     rows: Vec<pe.CommandRow>
     data: std.bytes.Bytes
+}
+
+priv fn in_world<W: std.Storable, R>(mut b: std.Box<W>, f: |mut W| -> R) -> R {
+    let w = b.view_of_mut()
+    f(mut w[0u64])
 }
 
 /// Put an answer into the room of the script. Below 0 it is the text of an error.
@@ -100,7 +106,7 @@ priv fn ScriptDesk.look<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, kin
             .Ok(c) => move c
             .Err(e) => { return .Err(move e) }
         }
-        return match d.world.plugin_rows(call.plugin, call.method, call.args) {
+        return match in_world<W, Result<(u32, Vec<u8>), str>>(mut d.world, { mut w: W => w.plugin_rows(call.plugin, call.method, call.args) }) {
             .Ok((size, bytes)) => {
                 let out: Vec<u8> = Vec.with_capacity(bytes.len() + 4u64)
                 for k in 0u32..4u32 { out.push(((size >> (k * 8u32)) & 255u32).to_u8()) }
@@ -126,7 +132,10 @@ priv fn ScriptDesk.closed<W: std.Storable>(d: ScriptDesk<W>) -> Option<str> {
 priv fn ScriptDesk.component<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, actor: u32, name: str) -> str {
     let i = actor.to_u64()
     if i >= d.components.len() { return "" }
-    if is_builtin(name) { return d.world.component(d.plan, actor, name) }
+    if is_builtin(name) {
+        let plan: view ScriptPlan = d.plan
+        return in_world<W, str>(mut d.world, { mut w: W => w.component(plan, actor, name) })
+    }
     d.components[i].get_cloned(name) ?? ""
 }
 
@@ -199,24 +208,30 @@ priv fn ScriptDesk.scene_one<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>
             .Ok(c) => move c
             .Err(e) => { return .Err(move e) }
         }
-        return match d.world.plugin_query(call.plugin, call.method, call.args) {
+        return match in_world<W, Result<str, str>>(mut d.world, { mut w: W => w.plugin_query(call.plugin, call.method, call.args) }) {
             .Ok(t) => .Ok(move t)
             .Err(e) => .Err("${call.plugin}.${call.method}: ${e}")
         }
     }
     if kind == "dataTable" || kind == "curveTable" || kind == "physicsField" {
-        return d.world.scene(d.plan, q)
+        return d.ask_world(q)
     }
     if d.closed() is .Some(e) {
         let ground = kind == "terrain" || kind == "atmosphere" || kind == "bone"
         if !ground || e == "scene() requires Transform read access" { return .Err(e) }
     }
-    d.world.scene(d.plan, q)
+    d.ask_world(q)
+}
+
+priv fn ScriptDesk.ask_world<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, q: std.json.Value) -> Result<str, str> {
+    let plan: view ScriptPlan = d.plan
+    in_world<W, Result<str, str>>(mut d.world, { mut w: W => w.scene(plan, q) })
 }
 
 priv fn ScriptDesk.cast<W: ScriptWorld + std.Storable>(mut d: ScriptDesk<W>, row: pe.CastRow) -> Result<Vec<u8>, str> {
     let names: Vec<str> = []
-    let hits = match d.world.cast(d.plan, row, mut names) {
+    let plan: view ScriptPlan = d.plan
+    let hits = match in_world<W, Result<Vec<pe.RayHit>, str>>(mut d.world, { mut w: W => w.cast(plan, row, mut names) }) {
         .Ok(h) => move h
         .Err(e) => { return .Err(move e) }
     }
