@@ -32,6 +32,7 @@ pub fn GraphBank.sample_ids(b: GraphBank) -> Vec<str> {
                 .Reverb { ir, .. } => {
                     if ir is .Some(spec) && !spec.file.is_empty() { insert_sorted(mut ids, spec.file) }
                 }
+                .Unit { spec } => insert_sorted(mut ids, spec.file)
                 _ => {}
             }
         }
@@ -62,11 +63,7 @@ priv fn GraphBank.admit_sample(b: GraphBank, id: str) -> Result<(), str> {
     let referenced = false
     for pi in 0u64..b.plans.len() {
         for ni in 0u64..b.plans[pi].nodes.len() {
-            match b.plans[pi].nodes[ni].op {
-                .Sample { file, .. } => { if file == id { referenced = true } }
-                .Reverb { ir, .. } => { if ir is .Some(spec) && spec.file == id { referenced = true } }
-                _ => {}
-            }
+            if bank_op_file(b.plans[pi].nodes[ni].op) == id { referenced = true }
         }
     }
     for zi in 0u64..b.routing.zones.len() {
@@ -83,6 +80,14 @@ pub fn GraphBank.bind_sample(mut b: GraphBank, id: str, data: [u8]) -> Result<()
         .Err(e) => return .Err("sample ${id}: ${e}")
     }
     b.install_validated_sample(id, move pcm)
+}
+
+/// A second bank of the same config with the same recordings, for a second player.
+pub fn GraphBank.again(b: GraphBank, config: str, provider: Option<pe_plugin.DspLibraryProvider>) -> Result<GraphBank, str> {
+    let copy = GraphBank.compile_with_provider(config, provider)?
+    copy.limits = b.limits
+    for i in 0u64..b.sample_names.len() { copy.bind_parsed_sample(b.sample_names[i], b.sample_assets[i].clone_asset())? }
+    .Ok(move copy)
 }
 
 pub fn GraphBank.bind_parsed_sample(mut b: GraphBank, id: str, move pcm: PcmAsset) -> Result<(), str> {
@@ -111,6 +116,11 @@ priv fn GraphBank.install_validated_sample(mut b: GraphBank, id: str, move pcm: 
         }
     }
 
+    let grained = b.has_grains_of(id)
+    if grained && pcm.frames.to_f64() > UNIT_GRAIN_SECONDS * pcm.hz.to_f64() {
+        return .Err("sample ${id} is longer than the ${UNIT_GRAIN_SECONDS} seconds that grains can read")
+    }
+
     // Compile all IR targets before committing so errors leave bank untouched.
     let node_ir_targets = Vec.new<(u64, u64, PartitionedIr)>()
     for pi in 0u64..b.plans.len() {
@@ -137,6 +147,7 @@ priv fn GraphBank.install_validated_sample(mut b: GraphBank, id: str, move pcm: 
 
     // Commit sample and compiled IR indices.
     let sidx = b.sample_assets.len()
+    if grained { b.bind_grains(id, GranularSource.from_clip(pcm.mixer_clip())) }
     b.sample_names.push(id.clone())
     b.sample_assets.push(move pcm)
     for pi in 0u64..b.plans.len() {
@@ -187,10 +198,64 @@ pub fn GraphBank.require_plan_samples(b: GraphBank, pi: u64) -> Result<(), str> 
                     return .Err("missing impulse response binding for ${spec.file}")
                 }
             }
+            .Unit { spec } => {
+                if !spec.file.is_empty() && spec.source is .None { return .Err("missing PCM binding for sample ${spec.file}") }
+            }
             _ => {}
         }
     }
     .Ok(())
+}
+
+priv fn GraphBank.has_grains_of(b: GraphBank, id: str) -> bool {
+    for pi in 0u64..b.plans.len() {
+        for ni in 0u64..b.plans[pi].nodes.len() {
+            if b.plans[pi].nodes[ni].op is .Unit { spec } && spec.file == id { return true }
+        }
+    }
+    false
+}
+
+priv fn GraphBank.bind_grains(mut b: GraphBank, id: str, move source: GranularSource) {
+    let at = b.grains.len()
+    b.grains.push(move source)
+    for pi in 0u64..b.plans.len() {
+        for ni in 0u64..b.plans[pi].nodes.len() {
+            let op = std.mem.replace(mut b.plans[pi].nodes[ni].op, BankGraphOp.Noise { color: .White, seed: .None })
+            b.plans[pi].nodes[ni].op = match move op {
+                .Unit { spec } => {
+                    let s = move spec
+                    if s.file == id { s.source = .Some(at) }
+                    BankGraphOp.Unit { spec: move s }
+                }
+                other => move other
+            }
+        }
+    }
+}
+
+/// Grain nodes without a file read a tone. Nodes of the same pitch share it.
+fn BankPlan.make_tones(mut p: BankPlan, mut grains: Vec<GranularSource>) {
+    let made = Vec.new<(f32, u64)>()
+    for ni in 0u64..p.nodes.len() {
+        let op = std.mem.replace(mut p.nodes[ni].op, BankGraphOp.Noise { color: .White, seed: .None })
+        p.nodes[ni].op = match move op {
+            .Unit { spec } => {
+                let s = move spec
+                if (s.kind == .Grains || s.kind == .ClockGrains) && s.file.is_empty() {
+                    let hz = s.fixed[1u64]
+                    for k in 0u64..made.len() { if made[k].0 == hz { s.source = .Some(made[k].1) } }
+                    if s.source is .None {
+                        s.source = .Some(grains.len())
+                        made.push((hz, grains.len()))
+                        grains.push(GranularSource.default_tone(hz, 1.0f32, BANK_RATE.to_f64()))
+                    }
+                }
+                BankGraphOp.Unit { spec: move s }
+            }
+            other => move other
+        }
+    }
 }
 
 pub fn GraphBank.require_zone_irs(b: GraphBank) -> Result<(), str> {
@@ -245,7 +310,7 @@ pub fn GraphBank.ensure_clip(mut b: GraphBank, id: str) -> Result<u64, str> {
         let rev = n - 1u32 - i
         let edge = if i < rev { i } else { rev }
         let gate = if edge < fade { edge.to_f32() / fade.to_f32() } else { 1.0f32 }
-        let frame = dsp.frame(plan, i, empty, 1.0f32, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)?
+        let frame = dsp.frame(plan, i, empty, 1.0f32, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long, b.grains.view_of())?
         meter.measure(frame)
         data.push(frame)
     }

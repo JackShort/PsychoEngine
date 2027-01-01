@@ -1,0 +1,475 @@
+/// Nodes of a sound graph that keep time, decide and shape: clocks, triggers, envelopes, maths,
+/// a mixer and grains. What the JSON of each says; `unit_voice.blood` runs them.
+///
+/// A trigger is a signal that rises above zero. Its left side is the strength and its right side the
+/// pitch. A node with more than one result offers the others as `node.port`.
+namespace sound
+
+@derive(Copy, Eq, Show)
+pub enum UnitKind {
+    Clock
+    Counter
+    Chance
+    TriggerDelay
+    Adsr
+    Math
+    MultiFilter
+    StereoDelay
+    Mixer
+    Shaper
+    Tone
+    Grains
+    ClockGrains
+}
+
+/// What one node says. `inputs` and `controls` are in the order that the kind gives them.
+pub struct UnitSpec {
+    pub kind: UnitKind
+    pub inputs: Vec<str>
+    pub controls: Vec<Control>
+    pub fixed: [f32; 12]
+    pub mode: u32
+    pub seed: Option<u32>
+    pub clock: Option<ClockSpec>
+    pub file: str
+    pub source: Option<u64>
+}
+
+pub struct ClockSpec {
+    pub beats_per_bar: u32
+    pub steps_per_beat: u32
+    pub swing: f64
+    pub on_beats: bool
+    pub on_steps: bool
+    pub from_start: bool
+    pub marks: Vec<QuartzTriggerSpec>
+}
+
+pub const UNIT_MOST: f32 = 65536.0f32
+priv const UNIT_QUEUE: u64 = 64u64
+pub const UNIT_MAX_MIXER: u64 = 16u64
+pub const UNIT_MAX_DELAY: f32 = 4.0f32
+/// Grains jump about in their sample, so it is held decoded.
+pub const UNIT_GRAIN_SECONDS: f64 = 30.0
+
+// The first controls of each kind.
+priv const CLOCK_BPM: u64 = 0u64
+priv const CLOCK_ENABLED: u64 = 1u64
+priv const CLOCK_RESET: u64 = 2u64
+priv const GRAIN_TRIGGER: u64 = 0u64
+priv const GRAIN_BPM: u64 = 6u64
+
+priv fn math_named(op: str) -> Option<u32> {
+    match op {
+        "add" => .Some(0u32)
+        "subtract" => .Some(1u32)
+        "multiply" => .Some(2u32)
+        "divide" => .Some(3u32)
+        "min" => .Some(4u32)
+        "max" => .Some(5u32)
+        "clamp" => .Some(6u32)
+        "mapRange" => .Some(7u32)
+        "midiToHz" => .Some(8u32)
+        _ => .None
+    }
+}
+
+/// The further results of a node, next to the one under its own name.
+pub fn UnitKind.port_count(k: UnitKind) -> u64 {
+    match k {
+        .Clock | .MultiFilter => 4u64
+        .Counter | .Adsr => 2u64
+        .Chance | .Mixer => 1u64
+        _ => 0u64
+    }
+}
+
+pub fn UnitKind.port_name(k: UnitKind, port: u64) -> str {
+    match k {
+        .Clock => match port { 0u64 => "beat", 1u64 => "bar", 2u64 => "step", _ => "phase" }
+        .Counter => if port == 0u64 { "trigger" } else { "wrapped" }
+        .Chance => "missed"
+        .Adsr => if port == 0u64 { "value" } else { "done" }
+        .MultiFilter => match port { 0u64 => "lowpass", 1u64 => "highpass", 2u64 => "bandpass", _ => "notch" }
+        .Mixer => "mono"
+        _ => ""
+    }
+}
+
+pub fn UnitSpec.cost(u: UnitSpec) -> u64 {
+    match u.kind {
+        .Clock | .TriggerDelay | .Shaper => 2u64
+        .Counter | .Chance | .Math => 1u64
+        .Adsr | .Tone => 3u64
+        .MultiFilter => 4u64
+        .StereoDelay => 6u64
+        .Mixer => u.inputs.len() + 1u64
+        .Grains | .ClockGrains => 4u64 + 3u64 * u.fixed[0u64].to_u64()
+    }
+}
+
+/// Sample frames that a node keeps for later.
+pub fn UnitSpec.delay_frames(u: UnitSpec) -> u32 {
+    if u.kind == .StereoDelay { u.fixed[2u64].to_u32() + 2u32 } else { 0u32 }
+}
+
+/// A node that a control follows: `"lfo"` or `{"node":"lfo","scale":200,"bias":900}`.
+fn bank_control(
+    v: std.json.Value, default_val: f32, continuous: bool, params: [AudioParameter], field: str, lo: f32, hi: f32, extent: u32,
+) -> Result<Control, str> {
+    if v.as_str() is .Some(name) { return .Ok(Control.Signal { node: name, scale: 1.0f32, bias: 0.0f32, lo, hi }) }
+    if v is .Object { keys, .. } && sound_text(v, "node") is .Some(name) {
+        for i in 0u64..keys.len() {
+            if keys[i] != "node" && keys[i] != "scale" && keys[i] != "bias" {
+                return .Err("${field}: a control that follows a node has node, scale and bias, not ${keys[i]}")
+            }
+        }
+        let scale = (sound_number(v, "scale") ?? 1.0f64).to_f32()
+        let bias = (sound_number(v, "bias") ?? 0.0f64).to_f32()
+        if !std.f32.is_finite(scale) || !std.f32.is_finite(bias) { return .Err("${field}: invalid scale or bias") }
+        return .Ok(Control.Signal { node: name, scale, bias, lo, hi })
+    }
+    parse_control(v, default_val, continuous, params, field, lo, hi, extent)
+}
+
+priv fn unit_fields(v: std.json.Value, id: str, known: [str]) -> Result<(), str> {
+    let .Object { keys, .. } = v else { return .Err("${id}: a node must be an object") }
+    for i in 0u64..keys.len() {
+        let ok = keys[i] == "id" || keys[i] == "type"
+        for k in 0u64..known.len() { if known[k] == keys[i] { ok = true; break } }
+        if !ok {
+            let names = ""
+            for k in 0u64..known.len() { names = if k == 0u64 { known[k].clone() } else { "${names}, ${known[k]}" } }
+            return .Err("${id}: unknown field ${keys[i]}, choose from ${names}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn unit_number(v: std.json.Value, id: str, key: str, default_val: f64, lo: f64, hi: f64) -> Result<f32, str> {
+    let part = sound_part(v, key)
+    if part is .Null { return .Ok(default_val.to_f32()) }
+    let .Some(n) = part.as_f64() else { return .Err("${id}.${key} must be a number in ${lo}..${hi}") }
+    if !(n >= lo && n <= hi) { return .Err("${id}.${key} must be in ${lo}..${hi}") }
+    .Ok(n.to_f32())
+}
+
+priv fn unit_whole(v: std.json.Value, id: str, key: str, default_val: u32, lo: u32, hi: u32) -> Result<u32, str> {
+    let n = unit_number(v, id, key, default_val.to_f64(), lo.to_f64(), hi.to_f64())?
+    if std.f32.floor(n) != n { return .Err("${id}.${key} must be a whole number in ${lo}..${hi}") }
+    .Ok(n.to_u32())
+}
+
+priv fn unit_flag(v: std.json.Value, id: str, key: str, default_val: bool) -> Result<bool, str> {
+    match sound_part(v, key) {
+        .Null => .Ok(default_val)
+        .Bool { value } => .Ok(value)
+        _ => .Err("${id}.${key} must be true or false")
+    }
+}
+
+priv fn unit_input(v: std.json.Value, id: str) -> Result<str, str> {
+    let .Some(name) = sound_text(v, "input") else { return .Err("${id} needs an input") }
+    .Ok(name)
+}
+
+priv fn unit_seed(v: std.json.Value, id: str) -> Result<Option<u32>, str> {
+    let .Some(n) = sound_number(v, "seed") else { return .Ok(.None) }
+    if !(n >= 0.0f64 && n <= 4294967295.0f64) { return .Err("${id}.seed must be in 0..4294967295") }
+    .Ok(.Some(n.to_u32()))
+}
+
+priv fn parse_clock(v: std.json.Value, id: str) -> Result<ClockSpec, str> {
+    let marks = parse_quartz_triggers(sound_part(v, "triggers"), id)?
+    for i in 1u64..marks.len() {
+        let k = i
+        while k > 0u64 && marks[k - 1u64].beat > marks[k].beat { marks.swap(k - 1u64, k); k -= 1u64 }
+    }
+    let plain = marks.is_empty()
+    .Ok(ClockSpec {
+        beats_per_bar: unit_whole(v, id, "beatsPerBar", 4u32, 1u32, 16u32)?
+        steps_per_beat: unit_whole(v, id, "subdivisionsPerBeat", 4u32, 1u32, 16u32)?
+        swing: unit_number(v, id, "swing", 0.0f64, 0.0f64, 0.75f64)?.to_f64()
+        on_beats: unit_flag(v, id, "triggerOnBeats", plain)?
+        on_steps: unit_flag(v, id, "triggerOnSubdivisions", false)?
+        from_start: unit_flag(v, id, "fireOnStart", true)?
+        marks: move marks
+    })
+}
+
+/// Whether this node is one of those that only the graph bank runs.
+pub fn is_unit_node(v: std.json.Value) -> bool {
+    match sound_text(v, "type") ?? "" {
+        "clock" | "quartz" | "quartzClock" | "counter" | "chance" | "triggerDelay" | "adsr" | "math" | "multiFilter"
+            | "stereoDelay" | "mixer" | "shaper" | "granular" | "granularSynth" | "quartzGranular" => true
+        "oscillator" => !(sound_part(v, "sync") is .Null) || !(sound_part(v, "width") is .Null)
+        _ => false
+    }
+}
+
+/// Reads a node of this file, or answers none for a node of another kind.
+fn parse_unit(v: std.json.Value, id: str, continuous: bool, params: [AudioParameter], extent: u32) -> Result<Option<UnitSpec>, str> {
+    if !is_unit_node(v) { return .Ok(.None) }
+    let kind = sound_text(v, "type") ?? ""
+    let control = |key: str, default_val: f32, lo: f32, hi: f32| -> Result<Control, str> {
+        bank_control(sound_part(v, key), default_val, continuous, params, "${id}.${key}", lo, hi, extent)
+    }
+    let trigger = |key: str| -> Result<Control, str> {
+        bank_control(sound_part(v, key), 0.0f32, continuous, params, "${id}.${key}", -UNIT_MOST, UNIT_MOST, extent)
+    }
+    let needs = |key: str| -> Result<(), str> {
+        if sound_part(v, key) is .Null { return .Err("${id} needs ${key}") }
+        .Ok(())
+    }
+    let inputs = Vec.new<str>()
+    let controls = Vec.new<Control>()
+    let fixed: [f32; 12] = [0.0f32; 12]
+    let mode = 0u32
+    let seed: Option<u32> = .None
+    let clock: Option<ClockSpec> = .None
+    let file = ""
+    let what = UnitKind.Clock
+    match kind {
+        "clock" | "quartz" | "quartzClock" => {
+            unit_fields(v, id, ["bpm", "beatsPerBar", "subdivisionsPerBeat", "swing", "enabled", "reset", "triggerOnBeats",
+                "triggerOnSubdivisions", "fireOnStart", "triggers"])?
+            controls.push(control("bpm", 120.0f32, 10.0f32, 600.0f32)?)
+            controls.push(control("enabled", 1.0f32, -UNIT_MOST, UNIT_MOST)?)
+            controls.push(trigger("reset")?)
+            clock = .Some(parse_clock(v, id)?)
+        }
+        "counter" => {
+            what = .Counter
+            unit_fields(v, id, ["trigger", "reset", "start", "step", "count"])?
+            needs("trigger")?
+            controls.push(trigger("trigger")?)
+            controls.push(trigger("reset")?)
+            fixed[0u64] = unit_number(v, id, "start", 0.0f64, -65536.0f64, 65536.0f64)?
+            fixed[1u64] = unit_number(v, id, "step", 1.0f64, -65536.0f64, 65536.0f64)?
+            fixed[2u64] = unit_whole(v, id, "count", 0u32, 0u32, 65536u32)?.to_f32()
+        }
+        "chance" => {
+            what = .Chance
+            unit_fields(v, id, ["trigger", "probability", "seed"])?
+            needs("trigger")?
+            controls.push(trigger("trigger")?)
+            controls.push(control("probability", 0.5f32, 0.0f32, 1.0f32)?)
+            seed = unit_seed(v, id)?
+        }
+        "triggerDelay" => {
+            what = .TriggerDelay
+            unit_fields(v, id, ["trigger", "seconds", "reset"])?
+            needs("trigger")?
+            needs("seconds")?
+            controls.push(trigger("trigger")?)
+            controls.push(control("seconds", 0.0f32, 0.0f32, 60.0f32)?)
+            controls.push(trigger("reset")?)
+        }
+        "adsr" => {
+            what = .Adsr
+            unit_fields(v, id, ["input", "trigger", "releaseTrigger", "gate", "attack", "decay", "sustain", "release", "curve", "hold"])?
+            if sound_part(v, "trigger") is .Null && sound_part(v, "gate") is .Null { return .Err("${id} needs a trigger or a gate") }
+            if sound_text(v, "input") is .Some(name) { inputs.push(name) }
+            controls.push(trigger("trigger")?)
+            controls.push(trigger("releaseTrigger")?)
+            controls.push(trigger("gate")?)
+            controls.push(control("attack", 0.01f32, 0.0f32, 60.0f32)?)
+            controls.push(control("decay", 0.1f32, 0.0f32, 60.0f32)?)
+            controls.push(control("sustain", 0.7f32, 0.0f32, 1.0f32)?)
+            controls.push(control("release", 0.2f32, 0.0f32, 60.0f32)?)
+            mode = match sound_text(v, "curve") ?? "linear" {
+                "linear" => 0u32
+                "exponential" => 1u32
+                _ => return .Err("${id}.curve must be linear or exponential")
+            }
+            fixed[0u64] = if sound_part(v, "hold") is .Null { -1.0f32 } else { unit_number(v, id, "hold", 0.0f64, 0.0f64, 60.0f64)? }
+        }
+        "math" => {
+            what = .Math
+            unit_fields(v, id, ["op", "a", "b", "min", "max", "inMin", "inMax", "outMin", "outMax", "clamp", "tuning"])?
+            let .Some(op) = math_named(sound_text(v, "op") ?? "") else {
+                return .Err("${id}.op must be add, subtract, multiply, divide, min, max, clamp, mapRange or midiToHz")
+            }
+            mode = op
+            needs("a")?
+            if op < 6u32 { needs("b")? }
+            controls.push(control("a", 0.0f32, -UNIT_MOST, UNIT_MOST)?)
+            controls.push(control("b", 0.0f32, -UNIT_MOST, UNIT_MOST)?)
+            let most = UNIT_MOST.to_f64()
+            if op == 6u32 {
+                fixed[0u64] = unit_number(v, id, "min", 0.0f64, -most, most)?
+                fixed[1u64] = unit_number(v, id, "max", 1.0f64, -most, most)?
+                if fixed[0u64] > fixed[1u64] { return .Err("${id}: min must not exceed max") }
+            } else if op == 7u32 {
+                fixed[0u64] = unit_number(v, id, "inMin", 0.0f64, -most, most)?
+                fixed[1u64] = unit_number(v, id, "inMax", 1.0f64, -most, most)?
+                fixed[2u64] = unit_number(v, id, "outMin", 0.0f64, -most, most)?
+                fixed[3u64] = unit_number(v, id, "outMax", 1.0f64, -most, most)?
+                fixed[4u64] = if unit_flag(v, id, "clamp", true)? { 1.0f32 } else { 0.0f32 }
+                if fixed[0u64] == fixed[1u64] { return .Err("${id}: inMin and inMax must differ") }
+            } else if op == 8u32 {
+                fixed[0u64] = unit_number(v, id, "tuning", 440.0f64, 220.0f64, 880.0f64)?
+            }
+        }
+        "multiFilter" => {
+            what = .MultiFilter
+            unit_fields(v, id, ["input", "mode", "hz", "q"])?
+            inputs.push(unit_input(v, id)?)
+            controls.push(control("hz", 1200.0f32, 20.0f32, 21600.0f32)?)
+            controls.push(control("q", FRAC_1_SQRT_2, 0.5f32, 25.0f32)?)
+            mode = match sound_text(v, "mode") ?? "lowpass" {
+                "lowpass" => 0u32
+                "highpass" => 1u32
+                "bandpass" => 2u32
+                "notch" => 3u32
+                _ => return .Err("${id}.mode must be lowpass, highpass, bandpass or notch")
+            }
+        }
+        "stereoDelay" => {
+            what = .StereoDelay
+            unit_fields(v, id, ["input", "left", "right", "feedback", "damping", "mix", "pingPong", "maxSeconds"])?
+            inputs.push(unit_input(v, id)?)
+            needs("left")?
+            let left = control("left", 0.25f32, 0.0f32, UNIT_MAX_DELAY)?
+            let right = if sound_part(v, "right") is .Null { left.clone_control() } else { control("right", 0.25f32, 0.0f32, UNIT_MAX_DELAY)? }
+            let most = std.f32.max(left.highest(), right.highest())
+            if !(sound_part(v, "maxSeconds") is .Null) { most = unit_number(v, id, "maxSeconds", 1.0f64, 0.001f64, UNIT_MAX_DELAY.to_f64())? }
+            controls.push(move left)
+            controls.push(move right)
+            controls.push(control("feedback", 0.32f32, 0.0f32, 0.98f32)?)
+            controls.push(control("mix", 0.25f32, 0.0f32, 1.0f32)?)
+            // Without damping the echoes keep their treble.
+            fixed[0u64] = if sound_part(v, "damping") is .Null { 1.0f32 } else {
+                let hz = unit_number(v, id, "damping", 21600.0f64, 200.0f64, 21600.0f64)?
+                1.0f32 - pe_math.libm_exp_f32(-pe_math.TAU_F32 * hz / BANK_HZ)
+            }
+            fixed[1u64] = if unit_flag(v, id, "pingPong", false)? { 1.0f32 } else { 0.0f32 }
+            fixed[2u64] = std.f32.max(bank_frames(most).to_f32(), 1.0f32)
+        }
+        "mixer" => {
+            what = .Mixer
+            unit_fields(v, id, ["inputs", "gain"])?
+            let .List { items } = sound_part(v, "inputs") else { return .Err("${id}: inputs must be a list") }
+            if items.len() == 0u64 || items.len() > UNIT_MAX_MIXER { return .Err("${id}: a mixer has 1 to ${UNIT_MAX_MIXER} inputs") }
+            controls.push(control("gain", 1.0f32, -8.0f32, 8.0f32)?)
+            for i in 0u64..items.len() {
+                let row = items[i]
+                let whose = "${id}.inputs[${i}]"
+                if row.as_str() is .Some(name) {
+                    inputs.push(name)
+                    controls.push(Control.Fixed { value: 1.0f32 })
+                    controls.push(Control.Fixed { value: 0.0f32 })
+                    continue
+                }
+                unit_fields(row, whose, ["input", "gain", "pan"])?
+                inputs.push(unit_input(row, whose)?)
+                controls.push(bank_control(sound_part(row, "gain"), 1.0f32, continuous, params, "${whose}.gain", -8.0f32, 8.0f32, extent)?)
+                controls.push(bank_control(sound_part(row, "pan"), 0.0f32, continuous, params, "${whose}.pan", -1.0f32, 1.0f32, extent)?)
+            }
+        }
+        "shaper" => {
+            what = .Shaper
+            unit_fields(v, id, ["input", "mode", "drive", "gain", "mix"])?
+            inputs.push(unit_input(v, id)?)
+            controls.push(control("drive", 1.0f32, 0.1f32, 50.0f32)?)
+            controls.push(control("gain", 1.0f32, 0.0f32, 8.0f32)?)
+            controls.push(control("mix", 1.0f32, 0.0f32, 1.0f32)?)
+            mode = match sound_text(v, "mode") ?? "tanh" {
+                "tanh" => 0u32
+                "soft" => 1u32
+                "cubic" => 2u32
+                _ => return .Err("${id}.mode must be tanh, soft or cubic")
+            }
+        }
+        "oscillator" => {
+            what = .Tone
+            unit_fields(v, id, ["wave", "hz", "phase", "modulator", "depth", "width", "sync"])?
+            mode = match sound_text(v, "wave") ?? "sine" {
+                "sine" => 0u32
+                "triangle" => 1u32
+                "sawtooth" => 2u32
+                "square" => 3u32
+                _ => return .Err("${id}.wave must be sine, triangle, sawtooth or square")
+            }
+            if mode != 3u32 && !(sound_part(v, "width") is .Null) { return .Err("${id}: only a square wave has a width") }
+            if sound_text(v, "modulator") is .Some(name) { inputs.push(name) }
+            controls.push(control("hz", 440.0f32, 0.0f32, 21600.0f32)?)
+            controls.push(control("depth", 0.0f32, 0.0f32, 20000.0f32)?)
+            controls.push(control("width", 0.5f32, 0.05f32, 0.95f32)?)
+            controls.push(trigger("sync")?)
+            let phase = unit_number(v, id, "phase", 0.0f64, -65536.0f64, 65536.0f64)?
+            fixed[0u64] = phase - std.f32.floor(phase)
+        }
+        _ => {
+            let timed = kind == "quartzGranular"
+            what = if timed { UnitKind.ClockGrains } else { UnitKind.Grains }
+            if timed {
+                unit_fields(v, id, ["file", "hz", "bpm", "beatsPerBar", "subdivisionsPerBeat", "swing", "triggerOnBeats",
+                    "triggerOnSubdivisions", "fireOnStart", "triggers", "grainDuration", "density", "pitchRatio", "timeStretch",
+                    "posJitter", "pitchJitter", "durationJitter", "timingJitter", "panSpread", "gain", "loop", "voices", "seed"])?
+            } else {
+                unit_fields(v, id, ["file", "hz", "trigger", "autoSpawn", "grainDuration", "density", "pitchRatio", "timeStretch",
+                    "posJitter", "pitchJitter", "durationJitter", "timingJitter", "panSpread", "gain", "loop", "voices", "seed"])?
+            }
+            file = sound_text(v, "file") ?? ""
+            if !file.is_empty() && !is_sound_name(file) { return .Err("${id}: invalid sample file ${file}") }
+            controls.push(if timed { Control.Fixed { value: 0.0f32 } } else { trigger("trigger")? })
+            controls.push(control("grainDuration", 0.06f32, 0.002f32, 2.0f32)?)
+            controls.push(control("density", 33.333333f32, 0.0f32, 200.0f32)?)
+            controls.push(control("pitchRatio", 1.0f32, 0.0625f32, 16.0f32)?)
+            controls.push(control("timeStretch", 1.0f32, -4.0f32, 8.0f32)?)
+            controls.push(control("gain", 1.0f32, 0.0f32, 8.0f32)?)
+            fixed[0u64] = unit_whole(v, id, "voices", 32u32, 1u32, 64u32)?.to_f32()
+            fixed[1u64] = unit_number(v, id, "hz", 220.0f64, 20.0f64, 8000.0f64)?
+            fixed[2u64] = unit_number(v, id, "posJitter", 0.0f64, 0.0f64, 5.0f64)?
+            fixed[3u64] = unit_number(v, id, "pitchJitter", 0.0f64, 0.0f64, 24.0f64)?
+            fixed[4u64] = unit_number(v, id, "durationJitter", 0.0f64, 0.0f64, 1.0f64)?
+            fixed[5u64] = unit_number(v, id, "timingJitter", 0.0f64, 0.0f64, 1.0f64)?
+            fixed[6u64] = unit_number(v, id, "panSpread", 0.0f64, 0.0f64, 1.0f64)?
+            fixed[7u64] = if unit_flag(v, id, "loop", true)? { 1.0f32 } else { 0.0f32 }
+            let own = if timed { false } else { unit_flag(v, id, "autoSpawn", sound_part(v, "trigger") is .Null)? }
+            fixed[8u64] = if own { 1.0f32 } else { 0.0f32 }
+            seed = unit_seed(v, id)?
+            if timed {
+                controls.push(control("bpm", 120.0f32, 10.0f32, 600.0f32)?)
+                clock = .Some(parse_clock(v, id)?)
+            }
+        }
+    }
+    .Ok(.Some(UnitSpec {
+        kind: what, inputs: move inputs, controls: move controls, fixed, mode, seed, clock: move clock, file, source: .None
+    }))
+}
+
+/// The highest value that a control can take.
+pub fn Control.highest(c: Control) -> f32 {
+    match c {
+        .Fixed { value } => value
+        .Curve { keys } => {
+            let most = keys[0u64].1
+            for i in 1u64..keys.len() { most = std.f32.max(most, keys[i].1) }
+            most
+        }
+        .Parameter { max_bound, .. } => max_bound
+        .Signal { hi, .. } => hi
+    }
+}
+
+/// Adds the node that a control follows to what its own node waits for.
+fn control_edge(mut out: Vec<str>, c: Control) {
+    if c is .Signal { node, .. } { out.push(node.clone()) }
+}
+
+/// Whether only the graph bank can run this graph: it has a node of this file, a control that
+/// follows a node, or reads a port.
+pub fn graph_needs_bank(v: std.json.Value) -> bool {
+    let .List { items } = sound_part(v, "nodes") else { return false }
+    for i in 0u64..items.len() {
+        if is_unit_node(items[i]) { return true }
+        for key in ["hz", "depth", "gain", "pan", "mix", "amount", "rate"] {
+            let part = sound_part(items[i], key)
+            if part.as_str() is .Some(_) || sound_text(part, "node") is .Some(_) { return true }
+        }
+    }
+    false
+}

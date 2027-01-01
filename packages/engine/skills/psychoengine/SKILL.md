@@ -56,6 +56,7 @@ Use `pe guide start` and `pe guide scripts` for pure-Venom scripting (`pe run *.
 | Undo or roll back | `tx.stage`/`tx.commit`, `revision.revert`, `models.swap` rollback receipts, `run.snapshot`/`run.seek`, automatic `checkpoint()` rollback on failed `.venom` scripts |
 | Live edit / hot reload | `runtime.preflight`/`runtime.apply` (unified multi-resource swap with reverse rollback), `models.swap`, `ui.reload`, `run.reload`, `run.intervene` (see `guide models`, `docs/live.md`) |
 | Runtime controls | `game.play` `params`/`controls`/`uiEvents`, `soundParameter` |
+| Sound that plays itself | `audio.set` with clock, counter, `adsr`, `math` and granular nodes, `f.tune_sound` for a value that one sound hears (`docs/sound-graph-nodes.md`, `docs/continuous-audio.md`) |
 | Sequences & offline film | `sequence.create`/`patch`/`sample`, `film.preview`/`plan`/`render`/`diff`/`direct` (`guide cinema`, `guide directing`) |
 | Visual & look-dev diagnostics | `view.diagnose` (native headless default), `view.buffer`, `view.compare` (incl. external `reference` PNG), `view.sheet`, `terrain.inspect` (`topo:true`), `scene.audit`, `grade.inspect`, `sky.inspect`, `runtime.capture` `hdrPoints` (see `guide diagnostics` / [diagnostics](references/diagnostics.md)) |
 | Path-traced pictures | `pathTrace` on `render.capture`, `runtime.capture` and `film.*` for slow, exact light, with `denoise` and a list of what was left out. Needs `./scripts/native.sh` once (`docs/path-tracer.md`, [preview](references/preview.md)) |

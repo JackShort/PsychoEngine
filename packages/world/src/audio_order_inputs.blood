@@ -87,10 +87,12 @@ pub struct AudioParameter {
     pub min: f32
     pub max: f32
     pub smooth_ms: f32
+    /// Setting it is a pulse of one sample, which starts something in a graph. The default is its value before and after.
+    pub trigger: bool = false
 }
 
 pub fn AudioParameter.clone_param(p: AudioParameter) -> AudioParameter {
-    AudioParameter { name: p.name.clone(), default: p.default, min: p.min, max: p.max, smooth_ms: p.smooth_ms }
+    AudioParameter { name: p.name.clone(), default: p.default, min: p.min, max: p.max, smooth_ms: p.smooth_ms, trigger: p.trigger }
 }
 
 pub fn AudioParameter.accepts(p: AudioParameter, value: f32) -> bool {
@@ -109,6 +111,12 @@ pub fn AudioParameter.validate(p: AudioParameter) -> Result<(), str> {
     .Ok(())
 }
 
+/// Only a trigger has numbers that it need not give.
+priv fn declared_number(spec: std.json.Value, key: str, trigger: bool, usual: f64) -> Option<f64> {
+    if trigger && sound_part(spec, key) is .Null { return .Some(usual) }
+    sound_number(spec, key)
+}
+
 /// Parses and validates `play.audio.parameters` in canonical sorted name order.
 pub fn parse_parameters(audio: std.json.Value) -> Result<Vec<AudioParameter>, str> {
     let out = Vec.new<AudioParameter>()
@@ -120,11 +128,18 @@ pub fn parse_parameters(audio: std.json.Value) -> Result<Vec<AudioParameter>, st
             let name = keys[i]
             if !is_sound_name(name) { return .Err("invalid audio parameter ID ${name}") }
             let spec = values[i]
-            let .Some(def) = sound_number(spec, "default") else { return .Err("audio.parameters.${name}: missing default") }
-            let .Some(lo) = sound_number(spec, "min") else { return .Err("audio.parameters.${name}: missing min") }
-            let .Some(hi) = sound_number(spec, "max") else { return .Err("audio.parameters.${name}: missing max") }
+            let trigger = match sound_part(spec, "trigger") {
+                .Null => false
+                .Bool { value } => value
+                _ => return .Err("audio.parameters.${name}: trigger must be true or false")
+            }
+            // A trigger is a pulse from 0 up to 1 unless it says more.
+            let .Some(def) = declared_number(spec, "default", trigger, 0.0f64) else { return .Err("audio.parameters.${name}: missing default") }
+            let .Some(lo) = declared_number(spec, "min", trigger, 0.0f64) else { return .Err("audio.parameters.${name}: missing min") }
+            let .Some(hi) = declared_number(spec, "max", trigger, 1.0f64) else { return .Err("audio.parameters.${name}: missing max") }
             let sm = sound_number(spec, "smoothMs") ?? 0.0f64
-            let p = AudioParameter { name: name.clone(), default: def.to_f32(), min: lo.to_f32(), max: hi.to_f32(), smooth_ms: sm.to_f32() }
+            if trigger && sm != 0.0f64 { return .Err("audio.parameters.${name}: a trigger has no smoothMs") }
+            let p = AudioParameter { name: name.clone(), default: def.to_f32(), min: lo.to_f32(), max: hi.to_f32(), smooth_ms: sm.to_f32(), trigger }
             p.validate()?
             // Insert sorted by parameter name so slot indices match Rust BTreeMap order.
             out.push(move p)

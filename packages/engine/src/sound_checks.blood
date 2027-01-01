@@ -123,13 +123,6 @@ fn check_sounds(p: Project, game: std.json.Value, said: pe_codec.SortedMap<Vec<S
     }
 }
 
-/// Valid DSP node types in `play.audio.graphs` matching `world_audio.blood` / `origin/main`.
-priv const SOUND_GRAPH_NODE_TYPES: [str; 18] = [
-    "oscillator", "noise", "sample", "envelope", "filter", "gain", "delay",
-    "reverb", "mix", "panner", "lfo", "waveshaper", "compressor", "convolver", "sub",
-    "multiply", "drive", "plugin",
-]
-
 /// A bus that the mixer does not know leaves a sound on the one that it has anyway.
 priv fn check_bus(v: std.json.Value, place: str, mut f: GameFaults) {
     let .Some(bus) = j_opt_str(v, "bus") else { return }
@@ -174,13 +167,15 @@ priv fn check_sound_graphs(p: Project, audio: std.json.Value, mut f: GameFaults)
                 f.error("broken_audio_graph", place, "Audio graph '${gid}' has ${items.len()} nodes, exceeding the 128-node budget", "Simplify the audio graph to at most 128 nodes.")
             }
             let node_ids = std.Set.new<str>()
+            let node_ids_of = std.Set.new<str>()
+            for k in 0u64..items.len() { if j_opt_str(items[k], "id") is .Some(named) { let _ = node_ids_of.insert(move named) } }
             let edges = pe_codec.SortedMap.new<Vec<str>>()
             for k in 0u64..items.len() {
                 let node = items[k]
                 let ntype = j_opt_str(node, "type") ?? ""
                 let nid = j_opt_str(node, "id") ?? "node_${k}"
-                if !ntype.is_empty() && !is_one_of(ntype, SOUND_GRAPH_NODE_TYPES) {
-                    f.error("broken_audio_graph", "${place}/${nid}", "Audio graph '${gid}' node '${nid}' has unknown type '${ntype}'", "Use a supported audio DSP node type such as oscillator, noise, sample, envelope, filter, gain, delay, reverb, or mix.")
+                if !ntype.is_empty() && !pe_plugin.is_sound_node_type(ntype) {
+                    f.error("broken_audio_graph", "${place}/${nid}", "Audio graph '${gid}' node '${nid}' has unknown type '${ntype}'", "Use a node type from docs/audio.md, such as oscillator, sample, adsr, filter, delay, clock, granular or mixer.")
                 }
                 if j_opt_str(node, "id") is .Some(explicit_id) {
                     if !node_ids.insert(explicit_id.clone()) {
@@ -189,15 +184,18 @@ priv fn check_sound_graphs(p: Project, audio: std.json.Value, mut f: GameFaults)
                 } else {
                     let _ = node_ids.insert(nid.clone())
                 }
-                if ntype == "sample" {
+                if ntype == "sample" || ntype == "granular" || ntype == "granularSynth" || ntype == "quartzGranular" {
                     check_recording(p, node, place, mut f)
                 }
                 let deps = Vec.new<str>()
-                if j_opt_str(node, "input") is .Some(inp) && !inp.is_empty() { deps.push(inp) }
-                if node.get_view("inputs") is .Some(.List { items: in_items }) {
-                    for mi in 0u64..in_items.len() {
-                        if in_items[mi] is .Str { value: dep } && !dep.is_empty() { deps.push(dep.clone()) }
+                if ntype == "plugin" {
+                    if node.get_view("inputs") is .Some(.Object { values: wired, .. }) {
+                        for mi in 0u64..wired.len() { if wired[mi] is .Str { value: dep } { deps.push(dep.clone()) } }
                     }
+                } else { deps = pe_plugin.sound_node_reads(node) }
+                // `clock.beat` is a result of `clock`, unless a node has that very name.
+                for di in 0u64..deps.len() {
+                    if !node_ids_of.contains(deps[di]) && pe_plugin.sound_port_owner(deps[di]) is .Some(owner) { deps[di] = move owner }
                 }
                 let _ = edges.insert(nid, move deps)
             }

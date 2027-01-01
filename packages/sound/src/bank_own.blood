@@ -1,0 +1,199 @@
+/// Parameters that belong to one playing sound. Every graph hears the shared values until something sets a
+/// parameter for its instance. Only then the voice gets a row of its own, which ends with it and is used again.
+namespace sound
+
+@derive(Copy)
+struct StreamSetting {
+    slot: u64
+    value: f32
+}
+
+/// All parameters as one voice hears them. What it has not set itself (`mine`) is a copy of the shared one.
+/// A pulse of its own does not take a voice away from the shared trigger.
+struct StreamOwn {
+    live: bool
+    mine: Vec<bool>
+    ramps: Vec<StreamParamRamp>
+    values: Vec<f32>
+    before: Vec<f32>
+    targets: Vec<f32>
+}
+
+/// The course of a parameter that is set at a sample. A trigger is a pulse of one sample, and one that is
+/// already in the past has had its effect.
+fn param_turn(p: AudioParameter, from: f32, to: f32, at: u64, elapsed: u64) -> StreamParamRamp {
+    if p.trigger {
+        let initial = if elapsed == 0u64 { to } else { p.default }
+        return StreamParamRamp { initial, target: p.default, start: at, length: 1u32 }
+    }
+    let length = p.glide()
+    let past = if elapsed < length.to_u64() { elapsed.to_u32() } else { length }
+    StreamParamRamp { initial: from, target: to, start: at, length: length - past }
+}
+
+/// The own values that a start brings along, by the place of their parameter
+fn GraphBank.own_settings(b: GraphBank, plan: u64, list: [SoundSetting]) -> Result<Vec<StreamSetting>, str> {
+    let out = Vec.new<StreamSetting>()
+    if list.is_empty() { return .Ok(move out) }
+    if !b.plans[plan].continuous { return .Err("only a continuous graph takes parameters") }
+    for i in 0u64..list.len() {
+        let .Some(slot) = find_parameter(b.parameters.view_of(), list[i].name) else { return .Err("unknown audio parameter ${list[i].name}") }
+        if !b.parameters[slot].accepts(list[i].value) { return .Err("audio parameter ${list[i].name} outside bounds") }
+        out.push(StreamSetting { slot, value: list[i].value })
+    }
+    .Ok(move out)
+}
+
+/// The row of a voice. Memory is only taken when more sounds than ever before have values of their own.
+priv fn BankStream.own_row(mut s: BankStream, voice: u64) -> u64 {
+    if s.voices[voice].own > 0u32 { return s.voices[voice].own.to_u64() - 1u64 }
+    let np = s.ramps.len()
+    let row = s.own.len()
+    for i in 0u64..s.own.len() { if !s.own[i].live { row = i; break } }
+    if row == s.own.len() {
+        s.own.push(StreamOwn {
+            live: true, mine: Vec.filled<bool>(np, false)
+            ramps: Vec.filled<StreamParamRamp>(np, StreamParamRamp { initial: 0.0f32, target: 0.0f32, start: 0u64, length: 0u32 })
+            values: Vec.filled<f32>(np, 0.0f32), before: Vec.filled<f32>(np, 0.0f32), targets: Vec.filled<f32>(np, 0.0f32)
+        })
+    }
+    s.own[row].live = true
+    for p in 0u64..np {
+        s.own[row].mine[p] = false
+        s.own[row].ramps[p] = s.ramps[p]
+        s.own[row].values[p] = s.values[p]
+        s.own[row].before[p] = s.before[p]
+        s.own[row].targets[p] = s.targets[p]
+    }
+    s.voices[voice].own = row.to_u32() + 1u32
+    row
+}
+
+/// The last voice starts with values of its own.
+fn BankStream.start_own(mut s: BankStream, b: GraphBank, settings: [StreamSetting], elapsed: u32) {
+    if settings.is_empty() { return }
+    let row = s.own_row(s.voices.len() - 1u64)
+    for i in 0u64..settings.len() {
+        let slot = settings[i].slot
+        let p = b.parameters[slot]
+        let rest = if p.trigger { p.default } else { settings[i].value }
+        s.own[row].mine[slot] = !p.trigger
+        s.own[row].ramps[slot] = param_turn(p, settings[i].value, settings[i].value, s.cursor, elapsed.to_u64())
+        s.own[row].values[slot] = rest
+        s.own[row].targets[slot] = rest
+    }
+}
+
+/// Sets a parameter for all sounds, or only for the ones with this instance. A voice that sleeps first lives
+/// through the time before with the old value.
+fn BankStream.set_parameter(mut s: BankStream, b: GraphBank, slot: u64, to: f32, elapsed: u64, instance: str) {
+    let p = b.parameters[slot]
+    let rest = if p.trigger { p.default } else { to }
+    let now = s.cursor
+    if instance.is_empty() {
+        for i in 0u64..s.voices.len() { s.pass_voice(i) }
+        let turn = param_turn(p, s.ramps[slot].at(now), to, now, elapsed)
+        s.ramps[slot] = turn
+        s.targets[slot] = rest
+        for i in 0u64..s.own.len() {
+            if s.own[i].mine[slot] { continue }
+            s.own[i].ramps[slot] = turn
+            s.own[i].targets[slot] = rest
+        }
+    } else {
+        let found = false
+        for i in 0u64..s.voices.len() {
+            if s.voices[i].start.instance != instance || s.voices[i].replaced || s.voices[i].has_shot { continue }
+            found = true
+            s.pass_voice(i)
+            let row = s.own_row(i)
+            s.own[row].mine[slot] = !p.trigger
+            s.own[row].ramps[slot] = param_turn(p, s.own[row].ramps[slot].at(now), to, now, elapsed)
+            s.own[row].targets[slot] = rest
+        }
+        if !found {
+            s.missed += 1u64
+            s.last_missed = instance.clone()
+            return
+        }
+    }
+    s.stirred = true
+    s.edits += 1u64
+}
+
+priv fn BankStream.pass_voice(mut s: BankStream, voice: u64) {
+    if s.voices[voice].hush.rest != .Asleep { return }
+    let own = s.voices[voice].own.to_u64()
+    let ramps = if own == 0u64 { s.ramps.view_of() } else { s.own[own - 1u64].ramps.view_of() }
+    let scratch = s.pass_vals.view_of_mut()
+    let vs = s.voices.view_of_mut()
+    vs[voice].pass(s.cursor, ramps, mut scratch)
+}
+
+/// The values of this sample, and those of the one before
+@overflow(wrap)
+fn BankStream.step_own(mut s: BankStream, at: u64) {
+    let rows = s.own.view_of_mut()
+    for i in 0u64..rows.len() {
+        if !rows[i].live { continue }
+        for p in 0u64..rows[i].ramps.len() {
+            rows[i].before[p] = rows[i].values[p]
+            rows[i].values[p] = rows[i].ramps[p].at(at)
+        }
+    }
+}
+
+/// After voices ended, their rows are free.
+fn BankStream.tidy_own(mut s: BankStream) {
+    if s.own.is_empty() { return }
+    for i in 0u64..s.own.len() { s.own[i].live = false }
+    for i in 0u64..s.voices.len() {
+        if s.voices[i].own > 0u32 { s.own[s.voices[i].own.to_u64() - 1u64].live = true }
+    }
+}
+
+/// What a voice has set itself, for the report
+fn BankStream.own_json(s: BankStream, b: GraphBank, voice: u64, mut j: SoundJson) {
+    if s.voices[voice].own == 0u32 { return }
+    let row = s.voices[voice].own.to_u64() - 1u64
+    j.raw(",\"parameters\":{")
+    let first = true
+    for p in 0u64..b.parameters.len() {
+        if !s.own[row].mine[p] { continue }
+        if !first { j.byte(44u8) }
+        first = false
+        j.key(b.parameters[p].name)
+        s.own[row].ramps[p].report(s.cursor, mut j)
+    }
+    j.byte(125u8)
+}
+
+fn StreamParamRamp.report(r: StreamParamRamp, at: u64, mut j: SoundJson) {
+    j.raw("{\"value\":")
+    j.f32_val(r.at(at))
+    j.raw(",\"target\":")
+    j.f32_val(r.target)
+    j.raw(",\"endSample\":")
+    j.u64_val(r.start + r.length.to_u64())
+    j.byte(125u8)
+}
+
+// --- The stream without a bank
+
+/// The own value of one continuous voice
+@derive(Copy)
+struct VoiceSetting {
+    slot: u64
+    ramp: ParamRamp
+}
+
+/// Sets a parameter of one voice. `shared` is the course that it has followed until now.
+fn set_voice(mut own: Vec<VoiceSetting>, slot: u64, shared: ParamRamp, to: f32, at: u64, frames: u32) {
+    for i in 0u64..own.len() {
+        if own[i].slot == slot {
+            own[i].ramp = ParamRamp { start: at, from: own[i].ramp.value(at), to, frames }
+            return
+        }
+    }
+    own.push(VoiceSetting { slot, ramp: ParamRamp { start: at, from: shared.value(at), to, frames } })
+}

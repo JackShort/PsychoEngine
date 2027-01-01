@@ -20,6 +20,26 @@ pub struct GraphPlan {
     pub samples: u32
     pub live_cost: u64
     pub delay_frames: u32
+    /// A graph that only the graph bank can run keeps its description here and its nodes there.
+    pub in_bank: bool = false
+    pub bank_files: Vec<str> = []
+}
+
+/// What the players need to know of a graph that the graph bank runs.
+pub fn GraphPlan.of_bank(id: str, v: std.json.Value, params: [AudioParameter]) -> Result<GraphPlan, str> {
+    let irs = Vec.new<PartitionedIr>()
+    let p = compile_bank_plan(id, v, params, mut irs, ConvFftPlan.new(CONV_SHORT_FFT), ConvFftPlan.new(CONV_LONG_FFT))?
+    let files = Vec.new<str>()
+    for i in 0u64..p.nodes.len() {
+        let file = bank_op_file(p.nodes[i].op)
+        if !file.is_empty() && !files.contains(file) { files.push(move file) }
+    }
+    .Ok(GraphPlan {
+        id: p.id.clone(), duration: p.duration, continuous: p.continuous, gain: p.gain, pan: p.pan, fade: p.fade
+        seed: p.seed, bus: p.bus, range: p.range, priority: p.priority, spatial: parse_emitter(sound_part(v, "spatial"))
+        nodes: Vec.new<GraphNode>(), order: Vec.new<u64>(), inputs: Vec.new<Vec<u64>>(), samples: p.samples
+        live_cost: p.live_cost, delay_frames: p.delay_frames, in_bank: true, bank_files: move files
+    })
 }
 
 pub fn GraphPlan.clone_plan(p: GraphPlan) -> GraphPlan {
@@ -37,12 +57,13 @@ pub fn GraphPlan.clone_plan(p: GraphPlan) -> GraphPlan {
         id: p.id.clone(), duration: p.duration, continuous: p.continuous, gain: p.gain, pan: p.pan
         fade: p.fade, seed: p.seed, bus: p.bus, range: p.range, priority: p.priority, spatial: p.spatial
         nodes: move nodes, order: move order, inputs: move inputs, samples: p.samples
-        live_cost: p.live_cost, delay_frames: p.delay_frames
+        live_cost: p.live_cost, delay_frames: p.delay_frames, in_bank: p.in_bank, bank_files: p.bank_files.clone()
     }
 }
 
 /// Returns all project recording file IDs referenced by `sample` or convolution `ir.file` nodes.
 pub fn GraphPlan.sample_ids(p: GraphPlan) -> Vec<str> {
+    if p.in_bank { return p.bank_files.clone() }
     let out = Vec.new<str>()
     for i in 0u64..p.nodes.len() {
         let name = match p.nodes[i].op {
