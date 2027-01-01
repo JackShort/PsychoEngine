@@ -1,0 +1,92 @@
+/// What the evaluator does with an animation graph and with a ragdoll: the clips of a graph become the base
+/// pose, and the bones of a ragdoll go over the finished pose by their share.
+namespace world
+
+/// Whether it can be seen
+@inline(always)
+priv fn GraphSample.counts(s: GraphSample) -> bool { s.weight > 0.0f32 && std.f32.is_finite(s.seconds) }
+
+/// Whether the clips of a graph are the base pose, so that nobody has to sample the clip of the actor.
+pub fn ActorLook.blends_graph(p: ActorLook) -> bool {
+    let .Some(shared) = p.animation else { return false }
+    let .Some(graph) = shared.view().graph else { return false }
+    for s in graph.view().samples { if s.counts() { return true } }
+    false
+}
+
+/// The base pose at `seconds` of a clip, which a graph takes from its own clips in `controlled`.
+pub fn RigPose.begin(mut p: RigPose, r: Rig, tracks: RigTracks, look: ActorLook, clip: Option<u64>, seconds: f32, looping: bool) {
+    if !look.blends_graph() { p.turn_to(r, tracks, clip, seconds, looping) }
+}
+
+/// Folds the clips in their order, each against all before it. That is the weighted mean for everything that
+/// moves in a line, and it never holds more than two skeletons. A clip that the model does not have holds the
+/// pose as it was modelled for its share.
+fn RigPose.fold_graph(mut p: RigPose, r: Rig, tracks: RigTracks, samples: [GraphSample], mut stats: RigMotion) {
+    let total = 0.0f32
+    let next = RigPose.none()
+    for s in samples {
+        if !s.counts() { continue }
+        let clip = r.clip(s.clip)
+        if clip is .None { stats.missing_clips += 1u64 }
+        if total > 0.0f32 {
+            next.turn_to(r, tracks, clip, s.seconds, s.looping)
+            let share = s.weight / (total + s.weight)
+            for i in 0u64..p.locals.len() { p.locals[i] = BoneTrs.lerp(p.locals[i], next.locals[i], share) }
+            for i in 0u64..p.weights.len() {
+                for j in 0u64..p.weights[i].len() {
+                    let a = p.weights[i][j]
+                    p.weights[i][j] = a + (next.weights[i][j] - a) * share
+                }
+            }
+            stats.fades += 1u64
+        } else {
+            p.turn_to(r, tracks, clip, s.seconds, s.looping)
+        }
+        total += s.weight
+    }
+}
+
+/// Turns the bones of the model toward those of its ragdoll, which are in the world, by the weight of the
+/// ragdoll and the share of each bone. All other bones keep their place on their parent. A bone that the
+/// model does not have, or has twice, is counted and left alone.
+fn RigPose.with_ragdoll(mut p: RigPose, r: Rig, doll: RagdollBlend, model: pe_math.Mat4, mut stats: RigMotion) {
+    let weight = pe_math.f32_clamp(doll.weight, 0.0f32, 1.0f32)
+    let bones = doll.bones.view()
+    if !(weight > 0.0f32) || bones.is_empty() { return }
+    let inverse = anim_mat4_inverse(model)
+    if !anim_mat4_is_finite(inverse) { return }
+    let (_, frame, _) = inverse.to_scale_rotation_translation()
+    let none = bones.len()
+    let bone_at = Vec.filled<u64>(r.nodes.len(), none)
+    let first = r.nodes.len()
+    for k in 0u64..bones.len() {
+        let node = r.driven_node(bones[k].node) ?? r.nodes.len()
+        if node >= r.nodes.len() || !(r.nodes[node].matrix is .None) || bone_at[node] != none {
+            stats.unresolved += 1u64
+            continue
+        }
+        bone_at[node] = k
+        first = std.num.min(first, node)
+    }
+    for i in first..r.nodes.len() {
+        let parent = match r.nodes[i].parent { .Some(up) => p.nodes[up], .None => pe_math.Mat4.identity() }
+        if bone_at[i] != none {
+            let bone: view RagdollBone = bones[bone_at[i]]
+            let share = pe_math.f32_clamp(weight * bone.share, 0.0f32, 1.0f32)
+            if share > 0.0f32 {
+                let (_, space, _) = parent.to_scale_rotation_translation()
+                let target = space.conjugate().mul_quat(frame).mul_quat(pe_math.Quat.from_array(bone.rotation))
+                p.locals[i].rotation = pe_math.Quat.from_array(p.locals[i].rotation).slerp(target, share).normalize().to_array()
+                if bone.translation is .Some(at) {
+                    let on_parent = anim_mat4_inverse(parent).transform_point3(inverse.transform_point3(pe_math.Vec3.from_array(at)))
+                    if on_parent.is_finite() {
+                        p.locals[i].translation = pe_math.Vec3.from_array(p.locals[i].translation).lerp(on_parent, share).to_array()
+                    }
+                }
+                stats.ragdoll += 1u64
+            }
+        }
+        p.nodes[i] = parent.mul_mat4(r.nodes[i].matrix ?? standing(p.locals[i]))
+    }
+}

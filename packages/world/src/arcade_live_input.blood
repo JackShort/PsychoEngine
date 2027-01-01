@@ -351,17 +351,6 @@ priv fn mover_entity_player_seat(e: Entity) -> Option<u32> {
     .None
 }
 
-priv fn arcade_set_graph_param(mut list: Vec<NamedWeight>, name: str, value: f32) {
-    for i in 0u64..list.len() {
-        if list[i].name == name {
-            list[i].value = value
-            return
-        }
-    }
-    list.push(NamedWeight { name: name.clone(), value })
-    sort_named_weights(mut list)
-}
-
 priv fn Arcade.default_player_mover_input(
     a: Arcade,
     seat: u32,
@@ -510,25 +499,24 @@ fn Arcade.step_movers(mut a: Arcade, dt: f32, tick: u32) -> Result<(), str> {
         // Sync `Locomotion.sync_from_mover` (for motion-matched actors) and animation graph
         // parameters (`speed`, `grounded`, `crouch`, `mode`) for anim-graph actors on the SAME tick!
         let has_loco_model = a.timelines.require_locomotion(id) is .Ok(_)
-        let has_existing_loco = match a.poses.get_view(id) {
+        let (has_existing_loco, graph_id): (bool, Option<str>) = match a.poses.get_view(id) {
             .Some(p) => match p.look.animation {
                 .Some(ac) => {
                     let av: view Animation = ac.view()
-                    av.locomotion is .Some(_)
+                    (av.locomotion is .Some(_), match av.graph { .Some(m) => .Some(m.view().id.clone()), .None => .None })
                 }
-                .None => false
+                .None => (false, .None)
             }
-            .None => false
+            .None => (false, .None)
         }
-        let has_anim_graph = a.runtime.anim_graphs.contains(id)
-        if has_loco_model || has_existing_loco || has_anim_graph {
+        // A graph and a search for poses cannot both choose the clip.
+        let walks = (has_loco_model || has_existing_loco) && graph_id is .None
+        let graph: Option<view AnimGraph> = match graph_id { .Some(name) => a.timelines.graphs.get_view(name), .None => .None }
+        if walks || graph is .Some(_) {
             let hspeed = std.f32.sqrt(
                 out.desired_linear_vel[0u64] * out.desired_linear_vel[0u64]
                 + out.desired_linear_vel[2u64] * out.desired_linear_vel[2u64],
             )
-            let grounded_f = if out.grounded { 1.0f32 } else { 0.0f32 }
-            let crouch_f = if out.mode == .Crouching { 1.0f32 } else { 0.0f32 }
-            let mode_f = out.mode.tag().to_f32()
             if a.poses.ref_of(id) is .Some(who) {
                 let _ = a.poses.edit(who, |mut look: ActorLook| -> () {
                     let anim = match look.animation.take() {
@@ -536,7 +524,7 @@ fn Arcade.step_movers(mut a: Arcade, dt: f32, tick: u32) -> Result<(), str> {
                         .None => std.Cow.new(Animation {})
                     }
                     let aown = anim.edit()
-                    if has_loco_model || has_existing_loco {
+                    if walks {
                         let loco = match aown[0u64].locomotion.take() {
                             .Some(l) => move l
                             .None => Locomotion.default()
@@ -544,11 +532,10 @@ fn Arcade.step_movers(mut a: Arcade, dt: f32, tick: u32) -> Result<(), str> {
                         loco.sync_from_mover(out)
                         aown[0u64].locomotion = .Some(move loco)
                     }
-                    if has_anim_graph {
-                        arcade_set_graph_param(mut aown[0u64].graph_params, "speed", hspeed)
-                        arcade_set_graph_param(mut aown[0u64].graph_params, "grounded", grounded_f)
-                        arcade_set_graph_param(mut aown[0u64].graph_params, "crouch", crouch_f)
-                        arcade_set_graph_param(mut aown[0u64].graph_params, "mode", mode_f)
+                    if graph is .Some(g) && aown[0u64].graph is .Some(now) {
+                        let machine = now.get()
+                        g.hear_mover(mut machine, hspeed, out.grounded, out.mode == .Crouching, out.mode.tag().to_f32())
+                        aown[0u64].graph = .Some(std.Cow.new(move machine))
                     }
                     look.animation = .Some(move anim)
                 })
