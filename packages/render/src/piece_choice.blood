@@ -414,7 +414,7 @@ fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner, mut 
             let stamped = keeps || sent.hits.near || sent.hits.sun != 0u32
             let hoist_skin = model.pieces[i].skinned && place == world
             if keeps {
-                let info = MakePartInfo { strands: part.strands, held: part.held, decals: part.decals, casts: part.casts, baked: part.baked }
+                let info = MakePartInfo { strands: part.strands, held: part.held, decals: part.decals, casts: part.casts, baked: part.baked, solid_fade: part.solid_fade }
                 make_piece_into(info, part.baked_at, paint, f, who, now, model, i, state, base, place, sent, opacity, color, shade, haze, pose, stamped, hoist_skin, (part.high, part.step), mut skin_rows, mut skin_prefix, mut part.made[i])
                 part.pieces[i].ready = true
                 part.pieces[i].shows = true
@@ -481,6 +481,7 @@ priv struct MakePartInfo {
     decals: bool
     casts: bool
     baked: u32
+    solid_fade: bool
 }
 
 /// Works out how a piece looks directly into `out`, avoiding a 336-byte return copy on retained parts.
@@ -488,7 +489,9 @@ priv fn make_piece_into(info: MakePartInfo, baked_at: [pe_math.Mat4], paint: vie
     let piece: view ModelPiece = model.pieces[i]
     let strand = piece.hair == .Strands
     // A strand has no test of its own. The slot tells the shader what it is and how far it has faded in.
-    let cutoff = if strand { -pe_math.f32_clamp(info.strands, 0.015625f32, 1.0f32) } else { paint.cutoff }
+    // A part that stays solid while it fades takes its strands along: fewer of them cover the pixel.
+    let (shown, opacity) = if strand { strand_cover(info.strands, opacity, info.solid_fade) } else { (0.0f32, opacity) }
+    let cutoff = if strand { -shown } else { paint.cutoff }
     let glow = paint.shines(color, state)
     let depth = 0.0f32
     let pane: Option<GlassPane> = .None
@@ -521,7 +524,7 @@ priv fn make_piece_into(info: MakePartInfo, baked_at: [pe_math.Mat4], paint: vie
         custom[2u64] |= fine << ROW_FINE_FLUTTER
     }
     // The see-through pass would light every layer of its inside, and drop its depth.
-    let grain = paint.solid_fade && opacity < 0.9999f32 && !strand && !paint.blend && paint.transmission <= 0.0f32
+    let grain = (paint.solid_fade || info.solid_fade) && opacity < 0.9999f32 && !strand && !paint.blend && paint.transmission <= 0.0f32
     if grain { custom[2u64] |= ROW_SOLID_FADE }
     let wear = paint.worn(state.wear)
     let rows = if hoist_skin {
@@ -624,7 +627,7 @@ priv fn make_piece_into(info: MakePartInfo, baked_at: [pe_math.Mat4], paint: vie
 /// Works out how a piece looks. Its shadow gets a number only if anybody asks for it.
 fn ActorPart.make(part: ActorPart, paint: view PiecePaint, f: ListFrame, who: PieceOwner, now: view PartNow, model: DrawModel, i: u64, state: view ActorState, base: u32, place: pe_math.Mat4, sent: view PieceSent, opacity: f32, color: pe_math.Vec3, shade: f32, haze: bool, pose: u64, stamped: bool, hoist_skin: bool, level: (bool, u8), mut skin_rows: Option<[[f32; 4]; 3]>, mut skin_prefix: Option<u64>) -> MadePiece {
     let out = MadePiece.none()
-    let info = MakePartInfo { strands: part.strands, held: part.held, decals: part.decals, casts: part.casts, baked: part.baked }
+    let info = MakePartInfo { strands: part.strands, held: part.held, decals: part.decals, casts: part.casts, baked: part.baked, solid_fade: part.solid_fade }
     make_piece_into(info, part.baked_at, paint, f, who, now, model, i, state, base, place, sent, opacity, color, shade, haze, pose, stamped, hoist_skin, level, mut skin_rows, mut skin_prefix, mut out)
     out
 }
