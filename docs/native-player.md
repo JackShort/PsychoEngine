@@ -581,7 +581,7 @@ The same thing by hand, for an exported game:
 ./game/dist/native/<project-id> --route ./game/routes/walk.json --report report.json
 ```
 
-`report.json` holds `digest`, `tick`, `status`, `receipts`, `recording`, `checkpoints`, `restored` and `verdict`. The checks after the route play it about five times more. For a recording or a timing of a long route, set `"checks": false` in its file: the verdict is then `unchecked`. `pace` lists the median, 95th percentile and longest tick of every 600 ticks, or of as many as `"paceTicks"` says. A game that fills up slowly is judged by its last rows.
+`report.json` holds `digest`, `tick`, `status`, `receipts`, `recording`, `checkpoints`, `restored` and `verdict`. The checks after the route play it about five times more. For a recording or a timing of a long route, set `"checks": false` in its file: the verdict is then `unchecked`. `pace` lists the median, 95th percentile and longest tick of every 600 ticks, or of as many as `"paceTicks"` says. A game that fills up slowly is judged by its last rows. `"threads": 1` computes the game on one thread. The digest stays the same, and the times then show the whole work of a tick.
 
 **A played session.** In a scripted window run, a `record` step writes the inputs so far with the digest they led to. Feeding that recording back as an inline route, with `expect.digest` set to the window's digest, shows that a headless run given only the window's inputs reaches the same state.
 
