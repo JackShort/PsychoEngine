@@ -625,20 +625,6 @@ pub fn LoadingBarrier.report(b: LoadingBarrier) -> LoadingReport {
 // The painter
 // ---------------------------------------------------------------------------
 
-/// How much of the last picture each surface covers. A film counts a quarter of it at least: a burst may
-/// start in any picture, and its film has to be there for the first one. Decals count with what they cover.
-pub fn Painter.texture_demand(t: Painter) -> Vec<f32> {
-    let out = if t.scene.is_empty() { Vec.filled<f32>(art.MAX_LAYERS, 0.0f32) } else { t.scene[0u64].lists.demand.scores.clone() }
-    let row = |i: u64| -> pe_math.Vec4 { t.last.row_at(OFF_FRAME_CLIP + i * 16u64) }
-    t.decal_demand(pe_math.Mat4.from_cols(row(0u64), row(1u64), row(2u64), row(3u64)), mut out)
-    if t.particles.is_empty() { return out }
-    for film in t.particles[0u64].flights.films {
-        let slot = film.ids[0u64].to_u64()
-        if slot > 0u64 && slot <= out.len() { out[slot - 1u64] = pe_math.f32_max(out[slot - 1u64], 0.25f32) }
-    }
-    out
-}
-
 /// Loads maps for as long as a picture may take, and never waits for a file. Call it before each
 /// `draw`. `others` is how many other files the game reads at the moment.
 pub fn Painter.load_textures(mut t: Painter, mut k: Keeper, mut feed: TextureFeed, mut files: art.PackFiles, others: u64) fails { KeepError, pe_gpu_abi.AbiError } {
@@ -655,39 +641,6 @@ pub fn Painter.load_textures(mut t: Painter, mut k: Keeper, mut feed: TextureFee
         }
     }
     feed.stream(mut t.wear, mut k, mut files, covers.view_of(), others)?
-}
-
-/// How much of a picture the models cover that it was made with.
-priv fn Picture.texture_demand(p: Picture) -> Vec<f32> {
-    let sight = p.lens.sight()
-    let eyes = ListSight.of(ListView { eye: p.lens.eye, clip: sight.clip, px: sight.pixels, compact: p.tier.is_compact() })
-    let asks: Vec<TextureAsk> = []
-    let over: Vec<[Option<u32>; 2]> = Vec.filled<[Option<u32>; 2]>(art.MAX_LAYERS, [.None, .None])
-    for i in 0u64..p.textures.all.len() { over[p.textures.all[i].layer.slot.to_u64()] = [p.textures.all[i].layer.relief, p.textures.all[i].layer.layer] }
-    for i in 0u64..p.models.placed.len() {
-        let one = p.models.placed[i]
-        let slot = |n: u32| -> Option<u32> { if n < NO_TEXTURE { .Some(n) } else { .None } }
-        let (color, glow) = (slot(one.look.texture), slot(one.look.glow_map))
-        // What the code of its own material samples lies on it too.
-        let own = Vec.new<u32>()
-        if !p.own.is_empty() { p.own[0u64].table.surfaces(one.look.custom[0u64], one.look.custom[1u64], mut own) }
-        if color is .None && glow is .None && own.is_empty() { continue }
-        let (_, bounds) = one.boxes_of(p.models.meshes[one.mesh.to_u64()], p.models.joints)
-        eyes.ask(0u64, mut asks, bounds, one.look.opacity, color, glow, false)
-        for layer in own { if color != .Some(layer) { eyes.ask(0u64, mut asks, bounds, one.look.opacity, .Some(layer), .None, false) } }
-        if color is .Some(n) { for more in over[n.to_u64()] { eyes.ask(0u64, mut asks, bounds, one.look.opacity, more, .None, false) } }
-    }
-    let d = TextureDemand.new()
-    d.settle(asks.view_of())
-    // The decals of this picture, as `Painter.draw` is going to lay them.
-    if !p.air.decals.is_empty() || !p.air.marks.is_empty() {
-        let none: Vec<SceneModels> = []
-        let bearers = p.air.project_bearers(mut none)
-        let laid = GroundDecals.new(p.tier.is_compact())
-        let _ = laid.update(true, true, [p.lens.target.x, p.lens.target.z], p.air.decals.view_of(), p.air.marks.view_of(), bearers.view_of(), p.air.tick)
-        laid.demand(sight.clip, mut d.scores)
-    }
-    d.scores
 }
 
 /// Bytes that `Painter.load_finest` puts on the stream before it lets the caller send it
