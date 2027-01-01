@@ -164,16 +164,31 @@ priv fn live_check_pair(
     .Ok(())
 }
 
+/// What the check of the fitted colliders of a project found.
+pub struct LiveFits {
+    /// The fits whose source has changed since
+    rows: Vec<std.json.Value> = []
+    /// What could not be read. A fit that depends on it may be missing in `rows` or be there for a wrong reason.
+    faults: Vec<LiveFitFault> = []
+}
+
+pub struct LiveFitFault {
+    /// The entity, or none if it is something else
+    id: Option<str>
+    why: str
+}
+
 priv fn live_check_fits(old: std.json.Value, next: std.json.Value, keep: bool, mut review: LiveReview) {
-    let .List { items: current } = live_fit_rows(next) else { return }
-    if current.len() == 0u64 { return }
-    let .List { items: prior } = live_fit_rows(old) else { return }
-    for i in 0u64..current.len() {
-        let row = current[i]
-        let seen = false
-        for j in 0u64..prior.len() {
-            if prior[j] == row { seen = true; break }
-        }
+    let current = live_fit_rows(next)
+    for fault in current.faults {
+        let warning = live_issue("", "unreadable_fit_source", fault.id, "${fault.why}. The fitted colliders that depend on it cannot be checked. Correct it, or set keepCollider to retain them.")
+        if keep { review.warnings.push(move warning) } else { review.issues.push(move warning) }
+    }
+    if current.rows.is_empty() { return }
+    let before = live_fit_rows(old)
+    for row in current.rows {
+        // What the older project hides does not tell which fits were stale already
+        let seen = before.faults.is_empty() && for earlier in before.rows { if earlier == row { break true } } else { false }
         if seen { continue }
         let warning = live_issue("", "stale_collision_fit", engine.j_opt_str(row, "id"), "A fitted collider references the previous mesh. Set keepCollider to retain it, then regenerate with geometry.fit when needed.")
         cli_set_member(mut warning, "fit", row.clone())
@@ -316,14 +331,28 @@ priv fn live_fit_matches(p: engine.Project, index: u64, source: std.json.Value, 
     true
 }
 
-priv fn live_fit_without_pcg(doc: std.json.Value) -> std.json.Value {
-    let rows = Vec.new<std.json.Value>()
-    let .Some(scene) = doc.get_view("scene") else { return cli_list_value(move rows) }
-    let .Some(.Object { keys, values }) = scene.get_view("recipes") else { return cli_list_value(move rows) }
-    let .Ok(p) = engine.Project.from_json(live_encoded(doc)) else { return cli_list_value(move rows) }
+priv fn live_fit_without_pcg(doc: std.json.Value) -> LiveFits {
+    let fits = LiveFits {}
+    let .Some(scene) = doc.get_view("scene") else { return fits }
+    let .Some(.Object { keys, values }) = scene.get_view("recipes") else { return fits }
+    let any = for i in 0u64..keys.len() { if engine.j_opt_str(values[i], "kind") == .Some("collision") { break true } } else { false }
+    if !any { return fits }
+    let p = match engine.Project.from_json(live_encoded(doc)) {
+        .Ok(read) => move read
+        .Err(why) => {
+            fits.faults.push(LiveFitFault { id: .None, why: "Cannot read the project: ${why.message}" })
+            return fits
+        }
+    }
     let terrain = world.Terrain.default()
-    if doc.get_view("game") is .Some(game) && game.get_view("terrain") is .Some(v) {
-        if world.Terrain.from_text(live_encoded(v)) is .Ok(value) { terrain = move value }
+    if doc.get_view("game") is .Some(game) && game.get_view("terrain") is .Some(v) && v.is_object() {
+        match world.Terrain.from_text(live_encoded(v)) {
+            .Ok(value) => { terrain = move value }
+            .Err(issues) => {
+                let first = if issues.is_empty() { "" } else { "${issues[0u64].path} ${issues[0u64].message}" }
+                fits.faults.push(LiveFitFault { id: .None, why: "The terrain of game.json is not right: $first" })
+            }
+        }
     }
     for i in 0u64..keys.len() {
         let key = keys[i]
@@ -360,7 +389,7 @@ priv fn live_fit_without_pcg(doc: std.json.Value) -> std.json.Value {
         row.push("shapeCount", live_field(info, "shapeCount"))
         row.push("digest", live_field(info, "digest"))
         row.push("issues", cli_list_value(move issues))
-        rows.push(row.finish())
+        fits.rows.push(row.finish())
     }
-    cli_list_value(move rows)
+    fits
 }
