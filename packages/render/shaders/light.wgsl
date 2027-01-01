@@ -64,11 +64,24 @@ fn add_probe(sum:ptr<function,ProbeLight>,pos_w:u32,sh0:vec4u,sh1_xy:vec2u,n:vec
 // from a bright spot: each bump of a floor beside a lamp would have a black side.
 // What the axes that it faces get, each by its share, is never too little there.
 const PROBE_LEAST:f32=.6;
+// The balance is one number for all colours, and the light of a fire beside moonlight on stone
+// comes from fewer sides than the rest. So its red has more of a balance than that number says:
+// a wall that turns away loses more red than ever reached it and goes green, and one that faces
+// the fire gets too little. What is known is how far each colour leans to one side. A quarter of
+// what it leans more than the whole does goes back to it, and then no colour of a surface has
+// less than a part of what it has in the light from all sides. The brightness stays as it is.
+const PROBE_LEAN:f32=.25;
+const PROBE_TINT:f32=.45;
 fn probe_light(even:vec3f,sum:ProbeLight,n:vec3f)->vec3f{
    let s=n*abs(n);
    let along=even+n.x*sum.x+n.y*sum.y+n.z*sum.z;
    let least=PROBE_LEAST*(even+s.x*sum.x+s.y*sum.y+s.z*sum.z);
-   return max(vec3f(0.),max(along,least));
+   let all=max(along,least);
+   let share=luma(all)/max(1e-9,luma(even));
+   let whole=even*max(0.,share);
+   let leaning=all+(PROBE_LEAN*clamp(2.5*(share-1.),-1.,1.))*(all-even*share);
+   let short=max(vec3f(0.),PROBE_TINT*whole-leaning)/max(vec3f(1e-9),whole-leaning);
+   return max(vec3f(0.),mix(leaning,whole,min(1.,max(short.x,max(short.y,short.z)))));
 }
 // Light on a surface facing `n` from a probe that a bake left. Those are kept in files with a
 // single balance, in the upper twelve bits of the last word: how much more comes from above and
