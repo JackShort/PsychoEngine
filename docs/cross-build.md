@@ -10,9 +10,9 @@ Use `scripts/cross_build.py` as a child of the release workflow or for a single 
 | `windows-x64` | `x86_64-pc-windows-gnu` | `pe.exe` |
 | `wasm32` | `wasm32-unknown-unknown` | `player_bg.wasm` |
 
-On Windows itself `windows-x64` is built for `x86_64-pc-windows-msvc`. `wasm32` always builds the browser player, with `scripts/wasm.sh`.
+On Windows itself `windows-x64` is built for `x86_64-pc-windows-msvc`. Elsewhere the script plans it but refuses to build it: the compiler makes programs for Windows with Microsoft's libraries only and knows no `-windows-gnu` target. `wasm32` always builds the browser player, with `scripts/wasm.sh`.
 
-Start with Python 3.9 or later, the Mac SDK and the Venom that this branch names in `scripts/venom.pin`. `scripts/get-venom.sh` installs it. Put Zig on `PATH` for Linux or Windows. Use `scripts/with-env` to select the workspace tools when needed.
+Start with Python 3.9 or later, the Mac SDK and the Venom that this branch names in `scripts/venom.pin`. `scripts/get-venom.sh` installs it. Put Zig on `PATH` for Linux. Use `scripts/with-env` to select the workspace tools when needed.
 
 ## Inspect and prepare
 
@@ -46,24 +46,18 @@ The child checks the architecture in each executable's header, then scans for le
 
 ## The desktop player
 
-`--package desktop` builds the [desktop player](native-player.md), `psychoengine-player`, in place of the CLI. `--check` runs `venom check --all-errors` on the package: it type-checks, links nothing and delivers no file. The JSON plan reports the mode as `check`.
+`--package desktop` builds the [desktop player](native-player.md), `psychoengine-player`, in place of the CLI. `--check` runs `venom check --all-errors` on the package: it type-checks for the system it runs on, whatever `--target` says, links nothing and delivers no file. For Windows it is refused elsewhere, because it would say nothing about Windows. The JSON plan reports the mode as `check`.
 
 ```sh
 python3 -B scripts/cross_build.py --package desktop \
-  --target windows-x64 --output target/windows-x64/psychoengine-player.exe
+  --target linux-x64 --output target/linux-x64/psychoengine-player
 python3 -B scripts/cross_build.py --package desktop --check \
   --target linux-x64 --output target/linux-x64/psychoengine-player
 ```
 
-To export games, use [`scripts/native.sh --target windows-x64`](native-player.md#export-for-windows-from-a-mac). It calls this command, then writes the notices and the receipt that `export.native` checks.
+To export games, use `scripts/native.sh --target linux-x64`. It calls this command, then writes the notices and the receipt that `export.native` checks. For Windows, [take the player from a PC](native-player.md#export-for-windows-from-a-mac).
 
-A Windows player also needs Microsoft's `dxcompiler.dll` beside it for Direct3D 12. A Mac has no copy of it. Unpack a DXC release and name its folder when you build the player. The script reads the DLL without running it.
-
-```sh
-PSYCHOENGINE_DXC_DIR=path/to/unpacked-dxc ./scripts/native.sh --target windows-x64
-```
-
-Without that folder the script takes the release it names itself, from its cache or from the net. [The desktop player](native-player.md#direct3d-12-and-its-shader-compiler) says which release to use.
+A Windows player also needs Microsoft's `dxcompiler.dll` beside it for Direct3D 12. To use one of your own, unpack a DXC release and name its folder in `PSYCHOENGINE_DXC_DIR` when you build the player. The script reads the DLL without running it. Without that folder the script takes the release it names itself, from its cache or from the net. [The desktop player](native-player.md#direct3d-12-and-its-shader-compiler) says which release to use.
 
 **Main-thread stack.** Windows reads its size from the executable. A Mac and Linux give 8 MiB. The child reads the reserve from the PE header and refuses a file with less than 8 MiB. `scripts/build.sh` and `scripts/native.sh` do the same for an MSVC build. To read it yourself, run `python3 -B scripts/release_env.py stack FILE.exe`.
 

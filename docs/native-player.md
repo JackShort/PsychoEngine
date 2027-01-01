@@ -43,13 +43,13 @@ In an agent session, build as for the web and call `export.native` with an unuse
 
 ## Export for Windows from a Mac
 
-Build the Windows player once. It needs [Zig](https://ziglang.org), which links it (`brew install zig`), and the graphics library [built for Windows](cross-build.md#inspect-and-prepare) in `ffi/wgpu/lib`.
+Build the Windows player once, on a Windows PC and from the same sources. The compiler makes programs for Windows with Microsoft's libraries only, so a Mac cannot build it.
 
 ```sh
-./scripts/native.sh --target windows-x64
+./scripts/native.sh
 ```
 
-The game then runs on PCs with a Vulkan driver. For Direct3D 12 as well, unpack a DXC release and name its folder in the same command: `PSYCHOENGINE_DXC_DIR=path/to/unpacked-dxc ./scripts/native.sh --target windows-x64`. A Mac has no copy of its own. See [Direct3D 12](#direct3d-12-and-its-shader-compiler).
+Copy the PC's `target/native/` folder to `target/native/windows-x64/` on the Mac. The copy is complete with the player, the notices, the receipt and the [shader compiler for Direct3D 12](#direct3d-12-and-its-shader-compiler).
 
 Then name the platform when you export:
 
@@ -70,7 +70,6 @@ Copy the whole folder to a Windows 10 or 11 PC and open the `.exe`. Its `content
 | Player | How to get it |
 | --- | --- |
 | This machine | `scripts/native.sh` writes it to `target/native/`. |
-| `windows-x64`, on a Mac | `scripts/native.sh --target windows-x64` writes it to `target/native/windows-x64/`. |
 | Any other | Run `scripts/native.sh` on such a machine, then copy its `target/native/` folder to `target/native/<target>/` here. The copy is complete with the player, the notices and the receipt. |
 
 `ENGINE_NATIVE_PLAYER=/path/to/psychoengine-player` names a player kept elsewhere, with its notices and receipt beside it. It is used for the platform it runs on, and is the default when no `target` is given.

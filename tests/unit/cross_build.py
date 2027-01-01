@@ -165,6 +165,18 @@ class CrossBuild(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cross.parse(["--target", LINUX_X64, "--output", "x", "--check", "--dry-run"])
 
+    def test_windows_is_refused_elsewhere_with_the_way_that_works(self):
+        with mock.patch.object(cross.release_env, "tool_environment", return_value=self.tool_env()), \
+             mock.patch.object(cross, "host_target", return_value=MAC_ARM), \
+             mock.patch.object(cross.shutil, "which", return_value="/opt/homebrew/bin/tool"), \
+             mock.patch.object(cross, "read", return_value="blood 0.0.26"), \
+             mock.patch.object(cross.subprocess, "run") as run:
+            for more in ([], ["--check"]):
+                with self.assertRaisesRegex(ValueError, "on a Windows PC.*target/native/windows-x64"):
+                    cross.build(self.options(WIN, "--package", "desktop", *more))
+            self.assertEqual(cross.build(self.options(WIN, "--dry-run"))["target"], WIN)
+            run.assert_not_called()
+
     def test_known_headers_and_wrong_cpu(self):
         path = self.root / "bin"
         # macOS ARM64 Mach-O
@@ -288,6 +300,7 @@ class CrossBuild(unittest.TestCase):
         output.write_bytes(b"old application")
         p = dict(
             target=MAC_ARM,
+            triple="aarch64-apple-darwin",
             package="engine",
             output=str(output),
             artifact=str(self.lab / "out/macos-arm64/engine"),
