@@ -19,10 +19,6 @@ pub const TLS_BACKEND_NONE: u32        = 0u32
 pub const TLS_BACKEND_OPENSSL: u32     = 1u32
 pub const TLS_BACKEND_BORINGSSL: u32   = 2u32
 
-pub const QUIC_BACKEND_NONE: u32        = 0u32
-pub const QUIC_BACKEND_MSQUIC: u32      = 1u32
-pub const QUIC_BACKEND_QUICHE: u32      = 2u32
-pub const QUIC_BACKEND_BUILTIN_UDP: u32 = 3u32
 
 pub const RTC_BACKEND_NONE: u32         = 0u32
 pub const RTC_BACKEND_LIBDC: u32        = 1u32
@@ -32,8 +28,6 @@ pub const OPUS_BACKEND_NONE: u32        = 0u32
 pub const OPUS_BACKEND_LIBOPUS: u32     = 1u32
 pub const OPUS_BACKEND_ADPCM: u32       = 2u32
 
-pub const QUIC_FLAG_PACING: u32         = 1u32
-pub const QUIC_FLAG_STRICT_PACING: u32  = 2u32
 
 pub const RTC_POLICY_ALL: u32           = 0u32
 pub const RTC_POLICY_RELAY: u32         = 1u32
@@ -52,11 +46,11 @@ pub const TLS_VER_1_3: u32              = 0x0304u32
 @repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
 pub struct PeNetCaps {
     pub tls_backend: u32
-    pub quic_backend: u32
+    pub dtls: u32
     pub has_udp: u32
     pub has_tcp: u32
     pub tls_version_num: u32
-    pub quic_abi_version: u32
+    pub _pad: u32
     pub max_datagram_bytes: u32
     pub flags: u32
 }
@@ -99,34 +93,6 @@ pub struct PeNetCertHashes {
 }
 
 @repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
-pub struct PeNetQuicConfig {
-    pub is_server: u32
-    pub enable_datagrams: u32
-    pub max_datagram_size: u32
-    pub idle_timeout_ms: u32
-    pub keep_alive_ms: u32
-    pub max_streams: u32
-    pub flags: u32
-    pub _pad: u32
-}
-
-@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
-pub struct PeNetQuicStats {
-    pub packets_sent: u64
-    pub packets_recv: u64
-    pub bytes_sent: u64
-    pub bytes_recv: u64
-    pub dropped_mtu: u64
-    pub dropped_pacing: u64
-    pub dropped_queue_full: u64
-    pub last_rx_conn_id: u64
-    pub handshakes_completed: u32
-    pub active_conns: u32
-    pub max_payload_bytes: u32
-    pub backend: u32
-}
-
-@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
 pub struct PeNetRtcStats {
     pub messages_sent: u64
     pub messages_recv: u64
@@ -165,12 +131,8 @@ pub struct PeNetLayoutReport {
     pub tls_cfg_align: u32
     pub cert_hashes_size: u32
     pub cert_hashes_align: u32
-    pub quic_cfg_size: u32
-    pub quic_cfg_align: u32
     pub report_size: u32
     pub report_align: u32
-    pub quic_stats_size: u32
-    pub quic_stats_align: u32
     pub rtc_stats_size: u32
     pub rtc_stats_align: u32
     pub opus_info_size: u32
@@ -223,35 +185,17 @@ pub extern service NetTlsRaw {
     fn tls_protocol_version(ssl_handle: u64) -> u32 = "pe_net_tls_protocol_version"
     fn tls_close(ssl_handle: u64) = "pe_net_tls_close"
 
-    // Real RFC 9221 QUIC / WebTransport Datagrams
-    fn quic_endpoint_open(
-        cfg: PeNetQuicConfig,
-        bind_addr: PeNetAddr,
-        cert_pem: [u8],
-        key_pem: [u8],
-        alpn: [u8],
-        mut out: PeNetIoResult,
-    ) -> u64 = "pe_net_quic_endpoint_open"
-    fn quic_local_addr(ep_handle: u64, mut out_local: PeNetAddr) -> i32 = "pe_net_quic_local_addr"
-    fn quic_connect(
-        ep_handle: u64,
-        remote_addr: PeNetAddr,
-        sni: [u8],
-        mut out: PeNetIoResult,
-    ) -> u64 = "pe_net_quic_connect"
-    fn quic_poll(ep_handle: u64, max_events: u32, mut out: PeNetIoResult) = "pe_net_quic_poll"
-    fn quic_send_datagram(ep_handle: u64, conn_id: u64, data: [u8], mut out: PeNetIoResult) = "pe_net_quic_send_datagram"
-    fn quic_send_datagram_wt(ep_handle: u64, conn_id: u64, quarter_stream_id: u64, data: [u8], mut out: PeNetIoResult) = "pe_net_quic_send_datagram_wt"
-    fn quic_recv_datagram(ep_handle: u64, mut buf: [u8], mut out: PeNetIoResult) = "pe_net_quic_recv_datagram"
-    fn quic_recv_datagram_ex(
-        ep_handle: u64,
-        mut out_conn_id: u64,
-        mut out_qsid: u64,
-        mut buf: [u8],
-        mut out: PeNetIoResult,
-    ) = "pe_net_quic_recv_datagram_ex"
-    fn quic_stats(ep_handle: u64, mut out: PeNetQuicStats) = "pe_net_quic_stats"
-    fn quic_endpoint_close(ep_handle: u64) = "pe_net_quic_endpoint_close"
+    // DTLS 1.2 for one peer of a UDP port. The caller owns the socket.
+    fn dtls_ctx_new(is_server: u32, cert_pem: [u8], key_pem: [u8]) -> u64 = "pe_net_dtls_ctx_new"
+    fn dtls_open(ctx_handle: u64, is_server: u32) -> u64 = "pe_net_dtls_open"
+    fn dtls_take(handle: u64, data: [u8], mut buf: [u8], mut out: PeNetIoResult) = "pe_net_dtls_take"
+    fn dtls_more(handle: u64, mut buf: [u8], mut out: PeNetIoResult) = "pe_net_dtls_more"
+    fn dtls_say(handle: u64, data: [u8], mut out: PeNetIoResult) = "pe_net_dtls_say"
+    fn dtls_next(handle: u64, mut buf: [u8]) -> u64 = "pe_net_dtls_next"
+    fn dtls_state(handle: u64) -> i32 = "pe_net_dtls_state"
+    fn dtls_peer_cert_hashes(handle: u64, mut out: PeNetCertHashes) = "pe_net_dtls_peer_cert_hashes"
+    fn dtls_goodbye(handle: u64) = "pe_net_dtls_goodbye"
+    fn dtls_free(handle: u64) = "pe_net_dtls_free"
 
     // Dynamic WebRTC DataChannels (libdatachannel + UDP loopback)
     fn rtc_backend_mode() -> u32 = "pe_net_rtc_backend_mode"
@@ -286,11 +230,9 @@ pub fn net_tls_abi_header() -> str {
     let s2: Option<PeNetIoResult> = .None
     let s3: Option<PeNetTlsConfig> = .None
     let s4: Option<PeNetCertHashes> = .None
-    let s5: Option<PeNetQuicConfig> = .None
-    let s6: Option<PeNetLayoutReport> = .None
-    let s7: Option<PeNetQuicStats> = .None
-    let s8: Option<PeNetRtcStats> = .None
-    let s9: Option<PeNetOpusInfo> = .None
+    let s5: Option<PeNetLayoutReport> = .None
+    let s6: Option<PeNetRtcStats> = .None
+    let s7: Option<PeNetOpusInfo> = .None
     abi.c_header("PE_NET_TLS_GEN_H", [
         abi.C.c_decl(s0),
         abi.C.c_decl(s1),
@@ -300,7 +242,5 @@ pub fn net_tls_abi_header() -> str {
         abi.C.c_decl(s5),
         abi.C.c_decl(s6),
         abi.C.c_decl(s7),
-        abi.C.c_decl(s8),
-        abi.C.c_decl(s9),
     ])
 }

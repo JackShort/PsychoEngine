@@ -5,7 +5,7 @@
 /// 4. Live OpenSSL ECDSA P-256 self-signed X.509 certgen + DER & SPKI SHA-256 pin cross-check
 ///    against pure Blood `std.crypto.sha256` + live loopback TLS 1.3 handshake + encrypted I/O
 ///    + peer SPKI pin verification.
-/// 5. Audited QUIC/WebTransport capability & unvendored `NET_ERR_UNAVAILABLE` contract check.
+/// 5. Voice over the encrypted port for datagrams.
 namespace pe.ffi.net_tls
 
 test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof report" {
@@ -16,9 +16,7 @@ test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof repo
             io_res_size: 0u32, io_res_align: 0u32,
             tls_cfg_size: 0u32, tls_cfg_align: 0u32,
             cert_hashes_size: 0u32, cert_hashes_align: 0u32,
-            quic_cfg_size: 0u32, quic_cfg_align: 0u32,
             report_size: 0u32, report_align: 0u32,
-            quic_stats_size: 0u32, quic_stats_align: 0u32,
             rtc_stats_size: 0u32, rtc_stats_align: 0u32,
             opus_info_size: 0u32, opus_info_align: 0u32,
         }
@@ -34,12 +32,8 @@ test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof repo
         assert rep.tls_cfg_align.to_u64()     == std.mem.align_of<PeNetTlsConfig>()
         assert rep.cert_hashes_size.to_u64()  == std.mem.size_of<PeNetCertHashes>()
         assert rep.cert_hashes_align.to_u64() == std.mem.align_of<PeNetCertHashes>()
-        assert rep.quic_cfg_size.to_u64()     == std.mem.size_of<PeNetQuicConfig>()
-        assert rep.quic_cfg_align.to_u64()    == std.mem.align_of<PeNetQuicConfig>()
         assert rep.report_size.to_u64()       == std.mem.size_of<PeNetLayoutReport>()
         assert rep.report_align.to_u64()      == std.mem.align_of<PeNetLayoutReport>()
-        assert rep.quic_stats_size.to_u64()   == std.mem.size_of<PeNetQuicStats>()
-        assert rep.quic_stats_align.to_u64()  == std.mem.align_of<PeNetQuicStats>()
         assert rep.rtc_stats_size.to_u64()    == std.mem.size_of<PeNetRtcStats>()
         assert rep.rtc_stats_align.to_u64()   == std.mem.align_of<PeNetRtcStats>()
         assert rep.opus_info_size.to_u64()    == std.mem.size_of<PeNetOpusInfo>()
@@ -50,8 +44,6 @@ test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof repo
         assert hdr.contains("PeNetAddr")
         assert hdr.contains("PeNetTlsConfig")
         assert hdr.contains("PeNetCertHashes")
-        assert hdr.contains("PeNetQuicConfig")
-        assert hdr.contains("PeNetQuicStats")
         assert hdr.contains("PeNetRtcStats")
         assert hdr.contains("PeNetOpusInfo")
     }
@@ -177,8 +169,8 @@ test "live loopback non-blocking TCP accept connect send recv" {
 test "live OpenSSL self-signed cert SPKI pin and loopback TLS 1.3 encrypted exchange" {
     provide { NetTlsRaw } {
         let caps = PeNetCaps {
-            tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
-            tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+            tls_backend: 0u32, dtls: 0u32, has_udp: 0u32, has_tcp: 0u32,
+            tls_version_num: 0u32, _pad: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
         }
         NetTlsRaw.caps(mut caps)
         assert caps.has_udp == 1u32
@@ -333,114 +325,6 @@ test "live OpenSSL self-signed cert SPKI pin and loopback TLS 1.3 encrypted exch
                 assert rx_cli[i] == secret_s2c[i]
             }
         }
-    }
-}
-
-test "real RFC 9221 QUIC WebTransport UDP loopback datagram roundtrip MTU and pacing" {
-    provide { NetTlsRaw } {
-        let caps = PeNetCaps {
-            tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
-            tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
-        }
-        NetTlsRaw.caps(mut caps)
-        assert caps.max_datagram_bytes == 1200u32
-        assert caps.quic_backend != QUIC_BACKEND_NONE
-        assert (caps.flags & 8u32) != 0u32
-
-        let empty_b: [u8; 0] = []
-        let io = zero_io_result()
-        let srv_cfg = quic_default_config(true, 1200u32, QUIC_FLAG_PACING)
-        let cli_cfg = quic_default_config(false, 1200u32, QUIC_FLAG_PACING)
-
-        let srv_ep = NetTlsRaw.quic_endpoint_open(srv_cfg, loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
-        assert srv_ep != 0u64 && io.status == NET_OK
-        defer { NetTlsRaw.quic_endpoint_close(srv_ep) }
-
-        let cli_ep = NetTlsRaw.quic_endpoint_open(cli_cfg, loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
-        assert cli_ep != 0u64 && io.status == NET_OK
-        defer { NetTlsRaw.quic_endpoint_close(cli_ep) }
-
-        let srv_addr = zero_addr()
-        assert NetTlsRaw.quic_local_addr(srv_ep, mut srv_addr) == NET_OK
-        assert srv_addr.port != 0u16
-
-        // 1. Real QUIC handshake over OS UDP loopback
-        let cid = NetTlsRaw.quic_connect(cli_ep, srv_addr, b"localhost", mut io)
-        assert cid != 0u64 && io.status == NET_OK
-
-        let srv_st = zero_quic_stats()
-        let cli_st = zero_quic_stats()
-        for _ in 0u32..2000u32 {
-            NetTlsRaw.quic_poll(srv_ep, 16u32, mut io)
-            NetTlsRaw.quic_poll(cli_ep, 16u32, mut io)
-            NetTlsRaw.quic_stats(srv_ep, mut srv_st)
-            NetTlsRaw.quic_stats(cli_ep, mut cli_st)
-            if srv_st.handshakes_completed >= 1u32 && cli_st.handshakes_completed >= 1u32 { break }
-        }
-        assert srv_st.handshakes_completed >= 1u32
-        assert cli_st.handshakes_completed >= 1u32
-        assert srv_st.max_payload_bytes == 1183u32
-
-        // 2. Client -> Server RFC 9221 WebTransport datagram with custom quarter-stream-id = 4
-        let msg_c2s = b"PsychoEngine-RFC9221-WebTransport-Datagram-ClientToServer-60Hz"
-        NetTlsRaw.quic_send_datagram_wt(cli_ep, cid, 4u64, msg_c2s, mut io)
-        assert io.status == NET_OK && io.bytes == msg_c2s.len()
-
-        let rx_buf: [u8; 1200] = [0u8; 1200]
-        let rx_cid: u64 = 0u64
-        let rx_qsid: u64 = 0u64
-        let got_c2s: bool = false
-        for _ in 0u32..2000u32 {
-            NetTlsRaw.quic_recv_datagram_ex(srv_ep, mut rx_cid, mut rx_qsid, mut rx_buf, mut io)
-            if io.status == NET_OK { got_c2s = true; break }
-        }
-        assert got_c2s
-        assert rx_cid == cid
-        assert rx_qsid == 4u64
-        assert io.bytes == msg_c2s.len()
-        for i in 0u64..msg_c2s.len() { assert rx_buf[i] == msg_c2s[i] }
-
-        // 3. Server -> Client reply datagram
-        let msg_s2c = b"PsychoEngine-RFC9221-Server-Delta-ACK-0xD1"
-        NetTlsRaw.quic_send_datagram_wt(srv_ep, rx_cid, 7u64, msg_s2c, mut io)
-        assert io.status == NET_OK && io.bytes == msg_s2c.len()
-
-        let rx_back: [u8; 1200] = [0u8; 1200]
-        let back_cid: u64 = 0u64
-        let back_qsid: u64 = 0u64
-        let got_s2c: bool = false
-        for _ in 0u32..2000u32 {
-            NetTlsRaw.quic_recv_datagram_ex(cli_ep, mut back_cid, mut back_qsid, mut rx_back, mut io)
-            if io.status == NET_OK { got_s2c = true; break }
-        }
-        assert got_s2c && back_cid == cid && back_qsid == 7u64 && io.bytes == msg_s2c.len()
-        for i in 0u64..msg_s2c.len() { assert rx_back[i] == msg_s2c[i] }
-
-        // 4. MTU enforcement: payload exceeding 1200 B wire limit MUST fail & increment dropped_mtu!
-        let oversized: [u8; 1250] = [0xABu8; 1250]
-        NetTlsRaw.quic_send_datagram(cli_ep, cid, oversized, mut io)
-        assert io.status == NET_ERR_BUF_TOO_SMALL
-        NetTlsRaw.quic_stats(cli_ep, mut cli_st)
-        assert cli_st.dropped_mtu == 1u64
-        assert cli_st.packets_sent == 1u64
-        assert cli_st.packets_recv == 1u64
-
-        // 5. Strict pacing drop counter check
-        let pace_cfg = quic_default_config(false, 1200u32, QUIC_FLAG_STRICT_PACING)
-        let pace_ep = NetTlsRaw.quic_endpoint_open(pace_cfg, loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
-        assert pace_ep != 0u64
-        defer { NetTlsRaw.quic_endpoint_close(pace_ep) }
-        let pace_cid = NetTlsRaw.quic_connect(pace_ep, srv_addr, b"localhost", mut io)
-        assert pace_cid != 0u64
-        let chunk1k: [u8; 1000] = [0x55u8; 1000]
-        let saw_pacing_drop: bool = false
-        for _ in 0u32..8u32 {
-            NetTlsRaw.quic_send_datagram(pace_ep, pace_cid, chunk1k, mut io)
-            if io.status == NET_ERR_WOULD_BLOCK && io.would_block == 1u32 { saw_pacing_drop = true }
-        }
-        let pst = zero_quic_stats()
-        NetTlsRaw.quic_stats(pace_ep, mut pst)
-        assert saw_pacing_drop && pst.dropped_pacing >= 1u64
     }
 }
 
@@ -600,7 +484,7 @@ test "live 48kHz Opus VOIP codec encode decode DTX and PLC (native libopus + fal
     }
 }
 
-test "end-to-end native 48kHz Opus over real QUIC datagram + pe_network jitter buffer" {
+test "end-to-end native 48kHz Opus over the encrypted port + pe_network jitter buffer" {
     provide { NetTlsRaw } {
         let info = zero_opus_info()
         NetTlsRaw.opus_info(mut info)
@@ -612,33 +496,22 @@ test "end-to-end native 48kHz Opus over real QUIC datagram + pe_network jitter b
             NetTlsRaw.opus_encoder_destroy(enc)
         }
 
-        let empty_b: [u8; 0] = []
         let io = zero_io_result()
-        let srv_ep = NetTlsRaw.quic_endpoint_open(quic_default_config(true, 1200u32, 0u32), loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
-        let cli_ep = NetTlsRaw.quic_endpoint_open(quic_default_config(false, 1200u32, 0u32), loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
-        assert srv_ep != 0u64 && cli_ep != 0u64
-        defer {
-            NetTlsRaw.quic_endpoint_close(cli_ep)
-            NetTlsRaw.quic_endpoint_close(srv_ep)
+        let .Ok(host) = DatagramPort.open(loopback_v4(0u16)) else { assert false; return }
+        let .Ok(player) = DatagramLine.open(loopback_v4(host.local_port), host.pin) else { assert false; return }
+        defer { player.close(); host.close() }
+        let now = 0u64
+        while player.state != .Open && now < 5000u64 {
+            let _ = player.take(16u64, now)
+            let _ = host.take(16u64, now)
+            now += 1u64
         }
+        assert player.state == .Open
 
-        let srv_addr = zero_addr()
-        assert NetTlsRaw.quic_local_addr(srv_ep, mut srv_addr) == NET_OK
-        let cid = NetTlsRaw.quic_connect(cli_ep, srv_addr, b"localhost", mut io)
-        assert cid != 0u64
-        for _ in 0u32..1000u32 {
-            NetTlsRaw.quic_poll(srv_ep, 16u32, mut io)
-            NetTlsRaw.quic_poll(cli_ep, 16u32, mut io)
-            let st = zero_quic_stats()
-            NetTlsRaw.quic_stats(cli_ep, mut st)
-            if st.handshakes_completed >= 1u32 { break }
-        }
-
-        // Encode 4 x 20 ms 48 kHz voice frames -> wrap in pe_network VOIP wire header -> send over QUIC datagram!
+        // Encode 4 x 20 ms 48 kHz voice frames -> wrap in pe_network VOIP wire header -> send over the encrypted port!
         let jb = pe_network.AdaptiveVoipJitterBuffer.new(40u32)
         let tone: [f32; 960] = [0.0f32; 960]
         let opus_buf: [u8; 1024] = [0u8; 1024]
-        let rx_wire: [u8; 1200] = [0u8; 1200]
         for f in 0u32..4u32 {
             for i in 0u64..960u64 {
                 let idx = (f.to_u64() * 960u64 + i).to_f32()
@@ -660,16 +533,15 @@ test "end-to-end native 48kHz Opus over real QUIC datagram + pe_network jitter b
             let .Ok(wire) = try pe_network.encode_voip_packet(pe_network.VoipPacket { header: hdr, payload: move pay }) else {
                 assert false; return
             }
-            NetTlsRaw.quic_send_datagram_wt(cli_ep, cid, 2u64, wire.view_of(), mut io)
-            assert io.status == NET_OK
+            assert player.say(wire.view_of())
 
-            let got = false
+            let heard = Vec.new<PortMessage>()
             for _ in 0u32..1000u32 {
-                NetTlsRaw.quic_recv_datagram(srv_ep, mut rx_wire, mut io)
-                if io.status == NET_OK { got = true; break }
+                heard = host.take(16u64, now)
+                if !heard.is_empty() { break }
             }
-            assert got && io.bytes == wire.len()
-            let .Ok(vpkt) = try pe_network.decode_voip_packet(rx_wire[0u64..io.bytes]) else {
+            assert heard.len() == 1u64 && heard[0u64].data == wire
+            let .Ok(vpkt) = try pe_network.decode_voip_packet(heard[0u64].data.view_of()) else {
                 assert false; return
             }
             assert vpkt.header.seat_id == 2u16 && vpkt.header.seq == (f + 1u32).to_u16()
@@ -701,8 +573,8 @@ test "end-to-end native 48kHz Opus over real QUIC datagram + pe_network jitter b
 test "live OpenSSL mTLS client certificate enforcement and rogue peer rejection" {
     provide { NetTlsRaw } {
         let caps = PeNetCaps {
-            tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
-            tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+            tls_backend: 0u32, dtls: 0u32, has_udp: 0u32, has_tcp: 0u32,
+            tls_version_num: 0u32, _pad: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
         }
         NetTlsRaw.caps(mut caps)
         if caps.tls_backend == TLS_BACKEND_NONE { return }
@@ -828,8 +700,8 @@ test "live OpenSSL mTLS client certificate enforcement and rogue peer rejection"
 test "live OpenSSL TLS 1.3 wss RFC 6455 WebSocket roundtrip with SPKI pin" {
     provide { NetTlsRaw } {
         let caps = PeNetCaps {
-            tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
-            tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+            tls_backend: 0u32, dtls: 0u32, has_udp: 0u32, has_tcp: 0u32,
+            tls_version_num: 0u32, _pad: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
         }
         NetTlsRaw.caps(mut caps)
         if caps.tls_backend == TLS_BACKEND_NONE { return }
@@ -905,8 +777,8 @@ test "live OpenSSL TLS 1.3 wss RFC 6455 WebSocket roundtrip with SPKI pin" {
 test "live OpenSSL mTLS s2s mesh PM protocol handoff roundtrip" {
     provide { NetTlsRaw } {
         let caps = PeNetCaps {
-            tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
-            tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+            tls_backend: 0u32, dtls: 0u32, has_udp: 0u32, has_tcp: 0u32,
+            tls_version_num: 0u32, _pad: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
         }
         NetTlsRaw.caps(mut caps)
         if caps.tls_backend == TLS_BACKEND_NONE { return }
@@ -1011,92 +883,5 @@ test "a host is found by its address and by its name" {
         // `.invalid` never exists (RFC 2606)
         assert resolve_host("no-such-host.invalid", 7777u16).is_empty()
         assert resolve_host("", 7777u16).is_empty()
-    }
-}
-
-/// Bytes with the highest one first, as in the header of a packet.
-priv fn put_be(mut out: Vec<u8>, value: u64, count: u64) {
-    for i in 0u64..count { out.push(((value >> ((count - 1u64 - i) * 8u64)) & 255u64).to_u8()) }
-}
-
-/// The packet that closes connection `cid`.
-priv fn close_packet(cid: u64) -> Vec<u8> {
-    let out = Vec.new<u8>()
-    out.push(0xC3u8)
-    put_be(mut out, 1u64, 4u64)
-    for id in [cid, cid] { out.push(8u8); put_be(mut out, id, 8u64) }
-    put_be(mut out, 1u64, 4u64)
-    // No protocol, the largest packet, and the hash of a certificate
-    put_be(mut out, 35u64, 2u64)
-    out.push(0u8)
-    put_be(mut out, 1200u64, 2u64)
-    for _ in 0u64..32u64 { out.push(0u8) }
-    out
-}
-
-/// The packet that carries `text` on connection `cid`.
-priv fn data_packet(cid: u64, text: [u8]) -> Vec<u8> {
-    let out = Vec.new<u8>()
-    out.push(0x43u8)
-    put_be(mut out, cid, 8u64)
-    put_be(mut out, 1u64, 4u64)
-    out.push(0x31u8)
-    out.push((text.len() + 1u64).to_u8())
-    out.push(0u8)
-    out.push_bytes(text)
-    out
-}
-
-test "a stranger can neither close, take over nor speak on the connection of a player" {
-    provide { NetTlsRaw } {
-        let .Ok(srv) = QuicEndpoint.open_server_self_signed(loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32) else { assert false; return }
-        defer { srv.close() }
-        let .Ok(cli) = QuicEndpoint.open_client(loopback_v4(0u16), "h3", 1200u32, 0u32) else { assert false; return }
-        defer { cli.close() }
-        let .Ok(cid) = cli.connect(loopback_v4(srv.local_port), "localhost") else { assert false; return }
-        for _ in 0u32..2000u32 {
-            let _ = srv.poll(16u32)
-            let _ = cli.poll(16u32)
-            if cli.stats().handshakes_completed >= 1u32 { break }
-        }
-        let hear = |ep: QuicEndpoint| -> str {
-            for _ in 0u32..400u32 {
-                let _ = ep.poll(64u32)
-                if ep.try_recv_datagram_ex() is .Ok(.Some(rx)) { return std.text.from_utf8_lossy(rx.data.view_of()) }
-            }
-            ""
-        }
-        assert cli.send_datagram(cid, b"player") is .Ok(_)
-        assert hear(srv) == "player"
-
-        let here = zero_addr()
-        let sock = NetTlsRaw.udp_bind(loopback_v4(0u16), mut here)
-        assert sock >= 0i64
-        defer { NetTlsRaw.udp_close(sock) }
-        let io = zero_io_result()
-        // 0 is how this side names its latest connection. From outside it names none
-        NetTlsRaw.udp_send_to(sock, data_packet(0u64, b"mine now").view_of(), loopback_v4(srv.local_port), mut io)
-        NetTlsRaw.udp_send_to(sock, close_packet(0u64).view_of(), loopback_v4(srv.local_port), mut io)
-        assert io.status == NET_OK
-        assert hear(srv) == ""
-        assert srv.stats().active_conns == 1u32
-        assert srv.send_datagram(cid, b"for the player") is .Ok(_)
-        assert hear(cli) == "for the player"
-        // A player listens to nobody but the host
-        let cli_at = zero_addr()
-        assert NetTlsRaw.quic_local_addr(cli.handle, mut cli_at) == NET_OK
-        for id in [0u64, 12345u64] { NetTlsRaw.udp_send_to(sock, data_packet(id, b"a lie").view_of(), loopback_v4(cli_at.port), mut io) }
-        assert hear(cli) == ""
-        // More strangers than the port has places for
-        for i in 0u64..600u64 {
-            NetTlsRaw.udp_send_to(sock, data_packet(1000u64 + i, b"noise").view_of(), loopback_v4(srv.local_port), mut io)
-            let _ = srv.poll(16u32)
-            while srv.try_recv_datagram_ex() is .Ok(.Some(_)) {}
-        }
-        assert srv.stats().active_conns == 256u32
-        assert cli.send_datagram(cid, b"still here") is .Ok(_)
-        assert hear(srv) == "still here"
-        assert srv.send_datagram(cid, b"so am I") is .Ok(_)
-        assert hear(cli) == "so am I"
     }
 }

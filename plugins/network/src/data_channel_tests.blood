@@ -1,0 +1,159 @@
+/// The check at the door, and the data channel against a small stand-in of a browser.
+namespace pe_network
+
+test "the door knows who has the offer" {
+    let pin: [u8; 32] = [7u8; 32]
+    let door = PortDoor.of(pin)
+    let id: [u8; 12] = [9u8; 12]
+    let knock = door.knock(id)
+    assert knock.len() % 4u64 == 0u64 && door.caller(knock.view_of()) == .Some("pe-player")
+    let answer = door.answer(knock.view_of(), [192u8, 168u8, 1u8, 20u8], 7777u16)
+    assert door.opened(answer.view_of(), id)
+    let other: [u8; 12] = [8u8; 12]
+    assert !door.opened(answer.view_of(), other)
+    // Somebody without the offer, and a message that was changed on its way
+    let stranger: [u8; 32] = [6u8; 32]
+    assert PortDoor.of(stranger).caller(knock.view_of()) is .None
+    assert door.caller(PortDoor.of(stranger).knock(id).view_of()) is .None
+    for i in 0u64..knock.len() - 8u64 {
+        let changed = knock.clone()
+        changed[i] = changed[i] ^ 1u8
+        assert door.caller(changed.view_of()) is .None
+    }
+    for n in 0u64..knock.len() { assert door.caller(knock.view_of()[0u64..n]) is .None || n > 20u64 }
+    assert PortDoor.of([]).caller(knock.view_of()) is .None
+}
+
+test "signature and checksums of the published examples" {
+    // RFC 5769, 2.1: the request, with its password and name
+    let sample = pe_codec.hex_decode("000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001ff80290008932ff9b151263b36000600096576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf")?
+    let door = PortDoor { user: "evtj", password: "VOkJxbRl1RmTxUk/WvJxBt" }
+    assert door.caller(sample.view_of()) == .Some("h6vY")
+    let digits: [u8] = b"123456789"
+    assert crc32_of(digits, 0xEDB88320u32) == 0xCBF43926u32
+    assert crc32_of(digits, CASTAGNOLI) == 0xE3069283u32
+}
+
+priv struct Page {
+    tag: u32
+    peer: u32
+    next: u32
+}
+
+priv fn Page.packet(p: Page, tag: u32, kind: u8, flags: u8, body: [u8]) -> Vec<u8> {
+    let c = DataChannel.new(1u64)
+    c.ports = (5000u32, 5000u32)
+    c.peer_tag = tag
+    c.send(kind, flags, body)
+    c.out.pop() ?? Vec.new<u8>()
+}
+
+priv fn Page.data(p: Page, number: u32, text: str) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    push_be32(mut body, number); push_be32(mut body, 0u32); push_be32(mut body, 53u32)
+    let bytes: [u8] = text
+    body.push_bytes(bytes)
+    p.packet(p.peer, 0u8, 7u8, body.view_of())
+}
+
+priv fn Page.receipt(p: Page, upto: u32, runs: [(u32, u32)]) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    push_be32(mut body, upto); push_be32(mut body, 65536u32)
+    push_be16(mut body, runs.len().to_u32()); push_be16(mut body, 0u32)
+    for i in 0u64..runs.len() { push_be16(mut body, runs[i].0); push_be16(mut body, runs[i].1) }
+    p.packet(p.peer, 3u8, 0u8, body.view_of())
+}
+
+priv fn first_kind(c: DataChannel) -> u8 { if c.out.is_empty() { 255u8 } else { c.out[0u64][12u64] } }
+
+/// A channel that has met its page, whose first number is the last one before they start again.
+priv fn met() -> (DataChannel, Page) needs { std.test.Asserts } {
+    let c = DataChannel.new(5u64)
+    let p = Page { tag: 77u32, peer: 0u32, next: 0xFFFF_FFFFu32 }
+    let hello = Vec.new<u8>()
+    push_be32(mut hello, p.tag); push_be32(mut hello, 65536u32); push_be32(mut hello, 0x0010_0010u32); push_be32(mut hello, p.next)
+    let first = p.packet(0u32, 1u8, 0u8, hello.view_of())
+    assert c.take(first.view_of(), 0u64).is_empty() && first_kind(c) == 2u8
+    p.peer = read_be32(c.out[0u64].view_of(), 16u64)
+    let same = c.out[0u64].clone()
+    c.out.clear()
+    // It asks again when the answer got lost
+    let _ = c.take(first.view_of(), 0u64)
+    assert c.out[0u64] == same
+    let cookie = Vec.new<u8>()
+    cookie.push_bytes(same.view_of()[36u64..44u64])
+    c.out.clear()
+    assert !c.say(b"early", 0u64)
+    let _ = c.take(p.packet(p.peer, 10u8, 0u8, cookie.view_of()).view_of(), 0u64)
+    assert c.open && first_kind(c) == 11u8
+    c.out.clear()
+    (move c, p)
+}
+
+test "a page and the host talk, and nothing lost holds them up" {
+    let (c, p) = met()
+    let said = c.take(p.data(p.next, "one").view_of(), 1u64)
+    assert said.len() == 1u64 && said[0u64].view_of() == b"one"
+    assert first_kind(c) == 3u8 && read_be32(c.out[0u64].view_of(), 16u64) == p.next
+    c.out.clear()
+    // Number 0 is missing, so 1 and 2 stand in a run of their own, and come only once
+    assert c.take(p.data(1u32, "three").view_of(), 2u64).len() == 1u64
+    assert c.take(p.data(2u32, "four").view_of(), 2u64).len() == 1u64
+    assert c.take(p.data(2u32, "four").view_of(), 2u64).is_empty()
+    let last = c.out.pop() ?? Vec.new<u8>()
+    assert read_be32(last.view_of(), 16u64) == p.next && read_be16(last.view_of(), 24u64) == 1u32
+    assert read_be16(last.view_of(), 28u64) == 2u32 && read_be16(last.view_of(), 30u64) == 3u32
+    // The page gives number 0 up
+    let skip = Vec.new<u8>()
+    push_be32(mut skip, 0u32)
+    c.out.clear()
+    let _ = c.take(p.packet(p.peer, 192u8, 0u8, skip.view_of()).view_of(), 3u64)
+    assert read_be32(c.out[0u64].view_of(), 16u64) == 2u32 && read_be16(c.out[0u64].view_of(), 24u64) == 0u32
+    c.out.clear()
+
+    // The other way: the second of three gets lost, and the page is told not to wait
+    let start = c.next
+    for i in 0u32..3u32 { assert c.say(b"state", 4u64) }
+    assert c.out.len() == 3u64
+    c.out.clear()
+    let _ = c.take(p.receipt(start, [(2u32, 2u32)]).view_of(), 5u64)
+    assert first_kind(c) == 192u8 && read_be32(c.out[0u64].view_of(), 16u64) == start + 2u32
+    c.out.clear()
+    // Without any receipt the same happens after a while
+    let _ = c.take(p.receipt(start + 2u32, []).view_of(), 6u64)
+    assert c.out.is_empty()
+    assert c.say(b"more", 7u64)
+    c.out.clear()
+    c.tick(500u64)
+    assert c.out.is_empty()
+    c.tick(1100u64)
+    assert first_kind(c) == 192u8
+}
+
+test "a channel holds only so much, and takes nothing that is not for it" {
+    let (c, p) = met()
+    let sent = 0u32
+    for _ in 0u32..600u32 { if c.say(b"x", 1u64) { sent += 1u32 } }
+    assert sent == CHANNEL_WAITING
+    let long = Vec.new<u8>()
+    for _ in 0u64..CHANNEL_MESSAGE_BYTES + 1u64 { long.push(1u8) }
+    assert !c.say(long.view_of(), 1u64)
+    c.out.clear()
+    // Every second number only
+    for i in 0u32..1000u32 { let _ = c.take(p.data(i * 2u32, "x").view_of(), 1u64); c.out.clear() }
+    assert c.ahead.len() <= CHANNEL_AHEAD
+    // A wrong tag, a broken checksum, every shorter piece of a packet, and a size that leads outside
+    let stray = Page { tag: p.tag, peer: p.peer + 1u32, next: 0u32 }
+    assert c.take(stray.data(5000u32, "x").view_of(), 1u64).is_empty()
+    let whole = p.data(5001u32, "text")
+    for i in 0u64..whole.len() {
+        let broken = whole.clone()
+        broken[i] = broken[i] ^ 16u8
+        assert c.take(broken.view_of(), 1u64).is_empty()
+        assert c.take(whole.view_of()[0u64..i], 1u64).is_empty()
+    }
+    assert c.take(whole.view_of(), 1u64).len() == 1u64
+    c.out.clear()
+    let _ = c.take(p.packet(p.peer, 6u8, 0u8, []).view_of(), 1u64)
+    assert c.closed && !c.say(b"x", 1u64)
+}

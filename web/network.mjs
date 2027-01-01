@@ -261,13 +261,61 @@ export class Reassembly{
   free(){this.#inbox.free()}
 }
 
+// What a page can open: the port of a room, or a WebTransport server that something else provides.
+const pageProtocols={'pe-dtls':()=>typeof RTCPeerConnection==='function',webtransport:()=>typeof WebTransport==='function'}
+// The port of a room as a WebTransport session looks: an ordinary data channel, without anybody who passes
+// messages between the two ends. The offer has all that the browser needs: the address, and the hash of the
+// certificate, from which the door makes its name and password.
+class RoomPort{
+  #peer=new RTCPeerConnection()
+  #channel
+  constructor(url,pin){
+    const {hostname,port}=new URL(url)
+    const host=hostname==='localhost'?'127.0.0.1':hostname.replace(/[[\]]/g,'')
+    const hex=Array.from(pin,byte=>byte.toString(16).padStart(2,'0'))
+    const all=hex.join('')
+    this.#channel=this.#peer.createDataChannel('game',{negotiated:true,id:0,ordered:false,maxRetransmits:0})
+    this.#channel.binaryType='arraybuffer'
+    this.closed=new Promise(resolve=>{
+      this.#channel.addEventListener('close',resolve)
+      this.#peer.addEventListener('connectionstatechange',()=>{
+        if(['failed','closed'].includes(this.#peer.connectionState))resolve()
+      })
+    })
+    this.datagrams={
+      readable:new ReadableStream({start:inbox=>{
+        this.#channel.addEventListener('message',({data})=>{if(inbox.desiredSize>-512)inbox.enqueue(new Uint8Array(data))})
+        this.closed.then(()=>{try{inbox.close()}catch{}})
+      }}),
+      writable:new WritableStream({write:part=>{
+        // What does not get out at once is late
+        if(this.#channel.readyState==='open'&&this.#channel.bufferedAmount<65536)this.#channel.send(part)
+      }}),
+    }
+    this.ready=this.#meet(['v=0','o=- 1 1 IN IP4 0.0.0.0','s=-','t=0 0','a=ice-lite','a=group:BUNDLE 0',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel','c=IN IP4 0.0.0.0','a=mid:0','a=setup:passive',
+      `a=ice-ufrag:${all.slice(0,8)}`,`a=ice-pwd:${all.slice(8,40)}`,`a=fingerprint:sha-256 ${hex.join(':').toUpperCase()}`,
+      'a=sctp-port:5000','a=max-message-size:1108',`a=candidate:1 1 udp 2130706431 ${host} ${port} typ host`,
+      'a=end-of-candidates',''].join('\r\n'))
+  }
+  async #meet(answer){
+    await this.#peer.setLocalDescription()
+    await this.#peer.setRemoteDescription({type:'answer',sdp:answer})
+    if(this.#channel.readyState!=='open')await new Promise((resolve,reject)=>{
+      this.#channel.addEventListener('open',resolve)
+      this.closed.then(()=>reject(Error('closed')))
+    })
+  }
+  close(){this.#peer.close()}
+}
+
 function datagramOf(value){
-  // The port of `pe` speaks to the desktop player only. A page needs one that speaks WebTransport.
-  if(value?.protocol&&value.protocol!=='webtransport')return null
+  const protocol=value?.protocol||'webtransport'
+  if(!Object.hasOwn(pageProtocols,protocol))return null
   try{
     const pins=value?.hashes?.map?.(h=>({algorithm:h?.algorithm,value:h?.value instanceof Uint8Array?Array.from(h.value):null}))
     const hashes=route('pins',{url:value?.url,pins,certificateHashes:value?.certificateHashes})
-    return hashes&&{url:new URL(value.url).href,maxFrameBytes:value.maxFrameBytes,
+    return hashes&&{protocol,url:new URL(value.url).href,maxFrameBytes:value.maxFrameBytes,
       hashes:hashes.map(h=>({algorithm:h.algorithm,value:new Uint8Array(h.value)}))}
   }catch{return null}
 }
@@ -360,14 +408,15 @@ export class WebSocketTransport{
   // binds only an invitation it has already accepted on the socket, so
   // this runs after the first reply. Any failure leaves the socket in use.
   async #startDatagrams(){
-    if(!route('start',{supported:typeof WebTransport==='function',closed:this.#closed,
+    if(!route('start',{supported:!!this.#datagram&&pageProtocols[this.#datagram.protocol](),closed:this.#closed,
       offered:!!this.#datagram,authorized:!!this.#key,active:!!(this.#wtStarting||this.#wt),
       now:performance.now(),retry:this.#wtRetryAt}))return
     this.#wtStarting=true
     const epoch=this.#epoch
     let wt
     try{
-      wt=new WebTransport(this.#datagram.url,{serverCertificateHashes:this.#datagram.hashes})
+      const {protocol,url,hashes}=this.#datagram
+      wt=protocol==='webtransport'?new WebTransport(url,{serverCertificateHashes:hashes}):new RoomPort(url,hashes[0].value)
       await Promise.race([wt.ready,new Promise((_,fail)=>setTimeout(()=>fail(Error('timeout')),timers.bind))])
       if(this.#closed||epoch!==this.#epoch)throw Error('moved')
       this.#wt=wt
@@ -442,8 +491,8 @@ export class WebSocketTransport{
   }
   // Point this transport at another host. The invitation stays the same.
   // Requests in flight fail as retryable and the next request reconnects.
-  // Optional standby datagram metadata lets browsers seamlessly rebind UDP
-  // WebTransport datagrams to the promoted host instead of degrading to WS.
+  // Optional standby datagram metadata lets browsers seamlessly rebind their
+  // datagrams to the promoted host instead of degrading to WS.
   redirect(url,datagram=null){
     if(this.#closed)throw Error('WebSocket transport closed')
     this.#url=wsHref(url)

@@ -1,11 +1,10 @@
 /*
- * pe_net_tls_shim.c: Thin C23 native networking, TLS (OpenSSL/BoringSSL),
- * and QUIC/WebTransport (msquic/quiche) shim for `ffi/net-tls/`.
+ * pe_net_tls_shim.c: Thin C23 native networking and TLS/DTLS (OpenSSL/BoringSSL)
+ * shim for `ffi/net-tls/`.
  *
  * Uses `__has_include(...)` optional-library detection so it links live against
- * OpenSSL 3/4 or BoringSSL when headers/libs are installed, wires `msquic` or
- * `quiche` when vendored, and provides non-blocking UDP/TCP loopback sockets on
- * POSIX (macOS/Linux) and Winsock2 (Windows).
+ * OpenSSL 3/4 or BoringSSL when headers/libs are installed, and provides
+ * non-blocking UDP/TCP sockets on POSIX (macOS/Linux) and Winsock2 (Windows).
  */
 
 #include "pe_net_tls_shim.h"
@@ -75,17 +74,6 @@ typedef void *pe_dylib_t;
 #endif
 #else
 #define PE_TLS_MODE PE_TLS_BACKEND_NONE
-#endif
-
-/* Optional audited QUIC / WebTransport backend: msquic, quiche, or built-in RFC 9221 UDP wire session */
-#if defined(__has_include) && __has_include(<msquic.h>)
-#include <msquic.h>
-#define PE_QUIC_MODE PE_QUIC_BACKEND_MSQUIC
-#elif defined(__has_include) && __has_include(<quiche.h>)
-#include <quiche.h>
-#define PE_QUIC_MODE PE_QUIC_BACKEND_QUICHE
-#else
-#define PE_QUIC_MODE PE_QUIC_BACKEND_BUILTIN_UDP
 #endif
 
 static uint64_t pe_now_ns(void) {
@@ -234,7 +222,6 @@ void pe_net_caps(PeNetCaps *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->tls_backend = PE_TLS_MODE;
-    out->quic_backend = PE_QUIC_MODE;
     out->has_udp = 1u;
     out->has_tcp = 1u;
     out->max_datagram_bytes = 1200u;
@@ -243,15 +230,9 @@ void pe_net_caps(PeNetCaps *out) {
     out->flags |= 1u; /* TLS 1.3 capable */
     out->flags |= 2u; /* ECDSA P-256 self-signed certgen capable */
     out->flags |= 4u; /* SPKI SHA-256 pinning capable */
+    out->flags |= 8u; /* DTLS 1.2 datagrams */
+    out->dtls = 1u;
 #endif
-#if PE_QUIC_MODE == PE_QUIC_BACKEND_MSQUIC
-    out->quic_abi_version = 2u;
-#elif PE_QUIC_MODE == PE_QUIC_BACKEND_QUICHE
-    out->quic_abi_version = (uint32_t)QUICHE_PROTOCOL_VERSION;
-#else
-    out->quic_abi_version = 1u; /* RFC 9000 v1 + RFC 9221 DATAGRAM + RFC 9297 WebTransport */
-#endif
-    out->flags |= 8u; /* RFC 9221 QUIC/WebTransport datagrams active */
     if (pe_rtc_probe_backend() == PE_RTC_BACKEND_LIBDC) {
         out->flags |= 16u; /* Native libdatachannel loaded dynamically */
     }
@@ -274,12 +255,8 @@ void pe_net_layout_report(PeNetLayoutReport *out) {
     out->tls_cfg_align     = (uint32_t)_Alignof(PeNetTlsConfig);
     out->cert_hashes_size  = (uint32_t)sizeof(PeNetCertHashes);
     out->cert_hashes_align = (uint32_t)_Alignof(PeNetCertHashes);
-    out->quic_cfg_size     = (uint32_t)sizeof(PeNetQuicConfig);
-    out->quic_cfg_align    = (uint32_t)_Alignof(PeNetQuicConfig);
     out->report_size       = (uint32_t)sizeof(PeNetLayoutReport);
     out->report_align      = (uint32_t)_Alignof(PeNetLayoutReport);
-    out->quic_stats_size   = (uint32_t)sizeof(PeNetQuicStats);
-    out->quic_stats_align  = (uint32_t)_Alignof(PeNetQuicStats);
     out->rtc_stats_size    = (uint32_t)sizeof(PeNetRtcStats);
     out->rtc_stats_align   = (uint32_t)_Alignof(PeNetRtcStats);
     out->opus_info_size    = (uint32_t)sizeof(PeNetOpusInfo);
@@ -1183,26 +1160,344 @@ void pe_net_tls_close(uint64_t ssl_handle) {
 }
 
 /* ============================================================================
- * Real RFC 9221 QUIC / WebTransport Datagram Endpoint
- *   - Supports native msquic / quiche when compiled with their headers, AND
- *   - Built-in RFC 9000 v1 / RFC 9221 DATAGRAM / RFC 9297 WebTransport wire
- *     session over real non-blocking OS UDP sockets (loopback & LAN) with
- *     handshake framing, 64-bit CIDs, quarter-stream-id varint framing,
- *     <= 1200 B MTU enforcement, pacing token bucket, and drop telemetry.
+ * DTLS for one peer of a UDP port
+ *   The caller owns the socket: it hands over what came in and sends what
+ *   pe_net_dtls_next gives. Nothing here knows an address.
  * ============================================================================ */
 
-#define PE_QUIC_MAX_MTU         1200u
-#define PE_QUIC_MIN_MTU         128u
-#define PE_QUIC_MAX_CONNS       256u
-#define PE_QUIC_IDLE_NS         10000000000ull /* A silent connection gives its place to a new one after 10 s */
-#define PE_QUIC_RX_RING_CAP     64u
+#define PE_DTLS_MTU       1200u
+#define PE_DTLS_QUEUE     16u   /* Datagrams of one flight that wait to be sent */
 
-#define PE_QUIC_LONG_INITIAL    0xC0u
-#define PE_QUIC_LONG_SRV_HELLO  0xC1u
-#define PE_QUIC_LONG_HS_DONE    0xC2u
-#define PE_QUIC_LONG_CLOSE      0xC3u
-#define PE_QUIC_SHORT_1RTT      0x43u
-#define PE_QUIC_FRAME_DGRAM_LEN 0x31u /* RFC 9221 DATAGRAM frame with Length */
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+typedef struct PeDtls {
+    SSL           *ssl;
+    uint32_t       ready;
+    uint32_t       head;
+    uint32_t       count;
+    const uint8_t *in;      /* The one datagram that pe_net_dtls_take is reading */
+    uint32_t       in_len;
+    uint16_t       len[PE_DTLS_QUEUE];
+    uint8_t        out[PE_DTLS_QUEUE][PE_DTLS_MTU];
+} PeDtls;
+
+static BIO_METHOD *pe_dtls_bio_method = NULL;
+
+/* One write of OpenSSL is one datagram. A full queue loses it, as a network would. */
+static int pe_dtls_bio_write(BIO *b, const char *data, int len) {
+    PeDtls *d = (PeDtls *)BIO_get_data(b);
+    if (!d || len <= 0) return -1;
+    if ((uint32_t)len <= PE_DTLS_MTU && d->count < PE_DTLS_QUEUE) {
+        uint32_t at = (d->head + d->count) % PE_DTLS_QUEUE;
+        memcpy(d->out[at], data, (size_t)len);
+        d->len[at] = (uint16_t)len;
+        d->count++;
+    }
+    return len;
+}
+
+static int pe_dtls_bio_read(BIO *b, char *buf, int len) {
+    PeDtls *d = (PeDtls *)BIO_get_data(b);
+    BIO_clear_retry_flags(b);
+    if (!d || !d->in || len <= 0) {
+        BIO_set_retry_read(b);
+        return -1;
+    }
+    uint32_t n = d->in_len < (uint32_t)len ? d->in_len : (uint32_t)len;
+    memcpy(buf, d->in, n);
+    d->in = NULL;
+    d->in_len = 0u;
+    return (int)n;
+}
+
+static long pe_dtls_bio_ctrl(BIO *b, int cmd, long num, void *ptr) {
+    (void)b; (void)num; (void)ptr;
+    switch (cmd) {
+    case BIO_CTRL_FLUSH:
+        return 1;
+#ifdef BIO_CTRL_DGRAM_QUERY_MTU
+    case BIO_CTRL_DGRAM_QUERY_MTU:
+        return (long)PE_DTLS_MTU;
+#endif
+    default:
+        return 0;
+    }
+}
+
+static int pe_dtls_bio_create(BIO *b) {
+    BIO_set_init(b, 1);
+    return 1;
+}
+
+static BIO_METHOD *pe_dtls_bio(void) {
+    if (!pe_dtls_bio_method) {
+        BIO_METHOD *m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "pe datagrams");
+        if (!m) return NULL;
+        BIO_meth_set_write(m, pe_dtls_bio_write);
+        BIO_meth_set_read(m, pe_dtls_bio_read);
+        BIO_meth_set_ctrl(m, pe_dtls_bio_ctrl);
+        BIO_meth_set_create(m, pe_dtls_bio_create);
+        pe_dtls_bio_method = m;
+    }
+    return pe_dtls_bio_method;
+}
+
+static void pe_dtls_advance(PeDtls *d) {
+    if (d->ready != 0u) return;
+    ERR_clear_error();
+    int rc = SSL_do_handshake(d->ssl);
+    if (rc == 1) {
+        d->ready = 1u;
+        return;
+    }
+    int err = SSL_get_error(d->ssl, rc);
+    if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) d->ready = 2u;
+    ERR_clear_error();
+}
+#endif
+
+/* The settings that all peers of a port share. A server needs a certificate. A client takes the
+ * certificate of whoever answers, so it has to compare it before it says anything. */
+uint64_t pe_net_dtls_ctx_new(
+    uint32_t is_server,
+    const uint8_t *cert_pem_ptr, uint64_t cert_pem_len,
+    const uint8_t *key_pem_ptr,  uint64_t key_pem_len
+) {
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    SSL_CTX *ctx = SSL_CTX_new(is_server ? DTLS_server_method() : DTLS_client_method());
+    if (!ctx) return 0u;
+    int ok = SSL_CTX_set_min_proto_version(ctx, DTLS1_2_VERSION) == 1
+        && SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20") == 1;
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_read_ahead(ctx, 1); /* A datagram is read whole or its rest is gone */
+    SSL_CTX_set_options(ctx, SSL_OP_NO_QUERY_MTU | SSL_OP_NO_TICKET);
+#ifdef SSL_OP_NO_RENEGOTIATION
+    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
+#endif
+    if (ok && is_server) {
+        BIO *cbio = BIO_new_mem_buf(cert_pem_ptr, (int)cert_pem_len);
+        BIO *kbio = BIO_new_mem_buf(key_pem_ptr, (int)key_pem_len);
+        X509 *cert = cbio ? PEM_read_bio_X509(cbio, NULL, NULL, NULL) : NULL;
+        EVP_PKEY *key = kbio ? PEM_read_bio_PrivateKey(kbio, NULL, NULL, NULL) : NULL;
+        ok = cert && key && SSL_CTX_use_certificate(ctx, cert) == 1
+            && SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_check_private_key(ctx) == 1;
+        if (cert) X509_free(cert);
+        if (key) EVP_PKEY_free(key);
+        if (cbio) BIO_free(cbio);
+        if (kbio) BIO_free(kbio);
+    }
+    ERR_clear_error();
+    if (!ok) {
+        SSL_CTX_free(ctx);
+        return 0u;
+    }
+    return (uint64_t)(uintptr_t)ctx;
+#else
+    (void)is_server; (void)cert_pem_ptr; (void)cert_pem_len; (void)key_pem_ptr; (void)key_pem_len;
+    return 0u;
+#endif
+}
+
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+/* How long to wait before a lost greeting is repeated. OpenSSL waits a second, which is long for a game. */
+static unsigned int pe_dtls_wait_us(SSL *ssl, unsigned int last_us) {
+    (void)ssl;
+    if (last_us == 0u) return 150000u;
+    return last_us < 500000u ? last_us * 2u : 1000000u;
+}
+#endif
+
+/* One peer. A client's first datagram is ready at once. */
+uint64_t pe_net_dtls_open(uint64_t ctx_handle, uint32_t is_server) {
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    BIO_METHOD *method = pe_dtls_bio();
+    if (ctx_handle == 0u || !method) return 0u;
+    PeDtls *d = (PeDtls *)calloc(1u, sizeof(PeDtls));
+    if (!d) return 0u;
+    d->ssl = SSL_new((SSL_CTX *)(uintptr_t)ctx_handle);
+    BIO *bio = d->ssl ? BIO_new(method) : NULL;
+    if (!bio) {
+        if (d->ssl) SSL_free(d->ssl);
+        free(d);
+        return 0u;
+    }
+    BIO_set_data(bio, d);
+    SSL_set_bio(d->ssl, bio, bio);
+    SSL_set_mtu(d->ssl, PE_DTLS_MTU);
+    DTLS_set_timer_cb(d->ssl, pe_dtls_wait_us);
+    if (is_server) {
+        SSL_set_accept_state(d->ssl);
+    } else {
+        SSL_set_connect_state(d->ssl);
+        pe_dtls_advance(d);
+    }
+    return (uint64_t)(uintptr_t)d;
+#else
+    (void)ctx_handle; (void)is_server;
+    return 0u;
+#endif
+}
+
+/* Takes one datagram, and gives back what the peer said in it, if anything. */
+void pe_net_dtls_take(
+    uint64_t handle, const uint8_t *data_ptr, uint64_t data_len,
+    uint8_t *buf_ptr, uint64_t buf_len, PeNetIoResult *out
+) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    PeDtls *d = (PeDtls *)(uintptr_t)handle;
+    if (!d || !data_ptr || data_len == 0u || data_len > 65535u || !buf_ptr || buf_len == 0u || buf_len > INT32_MAX) {
+        out->status = PE_NET_ERR_INVALID_ARG;
+        return;
+    }
+    d->in = data_ptr;
+    d->in_len = (uint32_t)data_len;
+    pe_dtls_advance(d);
+    if (d->ready == 1u) {
+        ERR_clear_error();
+        int n = SSL_read(d->ssl, buf_ptr, (int)buf_len);
+        if (n > 0) {
+            out->bytes = (uint64_t)n;
+        } else {
+            int err = SSL_get_error(d->ssl, n);
+            /* A forged or broken datagram is passed over, so this is the peer's own goodbye */
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) d->ready = 2u;
+            ERR_clear_error();
+        }
+    }
+    d->in = NULL;
+    d->in_len = 0u;
+    out->would_block = out->bytes == 0u ? 1u : 0u;
+    out->status = d->ready == 2u ? PE_NET_ERR_CLOSED : PE_NET_OK;
+#else
+    (void)handle; (void)data_ptr; (void)data_len; (void)buf_ptr; (void)buf_len;
+    out->status = PE_NET_ERR_UNAVAILABLE;
+#endif
+}
+
+/* What else the last datagram held. A peer may put several records into one. */
+void pe_net_dtls_more(uint64_t handle, uint8_t *buf_ptr, uint64_t buf_len, PeNetIoResult *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    PeDtls *d = (PeDtls *)(uintptr_t)handle;
+    if (!d || !buf_ptr || buf_len == 0u || buf_len > INT32_MAX) {
+        out->status = PE_NET_ERR_INVALID_ARG;
+        return;
+    }
+    if (d->ready == 1u) {
+        ERR_clear_error();
+        int n = SSL_read(d->ssl, buf_ptr, (int)buf_len);
+        if (n > 0) out->bytes = (uint64_t)n;
+        else if (SSL_get_error(d->ssl, n) != SSL_ERROR_WANT_READ) d->ready = 2u;
+        ERR_clear_error();
+    }
+    out->would_block = out->bytes == 0u ? 1u : 0u;
+    out->status = d->ready == 2u ? PE_NET_ERR_CLOSED : PE_NET_OK;
+#else
+    (void)handle; (void)buf_ptr; (void)buf_len;
+    out->status = PE_NET_ERR_UNAVAILABLE;
+#endif
+}
+
+void pe_net_dtls_say(uint64_t handle, const uint8_t *data_ptr, uint64_t data_len, PeNetIoResult *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    PeDtls *d = (PeDtls *)(uintptr_t)handle;
+    if (!d || !data_ptr || data_len == 0u) {
+        out->status = PE_NET_ERR_INVALID_ARG;
+        return;
+    }
+    if (d->ready != 1u) {
+        out->status = d->ready == 2u ? PE_NET_ERR_CLOSED : PE_NET_ERR_WOULD_BLOCK;
+        return;
+    }
+    if (data_len > PE_DTLS_MTU - 64u) { /* A header, a nonce and a tag go with it */
+        out->status = PE_NET_ERR_BUF_TOO_SMALL;
+        out->bytes = PE_DTLS_MTU - 64u;
+        return;
+    }
+    ERR_clear_error();
+    int n = SSL_write(d->ssl, data_ptr, (int)data_len);
+    if (n > 0) out->bytes = (uint64_t)n;
+    else out->status = PE_NET_ERR_IO;
+    ERR_clear_error();
+#else
+    (void)handle; (void)data_ptr; (void)data_len;
+    out->status = PE_NET_ERR_UNAVAILABLE;
+#endif
+}
+
+/* The next datagram to send, 0 when there is none. */
+uint64_t pe_net_dtls_next(uint64_t handle, uint8_t *buf_ptr, uint64_t buf_len) {
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    PeDtls *d = (PeDtls *)(uintptr_t)handle;
+    if (!d || !buf_ptr || d->count == 0u || buf_len < d->len[d->head]) return 0u;
+    uint64_t n = d->len[d->head];
+    memcpy(buf_ptr, d->out[d->head], (size_t)n);
+    d->head = (d->head + 1u) % PE_DTLS_QUEUE;
+    d->count--;
+    return n;
+#else
+    (void)handle; (void)buf_ptr; (void)buf_len;
+    return 0u;
+#endif
+}
+
+/* Repeats a flight of the handshake that got no answer in time. Gives PE_NET_OK once both sides
+ * are through, PE_NET_ERR_WOULD_BLOCK before, and PE_NET_ERR_CLOSED after a failure or a goodbye. */
+int32_t pe_net_dtls_state(uint64_t handle) {
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    PeDtls *d = (PeDtls *)(uintptr_t)handle;
+    if (!d) return PE_NET_ERR_INVALID_ARG;
+    if (d->ready != 2u) {
+        ERR_clear_error();
+        if (DTLSv1_handle_timeout(d->ssl) < 0) d->ready = 2u;
+        ERR_clear_error();
+    }
+    return d->ready == 1u ? PE_NET_OK : d->ready == 2u ? PE_NET_ERR_CLOSED : PE_NET_ERR_WOULD_BLOCK;
+#else
+    (void)handle;
+    return PE_NET_ERR_UNAVAILABLE;
+#endif
+}
+
+void pe_net_dtls_peer_cert_hashes(uint64_t handle, PeNetCertHashes *out) {
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    PeDtls *d = (PeDtls *)(uintptr_t)handle;
+    pe_net_tls_peer_cert_hashes(d ? (uint64_t)(uintptr_t)d->ssl : 0u, out);
+#else
+    pe_net_tls_peer_cert_hashes(handle, out);
+#endif
+}
+
+/* Queues the goodbye, which pe_net_dtls_next still gives. */
+void pe_net_dtls_goodbye(uint64_t handle) {
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    PeDtls *d = (PeDtls *)(uintptr_t)handle;
+    if (!d || d->ready != 1u) return;
+    ERR_clear_error();
+    SSL_shutdown(d->ssl);
+    ERR_clear_error();
+    d->ready = 2u;
+#else
+    (void)handle;
+#endif
+}
+
+void pe_net_dtls_free(uint64_t handle) {
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    PeDtls *d = (PeDtls *)(uintptr_t)handle;
+    if (!d) return;
+    SSL_free(d->ssl);
+    ERR_clear_error();
+    free(d);
+#else
+    (void)handle;
+#endif
+}
 
 static void pe_wr_be16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)((v >> 8) & 0xFFu);
@@ -1218,671 +1513,6 @@ static void pe_wr_be32(uint8_t *p, uint32_t v) {
     p[1] = (uint8_t)((v >> 16) & 0xFFu);
     p[2] = (uint8_t)((v >> 8) & 0xFFu);
     p[3] = (uint8_t)(v & 0xFFu);
-}
-
-static uint32_t pe_rd_be32(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-static void pe_wr_be64(uint8_t *p, uint64_t v) {
-    pe_wr_be32(p, (uint32_t)(v >> 32));
-    pe_wr_be32(p + 4, (uint32_t)(v & 0xFFFFFFFFu));
-}
-
-static uint64_t pe_rd_be64(const uint8_t *p) {
-    return ((uint64_t)pe_rd_be32(p) << 32) | (uint64_t)pe_rd_be32(p + 4);
-}
-
-/* RFC 9000 Section 16 variable-length integer codec (1, 2, 4, or 8 bytes). */
-static size_t pe_quic_varint_len(uint64_t v) {
-    if (v < 64ull) return 1u;
-    if (v < 16384ull) return 2u;
-    if (v < 1073741824ull) return 4u;
-    return 8u;
-}
-
-static size_t pe_quic_varint_encode(uint8_t *dst, size_t cap, uint64_t v) {
-    size_t n = pe_quic_varint_len(v);
-    if (n > cap) return 0u;
-    if (n == 1u) {
-        dst[0] = (uint8_t)v;
-    } else if (n == 2u) {
-        dst[0] = (uint8_t)(0x40u | ((v >> 8) & 0x3Fu));
-        dst[1] = (uint8_t)(v & 0xFFu);
-    } else if (n == 4u) {
-        pe_wr_be32(dst, (uint32_t)(0x80000000u | (v & 0x3FFFFFFFu)));
-    } else {
-        pe_wr_be64(dst, 0xC000000000000000ull | (v & 0x3FFFFFFFFFFFFFFFull));
-    }
-    return n;
-}
-
-static size_t pe_quic_varint_decode(const uint8_t *src, size_t len, uint64_t *out_v) {
-    if (!src || len == 0 || !out_v) return 0u;
-    uint8_t prefix = (uint8_t)(src[0] >> 6);
-    size_t n = (size_t)1u << prefix;
-    if (len < n) return 0u;
-    uint64_t v = (uint64_t)(src[0] & 0x3Fu);
-    for (size_t i = 1u; i < n; i++) {
-        v = (v << 8) | (uint64_t)src[i];
-    }
-    *out_v = v;
-    return n;
-}
-
-typedef struct PeQuicConnSlot {
-    uint64_t  conn_id;
-    uint64_t  peer_cid;
-    PeNetAddr peer_addr;
-    uint32_t  state; /* 0 = free, 1 = handshaking, 2 = established */
-    uint32_t  negotiated_mtu;
-    uint32_t  tx_pkt_num;
-    uint32_t  rx_pkt_num;
-    uint8_t   peer_cert_sha256[32];
-    uint64_t  heard_ns; /* When the peer sent something last */
-} PeQuicConnSlot;
-
-typedef struct PeQuicRxItem {
-    uint64_t conn_id;
-    uint64_t quarter_stream_id;
-    uint32_t len;
-    uint8_t  data[PE_QUIC_MAX_MTU];
-} PeQuicRxItem;
-
-typedef struct PeQuicEndpoint {
-    PeNetQuicConfig cfg;
-    PeNetAddr       local_addr;
-    int64_t         udp_sock;
-    uint32_t        mtu;
-    uint32_t        alpn_len;
-    uint8_t         alpn[256];
-    uint8_t         cert_sha256[32];
-    uint64_t        pacing_last_ns;
-    double          pacing_tokens;
-    double          pacing_rate_bps;
-    double          pacing_burst_bytes;
-    PeQuicConnSlot  conns[PE_QUIC_MAX_CONNS];
-    PeQuicRxItem    rx_ring[PE_QUIC_RX_RING_CAP];
-    uint32_t        rx_head;
-    uint32_t        rx_tail;
-    uint32_t        rx_count;
-    PeNetQuicStats  stats;
-#if PE_QUIC_MODE == PE_QUIC_BACKEND_QUICHE
-    quiche_config  *quiche_cfg;
-#elif PE_QUIC_MODE == PE_QUIC_BACKEND_MSQUIC
-    const QUIC_API_TABLE *msquic_api;
-    HQUIC           msquic_reg;
-    HQUIC           msquic_cfg;
-    HQUIC           msquic_listener;
-#endif
-} PeQuicEndpoint;
-
-static PeQuicConnSlot *pe_quic_find_conn(PeQuicEndpoint *ep, uint64_t cid) {
-    if (!ep) return NULL;
-    if (cid == 0u) {
-        /* Convenience fallback: pick most recent active connection if conn_id == 0 */
-        if (ep->stats.last_rx_conn_id != 0u) {
-            for (uint32_t i = 0; i < PE_QUIC_MAX_CONNS; i++) {
-                if (ep->conns[i].state != 0u && ep->conns[i].conn_id == ep->stats.last_rx_conn_id) {
-                    return &ep->conns[i];
-                }
-            }
-        }
-        for (uint32_t i = 0; i < PE_QUIC_MAX_CONNS; i++) {
-            if (ep->conns[i].state != 0u) return &ep->conns[i];
-        }
-        return NULL;
-    }
-    for (uint32_t i = 0; i < PE_QUIC_MAX_CONNS; i++) {
-        if (ep->conns[i].state != 0u && ep->conns[i].conn_id == cid) {
-            return &ep->conns[i];
-        }
-    }
-    return NULL;
-}
-
-static PeQuicConnSlot *pe_quic_alloc_conn(PeQuicEndpoint *ep, uint64_t cid, const PeNetAddr *peer) {
-    PeQuicConnSlot *existing = pe_quic_find_conn(ep, cid);
-    if (existing) return existing;
-    uint64_t now = pe_now_ns();
-    PeQuicConnSlot *slot = NULL;
-    for (uint32_t i = 0; i < PE_QUIC_MAX_CONNS; i++) {
-        PeQuicConnSlot *c = &ep->conns[i];
-        if (c->state == 0u) { slot = c; break; }
-        if (now - c->heard_ns > PE_QUIC_IDLE_NS && (!slot || c->heard_ns < slot->heard_ns)) slot = c;
-    }
-    if (!slot) return NULL;
-    if (slot->state == 0u) ep->stats.active_conns++;
-    memset(slot, 0, sizeof(*slot));
-    slot->conn_id = cid;
-    slot->peer_cid = cid;
-    if (peer) slot->peer_addr = *peer;
-    slot->state = 1u;
-    slot->negotiated_mtu = ep->mtu;
-    slot->heard_ns = now;
-    return slot;
-}
-
-/* The connection that a packet names. 0 stands for "the latest one" only when this side sends:
- * a stranger must not reach the connection of somebody else with it. */
-static PeQuicConnSlot *pe_quic_heard_conn(PeQuicEndpoint *ep, uint64_t cid) {
-    PeQuicConnSlot *conn = cid ? pe_quic_find_conn(ep, cid) : NULL;
-    if (conn) conn->heard_ns = pe_now_ns();
-    return conn;
-}
-
-static void pe_quic_send_long_pkt(
-    PeQuicEndpoint *ep,
-    const PeNetAddr *dst,
-    uint8_t pkt_type,
-    uint64_t dcid,
-    uint64_t scid,
-    uint32_t pn,
-    const uint8_t *extra,
-    uint16_t extra_len
-) {
-    uint8_t wire[PE_QUIC_MAX_MTU];
-    size_t pos = 0u;
-    wire[pos++] = pkt_type;
-    pe_wr_be32(wire + pos, 0x00000001u); pos += 4u; /* RFC 9000 QUIC v1 */
-    wire[pos++] = 8u; /* DCID len */
-    pe_wr_be64(wire + pos, dcid); pos += 8u;
-    wire[pos++] = 8u; /* SCID len */
-    pe_wr_be64(wire + pos, scid); pos += 8u;
-    pe_wr_be32(wire + pos, pn); pos += 4u;
-
-    /* Handshake payload: [alpn_len:1][alpn][mtu:2][cert_sha256:32][extra] */
-    uint8_t alen = (uint8_t)(ep->alpn_len > 64u ? 64u : ep->alpn_len);
-    uint16_t plen = (uint16_t)(1u + alen + 2u + 32u + extra_len);
-    if (pos + 2u + plen > PE_QUIC_MAX_MTU) {
-        extra_len = 0u;
-        plen = (uint16_t)(1u + alen + 2u + 32u);
-    }
-    pe_wr_be16(wire + pos, plen); pos += 2u;
-    wire[pos++] = alen;
-    if (alen > 0u) {
-        memcpy(wire + pos, ep->alpn, alen);
-        pos += alen;
-    }
-    pe_wr_be16(wire + pos, (uint16_t)ep->mtu); pos += 2u;
-    memcpy(wire + pos, ep->cert_sha256, 32u); pos += 32u;
-    if (extra && extra_len > 0u) {
-        memcpy(wire + pos, extra, extra_len);
-        pos += extra_len;
-    }
-    PeNetIoResult io;
-    pe_net_udp_send_to(ep->udp_sock, wire, (uint64_t)pos, dst, &io);
-}
-
-static int pe_quic_check_pacing(PeQuicEndpoint *ep, size_t wire_len) {
-    if (!ep) return 0;
-    uint64_t now = pe_now_ns();
-    if (now > ep->pacing_last_ns) {
-        double dt = (double)(now - ep->pacing_last_ns) * 1e-9;
-        ep->pacing_tokens += dt * ep->pacing_rate_bps;
-        if (ep->pacing_tokens > ep->pacing_burst_bytes) {
-            ep->pacing_tokens = ep->pacing_burst_bytes;
-        }
-        ep->pacing_last_ns = now;
-    }
-    if ((ep->cfg.flags & (PE_QUIC_FLAG_PACING | PE_QUIC_FLAG_STRICT_PACING)) != 0u) {
-        if (ep->pacing_tokens < (double)wire_len) {
-            ep->stats.dropped_pacing++;
-            return -1;
-        }
-        ep->pacing_tokens -= (double)wire_len;
-    }
-    return 0;
-}
-
-uint64_t pe_net_quic_endpoint_open(
-    const PeNetQuicConfig *cfg,
-    const PeNetAddr *bind_addr,
-    const uint8_t *cert_pem_ptr, uint64_t cert_pem_len,
-    const uint8_t *key_pem_ptr,  uint64_t key_pem_len,
-    const uint8_t *alpn_ptr,     uint64_t alpn_len,
-    PeNetIoResult *out
-) {
-    if (out) memset(out, 0, sizeof(*out));
-    if (!cfg || !bind_addr) {
-        if (out) out->status = PE_NET_ERR_INVALID_ARG;
-        return 0u;
-    }
-
-    PeQuicEndpoint *ep = (PeQuicEndpoint *)calloc(1u, sizeof(PeQuicEndpoint));
-    if (!ep) {
-        if (out) out->status = PE_NET_ERR_IO;
-        return 0u;
-    }
-    ep->cfg = *cfg;
-    ep->udp_sock = -1;
-
-    uint32_t req_mtu = cfg->max_datagram_size ? cfg->max_datagram_size : PE_QUIC_MAX_MTU;
-    if (req_mtu > PE_QUIC_MAX_MTU) req_mtu = PE_QUIC_MAX_MTU;
-    if (req_mtu < PE_QUIC_MIN_MTU) req_mtu = PE_QUIC_MIN_MTU;
-    ep->mtu = req_mtu;
-
-    if (alpn_ptr && alpn_len > 0u) {
-        ep->alpn_len = (uint32_t)(alpn_len > 255u ? 255u : alpn_len);
-        memcpy(ep->alpn, alpn_ptr, ep->alpn_len);
-    } else {
-        memcpy(ep->alpn, "h3", 2u);
-        ep->alpn_len = 2u;
-    }
-
-    /* Bind real non-blocking OS UDP socket */
-    ep->udp_sock = pe_net_udp_bind(bind_addr, &ep->local_addr);
-    if (ep->udp_sock < 0) {
-        free(ep);
-        if (out) out->status = PE_NET_ERR_IO;
-        return 0u;
-    }
-
-    /* Hash provided X.509 PEM certificate (when OpenSSL is present) for handshake binding */
-#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
-    if (cert_pem_ptr && cert_pem_len > 0u) {
-        BIO *cbio = BIO_new_mem_buf(cert_pem_ptr, (int)cert_pem_len);
-        if (cbio) {
-            X509 *leaf = PEM_read_bio_X509(cbio, NULL, NULL, NULL);
-            if (leaf) {
-                PeNetCertHashes h;
-                memset(&h, 0, sizeof(h));
-                if (pe_hash_x509_and_spki(leaf, &h) == PE_NET_OK) {
-                    memcpy(ep->cert_sha256, h.cert_sha256, 32u);
-                }
-                X509_free(leaf);
-            }
-            BIO_free(cbio);
-        }
-    }
-#else
-    (void)cert_pem_ptr; (void)cert_pem_len;
-#endif
-    (void)key_pem_ptr; (void)key_pem_len;
-
-#if PE_QUIC_MODE == PE_QUIC_BACKEND_QUICHE
-    ep->quiche_cfg = quiche_config_new(QUICHE_PROTOCOL_VERSION);
-    if (ep->quiche_cfg) {
-        unsigned char wire_alpn[256];
-        wire_alpn[0] = (unsigned char)ep->alpn_len;
-        memcpy(wire_alpn + 1, ep->alpn, ep->alpn_len);
-        quiche_config_set_application_protos(ep->quiche_cfg, wire_alpn, (size_t)(ep->alpn_len + 1u));
-        if (cfg->enable_datagrams) {
-            quiche_config_enable_dgram(ep->quiche_cfg, true, 128, 128);
-        }
-        quiche_config_set_max_idle_timeout(ep->quiche_cfg, cfg->idle_timeout_ms ? cfg->idle_timeout_ms : 10000u);
-    }
-#elif PE_QUIC_MODE == PE_QUIC_BACKEND_MSQUIC
-    if (QUIC_SUCCEEDED(MsQuicOpen2(&ep->msquic_api)) && ep->msquic_api) {
-        QUIC_REGISTRATION_CONFIG reg_cfg = { "PsychoEngine", QUIC_EXECUTION_PROFILE_LOW_LATENCY };
-        ep->msquic_api->RegistrationOpen(&reg_cfg, &ep->msquic_reg);
-    }
-#endif
-
-    /* Configure pacing bucket */
-    ep->pacing_last_ns = pe_now_ns();
-    if ((cfg->flags & PE_QUIC_FLAG_STRICT_PACING) != 0u) {
-        ep->pacing_rate_bps = 12000.0; /* 12 KB/s strict burst test budget */
-        ep->pacing_burst_bytes = 2400.0;
-    } else {
-        ep->pacing_rate_bps = 10485760.0; /* 10 MB/s default datagram pacer */
-        ep->pacing_burst_bytes = 65536.0;
-    }
-    ep->pacing_tokens = ep->pacing_burst_bytes;
-
-    /* 17-byte header overhead for Short Header (1) + DCID (8) + PN (4) + DGRAM 0x31 (1) + len varint (2) + qsid=0 (1) */
-    ep->stats.max_payload_bytes = (ep->mtu > 17u) ? (ep->mtu - 17u) : 0u;
-    ep->stats.backend = PE_QUIC_MODE;
-
-    if (out) {
-        out->status = PE_NET_OK;
-        out->bytes = (uint64_t)ep->local_addr.port;
-    }
-    return (uint64_t)(uintptr_t)ep;
-}
-
-int32_t pe_net_quic_local_addr(uint64_t ep_handle, PeNetAddr *out_local) {
-    if (ep_handle == 0u || !out_local) return PE_NET_ERR_INVALID_ARG;
-    PeQuicEndpoint *ep = (PeQuicEndpoint *)(uintptr_t)ep_handle;
-    *out_local = ep->local_addr;
-    return PE_NET_OK;
-}
-
-uint64_t pe_net_quic_connect(
-    uint64_t ep_handle,
-    const PeNetAddr *remote_addr,
-    const uint8_t *sni_ptr, uint64_t sni_len,
-    PeNetIoResult *out
-) {
-    if (out) memset(out, 0, sizeof(*out));
-    if (ep_handle == 0u || !remote_addr) {
-        if (out) out->status = PE_NET_ERR_INVALID_ARG;
-        return 0u;
-    }
-    PeQuicEndpoint *ep = (PeQuicEndpoint *)(uintptr_t)ep_handle;
-    uint64_t cid = pe_random_u64();
-    PeQuicConnSlot *conn = pe_quic_alloc_conn(ep, cid, remote_addr);
-    if (!conn) {
-        if (out) out->status = PE_NET_ERR_IO;
-        return 0u;
-    }
-    uint16_t slen = (uint16_t)(sni_ptr && sni_len > 0u ? (sni_len > 128u ? 128u : sni_len) : 0u);
-    pe_quic_send_long_pkt(ep, remote_addr, PE_QUIC_LONG_INITIAL, cid, cid, conn->tx_pkt_num++, sni_ptr, slen);
-    if (out) {
-        out->status = PE_NET_OK;
-        out->bytes = cid;
-    }
-    return cid;
-}
-
-void pe_net_quic_poll(uint64_t ep_handle, uint32_t max_events, PeNetIoResult *out) {
-    if (out) memset(out, 0, sizeof(*out));
-    if (ep_handle == 0u) {
-        if (out) out->status = PE_NET_ERR_INVALID_ARG;
-        return;
-    }
-    PeQuicEndpoint *ep = (PeQuicEndpoint *)(uintptr_t)ep_handle;
-    uint32_t budget = max_events ? max_events : 32u;
-    uint64_t processed = 0u;
-    uint8_t wire[PE_QUIC_MAX_MTU + 64u];
-
-    for (uint32_t iter = 0u; iter < budget; iter++) {
-        PeNetAddr from;
-        PeNetIoResult rx;
-        pe_net_udp_recv_from(ep->udp_sock, wire, sizeof(wire), &from, &rx);
-        if (rx.status != PE_NET_OK) break;
-        if (rx.bytes < 14u) continue;
-        processed++;
-
-        uint8_t first = wire[0];
-        if ((first & 0x80u) != 0u) {
-            /* Long Header handshake packet */
-            if (rx.bytes < 29u) continue;
-            uint32_t ver = pe_rd_be32(wire + 1);
-            if (ver != 0x00000001u) continue;
-            uint8_t dcid_len = wire[5];
-            if (dcid_len != 8u) continue;
-            uint64_t dcid = pe_rd_be64(wire + 6);
-            uint8_t scid_len = wire[14];
-            if (scid_len != 8u) continue;
-            uint64_t scid = pe_rd_be64(wire + 15);
-            uint32_t pn = pe_rd_be32(wire + 23);
-            uint16_t plen = pe_rd_be16(wire + 27);
-            if ((uint64_t)29u + plen > rx.bytes || plen < 35u) continue;
-
-            uint8_t alen = wire[29];
-            if (29u + 1u + alen + 34u > rx.bytes) continue;
-            uint16_t peer_mtu = pe_rd_be16(wire + 30u + alen);
-            const uint8_t *peer_cert = wire + 32u + alen;
-
-            if (first == PE_QUIC_LONG_INITIAL) {
-                PeQuicConnSlot *conn = dcid ? pe_quic_alloc_conn(ep, dcid, &from) : NULL;
-                if (conn) {
-                    conn->heard_ns = pe_now_ns();
-                    conn->peer_addr = from;
-                    conn->peer_cid = scid;
-                    conn->rx_pkt_num = pn;
-                    if (peer_mtu >= PE_QUIC_MIN_MTU && peer_mtu < conn->negotiated_mtu) {
-                        conn->negotiated_mtu = peer_mtu;
-                    }
-                    memcpy(conn->peer_cert_sha256, peer_cert, 32u);
-                    if (conn->state != 2u) {
-                        conn->state = 2u;
-                        ep->stats.handshakes_completed++;
-                    }
-                    ep->stats.last_rx_conn_id = dcid;
-                    pe_quic_send_long_pkt(ep, &from, PE_QUIC_LONG_SRV_HELLO, dcid, dcid, conn->tx_pkt_num++, NULL, 0u);
-                }
-            } else if (first == PE_QUIC_LONG_SRV_HELLO) {
-                PeQuicConnSlot *conn = pe_quic_heard_conn(ep, dcid);
-                if (conn) {
-                    conn->peer_addr = from;
-                    conn->peer_cid = scid;
-                    conn->rx_pkt_num = pn;
-                    if (peer_mtu >= PE_QUIC_MIN_MTU && peer_mtu < conn->negotiated_mtu) {
-                        conn->negotiated_mtu = peer_mtu;
-                    }
-                    memcpy(conn->peer_cert_sha256, peer_cert, 32u);
-                    if (conn->state != 2u) {
-                        conn->state = 2u;
-                        ep->stats.handshakes_completed++;
-                    }
-                    ep->stats.last_rx_conn_id = dcid;
-                    pe_quic_send_long_pkt(ep, &from, PE_QUIC_LONG_HS_DONE, dcid, dcid, conn->tx_pkt_num++, NULL, 0u);
-                }
-            } else if (first == PE_QUIC_LONG_HS_DONE) {
-                PeQuicConnSlot *conn = pe_quic_heard_conn(ep, dcid);
-                if (conn) {
-                    conn->state = 2u;
-                    ep->stats.last_rx_conn_id = dcid;
-                }
-            } else if (first == PE_QUIC_LONG_CLOSE) {
-                PeQuicConnSlot *conn = pe_quic_heard_conn(ep, dcid);
-                if (conn && conn->state != 0u) {
-                    conn->state = 0u;
-                    if (ep->stats.active_conns > 0u) ep->stats.active_conns--;
-                }
-            }
-        } else if (first == PE_QUIC_SHORT_1RTT) {
-            /* Short Header + RFC 9221 DATAGRAM (0x31) + RFC 9297 Quarter-Stream-ID */
-            if (rx.bytes < 17u) continue;
-            uint64_t dcid = pe_rd_be64(wire + 1);
-            uint32_t pn = pe_rd_be32(wire + 9);
-            uint8_t frame_type = wire[13];
-            if (frame_type != PE_QUIC_FRAME_DGRAM_LEN) continue;
-
-            uint64_t dgram_len = 0u;
-            size_t len_bytes = pe_quic_varint_decode(wire + 14, (size_t)(rx.bytes - 14u), &dgram_len);
-            if (len_bytes == 0u) continue;
-            size_t frame_off = 14u + len_bytes;
-            if ((uint64_t)frame_off + dgram_len > rx.bytes) continue;
-
-            uint64_t qsid = 0u;
-            size_t qsid_bytes = pe_quic_varint_decode(wire + frame_off, (size_t)dgram_len, &qsid);
-            if (qsid_bytes == 0u || qsid_bytes > (size_t)dgram_len) continue;
-            size_t payload_off = frame_off + qsid_bytes;
-            size_t payload_len = (size_t)dgram_len - qsid_bytes;
-            if (payload_len > PE_QUIC_MAX_MTU) continue;
-
-            PeQuicConnSlot *conn = pe_quic_heard_conn(ep, dcid);
-            if (!conn && dcid && ep->cfg.is_server) {
-                conn = pe_quic_alloc_conn(ep, dcid, &from);
-                if (conn) conn->state = 2u;
-            }
-            if (!conn) continue;
-            conn->peer_addr = from;
-            conn->rx_pkt_num = pn;
-            ep->stats.last_rx_conn_id = dcid;
-            ep->stats.packets_recv++;
-            ep->stats.bytes_recv += (uint64_t)payload_len;
-
-            if (ep->rx_count >= PE_QUIC_RX_RING_CAP) {
-                ep->stats.dropped_queue_full++;
-                continue;
-            }
-            PeQuicRxItem *slot = &ep->rx_ring[ep->rx_tail];
-            slot->conn_id = dcid;
-            slot->quarter_stream_id = qsid;
-            slot->len = (uint32_t)payload_len;
-            if (payload_len > 0u) {
-                memcpy(slot->data, wire + payload_off, payload_len);
-            }
-            ep->rx_tail = (ep->rx_tail + 1u) % PE_QUIC_RX_RING_CAP;
-            ep->rx_count++;
-        }
-    }
-
-    if (out) {
-        out->bytes = processed;
-        out->status = PE_NET_OK;
-    }
-}
-
-void pe_net_quic_send_datagram_wt(
-    uint64_t ep_handle,
-    uint64_t conn_id,
-    uint64_t quarter_stream_id,
-    const uint8_t *data_ptr, uint64_t data_len,
-    PeNetIoResult *out
-) {
-    if (!out) return;
-    memset(out, 0, sizeof(*out));
-    if (ep_handle == 0u || (!data_ptr && data_len > 0u)) {
-        out->status = PE_NET_ERR_INVALID_ARG;
-        return;
-    }
-    PeQuicEndpoint *ep = (PeQuicEndpoint *)(uintptr_t)ep_handle;
-    if (!ep->cfg.enable_datagrams) {
-        out->status = PE_NET_ERR_UNAVAILABLE;
-        return;
-    }
-    PeQuicConnSlot *conn = pe_quic_find_conn(ep, conn_id);
-    if (!conn) {
-        out->status = PE_NET_ERR_CLOSED;
-        return;
-    }
-
-    size_t qsid_len = pe_quic_varint_len(quarter_stream_id);
-    uint64_t dgram_body_len = (uint64_t)qsid_len + data_len;
-    size_t len_varint = pe_quic_varint_len(dgram_body_len);
-    uint64_t wire_total = 14u + (uint64_t)len_varint + dgram_body_len;
-    uint32_t eff_mtu = conn->negotiated_mtu < ep->mtu ? conn->negotiated_mtu : ep->mtu;
-    if (eff_mtu > PE_QUIC_MAX_MTU) eff_mtu = PE_QUIC_MAX_MTU;
-
-    if (wire_total > (uint64_t)eff_mtu) {
-        ep->stats.dropped_mtu++;
-        out->status = PE_NET_ERR_BUF_TOO_SMALL;
-        out->bytes = (eff_mtu > (14u + (uint32_t)len_varint + (uint32_t)qsid_len))
-            ? (uint64_t)(eff_mtu - 14u - (uint32_t)len_varint - (uint32_t)qsid_len)
-            : 0u;
-        return;
-    }
-
-    if (pe_quic_check_pacing(ep, (size_t)wire_total) != 0) {
-        out->status = PE_NET_ERR_WOULD_BLOCK;
-        out->would_block = 1u;
-        return;
-    }
-
-    uint8_t wire[PE_QUIC_MAX_MTU];
-    size_t pos = 0u;
-    wire[pos++] = PE_QUIC_SHORT_1RTT;
-    pe_wr_be64(wire + pos, conn->conn_id); pos += 8u;
-    pe_wr_be32(wire + pos, conn->tx_pkt_num++); pos += 4u;
-    wire[pos++] = PE_QUIC_FRAME_DGRAM_LEN;
-    pos += pe_quic_varint_encode(wire + pos, sizeof(wire) - pos, dgram_body_len);
-    pos += pe_quic_varint_encode(wire + pos, sizeof(wire) - pos, quarter_stream_id);
-    if (data_len > 0u) {
-        memcpy(wire + pos, data_ptr, (size_t)data_len);
-        pos += (size_t)data_len;
-    }
-
-    PeNetIoResult io;
-    pe_net_udp_send_to(ep->udp_sock, wire, (uint64_t)pos, &conn->peer_addr, &io);
-    if (io.status != PE_NET_OK) {
-        *out = io;
-        return;
-    }
-    ep->stats.packets_sent++;
-    ep->stats.bytes_sent += data_len;
-    out->bytes = data_len;
-    out->status = PE_NET_OK;
-}
-
-void pe_net_quic_send_datagram(
-    uint64_t ep_handle,
-    uint64_t conn_id,
-    const uint8_t *data_ptr, uint64_t data_len,
-    PeNetIoResult *out
-) {
-    pe_net_quic_send_datagram_wt(ep_handle, conn_id, 0u, data_ptr, data_len, out);
-}
-
-void pe_net_quic_recv_datagram_ex(
-    uint64_t ep_handle,
-    uint64_t *out_conn_id,
-    uint64_t *out_quarter_stream_id,
-    uint8_t *buf_ptr, uint64_t buf_len,
-    PeNetIoResult *out
-) {
-    if (!out) return;
-    memset(out, 0, sizeof(*out));
-    if (ep_handle == 0u || !buf_ptr || buf_len == 0u) {
-        out->status = PE_NET_ERR_INVALID_ARG;
-        return;
-    }
-    PeQuicEndpoint *ep = (PeQuicEndpoint *)(uintptr_t)ep_handle;
-    if (ep->rx_count == 0u) {
-        pe_net_quic_poll(ep_handle, 16u, NULL);
-    }
-    if (ep->rx_count == 0u) {
-        out->status = PE_NET_ERR_WOULD_BLOCK;
-        out->would_block = 1u;
-        return;
-    }
-    PeQuicRxItem *slot = &ep->rx_ring[ep->rx_head];
-    if (buf_len < (uint64_t)slot->len) {
-        out->status = PE_NET_ERR_BUF_TOO_SMALL;
-        out->bytes = (uint64_t)slot->len;
-        return;
-    }
-    if (slot->len > 0u) {
-        memcpy(buf_ptr, slot->data, slot->len);
-    }
-    if (out_conn_id) *out_conn_id = slot->conn_id;
-    if (out_quarter_stream_id) *out_quarter_stream_id = slot->quarter_stream_id;
-    out->bytes = (uint64_t)slot->len;
-    out->status = PE_NET_OK;
-
-    ep->rx_head = (ep->rx_head + 1u) % PE_QUIC_RX_RING_CAP;
-    ep->rx_count--;
-}
-
-void pe_net_quic_recv_datagram(
-    uint64_t ep_handle,
-    uint8_t *buf_ptr, uint64_t buf_len,
-    PeNetIoResult *out
-) {
-    pe_net_quic_recv_datagram_ex(ep_handle, NULL, NULL, buf_ptr, buf_len, out);
-}
-
-void pe_net_quic_stats(uint64_t ep_handle, PeNetQuicStats *out) {
-    if (!out) return;
-    memset(out, 0, sizeof(*out));
-    if (ep_handle == 0u) return;
-    PeQuicEndpoint *ep = (PeQuicEndpoint *)(uintptr_t)ep_handle;
-    *out = ep->stats;
-}
-
-void pe_net_quic_endpoint_close(uint64_t ep_handle) {
-    if (ep_handle == 0u) return;
-    PeQuicEndpoint *ep = (PeQuicEndpoint *)(uintptr_t)ep_handle;
-    for (uint32_t i = 0; i < PE_QUIC_MAX_CONNS; i++) {
-        if (ep->conns[i].state != 0u) {
-            pe_quic_send_long_pkt(ep, &ep->conns[i].peer_addr, PE_QUIC_LONG_CLOSE,
-                ep->conns[i].conn_id, ep->conns[i].conn_id, ep->conns[i].tx_pkt_num++, NULL, 0u);
-            ep->conns[i].state = 0u;
-        }
-    }
-    if (ep->udp_sock >= 0) {
-        pe_net_udp_close(ep->udp_sock);
-        ep->udp_sock = -1;
-    }
-#if PE_QUIC_MODE == PE_QUIC_BACKEND_QUICHE
-    if (ep->quiche_cfg) {
-        quiche_config_free(ep->quiche_cfg);
-        ep->quiche_cfg = NULL;
-    }
-#elif PE_QUIC_MODE == PE_QUIC_BACKEND_MSQUIC
-    if (ep->msquic_api) {
-        if (ep->msquic_listener) ep->msquic_api->ListenerClose(ep->msquic_listener);
-        if (ep->msquic_cfg) ep->msquic_api->ConfigurationClose(ep->msquic_cfg);
-        if (ep->msquic_reg) ep->msquic_api->RegistrationClose(ep->msquic_reg);
-        MsQuicClose(ep->msquic_api);
-        ep->msquic_api = NULL;
-    }
-#endif
-    free(ep);
 }
 
 /* ============================================================================

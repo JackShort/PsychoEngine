@@ -17,11 +17,14 @@ priv fn dsp_frames_u32(seconds: f32) -> u32 {
 }
 
 priv fn parse_dsp_param_spec(v: std.json.Value, label: str) -> DspParamSpec fails { AudioError } {
-    jdeny_unknown(v, ["default", "min", "max", "smoothMs"], label)?
-    let def_v = jreq_f32(v, "default", label)?
-    let min_v = jreq_f32(v, "min", label)?
-    let max_v = jreq_f32(v, "max", label)?
+    jdeny_unknown(v, ["default", "min", "max", "smoothMs", "trigger"], label)?
+    // A trigger is a pulse, so it needs no range and has no glide.
+    let pulse = jopt_bool_field(v, "trigger", false, label)?
+    let def_v = if pulse { jopt_f32_field(v, "default", 0.0f32, label)? } else { jreq_f32(v, "default", label)? }
+    let min_v = if pulse { jopt_f32_field(v, "min", 0.0f32, label)? } else { jreq_f32(v, "min", label)? }
+    let max_v = if pulse { jopt_f32_field(v, "max", 1.0f32, label)? } else { jreq_f32(v, "max", label)? }
     let smooth_ms = jopt_f32_field(v, "smoothMs", 0.0f32, label)?
+    if pulse && smooth_ms != 0.0f32 { fail audio_err("${label}: a trigger has no smoothMs") }
     if !std.f32.is_finite(def_v) || !std.f32.is_finite(min_v) || !std.f32.is_finite(max_v)
         || !std.f32.is_finite(max_v - min_v) || def_v < min_v || def_v > max_v
         || !std.f32.is_finite(smooth_ms) || smooth_ms < 0.0f32 || smooth_ms > 10_000.0f32
@@ -46,7 +49,16 @@ priv fn validate_dsp_control(
         }
         return
     }
+    // A control that follows a node stays inside the range of the field. `dsp_follow` looks for the node.
+    if jas_str(cv) is .Some(_) { return }
     if cv.is_object() {
+        if jhas(cv, "node") {
+            jdeny_unknown(cv, ["node", "scale", "bias"], label)?
+            let _ = jreq_str(cv, "node", label)?
+            let _ = jopt_f32_field(cv, "scale", 1.0f32, label)?
+            let _ = jopt_f32_field(cv, "bias", 0.0f32, label)?
+            return
+        }
         if jhas(cv, "parameter") {
             jdeny_unknown(cv, ["parameter", "scale", "bias"], label)?
             if !continuous { fail audio_err("${label}: parameter controls require continuous:true") }
@@ -184,6 +196,62 @@ priv fn dsp_validate_graph_header(gname: str, gobj: std.json.Value) -> (bool, u3
     (continuous, clip_len)
 }
 
+/// What a name of a library node's body is called in the graph, also with a port (`clock.beat`).
+priv fn dsp_wired(name: str, wires: pe_codec.SortedMap<str>) -> str {
+    if wires.get_cloned(name) is .Some(known) { return known }
+    if pe_plugin.sound_port_owner(name) is .Some(owner) && wires.get_cloned(owner) is .Some(known) {
+        return "${known}${name[owner.len()..name.len()]}"
+    }
+    name.clone()
+}
+
+/// A body node with every name in it replaced. Entries of `inputs` can be objects with such fields.
+priv fn dsp_rewire(v: std.json.Value, wires: pe_codec.SortedMap<str>) -> std.json.Value {
+    let .Object { keys, values } = v else { return jclone(v) }
+    let out = JObj.new()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let part = values[i]
+        if k == "inputs" && part is .List { items } {
+            let list = Vec.with_capacity<std.json.Value>(items.len())
+            for n in 0u64..items.len() {
+                list.push(if jas_str(items[n]) is .Some(name) { jstr(dsp_wired(name, wires)) } else { dsp_rewire(items[n], wires) })
+            }
+            out.put(k, jlist(move list))
+        } else if pe_plugin.sound_field_names_node(k) && jas_str(part) is .Some(name) {
+            out.put(k, jstr(dsp_wired(name, wires)))
+        } else if pe_plugin.sound_field_names_node(k) && jget(part, "node") is .Some(nv) && jas_str(nv) is .Some(name) {
+            let control = jclone(part)
+            jset(mut control, "node", jstr(dsp_wired(name, wires)))
+            out.put(k, move control)
+        } else {
+            out.put(k, jclone(part))
+        }
+    }
+    out.build()
+}
+
+/// Whether the graph bank checks the fields of this node by itself when the game loads.
+priv fn dsp_bank_checks(ntype: str, nd: std.json.Value) -> bool {
+    let own = ["clock", "quartz", "quartzClock", "counter", "chance", "triggerDelay", "adsr", "math", "multiFilter", "stereoDelay", "mixer", "shaper", "granular", "granularSynth", "quartzGranular"]
+    for i in 0u64..own.len() { if own[i] == ntype { return true } }
+    ntype == "oscillator" && (jhas(nd, "sync") || jhas(nd, "width"))
+}
+
+/// Adds every node that `nd` reads.
+priv fn dsp_follow(nd: std.json.Value, nlabel: str, id_to_idx: pe_codec.SortedMap<u64>, mut nedges: Vec<u64>) fails { AudioError } {
+    let reads = pe_plugin.sound_node_reads(nd)
+    for i in 0u64..reads.len() {
+        let .Some(target) = dsp_node_named(reads[i], id_to_idx) else { fail audio_err("${nlabel}: unknown input ${reads[i]}") }
+        nedges.push(target)
+    }
+}
+
+priv fn dsp_node_named(name: str, id_to_idx: pe_codec.SortedMap<u64>) -> Option<u64> {
+    if id_to_idx.get_cloned(name) is .Some(ix) { return .Some(ix) }
+    match pe_plugin.sound_port_owner(name) { .Some(owner) => id_to_idx.get_cloned(owner), .None => .None }
+}
+
 priv fn dsp_expand_plugin_node(
     gname: str,
     node: std.json.Value,
@@ -227,7 +295,8 @@ priv fn dsp_expand_plugin_node(
         let .Some(src_wire) = wires.get_view(def_in_names[di]) else {
             fail audio_err("graph.${gname}.${nid}: missing input ${def_in_names[di]}")
         }
-        if !reserved.contains(src_wire) {
+        let owner = pe_plugin.sound_port_owner(src_wire) ?? ""
+        if !reserved.contains(src_wire) && !reserved.contains(owner) {
             fail audio_err("graph.${gname}.${nid}: unknown input node ${src_wire}")
         }
     }
@@ -279,22 +348,7 @@ priv fn dsp_expand_plugin_node(
             if jget(bn, "id") is .Some(iv) && jas_str(iv) is .Some(oid) {
                 if wires.get_view(oid) is .Some(mid) { jset(mut bn, "id", jstr(mid.to_owned())) }
             }
-            for wk in ["input", "a", "b", "modulator"] {
-                if jget(bn, wk) is .Some(wv) && jas_str(wv) is .Some(wref) {
-                    if wires.get_view(wref) is .Some(mid) { jset(mut bn, wk, jstr(mid.to_owned())) }
-                }
-            }
-            if jget(bn, "inputs") is .Some(.List { items: min_items }) {
-                let mapped_ins = Vec.with_capacity<std.json.Value>(min_items.len())
-                for mi in 0u64..min_items.len() {
-                    if jas_str(min_items[mi]) is .Some(wref) && wires.get_view(wref) is .Some(mid) {
-                        mapped_ins.push(jstr(mid.to_owned()))
-                    } else {
-                        mapped_ins.push(jclone(min_items[mi]))
-                    }
-                }
-                jset(mut bn, "inputs", jlist(move mapped_ins))
-            }
+            bn = dsp_rewire(bn, wires)
             let sub_keys = Vec.new<str>()
             let sub_vals = Vec.new<std.json.Value>()
             if bn is .Object { keys: bks, values: bvs } {
@@ -357,7 +411,7 @@ priv fn dsp_validate_source_or_mix_node(
         let has_mod = false
         if jget(nd, "modulator") is .Some(mv) && !mv.is_null() {
             let .Some(ms) = jas_str(mv) else { fail audio_err("${nlabel}.modulator must be string") }
-            let .Some(target) = id_to_idx.get_view(ms) else {
+            let .Some(target) = dsp_node_named(ms, id_to_idx) else {
                 fail audio_err("${nlabel}: unknown input ${ms}")
             }
             nedges.push(target)
@@ -383,7 +437,7 @@ priv fn dsp_validate_source_or_mix_node(
     if ntype == "gain" {
         jdeny_unknown(nd, ["id", "type", "input", "gain", "pan"], nlabel)?
         let inp = jreq_str(nd, "input", nlabel)?
-        let .Some(target) = id_to_idx.get_view(inp) else { fail audio_err("${nlabel}: unknown input ${inp}") }
+        let .Some(target) = dsp_node_named(inp, id_to_idx) else { fail audio_err("${nlabel}: unknown input ${inp}") }
         nedges.push(target)
         validate_dsp_opt_control(nd, "gain", 1.0f32, nlabel, -16.0f32, 16.0f32, continuous, clip_len, declared_params)?
         validate_dsp_opt_control(nd, "pan", 0.0f32, nlabel, -1.0f32, 1.0f32, continuous, clip_len, declared_params)?
@@ -393,8 +447,8 @@ priv fn dsp_validate_source_or_mix_node(
         jdeny_unknown(nd, ["id", "type", "a", "b"], nlabel)?
         let a_id = jreq_str(nd, "a", nlabel)?
         let b_id = jreq_str(nd, "b", nlabel)?
-        let .Some(ta) = id_to_idx.get_view(a_id) else { fail audio_err("${nlabel}: unknown input ${a_id}") }
-        let .Some(tb) = id_to_idx.get_view(b_id) else { fail audio_err("${nlabel}: unknown input ${b_id}") }
+        let .Some(ta) = dsp_node_named(a_id, id_to_idx) else { fail audio_err("${nlabel}: unknown input ${a_id}") }
+        let .Some(tb) = dsp_node_named(b_id, id_to_idx) else { fail audio_err("${nlabel}: unknown input ${b_id}") }
         nedges.push(ta); nedges.push(tb)
         return true
     }
@@ -408,7 +462,7 @@ priv fn dsp_validate_source_or_mix_node(
         }
         for mi in 0u64..min_items.len() {
             let .Some(inp) = jas_str(min_items[mi]) else { fail audio_err("${nlabel}.inputs[${mi}] must be string") }
-            let .Some(target) = id_to_idx.get_view(inp) else { fail audio_err("${nlabel}: unknown input ${inp}") }
+            let .Some(target) = dsp_node_named(inp, id_to_idx) else { fail audio_err("${nlabel}: unknown input ${inp}") }
             nedges.push(target)
         }
         return true
@@ -429,7 +483,7 @@ priv fn dsp_validate_fx_node(
     if ntype == "envelope" {
         jdeny_unknown(nd, ["id", "type", "input", "start", "duration", "attack", "decay", "sustain", "release"], nlabel)?
         let inp = jreq_str(nd, "input", nlabel)?
-        let .Some(target) = id_to_idx.get_view(inp) else { fail audio_err("${nlabel}: unknown input ${inp}") }
+        let .Some(target) = dsp_node_named(inp, id_to_idx) else { fail audio_err("${nlabel}: unknown input ${inp}") }
         nedges.push(target)
         let estart = jopt_f32_field(nd, "start", 0.0f32, nlabel)?
         let esus = jopt_f32_field(nd, "sustain", 0.7f32, nlabel)?
@@ -455,7 +509,7 @@ priv fn dsp_validate_fx_node(
     if ntype == "filter" {
         jdeny_unknown(nd, ["id", "type", "input", "mode", "hz", "q"], nlabel)?
         let inp = jreq_str(nd, "input", nlabel)?
-        let .Some(target) = id_to_idx.get_view(inp) else { fail audio_err("${nlabel}: unknown input ${inp}") }
+        let .Some(target) = dsp_node_named(inp, id_to_idx) else { fail audio_err("${nlabel}: unknown input ${inp}") }
         nedges.push(target)
         let mode = jopt_str_field(nd, "mode", "lowpass", nlabel)?
         if !(mode == "lowpass" || mode == "highpass" || mode == "bandpass" || mode == "notch") {
@@ -470,7 +524,7 @@ priv fn dsp_validate_fx_node(
     if ntype == "delay" {
         jdeny_unknown(nd, ["id", "type", "input", "seconds", "feedback", "mix", "pingPong"], nlabel)?
         let inp = jreq_str(nd, "input", nlabel)?
-        let .Some(target) = id_to_idx.get_view(inp) else { fail audio_err("${nlabel}: unknown input ${inp}") }
+        let .Some(target) = dsp_node_named(inp, id_to_idx) else { fail audio_err("${nlabel}: unknown input ${inp}") }
         nedges.push(target)
         let secs = jreq_f32(nd, "seconds", nlabel)?
         check_f32_range(secs, 1.0f32 / RATE_F32, 3.0f32, "${nlabel}.seconds")?
@@ -483,7 +537,7 @@ priv fn dsp_validate_fx_node(
     if ntype == "reverb" {
         jdeny_unknown(nd, ["id", "type", "input", "room", "damping", "mix", "ir"], nlabel)?
         let inp = jreq_str(nd, "input", nlabel)?
-        let .Some(target) = id_to_idx.get_view(inp) else { fail audio_err("${nlabel}: unknown input ${inp}") }
+        let .Some(target) = dsp_node_named(inp, id_to_idx) else { fail audio_err("${nlabel}: unknown input ${inp}") }
         nedges.push(target)
         let rm = jopt_f32_field(nd, "room", 0.55f32, nlabel)?
         let dp = jopt_f32_field(nd, "damping", 0.45f32, nlabel)?
@@ -500,7 +554,7 @@ priv fn dsp_validate_fx_node(
     if ntype == "drive" {
         jdeny_unknown(nd, ["id", "type", "input", "amount", "mix"], nlabel)?
         let inp = jreq_str(nd, "input", nlabel)?
-        let .Some(target) = id_to_idx.get_view(inp) else { fail audio_err("${nlabel}: unknown input ${inp}") }
+        let .Some(target) = dsp_node_named(inp, id_to_idx) else { fail audio_err("${nlabel}: unknown input ${inp}") }
         nedges.push(target)
         let .Some(am_v) = jget(nd, "amount") else { fail audio_err("${nlabel}: missing amount") }
         validate_dsp_control(am_v, "${nlabel}.amount", 0.0f32, 32.0f32, continuous, clip_len, declared_params)?
@@ -532,7 +586,9 @@ priv fn dsp_link_single_graph(
     let explicit_out: Option<str> = match jget(gobj, "output") {
         .Some(ov) => if ov.is_null() { .None } else {
             let .Some(os) = jas_str(ov) else { fail audio_err("graph ${gname}.output must be string") }
-            if !reserved.contains(os) { fail audio_err("audio.graphs.${gname}: unknown output node ${os}") }
+            if !reserved.contains(os) && !reserved.contains(pe_plugin.sound_port_owner(os) ?? "") {
+                fail audio_err("audio.graphs.${gname}: unknown output node ${os}")
+            }
             .Some(move os)
         }
         .None => .None
@@ -572,7 +628,7 @@ priv fn dsp_link_single_graph(
         .None => if has_plugin { .Some(last_orig_id.clone()) } else { .None }
     }
     let out_idx: u64 = match out_name {
-        .Some(os) => match id_to_idx.get_view(os) {
+        .Some(os) => match dsp_node_named(os, id_to_idx) {
             .Some(ix) => ix
             .None => fail audio_err("audio.graphs.${gname}: missing output node ${os}")
         }
@@ -586,9 +642,12 @@ priv fn dsp_link_single_graph(
         let ntype = jreq_str(nd, "type", "audio.graphs.${gname}.${nid}")?
         let nlabel = "audio.graphs.${gname}.${nid}"
         let nedges = Vec.new<u64>()
-        if !dsp_validate_source_or_mix_node(ntype, nd, nlabel, continuous, clip_len, declared_params, id_to_idx, mut nedges)? {
+        if !dsp_bank_checks(ntype, nd)
+            && !dsp_validate_source_or_mix_node(ntype, nd, nlabel, continuous, clip_len, declared_params, id_to_idx, mut nedges)?
+        {
             dsp_validate_fx_node(ntype, nd, nlabel, continuous, clip_len, declared_params, id_to_idx, mut nedges)?
         }
+        dsp_follow(nd, nlabel, id_to_idx, mut nedges)?
         edges.push(move nedges)
     }
 

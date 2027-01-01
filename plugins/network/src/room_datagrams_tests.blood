@@ -131,7 +131,17 @@ test "a datagram carries no other request than an input" {
         assert said.contains("\"id\":3") && said.contains("\"status\":403")
     }
     assert rt.room.peers[0u64].disconnected_until is .None
-    assert say(mut d, mut rt, "a", ask(r#"{"op":"input","sequence":1,"input":{"moveX":1}}"#)).contains("\"status\":200")
+    let once = r#"{"op":"input","sequence":1,"input":{"moveX":1}}"#
+    assert say(mut d, mut rt, "a", ask(once)).contains("\"status\":200")
+    // The answer got lost, and the game went on. The player asks again, and the input counts once
+    let _ = rt.room.advance(3u32, true)?
+    let again = say(mut d, mut rt, "a", ask(once))
+    assert again.contains("\"status\":200") && again.contains("\"requestedTick\":1,") && rt.room.peers[0u64].next_seq == 2u32
+    assert say(mut d, mut rt, "a", ask(r#"{"op":"input","sequence":3,"input":{"moveX":1}}"#)).contains("expected sequence 2")
+    // A page that is opened again hears which number comes next
+    let sync = rt.handle_request(HostRequest.Message { invitation: key.clone(), body: std.bytes.of_str("{\"op\":\"sync\",\"handshake\":${rt.room.config.handshake_json()}}") }, 1u64)
+    std.test.assert_eq("status", sync.status, 200u16)
+    assert std.text.from_utf8_lossy(sync.body.view_of()).contains("\"next\":2,")
     // Whoever left has no seat to play
     let _ = rt.room.disconnect("alice")?
     assert say(mut d, mut rt, "a", "{\"type\":\"hello\",\"invitation\":\"${key}\"}").contains("\"bound\":false")

@@ -1,0 +1,702 @@
+/// Runs the nodes of `unit_ops.blood` for one voice. Their state is made when the voice starts, so
+/// a sample never allocates.
+namespace sound
+
+priv const UNIT_EPS: f64 = 1.0e-9
+
+priv struct ClockState {
+    spec: ClockSpec
+    rate: f64
+    bpm: f32
+    base: f64
+    run: u64
+    next_step: u64
+    next_mark: u64
+    step: u64
+}
+
+@derive(Copy)
+priv struct CounterState {
+    value: f32
+    seen: u64
+}
+
+priv struct QueueState {
+    due: Vec<u64>
+    pulse: Vec<[f32; 2]>
+    now: u64
+}
+
+@derive(Copy, Eq)
+priv enum AdsrStage { Idle, Attack, Decay, Sustain, Release }
+
+@derive(Copy)
+priv struct AdsrState {
+    stage: AdsrStage
+    level: f64
+    from: f64
+    elapsed: u64
+    hold: u64
+}
+
+@derive(Copy)
+priv struct BandState {
+    hz: f32
+    q: f32
+    k: f32
+    c0: f32
+    c1: f32
+    c2: f32
+    first: [f32; 2]
+    second: [f32; 2]
+}
+
+priv struct EchoState {
+    buf: Vec<[f32; 2]>
+    cursor: u64
+    damp: [f32; 2]
+}
+
+priv struct GrainState {
+    synth: GranularSynth
+    source: u64
+    clock: Option<u64>
+}
+
+priv struct DspUnit {
+    kind: UnitKind
+    at: u64
+    /// Where its own signal is
+    slot: u64
+    extra: u64
+    mode: u32
+    fixed: [f32; 12]
+    ins: Vec<u16>
+    lanes: Vec<BankLane>
+    high: [bool; 3]
+    rng: u32
+    phase: f64
+}
+
+pub struct BankUnits {
+    units: Vec<DspUnit>
+    clocks: Vec<ClockState>
+    counters: Vec<CounterState>
+    queues: Vec<QueueState>
+    adsrs: Vec<AdsrState>
+    bands: Vec<BandState>
+    echoes: Vec<EchoState>
+    grains: Vec<GrainState>
+}
+
+pub fn BankUnits.new() -> BankUnits {
+    BankUnits {
+        units: Vec.new<DspUnit>(), clocks: Vec.new<ClockState>(), counters: Vec.new<CounterState>()
+        queues: Vec.new<QueueState>(), adsrs: Vec.new<AdsrState>(), bands: Vec.new<BandState>()
+        echoes: Vec.new<EchoState>(), grains: Vec.new<GrainState>()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clock
+// ---------------------------------------------------------------------------
+
+priv fn ClockState.new(spec: ClockSpec) -> ClockState {
+    let marks = Vec.with_capacity<QuartzTriggerSpec>(spec.marks.len())
+    for i in 0u64..spec.marks.len() { marks.push(spec.marks[i]) }
+    ClockState {
+        spec: ClockSpec {
+            beats_per_bar: spec.beats_per_bar, steps_per_beat: spec.steps_per_beat, swing: spec.swing
+            on_beats: spec.on_beats, on_steps: spec.on_steps, from_start: spec.from_start, marks: move marks
+        }
+        rate: 0.0, bpm: 0.0f32, base: 0.0, run: 0u64, next_step: 0u64, next_mark: 0u64, step: 0u64
+    }
+}
+
+/// The beat on which step `k` begins. Swing makes each even step longer and each odd one shorter.
+@inline(always)
+fn ClockState.begins(c: ClockState, k: u64) -> f64 {
+    (k.to_f64() + (if (k & 1u64) == 1u64 { c.spec.swing } else { 0.0 })) / c.spec.steps_per_beat.to_f64()
+}
+
+/// Counts from the last change of tempo, so that a steady tempo never drifts.
+@inline(always)
+fn ClockState.tempo(mut c: ClockState, bpm: f32) {
+    if bpm == c.bpm { return }
+    c.base += c.run.to_f64() * c.rate
+    c.run = 0u64
+    c.bpm = bpm
+    c.rate = bpm.to_f64() / (60.0 * BANK_RATE.to_f64())
+}
+
+priv fn ClockState.restart(mut c: ClockState) {
+    c.base = 0.0
+    c.run = 0u64
+    c.next_step = 0u64
+    c.next_mark = 0u64
+    c.step = 0u64
+}
+
+@inline(always)
+priv fn ClockState.tick(mut c: ClockState, bpm: f32, enabled: bool) -> [f32; 2] {
+    c.tempo(bpm)
+    let hit: [f32; 2] = [0.0f32, 0.0f32]
+    if !enabled { return hit }
+    let now = c.base + c.run.to_f64() * c.rate + UNIT_EPS
+    while c.begins(c.next_step) <= now {
+        let k = c.next_step
+        let on_beat = k % c.spec.steps_per_beat.to_u64() == 0u64
+        if (k > 0u64 || c.spec.from_start) && (c.spec.on_steps || (c.spec.on_beats && on_beat)) { hit = [1.0f32, 1.0f32] }
+        c.step = k
+        c.next_step = k + 1u64
+    }
+    while c.next_mark < c.spec.marks.len() && c.spec.marks[c.next_mark].beat <= now {
+        let m = c.spec.marks[c.next_mark]
+        hit = [m.gain, m.pitch]
+        c.next_mark += 1u64
+    }
+    c.run += 1u64
+    hit
+}
+
+// ---------------------------------------------------------------------------
+// Envelope
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn seconds_to_frames(s: f32) -> u64 { std.f64.round(s.to_f64() * BANK_RATE.to_f64()).to_u64() }
+
+/// How far a stage of an envelope has come. `bend` 0 is a straight line.
+@inline(always)
+priv fn envelope_way(elapsed: u64, frames: u64, bend: f64) -> f64 {
+    let t = elapsed.to_f64() / frames.to_f64()
+    if bend == 0.0 { return t }
+    (1.0 - pe_math.libm_exp(-bend * t)) / (1.0 - pe_math.libm_exp(-bend))
+}
+
+priv fn AdsrState.let_go(mut e: AdsrState, release: u64) -> bool {
+    e.from = e.level
+    e.elapsed = 0u64
+    if release > 0u64 {
+        e.stage = .Release
+        return false
+    }
+    e.level = 0.0
+    e.stage = .Idle
+    true
+}
+
+priv fn AdsrState.after_attack(mut e: AdsrState, decay: u64, sustain: f64) {
+    e.level = 1.0
+    e.elapsed = 0u64
+    if decay > 0u64 { e.stage = .Decay } else { e.stage = .Sustain; e.level = sustain }
+}
+
+/// One sample of the envelope. Answers whether it ended on this one.
+@inline(always)
+priv fn AdsrState.step(mut e: AdsrState, on: bool, off: bool, times: [f32; 4], curved: bool, hold: f32) -> bool {
+    let sustain = times[2u64].to_f64()
+    if on {
+        let attack = seconds_to_frames(times[0u64])
+        e.from = e.level
+        e.elapsed = 0u64
+        e.hold = if hold >= 0.0f32 { seconds_to_frames(hold) } else { 0u64 }
+        if attack == 0u64 { e.after_attack(seconds_to_frames(times[1u64]), sustain) } else { e.stage = .Attack }
+    } else if off && e.stage != .Idle && e.stage != .Release {
+        if e.let_go(seconds_to_frames(times[3u64])) { return true }
+    }
+    match e.stage {
+        .Idle => { e.level = 0.0 }
+        .Attack => {
+            let frames = seconds_to_frames(times[0u64])
+            e.elapsed += 1u64
+            if e.elapsed >= frames {
+                e.after_attack(seconds_to_frames(times[1u64]), sustain)
+            } else {
+                e.level = e.from + (1.0 - e.from) * envelope_way(e.elapsed, frames, if curved { 4.5 } else { 0.0 })
+            }
+        }
+        .Decay => {
+            let frames = seconds_to_frames(times[1u64])
+            e.elapsed += 1u64
+            if e.elapsed >= frames {
+                e.level = sustain
+                e.stage = .Sustain
+            } else {
+                e.level = 1.0 + (sustain - 1.0) * envelope_way(e.elapsed, frames, if curved { 5.0 } else { 0.0 })
+            }
+        }
+        .Sustain => {
+            e.level = sustain
+            if hold >= 0.0f32 {
+                if e.hold == 0u64 { return e.let_go(seconds_to_frames(times[3u64])) }
+                e.hold -= 1u64
+            }
+        }
+        .Release => {
+            let frames = seconds_to_frames(times[3u64])
+            e.elapsed += 1u64
+            if e.elapsed >= frames {
+                e.level = 0.0
+                e.stage = .Idle
+                return true
+            }
+            e.level = e.from * (1.0 - envelope_way(e.elapsed, frames, if curved { 5.0 } else { 0.0 }))
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Sound
+// ---------------------------------------------------------------------------
+
+/// Lowpass, highpass, bandpass and notch of one filter, in this order.
+@inline(always)
+@overflow(wrap)
+priv fn BandState.step(mut f: BandState, inp: [f32; 2], hz: f32, q: f32, sin_tbl: BankSinTable) -> [[f32; 2]; 4] {
+    if f.hz != hz || f.q != q {
+        f.hz = hz
+        f.q = q
+        f.k = 1.0f32 / q
+        let u = 0.5f32 * hz / BANK_HZ
+        let g = sin_tbl.sin(u) / sin_tbl.sin(0.25f32 + u)
+        let a = 1.0f32 / (1.0f32 + g * (g + f.k))
+        f.c0 = a
+        f.c1 = g * a
+        f.c2 = g * g * a
+    }
+    let out: [[f32; 2]; 4] = [[0.0f32; 2]; 4]
+    for ch in 0u64..2u64 {
+        let f0 = f.first[ch]
+        let s0 = f.second[ch]
+        let d = inp[ch] - s0
+        let band = f0 * f.c0 + d * f.c1
+        let low = s0 + f0 * f.c1 + d * f.c2
+        f.first[ch] = 2.0f32 * band - f0
+        f.second[ch] = 2.0f32 * low - s0
+        out[0u64][ch] = low
+        out[1u64][ch] = inp[ch] - band * f.k - low
+        out[2u64][ch] = band * f.k
+        out[3u64][ch] = inp[ch] - band * f.k
+    }
+    out
+}
+
+/// Reads the line `frames` back, between two samples.
+@inline(always)
+@overflow(wrap)
+priv fn echo_tap(buf: [[f32; 2]], cursor: u64, frames: f32, ch: u64) -> f32 {
+    let n = buf.len()
+    let most = (n - 2u64).to_f32()
+    let d = if frames < 1.0f32 { 1.0f32 } else if frames > most { most } else { frames }
+    let whole = d.to_u64()
+    let part = d - whole.to_f32()
+    let a = if cursor >= whole { cursor - whole } else { cursor + n - whole }
+    let b = if a == 0u64 { n - 1u64 } else { a - 1u64 }
+    buf[a][ch] * (1.0f32 - part) + buf[b][ch] * part
+}
+
+@inline(always)
+priv fn shape_tanh(x: f32) -> f32 {
+    if x > 9.0f32 { return 1.0f32 }
+    if x < -9.0f32 { return -1.0f32 }
+    1.0f32 - 2.0f32 / (pe_math.libm_exp_f32(2.0f32 * x) + 1.0f32)
+}
+
+@inline(always)
+priv fn shaped(mode: u32, x: f32) -> f32 {
+    if mode == 0u32 { return shape_tanh(x) }
+    if mode == 1u32 { return x / (1.0f32 + std.f32.abs(x)) }
+    let c = if x < -1.0f32 { -1.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+    1.5f32 * c - 0.5f32 * c * c * c
+}
+
+@inline(always)
+priv fn unit_bound(v: f32) -> f32 {
+    if v > UNIT_MOST { UNIT_MOST } else if v < -UNIT_MOST { -UNIT_MOST } else if v == v { v } else { 0.0f32 }
+}
+
+priv fn math_step(op: u32, a: f32, b: f32, f: [f32; 12]) -> f32 {
+    unit_bound(match op {
+        0u32 => a + b
+        1u32 => a - b
+        2u32 => a * b
+        3u32 => if std.f32.abs(b) > 1.0e-9f32 { a / b } else { 0.0f32 }
+        4u32 => std.f32.min(a, b)
+        5u32 => std.f32.max(a, b)
+        6u32 => std.f32.clamp(a, f[0u64], f[1u64])
+        7u32 => {
+            let t = (a - f[0u64]) / (f[1u64] - f[0u64])
+            let u = if f[4u64] > 0.0f32 { std.f32.clamp(t, 0.0f32, 1.0f32) } else { t }
+            f[2u64] + (f[3u64] - f[2u64]) * u
+        }
+        _ => f[0u64] * pe_math.libm_exp2_f32((std.f32.clamp(a, -24.0f32, 148.0f32) - 69.0f32) / 12.0f32)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// A voice's units
+// ---------------------------------------------------------------------------
+
+/// Makes the state of one node, which writes to `slot`. `extra` is the slot of its first port.
+fn BankUnits.add(mut us: BankUnits, plan: BankPlan, spec: UnitSpec, id: str, refs: [u64], slot: u64, extra: u64) -> Result<u16, str> {
+    let ins = Vec.with_capacity<u16>(spec.inputs.len())
+    for i in 0u64..spec.inputs.len() { ins.push(refs[i].to_u16()) }
+    let lanes = Vec.with_capacity<BankLane>(spec.controls.len())
+    for i in 0u64..spec.controls.len() { lanes.push(plan.lane(spec.controls[i])) }
+    let raw = audio_mix_u32(spec.seed ?? hash_node_seed(plan.seed, id))
+    let at = 0u64
+    match spec.kind {
+        .Clock | .ClockGrains => {
+            let .Some(c) = spec.clock else { return .Err("${id}: missing clock") }
+            at = us.clocks.len()
+            us.clocks.push(ClockState.new(c))
+        }
+        .Counter => {
+            at = us.counters.len()
+            us.counters.push(CounterState { value: spec.fixed[0u64], seen: 0u64 })
+        }
+        .TriggerDelay => {
+            at = us.queues.len()
+            us.queues.push(QueueState { due: Vec.with_capacity<u64>(UNIT_QUEUE), pulse: Vec.with_capacity<[f32; 2]>(UNIT_QUEUE), now: 0u64 })
+        }
+        .Adsr => {
+            at = us.adsrs.len()
+            us.adsrs.push(AdsrState { stage: .Idle, level: 0.0, from: 0.0, elapsed: 0u64, hold: 0u64 })
+        }
+        .MultiFilter => {
+            at = us.bands.len()
+            us.bands.push(BandState { hz: -1.0f32, q: -1.0f32, k: 1.0f32, c0: 0.0f32, c1: 0.0f32, c2: 0.0f32, first: [0.0f32; 2], second: [0.0f32; 2] })
+        }
+        .StereoDelay => {
+            at = us.echoes.len()
+            us.echoes.push(EchoState { buf: Vec.filled<[f32; 2]>(spec.delay_frames().to_u64(), [0.0f32, 0.0f32]), cursor: 0u64, damp: [0.0f32; 2] })
+        }
+        _ => {}
+    }
+    if spec.kind == .Grains || spec.kind == .ClockGrains {
+        let .Some(source) = spec.source else { return .Err("missing PCM binding for sample ${spec.file}") }
+        let p = GranularParams.default()
+        p.pos_jitter_s = spec.fixed[2u64]
+        p.pitch_jitter_semitones = spec.fixed[3u64]
+        p.duration_jitter = spec.fixed[4u64]
+        p.timing_jitter = spec.fixed[5u64]
+        p.pan_spread = spec.fixed[6u64]
+        p.loop_source = spec.fixed[7u64] > 0.0f32
+        let synth = GranularSynth.new(spec.fixed[0u64].to_u64(), BANK_RATE.to_f64(), spec.seed ?? hash_node_seed(plan.seed, id), p)
+        synth.auto_spawn = spec.fixed[8u64] > 0.0f32
+        let clock: Option<u64> = if spec.kind == .ClockGrains { .Some(at) } else { .None }
+        at = us.grains.len()
+        us.grains.push(GrainState { synth: move synth, source, clock })
+    }
+    let index = us.units.len()
+    us.units.push(DspUnit {
+        kind: spec.kind, at, slot, extra, mode: spec.mode, fixed: spec.fixed, ins: move ins, lanes: move lanes
+        high: [false; 3], rng: if raw == 0u32 { 1u32 } else { raw }, phase: spec.fixed[0u64].to_f64()
+    })
+    .Ok(index.to_u16())
+}
+
+/// The pulse that arrives on lane `k`, or zero. `h` remembers in `high` whether it was up before.
+@inline(always)
+priv fn DspUnit.fires(mut u: DspUnit, k: u64, h: u64, i: u32, params: [f32], slots: [[f32; 2]]) -> [f32; 2] {
+    let pulse: [f32; 2] = if u.lanes[k].kind == 3u8 && u.lanes[k].scale == 1.0f32 && u.lanes[k].bias == 0.0f32 {
+        slots[u.lanes[k].slot.to_u64()]
+    } else {
+        [u.lanes[k].heard(i, params, slots), 1.0f32]
+    }
+    let up = pulse[0u64] > 0.0f32
+    let was = u.high[h]
+    u.high[h] = up
+    if up && !was { pulse } else { [0.0f32, 0.0f32] }
+}
+
+/// One sample of node `index`. Writes its ports and answers its own signal.
+@overflow(wrap)
+fn BankUnits.frame(
+    mut us: BankUnits, index: u64, i: u32, params: [f32], pitch: f32,
+    mut slots: [[f32; 2]], grains: [GranularSource], sin_tbl: BankSinTable,
+) -> [f32; 2] {
+    let units = us.units.items.slice_mut(0u64, us.units.len())
+    let at = units[index].at
+    let x = units[index].extra
+    match units[index].kind {
+        .Clock => {
+            let cs = us.clocks.items.slice_mut(0u64, us.clocks.len())
+            let bpm = units[index].lanes[CLOCK_BPM].heard(i, params, slots)
+            let enabled = units[index].lanes[CLOCK_ENABLED].heard(i, params, slots) > 0.0f32
+            if units[index].fires(CLOCK_RESET, 0u64, i, params, slots)[0u64] > 0.0f32 { cs[at].restart() }
+            let hit = cs[at].tick(bpm, enabled)
+            let step = cs[at].step
+            let per_beat = cs[at].spec.steps_per_beat.to_u64()
+            let bar = cs[at].spec.beats_per_bar.to_u64()
+            let beat = step / per_beat
+            let from = cs[at].begins(step)
+            let ahead = if cs[at].run > 0u64 { cs[at].run - 1u64 } else { 0u64 }
+            let now = cs[at].base + ahead.to_f64() * cs[at].rate
+            let phase = std.f64.clamp((now - from) / (cs[at].begins(step + 1u64) - from), 0.0, 1.0).to_f32()
+            slots[x] = [(beat % bar).to_f32(); 2]
+            slots[x + 1u64] = [((beat / bar) % 65536u64).to_f32(); 2]
+            slots[x + 2u64] = [(step % (bar * per_beat)).to_f32(); 2]
+            slots[x + 3u64] = [phase; 2]
+            hit
+        }
+        .Counter => {
+            let cs = us.counters.items.slice_mut(0u64, us.counters.len())
+            let f = units[index].fixed
+            let pulse = units[index].fires(0u64, 0u64, i, params, slots)
+            let wrapped = false
+            if units[index].fires(1u64, 1u64, i, params, slots)[0u64] > 0.0f32 {
+                cs[at] = CounterState { value: f[0u64], seen: 0u64 }
+                wrapped = true
+            }
+            if pulse[0u64] > 0.0f32 {
+                let seen = cs[at].seen
+                if seen > 0u64 {
+                    let next = cs[at].value + f[1u64]
+                    if (f[2u64] > 0.0f32 && seen % f[2u64].to_u64() == 0u64) || std.f32.abs(next) > UNIT_MOST {
+                        next = f[0u64]
+                        wrapped = true
+                    }
+                    cs[at].value = next
+                }
+                cs[at].seen = seen + 1u64
+            }
+            slots[x] = pulse
+            slots[x + 1u64] = if wrapped { [1.0f32, 1.0f32] } else { [0.0f32, 0.0f32] }
+            [cs[at].value; 2]
+        }
+        .Chance => {
+            let pulse = units[index].fires(0u64, 0u64, i, params, slots)
+            let odds = units[index].lanes[1u64].heard(i, params, slots)
+            slots[x] = [0.0f32, 0.0f32]
+            if !(pulse[0u64] > 0.0f32) { return [0.0f32, 0.0f32] }
+            let n = dsp_scramble(units[index].rng)
+            units[index].rng = n
+            if (n >> 8u32).to_f32() * (1.0f32 / 16777216.0f32) < odds { return pulse }
+            slots[x] = pulse
+            [0.0f32, 0.0f32]
+        }
+        .TriggerDelay => {
+            let qs = us.queues.items.slice_mut(0u64, us.queues.len())
+            let pulse = units[index].fires(0u64, 0u64, i, params, slots)
+            let wait = seconds_to_frames(units[index].lanes[1u64].heard(i, params, slots))
+            if units[index].fires(2u64, 1u64, i, params, slots)[0u64] > 0.0f32 {
+                qs[at].due.clear()
+                qs[at].pulse.clear()
+            }
+            let now = qs[at].now
+            qs[at].now = now + 1u64
+            if pulse[0u64] > 0.0f32 && qs[at].due.len() < UNIT_QUEUE {
+                qs[at].due.push(now + wait)
+                qs[at].pulse.push(pulse)
+            }
+            let hit: [f32; 2] = [0.0f32, 0.0f32]
+            let k = 0u64
+            while k < qs[at].due.len() {
+                if qs[at].due[k] > now { k += 1u64; continue }
+                if qs[at].pulse[k][0u64] > hit[0u64] { hit = qs[at].pulse[k] }
+                let last = qs[at].due.len() - 1u64
+                qs[at].due.swap(k, last)
+                qs[at].pulse.swap(k, last)
+                qs[at].due.truncate(last)
+                qs[at].pulse.truncate(last)
+            }
+            hit
+        }
+        .Adsr => {
+            let es = us.adsrs.items.slice_mut(0u64, us.adsrs.len())
+            let on = units[index].fires(0u64, 0u64, i, params, slots)[0u64] > 0.0f32
+            let off = units[index].fires(1u64, 1u64, i, params, slots)[0u64] > 0.0f32
+            let was = units[index].high[2u64]
+            if units[index].fires(2u64, 2u64, i, params, slots)[0u64] > 0.0f32 { on = true }
+            if was && !units[index].high[2u64] { off = true }
+            let times: [f32; 4] = [0.0f32; 4]
+            for k in 0u64..4u64 { times[k] = units[index].lanes[3u64 + k].heard(i, params, slots) }
+            let done = es[at].step(on, off, times, units[index].mode == 1u32, units[index].fixed[0u64])
+            let g = es[at].level.to_f32()
+            slots[x] = [g, g]
+            slots[x + 1u64] = if done { [1.0f32, 1.0f32] } else { [0.0f32, 0.0f32] }
+            if units[index].ins.is_empty() { return [g, g] }
+            let inp = slots[units[index].ins[0u64].to_u64()]
+            [inp[0u64] * g, inp[1u64] * g]
+        }
+        .Math => {
+            let a = units[index].lanes[0u64].heard(i, params, slots)
+            let b = units[index].lanes[1u64].heard(i, params, slots)
+            [math_step(units[index].mode, a, b, units[index].fixed); 2]
+        }
+        .MultiFilter => {
+            let bs = us.bands.items.slice_mut(0u64, us.bands.len())
+            let hz = units[index].lanes[0u64].heard(i, params, slots)
+            let q = units[index].lanes[1u64].heard(i, params, slots)
+            let out = bs[at].step(slots[units[index].ins[0u64].to_u64()], hz, q, sin_tbl)
+            for k in 0u64..4u64 { slots[x + k] = out[k] }
+            out[units[index].mode.to_u64()]
+        }
+        .StereoDelay => {
+            let es = us.echoes.items.slice_mut(0u64, us.echoes.len())
+            let inp = slots[units[index].ins[0u64].to_u64()]
+            let c: [f32; 4] = [0.0f32; 4]
+            for k in 0u64..4u64 { c[k] = units[index].lanes[k].heard(i, params, slots) }
+            let f = units[index].fixed
+            let cur = es[at].cursor
+            let n = es[at].buf.len()
+            let buf = es[at].buf.items.slice_mut(0u64, n)
+            let tap: [f32; 2] = [echo_tap(buf, cur, c[0u64] * BANK_HZ, 0u64), echo_tap(buf, cur, c[1u64] * BANK_HZ, 1u64)]
+            let d = es[at].damp
+            d = [d[0u64] + f[0u64] * (tap[0u64] - d[0u64]), d[1u64] + f[0u64] * (tap[1u64] - d[1u64])]
+            es[at].damp = d
+            let back: [f32; 2] = if f[1u64] > 0.0f32 { [d[1u64], d[0u64]] } else { d }
+            buf[cur] = [inp[0u64] + back[0u64] * c[2u64], inp[1u64] + back[1u64] * c[2u64]]
+            es[at].cursor = if cur + 1u64 == n { 0u64 } else { cur + 1u64 }
+            [inp[0u64] + (tap[0u64] - inp[0u64]) * c[3u64], inp[1u64] + (tap[1u64] - inp[1u64]) * c[3u64]]
+        }
+        .Mixer => {
+            let sum: [f32; 2] = [0.0f32, 0.0f32]
+            for k in 0u64..units[index].ins.len() {
+                let inp = slots[units[index].ins[k].to_u64()]
+                let g = units[index].lanes[1u64 + 2u64 * k].heard(i, params, slots)
+                let p = units[index].lanes[2u64 + 2u64 * k].heard(i, params, slots)
+                let placed = bank_balance([inp[0u64] * g, inp[1u64] * g], p)
+                sum = [sum[0u64] + placed[0u64], sum[1u64] + placed[1u64]]
+            }
+            let g = units[index].lanes[0u64].heard(i, params, slots)
+            let out: [f32; 2] = [sum[0u64] * g, sum[1u64] * g]
+            slots[x] = [(out[0u64] + out[1u64]) * 0.5f32; 2]
+            out
+        }
+        .Shaper => {
+            let inp = slots[units[index].ins[0u64].to_u64()]
+            let drive = units[index].lanes[0u64].heard(i, params, slots)
+            let gain = units[index].lanes[1u64].heard(i, params, slots)
+            let mix = units[index].lanes[2u64].heard(i, params, slots)
+            let m = units[index].mode
+            let wet: [f32; 2] = [shaped(m, inp[0u64] * drive), shaped(m, inp[1u64] * drive)]
+            [(inp[0u64] + (wet[0u64] - inp[0u64]) * mix) * gain, (inp[1u64] + (wet[1u64] - inp[1u64]) * mix) * gain]
+        }
+        .Tone => {
+            if units[index].fires(3u64, 0u64, i, params, slots)[0u64] > 0.0f32 { units[index].phase = units[index].fixed[0u64].to_f64() }
+            let bend = 0.0f32
+            if !units[index].ins.is_empty() {
+                let ms = slots[units[index].ins[0u64].to_u64()]
+                bend = (ms[0u64] + ms[1u64]) * 0.5f32 * units[index].lanes[1u64].heard(i, params, slots)
+            }
+            let hz = std.f32.clamp((units[index].lanes[0u64].heard(i, params, slots) + bend) * pitch, 0.0f32, 21600.0f32)
+            let dt = hz / BANK_HZ
+            let t = units[index].phase.to_f32()
+            let y = match units[index].mode {
+                0u32 => sin_tbl.sin(t)
+                1u32 => {
+                    let u = if t >= 0.5f32 { t - 0.5f32 } else { t + 0.5f32 }
+                    1.0f32 - 4.0f32 * std.f32.abs(t - 0.5f32) + 4.0f32 * (bank_blamp(t, dt) - bank_blamp(u, dt))
+                }
+                2u32 => 2.0f32 * t - 1.0f32 - bank_blep(t, dt)
+                _ => {
+                    let w = units[index].lanes[2u64].heard(i, params, slots)
+                    let u = if t >= w { t - w } else { t - w + 1.0f32 }
+                    (if t < w { 1.0f32 } else { -1.0f32 }) + bank_blep(t, dt) - bank_blep(u, dt)
+                }
+            }
+            let next = units[index].phase + hz.to_f64() / BANK_RATE.to_f64()
+            units[index].phase = if next >= 1.0 { next - 1.0 } else { next }
+            [y, y]
+        }
+        .Grains | .ClockGrains => {
+            let gs = us.grains.items.slice_mut(0u64, us.grains.len())
+            let c: [f32; 6] = [0.0f32; 6]
+            for k in 1u64..6u64 { c[k] = units[index].lanes[k].heard(i, params, slots) }
+            gs[at].synth.params.grain_duration_s = c[1u64]
+            gs[at].synth.params.density_hz = c[2u64]
+            gs[at].synth.params.pitch_ratio = c[3u64] * pitch
+            gs[at].synth.params.time_stretch = c[4u64]
+            gs[at].synth.params.gain = c[5u64]
+            let pulse: [f32; 2] = if gs[at].clock is .Some(ci) {
+                let cs = us.clocks.items.slice_mut(0u64, us.clocks.len())
+                cs[ci].tick(units[index].lanes[GRAIN_BPM].heard(i, params, slots), true)
+            } else {
+                units[index].fires(GRAIN_TRIGGER, 0u64, i, params, slots)
+            }
+            let src = grains[gs[at].source]
+            if pulse[0u64] > 0.0f32 {
+                gs[at].synth.spawn_grain(src, 0.0f32, pulse[0u64], if pulse[1u64] > 0.05f32 { pulse[1u64] } else { 1.0f32 })
+            }
+            gs[at].synth.render_sample(src)
+        }
+    }
+}
+
+/// The most that a lane can reach, given the most of every slot.
+fn BankLane.most(l: BankLane, i: u32, end: u32, now: [f32], then_p: [f32], slots: [[f32; 2]]) -> f32 {
+    let sp = l.span(i, end, now, then_p)
+    let bound = std.f32.max(std.f32.abs(sp[0u64]), std.f32.abs(sp[1u64]))
+    if l.kind != 3u8 { return bound }
+    std.f32.min(bound, slots[l.slot.to_u64()][0u64] * std.f32.abs(l.scale) + std.f32.abs(l.bias))
+}
+
+/// How loud node `index` can get until `end`, and how long it rings. Fills its ports too.
+fn BankUnits.estimate(
+    us: BankUnits, index: u64, i: u32, end: u32, now: [f32], then_p: [f32], mut slots: [[f32; 2]], grains: [GranularSource],
+) -> [f32; 2] {
+    let u = us.units[index]
+    let inp: [f32; 2] = if u.ins.is_empty() { [1.0f32, 0.0f32] } else { slots[u.ins[0u64].to_u64()] }
+    let ports = u.kind.port_count()
+    let most = |k: u64| -> f32 { u.lanes[k].most(i, end, now, then_p, slots) }
+    let est: [f32; 2] = match u.kind {
+        .Clock => [16.0f32, 0.0f32]
+        .Counter => [UNIT_MOST, 0.0f32]
+        .Chance | .TriggerDelay => [most(0u64), 0.0f32]
+        .Adsr => inp
+        .Math => {
+            let a = most(0u64)
+            let b = most(1u64)
+            let f = u.fixed
+            let m = match u.mode {
+                0u32 | 1u32 => a + b
+                2u32 => a * b
+                3u32 => UNIT_MOST
+                4u32 | 5u32 => std.f32.max(a, b)
+                6u32 => std.f32.max(std.f32.abs(f[0u64]), std.f32.abs(f[1u64]))
+                7u32 => if f[4u64] > 0.0f32 { std.f32.max(std.f32.abs(f[2u64]), std.f32.abs(f[3u64])) } else { UNIT_MOST }
+                _ => UNIT_MOST
+            }
+            [std.f32.min(m, UNIT_MOST), 0.0f32]
+        }
+        .MultiFilter => {
+            let q = std.f32.max(most(1u64), 1.0f32)
+            let low = std.f32.max(u.lanes[0u64].span(i, end, now, then_p)[0u64], 20.0f32)
+            [inp[0u64] * q * 1.3f32, inp[1u64] + BANK_FADED * BANK_HZ * 2.0f32 * q / (pe_math.TAU_F32 * low)]
+        }
+        .StereoDelay => {
+            let back = most(2u64)
+            [inp[0u64] * (1.0f32 + 1.0f32 / (1.0f32 - std.f32.min(back, 0.98f32))), inp[1u64] + bank_echoes(us.echoes[u.at].buf.len(), back)]
+        }
+        .Mixer => {
+            let sum = 0.0f32
+            let ring = 0.0f32
+            for k in 0u64..u.ins.len() {
+                let s = slots[u.ins[k].to_u64()]
+                sum += s[0u64] * most(1u64 + 2u64 * k) * 1.41421356f32
+                ring = std.f32.max(ring, s[1u64])
+            }
+            [sum * most(0u64), ring]
+        }
+        .Shaper => [(inp[0u64] + 1.0f32) * most(1u64), inp[1u64]]
+        .Tone => [1.0f32, 0.0f32]
+        .Grains | .ClockGrains => {
+            let trigger = if u.kind == .Grains { std.f32.max(most(0u64), 1.0f32) } else { 8.0f32 }
+            [u.fixed[0u64] * most(5u64) * trigger * 1.41421356f32, most(1u64) * 4.0f32 * BANK_HZ]
+        }
+    }
+    let pulse = if u.kind == .Counter || u.kind == .Chance { std.f32.max(most(0u64), 1.0f32) } else { 1.0f32 }
+    for k in 0u64..ports {
+        slots[u.extra + k] = match u.kind {
+            .Clock => if k == 1u64 { [UNIT_MOST, 0.0f32] } else { [256.0f32, 0.0f32] }
+            .Counter | .Chance => [pulse, 0.0f32]
+            .Adsr => [1.0f32, 0.0f32]
+            _ => est
+        }
+    }
+    est
+}
