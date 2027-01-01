@@ -192,7 +192,7 @@ The sun has the colours in the view of its [near cascade](#sun-shadow-cascades),
 These still have no colour:
 
 - Lamps without a shadow map, and the shadow maps that [render plugins](../PLUGINS.md) read.
-- Bounced light, and light that a pane reflects or scatters.
+- Light that a pane reflects or scatters, and light that comes to it from other surfaces.
 - What stands between two panes before one lamp takes the colour of both.
 - Code with a pattern that moves by `p.seconds` alone keeps the picture that it had when its tile was drawn. Move it with a parameter.
 
@@ -211,7 +211,7 @@ Shadows used to follow the angle between a pane and the sun, for lamps too, and 
 | Panes of weight 0.65, low sun, car at rest | 0.9% | 0.4% |
 | Panes of weight 0.65, low sun, car driving | 1.2% | 0.7% |
 
-Lamps without a shadow map see glass as a box that takes away the light the glass keeps, 13% for clear glass and more for a tint. So does bounce light. `castsShadow: false` still takes any pane out of the shadow maps. Behind deeply tinted glass a [faint grain](gaps.md#smaller-rendering-items) can remain.
+Lamps without a shadow map see glass as a box that takes away the light the glass keeps, 13% for clear glass and more for a tint. So does bounce light. `castsShadow: false` still takes any pane out of the shadow maps. Where the shadow of such glass is grey, a faint grain can remain in it.
 
 ## Refraction
 
