@@ -84,3 +84,38 @@ test "prepare_material_from_owned_tile_into matches borrowed path across formats
         }
     }
 }
+
+test "a picture finer than the resident tiles is read whole from its pages" {
+    // Stripes of two texels are gone in a picture of half the size.
+    for (edge, paged) in [(1024u32, true), (512u32, false)] {
+        let n = edge.to_u64()
+        let color = Vec.with_capacity<u8>(n * n * 4u64)
+        let response = Vec.with_capacity<u8>(n * n * 4u64)
+        for y in 0u64..n {
+            for x in 0u64..n {
+                let lit = (x / 2u64) % 2u64 == 0u64
+                let v = if lit { 220u8 } else { 30u8 }
+                for _ in 0u64..3u64 { color.push(v) }
+                color.push(255u8)
+                response.push(128u8); response.push(128u8); response.push((y * 255u64 / n).to_u8()); response.push(40u8)
+            }
+        }
+        let spec = SurfaceEncodeSpec { slot: 0u32, flags: MAT_FLAG_MODEL, texture_edge: edge, relief: false, force_virtual: paged }
+        let raw = vt_encode_surface_stream_parallel(spec, edge, edge, color, response)?
+        assert !stream_virtual_pages(raw)?.is_empty() == paged
+        assert finest_edge(raw)? == edge
+        let spans = parse_material_stream(raw)?
+        let best = spans[0u64]
+        for s in spans { if s.edge > best.edge { best = s } }
+        let tile = decode_finest_tile(raw, best)?
+        assert tile.edge == edge && tile.color.len() == n * n * 4u64 && tile.response.len() == n * n * 4u64
+        let off: u64 = 0u64
+        for i in 0u64..n * n {
+            for (a, b) in [(tile.color[4u64 * i], color[4u64 * i]), (tile.response[4u64 * i + 2u64], response[4u64 * i + 2u64])] {
+                if max_u32(a.to_u32(), b.to_u32()) - min_u32(a.to_u32(), b.to_u32()) > 24u32 { off += 1u64 }
+            }
+        }
+        // JPEG may miss a texel here and there, but not the stripes.
+        assert off * 200u64 < n * n
+    }
+}
