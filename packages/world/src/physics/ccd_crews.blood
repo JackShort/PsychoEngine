@@ -1,0 +1,405 @@
+/// Who hangs together between two ticks, and how far each of them has come.
+///
+/// What joints hold together is a crew: a person with every limb and the sword in the hand, a vehicle with its
+/// wheels, or one loose body. Between two impacts all bodies fly free, so a crew needs no calculation until an
+/// impact reaches it. Each crew therefore has a clock of its own, and an impact costs as much as the crews that
+/// it moves, however many others stand around them.
+namespace world
+
+/// What an impact may leave to the solver. A body that comes this much closer before the substep ends passes
+/// through nothing, and the next substep holds it apart again.
+const CCD_GIVE: f64 = 0.001
+
+priv struct Crews {
+    /// The crew of a body, or `NONE_U32` if it is static or kinematic
+    of: Vec<u32>
+    /// The place of a body in its crew
+    seat: Vec<u32>
+    starts: Vec<u32>
+    members: Vec<u32>
+    link_starts: Vec<u32>
+    links: Vec<u32>
+}
+
+@deterministic
+fn Crews.new(bodies: [Rigid], links: [LinkItem]) -> Crews {
+    let n = bodies.len()
+    let parent = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { parent.push(i) }
+    for li in 0u64..links.len() {
+        let a: view Rigid = bodies[links[li].a]
+        let b: view Rigid = bodies[links[li].b]
+        if a.enabled && b.enabled && a.is_dynamic() && b.is_dynamic() {
+            ccd_unite(mut parent.slice_mut(0u64, n), links[li].a, links[li].b)
+        }
+    }
+    for i in 0u64..n {
+        let .Some(fi) = bodies[i].frame else { continue }
+        if bodies[i].enabled && bodies[i].is_dynamic() && bodies[fi].enabled && bodies[fi].is_dynamic() {
+            ccd_unite(mut parent.slice_mut(0u64, n), i, fi)
+        }
+    }
+    // The first body of a crew gives it its number, so the numbers rise with the bodies.
+    let number = Vec.filled<u32>(n, NONE_U32)
+    let of = Vec.filled<u32>(n, NONE_U32)
+    let seat = Vec.filled<u32>(n, 0u32)
+    let starts = Vec.new<u32>()
+    for i in 0u64..n {
+        if !bodies[i].is_dynamic() { continue }
+        let r = uf_root(mut parent.slice_mut(0u64, n), i)
+        if number[r] == NONE_U32 {
+            number[r] = starts.len().to_u32()
+            starts.push(0u32)
+        }
+        let c = number[r].to_u64()
+        of[i] = c.to_u32()
+        seat[i] = starts[c]
+        starts[c] += 1u32
+    }
+    let count = starts.len()
+    let link_starts = Vec.filled<u32>(count, 0u32)
+    let link_crew = Vec.with_capacity<u32>(links.len())
+    for li in 0u64..links.len() {
+        let on = bodies[links[li].a].enabled && bodies[links[li].b].enabled
+        let c = if !on { NONE_U32 } else if of[links[li].a] != NONE_U32 { of[links[li].a] } else { of[links[li].b] }
+        link_crew.push(c)
+        if c != NONE_U32 { link_starts[c.to_u64()] += 1u32 }
+    }
+    let total = counts_to_starts(mut starts)
+    let members = Vec.filled<u32>(total.to_u64(), 0u32)
+    for i in 0u64..n {
+        if of[i] != NONE_U32 { members[(starts[of[i].to_u64()] + seat[i]).to_u64()] = i.to_u32() }
+    }
+    let held = counts_to_starts(mut link_starts)
+    let order = Vec.filled<u32>(held.to_u64(), 0u32)
+    let next = link_starts.clone()
+    for li in 0u64..links.len() {
+        if link_crew[li] == NONE_U32 { continue }
+        let c = link_crew[li].to_u64()
+        order[next[c].to_u64()] = li.to_u32()
+        next[c] += 1u32
+    }
+    Crews { of: move of, seat: move seat, starts: move starts, members: move members, link_starts: move link_starts, links: move order }
+}
+
+/// Turns how many each has into where each starts, with the end of all behind the last.
+@deterministic
+priv fn counts_to_starts(mut counts: Vec<u32>) -> u32 {
+    let total = 0u32
+    for i in 0u64..counts.len() {
+        let count = counts[i]
+        counts[i] = total
+        total += count
+    }
+    counts.push(total)
+    total
+}
+
+@deterministic
+priv fn ccd_unite(mut parent: [u64], i: u64, j: u64) {
+    let a = uf_root(mut parent, i)
+    let b = uf_root(mut parent, j)
+    if a < b { parent[b] = a } else { parent[a] = b }
+}
+
+fn Crews.count(c: Crews) -> u64 { c.starts.len() - 1u64 }
+
+fn Crews.members_of(c: Crews, crew: u32) -> [u32] from { c } {
+    c.members[c.starts[crew.to_u64()].to_u64()..c.starts[crew.to_u64() + 1u64].to_u64()]
+}
+
+fn Crews.links_of(c: Crews, crew: u32) -> [u32] from { c } {
+    c.links[c.link_starts[crew.to_u64()].to_u64()..c.link_starts[crew.to_u64() + 1u64].to_u64()]
+}
+
+/// A substep as it starts. Nothing of this changes while impacts are solved, so all islands share it.
+priv struct ImpactField {
+    config: view PhysicsConfig
+    entries: [std.Cow<BodyEntry>]
+    terrain: view Terrain
+    rules: TickRules
+    links: [LinkItem]
+    excluded: [BodyPair]
+    /// What the solver left to the sweep
+    toi: [BodyPair]
+    bodies: [Rigid]
+    fixed: [BroadInterval]
+    mobile: [BroadInterval]
+    /// Trees over the boxes that the bodies sweep from the start to the end, or nothing if there are few
+    fixed_tree: view QueryBvh
+    mobile_tree: view QueryBvh
+    crews: view Crews
+    /// The island of a body, and the place of a crew in its island
+    islands: [u32]
+    places: [u32]
+    dt: f64
+    /// Whether an impact with a crew of another island may join the two
+    may_join: bool
+}
+
+/// How far a crew has come.
+@derive(Copy)
+priv struct CrewClock {
+    crew: u32
+    /// Its first body among those of the run
+    at: u64
+    count: u64
+    t: f64
+    impacts: u64
+    /// It had more impacts than a substep gives it, and waits for the next one where it is.
+    stopped: bool
+    /// What its bodies sweep until the end
+    box: Bounds
+}
+
+/// What a sweep has found. It counts only while neither body has changed its speed since.
+@derive(Copy)
+priv struct AwaitedHit {
+    t: f64
+    pair: BodyPair
+    stamp_a: u32 = 0u32
+    stamp_b: u32 = 0u32
+    /// Nothing if the sweep went only as far as `t` and has to go on from there
+    hit: Option<CastHit>
+    sensor: bool = false
+    passthrough: bool = false
+}
+
+@deterministic
+fn AwaitedHit.before(h: view AwaitedHit, o: view AwaitedHit) -> bool {
+    if h.t != o.t { return h.t < o.t }
+    h.pair.a < o.pair.a || (h.pair.a == o.pair.a && h.pair.b < o.pair.b)
+}
+
+/// The crews of an island that impacts have reached, and the hits still to come.
+priv struct ImpactRun {
+    island: u32
+    /// By the place of a crew in the island: its number among the clocks
+    slots: Vec<u32>
+    clocks: Vec<CrewClock>
+    /// The bodies of those crews, one crew after another
+    bodies: Vec<Rigid>
+    ids: Vec<u64>
+    stamps: Vec<u32>
+    /// The speeds with which each was last swept
+    seen: Vec<(pe_math.DVec3, pe_math.DVec3)>
+    /// What each sweeps until the end, and what it has swept since the start
+    ahead: Vec<Bounds>
+    swept: Vec<Option<Bounds>>
+    /// The speeds that stopped crews keep for the next substep
+    held: Vec<(u64, pe_math.DVec3, pe_math.DVec3)>
+    awaited: Vec<AwaitedHit>
+    /// Bodies of other crews at the time of the impact in hand
+    later_ids: Vec<u64>
+    later: Vec<Rigid>
+    pairs: Vec<BodyPair>
+    observations: Vec<ObsRec>
+    // #if pe-contact-witnesses
+    witnesses: Vec<ContactWitness>
+    // #endif pe-contact-witnesses
+    supports: Vec<(u64, u64, f64)>
+}
+
+@deterministic
+fn ImpactRun.new(island: CcdIsland, id: u32) -> ImpactRun {
+    ImpactRun {
+        island: id
+        slots: Vec.filled<u32>(island.crews.len(), NONE_U32)
+        clocks: Vec.new<CrewClock>(), bodies: Vec.new<Rigid>(), ids: Vec.new<u64>(), stamps: Vec.new<u32>()
+        seen: Vec.new<(pe_math.DVec3, pe_math.DVec3)>()
+        ahead: Vec.new<Bounds>(), swept: Vec.new<Option<Bounds>>()
+        held: Vec.new<(u64, pe_math.DVec3, pe_math.DVec3)>()
+        awaited: island.hits.clone()
+        later_ids: Vec.new<u64>(), later: Vec.new<Rigid>(), pairs: Vec.new<BodyPair>()
+        observations: Vec.new<ObsRec>()
+        // #if pe-contact-witnesses
+        witnesses: Vec.new<ContactWitness>()
+        // #endif pe-contact-witnesses
+        supports: Vec.new<(u64, u64, f64)>()
+    }
+}
+
+/// The clock of a body's crew, if an impact has reached it.
+@deterministic
+@inline
+fn ImpactRun.slot_of(run: ImpactRun, f: ImpactField, body: u64) -> Option<u64> {
+    if f.islands[body] != run.island { return .None }
+    let slot = run.slots[f.places[f.crews.of[body].to_u64()].to_u64()]
+    if slot == NONE_U32 { .None } else { .Some(slot.to_u64()) }
+}
+
+/// The place of a body among those of the run.
+@deterministic
+@inline
+fn ImpactRun.place_of(run: ImpactRun, f: ImpactField, body: u64) -> Option<u64> {
+    let .Some(slot) = run.slot_of(f, body) else { return .None }
+    .Some(run.clocks[slot].at + f.crews.seat[body].to_u64())
+}
+
+/// A body after its last impact, or as the substep began.
+@deterministic
+@inline
+fn ImpactRun.latest(run: ImpactRun, f: ImpactField, body: u64) -> view Rigid from { run, f } {
+    let k = run.place_of(f, body) ?? NO_PLACE
+    if k != NO_PLACE { run.bodies[k] } else { f.bodies[body] }
+}
+
+@deterministic
+@inline
+fn ImpactRun.stamp_of(run: ImpactRun, f: ImpactField, body: u64) -> u32 {
+    if run.place_of(f, body) is .Some(k) { run.stamps[k] } else { 0u32 }
+}
+
+/// Gives the crew of a body a clock. It starts where the substep did.
+@deterministic
+fn ImpactRun.reach(mut run: ImpactRun, f: ImpactField, body: u64) -> u64 {
+    let crew = f.crews.of[body]
+    let place = f.places[crew.to_u64()].to_u64()
+    if run.slots[place] != NONE_U32 { return run.slots[place].to_u64() }
+    let slot = run.clocks.len()
+    let at = run.bodies.len()
+    let members = f.crews.members_of(crew)
+    for m in members {
+        let r: view Rigid = f.bodies[m.to_u64()]
+        run.ids.push(m.to_u64())
+        run.stamps.push(0u32)
+        run.seen.push((r.v, r.w))
+        run.ahead.push(ccd_box_ahead(f, r, f.dt))
+        run.swept.push(.None)
+        run.bodies.push(r.clone_rigid())
+    }
+    run.slots[place] = slot.to_u32()
+    run.clocks.push(CrewClock {
+        crew, at, count: members.len(), t: 0.0, impacts: 0u64, stopped: false, box: union_of(run.ahead[at..run.ahead.len()]),
+    })
+    slot
+}
+
+@deterministic
+priv fn ccd_box_ahead(f: ImpactField, r: Rigid, left: f64) -> Bounds {
+    let m = rigid_motion(r, left)
+    rigid_swept_bounds(f.entries, r, m.travel, m.spin).grow(PHYS_MARGIN)
+}
+
+@deterministic
+priv fn union_of(boxes: [Bounds]) -> Bounds {
+    let all = boxes[0u64]
+    for i in 1u64..boxes.len() { all = all.union_b(boxes[i]) }
+    all
+}
+
+/// Where the frame of a body is at `t`, and where it was when the clock of the body's crew stood.
+@deterministic
+fn ImpactRun.frame_step(run: ImpactRun, f: ImpactField, slot: u64, frame: u64, t: f64) -> FrameStep {
+    let from = run.clocks[slot].t
+    if f.crews.of[frame] == run.clocks[slot].crew {
+        let k = run.clocks[slot].at + f.crews.seat[frame].to_u64()
+        return FrameStep {
+            from: ccd_frame_state_at(run.bodies.view_of(), k, 0.0), to: ccd_frame_state_at(run.bodies.view_of(), k, t - from),
+        }
+    }
+    FrameStep { from: ccd_frame_state_at(f.bodies, frame, from), to: ccd_frame_state_at(f.bodies, frame, t) }
+}
+
+/// Lets a crew fly on to `t`.
+@deterministic
+fn ImpactRun.bring(mut run: ImpactRun, f: ImpactField, slot: u64, t: f64) -> Result<(), str> {
+    let clock = run.clocks[slot]
+    let step = t - clock.t
+    if clock.stopped || step <= 0.0 { return .Ok(()) }
+    let rides = Vec.new<(u64, FrameStep)>()
+    for k in clock.at..(clock.at + clock.count) {
+        if run.bodies[k].frame is .Some(fi) && run.bodies[k].enabled { rides.push((k, run.frame_step(f, slot, fi, t))) }
+    }
+    for k in clock.at..(clock.at + clock.count) {
+        let path = ccd_box_ahead(f, run.bodies[k], step)
+        run.swept[k] = .Some(if run.swept[k] is .Some(old) { old.union_b(path) } else { path })
+        if run.bodies[k].frame is .None { run.bodies[k].drift_free(f.entries, step)? }
+    }
+    for i in 0u64..rides.len() {
+        let (k, ride) = rides[i]
+        run.bodies[k].drift_in_frame(f.entries, ride, step)?
+        let there = rigid_bounds(f.entries, run.bodies[k]).grow(PHYS_MARGIN)
+        run.swept[k] = .Some(if run.swept[k] is .Some(old) { old.union_b(there) } else { there })
+    }
+    run.clocks[slot].t = t
+    .Ok(())
+}
+
+/// Makes sure that `body_at` can show a body of another crew at `t`.
+@deterministic
+fn ImpactRun.expect(mut run: ImpactRun, f: ImpactField, body: u64, t: f64) -> Result<(), str> {
+    if body + 1u64 == f.bodies.len() || t <= 0.0 { return .Ok(()) }
+    for i in 0u64..run.later_ids.len() { if run.later_ids[i] == body { return .Ok(()) } }
+    if run.slot_of(f, body) is .Some(slot) {
+        let k = run.clocks[slot].at + f.crews.seat[body].to_u64()
+        let step = t - run.clocks[slot].t
+        if step <= 0.0 || run.clocks[slot].stopped || !ccd_body_moves(run.bodies[k]) { return .Ok(()) }
+        let r = run.bodies[k].clone_rigid()
+        if r.frame is .Some(fi) {
+            r.drift_in_frame(f.entries, run.frame_step(f, slot, fi, t), step)?
+        } else {
+            r.drift_free(f.entries, step)?
+        }
+        run.later.push(move r)
+    } else {
+        if !ccd_body_moves(f.bodies[body]) { return .Ok(()) }
+        run.later.push(ccd_body_at_time(f.entries, f.bodies, body, t)?)
+    }
+    run.later_ids.push(body)
+    .Ok(())
+}
+
+/// A body at the time of the impact in hand.
+@deterministic
+fn ImpactRun.body_at(run: ImpactRun, f: ImpactField, body: u64, t: f64) -> view Rigid from { run, f } {
+    if body + 1u64 == f.bodies.len() { return f.bodies[body] }
+    let slot = run.slot_of(f, body) ?? NO_PLACE
+    if slot != NO_PLACE && run.clocks[slot].t >= t {
+        return run.bodies[run.clocks[slot].at + f.crews.seat[body].to_u64()]
+    }
+    for i in 0u64..run.later_ids.len() { if run.later_ids[i] == body { return run.later[i] } }
+    if slot != NO_PLACE { run.bodies[run.clocks[slot].at + f.crews.seat[body].to_u64()] } else { f.bodies[body] }
+}
+
+/// Every body that a box may touch: of crews with a clock as they are now, but those of `skip`, and all others
+/// as the substep began. `casting` asks for pairs that are swept. The caller removes doubles.
+@deterministic
+fn ImpactRun.near(mut run: ImpactRun, f: ImpactField, body: u64, r: Rigid, box: Bounds, casting: bool, skip: [u64]) {
+    let hits = Vec.new<u64>()
+    let walk = BvhWalk.new()
+    if !f.mobile_tree.is_empty() {
+        // The refitted tree stores places among the mobile boxes, which can have gaps in their body numbers.
+        while f.mobile_tree.next_near(box, mut walk) is .Some(k) { hits.push(f.mobile[k].index) }
+        walk = BvhWalk.new()
+    }
+    if !f.fixed_tree.is_empty() {
+        while f.fixed_tree.next_near(box, mut walk) is .Some(k) { hits.push(k) }
+    }
+    if f.mobile_tree.is_empty() && f.fixed_tree.is_empty() {
+        for i in 0u64..f.fixed.len() { if box.intersects(f.fixed[i].bounds) { hits.push(f.fixed[i].index) } }
+        for i in 0u64..f.mobile.len() { if box.intersects(f.mobile[i].bounds) { hits.push(f.mobile[i].index) } }
+    }
+    for other in hits {
+        if other == body || (casting && !r.ccd && !f.bodies[other].ccd) || run.slot_of(f, other) is .Some(_) { continue }
+        let pair = ccd_canon(body, other)
+        if ccd_pairs_collide(r, f.bodies[other], pair, f.excluded) { run.pairs.push(pair) }
+    }
+    for s in 0u64..run.clocks.len() {
+        let c = run.clocks[s]
+        if !box.intersects(c.box) || holds_slot(skip, s) { continue }
+        for k in c.at..(c.at + c.count) {
+            let other = run.ids[k]
+            if other == body || !box.intersects(run.ahead[k]) || (casting && !r.ccd && !run.bodies[k].ccd) { continue }
+            let pair = ccd_canon(body, other)
+            if run.bodies[k].enabled && ccd_pairs_collide(r, run.bodies[k], pair, f.excluded) { run.pairs.push(pair) }
+        }
+    }
+}
+
+@deterministic
+@inline
+priv fn holds_slot(slots: [u64], slot: u64) -> bool {
+    for i in 0u64..slots.len() { if slots[i] == slot { return true } }
+    false
+}
