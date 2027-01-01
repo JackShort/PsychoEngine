@@ -26,10 +26,6 @@ enum {
 #define PE_TLS_BACKEND_OPENSSL      1u
 #define PE_TLS_BACKEND_BORINGSSL    2u
 
-#define PE_QUIC_BACKEND_NONE        0u
-#define PE_QUIC_BACKEND_MSQUIC      1u
-#define PE_QUIC_BACKEND_QUICHE      2u
-#define PE_QUIC_BACKEND_BUILTIN_UDP 3u
 
 #define PE_RTC_BACKEND_NONE         0u
 #define PE_RTC_BACKEND_LIBDC        1u
@@ -39,8 +35,6 @@ enum {
 #define PE_OPUS_BACKEND_LIBOPUS     1u
 #define PE_OPUS_BACKEND_ADPCM       2u
 
-#define PE_QUIC_FLAG_PACING         1u
-#define PE_QUIC_FLAG_STRICT_PACING  2u
 
 #define PE_RTC_POLICY_ALL           0u
 #define PE_RTC_POLICY_RELAY         1u
@@ -58,11 +52,11 @@ enum {
 
 typedef struct PeNetCaps {
     uint32_t tls_backend;
-    uint32_t quic_backend;
+    uint32_t dtls;
     uint32_t has_udp;
     uint32_t has_tcp;
     uint32_t tls_version_num;
-    uint32_t quic_abi_version;
+    uint32_t _pad;
     uint32_t max_datagram_bytes;
     uint32_t flags;
 } PeNetCaps;
@@ -110,36 +104,6 @@ typedef struct PeNetCertHashes {
 _Static_assert(sizeof(PeNetCertHashes) == 80, "PeNetCertHashes size mismatch");
 _Static_assert(_Alignof(PeNetCertHashes) == 4, "PeNetCertHashes align mismatch");
 
-typedef struct PeNetQuicConfig {
-    uint32_t is_server;
-    uint32_t enable_datagrams;
-    uint32_t max_datagram_size;
-    uint32_t idle_timeout_ms;
-    uint32_t keep_alive_ms;
-    uint32_t max_streams;
-    uint32_t flags;
-    uint32_t _pad;
-} PeNetQuicConfig;
-_Static_assert(sizeof(PeNetQuicConfig) == 32, "PeNetQuicConfig size mismatch");
-_Static_assert(_Alignof(PeNetQuicConfig) == 4, "PeNetQuicConfig align mismatch");
-
-typedef struct PeNetQuicStats {
-    uint64_t packets_sent;
-    uint64_t packets_recv;
-    uint64_t bytes_sent;
-    uint64_t bytes_recv;
-    uint64_t dropped_mtu;
-    uint64_t dropped_pacing;
-    uint64_t dropped_queue_full;
-    uint64_t last_rx_conn_id;
-    uint32_t handshakes_completed;
-    uint32_t active_conns;
-    uint32_t max_payload_bytes;
-    uint32_t backend;
-} PeNetQuicStats;
-_Static_assert(sizeof(PeNetQuicStats) == 80, "PeNetQuicStats size mismatch");
-_Static_assert(_Alignof(PeNetQuicStats) == 8, "PeNetQuicStats align mismatch");
-
 typedef struct PeNetRtcStats {
     uint64_t messages_sent;
     uint64_t messages_recv;
@@ -180,18 +144,14 @@ typedef struct PeNetLayoutReport {
     uint32_t tls_cfg_align;
     uint32_t cert_hashes_size;
     uint32_t cert_hashes_align;
-    uint32_t quic_cfg_size;
-    uint32_t quic_cfg_align;
     uint32_t report_size;
     uint32_t report_align;
-    uint32_t quic_stats_size;
-    uint32_t quic_stats_align;
     uint32_t rtc_stats_size;
     uint32_t rtc_stats_align;
     uint32_t opus_info_size;
     uint32_t opus_info_align;
 } PeNetLayoutReport;
-_Static_assert(sizeof(PeNetLayoutReport) == 80, "PeNetLayoutReport size mismatch");
+_Static_assert(sizeof(PeNetLayoutReport) == 64, "PeNetLayoutReport size mismatch");
 _Static_assert(_Alignof(PeNetLayoutReport) == 4, "PeNetLayoutReport align mismatch");
 
 /* Capability & ABI layout lockstep */
@@ -259,50 +219,24 @@ void     pe_net_tls_peer_cert_hashes(uint64_t ssl_handle, PeNetCertHashes *out);
 uint32_t pe_net_tls_protocol_version(uint64_t ssl_handle);
 void     pe_net_tls_close(uint64_t ssl_handle);
 
-/* Real RFC 9221 QUIC / WebTransport Datagram Endpoint (msquic / quiche / built-in UDP wire) */
-uint64_t pe_net_quic_endpoint_open(
-    const PeNetQuicConfig *cfg,
-    const PeNetAddr *bind_addr,
+/* DTLS 1.2 for one peer of a UDP port. The caller owns the socket. */
+uint64_t pe_net_dtls_ctx_new(
+    uint32_t is_server,
     const uint8_t *cert_pem_ptr, uint64_t cert_pem_len,
-    const uint8_t *key_pem_ptr,  uint64_t key_pem_len,
-    const uint8_t *alpn_ptr,     uint64_t alpn_len,
-    PeNetIoResult *out
+    const uint8_t *key_pem_ptr,  uint64_t key_pem_len
 );
-int32_t  pe_net_quic_local_addr(uint64_t ep_handle, PeNetAddr *out_local);
-uint64_t pe_net_quic_connect(
-    uint64_t ep_handle,
-    const PeNetAddr *remote_addr,
-    const uint8_t *sni_ptr, uint64_t sni_len,
-    PeNetIoResult *out
+uint64_t pe_net_dtls_open(uint64_t ctx_handle, uint32_t is_server);
+void     pe_net_dtls_take(
+    uint64_t handle, const uint8_t *data_ptr, uint64_t data_len,
+    uint8_t *buf_ptr, uint64_t buf_len, PeNetIoResult *out
 );
-void     pe_net_quic_poll(uint64_t ep_handle, uint32_t max_events, PeNetIoResult *out);
-void     pe_net_quic_send_datagram(
-    uint64_t ep_handle,
-    uint64_t conn_id,
-    const uint8_t *data_ptr, uint64_t data_len,
-    PeNetIoResult *out
-);
-void     pe_net_quic_send_datagram_wt(
-    uint64_t ep_handle,
-    uint64_t conn_id,
-    uint64_t quarter_stream_id,
-    const uint8_t *data_ptr, uint64_t data_len,
-    PeNetIoResult *out
-);
-void     pe_net_quic_recv_datagram(
-    uint64_t ep_handle,
-    uint8_t *buf_ptr, uint64_t buf_len,
-    PeNetIoResult *out
-);
-void     pe_net_quic_recv_datagram_ex(
-    uint64_t ep_handle,
-    uint64_t *out_conn_id,
-    uint64_t *out_quarter_stream_id,
-    uint8_t *buf_ptr, uint64_t buf_len,
-    PeNetIoResult *out
-);
-void     pe_net_quic_stats(uint64_t ep_handle, PeNetQuicStats *out);
-void     pe_net_quic_endpoint_close(uint64_t ep_handle);
+void     pe_net_dtls_more(uint64_t handle, uint8_t *buf_ptr, uint64_t buf_len, PeNetIoResult *out);
+void     pe_net_dtls_say(uint64_t handle, const uint8_t *data_ptr, uint64_t data_len, PeNetIoResult *out);
+uint64_t pe_net_dtls_next(uint64_t handle, uint8_t *buf_ptr, uint64_t buf_len);
+int32_t  pe_net_dtls_state(uint64_t handle);
+void     pe_net_dtls_peer_cert_hashes(uint64_t handle, PeNetCertHashes *out);
+void     pe_net_dtls_goodbye(uint64_t handle);
+void     pe_net_dtls_free(uint64_t handle);
 
 /* Dynamic runtime WebRTC DataChannels (libdatachannel via dlopen/LoadLibraryW + UDP loopback) */
 uint32_t pe_net_rtc_backend_mode(void);

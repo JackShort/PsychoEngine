@@ -219,17 +219,6 @@ priv fn nw_number(v: std.json.Value, name: str, otherwise: u64) -> u64 {
     match engine.j_opt_u64(v, name, otherwise) { .Ok(n) => n, .Err(_) => otherwise }
 }
 
-/// A datagram socket on this port, or on any if that one is taken.
-priv fn nw_bind_datagrams(host: str, port: u16, loss: u32) -> Result<pe_network.OsUdpDatagramPeer, pe_network.NetworkError> needs { std.sys.Net } {
-    let at = pe_network.parse_socket_addr("${host}:${port}") catch { e => return .Err(move e) }
-    match try pe_network.OsUdpDatagramPeer.bind(at, loss) {
-        .Ok(peer) => return .Ok(move peer)
-        .Err(e) => if port == 0u16 { return .Err(move e) }
-    }
-    let any = pe_network.parse_socket_addr("${host}:0") catch { e => return .Err(move e) }
-    try pe_network.OsUdpDatagramPeer.bind(any, loss)
-}
-
 /// The host in the address of a listener or of a page, without the port.
 priv fn nw_host_of(address: str) -> str {
     let parts = address.split("//")
@@ -326,51 +315,56 @@ priv fn nw_subscribed_keys(ws_conns: [NwWsConn]) -> Vec<str> {
 }
 
 /// Answers what came in on a room's port for datagrams, and passes voice on to the other players there.
-/// Reads until nothing is left, but no more than about `most`, so that the sockets have their turn too.
-fn answer_quic_port(
-    qep: pe.ffi.net_tls.QuicEndpoint, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams, most: u64, now_sec: u64,
+/// Reads until nothing is left, but no more than about `most` packets, so that the sockets have their turn too.
+fn answer_datagram_port(
+    mut door: pe.ffi.net_tls.DatagramPort, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams, most: u64, now_ms: u64,
 ) -> u64 needs { pe.ffi.net_tls.NetTlsRaw } {
     let answered = 0u64
-    let heard = 0u64
-    while heard < most {
-        let before = heard
-        let _ = qep.poll(16u32)
-        while qep.try_recv_datagram_ex() is .Ok(.Some(rx)) {
-            heard += 1u64
-            if port.loss.drops() { continue }
-            let from = "quic:${rx.conn_id}"
-            let raw = rx.data.view_of()
-            if raw.len() >= 4u64 && raw[0u64..4u64] == b"VOIP" {
-                let .Some((packet, others)) = port.voice(rt, from, raw, now_sec) else { continue }
-                for i in 0u64..others.len() {
-                    if !port.loss.drops() { let _ = qep.send_datagram_wt(others[i], rx.quarter_stream_id, packet.view_of()) }
-                }
-                answered += 1u64
-            } else if port.answer(mut rt, from, rx.conn_id, "quic-wt", raw, now_sec) is .Some(reply) {
-                let text: [u8] = reply
-                if !port.loss.drops() { let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, text) }
-                answered += 1u64
+    let now_sec = now_ms / 1000u64
+    let said = door.take(most, now_ms)
+    for i in 0u64..said.len() {
+        if port.loss.drops() { continue }
+        let conn = said[i].conn
+        let from = "peer:${conn}"
+        let raw = said[i].data.view_of()
+        if raw.len() >= 4u64 && raw[0u64..4u64] == b"VOIP" {
+            let .Some((packet, others)) = port.voice(rt, from, raw, now_sec) else { continue }
+            for k in 0u64..others.len() {
+                if !port.loss.drops() { let _ = door.say(others[k], packet.view_of(), now_ms) }
             }
-        }
-        if heard == before { break }
-    }
-    answered
-}
-
-/// `answer_quic_port` for the plain UDP port beside it.
-fn answer_udp_port(
-    mut up: pe_network.OsUdpDatagramPeer, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams, most: u64, now_sec: u64,
-) -> u64 needs { std.sys.Net } {
-    let answered = 0u64
-    for _ in 0u64..most {
-        let .Some((from, frame)) = up.try_recv_frame() else { break }
-        if port.answer(mut rt, pe_network.format_socket_addr(from), 0u64, "udp-d1", frame.view_of(), now_sec) is .Some(reply) {
+            answered += 1u64
+        } else if port.answer(mut rt, from, conn, "datagram", raw, now_sec) is .Some(reply) {
+            if !said[i].kept && port.is_seated(from) { door.keep(conn) }
             let text: [u8] = reply
-            let _ = up.send_frame(from, text)
+            if !port.loss.drops() { let _ = door.say(conn, text, now_ms) }
             answered += 1u64
         }
     }
     answered
+}
+
+/// The port for datagrams of a room, on the number of its TCP port if that is free, so that one rule in a
+/// firewall names both.
+fn open_datagram_port(host: str, tcp_port: u16) -> Result<pe.ffi.net_tls.DatagramPort, str> needs { pe.ffi.net_tls.NetTlsRaw } {
+    // `localhost` is 127.0.0.1 for the TCP port too
+    let plain = if host == "localhost" { "127.0.0.1" } else { host.replace("[", "").replace("]", "") }
+    let why = "no address for ${host}"
+    for wish in [tcp_port, 0u16] {
+        let places = pe.ffi.net_tls.host_addrs(plain, wish)
+        if places.is_empty() { continue }
+        match pe.ffi.net_tls.DatagramPort.open(places[0u64]) {
+            .Ok(door) => return .Ok(move door)
+            .Err(e) => why = e.clone()
+        }
+    }
+    .Err("The port for datagrams did not open: ${why}")
+}
+
+/// What a player needs to find the port and to know that it is the right one. `player` is for `PE_NET_HOST`.
+fn datagram_offer(door: pe.ffi.net_tls.DatagramPort, host: str, network: str) -> str {
+    let pin = door.pin.replace("+", "-").replace("/", "_").replace("=", "")
+    let place = "${host}:${door.local_port}"
+    "{\"url\":\"https://${place}/${network}\",\"port\":${door.local_port},\"protocol\":\"${pe_network.PORT_PROTOCOL}\",\"certificateHashes\":[\"${door.pin}\"],\"maxFrameBytes\":${pe_network.DATAGRAM_MAX_FRAME},\"player\":\"${place}#${pin}\"}"
 }
 
 /// Runs `pe __network <worker_dir>`, the process that serves one room: its page, WebSockets, the port for
@@ -385,23 +379,5 @@ needs { std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, s
         args,
         stop_sig_fd,
         compile,
-        |at: pe.ffi.net_tls.PeNetAddr| -> Option<pe.ffi.net_tls.QuicEndpoint> {
-            match pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
-                at,
-                "localhost",
-                "h3",
-                pe_network.DATAGRAM_MAX_FRAME.to_u32(),
-                0u32,
-            ) {
-                .Ok(qep) => .Some(move qep)
-                .Err(_) => .None
-            }
-        },
-        |qep: pe.ffi.net_tls.QuicEndpoint, mut rt: pe_network.RoomHostRuntime, mut port: pe_network.RoomDatagrams, now_sec: u64| -> () {
-            let _ = answer_quic_port(qep, mut rt, mut port, 512u64, now_sec)
-        },
-        |mut qep: pe.ffi.net_tls.QuicEndpoint| -> () {
-            qep.close()
-        },
     )
 }

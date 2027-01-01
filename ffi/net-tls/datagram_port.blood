@@ -1,0 +1,398 @@
+/// An encrypted port for datagrams: DTLS 1.2 on one UDP socket, for desktop players and for browsers.
+///
+/// The host makes a certificate of its own, and the offer names its hash. A player shows at the door that they
+/// know the offer, compares the certificate with it, and only then says anything. Without OpenSSL there is no
+/// port: nothing here falls back to plain text.
+namespace pe.ffi.net_tls
+
+/// Players on a port. One that has been silent gives its place to a new one, and so does one without an
+/// invitation when the port is full.
+pub const PORT_PEERS: u64 = 256u64
+priv const PORT_SILENT_MS: u64 = 10_000u64
+/// A player who still has not greeted after this long is let go.
+priv const PORT_GREETING_MS: u64 = 5_000u64
+priv const PORT_PACKET: u64 = 2048u64
+/// Pieces of a frame that a browser may send. What is larger goes over the WebSocket.
+priv const PAGE_PIECES: u8 = 8u8
+priv const KNOCK_EVERY_MS: u64 = 100u64
+/// How long a desktop player tries to get in.
+pub const LINE_PATIENCE_MS: u64 = 10_000u64
+
+/// Something that a player said.
+pub struct PortMessage {
+    pub conn: u64
+    pub data: Vec<u8>
+    /// Whether the host has seen the invitation of this player, as `keep` told.
+    pub kept: bool
+}
+
+priv struct PortPeer {
+    conn: u64
+    at: PeNetAddr
+    dtls: u64
+    /// A browser speaks through a data channel, and cuts its frames into pieces.
+    page: Option<PagePath>
+    came_ms: u64
+    heard_ms: u64
+    ready: bool
+    kept: bool
+}
+
+priv struct PagePath {
+    channel: pe_network.DataChannel
+    inbox: pe_network.DatagramReassembly
+    next_frame: u32
+}
+
+pub struct DatagramPort {
+    sock: i64
+    ctx: u64
+    pub local_port: u16
+    /// The SHA-256 of the certificate, as the offer has it.
+    pub pin: str
+    door: pe_network.PortDoor
+    peers: Vec<PortPeer>
+    next_conn: u64
+}
+
+pub fn DatagramPort.open(at: PeNetAddr) -> Result<DatagramPort, str> needs { NetTlsRaw } {
+    let identity = TlsIdentity.generate_self_signed("localhost", 14u32)?
+    let ctx = NetTlsRaw.dtls_ctx_new(1u32, identity.cert_pem.view_of(), identity.key_pem.view_of())
+    if ctx == 0u64 { return .Err("no DTLS in this build") }
+    let local = zero_addr()
+    let sock = NetTlsRaw.udp_bind(at, mut local)
+    if sock < 0i64 {
+        NetTlsRaw.tls_ctx_free(ctx)
+        return .Err("cannot open UDP port ${at.port}")
+    }
+    .Ok(DatagramPort {
+        sock, ctx, local_port: local.port, pin: b64_encode_bytes(identity.cert_sha256),
+        door: pe_network.PortDoor.of(identity.cert_sha256), peers: Vec.new<PortPeer>(), next_conn: 1u64
+    })
+}
+
+/// Reads what came in, at most `most` packets, and gives what players said.
+pub fn DatagramPort.take(mut p: DatagramPort, most: u64, now_ms: u64) -> Vec<PortMessage> needs { NetTlsRaw } {
+    let said = Vec.new<PortMessage>()
+    let packet: [u8; 2048] = [0u8; 2048]
+    for _ in 0u64..most {
+        let from = zero_addr()
+        let io = zero_io_result()
+        NetTlsRaw.udp_recv_from(p.sock, mut packet, mut from, mut io)
+        if io.status != NET_OK { break }
+        if io.bytes == 0u64 || io.bytes > PORT_PACKET { continue }
+        let raw = packet[0u64..io.bytes]
+        if pe_network.is_knock(raw) { p.let_in(raw, from, now_ms); continue }
+        let .Some(i) = p.peer_at(from) else { continue }
+        p.hear(i, raw, now_ms, mut said)
+    }
+    p.look_after(now_ms)
+    said
+}
+
+/// Sends to a player. False when they are gone or do not keep up: a datagram may get lost.
+pub fn DatagramPort.say(mut p: DatagramPort, conn: u64, data: [u8], now_ms: u64) -> bool needs { NetTlsRaw } {
+    let i = for k in 0u64..p.peers.len() { if p.peers[k].conn == conn { break k } } else { return false }
+    if !p.peers[i].ready { return false }
+    let fine = true
+    if p.peers[i].page is .Some(_) {
+        let page = p.peers[i].page.take()
+        if move page is .Some(way) {
+            let id = way.next_frame
+            way.next_frame = pe_network.u32_wrap_add(id, 1u32)
+            fine = false
+            if pe_network.split_datagram(id, data, pe_network.DATAGRAM_FRAG_BYTES) is .Some(parts) {
+                fine = true
+                for k in 0u64..parts.len() { if !way.channel.say(parts[k].view_of(), now_ms) { fine = false } }
+            }
+            p.peers[i].page = .Some(move way)
+        }
+    } else {
+        fine = dtls_say_all(p.peers[i].dtls, data)
+    }
+    p.flush(i)
+    fine
+}
+
+/// Keeps the place of a player whose invitation the host has seen, also when the port is full.
+pub fn DatagramPort.keep(mut p: DatagramPort, conn: u64) {
+    for i in 0u64..p.peers.len() { if p.peers[i].conn == conn { p.peers[i].kept = true; return } }
+}
+
+pub fn DatagramPort.peer_count(p: DatagramPort) -> u64 { p.peers.len() }
+
+pub fn DatagramPort.close(mut p: DatagramPort) needs { NetTlsRaw } {
+    while !p.peers.is_empty() { p.let_go(p.peers.len() - 1u64) }
+    if p.ctx != 0u64 { NetTlsRaw.tls_ctx_free(p.ctx); p.ctx = 0u64 }
+    if p.sock >= 0i64 { NetTlsRaw.udp_close(p.sock); p.sock = -1i64 }
+}
+
+priv fn DatagramPort.peer_at(p: DatagramPort, at: PeNetAddr) -> Option<u64> {
+    for i in 0u64..p.peers.len() {
+        if p.peers[i].at.port == at.port && p.peers[i].at.ip == at.ip { return .Some(i) }
+    }
+    .None
+}
+
+/// Answers somebody who knows the offer, and keeps a place for them.
+priv fn DatagramPort.let_in(mut p: DatagramPort, raw: [u8], from: PeNetAddr, now_ms: u64) needs { NetTlsRaw } {
+    let .Some(name) = p.door.caller(raw) else { return }
+    if p.peer_at(from) is .Some(i) {
+        p.peers[i].heard_ms = now_ms
+    } else {
+        if p.peers.len() >= PORT_PEERS && !p.make_room() { return }
+        let dtls = NetTlsRaw.dtls_open(p.ctx, 1u32)
+        if dtls == 0u64 { return }
+        let page: Option<PagePath> = if name == pe_network.PLAYER_KNOCK { .None } else { .Some(PagePath {
+            channel: pe_network.DataChannel.new(p.next_conn), inbox: pe_network.DatagramReassembly.new(), next_frame: 1u32
+        }) }
+        p.peers.push(PortPeer { conn: p.next_conn, at: from, dtls, page: move page, came_ms: now_ms, heard_ms: now_ms, ready: false, kept: false })
+        p.next_conn += 1u64
+    }
+    let size = if from.family == NET_FAMILY_IPV6 { 16u64 } else { 4u64 }
+    let answer = p.door.answer(raw, from.ip[0u64..size], from.port)
+    let io = zero_io_result()
+    NetTlsRaw.udp_send_to(p.sock, answer.view_of(), from, mut io)
+}
+
+/// Lets go of who came first of those without an invitation. The offer is no secret of the players.
+priv fn DatagramPort.make_room(mut p: DatagramPort) -> bool needs { NetTlsRaw } {
+    let first: Option<u64> = .None
+    for i in 0u64..p.peers.len() {
+        if p.peers[i].kept { continue }
+        if first is .Some(k) && p.peers[k].conn < p.peers[i].conn { continue }
+        first = .Some(i)
+    }
+    let .Some(i) = first else { return false }
+    p.let_go(i)
+    true
+}
+
+priv fn DatagramPort.hear(mut p: DatagramPort, i: u64, raw: [u8], now_ms: u64, mut said: Vec<PortMessage>) needs { NetTlsRaw } {
+    let conn = p.peers[i].conn
+    let heard = dtls_hear(p.peers[i].dtls, raw)
+    if !heard.is_empty() { p.peers[i].heard_ms = now_ms }
+    for k in 0u64..heard.len() {
+        let page = p.peers[i].page.take()
+        if move page is .Some(way) {
+            let messages = way.channel.take(heard[k].view_of(), now_ms)
+            for m in 0u64..messages.len() {
+                let piece = messages[m].view_of()
+                if piece.len() < 7u64 || piece[6u64] > PAGE_PIECES { continue }
+                if way.inbox.accept(piece) is .Some(frame) { said.push(PortMessage { conn, data: move frame, kept: p.peers[i].kept }) }
+            }
+            p.peers[i].page = .Some(move way)
+        } else {
+            said.push(PortMessage { conn, data: heard[k].clone(), kept: p.peers[i].kept })
+        }
+    }
+    p.flush(i)
+}
+
+/// Repeats lost greetings, and lets go of who has left.
+priv fn DatagramPort.look_after(mut p: DatagramPort, now_ms: u64) needs { NetTlsRaw } {
+    let i = 0u64
+    while i < p.peers.len() {
+        let state = NetTlsRaw.dtls_state(p.peers[i].dtls)
+        p.peers[i].ready = state == NET_OK
+        let late = state != NET_OK && now_ms > p.peers[i].came_ms + PORT_GREETING_MS
+        let closed = false
+        if p.peers[i].page.take() is .Some(way) {
+            way.channel.tick(now_ms)
+            closed = way.channel.closed
+            p.peers[i].page = .Some(move way)
+        }
+        p.flush(i)
+        if state == NET_ERR_CLOSED || late || closed || now_ms > p.peers[i].heard_ms + PORT_SILENT_MS {
+            p.let_go(i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn DatagramPort.let_go(mut p: DatagramPort, i: u64) needs { NetTlsRaw } {
+    let .Ok(peer) = (try p.peers.swap_remove(i)) else { return }
+    NetTlsRaw.dtls_goodbye(peer.dtls)
+    dtls_send(p.sock, peer.dtls, peer.at)
+    NetTlsRaw.dtls_free(peer.dtls)
+}
+
+priv fn DatagramPort.flush(mut p: DatagramPort, i: u64) needs { NetTlsRaw } {
+    if p.peers[i].page.take() is .Some(way) {
+        for k in 0u64..way.channel.out.len() {
+            let _ = dtls_say_all(p.peers[i].dtls, way.channel.out[k].view_of())
+            dtls_send(p.sock, p.peers[i].dtls, p.peers[i].at)
+        }
+        way.channel.out.clear()
+        p.peers[i].page = .Some(move way)
+    }
+    dtls_send(p.sock, p.peers[i].dtls, p.peers[i].at)
+}
+
+/// What the peer said in this packet.
+priv fn dtls_hear(dtls: u64, raw: [u8]) -> Vec<Vec<u8>> needs { NetTlsRaw } {
+    let out = Vec.new<Vec<u8>>()
+    let buf: [u8; 2048] = [0u8; 2048]
+    let io = zero_io_result()
+    NetTlsRaw.dtls_take(dtls, raw, mut buf, mut io)
+    while io.bytes > 0u64 && io.bytes <= PORT_PACKET {
+        let text = Vec.with_capacity<u8>(io.bytes)
+        text.push_bytes(buf[0u64..io.bytes])
+        out.push(move text)
+        io = zero_io_result()
+        NetTlsRaw.dtls_more(dtls, mut buf, mut io)
+    }
+    out
+}
+
+priv fn dtls_say_all(dtls: u64, data: [u8]) -> bool needs { NetTlsRaw } {
+    let io = zero_io_result()
+    NetTlsRaw.dtls_say(dtls, data, mut io)
+    io.status == NET_OK
+}
+
+priv fn dtls_send(sock: i64, dtls: u64, to: PeNetAddr) needs { NetTlsRaw } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    for _ in 0u32..64u32 {
+        let n = NetTlsRaw.dtls_next(dtls, mut buf)
+        if n == 0u64 { break }
+        let io = zero_io_result()
+        NetTlsRaw.udp_send_to(sock, buf[0u64..n], to, mut io)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineState { Knocking, Greeting, Open, Closed }
+
+/// A desktop player's line to a port.
+pub struct DatagramLine {
+    sock: i64
+    ctx: u64
+    dtls: u64
+    to: PeNetAddr
+    pin: [u8; 32]
+    door: pe_network.PortDoor
+    knock: [u8; 12]
+    began_ms: Option<u64>
+    knocked_ms: u64
+    pub state: LineState
+    /// Why the line closed.
+    pub why: str
+}
+
+/// A line to the port at this address, whose certificate has this hash (base64, as the offer has it).
+pub fn DatagramLine.open(to: PeNetAddr, pin: str) -> Result<DatagramLine, str> needs { NetTlsRaw } {
+    let .Some(hash) = pin_bytes(pin) else { return .Err("the certificate hash of the offer is not a SHA-256 in base64") }
+    let ctx = NetTlsRaw.dtls_ctx_new(0u32, [], [])
+    if ctx == 0u64 { return .Err("no DTLS in this build") }
+    let here = zero_addr()
+    here.family = to.family
+    if to.family == NET_FAMILY_IPV4 && to.ip[0u64] == 127u8 { here.ip[0u64] = 127u8; here.ip[3u64] = 1u8 }
+    let local = zero_addr()
+    let sock = NetTlsRaw.udp_bind(here, mut local)
+    if sock < 0i64 {
+        NetTlsRaw.tls_ctx_free(ctx)
+        return .Err("cannot open a UDP socket")
+    }
+    // The number only tells this knock from others. The certificate shows who answers.
+    let knock: [u8; 12] = [0u8; 12]
+    for i in 0u64..12u64 { knock[i] = hash[i] }
+    knock[0u64] = (local.port & 255u16).to_u8()
+    knock[1u64] = (local.port >> 8u16).to_u8()
+    .Ok(DatagramLine {
+        sock, ctx, dtls: 0u64, to, pin: hash, door: pe_network.PortDoor.of(hash), knock,
+        began_ms: .None, knocked_ms: 0u64, state: .Knocking, why: ""
+    })
+}
+
+/// Goes on with the greeting, and gives what the host said since.
+pub fn DatagramLine.take(mut l: DatagramLine, most: u64, now_ms: u64) -> Vec<Vec<u8>> needs { NetTlsRaw } {
+    let said = Vec.new<Vec<u8>>()
+    if l.state == .Closed { return said }
+    let began = match l.began_ms { .Some(t) => t, .None => { l.began_ms = .Some(now_ms); now_ms } }
+    if l.state != .Open && now_ms > began + LINE_PATIENCE_MS {
+        l.end("the host does not answer on UDP port ${l.to.port}")
+        return said
+    }
+    let packet: [u8; 2048] = [0u8; 2048]
+    for _ in 0u64..most {
+        let from = zero_addr()
+        let io = zero_io_result()
+        NetTlsRaw.udp_recv_from(l.sock, mut packet, mut from, mut io)
+        if io.status != NET_OK { break }
+        if io.bytes == 0u64 || io.bytes > PORT_PACKET || from.port != l.to.port || from.ip != l.to.ip { continue }
+        let raw = packet[0u64..io.bytes]
+        if pe_network.is_knock(raw) {
+            if l.state == .Knocking && l.door.opened(raw, l.knock) {
+                l.dtls = NetTlsRaw.dtls_open(l.ctx, 0u32)
+                l.state = .Greeting
+            }
+        } else if l.dtls != 0u64 {
+            let heard = dtls_hear(l.dtls, raw)
+            if l.state == .Greeting && !l.greeted() { break }
+            if l.state == .Open { for i in 0u64..heard.len() { said.push(heard[i].clone()) } }
+        }
+    }
+    // Later knocks keep the place of a player who has nothing to say
+    let pause = if l.state == .Knocking { KNOCK_EVERY_MS } else { PORT_SILENT_MS / 4u64 }
+    if l.state != .Closed && (l.knocked_ms == 0u64 || now_ms >= l.knocked_ms + pause) {
+        l.knocked_ms = now_ms + 1u64
+        let io = zero_io_result()
+        NetTlsRaw.udp_send_to(l.sock, l.door.knock(l.knock).view_of(), l.to, mut io)
+    }
+    if l.dtls != 0u64 && l.state != .Closed {
+        if NetTlsRaw.dtls_state(l.dtls) == NET_ERR_CLOSED { l.end("the host closed the line") } else { dtls_send(l.sock, l.dtls, l.to) }
+    }
+    said
+}
+
+/// False until the line is open.
+pub fn DatagramLine.say(mut l: DatagramLine, data: [u8]) -> bool needs { NetTlsRaw } {
+    if l.state != .Open { return false }
+    let fine = dtls_say_all(l.dtls, data)
+    dtls_send(l.sock, l.dtls, l.to)
+    fine
+}
+
+pub fn DatagramLine.close(mut l: DatagramLine) needs { NetTlsRaw } {
+    if l.state != .Closed { l.end("closed here") }
+}
+
+/// Opens the line once the host has shown the certificate of the offer. False for anybody else.
+priv fn DatagramLine.greeted(mut l: DatagramLine) -> bool needs { NetTlsRaw } {
+    if NetTlsRaw.dtls_state(l.dtls) != NET_OK { return true }
+    let hashes = zero_cert_hashes()
+    NetTlsRaw.dtls_peer_cert_hashes(l.dtls, mut hashes)
+    if hashes.status != NET_OK || !bytes32_eq(hashes.cert_sha256, l.pin) {
+        l.end("somebody else answers for the host: the certificate is not the one of the offer")
+        return false
+    }
+    l.state = .Open
+    true
+}
+
+priv fn DatagramLine.end(mut l: DatagramLine, why: str) needs { NetTlsRaw } {
+    if l.dtls != 0u64 {
+        NetTlsRaw.dtls_goodbye(l.dtls)
+        dtls_send(l.sock, l.dtls, l.to)
+        NetTlsRaw.dtls_free(l.dtls)
+        l.dtls = 0u64
+    }
+    if l.ctx != 0u64 { NetTlsRaw.tls_ctx_free(l.ctx); l.ctx = 0u64 }
+    if l.sock >= 0i64 { NetTlsRaw.udp_close(l.sock); l.sock = -1i64 }
+    l.state = .Closed
+    l.why = why.clone()
+}
+
+/// A certificate hash in base64, also in the spelling for addresses and without its last sign.
+pub fn pin_bytes(text: str) -> Option<[u8; 32]> {
+    let plain = text.trim().replace("-", "+").replace("_", "/")
+    if plain.len() == 43u64 { plain = "${plain}=" }
+    if plain.len() != 44u64 { return .None }
+    let .Ok(raw) = (try pe_codec.base64_decode(plain)) else { return .None }
+    if raw.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = raw[i] }
+    .Some(out)
+}

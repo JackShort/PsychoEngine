@@ -1,0 +1,253 @@
+/// The host's end of a browser's data channel (RFC 9260 SCTP, RFC 3758, RFC 8831).
+///
+/// The channel is unordered and sends nothing twice, like the datagrams that it stands for. So this holds no
+/// sent message back: what is lost is given up, and the browser is told not to wait for it. Each message has
+/// to fit into one packet. It runs inside an encrypted connection, where nobody but the peer can speak.
+namespace pe_network
+
+/// Messages on the way to the browser without a receipt. Beyond that, new ones are dropped.
+priv const CHANNEL_WAITING: u32 = 512u32
+/// Numbers that came ahead of a missing one.
+priv const CHANNEL_AHEAD: u64 = 128u64
+/// Nothing was confirmed for this long, so all that is on the way is given up.
+priv const CHANNEL_PATIENCE_MS: u64 = 1000u64
+pub const CHANNEL_MESSAGE_BYTES: u64 = 1108u64
+priv const CHANNEL_ROOM: u32 = 131072u32
+priv const CASTAGNOLI: u32 = 0x82F63B78u32
+
+pub struct DataChannel {
+    pub open: bool
+    pub closed: bool
+    /// Packets to send
+    pub out: Vec<Vec<u8>>
+    tag: u32
+    peer_tag: u32
+    /// The ports of the browser and of this end
+    ports: (u32, u32)
+    next: u32
+    confirmed: u32
+    confirmed_ms: u64
+    heard: u32
+    ahead: Vec<u32>
+}
+
+/// `seed` only tells one connection from the next. What protects them is the encryption around them.
+@deterministic @overflow(wrap)
+pub fn DataChannel.new(seed: u64) -> DataChannel {
+    let tag = (seed * 0x9E3779B97F4A7C15u64 >> 32u64).to_u32() | 1u32
+    DataChannel {
+        open: false, closed: false, out: Vec.new<Vec<u8>>(), tag, peer_tag: 0u32, ports: (5000u32, 5000u32),
+        next: tag, confirmed: tag - 1u32, confirmed_ms: 0u64, heard: 0u32, ahead: Vec.new<u32>()
+    }
+}
+
+/// Takes a packet, and gives the messages in it. What has to go back stands in `out`.
+@deterministic
+pub fn DataChannel.take(mut c: DataChannel, packet: [u8], now_ms: u64) -> Vec<Vec<u8>> {
+    let said = Vec.new<Vec<u8>>()
+    if c.closed || packet.len() < 16u64 { return said }
+    if read_be32(packet, 8u64) != channel_sum(packet) { return said }
+    let tag = read_be32(packet, 4u64)
+    let data = false
+    let at = 12u64
+    while at + 4u64 <= packet.len() {
+        let kind = packet[at]
+        let size = read_be16(packet, at + 2u64).to_u64()
+        if size < 4u64 || at + size > packet.len() { break }
+        let chunk = packet[at..at + size]
+        if kind == 1u8 {
+            // The first packet has no tag yet, and nothing else beside it
+            if tag == 0u32 && !c.open { c.welcome(chunk, read_be16(packet, 0u64), read_be16(packet, 2u64)) }
+            break
+        }
+        if tag != c.tag { break }
+        if kind == 10u8 && size == 12u64 && read_be32(chunk, 4u64) == c.tag && read_be32(chunk, 8u64) == c.peer_tag {
+            c.open = c.peer_tag != 0u32
+            c.confirmed_ms = now_ms
+            c.send(11u8, 0u8, [])
+        } else if !c.open {
+            break
+        } else if kind == 0u8 && size > 16u64 {
+            data = true
+            // A piece of a longer message is confirmed and dropped
+            if c.is_new(read_be32(chunk, 4u64)) && chunk[1u64] & 3u8 == 3u8 {
+                let text = Vec.with_capacity<u8>(size - 16u64)
+                text.push_bytes(chunk[16u64..])
+                said.push(move text)
+            }
+        } else if kind == 3u8 && size >= 16u64 {
+            c.confirm(chunk, now_ms)
+        } else if kind == 4u8 {
+            c.send(5u8, 0u8, chunk[4u64..])
+        } else if kind == 192u8 && size >= 8u64 {
+            data = true
+            c.skip_to(read_be32(chunk, 4u64))
+        } else if kind == 7u8 {
+            c.send(8u8, 0u8, [])
+            c.closed = true
+        } else if kind == 6u8 {
+            c.closed = true
+        }
+        at += (size + 3u64) / 4u64 * 4u64
+    }
+    if data { c.receipt() }
+    said
+}
+
+/// False when the message does not go out: too long, or the browser does not keep up.
+@deterministic @overflow(wrap)
+pub fn DataChannel.say(mut c: DataChannel, message: [u8], now_ms: u64) -> bool {
+    if !c.open || c.closed || message.is_empty() || message.len() > CHANNEL_MESSAGE_BYTES { return false }
+    c.tick(now_ms)
+    if c.next - 1u32 - c.confirmed >= CHANNEL_WAITING { return false }
+    if c.next - 1u32 == c.confirmed { c.confirmed_ms = now_ms }
+    let body = Vec.with_capacity<u8>(12u64 + message.len())
+    push_be32(mut body, c.next)
+    // Channel 0, no order, bytes
+    push_be32(mut body, 0u32)
+    push_be32(mut body, 53u32)
+    body.push_bytes(message)
+    c.next = c.next + 1u32
+    c.send(0u8, 7u8, body.view_of())
+    true
+}
+
+/// Gives up what the browser has not confirmed in time.
+@deterministic @overflow(wrap)
+pub fn DataChannel.tick(mut c: DataChannel, now_ms: u64) {
+    if !c.open || c.closed || c.next - 1u32 == c.confirmed || now_ms < c.confirmed_ms + CHANNEL_PATIENCE_MS { return }
+    c.confirmed_ms = now_ms
+    c.give_up(c.next - 1u32)
+}
+
+priv fn DataChannel.welcome(mut c: DataChannel, chunk: [u8], from: u32, to: u32) {
+    if chunk.len() < 20u64 { return }
+    let theirs = read_be32(chunk, 4u64)
+    // A repeated first packet gets the same answer
+    if theirs == 0u32 || (c.peer_tag != 0u32 && c.peer_tag != theirs) { return }
+    c.peer_tag = theirs
+    c.ports = (from, to)
+    c.heard = u32_wrap_sub(read_be32(chunk, 16u64), 1u32)
+    let body = Vec.with_capacity<u8>(40u64)
+    push_be32(mut body, c.tag)
+    push_be32(mut body, CHANNEL_ROOM)
+    push_be32(mut body, 0xFFFF_FFFFu32)
+    push_be32(mut body, c.next)
+    // What the browser sends back to show that it is there
+    push_be16(mut body, 7u32); push_be16(mut body, 12u32)
+    push_be32(mut body, c.tag); push_be32(mut body, c.peer_tag)
+    // This end understands "do not wait for that one", kind 192
+    push_be32(mut body, 0xC000_0004u32)
+    push_be32(mut body, 0x8008_0005u32); push_be32(mut body, 0xC000_0000u32)
+    // The last parameter has one byte of content, and its padding counts for nothing
+    c.send(2u8, 0u8, body.view_of()[0u64..body.len() - 3u64])
+}
+
+fn DataChannel.send(mut c: DataChannel, kind: u8, flags: u8, body: [u8]) {
+    let out = Vec.with_capacity<u8>(20u64 + body.len())
+    push_be16(mut out, c.ports.1)
+    push_be16(mut out, c.ports.0)
+    push_be32(mut out, c.peer_tag)
+    push_be32(mut out, 0u32)
+    out.push(kind)
+    out.push(flags)
+    push_be16(mut out, body.len().to_u32() + 4u32)
+    out.push_bytes(body)
+    while out.len() % 4u64 != 0u64 { out.push(0u8) }
+    let sum = channel_sum(out.view_of())
+    for i in 0u64..4u64 { out[8u64 + i] = ((sum >> (24u32 - i.to_u32() * 8u32)) & 255u32).to_u8() }
+    c.out.push(move out)
+}
+
+/// The checksum as it stands in the packet, whose own place counts as zero.
+priv fn channel_sum(packet: [u8]) -> u32 {
+    let text = Vec.with_capacity<u8>(packet.len())
+    text.push_bytes(packet)
+    for i in 8u64..12u64 { text[i] = 0u8 }
+    let sum = crc32_of(text.view_of(), CASTAGNOLI)
+    ((sum & 255u32) << 24u32) | ((sum & 0xFF00u32) << 8u32) | ((sum >> 8u32) & 0xFF00u32) | (sum >> 24u32)
+}
+
+/// Notes the number of a message. False for one that was here already.
+priv fn DataChannel.is_new(mut c: DataChannel, number: u32) -> bool {
+    if !comes_after(number, c.heard) { return false }
+    for i in 0u64..c.ahead.len() { if c.ahead[i] == number { return false } }
+    c.ahead.push(number)
+    let at = c.ahead.len() - 1u64
+    while at > 0u64 && comes_after(c.ahead[at - 1u64], number) {
+        c.ahead.swap(at, at - 1u64)
+        at -= 1u64
+    }
+    // Too many gaps: the oldest is not waited for any more
+    if c.ahead.len() > CHANNEL_AHEAD { c.heard = u32_wrap_sub(c.ahead[0u64], 1u32) }
+    c.close_gap()
+    true
+}
+
+priv fn DataChannel.skip_to(mut c: DataChannel, number: u32) {
+    if comes_after(number, c.heard) { c.heard = number }
+    c.close_gap()
+}
+
+priv fn DataChannel.close_gap(mut c: DataChannel) {
+    let done = 0u64
+    while done < c.ahead.len() && !comes_after(c.ahead[done], u32_wrap_add(c.heard, 1u32)) {
+        if comes_after(c.ahead[done], c.heard) { c.heard = c.ahead[done] }
+        done += 1u64
+    }
+    if done == 0u64 { return }
+    let rest = Vec.with_capacity<u32>(c.ahead.len() - done)
+    for i in done..c.ahead.len() { rest.push(c.ahead[i]) }
+    c.ahead = move rest
+}
+
+/// Tells the browser which numbers are here.
+priv fn DataChannel.receipt(mut c: DataChannel) {
+    let runs = Vec.new<(u32, u32)>()
+    for i in 0u64..c.ahead.len() {
+        let far = u32_wrap_sub(c.ahead[i], c.heard)
+        if far > 0xFFFFu32 { break }
+        let last = runs.len()
+        if last > 0u64 && runs[last - 1u64].1 + 1u32 == far { runs[last - 1u64].1 = far } else { runs.push((far, far)) }
+    }
+    let body = Vec.with_capacity<u8>(12u64 + runs.len() * 4u64)
+    push_be32(mut body, c.heard)
+    push_be32(mut body, CHANNEL_ROOM)
+    push_be16(mut body, runs.len().to_u32())
+    push_be16(mut body, 0u32)
+    for i in 0u64..runs.len() {
+        push_be16(mut body, runs[i].0)
+        push_be16(mut body, runs[i].1)
+    }
+    c.send(3u8, 0u8, body.view_of())
+}
+
+/// Takes the browser's receipt. What it lacks before its newest message is lost.
+priv fn DataChannel.confirm(mut c: DataChannel, chunk: [u8], now_ms: u64) {
+    let upto = read_be32(chunk, 4u64)
+    let runs = read_be16(chunk, 12u64).to_u64()
+    if 16u64 + runs * 4u64 > chunk.len() { return }
+    if !comes_after(u32_wrap_add(upto, 1u32), c.confirmed) || comes_after(upto, u32_wrap_sub(c.next, 1u32)) { return }
+    c.confirmed = upto
+    c.confirmed_ms = now_ms
+    let newest = upto
+    for i in 0u64..runs {
+        let end = u32_wrap_add(upto, read_be16(chunk, 18u64 + i * 4u64))
+        if comes_after(end, newest) { newest = end }
+    }
+    if newest != upto && !comes_after(newest, u32_wrap_sub(c.next, 1u32)) { c.give_up(newest) }
+}
+
+/// Asks the browser to go on after this number. It may get lost too, and then the next receipt or the next
+/// tick asks again: `confirmed` follows the browser alone.
+priv fn DataChannel.give_up(mut c: DataChannel, number: u32) {
+    let body = Vec.with_capacity<u8>(4u64)
+    push_be32(mut body, number)
+    c.send(192u8, 0u8, body.view_of())
+}
+
+/// The numbers start again after the largest one.
+priv fn comes_after(a: u32, b: u32) -> bool {
+    let far = u32_wrap_sub(a, b)
+    far != 0u32 && far < 0x8000_0000u32
+}

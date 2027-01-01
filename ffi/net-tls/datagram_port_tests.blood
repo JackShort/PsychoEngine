@@ -1,0 +1,228 @@
+/// The encrypted port, seen from both ends and from the wire between them.
+namespace pe.ffi.net_tls
+
+/// Stands between a player and the host, keeps what passes, and loses what it is told to.
+priv struct Tap {
+    sock: i64
+    port: u16
+    host: PeNetAddr
+    player: PeNetAddr
+    seen: Vec<u8>
+    loss: pe_network.DiagnosticLoss
+}
+
+priv fn Tap.open(host: PeNetAddr, percent: u32) -> Tap needs { NetTlsRaw } {
+    let at = zero_addr()
+    let sock = NetTlsRaw.udp_bind(loopback_v4(0u16), mut at)
+    Tap { sock, port: at.port, host, player: zero_addr(), seen: Vec.new<u8>(), loss: pe_network.DiagnosticLoss.new(percent) }
+}
+
+priv fn Tap.pass(mut t: Tap) needs { NetTlsRaw } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    for _ in 0u32..64u32 {
+        let from = zero_addr()
+        let io = zero_io_result()
+        NetTlsRaw.udp_recv_from(t.sock, mut buf, mut from, mut io)
+        if io.status != NET_OK { break }
+        t.seen.push_bytes(buf[0u64..io.bytes])
+        let to = t.host
+        if from.port == t.host.port { to = t.player } else { t.player = from }
+        if t.loss.drops() { continue }
+        let sent = zero_io_result()
+        NetTlsRaw.udp_send_to(t.sock, buf[0u64..io.bytes], to, mut sent)
+    }
+}
+
+priv fn holds(all: [u8], part: [u8]) -> bool {
+    if part.len() > all.len() { return false }
+    for i in 0u64..all.len() - part.len() + 1u64 { if all[i..i + part.len()] == part { return true } }
+    false
+}
+
+/// Lets both sides talk until the line is open or closed. The clock runs faster than the real one.
+priv fn meet(mut host: DatagramPort, mut line: DatagramLine, mut tap: Tap, mut now: u64) needs { NetTlsRaw, std.sys.Clock } {
+    for _ in 0u32..4000u32 {
+        let _ = line.take(16u64, now)
+        tap.pass()
+        let _ = host.take(64u64, now)
+        tap.pass()
+        if line.state == .Open && host.peers[0u64].ready || line.state == .Closed { break }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+        now += 1u64
+    }
+}
+
+/// What the host hears next, and what the player hears next. Empty when nothing comes for a while.
+priv fn host_hears(mut host: DatagramPort, mut tap: Tap, now: u64) -> Vec<PortMessage> needs { NetTlsRaw, std.sys.Clock } {
+    for _ in 0u32..50u32 {
+        tap.pass()
+        let heard = host.take(16u64, now)
+        if !heard.is_empty() { return heard }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    Vec.new<PortMessage>()
+}
+
+priv fn player_hears(mut line: DatagramLine, mut tap: Tap, now: u64) -> Vec<Vec<u8>> needs { NetTlsRaw, std.sys.Clock } {
+    for _ in 0u32..50u32 {
+        tap.pass()
+        let heard = line.take(16u64, now)
+        if !heard.is_empty() { return heard }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    Vec.new<Vec<u8>>()
+}
+
+test "player and host understand each other, and who listens between them does not" {
+    provide { NetTlsRaw, std.sys.Clock.Live } {
+        let .Ok(host) = DatagramPort.open(loopback_v4(0u16)) else { assert false; return }
+        let tap = Tap.open(loopback_v4(host.local_port), 0u32)
+        let .Ok(line) = DatagramLine.open(loopback_v4(tap.port), host.pin) else { assert false; return }
+        defer { line.close(); host.close(); NetTlsRaw.udp_close(tap.sock) }
+        assert !line.say(b"too early")
+        let now = 0u64
+        meet(mut host, mut line, mut tap, mut now)
+        assert line.state == .Open && host.peer_count() == 1u64
+        assert line.say(b"peer_secret_invitation")
+        let heard = host_hears(mut host, mut tap, now)
+        assert heard.len() == 1u64 && heard[0u64].data.view_of() == b"peer_secret_invitation"
+        assert host.say(heard[0u64].conn, b"where_everybody_is", now)
+        let back = player_hears(mut line, mut tap, now)
+        assert back.len() == 1u64 && back[0u64].view_of() == b"where_everybody_is"
+        assert !holds(tap.seen.view_of(), b"peer_secret") && !holds(tap.seen.view_of(), b"where_every")
+        // What the tap repeats or changes says nothing
+        let kept = Vec.new<u8>()
+        kept.push_bytes(tap.seen.view_of())
+        let io = zero_io_result()
+        for cut in [40u64, 80u64, 120u64] {
+            NetTlsRaw.udp_send_to(tap.sock, kept.view_of()[kept.len() - cut..], loopback_v4(host.local_port), mut io)
+        }
+        assert host_hears(mut host, mut tap, now).is_empty() && host.peer_count() == 1u64
+        assert line.say(b"still here")
+        assert host_hears(mut host, mut tap, now).len() == 1u64
+        // The largest message, and one byte more
+        let most = Vec.new<u8>()
+        for _ in 0u64..1136u64 { most.push(7u8) }
+        assert line.say(most.view_of())
+        assert host_hears(mut host, mut tap, now).len() == 1u64
+        most.push(7u8)
+        assert !line.say(most.view_of())
+        // A goodbye frees the place at once
+        line.close()
+        assert host_hears(mut host, mut tap, now).is_empty()
+        assert host.peer_count() == 0u64
+    }
+}
+
+test "a player says nothing to somebody else who answers for the host" {
+    provide { NetTlsRaw, std.sys.Clock.Live } {
+        let .Ok(host) = DatagramPort.open(loopback_v4(0u16)) else { assert false; return }
+        let .Ok(thief) = DatagramPort.open(loopback_v4(0u16)) else { assert false; return }
+        defer { host.close(); thief.close() }
+        // The thief knows the offer, so they can answer the knock. The key of the certificate is not in it
+        thief.door = host.door.clone()
+        let tap = Tap.open(loopback_v4(thief.local_port), 0u32)
+        let .Ok(line) = DatagramLine.open(loopback_v4(tap.port), host.pin) else { assert false; return }
+        defer { line.close(); NetTlsRaw.udp_close(tap.sock) }
+        let now = 0u64
+        meet(mut thief, mut line, mut tap, mut now)
+        assert line.state == .Closed && line.why.contains("certificate") && !line.say(b"my invitation")
+        assert DatagramLine.open(loopback_v4(1u16), "") is .Err(_)
+        assert DatagramLine.open(loopback_v4(1u16), "bm90IGEgaGFzaA==") is .Err(_)
+    }
+}
+
+test "the greeting gets through a network that loses packets" {
+    provide { NetTlsRaw, std.sys.Clock.Live } {
+        for loses in [10u32, 30u32] {
+            let .Ok(host) = DatagramPort.open(loopback_v4(0u16)) else { assert false; return }
+            let tap = Tap.open(loopback_v4(host.local_port), loses)
+            let .Ok(line) = DatagramLine.open(loopback_v4(tap.port), host.pin) else { assert false; return }
+            defer { line.close(); host.close(); NetTlsRaw.udp_close(tap.sock) }
+            let now = 0u64
+            meet(mut host, mut line, mut tap, mut now)
+            std.test.assert_eq("${loses} of 100 lost", line.why, "")
+            assert line.state == .Open
+        }
+    }
+}
+
+test "strangers get no answer and no place, and a silent player gives theirs up" {
+    provide { NetTlsRaw, std.sys.Clock.Live } {
+        let .Ok(host) = DatagramPort.open(loopback_v4(0u16)) else { assert false; return }
+        let here = zero_addr()
+        let sock = NetTlsRaw.udp_bind(loopback_v4(0u16), mut here)
+        defer { host.close(); NetTlsRaw.udp_close(sock) }
+        let io = zero_io_result()
+        let to = loopback_v4(host.local_port)
+        let other: [u8; 32] = [3u8; 32]
+        let id: [u8; 12] = [1u8; 12]
+        NetTlsRaw.udp_send_to(sock, pe_network.PortDoor.of(other).knock(id).view_of(), to, mut io)
+        NetTlsRaw.udp_send_to(sock, b"{\"type\":\"hello\",\"invitation\":\"x\"}", to, mut io)
+        NetTlsRaw.udp_send_to(sock, b"\x16\xfe\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10hello from nobody", to, mut io)
+        for _ in 0u32..20u32 {
+            assert host.take(64u64, 1u64).is_empty()
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        let buf: [u8; 256] = [0u8; 256]
+        let from = zero_addr()
+        NetTlsRaw.udp_recv_from(sock, mut buf, mut from, mut io)
+        assert io.status == NET_ERR_WOULD_BLOCK && host.peer_count() == 0u64
+        // Who knows the offer gets a place, and loses it when nothing follows
+        NetTlsRaw.udp_send_to(sock, host.door.knock(id).view_of(), to, mut io)
+        for _ in 0u32..200u32 {
+            let _ = host.take(64u64, 1u64)
+            if host.peer_count() == 1u64 { break }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        assert host.peer_count() == 1u64
+        let _ = host.take(64u64, 4000u64)
+        assert host.peer_count() == 1u64
+        let _ = host.take(64u64, 5100u64)
+        assert host.peer_count() == 0u64
+    }
+}
+
+test "a full port has room for a player with an invitation" {
+    provide { NetTlsRaw, std.sys.Clock.Live } {
+        let .Ok(host) = DatagramPort.open(loopback_v4(0u16)) else { assert false; return }
+        let tap = Tap.open(loopback_v4(host.local_port), 0u32)
+        let .Ok(line) = DatagramLine.open(loopback_v4(tap.port), host.pin) else { assert false; return }
+        defer { line.close(); host.close(); NetTlsRaw.udp_close(tap.sock) }
+        let now = 0u64
+        meet(mut host, mut line, mut tap, mut now)
+        assert line.say(b"invitation")
+        let heard = host_hears(mut host, mut tap, now)
+        assert heard.len() == 1u64 && !heard[0u64].kept
+        host.keep(heard[0u64].conn)
+        // Somebody who only read the offer knocks from three hundred ports
+        let io = zero_io_result()
+        let id: [u8; 12] = [1u8; 12]
+        for _ in 0u32..300u32 {
+            let here = zero_addr()
+            let sock = NetTlsRaw.udp_bind(loopback_v4(0u16), mut here)
+            NetTlsRaw.udp_send_to(sock, host.door.knock(id).view_of(), loopback_v4(host.local_port), mut io)
+            let _ = host.take(64u64, now)
+            NetTlsRaw.udp_close(sock)
+        }
+        for _ in 0u32..50u32 { let _ = host.take(64u64, now); std.sys.Clock.sleep(std.time.millis(1i64)) }
+        assert host.peer_count() == PORT_PEERS
+        assert line.say(b"still here")
+        let again = host_hears(mut host, mut tap, now)
+        assert again.len() == 1u64 && again[0u64].kept
+        // And the next player gets in
+        let door = Tap.open(loopback_v4(host.local_port), 0u32)
+        let .Ok(second) = DatagramLine.open(loopback_v4(door.port), host.pin) else { assert false; return }
+        defer { second.close(); NetTlsRaw.udp_close(door.sock) }
+        for _ in 0u32..2000u32 {
+            let _ = second.take(16u64, now)
+            door.pass()
+            let _ = host.take(64u64, now)
+            door.pass()
+            if second.state == .Open { break }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+            now += 1u64
+        }
+        assert second.state == .Open && host.peer_count() == PORT_PEERS
+    }
+}

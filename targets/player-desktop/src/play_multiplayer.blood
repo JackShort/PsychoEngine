@@ -26,10 +26,10 @@ pub fn PlaySession.enable_multiplayer_client(
     .Ok(())
 }
 
-/// Opens a live RFC 9221 `QuicEndpoint` + `NetSession` multiplayer transport to `host_addr`,
-/// mounts `DesktopMultiplayerClient` (`WorldRollbackPredictor` + 48 kHz Opus Spatial VOIP) via
-/// `enable_multiplayer_client`, and initiates the non-blocking QUIC handshake!
-/// `invitation` is the player's own from `network.listen`. The host takes the seat from it.
+/// Opens an encrypted line to the port for datagrams of a host, and mounts `DesktopMultiplayerClient`
+/// (`WorldRollbackPredictor` + 48 kHz Opus Spatial VOIP) via `enable_multiplayer_client`. Does not wait for the host.
+/// `host_addr` is the `player` of the offer, which names the host's certificate. `invitation` is the player's own
+/// from `network.listen`, and the host takes the seat from it.
 pub fn PlaySession.connect_multiplayer(
     mut s: PlaySession,
     host_addr: str,
@@ -39,43 +39,24 @@ pub fn PlaySession.connect_multiplayer(
     entity_id: str = "",
     config: pe_network.WorldRollbackConfig = pe_network.WorldRollbackConfig.default(),
 ) -> Result<(), str> needs { pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
-    let .Some((remote_addr, sni)) = parse_desktop_net_host(host_addr) else {
+    let .Some((remote_addr, pin)) = parse_desktop_net_host(host_addr) else {
         return .Err("Invalid multiplayer host address '${host_addr}'")
+    }
+    if pin.is_empty() {
+        return .Err("${host_addr} does not say which certificate the host has. Set PE_NET_HOST to the `player` of the datagram offer that network.listen gave.")
     }
     if invitation.trim().is_empty() {
         return .Err("No invitation for ${host_addr}. Set PE_NET_INVITATION to the one that network.listen gave this player.")
     }
-    let is_loopback = remote_addr.ip[0u64] == 127u8
-    let bind_ip: [u8; 16] = if is_loopback {
-        [127u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-    } else {
-        [0u8; 16]
-    }
-    let bind_addr = pe.ffi.net_tls.PeNetAddr {
-        ip: bind_ip
-        port: 0u16
-        family: pe.ffi.net_tls.NET_FAMILY_IPV4
-        scope_id: 0u32
-    }
-    let ep = pe.ffi.net_tls.QuicEndpoint.open_client(bind_addr, "h3", 1200u32, 0u32)?
-    let conn_id = match ep.connect(remote_addr, sni) {
-        .Ok(cid) => cid
-        .Err(why) => {
-            ep.close()
-            return .Err(why)
-        }
-    }
-    let _ = ep.poll(16u32)
+    let line = pe.ffi.net_tls.DatagramLine.open(remote_addr, pin)?
     let eff_entity = if !entity_id.is_empty() { entity_id.clone() } else { "seat_${seat}" }
     if s.enable_multiplayer_client(seat, eff_entity, config, mut speaker) is .Err(why) {
-        ep.close()
+        line.close()
         return .Err(why)
     }
     if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
         mp.host_addr = host_addr.clone()
-        mp.sni = move sni
-        mp.quic = .Some(move ep)
-        mp.conn_id = conn_id
+        mp.line = .Some(move line)
         mp.connected = true
         mp.invitation = invitation.trim()
         mp.waits = true
@@ -85,7 +66,7 @@ pub fn PlaySession.connect_multiplayer(
 }
 
 /// Queues captured 48 kHz mono microphone PCM samples to be encoded via `push_voip_mic_pcm`
-/// and transmitted over the live multiplayer QUIC transport on the next transport pump!
+/// and transmitted over the live multiplayer line on the next transport pump!
 pub fn PlaySession.queue_voip_mic_pcm(mut s: PlaySession, pcm: [f32]) -> bool {
     let .Some(mp) = std.mem.replace(mut s.multiplayer, .None) else { return false }
     for i in 0u64..pcm.len() { mp.pending_mic_pcm.push(pcm[i]) }
@@ -396,8 +377,8 @@ priv fn PlaySession.hear_host_clock(mut s: PlaySession, kind: str, v: std.json.V
 /// How often a player asks a host that has not started the game.
 priv const HOST_ASK_MS: u32 = 250u32
 
-/// Pumps the live desktop QUIC multiplayer transport once per frame:
-/// 1. Polls `QuicEndpoint` events,
+/// Pumps the line to the host once per frame:
+/// 1. Goes on with the greeting,
 /// 2. Sends queued local predicted input datagrams,
 /// 3. Encodes & transmits queued 48 kHz microphone PCM via `push_voip_mic_pcm`,
 /// 4. Receives inbound authoritative snapshots -> `reconcile_multiplayer_authority` and
@@ -440,49 +421,36 @@ pub fn PlaySession.pump_multiplayer_transport(
         }
     }
 
-    // 2. Ask the host whether the game runs, then poll QUIC, flush outbound datagrams and collect inbound ones.
+    // 2. Hear the host, ask it whether the game runs, and send what waits.
     let inbound = Vec.new<Vec<u8>>()
+    let lost = ""
     if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
-        if std.mem.replace(mut mp.quic, .None) is .Some(ep) {
-            let _ = ep.poll(32u32)
-            let cid = mp.conn_id
-            if mp.waits && ep.stats().handshakes_completed >= 1u32 && (mp.asked_ms is .None || now_ms - (mp.asked_ms ?? 0u32) >= HOST_ASK_MS) {
-                mp.asked_ms = .Some(now_ms)
-                mp.pending_outbound.push(std.bytes.of_str("{\"type\":\"hello\",\"invitation\":${std.json.encode(mp.invitation)}}"))
-            }
-            if cid != 0u64 && ep.stats().handshakes_completed >= 1u32 && !mp.pending_outbound.is_empty() {
-                let unsent = Vec.new<Vec<u8>>()
+        if std.mem.replace(mut mp.line, .None) is .Some(line) {
+            inbound = line.take(64u64, now_ms.to_u64())
+            mp.packets_recv += inbound.len()
+            if line.state == .Open {
+                if mp.waits && (mp.asked_ms is .None || now_ms - (mp.asked_ms ?? 0u32) >= HOST_ASK_MS) {
+                    mp.asked_ms = .Some(now_ms)
+                    mp.pending_outbound.push(std.bytes.of_str("{\"type\":\"hello\",\"invitation\":${std.json.encode(mp.invitation)}}"))
+                }
+                // A datagram that does not go out is lost like any other
                 for oi in 0u64..mp.pending_outbound.len() {
-                    match ep.send_datagram(cid, mp.pending_outbound[oi].view_of()) {
-                        .Ok(_) => { mp.packets_sent += 1u64 }
-                        .Err(why) => {
-                            mp.last_net_error = why
-                            let copy = Vec.with_capacity<u8>(mp.pending_outbound[oi].len())
-                            copy.push_bytes(mp.pending_outbound[oi].view_of())
-                            unsent.push(move copy)
-                        }
-                    }
+                    if line.say(mp.pending_outbound[oi].view_of()) { mp.packets_sent += 1u64 }
                 }
-                mp.pending_outbound = move unsent
-                let _ = ep.poll(16u32)
+                mp.pending_outbound.clear()
             }
-            for _ in 0u32..64u32 {
-                match ep.try_recv_datagram_ex() {
-                    .Ok(.Some(rx)) => {
-                        mp.packets_recv += 1u64
-                        inbound.push(move rx.data)
-                    }
-                    .Ok(.None) => break
-                    .Err(why) => {
-                        mp.last_net_error = why
-                        break
-                    }
-                }
+            if line.state == .Closed {
+                lost = line.why.clone()
+                mp.last_net_error = lost.clone()
+                mp.connected = false
+                mp.pending_outbound.clear()
+            } else {
+                mp.line = .Some(move line)
             }
-            mp.quic = .Some(move ep)
         }
         s.multiplayer = .Some(move mp)
     }
+    if !lost.is_empty() { s.ui.notice = "Multiplayer unavailable: ${lost}" }
 
     // 3. Process inbound authority snapshots & spatial VOIP packets!
     let handled = 0u32
@@ -495,7 +463,7 @@ pub fn PlaySession.pump_multiplayer_transport(
 }
 
 /// Predicts one deterministic client tick via `WorldRollbackPredictor.predict_tick`, queues the
-/// predicted input packet for QUIC transmission, and feeds live audio + RayAcoustics into `speaker`.
+/// predicted input packet for the host, and feeds live audio + RayAcoustics into `speaker`.
 pub fn PlaySession.predict_multiplayer_tick(
     mut s: PlaySession,
     input_json: str,
