@@ -1,0 +1,238 @@
+/// A glTF file can carry baked light in a texture on its second UV set. The import then draws the mesh with that set
+/// alone. It draws the repeating textures of the first set into the same atlas before they are packed, and leaves the
+/// light, the indices, the skin and the blend shapes of the file as they are.
+namespace pe_importers
+
+/// The most pairs of triangles that an import tests for overlap, the most texels that it draws in all of its channels,
+/// and the most that it looks at while it does so.
+priv const LIGHTMAP_PAIRS: u64 = 32_000_000u64
+priv const LIGHTMAP_PIXELS: u64 = 128_000_000u64
+priv const LIGHTMAP_BOUNDS: u64 = 256_000_000u64
+
+priv const LIGHTMAP_WANTS: str = "an emissive or occlusion texture on TEXCOORD_1"
+
+/// Which textures of a material are light on the second set, and how the others lie on the first.
+@derive(Copy, Eq, Show)
+pub struct LightmapLayout {
+    pub emissive: bool
+    pub occlusion: bool
+    pub color: UvTransform
+    pub orm: UvTransform
+    pub emission: UvTransform
+    /// The mesh of the scene whose triangles hold the atlas
+    pub mesh: u32
+}
+
+/// What the lightmaps of one import have cost so far.
+priv struct LightmapWork {
+    pairs: u64 = 0u64
+    pixels: u64 = 0u64
+    bounds: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct LightmapFace {
+    lo: pe_math.Vec2
+    hi: pe_math.Vec2
+    uv: [pe_math.Vec2; 3]
+}
+
+priv fn lightmap_flag(config: std.json.Value) -> Option<bool> fails { ImportError } {
+    let .Some(value) = config.get_view("lightmap") else { return .None }
+    if value is .Null { return .None }
+    let .Some(on) = value.as_bool() else { fail .InvalidData { reason: "lightmap must be a boolean" } }
+    .Some(on)
+}
+
+/// Whether the settings ask for a lightmap, for all materials or for one of them.
+fn lightmap_requested(settings: std.json.Value) -> bool fails { ImportError } {
+    let wanted = lightmap_flag(settings)? ?? false
+    if settings.get_view("materials") is .Some(.Object { values, .. }) {
+        for i in 0u64..values.len() { if lightmap_flag(values[i])? ?? false { wanted = true } }
+    }
+    wanted
+}
+
+/// What the settings say about the material of this name. Its own choice goes before that for all.
+priv fn lightmap_chosen(settings: std.json.Value, name: str) -> bool fails { ImportError } {
+    if settings.get_view("materials") is .Some(rows) && rows.get_view(name) is .Some(own) && lightmap_flag(own.to_owned())? is .Some(on) { return on }
+    lightmap_flag(settings)? ?? false
+}
+
+priv fn texture_transform(slot: Option<TextureRef>) -> UvTransform fails { ImportError } {
+    let t = match slot { .Some(texture) => texture.transform ?? UvTransform.identity(), .None => return UvTransform.identity() }
+    for x in [t.offset[0u64], t.offset[1u64], t.scale[0u64], t.scale[1u64], t.rotation] {
+        if !std.f32.is_finite(x) { fail .InvalidData { reason: "invalid texture transform" } }
+    }
+    t
+}
+
+priv fn UvTransform.moves(t: UvTransform) -> bool { t.offset != [0.0f32; 2] || t.scale != [1.0f32; 2] || t.rotation != 0.0f32 }
+
+/// How the material of a mesh is laid out, if the settings want a lightmap for it and it has one.
+priv fn LightmapLayout.selected(m: PbrMaterial, settings: std.json.Value, mesh: u32) -> Option<LightmapLayout> fails { ImportError } {
+    if !lightmap_chosen(settings, m.name)? { return .None }
+    let on = |slot: Option<TextureRef>, most: u32| -> bool { match slot { .Some(t) => t.uv_set() <= most, .None => true } }
+    let emissive = m.emissive_tex is .Some(glow) && glow.uv_set() == 1u32
+    let occlusion = m.occlusion_tex is .Some(shade) && shade.tex_coord == 1u32
+    if !emissive && !occlusion { return .None }
+    if !on(m.base_color_tex, 0u32) || !on(m.metallic_roughness_tex, 0u32) || !on(m.normal_tex, 0u32) || !on(m.emissive_tex, 1u32) || !on(m.occlusion_tex, 1u32) {
+        fail .InvalidData { reason: "${m.name} requires TEXCOORD_0 for base, normal and metallic-roughness maps and TEXCOORD_0 or 1 for emission and occlusion" }
+    }
+    let emission = texture_transform(m.emissive_tex)?
+    let fixed = |slot: Option<TextureRef>| -> bool { match slot { .Some(t) => t.transform is .None, .None => true } }
+    if (emissive && emission.moves()) || !fixed(m.normal_tex) || !fixed(m.occlusion_tex) {
+        fail .InvalidData { reason: "apply lightmap, normal and occlusion transforms in Blender before export" }
+    }
+    .Some(LightmapLayout {
+        emissive, occlusion, emission, mesh
+        color: texture_transform(m.base_color_tex)?
+        orm: texture_transform(m.metallic_roughness_tex)?
+    })
+}
+
+/// How many textures have to be drawn into the atlas.
+priv fn LightmapLayout.channels(l: LightmapLayout, m: PbrMaterial) -> u64 {
+    let n = 0u64
+    for slot in [m.base_color_tex, m.metallic_roughness_tex, m.normal_tex] { if slot is .Some(_) { n += 1u64 } }
+    if !l.occlusion && m.occlusion_tex is .Some(_) { n += 1u64 }
+    if !l.emissive && m.emissive_tex is .Some(_) { n += 1u64 }
+    n
+}
+
+priv fn LightmapLayout.row(l: LightmapLayout, name: str, from: PrimitiveMapping) -> std.json.Value {
+    let row = std.json.object()
+    row.push("material", j_str(name))
+    row.push("mesh", j_u64(from.mesh.to_u64()))
+    row.push("primitive", j_u64(from.primitive.to_u64()))
+    row.push("texCoord", j_u64(1u64))
+    row.push("emissive", j_bool(l.emissive))
+    row.push("occlusion", j_bool(l.occlusion))
+    row.push("mode", j_str("reproject"))
+    row.finish()
+}
+
+priv fn mesh_triangle(mesh: ImportMesh, uv: [[f32; 2]], t: u64) -> [pe_math.Vec2; 3] {
+    let out = [pe_math.Vec2.zero(); 3]
+    for k in 0u64..3u64 { out[k] = pe_math.Vec2.from_array(uv[mesh.indices[t * 3u64 + k].to_u64()]) }
+    out
+}
+
+/// The texels that the triangle can touch, from the first to the one behind the last.
+priv fn texel_bounds(to: [pe_math.Vec2; 3], edge: u32) -> ([u64; 2], [u64; 2]) {
+    let n = pe_math.Vec2.splat(edge.to_f32())
+    let lo = to[0u64].min(to[1u64]).min(to[2u64]).mul(n)
+    let hi = to[0u64].max(to[1u64]).max(to[2u64]).mul(n)
+    ([std.f32.floor(lo.x).to_u64(), std.f32.floor(lo.y).to_u64()], [std.f32.ceil(hi.x).to_u64(), std.f32.ceil(hi.y).to_u64()])
+}
+
+/// Checks the second set of a mesh as an atlas of `edge` texels. Each triangle needs a place of its own there.
+priv fn LightmapWork.check(mut work: LightmapWork, mesh: ImportMesh, surface: [[f32; 2]], edge: u32) fails { ImportError } {
+    if mesh.uv1.is_empty() { fail .InvalidData { reason: "missing TEXCOORD_1 lightmap UVs" } }
+    for uv in mesh.uv1 {
+        // A number that is none compares as false.
+        if !(uv[0u64] >= 0.0f32 && uv[0u64] <= 1.0f32 && uv[1u64] >= 0.0f32 && uv[1u64] <= 1.0f32) {
+            fail .InvalidData { reason: "TEXCOORD_1 lightmap UVs must be finite and within [0,1]" }
+        }
+    }
+    for uv in surface {
+        if !(std.f32.abs(uv[0u64]) <= 1.0e10f32 && std.f32.abs(uv[1u64]) <= 1.0e10f32) { fail .InvalidData { reason: "invalid TEXCOORD_0" } }
+    }
+    let count = mesh.triangle_count()
+    let faces = Vec.with_capacity<LightmapFace>(count)
+    for t in 0u64..count {
+        let uv = mesh_triangle(mesh, mesh.uv1.view_of(), t)
+        if !(std.f32.abs(plane_cross(uv[1u64].sub(uv[0u64]), uv[2u64].sub(uv[0u64]))) > 1.0e-12f32) {
+            fail .InvalidData { reason: "degenerate TEXCOORD_1 lightmap triangle" }
+        }
+        let (lo, hi) = texel_bounds(uv, edge)
+        work.bounds += (hi[0u64] - lo[0u64]) * (hi[1u64] - lo[1u64])
+        faces.push(LightmapFace { lo: uv[0u64].min(uv[1u64]).min(uv[2u64]), hi: uv[0u64].max(uv[1u64]).max(uv[2u64]), uv })
+    }
+    if work.bounds > LIGHTMAP_BOUNDS { fail .LimitExceeded { reason: "lightmap rasterization exceeds budget" } }
+    faces.sort_by(|a, b| if a.lo.x < b.lo.x { .Less } else if a.lo.x > b.lo.x { .Greater } else { .Equal })
+    for i in 0u64..count {
+        let face = faces[i]
+        for j in (i + 1u64)..count {
+            let other = faces[j]
+            if other.lo.x >= face.hi.x { break }
+            work.pairs += 1u64
+            if work.pairs > LIGHTMAP_PAIRS { fail .LimitExceeded { reason: "lightmap overlap test exceeds budget. Split the mesh" } }
+            if other.lo.y < face.hi.y && other.hi.y > face.lo.y && uv_intersect(face.uv, other.uv) {
+                fail .InvalidData { reason: "overlapping TEXCOORD_1 lightmap triangles" }
+            }
+        }
+    }
+}
+
+/// Gives the meshes that the settings choose the coordinates of their lightmap, and a material of their own each, whose
+/// textures are drawn into the atlas when it is cooked. Returns a row for each such primitive of the file. Its
+/// instances share it. Also warns of meshes whose material asks for more UV sets than the one they are drawn with.
+fn lightmap_scene(mut scene: ImportedScene, settings: std.json.Value) -> Vec<std.json.Value> fails { ImportError } {
+    let wanted = lightmap_requested(settings)?
+    if wanted && !(scene.format is .Glb || scene.format is .Gltf) { fail .Unsupported { reason: "lightmap requires a GLB or glTF model" } }
+    let rows = Vec.new<std.json.Value>()
+    let names = Vec.new<str>()
+    let made = std.Map.new<u64, u32>()
+    let work = LightmapWork {}
+    for i in 0u64..scene.meshes.len() {
+        if scene.meshes[i].positions.is_empty() || scene.meshes[i].indices.len() < 3u64 { continue }
+        let .Some(from) = scene.meshes[i].mapping else { continue }
+        let .Some(slot) = scene.meshes[i].material_index else { continue }
+        let (set, mixed, missing) = (from.set, from.mixed, from.missing)
+        let layout: Option<LightmapLayout> = if wanted { LightmapLayout.selected(scene.materials[slot.to_u64()], settings, i.to_u32())? } else { .None }
+        let .Some(chosen) = layout else {
+            let node = scene.meshes[i].node_index ?? 0u32
+            if mixed { scene.add_warning("Node ${node} has multiple UV sets in one material. All channels use TEXCOORD_${set}.") }
+            if missing { scene.add_warning("Node ${node} is missing TEXCOORD_${set}. Material evaluation uses the origin.") }
+            continue
+        }
+        // The same material lies differently on each primitive.
+        let key = (from.mesh.to_u64() << 32u64) | from.primitive.to_u64()
+        let drawn = match made.lookup(key) {
+            .Some(index) => index
+            .None => {
+                let own = scene.materials[slot.to_u64()].clone_full()
+                let edge = mo_texture_edge(settings, own.name)?
+                work.check(scene.meshes[i], from.surface.view_of(), edge)?
+                let channels = chosen.channels(own)
+                if channels > 0u64 && from.surface.is_empty() { fail .InvalidData { reason: "missing TEXCOORD_0 for lightmapped surface channels" } }
+                work.pixels += edge.to_u64() * edge.to_u64() * channels
+                if work.pixels > LIGHTMAP_PIXELS {
+                    fail .LimitExceeded { reason: "lightmap channels exceed bake budget. Reduce textureEdge or split the model" }
+                }
+                rows.push(chosen.row(own.name, from))
+                names.push(own.name.clone())
+                if own.height_tex is .Some(_) || own.anisotropy_strength > 0.0f32 || own.anisotropy_tex is .Some(_) {
+                    scene.add_warning("${own.name} is lightmapped. Its height and anisotropy are not used.")
+                }
+                own.height_tex = .None
+                own.anisotropy_tex = .None
+                own.anisotropy_strength = 0.0f32
+                own.lightmap = .Some(chosen)
+                let index = scene.materials.len().to_u32()
+                scene.materials.push(move own)
+                made.insert(key, index)
+                index
+            }
+        }
+        scene.meshes[i].material_index = .Some(drawn)
+        scene.meshes[i].uv0 = scene.meshes[i].uv1.clone()
+        // The tangents of the file belong to the first set. The cook makes others.
+        scene.meshes[i].tangents.clear()
+    }
+    if wanted { lightmap_found(settings, names.view_of())? }
+    move rows
+}
+
+/// Who asks for the lightmap of a material by name, or for any, wants to hear that there is none.
+priv fn lightmap_found(settings: std.json.Value, names: [str]) fails { ImportError } {
+    if settings.get_view("materials") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if !(lightmap_flag(values[i])? ?? false) { continue }
+            let found = for name in names { if name == keys[i] { break true } } else { false }
+            if !found { fail .InvalidData { reason: "missing lightmap on ${keys[i]}. Use ${LIGHTMAP_WANTS}" } }
+        }
+    }
+    if names.is_empty() { fail .InvalidData { reason: "lightmap requires ${LIGHTMAP_WANTS}" } }
+}

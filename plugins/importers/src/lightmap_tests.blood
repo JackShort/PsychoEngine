@@ -1,0 +1,240 @@
+/// A small glTF as Blender writes it. The surface repeats twice, and the lightmap mirrors X and Y, so a picture that is
+/// read with the other set of coordinates fails here.
+namespace pe_importers
+
+/// What a test wants of the panel.
+priv struct LitPanel {
+    uv0: bool = true
+    uv1: bool = true
+    /// The last corner of the second set
+    corner: [f32; 2] = [0.0f32; 2]
+    glow_set: u32 = 1u32
+    shade_set: u32 = 1u32
+    normal_set: u32 = 0u32
+    textured: bool = true
+    /// Goes into the texture info of the emission.
+    glow_more: str = ""
+    /// Goes into the material.
+    more: str = ""
+    /// Another primitive, with the first set as its atlas, and the material that it uses
+    second: Option<u32> = .None
+    /// The mesh stands in the scene twice.
+    twice: bool = false
+}
+
+priv struct LitFile {
+    doc: str
+    bin: Vec<u8>
+}
+
+priv fn lm_picture(left: [u8; 4], right: [u8; 4]) -> Vec<u8> {
+    let rgba = Vec.new<u8>()
+    for _ in 0u64..8u64 { for x in 0u64..8u64 { for k in 0u64..4u64 { rgba.push(if x < 4u64 { left[k] } else { right[k] }) } } }
+    art.png_encode_rgba(rgba.view_of(), 8u32, 8u32) catch { _ => Vec.new<u8>() }
+}
+
+priv fn lm_joined(rows: [str]) -> str {
+    let out = ""
+    for i in 0u64..rows.len() { out = if i == 0u64 { rows[i].clone() } else { "${out},${rows[i]}" } }
+    out
+}
+
+priv fn LitPanel.file(p: LitPanel, uri: bool = false) -> LitFile {
+    let bin = Vec.new<u8>()
+    let views = Vec.new<str>()
+    let accessors = Vec.new<str>()
+    let floats = |mut bin: Vec<u8>, mut views: Vec<str>, mut accessors: Vec<str>, kind: str, width: u64, more: str, values: [f32]| {
+        let at = ge_push_pad4(mut bin)
+        for v in values { ge_push_f32_le(mut bin, v) }
+        accessors.push("{\"bufferView\":${views.len()},\"componentType\":5126,\"count\":${values.len() / width},\"type\":\"${kind}\"${more}}")
+        views.push("{\"buffer\":0,\"byteOffset\":${at},\"byteLength\":${values.len() * 4u64}}")
+    }
+    floats(mut bin, mut views, mut accessors, "VEC3", 3u64, ",\"min\":[0,0,0],\"max\":[1,1,0]", [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32])
+    floats(mut bin, mut views, mut accessors, "VEC2", 2u64, "", [0.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    floats(mut bin, mut views, mut accessors, "VEC2", 2u64, "", [1.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, p.corner[0u64], p.corner[1u64]])
+    floats(mut bin, mut views, mut accessors, "VEC4", 4u64, "", [0.75f32, 0.25f32, 0.0f32, 0.0f32, 0.75f32, 0.25f32, 0.0f32, 0.0f32, 0.75f32, 0.25f32, 0.0f32, 0.0f32, 0.75f32, 0.25f32, 0.0f32, 0.0f32])
+    floats(mut bin, mut views, mut accessors, "MAT4", 16u64, "", [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32
+        1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32
+    ])
+    // 5: the joints, 6: the strip
+    let at = ge_push_pad4(mut bin)
+    for _ in 0u64..4u64 { bin.push(0u8); bin.push(1u8); bin.push(0u8); bin.push(0u8) }
+    for i in 0u16..4u16 { ge_push_u16_le(mut bin, i) }
+    accessors.push("{\"bufferView\":5,\"componentType\":5121,\"count\":4,\"type\":\"VEC4\"}")
+    accessors.push("{\"bufferView\":6,\"componentType\":5123,\"count\":4,\"type\":\"SCALAR\"}")
+    views.push("{\"buffer\":0,\"byteOffset\":${at},\"byteLength\":16}")
+    views.push("{\"buffer\":0,\"byteOffset\":${at + 16u64},\"byteLength\":8}")
+    let images = Vec.new<str>()
+    for image in [
+        lm_picture([215u8, 20u8, 20u8, 189u8], [20u8, 215u8, 20u8, 173u8])
+        lm_picture([192u8, 128u8, 238u8, 255u8], [192u8, 128u8, 238u8, 255u8])
+        lm_picture([255u8, 90u8, 43u8, 255u8], [0u8, 90u8, 43u8, 255u8])
+        lm_picture([224u8, 32u8, 32u8, 255u8], [32u8, 32u8, 224u8, 255u8])
+    ] {
+        let first = ge_push_pad4(mut bin)
+        push_bytes(mut bin, image.view_of())
+        images.push("{\"mimeType\":\"image/png\",\"bufferView\":${views.len()}}")
+        views.push("{\"buffer\":0,\"byteOffset\":${first},\"byteLength\":${image.len()}}")
+    }
+    let material = |name: str| -> str {
+        let maps = if p.textured {
+            "\"normalTexture\":{\"index\":1,\"texCoord\":${p.normal_set}},\"occlusionTexture\":{\"index\":2,\"texCoord\":${p.shade_set}},\"emissiveTexture\":{\"index\":3,\"texCoord\":${p.glow_set}${p.glow_more}},"
+        } else { "" }
+        "{\"name\":\"${name}\",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.43,${maps}\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"offset\":[0.25,0.25],\"scale\":[2,2]}}},\"metallicRoughnessTexture\":{\"index\":2},\"metallicFactor\":0.9,\"roughnessFactor\":0.8},\"emissiveFactor\":[0.1,0.2,0.4]${p.more},\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":3}}}"
+    }
+    let primitive = |uv1: u64, material: u32| -> str {
+        let first = if p.uv0 { ",\"TEXCOORD_0\":1" } else { "" }
+        let other = if p.uv1 { ",\"TEXCOORD_1\":${uv1}" } else { "" }
+        "{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":5,\"WEIGHTS_0\":3${first}${other}},\"mode\":5,\"indices\":6,\"material\":${material}}"
+    }
+    let primitives = primitive(2u64, 0u32)
+    if p.second is .Some(m) { primitives = "${primitives},${primitive(1u64, m)}" }
+    let (roots, copy) = if p.twice { ("0,1,3", ",{\"mesh\":0,\"name\":\"copy\",\"skin\":0}") } else { ("0,1", "") }
+    let where = if uri { ",\"uri\":\"data:application/octet-stream;base64,${ge_b64_encode(bin.view_of())}\"" } else { "" }
+    let doc = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[${roots}]}],\"extensionsUsed\":[\"KHR_texture_transform\",\"KHR_materials_emissive_strength\"],\"nodes\":[{\"mesh\":0,\"name\":\"panel\",\"skin\":0},{\"name\":\"root\",\"children\":[2]},{\"name\":\"hatch\",\"translation\":[0,1,0]}${copy}],\"skins\":[{\"joints\":[1,2],\"inverseBindMatrices\":4}],\"meshes\":[{\"primitives\":[${primitives}]}],\"materials\":[${material("alloy")},${material("plain")}],\"textures\":[{\"source\":0},{\"source\":1},{\"source\":2},{\"source\":3}],\"images\":[${lm_joined(images.view_of())}],\"accessors\":[${lm_joined(accessors.view_of())}],\"bufferViews\":[${lm_joined(views.view_of())}],\"buffers\":[{\"byteLength\":${bin.len()}${where}}]}"
+    LitFile { doc, bin: move bin }
+}
+
+priv fn LitPanel.import(p: LitPanel, settings: str) -> CookedModelOutput fails { ImportError } {
+    let file = p.file()
+    import_model_asset("panel.glb", mmt_pack_glb(file.doc, file.bin.view_of()).view_of(), settings)?
+}
+
+priv fn LitPanel.refused(p: LitPanel, settings: str, why: str) needs { std.test.Asserts } {
+    let told = match try p.import(settings) { .Ok(_) => "no error", .Err(e) => e.message() }
+    std.test.assert_eq("'${told}' names '${why}'", told.contains(why), true)
+}
+
+priv fn lm_bakes(out: CookedModelOutput) -> Vec<std.json.Value> {
+    let rows = Vec.new<std.json.Value>()
+    if imp_json_parse(out.report_json).get_view("lightmaps") is .Some(.List { items }) { for i in 0u64..items.len() { rows.push(items[i].clone()) } }
+    move rows
+}
+
+priv fn lm_tiles(out: CookedModelOutput, slot: Option<u32>) -> Vec<art.MaterialTile> fails { art.ArtError } {
+    let .Some(at) = slot else { return [] }
+    let stream = out.model_file.maps[at.to_u64()].view_of()
+    let tiles = Vec.new<art.MaterialTile>()
+    for span in art.parse_material_stream(stream)? { tiles.push(art.decode_material_tile(stream, span)?) }
+    move tiles
+}
+
+priv fn lm_near(a: u8, b: u8) -> bool { (a.to_i32() - b.to_i32()).abs() < 6i32 }
+
+priv fn lm_check_vertices(out: CookedModelOutput) {
+    let fine = if out.model_file.model.detail is .Some(_) { out.model_file.detail.vertices.view_of() } else { out.model_file.stream.vertices.view_of() }
+    assert !fine.is_empty()
+    for v in fine {
+        assert v.uv == [1.0f32 - v.pos[0u64], 1.0f32 - v.pos[1u64]]
+        assert v.weights == [191u8, 64u8, 0u8, 0u8]
+    }
+}
+
+test "a mirrored atlas keeps the repeated color, the light and the turn of the normals" {
+    let out = LitPanel {}.import("{\"lightmap\":true}")?
+    let bakes = lm_bakes(out)
+    assert bakes.len() == 1u64
+    assert mo_json_str(bakes[0u64], "material", "") == "alloy" && mo_json_str(bakes[0u64], "mode", "") == "reproject"
+    assert mo_json_bool(bakes[0u64], "emissive", false) && mo_json_bool(bakes[0u64], "occlusion", false)
+    assert mo_json_u64(bakes[0u64], "texCoord", 0u64) == 1u64
+    assert !out.report_json.contains("multiple UV sets")
+    assert out.model_file.model.rig.joint_count() == 2u64
+    lm_check_vertices(out)
+    let finish = out.model_file.model.pieces[0u64].material
+    for k in 0u64..3u64 { assert std.f32.abs(finish.glow[k] - [0.3f32, 0.6f32, 1.2f32][k]) < 1.0e-6f32 }
+    assert finish.relief_map is .None
+    let base = lm_tiles(out, finish.texture)?
+    let light = lm_tiles(out, finish.emissive_map)?
+    assert base.len() == 3u64 && light.len() == 3u64
+    for i in 0u64..3u64 {
+        let n = base[i].edge.to_u64()
+        assert light[i].edge.to_u64() == n
+        let at = |x: u64| -> u64 { (n * n / 2u64 + x) * 4u64 }
+        let (left, middle, right) = (at(n / 4u64), at(n / 2u64), at(3u64 * n / 4u64))
+        let (color, response) = (base[i].color.view_of(), base[i].response.view_of())
+        std.test.assert_eq("${n}: color ${color[left + 1u64]} ${color[middle]} ${color[right + 1u64]}", color[left + 1u64] > 190u8 && color[middle] > 100u8, true)
+        std.test.assert_eq("${n}: occlusion folds into the color, ${color[right + 1u64]}", color[right + 1u64] > 110u8 && color[right + 1u64] < 155u8, true)
+        assert color[left + 3u64] == 173u8 && color[middle + 3u64] == 189u8
+        std.test.assert_eq("${n}: normal ${response[left]}", lm_near(response[left], 64u8), true)
+        assert lm_near(response[left + 2u64], 90u8)
+        assert response[left + 3u64] == 43u8
+        assert light[i].color[left] > 200u8 && light[i].color[right + 2u64] > 200u8
+        std.test.assert_eq("${n}: the light's flags", light[i].flags, art.MAT_FLAG_MODEL | art.MAT_FLAG_LIGHTMAP)
+        assert base[i].flags & art.MAT_FLAG_LIGHTMAP == 0u32
+    }
+    // Without the setting the model is drawn as before, with one set for all.
+    let plain = LitPanel {}.import("{}")?
+    assert lm_bakes(plain).is_empty()
+    assert plain.report_json.contains("multiple UV sets")
+    for tile in lm_tiles(plain, plain.model_file.model.pieces[0u64].material.emissive_map)? { assert tile.flags == art.MAT_FLAG_MODEL }
+}
+
+test "a lightmap of occlusion alone, by name, in a glTF with its data inside, once for each primitive" {
+    let panel = LitPanel { glow_set: 0u32, second: .Some(0u32) }
+    let file = panel.file(true)
+    let out = import_model_asset("panel.gltf", file.doc, "{\"materials\":{\"alloy\":{\"lightmap\":true}}}")?
+    let bakes = lm_bakes(out)
+    assert bakes.len() == 2u64
+    for i in 0u64..2u64 {
+        assert !mo_json_bool(bakes[i], "emissive", true) && mo_json_bool(bakes[i], "occlusion", false)
+        assert mo_json_u64(bakes[i], "primitive", 9u64) == i
+    }
+    let pieces = out.model_file.model.pieces.view_of()
+    assert pieces.len() == 2u64
+    assert pieces[0u64].material.texture != pieces[1u64].material.texture
+    assert pieces[0u64].material.emissive_map != pieces[1u64].material.emissive_map
+    assert lm_tiles(out, pieces[0u64].material.emissive_map)?[0u64].flags == art.MAT_FLAG_MODEL
+}
+
+test "copies of a mesh share the lightmap, and a named false leaves a material out" {
+    let twice = LitPanel { twice: true }.import("{\"lightmap\":true}")?
+    assert lm_bakes(twice).len() == 1u64
+    let pieces = twice.model_file.model.pieces.view_of()
+    for i in 1u64..pieces.len() { assert pieces[i].material.texture == pieces[0u64].material.texture }
+
+    let one = LitPanel { second: .Some(1u32) }.import("{\"lightmap\":true,\"materials\":{\"plain\":{\"lightmap\":false}}}")?
+    let bakes = lm_bakes(one)
+    assert bakes.len() == 1u64 && mo_json_str(bakes[0u64], "material", "") == "alloy"
+    let parts = one.model_file.model.pieces.view_of()
+    assert parts.len() == 2u64
+    assert lm_tiles(one, parts[0u64].material.emissive_map)?[0u64].flags & art.MAT_FLAG_LIGHTMAP != 0u32
+    assert lm_tiles(one, parts[1u64].material.emissive_map)?[0u64].flags & art.MAT_FLAG_LIGHTMAP == 0u32
+    LitPanel {}.refused("{\"lightmap\":true,\"materials\":{\"alloy\":{\"lightmap\":false}}}", "requires an emissive")
+}
+
+test "an atlas that cannot hold the light is refused" {
+    let on = "{\"lightmap\":true}"
+    LitPanel { glow_set: 0u32, shade_set: 0u32 }.refused(on, "requires an emissive")
+    LitPanel { textured: false }.refused(on, "requires an emissive")
+    LitPanel {}.refused("{\"lightmap\":1}", "boolean")
+    LitPanel {}.refused("{\"materials\":{\"other\":{\"lightmap\":true}}}", "missing lightmap on other")
+    LitPanel { uv0: false }.refused(on, "missing TEXCOORD_0")
+    LitPanel { uv1: false }.refused(on, "missing TEXCOORD_1")
+    LitPanel { corner: [1.0f32, 1.0f32] }.refused(on, "overlapping")
+    LitPanel { corner: [1.0f32, 0.0f32] }.refused(on, "degenerate")
+    LitPanel { corner: [1.1f32, 1.0f32] }.refused(on, "within")
+    LitPanel { corner: [std.f32.NAN, 0.0f32] }.refused(on, "within")
+    LitPanel { normal_set: 1u32 }.refused(on, "requires TEXCOORD_0 for base, normal")
+    LitPanel { glow_more: ",\"extensions\":{\"KHR_texture_transform\":{\"scale\":[2,2]}}" }.refused(on, "before export")
+    LitPanel {}.refused("{\"lightmap\":true,\"textureEdge\":8192}", "exceed bake budget")
+    let told = match try import_model_asset("tri.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", on) { .Ok(_) => "no error", .Err(e) => e.message() }
+    assert told.contains("requires a GLB or glTF")
+}
+
+test "a lightmapped material gives up its heights, and says so" {
+    let out = LitPanel { more: ",\"extras\":{\"psychoengine\":{\"version\":1,\"height\":{\"index\":2},\"heightMm\":20}}" }.import("{\"lightmap\":true}")?
+    assert out.report_json.contains("alloy is lightmapped. Its height and anisotropy are not used.")
+    assert out.model_file.model.pieces[0u64].material.relief_map is .None
+    assert out.model_file.model.pieces[0u64].material.height == 0.0f32
+}
+
+test "a repacked atlas keeps the lightmap a lightmap" {
+    let settings = "{\"lightmap\":true,\"uv\":{\"mode\":\"atlas\",\"padding\":3}}"
+    let out = LitPanel {}.import(settings)?
+    assert lm_bakes(out).len() == 1u64
+    let map = out.model_file.model.pieces[0u64].material.emissive_map
+    assert lm_tiles(out, map)?[0u64].flags & art.MAT_FLAG_LIGHTMAP != 0u32
+    // The other material glows by itself.
+    LitPanel { second: .Some(1u32) }.refused("{\"lightmap\":true,\"materials\":{\"plain\":{\"lightmap\":false}},\"uv\":{\"mode\":\"atlas\",\"padding\":3}}", "cannot hold a lightmap and a surface that glows")
+}
