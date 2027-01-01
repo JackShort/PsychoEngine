@@ -1,7 +1,7 @@
 // Lasting paint on the world, as stain_tiles.blood lays it out behind the other tables of the light
 // clusters. Six axes, three sizes of texel. STAIN_HEAD and STAIN_WORDS are put in when it is linked.
 const STAIN_ROW=130u;
-struct StainFilm{mass:f32,height:f32,slope:vec2f,color:vec3f,rough:f32}
+struct StainFilm{mass:f32,height:f32,slope:vec2f,color:vec3f,rough:f32,texel:f32}
 // The tile that holds a cell, or -1.
 fn stain_tile(cell:vec3i,axis:u32,level:u32)->i32{
     let a=(u32(cell.x)&0xffffu)|(u32(cell.y)<<16u);
@@ -19,7 +19,7 @@ fn stain_tile(cell:vec3i,axis:u32,level:u32)->i32{
 // The paint of one axis at a point: `q` holds the two ways along the tile, then the way out of it.
 // Nine texels under a quadratic B-spline give an even film and how it slopes.
 fn stain_film(q:vec3f,axis:u32,near:u32)->StainFilm{
-    var film=StainFilm(0.,0.,vec2f(0.),vec3f(0.),0.);
+    var film=StainFilm(0.,0.,vec2f(0.),vec3f(0.),0.,0.);
     for(var level=near;level<3u;level++){
         let size=vec3f(vec2f(.512*f32(1u<<(2u*level))),.512*f32(1u<<level));
         let cell=floor(q/size);
@@ -49,8 +49,9 @@ fn stain_film(q:vec3f,axis:u32,near:u32)->StainFilm{
                 film.rough+=w*f32(extractBits(word,8u,3u))/7.;
             }
         }
-        // A unit of mass is a film of about a millimetre.
-        film.slope*=.0011*128./size.x;
+        // Mass per metre
+        film.texel=size.x/128.;
+        film.slope/=film.texel;
         return film;
     }
     return film;
@@ -66,7 +67,8 @@ fn stain_over(p:vec3f,n:vec3f,base:ptr<function,vec3f>,rough:ptr<function,f32>,m
     var mass=0.;
     var color=vec3f(0.);
     var film_rough=0.;
-    var bend=vec3f(0.);
+    var slope=vec3f(0.);
+    var texel=0.;
     for(var d=0u;d<3u;d++){
         let share=smoothstep(.15,.45,abs(n[d]));
         if share<=0.{continue;}
@@ -77,19 +79,25 @@ fn stain_over(p:vec3f,n:vec3f,base:ptr<function,vec3f>,rough:ptr<function,f32>,m
         color+=share*film.color;
         film_rough+=share*film.rough;
         let way=vec3u(0u,1u,2u);
-        bend-=share*(film.slope.x*vec3f(way==vec3u(u))+film.slope.y*vec3f(way==vec3u(v)));
+        slope+=share*(film.slope.x*vec3f(way==vec3u(u))+film.slope.y*vec3f(way==vec3u(v)));
+        texel=max(texel,film.texel);
     }
     if mass<.02{return 0.;}
     let inv=1./mass;
     let depth=mass/(mass+1.);
-    let cover=smoothstep(.05,.24,mass);
+    // A thin film fades out. Where the paint stops short, its rim is drawn as the line where the mass
+    // falls below .13, one pixel wide, so that a mark stays sharp when its texels are larger than that.
+    let steep=length(slope);
+    let wide=max(distance(p,f.eye.xyz)/max(f.lens.x,1.),.2*texel);
+    let rim=sat(.5+.5*(mass-.13)/max(steep*wide,1e-5));
+    let cover=mix(smoothstep(.05,.24,mass),rim,smoothstep(.07,.26,steep*texel));
     let fill=smoothstep(.15,1.3,mass);
     let grain=clamp(dot(*base,vec3f(.2126,.7152,.0722))*3.7,.42,1.26);
     let ink=color*inv*mix(grain,1.,.23+.58*depth)*(1.-.32*depth);
     *base=mix(*base,ink,cover);
     *rough=mix(*rough,film_rough*inv,cover*(.71+.29*fill));
     *metal*=1.-cover;
-    let even=normalize(mix(*mapped,n,.85*fill)+clamp(bend,vec3f(-.6),vec3f(.6)));
+    let even=normalize(mix(*mapped,n,.85*fill)+clamp(slope*-.0011,vec3f(-.6),vec3f(.6)));
     *mapped=normalize(mix(*mapped,even,cover)+vec3f(1e-12,0.,0.));
     return cover;
 }

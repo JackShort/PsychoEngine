@@ -291,7 +291,7 @@ pe --session "$SID" scene.patch --base "$REV" --key tag-1 --ops '[
 
 | Field | Range | Default | Meaning |
 | --- | --- | --- | --- |
-| `size` | 0.01 to 64 m per axis | required | Width, depth along the projection, and length of the box, before the transform's scale |
+| `size` | 0.001 to 64 m per axis | required | Width, depth along the projection, and length of the box, before the transform's scale |
 | `color` | sRGB hex triplet | required | Base colour painted inside the footprint |
 | `opacity` | 0 to 1 | 1 | Share of the surface colour that the decal replaces |
 | `shape` | `box` or `disc` | `box` | `disc` fills the ellipse inside the footprint and leaves its corners |
@@ -351,7 +351,7 @@ Decals add no pass. Each shaded pixel looks up its column and tests every decal 
 
 #### Lasting paint
 
-Blood, soot, tracks and other marks that no rule changes or takes away again go in the `stain` list of the same batch. The game keeps them in a log, which costs a tick nothing. The renderer paints each one once into squares of the plane it lies on, so a picture costs the same with fifty stains or fifty thousand, and stains that overlap join into one film: more paint in a spot makes it thicker, darker, smoother and better at hiding what is below, never a second edge. The project sets graphics memory aside first, and without that a batch with `stain` is refused:
+Blood, soot, tracks and other marks that no rule changes or takes away again go in the `stain` list of the same batch. The game keeps them in a log, which costs a tick nothing. The renderer paints each one once into squares of the plane it lies on, so a picture costs the same with fifty stains or fifty thousand, and stains that overlap join into one film with one clean edge: more paint in a spot makes it thicker, darker, smoother and better at hiding what is below. The project sets graphics memory aside first, and without that a batch with `stain` is refused:
 
 ```json
 "budgets": {"world": {"stainMiB": 48}}
