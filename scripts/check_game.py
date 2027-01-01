@@ -105,10 +105,11 @@ def check(project, lint=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("project", type=Path, nargs="?", default=Path("."))
+    parser.add_argument("--project", type=Path, dest="named", help="the same as the first word")
     parser.add_argument("--lint", action="store_true", help="also report what the linter finds")
     parser.add_argument("--json", action="store_true", help="print one JSON value")
     args = parser.parse_args()
-    code, text, packages = check(args.project, args.lint)
+    code, text, packages = check(args.named or args.project, args.lint)
     if args.json:
         print(json.dumps({"ok": code == 0, "packages": packages, "text": text.strip()}))
     else:

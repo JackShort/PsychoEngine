@@ -86,6 +86,17 @@ A measured `gpu` also has `partsMs`, which splits the same span by pass. It name
 
 These are wall-clock times. A part also grows when the system runs other programs instead of the player, and nothing here names the program responsible. On macOS, a player that crawls while its GPU spans stay normal may be napping. `log show` lists each change under the `runningboardd` process as `Set AppNap state`. GPU and CPU clocks are not aligned, so a GPU span cannot be placed inside a part.
 
+## Time a recorded run on the desktop
+
+```sh
+./pe pace dist/game.app fight.report.json --size 1728x1080 --passes
+./pe pace old/game.app fight.report.json new/game.app fight.report.json --turns 3
+```
+
+It plays what `--report` or a `record` step wrote, in a hidden window, in real time and to its last tick, and prints the time between pictures (median and 95th percentile), where the processor spent it, and the time on the graphics card. `--passes` times every pass by its own name and averages the last 120 pictures. Play it again with a smaller `--scale`: what stays the same is the cost of the vertices, what shrinks with it is the cost of the pixels.
+
+With several pairs the players take turns, so a warm or busy computer slows all of them alike. Nothing else should use the graphics card meanwhile. `--after '{"phase":"menu","node":"start"}'` names what to wait for before the run starts, `--tick` stops earlier, `--out DIR` keeps the files, and `--json` prints one value.
+
 ## Reading a result
 
 A first response contains the metrics, checks and `evidence` ID. Use `artifact.read` with `offset` and `bytes` to retrieve full records in chunks. `scripts/artifact.py` is a command-line reader. For the frame, CPU and GPU sample arrays see the matching `columns` array. Rows have distinct IDs. A GPU timestamp belongs to the matching submitted frame, even if received later. Missing measurements are unavailable. GPU timers can overlap, so summing individual pass times does not measure the frame. Worker encoding, simulation, callback intervals, GPU execution and display scanout are distinct. The browser does not establish physical display scanout. Memory totals are engine estimates.
