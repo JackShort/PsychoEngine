@@ -4,8 +4,9 @@ namespace world
 /// How far a blow is handed on to others within one impact, from crew to crew.
 priv const MAX_CREW_RINGS: u64 = 4u64
 /// An impact looks ahead for what its crews would hit next, this much farther than they go with the speeds
-/// that they had before it, since a blow makes some of them faster.
-priv const LOOK_ON: f64 = 2.0
+/// that they had before it. If the blow makes some of them so fast that they go beyond, it is solved again with
+/// the second number.
+priv const LOOK_ON: [f64; 2] = [1.5, 8.0]
 
 // Joint relaxation, friction or another point can bring a solved
 // contact back together. Project only the inward normal residual that
@@ -239,6 +240,33 @@ priv fn solve_impact_rows(
     for ci in 0u64..contacts.len() { contacts[ci].record_substep_impulse() }
 }
 
+/// Whether the blow makes two bodies go so much farther against each other that the look ahead falls short,
+/// although it could reach.
+@deterministic
+priv fn ImpactRun.goes_beyond(run: ImpactRun, f: ImpactField, cast: ImpactCast, left: f64) -> bool {
+    let more = Vec.with_capacity<(u64, f64)>(cast.moving.len())
+    for s in 0u64..cast.moving.len() {
+        let sb: view SolverBody = cast.moving[s]
+        if !sb.dynamic { continue }
+        let body = sb.global.to_u64()
+        let k = run.place_of(f, body) ?? NO_PLACE
+        let strays = ccd_strays(f, if k != NO_PLACE { run.bodies[k] } else { f.bodies[body] }, sb.v, sb.w, left)
+        if strays > PHYS_MARGIN { more.push((body, strays)) }
+    }
+    if more.is_empty() { return false }
+    for i in 0u64..run.looked.len() {
+        let look = run.looked[i]
+        if look.reach >= look.bears || look.way * QUICKER > look.bears { continue }
+        let way = look.way
+        for k in 0u64..more.len() {
+            let (body, strays) = more[k]
+            if body == look.pair.a || body == look.pair.b { way += strays }
+        }
+        if way > look.reach { return true }
+    }
+    false
+}
+
 /// Solves one impact with the crews that meet in it, and with others as far as the blow goes. Returns a pair
 /// with a crew of another island if the two have to be solved as one.
 @deterministic
@@ -265,7 +293,8 @@ priv fn ImpactRun.solve(mut run: ImpactRun, f: ImpactField, next: AwaitedHit, hi
     run.later_ids.clear()
     run.later.clear()
 
-    for ring in 0u64..(MAX_CREW_RINGS + 1u64) {
+    let farther = 0u64
+    for ring in 0u64..(MAX_CREW_RINGS + 2u64) {
         run.observations.truncate(first_seen)
         run.pairs.clear()
         run.looked.clear()
@@ -279,7 +308,7 @@ priv fn ImpactRun.solve(mut run: ImpactRun, f: ImpactField, next: AwaitedHit, hi
                 cast.places.push(k)
                 cast.ids.push(run.ids[k])
                 cast.seats.push(NONE_U32)
-                boxes.push(rigid_bounds(f.entries, run.bodies[k]).union_b(ccd_box_ahead(f, run.bodies[k], LOOK_ON * left)).grow(PHYS_MARGIN))
+                boxes.push(rigid_bounds(f.entries, run.bodies[k]).union_b(ccd_box_ahead(f, run.bodies[k], LOOK_ON[farther] * left)).grow(PHYS_MARGIN))
             }
         }
         for i in 0u64..cast.places.len() {
@@ -306,15 +335,17 @@ priv fn ImpactRun.solve(mut run: ImpactRun, f: ImpactField, next: AwaitedHit, hi
             let (da, db) = (a.is_dynamic(), b.is_dynamic())
             // What the crews hit next is solved with this impact, as far as the solver may look ahead for it.
             // A pair that is too fast for that is swept after it.
-            let reach = PHYS_MARGIN
+            let look = LookedPair { pair, reach: PHYS_MARGIN, way: 0.0, bears: 0.0 }
             if !sensor && (da || db) {
-                let bears = f.watch.bears_for(pair)
-                let way = ccd_way(f, a, b, pair.b == end, left)
-                if way * QUICKER <= bears { reach = pe_math.f64_clamp(way * LOOK_ON, PHYS_MARGIN, pe_math.f64_max(bears, PHYS_MARGIN)) }
+                look.bears = f.watch.bears_for(pair)
+                look.way = ccd_way(f, a, b, pair.b == end, left)
+                if look.way * QUICKER <= look.bears {
+                    look.reach = pe_math.f64_clamp(look.way * LOOK_ON[farther], PHYS_MARGIN, pe_math.f64_max(look.bears, PHYS_MARGIN))
+                }
             }
-            let patch = ccd_patch_pair(f.entries, a, b, pair.b == end, f.terrain, reach, f.config.plane, witness)
+            let patch = ccd_patch_pair(f.entries, a, b, pair.b == end, f.terrain, look.reach, f.config.plane, witness)
             let .Some((c, feature)) = patch.deepest_feature() else {
-                if !sensor { run.looked.push((pair, reach)) }
+                if !sensor { run.looked.push(look) }
                 continue
             }
             if sensor || (!da && !db) {
@@ -328,7 +359,7 @@ priv fn ImpactRun.solve(mut run: ImpactRun, f: ImpactField, next: AwaitedHit, hi
             // Whoever is not there yet may still take another way.
             if strange && c.gap > PHYS_MARGIN { continue }
             if strange && f.may_join { return .Ok(.Some(pair)) }
-            run.looked.push((pair, reach))
+            run.looked.push(look)
             patches.push(WitnessedPatch { pair, patch })
         }
         split = run.observations.len()
@@ -388,8 +419,10 @@ priv fn ImpactRun.solve(mut run: ImpactRun, f: ImpactField, next: AwaitedHit, hi
 
         // Whoever the blow moves beyond what the solver can take back hands it on to its own crew and to
         // those that it touches. They join, and the impact is solved again with them.
-        if ring < MAX_CREW_RINGS {
-            let joined = false
+        let again = farther == 0u64 && run.goes_beyond(f, cast, left)
+        if again { farther = 1u64 }
+        if ring < MAX_CREW_RINGS + farther {
+            let joined = again
             for s in 0u64..cast.moving.len() {
                 let sb: view SolverBody = cast.moving[s]
                 let body = sb.global.to_u64()
@@ -556,8 +589,10 @@ priv fn ImpactRun.is_held(run: ImpactRun, f: ImpactField, pair: BodyPair, a: Rig
     let hi = run.looked.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
-        let (p, reach) = run.looked[mid]
-        if p.a == pair.a && p.b == pair.b { return !ccd_pair_outruns(f.entries, a, b, pair.b + 1u64 == f.bodies.len(), left, reach) }
+        let p = run.looked[mid].pair
+        if p.a == pair.a && p.b == pair.b {
+            return !ccd_pair_outruns(f.entries, a, b, pair.b + 1u64 == f.bodies.len(), left, run.looked[mid].reach)
+        }
         if p.a < pair.a || (p.a == pair.a && p.b < pair.b) { lo = mid + 1u64 } else { hi = mid }
     }
     false
