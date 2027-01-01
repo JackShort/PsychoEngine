@@ -75,6 +75,15 @@ class CrashSymbols(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "belong to no program"):
             symbols.profile(text.replace(ID[:8], "00000000"), Names())
 
+    def test_what_one_thread_does_alone(self):
+        h = "$" + "0" * 32
+        tick, solve, share = f"blood$world_world.Arcade.tick_0123456789ab{h}", f"blood$world_world.solve{h}", f"blood$std.sync.SimPool.par_ranges_ab12cd{h}"
+        calls = [(4, 100, "start"), (6, 100, tick), (8, 70, solve), (10, 40, share), (12, 40, solve), (10, 20, f"blood$world_world.joints{h}"),
+                 (8, 10, "__ulock_wait2"), (8, 20, share), (10, 15, f"blood$world_world.bones{h}")]
+        self.assertEqual(symbols.alone(calls), (30, ["     30  solve", "     20    joints"]))
+        self.assertIsNone(symbols.alone(calls[:3]))
+        self.assertIsNone(symbols.alone([(4, 9, f"blood$std.rt.sim_pool_worker_loop{h}"), (6, 9, share)]))
+
     def test_rust_names_are_readable(self):
         for name, want in [("RNvMsf_NtCs30y1ZcMSlec_8pe_cloth7recordsNtB5_18EntityClothRecords9load_data", "pe_cloth::records::EntityClothRecords::load_data"),
                            ("_RNvNtCseOER2gvqSyk_11pe_vehicles5parts6update", "pe_vehicles::parts::update"), ("__acrt_rg_country", "__acrt_rg_country"), ("Run", "Run")]:

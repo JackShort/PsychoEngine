@@ -409,7 +409,7 @@ Stack of the main thread, innermost call first
 ./scripts/with-env python3 -B scripts/crash_symbols.py REPORT.txt --symbols psychoengine-player.symbols
 ```
 
-The same command reads a profile of a running game on a Mac. Build the player with `./scripts/native.sh --symbols`, run `sample PID 5 -file REPORT.txt` while the game plays, and it lists the functions by the time each spent, how busy each thread was and the calls with their names. For a long authoring command, build with `./scripts/build.sh --symbols`, sample the `engine` process and name `target/release/engine.raw` as the symbols.
+The same command reads a profile of a running game on a Mac. Build the player with `./scripts/native.sh --symbols`, run `sample PID 5 -file REPORT.txt` while the game plays, or let [`pe profile`](profiling.md#see-what-the-threads-do-on-a-mac) do both, and it lists the functions by the time each spent, how busy each thread was and the calls with their names. For a long authoring command, build with `./scripts/build.sh --symbols`, sample the `engine` process and name `target/release/engine.raw` as the symbols.
 
 A PDB can only be read on Windows, the file for a Mac on any computer. The dump opens in Visual Studio or WinDbg with the same PDB. In a report from a Mac the second line can name the function that failed once more, because a processor register still held an address in it. Calls into macOS have their names already.
 

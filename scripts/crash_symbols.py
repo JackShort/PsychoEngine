@@ -8,8 +8,9 @@ player. Keep it for each version you ship. On a Mac those of the last builds
 also stay in target/symbols, where the report's own one is found by itself.
 
 A profile that macOS writes with `sample PID SECONDS -file REPORT` is told
-apart by itself. The functions come first, by the time each spent, then the
-calls of every thread.
+apart by itself. The functions come first, by the time each spent, then what
+each thread did alone that also shares work with helpers, then the calls of
+every thread. `pe profile` takes one and reads it.
 
 Usage: crash_symbols.py REPORT [--symbols FILE]
 """
@@ -176,6 +177,60 @@ def explain(text, symbols):
 IDLE = re.compile(r"(__ulock_wait|__psynch|semaphore_|mach_msg|kevent|__select|poll\b|__workq_kernreturn|__semwait|swtch|nanosleep|read$|__read_nocancel|start_wqthread)")
 
 
+# Work that a thread shares with its helpers, and what a helper itself runs
+SHARED = re.compile(r"\b(?:Sim|Prepare)Pool\.|\b(?:sim|prepare)_pool_")
+HELPER = re.compile(r"_pool_worker")
+ALONE_SHARE = 0.02
+
+
+def short(name):
+    """A function without its package and without the marks of the types it was made for."""
+    name = re.sub(r"(?:_[0-9a-f]{6,})?\$[0-9a-f]{32}.*$", "", name)
+    return re.sub(r"^blood\$\w+?\.(?=\w)", "", name)
+
+
+def alone(calls):
+    """What a thread did while its helpers had nothing to do: `(samples, lines)`, or None if it never shares work.
+    `calls` are its rows, each `(depth, samples, name)`. What it waits for is left out, and so is a function
+    that only passes on to a single other one."""
+    if any(HELPER.search(name) for _, _, name in calls) or not any(SHARED.search(name) for _, _, name in calls):
+        return None
+    top, skip = ["", 0, {}], None
+    stack = [(-1, top)]
+    for depth, count, name in calls:
+        if skip is not None and depth > skip:
+            continue
+        skip = None
+        while stack[-1][0] >= depth:
+            stack.pop()
+        if SHARED.search(name) or IDLE.match(name):
+            skip = depth
+            for node in {id(node): node for _, node in stack}.values():
+                node[1] -= count
+            continue
+        name, parent = short(name), stack[-1][1]
+        if parent is top:
+            top[1] += count
+        if name != parent[0]:
+            node = parent[2].setdefault(name, [name, 0, {}])
+            node[1] += count
+            parent = node
+        stack.append((depth, parent))
+    lines = []
+
+    def show(node, level):
+        for name, count, inner in sorted(node[2].values(), key=lambda row: -row[1]):
+            if count < max(1, top[1] * ALONE_SHARE):
+                continue
+            passes_on = any(row[1] >= count * 0.97 for row in inner.values())
+            if not passes_on:
+                lines.append(f"{count:7}  {'  ' * level}{name}")
+            show([name, count, inner], level + (not passes_on))
+
+    show(top, 0)
+    return top[1], lines
+
+
 def profile(text, symbols, rows=60):
     """What `sample` wrote about the game's own program, with the time each function spent."""
     # The list names an app by its bundle, and the calls name its file.
@@ -189,7 +244,7 @@ def profile(text, symbols, rows=60):
     start, end = text.index("Call graph:"), text.index("Total number in stack")
     head, tree, out = text[:start], text[start:end].splitlines(), []
     rows_of = [re.match(r"^([ +!:|]*)(\d+) (.*)$", line) for line in tree]
-    own, whole, threads, stack = collections.Counter(), collections.Counter(), [], []
+    own, whole, threads, stack, calls_of = collections.Counter(), collections.Counter(), [], [], []
     for i, line in enumerate(tree):
         row = rows_of[i]
         if not row:
@@ -203,6 +258,7 @@ def profile(text, symbols, rows=60):
         out.append(line)
         if re.match(r" *\d+ Thread_", line):
             threads.append([row[3], count, 0])
+            calls_of.append([])
             stack = []
             continue
         while stack and stack[-1][0] >= depth:
@@ -210,6 +266,8 @@ def profile(text, symbols, rows=60):
         name = re.sub(r"  \(in .*", "", re.match(r"^[ +!:|]*\d+ (.*)$", line)[1])
         if name not in (n for _, n in stack):
             whole[name] += count
+        if calls_of:
+            calls_of[-1].append((depth, count, name))
         # What a function spent itself is what its calls leave.
         for spent, sign in ((name, 1), (stack[-1][1] if stack else None, -1)):
             if spent and IDLE.match(spent):
@@ -220,6 +278,9 @@ def profile(text, symbols, rows=60):
     table = [f"Samples of functions at work, {sum(own.values())} in all. A thread that waits is left out.", "", "    own  with calls  function"]
     table += [f"{count:7}  {whole[name]:10}  {name}" for name, count in own.most_common(rows) if count]
     table += ["", "   busy  of  thread"] + [f"{count-idle:7}  {count}  {name}" for name, count, idle in threads]
+    for (name, count, idle), calls in zip(threads, calls_of):
+        if found := alone(calls):
+            table += ["", f"  alone  {name}: {found[0]} of {count - idle} busy samples, while its helpers had nothing to do", *found[1]]
     return "\n".join([*table, "", head.rstrip(), "", *out]) + "\n"
 
 

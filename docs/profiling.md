@@ -97,6 +97,17 @@ It plays what `--report` or a `record` step wrote, in a hidden window, in real t
 
 With several pairs the players take turns, so a warm or busy computer slows all of them alike. Nothing else should use the graphics card meanwhile. `--after '{"phase":"menu","node":"start"}'` names what to wait for before the run starts, `--tick` stops earlier, `--out DIR` keeps the files, and `--json` prints one value.
 
+## See what the threads do on a Mac
+
+```sh
+./pe profile dist/game.app fight.report.json --from 9000 --seconds 5
+./pe profile 4711
+```
+
+The first plays a recorded run like `pe pace` and looks at all threads from that tick on, or from the middle of the run. The second looks into a program that runs already, such as the engine during a long command. Both list the functions by the time each spent and say how busy each thread was. The build needs its names: `PE_NATIVE_SYMBOLS=1 ./pe export … --target native --app`, `./scripts/native.sh --symbols` or `./scripts/build.sh --symbols`.
+
+For a thread that shares work with helpers, a tree headed `alone` follows. It holds only what that thread did while its helpers had nothing to do. More threads cannot shorten that part, so look there first when a game is no faster on eight threads than on two. Functions that only pass on to a single other one are left out. Other programs that keep the cores busy do not move work into this list, but they make everything in it look longer. `--out FILE` keeps the whole profile with every call.
+
 ## Reading a result
 
 A first response contains the metrics, checks and `evidence` ID. Use `artifact.read` with `offset` and `bytes` to retrieve full records in chunks. `scripts/artifact.py` is a command-line reader. For the frame, CPU and GPU sample arrays see the matching `columns` array. Rows have distinct IDs. A GPU timestamp belongs to the matching submitted frame, even if received later. Missing measurements are unavailable. GPU timers can overlap, so summing individual pass times does not measure the frame. Worker encoding, simulation, callback intervals, GPU execution and display scanout are distinct. The browser does not establish physical display scanout. Memory totals are engine estimates.
