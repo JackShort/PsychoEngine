@@ -83,6 +83,9 @@ test "minus melts in" {
     let sharp = 0.009 - 2.0 / 3.0 * PI * 0.06 * 0.06 * 0.06
     assert is_right(s) && s.volume() < sharp && s.volume() > sharp * 0.99
     assert code_of(try melted(plate(), [ball(0.05, [0.0, 1.0, 0.0])], 0.01, .None)) == "blend_missed"
+    // Every one that misses is named at once.
+    let .Err(f) = try melted(plate(), [ball(0.05, [0.0, 1.0, 0.0]), ball(0.06, [0.0, 0.05, 0.0]), ball(0.05, [0.0, -1.0, 0.0])], 0.01, .None) else { assert plate().is_empty(); return }
+    assert f.code == "blend_missed" && f.message.contains("shape 1 ") && f.message.contains("1 more: 3.")
     assert code_of(try melted(plate(), [block([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])], 0.01, .None)) == "blend_removed_everything"
 }
 
@@ -115,6 +118,18 @@ test "thin parts are refused with a cell that works" {
     if digits.ends_with(".") { digits = "${digits[0..digits.len() - 1]}" }
     let s = solid_from(try melted(both(), [], 0.02, (try std.num.parse_f64(digits)).ok()))
     assert is_right(s) && box_of(s).max.x > 0.54
+}
+
+test "a thin wall beside a hole is named with its own thickness and place" {
+    // A plate of 100 mm with a pit that stops 1 mm above its lower side.
+    let plate = renamed(block([0.3, 0.1, 0.3], [0.0, 0.0, 0.0]), "plate", 0)
+    let pit = renamed(block([0.12, 0.149, 0.12], [0.0, 0.0255, 0.0]), "pit", 0)
+    let .Err(f) = try melted([plate.clone()], [pit.clone()], 0.0, .Some(0.008)) else { assert plate.points.is_empty(); return }
+    assert f.code == "blend_too_thin" && f.message.contains("a wall of only 1 mm is left") && !f.message.contains("100 mm")
+    assert f.message.contains(", -0.05") || f.message.contains(", -0.049")
+    // A cut that goes right through leaves no wall, and the plate around it is thick enough.
+    let through = renamed(block([0.12, 0.149, 0.12], [0.0, 0.0, 0.0]), "pit", 0)
+    assert is_right(solid_from(try melted([plate.clone()], [move through], 0.0, .Some(0.008))))
 }
 
 test "blends refuse bad numbers" {
