@@ -32,12 +32,21 @@ pub fn vis_unpack_u64_depth_payload(word: u64) -> (u32, u32) {
     ((word >> 32u64).to_u32(), (word & 0xffff_ffffu64).to_u32())
 }
 
+/// A triangle on the screen, as the reference rasterizer takes it: each corner is `(x, y, z)` in
+/// pixels and Reverse-Z depth.
+@derive(Copy)
+pub struct SwRefTri {
+    pub p0: [f32; 3]
+    pub p1: [f32; 3]
+    pub p2: [f32; 3]
+    pub payload: u32
+}
+
 /// CPU reference rasterizer output for bit-accurate coverage & Z-ordering verification.
 pub struct SwRefRasterOutput {
     pub depth: Vec<u32>
     pub payload: Vec<u32>
-    pub sw_tris: u32
-    pub hw_overflow_tris: u32
+    pub drawn_tris: u32
     pub culled_tris: u32
 }
 
@@ -49,12 +58,12 @@ priv fn sw_ref_top_left(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
     (by < ay) || ((by == ay) && (bx > ax))
 }
 
-/// Deterministic CPU reference matching `vis_raster.wgsl::rasterize_tri_single_pass` bit-for-bit:
-/// 1/256 px sub-pixel snapping, exact top-left fill rule, optional backface culling,
-/// `<= 64 px` SW bbox threshold (`> 64 px` routed to `hw_overflow_tris`), and Reverse-Z max depth.
+/// Deterministic CPU reference of `vis_raster.wgsl::rasterize_tri_depth_pass` and its payload pass:
+/// 1/256 px sub-pixel snapping, exact top-left fill rule, optional backface culling and Reverse-Z
+/// max depth, where the larger payload wins an exact tie.
 @deterministic
-pub fn vis_raster_micro_tris_ref_cpu(
-    tris: [SwMicroTriGpu],
+pub fn vis_raster_ref_cpu(
+    tris: [SwRefTri],
     width: u32,
     height: u32,
     backface_cull: bool,
@@ -62,19 +71,17 @@ pub fn vis_raster_micro_tris_ref_cpu(
     let n_px = width.to_u64() * height.to_u64()
     let depth = Vec.filled<u32>(n_px, 0u32)
     let payload = Vec.filled<u32>(n_px, 0u32)
-    let sw_tris = 0u32
-    let hw_overflow_tris = 0u32
+    let drawn_tris = 0u32
     let culled_tris = 0u32
     let wi = width.to_i32()
     let hi = height.to_i32()
     for i in 0u64..tris.len() {
-        let mt = tris[i]
-        let meta = std.simd.u32x4.to_array(mt.tri_meta)
-        let vis_id = meta[0u64]
+        let t = tris[i]
+        let vis_id = t.payload
         if vis_id == 0u32 { continue }
-        let a0 = std.simd.f32x4.to_array(mt.p0_z0)
-        let a1 = std.simd.f32x4.to_array(mt.p1_z1)
-        let a2 = std.simd.f32x4.to_array(mt.p2_z2)
+        let a0 = t.p0
+        let a1 = t.p1
+        let a2 = t.p2
         let p0x = std.f32.round(a0[0u64] * 256.0f32) * (1.0f32 / 256.0f32)
         let p0y = std.f32.round(a0[1u64] * 256.0f32) * (1.0f32 / 256.0f32)
         let p1x = std.f32.round(a1[0u64] * 256.0f32) * (1.0f32 / 256.0f32)
@@ -106,13 +113,7 @@ pub fn vis_raster_micro_tris_ref_cpu(
         let max_x = std.num.min(wi - 1i32, std.f32.floor(hix - 0.5f32).to_i32())
         let max_y = std.num.min(hi - 1i32, std.f32.floor(hiy - 0.5f32).to_i32())
         if min_x > max_x || min_y > max_y { culled_tris += 1u32; continue }
-        let span_x = max_x - min_x + 1i32
-        let span_y = max_y - min_y + 1i32
-        if span_x > SW_SINGLE_PASS_MAX_BBOX_EDGE || span_y > SW_SINGLE_PASS_MAX_BBOX_EDGE {
-            hw_overflow_tris += 1u32
-            continue
-        }
-        sw_tris += 1u32
+        drawn_tris += 1u32
         let inv_area = 1.0f32 / area
         let tl0 = sw_ref_top_left(p1x, p1y, p2x, p2y)
         let tl1 = sw_ref_top_left(p2x, p2y, p0x, p0y)
@@ -146,7 +147,7 @@ pub fn vis_raster_micro_tris_ref_cpu(
             }
         }
     }
-    SwRefRasterOutput { depth: move depth, payload: move payload, sw_tris, hw_overflow_tris, culled_tris }
+    SwRefRasterOutput { depth: move depth, payload: move payload, drawn_tris, culled_tris }
 }
 
 /// Encodes a Reverse-Z depth `z` in `(0.0, 1.0]` as an unsigned `u32` whose natural
