@@ -26,11 +26,11 @@ pub fn CvdSession.find_tunneling_candidates(
     let n = s.archive.frames.len()
     if n < 2u64 { return out }
 
-    let prev_res = reconstruct_step(.None, s.archive.frames[0u64])
+    let prev_res = reconstruct_step(.None, s.archive.frames[0u64], s.archive.version)
     let .Ok(prev) = move prev_res else { return out }
 
     for i in 1u64..n {
-        let cur_res = reconstruct_step(.Some(prev.clone_frame()), s.archive.frames[i])
+        let cur_res = reconstruct_step(.Some(prev.clone_frame()), s.archive.frames[i], s.archive.version)
         let .Ok(cur) = move cur_res else { break }
 
         for bi in 0u64..cur.bodies.len() {
@@ -58,11 +58,20 @@ pub fn CvdSession.find_tunneling_candidates(
     out
 }
 
+/// Leaves only what a recording of `version` holds of a frame.
+priv fn forget_newer(mut fr: world.PhysicsDebugFrame, version: u32) {
+    if version >= CVD_COLLISION_VERSION { return }
+    for i in 0u64..fr.bodies.len() { fr.bodies[i].bits = layer_alone(fr.bodies[i].bits.layer) }
+}
+
 /// Compares two `CvdSession` runs and returns the first tick & body where they diverge, or `.None` if identical.
+/// Runs recorded in different versions are compared by what the older version holds.
 pub fn diff_sessions(a: CvdSession, b: CvdSession) -> Option<CvdSessionDivergence> {
     let na = a.archive.frames.len()
     let nb = b.archive.frames.len()
     let common = if na < nb { na } else { nb }
+    let mixed = a.archive.version != b.archive.version
+    let version = std.num.min(a.archive.version, b.archive.version)
 
     for i in 0u64..common {
         let sa: view CvdStoredFrame = a.archive.frames[i]
@@ -79,7 +88,7 @@ pub fn diff_sessions(a: CvdSession, b: CvdSession) -> Option<CvdSessionDivergenc
                 vel_diff: 0.0f32
             })
         }
-        if sa.digest == sb.digest { continue }
+        if !mixed && sa.digest == sb.digest { continue }
 
         // Digests differ: reconstruct both frames from nearest prior keyframe + deltas to pinpoint exact body
         let fa_res = a.archive.reconstruct_at(i)
@@ -95,6 +104,12 @@ pub fn diff_sessions(a: CvdSession, b: CvdSession) -> Option<CvdSessionDivergenc
                 pos_diff: 0.0f32
                 vel_diff: 0.0f32
             })
+        }
+
+        if mixed {
+            forget_newer(mut fa, version)
+            forget_newer(mut fb, version)
+            if cvd_frame_digest(fa, version) == cvd_frame_digest(fb, version) { continue }
         }
 
         // Compare bodies first
@@ -121,7 +136,9 @@ pub fn diff_sessions(a: CvdSession, b: CvdSession) -> Option<CvdSessionDivergenc
                     frame_index: i
                     tick: sa.tick
                     body_id: .Some(ba.id.clone())
-                    reason: "body '${ba.id}' state diverged"
+                    reason: if ba.bits == bb.bits { "body '${ba.id}' state diverged" } else {
+                        "layer, mask, overlaps or group of body '${ba.id}' diverged"
+                    }
                     digest_a: sa.digest
                     digest_b: sb.digest
                     pos_diff: p_diff

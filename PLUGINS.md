@@ -213,7 +213,7 @@ The following IDs come from the [CLI registry](targets/pe/src/plugin_catalog.blo
 | `pe-modeler` | `plugins/modeler` | `modeler` | — | `10 / 0` | Requires `importers`, `pcg`: procedural 3D model construction, bevels, boolean parts, measurements, surface inspection |
 | `pe-fluid-studio` | `plugins/fluid-studio` | `fluid-studio` | `plugins/fluid-studio/` (`32`) | `4 / 1` | Offline authoring solver & recipe bakery for smoke, fire, steam, and explosion simulations |
 | `pe-light-baker` | `plugins/light-baker` | `light-baker` | — | `2 / 1` | Offline `PELIGHT1` path-traced bounce light baking, probe wall-distance marching, worst-tile inspection |
-| `pe-physics-debugger` | `plugins/physics-debugger` | `physics-debugger` | — | `2 / 0` | Recordings of a physics run (`CVD1`): body, contact, joint and query telemetry, and the first difference between two runs |
+| `pe-physics-debugger` | `plugins/physics-debugger` | `physics-debugger` | — | `2 / 0` | Recordings of a physics run (`CVD1`): bodies with their `layer`, `mask`, `overlaps` and `group`, contacts, joints and queries, and the first difference between two runs |
 | `pe-insights` | `plugins/insights` | `insights` | — | `2 / 0` | Frame profiler panel: percentiles, hitches, allocation hot spots, Chrome/Perfetto trace export |
 
 The **26 registered plugins** provide **271 plugin commands** and **116 component schemas**. No commands or MCP tools share a name.
