@@ -11,6 +11,10 @@ pub const MAX_IMAGES: u64 = 2048u64
 pub const MAX_LOCALES: u64 = 256u64
 pub const MAX_THEMES: u64 = 256u64
 pub const MAX_SVG_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+/// How many steps one view or one event of ui/game.jsx may take before it counts as an endless loop
+pub const STEP_LIMIT: u64 = 1000000u64
+pub const LEAST_STEP_LIMIT: u64 = 1000u64
+pub const MOST_STEP_LIMIT: u64 = 1000000000u64
 priv const PUI_MAGIC: [u8; 8] = [80u8, 85u8, 73u8, 48u8, 48u8, 48u8, 49u8, 10u8] // "PUI0001\n"
 
 pub struct PackageConfig {
@@ -26,6 +30,7 @@ pub struct PackageConfig {
     pub hot_keys: Fields
     pub presentation: std.json.Value
     pub plane: Option<PlaneConfig>
+    pub step_limit: u64
 }
 
 pub fn PackageConfig.default() -> PackageConfig {
@@ -42,6 +47,16 @@ pub fn PackageConfig.default() -> PackageConfig {
         hot_keys: Fields.new()
         presentation: .Null
         plane: .None
+        step_limit: STEP_LIMIT
+    }
+}
+
+/// `stepLimit` of ui/config.json, or the usual limit where it says nothing
+pub fn step_limit_of(config: std.json.Value) -> u64 fails { UiError } {
+    if !j_has(config, "stepLimit") { return STEP_LIMIT }
+    match j_get_u64(config, "stepLimit") {
+        .Some(n) if n >= LEAST_STEP_LIMIT && n <= MOST_STEP_LIMIT => n
+        _ => fail UiError.Invalid("stepLimit needs a whole number from ${LEAST_STEP_LIMIT} to ${MOST_STEP_LIMIT}")
     }
 }
 
@@ -311,6 +326,7 @@ pub fn Package.encode_pui_for(pkg: Package, raw_css: str, native: bool) -> Vec<u
     if pkg.config.themes.len() > 0u64 { meta.push("themes", nested_fields_to_json(pkg.config.themes)) }
     if !(pkg.config.presentation is .Null) { meta.push("presentation", pkg.config.presentation) }
     if pkg.config.plane is .Some(pl) { meta.push("plane", pl.to_json()) }
+    if pkg.config.step_limit != STEP_LIMIT { meta.push("stepLimit", j_u64(pkg.config.step_limit)) }
 
     let font_names = Vec.with_capacity<std.json.Value>(faces.len())
     for i in 0u64..faces.len() {
@@ -377,6 +393,7 @@ pub fn Package.open_pui(data: [u8]) -> Package fails { UiError } {
     if j_has(hdr_val, "plane") && !(j_get(hdr_val, "plane") is .Null) {
         cfg.plane = .Some(PlaneConfig.from_json(j_get(hdr_val, "plane"))?)
     }
+    cfg.step_limit = step_limit_of(hdr_val)?
 
     let css_src = match j_get_str(hdr_val, "css") { .Some(s) => s, .None => "" }
     let sheet = Sheet.parse(css_src)?
@@ -485,6 +502,7 @@ pub fn Package.with_program(
     if j_has(config_json, "plane") && !(j_get(config_json, "plane") is .Null) {
         pkg.config.plane = .Some(PlaneConfig.from_json(j_get(config_json, "plane"))?)
     }
+    pkg.config.step_limit = step_limit_of(config_json)?
     pkg.sheet = std.Cow.new(Sheet.parse(css_src)?)
     pkg.code = move code
     move pkg

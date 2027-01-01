@@ -203,6 +203,7 @@ fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
         has_internal_dispatch,
         if has_live { plugin_handle } else { 0u64 },
         has_own_water,
+        hooks,
     )
     let walk = world.WalkGround.none()
 
@@ -397,36 +398,11 @@ fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
     // A plugin can return an independent Arcade value. Retain the
     // completed proposal until those final consumers have succeeded.
     let observed = std.mem.replace(mut run.state.play.metrics,world.RuntimeMetrics.empty())
-    // 4. Score deferred spatial queries after physics. The linked commit
-    // has already run before actor edits. Legacy post hooks still own both.
+    // 4. Keep the states of the plugins. A live set has finished the tick. Legacy post hooks
+    // still commit people and score spots here.
     if has_plugins {
         if hooks is .Some(h) {
             if has_live {
-                if has_npc && script_queries.contains("\"spots\"") {
-                    let arg_jb = JsonOut.with_capacity(256u64)
-                    arg_jb.push_raw("{\"preSensed\":")
-                    arg_jb.push_bool(false)
-                    arg_jb.push_raw(",\"npcChanges\":")
-                    arg_jb.push_str(script_npc_changes)
-                    arg_jb.push_raw(",\"queries\":")
-                    arg_jb.push_str(script_queries)
-                    arg_jb.push_byte(125u8)
-                    match h.call_session_command(
-                        plugin_handle, "__pe_internal__", "npc_finish", arg_jb.into_str(),
-                        next_tick, run.state.seed, run.state.play,
-                    ) {
-                        .Ok(out) => {
-                            run.state.play = move out.play
-                            run.state.play.hits_json = merge_hits_json(run.state.play.hits_json, out.extra_json)
-                        }
-                        .Err(why) => {
-                            return rollback_live_step(
-                                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
-                                hooks, plugin_handle, why,
-                            )
-                        }
-                    }
-                }
                 match h.call_session_meta(plugin_handle, "states_json") {
                     .Ok(encoded) => { cur_states_json = move encoded }
                     .Err(why) => {
@@ -436,34 +412,7 @@ fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
                         )
                     }
                 }
-            } else if has_internal_dispatch {
-                if script_queries.contains("\"spots\"") {
-                    let arg_jb = JsonOut.with_capacity(256u64)
-                    arg_jb.push_raw("{\"preSensed\":")
-                    arg_jb.push_bool(false)
-                    arg_jb.push_raw(",\"npcChanges\":")
-                    arg_jb.push_str(script_npc_changes)
-                    arg_jb.push_raw(",\"queries\":")
-                    arg_jb.push_str(script_queries)
-                    arg_jb.push_byte(125u8)
-                    match h.call_tell_command(
-                        proj, cur_states_json, "__pe_internal__", "npc_finish", arg_jb.into_str(),
-                        next_tick, run.state.seed, run.state.play,
-                    ) {
-                        .Ok(out) => {
-                            cur_states_json = move out.states_json
-                            run.state.play = move out.play
-                            run.state.play.hits_json = merge_hits_json(run.state.play.hits_json, out.extra_json)
-                        }
-                        .Err(why) => {
-                            return rollback_live_step(
-                                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
-                                hooks, 0u64, why,
-                            )
-                        }
-                    }
-                }
-            } else {
+            } else if !has_internal_dispatch {
                 match h.call_post_physics(
                     proj,
                     cur_states_json,

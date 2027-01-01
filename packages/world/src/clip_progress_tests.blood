@@ -1,0 +1,86 @@
+/// What scripts hear of the clips of actors.
+namespace world
+
+/// An actor that plays a clip of one second in a world of its own. It lies turned by a quarter to the left
+/// and is twice as large as its model.
+priv fn actor_with_clip(clip: MotionClip, speed: f32, looping: bool) -> Arcade {
+    let a = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("clips"))
+    let clips = pe_codec.SortedMap.new<MotionClip>()
+    let _ = clips.insert("walk", clip.clone_clip())
+    let _ = clips.insert("wave", MotionClip { seconds: 2.0f32, markers: [ClipMarker { name: "up", time: 0.0f32 }], root: [], locomotion: .None })
+    let _ = a.timelines.clips.insert("hero", move clips)
+    let _ = a.timelines.actors.insert("hero", ActorMotionBinding {
+        asset: "hero", offset: [0.0f32; 3], scale: [1.0f32; 3], rotation: IDENTITY_QUAT, speed, looping
+    })
+    a.timelines.has_markers = true
+    let pose = ActorPose.new(Presentation {
+        translation: [0.0f32; 3], rotation: pe_math.Quat.from_rotation_y(1.5707964f32).to_array(), scale: [2.0f32; 3]
+    })
+    pose.look.clip = .Some("walk")
+    a.poses.set("hero", move pose)
+    a
+}
+
+priv fn walk_clip() -> MotionClip {
+    MotionClip {
+        seconds: 1.0f32
+        markers: [ClipMarker { name: "left", time: 0.25f32 }, ClipMarker { name: "right", time: 0.75f32 }, ClipMarker { name: "seam", time: 1.0f32 }]
+        root: [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 6.0f32]]
+        locomotion: .None
+    }
+}
+
+/// The ticks in which a marker was told, up to `ticks`
+priv fn markers_told(mut a: Arcade, ticks: u32) -> str {
+    let out = ""
+    for tick in 1u32..(ticks + 1u32) {
+        if a.clip_progress_at(0u64, tick == 1u32) is .Some(p) { for m in p.markers { out.push("${tick - 1u32}:${m} ") } }
+        a.poses.begin_tick()
+        a.poses.finish_tick()
+    }
+    out
+}
+
+test "a clip tells of each marker once, and holds its last frame" {
+    let a = actor_with_clip(walk_clip(), 1.0f32, true)
+    assert markers_told(mut a, 121u32) == "15:left 45:right 60:seam 75:left 105:right 120:seam "
+    let once = actor_with_clip(walk_clip(), 1.0f32, false)
+    assert markers_told(mut once, 121u32) == "15:left 45:right 60:seam "
+    let .Some(end) = once.clip_progress_at(0u64, false) else { assert false; return }
+    assert end.ended && end.time == 1.0f32 && end.duration == 1.0f32 && end.root == .Some([0.0f32; 3])
+    // Twice as fast, and backwards from the end
+    let fast = actor_with_clip(walk_clip(), 2.0f32, true)
+    assert markers_told(mut fast, 31u32) == "8:left 23:right 30:seam "
+    let back = actor_with_clip(walk_clip(), -1.0f32, false)
+    assert markers_told(mut back, 121u32) == "0:seam 15:right 45:left "
+    assert back.clip_progress_at(0u64, false) is .Some(p) && p.ended && p.time == 0.0f32
+}
+
+test "a clip that begins or is set to a time tells of what is there and of nothing on the way" {
+    let a = actor_with_clip(walk_clip(), 1.0f32, true)
+    let _ = markers_told(mut a, 10u32)
+    let .Some(who) = a.poses.ref_of("hero") else { assert false; return }
+    a.poses.begin_tick()
+    let _ = a.poses.edit_clock(who, |mut _look: ActorLook, mut seconds: f32| -> () { seconds = 0.5f32 })
+    a.poses.finish_tick()
+    let .Some(set) = a.clip_progress_at(0u64, false) else { assert false; return }
+    assert set.markers.is_empty() && set.time == 0.5f32 && set.root == .Some([0.0f32; 3])
+    a.poses.begin_tick()
+    let _ = a.poses.edit_clock(who, |mut look: ActorLook, mut seconds: f32| -> () { look.play(mut seconds, "wave", 1.0f32) })
+    a.poses.finish_tick()
+    let .Some(other) = a.clip_progress_at(0u64, false) else { assert false; return }
+    assert other.markers.len() == 1u64 && other.markers[0u64] == "up" && other.duration == 2.0f32 && other.root is .None
+    assert markers_told(mut a, 3u32) == "0:up "
+}
+
+test "the root of a clip moves in the axes of the world" {
+    let a = actor_with_clip(walk_clip(), 1.0f32, true)
+    a.poses.begin_tick()
+    a.poses.finish_tick()
+    let .Some(p) = a.clip_progress_at(0u64, false) else { assert false; return }
+    let .Some(d) = p.root else { assert false; return }
+    // 6 m along z in a second, twice as large and turned to x
+    assert std.f32.abs(d[0u64] - 0.2f32) < 1e-5f32 && std.f32.abs(d[1u64]) < 1e-6f32 && std.f32.abs(d[2u64]) < 1e-5f32
+    let text = a.animation_json("hero", 2u32)
+    assert text.starts_with("{\"clip\":\"walk\",\"clipTime\":0.016666668,\"clipDuration\":1.0,\"clipEnded\":false,\"rootDelta\":[")
+}

@@ -4,7 +4,8 @@
 /// `handle(e, s, u)` -> collected commands (with persistent mutable UI state object `s`).
 /// Supports all JSX-lowered `__jsx(tag, props, children, loc)` calls, component functions,
 /// fragments (`<>...</>`), arrow functions, optional chaining (`?.`), nullish coalescing (`??`),
-/// spread properties (`...`), `Math.*`, and common Array/String methods.
+/// spread (`...`), patterns, texts in backticks, `Math.*`, and the common methods of lists and texts.
+/// `UiScript.check` in `ui_check.blood` tells what it cannot run.
 namespace pe_menu
 
 // ---------------------------------------------------------------------------
@@ -19,6 +20,8 @@ pub struct UiScriptRuntime {
     pub state: std.json.Value
     pub active: bool
     pub error: str = ""
+    /// The line of ui/game.jsx where the error came up, or 0
+    pub error_line: u32 = 0u32
     pub frame: std.json.Value = std.json.Value.Null
     pub local: std.json.Value = std.json.Value.Null
     pub windows: std.json.Value = std.json.Value.Null
@@ -30,10 +33,12 @@ pub struct UiScriptRuntime {
     pub names_opening: bool = false
     pub view_frame: std.json.Value = std.json.Value.Null
     globals: Option<UiScope> = .None
+    cells: Vec<UiVal> = Vec.new<UiVal>()
     transient_game: Option<std.json.Value> = .None
     transient_pending: bool = false
     frozen_game: bool = false
     frozen_state: bool = false
+    step_limit: u64 = interface.STEP_LIMIT
 }
 
 pub fn UiScriptRuntime.invalidate(mut rt: UiScriptRuntime) {
@@ -92,6 +97,7 @@ pub fn UiScriptRuntime.from_package_with_menu(pkg: interface.Package, dynamic_en
         state: move initial_state
         names_opening: code.contains("opening")
         active
+        step_limit: pkg.config.step_limit
     }
 }
 
@@ -145,7 +151,10 @@ pub fn UiScriptRuntime.eval_view_with<H: DynamicMenuHost>(
         frozen_state: rt.frozen_state
         commands: Vec.new<std.json.Value>()
         steps: 0u64
+        step_limit: rt.step_limit
         globals: UiScope.new()
+        kept: rt.cells.len()
+        cells: std.mem.take(mut rt.cells)
         local: move local_in
         windows: interface.j_empty_obj()
     }
@@ -157,6 +166,8 @@ pub fn UiScriptRuntime.eval_view_with<H: DynamicMenuHost>(
     let args = Vec.with_capacity<UiVal>(1u64)
     args.push(.FrameObj)
     let res = ctx.call_fn_idx(env, idx, args.view_of())
+    rt.cells = ctx.take_cells()
+    rt.error_line = ctx.line_of_error(env)
     rt.globals = .Some(move ctx.globals)
     rt.error = move ctx.error
     rt.state = move ctx.state
@@ -240,7 +251,10 @@ pub fn UiScriptRuntime.eval_handle_with<H: DynamicMenuHost>(
         frozen_state: rt.frozen_state
         commands: Vec.new<std.json.Value>()
         steps: 0u64
+        step_limit: rt.step_limit
         globals: UiScope.new()
+        kept: rt.cells.len()
+        cells: std.mem.take(mut rt.cells)
         local: if rt.local.is_object() { rt.local.clone() } else { interface.j_empty_obj() }
         windows: interface.j_empty_obj()
     }
@@ -257,9 +271,11 @@ pub fn UiScriptRuntime.eval_handle_with<H: DynamicMenuHost>(
     args.push(.StateObj)
     args.push(.FrameObj)
     let result = ctx.call_fn_idx(env, idx, args.view_of())
+    rt.cells = ctx.take_cells()
     if !ctx.error.is_empty() {
+        rt.error_line = ctx.line_of_error(env)
         rt.error = move ctx.error
-        rt.globals = .Some(move ctx.globals)
+            rt.globals = .Some(move ctx.globals)
         rt.settled = false
         return Vec.new<std.json.Value>()
     }
@@ -284,10 +300,26 @@ pub fn UiScriptRuntime.eval_handle_with<H: DynamicMenuHost>(
     ctx.commands
 }
 
+/// The error with the line where it came up.
+pub fn UiScriptRuntime.told_error(rt: UiScriptRuntime) -> str {
+    if rt.error.is_empty() || rt.error_line == 0u32 { rt.error.clone() } else { "${interface.JSX_FILE}:${rt.error_line}: ${rt.error}" }
+}
+
+fn UiEvalCtx.line_of_error(ctx: UiEvalCtx, env: EvalEnv) -> u32 {
+    if ctx.error.is_empty() || ctx.at >= env.script.lines.len() { 0u32 } else { env.script.lines[ctx.at] }
+}
+
 fn UiEvalCtx.call_array(mut ctx: UiEvalCtx, env: EvalEnv, method: str, args: [UiVal]) -> UiVal {
+    if method == "of" { return .Array { items: ui_copy_items(args) } }
+    if method == "isArray" { return .Bool { v: args.len() > 0u64 && (args[0u64] is .Array { .. }) } }
+    if method != "from" { return ctx.fail_with("`Array.${method}()` is not known here") }
     if args.is_empty() { return .Undefined }
-    if method == "isArray" { return .Bool { v: args[0u64] is .Array { .. } } }
-    if method != "from" { return .Undefined }
+    if args[0u64] is .Str { v } {
+        let all = Vec.new<UiVal>()
+        all.push(ui_text_list(ui_letters(v)))
+        for i in 1u64..args.len() { all.push(args[i].clone_val()) }
+        return ctx.call_array(env, method, all.view_of())
+    }
     let size = uival_num(ctx.get_prop(env, args[0u64],"length"))
     if !std.f64.is_finite(size) || size < 0.0 || size > 1000000.0 {
         ctx.error = "Array length exceeds interface budget"
@@ -380,7 +412,8 @@ priv fn ui_value_at_path(root: std.json.Value, path: [str], assigned: std.json.V
     if path.is_empty() { return assigned.clone() }
     let key = path[0u64]
     if root is .List { items } {
-        let index = std.num.parse_u64(key) catch { _ => return root.clone() }
+        let place: Option<u64> = try std.num.parse_u64(key)
+        let .Some(index) = place else { return root.clone() }
         if index > 1000000u64 { return root.clone() }
         let out = Vec.with_capacity<std.json.Value>(std.num.max<u64>(items.len(),index+1u64))
         for i in 0u64..std.num.max<u64>(items.len(),index+1u64) {
@@ -391,6 +424,36 @@ priv fn ui_value_at_path(root: std.json.Value, path: [str], assigned: std.json.V
         return interface.j_list(out)
     }
     interface.j_set(root,key,ui_value_at_path(interface.j_get(root,key),path[1u64..],assigned))
+}
+
+/// A value of the script with another part at `path`. What is missing on the way becomes an object.
+priv fn ui_put_at(move root: UiVal, path: [str], move part: UiVal) -> UiVal {
+    if path.is_empty() { return move part }
+    let key = path[0u64]
+    match move root {
+        .Array { items } => {
+            if ui_place(.Str { v: key.clone() }) is .Some(at) && at <= 1000000u64 {
+                while items.len() <= at { items.push(.Undefined) }
+                let prior = std.mem.replace(mut items[at], UiVal.Undefined)
+                items[at] = ui_put_at(move prior, path[1u64..path.len()], move part)
+            }
+            .Array { items: move items }
+        }
+        .Object { keys, vals } => {
+            let i = keys.len()
+            while i > 0u64 {
+                i -= 1u64
+                if keys[i] != key { continue }
+                let prior = std.mem.replace(mut vals[i], UiVal.Undefined)
+                vals[i] = ui_put_at(move prior, path[1u64..path.len()], move part)
+                return .Object { keys: move keys, vals: move vals }
+            }
+            keys.push(key.clone())
+            vals.push(ui_put_at(.Undefined, path[1u64..path.len()], move part))
+            .Object { keys: move keys, vals: move vals }
+        }
+        _ => .Object { keys: [key.clone()].to_vec(), vals: one_value(ui_put_at(.Undefined, path[1u64..path.len()], move part)) }
+    }
 }
 
 fn UiEvalCtx.assign_property(mut ctx: UiEvalCtx, env: EvalEnv, target: u64, assigned: UiVal, mut sc: UiScope) {
@@ -434,10 +497,7 @@ fn UiEvalCtx.assign_property(mut ctx: UiEvalCtx, env: EvalEnv, target: u64, assi
                 if (head is .Object { .. }) || (head is .Array { .. }) {
                     let keys = Vec.with_capacity<str>(path.len())
                     for i in 0u64..path.len() { keys.push(path[path.len()-1u64-i].clone()) }
-                    let parent = ctx.json_value(env, head)
-                    let value = ctx.json_value(env, assigned)
-                    let updated = ui_value_at_path(parent,keys.view_of(),value)
-                    ctx.assign_name(mut sc,name,uival_from_json(updated))
+                    ctx.assign_name(mut sc, name, ui_put_at(move head, keys.view_of(), assigned.clone_val()))
                 }
                 return
             }
@@ -450,6 +510,12 @@ fn UiEvalCtx.assign_property(mut ctx: UiEvalCtx, env: EvalEnv, target: u64, assi
             _ => return
         }
     }
+}
+
+/// Gives a name, or a part of one, a new value.
+fn UiEvalCtx.assign_place(mut ctx: UiEvalCtx, env: EvalEnv, target: u64, move v: UiVal, mut sc: UiScope) {
+    if target < env.script.exprs.len() && env.script.exprs[target] is .Ident { name } { ctx.assign_name(mut sc, name, move v) }
+    else { ctx.assign_property(env, target, v, mut sc) }
 }
 
 // Object.keys observes only the key set and its order. Every other operation
@@ -515,6 +581,16 @@ fn UiEvalCtx.call_object(mut ctx: UiEvalCtx, env: EvalEnv, method: str, args: [U
         }
         return .Bool { v:frozen }
     }
+    if method == "assign" && args[0u64] is .Object { keys, vals } {
+        // The caller puts it back into the name of the target
+        let (names, parts) = (keys.clone(), ui_copy_items(vals.view_of()))
+        for i in 1u64..args.len() {
+            if ctx.plain(env, args[i].clone_val()) is .Object { keys: more, vals: values } {
+                for j in 0u64..more.len() { put_field(mut names, mut parts, more[j], values[j].clone_val()) }
+            }
+        }
+        return .Object { keys: move names, vals: move parts }
+    }
     if method == "assign" {
         let target = ctx.json_value(env, args[0u64])
         for i in 1u64..args.len() {
@@ -539,7 +615,18 @@ fn UiEvalCtx.call_object(mut ctx: UiEvalCtx, env: EvalEnv, method: str, args: [U
         }
         return uival_from_json(target)
     }
-    .Undefined
+    if method == "fromEntries" {
+        let .Array { items } = args[0u64] else { return ctx.fail_with("Object.fromEntries needs a list of pairs") }
+        let (keys, vals) = (Vec.with_capacity<str>(items.len()), Vec.with_capacity<UiVal>(items.len()))
+        for i in 0u64..items.len() {
+            let .Array { items: pair } = items[i] else { return ctx.fail_with("Object.fromEntries needs a list of pairs") }
+            if pair.is_empty() { continue }
+            keys.push(uival_str(pair[0u64]))
+            vals.push(if pair.len() > 1u64 { pair[1u64].clone_val() } else { .Undefined })
+        }
+        return .Object { keys: move keys, vals: move vals }
+    }
+    ctx.fail_with("`Object.${method}()` is not known here")
 }
 
 fn UiEvalCtx.delete_property(mut ctx: UiEvalCtx, env: EvalEnv, expr: u64, mut sc: UiScope) -> UiVal {
@@ -569,6 +656,11 @@ fn UiEvalCtx.delete_property(mut ctx: UiEvalCtx, env: EvalEnv, expr: u64, mut sc
             let next = interface.j_remove(interface.j_get(cur_g,"state"),prop)
             ctx.game_mut = .Some(interface.j_set(cur_g,"state",next))
         }
+        .Object { keys, vals } => {
+            let (left, kept) = (Vec.with_capacity<str>(keys.len()), Vec.with_capacity<UiVal>(keys.len()))
+            for i in 0u64..keys.len() { if keys[i] != prop { left.push(keys[i].clone()); kept.push(vals[i].clone_val()) } }
+            ctx.assign_place(env, obj, .Object { keys: move left, vals: move kept }, mut sc)
+        }
         _ => {
             let next = interface.j_remove(ctx.json_value(env, parent),prop)
             ctx.assign_property(env, obj,uival_from_json(next),mut sc)
@@ -592,6 +684,7 @@ pub fn UiScriptRuntime.program_bytes(rt: UiScriptRuntime) -> u64 {
         +script.stmts.len()*std.mem.size_of<UiStmt>()
         +script.funcs.len()*std.mem.size_of<UiFn>()
         +script.top_stmts.len()*std.mem.size_of<u64>()
+        +script.lines.len()*std.mem.size_of<u32>()
     for f in script.funcs {
         bytes += f.name.len()+menu_words_bytes(f.params.view_of())
     }
@@ -603,6 +696,8 @@ pub fn UiScriptRuntime.program_bytes(rt: UiScriptRuntime) -> u64 {
             .Array { items } => bytes += items.len()*std.mem.size_of<u64>()
             .Call { args,.. } => bytes += args.len()*std.mem.size_of<u64>()
             .Arrow { params,.. } => bytes += menu_words_bytes(params.view_of())
+            .Without { keys,.. } => bytes += menu_words_bytes(keys.view_of())
+            .Fault { why } => bytes += why.len()
             .Object { keys,vals,spreads } => {
                 bytes += menu_words_bytes(keys.view_of())+vals.len()*std.mem.size_of<u64>()
                     +spreads.len()*std.mem.size_of<bool>()
@@ -612,9 +707,9 @@ pub fn UiScriptRuntime.program_bytes(rt: UiScriptRuntime) -> u64 {
     }
     for stmt in script.stmts {
         match stmt {
-            .VarDecl { names, inits } => bytes += menu_words_bytes(names.view_of())+inits.len()*std.mem.size_of<Option<u64>>()
+            .VarDecl { names, inits, .. } => bytes += menu_words_bytes(names.view_of())+inits.len()*std.mem.size_of<Option<u64>>()
             .ForOf { name,.. } => bytes += name.len()
-            .Block { stmts } => bytes += stmts.len()*std.mem.size_of<u64>()
+            .Block { stmts, .. } => bytes += stmts.len()*std.mem.size_of<u64>()
             _ => {}
         }
     }

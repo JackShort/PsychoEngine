@@ -192,8 +192,9 @@ function view(ui) {
 
 test "an interface that cannot be read is an error" {
     provide { std.sys.SystemFs } {
-        let config = r##"{"version":2,"fonts":{"numbers":"builtin:mono","title":"face"},"images":{"map":"chart"},"presentation":{"openingCamera":"camera","camera":"crate"}}"##
+        let config = r##"{"version":2,"stepLimit":0,"fonts":{"numbers":"builtin:mono","title":"face"},"images":{"map":"chart"},"presentation":{"openingCamera":"camera","camera":"crate"}}"##
         told(checked(game_with_screen("function views(ui) { return <screen></panel> }", config, ""), ""), [
+            "error ui_compile_error ui/config.json",
             "error ui_compile_error ui/config.json",
             "error ui_compile_error ui/game.jsx",
             "error broken_asset_reference ui.fonts.title",
@@ -202,6 +203,39 @@ test "an interface that cannot be read is an error" {
             // The code cannot be read, and it has no `view`
             "error ui_compile_error ui/game.jsx",
         ])
+    }
+}
+
+test "code of an interface that cannot run is an error with its line, and stops the build" {
+    provide { std.sys.SystemFs } {
+        let code = r##"// The menu
+function view(ui) {
+  const at = new Date()
+  return <screen>
+    <text>{`${at} ${`in ${ui.game.tick}`}`}</text>
+    <button id="dead">{ui.rows.map(row => nmae)}</button>
+  </screen>
+}
+"##
+        let p = game_with_screen(code, "{\"version\":1}", "")
+        told(checked(p, ""), [
+            "error ui_compile_error ui/game.jsx:3",
+            "error ui_compile_error ui/game.jsx:6",
+            "error dead_ui_control ui/dead",
+        ])
+        let why = match cook_project_interface_pui_mem(p, pe_codec.SortedMap.new<Vec<u8>>(), false) { .Ok(_) => "built", .Err(e) => e.message.clone() }
+        std.test.assert_eq(why, why.contains("ui/game.jsx:3: `new Date` is not known here") && why.contains("ui/game.jsx:6: `nmae` is not known here"), true)
+    }
+}
+
+test "a built game keeps the step limit of its interface" {
+    provide { std.sys.SystemFs } {
+        for (config, wanted) in [("{\"version\":1}", interface.STEP_LIMIT), ("{\"version\":1,\"stepLimit\":5000}", 5000u64)] {
+            let p = game_with_screen("function view(ui) { return <screen></screen> }", config, "")
+            let built = match cook_project_interface_pui_mem(p, pe_codec.SortedMap.new<Vec<u8>>(), false) { .Ok(.Some(b)) => b, _ => { assert false; return } }
+            let .Ok(shipped) = try interface.Package.open_pui(built.pui_bytes.view_of()) else { assert false; return }
+            std.test.assert_eq(config, shipped.config.step_limit, wanted)
+        }
     }
 }
 
@@ -261,4 +295,15 @@ fn checks_with_a_folder() -> Result<(), EngineFault> needs { std.sys.Env, Errand
     keep_stored(db.root, pe_plugin.KeptFile { digest: pe_codec.digest_str("wav"), format: "wav", bytes: std.bytes.of_str("wav") })?
     assert !folder_asks(mut svc, "qa.check", ask).contains("asset/bell")
     end_service(mut svc, db)
+}
+
+test "a part of a script that the interpreter cannot run is told with its line, and the game does not start" {
+    provide { std.sys.SystemFs } {
+        let p = game_with("", [("scripts/game.venom", "pub fn step(state: str, _input: str) -> Result<str, str> {\n    let n = double(2)\n    .Ok(state)\n}\n")])
+        let answer = checked(p, "")
+        assert finds(answer, "error", "script_compile_error", "script/game") && answer.contains("Line 2: ")
+        let (svc, sid) = service_playing(p)
+        let refused = ask_service(mut svc, "run.start", sid, ",\"requestKey\":\"a\"")
+        assert refused.starts_with("project_not_playable") && refused.contains("scripts/game: Line 2: ")
+    }
 }

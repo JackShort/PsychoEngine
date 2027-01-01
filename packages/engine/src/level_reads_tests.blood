@@ -114,3 +114,42 @@ test "streamed cell worlds are inspected with opening, catalog, segment trace, a
         }
     }
 }
+
+priv const GRID: str = r##"{"op":"create","id":"lift","at":[2,0,0]},{"op":"create","id":"post","at":[-20,0,4],"tags":["edge"],"components":{"Visual":{"kind":"box"},"Body":{"kind":"static"}}},{"op":"create","id":"rail","at":[30,0,0],"components":{"Visual":{"kind":"box"},"Body":{"kind":"static"}}},{"op":"level.configure","value":{"version":1,"initial":"yard","shared":["camera","lift"],"cells":{"size":64,"origins":{"yard":[0,0,0],"cellar":[1,0,0]},"terrain":{"segments":16},"collision":{"tags":["edge"],"margin":20},"tracks":{"tide":{"entity":"post","from":0,"to":4,"everyTicks":5}}},"scenes":{"yard":{},"cellar":{"roots":["post"],"navigation":{"bounds":{"min":[-4,0,-4],"max":[4,2,4]}}}}}}"##
+
+test "a level of a grid tells its neighbors, its ground and what a line crosses" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let made = read_with(mut svc, sid, "level.inspect", ",\"id\":\"yard\",\"segment\":{\"from\":[0,0,0],\"to\":[1,0,0]}")
+        assert made.contains("has no levels")
+        assert changed_with(mut svc, sid, GRID)
+        let all = read_with(mut svc, sid, "level.inspect", ",\"segment\":{\"from\":[0,1,0],\"to\":[128,1,0]}")
+        let .Ok(yard) = parse_json_obj(row_of(all, "scenes", "yard")) else { std.test.assert_eq(all, "", "a row"); return }
+        std.test.assert_eq("neighbors", std.json.encode<std.json.Value>(value_below(yard, ["neighbors"])), "[\"cellar\"]")
+        std.test.assert_eq("navigation", std.json.encode<std.json.Value>(value_below(yard, ["navigation"])), r##"{"configured":false,"own":false}"##)
+        assert value_below(yard, ["terrainWindow", "triangles"]).as_u64() == .Some(4608u64)
+        assert value_below(yard, ["terrainWindow", "samples"]).as_u64() == .Some(2601u64)
+        let solids = std.json.encode<std.json.Value>(value_below(yard, ["collisionWindow"]))
+        std.test.assert_eq(solids, solids.contains("\"local\":0,\"borrowed\":1") && solids.contains("\"id\":\"post\",\"owner\":\"cellar\",\"translation\":[44.0,"), true)
+        // 32 m of the yard, 64 m of the cellar, and 32 m that nobody owns
+        let line = std.json.encode<std.json.Value>(value_below(yard, ["segment"]))
+        std.test.assert_eq(line, line.contains("\"unownedMetres\":32.0"), true)
+        assert line.contains("\"owner\":\"cellar\",\"start\":0.25,\"end\":0.75,\"metres\":64.0") && line.contains("\"cell\":[2,0,0],\"owner\":null")
+
+        let .Ok(cellar) = parse_json_obj(row_of(all, "scenes", "cellar")) else { assert false; return }
+        std.test.assert_eq("origin", std.json.encode<std.json.Value>(value_below(cellar, ["origin"])), "[1,0,0]")
+        std.test.assert_eq("tracks", std.json.encode<std.json.Value>(value_below(cellar, ["tracks"])), "[\"tide\"]")
+        std.test.assert_eq("own", std.json.encode<std.json.Value>(value_below(cellar, ["navigation"])), r##"{"configured":true,"own":true}"##)
+        let post = row_of(read_with(mut svc, sid, "level.members", ",\"id\":\"cellar\""), "rows", "post")
+        assert post.contains("\"address\":{\"cell\":[1,0,0],\"local\":[-20.0,") && post.contains("\"translation\":[-20.0,")
+    }
+}
+
+test "a level that wants to see its neighbors is refused" {
+    provide { std.sys.SystemFs } {
+        let .Some(files) = yard() else { assert false; return }
+        let .Ok(p) = move Project.of_files(move files) else { assert false; return }
+        let answer = changed_by(mut p, "[${GRID.replace("\"terrain\":{\"segments\":16}", "\"visibility\":{\"tags\":[\"edge\"]}")}]")
+        std.test.assert_eq(answer, answer.contains("cells.visibility isn't supported"), true)
+    }
+}

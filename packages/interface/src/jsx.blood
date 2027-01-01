@@ -1,4 +1,5 @@
-/// Build-only JSX-to-Psychoscript transpiler lowering JSX elements to `__jsx(...)` calls.
+/// Build-only JSX-to-Psychoscript transpiler lowering JSX elements to `__jsx(...)` calls. Every part of the code stays in
+/// its line, so that a message about the calls names the line of the source.
 /// Matches `crates/interface/src/jsx.rs` (`f51dca77f`).
 namespace interface
 
@@ -12,6 +13,9 @@ priv struct JsxParser {
     line_num: u64
     line_start: u64
     out: std.bytes.Bytes
+    /// The line that `out` has reached, and how much of it that counts
+    out_line: u64 = 1u64
+    out_at: u64 = 0u64
 }
 
 priv fn jsx_quote(s: str) -> str {
@@ -77,6 +81,27 @@ priv fn JsxParser.location(mut p: JsxParser) -> str {
     "${JSX_FILE}:${fmt_u64(p.line_num)}:${fmt_u64(p.i - p.line_start + 1u64)}"
 }
 
+/// Adds empty lines until `out` has reached the line of this place. Only for places inside of a call, where they mean nothing.
+priv fn JsxParser.keep_line(mut p: JsxParser) {
+    let _ = p.location()
+    let made = p.out.view_of()
+    for k in p.out_at..made.len() { if made[k] == 10u8 { p.out_line += 1u64 } }
+    while p.out_line < p.line_num {
+        p.out.push_byte(10u8)
+        p.out_line += 1u64
+    }
+    p.out_at = p.out.len()
+}
+
+/// Takes back what was written since `len`.
+priv fn JsxParser.cut_out(mut p: JsxParser, len: u64) {
+    p.out.truncate(len)
+    if p.out_at > len {
+        p.out_at = 0u64
+        p.out_line = 1u64
+    }
+}
+
 priv fn JsxParser.parse_name(mut p: JsxParser) -> str fails { UiError } {
     let start = p.i
     while {
@@ -102,6 +127,29 @@ priv fn JsxParser.parse_string(mut p: JsxParser) fails { UiError } {
         if c == 92u8 && p.i < b.len() { p.i += 1u64 } // '\\'
     }
     fail UiError.Invalid("${p.location()} unterminated string")
+}
+
+/// A text in backticks, with `${...}` in it that can hold texts and braces again.
+priv fn JsxParser.parse_template(mut p: JsxParser, depth: u64) fails { UiError } {
+    let b: [u8] = p.src
+    if depth > JSX_MAX_DEPTH { fail UiError.LimitExceeded("${p.location()} texts in backticks stand inside each other too deep") }
+    p.i += 1u64
+    let braces = 0u64
+    while p.i < b.len() {
+        let c = b[p.i]
+        if braces > 0u64 && c == 96u8 { p.parse_template(depth + 1u64)?; continue }
+        if braces > 0u64 && (c == 34u8 || c == 39u8) { p.parse_string()?; continue }
+        p.i += 1u64
+        if c == 92u8 { p.i += 1u64; continue }
+        if braces == 0u64 {
+            if c == 96u8 { return }
+            if c == 36u8 && p.ch() == 123u8 { p.i += 1u64; braces = 1u64 }
+            continue
+        }
+        if c == 123u8 { braces += 1u64 }
+        if c == 125u8 { braces -= 1u64 }
+    }
+    fail UiError.Invalid("${p.location()} unterminated text in backticks")
 }
 
 priv fn is_operand_punct(c: u8) -> bool {
@@ -136,7 +184,20 @@ priv fn JsxParser.parse_code(mut p: JsxParser, end_on_brace: bool, depth: u64) f
             }
             continue
         }
-        if c == 39u8 || c == 34u8 || c == 96u8 {
+        // `count++ / 2` divides, so the signs do not count as an operator in front of a value
+        if (c == 43u8 || c == 45u8) && p.i + 1u64 < n && b[p.i + 1u64] == c {
+            p.i += 2u64
+            continue
+        }
+        if c == 47u8 && operand {
+            fail UiError.Invalid("${p.location()} a regular expression is not known here. Use includes, startsWith, indexOf, split or replace")
+        }
+        if c == 96u8 {
+            p.parse_template(0u64)?
+            operand = false
+            continue
+        }
+        if c == 39u8 || c == 34u8 {
             p.parse_string()?
             operand = false
             continue
@@ -207,6 +268,7 @@ priv fn JsxParser.parse_element(mut p: JsxParser, depth: u64) fails { UiError } 
         if p.take(">") { closed = false; break }
         if !first_prop { p.out.push_byte(44u8) }
         first_prop = false
+        p.keep_line()
         if p.take("{...") {
             p.out.push_str("...(")
             p.parse_code(true, depth + 1u64)?
@@ -257,18 +319,21 @@ priv fn JsxParser.parse_element(mut p: JsxParser, depth: u64) fails { UiError } 
             let before = p.out.len()
             if !first_child { p.out.push_byte(44u8) }
             if p.has("<") {
+                p.keep_line()
                 p.parse_element(depth + 1u64)?
                 first_child = false
                 continue
             }
-            if p.take("{") {
+            if p.has("{") {
+                p.keep_line()
+                p.i += 1u64
                 p.out.push_byte(40u8)
                 let expr_start = p.out.len()
                 p.parse_code(true, depth + 1u64)?
                 let expr_bytes = p.out.view_of()[expr_start..p.out.len()]
                 let expr = str_trim(std.text.from_utf8_lossy(expr_bytes))
                 if expr.len() == 0u64 || (str_starts_with(expr, "/*") && str_ends_with(expr, "*/")) {
-                    p.out.truncate(before)
+                    p.cut_out(before)
                 } else {
                     p.out.push_byte(41u8)
                     first_child = false
@@ -287,7 +352,7 @@ priv fn JsxParser.parse_element(mut p: JsxParser, depth: u64) fails { UiError } 
                 raw
             }
             if text.len() == 0u64 {
-                p.out.truncate(before)
+                p.cut_out(before)
             } else {
                 let decoded = str_replace(
                     str_replace(
@@ -306,6 +371,7 @@ priv fn JsxParser.parse_element(mut p: JsxParser, depth: u64) fails { UiError } 
     }
     p.out.push_str("],")
     p.out.push_str(jsx_quote(span))
+    p.keep_line()
     p.out.push_byte(41u8)
 }
 

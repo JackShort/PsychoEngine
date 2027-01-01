@@ -1,0 +1,202 @@
+/// What a script asks of the foliage bend volumes: `{set, remove, clear}`. A volume of a script
+/// lies among the authored ones, so its ease, its trail and its picture are the same as theirs.
+/// The wishes wait for the end of the tick, when the poses and the origin of the tick are settled.
+namespace world
+
+/// How many volumes a level holds, and how many removed ones may rise at once
+const MOST_PLANTS: u64 = 4096u64
+
+/// What only a volume has that a script set, changed or removed. Cells that load and leave don't touch it.
+@derive(Eq)
+pub struct PlantScript {
+    /// The actor that it follows, or an empty text for a place in the world
+    attach: str = ""
+    /// The scene has a `BendVolume` of this name, so the row stays and keeps it from coming back
+    authored: bool = false
+    /// Removed. The leaves still rise where it was.
+    gone: bool = false
+}
+
+priv fn PlantScript.is_in_world(s: PlantScript) -> bool { !s.gone && s.attach.len() == 0u64 }
+
+/// The place that a script gave the volume, if it follows no actor
+@budget(max_heap_allocs: 0)
+fn PlantTrack.own_place(t: PlantTrack) -> Option<Option<PlantPose>> {
+    let .Some(s) = t.script else { return .None }
+    if s.gone || !t.volume.active { return .Some(.None) }
+    if s.is_in_world() { return .Some(.Some(t.volume.mount)) }
+    .None
+}
+
+/// A place in the world moves with the origin. One in the space of an actor doesn't.
+@budget(max_heap_allocs: 0)
+fn PlantTrack.shift_place(mut t: PlantTrack, by: pe_math.Vec3) {
+    if t.script is .Some(s) && s.is_in_world() { t.volume.mount.at = t.volume.mount.at.add(by) }
+}
+
+/// A row that nobody needs any more once its leaves are up
+@budget(max_heap_allocs: 0)
+fn PlantTrack.is_over(t: PlantTrack) -> bool { t.script is .Some(s) && s.gone && !s.authored }
+
+/// The actor of a row in a list of actors that has changed. Without one its leaves rise.
+fn Arcade.plant_owner(a: Arcade, script: PlantScript) -> u64 {
+    if script.attach.len() == 0u64 { return NO_PLANT_ACTOR }
+    let .Some(who) = a.poses.id_of(script.attach) else { return NO_PLANT_ACTOR }
+    a.sdk.actor_near(who.index.to_u64(), script.attach) ?? NO_PLANT_ACTOR
+}
+
+/// Keep the volumes of the scripts when the authored ones are read again. `next` already has those
+/// of them that the scene knows too.
+fn Arcade.keep_scripted_plants(a: Arcade, mut next: pe_codec.Pages<PlantTrack>) {
+    let any = for i in 0u64..a.plant_bends.len() {
+        if a.plant_bends.at(i).script is .Some(_) { break true }
+    } else { false }
+    if !any { return }
+    let there = std.Set.with_capacity<u64>(next.len())
+    for i in 0u64..next.len() { let _ = there.insert(next.at(i).key) }
+    for i in 0u64..a.plant_bends.len() {
+        let row: view PlantTrack = a.plant_bends.at(i)
+        let .Some(script) = row.script else { continue }
+        if there.contains(row.key) { continue }
+        let kept = row.to_owned()
+        kept.actor = a.plant_owner(script)
+        next.push(move kept)
+    }
+}
+
+/// Carry out what the scripts of this tick asked for, in their order.
+fn Arcade.carry_out_plants(mut a: Arcade) -> Result<(), str> {
+    if a.plant_wishes.is_empty() { return .Ok(()) }
+    let texts = std.mem.replace(mut a.plant_wishes, Vec.new<str>())
+    for text in texts { a.change_plants(text)? }
+    .Ok(())
+}
+
+priv fn first_issue(issues: Vec<Issue>) -> Result<(), str> {
+    if issues.is_empty() { return .Ok(()) }
+    .Err("${issues[0u64].path}: ${issues[0u64].message}")
+}
+
+priv fn Arcade.change_plants(mut a: Arcade, text: str) -> Result<(), str> {
+    if text == "null" { return .Ok(()) }
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of_text(text, "bends", mut issues) else {
+        return .Err("bends: needs an object with set, remove or clear, as {\"set\":{\"pack\":{\"attach\":\"pack\",\"size\":[1,0.9,0.7]}}}")
+    }
+    let clear = f.flag("clear", false)
+    let remove = f.texts("remove")
+    let set = f.members("set")
+    f.end([], mut issues)
+    first_issue(issues)?
+    if clear {
+        for i in 0u64..a.plant_bends.len() { a.release_plant(i) }
+    }
+    if remove.is_empty() && set.is_empty() { return a.count_plants() }
+    let places = std.Map.with_capacity<u64, u64>(a.plant_bends.len())
+    for i in 0u64..a.plant_bends.len() { let _ = places.insert(a.plant_bends.at(i).key, i) }
+    for id in remove {
+        if !valid_id(id) { return .Err("bends.remove: \"${id}\" is not an ID") }
+        if places.lookup(plant_key(id)) is .Some(i) { a.release_plant(i) }
+    }
+    for i in 0u64..set.len() {
+        let id: view str = set[i].0
+        if !valid_id(id) { return .Err("bends.set: \"${id}\" is not an ID") }
+        let key = plant_key(id)
+        let at = places.lookup(key)
+        a.set_plant(id, key, at, set[i].1)?
+        if at is .None { let _ = places.insert(key, a.plant_bends.len() - 1u64) }
+    }
+    a.count_plants()
+}
+
+/// Let go of the leaves. The volume of an actor stays where it last stood.
+priv fn Arcade.release_plant(mut a: Arcade, i: u64) {
+    let script = a.script_of_plant(i)
+    if script.gone { return }
+    script.gone = true
+    let own = a.plant_bends.edit(i)
+    own[0u64].script = .Some(move script)
+}
+
+/// What the script part of a row is, or would be for an authored row that no script has changed yet
+priv fn Arcade.script_of_plant(a: Arcade, i: u64) -> PlantScript {
+    let row: view PlantTrack = a.plant_bends.at(i)
+    if row.script is .Some(s) { return s.clone() }
+    let attach = if row.actor < a.sdk.actor_count() { a.sdk.actor(row.actor).id.clone() } else { "" }
+    PlantScript { attach: move attach, authored: true }
+}
+
+priv fn Arcade.set_plant(mut a: Arcade, id: str, key: u64, at: Option<u64>, value: std.json.Value) -> Result<(), str> {
+    let script = if at is .Some(i) { a.script_of_plant(i) } else { PlantScript {} }
+    // One that was removed begins anew, also while its leaves still rise.
+    let fresh = script.gone || at is .None
+    let volume = if fresh { PlantVolume.plain() } else if at is .Some(i) { a.plant_bends.at(i).volume } else { PlantVolume.plain() }
+    if fresh { script = PlantScript { authored: script.authored } }
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of(value.clone(), "bends.set.${id}", mut issues) else { return first_issue(issues) }
+    if fresh && (!f.has("size") || f.member_is_null("size")) { f.issue("size", "is missing, and a new volume needs it") }
+    // #if pe-vegetation
+    if volume.contact_plane_y is .Some(_) {
+        for name in ["translation", "rotation", "attach"] {
+            if f.has(name) { f.issue(name, "can't change on a volume with contactPlaneY, which follows the underside of its Body") }
+        }
+    }
+    // #endif pe-vegetation
+    let loose = f.has("attach")
+    if f.maybe_text("attach") is .Some(who) {
+        if a.poses.id_of(who) is .None { f.issue("attach", "there is no actor \"${who}\"") }
+        script.attach = move who
+    } else if loose { script.attach = "" }
+    volume.patch(mut f)
+    f.end([], mut issues)
+    first_issue(issues)?
+    let actor = if at is .Some(i) && !fresh && !loose { a.plant_bends.at(i).actor } else { a.plant_owner(script) }
+    let .Some(i) = at else {
+        let pose = volume.mount
+        a.plant_bends.push(PlantTrack {
+            key, actor, volume, anchor: pose, before: pose
+            press: PlantPress { pose }
+            trail: [PlantPress { pose }; 3]
+            script: .Some(move script)
+        })
+        return .Ok(())
+    }
+    // A script may say the same thing every tick. Then the row stays shared with the tick before.
+    let old: view PlantTrack = a.plant_bends.at(i)
+    if old.volume == volume && old.actor == actor && (old.script is .Some(s) && s == script) { return .Ok(()) }
+    let own = a.plant_bends.edit(i)
+    own[0u64].volume = volume
+    own[0u64].actor = actor
+    own[0u64].script = .Some(move script)
+    .Ok(())
+}
+
+/// Refuse more volumes than a level holds. Of the removed ones, those past the limit vanish at once.
+priv fn Arcade.count_plants(mut a: Arcade) -> Result<(), str> {
+    if a.plant_bends.len() <= MOST_PLANTS { return .Ok(()) }
+    let (there, rising) = (0u64, 0u64)
+    for i in 0u64..a.plant_bends.len() {
+        if !(a.plant_bends.at(i).script is .Some(s) && s.gone) { there += 1u64; continue }
+        rising += 1u64
+        if rising <= MOST_PLANTS { continue }
+        let own = a.plant_bends.edit(i)
+        let pose = own[0u64].press.pose
+        own[0u64].press = PlantPress { pose }
+        own[0u64].trail = [PlantPress { pose }; 3]
+    }
+    if there > MOST_PLANTS {
+        return .Err("bends: a level holds at most ${MOST_PLANTS} volumes, authored and scripted together. Remove one before you add another.")
+    }
+    .Ok(())
+}
+
+/// Take out the rows that are over and whose leaves are up.
+fn Arcade.drop_plants(mut a: Arcade) {
+    let left = pe_codec.Pages.new<PlantTrack>()
+    for i in 0u64..a.plant_bends.len() {
+        let row: view PlantTrack = a.plant_bends.at(i)
+        if row.is_over() && row.rests(.None) { continue }
+        left.push(row.to_owned())
+    }
+    a.plant_bends = move left
+}

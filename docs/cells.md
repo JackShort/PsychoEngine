@@ -82,12 +82,11 @@ pub fn step(mut _s: State, mut f: pe.Frame) {
 
 ## Stream a local landscape
 
-Enable either or both of the following optional settings inside `cells`. Give a group of static roots the `landmark` tag and place those roots in their owning levels. The [authoring fixture](../tests/fixtures/levels_cells.venom) uses existing level tags as the selection.
+Enable the following optional setting inside `cells`. The [authoring fixture](../tests/fixtures/levels_cells.venom) has an example.
 
 ```json
 {
-  "terrain":{"segments":64,"seed":597,"relief":0.19,"maxSeam":0.01},
-  "visibility":{"tags":["landmark"],"limit":128}
+  "terrain":{"segments":64,"seed":597,"relief":0.19,"maxSeam":0.01}
 }
 ```
 
@@ -101,15 +100,13 @@ The optional `relief` adds 0–32 metres of procedural variation after sampling 
 
 Choose 8, 16, 32, 64 or 128 `segments` per edge. The default is 32. Spacing equals `size / segments` and must be 0.25–128 m. Select a sufficiently fine spacing for narrow trails and sharp height changes. In a 32 m cell with 64 segments the ground spans 96 m, at 0.5 m intervals. The active mesh uses 73,728 triangles and 144 culling clusters.
 
-Water bodies, weather, detailed surface bindings and lights still belong to the active level. Coordinate them across matching exits. Use tagged static visuals for individual plants and landmarks. This mode replaces the fixed landscape generator, including its automatic vegetation. Navigation bounds remain explicit. A navigation goal can name a place in another cell with `toLevel`. The follower walks to the boundary and reports which level to load. See [destinations in another level](navigation.md#destinations-in-another-level).
+Water bodies, weather, detailed surface bindings and lights still belong to the active level. Coordinate them across matching exits. This mode replaces the fixed landscape generator, including its automatic vegetation. Navigation bounds remain explicit. A navigation goal can name a place in another cell with `toLevel`. The follower walks to the boundary and reports which level to load. See [destinations in another level](navigation.md#destinations-in-another-level).
 
 ### Static neighbors and authority
 
-`cells.visibility.tags` matches any of 1–32 tags on level-owned roots in the 26 neighboring cells. With tiled ground enabled, only the eight horizontal neighbors share the same terrain layer. A root and its descendants stay together. Selection favors the nearest root to the active cell center, then stable ID. The total entity `limit` defaults to 256 and accepts 1–1024. A hierarchy that would exceed it is skipped whole. Drivers, moving bodies, player objects, formations and explicitly animated visuals disqualify the group. The renderer receives only transforms, Visual and Prop data. The ordinary detail system can refine meshes once their pages arrive.
+A level draws its own entities and the shared ones. What stands in a neighboring cell is not drawn, and `level.configure` refuses `cells.visibility`. Put a landmark that is seen from two cells into `shared`, or use [streamed worlds](streaming.md), which draw the cells around the focus.
 
-Their visual assets and placements enter the viewing cell's visual dependencies. Changing one tagged gate therefore invalidates the visual digest in both the owner and its viewing neighbor. A stand-in never adds a collider, light, live handle or interaction. `level.members`, geometry origin selection and `play.actors` continue to use authoritative membership. The exported Wasm `levelHeader()` separates `ids` from `standins`.
-
-For an elevated road or wall near a boundary, enable [static collision across cells](cell-collision.md) with `cells.collision`. The active physics world then includes a bounded selection of neighboring solids. Casts, contact events, controller support and walk surfaces use these bodies. Their actor references remain unloaded until their owner activates. The physical selection is independent of the visual budget.
+For an elevated road or wall near a boundary, enable [static collision across cells](cell-collision.md) with `cells.collision`. The active physics world then includes a bounded selection of neighboring solids. Casts, contact events, controller support and walk surfaces use these bodies. Their actor references remain unloaded until their owner activates.
 
 Use `carry:{entities:["hero"],camera:true,rebase:true}` for a continuous adjacent crossing. The engine expresses the previous camera in the destination frame before interpolating toward the new eye and target. An explicit `camera.cut:true` still cuts the shot. A nonadjacent jump or a camera reset cuts automatically. Renderer histories restart after a swap because their previous coordinates belong to the outgoing level.
 
@@ -121,7 +118,7 @@ The following command measures a path from the origin of `shore` along its local
 pe --session "$SID" level.inspect '{"id":"shore","segment":{"from":[0,1,0],"to":[80,1,0]}}'
 ```
 
-`from` and `to` are XYZ points in the named frame. The scene's row has a `segment` with the `length` in metres and `cells`, the intersected cells in traversal order with index and name. A point exactly on a boundary belongs to the cell that begins there. The query uses the resident directory and never requests another level or advances gameplay.
+`from` and `to` are distinct XYZ points in the named frame. The scene's row has a `segment` with the `length` in metres and `cells`, the intersected cells in traversal order with index and name. `intervals` has the same cells with the `owner` or null, `start` and `end` from 0 to 1 along the line, the length in `metres` and the height of the `ground` in the middle, if the ground of this cell reaches there. `unownedMetres` adds up the parts that no level owns. A line can cross up to 512 boundaries. A point exactly on a boundary belongs to the cell that begins there. The query uses the resident directory and never requests another level or advances gameplay.
 
 ## Advance a distant mission
 
@@ -165,7 +162,7 @@ The deterministic `cell.warm` field is a **hint**. Actual residency and timing a
 
 ## Trace dependencies
 
-`level.inspect` exposes the grid with its origins, scheduling policy and track definitions under `cells`. Each scene row counts entities, roots, actors and bodies and lists assets and scripts. `level.members` pages through exact membership and owner IDs.
+`level.inspect` exposes the grid with its origins, scheduling policy and track definitions under `cells`. Each scene row counts entities, roots, actors and bodies, lists assets and scripts and says whether navigation is `configured` and the level's `own`. In a grid it also has its `origin`, `neighbors` and `tracks`, the size of the tiled ground in `terrainWindow` and the solids that it shares with its neighbors in `collisionWindow`. `level.members` pages through exact membership and owner IDs. In a grid each row has the `address` of the entity, a cell and a local point, and its `translation` in the frame of the level.
 
 The sealed `levels.json` contains `cells.shared` and `cells.packages`. Shared dependencies include `world.json` for authoritative definitions, `orders.venom` for gameplay and any declared audio files. Each cell lists its foundation files, byte cost, optional detail pages and track IDs. `build.verify` reconstructs the index and verifies that referenced packages and shared files exist.
 
@@ -187,6 +184,6 @@ python3 tests/e2e/levels_cells.py
 
 Supply `--engine` if using a different native binary. Add `--client target/client` to compare every state with the exported player. The fixture covers three cells. A delivery completes at tick 57 with its associated actor unloaded. The script permits travel at tick 60. At tick 64 a neighboring scene reuses its speculative package and rebases the actor exactly across the boundary. The test seeks back to tick 58 and compares the replay. It runs with a script in each form, `levels_cells.game.venom` and `levels_cells.typed.venom`.
 
-The second run of each script enables tiled ground and reciprocal static landmarks.
+The second run of each script enables tiled ground.
 
 For streamed grids, run `python3 tests/e2e/levels_stream.py` and see [streamed worlds](streaming.md#tests).
