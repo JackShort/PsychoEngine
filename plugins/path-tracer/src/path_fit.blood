@@ -13,6 +13,9 @@ pub const PATH_FIT_PIXELS: f32 = 0.25f32
 /// Each coarser version of a piece may stray twice as far as the one before, from a tenth of a millimetre on.
 priv const FIT_CLOSEST: f32 = 0.0001f32
 priv const FIT_RUNGS: u64 = 18u64
+/// How much a colour, from 0 to 1, and a direction, from 0 to 1, may be off where a surface may move by that limit.
+priv const FIT_COLOR: f32 = 0.01f32
+priv const FIT_SHADE: f32 = 0.06f32
 /// Above this many times the limit in pixels nothing in the picture would be right any more.
 priv const FIT_COARSEST: f32 = 1024.0f32
 
@@ -87,6 +90,24 @@ priv fn fit_split(mesh: art.PrimitiveMesh, part: u64, move triangles: Vec<(pe_ma
     out.push(move piece)
 }
 
+/// What an error of one counts for in the normal, the texture place and the colour of a corner, in the largest side of the
+/// piece. A texture place that is off moves the texture over the surface, and may move it as far as the surface itself.
+priv fn FitPiece.weights(p: FitPiece, mesh: art.PrimitiveMesh, closest: f32) -> [f32; 8] {
+    let span = p.hi.sub(p.lo).max_element()
+    if !(span > 0.0f32) { return [0.0f32; 8] }
+    let (surface, texture) = (0.0f64, 0.0f64)
+    for t in 0u64..p.indices.len() / 3u64 {
+        let (a, b, c) = (mesh.vertices[p.indices[t * 3u64].to_u64()], mesh.vertices[p.indices[t * 3u64 + 1u64].to_u64()], mesh.vertices[p.indices[t * 3u64 + 2u64].to_u64()])
+        let o = pe_math.Vec3.from_array(a.pos)
+        surface += pe_math.Vec3.from_array(b.pos).sub(o).cross(pe_math.Vec3.from_array(c.pos).sub(o)).length().to_f64()
+        let (u, v) = ([b.uv[0u64] - a.uv[0u64], b.uv[1u64] - a.uv[1u64]], [c.uv[0u64] - a.uv[0u64], c.uv[1u64] - a.uv[1u64]])
+        texture += std.f32.abs(u[0u64] * v[1u64] - u[1u64] * v[0u64]).to_f64()
+    }
+    let place = if texture > 1e-12f64 { std.f64.sqrt(surface / texture).to_f32() / span } else { 0.0f32 }
+    let (shade, color) = (closest / (FIT_SHADE * span), closest / (FIT_COLOR * span))
+    [shade, shade, shade, place, place, color, color, color]
+}
+
 /// Makes the coarser versions of a piece, from the first that could be of use. What lies on its border stays, so it
 /// still meets its neighbours, whatever version these are in.
 priv fn FitPiece.coarsen(mut p: FitPiece, mesh: art.PrimitiveMesh, closest: f32, furthest: f32) {
@@ -115,10 +136,11 @@ priv fn FitPiece.coarsen(mut p: FitPiece, mesh: art.PrimitiveMesh, closest: f32,
         reach: limits[0u64]
     }
     // A model whose faces all stand alone has an edge everywhere, and only gets coarser if edges may go as well.
-    let rungs = art.mesh_simplify_rungs(local.view_of(), places.view_of(), sides.view_of(), [0.012f32, 0.012f32, 0.012f32, 0.037f32, 0.037f32, 0.0f32, 0.0f32, 0.0f32], [], spec, limits.view_of(), 0.7f32)
+    let weights = p.weights(mesh, closest)
+    let rungs = art.mesh_simplify_rungs(local.view_of(), places.view_of(), sides.view_of(), weights, [], spec, limits.view_of(), 0.7f32)
     if rungs.is_empty() || rungs[rungs.len() - 1u64].indices.len() * 8u64 > local.len() {
         spec.options = spec.options | art.MESHOPT_OPT_PERMISSIVE
-        rungs = art.mesh_simplify_rungs(local.view_of(), places.view_of(), sides.view_of(), [0.03f32, 0.03f32, 0.03f32, 0.037f32, 0.037f32, 0.1f32, 0.1f32, 0.1f32], [], spec, limits.view_of(), 0.7f32)
+        rungs = art.mesh_simplify_rungs(local.view_of(), places.view_of(), sides.view_of(), weights, [], spec, limits.view_of(), 0.7f32)
     }
     for r in 0u64..rungs.len() { for i in 0u64..rungs[r].indices.len() { rungs[r].indices[i] = own[rungs[r].indices[i].to_u64()] } }
     p.rungs = move rungs

@@ -62,6 +62,55 @@ test "models of a traced picture are as fine as it can show them" {
     }
 }
 
+test "paint and texture stay where they are on a coarser model" {
+    let mesh = fit_plate(8.0f32, 300u32)
+    // Streaks three steps wide, and a texture that winds.
+    for v in mut mesh.vertices {
+        v.pos[1u64] = 0.0f32
+        let red = if v.pos[0u64] > 2.0f32 && v.pos[0u64] < 6.0f32 && std.f32.fract(v.pos[2u64] * 6.0f32) < 0.5f32 && v.pos[2u64] < 2.0f32 { 255u8 } else { 20u8 }
+        v.color = [red, 20u8, 20u8, 255u8]
+        v.uv = [v.pos[0u64] + 0.1f32 * std.f32.sin(v.pos[2u64] * 4.0f32), v.pos[2u64]]
+    }
+    let whole = mesh.clone()
+    let models = pe_render.Models.none()
+    models.meshes.push(move mesh)
+    models.placed.push(fit_place(pe_math.Vec3.zero()))
+    let .Ok(fit) = path_fit_models(mut models, FIT_EYE, 1_000_000u64) else { assert false; return }
+    assert fit.after * 3u64 < fit.before
+    let now = models.meshes[0u64]
+    let range = models.placed[0u64].part ?? [0u32, 0u32]
+    let (step, painted, drifted, furthest, seen) = (8.0f32 / 300.0f32, 0.0f32, 0.0f32, 0.0f32, 0u64)
+    for t in 0u32..range[1u64] / 3u32 {
+        let c = [now.vertices[now.indices[(range[0u64] + t * 3u32 + k).to_u64()].to_u64()] for k in 0u32..3u32]
+        let (ax, az) = (c[1u64].pos[0u64] - c[0u64].pos[0u64], c[1u64].pos[2u64] - c[0u64].pos[2u64])
+        let (bx, bz) = (c[2u64].pos[0u64] - c[0u64].pos[0u64], c[2u64].pos[2u64] - c[0u64].pos[2u64])
+        let area = ax * bz - az * bx
+        if area == 0.0f32 { continue }
+        let (lo, hi) = ([c[0u64].pos[0u64] + pe_math.f32_min(0.0f32, pe_math.f32_min(ax, bx)), c[0u64].pos[2u64] + pe_math.f32_min(0.0f32, pe_math.f32_min(az, bz))],
+            [c[0u64].pos[0u64] + pe_math.f32_max(0.0f32, pe_math.f32_max(ax, bx)), c[0u64].pos[2u64] + pe_math.f32_max(0.0f32, pe_math.f32_max(az, bz))])
+        for z in std.f32.round(lo[1u64] / step).to_u64()..std.f32.round(hi[1u64] / step).to_u64() + 1u64 {
+            for x in std.f32.round(lo[0u64] / step).to_u64()..std.f32.round(hi[0u64] / step).to_u64() + 1u64 {
+                let was = whole.vertices[z * 301u64 + x]
+                let (px, pz) = (was.pos[0u64] - c[0u64].pos[0u64], was.pos[2u64] - c[0u64].pos[2u64])
+                let (u, v) = ((px * bz - pz * bx) / area, (ax * pz - az * px) / area)
+                if u < -1e-4f32 || v < -1e-4f32 || u + v > 1.0001f32 { continue }
+                let mix = |a: f32, b: f32, d: f32| -> f32 { a + (b - a) * u + (d - a) * v }
+                let red = mix(c[0u64].color[0u64].to_f32(), c[1u64].color[0u64].to_f32(), c[2u64].color[0u64].to_f32())
+                painted += std.f32.abs(red - was.color[0u64].to_f32()) / 255.0f32
+                // In pixels: a texture place of one is a metre here.
+                let off = std.f32.abs(mix(c[0u64].uv[0u64], c[1u64].uv[0u64], c[2u64].uv[0u64]) - was.uv[0u64]) * FIT_EYE.px / FIT_EYE.at.distance(pe_math.Vec3.from_array(was.pos))
+                drifted += off
+                furthest = pe_math.f32_max(furthest, off)
+                seen += 1u64
+            }
+        }
+    }
+    assert seen >= 90_601u64
+    // The edge of a streak wanders by less than a millimetre, and the texture lies on the pixel it was on.
+    assert painted / seen.to_f32() < 0.002f32
+    assert drifted / seen.to_f32() < 0.5f32 * PATH_FIT_PIXELS && furthest < 3.5f32
+}
+
 test "a scene that is too large for the card gets coarser until it fits, or says why it cannot" {
     let models = pe_render.Models.none()
     models.meshes.push(fit_plate(8.0f32, 300u32))
