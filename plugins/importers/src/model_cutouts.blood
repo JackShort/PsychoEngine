@@ -14,17 +14,16 @@ fn CutoutUsage.for_image(scene: ImportedScene, image: u32) -> CutoutUsage {
         if index.to_u64() >= scene.materials.len() { continue }
         let .Some(tex) = scene.materials[index.to_u64()].base_color_tex else { continue }
         if tex.image_index != image { continue }
-        let transform = tex.transform ?? UvTransform.identity()
-        let channel = transform.tex_coord ?? tex.tex_coord
-        if channel > 1u32 || mesh.indices.len() % 3u64 != 0u64 { return CutoutUsage {} }
-        let uv = if channel == 1u32 { mesh.uv1.view_of() } else { mesh.uv0.view_of() }
-        if uv.len() == 0u64 { return CutoutUsage {} }
+        // A lightmap redraws the texture, and a mesh without coordinates shows one texel.
+        let drawn = scene.materials[index.to_u64()].lightmap is .None && !(mesh.mapping is .Some(from) && from.missing)
+        if !drawn || mesh.uv0.is_empty() || mesh.indices.len() % 3u64 != 0u64 { return CutoutUsage {} }
         for j in 0u64..(mesh.indices.len() / 3u64) {
             let corners = [pe_math.Vec2.splat(0.0f32); 3]
             for k in 0u64..3u64 {
                 let at = mesh.indices[j * 3u64 + k].to_u64()
-                if at >= uv.len() { return CutoutUsage {} }
-                let p = transform.apply(pe_math.Vec2.from_array(uv[at]))
+                if at >= mesh.uv0.len() { return CutoutUsage {} }
+                // The import has applied the texture transform to them.
+                let p = pe_math.Vec2.from_array(mesh.uv0[at])
                 if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) { return CutoutUsage {} }
                 corners[k] = p
             }

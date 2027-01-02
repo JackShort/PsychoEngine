@@ -1,0 +1,167 @@
+/// The markers that an animation graph tells of. The numbers are those of the Rust engine
+/// (`visual/graph/events_tests.rs`).
+namespace world
+
+priv const STRIDE_GRAPH: str = r##"{
+    "parameters":{"jump":{"type":"trigger"},"speed":{"type":"float","default":1.5}},
+    "entry":"walk",
+    "states":{"walk":{"clip":"walk"},"jump":{"clip":"jump","looping":false},"gait":{"blend":"gait"}},
+    "blends":{"gait":{"kind":"1d","parameter":"speed","children":[{"clip":"walk","at":1},{"clip":"run","at":3}]}},
+    "transitions":[{"from":"walk","to":"jump","when":[{"parameter":"jump"}],"blend":1}],
+    "events":{"walk":[{"name":"start","time":0},{"name":"mid","time":0.255}],"jump":[{"name":"takeoff","time":0}]}}"##
+
+fn stride_graph_text() -> str { STRIDE_GRAPH.clone() }
+
+priv struct FiredMark {
+    tick: u32
+    name: str
+    clip: str
+    weight: f32
+}
+
+/// Plays on and writes down all that is told.
+priv fn GraphPlay.listen(mut p: GraphPlay, ticks: u32, mut log: Vec<FiredMark>) -> GraphMachine needs { std.test.Asserts } {
+    for _ in 0u32..ticks {
+        let m = p.run(1u32)
+        for i in 0u64..m.events.len() {
+            let e: view GraphEvent = m.events[i]
+            assert e.at > 0.0f32 && e.at <= 1.0f32 && (i == 0u64 || m.events[i - 1u64].at <= e.at)
+            log.push(FiredMark { tick: p.tick, name: e.name.clone(), clip: e.clip.clone(), weight: e.weight })
+        }
+    }
+    p.machine()
+}
+
+priv fn ticks_of(log: [FiredMark], name: str) -> Vec<u32> { [e.tick for e in log if e.name == name] }
+
+priv fn marks_in(log: [FiredMark]) -> str {
+    let out = ""
+    for e in log { out.push("${e.name} ") }
+    out
+}
+
+test "a marker is told once, in the tick that passes it" {
+    let p = graph_play(STRIDE_GRAPH)
+    let log: Vec<FiredMark> = []
+    // A state that starts at zero meets the marker there.
+    let m = p.listen(1u32, mut log)
+    assert m.events == [GraphEvent { name: "start", state: "walk", clip: "walk", time: 0.0f32, at: 1.0f32, weight: 1.0f32 }]
+    // One on the edge of a tick belongs to the tick that reaches it.
+    assert p.listen(14u32, mut log).events.is_empty()
+    m = p.listen(1u32, mut log)
+    assert m.clock == 0.25f32 && m.events.len() == 1u64 && m.events[0u64].name == "left" && m.events[0u64].time == 0.25f32 && m.events[0u64].at == 1.0f32
+    // One inside a tick says where: 0.255 s is 0.3 of the way from 0.25.
+    m = p.listen(1u32, mut log)
+    assert m.events[0u64].name == "mid" && std.f32.abs(m.events[0u64].at - 0.3f32) < 1.0e-4f32 && m.events[0u64].weight == 1.0f32
+    // Each of them once in each round, that on the seam too.
+    let _ = p.listen(164u32, mut log)
+    assert ticks_of(log, "left") == [16u32, 76u32, 136u32] && ticks_of(log, "mid") == [17u32, 77u32, 137u32]
+    assert ticks_of(log, "right") == [46u32, 106u32, 166u32] && ticks_of(log, "start") == [1u32, 61u32, 121u32, 181u32]
+
+    // A clock that stands tells nothing, and one with an odd rate each marker once in a round.
+    log.clear()
+    p.rate = 0.0f32
+    let _ = p.listen(30u32, mut log)
+    assert log.is_empty()
+    p.rate = 0.37f32
+    m = p.listen(1622u32, mut log)
+    assert m.cycles == 13u32
+    for name in ["start", "left", "mid", "right"] { assert ticks_of(log, name).len() == 10u64 }
+    // Several rounds in one tick tell of every pass.
+    p.rate = 32.0f32
+    p.send("{\"enter\":\"walk\"}")
+    let _ = p.listen(1u32, mut log)
+    log.clear()
+    m = p.listen(31u32, mut log)
+    assert m.cycles == 16u32 && ticks_of(log, "left").len() == 17u64 && ticks_of(log, "right").len() == 16u64 && ticks_of(log, "start").len() == 16u64
+    let fast = graph_play(STRIDE_GRAPH.replace("\"walk\":{\"clip\":\"walk\"}", "\"walk\":{\"clip\":\"walk\",\"speed\":32}"))
+    fast.rate = 32.0f32
+    m = fast.listen(2u32, mut log)
+    assert m.events.len() > 64u64 && m.events.len() < GRAPH_MAX_FIRED
+    // Far too many are cut off at the limit, the last ones first.
+    let dense = ""
+    for i in 0u64..40u64 { dense.push("${if i > 0u64 { "," } else { "" }}{\"name\":\"m_${i}\",\"time\":${i.to_f32() * 0.02f32}}") }
+    let full = graph_play(STRIDE_GRAPH.replace("\"walk\":{\"clip\":\"walk\"}", "\"walk\":{\"clip\":\"walk\",\"speed\":32}").replace("{\"name\":\"start\",\"time\":0},{\"name\":\"mid\",\"time\":0.255}", dense))
+    full.rate = 32.0f32
+    assert full.listen(2u32, mut log).events.len() == GRAPH_MAX_FIRED
+}
+
+test "a transition and a jump tell only of what was played" {
+    let p = graph_play(STRIDE_GRAPH)
+    let log: Vec<FiredMark> = []
+    let _ = p.listen(15u32, mut log)
+    // The trigger falls into the tick that goes over `left`, which still belongs to the walk. The jump begins on
+    // its first frame and is not seen yet.
+    p.send("{\"fire\":[\"jump\"]}")
+    let m = p.listen(1u32, mut log)
+    assert m.state == "jump" && m.events.len() == 2u64
+    assert m.events[0u64].name == "left" && m.events[0u64].state == "walk" && m.events[0u64].weight == 1.0f32
+    assert m.events[1u64].name == "takeoff" && m.events[1u64].state == "jump" && m.events[1u64].weight == 0.0f32
+    // The walk goes on under the fade and passes `mid` and `right`. What fades out tells nothing.
+    log.clear()
+    m = p.listen(40u32, mut log)
+    assert marks_in(log) == "apex land " && log[0u64].tick == 31u32 && log[1u64].tick == 46u32 && log[0u64].weight > 0.0f32 && log[0u64].weight < 1.0f32
+    assert m.ended
+
+    // To jump into a clip leaves out what lies before, and tells of what lies right there.
+    log.clear()
+    p.send("{\"enter\":{\"state\":\"walk\",\"offset\":0.5}}")
+    let _ = p.listen(1u32, mut log)
+    assert log.is_empty()
+    let _ = p.listen(20u32, mut log)
+    assert marks_in(log) == "right "
+    log.clear()
+    p.send("{\"enter\":{\"state\":\"walk\",\"offset\":0.25}}")
+    m = p.listen(1u32, mut log)
+    assert m.clock == 0.25f32 && marks_in(log) == "left "
+    let _ = p.listen(1u32, mut log)
+    assert marks_in(log) == "left mid "
+    log.clear()
+    p.send("{\"reset\":true}")
+    let _ = p.listen(1u32, mut log)
+    assert marks_in(log) == "start "
+}
+
+/// One whole play of the blend at this speed
+priv fn one_play(marks: str, speed: f32) -> Vec<FiredMark> needs { std.test.Asserts } {
+    let p = graph_play(STRIDE_GRAPH.replace("\"entry\":\"walk\"", "\"entry\":\"gait\"").replace("\"kind\":\"1d\",", "\"kind\":\"1d\",${marks}"))
+    p.send("{\"set\":{\"speed\":${speed}}}")
+    let log: Vec<FiredMark> = []
+    while p.tick < 200u32 && p.listen(1u32, mut log).cycles == 0u32 {}
+    log
+}
+
+test "a blend tells of the clip that is seen most, of all of them or of none" {
+    let most = one_play("", 1.5f32)
+    assert marks_in(most) == "start left mid right start "
+    for e in most { assert e.clip == "walk" && e.weight == 0.75f32 }
+    let other = one_play("\"events\":\"dominant\",", 2.5f32)
+    assert marks_in(other) == "left right "
+    for e in other { assert e.clip == "run" }
+    let all = one_play("\"events\":\"all\",", 1.5f32)
+    let run = [e.weight for e in all if e.clip == "run"]
+    assert run == [0.25f32, 0.25f32] && all.len() == 7u64
+    // Both feet come down in the same order in either clip.
+    let feet = ""
+    for e in all { if e.name == "left" || e.name == "right" { feet.push("${e.name} ") } }
+    assert feet == "left left right right "
+    assert one_play("\"events\":\"none\",", 1.5f32).is_empty()
+}
+
+test "events are checked against the graph and the model" {
+    let edit = |from: str, to: str| -> str {
+        let changed = STRIDE_GRAPH.replace(from, to)
+        if changed == STRIDE_GRAPH { return "nothing was changed" }
+        match graph_from(changed) { .Ok(_) => "", .Err(why) => why.clone() }
+    }
+    assert graph_from(STRIDE_GRAPH) is .Ok(_)
+    assert edit("\"jump\":[{\"name\":\"takeoff\"", "\"swim\":[{\"name\":\"takeoff\"").contains("events.swim: no state plays this clip")
+    assert edit("\"name\":\"start\"", "\"name\":\"two words\"").contains("events.walk[0].name")
+    assert edit("\"name\":\"start\",\"time\":0", "\"name\":\"start\",\"time\":-1").contains("events.walk[0].time")
+    assert edit("\"name\":\"start\",\"time\":0", "\"name\":\"start\",\"time\":0,\"frame\":3").contains("events.walk[0]")
+    assert edit("\"kind\":\"1d\",", "\"kind\":\"1d\",\"events\":\"loudest\",").contains("blends.gait.events")
+    // Whether a time lies within the clip is known only with a model.
+    let late = graph_from(STRIDE_GRAPH.replace("\"name\":\"takeoff\",\"time\":0", "\"name\":\"takeoff\",\"time\":0.75"))
+    let .Ok(g) = late else { assert false; return }
+    assert g.fits(graph_clips()) is .Err(why) && why.contains("takeoff") && why.contains("past the end of clip jump")
+}

@@ -1,0 +1,103 @@
+/// Tests of what plants put on the card, without a card.
+namespace pe_vegetation_render
+
+/// A device that only writes down what it is told, and a picture on it
+priv struct PictureRoom {
+    dev: pe_gpu_abi.GpuDevice
+    ctx: pe_render.PainterStageCtx
+    /// What stands on the card before the plugin
+    base: u64
+}
+
+priv fn picture_room() -> PictureRoom fails { pe_gpu_abi.AbiError } {
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 1u64)
+    dev.begin_frame()
+    let layout = pe_render.plugin_frame_layout(mut dev)?
+    let block = dev.create_buffer("frame", gpu.BufferDesc { size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM) })?
+    let group = dev.create_bind_group(layout.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [pe_render.whole(0u32, block)])?
+    let image = dev.create_image("colour", pe_gpu_abi.ImageDesc { width: 64u32, height: 64u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT })?
+    let view = dev.create_image_view(image, pe_gpu_abi.ViewDesc { format: pe_gpu_abi.FMT_RGBA16FLOAT, dimension: pe_gpu_abi.VIEW_2D })?
+    let ctx = pe_render.PainterStageCtx {
+        stage: .Opaque, frame_layout: layout, frame_group: group, frame_buf: block, color_image: image, color_view: view
+        motion_view: view, depth_view: view, width: 64u32, height: 64u32, turn: 0u64
+        pass_ctx: pe_plugin.RenderPassCtx { color_view_id: view.id, depth_view_id: view.id, width: 64u32, height: 64u32, origin: pe_math.Vec3.zero() }
+        path_shown: false
+    }
+    let base = dev.leases.live_count()
+    PictureRoom { dev: move dev, ctx, base }
+}
+
+/// The stages of one picture, and how many dispatches and draws they recorded
+priv fn PictureRoom.picture(mut r: PictureRoom, p: VegetationPresentation) -> (u32, u32) fails { pe_gpu_abi.AbiError } {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    for stage in [pe_plugin.RenderStage.PreCompute, .VertexDeform, .PreShadow, .Opaque, .SkyAndAtmosphere, .Translucent, .PostLinear, .Overlay] {
+        r.ctx.stage = stage
+        p.encode(stage, r.ctx, mut e)
+    }
+    let done = (e.stream.compute_dispatches, e.stream.draw_calls)
+    assert pe_gpu_abi.validate_command_words(e.stream.cmds.view_of()) is .Some(_)
+    let fence = r.dev.queue_submit(e)?
+    let _ = r.dev.complete_fence(fence)
+    done
+}
+
+/// What a renderer refused, or nothing
+priv fn told(r: Result<(), str>) -> str { match r { .Ok(_) => "", .Err(why) => why.clone() } }
+
+priv fn PictureRoom.more(r: PictureRoom) -> u64 { r.dev.leases.live_count() - r.base }
+
+test "a game without plants puts nothing on the card" {
+    let r = picture_room()?
+    let p = VegetationPresentation {}
+    let none = pe_vegetation.VegetationState.default()
+    let frame = pe_plugin.FrameView.default()
+    assert p.precompile(mut r.dev, r.ctx.frame_layout, none) is .Ok(_)
+    assert p.prepare(mut r.dev, r.ctx.frame_layout, none, frame) is .Ok(_)
+    assert !p.active && !none.has_picture()
+    assert r.picture(p)? == (0u32, 0u32)
+    assert r.more() == 0u64
+}
+
+test "plants are culled once and drawn twice, and grow without leaving anything behind" {
+    let r = picture_room()?
+    let p = VegetationPresentation {}
+    let sim = pe_vegetation.build_demo_vegetation_state()
+    let frame = pe_plugin.FrameView.default()
+    assert sim.has_picture()
+    std.test.assert_eq("the first picture", told(p.prepare(mut r.dev, r.ctx.frame_layout, sim, frame)), "")
+    assert p.active
+    // Which tufts are in view, their shade on each other, and the tufts
+    assert r.picture(p)? == (1u32, 2u32)
+    let held = r.more()
+    assert held > 0u64
+    std.test.assert_eq("the next one", told(p.prepare(mut r.dev, r.ctx.frame_layout, sim, frame)), "")
+    assert r.more() == held
+    // No ray finds the tufts.
+    r.ctx.path_shown = true
+    assert r.picture(p)? == (0u32, 0u32)
+    r.ctx.path_shown = false
+
+    let one = sim.gpu_instances.view()[0u64]
+    let more = sim.gpu_instances.edit()
+    while more[0u64].len() < 40_000u64 { more[0u64].push(one) }
+    sim.gpu_instances_generation += 1u64
+    std.test.assert_eq("after growing", told(p.prepare(mut r.dev, r.ctx.frame_layout, sim, frame)), "")
+    assert p.plants.bytes() >= 40_000u64 * TUFT_BYTES && p.seen.bytes() >= 40_000u64 * TUFT_BYTES
+    assert r.picture(p)? == (1u32, 2u32)
+    std.test.assert_eq("${r.more()} things on the card after ${held}", r.more(), held)
+
+    p.retire_all(mut r.dev)
+    assert !p.active && r.more() == 0u64
+}
+
+test "more tufts than a card can bind are refused by name" {
+    let r = picture_room()?
+    let p = VegetationPresentation {}
+    let sim = pe_vegetation.build_demo_vegetation_state()
+    let one = sim.gpu_instances.view()[0u64]
+    let all = sim.gpu_instances.edit()
+    all[0u64] = Vec.filled<pe_vegetation.GpuFoliageInstance>(pe_render.MOST_ROW_BYTES / TUFT_BYTES + 1u64, one)
+    let .Err(why) = p.prepare(mut r.dev, r.ctx.frame_layout, sim, pe_plugin.FrameView.default()) else { assert false; return }
+    assert why.contains("maxGpuInstances")
+    assert !p.active && r.more() == 0u64
+}

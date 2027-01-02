@@ -1,0 +1,220 @@
+/// Draws the plants of the vegetation plugin as tufts of bent blades: one for each living plot, and those
+/// of canopies, stands and ground cover. A program on the card picks the tufts in view, and they shade
+/// each other from a small map of their own.
+///
+/// Nothing exists on the card before the first plant.
+namespace pe_vegetation_render
+
+priv const VEG_UNIFORM_BYTES: u64 = 128u64
+/// A tuft, both as the simulation gives it and as the program on the card keeps it
+priv const TUFT_BYTES: u64 = 64u64
+/// Tufts that one workgroup looks at, and the workgroups that one dispatch can have. It goes round again
+/// for more.
+priv const CULL_GROUP: u32 = 64u32
+priv const MOST_GROUPS: u32 = 65_535u32
+
+/// What lies in the small map of shade, and how it is read
+priv struct TuftShade {
+    image: pe_gpu_abi.Image
+    view: pe_gpu_abi.ImageView
+    nearer: pe_gpu_abi.Sampler
+}
+
+/// The plants of one game in its pictures
+pub struct VegetationPresentation {
+    /// Whether the next picture shows any
+    pub active: bool = false
+    frame: Option<pe_render.PluginFrameKey> = .None
+    count: u32 = 0u32
+    uniform: Option<pe_gpu_abi.Buffer> = .None
+    shade: Option<TuftShade> = .None
+    plants: pe_render.RowStore = pe_render.RowStore {}
+    bends: pe_render.RowStore = pe_render.RowStore {}
+    seen: pe_render.RowStore = pe_render.RowStore {}
+    /// How many tufts the card found in view
+    args: pe_render.RowStore = pe_render.RowStore {}
+    cull: Option<pe_render.RowProgram> = .None
+    cast: Option<pe_render.PluginProgram> = .None
+    draw: Option<pe_render.PluginProgram> = .None
+    /// The plants that the card has
+    written: Option<u64> = .None
+    /// The wind and the time of the picture before
+    wind: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    seconds: f32 = 0.0f32
+}
+
+/// Lets go of everything on the card.
+pub fn VegetationPresentation.retire_all(mut p: VegetationPresentation, mut d: pe_gpu_abi.GpuDevice) {
+    if p.cull is .Some(w) { w.retire(mut d) }
+    if p.cast is .Some(w) { w.retire(mut d) }
+    if p.draw is .Some(w) { w.retire(mut d) }
+    if p.uniform is .Some(u) { let _ = d.retire_resource(u.lease) }
+    if p.shade is .Some(s) {
+        for lease in [s.nearer.lease, s.view.lease, s.image.lease] { let _ = d.retire_resource(lease) }
+    }
+    p.plants.retire(mut d)
+    p.bends.retire(mut d)
+    p.seen.retire(mut d)
+    p.args.retire(mut d)
+    p = VegetationPresentation {}
+}
+
+priv fn plants_of(sim: pe_vegetation.VegetationState) -> u64 {
+    if sim.config.view().active { sim.gpu_instances.view().len() } else { 0u64 }
+}
+
+/// The programs belong to one device and one layout of the frame. Others start anew.
+fn VegetationPresentation.settle(
+    mut p: VegetationPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+) -> pe_gpu_abi.Buffer fails { pe_gpu_abi.AbiError } {
+    let frame = pe_render.PluginFrameKey.of(d, layout)
+    if p.frame != .Some(frame) {
+        p.retire_all(mut d)
+        p.frame = .Some(frame)
+    }
+    if p.uniform is .Some(held) && p.shade is .Some(_) { return held }
+    let made = d.create_buffer("plant frame", gpu.BufferDesc {
+        size: VEG_UNIFORM_BYTES
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    p.uniform = .Some(made)
+    let image = d.create_image("shade of plants", pe_gpu_abi.ImageDesc {
+        width: SELF_SHADOW_SIZE, height: SELF_SHADOW_SIZE
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+    })?
+    let view = d.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let nearer = d.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, compare: pe_gpu_abi.CMP_GREATER_EQUAL
+    })?
+    p.shade = .Some(TuftShade { image, view, nearer })
+    made
+}
+
+fn VegetationPresentation.link(
+    mut p: VegetationPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+) fails { pe_plugin.PluginError } {
+    let (here, vertex, fragment) = (pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.STAGE_FRAGMENT)
+    let (rows, filled) = (pe_gpu_abi.BIND_READ_STORAGE, pe_gpu_abi.BIND_STORAGE)
+    if p.cull is .None {
+        p.cull = .Some(pe_render.RowProgram.new(mut d, "plants in view", .Some(layout), [
+            pe_gpu_abi.Slot.buffer(0u32, here, pe_gpu_abi.BIND_UNIFORM)
+            pe_gpu_abi.Slot.buffer(1u32, here, rows)
+            pe_gpu_abi.Slot.buffer(2u32, here, rows)
+            pe_gpu_abi.Slot.buffer(3u32, here, filled)
+            pe_gpu_abi.Slot.buffer(4u32, here, filled)
+        ], pe_vegetation.veg_with_common(pe_vegetation.RAW_WGSL_CULL_COMPACT))?)
+    }
+    if p.cast is .None {
+        p.cast = .Some(pe_render.PluginProgram.new(mut d, "shade of plants", layout, [
+            pe_gpu_abi.Slot.buffer(0u32, vertex, pe_gpu_abi.BIND_UNIFORM)
+            pe_gpu_abi.Slot.buffer(1u32, vertex, rows)
+        ], pe_vegetation.veg_with_common(pe_vegetation.RAW_WGSL_SHADOW_CAST), .Depth)?)
+    }
+    if p.draw is .None {
+        p.draw = .Some(pe_render.PluginProgram.new(mut d, "plants", layout, [
+            pe_gpu_abi.Slot.buffer(0u32, vertex | fragment, pe_gpu_abi.BIND_UNIFORM)
+            pe_gpu_abi.Slot.buffer(1u32, vertex, rows)
+            pe_gpu_abi.Slot.texture(2u32, fragment, pe_gpu_abi.SAMPLE_DEPTH, pe_gpu_abi.VIEW_2D)
+            pe_gpu_abi.Slot.sampler(3u32, fragment, pe_gpu_abi.SAMPLER_COMPARISON)
+        ], pe_vegetation.veg_with_common(pe_vegetation.RAW_WGSL_FOLIAGE_DRAW))?)
+    }
+}
+
+/// Has the programs made that the plants of a level need, while the level opens.
+pub fn VegetationPresentation.precompile(
+    mut p: VegetationPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout, sim: pe_vegetation.VegetationState,
+) -> Result<(), str> {
+    if plants_of(sim) == 0u64 { return .Ok(()) }
+    let _ = p.settle(mut d, layout) catch { why => return .Err("prepare the plants: ${why}") }
+    p.link(mut d, layout) catch { why => return .Err("compile the programs of plants: ${why}") }
+    .Ok(())
+}
+
+/// Has the programs made for plants that could still grow. Whether they were missing.
+pub fn VegetationPresentation.prepare_next_program(
+    mut p: VegetationPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+) -> Result<bool, str> {
+    let _ = p.settle(mut d, layout) catch { why => return .Err("prepare the plants: ${why}") }
+    if p.cull is .Some(_) && p.cast is .Some(_) && p.draw is .Some(_) { return .Ok(false) }
+    p.link(mut d, layout) catch { why => return .Err("compile the programs of plants: ${why}") }
+    .Ok(true)
+}
+
+/// Takes in the plants as they are now.
+pub fn VegetationPresentation.prepare(
+    mut p: VegetationPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+    sim: pe_vegetation.VegetationState, frame: pe_plugin.FrameView,
+) -> Result<(), str> {
+    p.active = false
+    let count = plants_of(sim)
+    if count == 0u64 { return .Ok(()) }
+    if count * TUFT_BYTES > pe_render.MOST_ROW_BYTES {
+        return .Err("the vegetation has ${count} tufts, and a picture can show ${pe_render.MOST_ROW_BYTES / TUFT_BYTES}: lower vegetation.budgets.maxGpuInstances")
+    }
+    let uniform = p.settle(mut d, layout) catch { why => return .Err("prepare the plants: ${why}") }
+    p.count = count.to_u32()
+    p.link(mut d, layout) catch { why => return .Err("compile the programs of plants: ${why}") }
+    p.fill(mut d, uniform, sim) catch { why => return .Err("upload the plants: ${why}") }
+    let cut = frame.reset || frame.camera_cut || frame.restart
+    let (wind, seconds) = if cut { (sim.resolved_wind, frame.time_seconds) } else { (p.wind, p.seconds) }
+    let now = veg_uniform(sim, frame, wind, seconds, [p.count, sim.gpu_bend_sources.len().to_u32(), p.count])
+    let bytes = std.pod.to_bytes<VegUniformGpu>(now)
+    d.queue_write_buffer(uniform, 0u32, bytes.view_of()) catch { why => return .Err("upload the plants: ${why}") }
+    p.wind = sim.resolved_wind
+    p.seconds = frame.time_seconds
+    p.active = true
+    .Ok(())
+}
+
+/// Uploads plants that the card has not seen, and binds the stores.
+fn VegetationPresentation.fill(
+    mut p: VegetationPresentation, mut d: pe_gpu_abi.GpuDevice, uniform: pe_gpu_abi.Buffer, sim: pe_vegetation.VegetationState,
+) fails { pe_gpu_abi.AbiError } {
+    let room = p.count.to_u64() * TUFT_BYTES
+    let more = p.plants.fit(mut d, "plants", room)?
+    let wider = p.seen.fit(mut d, "plants in view", room)?
+    let pressed = p.bends.fit(mut d, "what bends plants", sim.gpu_bend_sources.len() * 32u64)?
+    let counted = p.args.fit(mut d, "number of plants in view", 16u64, gpu.BUF_INDIRECT)?
+    let now = pe_render.whole(0u32, uniform)
+    if p.cull is .Some(cull) && (more || wider || pressed || counted || cull.unbound()) {
+        p.cull = .Some(cull.bound(mut d, [now, p.plants.entry(1u32), p.bends.entry(2u32), p.seen.entry(3u32), p.args.entry(4u32)])?)
+    }
+    if p.cast is .Some(cast) && (wider || cast.unbound()) { p.cast = .Some(cast.bound(mut d, [now, p.seen.entry(1u32)])?) }
+    if p.draw is .Some(draw) && p.shade is .Some(shade) && (wider || draw.unbound()) {
+        p.draw = .Some(draw.bound(mut d, [
+            now, p.seen.entry(1u32), pe_render.view(2u32, shade.view), pe_render.sampler(3u32, shade.nearer)
+        ])?)
+    }
+    if more || p.written != .Some(sim.gpu_instances_generation) {
+        p.plants.write(mut d, pe_vegetation.pack_gpu_instances_pod_bytes(sim.gpu_instances.view().view_of()).view_of())?
+        p.written = .Some(sim.gpu_instances_generation)
+    }
+    p.bends.write(mut d, pe_vegetation.pack_gpu_bends_pod_bytes(sim.gpu_bend_sources.view_of()).view_of())?
+    // The program on the card counts up from no tuft at all.
+    let none = std.pod.to_bytes<VegDrawIndirectArgsGpu>(VegDrawIndirectArgsGpu {
+        vertex_count: BLADE_VERTICES, instance_count: 0u32, first_vertex: 0u32, first_instance: 0u32
+    })
+    p.args.write(mut d, none.view_of())?
+}
+
+/// Takes part in the passes of a picture. A path-traced one shows no tufts, as its rays find none.
+pub fn VegetationPresentation.encode(
+    p: VegetationPresentation, stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    if !p.active || ctx.path_shown { return }
+    if stage == .PreCompute && p.cull is .Some(cull) {
+        let groups = (p.count + CULL_GROUP - 1u32) / CULL_GROUP
+        ctx.fill_rows(mut enc, "plants in view", cull, if groups < MOST_GROUPS { groups } else { MOST_GROUPS })
+    }
+    if stage == .PreShadow && p.cast is .Some(cast) && p.shade is .Some(shade) {
+        pe_render.begin_plugin_depth(mut enc, "shade of plants", shade.view)
+        ctx.draw_counted(mut enc, cast, p.args)
+        enc.end_render_pass()
+    }
+    if stage == .Opaque && p.draw is .Some(draw) {
+        ctx.begin_surfaces(mut enc, "plants")
+        ctx.draw_counted(mut enc, draw, p.args)
+        enc.end_render_pass()
+    }
+}

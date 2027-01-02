@@ -1,0 +1,129 @@
+/// Draws the textures of the first UV set of a mesh into the atlas of its lightmap.
+namespace pe_importers
+
+/// The textures of a material while it is cooked.
+struct SurfaceImages {
+    color: Option<DecodedModelImage>
+    orm: Option<DecodedModelImage>
+    normal: Option<DecodedModelImage>
+    occlusion: Option<DecodedModelImage>
+    emissive: Option<DecodedModelImage>
+}
+
+/// Puts one of `edge` texels in the coordinates of the lightmap in the place of each texture of the first set. The
+/// light itself stays as it is. `flip` is for a normal map whose green points down.
+fn SurfaceImages.draw(mut maps: SurfaceImages, layout: LightmapLayout, mesh: ImportMesh, edge: u32, flip: bool) fails { ImportError } {
+    let still = UvTransform.identity()
+    redraw(mut maps.color, mesh, layout.color, edge, .None)?
+    redraw(mut maps.orm, mesh, layout.orm, edge, .None)?
+    redraw(mut maps.normal, mesh, still, edge, .Some(flip))?
+    if !layout.occlusion { redraw(mut maps.occlusion, mesh, still, edge, .None)? }
+    if !layout.emissive { redraw(mut maps.emissive, mesh, layout.emission, edge, .None)? }
+}
+
+@inline
+priv fn plane_cross(a: pe_math.Vec2, b: pe_math.Vec2) -> f32 { a.x * b.y - a.y * b.x }
+
+/// The color between the four texels around `uv`. The image repeats.
+priv fn DecodedModelImage.between(image: DecodedModelImage, uv: pe_math.Vec2) -> [u8; 4] {
+    let (w, h) = (image.width.to_i64(), image.height.to_i64())
+    let px = (uv.x - std.f32.floor(uv.x)) * image.width.to_f32() - 0.5f32
+    let py = (uv.y - std.f32.floor(uv.y)) * image.height.to_f32() - 0.5f32
+    let (fx, fy) = (px - std.f32.floor(px), py - std.f32.floor(py))
+    let x0 = (std.f32.floor(px).to_i64() + w) % w
+    let y0 = (std.f32.floor(py).to_i64() + h) % h
+    let (x1, y1) = ((x0 + 1i64) % w, (y0 + 1i64) % h)
+    let (a, b) = ((y0 * w + x0).to_u64() * 4u64, (y0 * w + x1).to_u64() * 4u64)
+    let (c, d) = ((y1 * w + x0).to_u64() * 4u64, (y1 * w + x1).to_u64() * 4u64)
+    let out = [0u8; 4]
+    for k in 0u64..4u64 {
+        let upper = image.rgba[a + k].to_f32() * (1.0f32 - fx) + image.rgba[b + k].to_f32() * fx
+        let lower = image.rgba[c + k].to_f32() * (1.0f32 - fx) + image.rgba[d + k].to_f32() * fx
+        out[k] = pe_math.f32_clamp(std.f32.round(upper * (1.0f32 - fy) + lower * fy), 0.0f32, 255.0f32).to_u8()
+    }
+    out
+}
+
+/// Turns the normal of a texel into the frame of the atlas.
+priv fn turned_normal(texel: [u8; 4], turn: AtlasRotation, flip: bool) -> [u8; 4] {
+    let green = if flip { 255u8 - texel[1u64] } else { texel[1u64] }
+    let old = pe_math.Vec2.new(texel[0u64].to_f32(), green.to_f32())
+        .sub(pe_math.Vec2.splat(128.0f32)).div(pe_math.Vec2.splat(127.0f32)).max(pe_math.Vec2.splat(-1.0f32))
+    let up = std.f32.sqrt(pe_math.f32_max(1.0f32 - old.length_squared(), 0.035f32))
+    let n = art.vec3_normalize_or(turn.rotate(old).extend(up), pe_math.Vec3.unit_z())
+    let x = std.f32.round(n.x * 127.0f32 + 128.0f32).to_u8()
+    let y = std.f32.round(n.y * 127.0f32 + 128.0f32).to_u8()
+    [x, if flip { 255u8 - y } else { y }, texel[2u64], texel[3u64]]
+}
+
+/// Draws one texture, if there is one. `normal` is given for a normal map, and says whether its green points down.
+priv fn redraw(mut slot: Option<DecodedModelImage>, mesh: ImportMesh, move_by: UvTransform, edge: u32, normal: Option<bool>) fails { ImportError } {
+    let .Some(given) = std.mem.replace(mut slot, .None) else { return }
+    let .Some(from) = mesh.mapping else { fail .InvalidData { reason: "missing TEXCOORD_0 for lightmapped surface channels" } }
+    // As any other texture of the model, it is read at the size that the settings want.
+    let image = if mo_max_u32(given.width, given.height) > edge { mo_shrink_to_edge(given, edge) } else { move given }
+    let side = edge.to_u64()
+    let size = pe_math.Vec2.splat(edge.to_f32())
+    let drawn = Vec.filled<u8>(side * side * 4u64, 0u8)
+    let covered = Vec.filled<bool>(side * side, false)
+    let active = Vec.new<u32>()
+    for t in 0u64..mesh.triangle_count() {
+        let surface = mesh_triangle(mesh, from.surface.view_of(), t)
+        // The mesh has the second set in the place of the first already.
+        let to = mesh_triangle(mesh, mesh.uv0.view_of(), t)
+        let turn = AtlasRotation { x: pe_math.Vec2.unit_x(), y: pe_math.Vec2.unit_y() }
+        if normal is .Some(_) {
+            let points = [pe_math.Vec3.zero(); 3]
+            for k in 0u64..3u64 { points[k] = pe_math.Vec3.from_array(mesh.positions[mesh.indices[t * 3u64 + k].to_u64()]) }
+            let .Some(found) = atlas_reorient(points, surface, to) else {
+                fail .InvalidData { reason: "degenerate tangent frame on lightmapped normal texture" }
+            }
+            turn = found
+        }
+        let a = to[0u64].mul(size)
+        let ab = to[1u64].mul(size).sub(a)
+        let ac = to[2u64].mul(size).sub(a)
+        let det = plane_cross(ab, ac)
+        let (lo, hi) = texel_bounds(to, edge)
+        for y in lo[1u64]..hi[1u64] {
+            for x in lo[0u64]..hi[0u64] {
+                let i = y * side + x
+                if covered[i] { continue }
+                let p = pe_math.Vec2.new(x.to_f32() + 0.5f32, y.to_f32() + 0.5f32).sub(a)
+                let u = plane_cross(p, ac) / det
+                let v = plane_cross(ab, p) / det
+                if u < -1e-6f32 || v < -1e-6f32 || u + v > 1.000001f32 { continue }
+                let uv = move_by.apply(surface[0u64].scale(1.0f32 - u - v).add(surface[1u64].scale(u)).add(surface[2u64].scale(v)))
+                if !uv.is_finite() { fail .InvalidData { reason: "invalid transformed surface UV" } }
+                let texel = image.between(uv)
+                if normal is .Some(flip) { texel = turned_normal(texel, turn, flip) }
+                for k in 0u64..4u64 { drawn[i * 4u64 + k] = texel[k] }
+                covered[i] = true
+                active.push(i.to_u32())
+            }
+        }
+    }
+    if active.is_empty() { fail .InvalidData { reason: "no lightmap texel coverage. Increase chart size or textureEdge" } }
+    fill_margins(mut drawn, mut covered, mut active, side)
+    slot = .Some(DecodedModelImage { width: edge, height: edge, rgba: move drawn })
+}
+
+/// Spreads the charts over the empty texels around them, so that a smaller copy of the atlas has no seams.
+priv fn fill_margins(mut drawn: Vec<u8>, mut covered: Vec<bool>, mut active: Vec<u32>, side: u64) {
+    let at = 0u64
+    while at < active.len() {
+        let i = active[at].to_u64()
+        at += 1u64
+        let (x, y) = (i % side, i / side)
+        let around = [
+            if y > 0u64 { i - side } else { i }, if y + 1u64 < side { i + side } else { i }
+            if x > 0u64 { i - 1u64 } else { i }, if x + 1u64 < side { i + 1u64 } else { i }
+        ]
+        for j in around {
+            if covered[j] { continue }
+            covered[j] = true
+            for k in 0u64..4u64 { drawn[j * 4u64 + k] = drawn[i * 4u64 + k] }
+            active.push(j.to_u32())
+        }
+    }
+}

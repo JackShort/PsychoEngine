@@ -1,0 +1,141 @@
+/// The people, plants and cloth that plugins put into a scene by themselves, beside its models.
+namespace pe_player_desktop
+
+/// Holds nothing on the card before the first of them appears.
+struct PlacedEffects {
+    // #if pe-cloth
+    sheets: pe_cloth_render.ClothSheetsPresentation = pe_cloth_render.ClothSheetsPresentation {}
+    // #endif pe-cloth
+    // #if pe-crowds
+    crowd: pe_crowds_render.CrowdsPresentation = pe_crowds_render.CrowdsPresentation {}
+    // #endif pe-crowds
+    // #if pe-vegetation
+    plants: pe_vegetation_render.VegetationPresentation = pe_vegetation_render.VegetationPresentation {}
+    // #endif pe-vegetation
+}
+
+fn PlacedEffects.retire_all(mut p: PlacedEffects, mut d: pe_gpu_abi.GpuDevice) {
+    // #if pe-cloth
+    p.sheets.retire_all(mut d)
+    // #endif pe-cloth
+    // #if pe-crowds
+    p.crowd.retire_all(mut d)
+    // #endif pe-crowds
+    // #if pe-vegetation
+    p.plants.retire_all(mut d)
+    // #endif pe-vegetation
+    let _ = p
+    let _ = d
+}
+
+/// Has the programs made for what the opening shows.
+fn PlacedEffects.precompile(
+    mut p: PlacedEffects, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout, plugins: pe_stock.DesktopPluginSet,
+) -> Result<(), str> {
+    if plugins.slots.is_empty() { return .Ok(()) }
+    // #if pe-cloth
+    if world.plugin_view(plugins.slots[0u64].cloth) is .Some(sim) { p.sheets.precompile(mut d, layout, sim.state)? }
+    // #endif pe-cloth
+    // #if pe-crowds
+    if world.plugin_view(plugins.slots[0u64].crowds) is .Some(sim) { p.crowd.precompile(mut d, layout, sim.crowds)? }
+    // #endif pe-crowds
+    // #if pe-vegetation
+    if world.plugin_view(plugins.slots[0u64].vegetation) is .Some(sim) { p.plants.precompile(mut d, layout, sim.vegetation)? }
+    // #endif pe-vegetation
+    let _ = p
+    let _ = d
+    let _ = layout
+    .Ok(())
+}
+
+/// Has one more program made for what could still appear. Whether one was missing. Plots grow by
+/// themselves, and a script or a command brings the others.
+fn PlacedEffects.prepare_next_program(
+    mut p: PlacedEffects, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout, cloth: bool, crowd: bool, plants: bool,
+) -> Result<bool, str> {
+    // #if pe-cloth
+    if cloth && p.sheets.prepare_next_program(mut d, layout)? { return .Ok(true) }
+    // #endif pe-cloth
+    // #if pe-crowds
+    if crowd && p.crowd.prepare_next_program(mut d, layout)? { return .Ok(true) }
+    // #endif pe-crowds
+    // #if pe-vegetation
+    if plants && p.plants.prepare_next_program(mut d, layout)? { return .Ok(true) }
+    // #endif pe-vegetation
+    let _ = p
+    let _ = d
+    let _ = layout
+    let _ = cloth
+    let _ = crowd
+    let _ = plants
+    .Ok(false)
+}
+
+/// Takes in what the plugins show now. Whether that is anything.
+fn PlacedEffects.prepare(
+    mut p: PlacedEffects, mut d: pe_gpu_abi.GpuDevice, painter: pe_render.Painter, picture: pe_render.Picture,
+    plugins: pe_stock.DesktopPluginSet, alpha: f32,
+) -> Result<bool, str> {
+    let any = false
+    if plugins.slots.is_empty() { return .Ok(any) }
+    // #if pe-cloth
+    let new_sheets = !p.sheets.active
+    p.sheets.active = false
+    if world.plugin_view(plugins.slots[0u64].cloth) is .Some(sim) && sim.state.has_picture() {
+        let now = placed_frame(painter, picture, sim.state.tick, alpha, new_sheets)
+        p.sheets.prepare(mut d, painter.plugin_frame_layout(), sim.state, now)?
+        any = any || p.sheets.active
+    }
+    // #endif pe-cloth
+    // #if pe-crowds
+    let new_crowd = !p.crowd.active
+    p.crowd.active = false
+    if world.plugin_view(plugins.slots[0u64].crowds) is .Some(sim) && sim.crowds.has_picture() {
+        let now = placed_frame(painter, picture, sim.crowds.tick, alpha, new_crowd)
+        p.crowd.prepare(mut d, painter.plugin_frame_layout(), sim.crowds, now)?
+        any = any || p.crowd.active
+    }
+    // #endif pe-crowds
+    // #if pe-vegetation
+    let new_plants = !p.plants.active
+    p.plants.active = false
+    if world.plugin_view(plugins.slots[0u64].vegetation) is .Some(sim) && sim.vegetation.has_picture() {
+        let now = placed_frame(painter, picture, sim.vegetation.tick, alpha, new_plants)
+        p.plants.prepare(mut d, painter.plugin_frame_layout(), sim.vegetation, now)?
+        any = any || p.plants.active
+    }
+    // #endif pe-vegetation
+    let _ = p
+    let _ = d
+    let _ = painter
+    let _ = picture
+    let _ = alpha
+    .Ok(any)
+}
+
+fn placed_frame(painter: pe_render.Painter, picture: pe_render.Picture, tick: u32, alpha: f32, fresh: bool) -> pe_plugin.FrameView {
+    let now = painter.frame_view(picture, fresh)
+    now.tick = tick
+    now.alpha = alpha
+    now.restart = fresh
+    now.origin = picture.origin.truncate()
+    now
+}
+
+fn PlacedEffects.encode(
+    p: PlacedEffects, stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    // #if pe-vegetation
+    p.plants.encode(stage, ctx, mut enc)
+    // #endif pe-vegetation
+    // #if pe-cloth
+    p.sheets.encode(stage, ctx, mut enc)
+    // #endif pe-cloth
+    // #if pe-crowds
+    p.crowd.encode(stage, ctx, mut enc)
+    // #endif pe-crowds
+    let _ = p
+    let _ = stage
+    let _ = ctx
+    let _ = enc
+}

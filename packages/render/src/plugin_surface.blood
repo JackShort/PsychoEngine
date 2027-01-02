@@ -1,0 +1,257 @@
+/// What a plugin needs to draw surfaces of its own among those of the scene: storage that grows with
+/// what it writes, programs over the frame of the painter, and a pass into the picture. Nothing here
+/// exists before a plugin asks for it.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+/// The smallest store
+priv const FIRST_ROW_BYTES: u64 = 256u64
+/// The most that every card can bind at once
+pub const MOST_ROW_BYTES: u64 = 134_217_728u64
+
+/// A storage buffer that grows to what a plugin writes into it. There is none before the first rows.
+@derive(Copy)
+pub struct RowStore {
+    pub buffer: Option<pe_gpu_abi.Buffer> = .None
+}
+
+/// Makes room for `bytes`. Whether the buffer is a new one: then what it held is gone, and the groups
+/// that bind it have to be made again. `usage` is what it is for besides storage and writing.
+pub fn RowStore.fit(
+    mut s: RowStore, mut d: pe_gpu_abi.GpuDevice, label: str, bytes: u64, usage: u32 = 0u32,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    if s.buffer is .Some(held) && bytes <= held.size { return false }
+    let size = FIRST_ROW_BYTES
+    while size < bytes { size = size * 2u64 }
+    let made = d.create_buffer(label, gpu.BufferDesc {
+        size
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | usage)
+    })?
+    s.retire(mut d)
+    s.buffer = .Some(made)
+    true
+}
+
+/// Puts `bytes` at the start. `fit` has made room for them.
+pub fn RowStore.write(s: RowStore, mut d: pe_gpu_abi.GpuDevice, bytes: [u8]) fails { pe_gpu_abi.AbiError } {
+    if bytes.is_empty() { return }
+    if s.buffer is .Some(held) { d.queue_write_buffer(held, 0u32, bytes)? }
+}
+
+/// Binds the whole store. `fit` comes first.
+pub fn RowStore.entry(s: RowStore, binding: u32) -> pe_gpu_abi.BindGroupEntry {
+    match s.buffer {
+        .Some(held) => whole(binding, held)
+        .None => pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_BUFFER, res_id: 0u32, offset: 0u32, size: 0u32 }
+    }
+}
+
+pub fn RowStore.bytes(s: RowStore) -> u64 {
+    match s.buffer { .Some(held) => held.size, .None => 0u64 }
+}
+
+pub fn RowStore.retire(mut s: RowStore, mut d: pe_gpu_abi.GpuDevice) {
+    if s.buffer is .Some(held) { let _ = d.retire_resource(held.lease) }
+    s.buffer = .None
+}
+
+// ---------------------------------------------------------------------------
+// Programs
+// ---------------------------------------------------------------------------
+
+/// How a plugin's triangles meet the picture.
+@derive(Copy, Eq, Show)
+pub enum PluginLook {
+    /// They cover what is behind them, and their motion counts.
+    Solid
+    /// They tint what is behind them by their alpha. Depth and motion stay those of the scene.
+    Tint
+    /// They go into a depth map of the plugin's own, so they have no colour and no `fs_main`.
+    Depth
+}
+
+/// A program that draws from rows of its own, with the frame of the painter at group 0 and its rows at
+/// group 1. It draws nothing before `bound` gave it rows.
+pub struct PluginProgram {
+    pipe: pe_gpu_abi.RenderPipeline
+    own: pe_gpu_abi.BindGroupLayout
+    layout: pe_gpu_abi.PipelineLayout
+    shader: pe_gpu_abi.ShaderModule
+    group: Option<pe_gpu_abi.BindGroup> = .None
+}
+
+/// `code` goes after the frame and the light of the scene. Its entry points are `vs_main` and `fs_main`,
+/// and it writes the colour to location 0 and the motion to location 1.
+pub fn PluginProgram.new(
+    mut d: pe_gpu_abi.GpuDevice, label: str, frame: pe_gpu_abi.BindGroupLayout, slots: [pe_gpu_abi.Slot],
+    code: str, look: PluginLook = .Solid,
+) -> PluginProgram fails { pe_plugin.PluginError } {
+    let text = plugin_text(label, code, look != .Depth)?
+    draw_program(mut d, label, frame, slots, text, look) catch { why => fail pe_plugin.PluginError.GpuFailed { inner: why } }
+}
+
+priv fn plugin_text(label: str, code: str, lighting: bool) -> str fails { pe_plugin.PluginError } {
+    linked_text(code, TextOptions { lighting }) catch {
+        why => fail pe_plugin.PluginError.ValidationFailed { reason: "link the program \"${label}\": ${why}" }
+    }
+}
+
+priv fn draw_program(
+    mut d: pe_gpu_abi.GpuDevice, label: str, frame: pe_gpu_abi.BindGroupLayout, slots: [pe_gpu_abi.Slot],
+    text: str, look: PluginLook,
+) -> PluginProgram fails { pe_gpu_abi.AbiError } {
+    let own = d.create_layout(slots)?
+    let layout = d.create_pipeline_layout([frame, own])?
+    let shader = d.create_shader_module(label, text)?
+    let over = pe_gpu_abi.Blend {
+        color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+        alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE }
+    }
+    let format = pe_gpu_abi.FMT_RGBA16FLOAT
+    let targets: Vec<pe_gpu_abi.Target> = match look {
+        .Solid => [pe_gpu_abi.Target { format }, pe_gpu_abi.Target { format }]
+        .Tint => [pe_gpu_abi.Target { format, blend: .Some(over) }, pe_gpu_abi.Target { format, write: 0u32 }]
+        .Depth => []
+    }
+    let pipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: label.clone(), layout: layout.id
+        vertex: shader, vertex_entry: "vs_main"
+        fragment: if look == .Depth { .None } else { .Some(shader) }, fragment_entry: "fs_main"
+        targets: move targets
+        depth: .Some(pe_gpu_abi.DepthState { write: look != .Tint })
+    })?
+    PluginProgram { pipe, own, layout, shader }
+}
+
+/// Whether it still has no rows to draw from
+pub fn PluginProgram.unbound(p: PluginProgram) -> bool { p.group is .None }
+
+/// The program with a group of `entries` in place of the one it had.
+pub fn PluginProgram.bound(
+    p: PluginProgram, mut d: pe_gpu_abi.GpuDevice, entries: [pe_gpu_abi.BindGroupEntry],
+) -> PluginProgram fails { pe_gpu_abi.AbiError } {
+    let group = d.create_bind_group(p.own.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, entries)?
+    if p.group is .Some(old) { let _ = d.retire_resource(old.lease) }
+    PluginProgram { group: .Some(group), ..p }
+}
+
+pub fn PluginProgram.retire(p: PluginProgram, mut d: pe_gpu_abi.GpuDevice) {
+    if p.group is .Some(group) { let _ = d.retire_resource(group.lease) }
+    for lease in [p.pipe.lease, p.layout.lease, p.own.lease, p.shader.lease] { let _ = d.retire_resource(lease) }
+}
+
+/// A program that fills such rows. Its entry point is `cs_main`.
+pub struct RowProgram {
+    pipe: pe_gpu_abi.ComputePipeline
+    own: pe_gpu_abi.BindGroupLayout
+    layout: pe_gpu_abi.PipelineLayout
+    shader: pe_gpu_abi.ShaderModule
+    /// Whether the frame of the painter is at group 0, before its own
+    framed: bool
+    group: Option<pe_gpu_abi.BindGroup> = .None
+}
+
+/// With a frame, `code` goes after it and finds its own group at 1. Without one it stands alone, at 0.
+pub fn RowProgram.new(
+    mut d: pe_gpu_abi.GpuDevice, label: str, frame: Option<pe_gpu_abi.BindGroupLayout>, slots: [pe_gpu_abi.Slot], code: str,
+) -> RowProgram fails { pe_plugin.PluginError } {
+    let text = if frame.is_some() { plugin_text(label, code, false)? } else { code.clone() }
+    fill_program(mut d, label, frame, slots, text) catch { why => fail pe_plugin.PluginError.GpuFailed { inner: why } }
+}
+
+priv fn fill_program(
+    mut d: pe_gpu_abi.GpuDevice, label: str, frame: Option<pe_gpu_abi.BindGroupLayout>, slots: [pe_gpu_abi.Slot], text: str,
+) -> RowProgram fails { pe_gpu_abi.AbiError } {
+    let own = d.create_layout(slots)?
+    let layout = match frame {
+        .Some(shared) => d.create_pipeline_layout([shared, own])?
+        .None => d.create_pipeline_layout([own])?
+    }
+    let shader = d.create_shader_module(label, text)?
+    let pipe = d.create_compute_pipeline(layout.id, shader, "cs_main", false)?
+    RowProgram { pipe, own, layout, shader, framed: frame.is_some() }
+}
+
+pub fn RowProgram.unbound(p: RowProgram) -> bool { p.group is .None }
+
+/// The program with a group of `entries` in place of the one it had.
+pub fn RowProgram.bound(
+    p: RowProgram, mut d: pe_gpu_abi.GpuDevice, entries: [pe_gpu_abi.BindGroupEntry],
+) -> RowProgram fails { pe_gpu_abi.AbiError } {
+    let group = d.create_bind_group(p.own.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, entries)?
+    if p.group is .Some(old) { let _ = d.retire_resource(old.lease) }
+    RowProgram { group: .Some(group), ..p }
+}
+
+pub fn RowProgram.retire(p: RowProgram, mut d: pe_gpu_abi.GpuDevice) {
+    if p.group is .Some(group) { let _ = d.retire_resource(group.lease) }
+    for lease in [p.pipe.lease, p.layout.lease, p.own.lease, p.shader.lease] { let _ = d.retire_resource(lease) }
+}
+
+// ---------------------------------------------------------------------------
+// Passes
+// ---------------------------------------------------------------------------
+
+/// Which device and which frame the programs of a plugin were made for. They hold for no other.
+@derive(Copy, Eq, Show)
+pub struct PluginFrameKey {
+    device: u64
+    layout: pe_gpu_abi.BindGroupLayout
+}
+
+pub fn PluginFrameKey.of(d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout) -> PluginFrameKey {
+    PluginFrameKey { device: d.device_gen, layout }
+}
+
+/// A pass of its own that runs `groups` workgroups of a bound program.
+pub fn PainterStageCtx.fill_rows(ctx: PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, label: str, p: RowProgram, groups: u32) {
+    let .Some(own) = p.group else { return }
+    if groups == 0u32 { return }
+    enc.begin_compute_pass(label)
+    enc.set_compute_pipeline(p.pipe)
+    if p.framed { enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, ctx.frame_group, []) }
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, if p.framed { 1u32 } else { 0u32 }, own, [])
+    enc.dispatch_workgroups(groups, 1u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Begins a pass over the picture as it is, with its motion and its depth. Every `PluginProgram` fits it.
+pub fn PainterStageCtx.begin_surfaces(ctx: PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, label: str) {
+    let colors: [pe_gpu_abi.PassColor; 2] = [
+        pe_gpu_abi.PassColor { view: ctx.color_view.id, load: pe_gpu_abi.LOAD_KEEP }
+        pe_gpu_abi.PassColor { view: ctx.motion_view.id, load: pe_gpu_abi.LOAD_KEEP }
+    ]
+    let depth = pe_gpu_abi.PassDepth { view: ctx.depth_view.id, load: pe_gpu_abi.LOAD_KEEP }
+    enc.begin_wide_pass(label, colors, .Some(depth), pe_gpu_abi.PassExtra {})
+}
+
+/// Draws `instances` of `vertices` with a bound program, in a pass that `begin_surfaces` began.
+pub fn PainterStageCtx.draw_surfaces(
+    ctx: PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, p: PluginProgram, vertices: u32, instances: u32,
+) {
+    let .Some(own) = p.group else { return }
+    if instances == 0u32 { return }
+    enc.set_render_pipeline(p.pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, ctx.frame_group, [])
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, own, [])
+    enc.draw(vertices, instances, 0u32, 0u32)
+}
+
+/// The same, with as many instances as a program of the card wrote into `counts`: the vertices, the
+/// instances, and the first of each.
+pub fn PainterStageCtx.draw_counted(ctx: PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, p: PluginProgram, counts: RowStore) {
+    let .Some(own) = p.group else { return }
+    let .Some(args) = counts.buffer else { return }
+    enc.set_render_pipeline(p.pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, ctx.frame_group, [])
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, own, [])
+    enc.draw_indirect(args, 0u32)
+}
+
+/// Begins a pass into a depth map that a plugin keeps. `PluginLook.Depth` programs fit it.
+pub fn begin_plugin_depth(mut enc: pe_gpu_abi.CommandEncoder, label: str, map: pe_gpu_abi.ImageView) {
+    enc.begin_wide_pass(label, [], .Some(pe_gpu_abi.PassDepth { view: map.id }), pe_gpu_abi.PassExtra {})
+}

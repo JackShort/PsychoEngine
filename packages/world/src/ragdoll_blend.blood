@@ -1,0 +1,360 @@
+/// The pose of bodies over the pose of the clips. Physics owns the bodies and joints (`ragdoll_drive.blood`).
+/// Here lies what it said of each bone, how much of it is seen, and the way back: when a game lets go, the
+/// last pose is held and eases out while the actor gets up. All of it is part of the pose of the actor, so a
+/// run that goes back, or stands still, blends the same without a step of the physics.
+namespace world
+
+pub const RAGDOLL_MAX_BONES: u64 = 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum RagdollPhase {
+    /// Waits for a hit that is hard enough
+    Armed
+    /// Bodies lead the bones. Their share grows over `blend_in`.
+    Simulated
+    /// The last pose of the bodies is held and eases out over `blend_out`.
+    Recovering
+}
+
+/// Where a body, or a script, has one bone
+@derive(Eq, Show)
+pub struct RagdollBone {
+    /// A node of the model by its name, or by `#index`
+    pub node: str
+    /// How the frame of the node is turned in the world
+    pub rotation: [f32; 4]
+    /// Its origin in the world. Without one it stays as far from its parent as in the clip, so no bone stretches.
+    pub translation: Option<[f32; 3]> = .None
+    pub body_region: Option<Region> = .None
+    /// What the weights give to this bone
+    pub share: f32 = 1.0f32
+}
+
+@derive(Eq, Show)
+pub struct NamedDrive {
+    pub name: str
+    pub drive: RagdollDrive
+}
+
+/// Springs that pull the joints to the pose of the clips. What is said of a bone goes before what is said of
+/// its region, and that before the rest.
+@derive(Eq, Show)
+pub struct RagdollMotors {
+    pub base: RagdollDrive
+    /// Sorted by name, like all lists here
+    pub regions: Vec<NamedDrive> = []
+    pub bones: Vec<NamedDrive> = []
+}
+
+/// How much of the pose of the bodies each bone takes, from 0 to 1
+@derive(Eq, Show)
+pub struct RagdollWeights {
+    pub base: f32 = 1.0f32
+    pub regions: Vec<NamedWeight> = []
+    pub bones: Vec<NamedWeight> = []
+}
+
+/// A hit this hard makes the actor a ragdoll.
+@derive(Eq, Show)
+pub struct RagdollTrigger {
+    /// In N·s
+    pub impulse: f32
+    /// Which parts count. All do if neither list has any.
+    pub regions: Vec<Region> = []
+    pub bones: Vec<str> = []
+    pub blend_in: f32 = 0.0f32
+    pub drive: Option<RagdollMotors> = .None
+    pub weights: Option<RagdollWeights> = .None
+    /// How much of the hit goes on to the part that it met
+    pub impulse_scale: f32 = 1.0f32
+}
+
+/// What changes seldom. Ticks share it.
+@derive(Eq, Show)
+pub struct RagdollSettings {
+    /// None while the joints hang loose
+    pub drive: Option<RagdollMotors> = .None
+    pub weights: RagdollWeights = RagdollWeights {}
+    pub trigger: Option<RagdollTrigger> = .None
+}
+
+/// The hit that began it
+@derive(Eq, Show)
+pub struct RagdollImpact {
+    pub tick: u32
+    pub impulse: f32
+    pub other: str
+    pub node: Option<str>
+    pub body_region: Option<Region>
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+}
+
+/// How to let go: the state to play, by how the body lies
+@derive(Eq, Show)
+pub struct RagdollGetUp {
+    pub node: str
+    /// Axes of that bone: out of the chest, and along the spine to the head
+    pub axis: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    pub spine: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    pub up: Option<str> = .None
+    pub down: Option<str> = .None
+}
+
+/// Where the body came to rest, for a game that moves the actor there
+@derive(Eq, Show)
+pub struct RagdollRecovery {
+    pub face_up: bool = true
+    /// The state that the graph entered
+    pub state: Option<str> = .None
+    pub position: Option<[f32; 3]> = .None
+    /// From the hips to the head along the ground, x and z
+    pub heading: [f32; 2] = [0.0f32, 1.0f32]
+}
+
+@derive(Eq, Show)
+pub struct RagdollBlend {
+    pub phase: RagdollPhase = .Simulated
+    /// How much of the bodies is seen
+    pub weight: f32 = 1.0f32
+    /// Seconds since the phase began
+    pub elapsed: f32 = 0.0f32
+    pub blend_in: f32 = 0.0f32
+    pub blend_out: f32 = 0.4f32
+    pub bones: std.Cow<Vec<RagdollBone>> = std.Cow.new(Vec.new<RagdollBone>())
+    pub recovery: Option<RagdollRecovery> = .None
+    pub impact: Option<RagdollImpact> = .None
+    pub settings: std.Cow<RagdollSettings> = std.Cow.new(RagdollSettings {})
+}
+
+priv fn drive_of(list: [NamedDrive], name: str) -> Option<RagdollDrive> {
+    for d in list { if d.name == name { return .Some(d.drive) } }
+    .None
+}
+
+fn weight_of(list: [NamedWeight], name: str) -> Option<f32> {
+    for w in list { if w.name == name { return .Some(w.value) } }
+    .None
+}
+
+/// Whether any joint is pulled at all
+pub fn RagdollMotors.pulls(m: RagdollMotors) -> bool {
+    if m.base.frequency > 0.0f32 { return true }
+    for d in m.regions { if d.drive.frequency > 0.0f32 { return true } }
+    for d in m.bones { if d.drive.frequency > 0.0f32 { return true } }
+    false
+}
+
+/// The same for the physics, which looks them up by name
+fn RagdollMotors.profile(m: RagdollMotors) -> RagdollDriveProfile {
+    let out = RagdollDriveProfile.from_drive(m.base)
+    for d in m.regions { let _ = out.region_overrides.insert(d.name.clone(), d.drive) }
+    for d in m.bones { let _ = out.bone_overrides.insert(d.name.clone(), d.drive) }
+    out
+}
+
+pub fn RagdollWeights.all_one(w: RagdollWeights) -> bool { w.base == 1.0f32 && w.regions.is_empty() && w.bones.is_empty() }
+
+pub fn RagdollWeights.of(w: RagdollWeights, node: str, body_region: Option<Region>) -> f32 {
+    if weight_of(w.bones.view_of(), node) is .Some(x) { return x }
+    if body_region is .Some(r) && weight_of(w.regions.view_of(), r.label()) is .Some(x) { return x }
+    w.base
+}
+
+pub fn RagdollTrigger.takes(t: RagdollTrigger, node: Option<str>, body_region: Option<Region>) -> bool {
+    if t.regions.is_empty() && t.bones.is_empty() { return true }
+    if body_region is .Some(r) { for want in t.regions { if want == r { return true } } }
+    if node is .Some(n) { for want in t.bones { if want == n { return true } } }
+    false
+}
+
+priv fn eased_part(elapsed: f32, duration: f32) -> f32 {
+    if duration <= 0.0f32 { return 1.0f32 }
+    let t = pe_math.f32_clamp(elapsed / duration, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+fn RagdollBlend.eased(r: RagdollBlend) -> f32 {
+    match r.phase {
+        .Armed => 0.0f32
+        .Simulated => eased_part(r.elapsed, r.blend_in)
+        .Recovering => 1.0f32 - eased_part(r.elapsed, r.blend_out)
+    }
+}
+
+/// One that waits. Without anything to wait for or to keep there is none.
+fn RagdollBlend.armed(move settings: RagdollSettings, blend_in: Option<f32>, blend_out: Option<f32>) -> Option<RagdollBlend> {
+    if settings.trigger is .None && settings.drive is .None && settings.weights.all_one() && blend_in is .None && blend_out is .None { return .None }
+    .Some(RagdollBlend {
+        phase: .Armed, weight: 0.0f32, blend_in: blend_in ?? 0.0f32, blend_out: blend_out ?? 0.4f32, settings: std.Cow.new(move settings)
+    })
+}
+
+/// Ends it at once. Answers whether it waits for the next hit, for otherwise nothing is left of it.
+fn RagdollBlend.rest(mut r: RagdollBlend) -> bool {
+    if r.settings.view().trigger is .None { return false }
+    r.phase = .Armed
+    r.elapsed = 0.0f32
+    r.weight = 0.0f32
+    r.bones = std.Cow.new(Vec.new<RagdollBone>())
+    r.recovery = .None
+    r.impact = .None
+    true
+}
+
+/// One tick. It answers false in the tick after nothing was left of it, so the last pictures still ease to zero.
+/// One with a trigger waits for the next hit instead.
+@deterministic
+fn RagdollBlend.step(mut r: RagdollBlend) -> bool {
+    if r.phase is .Armed { return true }
+    if r.phase is .Recovering && r.weight <= 0.0f32 { return r.rest() }
+    r.elapsed = advance_seconds(r.elapsed, 1.0f32)
+    r.weight = r.eased()
+    true
+}
+
+/// Gives each bone the share that the weights have for it.
+fn RagdollBlend.share_out(mut r: RagdollBlend) {
+    let settings = r.settings.clone()
+    let weights: view RagdollWeights = settings.view().weights
+    let plain = weights.all_one()
+    let wrong = for b in r.bones.view() { if b.share != (if plain { 1.0f32 } else { weights.of(b.node, b.body_region) }) { break true } } else { false }
+    if !wrong { return }
+    let own = r.bones.edit()
+    for i in 0u64..own[0u64].len() {
+        own[0u64][i].share = if plain { 1.0f32 } else { weights.of(own[0u64][i].node, own[0u64][i].body_region) }
+    }
+}
+
+/// Makes a pose ready to be kept, or says what is wrong with it.
+fn check_ragdoll_bones(mut bones: Vec<RagdollBone>) -> Result<(), str> {
+    if bones.len() > RAGDOLL_MAX_BONES { return .Err("a ragdoll pose takes at most ${RAGDOLL_MAX_BONES} bones") }
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..bones.len() {
+        let q = bones[i].rotation
+        let long = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+        let named: [u8] = bones[i].node
+        let placed = match bones[i].translation {
+            .Some(p) => std.f32.abs(p[0u64]) <= 100000.0f32 && std.f32.abs(p[1u64]) <= 100000.0f32 && std.f32.abs(p[2u64]) <= 100000.0f32
+            .None => true
+        }
+        if named.is_empty() || named.len() > 512u64 || !(long >= 0.98f32 && long <= 1.02f32) || !placed {
+            return .Err("ragdoll bone ${bones[i].node} needs a node name, a unit xyzw rotation and an optional world position within ±100000")
+        }
+        if seen.insert(bones[i].node.clone(), true) is .Some(_) { return .Err("ragdoll bone ${bones[i].node} is listed twice") }
+        // One that is a unit already stays as it is, bit for bit.
+        if std.f32.abs(long - 1.0f32) > 1.0e-6f32 {
+            let n = pe_math.Quat.from_xyzw(q[0u64], q[1u64], q[2u64], q[3u64]).normalize()
+            bones[i].rotation = [n.x, n.y, n.z, n.w]
+        }
+        if bones[i].body_region is .None { bones[i].body_region = Region.of_name(bones[i].node) }
+    }
+    .Ok(())
+}
+
+/// The pose of this tick, which must have been checked
+fn RagdollBlend.set_bones(mut r: RagdollBlend, move bones: Vec<RagdollBone>) {
+    r.bones = std.Cow.new(move bones)
+    r.share_out()
+}
+
+/// The actor, or the whole world with it, stands at `to` instead of `from` without a way there. What is held in
+/// the world goes along.
+fn RagdollBlend.move_along(mut r: RagdollBlend, from: Presentation, to: Presentation) {
+    let turned = !same_bits(from.rotation, to.rotation)
+    let turn = if turned { pe_math.Quat.from_array(to.rotation).mul_quat(pe_math.Quat.from_array(from.rotation).conjugate()).normalize() } else { pe_math.Quat.identity() }
+    let goes = |p: [f32; 3]| -> [f32; 3] {
+        let (a, b) = (from.translation, to.translation)
+        if !turned { return [p[0u64] + (b[0u64] - a[0u64]), p[1u64] + (b[1u64] - a[1u64]), p[2u64] + (b[2u64] - a[2u64])] }
+        turn.mul_vec3(pe_math.Vec3.from_array(p).sub(pe_math.Vec3.from_array(a))).add(pe_math.Vec3.from_array(b)).to_array()
+    }
+    if !r.bones.view().is_empty() {
+        let own = r.bones.edit()
+        for i in 0u64..own[0u64].len() {
+            if own[0u64][i].translation is .Some(p) { own[0u64][i].translation = .Some(goes(p)) }
+            if turned { own[0u64][i].rotation = turn.mul_quat(pe_math.Quat.from_array(own[0u64][i].rotation)).normalize().to_array() }
+        }
+    }
+    if r.recovery.take() is .Some(back) {
+        let now = move back
+        if now.position is .Some(p) { now.position = .Some(goes(p)) }
+        if turned {
+            let along = turn.mul_vec3(pe_math.vec3(now.heading[0u64], 0.0f32, now.heading[1u64]))
+            let long = std.f32.sqrt(along.x * along.x + along.z * along.z)
+            if long > 1.0e-5f32 { now.heading = [along.x / long, along.z / long] }
+        }
+        r.recovery = .Some(move now)
+    }
+    if r.impact.take() is .Some(hit) {
+        let now = move hit
+        now.point = goes(now.point)
+        if turned { now.normal = turn.mul_vec3(pe_math.Vec3.from_array(now.normal)).to_array() }
+        r.impact = .Some(move now)
+    }
+}
+
+/// A hit that was hard enough starts it.
+fn RagdollBlend.start_by_impact(mut r: RagdollBlend, move impact: RagdollImpact) {
+    let settings = r.settings.clone()
+    if settings.view().trigger is .Some(t) {
+        r.blend_in = t.blend_in
+        if t.drive is .Some(_) || t.weights is .Some(_) {
+            let own = r.settings.edit()
+            if t.drive is .Some(d) { own[0u64].drive = if d.pulls() { .Some(d.clone()) } else { .None } }
+            if t.weights is .Some(w) { own[0u64].weights = w.clone() }
+        }
+    }
+    r.phase = .Simulated
+    r.elapsed = 0.0f32
+    r.recovery = .None
+    r.impact = .Some(move impact)
+    r.weight = r.eased()
+}
+
+/// Lets go: the last pose stays and eases out. `plan` names the state to get up with.
+fn RagdollBlend.release(mut r: RagdollBlend, plan: Option<RagdollGetUp>) -> Result<(), str> {
+    let back = RagdollRecovery {}
+    if plan is .Some(g) {
+        let bones: view Vec<RagdollBone> = r.bones.view()
+        let place = for i in 0u64..bones.len() { if bones[i].node == g.node { break Option<u64>.Some(i) } } else { Option<u64>.None }
+        let .Some(at) = place else { return .Err("animation.ragdoll.getUp.node ${g.node} is not a supplied bone") }
+        let bone: view RagdollBone = bones[at]
+        let q = pe_math.Quat.from_xyzw(bone.rotation[0u64], bone.rotation[1u64], bone.rotation[2u64], bone.rotation[3u64])
+        back.face_up = q.mul_vec3(pe_math.Vec3.from_array(g.axis)).y >= 0.0f32
+        let state = if back.face_up { g.up } else { g.down }
+        back.state = state.clone()
+        back.position = bone.translation
+        let along = q.mul_vec3(pe_math.Vec3.from_array(g.spine))
+        let flat = along.x * along.x + along.z * along.z
+        if flat > 1.0e-10f32 {
+            let long = std.f32.sqrt(flat)
+            back.heading = [along.x / long, along.z / long]
+        }
+    }
+    r.phase = .Recovering
+    r.elapsed = 0.0f32
+    r.weight = r.eased()
+    r.recovery = .Some(move back)
+    .Ok(())
+}
+
+/// The same `t` of the way from the tick before. A bone turns the short way from where it was.
+fn RagdollBlend.between(mut r: RagdollBlend, before: Option<view RagdollBlend>, t: f32) {
+    let was = match before { .Some(o) => o.weight, .None => 0.0f32 }
+    r.weight = was + (r.weight - was) * t
+    let .Some(old) = before else { return }
+    let last: view Vec<RagdollBone> = old.bones.view()
+    if r.bones.shares(old.bones) || last.is_empty() { return }
+    let own = r.bones.edit()
+    for i in 0u64..own[0u64].len() {
+        // Nearly always the same bones in the same order
+        let same = if i < last.len() && last[i].node == own[0u64][i].node { Option<u64>.Some(i) }
+            else { for k in 0u64..last.len() { if last[k].node == own[0u64][i].node { break Option<u64>.Some(k) } } else { Option<u64>.None } }
+        let .Some(k) = same else { continue }
+        let (a, b) = (last[k].rotation, own[0u64][i].rotation)
+        let q = pe_math.Quat.from_xyzw(a[0u64], a[1u64], a[2u64], a[3u64]).toward(pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), t).normalize()
+        own[0u64][i].rotation = [q.x, q.y, q.z, q.w]
+        if last[k].translation is .Some(x) && own[0u64][i].translation is .Some(y) { own[0u64][i].translation = .Some(blend3(x, y, t)) }
+        own[0u64][i].share = last[k].share + (own[0u64][i].share - last[k].share) * t
+    }
+}

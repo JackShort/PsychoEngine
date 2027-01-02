@@ -1,0 +1,127 @@
+/// Tests of what a crowd puts on the card, without a card.
+namespace pe_crowds_render
+
+/// A device that only writes down what it is told, and a picture on it
+priv struct PictureRoom {
+    dev: pe_gpu_abi.GpuDevice
+    ctx: pe_render.PainterStageCtx
+    /// What stands on the card before the plugin
+    base: u64
+}
+
+priv fn picture_room() -> PictureRoom fails { pe_gpu_abi.AbiError } {
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 1u64)
+    dev.begin_frame()
+    let layout = pe_render.plugin_frame_layout(mut dev)?
+    let block = dev.create_buffer("frame", gpu.BufferDesc { size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM) })?
+    let group = dev.create_bind_group(layout.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [pe_render.whole(0u32, block)])?
+    let image = dev.create_image("colour", pe_gpu_abi.ImageDesc { width: 64u32, height: 64u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT })?
+    let view = dev.create_image_view(image, pe_gpu_abi.ViewDesc { format: pe_gpu_abi.FMT_RGBA16FLOAT, dimension: pe_gpu_abi.VIEW_2D })?
+    let ctx = pe_render.PainterStageCtx {
+        stage: .Opaque, frame_layout: layout, frame_group: group, frame_buf: block, color_image: image, color_view: view
+        motion_view: view, depth_view: view, width: 64u32, height: 64u32, turn: 0u64
+        pass_ctx: pe_plugin.RenderPassCtx { color_view_id: view.id, depth_view_id: view.id, width: 64u32, height: 64u32, origin: pe_math.Vec3.zero() }
+        path_shown: false
+    }
+    let base = dev.leases.live_count()
+    PictureRoom { dev: move dev, ctx, base }
+}
+
+/// The stages of one picture, and how many dispatches and draws they recorded
+priv fn PictureRoom.picture(mut r: PictureRoom, p: CrowdsPresentation) -> (u32, u32) fails { pe_gpu_abi.AbiError } {
+    let e = pe_gpu_abi.CommandEncoder.new()
+    for stage in [pe_plugin.RenderStage.PreCompute, .VertexDeform, .PreShadow, .Opaque, .SkyAndAtmosphere, .Translucent, .PostLinear, .Overlay] {
+        r.ctx.stage = stage
+        p.encode(stage, r.ctx, mut e)
+    }
+    let done = (e.stream.compute_dispatches, e.stream.draw_calls)
+    assert pe_gpu_abi.validate_command_words(e.stream.cmds.view_of()) is .Some(_)
+    let fence = r.dev.queue_submit(e)?
+    let _ = r.dev.complete_fence(fence)
+    done
+}
+
+/// What a renderer refused, or nothing
+priv fn told(r: Result<(), str>) -> str { match r { .Ok(_) => "", .Err(why) => why.clone() } }
+
+priv fn PictureRoom.more(r: PictureRoom) -> u64 { r.dev.leases.live_count() - r.base }
+
+/// A group with a style and this many members, and whatever else `settings` has
+priv fn crowd(settings: str, members: u32) -> pe_crowds.CrowdsState fails { pe_crowds.CrowdsError } {
+    let project = pe_crowds.CrowdProjectView.with_config(settings)
+    for i in 1u32..members + 1u32 {
+        project.entities.push(pe_crowds.CrowdEntityView {
+            id: "member${i}", translation: [i.to_f32(), 0.9f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            body: .Some(pe_crowds.CrowdBodyDesc.dynamic_sphere(0.27f32, 70.0f32))
+            member_raw: .Some("{\"id\":${i},\"group\":1}"), obstacle_raw: .None
+        })
+    }
+    let read = pe_crowds.CrowdsConfig.from_project(project)?
+    let config = match read { .Some(c) => c, .None => pe_crowds.CrowdsConfig.default() }
+    pe_crowds.CrowdsState.from_project(project, move config, 73u32)?
+}
+
+priv const STYLED: str = "\"groups\":[{\"group\":1,\"style\":2,\"tint\":[0.8,0.2,0.1]}]"
+priv const LANES: str = "\"streams\":[{\"stream\":1,\"count\":16,\"columns\":4,\"origin\":[0,0,0],\"direction\":[0,0,1],\"distance\":20}]"
+priv const AUDIENCE: str = "\"audience\":{\"count\":40,\"columns\":10,\"origin\":[10,0,10],\"step\":[1,0.1,1]}"
+
+test "a game without figures, walkers or an audience puts nothing on the card" {
+    let r = picture_room()?
+    let p = CrowdsPresentation {}
+    // The members of a group without a style are actors with models of their own.
+    for none in [crowd("{}", 0u32)?, crowd("{}", 3u32)?] {
+        assert p.precompile(mut r.dev, r.ctx.frame_layout, none) is .Ok(_)
+        assert p.prepare(mut r.dev, r.ctx.frame_layout, none, pe_plugin.FrameView.default()) is .Ok(_)
+        assert !p.active && !none.has_picture()
+        assert r.picture(p)? == (0u32, 0u32)
+        assert r.more() == 0u64
+    }
+}
+
+test "each part of a crowd brings its own programs and passes" {
+    let frame = pe_plugin.FrameView.default()
+    // An audience alone is one draw and no work ahead of it.
+    for (settings, members, work) in [
+        ("{${AUDIENCE}}", 0u32, (0u32, 1u32)), ("{${LANES}}", 0u32, (0u32, 1u32)), ("{${STYLED}}", 6u32, (1u32, 2u32))
+        ("{${STYLED},${LANES},${AUDIENCE}}", 6u32, (1u32, 3u32))
+    ] {
+        let r = picture_room()?
+        let p = CrowdsPresentation {}
+        let sim = crowd(settings, members)?
+        assert sim.has_picture()
+        std.test.assert_eq(settings, told(p.prepare(mut r.dev, r.ctx.frame_layout, sim, frame)), "")
+        let (filled, drawn) = r.picture(p)?
+        std.test.assert_eq("${filled} dispatches and ${drawn} draws for ${settings}", (filled, drawn), work)
+        let held = r.more()
+        std.test.assert_eq(settings, told(p.prepare(mut r.dev, r.ctx.frame_layout, sim, frame)), "")
+        std.test.assert_eq("nothing new for the next picture", r.more(), held)
+        r.ctx.path_shown = true
+        assert r.picture(p)? == (0u32, 0u32)
+        p.retire_all(mut r.dev)
+        assert !p.active && r.more() == 0u64
+    }
+}
+
+test "a crowd that grows leaves nothing behind" {
+    let r = picture_room()?
+    let p = CrowdsPresentation {}
+    let frame = pe_plugin.FrameView.default()
+    std.test.assert_eq("few", told(p.prepare(mut r.dev, r.ctx.frame_layout, crowd("{${STYLED},${AUDIENCE}}", 2u32)?, frame)), "")
+    let held = r.more()
+    let many = crowd("{${STYLED},${AUDIENCE.replace("40", "4000")}}", 200u32)?
+    many.gpu_generation += 1u64
+    std.test.assert_eq("many", told(p.prepare(mut r.dev, r.ctx.frame_layout, many, frame)), "")
+    assert r.picture(p)? == (1u32, 3u32)
+    std.test.assert_eq("${r.more()} things on the card after ${held}", r.more(), held)
+}
+
+test "what a script may bring later is compiled one program at a time" {
+    let r = picture_room()?
+    let p = CrowdsPresentation {}
+    let steps = 0u32
+    while p.prepare_next_program(mut r.dev, r.ctx.frame_layout) is .Ok(true) { steps += 1u32 }
+    assert steps == 3u32 && !p.active
+    let held = r.more()
+    std.test.assert_eq("then a crowd needs no more", told(p.precompile(mut r.dev, r.ctx.frame_layout, crowd("{${STYLED},${AUDIENCE}}", 2u32)?)), "")
+    assert r.more() == held
+}

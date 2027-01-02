@@ -1,0 +1,65 @@
+/// Which UV set of a glTF primitive its material is drawn with.
+namespace pe_importers
+
+/// The set that a texture names, which its transform may replace.
+fn TextureRef.uv_set(t: TextureRef) -> u32 {
+    if t.transform is .Some(move_by) && move_by.tex_coord is .Some(set) { set } else { t.tex_coord }
+}
+
+/// What a material asks of the UV sets of a mesh. The engine draws all of its channels with one.
+@derive(Copy)
+struct MaterialMapping {
+    /// The set of the first texture, and how that texture moves it
+    set: u32 = 0u32
+    transform: Option<UvTransform> = .None
+    textures: u32 = 0u32
+    /// Another texture names another set.
+    mixed: bool = false
+    /// Emission or occlusion lies on the second set, where a lightmap lies.
+    lit: bool = false
+}
+
+fn MaterialMapping.of(m: PbrMaterial) -> MaterialMapping {
+    let out = MaterialMapping {}
+    for slot in [m.base_color_tex, m.metallic_roughness_tex, m.emissive_tex] {
+        let .Some(texture) = slot else { continue }
+        if out.textures == 0u32 { out.transform = texture.transform }
+        out.add(texture.uv_set())
+    }
+    if m.normal_tex is .Some(texture) { out.add(texture.tex_coord) }
+    if m.occlusion_tex is .Some(texture) { out.add(texture.tex_coord) }
+    out.lit = (m.emissive_tex is .Some(glow) && glow.uv_set() == 1u32) || (m.occlusion_tex is .Some(shade) && shade.tex_coord == 1u32)
+    out
+}
+
+priv fn MaterialMapping.add(mut m: MaterialMapping, set: u32) {
+    if m.textures == 0u32 { m.set = set } else if m.set != set { m.mixed = true }
+    m.textures += 1u32
+}
+
+/// Where a mesh of the scene stands in its glTF file, and how it is mapped there. The settings of the import decide
+/// later what becomes of it.
+pub struct PrimitiveMapping {
+    pub mesh: u32
+    pub primitive: u32
+    /// The set that the mesh is drawn with. `mixed` and `missing` tell that a texture names another, and that the file
+    /// does not have it.
+    pub set: u32
+    pub mixed: bool
+    pub missing: bool
+    /// The first set as it is in the file, for a material with lighting on the second. Empty if the file has none.
+    pub surface: Vec<[f32; 2]>
+}
+
+/// Reads a UV set of a primitive, if it has one.
+fn gltf_uv_set(
+    attributes: std.json.Value, set: u32, vertices: u64, accessors: [GltfAccessor], views: [GltfBufferView],
+    glb_buf_idx: i64, glb_bin_slice: [u8], buffers: [Vec<u8>],
+) -> Option<Vec<[f32; 2]>> fails { ImportError } {
+    let .Some(at) = json_u64_opt(attributes, "TEXCOORD_${set}") else { return .None }
+    let accessor = accessors[at]
+    if accessor.num_components != 2u64 || accessor.count != vertices {
+        fail .ValidationFailed { reason: "TEXCOORD_${set} layout or count mismatch" }
+    }
+    .Some(read_accessor_vec2_s(accessor, views, glb_buf_idx, glb_bin_slice, buffers)?)
+}

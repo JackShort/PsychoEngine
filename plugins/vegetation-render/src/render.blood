@@ -270,6 +270,9 @@ pub fn VegetationRenderInst.ensure_instance_capacity(
     if target <= inst.capacity { return false }
     let new_cap = grow_cap_u32(target, inst.max_hw_instances)
     let (sources, visible) = mk_inst_buffers(mut device, new_cap)?
+    for lease in [inst.sources.lease, inst.visible.lease, inst.cull_bg.lease, inst.shadow_bg.lease, inst.draw_bg.lease] {
+        let _ = device.retire_resource(lease)
+    }
     inst.sources = sources
     inst.visible = visible
     inst.capacity = new_cap
@@ -287,7 +290,9 @@ pub fn VegetationRenderInst.ensure_bend_capacity(
     let target = if needed < inst.max_hw_bends { needed } else { inst.max_hw_bends }
     if target <= inst.bend_capacity { return }
     let new_cap = grow_cap_u32(target, inst.max_hw_bends)
-    inst.bends = mk_bend_buffer(mut device, new_cap)?
+    let bends = mk_bend_buffer(mut device, new_cap)?
+    for lease in [inst.bends.lease, inst.cull_bg.lease] { let _ = device.retire_resource(lease) }
+    inst.bends = bends
     inst.bend_capacity = new_cap
     inst.cull_bg = mk_cull_bg(mut device, inst.cull_bgl, inst.uniform, inst.sources, inst.bends, inst.visible, inst.indirect)?
 }
@@ -307,6 +312,41 @@ pub fn VegetationRenderInst.report_json(inst: VegetationRenderInst) -> std.json.
     o.put("passesEncoded", pe_vegetation.ju64(inst.passes_encoded))
     o.put("selfShadowSize", pe_vegetation.ju32(SELF_SHADOW_SIZE))
     o.build()
+}
+
+/// The uniform of a picture. `prev_wind` and `prev_seconds` are those of the one before, and `counts` the
+/// plants, what bends them, and the room for those in view.
+pub fn veg_uniform(
+    sim: pe_vegetation.VegetationState, frame: pe_plugin.FrameView, prev_wind: [f32; 3], prev_seconds: f32, counts: [u32; 3],
+) -> VegUniformGpu {
+    let lag0 = pe_vegetation.compute_origin_lag(sim.frame[0u64], sim.frame[2u64], 0.27, 0.19, 10.0)
+    let lag2 = pe_vegetation.compute_origin_lag(sim.frame[0u64], sim.frame[2u64], 2.1, 1.7, 1.0)
+
+    VegUniformGpu {
+        wind_prev: std.simd.f32x4.from_array([prev_wind[0u64], prev_wind[1u64], prev_wind[2u64], prev_seconds])
+        wind_curr: std.simd.f32x4.from_array([sim.resolved_wind[0u64], sim.resolved_wind[1u64], sim.resolved_wind[2u64], frame.time_seconds])
+        climate: std.simd.f32x4.from_array([
+            sim.resolved_wetness,
+            sim.resolved_snow,
+            sim.day.to_f32() / 365.0f32,
+            sim.config.view().groundcover.translucency,
+        ])
+        tuning: std.simd.f32x4.from_array([
+            sim.config.view().wind.stiffness,
+            sim.config.view().wind.flutter,
+            sim.config.view().wind.frequency,
+            sim.config.view().groundcover.max_distance_m,
+        ])
+        tip_albedo: std.simd.f32x4.from_array([
+            sim.config.view().groundcover.tip_albedo[0u64],
+            sim.config.view().groundcover.tip_albedo[1u64],
+            sim.config.view().groundcover.tip_albedo[2u64],
+            sim.config.view().groundcover.wind_bend,
+        ])
+        counts: std.simd.u32x4.from_array([counts[0u64], counts[1u64], counts[2u64], BLADE_VERTICES])
+        lag: std.simd.f32x4.from_array([lag0, sim.front, lag2, sim.day.to_f32()])
+        flags: std.simd.u32x4.from_array([1u32, frame.tick, frame.gpu_frame, if frame.reset { 1u32 } else { 0u32 }])
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -534,34 +574,7 @@ impl pe_plugin.RenderPlugin<pe_vegetation.VegetationState, VegetationRenderInst>
         let prev_wind = if frame.reset || frame.camera_cut { curr_wind } else { inst.prev_wind }
         let prev_seconds = if frame.reset || frame.camera_cut { curr_seconds } else { inst.prev_seconds }
 
-        let lag0 = pe_vegetation.compute_origin_lag(sim.frame[0u64], sim.frame[2u64], 0.27, 0.19, 10.0)
-        let lag2 = pe_vegetation.compute_origin_lag(sim.frame[0u64], sim.frame[2u64], 2.1, 1.7, 1.0)
-
-        let u = VegUniformGpu {
-            wind_prev: std.simd.f32x4.from_array([prev_wind[0u64], prev_wind[1u64], prev_wind[2u64], prev_seconds])
-            wind_curr: std.simd.f32x4.from_array([curr_wind[0u64], curr_wind[1u64], curr_wind[2u64], curr_seconds])
-            climate: std.simd.f32x4.from_array([
-                sim.resolved_wetness,
-                sim.resolved_snow,
-                sim.day.to_f32() / 365.0f32,
-                sim.config.view().groundcover.translucency,
-            ])
-            tuning: std.simd.f32x4.from_array([
-                sim.config.view().wind.stiffness,
-                sim.config.view().wind.flutter,
-                sim.config.view().wind.frequency,
-                sim.config.view().groundcover.max_distance_m,
-            ])
-            tip_albedo: std.simd.f32x4.from_array([
-                sim.config.view().groundcover.tip_albedo[0u64],
-                sim.config.view().groundcover.tip_albedo[1u64],
-                sim.config.view().groundcover.tip_albedo[2u64],
-                sim.config.view().groundcover.wind_bend,
-            ])
-            counts: std.simd.u32x4.from_array([inst.source_count, inst.bend_count, inst.capacity, BLADE_VERTICES])
-            lag: std.simd.f32x4.from_array([lag0, sim.front, lag2, sim.day.to_f32()])
-            flags: std.simd.u32x4.from_array([1u32, frame.tick, frame.gpu_frame, if frame.reset { 1u32 } else { 0u32 }])
-        }
+        let u = veg_uniform(sim, frame, prev_wind, prev_seconds, [inst.source_count, inst.bend_count, inst.capacity])
         inst.last_uniform = u
         let ubytes = std.pod.to_bytes<VegUniformGpu>(u)
         device.queue_write_buffer(inst.uniform, 0u32, ubytes.view_of()) catch {

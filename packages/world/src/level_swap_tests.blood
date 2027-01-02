@@ -57,7 +57,7 @@ priv fn Arcade.at(a: Arcade, id: str) -> [f32; 3] { if a.physics.pose(id) is .So
 priv fn Arcade.sleeps(a: Arcade, id: str) -> bool { a.physics.pose(id) is .Some(p) && p.sleeping }
 
 /// What went wrong, or nothing
-priv fn said(r: Result<(), str>) -> str { if r is .Err(why) { why.clone() } else { "" } }
+priv fn swap_refusal(r: Result<(), str>) -> str { if r is .Err(why) { why.clone() } else { "" } }
 
 priv fn Arcade.names(a: Arcade) -> str {
     let out = ""
@@ -71,7 +71,7 @@ test "a level swaps its scenery around everyone that the levels share" {
         let .Ok(a) = opened(p) else { assert false; return }
         std.test.assert_eq("who is there: ${a.names()}", a.names(), "stage yard_slab hero sword stone crate foe yard_ball yard_lamp")
         let .Ok(edit) = try std.json.Value.parse(r##"{"a":"hero","b":"yard_ball","kind":{"type":"rope","length":3}}"##) else { assert false; return }
-        let rope = said(a.physics.apply_joint_edit("rope", edit))
+        let rope = swap_refusal(a.physics.apply_joint_edit("rope", edit))
         std.test.assert_eq("rope: ${rope}", rope, "")
         assert a.settle(200u32) is .Ok(_)
         assert a.sleeps("stone") && a.sleeps("crate") && a.sleeps("hero")
@@ -97,7 +97,7 @@ test "a level swaps its scenery around everyone that the levels share" {
         let events = a.physics.events.len()
 
         let gone = a.go(p, r##"{"level":"vault","carry":{"shared":true}}"##, 300u32)
-        std.test.assert_eq("swap: ${said(gone)}", said(gone), "")
+        std.test.assert_eq("swap: ${swap_refusal(gone)}", swap_refusal(gone), "")
         std.test.assert_eq("who is there then: ${a.names()}", a.names(), "stage hero sword stone crate foe vault_slab vault_foe")
         assert a.sdk.scene_id == "vault" && a.sdk.world_id == "halls"
         for i in 0u64..a.sdk.actor_count() { assert a.poses.id_of(a.sdk.actor(i).id) is .Some(who) && who.index.to_u64() == i }
@@ -222,7 +222,7 @@ test "a hero of 140 parts moves to the door in one request, with every joint" {
     }
     request.push("}}")
     let result = a.go(p, request, 9u32)
-    std.test.assert_eq("arrival: ${said(result)}", said(result), "")
+    std.test.assert_eq("arrival: ${swap_refusal(result)}", swap_refusal(result), "")
     for i in 0u64..140u64 {
         let at = a.at("part${i}")
         assert std.f32.abs(at[0u64] - was[i][0u64] - 40.0f32) < 0.001f32 && at[1u64] == was[i][1u64]
@@ -295,7 +295,7 @@ test "everyone moves over with the origin of the next cell, and a wall seen from
     assert a.physics.apply("hero", .Velocity { v: [2.0f32, 0.0f32, 0.0f32] }) is .Ok(_)
     a.poses.follow(a.physics)
     let over = a.go(p, r##"{"level":"hall","carry":{"shared":true,"rebase":true}}"##, 1u32)
-    std.test.assert_eq("over: ${said(over)}", said(over), "")
+    std.test.assert_eq("over: ${swap_refusal(over)}", swap_refusal(over), "")
     assert a.at("hero") == [-13.5f32, 9.0f32, 0.0f32] && a.physics.pose("hero") is .Some(h) && h.velocity == [2.0f32, 0.0f32, 0.0f32]
     assert a.poses.get_view("hero") is .Some(seen) && seen.at.translation == [-13.5f32, 9.0f32, 0.0f32]
     assert a.physics.body_ref("door") == .Some(door) && a.poses.contains("door") && a.physics.cell_owner("door") == .Some("hall")
@@ -303,7 +303,7 @@ test "everyone moves over with the origin of the next cell, and a wall seen from
     let events: Vec<SimEvent> = []
     assert a.advance_cells(1u32, mut events) is .Ok(_)
     let back = a.go(p, r##"{"level":"dock","carry":{"shared":true,"rebase":true}}"##, 2u32)
-    std.test.assert_eq("back: ${said(back)}", said(back), "")
+    std.test.assert_eq("back: ${swap_refusal(back)}", swap_refusal(back), "")
     assert a.at("hero") == [18.5f32, 9.0f32, 0.0f32] && a.physics.body_ref("door") == .Some(door) && !a.poses.contains("door")
     assert a.physics.validate() is .Ok(_)
 }
@@ -352,4 +352,77 @@ test "a streamed world takes everyone along to another region" {
         assert run.step_n(then - to) is .Ok(_)
         std.test.assert_eq("${to} to ${then}", run.digest(), digests[then.to_u64() - 1u64])
     }
+}
+
+/// A game of two halls with a linked ragdoll, which begins on tick 20. The change comes on tick 60.
+priv fn doll_halls(tag: str, rest: str) -> Result<ProjectTexts, str> {
+    let doll = doll_of_skeleton(doll_skeleton(0.3f32).view_of())?
+    let texts = linked_game(LinkedGame { script: graph_script(rest) }, doll)
+    let game = texts.game.clone()
+    texts.game = game.replace(",\"physics\":", ",\"levels\":{\"version\":1,\"initial\":\"yard\",\"shared\":[\"camera\"],\"sharedTags\":[\"cast\"],\"leadTicks\":1,\"scenes\":{\"yard\":{\"tags\":[\"yard\"]},\"vault\":{\"tags\":[\"vault\"]}}},\"physics\":")
+    let scene = (texts.scenes.get_view("main") ?? "").to_owned()
+    let halls = "\"entities\":["
+    for (id, owner) in [("bench", "yard"), ("altar", "vault"), ("torch", "cast")] {
+        halls.push("{\"id\":\"${id}\",\"name\":\"B\",\"tags\":[\"${owner}\"],\"components\":{\"Transform\":{\"translation\":[9,0,9]},\"Visual\":{\"kind\":\"box\"}}},")
+    }
+    let _ = texts.scenes.insert("main", scene.replace("\"components\":{\"Driver\"", "\"tags\":[\"${tag}\"],\"components\":{\"Driver\"")
+        .replace(",\"components\":{\"Transform\":{\"translation\":[1", ",\"tags\":[\"${tag}\"],\"components\":{\"Transform\":{\"translation\":[1")
+        .replace("\"entities\":[", halls))
+    .Ok(texts)
+}
+
+priv const DOLL_LEAVES: str = r###"    let doll = if tick >= 20i64 && tick < 70i64 { ",\"ragdoll\":{\"active\":true}" } else { "" }
+    let go = if tick == 59i64 { ",\"level\":{\"to\":\"vault\",\"carry\":{\"shared\":true}}" } else { "" }
+    if tick >= 60i64 { return .Ok("{\"state\":{}}") }
+    .Ok("{\"state\":{},\"actors\":{\"actor\":{\"animation\":{\"graph\":{\"id\":\"hero\"}${doll}}}}${go}}")
+}"###
+
+priv const DOLL_STAYS: str = r###"    let doll = ""
+    if tick >= 20i64 && tick < 55i64 { doll = ",\"ragdoll\":{\"active\":true}" }
+    if tick >= 55i64 { doll = ",\"ragdoll\":{\"active\":false,\"blendOut\":0.5,\"getUp\":{\"node\":\"mixamorig:Hips\",\"up\":\"jump\",\"down\":\"walk\"}}" }
+    let go = if tick == 59i64 { ",\"level\":{\"to\":\"vault\",\"carry\":{\"shared\":true},\"place\":{\"actor\":{\"translation\":[30,0,5],\"rotation\":[0,1,0,0]}}}" } else { "" }
+    .Ok("{\"state\":{},\"actors\":{\"actor\":{\"animation\":{\"graph\":{\"id\":\"hero\"}${doll}}}}${go}}")
+}"###
+
+test "a ragdoll that leaves with its level lets the next one go on" {
+    let .Ok(texts) = doll_halls("yard", DOLL_LEAVES) else { assert false; return }
+    let started = start_game(texts)
+    if started is .Err(why) { std.test.assert_eq("start", why, "") }
+    let .Ok(run) = started else { assert false; return }
+    std.test.assert_eq("to 59", run.play_on(59u32), "")
+    assert run.doll_of("actor") is .Some(r) && r.phase is .Simulated && !run.state.play.dolls.held.is_empty()
+    std.test.assert_eq("to 80", run.play_on(21u32), "")
+    assert run.state.play.runtime.levels is .Some(lv) && lv.active_level == "vault" && lv.transitions == 1u32
+    assert run.state.play.actor_index("actor") is .None && run.state.play.dolls.held.is_empty()
+    std.test.assert_eq("seek", run.goes_the_same_way(30u32), "")
+}
+
+test "a ragdoll that gets up on arrival holds its pose at the new place" {
+    let .Ok(texts) = doll_halls("cast", DOLL_STAYS) else { assert false; return }
+    let started = start_game(texts)
+    if started is .Err(why) { std.test.assert_eq("start", why, "") }
+    let .Ok(run) = started else { assert false; return }
+    std.test.assert_eq("to 59", run.play_on(59u32), "")
+    let .Some(lying) = run.doll_of("actor") else { assert false; return }
+    let hips = lying.bones.view()[0u64].translation ?? [99.0f32, 0.0f32, 0.0f32]
+    assert lying.phase is .Recovering && std.f32.abs(hips[0u64]) < 1.0f32
+    let parts = run.state.play.physics.entries.len()
+    std.test.assert_eq("to 60", run.play_on(1u32), "")
+    assert run.state.play.runtime.levels is .Some(lv) && lv.active_level == "vault"
+    let .Some(there) = run.doll_of("actor") else { assert false; return }
+    // Half a turn about the actor, which stands 30 m along and 5 m on now
+    let now = there.bones.view()[0u64].translation ?? [99.0f32, 0.0f32, 0.0f32]
+    for (got, want) in [(now[0u64], 30.0f32 - hips[0u64]), (now[1u64], hips[1u64]), (now[2u64], 5.0f32 - hips[2u64])] {
+        std.test.assert_eq("hips at ${got}, not ${want}", std.f32.abs(got - want) < 0.001f32, true)
+    }
+    assert there.phase is .Recovering && there.elapsed > lying.elapsed && there.bones.view().len() == lying.bones.view().len()
+    let .Some(back) = there.recovery else { assert false; return }
+    let .Some(was) = lying.recovery else { assert false; return }
+    assert back.state == was.state
+    assert std.f32.abs(back.heading[0u64] + was.heading[0u64]) < 0.001f32 && std.f32.abs(back.heading[1u64] + was.heading[1u64]) < 0.001f32
+    assert back.position is .Some(p) && std.f32.abs(p[0u64] - now[0u64]) < 0.001f32
+    assert run.state.play.physics.entries.len() == parts && run.graph_of("actor").id == "hero"
+    std.test.assert_eq("to 120", run.play_on(60u32), "")
+    assert run.doll_of("actor") is .None
+    std.test.assert_eq("seek", run.goes_the_same_way(40u32), "")
 }

@@ -9,6 +9,8 @@ struct AtlasImage {
     color: Vec<u8>
     response: Vec<u8>
     alpha: bool = false
+    /// Flags that the layer has besides those of its alpha
+    flags: u32 = art.MAT_FLAG_MODEL
 }
 
 fn AtlasImage.new(enabled: bool) -> AtlasImage {
@@ -32,7 +34,7 @@ fn AtlasImage.spread(mut image: AtlasImage, i: u64, j: u64) {
 }
 
 fn AtlasImage.encode(mut image: AtlasImage) -> Vec<u8> fails { pe_plugin.PluginError } {
-    let flags = if image.alpha { art.MAT_FLAG_MODEL | art.MAT_FLAG_ALPHA } else { art.MAT_FLAG_MODEL }
+    let flags = if image.alpha { image.flags | art.MAT_FLAG_ALPHA } else { image.flags }
     let levels: Vec<Vec<u8>> = []
     let n = ATLAS_SIDE
     while n > art.EDGES[0u64].to_u64() {
@@ -114,6 +116,7 @@ struct AtlasBaker {
 
 fn AtlasBaker.new(mf: art.ModelFile, enabled: bool) -> AtlasBaker fails { pe_plugin.PluginError } {
     let glow = false
+    let emissive = AtlasImage.new(false)
     let maps: Vec<art.MaterialTile> = []
     if enabled {
         maps = measure_maps(mf, ATLAS_EDGE.to_u32())?
@@ -125,9 +128,20 @@ fn AtlasBaker.new(mf: art.ModelFile, enabled: bool) -> AtlasBaker fails { pe_plu
                 }
             }
         }
+        emissive = AtlasImage.new(glow)
+        // All pieces share one emission map, which the renderer adds to the light or to the glow, not to both.
+        let (baked, own) = (false, false)
+        for piece in mf.model.pieces {
+            if piece.material.emissive_map is .Some(id) && maps[id.to_u64()].flags & art.MAT_FLAG_LIGHTMAP != 0u32 { baked = true }
+            else if piece.material.glow != [0.0f32; 3] { own = true }
+        }
+        if baked && own {
+            fail pe_plugin.refused("invalid_request", "one UV atlas cannot hold a lightmap and a surface that glows. Omit settings.uv, or prepare them as two models", "{}")
+        }
+        if baked { emissive.flags |= art.MAT_FLAG_LIGHTMAP }
     }
     AtlasBaker {
-        base: AtlasImage.new(enabled), emissive: AtlasImage.new(glow), glow, maps: move maps,
+        base: AtlasImage.new(enabled), emissive: move emissive, glow, maps: move maps,
         filled: Vec.filled<bool>(if enabled { ATLAS_PIXELS } else { 0u64 }, false), active: [],
     }
 }
