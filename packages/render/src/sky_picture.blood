@@ -48,9 +48,12 @@ pub struct SkyPicture {
     pub panorama: bool
     /// Whether the picture is there
     pub ready: bool
-    /// Whether it has the bands and the table of the reflection
+    /// Whether its smaller levels are made for rough surfaces, with the table of the reflection
     pub filtered: bool
     pub diffuse: [pe_math.Vec4; 9]
+    /// The picture in `SEEN_ACROSS` fields around the horizon and half as many downwards: linear
+    /// light before tint and brightness. Empty without a picture.
+    seen_light: Vec<pe_math.Vec3> = Vec.new<pe_math.Vec3>()
     /// When `false` (default), legacy `SkyLookup` / authored `install` path is used unchanged.
     /// Set to `true` by `update_hillaire` when physically computed Hillaire 2020 multi-scattering
     /// sky radiance drives `image` (`sky_image`) with ZERO extra bindings in `main.wgsl`.
@@ -97,6 +100,7 @@ pub fn SkyPicture.install(mut s: SkyPicture, mut k: Keeper, file: [u8]) fails { 
     if !s.panorama { fail .Undeclared }
     // All levels are read before the first one is written. Those wider than the image are left out.
     let levels = Vec.new<(u32, u32, Vec<u8>)>()
+    let light = Vec.new<pe_math.Vec3>()
     for i in 0u32..art.SKY_LEVELS.to_u32() {
         let n = art.SKY_TOP.to_u32() >> i
         if n > s.width { continue }
@@ -106,6 +110,7 @@ pub fn SkyPicture.install(mut s: SkyPicture, mut k: Keeper, file: [u8]) fails { 
         if head.width != n || head.height != n / 2u32 { fail .Size { wanted: n, width: head.width, height: head.height } }
         if head.components != 3u8 { fail .Gray { width: n } }
         let pixels = art.jpeg_decode(bytes, .Rgba, false)?.pixels
+        if n == SEEN_FROM { light = light_fields(pixels.view_of(), n) }
         if n.to_u64() == art.SKY_LUT_WIDTH {
             if data.brdf is .Some(table) {
                 for j in 0u64..art.SKY_LUT_BYTES { pixels[j * 4u64 + 3u64] = file[table.start + j] }
@@ -117,7 +122,9 @@ pub fn SkyPicture.install(mut s: SkyPicture, mut k: Keeper, file: [u8]) fails { 
         let (mip, n) = (levels[i].0, levels[i].1)
         k.dev.write_image(s.image, mip, [0u32, 0u32, 0u32], [n, n / 2u32, 1u32], n * 4u32, n / 2u32, levels[i].2.view_of())?
     }
-    s.diffuse = data.bands
+    // A picture with plain smaller levels brings no bands. It lights the scene all the same.
+    s.diffuse = if data.brdf is .Some(_) { data.bands } else { light_bands(light.view_of()) }
+    s.seen_light = move light
     s.filtered = data.brdf is .Some(_)
     s.ready = true
     s.use_hillaire = false
@@ -214,10 +221,109 @@ fn SkyPicture.background_rows(mut s: SkyPicture, mut k: Keeper, chunk: [u8], siz
     .Ok(if done { 0u32 } else { s.coming.next })
 }
 
+/// Fields around the horizon of `seen_light`, and the level of the picture that fills them. It is
+/// fine enough to keep a moon apart from its halo, and the finest of a small card.
+priv const SEEN_ACROSS: u64 = 128u64
+priv const SEEN_FROM: u32 = 1024u32
+
+/// The mean radiance of each field. A texel holds the logarithm of its light, as `panorama` reads it.
+priv fn light_fields(pixels: [u8], width: u32) -> Vec<pe_math.Vec3> {
+    let table = Vec.with_capacity<f32>(256u64)
+    for i in 0u32..256u32 { table.push((std.f32.exp2(i.to_f32() * (15.0f32 / 255.0f32)) - 1.0f32) / 512.0f32) }
+    let side = width.to_u64() / SEEN_ACROSS
+    let share = 1.0f32 / (side * side).to_f32()
+    let out = Vec.with_capacity<pe_math.Vec3>(SEEN_ACROSS * SEEN_ACROSS / 2u64)
+    for y in 0u64..SEEN_ACROSS / 2u64 {
+        for x in 0u64..SEEN_ACROSS {
+            let (r, g, b) = (0.0f32, 0.0f32, 0.0f32)
+            for v in y * side..(y + 1u64) * side {
+                for u in x * side..(x + 1u64) * side {
+                    let at = (v * width.to_u64() + u) * 4u64
+                    r += table[pixels[at].to_u64()]
+                    g += table[pixels[at + 1u64].to_u64()]
+                    b += table[pixels[at + 2u64].to_u64()]
+                }
+            }
+            out.push(pe_math.vec3(r, g, b).scale(share))
+        }
+    }
+    move out
+}
+
+/// What a matt surface gets from all these fields, as the numbers that `art.sh_diffuse` takes.
+priv fn light_bands(fields: [pe_math.Vec3]) -> [pe_math.Vec4; 9] {
+    let flat = Vec.with_capacity<f32>(fields.len() * 3u64)
+    for i in 0u64..fields.len() { for c in fields[i].to_array() { flat.push(c) } }
+    art.project_sh_latlong(flat.view_of(), SEEN_ACROSS.to_u32(), (SEEN_ACROSS / 2u64).to_u32())
+}
+
+/// Gives a sky that did not come from a file the same light in every direction.
+pub fn SkyPicture.light_evenly(mut s: SkyPicture, light: pe_math.Vec3) { s.seen_light = Vec.filled(SEEN_ACROSS * SEEN_ACROSS / 2u64, light) }
+
+/// Cosines of 6, 9, 13 and 16 degrees. A moon with its halo lies within the first two, and between
+/// the last two ends the ring that says how bright the sky behind it is. Both have soft edges, so
+/// that a moon which moves past the fields changes nothing by a jump.
+priv const SOURCE_EDGE: [f32; 4] = [0.9945219f32, 0.98768836f32, 0.97437006f32, 0.9612617f32]
+
+@inline
+priv fn soft_step(from: f32, to: f32, x: f32) -> f32 {
+    let t = pe_math.f32_clamp((x - from) / (to - from), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// The light of the moon that the picture shows at `dir`, on a surface that faces it: what is
+/// there beyond the sky around it. Lamps and bright clouds elsewhere do not count. Without a moon,
+/// or with one behind thick clouds, nothing is left. Not for a sun, whose texels hold far less than
+/// its light.
+@budget(max_heap_allocs: 0)
+fn SkyPicture.source_light(s: SkyPicture, own: OwnSky, dir: pe_math.Vec3) -> pe_math.Vec3 {
+    if s.seen_light.is_empty() { return pe_math.Vec3.zero() }
+    let down = SEEN_ACROSS / 2u64
+    let step = pe_math.TAU_F32 / SEEN_ACROSS.to_f32()
+    let over = pe_math.Vec3.zero()
+    for y in 0u64..down {
+        let down_angle = (y.to_f32() + 0.5f32) * step
+        let (height, flat) = (std.f32.cos(down_angle), std.f32.sin(down_angle))
+        // No field of this row comes nearer than the difference in height.
+        let level = std.f32.sqrt(pe_math.f32_max(1.0f32 - dir.y * dir.y, 0.0f32))
+        if height * dir.y + flat * level < SOURCE_EDGE[3u64] { continue }
+        // Each row is compared with the sky at its own height. So the glow and the lights along a
+        // horizon are no moon.
+        let (inner, ring) = (pe_math.Vec3.zero(), pe_math.Vec3.zero())
+        let (inner_size, ring_size) = (0.0f32, 0.0f32)
+        for x in 0u64..SEEN_ACROSS {
+            let around = (x.to_f32() + 0.5f32) * step - pe_math.PI_F32 - own.yaw
+            let near = height * dir.y + flat * (std.f32.cos(around) * dir.x + std.f32.sin(around) * dir.z)
+            if near < SOURCE_EDGE[3u64] { continue }
+            let light = s.seen_light[y * SEEN_ACROSS + x]
+            let of_moon = soft_step(SOURCE_EDGE[1u64], SOURCE_EDGE[0u64], near)
+            let of_ring = (1.0f32 - of_moon) * soft_step(SOURCE_EDGE[3u64], SOURCE_EDGE[2u64], near)
+            inner = inner.add(light.scale(of_moon))
+            inner_size += of_moon
+            ring = ring.add(light.scale(of_ring))
+            ring_size += of_ring
+        }
+        if ring_size > 0.0f32 { over = over.add(inner.sub(ring.scale(inner_size / ring_size)).scale(flat * step * step)) }
+    }
+    pe_math.vec3(pe_math.f32_max(over.x, 0.0f32), pe_math.f32_max(over.y, 0.0f32), pe_math.f32_max(over.z, 0.0f32)).mul(own.tint.scale(own.brightness))
+}
+
+/// What lights the clouds over the picture. By day that is the sun of the scene, at night the moon
+/// of the picture, and it never gives more than the moon of the scene does. That one begins at
+/// nothing when it takes over from the sun and grows with the night, so dusk has no jump.
+fn SkyPicture.cloud_key(s: SkyPicture, own: OwnSky, f: FrameBlock) -> pe_math.Vec3 {
+    let scene = f.read_row(OFF_FRAME_DIRECT).truncate()
+    let (key, sun, moon) = (f.read_row(OFF_FRAME_SUN).truncate(), f.read_row(OFF_FRAME_SOLAR).truncate(), f.read_row(OFF_FRAME_LUNAR).truncate())
+    if s.seen_light.is_empty() || key != moon || key == sun { return scene }
+    let shown = s.source_light(own, key)
+    let gray = pe_math.vec3(0.2126f32, 0.7152f32, 0.0722f32)
+    shown.scale(pe_math.f32_min(1.0f32, scene.dot(gray) / pe_math.f32_max(shown.dot(gray), 1.0e-9f32)))
+}
+
 /// The mean light from above, which the air and the moon's brightness go by.
 pub fn SkyPicture.ambient(s: SkyPicture, own: OwnSky) -> pe_math.Vec3 {
     let tint = own.tint.scale(own.brightness).scale(own.ambient)
-    if s.filtered { s.diffuse[0u64].truncate().mul(tint) } else { tint }
+    if s.ready { s.diffuse[0u64].truncate().mul(tint) } else { tint }
 }
 
 /// Puts the sky into the frame, after `still_frame` wrote the light of the sun. `ambient_gain` is
@@ -226,6 +332,9 @@ pub fn FrameBlock.show_sky(mut f: FrameBlock, s: SkyPicture, own: OwnSky, ambien
     f.row(OFF_FRAME_SKY, pe_math.vec4(if s.ready { 2.0f32 } else { 1.0f32 }, own.yaw / pe_math.TAU_F32, own.ambient * ambient_gain, if s.filtered { 1.0f32 } else { 0.0f32 }))
     f.row(OFF_FRAME_ZENITH, own.tint.scale(own.brightness).extend(1.0f32))
     for i in 0u64..9u64 { f.row(OFF_FRAME_SKY_DIFFUSE + i * 16u64, s.diffuse[i]) }
+    // What lights the clouds over a picture lies beside the last three bands.
+    let light = s.cloud_key(own, f).to_array()
+    for i in 0u64..3u64 { f.float(OFF_FRAME_SKY_DIFFUSE + (6u64 + i) * 16u64 + 12u64, light[i]) }
     let bright = s.ambient(own).dot(pe_math.vec3(0.2126f32, 0.7152f32, 0.0722f32))
     f.float(OFF_FRAME_DIRECT + 12u64, pe_math.f32_clamp(bright * 4.0f32, 0.0f32, 1.25f32) * ambient_gain)
 }
@@ -370,6 +479,7 @@ pub fn SkyPicture.update_hillaire(
     s.hillaire_updates += 1u32
     s.ready = true
     s.use_hillaire = true
+    s.seen_light.clear()
     // Drop any previous authored high-res backdrop so `background()` uses the live Hillaire panorama.
     if s.coming.image is .Some(image) { k.release(.Textures, image) }
     s.coming = SkyDetail { image: .None, packet: Vec.new(), next: 0u32 }

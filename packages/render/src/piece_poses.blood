@@ -134,6 +134,8 @@ struct PosedPart {
     parent: pe_math.Mat4 = pe_math.Mat4.identity()
     held: Option<pe_math.Mat4> = .None
     drift: Option<PoseDrift> = .None
+    /// Whether the bodies of its kept pose have taken it along, and `stood` is not its own place
+    rides: bool = false
     /// Whether it stays as it is until the state of its actor changes
     rests: bool = false
     /// Found out for this picture, `moved` being whether its boxes are elsewhere than in the last
@@ -160,7 +162,9 @@ fn pose_part_for_draw(parts: [PosedPart], pieces: [PosedPiece], first: u32) -> O
     }
 }
 
-/// How often an actor is posed.
+/// How often an actor is posed. The skins that the same bodies carry are actors of their own and one figure
+/// to the eye: a head, its hair and the coat below it. They take their turns together, by what the whole
+/// figure has to do and how large that is. With a pose of another picture one of them would sink into the next.
 @derive(Copy)
 priv struct PoseBeat {
     /// Which of all actors it is
@@ -168,6 +172,22 @@ priv struct PoseBeat {
     /// Its work and its size on the screen in the last picture that had it
     load: u32 = 0u32
     px: f32 = std.f32.MAX
+    /// The first skin of its figure, which comes before it in `beats`, unless it is that itself
+    leader: Option<u32> = .None
+    /// Whether everything of the figure that has joints may keep a pose, the work of the figure and its
+    /// size, which the first skin knows
+    lasts: bool = true
+    /// Whether any skin of the figure has bones. A sword or a crate has work too but nothing that could lag.
+    bones: bool = false
+    all: u32 = 0u32
+    widest: f32 = 0.0f32
+    /// The state that tells whether this skin of several shows, whether it did, and whether one has come into
+    /// view. That one has to be posed, and then all of them are.
+    state: Option<u32> = .None
+    shows: bool = false
+    joined: bool = false
+    /// Which of `riders` it is, if bodies carry it
+    rider: Option<u32> = .None
     /// It is posed once in so many pictures, and what that was a picture ago
     every: u32 = 1u32
     was: u32 = 1u32
@@ -189,8 +209,8 @@ priv const SAMPLED_PER_TASK: u64 = 8u64
 priv const PLACED_PER_TASK: u64 = 128u64
 
 priv fn PoseBeat.pictures(b: view PoseBeat, lag: f32, step: f32) -> u32 {
-    if b.load == 0u32 { return 1u32 }
-    1u32 + pe_math.f32_min(lag / (POSE_STRIDE * pe_math.f32_max(b.px, 1.0f32) * step), POSE_LONGEST - 1.0f32).to_u32()
+    if b.all == 0u32 || !b.lasts { return 1u32 }
+    1u32 + pe_math.f32_min(lag / (POSE_STRIDE * pe_math.f32_max(b.widest, 1.0f32) * step), POSE_LONGEST - 1.0f32).to_u32()
 }
 
 pub struct PiecePoses {
@@ -220,6 +240,9 @@ pub struct PiecePoses {
     /// how many reused an already-sampled pose, and how many GPU palettes were shared (`8bf227edd`).
     pub kept: u32 = 0u32
     pub made: u32 = 0u32
+    /// The figures that wait for their turn in this picture, and how large the largest of them is in pixels
+    pub waiting: u32 = 0u32
+    pub waiting_px: f32 = 0.0f32
     pub reused: u32 = 0u32
     pub shared_palettes: u32 = 0u32
     /// The parts that are not posed or placed as they were in the last picture, by their numbers. All parts
@@ -256,6 +279,9 @@ pub struct PiecePoses {
     controller_count: u64 = 0u64
     /// How many parts of this picture have joints that bodies carry
     rigs_due: u64 = 0u64
+    /// The figures that bodies carry, and the lag in pixels that this picture allows
+    riders: Vec<Rider> = []
+    lag: f32 = 0.0f32
     known: std.Map<(u64, u32), u32>
     older: std.Map<(u64, u32), u32>
     /// The parts for the pieces of broken models, which of them hang on each row of the states, and for each
@@ -283,6 +309,8 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
     }
     let rows: Vec<(u32, u32)> = []
     let by_name = body_rows(c)
+    // The first skin that the bodies of each link carry
+    let leaders = Vec.filled<Option<u32>>(c.ragdolls.len(), .None)
     // An actor that is painted anew wears its old rows until the new ones are there.
     let most = 0u64
     for i in 0u64..c.actors.len() {
@@ -290,7 +318,13 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
         let at = a.posed ?? 0u32
         let worn = 0u64
         if !(a.posed is .None) {
-            p.beats.push(PoseBeat { actor: i.to_u32() })
+            let beat = PoseBeat { actor: i.to_u32() }
+            if by_name.links.lookup(c.shown[i].id) is .Some(link) {
+                beat.leader = leaders[link]
+                beat.state = a.state
+                if beat.leader is .None { leaders[link] = .Some(p.beats.len().to_u32()) }
+            }
+            p.beats.push(beat)
             p.controllers.push(PoseController {})
         }
         for k in 0u64..a.parts.len() {
@@ -309,10 +343,14 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
             }
             let joints = 0u64
             for s in own.rig.skins { joints += s.joints.len() }
+            if joints != 0u64 { p.beats[p.leading(p.beats.len() - 1u64)].bones = true }
             // The wind goes on while a pose is kept.
             let lasts = !own.rig.is_empty() && !part.held
             for n in 0u64..own.pieces.len() { if !(own.pieces[n].material.wind is .None) { lasts = false } }
+            // The pieces of a broken model are where the world has them, whatever the turns are.
+            if !own.rig.is_empty() && !lasts && part.broken != .Some(true) { p.beats[p.leading(p.beats.len() - 1u64)].lasts = false }
             let bodies = rig_bodies(mut p.rigs, c, by_name, i, own.rig)
+            if bodies is .Some(id) && lasts { p.mount(p.leading(p.beats.len() - 1u64), p.rigs[id.to_u64()]) }
             p.parts.push(PosedPart {
                 bodies
                 viewmodel: part.held
@@ -333,6 +371,7 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
         p.slab_room += worn
         most = std.num.max(most, worn)
     }
+    for i in 0u64..p.beats.len() { p.beats[i].rider = p.beats[p.leading(i)].rider }
     p.by_row = Followers.of(c.controllers.len(), rows)
     p.due = DueParts.of(p.parts, c.controllers.len(), models.len())
     p.slab_room += most
@@ -347,7 +386,32 @@ priv fn joint_links(r: world.Rig) -> Followers {
     Followers.of(r.nodes.len(), pairs)
 }
 
-/// Decides for every actor whether it keeps its pose in the picture at `seconds`.
+/// The beat that decides for this one.
+@inline
+fn PiecePoses.leading(p: PiecePoses, beat: u64) -> u64 { match p.beats[beat].leader { .Some(k) => k.to_u64(), .None => beat } }
+
+/// A skin of a figure has these bodies. The one that knows the most of them stands for all.
+priv fn PiecePoses.mount(mut p: PiecePoses, beat: u64, rig: view BodyRig) {
+    if p.beats[beat].rider is .Some(k) {
+        if p.riders[k.to_u64()].rig.drivers.len() < rig.drivers.len() { p.riders[k.to_u64()].rig = rig.same() }
+        return
+    }
+    p.beats[beat].rider = .Some(p.riders.len().to_u32())
+    p.riders.push(Rider { rig: rig.same() })
+}
+
+/// Finds the figures of which one more skin shows than in the last picture.
+fn PiecePoses.greet(mut p: PiecePoses, states: ActorStates) {
+    for i in 0u64..p.beats.len() {
+        let .Some(row) = p.beats[i].state else { continue }
+        let s: view ActorState = states.rows[row.to_u64()]
+        let shows = s.known && s.visible && s.opacity > 0.0f32
+        if shows && !p.beats[i].shows { p.beats[p.leading(i)].joined = true }
+        p.beats[i].shows = shows
+    }
+}
+
+/// Decides for every figure whether it keeps its pose in the picture at `seconds`.
 ///
 /// To pose a character and to fit the boxes that stand for it in bounced light costs the same at any size.
 /// Up to a budget everyone is posed for every picture. Beyond it, those whose limbs would move less than a
@@ -358,13 +422,23 @@ fn PiecePoses.plan(mut p: PiecePoses, seconds: f32, all: bool) {
     let step = seconds - p.clock
     p.clock = seconds
     let load = 0u32
-    for i in 0u64..p.beats.len() { load += p.beats[i].load }
+    for i in 0u64..p.beats.len() {
+        let (own, px) = (p.beats[i].load, p.beats[i].px)
+        load += own
+        p.beats[i].all = own
+        p.beats[i].widest = if own == 0u32 { 0.0f32 } else { px }
+        if p.beats[i].leader is .Some(k) {
+            p.beats[k.to_u64()].all += own
+            if own != 0u32 { p.beats[k.to_u64()].widest = pe_math.f32_max(p.beats[k.to_u64()].widest, px) }
+        }
+    }
     if all || !(step > 0.0f32 && step < 0.1f32) || load <= p.budget {
         for i in 0u64..p.beats.len() {
             p.beats[i].was = p.beats[i].every
             p.beats[i].every = 1u32
             p.beats[i].since = 0u32
             p.beats[i].holds = false
+            p.beats[i].joined = false
         }
         return
     }
@@ -373,18 +447,39 @@ fn PiecePoses.plan(mut p: PiecePoses, seconds: f32, all: bool) {
         let work = 0u32
         for i in 0u64..p.beats.len() {
             let b: view PoseBeat = p.beats[i]
-            work += b.load / b.pictures(limit, step)
+            if b.leader is .None { work += b.all / b.pictures(limit, step) }
         }
         if work <= p.budget { lag = limit; break }
     }
+    p.lag = lag
     for i in 0u64..p.beats.len() {
-        let every = p.beats[i].pictures(lag, step)
         p.beats[i].was = p.beats[i].every
+        if p.beats[i].leader is .Some(k) {
+            let first = p.beats[k.to_u64()]
+            p.beats[i].every = first.every
+            p.beats[i].holds = first.holds
+            p.beats[i].since = first.since
+            continue
+        }
+        let every = p.beats[i].pictures(lag, step)
         p.beats[i].every = every
         // Neighbours in the list are posed in different pictures.
-        let holds = std.u32.wrapping_add(p.picture, p.beats[i].actor) % every != 0u32 && p.beats[i].since + 1u32 < every
+        let holds = std.u32.wrapping_add(p.picture, p.beats[i].actor) % every != 0u32 && p.beats[i].since + 1u32 < every && !p.beats[i].joined
+        p.beats[i].joined = false
         p.beats[i].holds = holds
         p.beats[i].since = if holds { p.beats[i].since + 1u32 } else { 0u32 }
+    }
+}
+
+/// Counts the figures that are left with an old pose, for the report.
+fn PiecePoses.count_waiting(mut p: PiecePoses) {
+    p.waiting = 0u32
+    p.waiting_px = 0.0f32
+    for i in 0u64..p.beats.len() {
+        let b: view PoseBeat = p.beats[i]
+        if !b.holds || !b.bones || b.all == 0u32 || b.leader is .Some(_) { continue }
+        p.waiting += 1u32
+        p.waiting_px = pe_math.f32_max(p.waiting_px, b.widest)
     }
 }
 

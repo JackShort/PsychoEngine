@@ -403,3 +403,20 @@ test('a change finds its place in a function that a scene has slimmed down, by t
   const twice = shipped.replace('return walk(list,looks*2u);', 'let other=walk(list,looks*2u);return walk(list,looks*2u);')
   assert.equal(flat(swap('walk(list, looks * 2u)', 'walk(list, looks * 3u)', twice).code), flat(twice.replace('return walk(list,looks*2u)', 'return walk(list,looks*3u)')))
 })
+
+test('a changed number keeps its point and its exponent in a function that a scene has slimmed down', () => {
+  const source = (share, least, gain) => [
+    'fn blend(a: f32, b: f32) -> f32 {',
+    '    if oe_has(oe_lamps) { return 2. * a; }',
+    `    let share = ${share} * (1. - a);`,
+    `    let least = max(b, ${least});`,
+    `    return share + least * ${gain};`,
+    '}',
+  ].join('\n')
+  // The pass knows that the scene has no lamps.
+  const shipped = 'fn blend(a:f32,b:f32)->f32{let share=.3*(1.-a);let least=max(b,1e-3);return share+least*2.5;}'
+  const override = { name: 'main', targets: ['main'], originalCode: source('.3', '1e-3', '2.5'), code: source('.25', '1e-4', '2.75') }
+  const { code } = applyShaderOverrides('visual and forward', shipped, [override])
+  const words = code.split(/[\s=*,);]+/)
+  for (const number of ['.25', '1e-4', '2.75']) assert.ok(words.includes(number), `${number} in ${code}`)
+})

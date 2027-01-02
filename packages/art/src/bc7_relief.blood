@@ -1,0 +1,364 @@
+/// Block compression for the map that holds a surface's slope to the right, its slope upward, its roughness
+/// and how metallic it is. In `bc7.blood` all four share one line through a block of 4x4 texels, so the two
+/// slopes can only rise and fall together there, and a block of rough stone becomes a tile with an edge round it.
+/// Here one of the slopes gets levels of its own (BC7 modes 4 and 5 with their channels turned). The size is the same.
+namespace art
+
+/// Levels between the two ends of a line, as steps of a 64th: `(64 i + n / 2) / n` for `i` of `n` steps.
+priv const STEPS3: [i32; 8] = [0i32, 21i32, 43i32, 64i32, 64i32, 64i32, 64i32, 64i32]
+priv const STEPS7: [i32; 8] = [0i32, 9i32, 18i32, 27i32, 37i32, 46i32, 55i32, 64i32]
+
+/// How the 128 bits of a block are shared out: steps on the line of three channels and on that of the
+/// single one, and the bits of their ends.
+priv struct Share {
+    mode: u32
+    line: u32
+    line_bits: u32
+    lone: u32
+    lone_bits: u32
+}
+
+priv const SHARES: [Share; 3] = [
+    Share { mode: 4u32, line: 7u32, line_bits: 5u32, lone: 3u32, lone_bits: 6u32 },
+    Share { mode: 4u32, line: 3u32, line_bits: 5u32, lone: 7u32, lone_bits: 6u32 },
+    Share { mode: 5u32, line: 3u32, line_bits: 7u32, lone: 3u32, lone_bits: 8u32 },
+]
+
+/// The sixteen texels of a block, two registers for each channel.
+struct Texels { v: [simd<f32, 8>; 8] }
+
+priv struct Split {
+    from: [u32; 4]
+    to: [u32; 4]
+    line: [simd<f32, 8>; 2]
+    lone: [simd<f32, 8>; 2]
+    error: f32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn widen(v: u32, bits: u32) -> i32 { ((v << (8u32 - bits)) | (v >> (2u32 * bits - 8u32))).to_i32() }
+
+@inline(always)
+priv fn narrow(v: f32, bits: u32) -> u32 {
+    let most = ((1u32 << bits) - 1u32).to_f32()
+    (art_clamp_f32(v, 0.0f32, 255.0f32) * (most / 255.0f32) + 0.5f32).to_u32()
+}
+
+/// The direction in which three channels vary most, and how much of the variation lies off that line.
+@inline(always)
+priv fn main_line(c: [[f32; 4]; 4], ch: [u64; 3]) -> ([f32; 3], f32) {
+    let (x, y, z) = (ch[0u64], ch[1u64], ch[2u64])
+    let (xx, yy, zz) = (c[x][x], c[y][y], c[z][z])
+    let (xy, xz, yz) = (c[x][y], c[x][z], c[y][z])
+    let axis = if xx >= yy && xx >= zz { [xx, xy, xz] } else if yy >= zz { [xy, yy, yz] } else { [xz, yz, zz] }
+    let along = 0.0f32
+    for _ in 0u32..4u32 {
+        let long = std.f32.sqrt(axis[0u64] * axis[0u64] + axis[1u64] * axis[1u64] + axis[2u64] * axis[2u64])
+        if long < 1.0e-6f32 { return ([0.0f32, 0.0f32, 0.0f32], xx + yy + zz) }
+        let (a, b, d) = (axis[0u64] / long, axis[1u64] / long, axis[2u64] / long)
+        axis = [xx * a + xy * b + xz * d, xy * a + yy * b + yz * d, xz * a + yz * b + zz * d]
+        along = axis[0u64] * a + axis[1u64] * b + axis[2u64] * d
+    }
+    let long = std.f32.sqrt(axis[0u64] * axis[0u64] + axis[1u64] * axis[1u64] + axis[2u64] * axis[2u64])
+    ([axis[0u64] / long, axis[1u64] / long, axis[2u64] / long], std.num.max(xx + yy + zz - along, 0.0f32))
+}
+
+/// How the four channels of a block vary, and how they go along with each other.
+struct Spread {
+    mean: [f32; 4]
+    low: [f32; 4]
+    high: [f32; 4]
+    cov: [[f32; 4]; 4]
+}
+
+@inline(always)
+fn Texels.from_pixels(pixels: [[u8; 4]; 16]) -> Texels {
+    let soa = BlockSoa8.from_pixels(pixels)
+    Texels { v: [soa.r0, soa.r1, soa.g0, soa.g1, soa.b0, soa.b1, soa.a0, soa.a1] }
+}
+
+@inline(always)
+fn Texels.spread(q: Texels) -> Spread {
+    let (mean, low, high) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4])
+    for c in 0u64..4u64 {
+        let (a, b) = (q.v[2u64 * c], q.v[2u64 * c + 1u64])
+        mean[c] = std.simd.f32x8.reduce_add(a + b) / 16.0f32
+        low[c] = std.simd.f32x8.reduce_min(std.simd.f32x8.min(a, b))
+        high[c] = std.simd.f32x8.reduce_max(std.simd.f32x8.max(a, b))
+    }
+    let cov: [[f32; 4]; 4] = [[0.0f32; 4]; 4]
+    for a in 0u64..4u64 {
+        let (a0, a1) = (q.v[2u64 * a] - all8(mean[a]), q.v[2u64 * a + 1u64] - all8(mean[a]))
+        for b in a..4u64 {
+            let sum = std.simd.f32x8.reduce_add(a0 * (q.v[2u64 * b] - all8(mean[b])) + a1 * (q.v[2u64 * b + 1u64] - all8(mean[b])))
+            cov[a][b] = sum
+            cov[b][a] = sum
+        }
+    }
+    Spread { mean, low, high, cov }
+}
+
+/// Whether neither slope varies.
+@inline(always)
+fn Spread.flat(s: Spread) -> bool { s.low[0u64] == s.high[0u64] && s.low[1u64] == s.high[1u64] }
+
+/// The slope without which the rest lies closer to a line, and the direction of that line with the fourth
+/// channel in the place of the slope.
+@inline(always)
+fn Spread.lone_slope(s: Spread) -> (u64, [f32; 3]) {
+    let (axis0, off0) = main_line(s.cov, [3u64, 1u64, 2u64])
+    let (axis1, off1) = main_line(s.cov, [0u64, 3u64, 2u64])
+    if off0 <= off1 { (0u64, axis0) } else { (1u64, axis1) }
+}
+
+/// Whole numbers below `v`, which is not negative.
+@inline(always)
+priv fn whole8(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(v)) }
+
+@inline(always)
+priv fn all8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+
+/// What lies at each level between `a` and `b`, as the card mixes it. `level` of `steps`.
+@inline(always)
+priv fn mixed(a: f32, b: f32, level: simd<f32, 8>, steps: f32) -> simd<f32, 8> {
+    // The step as a 64th, rounded as in the tables above.
+    let w = whole8((level * all8(64.0f32) + all8(0.5f32 * steps)) * all8(1.0f32 / steps))
+    whole8((all8(64.0f32 * a + 32.0f32) + w * all8(b - a)) * all8(1.0f32 / 64.0f32))
+}
+
+/// The ends of the line through the first three channels that suit `steps` levels best, by least squares.
+@inline(always)
+@overflow(wrap)
+priv fn best_ends(q: Texels, a: [f32; 3], b: [f32; 3], steps: f32) -> ([f32; 3], [f32; 3]) {
+    let d = [b[0u64] - a[0u64], b[1u64] - a[1u64], b[2u64] - a[2u64]]
+    let long = d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64]
+    if long <= 1.0e-4f32 { return (a, b) }
+    let (by, one) = (steps / long, all8(1.0f32))
+    let (aa, ab, bb) = (all8(0.0f32), all8(0.0f32), all8(0.0f32))
+    let (pa, pb) = ([all8(0.0f32); 3], [all8(0.0f32); 3])
+    for h in 0u64..2u64 {
+        let t = (q.v[h] - all8(a[0u64])) * all8(d[0u64] * by) + (q.v[2u64 + h] - all8(a[1u64])) * all8(d[1u64] * by) + (q.v[4u64 + h] - all8(a[2u64])) * all8(d[2u64] * by)
+        let w = whole8(std.simd.f32x8.clamp(t, 0.0f32, steps) + all8(0.5f32)) * all8(1.0f32 / steps)
+        let v = one - w
+        aa = aa + v * v
+        ab = ab + v * w
+        bb = bb + w * w
+        for c in 0u64..3u64 {
+            pa[c] = pa[c] + v * q.v[2u64 * c + h]
+            pb[c] = pb[c] + w * q.v[2u64 * c + h]
+        }
+    }
+    let (saa, sab, sbb) = (std.simd.f32x8.reduce_add(aa), std.simd.f32x8.reduce_add(ab), std.simd.f32x8.reduce_add(bb))
+    let det = saa * sbb - sab * sab
+    if det <= 1.0e-4f32 { return (a, b) }
+    let (from, to) = (a, b)
+    for c in 0u64..3u64 {
+        let (sa, sb) = (std.simd.f32x8.reduce_add(pa[c]), std.simd.f32x8.reduce_add(pb[c]))
+        from[c] = (sbb * sa - sab * sb) / det
+        to[c] = (saa * sb - sab * sa) / det
+    }
+    (from, to)
+}
+
+/// Puts `q`, whose fourth channel stands alone, into a block of the given share, with a line between `a` and `b`.
+@inline(always)
+@overflow(wrap)
+priv fn fit(q: Texels, share: Share, a: [f32; 3], b: [f32; 3], low: f32, high: f32) -> Split {
+    let (from, to) = ([0u32; 4], [0u32; 4])
+    let (ea, eb) = ([0.0f32; 4], [0.0f32; 4])
+    for c in 0u64..4u64 {
+        let bits = if c == 3u64 { share.lone_bits } else { share.line_bits }
+        from[c] = narrow(if c == 3u64 { low } else { a[c] }, bits)
+        to[c] = narrow(if c == 3u64 { high } else { b[c] }, bits)
+        ea[c] = widen(from[c], bits).to_f32()
+        eb[c] = widen(to[c], bits).to_f32()
+    }
+    let (d0, d1, d2) = (eb[0u64] - ea[0u64], eb[1u64] - ea[1u64], eb[2u64] - ea[2u64])
+    let (steps, own) = (share.line.to_f32(), share.lone.to_f32())
+    let by = steps / std.num.max(d0 * d0 + d1 * d1 + d2 * d2, 1.0f32)
+    let own_by = if eb[3u64] > ea[3u64] { own / (eb[3u64] - ea[3u64]) } else { 0.0f32 }
+    let (line, lone) = ([all8(0.0f32); 2], [all8(0.0f32); 2])
+    let sum = all8(0.0f32)
+    for h in 0u64..2u64 {
+        let t = (q.v[h] - all8(ea[0u64])) * all8(d0 * by) + (q.v[2u64 + h] - all8(ea[1u64])) * all8(d1 * by) + (q.v[4u64 + h] - all8(ea[2u64])) * all8(d2 * by)
+        let i = whole8(std.simd.f32x8.clamp(t, 0.0f32, steps) + all8(0.5f32))
+        let j = whole8(std.simd.f32x8.clamp((q.v[6u64 + h] - all8(ea[3u64])) * all8(own_by), 0.0f32, own) + all8(0.5f32))
+        let o0 = mixed(ea[0u64], eb[0u64], i, steps) - q.v[h]
+        let o1 = mixed(ea[1u64], eb[1u64], i, steps) - q.v[2u64 + h]
+        let o2 = mixed(ea[2u64], eb[2u64], i, steps) - q.v[4u64 + h]
+        let o3 = mixed(ea[3u64], eb[3u64], j, own) - q.v[6u64 + h]
+        sum = sum + o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3
+        line[h] = i
+        lone[h] = j
+    }
+    Split { from, to, line, lone, error: std.simd.f32x8.reduce_add(sum) }
+}
+
+@inline(always)
+priv fn levels_of(v: [simd<f32, 8>; 2]) -> [u8; 16] {
+    let (a, b) = (std.simd.f32x8.to_array(v[0u64]), std.simd.f32x8.to_array(v[1u64]))
+    let out = [0u8; 16]
+    for k in 0u64..8u64 {
+        out[k] = a[k].to_u8()
+        out[k + 8u64] = b[k].to_u8()
+    }
+    out
+}
+
+/// Writes the levels of the texels. The first one has a bit less, so the ends change places where it lies past the middle.
+@inline(always)
+@overflow(wrap)
+priv fn put_levels(block: Bits128, at: u32, width: u32, levels: [u8; 16]) -> Bits128 {
+    let bits = block.or_shl_u64(levels[0u64].to_u64(), at)
+    let pos = at + width - 1u32
+    for k in 1u64..16u64 {
+        bits = bits.or_shl_u64(levels[k].to_u64(), pos)
+        pos += width
+    }
+    bits
+}
+
+@overflow(wrap)
+@deterministic
+priv fn pack(s: Split, share: Share, alone: u64) -> [u8; 16] {
+    let (from, to, line, lone) = (s.from, s.to, levels_of(s.line), levels_of(s.lone))
+    if line[0u64].to_u32() * 2u32 > share.line {
+        for c in 0u64..3u64 {
+            from[c] = s.to[c]
+            to[c] = s.from[c]
+        }
+        for k in 0u64..16u64 { line[k] = share.line.to_u8() - line[k] }
+    }
+    if lone[0u64].to_u32() * 2u32 > share.lone {
+        from[3u64] = s.to[3u64]
+        to[3u64] = s.from[3u64]
+        for k in 0u64..16u64 { lone[k] = share.lone.to_u8() - lone[k] }
+    }
+    let bits = Bits128.from_u64(1u64 << share.mode.to_u64()).or_shl_u64(alone + 1u64, share.mode + 1u32)
+    if share.mode == 4u32 && share.line == 7u32 { bits = bits.or_shl_u64(1u64, 7u32) }
+    let pos = 8u32
+    for c in 0u64..4u64 {
+        let width = if c == 3u64 { share.lone_bits } else { share.line_bits }
+        bits = bits.or_shl_u64(from[c].to_u64(), pos).or_shl_u64(to[c].to_u64(), pos + width)
+        pos += 2u32 * width
+    }
+    bits = if share.mode == 5u32 {
+        put_levels(put_levels(bits, 66u32, 2u32, line), 97u32, 2u32, lone)
+    } else if share.line == 7u32 {
+        put_levels(put_levels(bits, 50u32, 2u32, lone), 81u32, 3u32, line)
+    } else {
+        put_levels(put_levels(bits, 50u32, 2u32, line), 81u32, 3u32, lone)
+    }
+    bits.to_le_bytes()
+}
+
+/// Encodes a block whose first two channels are slopes, which vary on their own.
+@overflow(wrap)
+@deterministic
+pub fn bc7_encode_relief_block(pixels: [[u8; 4]; 16]) -> [u8; 16] {
+    let q = Texels.from_pixels(pixels)
+    let sp = q.spread()
+    let (mean, low, high, cov) = (sp.mean, sp.low, sp.high, sp.cov)
+    // Where no slope varies, a single line has more levels for the rest.
+    if sp.flat() { return bc7_encode_block(pixels) }
+    let (alone, axis) = sp.lone_slope()
+    let (s0, s1) = (q.v[2u64 * alone], q.v[2u64 * alone + 1u64])
+    q.v[2u64 * alone] = q.v[6u64]
+    q.v[2u64 * alone + 1u64] = q.v[7u64]
+    q.v[6u64] = s0
+    q.v[7u64] = s1
+    let middle = [mean[0u64], mean[1u64], mean[2u64]]
+    middle[alone] = mean[3u64]
+    let along0 = (q.v[0u64] - all8(middle[0u64])) * all8(axis[0u64]) + (q.v[2u64] - all8(middle[1u64])) * all8(axis[1u64]) + (q.v[4u64] - all8(middle[2u64])) * all8(axis[2u64])
+    let along1 = (q.v[1u64] - all8(middle[0u64])) * all8(axis[0u64]) + (q.v[3u64] - all8(middle[1u64])) * all8(axis[1u64]) + (q.v[5u64] - all8(middle[2u64])) * all8(axis[2u64])
+    let near = std.simd.f32x8.reduce_min(std.simd.f32x8.min(along0, along1))
+    let far = std.simd.f32x8.reduce_max(std.simd.f32x8.max(along0, along1))
+    let (from, to) = ([0.0f32; 3], [0.0f32; 3])
+    for c in 0u64..3u64 {
+        from[c] = middle[c] + axis[c] * near
+        to[c] = middle[c] + axis[c] * far
+    }
+    let (a7, b7) = best_ends(q, from, to, 7.0f32)
+    let (a3, b3) = best_ends(q, from, to, 3.0f32)
+    let best = fit(q, SHARES[0u64], a7, b7, low[alone], high[alone])
+    let chosen = 0u64
+    for s in 1u64..3u64 {
+        let next = fit(q, SHARES[s], a3, b3, low[alone], high[alone])
+        if next.error < best.error {
+            best = next
+            chosen = s
+        }
+    }
+    // Where the lone slope goes along with the line after all, the sixteen levels of a common line can do better.
+    // Where the fourth channel varies, it may be the one that should stand alone.
+    let lone0 = q.v[6u64] - all8(mean[alone])
+    let lone1 = q.v[7u64] - all8(mean[alone])
+    let together = std.simd.f32x8.reduce_add(lone0 * along0 + lone1 * along1)
+    let apart = cov[alone][alone] * std.simd.f32x8.reduce_add(along0 * along0 + along1 * along1)
+    if together * together > 0.8f32 * apart || high[3u64] - low[3u64] > 8.0f32 {
+        let common = bc7_encode_block(pixels)
+        if relief_error(common, pixels) < best.error { return common }
+    }
+    pack(best, SHARES[chosen], alone)
+}
+
+@overflow(wrap)
+@deterministic
+priv fn relief_error(block: [u8; 16], pixels: [[u8; 4]; 16]) -> f32 { off_from(bc7_decode_block(block), pixels) }
+
+@inline(always)
+@overflow(wrap)
+@deterministic
+fn off_from(got: [[u8; 4]; 16], pixels: [[u8; 4]; 16]) -> f32 {
+    let sum = 0i32
+    for k in 0u64..16u64 {
+        for c in 0u64..4u64 {
+            let off = got[k][c].to_i32() - pixels[k][c].to_i32()
+            sum += off * off
+        }
+    }
+    sum.to_f32()
+}
+
+/// Reads a block of mode 4 or 5, in which one channel has levels of its own and may have changed places with the fourth.
+@overflow(wrap)
+@deterministic
+priv fn bc7_decode_split(bits: Bits128, mode: u32) -> [[u8; 4]; 16] {
+    let turned = bits.extract_u32(mode + 1u32, 2u32).to_u64()
+    let fine_line = mode == 4u32 && bits.extract_u32(7u32, 1u32) == 1u32
+    let (line_bits, lone_bits) = if mode == 4u32 { (5u32, 6u32) } else { (7u32, 8u32) }
+    let (from, to) = ([0i32; 4], [0i32; 4])
+    let pos = 8u32
+    for c in 0u64..4u64 {
+        let width = if c == 3u64 { lone_bits } else { line_bits }
+        from[c] = widen(bits.extract_u32(pos, width), width)
+        to[c] = widen(bits.extract_u32(pos + width, width), width)
+        pos += 2u32 * width
+    }
+    // The first set has two bits a texel. In mode 4 the second has three.
+    let second = pos + 31u32
+    let second_width = if mode == 4u32 { 3u32 } else { 2u32 }
+    let out: [[u8; 4]; 16] = [[0u8; 4]; 16]
+    for k in 0u64..16u64 {
+        let n = k.to_u32()
+        let (i, j) = if k == 0u64 {
+            (bits.extract_u32(pos, 1u32), bits.extract_u32(second, second_width - 1u32))
+        } else {
+            (bits.extract_u32(pos + 2u32 * n - 1u32, 2u32), bits.extract_u32(second + second_width * n - 1u32, second_width))
+        }
+        let a = STEPS3[i.to_u64()]
+        let b = if second_width == 3u32 { STEPS7[j.to_u64()] } else { STEPS3[j.to_u64()] }
+        let (w, u) = if fine_line { (b, a) } else { (a, b) }
+        for c in 0u64..4u64 {
+            let s = if c == 3u64 { u } else { w }
+            out[k][c] = (((64i32 - s) * from[c] + s * to[c] + 32i32) >> 6i32).to_u8()
+        }
+        if turned != 0u64 {
+            let v = out[k][turned - 1u64]
+            out[k][turned - 1u64] = out[k][3u64]
+            out[k][3u64] = v
+        }
+    }
+    out
+}

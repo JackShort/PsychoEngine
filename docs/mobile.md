@@ -29,7 +29,8 @@ For testing, `Renderer.connect` takes an optional trailing JSON argument. `{"tex
 
 The encoders are pure Venom in `packages/art/src/`, next to the BC7 encoder. They add no dependencies, and they are deterministic: the native build and the Wasm build produce identical blocks.
 
-- **ASTC 4×4 LDR** (`astc.blood`) uses one partition and a full 4×4 weight grid. Flat blocks become a void-extent block holding the exact colour. Opaque blocks use RGB direct endpoints with 4-bit weights. Correlated RGBA uses RGBA direct endpoints with 3-bit weights. Cutouts and masks, whose alpha moves independently of colour, use a second weight plane for alpha.
+- **BC7** (`bc7.blood` and `bc7_relief.blood`) stores colour with mode 6, and with mode 5 where alpha moves on its own. The response map holds the slope to the right, the slope upward, roughness and metal. On one line through the block the two slopes could only change together, and close up a wall of rough stone fell into little tiles. So one of them gets levels of its own there (modes 4 and 5 with their channels turned, whichever fits best). On a 4096 scan of hewn stone that took the average error of the surface's direction from 4.0 to 1.9 degrees, and the worst twentieth from 10.7 to 3.9. The size stays the same. A block takes 0.43 µs instead of 0.23 on an Apple M3 Max.
+- **ASTC 4×4 LDR** (`astc.blood`) uses one partition and a full 4×4 weight grid. Flat blocks become a void-extent block holding the exact colour. Opaque blocks use RGB direct endpoints with 4-bit weights. Correlated RGBA uses RGBA direct endpoints with 3-bit weights. Cutouts and masks, whose alpha moves independently of colour, use a second weight plane for alpha. In the response map (`astc_relief.blood`) that second plane belongs to one of the two slopes, for the reason given under BC7. On the same scan that took the average error from 4.2 to 2.5 degrees and the worst twentieth from 10.8 to 5.2. A block takes 0.64 µs instead of 0.27 on an Apple M3 Max.
 - **ETC2 RGBA8** (`etc2.blood` and `etc2_color.blood`) stores an EAC alpha word followed by an ETC2 colour word. For colour it tries the ETC1 individual and differential modes in both sub-block orientations, plus the ETC2 planar mode for smooth gradients. It never emits the T and H modes. For alpha it searches all 16 EAC modifier tables, and skips the search when alpha is flat.
 - `block.blood` holds the format choice, the byte accounting and the 4×4 block walk that all three encoders share.
 
@@ -37,7 +38,7 @@ The encoders are pure Venom in `packages/art/src/`, next to the BC7 encoder. The
 
 The figures below come from a script, since removed, that encoded images in the shipping Wasm, uploaded the blocks and read back the GPU's own decode. The GPU decoder is independent of this repository, so a wrong bit layout shows up as a collapsed PSNR. The reference decoders kept in the tests were compared with the GPU texel for texel. BC7 and ETC2 matched exactly. ASTC matched within 1, because ASTC hardware may round its 16-bit intermediate either way.
 
-PSNR against the source, decoded by the Apple GPU (Metal 3) in Chromium 147:
+PSNR against the source, decoded by the Apple GPU (Metal 3) in Chromium 147. The BC7 figures for response maps are from before one slope had levels of its own:
 
 | Image, 256×256 | BC7 | ASTC 4×4 | ETC2 RGBA8 |
 |---|---:|---:|---:|
