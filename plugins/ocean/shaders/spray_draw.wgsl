@@ -61,7 +61,7 @@ struct Plume {
     let scatter = 0.285 + 0.35 * forward * forward + select(0.26 * flash, 0.07, mist);
     let physical = any(f.direct > vec4f(0.0));
     let daylight = smoothstep(-0.07, 0.23, f.sun.y);
-    let ambient = select((0.055 + 0.73 * daylight) * f.zenith.xyz, vec3f(f.direct.w), physical)
+    let ambient = select((0.055 + 0.73 * daylight) * sky_mean(), vec3f(f.direct.w), physical)
         * vec3f(0.46, 0.565, 0.635);
     let fallbackSun = vec3f(1.0, 0.985, 0.953) * f.sun.w * daylight;
     let sun = select(fallbackSun, f.direct.xyz, physical);

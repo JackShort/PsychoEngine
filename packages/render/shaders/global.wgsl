@@ -285,10 +285,13 @@ fn sunlight()->vec3f{
     return f.direct.rgb+f.storm.y*vec3f(4.12,4.84,6.25);
 }
 fn sky_factor()->f32{return f.direct.w;}
-fn sky_ambient()->vec3f{
-    let avg=select(vec3f(1.),max(vec3f(0.),f.sky_diffuse[0].xyz),(oe_has(oe_sky_image)&&f.sky.w>.5));
-    return f.zenith.rgb*avg*f.sky.z;
+// The mean light of the sky that is shown, without the gain of the fill light. `zenith` alone is that
+// only while no picture hangs there. With one it is the tint of the picture.
+fn sky_mean()->vec3f{
+    let avg=select(vec3f(1.),max(vec3f(0.),f.sky_diffuse[0].xyz),(oe_has(oe_sky_image)&&f.sky.x>1.5));
+    return f.zenith.rgb*avg;
 }
+fn sky_ambient()->vec3f{return sky_mean()*f.sky.z;}
 // Cancellation-free altitude above sea level on the curved planetary sphere.
 fn planet_altitude(p:vec3f)->f32{
     let r=max(f.cloud_shell.x,20000.);
@@ -640,7 +643,7 @@ fn environment_diffuse(n:vec3f)->vec3f{
     if cloud_sky_coupled(){
         return sky_harmonics(n)*f.sky.z;
     }
-    if (!oe_has(oe_sky_image)||f.sky.w<.5){
+    if (!oe_has(oe_sky_image)||f.sky.x<1.5){
         // Hemispherical approximation outside the diffuse probe grids.
         // A solid earth occludes the lower hemisphere, a void does not.
         let openness=select(.5+.5*n.y,1.,f.trail.w>.5);

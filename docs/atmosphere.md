@@ -103,6 +103,8 @@ Set `environment.clouds` to a scalar `0–1` coverage (backward-compatible short
 | `shadows.strength`, `shadows.reach` | 0.82 / 2,400 m | 0–1 / 256–20,000 m | Sun-aligned 2D cloud shadow attenuation and half-width around view focus |
 | `enabled` | auto | bool | Explicit override (required to layer volumetric clouds over an authored panorama/constant sky) |
 
+Clouds over an authored sky picture take the light of that picture: what falls from its upper half without the `ambient` multiplier, which is for the scene, and at night the moon that the picture shows at the direction of the moon. It never gives more than the moon of the scene, and a picture without a moon leaves its clouds to the light of its sky. By day the sun of the scene lights them, because no picture holds the brightness of a sun.
+
 Live weather edits (`weather.set`) also accept optional `cloudType`, `cloudDensity` and `cirrus` fields alongside `clouds`, and simulation determinism is preserved: GPU temporal cloud buffers never feed back into simulation state.
 
 ### Procedural LUTs, raymarching and coupling

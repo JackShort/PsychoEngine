@@ -119,3 +119,83 @@ test "clouds are baked, walked and held together, and keep their look" {
         std.test.assert_eq("the clouds have other means now:${now}\n", same, true)
     }
 }
+
+/// Clouds over a sky picture that has one brightness, at night: the mean light that a cloud sends
+/// for what it hides, over the brightness of the picture. One that does not hang leaves a sky of one
+/// colour, and the result is still over the brightness of the picture.
+priv fn clouds_over_night(ctx: u64, fill: f32, scene_moon: f32, rise: f32 = 0.4f32, fov: f32 = 49.0f32, hung: bool = true) -> f32 needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_render.ShaderError, pe_gpu_abi.AbiError } {
+    let k = pe_render.Keeper.new(320u32, 200u32, 512u64 << 20u64)
+    let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width: 320u32, height: 200u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED }, pe_gpu_abi.VIEW_2D)?
+    let (image, clear) = k.seen(.Rest, "sky", pe_gpu_abi.ImageDesc { width: 64u32, height: 32u32, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
+    k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [64u32, 32u32, 1u32], 256u32, 32u32, Vec.filled(8192u64, 100u8).view_of())?
+    let light = (std.f32.exp2(100.0f32 * 15.0f32 / 255.0f32) - 1.0f32) / 512.0f32
+    let frame = k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+    let smooth = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR })?
+    let tile = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR, wrap: [pe_gpu_abi.WRAP_REPEAT; 3] })?
+    let of = pe_render.CloudInputs { frame, clear, tile }
+    let programs = pe_render.CloudPrograms.new(mut k.dev)?
+    let store = pe_render.CloudStore.new(true)
+    let moon = pe_math.vec3(0.282138f32, 0.226991f32, -0.932134f32)
+    let e = pe_gpu_abi.CommandEncoder.new()
+    assert store.wake(mut k, mut e, programs, of, 42u32, true)?
+    let clouds = pe_render.CloudView.new(mut k, 320u32, 200u32)?
+    clouds.bind(mut k, programs, store, of, depth, smooth)?
+    draw_depths(mut k, mut e, "open", [depth])?
+    let lens = pe_render.Lens { eye: pe_math.vec3(0.0f32, 20.0f32, 0.0f32), target: pe_math.vec3(0.0f32, 20.0f32 + rise, -1.0f32), near: 0.1f32, far: 20000.0f32, fov, width: 320u32, height: 200u32, seconds: 1.0f32 }
+    let sky = plain_sky(moon)
+    sky.direct = pe_math.Vec3.splat(scene_moon).extend(0.0f32)
+    sky.clear_air = world.sky_clear_air(world.AtmosphereOptics {})
+    sky.solar = moon.neg().extend(0.0f32)
+    sky.lunar = moon.extend(1.0f32)
+    let gray = pe_math.Vec4.splat(0.3f32)
+    let f = pe_render.still_frame(lens, sky, pe_render.Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: gray, fog: 0.0f32, land: gray, trail: gray, lake: gray })
+    let picture = pe_render.SkyPicture.new(mut k, true, true)?
+    picture.ready = hung
+    picture.filtered = hung
+    picture.diffuse[0u64] = pe_math.Vec3.splat(light).extend(0.0f32)
+    picture.light_evenly(pe_math.Vec3.splat(light))
+    f.show_sky(picture, pe_render.OwnSky { tint: pe_math.Vec3.one(), brightness: 0.7f32, ambient: fill, yaw: 0.0f32 }, 1.0f32)
+    f.words(pe_render.OFF_FRAME_SETTINGS, [0u32, 1u32, 0u32, 3u32])
+    f.fill_clouds(pe_render.PlanetClouds {
+        active: true, shadow_active: false, cirrus_active: true, sky_coupled: false, sea_level: 0.0f32, planet_radius: 6371000.0f32
+        base_altitude: 1100.0f32, thickness: 800.0f32, coverage: 0.95f32, cloud_type: 0.6f32, density: 0.4f32, detail: 0.6f32, erosion: 0.4f32
+        curl: 0.35f32, anvil: 0.1f32, cirrus: 0.2f32, cirrus_altitude: 7700.0f32, multi_scatter: 0.6f32, silver_lining: 0.5f32
+        wind: [0.0f32, 0.0f32], evolution: 0.0f32, seed: 42u32, shadow_strength: 0.0f32, shadow_reach: 2400.0f32
+    }, pe_math.Vec3.zero(), moon, 0u32, false, store.side)
+    k.dev.queue_write_buffer(frame, 0u32, f.bytes.view_of())?
+    store.record(mut e, programs, f)
+    clouds.record(mut e, programs, 0u64)
+    ask_texels(mut k, mut e, 1u32, clouds.history[0u64], 160u32, 100u32, 0u32)?
+    let _ = k.submit(e)?
+    send(ctx, mut k.dev)
+    let got = mean_of(floats(answer(ctx, 1u32, 64000u64)), 0u64, 16000u64)
+    assert got[3u64] < 0.9f32
+    got[1u64] / (1.0f32 - got[3u64]) / (light * 0.7f32)
+}
+
+test "clouds over a picture of the night take its light, and not that of the scene around it" {
+    provide { WgpuRaw, card_turn.Shared } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let plain = clouds_over_night(ctx, 1.0f32, 0.0f32)?
+        std.test.assert_eq("a cloud has ${plain} times the brightness of its sky", plain > 0.2f32 && plain < 1.1f32, true)
+        // Neither a stronger fill light nor a brighter moon of the scene changes them.
+        assert alike(clouds_over_night(ctx, 3.76f32, 0.0f32)?, plain)
+        assert alike(clouds_over_night(ctx, 1.0f32, 2.0f32)?, plain)
+        // Far away the air before them hides them in the colour of the sky.
+        let far = clouds_over_night(ctx, 1.0f32, 0.0f32, 0.03f32, 2.0f32)?
+        std.test.assert_eq("a far cloud has ${far} times the brightness of its sky", far > 0.8f32 && far < 1.1f32, true)
+    }
+}
+
+test "clouds over a sky of one colour take the light of the scene" {
+    provide { WgpuRaw, card_turn.Shared } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let plain = clouds_over_night(ctx, 1.0f32, 0.0f32, 0.4f32, 49.0f32, false)?
+        let filled = clouds_over_night(ctx, 2.0f32, 0.0f32, 0.4f32, 49.0f32, false)? / plain
+        // The air before them keeps the colour of the sky, so they get less than twice as bright.
+        std.test.assert_eq("twice the fill light gives ${filled} times the brightness", filled > 1.2f32 && filled < 2.0f32, true)
+        assert clouds_over_night(ctx, 1.0f32, 2.0f32, 0.4f32, 49.0f32, false)? > 1.1f32 * plain
+    }
+}

@@ -3,12 +3,14 @@
 namespace pe.ffi.wgpu
 
 /// The file of a sky whose levels hold waves of colour. Levels that `widest` leaves out hold
-/// nothing that could be read.
-priv fn waves_of_sky(widest: u32) -> Vec<u8> fails { art.ArtError } {
+/// nothing that could be read. A file without bands is one whose smaller levels are plain.
+priv fn waves_of_sky(widest: u32, bands: bool = true) -> Vec<u8> fails { art.ArtError } {
     let file = Vec.new<u8>()
-    for b in [68u8, 77u8, 69u8, 50u8] { file.push(b) }
-    for i in 0u32..27u32 { push_number(mut file, std.f32.to_bits((i * 7u32 % 27u32).to_f32() * 0.0625f32 - 0.5f32)) }
-    for i in 0u64..art.SKY_LUT_BYTES { file.push(((i * 31u64) % 251u64).to_u8()) }
+    for b in [68u8, 77u8, 69u8, if bands { 50u8 } else { 49u8 }] { file.push(b) }
+    if bands {
+        for i in 0u32..27u32 { push_number(mut file, std.f32.to_bits((i * 7u32 % 27u32).to_f32() * 0.0625f32 - 0.5f32)) }
+        for i in 0u64..art.SKY_LUT_BYTES { file.push(((i * 31u64) % 251u64).to_u8()) }
+    }
     for i in 0u32..7u32 {
         let n = 2048u32 >> i
         if n > widest { push_number(mut file, 1u32); file.push(7u8); continue }
@@ -118,5 +120,67 @@ test "a finer sky appears once its last row is there" {
         assert sky.background().id == sky.seen.id
         let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
         assert k.total() == before
+    }
+}
+
+/// What the shaders take for the light of the sky, beside the mean of what the picture shows.
+priv const LIGHT_OF_PICTURE: str = """
+@group(0) @binding(1) var<storage, read_write> out: array<vec4f, 128>;
+@compute @workgroup_size(64) fn look(@builtin(local_invocation_index) i: u32) {
+  var around = vec3f(0.0);
+  var above = vec3f(0.0);
+  // Directions that share the sphere evenly
+  for (var n = i; n < 16384u; n += 64u) {
+    let y = 1.0 - (f32(n) + 0.5) / 8192.0;
+    let turn = f32(n) * 2.3999632;
+    let v = vec3f(sqrt(1.0 - y * y) * cos(turn), y, sqrt(1.0 - y * y) * sin(turn));
+    let light = panorama(v, 1.0) / 256.0;
+    around += light;
+    above += light * max(0.0, y) * 4.0;
+  }
+  out[2u * i] = vec4f(around, sky_mean().y);
+  out[2u * i + 1u] = vec4f(above, environment_diffuse(vec3f(0.0, 1.0, 0.0)).y / f.sky.z);
+}
+"""
+
+test "a picture without bands lights the scene with what it shows" {
+    provide { WgpuRaw, card_turn.Shared } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let k = pe_render.Keeper.new(64u32, 64u32, 512u64 << 20u64)
+        let sky = pe_render.SkyPicture.new(mut k, true, true)?
+        sky.install(mut k, waves_of_sky(1024u32, false)?.view_of())?
+        let own = pe_render.OwnSky { tint: pe_math.Vec3.one(), brightness: 0.05f32, ambient: 3.0f32, yaw: 0.4f32 }
+        let f = pe_render.FrameBlock.new()
+        f.show_sky(sky, own, 1.0f32)
+        f.words(pe_render.OFF_FRAME_SETTINGS, [1u32, 1u32, 0u32, 3u32])
+        let frame = k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+        k.dev.queue_write_buffer(frame, 0u32, f.bytes.view_of())?
+        let module = k.dev.create_shader_module("light of a picture", pe_render.linked_text(LIGHT_OF_PICTURE, pe_render.TextOptions {})?)?
+        let look = k.dev.create_compute_pipeline(0u32, module, "look", false)?
+        let tile = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR, wrap: [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT] })?
+        let out = k.dev.create_buffer("out", gpu.BufferDesc { size: 2048u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) })?
+        let back = k.dev.create_buffer("back", gpu.BufferDesc { size: 2048u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+        let group = k.dev.create_bind_group(look.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, frame), whole(1u32, out), pe_gpu_abi.BindGroupEntry { binding: 23u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: tile.id, offset: 0u32, size: 0u32 }
+            pe_gpu_abi.BindGroupEntry { binding: 22u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: sky.seen.id, offset: 0u32, size: 0u32 }
+        ])?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_compute_pass("look")
+        e.set_compute_pipeline(look)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+        e.dispatch_workgroups(1u32, 1u32, 1u32)
+        e.end_compute_pass()
+        e.copy_buffer_to_buffer(out, 0u32, back, 0u32, 2048u32)
+        e.read_later(1u32, back, 0u32, 2048u32)
+        let _ = k.submit(e)?
+        send(ctx, mut k.dev)
+        let got = floats(answer(ctx, 1u32, 512u64))
+        let (around, above) = (0.0f32, 0.0f32)
+        for i in 0u64..64u64 { around += got[i * 8u64 + 1u64] / 64.0f32; above += got[i * 8u64 + 5u64] / 64.0f32 }
+        let (mean, level) = (got[3u64] / around, got[7u64] / above)
+        std.test.assert_eq("its mean light is ${mean} times what it shows", mean > 0.95f32 && mean < 1.05f32, true)
+        // Three bands hold the light on a surface to within a tenth.
+        std.test.assert_eq("level ground gets ${level} times what falls on it", level > 0.9f32 && level < 1.1f32, true)
     }
 }
