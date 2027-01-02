@@ -52,6 +52,7 @@ priv trait ImpExec {
     fn views_authored(e: Self, mut items: [ModelProjectionView], mf: art.ModelFile, source: [RawPrimitive], pts: [pe_math.Vec3], bases: [u64], maps: [art.MaterialTile])
     fn rig_score(e: Self, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], ptz: [u64], pre: [RigBonePrecomp], jids: [u16], za: [Vec<bool>], two_soft_sq: f32)
     fn rig_smooth(e: Self, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], edges: [Vec<u64>], skin: [RigMix], jids: [u16], scale: f32)
+    fn seal_jobs(e: Self, mut items: [SealJob], mf: art.ModelFile)
     fn simplify_mesh(e: Self, indices: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: art.MeshoptSimplifySpec) -> (Vec<u32>, art.MeshoptSimplifyResult)
 }
 
@@ -85,6 +86,9 @@ impl ImpExec for SeqExec {
         imp_seq_chunks_mut<Result<RigMix, ImportError>>(mut items, chunk_sz, |ci: u64, mut dst: [Result<RigMix, ImportError>]| {
             run_rig_smooth_chunk(ci, mut dst, chunk_sz, n_bones, pts, edges, skin, jids, scale)
         })
+    }
+    fn seal_jobs(_e: SeqExec, mut items: [SealJob], mf: art.ModelFile) {
+        for i in 0u64..items.len() { run_seal_job(i, mut items[i], mf) }
     }
     fn simplify_mesh(_e: SeqExec, indices: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: art.MeshoptSimplifySpec) -> (Vec<u32>, art.MeshoptSimplifyResult) {
         art.MeshoptSeam.simplify_with_attributes(art.PureQemMeshopt {}, indices, pos, attr, weights, locks, spec)
@@ -132,6 +136,11 @@ impl ImpExec for ParExec {
     fn rig_smooth(_e: ParExec, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], edges: [Vec<u64>], skin: [RigMix], jids: [u16], scale: f32) {
         pe_codec.PreparePool.par_chunks_mut<Result<RigMix, ImportError>>(mut items, chunk_sz, |ci: u64, mut dst: [Result<RigMix, ImportError>]| {
             run_rig_smooth_chunk(ci, mut dst, chunk_sz, n_bones, pts, edges, skin, jids, scale)
+        })
+    }
+    fn seal_jobs(_e: ParExec, mut items: [SealJob], mf: art.ModelFile) {
+        pe_codec.PreparePool.par_chunks_mut<SealJob>(mut items, 1u64, |ji: u64, mut dst: [SealJob]| {
+            run_seal_job(ji, mut dst[0u64], mf)
         })
     }
     fn simplify_mesh(_e: ParExec, indices: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: art.MeshoptSimplifySpec) -> (Vec<u32>, art.MeshoptSimplifyResult) {
@@ -586,37 +595,6 @@ fn level_warnings(mut warnings: Vec<str>, mf: art.ModelFile, levels: ImportLevel
             warnings.push("Surface islands constrained coarse simplification. See coarseTriangles for the delivered count.")
         }
     }
-}
-
-/// Closed shells whose faces look inward, in the finest level. Pieces of one node share their space, and a shell may
-/// wear several materials. Where a node mirrors its mesh nothing can be said.
-fn inward_warning(mut warnings: Vec<str>, mf: art.ModelFile) {
-    for node in mf.model.rig.nodes {
-        let size = node.rest.scale
-        let turned = if node.matrix is .Some(m) { loco_mat4_determinant(m) < 0.0f32 } else { size[0u64] * size[1u64] * size[2u64] < 0.0f32 }
-        if turned { return }
-    }
-    let detail = mf.model.detail is .Some(_)
-    let stream = if detail { mf.detail } else { mf.stream }
-    let points: Vec<pe_math.Vec3> = [pe_math.Vec3.from_array(v.pos) for v in stream.vertices]
-    let (count, triangles) = (0u64, 0u64)
-    let done = Vec.filled<bool>(mf.model.pieces.len(), false)
-    for i in 0u64..done.len() {
-        if done[i] { continue }
-        let indices: Vec<u32> = []
-        for k in i..done.len() {
-            if mf.model.pieces[k].node != mf.model.pieces[i].node { continue }
-            done[k] = true
-            let (first, size) = mo_piece_range(mf.model, detail, k)
-            for j in first..(first + size) { indices.push(stream.indices[j]) }
-        }
-        let found = art.inward_shells(points, indices)
-        count += found.count
-        triangles += found.triangles
-    }
-    if count == 0u64 { return }
-    let what = if count == 1u64 { "A closed shell faces" } else { "$count closed shells face" }
-    warnings.push("$what inward ($triangles triangles). The near side is culled and the far inner side shows, in its own shadow. Turn the faces round in the source, unless it is meant to be seen from inside.")
 }
 
 /// Expand just the addressed fine range into a private index space. This
