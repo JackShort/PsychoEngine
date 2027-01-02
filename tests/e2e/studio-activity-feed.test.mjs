@@ -243,6 +243,16 @@ test('createStudioBroker drives real engine revision.list, revision.diff, view.c
       },
     })
 
+    // 0. The rows come before anything is compared, and each comparison is made once.
+    const quick = await broker.handleAction({ op: 'revisionList', limit: 20, includeDiffs: false })
+    assert.deepEqual(quick.rows.map(r => Boolean(r.pending)), [true, true, true, false])
+    const ask = quick.rows.find(r => r.revision === r2.revision)
+    const told = await broker.handleAction({ op: 'revisionDiff', revision: ask.revision, base: ask.parent, message: ask.message, limit: 64, includeVisual: false })
+    assert.equal(told.total, 2)
+    assert.match(told.summary, /Paint crate blue.*crate_a/)
+    const again = (await broker.handleAction({ op: 'revisionList', limit: 20, includeDiffs: false })).rows.find(r => r.revision === r2.revision)
+    assert.deepEqual([again.pending, again.summary, again.changes], [undefined, told.summary, 2])
+
     // 1. revisionList returns lineage with op summaries, invalidated subsystems, and badges.
     const feed1 = await broker.handleAction({ op: 'revisionList', limit: 20 })
     assert.equal(feed1.ok, true)
@@ -515,9 +525,11 @@ test('installStudio Shadow DOM Activity Feed renders revisions, structured/visua
     __studioHistoryApi: globalThis.__studioHistoryApi,
     __studioUndo: globalThis.__studioUndo,
     __studioRedo: globalThis.__studioRedo,
+    ResizeObserver: globalThis.ResizeObserver,
   }
 
   try {
+    globalThis.ResizeObserver = class { observe() {} }
     const dom = createDomHarness()
     globalThis.window = dom.window
     globalThis.document = dom.document
@@ -532,6 +544,7 @@ test('installStudio Shadow DOM Activity Feed renders revisions, structured/visua
     let currentBuild = 'b_0002'
     let failRevert = false
     const brokerCalls = []
+    let tellCompared = null
     let feedRows = [
       {
         revision: 'rev_0002_blue',
@@ -553,9 +566,10 @@ test('installStudio Shadow DOM Activity Feed renders revisions, structured/visua
         actor: 'local',
         message: 'Add red crate',
         time: Math.floor(Date.now() / 1000) - 60,
-        summary: 'Add red crate (crate_a)',
-        changes: 3,
-        invalidated: ['geometry', 'package'],
+        summary: 'Add red crate',
+        changes: 0,
+        invalidated: [],
+        pending: true,
         isHead: false,
         isLive: false,
         canRevert: true,
@@ -589,6 +603,9 @@ test('installStudio Shadow DOM Activity Feed renders revisions, structured/visua
           total: feedRows.length,
           rows: feedRows.map(r => ({ ...r, isHead: r.revision === currentRev, isLive: r.revision === currentRev })),
         }
+      }
+      if (req.op === 'revisionDiff' && req.includeVisual === false) {
+        return new Promise(done => { tellCompared = () => done({ ok: true, total: 3, summary: `${req.message} (crate_a)`, invalidated: ['package'] }) })
       }
       if (req.op === 'revisionDiff') {
         return {
@@ -686,6 +703,13 @@ test('installStudio Shadow DOM Activity Feed renders revisions, structured/visua
     assert.match(cards[0].textContent, /geometry/)
     assert.match(cards[0].textContent, /LIVE/)
     assert.match(cards[0].textContent, /HEAD/)
+
+    // A row that nobody has compared yet is there at once, and learns later what changed in it.
+    assert.match(cards[1].textContent, /Add red crate.*comparing …/s)
+    tellCompared()
+    await new Promise(r => setImmediate(r))
+    assert.match(cards[1].textContent, /Add red crate \(crate_a\).*3 chg.*package/s)
+    feedRows[1] = { ...feedRows[1], pending: false }
 
     // Root revision Revert button must be disabled.
     const rootRevertBtn = cards[2].find(el => el.getAttribute('data-action') === 'revert')

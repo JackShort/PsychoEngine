@@ -647,7 +647,10 @@ export function createStudioBroker({
         const rows=[]
         for(const row of Array.isArray(list?.rows)?list.rows:[]){
           let changes=0,summary=row.message||'Initial revision',invalidated=[],counts=null
-          if(row.parent&&req.includeDiffs!==false){
+          // Comparing two revisions of a large project takes its time. Without `includeDiffs`, a row that nobody has
+          // compared yet is `pending`, and `revisionDiff` tells the rest.
+          const pending=Boolean(row.parent)&&req.includeDiffs===false&&!diffSummaryCache.has(`${row.parent}:${row.revision}:64`)
+          if(row.parent&&!pending){
             try{
               const d=await computeDiff(row.parent,row.revision,64)
               changes=d.total
@@ -675,6 +678,7 @@ export function createStudioBroker({
             isHead:row.revision===head,
             isLive:row.revision===live.revision,
             canRevert:Boolean(row.parent),
+            ...(pending?{pending}:{}),
             hasSnapshot:Boolean(snap),
             snapshot:snapshotSummary(snap),
           })
@@ -767,7 +771,7 @@ export function createStudioBroker({
           groups:diff.groups,
           counts:diff.counts,
           invalidated:diff.invalidated,
-          summary:diff.summary,
+          summary:typeof req.message==='string'?summarizeRevisionDiff(diff.rows,req.message).text:diff.summary,
           visualDiff,
         }
       }

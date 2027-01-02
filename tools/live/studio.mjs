@@ -131,9 +131,12 @@ export function installStudio() {
       .chip button{background:none;border:none;color:#9edfff;cursor:pointer;padding:0;font:inherit}
       .toast{position:fixed;bottom:44px;left:10px;background:rgba(16,32,48,.94);border:1px solid #38e8ff;
         color:#e6fbff;padding:5px 10px;border-radius:6px;font-size:11px;pointer-events:none;transition:opacity .2s}
-      .standing{position:fixed;top:10px;left:50%;transform:translateX(-50%);max-width:min(640px,80vw);background:rgba(16,32,48,.97);
-        border:1px solid #ffc35a;color:#fff4dc;padding:10px 12px;border-radius:6px;font-size:12px;line-height:1.45;pointer-events:auto;
-        display:flex;gap:12px;align-items:flex-start;overflow-wrap:anywhere}
+      /* Between the history on the left and the inspector on the right */
+      .standing{position:fixed;top:10px;left:max(10px,min(396px,100vw - 592px));right:max(10px,min(292px,100vw - 310px));
+        margin:0 auto;width:fit-content;max-width:640px;box-sizing:border-box;background:rgba(16,32,48,.97);
+        border:1px solid #ffc35a;border-left-width:5px;color:#fff4dc;padding:10px 12px;border-radius:6px;font-size:13px;line-height:1.45;
+        pointer-events:auto;display:flex;gap:14px;align-items:flex-start;overflow-wrap:anywhere;white-space:pre-line;
+        max-height:50vh;overflow:auto;box-shadow:0 8px 28px rgba(0,0,0,.45)}
       .standing button{flex:none;background:rgba(255,195,90,.18);border:1px solid #ffc35a;color:#fff4dc;border-radius:4px;
         padding:3px 9px;font:inherit;cursor:pointer}
       svg.gizmo{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
@@ -187,12 +190,12 @@ export function installStudio() {
     standingEl.setAttribute('role', 'alert')
     const standingText = document.createElement('span')
     const standingClose = document.createElement('button')
-    standingClose.textContent = 'Close'
     standingEl.append(standingText, standingClose)
     shadow.appendChild(standingEl)
     const standing = []
     const showStanding = () => {
       standingText.textContent = standing[0]?.text ?? ''
+      standingClose.textContent = standing.length > 1 ? `Close (${standing.length - 1} more)` : 'Close'
       standingEl.classList.toggle('hidden', !standing.length)
     }
     standingClose.onclick = async () => {
@@ -242,7 +245,8 @@ export function installStudio() {
       } catch { return String(v) }
     }
     const fmtTime = ts => {
-      if (!Number.isFinite(ts)) return ''
+      // A folder that was read for the first time has an entry without a time
+      if (!Number.isFinite(ts) || ts < 1e9) return ''
       const ms = ts > 1e12 ? ts : ts * 1000
       const deltaSec = Math.max(0, Math.round((Date.now() - ms) / 1000))
       if (deltaSec < 60) return `${deltaSec}s ago`
@@ -297,7 +301,7 @@ export function installStudio() {
       }
       feedState = { ...feedState, loading: true, error: null }
       renderHistory(edit.state())
-      const res = await callBroker({ op: 'revisionList', limit: 24 }, { silentError: true })
+      const res = await callBroker({ op: 'revisionList', limit: 24, includeDiffs: false }, { silentError: true })
       if (!res || res.error) {
         feedState = { ...feedState, loading: false, loadedOnce: true, error: res?.error || 'Failed to load revision history' }
       } else {
@@ -313,7 +317,38 @@ export function installStudio() {
         }
       }
       renderHistory(edit.state())
+      compareRows()
       return feedState
+    }
+
+    // Comparing two revisions of a large project can take seconds. So the rows are there first, and learn one after the
+    // other what changed in them.
+    let comparing = 0
+    const rowTexts = new Map()
+    const tellRow = row => {
+      const at = rowTexts.get(row.revision)
+      if (!at) return
+      at.sum.textContent = row.summary || row.message || 'Revision'
+      at.meta.textContent = `${row.actor || 'local'} · ${row.pending ? 'comparing …' : (row.changes ?? 0) + ' chg'}`
+      at.subs.replaceChildren(...(row.invalidated || []).map(sub => {
+        const chip = document.createElement('span')
+        chip.className = 'sub-chip'
+        chip.textContent = sub
+        return chip
+      }))
+      at.subs.classList.toggle('hidden', !row.invalidated?.length)
+    }
+    const compareRows = async () => {
+      const turn = ++comparing
+      for (const row of feedState.rows.filter(r => r.pending)) {
+        const { revision, parent: base, message } = row
+        const res = await callBroker({ op: 'revisionDiff', revision, base, message: message || '', limit: 64, includeVisual: false }, { silentError: true })
+        if (turn !== comparing) return
+        row.pending = false
+        if (res?.ok) Object.assign(row, { summary: res.summary, changes: res.total, counts: res.counts, invalidated: res.invalidated })
+        tellRow(row)
+        if (!edit.state().historyOpen) return
+      }
     }
 
     const loadDiff = async (revision, base = null, { force = false } = {}) => {
@@ -1239,8 +1274,10 @@ export function installStudio() {
           refreshFeed()
           return
         }
+        compareRows()
       }
       historyDrawer.replaceChildren()
+      rowTexts.clear()
       const hdr = document.createElement('div')
       hdr.className = 'history-hdr'
       const title = document.createElement('div')
@@ -1308,29 +1345,21 @@ export function installStudio() {
 
           const sum = document.createElement('div')
           sum.className = 'rev-summary'
-          sum.textContent = row.summary || row.message || 'Revision'
           card.appendChild(sum)
 
           const meta = document.createElement('div')
           meta.className = 'rev-meta'
           const leftMeta = document.createElement('span')
-          leftMeta.textContent = `${row.actor || 'local'} · ${row.changes ?? 0} chg`
           const rightMeta = document.createElement('span')
           rightMeta.textContent = fmtTime(row.time)
           meta.append(leftMeta, rightMeta)
           card.appendChild(meta)
 
-          if (Array.isArray(row.invalidated) && row.invalidated.length) {
-            const subs = document.createElement('div')
-            subs.className = 'sub-chips'
-            for (const sub of row.invalidated) {
-              const chip = document.createElement('span')
-              chip.className = 'sub-chip'
-              chip.textContent = sub
-              subs.appendChild(chip)
-            }
-            card.appendChild(subs)
-          }
+          const subs = document.createElement('div')
+          subs.className = 'sub-chips'
+          card.appendChild(subs)
+          rowTexts.set(row.revision, { sum, meta: leftMeta, subs })
+          tellRow(row)
 
           const btns = document.createElement('div')
           btns.className = 'rev-btns'
@@ -1355,19 +1384,25 @@ export function installStudio() {
       historyDrawer.appendChild(body)
     }
 
+    // The bar takes more lines in a narrow window and with a panel open. What hangs below it starts after them.
+    const hangBelow = () => {
+      standingEl.style.top = ''
+      if (!topbar.offsetHeight) return
+      const top = topbar.offsetTop + topbar.offsetHeight + 8
+      for (const [box, below] of [[inspectorBox, 56], [historyDrawer, 84]]) {
+        box.style.top = top + 'px'
+        box.style.maxHeight = `calc(100vh - ${top + below}px)`
+      }
+      standingEl.style.top = top + 'px'
+    }
+    new ResizeObserver(hangBelow).observe(topbar)
+
     const render = st => {
       badge.classList.toggle('hidden', st.paused)
       badgeBtn.textContent = `F1 Edit · T:${st.tick}`
       topbar.classList.toggle('hidden', !st.paused)
       hoverBar.classList.toggle('hidden', !st.paused)
-      // The bar takes more lines in a narrow window. What hangs below it starts after them.
-      if (st.paused && topbar.offsetHeight) {
-        const top = topbar.offsetTop + topbar.offsetHeight + 8
-        for (const [box, below] of [[inspectorBox, 56], [historyDrawer, 84]]) {
-          box.style.top = top + 'px'
-          box.style.maxHeight = `calc(100vh - ${top + below}px)`
-        }
-      }
+      hangBelow()
       if (st.paused) {
         statusTag.textContent = `PAUSED · T:${st.tick}${st.revision ? ' · ' + st.revision.slice(0, 8) : ''}`
         isoBtn.classList.toggle('on', st.isolate)
