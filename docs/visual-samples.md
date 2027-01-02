@@ -36,7 +36,7 @@ A warmed renderer exposes these counters in `JSON.parse(r.report()).geometry.vis
 | `poseSamples` | Rig evaluations actually performed this frame |
 | `sharedPoses` | Additional model placements served by earlier evaluations |
 | `heldPoses` | Placements that kept the pose of an earlier frame, see [below](#crowds-in-the-distance) |
-| `heldFigures` | Figures that wait for their turn in this frame. A figure of several skins counts once |
+| `heldFigures` | Figures with bones that wait for their turn in this frame. A figure of several skins counts once, and one whose limbs moved too much to wait does not count |
 | `heldFigurePixels` | Size on screen of the largest of them, 0 when none waits |
 | `joints` | Logical joint rows over all placements, including repeats |
 | `sharedPalettes` | Additional skinned placements using an earlier current/previous pair |
