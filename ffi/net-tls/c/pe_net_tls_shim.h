@@ -212,6 +212,12 @@ uint64_t pe_net_tls_wrap_fd(
     uint32_t is_server,
     const uint8_t *sni_ptr, uint64_t sni_len
 );
+uint64_t pe_net_tls_wrap_apart(uint64_t ctx_handle, uint32_t is_server, const uint8_t *sni_ptr, uint64_t sni_len);
+uint64_t pe_net_tls_out(uint64_t ssl_handle, uint8_t *buf_ptr, uint64_t buf_len);
+void     pe_net_tls_went(uint64_t ssl_handle, uint64_t count);
+uint64_t pe_net_tls_room(uint64_t ssl_handle);
+void     pe_net_tls_came(uint64_t ssl_handle, const uint8_t *data_ptr, uint64_t data_len);
+void     pe_net_tls_goodbye(uint64_t ssl_handle);
 int32_t  pe_net_tls_handshake(uint64_t ssl_handle);
 void     pe_net_tls_send(uint64_t ssl_handle, const uint8_t *data_ptr, uint64_t data_len, PeNetIoResult *out);
 void     pe_net_tls_recv(uint64_t ssl_handle, uint8_t *buf_ptr, uint64_t buf_len, PeNetIoResult *out);

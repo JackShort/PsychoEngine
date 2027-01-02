@@ -9,7 +9,7 @@ fn pwe_draw_with_effects(
     mut water: pe_ocean_render.OceanPresentation,
     mut weather: pe_atmosphere_render.AtmospherePresentation,
     mut debris: pe_destruction_render.DestructionPresentation,
-    mut effects: pe_vfx.VfxPresentation,
+    mut effects: pe_vfx.VfxPresentation, mut placed: PlacedEffects,
 ) -> Result<gpu.Fence, str> {
     if prep.fluids is .Some(sim) {
         let before = lead.before(k)
@@ -35,9 +35,11 @@ fn pwe_draw_with_effects(
         effects.prepare_simulated(mut k.dev, scene.painter.plugin_frame_layout(), prep.effects[0u64], view)?
     }
     let wet = prep.fluids is .Some(_)
-    if !wet && !debris.active && !water.active && !weather.active && !effects.active { return skin.draw(mut k, mut scene, a, prep.alpha) }
+    let stands = placed.prepare(mut k.dev, scene.painter, scene.picture, prep.placed, prep.alpha)?
+    if !wet && !stands && !debris.active && !water.active && !weather.active && !effects.active { return skin.draw(mut k, mut scene, a, prep.alpha) }
     let sent = skin.draw_staged(mut k, mut scene, a, prep.alpha,
         { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            placed.encode(stage, ctx, mut e)
             if wet { fluids.encode(stage, ctx, mut e) }
             weather.encode(stage, ctx, mut e, mut d)
             water.encode(stage, ctx, mut e, mut d)
@@ -52,18 +54,10 @@ fn pwe_draw_with_effects(
     .Ok(sent)
 }
 
-/// The entities whose cloth is only simulated.
-priv fn pwe_undrawn_cloth(proj: world.Project) -> Vec<str> {
-    let out: Vec<str> = []
-    for e in proj.scene.entities {
-        for name in [pe_cloth.COMP_FABRIC, pe_cloth.COMP_GARMENT, pe_cloth.COMP_GARMENT_SET, pe_cloth.COMP_WARDROBE] {
-            if e.plugin_data.contains(name) {
-                out.push(e.id.clone())
-                break
-            }
-        }
-    }
-    out
+/// Whether no plugin has anything of its own in this picture.
+fn pwe_no_effects(prep: PwePreparedScene) -> bool {
+    prep.fluids is .None && prep.ocean.is_empty() && prep.weather.is_empty() && prep.debris.packets.is_empty()
+        && prep.effects.is_empty() && prep.placed.slots.is_empty()
 }
 
 /// The placed models with live cloth, which hangs as it was modelled in a picture of one moment.
@@ -91,14 +85,6 @@ priv fn pwe_stiff_cloth(proj: world.Project) -> Vec<str> {
 /// What a picture of this scene leaves out, in the words of docs/quality-notices.md.
 fn pwe_notices(prep: PwePreparedScene) -> Vec<pe_render.QualityNotice> {
     let out: Vec<pe_render.QualityNotice> = []
-    let sheets = pwe_undrawn_cloth(prep.proj_eff)
-    if !sheets.is_empty() {
-        out.push(pe_render.QualityNotice {
-            kind: "cloth_left_out"
-            message: "The players do not draw the sheets and garments of the cloth plugin yet, so ${std.text.join(sheets, ", ")} can't be seen."
-            hint: "For cloth that shows, import a model with liveCloth. A game script can still cut and measure a sheet."
-        })
-    }
     let stiff = pwe_stiff_cloth(prep.proj_eff)
     if !stiff.is_empty() {
         out.push(pe_render.QualityNotice {

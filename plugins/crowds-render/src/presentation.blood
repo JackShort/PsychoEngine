@@ -1,0 +1,282 @@
+/// Draws the people of the crowds plugin: each figure of a group with a style, and the walkers in lanes
+/// and the audience as flat shapes that face the camera. A member of a group without a style is an actor
+/// with a model of its own, which the painter draws like any other.
+///
+/// Nothing exists on the card before the first of them, and a crowd without figures brings no program for them.
+namespace pe_crowds_render
+
+priv const CROWD_UNIFORM_BYTES: u32 = 64u32
+/// Members that one workgroup of the level of detail looks at
+priv const TIER_GROUP: u32 = 64u32
+
+priv fn u32_max(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+priv fn u64_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod)
+priv struct CrowdRowGpu { v: simd<f32, 4> }
+
+@repr(C, nopad)
+@derive(Copy, std.Pod)
+priv struct CrowdWordGpu { w: u32 }
+
+priv fn row_bytes(rows: [[f32; 4]]) -> Vec<u8> {
+    let out = Vec.with_capacity<CrowdRowGpu>(rows.len())
+    for i in 0u64..rows.len() { out.push(CrowdRowGpu { v: std.simd.f32x4.from_array(rows[i]) }) }
+    std.pod.slice_to_bytes<CrowdRowGpu>(out.view_of())
+}
+
+priv fn word_bytes(words: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<CrowdWordGpu>(words.len())
+    for w in words { out.push(CrowdWordGpu { w }) }
+    std.pod.slice_to_bytes<CrowdWordGpu>(out.view_of())
+}
+
+@derive(Copy, Eq, Show)
+priv struct CrowdCounts {
+    figures: u32 = 0u32
+    /// The places that keep a level of detail, one for each member there ever was
+    members: u32 = 0u32
+    walkers: u32 = 0u32
+    seats: u32 = 0u32
+    /// Rows of one of the layers that the walkers and the audience are drawn in
+    rows: u32 = 0u32
+    shadows: bool = false
+}
+
+priv fn CrowdCounts.of(sim: pe_crowds.CrowdsState) -> CrowdCounts {
+    if !sim.config.view().active { return CrowdCounts {} }
+    let figures = sim.figure_count()
+    let last = if sim.members.len() > 1u64 { (sim.members.len() - 1u64).to_u32() } else { 0u32 }
+    let far = sim.district.n + sim.district.ambient
+    CrowdCounts {
+        figures
+        members: u32_max(figures, last)
+        walkers: sim.district.n
+        seats: sim.district.ambient
+        rows: if far == 0u32 { 0u32 } else { sim.gpu_draw_rows.view().len().to_u32() }
+        shadows: sim.config.view().lod.contact_shadows
+    }
+}
+
+priv fn CrowdCounts.any(c: CrowdCounts) -> bool { c.figures != 0u32 || c.rows != 0u32 }
+
+/// The crowd of one game in its pictures
+pub struct CrowdsPresentation {
+    /// Whether the next picture shows any of it
+    pub active: bool = false
+    frame: Option<pe_render.PluginFrameKey> = .None
+    counts: CrowdCounts = CrowdCounts {}
+    uniform: Option<pe_gpu_abi.Buffer> = .None
+    figures: pe_render.RowStore = pe_render.RowStore {}
+    /// How finely each member is drawn. It stays on the card from picture to picture.
+    levels: pe_render.RowStore = pe_render.RowStore {}
+    lanes: pe_render.RowStore = pe_render.RowStore {}
+    rows: pe_render.RowStore = pe_render.RowStore {}
+    tiers: Option<pe_render.RowProgram> = .None
+    people: Option<pe_render.PluginProgram> = .None
+    shade: Option<pe_render.PluginProgram> = .None
+    far: Option<pe_render.PluginProgram> = .None
+    /// The state that the rows were last written for
+    written: Option<u64> = .None
+}
+
+/// Lets go of everything on the card.
+pub fn CrowdsPresentation.retire_all(mut p: CrowdsPresentation, mut d: pe_gpu_abi.GpuDevice) {
+    if p.tiers is .Some(w) { w.retire(mut d) }
+    if p.people is .Some(w) { w.retire(mut d) }
+    if p.shade is .Some(w) { w.retire(mut d) }
+    if p.far is .Some(w) { w.retire(mut d) }
+    if p.uniform is .Some(u) { let _ = d.retire_resource(u.lease) }
+    p.figures.retire(mut d)
+    p.levels.retire(mut d)
+    p.lanes.retire(mut d)
+    p.rows.retire(mut d)
+    p = CrowdsPresentation {}
+}
+
+/// The programs belong to one device and one layout of the frame. Others start anew.
+fn CrowdsPresentation.settle(
+    mut p: CrowdsPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+) -> pe_gpu_abi.Buffer fails { pe_gpu_abi.AbiError } {
+    let frame = pe_render.PluginFrameKey.of(d, layout)
+    if p.frame != .Some(frame) {
+        p.retire_all(mut d)
+        p.frame = .Some(frame)
+    }
+    if p.uniform is .Some(held) { return held }
+    let made = d.create_buffer("crowd frame", gpu.BufferDesc {
+        size: CROWD_UNIFORM_BYTES.to_u64()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    p.uniform = .Some(made)
+    made
+}
+
+// ---------------------------------------------------------------------------
+// Programs
+// ---------------------------------------------------------------------------
+
+/// The frame of the crowd and then `rows` stores that the vertices read
+priv fn vertex_slots(rows: u32) -> Vec<pe_gpu_abi.Slot> {
+    let out: Vec<pe_gpu_abi.Slot> = [
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.BIND_UNIFORM)
+    ]
+    for i in 0u32..rows { out.push(pe_gpu_abi.Slot.buffer(i + 1u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_READ_STORAGE)) }
+    out
+}
+
+fn CrowdsPresentation.link(
+    mut p: CrowdsPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout, c: CrowdCounts,
+) fails { pe_plugin.PluginError } {
+    if c.rows != 0u32 && p.far is .None {
+        p.far = .Some(pe_render.PluginProgram.new(mut d, "walkers and audience", layout, vertex_slots(2u32).view_of(), pe_crowds.DISTRICT_WGSL)?)
+    }
+    if c.figures == 0u32 { return }
+    if p.tiers is .None {
+        let here = pe_gpu_abi.STAGE_COMPUTE
+        p.tiers = .Some(pe_render.RowProgram.new(mut d, "detail of figures", .Some(layout), [
+            pe_gpu_abi.Slot.buffer(0u32, here, pe_gpu_abi.BIND_UNIFORM)
+            pe_gpu_abi.Slot.buffer(1u32, here, pe_gpu_abi.BIND_READ_STORAGE)
+            pe_gpu_abi.Slot.buffer(2u32, here, pe_gpu_abi.BIND_STORAGE)
+        ], pe_crowds.TIERS_WGSL)?)
+    }
+    if p.people is .None {
+        p.people = .Some(pe_render.PluginProgram.new(mut d, "figures", layout, vertex_slots(2u32).view_of(), pe_crowds.FIGURES_WGSL)?)
+    }
+    if c.shadows && p.shade is .None {
+        p.shade = .Some(pe_render.PluginProgram.new(mut d, "shade of figures", layout, vertex_slots(1u32).view_of(), pe_crowds.SHADOWS_WGSL, .Tint)?)
+    }
+}
+
+/// Has the programs made that the crowd of a level needs, while the level opens.
+pub fn CrowdsPresentation.precompile(
+    mut p: CrowdsPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout, sim: pe_crowds.CrowdsState,
+) -> Result<(), str> {
+    let counts = CrowdCounts.of(sim)
+    if !counts.any() { return .Ok(()) }
+    let _ = p.settle(mut d, layout) catch { why => return .Err("prepare the crowd: ${why}") }
+    p.link(mut d, layout, counts) catch { why => return .Err("compile the programs of the crowd: ${why}") }
+    .Ok(())
+}
+
+/// Has one more program made that the crowd could still need. Whether one was missing.
+pub fn CrowdsPresentation.prepare_next_program(
+    mut p: CrowdsPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+) -> Result<bool, str> {
+    let _ = p.settle(mut d, layout) catch { why => return .Err("prepare the crowd: ${why}") }
+    let next = if p.far is .None { CrowdCounts { rows: 1u32 } }
+        else if p.tiers is .None || p.people is .None { CrowdCounts { figures: 1u32 } }
+        else if p.shade is .None { CrowdCounts { figures: 1u32, shadows: true } }
+        else { return .Ok(false) }
+    p.link(mut d, layout, next) catch { why => return .Err("compile the programs of the crowd: ${why}") }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// A picture
+// ---------------------------------------------------------------------------
+
+/// Takes in the crowd as it is now. `frame.alpha` says where between the last two ticks the picture lies.
+pub fn CrowdsPresentation.prepare(
+    mut p: CrowdsPresentation, mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout,
+    sim: pe_crowds.CrowdsState, frame: pe_plugin.FrameView,
+) -> Result<(), str> {
+    p.active = false
+    let counts = CrowdCounts.of(sim)
+    if !counts.any() { return .Ok(()) }
+    let most = u64_max(sim.gpu_figures.view().len(), sim.gpu_district.view().len()) * 16u64
+    if most > pe_render.MOST_ROW_BYTES {
+        return .Err("the crowd needs ${most / 1048576u64} MiB on the graphics card, and it can show 128 MiB of it at once: use fewer members")
+    }
+    let uniform = p.settle(mut d, layout) catch { why => return .Err("prepare the crowd: ${why}") }
+    p.counts = counts
+    p.link(mut d, layout, counts) catch { why => return .Err("compile the programs of the crowd: ${why}") }
+    let anew = p.fill(mut d, uniform, sim) catch { why => return .Err("upload the crowd: ${why}") }
+    let bytes = std.pod.to_bytes<pe_crowds.CrowdUniformGpu>(p.uniform_of(sim, frame, anew))
+    d.queue_write_buffer(uniform, 0u32, bytes.view_of()) catch { why => return .Err("upload the crowd: ${why}") }
+    p.active = true
+    .Ok(())
+}
+
+fn CrowdsPresentation.uniform_of(
+    p: CrowdsPresentation, sim: pe_crowds.CrowdsState, frame: pe_plugin.FrameView, anew: bool,
+) -> pe_crowds.CrowdUniformGpu {
+    let c = p.counts
+    let lod = sim.config.view().lod
+    let bits = (if anew || frame.reset || frame.camera_cut || frame.restart { 1u32 } else { 0u32 })
+        | (if frame.offline { 2u32 } else { 0u32 })
+        | (if frame.compact_profile { 4u32 } else { 0u32 })
+    pe_crowds.CrowdUniformGpu {
+        clock: std.simd.f32x4.from_array([frame.time_seconds, frame.dt, frame.tick.to_f32(), pe_math.f32_clamp(frame.alpha, 0.0f32, 1.0f32)])
+        lod: std.simd.f32x4.from_array([lod.enter_distance, lod.compact_enter_distance, lod.hysteresis, 0.0f32])
+        flags: std.simd.u32x4.from_array([bits, frame.gpu_frame, u32_max(c.members, 1u32), u32_max(c.rows, 1u32)])
+        counts: std.simd.u32x4.from_array([c.figures, c.walkers, c.seats, c.rows])
+    }
+}
+
+/// Uploads the rows of a state that the card has not seen, and binds the stores. Whether the levels of
+/// detail have to start again.
+fn CrowdsPresentation.fill(
+    mut p: CrowdsPresentation, mut d: pe_gpu_abi.GpuDevice, uniform: pe_gpu_abi.Buffer, sim: pe_crowds.CrowdsState,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    let now = pe_render.whole(0u32, uniform)
+    let (c, stale) = (p.counts, p.written != .Some(sim.gpu_generation))
+    let anew = false
+    if c.figures != 0u32 {
+        let rows: view Vec<[f32; 4]> = sim.gpu_figures.view()
+        let fresh = p.figures.fit(mut d, "figures", rows.len() * 16u64)?
+        anew = p.levels.fit(mut d, "levels of figures", c.members.to_u64() * 16u64)?
+        if p.tiers is .Some(tiers) && (fresh || anew || tiers.unbound()) {
+            p.tiers = .Some(tiers.bound(mut d, [now, p.figures.entry(1u32), p.levels.entry(2u32)])?)
+        }
+        if p.people is .Some(people) && (fresh || anew || people.unbound()) {
+            p.people = .Some(people.bound(mut d, [now, p.figures.entry(1u32), p.levels.entry(2u32)])?)
+        }
+        if p.shade is .Some(shade) && (fresh || shade.unbound()) {
+            p.shade = .Some(shade.bound(mut d, [now, p.figures.entry(1u32)])?)
+        }
+        if stale || fresh { p.figures.write(mut d, row_bytes(rows.view_of()).view_of())? }
+    }
+    if c.rows != 0u32 {
+        let travel: view Vec<[f32; 4]> = sim.gpu_district.view()
+        let order: view Vec<u32> = sim.gpu_draw_rows.view()
+        let moved = p.lanes.fit(mut d, "lanes", travel.len() * 16u64)?
+        let listed = p.rows.fit(mut d, "rows of lanes", order.len() * 4u64)?
+        if p.far is .Some(far) && (moved || listed || far.unbound()) {
+            p.far = .Some(far.bound(mut d, [now, p.lanes.entry(1u32), p.rows.entry(2u32)])?)
+        }
+        if stale || moved || listed {
+            p.lanes.write(mut d, row_bytes(travel.view_of()).view_of())?
+            p.rows.write(mut d, word_bytes(order.view_of()).view_of())?
+        }
+    }
+    p.written = .Some(sim.gpu_generation)
+    anew
+}
+
+/// Takes part in the passes of a picture. A path-traced one shows no crowd, as its rays find none.
+pub fn CrowdsPresentation.encode(
+    p: CrowdsPresentation, stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    if !p.active || ctx.path_shown { return }
+    let c = p.counts
+    if stage == .PreCompute {
+        if c.figures != 0u32 && p.tiers is .Some(tiers) {
+            ctx.fill_rows(mut enc, "detail of figures", tiers, (c.figures + TIER_GROUP - 1u32) / TIER_GROUP)
+        }
+        return
+    }
+    if stage != .Opaque { return }
+    ctx.begin_surfaces(mut enc, "crowd")
+    if c.rows != 0u32 && p.far is .Some(far) {
+        ctx.draw_surfaces(mut enc, far, pe_crowds.DISTRICT_VERTICES, c.rows * pe_crowds.DRAW_LAYERS.to_u32())
+    }
+    if c.figures != 0u32 {
+        // The shade goes on the ground, so it comes before the figures that stand on it.
+        if c.shadows && p.shade is .Some(shade) { ctx.draw_surfaces(mut enc, shade, pe_crowds.SHADOW_VERTICES, c.figures) }
+        if p.people is .Some(people) { ctx.draw_surfaces(mut enc, people, pe_crowds.FIGURE_VERTICES, c.figures) }
+    }
+    enc.end_render_pass()
+}

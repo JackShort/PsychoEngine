@@ -134,7 +134,7 @@ class Libraries(unittest.TestCase):
     def test_every_archive_is_fixed(self):
         space = self.real_module()
         archives = space["ARCHIVES"]
-        self.assertEqual([e["package"] for e in archives["windows-x64"]], ["sdl3"])
+        self.assertEqual([e["package"] for e in archives["windows-x64"]], ["sdl3", "net-tls"])
         for entry in sum(archives.values(), []) + [space["BROTLI"]]:
             self.assertRegex(entry["sha256"], "^[0-9a-f]{64}$")
             self.assertTrue(entry["url"].startswith("https://github.com/"))

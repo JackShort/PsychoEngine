@@ -1,0 +1,350 @@
+/// What a script sends as `animation.ragdoll`, what an entity says in `components.Ragdoll`, and how a ragdoll
+/// stands in the text of a state and in what a script reads back.
+namespace world
+
+const RAGDOLL_REQUEST: str = "active, bones, blendIn, blendOut, drive, weights, impactTrigger, getUp, enabled"
+/// Only to read. Who sends back all that it has read does not change them.
+const RAGDOLL_CURSOR: str = "phase, weight, elapsed, recovery, lastImpact"
+priv const REGION_NAMES: str = "pelvis, spine, chest, head, upperArm, forearm, hand, thigh, shin, foot"
+
+/// The value of a field, if there is one that is not null
+priv fn said(v: std.json.Value, field: str) -> Option<view std.json.Value> from { v } {
+    match v.get_view(field) { .None | .Some(.Null) => .None, .Some(x) => .Some(x) }
+}
+
+priv fn seconds_in(v: std.json.Value, what: str, field: str) -> Result<Option<f32>, str> {
+    if said(v, field) is .None { return .Ok(.None) }
+    .Ok(.Some(no_minus(number_in(v, what, field, 0.0f32, 0.0f32, 10.0f32)?)))
+}
+
+priv fn usable_node(name: str) -> bool {
+    let bytes: [u8] = name
+    !name.trim().is_empty() && bytes.len() <= 512u64
+}
+
+/// The members of an object, sorted by name. Each name is a region, or a node of the model.
+priv fn named_members(v: std.json.Value, what: str, field: str) -> Result<Vec<(str, std.json.Value)>, str> {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Some(found) = said(v, field) else { return .Ok(out) }
+    let .Object { keys, values } = found else { return .Err("${what}.${field} must be an object") }
+    let regions = field == "regions"
+    if keys.len() > RAGDOLL_MAX_BONES { return .Err("${what}.${field} takes at most ${RAGDOLL_MAX_BONES} entries") }
+    for i in 0u64..keys.len() {
+        if regions && Region.from_label(keys[i]) is .None { return .Err("${what}.regions: there is no region ${keys[i]}. There are ${REGION_NAMES}") }
+        if !regions && !usable_node(keys[i]) { return .Err("${what}.bones needs the names of nodes") }
+        out.push((keys[i].clone(), values[i].clone()))
+    }
+    pe_codec.sort_by_indexed(mut out, |a: (str, std.json.Value), b: (str, std.json.Value)| -> Ordering { pe_codec.cmp_str_bytes(a.0, b.0) })
+    .Ok(out)
+}
+
+priv fn read_ragdoll_drive(v: std.json.Value, what: str, known: str) -> Result<RagdollDrive, str> {
+    only_fields(v, what, known, "")?
+    .Ok(RagdollDrive {
+        frequency: no_minus(number_in(v, what, "frequency", 0.0f32, 0.0f32, 30.0f32)?)
+        damping_ratio: no_minus(number_in(v, what, "dampingRatio", 0.0f32, 0.0f32, 100.0f32)?)
+        max_acceleration: no_minus(number_in(v, what, "maxAcceleration", 0.0f32, 0.0f32, 1.0e6f32)?)
+    })
+}
+
+priv fn read_ragdoll_motors(v: std.json.Value, what: str) -> Result<RagdollMotors, str> {
+    let out = RagdollMotors { base: read_ragdoll_drive(v, what, "frequency, dampingRatio, maxAcceleration, regions, bones")? }
+    for (name, one) in move named_members(v, what, "regions")? {
+        let drive = read_ragdoll_drive(one, "${what}.regions.${name}", "frequency, dampingRatio, maxAcceleration")?
+        out.regions.push(NamedDrive { name: move name, drive })
+    }
+    for (name, one) in move named_members(v, what, "bones")? {
+        let drive = read_ragdoll_drive(one, "${what}.bones.${name}", "frequency, dampingRatio, maxAcceleration")?
+        out.bones.push(NamedDrive { name: move name, drive })
+    }
+    .Ok(out)
+}
+
+priv fn read_shares(v: std.json.Value, what: str, field: str) -> Result<Vec<NamedWeight>, str> {
+    let out: Vec<NamedWeight> = []
+    for (name, one) in move named_members(v, what, field)? {
+        let .Some(value) = f32_of(one) else { return .Err("${what}.${field}.${name} must be a number from 0 to 1") }
+        if !(value >= 0.0f32 && value <= 1.0f32) { return .Err("${what}.${field}.${name} must be a number from 0 to 1") }
+        out.push(NamedWeight { name: move name, value: no_minus(value) })
+    }
+    .Ok(out)
+}
+
+priv fn read_ragdoll_weights(v: std.json.Value, what: str) -> Result<RagdollWeights, str> {
+    only_fields(v, what, "default, regions, bones", "")?
+    .Ok(RagdollWeights {
+        base: no_minus(number_in(v, what, "default", 1.0f32, 0.0f32, 1.0f32)?)
+        regions: read_shares(v, what, "regions")?, bones: read_shares(v, what, "bones")?
+    })
+}
+
+priv fn read_names(v: std.json.Value, what: str, field: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let .Some(found) = said(v, field) else { return .Ok(out) }
+    let .List { items } = found else { return .Err("${what}.${field} must be a list of names") }
+    for i in 0u64..items.len() {
+        let name = items[i].as_str() ?? ""
+        if !usable_node(name) || out.len() == RAGDOLL_MAX_BONES { return .Err("${what}.${field} must be a list of names, ${RAGDOLL_MAX_BONES} at most") }
+        out.push(name.clone())
+    }
+    .Ok(out)
+}
+
+priv fn read_ragdoll_trigger(v: std.json.Value, what: str) -> Result<RagdollTrigger, str> {
+    only_fields(v, what, "impulse, regions, bones, blendIn, drive, weights, impulseScale", "")?
+    let regions: Vec<Region> = []
+    for name in move read_names(v, what, "regions")? {
+        let .Some(r) = Region.from_label(name) else { return .Err("${what}.regions: there is no region ${name}. There are ${REGION_NAMES}") }
+        regions.push(r)
+    }
+    let drive: Option<RagdollMotors> = match said(v, "drive") { .Some(d) => .Some(read_ragdoll_motors(d, "${what}.drive")?), .None => .None }
+    let weights: Option<RagdollWeights> = match said(v, "weights") { .Some(w) => .Some(read_ragdoll_weights(w, "${what}.weights")?), .None => .None }
+    // 0 is no impulse, so one that is left out is refused too.
+    .Ok(RagdollTrigger {
+        impulse: number_in(v, what, "impulse", -1.0f32, 0.001f32, 1.0e6f32)?
+        regions, bones: read_names(v, what, "bones")?, blend_in: seconds_in(v, what, "blendIn")? ?? 0.0f32
+        drive, weights, impulse_scale: no_minus(number_in(v, what, "impulseScale", 1.0f32, 0.0f32, 2.0f32)?)
+    })
+}
+
+priv fn read_ragdoll_bones(v: std.json.Value) -> Result<Vec<RagdollBone>, str> {
+    let .List { items } = v else { return .Err("animation.ragdoll.bones must be a list of {node, rotation, translation}") }
+    if items.len() > RAGDOLL_MAX_BONES { return .Err("a ragdoll pose takes at most ${RAGDOLL_MAX_BONES} bones") }
+    let out = Vec.with_capacity<RagdollBone>(items.len())
+    for i in 0u64..items.len() {
+        let what = "animation.ragdoll.bones[${i}]"
+        only_fields(items[i], what, "node, rotation, translation", "")?
+        let turn: [f32; 4] = [0.0f32; 4]
+        let whole = match items[i].get_view("rotation") {
+            .Some(.List { items: q }) if q.len() == 4u64 => for k in 0u64..4u64 {
+                let .Some(x) = f32_of(q[k]) else { break false }
+                turn[k] = x
+            } else { true }
+            _ => false
+        }
+        if !whole { return .Err("${what}.rotation must be a unit quaternion of four numbers, x y z w") }
+        out.push(RagdollBone {
+            node: name_in(items[i], what, "node")?, rotation: turn
+            translation: if said(items[i], "translation") is .Some(_) { .Some(point_in(items[i], what, "translation")?) } else { .None }
+        })
+    }
+    check_ragdoll_bones(mut out)?
+    .Ok(out)
+}
+
+priv fn read_get_up(v: std.json.Value) -> Result<RagdollGetUp, str> {
+    let what = "animation.ragdoll.getUp"
+    only_fields(v, what, "node, axis, spine, up, down", "")?
+    let out = RagdollGetUp { node: name_in(v, what, "node")? }
+    if said(v, "axis") is .Some(_) { out.axis = point_in(v, what, "axis")? }
+    if said(v, "spine") is .Some(_) { out.spine = point_in(v, what, "spine")? }
+    for field in ["up", "down"] {
+        let .Some(name) = said(v, field) else { continue }
+        let state = name.as_str() ?? ""
+        if !valid_id(state) { return .Err("${what}.${field} must be the ID of a state") }
+        if field == "up" { out.up = .Some(state.clone()) } else { out.down = .Some(state.clone()) }
+    }
+    if pe_math.Vec3.from_array(out.axis).length_squared() < 1.0e-12f32 || pe_math.Vec3.from_array(out.spine).length_squared() < 1.0e-12f32 {
+        return .Err("${what}: axis and spine must not be zero")
+    }
+    .Ok(out)
+}
+
+/// Carries out `animation.ragdoll`. What was sent before stays. An error leaves everything as it was. The graph
+/// gets the state to get up with, so that and the way back begin in the same tick.
+fn apply_ragdoll_request(mut slot: Option<std.Cow<RagdollBlend>>, mut graph: Option<std.Cow<GraphMachine>>, v: std.json.Value) -> Result<(), str> {
+    let what = "animation.ragdoll"
+    only_fields(v, what, if v.get_view("phase") is .Some(_) { "${RAGDOLL_REQUEST}, ${RAGDOLL_CURSOR}" } else { RAGDOLL_REQUEST }, "")?
+    if switch_in(v, what, "enabled")? == .Some(false) { slot = .None; return .Ok(()) }
+    let active = switch_in(v, what, "active")?
+    let (blend_in, blend_out) = (seconds_in(v, what, "blendIn")?, seconds_in(v, what, "blendOut")?)
+    // `null` takes a drive or a trigger away, and nothing at all leaves it.
+    let drive: Option<Option<RagdollMotors>> = match v.get_view("drive") {
+        .None => .None, .Some(.Null) => .Some(.None)
+        .Some(d) => { let m = read_ragdoll_motors(d, "${what}.drive")?; .Some(if m.pulls() { .Some(move m) } else { .None }) }
+    }
+    let weights: Option<RagdollWeights> = match said(v, "weights") { .Some(w) => .Some(read_ragdoll_weights(w, "${what}.weights")?), .None => .None }
+    let trigger: Option<Option<RagdollTrigger>> = match v.get_view("impactTrigger") {
+        .None => .None, .Some(.Null) => .Some(.None)
+        .Some(t) => .Some(.Some(read_ragdoll_trigger(t, "${what}.impactTrigger")?))
+    }
+    let bones: Option<Vec<RagdollBone>> = match said(v, "bones") { .Some(b) => .Some(read_ragdoll_bones(b)?), .None => .None }
+    let plan: Option<RagdollGetUp> = match said(v, "getUp") { .Some(g) => .Some(read_get_up(g)?), .None => .None }
+
+    let r = match slot {
+        .Some(now) => now.get()
+        .None => {
+            let waits = trigger is .Some(.Some(_)) || (active is .None && (drive is .Some(.Some(_)) || weights is .Some(_)))
+            if active != .Some(true) && !waits {
+                // A script may go on sending `active: false` after the actor has got up.
+                if bones is .Some(_) && active is .None { return .Err("start the ragdoll with animation.ragdoll.active: true") }
+                return .Ok(())
+            }
+            RagdollBlend { phase: .Armed, weight: 0.0f32 }
+        }
+    }
+    if active == .Some(true) && !(r.phase is .Simulated) {
+        // A hit while it gets up starts from the pose that is held.
+        if r.phase is .Recovering { r.blend_in = 0.0f32; r.blend_out = 0.4f32 }
+        r.phase = .Simulated
+        r.elapsed = 0.0f32
+        r.recovery = .None
+        r.impact = .None
+    }
+    if blend_in is .Some(s) { r.blend_in = s }
+    if blend_out is .Some(s) { r.blend_out = s }
+    if drive is .Some(_) || weights is .Some(_) || trigger is .Some(_) {
+        let next = r.settings.get()
+        if move drive is .Some(d) { next.drive = move d }
+        if move weights is .Some(w) { next.weights = move w }
+        if move trigger is .Some(t) { next.trigger = move t }
+        // A script that says the same in each tick makes no new copy each time.
+        if next != r.settings.view() { r.settings = std.Cow.new(move next); r.share_out() }
+    }
+    if r.phase is .Simulated && move bones is .Some(b) { r.set_bones(move b) }
+    if active == .Some(false) && r.phase is .Simulated {
+        r.release(plan)?
+        if r.recovery is .Some(back) && back.state is .Some(state) && graph is .Some(now) {
+            let machine = now.get()
+            machine.enter = .Some(GraphEnter { state: state.clone() })
+            graph = .Some(std.Cow.new(move machine))
+        }
+    } else if r.phase is .Armed {
+        let s: view RagdollSettings = r.settings.view()
+        if s.trigger is .None && s.drive is .None && s.weights.all_one() { slot = .None; return .Ok(()) }
+    } else { r.weight = r.eased() }
+    slot = .Some(std.Cow.new(move r))
+    .Ok(())
+}
+
+/// What an entity says in `components.Ragdoll`: how it becomes a ragdoll when it does. An actor that says
+/// nothing of use gets none.
+fn read_ragdoll_component(v: std.json.Value) -> Result<Option<RagdollBlend>, str> {
+    let what = "Ragdoll"
+    only_fields(v, what, "drive, weights, impactTrigger, blendIn, blendOut", "")?
+    let settings = RagdollSettings {}
+    if said(v, "drive") is .Some(d) {
+        let m = read_ragdoll_motors(d, "Ragdoll.drive")?
+        if m.pulls() { settings.drive = .Some(move m) }
+    }
+    if said(v, "weights") is .Some(w) { settings.weights = read_ragdoll_weights(w, "Ragdoll.weights")? }
+    if said(v, "impactTrigger") is .Some(t) { settings.trigger = .Some(read_ragdoll_trigger(t, "Ragdoll.impactTrigger")?) }
+    .Ok(RagdollBlend.armed(move settings, seconds_in(v, what, "blendIn")?, seconds_in(v, what, "blendOut")?))
+}
+
+// --- As text
+
+priv fn push_drive_fields(mut jb: JsonBuf, d: RagdollDrive) {
+    push_field(mut jb, "\"frequency\":", d.frequency)
+    push_field(mut jb, ",\"dampingRatio\":", d.damping_ratio)
+    if d.max_acceleration != 0.0f32 { push_field(mut jb, ",\"maxAcceleration\":", d.max_acceleration) }
+}
+
+priv fn push_named_drives(mut jb: JsonBuf, key: str, list: [NamedDrive]) {
+    if list.is_empty() { return }
+    jb.push_raw(key)
+    for i in 0u64..list.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(list[i].name)
+        jb.push_byte(123u8)
+        push_drive_fields(mut jb, list[i].drive)
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_motors(mut jb: JsonBuf, m: RagdollMotors) {
+    jb.push_raw(",\"drive\":{")
+    push_drive_fields(mut jb, m.base)
+    push_named_drives(mut jb, ",\"regions\":{", m.regions.view_of())
+    push_named_drives(mut jb, ",\"bones\":{", m.bones.view_of())
+    jb.push_byte(125u8)
+}
+
+priv fn push_shares(mut jb: JsonBuf, key: str, list: [NamedWeight]) {
+    if list.is_empty() { return }
+    jb.push_raw(key)
+    for i in 0u64..list.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(list[i].name)
+        jb.push_f32(list[i].value)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_ragdoll_weights(mut jb: JsonBuf, w: RagdollWeights) {
+    push_field(mut jb, ",\"weights\":{\"default\":", w.base)
+    push_shares(mut jb, ",\"regions\":{", w.regions.view_of())
+    push_shares(mut jb, ",\"bones\":{", w.bones.view_of())
+    jb.push_byte(125u8)
+}
+
+priv fn push_trigger(mut jb: JsonBuf, t: RagdollTrigger) {
+    push_field(mut jb, ",\"impactTrigger\":{\"impulse\":", t.impulse)
+    if !t.regions.is_empty() {
+        jb.push_raw(",\"regions\":")
+        jb.push_raw(std.json.encode([r.label() for r in t.regions]))
+    }
+    if !t.bones.is_empty() {
+        jb.push_raw(",\"bones\":")
+        jb.push_raw(std.json.encode(t.bones))
+    }
+    if t.blend_in != 0.0f32 { push_field(mut jb, ",\"blendIn\":", t.blend_in) }
+    if t.drive is .Some(d) { push_motors(mut jb, d) }
+    if t.weights is .Some(w) { push_ragdoll_weights(mut jb, w) }
+    if t.impulse_scale != 1.0f32 { push_field(mut jb, ",\"impulseScale\":", t.impulse_scale) }
+    jb.push_byte(125u8)
+}
+
+priv fn push_named_text(mut jb: JsonBuf, key: str, text: str) {
+    jb.push_raw(key)
+    jb.push_str(text)
+}
+
+priv fn push_ragdoll_bones(mut jb: JsonBuf, bones: [RagdollBone]) {
+    jb.push_raw(",\"bones\":[")
+    for i in 0u64..bones.len() {
+        push_named_text(mut jb, if i > 0u64 { ",{\"node\":" } else { "{\"node\":" }, bones[i].node)
+        jb.push_raw(",\"rotation\":")
+        jb.push_f32_4(bones[i].rotation)
+        if bones[i].translation is .Some(p) { push_place(mut jb, ",\"translation\":", p) }
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+}
+
+/// `bones` says whether the pose goes along. A script does not get it: the bones of many actors would be most of
+/// what it reads.
+fn push_ragdoll_json(mut jb: JsonBuf, r: RagdollBlend, bones: bool) {
+    jb.push_raw(match r.phase { .Armed => "{\"phase\":\"armed\"", .Simulated => "{\"phase\":\"simulated\"", .Recovering => "{\"phase\":\"recovering\"" })
+    push_field(mut jb, ",\"weight\":", r.weight)
+    push_field(mut jb, ",\"elapsed\":", r.elapsed)
+    push_field(mut jb, ",\"blendIn\":", r.blend_in)
+    push_field(mut jb, ",\"blendOut\":", r.blend_out)
+    if bones && !r.bones.view().is_empty() { push_ragdoll_bones(mut jb, r.bones.view().view_of()) }
+    if r.recovery is .Some(back) {
+        jb.push_raw(",\"recovery\":{\"faceUp\":")
+        jb.push_bool(back.face_up)
+        if back.state is .Some(s) { push_named_text(mut jb, ",\"state\":", s) }
+        if back.position is .Some(p) { push_place(mut jb, ",\"position\":", p) }
+        push_field(mut jb, ",\"heading\":[", back.heading[0u64])
+        push_field(mut jb, ",", back.heading[1u64])
+        jb.push_raw("]}")
+    }
+    let s: view RagdollSettings = r.settings.view()
+    if s.drive is .Some(d) { push_motors(mut jb, d) }
+    if !s.weights.all_one() { push_ragdoll_weights(mut jb, s.weights) }
+    if s.trigger is .Some(t) { push_trigger(mut jb, t) }
+    if r.impact is .Some(hit) {
+        jb.push_raw(",\"lastImpact\":{\"tick\":")
+        jb.push_u32(hit.tick)
+        push_named_text(mut jb, ",\"other\":", hit.other)
+        push_field(mut jb, ",\"impulse\":", hit.impulse)
+        if hit.body_region is .Some(part) { push_named_text(mut jb, ",\"region\":", part.label()) }
+        if hit.node is .Some(n) { push_named_text(mut jb, ",\"node\":", n) }
+        push_place(mut jb, ",\"point\":", hit.point)
+        push_place(mut jb, ",\"normal\":", hit.normal)
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+}

@@ -259,25 +259,36 @@ fn cook_scene_pbr_material(
     }
 
     // 5. Decode bound embedded images (cached per image index)
-    let color_img = img_cache.get_or_decode(images, pm.base_color_tex)?
-    let normal_img = img_cache.get_or_decode(images, pm.normal_tex)?
-    let orm_img = img_cache.get_or_decode(images, pm.metallic_roughness_tex)?
-    let ao_img = img_cache.get_or_decode(images, pm.occlusion_tex)?
-    let emissive_img = img_cache.get_or_decode(images, pm.emissive_tex)?
+    let maps = SurfaceImages {
+        color: img_cache.get_or_decode(images, pm.base_color_tex)?
+        orm: img_cache.get_or_decode(images, pm.metallic_roughness_tex)?
+        normal: img_cache.get_or_decode(images, pm.normal_tex)?
+        occlusion: img_cache.get_or_decode(images, pm.occlusion_tex)?
+        emissive: img_cache.get_or_decode(images, pm.emissive_tex)?
+    }
+    let normal_scale = pm.normal_scale
+    if pm.lightmap is .Some(layout) && scene is .Some(source) {
+        // A normal is scaled before it is turned into the atlas.
+        let scaled = mo_prepare_map(match maps.normal { .Some(n) => .Some(n), .None => .None }, cap, CutoutUsage {}, normal_scale, 1.0f32)
+        if scaled is .Some(_) { maps.normal = move scaled }
+        normal_scale = 1.0f32
+        maps.draw(layout, source.meshes[layout.mesh.to_u64()], cap, flip_green)?
+    }
     let height_img = img_cache.get_or_decode(images, pm.height_tex)?
     let aniso_img = img_cache.get_or_decode(images, pm.anisotropy_tex)?
 
     let displacement = mo_displacement(settings, name, pm.carried_displacement_json, height_mm)?
     if displacement is .Some(_) && height_img is .None && mo_has_explicit_mat_option(settings, name, "displacement") {
-        fail .ValidationFailed { reason: "materials.${name}.displacement needs a height map: give the material a height image" }
+        fail .ValidationFailed { reason: "materials.${name}.displacement needs a height map: give the material a height image, and no lightmap" }
     }
 
     let has_aniso = pm.anisotropy_strength > 0.0f32 || aniso_img is .Some(_)
-    let mapped = color_img is .Some(_) || normal_img is .Some(_) || orm_img is .Some(_) || ao_img is .Some(_)
+    let mapped = maps.color is .Some(_) || maps.normal is .Some(_) || maps.orm is .Some(_) || maps.occlusion is .Some(_)
     let use_relief = (mapped || height_img is .Some(_) || has_aniso)
         && want_relief
         && !living
-        && (ao_img is .Some(_) || height_img is .Some(_) || has_aniso)
+        && pm.lightmap is .None
+        && (maps.occlusion is .Some(_) || height_img is .Some(_) || has_aniso)
 
     // 6. Encode primary colour + response texture stream into `pool`
     let colour_virtual_edge: Option<u32> = .None
@@ -295,18 +306,18 @@ fn cook_scene_pbr_material(
         let color_ao_v: Option<view DecodedModelImage> = if use_relief {
             .None
         } else {
-            match ao_img { .Some(a) => .Some(a), .None => .None }
+            match maps.occlusion { .Some(a) => .Some(a), .None => .None }
         }
-        let color_v: Option<view DecodedModelImage> = match color_img { .Some(c) => .Some(c), .None => .None }
-        let normal_v: Option<view DecodedModelImage> = match normal_img { .Some(nm) => .Some(nm), .None => .None }
-        let orm_v: Option<view DecodedModelImage> = match orm_img { .Some(om) => .Some(om), .None => .None }
+        let color_v: Option<view DecodedModelImage> = match maps.color { .Some(c) => .Some(c), .None => .None }
+        let normal_v: Option<view DecodedModelImage> = match maps.normal { .Some(nm) => .Some(nm), .None => .None }
+        let orm_v: Option<view DecodedModelImage> = match maps.orm { .Some(om) => .Some(om), .None => .None }
         let usage = if has_alpha && !fin.blend && fin.cutoff > 0.0f32
             && scene is .Some(source) && pm.base_color_tex is .Some(tex) {
             CutoutUsage.for_image(source, tex.image_index)
         } else { CutoutUsage {} }
         let (raw_stream, v_edge) = mo_encode_pbr_stream(
             color_v, normal_v, orm_v, color_ao_v, flags, cap, force_virtual, flip_green, gain, false,
-            usage, pm.normal_scale, pm.occlusion_strength,
+            usage, normal_scale, pm.occlusion_strength,
         )?
         // Use the texels the player sees, including the colour codec.
         let tiers = art.parse_material_stream(raw_stream.view_of()) catch {
@@ -318,7 +329,7 @@ fn cook_scene_pbr_material(
         fin.average = art.mean_color_weighted(tile.color.view_of(), true)
         colour_virtual_edge = v_edge
         if groom_opt is .Some(_) {
-            if color_img is .Some(ci) {
+            if maps.color is .Some(ci) {
                 let sq = mo_shrink_to_edge(ci, 128u32)
                 let sq_w = mo_min_u32(sq.width, 128u32)
                 let sq_rgba = if sq.width == sq_w && sq.height == sq_w {
@@ -334,7 +345,7 @@ fn cook_scene_pbr_material(
 
         // 7. Encode companion relief map (`MAT1` + optional 4-plane `MVP1` virtual pages)
         if use_relief {
-            let r_ao_v: Option<view DecodedModelImage> = match ao_img { .Some(a) => .Some(a), .None => .None }
+            let r_ao_v: Option<view DecodedModelImage> = match maps.occlusion { .Some(a) => .Some(a), .None => .None }
             let r_h_v: Option<view DecodedModelImage> = match height_img { .Some(h) => .Some(h), .None => .None }
             let r_an_v: Option<view DecodedModelImage> = match aniso_img { .Some(a) => .Some(a), .None => .None }
             let relief_stream = mo_encode_relief_stream(
@@ -345,11 +356,11 @@ fn cook_scene_pbr_material(
             let has_h = height_img is .Some(_) && height_mm > 0.0f32
             fin.height = if has_h { height_mm * 0.001f32 } else { 0.0f32 }
             if has_h && !fin.blend && displacement is .Some(d) {
-                fin.displacement = .Some(art.Displacement { height: d.height, centre: d.centre, shade: normal_img is .None })
+                fin.displacement = .Some(art.Displacement { height: d.height, centre: d.centre, shade: maps.normal is .None })
             }
 
             let ro = std.json.object()
-            ro.push("occlusion", j_bool(ao_img is .Some(_)))
+            ro.push("occlusion", j_bool(maps.occlusion is .Some(_)))
             if has_h { ro.push("heightMm", mo_f32_json(height_mm)) } else { ro.push("heightMm", .Null) }
             if fin.displacement is .Some(d) {
                 let moved = std.json.object()
@@ -374,17 +385,20 @@ fn cook_scene_pbr_material(
     }
 
     // 8. Encode emissive map (`origin/main:maps.rs:1013-1042`)
-    if emissive_img is .Some(em) {
+    if maps.emissive is .Some(em) {
         let proxy = mo_shrink_to_edge(em, 512u32)
         fin.emissive_average = .Some(art.mean_color_weighted(proxy.rgba.view_of(), false))
         let (em_cap, em_virt) = match colour_virtual_edge {
             .Some(_) => (cap, true)
             .None => (if cap > 2048u32 { 512u32 } else { cap }, false)
         }
+        // Light on the second set is not the glow of the surface. The renderer adds it to the light that falls there.
+        let baked = pm.lightmap is .Some(layout) && layout.emissive
+        let em_flags = if baked { art.MAT_FLAG_MODEL | art.MAT_FLAG_LIGHTMAP } else { art.MAT_FLAG_MODEL }
         let em_v: Option<view DecodedModelImage> = .Some(em)
         let none_v: Option<view DecodedModelImage> = .None
         let (em_stream, _ev) = mo_encode_pbr_stream(
-            em_v, none_v, none_v, none_v, art.MAT_FLAG_MODEL, em_cap, em_virt, false, 1.0f32, true,
+            em_v, none_v, none_v, none_v, em_flags, em_cap, em_virt, false, 1.0f32, true,
             CutoutUsage {}, 1.0f32, 1.0f32,
         )?
         let em_idx = pool.insert(move em_stream)?

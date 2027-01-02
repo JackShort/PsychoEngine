@@ -521,15 +521,15 @@ void createContextBody(void *raw) {
         add(F::RG11B10UfloatRenderable);
         add(F::BGRA8UnormStorage);
 
-        static constexpr const char *kDisableDxc[] = {"use_dxc"};
+        // A page must not time things finely, so Dawn rounds times to steps of 0.066 ms. A small pass then
+        // often takes no time at all. A game on the desktop has nothing to hide from itself.
+        static constexpr const char *kDisabled[] = {"timestamp_quantization", "use_dxc"};
         static constexpr const char *kEnableUnsafe[] = {"allow_unsafe_apis"};
         DawnTogglesDescriptor toggles{};
         toggles.enabledToggleCount = std::size(kEnableUnsafe);
         toggles.enabledToggles = kEnableUnsafe;
-        if (isD3D12 && !allowDxc) {
-            toggles.disabledToggleCount = std::size(kDisableDxc);
-            toggles.disabledToggles = kDisableDxc;
-        }
+        toggles.disabledToggleCount = isD3D12 && !allowDxc ? 2 : 1;
+        toggles.disabledToggles = kDisabled;
 
         DeviceDescriptor d{};
         d.nextInChain = &toggles;

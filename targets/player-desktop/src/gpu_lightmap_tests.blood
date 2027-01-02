@@ -1,0 +1,139 @@
+/// A wall with light that was baked into it, drawn on a real card and read back before the display curve.
+///
+/// A map that is marked as a lightmap takes the place of the light that the sky and the room send to the
+/// wall. One that is not marked is a glow on top of it.
+namespace pe_player_desktop
+
+/// A map of `edge` texels with one color on the left and one on the right.
+priv fn lit_map(edge: u32, flags: u32, left: [u8; 3], right: [u8; 3]) -> Result<Vec<u8>, str> {
+    let (color, response): (Vec<u8>, Vec<u8>) = ([], [])
+    for _ in 0u32..edge {
+        for x in 0u32..edge {
+            for k in 0u64..3u64 { color.push(if x * 2u32 < edge { left[k] } else { right[k] }) }
+            color.push(255u8)
+            // Straight up, rough and without metal
+            for v in [128u8, 128u8, 255u8, 0u8] { response.push(v) }
+        }
+    }
+    match try art.encode_mat1_from_rgba(0u32, edge, flags, color.view_of(), response.view_of()) {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(why) => .Err("${why}")
+    }
+}
+
+/// Two metres of gray wall that look along Z, as an importer would leave them.
+priv fn lit_wall_model(flags: u32, left: [u8; 3], right: [u8; 3]) -> Result<Vec<u8>, str> {
+    let stream = art.VisualStream.new()
+    for corner in [[-1.0f32, -1.0f32], [1.0f32, -1.0f32], [1.0f32, 1.0f32], [-1.0f32, 1.0f32]] {
+        stream.vertices.push(art.ModelVertex.new(pe_math.vec3(corner[0u64], corner[1u64], 0.0f32), pe_math.Vec3.unit_z(),
+            pe_math.Vec2.new(corner[0u64] * 0.5f32 + 0.5f32, 0.5f32 - corner[1u64] * 0.5f32)))
+    }
+    for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { stream.indices.push(i) }
+    let model = art.Model.none()
+    model.source = "wall"
+    let finish = art.Finish { texture: .Some(0u32), emissive_map: .Some(1u32), glow: [1.0f32; 3], emissive_average: .Some([0.2f32; 3]) }
+    model.pieces.push(art.Piece { first: 0u32, count: 6u32, min: [-1.0f32, -1.0f32, 0.0f32], max: [1.0f32, 1.0f32, 0.0f32], material: move finish })
+    let maps: Vec<Vec<u8>> = [[], []]
+    for edge in art.EDGES {
+        maps[0u64].append_move(lit_map(edge, art.MAT_FLAG_MODEL, [188u8; 3], [188u8; 3])?)
+        maps[1u64].append_move(lit_map(edge, flags, left, right)?)
+    }
+    let file = art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: move maps }
+    file.model.vertex_count = file.stream.vertices.len().to_u32()
+    file.model.mesh_id = art.model_mesh_ids(file).0
+    .Ok(file.write())
+}
+
+/// The light from the left half of the wall and from the right one.
+priv fn lit_look(move bytes: Vec<u8>) -> Result<([f32; 3], [f32; 3]), str> needs {
+    std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
+} {
+    let size = [480u32, 360u32]
+    let backend = NativeGpuBackend.open_headless(size[0u64], size[1u64], .None)
+    defer { backend.close() }
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 { return .Err("there is no graphics card") }
+    let ctx = backend.wgpu_ctx
+    let (none, scenes, assets) = (pe_codec.SortedMap.new<str>(), pe_codec.SortedMap.new<str>(), pe_codec.SortedMap.new<str>())
+    let _ = scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"wall\",\"name\":\"Wall\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,3,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"wall\"}}},{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,3,4],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,3,0],\"fov\":50}}}]}")
+    let _ = assets.insert("wall", "{\"license\":\"original\",\"format\":\"model\",\"source\":\"wall.model\",\"digest\":\"${pe_codec.digest(bytes.view_of())}\",\"bytes\":${bytes.len()}}")
+    let read = world.read_project(world.ProjectTexts {
+        scripts: none.clone(), material_functions: none.clone(), materials: none.clone(), material_instances: move none
+        ui: "", game: "{\"schema\":1,\"id\":\"lit\",\"name\":\"Lit\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"environment\":{\"sun\":[0.5,0.8,-0.6],\"sunStrength\":3.5,\"fog\":0,\"exposure\":1.0,\"wind\":0,\"clouds\":0,\"rain\":0,\"waterY\":-5,\"vegetation\":0},\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#48556a\"}}", scenes: move scenes, assets: move assets
+    })
+    for issue in read.issues { std.sys.Stdio.eprintln("${issue.path}: ${issue.message}") }
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = sources.insert("wall", .Ok(move bytes))
+    let cooked = art_cook.cook_scene(read.project, sources) catch { why => return .Err("${why}") }
+    for fault in cooked.faults { std.sys.Stdio.eprintln("${fault.path}: ${fault.message}") }
+    let play = world.Arcade.at_rest(read.project)?
+    let (_, limits) = backend.level(read.project)
+    let (pack, manifest, _) = cooked_manifest(move read, move cooked, backend.texture_format(), false)?
+    let files = art.PackFiles.new(move manifest)
+    defer { art.PackFiles.close(move files) }
+    let k = backend.open_keeper(size[0u64], size[1u64], limits)
+    let skin = StillSkin.of(pack.project.game.environment, false)
+    let scene = pe_stage.RunningScene.open(mut k, move pack, play, pe_stage.SceneOptions {
+        drawn: size, shown: size, binding: backend.largest_binding(), notes: backend.material_notes(), jitter: false, traces: false
+    })?
+    let (maps, tiles, pages) = (files.reader(.Maps), files.reader(.Tiles), files.page_reader())
+    defer { maps.close(); tiles.close(); pages.close() }
+    for shown in 0u32..400u32 {
+        scene.stream(mut k, mut files)?
+        let _ = skin.draw_staged(mut k, mut scene, play, 1.0f32,
+            { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => }, false)?
+        let _ = sent_and_heard(ctx, mut k, mut scene)?
+        let (map, page) = (maps.step(), pages.step())
+        let _ = read_wanted(tiles)
+        if shown >= 24u32 && !map && !page && !scene.is_loading(files) { break }
+    }
+    let room = scene.painter.encode_hdr_region_readback(mut k, true, 0u32, 0u32, size[0u64], size[1u64])?
+    let _ = send_and_wait(ctx, mut k)?
+    let raw = gd_take_readback(ctx, pe_render.HDR_REGION_READBACK_ID, room.to_u64())?
+    scene.painter.release_hdr_region_readback(mut k)
+    let words = finer_words(raw.view_of())
+    // The wall is 193 pixels wide and high, in the middle.
+    let mean = |x0: u64| -> [f32; 3] {
+        let out = [0.0f32; 3]
+        for y in 160u64..200u64 {
+            for x in x0..(x0 + 40u64) {
+                for c in 0u64..3u64 { out[c] += std.f32.from_bits(words[(y * size[0u64].to_u64() + x) * 3u64 + c]) / 1600.0f32 }
+            }
+        }
+        out
+    }
+    .Ok((mean(170u64), mean(270u64)))
+}
+
+priv fn lit_sum(c: [f32; 3]) -> f32 { c[0u64] + c[1u64] + c[2u64] }
+
+test "native baked light takes the place of the light of the sky, and a glow comes on top" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let (red, blue, black) = ([224u8, 32u8, 32u8], [32u8, 32u8, 224u8], [0u8; 3])
+        let baked = art.MAT_FLAG_MODEL | art.MAT_FLAG_LIGHTMAP
+        let looks: Vec<([f32; 3], [f32; 3])> = []
+        for (name, flags, left, right) in [
+            ("baked", baked, red, blue), ("dark and baked", baked, black, black), ("dark glow", art.MAT_FLAG_MODEL, black, black), ("glow", art.MAT_FLAG_MODEL, red, blue)
+        ] {
+            let seen: Result<([f32; 3], [f32; 3]), str> = match move lit_wall_model(flags, left, right) {
+                .Ok(bytes) => lit_look(move bytes)
+                .Err(why) => .Err(move why)
+            }
+            match move seen {
+                .Ok(look) => {
+                    std.sys.Stdio.eprintln("${name}: left ${look.0[0u64]} ${look.0[1u64]} ${look.0[2u64]}, right ${look.1[0u64]} ${look.1[1u64]} ${look.1[2u64]}")
+                    looks.push(look)
+                }
+                .Err(why) => { std.sys.Stdio.eprintln("${name}: ${why}"); assert false; return }
+            }
+        }
+        // The light is on the side of the wall where the file has it.
+        assert looks[0u64].0[0u64] > 2.0f32 * looks[0u64].0[2u64]
+        assert looks[0u64].1[2u64] > 2.0f32 * looks[0u64].1[0u64]
+        // The sky lights a wall without a lightmap, and not one whose lightmap is dark.
+        let (dark, sky) = (lit_sum(looks[1u64].0), lit_sum(looks[2u64].0))
+        assert sky > 0.01f32 && dark < 0.5f32 * sky
+        // So the same colors are brighter as a glow.
+        assert lit_sum(looks[3u64].0) > lit_sum(looks[0u64].0) + 0.4f32 * sky
+    }
+}
