@@ -2095,6 +2095,12 @@ fn sample_lut_3d_tetrahedral(rgb:vec3f)->vec3f{
 // Contrast round mid grey, in stops. In plain light it takes the same amount away from every shadow, and a contrast of
 // 1.06 already turns all that is darker than 26 of 255 into black.
 fn even_contrast(c:vec3f,contrast:f32)->vec3f{return .18*pow(max(c,vec3f(1e-7))*(1./.18),vec3f(contrast));}
+// Film has a layer for each colour. One that has all the light it can take passes the rest on to
+// the others, so that a bright pure colour becomes white too. `white` is the brightest the display goes.
+fn film_spill(v:vec3f,white:f32)->vec3f{
+    let over=.02*max(v-vec3f(2.*white),vec3f(0.));
+    return v+vec3f(.5*over.g+.3*over.b,over.r+over.b,.6*over.r+.5*over.g);
+}
 fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
     let balance=f.display[0];
     let gain=f.display[1];
@@ -2107,7 +2113,8 @@ fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
     if headroom>1.{return hdr_display_rgb(v,headroom);}
     var mapped=v;
     if balance.w==0.{
-        mapped=sat3((v*(2.51*v+.03))/(v*(2.43*v+.59)+.14));
+        let w=film_spill(v,1.);
+        mapped=sat3((w*(2.51*w+.03))/(w*(2.43*w+.59)+.14));
     }else if balance.w==1.{
         let peak=max(v.r,max(v.g,v.b));
         if peak>.72{
@@ -2134,9 +2141,10 @@ fn hdr_display_rgb(v:vec3f,headroom:f32)->vec3f{
     var mapped=v;
     if f.display[0].w==0.{
         // Film below 0.48 as in SDR, then a highlight share toward the peak.
-        let e=max(v-vec3f(.48),vec3f(0.));
+        let w=film_spill(v,headroom);
+        let e=max(w-vec3f(.48),vec3f(0.));
         let t=e/(e+.5*headroom);
-        mapped=min((v*(2.51*v+.03))/(v*(2.43*v+.59)+.14),vec3f(1.))+(headroom-1.)*t*t;
+        mapped=min((w*(2.51*w+.03))/(w*(2.43*w+.59)+.14),vec3f(1.))+(headroom-1.)*t*t;
     }else if f.display[0].w==1.{
         let peak=max(v.r,max(v.g,v.b));
         if peak>.72{

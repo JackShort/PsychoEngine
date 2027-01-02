@@ -360,6 +360,23 @@ priv fn grade_aces2_inv(y: f32) -> f32 {
     std.f32.pow(p, 1.0f32 / 0.42f32)
 }
 
+/// Film has a layer for each colour. One that has all the light it can take passes the rest on to the others,
+/// so that a bright pure colour becomes white too. `white` is the brightest the display goes.
+@deterministic
+pub fn film_spill(v: pe_math.Vec3, white: f32) -> pe_math.Vec3 {
+    let over = |c: f32| -> f32 { 0.02f32 * pe_math.f32_max(c - 2.0f32 * white, 0.0f32) }
+    let (r, g, b) = (over(v.x), over(v.y), over(v.z))
+    pe_math.Vec3.new(v.x + 0.5f32 * g + 0.3f32 * b, v.y + r + b, v.z + 0.6f32 * r + 0.5f32 * g)
+}
+
+/// The `film` curve alone, without its tint.
+@deterministic
+pub fn grade_film(raw: pe_math.Vec3) -> pe_math.Vec3 {
+    let w = film_spill(raw, 1.0f32)
+    let curve = |v: f32| -> f32 { pe_math.f32_clamp((v * (2.51f32 * v + 0.03f32)) / (v * (2.43f32 * v + 0.59f32) + 0.14f32), 0.0f32, 1.0f32) }
+    pe_math.Vec3.new(curve(w.x), curve(w.y), curve(w.z))
+}
+
 /// The `aces2` curve alone, as `aces2_tonemap` in `screen.wgsl`. `peak` is the brightest the display goes.
 @deterministic
 pub fn grade_aces2(raw: pe_math.Vec3, peak: f32) -> pe_math.Vec3 {
@@ -467,21 +484,15 @@ pub fn GradeTransform.apply(gt: GradeTransform, hdr: pe_math.Vec3, exposure: f32
     let peak_out = if hdr_out { fin.w } else { 1.0f32 }
 
     let mapped = if balance.w == 0.0f32 {
-        let fx = (raw.x * (2.51f32 * raw.x + 0.03f32)) / (raw.x * (2.43f32 * raw.x + 0.59f32) + 0.14f32)
-        let fy = (raw.y * (2.51f32 * raw.y + 0.03f32)) / (raw.y * (2.43f32 * raw.y + 0.59f32) + 0.14f32)
-        let fz = (raw.z * (2.51f32 * raw.z + 0.03f32)) / (raw.z * (2.43f32 * raw.z + 0.59f32) + 0.14f32)
         if hdr_out {
-            pe_math.Vec3.new(
-                pe_math.f32_min(fx, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.x, fin.w),
-                pe_math.f32_min(fy, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.y, fin.w),
-                pe_math.f32_min(fz, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.z, fin.w),
-            )
+            let w = film_spill(raw, fin.w)
+            let lit = |v: f32| -> f32 {
+                let base = (v * (2.51f32 * v + 0.03f32)) / (v * (2.43f32 * v + 0.59f32) + 0.14f32)
+                pe_math.f32_min(base, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(v, fin.w)
+            }
+            pe_math.Vec3.new(lit(w.x), lit(w.y), lit(w.z))
         } else {
-            pe_math.Vec3.new(
-                pe_math.f32_clamp(fx, 0.0f32, 1.0f32),
-                pe_math.f32_clamp(fy, 0.0f32, 1.0f32),
-                pe_math.f32_clamp(fz, 0.0f32, 1.0f32),
-            )
+            grade_film(raw)
         }
     } else if balance.w == 1.0f32 {
         let peak = pe_math.f32_max(pe_math.f32_max(raw.x, raw.y), raw.z)
