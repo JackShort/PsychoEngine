@@ -591,6 +591,44 @@ test "a build makes only what is new, and the scene is the same as if everything
         same("as the code says", l.thing("lamp", ["components", "Light", "lumens"]), "300.0")
         l.same_as_whole("after a reset")
 
+        // What others hang on goes: not while one is left, and then with all of them
+        let (lamp, standing) = (parts[6u64].clone(), saved(l, "scenes/main.scene.json"))
+        parts[6u64] = lamp.split("\n")[1u64].clone()
+        has(l.build(std.text.join(parts, "\n")), ["missing_parent", "Line 8: `stone` hangs on `lamp`", "Place `lamp` too"])
+        same("nothing of it is saved", saved(l, "scenes/main.scene.json"), standing)
+        parts[6u64] = ""
+        has(l.build(std.text.join(parts, "\n")), ["\"removed\":[\"lamp\",\"stone\"]"])
+        l.same_as_whole("without a thing and what hung on it")
+        let (north, lantern) = (parts[3u64].clone(), parts[4u64].clone())
+        parts[3u64] = ""
+        parts[4u64] = lantern.replace(", on: \"north.leaf\"", "")
+        has(l.build(std.text.join(parts, "\n")), ["\"north\"", "\"north.leaf\"", "\"changed\":[\"lantern\"]"])
+        l.same_as_whole("without a built model, and its lantern hangs on nothing")
+        parts[3u64] = north
+        parts[4u64] = lantern
+        parts[6u64] = lamp
+
+        // Many things come from one model and from one function, and both change
+        parts.push(r#"    for i in 0u64..6u64 { place("gate$i", built("gate"), [4.0 * i.to_f64(), 0.0, 20.0]); stake(i) }"#)
+        // A function after the one of the scene, whose brace at the end closes it
+        let stake = "\n}\nfn stake(i: u64) needs { Scene } {\n    place(\"stake$$i\", solid(box([0.1, 1.0, 0.1])), [i.to_f64(), 0.5, 12.0])"
+        has(l.build("${std.text.join(parts, "\n")}$stake"), ["\"gate5.leaf\"", "\"stake5\"", "\"lamp\"", "\"north.leaf\""])
+        l.same_as_whole("six gates and six stakes")
+        let (leaf, mine) = (l.whole_thing("gate5.leaf"), l.whole_thing("mine"))
+        has(l.model("gate", DOOR.replace("2.15", "1.15")), ["Run scene.build"])
+        let told = l.build("${std.text.join(parts, "\n")}$stake")
+        for i in 0u64..6u64 { has(told, ["\"gate$i.leaf\""]) }
+        assert !told.contains("\"stake0\"") && !told.contains("\"crate\"") && !told.contains("\"added\"") && !told.contains("\"removed\"")
+        assert l.whole_thing("gate5.leaf") != leaf
+        l.same_as_whole("another model under seven gates")
+        let told = l.build("${std.text.join(parts, "\n")}${stake.replace("1.0, 0.1]", "1.4, 0.1]")}")
+        has(told, ["\"changed\":[\"stake0\",\"stake1\",\"stake2\",\"stake3\",\"stake4\",\"stake5\"]"])
+        l.same_as_whole("another function under six stakes")
+        same("what was made by hand", l.whole_thing("mine"), mine)
+        parts.truncate(8u64)
+        l.build(std.text.join(parts, "\n"))
+        l.same_as_whole("all of them gone again")
+
         // What is wrong is told although only a little was made anew, and nothing of it is saved
         let before = saved(l, "scenes/main.scene.json")
         has(l.build(std.text.join(parts, "\n").replace("340.0, 6.0", "340.0, -6.0")), ["Line 6: "])

@@ -285,14 +285,24 @@ priv fn SceneBuild.check_parents(w: SceneBuild, e: Edited, c: Changes) -> Result
     for id in e.order { here.insert(id.clone()) }
     for id in e.order {
         let parent: Option<str> = match either(e.pieces.lookup(id), w.pieces.lookup(id)) {
-            .Some(p) => engine.j_opt_str(scene_edits.json_object(p.json) ?? std.json.Value.Null, "parent")
-            .None => match w.scene.places.lookup(id) { .Some(k) if !c.removed.is_empty() => engine.j_opt_str(w.scene.thing(w.scene.spots[k].id) ?? std.json.Value.Null, "parent"), _ => .None }
+            .Some(p) => parent_in(p.json)
+            .None => match w.scene.places.lookup(id) { .Some(k) if !c.removed.is_empty() => parent_in(w.scene.text_of(w.scene.spots[k])), _ => .None }
         }
         if parent is .Some(above) && !here.contains(above) {
-            return .Err(scene_refused("missing_parent", "`$id` hangs on `$above`, which is no longer there.", "{\"fix\":\"Remove `$id` or hang it on something else first. A thing that was removed by hand comes back with reset.\"}"))
+            let line: Option<u32> = .None
+            for i in 0u64..w.r.head.things { if w.r.id(i) == id { line = w.r.line_of_thing(i); break } }
+            let (about, fix) = if line is .None { ("{", "Remove `$id` or hang it on something else first. A thing that was removed by hand comes back with reset.") }
+                else { ("{\"index\":0,", "Place `$above` too, or take `on: \"$above\"` out of this line. A thing that was removed by hand comes back with reset.") }
+            let fault = scene_refused("missing_parent", "`$id` hangs on `$above`, which is no longer there.", "$about\"fix\":${std.json.encode(fix)}}")
+            return .Err(told_at_line(fault, [line], w.r, []))
         }
     }
     .Ok(())
+}
+
+/// What a thing hangs on. Few things hang on any, so the others are not read.
+priv fn parent_in(text: str) -> Option<str> {
+    if text.contains("\"parent\"") { engine.j_opt_str(scene_edits.json_object(text) ?? std.json.Value.Null, "parent") } else { .None }
 }
 
 /// What the next build needs to know of this one.
