@@ -45,6 +45,8 @@ pub struct GpuPathTraceOutput {
     pub solid_glass: u64
     pub pane_faces: u64
     pub broken_tris: u64
+    /// How the models were made to fit on the card
+    pub fit: pe_path_tracer.PathFit = pe_path_tracer.PathFit {}
     pub level_materials: Vec<str>
     pub compute_dispatches: u32
     pub validation_errors: u32
@@ -316,7 +318,7 @@ pub struct GpuInteractivePathSession {
 priv const PATH_BROKEN: str = "${BROKEN_OFF_WHY}. Start the path trace again"
 
 pub fn GpuInteractivePathSession.start(
-    picture: pe_render.Picture,
+    mut picture: pe_render.Picture,
     proj: world.Project,
     limits: pe_render.PoolLimits,
     move air: pe_render.FirstAir,
@@ -328,7 +330,11 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
     if !card.has_wgpu_native {
         return .Err("hardware GPU (Metal/Vulkan/DX12) is required for GPU path.start")
     }
-    match gpu_path_open(card.wgpu_ctx, picture, proj, limits, move air, req) {
+    let fit = match pe_path_tracer.path_fit_picture(mut picture, card.largest_binding()) {
+        .Ok(done) => done
+        .Err(why) => { card.close(); return .Err(why) }
+    }
+    match gpu_path_open(card.wgpu_ctx, picture, proj, limits, move air, req, fit) {
         .Ok(opened) => {
             let broken = pe.ffi.wgpu.WgpuRaw.broken_off_total() != losses
             let GpuPathOpened { keeper, painter, kernels, session, gaps, scene_epoch, run } = move opened
@@ -355,6 +361,7 @@ priv struct GpuPathOpened {
 /// `path.pass` may ask for them later.
 priv fn gpu_path_open(
     ctx: u64, picture: pe_render.Picture, proj: world.Project, limits_in: pe_render.PoolLimits, move air: pe_render.FirstAir, req: pe_path_tracer.PathTraceRequest,
+    fit: pe_path_tracer.PathFit,
 ) -> Result<GpuPathOpened, str> needs { pe.ffi.wgpu.WgpuRaw } {
     let (width, height) = (picture.lens.width, picture.lens.height)
     let ask = pe_path_tracer.PathTraceRequest { core: req.core, has_clamp: req.has_clamp }
@@ -378,6 +385,7 @@ priv fn gpu_path_open(
         particles_airborne: airborne
         level_materials: kernels.level.clone()
         broken_triangles: scene.broken_tris
+        fit
         ..pe_path_tracer.PathGapInputs {}
     })
     .Ok(GpuPathOpened {

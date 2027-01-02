@@ -1,0 +1,92 @@
+namespace pe_path_tracer
+
+/// A plate of `side` by `side` metres with waves on it, in `cells` squares a side.
+priv fn fit_plate(side: f32, cells: u32) -> art.PrimitiveMesh {
+    let mesh = art.PrimitiveMesh { source: "plate", vertices: [], indices: [] }
+    let step = side / cells.to_f32()
+    for z in 0u32..cells + 1u32 {
+        for x in 0u32..cells + 1u32 {
+            let at = pe_math.Vec3.new(x.to_f32() * step, 0.0f32, z.to_f32() * step)
+            at.y = 0.02f32 * std.f32.sin(at.x * 3.0f32) * std.f32.cos(at.z * 2.0f32)
+            mesh.vertices.push(art.ModelVertex.new(at, pe_math.Vec3.unit_y(), pe_math.Vec2.new(at.x, at.z)))
+        }
+    }
+    let row = cells + 1u32
+    for z in 0u32..cells {
+        for x in 0u32..cells {
+            let a = z * row + x
+            for index in [a, a + row, a + 1u32, a + 1u32, a + row, a + row + 1u32] { mesh.indices.push(index) }
+        }
+    }
+    mesh
+}
+
+priv fn fit_place(at: pe_math.Vec3) -> pe_render.Placed {
+    pe_render.Placed { mesh: 0u32, place: pe_math.Mat4.from_translation(at), tag: 1u32, look: pe_render.Look {} }
+}
+
+const FIT_EYE: PathEye = PathEye { at: pe_math.Vec3 { x: 4.0f32, y: 1.7f32, z: -1.0f32 }, px: 800.0f32, near: 0.05f32, coarser: 1.0f32, limit: .None }
+
+/// The places of the corners of what a model shows, and how many edges belong to one triangle only.
+priv fn fit_edges(models: pe_render.Models, i: u64) -> u64 {
+    let range = models.placed[i].part ?? [0u32, 0u32]
+    let mesh = models.meshes[models.placed[i].mesh.to_u64()]
+    let edges = std.Map.new<(u32, u32), u32>()
+    for t in 0u32..range[1u64] / 3u32 {
+        for c in 0u32..3u32 {
+            let a = mesh.indices[(range[0u64] + t * 3u32 + c).to_u64()]
+            let b = mesh.indices[(range[0u64] + t * 3u32 + (c + 1u32) % 3u32).to_u64()]
+            let key = (std.num.min(a, b), std.num.max(a, b))
+            edges.insert(key, (edges.lookup(key) ?? 0u32) + 1u32)
+        }
+    }
+    let open = 0u64
+    for (_, count) in edges.entries() { if count == 1u32 { open += 1u64 } }
+    open
+}
+
+test "models of a traced picture are as fine as it can show them" {
+    let models = pe_render.Models.none()
+    models.meshes.push(fit_plate(8.0f32, 300u32))
+    models.placed.push(fit_place(pe_math.Vec3.zero()))
+    models.placed.push(fit_place(pe_math.Vec3.new(0.0f32, 0.0f32, 400.0f32)))
+    let .Ok(fit) = path_fit_models(mut models, FIT_EYE, 1_000_000u64) else { assert false; return }
+    assert fit.before == 360_000u64 && fit.after < 120_000u64 && fit.pixels == 0.25f32
+    let (near, far) = (models.placed[0u64].part ?? [0u32, 0u32], models.placed[1u64].part ?? [0u32, 0u32])
+    assert near[1u64] > far[1u64] * 4u32 && (near[1u64] + far[1u64]).to_u64() == fit.after * 3u64
+    // No gap opened between pieces of different versions: open edges are only found around the plate.
+    assert fit_edges(models, 0u64) == 1200u64 && fit_edges(models, 1u64) == 1200u64
+    // All that stands there is still on the waves, as closely as asked.
+    for v in models.meshes[0u64].vertices {
+        assert std.f32.abs(v.pos[1u64] - 0.02f32 * std.f32.sin(v.pos[0u64] * 3.0f32) * std.f32.cos(v.pos[2u64] * 2.0f32)) < 1e-5f32
+    }
+}
+
+test "a scene that is too large for the card gets coarser until it fits, or says why it cannot" {
+    let models = pe_render.Models.none()
+    models.meshes.push(fit_plate(8.0f32, 300u32))
+    models.placed.push(fit_place(pe_math.Vec3.zero()))
+    let .Ok(fit) = path_fit_models(mut models, FIT_EYE, 20_000u64) else { assert false; return }
+    assert fit.after <= 20_000u64 && fit.pixels > 0.25f32
+    let again = pe_render.Models.none()
+    again.meshes.push(fit_plate(8.0f32, 300u32))
+    again.placed.push(fit_place(pe_math.Vec3.zero()))
+    let .Err(why) = path_fit_models(mut again, FIT_EYE, 500u64) else { assert false; return }
+    assert why.contains("180000 triangles") && why.contains("traces 500 at once")
+    // What was refused is as it was.
+    assert again.meshes[0u64].indices.len() == 540_000u64 && again.placed[0u64].part is .None
+}
+
+test "small models, skins and glass keep all their triangles in a traced picture" {
+    let models = pe_render.Models.none()
+    models.meshes.push(fit_plate(1.0f32, 20u32))
+    models.meshes.push(fit_plate(8.0f32, 300u32))
+    models.placed.push(fit_place(pe_math.Vec3.new(0.0f32, 0.0f32, 400.0f32)))
+    let skin = fit_place(pe_math.Vec3.new(0.0f32, 0.0f32, 400.0f32))
+    skin.mesh = 1u32
+    skin.joints = 1u32
+    models.placed.push(move skin)
+    let .Ok(fit) = path_fit_models(mut models, FIT_EYE, 1_000_000u64) else { assert false; return }
+    assert fit.before == 180_800u64 && fit.after == fit.before && fit.pixels == 0.0f32
+    assert path_triangle_room(4_294_967_295u64) == 35_868_530u64
+}

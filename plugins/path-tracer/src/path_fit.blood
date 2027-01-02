@@ -1,0 +1,268 @@
+/// How fine the models of a traced picture are.
+///
+/// A tracer needs every triangle of the scene at once, also of what is far away or out of sight. Large parts are taken
+/// as fine as the picture can show, and coarser only where the scene would not fit on the card.
+namespace pe_path_tracer
+
+/// A part with fewer triangles stays as it is.
+priv const FIT_LEAST: u64 = 16_384u64
+/// A large part is taken in pieces of at most so many triangles, each as fine as its own distance asks.
+priv const FIT_PIECE: u64 = 32_768u64
+/// How far a surface may move in the picture while there is room, in pixels.
+pub const PATH_FIT_PIXELS: f32 = 0.25f32
+/// Each coarser version of a piece may stray twice as far as the one before, from a tenth of a millimetre on.
+priv const FIT_CLOSEST: f32 = 0.0001f32
+priv const FIT_RUNGS: u64 = 18u64
+/// Above this many times the limit in pixels nothing in the picture would be right any more.
+priv const FIT_COARSEST: f32 = 1024.0f32
+
+/// What was done to make a scene fit.
+@derive(Copy, Eq, Show)
+pub struct PathFit {
+    /// The triangles of all models that stand in the scene, before and after
+    pub before: u64 = 0u64
+    pub after: u64 = 0u64
+    /// How far a surface may have moved in the picture, in pixels
+    pub pixels: f32 = 0.0f32
+}
+
+/// The most triangles that a card traces which binds `binding` bytes at once. A little room is left for lists.
+pub fn path_triangle_room(binding: u64) -> u64 {
+    std.num.min(binding, std.u32.MAX.to_u64()) / (PT_TRIANGLE_WORDS * 4u64) * 31u64 / 32u64
+}
+
+/// A part of a mesh that stands somewhere.
+@derive(Copy, Eq, Show)
+priv struct FitPart { mesh: u32, first: u32, count: u32 }
+
+/// Some neighbouring triangles of a part, and the coarser versions of them over the same vertices.
+priv struct FitPiece {
+    part: u64
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    indices: Vec<u32>
+    rungs: Vec<art.MeshRung> = []
+}
+
+/// How far a surface in this box may stray for it to move by `pixels` in the picture, in the unit of its mesh.
+priv fn PathEye.may_stray(eye: PathEye, place: pe_math.Mat4, lo: pe_math.Vec3, hi: pe_math.Vec3, pixels: f32) -> f32 {
+    let stretch = 0.0f32
+    let (x, y, z) = (place.x_axis.truncate(), place.y_axis.truncate(), place.z_axis.truncate())
+    for axis in [x, y, z] { stretch = pe_math.f32_max(stretch, axis.length()) }
+    if !(stretch > 0.0f32) { return 0.0f32 }
+    // The nearest point of the box, looked for in its own space.
+    let at = pe_math.Mat3.from_cols(x, y, z).inverse().mul_vec3(eye.at.sub(place.w_axis.truncate()))
+    let away = pe_math.f32_max(place.transform_point3(at.max(lo).min(hi)).distance(eye.at), eye.near)
+    pixels * away / (eye.px * stretch)
+}
+
+/// Halves a run of triangles across its longest side until no piece has too many.
+priv fn fit_split(mesh: art.PrimitiveMesh, part: u64, move triangles: Vec<(pe_math.Vec3, u32)>, mut out: Vec<FitPiece>) {
+    let (lo, hi) = (pe_math.Vec3.splat(std.f32.INFINITY), pe_math.Vec3.splat(-std.f32.INFINITY))
+    for t in triangles { lo = lo.min(t.0); hi = hi.max(t.0) }
+    if triangles.len() > FIT_PIECE {
+        let span = hi.sub(lo).to_array()
+        let axis: u64 = if span[0u64] >= span[1u64] && span[0u64] >= span[2u64] { 0u64 } else if span[1u64] >= span[2u64] { 1u64 } else { 2u64 }
+        triangles.sort_unstable_by({ a: (pe_math.Vec3, u32), b: (pe_math.Vec3, u32) =>
+            let (near, far) = (a.0.to_array()[axis], b.0.to_array()[axis])
+            if near < far { std.Ordering.Less } else if near > far { std.Ordering.Greater } else { a.1.cmp(b.1) }
+        })
+        let half = triangles.len() / 2u64
+        let (lower, upper) = (Vec.with_capacity<(pe_math.Vec3, u32)>(half), Vec.with_capacity<(pe_math.Vec3, u32)>(triangles.len() - half))
+        for i in 0u64..triangles.len() { if i < half { lower.push(triangles[i]) } else { upper.push(triangles[i]) } }
+        fit_split(mesh, part, move lower, mut out)
+        fit_split(mesh, part, move upper, mut out)
+        return
+    }
+    let piece = FitPiece { part, lo, hi, indices: Vec.with_capacity<u32>(triangles.len() * 3u64) }
+    for t in triangles {
+        for corner in 0u32..3u32 {
+            let index = mesh.indices[(t.1 + corner).to_u64()]
+            let at = pe_math.Vec3.from_array(mesh.vertices[index.to_u64()].pos)
+            piece.lo = piece.lo.min(at)
+            piece.hi = piece.hi.max(at)
+            piece.indices.push(index)
+        }
+    }
+    out.push(move piece)
+}
+
+/// Makes the coarser versions of a piece, from the first that could be of use. What lies on its border stays, so it
+/// still meets its neighbours, whatever version these are in.
+priv fn FitPiece.coarsen(mut p: FitPiece, mesh: art.PrimitiveMesh, closest: f32, furthest: f32) {
+    let known = std.Map.new<u32, u32>()
+    let (own, local) = (Vec.new<u32>(), Vec.with_capacity<u32>(p.indices.len()))
+    let (places, sides) = (Vec.new<f32>(), Vec.new<f32>())
+    for index in p.indices {
+        if known.lookup(index) is .Some(seen) { local.push(seen); continue }
+        let number = own.len().to_u32()
+        known.insert(index, number)
+        own.push(index)
+        local.push(number)
+        let v = mesh.vertices[index.to_u64()]
+        for value in v.pos { places.push(value) }
+        for k in 0u64..3u64 { sides.push(v.normal[k].to_f32() / 127.0f32) }
+        for value in v.uv { sides.push(value) }
+        for k in 0u64..3u64 { sides.push(v.color[k].to_f32() / 255.0f32) }
+    }
+    let limits = Vec.with_capacity<f32>(FIT_RUNGS)
+    let limit = closest
+    while limits.len() < FIT_RUNGS && limit <= furthest { limits.push(limit); limit *= 2.0f32 }
+    if limits.is_empty() { return }
+    let spec = art.MeshoptSimplifySpec {
+        target_index_count: 0u32, target_error: limits[0u64], vertex_stride: 12u32, vertex_count: own.len().to_u32(), attribute_count: 8u32
+        options: art.MESHOPT_OPT_LOCK_BORDER | art.MESHOPT_OPT_ERROR_ABSOLUTE
+        reach: limits[0u64]
+    }
+    // A model whose faces all stand alone has an edge everywhere, and only gets coarser if edges may go as well.
+    let rungs = art.mesh_simplify_rungs(local.view_of(), places.view_of(), sides.view_of(), [0.012f32, 0.012f32, 0.012f32, 0.037f32, 0.037f32, 0.0f32, 0.0f32, 0.0f32], [], spec, limits.view_of(), 0.7f32)
+    if rungs.is_empty() || rungs[rungs.len() - 1u64].indices.len() * 8u64 > local.len() {
+        spec.options = spec.options | art.MESHOPT_OPT_PERMISSIVE
+        rungs = art.mesh_simplify_rungs(local.view_of(), places.view_of(), sides.view_of(), [0.03f32, 0.03f32, 0.03f32, 0.037f32, 0.037f32, 0.1f32, 0.1f32, 0.1f32], [], spec, limits.view_of(), 0.7f32)
+    }
+    for r in 0u64..rungs.len() { for i in 0u64..rungs[r].indices.len() { rungs[r].indices[i] = own[rungs[r].indices[i].to_u64()] } }
+    p.rungs = move rungs
+}
+
+/// The coarsest version that strays no further than this. Zero is the piece itself.
+priv fn FitPiece.version(p: FitPiece, stray: f32) -> u64 {
+    let best = 0u64
+    for r in 0u64..p.rungs.len() { if p.rungs[r].limit <= stray { best = r + 1u64 } }
+    best
+}
+
+priv fn FitPiece.shown(p: FitPiece, version: u64) -> [u32] from { p } {
+    if version == 0u64 { p.indices.view_of() } else { p.rungs[version - 1u64].indices.view_of() }
+}
+
+/// Which part each model shows if it is large and stands still. Skins, glass and materials that move vertices keep all
+/// of their triangles.
+priv fn fit_parts(models: pe_render.Models, mut parts: Vec<FitPart>) -> Vec<Option<u64>> {
+    let known = std.Map.new<(u32, u32), u64>()
+    let out = Vec.with_capacity<Option<u64>>(models.placed.len())
+    for one in models.placed {
+        let whole = models.meshes[one.mesh.to_u64()].indices.len().to_u32()
+        let range = one.part ?? [0u32, whole]
+        let glass = ((one.look.shading >> 8u32) & 7u32) == 2u32
+        if range[1u64].to_u64() / 3u64 < FIT_LEAST || one.joints != 0u32 || glass || one.look.custom[2u64] & pe_render.PROGRAM_MOVES != 0u32 {
+            out.push(.None)
+            continue
+        }
+        if known.lookup((one.mesh, range[0u64])) is .Some(part) && parts[part].count == range[1u64] { out.push(.Some(part)); continue }
+        known.insert((one.mesh, range[0u64]), parts.len())
+        out.push(.Some(parts.len()))
+        parts.push(FitPart { mesh: one.mesh, first: range[0u64], count: range[1u64] })
+    }
+    out
+}
+
+/// Makes the models of a picture as fine as it can show them, and no finer than `room` triangles allow.
+pub fn path_fit_models(mut models: pe_render.Models, eye: PathEye, room: u64) -> Result<PathFit, str> {
+    let parts = Vec.new<FitPart>()
+    let shows = fit_parts(models, mut parts)
+    let fit = PathFit {}
+    let fixed = 0u64
+    for i in 0u64..models.placed.len() {
+        let one = models.placed[i]
+        let count = match one.part { .Some(range) => range[1u64].to_u64(), .None => models.meshes[one.mesh.to_u64()].indices.len() } / 3u64
+        fit.before += count
+        if shows[i] is .None { fixed += count }
+    }
+    let pieces = Vec.new<FitPiece>()
+    let starts = Vec.with_capacity<u64>(parts.len() + 1u64)
+    for i in 0u64..parts.len() {
+        starts.push(pieces.len())
+        let mesh = models.meshes[parts[i].mesh.to_u64()]
+        let triangles = Vec.with_capacity<(pe_math.Vec3, u32)>(parts[i].count.to_u64() / 3u64)
+        for t in 0u32..parts[i].count / 3u32 {
+            let first = parts[i].first + t * 3u32
+            let middle = pe_math.Vec3.zero()
+            for corner in 0u32..3u32 { middle = middle.add(pe_math.Vec3.from_array(mesh.vertices[mesh.indices[(first + corner).to_u64()].to_u64()].pos)) }
+            triangles.push((middle.scale(1.0f32 / 3.0f32), first))
+        }
+        fit_split(mesh, i, move triangles, mut pieces)
+    }
+    starts.push(pieces.len())
+    // The nearest and the furthest that each piece is seen from say which versions can be of use.
+    let wants = Vec.filled<[f32; 2]>(pieces.len(), [std.f32.INFINITY, 0.0f32])
+    for i in 0u64..models.placed.len() {
+        let .Some(part) = shows[i] else { continue }
+        for k in starts[part]..starts[part + 1u64] {
+            let stray = eye.may_stray(models.placed[i].place, pieces[k].lo, pieces[k].hi, PATH_FIT_PIXELS)
+            wants[k] = [pe_math.f32_min(wants[k][0u64], stray), pe_math.f32_max(wants[k][1u64], stray)]
+        }
+    }
+    let n = pieces.len()
+    std.sync.SimPool.par_chunks_mut<FitPiece>(mut pieces.items.slice_mut(0u64, n), 1u64, |k: u64, mut one: [FitPiece]| {
+        one[0u64].coarsen(models.meshes[parts[one[0u64].part].mesh.to_u64()], pe_math.f32_max(wants[k][0u64], FIT_CLOSEST), wants[k][1u64] * FIT_COARSEST)
+    })
+    let coarser = 1.0f32
+    loop {
+        fit.after = fixed
+        for i in 0u64..models.placed.len() {
+            let .Some(part) = shows[i] else { continue }
+            for k in starts[part]..starts[part + 1u64] {
+                let stray = eye.may_stray(models.placed[i].place, pieces[k].lo, pieces[k].hi, PATH_FIT_PIXELS * coarser)
+                fit.after += pieces[k].shown(pieces[k].version(stray)).len() / 3u64
+            }
+        }
+        if fit.after <= room { break }
+        if coarser >= FIT_COARSEST {
+            return .Err("the models of this picture have ${fit.before} triangles, ${fit.after} at their coarsest, and this card traces ${room} at once. Show less, or take the picture from further away")
+        }
+        coarser *= 1.5f32
+    }
+    fit.pixels = if fit.after < fit.before { PATH_FIT_PIXELS * coarser } else { 0.0f32 }
+    if fit.after < fit.before { fit_take(mut models, shows.view_of(), pieces.view_of(), starts.view_of(), eye, PATH_FIT_PIXELS * coarser) }
+    .Ok(fit)
+}
+
+/// Lets each model show the chosen versions of its pieces. Models that chose the same ones share them.
+priv fn fit_take(mut models: pe_render.Models, shows: [Option<u64>], pieces: [FitPiece], starts: [u64], eye: PathEye, pixels: f32) {
+    let lists = [Vec.new<u32>() for _ in 0u64..models.meshes.len()]
+    let known = pe_codec.SortedMap.new<[u32; 2]>()
+    for i in 0u64..models.placed.len() {
+        let mesh = models.placed[i].mesh.to_u64()
+        let (key, chosen) = ("", Vec.new<u64>())
+        if shows[i] is .Some(part) {
+            key = "chosen ${part}"
+            for k in starts[part]..starts[part + 1u64] {
+                let version = pieces[k].version(eye.may_stray(models.placed[i].place, pieces[k].lo, pieces[k].hi, pixels))
+                chosen.push(version)
+                key = "${key} ${version}"
+            }
+        } else {
+            let range = models.placed[i].part ?? [0u32, models.meshes[mesh].indices.len().to_u32()]
+            key = "kept ${mesh} ${range[0u64]} ${range[1u64]}"
+        }
+        if known.get_cloned(key) is .Some(range) { models.placed[i].part = .Some(range); continue }
+        let first = lists[mesh].len()
+        if shows[i] is .Some(part) {
+            for k in 0u64..chosen.len() { for index in pieces[starts[part] + k].shown(chosen[k]) { lists[mesh].push(index) } }
+        } else {
+            let range = models.placed[i].part ?? [0u32, models.meshes[mesh].indices.len().to_u32()]
+            for at in range[0u64]..range[0u64] + range[1u64] { lists[mesh].push(models.meshes[mesh].indices[at.to_u64()]) }
+        }
+        let range = [first.to_u32(), (lists[mesh].len() - first).to_u32()]
+        let _ = known.insert(key, range)
+        models.placed[i].part = .Some(range)
+    }
+    // Vertices that nothing shows any more would still take their room on the card.
+    for m in 0u64..lists.len() {
+        let numbers = Vec.filled<u32>(models.meshes[m].vertices.len(), std.u32.MAX)
+        let kept = Vec.new<art.ModelVertex>()
+        for i in 0u64..lists[m].len() {
+            let old = lists[m][i].to_u64()
+            if numbers[old] == std.u32.MAX { numbers[old] = kept.len().to_u32(); kept.push(models.meshes[m].vertices[old]) }
+            lists[m][i] = numbers[old]
+        }
+        models.meshes[m].vertices = move kept
+        models.meshes[m].indices = lists[m].clone()
+    }
+}
+
+/// The same for a whole picture, on a card that binds `binding` bytes at once.
+pub fn path_fit_picture(mut picture: pe_render.Picture, binding: u64) -> Result<PathFit, str> {
+    let lens = picture.lens
+    path_fit_models(mut picture.models, PathEye { at: lens.eye, px: lens.sight().pixels, near: lens.near, coarser: 1.0f32, limit: .None }, path_triangle_room(binding))
+}
