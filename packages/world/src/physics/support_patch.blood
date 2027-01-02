@@ -1,6 +1,17 @@
 /// The contacts of two solids from their support points.
 namespace world
 
+/// The widest gap of two solids that are apart, from the direction in which their nearest points lie, if it proves to
+/// be the widest. No gap can be wider than the distance `near` of two of their points, so one as wide as that leaves
+/// nothing to look for. Two solids that all but touch are measured at every step of a sweep, and trying each of their
+/// sides instead takes many times as long.
+@deterministic
+priv fn sup_widest(a: SupSolid, b: SupSolid, near: f64, start: SupAxis) -> Option<SupAxis> {
+    let radii = a.radius + b.radius
+    let axis = sup_climb(a, b, radii, start)
+    if axis.gap + radii >= (1.0 - SUP_FOUND) * near { .Some(axis) } else { .None }
+}
+
 @deterministic
 priv fn sup_after_gjk(a: SupSolid, b: SupSolid, apart: Option<(GjkVertex, f64, pe_math.DVec3)>) -> SupAxis {
     let radii = a.radius + b.radius
@@ -18,15 +29,26 @@ priv fn sup_after_gjk(a: SupSolid, b: SupSolid, apart: Option<(GjkVertex, f64, p
         sup_finish(a, b, apart_near, apart_n, sup_along(a, b, apart_n).gap)
     } else {
         let starts = Vec.with_capacity<SupAxis>(48u64)
-        if apart is .Some((_, _, n)) { starts.push(sup_along(a, b, n)) }
-        sup_seeds(a, b, mut starts)
-        // Sort descending by `gap` (exact `total_cmp` matching Rust `starts.sort_by(|x, y| y.gap.total_cmp(&x.gap))`)
-        pe_codec.sort_by_indexed(mut starts, |x: SupAxis, y: SupAxis| -> Ordering {
-            let c = f64_total_cmp(y.gap, x.gap)
-            if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
-        })
-        let best = sup_climb(a, b, radii, starts[0u64])
+        let found: Option<SupAxis> = .None
+        if apart is .Some((near, lower, n)) {
+            let start = sup_along(a, b, n)
+            if lower > 0.0 { found = sup_widest(a, b, near.w.length(), start) }
+            starts.push(start)
+        }
+        // Inside each other there may be several ways out, and every side is a start.
+        if found is .None { sup_seeds(a, b, mut starts) }
+        // The climb begins where the gap is widest, at the first of equals.
+        let first = 0u64
+        for i in 1u64..starts.len() {
+            if f64_total_cmp(starts[i].gap, starts[first].gap) > 0i32 { first = i }
+        }
+        let best = found ?? sup_climb(a, b, radii, starts[first])
         if best.gap + radii < -SUP_DEEP {
+            // Deep inside each other there may be a wider way out on another side. Only then does the order of all count.
+            pe_codec.sort_by_indexed(mut starts, |x: SupAxis, y: SupAxis| -> Ordering {
+                let c = f64_total_cmp(y.gap, x.gap)
+                if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+            })
             let used = Vec.with_capacity<pe_math.DVec3>(SUP_DEEP_STARTS)
             used.push(starts[0u64].n)
             for si in 1u64..starts.len() {

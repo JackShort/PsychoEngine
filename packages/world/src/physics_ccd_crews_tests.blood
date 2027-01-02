@@ -91,3 +91,67 @@ test "CCD gives the same impact whoever flies beside it" {
     assert alone.velocity[0u64] < 60.0f32
     assert alone.translation == crowded.translation && alone.velocity == crowded.velocity
 }
+
+test "a thin blade does not go through a thin wall, however fast it comes and however it is held" {
+    let dice = NearDice { state: 0x5eed5eedu64 }
+    for speed in [15.0f32, 60.0f32, 200.0f32] {
+        for _ in 0u64..24u64 {
+            let w = crews_world(4u8)
+            let wall = crews_wall()
+            wall.shape = .Box { half_extents: [0.004f32, 2.0f32, 2.0f32] }
+            wall.restitution = 0.0f32
+            let blade = crews_ball(speed, 0.0f32)
+            blade.shape = near_column(4u64, 0.3, [0.02, 0.45, 0.0015])
+            let q = dice.turn()
+            assert w.insert("wall", wall, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+            assert w.insert("blade", blade, [-0.6f32, 0.0f32, 0.0f32], [q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()]) is .Ok(_)
+            for _ in 0u64..8u64 {
+                assert w.step(crews_void(), 0.0f32) is .Ok(_)
+                let .Some(p) = w.pose("blade") else { assert false; return }
+                // Neither its middle nor one of its ends may come out on the other side.
+                let along = quat_d(p.rotation).mul_vec3(pe_math.DVec3.unit_y()).x
+                for end in [-0.44f64, 0.0, 0.44] {
+                    let at = p.translation[0u64].to_f64() + end * along
+                    if at > 0.004 { std.test.assert_eq("$speed m/s: $end is at $at", false, true); return }
+                }
+            }
+        }
+    }
+}
+
+/// Forty limbs on joints that fall flat, each at its own moment.
+test "a fall in which every limb strikes for itself sweeps each of them a few times only" {
+    let w = crews_world(4u8)
+    let floor = crews_wall()
+    floor.shape = .Box { half_extents: [6.0f32, 0.5f32, 2.0f32] }
+    floor.restitution = 0.0f32
+    assert w.insert("floor", floor, [0.0f32, -0.5f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    for i in 0u64..40u64 {
+        let limb = crews_ball(0.0f32, 0.0f32)
+        limb.shape = near_column(12u64, 0.8, [0.02, 0.12, 0.02])
+        limb.lock_rotation = false
+        limb.friction = 0.6f32
+        limb.velocity = [0.0f32, -18.0f32, 0.0f32]
+        // On their sides in a row, each a little higher than the one before
+        let lying = [0.0f32, 0.0f32, std.f32.sqrt(0.5f32), std.f32.sqrt(0.5f32)]
+        let high = 0.12f32 + 0.005f32 * i.to_f32()
+        assert w.insert("limb_$i", limb, [0.25f32 * i.to_f32() - 4.9f32, high, 0.0f32], lying) is .Ok(_)
+        if i == 0u64 { continue }
+        let knee = Joint.default("limb_${i - 1u64}", "limb_$i")
+        knee.anchor_a = [0.0f32, -0.125f32, 0.0f32]
+        knee.anchor_b = [0.0f32, 0.125f32, 0.0f32]
+        assert w.add_joint(move knee) is .Ok(_)
+    }
+    let (impacts, again) = (0u64, 0u64)
+    for _ in 0u64..3u64 {
+        assert w.step(crews_void(), 0.0f32) is .Ok(_)
+        impacts += w.tally.impacts
+        again += w.tally.again
+    }
+    // After an impact only those are swept again whom it throws off their path, and the two that met.
+    if impacts < 20u64 || again > 4u64 * impacts { std.test.assert_eq("$impacts impacts, $again swept again", false, true) }
+    for i in 0u64..40u64 {
+        let .Some(p) = w.pose("limb_$i") else { assert false; return }
+        assert p.translation[1u64] > 0.01f32
+    }
+}
