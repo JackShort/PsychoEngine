@@ -32,8 +32,19 @@ A normal map whose name ends in `dx`, `normaldx` or `directx` has its green poin
 | `ReflectionFactor` | Metal in a file that Blender wrote. Otherwise only a picture whose name says metal. |
 | `TransparentColor`, `TransparencyFactor`, `Opacity` | Holes, cut at half opacity. When it is the color picture, its alpha counts. |
 | A picture named `…_ORM` or `…_ARM` | Occlusion, roughness and metal from its red, green and blue, wherever it is linked. |
-| `ModelUVScaling`, `ModelUVTranslation`, `Rotation` | How the pictures lie. One way for each material. |
+| `Translation`, `Rotation` and `Scaling` of a texture | How the pictures lie. One way for each material. |
 | `LayerElementMaterial` | A mesh with several materials falls into one part for each. |
+| `UnitScaleFactor`, `UpAxis` | Metres with Y up, in the points and the nodes themselves. |
+| Pivots, `RotationOrder`, `PreRotation`, `GeometricTranslation`, `InheritType` | Where a part lies and how it turns, as in its program. |
+| Polygons with more than three corners | Triangles, also where the face is hollow. |
+| Smoothing groups and soft edges | Normals for a mesh that has none of its own. |
+| `Skin`, `Cluster` | The four strongest bones of each point. |
+| `BlendShape` | [Morph targets](models.md), one for each step of a shape. A shape without normals gets those of the bent surface. |
+| `AnimationStack` | One clip for each, with its layers laid over each other. It is sampled at the frames per second of the file, between 30 and 120, and keys that change nothing are left out. |
+
+Binary and text files are both read. What a file holds and the import leaves out is named in a warning: lamps, cameras, curves, NURBS, point caches, constraints, a third UV set, a second set of vertex colors, and the smooth surface of a mesh whose file holds only the coarse cage. Hidden parts come in, and a warning names them.
+
+Only `pe` reads FBX files, with [ufbx](https://github.com/ufbx/ufbx) in a process of its own, so a damaged file ends with a sentence and not with the session. It may take 3 GB of memory and two minutes. A game never holds the reader: its models are finished when it is built.
 
 A color picture with clear and solid texels cuts holes, also when nothing links its alpha. A material without values is plain grey, half rough and no metal. A picture that is linked to something else, such as `SpecularColor`, is named in a warning.
 

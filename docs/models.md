@@ -188,7 +188,7 @@ Tangent-space normals follow glTF: red along the texture's +U and green up the i
 
 Import with `asset.import` and `settings.visual:true` or `fab.import` with `kind:"model"` on an acquired source. GLB and glTF support dense and sparse position and normal deltas, node weights overriding mesh defaults, `extras.targetNames` and step, linear or cubic weight tracks. Generated normals follow deformed triangles when the source lacks base and target normals. Texture tangents come from the current surface and UVs. Explicit tangent offsets have no separate runtime stream.
 
-FBX channels use normalized weights. A source value of 100 percent gives a weight of 1 on an ordinary shape. The importer keeps the key times of animated channels and resolves progressive in-between shapes into individual target weights. Use `models.inspect` with `table:"morphs"` to identify the exact runtime names and order. Missing or duplicated names receive a generated label. Both the node and its target accept `#` followed by a zero-based index.
+FBX channels use normalized weights. A source value of 100 percent gives a weight of 1 on an ordinary shape. The importer resolves progressive in-between shapes into individual target weights, and keeps a key wherever one of them starts or ends. Use `models.inspect` with `table:"morphs"` to identify the exact runtime names and order. Missing or duplicated names receive a generated label. Both the node and its target accept `#` followed by a zero-based index.
 
 ```sh
 pe --session "$SID" models.pose --id guide --table morphs --clip greet --seconds 0.35 --animation '{"morphs":[

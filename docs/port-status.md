@@ -198,7 +198,7 @@ They pass, and that says little about the system. Replace them when the row is c
 | `packages/engine/src/engine_tests.blood:626` | Runs and variants of the built-in level. The answer of the preview is written by the test itself. |
 | `packages/engine/src/engine_tests.blood:942` | The only start of a preview worker. The test ends early and green unless a player lies in one fixed folder of one computer. |
 | `packages/engine/src/engine_tests.blood:1632` | Texts of the guide against constants. |
-| `plugins/importers/src/importers_tests.blood:190` | FBX and Draco through a stand-in that returns one triangle. |
+| `plugins/importers/src/importers_tests.blood:190` | Draco through a stand-in that returns one triangle. |
 | `plugins/network/src/network_tests.blood:34`, `:689` | Constants against constants. 27 commands are registered and 3 are called. |
 | `plugins/audio/src/audio_tests.blood:1033` | "Same as Rust" against numbers in the test. |
 | `plugins/destruction/src/destruction_tests.blood:396` | The digest of an empty state. |
