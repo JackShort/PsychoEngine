@@ -43,7 +43,7 @@ test "weather edit: malformed edits preserve a live blend and carry its full che
     assert rt.apply_weather_json(mut weather, "{\"wind\":10,\"durationTicks\":216000,\"linear\":true}") is .Ok(_)
     let pending = rt.weather_tx
     let before = weather
-    let bad = ["{\"wind\":11}", "{\"fog\":-1}", "{\"sun\":[0,0,0]}", "{\"sun\":[0,1]}", "{\"snow\":2}", "{\"rain\":false}", "{\"linear\":null}", "{\"cloudDensity\":4.1}", "{\"durationTicks\":216001}", "{\"durationTicks\":0.5}", "{\"clodus\":1}"]
+    let bad = ["{\"wind\":341}", "{\"fog\":-1}", "{\"sun\":[0,0,0]}", "{\"sun\":[0,1]}", "{\"snow\":2}", "{\"rain\":false}", "{\"linear\":null}", "{\"cloudDensity\":4.1}", "{\"durationTicks\":216001}", "{\"durationTicks\":0.5}", "{\"clodus\":1}"]
     for x in bad {
         assert rt.apply_weather_json(mut weather, x) is .Err(_)
         assert rt.weather_tx == pending
@@ -56,4 +56,19 @@ test "weather edit: malformed edits preserve a live blend and carry its full che
     assert json.contains("\"durationTicks\":216000,\"elapsed\":0,\"linear\":true")
     assert rt.apply_weather_json(mut weather, "{\"fog\":0,\"wetness\":0.1,\"autoSurface\":true}") is .Ok(_)
     assert rt.weather_tx is .None && weather.wetness == .Some(0.1f32)
+}
+
+test "a script may ask for all the sun, light and wind that a scene may have" {
+    let rt = ArcadeRuntime.empty()
+    let weather = TickWeather {}
+    for (one, n, fits) in [
+        ("sunStrength", 1000i32, true), ("sunStrength", 1001i32, false), ("exposure", 64i32, true), ("exposure", 65i32, false)
+        ("wind", -340i32, true), ("wind", -341i32, false),
+    ] {
+        let read = read_project(ProjectTexts.new("{\"schema\":1,\"id\":\"t\",\"name\":\"T\",\"scene\":\"main\",\"environment\":{\"${one}\":${n}}}"))
+        let taken = true
+        for i in 0u64..read.issues.len() { if read.issues[i].path.contains(one) { taken = false } }
+        std.test.assert_eq("${one} ${n}", taken, fits)
+        std.test.assert_eq("${one} ${n}", rt.apply_weather_json(mut weather, "{\"${one}\":${n}}") is .Ok(_), fits)
+    }
 }
