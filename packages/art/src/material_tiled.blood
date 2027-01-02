@@ -317,6 +317,63 @@ pub fn decode_virtual_tile(bytes: [u8], page: VirtualPage, tile_idx: u32) -> (Ve
     (move color, move response)
 }
 
+/// The side of the finest picture in a material stream, in its pages or in the tiles before them.
+pub fn finest_edge(bytes: [u8]) -> u32 fails { ArtError } {
+    let at = virtual_part_offset(bytes)
+    if at < bytes.len() {
+        let (page, _) = parse_virtual_page_at(bytes, at)?
+        return page.edge
+    }
+    let most = 0u32
+    for span in parse_material_stream(bytes)? { most = max_u32(most, span.edge) }
+    most
+}
+
+/// The finest picture of a material stream in one piece. The tiles that always stay in memory end at `VT_BASE`.
+/// Everything finer lies in pages, and the borders of their tiles are left out here.
+pub fn decode_finest_tile(bytes: [u8], span: EncodedMaterialSpan) -> MaterialTile fails { ArtError } {
+    let pages = stream_virtual_pages(bytes)?
+    if pages.is_empty() { return decode_material_tile(bytes, span)? }
+    let .Some(edge) = check_virtual_pages(pages, pages[0u64].flags)? else { return decode_material_tile(bytes, span)? }
+    let n = vt_tiles(edge, 0u32)
+    let across = n / vt_side(edge, 0u32)
+    let strips: Vec<Result<(Vec<u8>, Vec<u8>), ArtError>> = [.Ok(([], [])) for _ in 0u32..n]
+    std.sync.SimPool.par_chunks_mut<Result<(Vec<u8>, Vec<u8>), ArtError>>(mut strips.slice_mut(0u64, n.to_u64()), 1u64, |ty: u64, mut own: [Result<(Vec<u8>, Vec<u8>), ArtError>]| {
+        own[0u64] = try finest_strip(bytes, pages, edge, across, ty.to_u32())
+    })
+    let size = edge.to_u64() * edge.to_u64() * 4u64
+    let color = Vec.with_capacity<u8>(size)
+    let response = Vec.with_capacity<u8>(size)
+    for strip in strips {
+        match strip {
+            .Ok(both) => { push_slice(mut color, both.0.view_of()); push_slice(mut response, both.1.view_of()) }
+            .Err(e) => fail .InvalidData("${e}")
+        }
+    }
+    MaterialTile { slot: span.slot, edge, flags: span.flags, color: move color, response: move response }
+}
+
+/// One row of tiles over the whole width.
+fn finest_strip(bytes: [u8], pages: [VirtualPage], edge: u32, across: u32, ty: u32) -> (Vec<u8>, Vec<u8>) fails { ArtError } {
+    let tiles = Vec.new<(Vec<u8>, Vec<u8>)>()
+    for tx in 0u32..vt_tiles(edge, 0u32) {
+        let (at, tile) = vt_page_of_tile(edge, 0u32, tx, ty)
+        tiles.push(decode_virtual_tile(bytes, pages[(at.y * across + at.x).to_u64()], tile)?)
+    }
+    let size = (edge * VT_TILE).to_u64() * 4u64
+    let color = Vec.with_capacity<u8>(size)
+    let response = Vec.with_capacity<u8>(size)
+    for y in 0u32..VT_TILE {
+        let from = (((y + VT_BORDER) * VT_SLOT + VT_BORDER) * 4u32).to_u64()
+        let to = from + (VT_TILE * 4u32).to_u64()
+        for both in tiles {
+            push_slice(mut color, both.0[from..to])
+            push_slice(mut response, both.1[from..to])
+        }
+    }
+    (move color, move response)
+}
+
 /// Plan one page from its validated layout. Each selected slot has a fixed
 /// encoded size, independent of the compressed plane contents.
 fn virtual_page_request(page_bytes: [u8], mask_in: u32) -> (VirtualPage, u32) fails { ArtError } {

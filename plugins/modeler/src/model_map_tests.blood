@@ -136,3 +136,23 @@ test "model_mapped_level projected footprint accounts for world scale and repeat
     p.uvs=[]
     assert bake_density(p,face.tri)==0.0f32
 }
+
+test "a stored picture finer than its first tiles is baked from, exported and measured whole" {
+    let edge=1024u32
+    let pixels=[if (i/2u64)%2u64==0u64 {220u8} else {30u8} for i in 0u64..(edge*edge*4u32).to_u64()]
+    let spec=art.SurfaceEncodeSpec{slot:0u32,flags:art.MAT_FLAG_MODEL,texture_edge:edge,force_virtual:true,relief:false}
+    let p=MeshPiece{name:"sheet",node:.None,material_index:0u32,material_name:"sheet",
+        color:[1.0f32;4],roughness:1.0f32,metallic:0.0f32,positions:[DVec3.ZERO,DVec3.X,DVec3.Y],
+        normals:[DVec3.Z,DVec3.Z,DVec3.Z],uvs:[[0.0f32,0.0f32],[1.0f32,0.0f32],[0.0f32,1.0f32]],
+        colors:[],joints:[],weights:[],triangles:[[0u32,1u32,2u32]],finish:.Some(art.Finish{texture:.Some(0u32)})}
+    let set=MeshSet{pieces:[p],rig:world.Rig.none(),keys:[],maps:[art.vt_encode_surface_stream(spec,edge,edge,pixels,pixels)?]}
+    assert !art.stream_virtual_pages(set.maps[0])?.is_empty()
+    assert bake_sources(set)?[0].levels[0].edge==edge
+    let out=GlbArchive{}
+    let _=glb_paint(mut out,set,.None,4096)?
+    assert out.images.len()==3 && out.images[0].size==[edge.to_u64(),edge.to_u64()]
+    assert valid_png_dims(out.images[0].png)==(edge,edge)
+    let blind=""
+    let .Some(skin)=lint_skin(set,mut blind) else {assert false;return}
+    assert blind=="" && near(skin.texels ?? 0.0,1024.0,0.5)
+}
