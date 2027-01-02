@@ -183,3 +183,24 @@ test "without its packages a game says what is missing" {
         if !answer.contains("package 'vault'") || !answer.contains("link.json") { std.test.assert_eq(answer, "", "the missing package") }
     }
 }
+
+test "a game in packages is checked with its packages" {
+    provide { Errands.Folderless, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let root = test_folder.fresh("run-private-check")
+        put_vault_code(root, 1i64)
+        let (svc, sid) = vault_service(root)
+        defer { svc.close_all_compiled_runs() }
+        let run = vault_start(mut svc, sid)
+        let at_60 = vault_step(mut svc, sid, run, 0u32, 60u32)
+        let answer = svc.run_compiled_op_with_host("", "qa.check", "{\"session\":\"${sid}\"}") catch { why => "${why.code}: ${why.message}" }
+        for kind in ["script_compile_error", "script_unchecked", "script_fault", "not_played"] {
+            if answer.contains(kind) { std.test.assert_eq("${kind}: ${answer}", 1u32, 2u32) }
+        }
+        // The second is the same that a run plays
+        if !answer.contains("\"digest\":\"${at_60}\"") { std.test.assert_eq("not ${at_60}: ${answer}", 1u32, 2u32) }
+
+        put_vault_file("${root}/vault/src/game.blood", "${VAULT_CODE}priv const SCALE: i64 = missing_scale\n")
+        let wrong = svc.run_compiled_op_with_host("", "qa.check", "{\"session\":\"${sid}\"}") catch { why => "${why.code}: ${why.message}" }
+        if !wrong.contains("script_compile_error") || !wrong.contains("missing_scale") { std.test.assert_eq("a mistake in a package: ${wrong}", 1u32, 2u32) }
+    }
+}

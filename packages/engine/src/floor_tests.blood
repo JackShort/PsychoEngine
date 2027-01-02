@@ -30,7 +30,7 @@ priv fn floor_kinds(answer: std.json.Value) -> str {
     if answer.get_view("issues") is .Some(.List { items }) {
         for i in 0u64..items.len() {
             let kind = j_opt_str(items[i], "kind") ?? ""
-            if kind.contains("nav") || kind == "unreachable_spawn" { out.push("${j_opt_str(items[i], "severity") ?? ""} ${kind}") }
+            if kind.contains("nav") || kind == "unconnected_floor" || kind == "unreachable_spawn" { out.push("${j_opt_str(items[i], "severity") ?? ""} ${kind}") }
         }
     }
     std.text.join(out, ", ")
@@ -48,7 +48,7 @@ test "two floors above each other belong together only with a way between them" 
         let apart = about_floor("", [a_deck(), below.clone(), above.clone()])
         same("apart", apart, "error disconnected_nav_region")
         // Nobody on the deck: it may be meant to be empty
-        same("empty deck", about_floor("", [a_deck(), below.clone()]), "warning disconnected_nav_region")
+        same("empty deck", about_floor("", [a_deck(), below.clone()]), "info unconnected_floor")
 
         let ladder = "{\"id\":\"rungs\",\"kind\":\"ladder\",\"from\":[-0.25,1,0.25],\"to\":[-1.25,4,0.25]}"
         let joined = about_floor(ladder, [a_deck(), below.clone(), above.clone()])
@@ -72,6 +72,18 @@ test "who stands on no floor is told, and a closed door is no wall" {
         let lost = about_floor("", [a_walker("leader", "[2,1.9,2]"), a_walker("bird", "[2,8,-2]")])
         same("in the air", lost, "error unreachable_spawn")
         assert std.json.encode<std.json.Value>(lost).contains("entity/bird")
+        // What a script only moves about or brings in later needs no floor: a light, a post, a gate, a figure that waits out of sight
+        let away = "[2,80,-2]"
+        let lamp = "{\"id\":\"lamp\",\"name\":\"lamp\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":${away}},\"Light\":{\"color\":\"#ffffff\",\"lumens\":800,\"radius\":6},\"Driver\":{}}}"
+        let round = "{\"type\":\"capsule\",\"radius\":0.3,\"halfHeight\":0.6}"
+        let others = about_floor("", [
+            a_walker("leader", "[2,1.9,2]"), lamp, a_body("post", "static", round, away, ",\"Driver\":{}"),
+            a_body("gate", "kinematic", "{\"type\":\"box\",\"halfExtents\":[1,1,0.1]}", away, ",\"Driver\":{}"),
+            a_body("later", "kinematic", round, away, ",\"Driver\":{\"hidden\":true}")
+        ])
+        same("driven things", others, "")
+        let told = std.json.encode<std.json.Value>(others)
+        std.test.assert_eq("only the leader walks: ${told}", told.contains("\"walkers\":1"), true)
 
         let wall = |id: str, z: str| -> str { a_body(id, "static", "{\"type\":\"box\",\"halfExtents\":[0.1,1.5,1.75]}", "[0,2.5,${z}]", "") }
         let gate = a_body("gate", "kinematic", "{\"type\":\"box\",\"halfExtents\":[0.1,1.5,1]}", "[0,2.5,0]", "")

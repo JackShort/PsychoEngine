@@ -14,7 +14,8 @@ struct FloorWalker {
     place: Option<u64>
 }
 
-/// Whoever has a driver or is an agent of `play.npc`.
+/// The agents of `play.npc`, and whoever has a driver and a body that can walk: an upright round one that moves and is
+/// there when the game starts. Scripts also drive lights, fires, gates and crates, and those need no floor.
 priv fn floor_walkers(run: world.Run<world.StillModule, world.NoPlugins>, game: std.json.Value) -> Vec<FloorWalker> {
     let out = Vec.new<FloorWalker>()
     let .Some(project) = run.template else { return move out }
@@ -22,8 +23,13 @@ priv fn floor_walkers(run: world.Run<world.StillModule, world.NoPlugins>, game: 
     let physics: view world.Physics = run.state.play.physics
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
-        if e.driver is .None && agents.get_view(e.id) is .None { continue }
         let place = pe_walk.WalkBodies.find<world.Physics>(physics, e.id)
+        if agents.get_view(e.id) is .None {
+            let .Some(driver) = e.driver else { continue }
+            let .Some(at) = place else { continue }
+            let b = pe_walk.WalkBodies.look<world.Physics>(physics, at)
+            if driver.hidden || b.kind is .Static || b.round is .None || !b.enabled || b.sensor { continue }
+        }
         let feet = match place {
             .Some(at) => {
                 let b = pe_walk.WalkBodies.look<world.Physics>(physics, at)
@@ -188,13 +194,18 @@ priv fn tell_of_floor(name: str, g: pe_walk.RegionGraph, starts: [u64], mut f: G
         )
     }
     small.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { if a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) { .Less } else { .Greater } })
-    for i in 0u64..std.num.min(small.len(), FLOOR_LISTED) {
-        let (size, first) = small[i]
-        let more = if i + 1u64 == FLOOR_LISTED && small.len() > FLOOR_LISTED { ". ${small.len() - FLOOR_LISTED} smaller ones are not listed" } else { "" }
-        f.warning(
-            "disconnected_nav_region", "play.navigation/${name}/region/${g.rows[first].id}",
-            "No way leads to the floor at ${spot(g.rows[first].example)} (${size} cells) for the profile '${name}'${more}",
-            "Connect it with floor, a jump, drop or climb of the profile, or an entry in play.navigation.links. The top of a crate or a wall that nobody should get to can stay.",
+    // A roof, the top of a crate and a wall are floor too, so this is for somebody to look at and no fault
+    if !small.is_empty() {
+        let places = Vec.new<str>()
+        for i in 0u64..std.num.min(small.len(), FLOOR_LISTED) {
+            let (size, first) = small[i]
+            places.push("${spot(g.rows[first].example)} (${size} cells)")
+        }
+        let more = if small.len() > FLOOR_LISTED { ", and ${small.len() - FLOOR_LISTED} smaller ones" } else { "" }
+        f.info(
+            "unconnected_floor", "play.navigation/${name}",
+            "Nobody stands on these parts of the floor, and no way leads to them for the profile '${name}': ${std.text.join(places, ", ")}${more}",
+            "Roofs and the tops of crates can stay. Where somebody should get to, connect it with floor, a jump, drop or climb of the profile, or an entry in play.navigation.links.",
         )
     }
 
