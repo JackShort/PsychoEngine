@@ -37,6 +37,7 @@ pe --session "$SID" asset.import --base "$REV" --id dusk --path assets/in/dusk_8
 | Setting | Meaning |
 | --- | --- |
 | `strength` | Multiplies the light, 1 without it. One stop of exposure is a factor of 2. Use it to bring a file to the brightness of the scene once. `brightness`, `tint`, `ambient` and `yaw` belong to the scene and can differ in every level. |
+| `sun` | `auto`, `lamp` or `sky`, see [below](#the-sun-in-the-picture). `auto` without it. |
 | `backgroundWidth` | 2048 leaves out the [finer picture](atmosphere.md#photographed-backgrounds) that a file wider than 2048 brings. |
 
 A picture is 128 to 32,768 points wide. A few missing rows do no harm, another shape is refused. Each point of the stored sky is the mean of all points of the file that lie under it, so a small sun keeps its light. The answer has a `report`:
@@ -44,10 +45,25 @@ A picture is 128 to 32,768 points wide. A few missing rows do no harm, another s
 | Entry | Meaning |
 | --- | --- |
 | `brightest`, `mean` | The brightest value, and the mean over the whole sphere for red, green and blue. |
-| `above` | The part of the light from points brighter than 64. Above that the stored picture ends. Matt surfaces still get all of this light, from the nine coefficients. Mirrors, the visible sky and the path tracer show 64 there. |
+| `above` | The part of the light from all around that comes from points brighter than 64. Above that the stored picture ends. Matt surfaces still get all of this light, also in the path tracer. Mirrors and the visible sky show 64 there. |
+| `sun` | The sun or moon that was found: `kind`, `direction` in the picture, `light` on a surface that faces it, `degrees` across half of that light, `share` of the light on level ground, and `lamp`, whether it became one. |
 | `warnings` | What the file could not give. |
 
-The sky lights from all around and throws no sharp shadow. Turn `environment.sun` to the place of the sun in the picture, and use `sky.inspect` to find it.
+### The sun in the picture
+
+Light from all around throws no sharp shadow. So the import looks for the sun or moon of an `.exr` or `.hdr` file, and makes a lamp of it. A scene with that sky and no sun of its own gets this lamp as its sun, with the direction, the color and the strength of the picture. `yaw` turns it, `brightness` and `tint` of the sky change it, and `ambient` does not. What the lamp gives is taken out of the light from all around. Both together are the light of the file, so nothing is counted twice. The sky and mirrors still show the sun, in the place where the lamp is.
+
+A scene that says where its sun is keeps it: with `sun`, with a `dayCycle`, or with a moon or an orbit in `atmosphere.optics`. Then the sun of the picture does not shine there, because a place has one. The answer of the import names these scenes. Take `sun` and `sunStrength` out of `environment` to use the one of the picture. `sunStrength` alone makes that one stronger or weaker, and 0 puts it out.
+
+| The import finds | It makes of it |
+| --- | --- |
+| One small, clear light, at least a degree above the horizon | A lamp |
+| A bright place more than 1.6 degrees wide, such as a sun behind clouds | No lamp. A hard shadow would be wrong there. Its light stays in the sky. |
+| A light that gives less than a tenth of what falls on a surface facing it | No lamp |
+| Several lights of about the same strength, such as street lamps or windows | No lamp |
+| A sun wider than a sun is, because the camera could not hold its brightness | A lamp as strong as the file says, and a warning. Raise `sunStrength`. |
+
+Each time the answer says what was found and why. `"sun":"lamp"` takes the strongest light in the cases in between, and `"sun":"sky"` leaves every light in the sky. `sky.inspect` shows the lamp as the scene has turned it, and whether it shines. A `.sky` file carries its lamp along into another project.
 
 ## Cooking and inspection
 

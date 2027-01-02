@@ -228,12 +228,18 @@ fn pt_answers()->vec3f{
 // ---- Sky ----
 // `direct` is the picture's own background, with the drawn sun and moon.
 // Light that arrives after a bounce has them apart: the sun is a light.
-fn pt_sky(d:vec3f,direct:bool)->vec3f{
+// Picture skies show their sun only to a mirror. Every wider lobe (`density` is
+// that of its draw) reads the third size, in which the import has spread the light
+// of the sun before it cut the texels, or left it to the lamp.
+fn pt_sky(d:vec3f,direct:bool,density:f32)->vec3f{
     if direct{
         if cloud_sky_coupled(){return cloud_sky_panorama(d);}
         return painted_sky(d);
     }
-    if f.sky.x>1.5{return panorama_lookup(d,0.,1./f32(textureDimensions(sky_image,0).x))*f.sky.z;}
+    if f.sky.x>1.5{
+        if density>0.&&density<64.{return panorama(d,2.)*f.sky.z;}
+        return panorama_lookup(d,0.,1./f32(textureDimensions(sky_image,0).x))*f.sky.z;
+    }
     return sky_light(d);
 }
 // Half the sun's width as a tangent. The real-time shadows use the same.
@@ -871,7 +877,7 @@ fn pt_path(origin:vec3f,direction:vec3f,near:f32)->PathSample{
             weight*=clear;
         }else if shows&&!bent{lamps+=pt_met_lamps(asked,d,mist.t,density);}
         if missed{
-            add+=pt_sky(d,direct);
+            add+=pt_sky(d,direct,density);
             let c=dot(d,f.sun.xyz);
             let size=pt_sun_size();
             if !direct&&!bent&&c>0.&&1.-c*c<=size*size*c*c{

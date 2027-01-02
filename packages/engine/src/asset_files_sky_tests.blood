@@ -1,14 +1,15 @@
 /// A measured sky through `asset.import`, up to the light that it gives a scene.
 namespace engine
 
-/// A Radiance picture 256 wide, grey above and dark below, with a small sun of `light` straight up.
-priv fn small_sky(light: u8) -> Vec<u8> {
+/// A Radiance picture 256 wide, grey above and dark below, with a sun of `light` straight up, wide as through haze, or
+/// a small and clear one at a height of 30 degrees on +X.
+priv fn small_sky(light: u8, clear: bool) -> Vec<u8> {
     let out = Vec.new<u8>()
     for c in std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 128 +X 256\n") { out.push(c) }
     for y in 0u64..128u64 {
-        for _ in 0u64..256u64 {
+        for x in 0u64..256u64 {
             // Two bytes of exponent 128 are halves, so 128 is a half. A sun has 2 to the 12th of it.
-            let (c, e) = if y < 2u64 && light > 0u8 { (light, 140u8) } else if y < 64u64 { (128u8, 128u8) } else { (64u8, 126u8) }
+            let (c, e) = if light > 0u8 && (if clear { y == 42u64 && x == 128u64 } else { y < 2u64 }) { (light, 140u8) } else if y < 64u64 { (128u8, 128u8) } else { (64u8, 126u8) }
             for v in [c, c, c, e] { out.push(v) }
         }
     }
@@ -32,11 +33,18 @@ fn sky_gives(mut svc: EngineService, sid: str, id: str, more: str) -> Result<(f6
     .Ok((up, down))
 }
 
+/// Whether the sun of the picture shines in the scene, or nothing when the picture has none.
+fn sky_sun(mut svc: EngineService, sid: str) -> Result<str, EngineFault> needs { Errands } {
+    let seen = object_value(svc.run("sky.inspect", "{\"session\":\"$sid\"}")?)
+    let .Some(sun) = seen.get_view("sun") else { return .Ok("") }
+    .Ok(if j_opt_bool(sun, "shines", false) { "true" } else { "false" })
+}
+
 fn imports_a_sky() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
     let (svc, db, sid) = service_with_folder("sky")?
     let root = db.root.clone()
     assert (try std.sys.Fs.make_dir_all("$root/assets/in")).is_ok()
-    for (name, light) in [("noon", 200u8), ("cloudy", 0u8)] { assert (try std.sys.Fs.write("$root/assets/in/$name.hdr", small_sky(light))).is_ok() }
+    for (name, light, clear) in [("noon", 200u8, false), ("cloudy", 0u8, false), ("clear", 200u8, true)] { assert (try std.sys.Fs.write("$root/assets/in/$name.hdr", small_sky(light, clear))).is_ok() }
     let ask = |svc: EngineService, id: str, path: str, settings: str, key: str| -> str { "{\"session\":\"$sid\",\"base\":\"${head_of(svc)}\",\"id\":\"$id\",\"path\":\"assets/in/$path\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":$settings,\"requestKey\":\"$key\"}" }
     let made = object_value(svc.import_asset(ask(svc, "cloudy", "cloudy.hdr", "{}", "a"))?)
     let .Some(details) = made.get_view("details") else { assert false; return .Ok(()) }
@@ -67,7 +75,22 @@ fn imports_a_sky() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.
     let again = svc.import_asset(ask(svc, "noon", "noon.hdr", "{\"strength\":0.5}", "d"))?
     assert parts.len() == 3u64 && again.contains("from the note") && again.contains("\"brightest\":1604.0")
 
+    // The wide light stays in the sky. A clear sun shines as a lamp in a scene that has none of its own.
+    assert again.contains("as through clouds") && sky_sun(mut svc, sid)? == ""
+    let _ = patch_main(mut svc, sid, "{\"op\":\"game.set\",\"field\":\"environment\",\"value\":{\"fog\":0}}", "no-sun")?
+    let told = svc.import_asset(ask(svc, "clear", "clear.hdr", "{}", "e"))?
+    assert told.contains("\"lamp\":true") && !told.contains("will not shine")
+    let (soft, _) = sky_gives(mut svc, sid, "clear", "")?
+    assert soft > 0.49 && soft < 0.53 && sky_sun(mut svc, sid)? == "true"
+    let _ = patch_main(mut svc, sid, "{\"op\":\"game.set\",\"field\":\"environment.sun\",\"value\":[0,1,0]}", "own-sun")?
+    assert sky_sun(mut svc, sid)? == "false"
+    let beside = svc.import_asset(ask(svc, "clear", "clear.hdr", "{\"strength\":2}", "f"))?
+    std.test.assert_eq(beside, beside.contains("will not shine in game.json"), true)
+    let left = svc.import_asset(ask(svc, "clear", "clear.hdr", "{\"sun\":\"sky\"}", "g"))?
+    assert left.contains("\"lamp\":false") && !left.contains("will not shine") && sky_sun(mut svc, sid)? == ""
+
     for (path, settings, why) in [
+        ("noon.hdr", "{\"sun\":\"moon\"}", "auto, lamp or sky"), ("cloudy.hdr", "{\"sun\":\"lamp\"}", "no small, strong light"),
         ("noon.hdr", "{\"yaw\":1}", "environment.sky.yaw"), ("noon.hdr", "{\"exposure\":1}", "this is strength"),
         ("noon.hdr", "{\"strength\":0}", "above 0"), ("noon.hdr", "{\"backgroundWidth\":4096}", "only 256 points wide"),
         ("noon.hdr", "{\"kind\":\"sky\",\"file\":\"other.hdr\"}", "names a picture in an archive"),
