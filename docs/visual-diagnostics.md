@@ -169,6 +169,8 @@ Keep the `image` artifact ID of each `render.sweep` tile. Pass two of them to `v
 
 ### Read what changed between two pictures
 
+Compare stills that took the same number of steps: give both calls of `render.capture` the same camera, `tick` and `warmup`. Two live replays of one version already differ, because one of them can be a picture further along when it is taken. Such a difference says nothing about a change.
+
 `left` and `right` are each the ID of a retained PNG or the path of a PNG in the project. `analysis.summary` says in one line what differs, for example `Darker by 0.31 stops, yellower by 4, moved 3 px right. SSIM 0.914.` The numbers behind it always describe the left picture against the right one:
 
 | Field | Meaning |

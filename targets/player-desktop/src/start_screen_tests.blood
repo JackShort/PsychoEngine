@@ -34,3 +34,96 @@ test "the level lives behind the start screen and stands still in a paused game"
         }
     }
 }
+
+/// The fires of the fixture, in the order of their names: sparks that stay behind in the world, some that the card moves,
+/// and some that go along with their fire.
+const FIRES: u64 = 3u64
+
+/// A round of two seconds, and its recording.
+struct Round {
+    /// What the game holds, sounds and shows at each tenth tick
+    told: Vec<str>
+    recording: str
+}
+
+/// A player holds a direction for some ticks, again and again.
+priv fn pushed(tick: u32) -> Option<str> {
+    match tick {
+        5u32 | 33u32 | 71u32 => .Some("{\"moveX\":1}")
+        21u32 | 52u32 | 96u32 => .Some("{\"moveX\":0}")
+        60u32 => .Some("{\"moveX\":-1}")
+        _ => .None
+    }
+}
+
+/// A round after its level was behind the start screen at these seconds. `alive` says whether the fires have to burn
+/// there. With `recorded` the inputs come from that recording, else from the player above.
+priv fn played_after(waits: [f32], alive: bool, recorded: str) -> Result<Round, str> needs {
+    pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, card_turn.Shared, std.sys.Fs, std.test.Asserts,
+} {
+    let root = fixture_root("waiting-fires")
+    let run = match pe_project.start_game_venom(read_folder(root), .None) {
+        .Ok(r) => move r
+        .Err(issues) => return .Err(if issues.is_empty() { "the game does not start" } else { issues[0u64].message.clone() })
+    }
+    let (pack, files, _) = cooked_scene(root, read_folder(root), art.BlockFormat.Bc7)?
+    defer { art.PackFiles.close(files) }
+    let keeper = pe_render.Keeper.new(256u32, 144u32, 1u64 << 30u64)
+    let opts = pe_stage.SceneOptions { drawn: [256u32, 144u32], shown: [256u32, 144u32], traces: false }
+    let scene = ShownScene.open_stage(mut keeper, move pack, run.state.play, move opts)?
+    for at in waits {
+        scene.behind_menu(true, at)
+        scene.draw(mut keeper, run.state.play, 1.0f32)?
+        let fires = scene.stage[0u64].painter.particles[0u64].flights.counts()
+        std.test.assert_eq("fires", fires.len(), FIRES)
+        for f in fires {
+            // The first spark is born at second 0.
+            let burns = f.window.active > 1u32
+            if burns != (alive && at > 0.4f32) { return .Err("fire ${f.source} at ${at} seconds behind the start screen: ${f.window.active} sparks") }
+        }
+    }
+    if !recorded.is_empty() {
+        for c in world.read_recording(recorded)?.inputs { let _ = run.enqueue(c.clone_cmd())? }
+    }
+    let told: Vec<str> = []
+    scene.behind_menu(false, 0.0f32)
+    for tick in 1u32..121u32 {
+        if recorded.is_empty() && pushed(tick) is .Some(input) {
+            let _ = run.issue(world.Command.input("push-${tick}", tick, 0u32, input))?
+        }
+        let _ = run.step_n(1u32)?
+        scene.tick(run.state.play, 1u32)
+        scene.draw(mut keeper, run.state.play, 1.0f32)?
+        if tick % 10u32 != 0u32 { continue }
+        let sounds = ""
+        for e in run.events { if e.kind == "audio" { sounds = "${sounds} ${e.tick}${e.detail}" } }
+        let f: view pe_render.Flights = scene.stage[0u64].painter.particles[0u64].flights
+        let at = scene.stage[0u64].picture.lens.seconds
+        told.push("${tick}: ${run.digest()} ${at}${sounds} ${f.counts()} ${f.blocks} ${f.points} ${f.born}")
+    }
+    .Ok(Round { told: move told, recording: run.recording_text() })
+}
+
+test "fires burn behind the start screen and leave no trace in a recorded round" {
+    provide {
+        pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+        card_turn.Shared,
+    } {
+        let first = match played_after([], true, "") { .Ok(r) => move r, .Err(why) => { assert why == ""; return } }
+        std.test.assert_eq("moments", first.told.len(), 12u64)
+        assert first.recording.contains("push-71") && first.told[11u64].contains("bell")
+        // The same round after ten minutes, after an instant, and after a level that its project wants to stand still.
+        let long: [f32] = [0.0f32, 0.5f32, 0.6f32, 1.5f32, 599.5f32, 599.6f32, 600.0f32]
+        let short: [f32] = [0.0f32, 0.01f32, 0.02f32]
+        let rests: [f32] = [0.0f32, 0.0f32, 0.0f32]
+        for (name, waits, alive) in [("after ten minutes", long, true), ("after an instant", short, true), ("after a level that rests", rests, false)] {
+            let again = match played_after(waits, alive, first.recording) {
+                .Ok(r) => move r
+                .Err(why) => { assert why == ""; return }
+            }
+            std.test.assert_eq(name, again.recording, first.recording)
+            std.test.assert_eq(name, again.told.len(), first.told.len())
+            for i in 0u64..first.told.len() { std.test.assert_eq(name, again.told[i], first.told[i]) }
+        }
+    }
+}
