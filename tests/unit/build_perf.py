@@ -165,59 +165,103 @@ class LibLlvmAndExternalCacheTests(unittest.TestCase):
 
 
 class CachePrunerTests(unittest.TestCase):
-    def test_prune_targets_bloat_buckets_and_respects_active_locks(self):
-        with tempfile.TemporaryDirectory() as td:
-            cache = Path(td).resolve() / "cache"
-            cache.mkdir(mode=0o700)
-            # Unlocked workspace with bloated close-cache, k2-tests/bundle, and scratch-*
-            ws_free = cache / "v1/ws/aaaa/f46"
-            for rel, sz in (
-                ("k2-cache/sub/close-cache/m-1.bin", 4096),
-                ("k2-tests/bundle/cohort/c1.bin", 4096),
-                ("k2-objects/scratch-999/tmp.o", 4096),
-                ("k2-reach/r1.bin", 4096),
-            ):
-                p = ws_free / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(b"x" * sz)
-            lock_free = cache / "v1/locks/aaaa.lock"
-            lock_free.parent.mkdir(parents=True, exist_ok=True)
-            lock_free.write_bytes(b"")
+    KEYS = ("0123456789abcdef" * 2, "fedcba9876543210" * 2)
 
-            # Locked workspace: must NEVER be pruned while held
-            ws_busy = cache / "v1/ws/bbbb/f46"
-            busy_file = ws_busy / "k2-tests/bundle/cohort/live.bin"
-            busy_file.parent.mkdir(parents=True, exist_ok=True)
-            busy_file.write_bytes(b"y" * 8192)
-            lock_busy = cache / "v1/locks/bbbb.lock"
-            lock_busy.write_bytes(b"")
+    @staticmethod
+    @contextlib.contextmanager
+    def lease(path):
+        """Hold `path` as a running compiler does: shared, and on Windows on one byte far behind the end."""
+        with path.open("a+b") as file:
+            if os.name != "nt":
+                import fcntl
+                fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            else:
+                import ctypes
+                import msvcrt
 
-            with lock_busy.open("a+b") as busy_fh:
-                if os.name != "nt":
-                    import fcntl
-                    fcntl.flock(busy_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                class Overlapped(ctypes.Structure):
+                    _fields_ = [("internal", ctypes.c_size_t * 2), ("offset", ctypes.c_uint32 * 2), ("event", ctypes.c_void_p)]
 
-                # Dry-run reports freed bytes without deleting files
-                with mock.patch.object(release_env, "resolve_venom", return_value=("/nonexistent/venom", "/nonexistent/std")):
-                    dry = release_env.prune_blood_cache(cache, max_gb=0.000001, dry_run=True)
-                    self.assertTrue(dry["pruned"])
-                    self.assertGreater(dry["freedBytes"], 0)
-                    self.assertTrue((ws_free / "k2-cache/sub/close-cache/m-1.bin").is_file())
+                place = Overlapped()
+                place.offset[1] = 0x7FFFFFFF
+                handle = ctypes.c_void_p(msvcrt.get_osfhandle(file.fileno()))
+                assert ctypes.windll.kernel32.LockFileEx(handle, 1, 0, 1, 0, ctypes.byref(place))
+            yield
 
-                    real = release_env.prune_blood_cache(cache, max_gb=0.000001, dry_run=False)
-                    self.assertTrue(real["pruned"])
-                    self.assertIn("k2-store-prune", real["method"])
-                    self.assertFalse((ws_free / "k2-cache/sub/close-cache/m-1.bin").exists())
-                    self.assertFalse((ws_free / "k2-tests/bundle/cohort/c1.bin").exists())
-                    self.assertFalse((ws_free / "k2-objects/scratch-999/tmp.o").exists())
-                    self.assertTrue(lock_free.is_file())
-                    self.assertTrue(lock_busy.is_file())
-                    if os.name != "nt":
-                        self.assertTrue(busy_file.is_file())
+    def store(self, cache, key):
+        """The store of one checkout in `cache`, with a file that a build of it reads."""
+        folder = cache / "v1/ws" / key / "f1"
+        file = folder / "k2-tests/bundle/cohort.bin"
+        file.parent.mkdir(parents=True)
+        file.write_bytes(b"x" * 8192)
+        (folder / ".prune.lock").write_bytes(b"")
+        (cache / "v1/locks").mkdir(exist_ok=True)
+        (cache / "v1/locks" / (key + ".lock")).write_bytes(b"")
+        return file
 
-                    # Auto-prune skips immediately while stamp is fresh
-                    skipped = release_env.prune_blood_cache(cache, max_gb=0.000001, auto=True, env={})
-                    self.assertEqual(skipped["skipped"], "recent")
+    @unittest.skipUnless(Path(release_env.resolve_venom()[0]).is_file(), "needs the compiler")
+    def test_a_store_that_a_build_uses_loses_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("", "atomic-old"):
+                cache = Path(tmp).resolve() / name
+                used, free = (self.store(cache, key) for key in self.KEYS)
+                if name:
+                    past = time.time() - 8 * 86400
+                    os.utime(cache, (past, past))
+            with self.lease(Path(tmp) / "v1/ws" / self.KEYS[0] / "f1/.prune.lock"), \
+                    self.lease(Path(tmp) / "atomic-old/v1/ws" / self.KEYS[0] / "f1/.prune.lock"):
+                done = release_env.prune_blood_cache(tmp, max_gb=0)
+            left = sorted(p.relative_to(Path(tmp)).as_posix() for p in Path(tmp).rglob("cohort.bin"))
+            kept = f"v1/ws/{self.KEYS[0]}/f1/k2-tests/bundle/cohort.bin"
+            self.assertEqual(left, ["atomic-old/" + kept, kept])
+            self.assertIsNone(done["failed"])
+            self.assertEqual(done["busyStores"], 1)
+
+    def test_the_compiler_looks_each_time_the_cache_may_be_over_its_limit(self):
+        asked = []
+
+        def compiler(cache, max_gb, dry_run, env):
+            asked.append(max_gb)
+            return {"freed_bytes": 0, "remaining_bytes": remaining << 30, "skipped_busy_stores": 0}, None
+
+        def look(free, hours=0):
+            """Whether a build asks the compiler with `free` GiB left, `hours` after the last time it did."""
+            stamp = Path(tmp) / ".pe-prune-stamp"
+            if stamp.exists():
+                then = time.time() - hours * 3600
+                os.utime(stamp, (then, then))
+            asked.clear()
+            with mock.patch.object(release_env, "_trim_with_compiler", compiler), \
+                    mock.patch.object(release_env.shutil, "disk_usage", return_value=mock.Mock(free=free << 30)):
+                done = release_env.prune_blood_cache(tmp, auto=True, env={"PE_CACHE_MAX_GB": "40"})
+            self.assertEqual(done["skipped"], None if asked else "under_limit")
+            return bool(asked)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            remaining = 30
+            self.assertTrue(look(100))             # Nobody has looked yet.
+            self.assertFalse(look(95, hours=5))    # It can hold 35 GiB at most.
+            remaining = 34
+            self.assertTrue(look(89, hours=5))     # It can hold 41.
+            self.assertFalse(look(200, hours=23))
+            self.assertTrue(look(200, hours=24))   # What others deleted may hide that it grew.
+            remaining = 44
+            self.assertTrue(look(190))             # Running builds keep it over its limit.
+            self.assertFalse(look(180))
+            self.assertTrue(look(180, hours=1))
+            # The mark of an earlier version says only when it was made.
+            (Path(tmp) / ".pe-prune-stamp").write_text("1798876025\n")
+            self.assertTrue(look(180))
+
+    def test_a_cache_that_was_not_trimmed_says_why(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(release_env, "resolve_venom", return_value=(tmp + "/gone", tmp)):
+                done = release_env.prune_blood_cache(tmp, max_gb=1)
+            self.assertIn("no compiler at", done["failed"])
+            self.assertFalse((Path(tmp) / ".pe-prune-stamp").exists())
+            with mock.patch.object(release_env, "resolve_venom", return_value=(sys.executable, tmp)):
+                done = release_env.prune_blood_cache(tmp, max_gb=1)
+            self.assertTrue(done["failed"])
 
     def test_the_limit_of_the_cache_follows_the_room_on_the_disk(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -247,15 +291,21 @@ class CachePrunerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for name in ("atomic-old", "atomic-new", "objs"):
                 (Path(tmp) / name / "objs").mkdir(parents=True)
-                (Path(tmp) / name / "objs/o.o").write_bytes(b"x" * 64)
             past = time.time() - 8 * 86400
             for folder in ("atomic-old/objs", "atomic-old", "objs/objs", "objs"):
                 os.utime(Path(tmp) / folder, (past, past))
+            asked = []
+
+            def compiler(cache, max_gb, dry_run, env):
+                asked.append((Path(cache).name, max_gb, dry_run))
+                return {"freed_bytes": 64, "remaining_bytes": 0}, None
+
             for dry_run in (True, False):
-                done = release_env.prune_blood_cache(tmp, max_gb=1, dry_run=dry_run)
-                self.assertEqual((done["freedBytes"], done["method"]), (64, ["unused-atomic"]))
-                self.assertEqual((Path(tmp) / "atomic-old").exists(), dry_run)
-            self.assertTrue((Path(tmp) / "atomic-new/objs/o.o").is_file() and (Path(tmp) / "objs/objs/o.o").is_file())
+                asked.clear()
+                with mock.patch.object(release_env, "_trim_with_compiler", compiler):
+                    done = release_env.prune_blood_cache(tmp, max_gb=1, dry_run=dry_run)
+                self.assertEqual(asked, [("atomic-old", 0, dry_run), (Path(tmp).name, 1, dry_run)])
+                self.assertEqual(done["freedBytes"], 128)
 
 
 class WasmSpeedupTests(unittest.TestCase):
