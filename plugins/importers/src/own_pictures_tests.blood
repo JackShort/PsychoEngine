@@ -3,7 +3,8 @@ namespace pe_importers
 
 /// A wall of 2 m with a ledge behind its upper edge, in one picture: the wall on the left half and the ledge on the
 /// right. Narrow joints cut both every 32 texels. `across` repeats the picture so many times.
-priv fn opt_block(joints: bool, across: f32 = 1.0f32) -> Vec<u8> {
+/// `more` goes into its material.
+priv fn opt_block(joints: bool, across: f32 = 1.0f32, more: str = "") -> Vec<u8> {
     let bin = Vec.new<u8>()
     for p in [[-1.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [1.0f32, 2.0f32, 0.0f32], [-1.0f32, 2.0f32, 0.0f32],
         [-1.0f32, 2.0f32, 0.0f32], [1.0f32, 2.0f32, 0.0f32], [1.0f32, 2.0f32, -2.0f32], [-1.0f32, 2.0f32, -2.0f32]] {
@@ -25,7 +26,7 @@ priv fn opt_block(joints: bool, across: f32 = 1.0f32) -> Vec<u8> {
     let (c, n) = (bin.len(), bin.len() + color.len())
     push_bytes(mut bin, color.view_of())
     push_bytes(mut bin, normal.view_of())
-    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":3,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}}]}],\"materials\":[{\"name\":\"stone\",\"normalTexture\":{\"index\":1},\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0,\"roughnessFactor\":0.8}}],\"textures\":[{\"source\":0},{\"source\":1}],\"images\":[{\"name\":\"stone color\",\"bufferView\":4,\"mimeType\":\"image/png\"},{\"bufferView\":5,\"mimeType\":\"image/png\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":96},{\"buffer\":0,\"byteOffset\":192,\"byteLength\":64},{\"buffer\":0,\"byteOffset\":256,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":$c,\"byteLength\":${color.len()}},{\"buffer\":0,\"byteOffset\":$n,\"byteLength\":${normal.len()}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\",\"min\":[-1,0,-2],\"max\":[1,2,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":8,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":12,\"type\":\"SCALAR\"}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":3,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}}]}],\"materials\":[{\"name\":\"stone\",$more\"normalTexture\":{\"index\":1},\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0,\"roughnessFactor\":0.8}}],\"textures\":[{\"source\":0},{\"source\":1}],\"images\":[{\"name\":\"stone color\",\"bufferView\":4,\"mimeType\":\"image/png\"},{\"bufferView\":5,\"mimeType\":\"image/png\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":96},{\"buffer\":0,\"byteOffset\":192,\"byteLength\":64},{\"buffer\":0,\"byteOffset\":256,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":$c,\"byteLength\":${color.len()}},{\"buffer\":0,\"byteOffset\":$n,\"byteLength\":${normal.len()}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\",\"min\":[-1,0,-2],\"max\":[1,2,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":8,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":12,\"type\":\"SCALAR\"}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
     mmt_pack_glb(json, bin.view_of())
 }
 priv fn opt_png(edge: u64, texel: |u64, u64| -> [u8; 4]) -> Vec<u8> {
@@ -300,4 +301,182 @@ test "a wrong layer says what is wrong with it" {
     // A layer that lies nowhere is worth a word.
     let none = opt_import(model.view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"name\":\"soot\",\"color\":\"#101010\",\"on\":{\"above\":{\"at\":40,\"width\":1}}}]}}}")?
     assert none.report_json.contains("the layer soot shows nowhere on stone")
+}
+
+/// The light that the material gives off at a place of the picture, linear.
+priv fn opt_light(m: CookedModelOutput, u: f32, v: f32) -> [f32; 3] fails { ImportError } {
+    let fin = m.model_file.model.pieces[0u64].material
+    if fin.emissive_map is .None { return fin.glow }
+    let t = opt_tile(m, fin.emissive_map)?
+    let b = opt_at(t, t.color.view_of(), u, v)
+    [linear_light(b[0u64].to_f32() / 255.0f32) * fin.glow[0u64], linear_light(b[1u64].to_f32() / 255.0f32) * fin.glow[1u64], linear_light(b[2u64].to_f32() / 255.0f32) * fin.glow[2u64]]
+}
+priv fn opt_near(a: [f32; 3], b: [f32; 3]) -> bool {
+    for k in 0u64..3u64 { if std.f32.abs(a[k] - b[k]) > 0.03f32 * pe_math.f32_max(b[k], 0.3f32) { return false } }
+    true
+}
+
+test "a layer adds its light and hides what glows below it" {
+    let (up, down) = ((0.2f32, 0.1f32), (0.2f32, 0.95f32))
+    let under = "\"on\":{\"below\":{\"at\":0.5,\"width\":0.05}},\"uneven\":0"
+    let lit = opt_block(false, 1.0f32, "\"emissiveFactor\":[0.5,0.25,0.0],")
+    let with_layers = |layers: str| -> str { "{\"materials\":{\"stone\":{\"layers\":[$layers]}}}" }
+    // On a material that is dark by itself
+    let red = "{\"glow\":\"#ff0000\",\"glowStrength\":4,$under}"
+    let m = opt_import(opt_block(false).view_of(), with_layers(red))?
+    assert opt_near(opt_light(m, up.0, up.1)?, [0.0f32; 3]) && opt_near(opt_light(m, down.0, down.1)?, [4.0f32, 0.0f32, 0.0f32])
+    // It has no color of its own, so it adds to what the material gives off.
+    let both = opt_import(lit.view_of(), with_layers(red))?
+    assert opt_near(opt_light(both, up.0, up.1)?, [0.5f32, 0.25f32, 0.0f32]) && opt_near(opt_light(both, down.0, down.1)?, [4.5f32, 0.25f32, 0.0f32])
+    // Moss over both hides them, damp does not.
+    let over = opt_import(lit.view_of(), with_layers("$red,{\"color\":\"#1e3010\",$under}"))?
+    assert opt_near(opt_light(over, up.0, up.1)?, [0.5f32, 0.25f32, 0.0f32]) && opt_near(opt_light(over, down.0, down.1)?, [0.0f32; 3])
+    let damp = opt_import(lit.view_of(), with_layers("{\"tint\":[0.5,0.5,0.5],$under}"))?
+    assert opt_near(opt_light(damp, down.0, down.1)?, [0.5f32, 0.25f32, 0.0f32]) && damp.model_file.model.pieces[0u64].material.emissive_map is .None
+    // A layer that the game keeps apart has no room for it, and says so.
+    let apart = opt_import(opt_block(false).view_of(), "{\"materials\":{\"stone\":{\"layer\":{\"color\":\"#1e3010\",\"glow\":\"#ff0000\",\"ring\":1}}}}")?
+    assert apart.report_json.contains("gives off no light. Put it in layers") && apart.report_json.contains("takes no ring. Put it in layers")
+}
+
+test "a layer begins at a point and runs down from there" {
+    let from = "\"on\":{\"near\":{\"at\":[0,1,0],\"radius\":0.5}}"
+    // A disk of half a metre on 8 square metres
+    let spot = opt_layer_covers(from)?
+    assert spot > 0.02f32 && spot < 0.1f32
+    let run = opt_layer_covers("$from,\"runs\":0.9,\"runWidthMm\":40")?
+    assert run > spot * 1.1f32 && run < 0.25f32
+    assert opt_refused(opt_block(false).view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"color\":\"#1e3010\",\"on\":{\"near\":0.2}}]}}}").contains("needs at, a point of the finished model")
+}
+
+test "a layer runs in threads and breaks where it is thick" {
+    let threads = opt_layer_covers("\"on\":{\"veins\":{\"apart\":0.5,\"width\":0.05}}")?
+    assert threads > 0.05f32 && threads < 0.5f32
+    let (whole, broken) = (opt_layer_covers("\"thickMm\":2,\"grainMm\":0")?, opt_layer_covers("\"thickMm\":2,\"grainMm\":0,\"cracksMm\":300,\"crackWidthMm\":30")?)
+    assert whole > 0.99f32 && broken < 0.95f32 && broken > 0.5f32
+}
+
+/// What a wall gives off that is this hot.
+priv fn opt_heat(kelvin: str) -> [f32; 3] fails { ImportError } {
+    opt_light(opt_import(opt_block(false).view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"glow\":$kelvin,\"glowStrength\":1}]}}}")?, 0.2f32, 0.5f32)?
+}
+
+test "a layer glows by its heat" {
+    // Red at 1000 K, orange at 1900 K, nearly white at 6500 K
+    let (ember, flame, day) = (opt_heat("1000")?, opt_heat("1900")?, opt_heat("6500")?)
+    assert ember[0u64] > 0.95f32 && ember[1u64] < 0.06f32 && ember[2u64] < 0.01f32
+    assert flame[0u64] > 0.95f32 && flame[1u64] > 0.18f32 && flame[1u64] < 0.32f32 && flame[2u64] < 0.03f32
+    assert day[0u64] > 0.85f32 && day[1u64] > 0.85f32 && day[2u64] > 0.85f32
+    assert opt_refused(opt_block(false).view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"glow\":[900,90000]}]}}}").contains("glow")
+}
+
+/// How light a layer is near its rim and further in, on average.
+priv fn opt_rim(layer: str) -> (i64, i64) fails { ImportError } {
+    let m = opt_import(opt_block(false).view_of(), "{\"textureEdge\":512,\"materials\":{\"stone\":{\"layers\":[{$layer}]}}}")?
+    let (t, bare) = (opt_sized(m, 512u32)?, opt_sized(opt_import(opt_block(false).view_of(), "{\"textureEdge\":512}")?, 256u32)?)
+    let light = Vec.with_capacity<i64>(262144u64)
+    let covered = Vec.with_capacity<bool>(262144u64)
+    for i in 0u64..262144u64 {
+        let (o, b) = (4u64 * i, 4u64 * ((i / 1024u64) * 256u64 + i % 512u64 / 2u64))
+        let (here, was) = (0i64, 0i64)
+        for c in 0u64..3u64 { here += t.color[o + c].to_i64(); was += bare.color[b + c].to_i64() }
+        light.push(here)
+        covered.push(was - here > 60i64)
+    }
+    let (rim, rims, mid, mids) = (0i64, 0i64, 0i64, 0i64)
+    for y in 12u64..500u64 { for x in 12u64..500u64 {
+        let i = y * 512u64 + x
+        if !covered[i] { continue }
+        let way = 12u64
+        for d in 1u64..12u64 { if !covered[i - d] || !covered[i + d] || !covered[i - 512u64 * d] || !covered[i + 512u64 * d] { way = d; break } }
+        // The outermost texels are half of the surface.
+        if way == 2u64 || way == 3u64 { rim += light[i]; rims += 1i64 } else if way == 12u64 { mid += light[i]; mids += 1i64 }
+    } }
+    assert rims > 50i64 && mids > 200i64
+    (rim / rims, mid / mids)
+}
+
+test "a film is darkest at its rim" {
+    let spot = "\"color\":[\"#6e2716\",\"#120404\"],\"roughness\":0.5,\"uneven\":0,\"height\":0,\"sharpness\":1,\"soak\":1,\"on\":{\"near\":{\"at\":[0,1,0],\"radius\":0.7}}"
+    let (rim, middle) = opt_rim(spot)?
+    let (dark, inside) = opt_rim("$spot,\"ring\":1,\"ringMm\":40")?
+    std.test.assert_eq("without $rim $middle, with $dark $inside", rim + 10i64 > middle && dark + 20i64 < inside && dark + 25i64 < rim, true)
+}
+
+test "drops fly from a point, and each answers to the numbers" {
+    let from = "\"uneven\":0,\"height\":0,\"soak\":1,\"on\":{\"near\":{\"at\":[0,1,0],\"radius\":0.2}}"
+    let (none, few, more) = (opt_layer_covers(from)?, opt_layer_covers("$from,\"splash\":1,\"drops\":60")?, opt_layer_covers("$from,\"splash\":1,\"drops\":600")?)
+    assert few > none && more > few + 0.0005f32 && more < none + 0.1f32
+    // They need a place to come from.
+    assert opt_refused(opt_block(false).view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"color\":\"#1e3010\",\"splash\":1}]}}}").contains("needs a place to fly from")
+}
+
+/// Which of 256 by 256 texels a layer has changed.
+priv fn opt_touched(layer: str, files: [(str, Vec<u8>)] = []) -> Vec<bool> fails { ImportError } {
+    let m = opt_import(opt_block(false).view_of(), "{\"textureEdge\":512,\"materials\":{\"stone\":{\"layers\":[{\"color\":\"#1e3010\",\"uneven\":0,\"height\":0,$layer}]}}}", files)?
+    let (t, bare) = (opt_sized(m, 256u32)?, opt_sized(opt_import(opt_block(false).view_of(), "{\"textureEdge\":512}")?, 256u32)?)
+    let out = Vec.filled<bool>(65536u64, false)
+    for i in 0u64..65536u64 { for c in 0u64..3u64 { if (t.color[4u64 * i + c].to_i64() - bare.color[4u64 * i + c].to_i64()).abs() > 12i64 { out[i] = true } } }
+    move out
+}
+
+test "veins are trees that start where they are told to" {
+    let changed = opt_touched("\"on\":{\"veins\":{\"apart\":0.5,\"width\":0.06,\"from\":[0,0,0]}}")?
+    let threads = 0u64
+    for c in changed { if c { threads += 1u64 } }
+    // What is left open hangs together. Threads may touch here and there, and none closes a ring.
+    let (seen, enclosed) = (Vec.filled<bool>(65536u64, false), 0u64)
+    for start in 0u64..65536u64 {
+        if changed[start] || seen[start] { continue }
+        let open: Vec<u64> = [start]
+        let (many, edge) = (0u64, false)
+        seen[start] = true
+        while !open.is_empty() {
+            let i = open[open.len() - 1u64]
+            open.truncate(open.len() - 1u64)
+            many += 1u64
+            let (x, y) = (i % 256u64, i / 256u64)
+            if x == 0u64 || y == 0u64 || x == 255u64 || y == 255u64 { edge = true }
+            let beside: Vec<u64> = []
+            if x > 0u64 { beside.push(i - 1u64) }
+            if x < 255u64 { beside.push(i + 1u64) }
+            if y > 0u64 { beside.push(i - 256u64) }
+            if y < 255u64 { beside.push(i + 256u64) }
+            for n in beside { if !changed[n] && !seen[n] { seen[n] = true; open.push(n) } }
+        }
+        if !edge && many > 24u64 { enclosed += many }
+    }
+    std.test.assert_eq("$threads texels of thread, $enclosed in rings", enclosed < 250u64 && threads > 1200u64 && threads < 20000u64, true)
+}
+
+/// How many of 128 spots of the wall have no thread.
+priv fn opt_bare_spots(clumps: str) -> u64 fails { ImportError } {
+    let (on, bare) = (opt_touched("\"on\":{\"veins\":{\"apart\":0.3,\"width\":0.03,\"clumps\":$clumps}}")?, 0u64)
+    for spot in 0u64..128u64 {
+        let some = false
+        for k in 0u64..256u64 { if on[256u64 * (16u64 * (spot / 8u64) + k / 16u64) + 16u64 * (spot % 8u64) + k % 16u64] { some = true } }
+        if !some { bare += 1u64 }
+    }
+    bare
+}
+
+test "veins grow where they are told to" {
+    // The wall is the left half of the picture, from 1 m to the left to 1 m to the right.
+    let count = |on: Vec<bool>, left: u64, right: u64| -> u64 {
+        let out = 0u64
+        for y in 0u64..256u64 { for x in left..right { if on[256u64 * y + x] { out += 1u64 } } }
+        out
+    }
+    // Along a line near the left side, and hardly any a metre away from it
+    let along = opt_touched("\"on\":{\"veins\":{\"apart\":0.3,\"width\":0.04,\"where\":{\"near\":{\"at\":[[-0.8,0,0],[-0.6,1,0],[-0.8,2,0]],\"radius\":0.5}}}}")?
+    let (near, far) = (count(along, 0u64, 50u64), count(along, 76u64, 128u64))
+    std.test.assert_eq("$near near the line, $far away from it", near > 700u64 && far * 20u64 < near, true)
+    // A mask says where they grow, and does not cut them off
+    let mask = opt_png(64u64, |x: u64, _: u64| -> [u8; 4] { let r = if x < 16u64 { 255u8 } else { 0u8 }; [r, r, r, 255u8] })
+    let sown = opt_touched("\"mask\":\"mask.png\",\"on\":{\"veins\":{\"apart\":0.3,\"width\":0.04}}", [("mask.png", move mask)])?
+    let (white, black) = (count(sown, 0u64, 64u64), count(sown, 72u64, 128u64))
+    std.test.assert_eq("$white where the mask is white, $black where it is black", white > 700u64 && black * 10u64 < white, true)
+    // Crowded ones leave more of the wall bare
+    let (even, crowded) = (opt_bare_spots("0")?, opt_bare_spots("1")?)
+    std.test.assert_eq("$even of 128 spots are bare, and $crowded when they crowd", crowded > even + 10u64, true)
+    assert opt_refused(opt_block(false).view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"color\":\"#1e3010\",\"on\":{\"veins\":{\"where\":{\"veins\":0.2}}}}]}}}").contains("where")
 }

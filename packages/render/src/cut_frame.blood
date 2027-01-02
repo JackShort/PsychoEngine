@@ -360,11 +360,23 @@ pub fn encode_cut_indirect_indexed(
     }
 }
 
+/// Which placements a walk over the draws takes.
+@derive(Copy, Eq)
+enum CutShare { All, Whole, Clumped }
+
 /// Replay the instance selection with another topology, for example with
 /// the edge indices computed for the wireframe inspector.
+fn Cuts.draw_with(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: Option<CutStyle>, pair: (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)) {
+    c.draw_rows(mut e, instances, stride, style, pair, 0u32, .All)
+}
+
+/// Draws the placements of `share`, whose draws start at `at` bytes.
 /// Contiguous draws sharing the same instance binding are coalesced into one `OP_MULTI_DRAW_INDIRECT`
 /// batch; single draws also emit `OP_MULTI_DRAW_INDIRECT` when the GPU device supports native MDI.
-fn Cuts.draw_with(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: Option<CutStyle>, pair: (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)) {
+priv fn Cuts.draw_rows(
+    c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: Option<CutStyle>,
+    pair: (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer), at: u32, share: CutShare,
+) {
     let (indices, draws) = pair
     e.set_index_buffer(indices, .U32, 0u32, 0u32)
     let slot = if c.prototype { 1u32 } else { 0u32 }
@@ -372,17 +384,23 @@ fn Cuts.draw_with(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_a
     let n = c.elements.len()
     while i < n {
         let .Some(instance) = c.elements[i].instance else { i += 1u64; continue }
-        if style is .Some(only) { if only != c.elements[i].style { i += 1u64; continue } }
+        if !c.elements[i].taken(style, share) { i += 1u64; continue }
         let start = i
         i += 1u64
         while i < n {
-            if c.elements[i].instance != .Some(instance) { break }
-            if style is .Some(only) { if only != c.elements[i].style { break } }
+            if c.elements[i].instance != .Some(instance) || !c.elements[i].taken(style, share) { break }
             i += 1u64
         }
         e.set_vertex_buffer(slot, instances, stride * instance, stride)
-        encode_cut_indirect_indexed(mut e, draws, (start * CUT_COMMAND).to_u32(), (i - start).to_u32(), c.has_mdi)
+        encode_cut_indirect_indexed(mut e, draws, at + (start * CUT_COMMAND).to_u32(), (i - start).to_u32(), c.has_mdi)
     }
+}
+
+/// Whether this placement is of a style and a share.
+@inline
+priv fn CutElement.taken(one: CutElement, style: Option<CutStyle>, share: CutShare) -> bool {
+    if style is .Some(only) { if only != one.style { return false } }
+    share == .All || (share == .Clumped) != one.apex.is_empty()
 }
 
 /// The styles of the placements of this frame, each once.
@@ -394,23 +412,27 @@ fn Cuts.styles(c: Cuts) -> Vec<CutStyle> {
     out
 }
 
+/// Where the draws of the second run's late clumps start, in bytes: behind those of the first run.
+@inline
+priv fn Cuts.late_at(c: Cuts) -> u32 { (c.commands.size / 2u64).to_u32() }
+
 /// Draws the clumps of one style that the second run found in sight after all.
 pub fn Cuts.draw_late(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: CutStyle) {
-    e.set_index_buffer(c.compacted, .U32, 0u32, 0u32)
-    // They stand behind the draws of the first run.
-    let after = c.commands.size / 2u64
-    let i = 0u64
-    let n = c.elements.len()
-    while i < n {
-        let .Some(instance) = c.elements[i].instance else { i += 1u64; continue }
-        if c.elements[i].style != style || c.elements[i].apex.is_empty() { i += 1u64; continue }
-        let start = i
-        i += 1u64
-        while i < n {
-            if c.elements[i].instance != .Some(instance) || c.elements[i].style != style || c.elements[i].apex.is_empty() { break }
-            i += 1u64
-        }
-        e.set_vertex_buffer(0u32, instances, stride * instance, stride)
-        encode_cut_indirect_indexed(mut e, c.commands, (after + start * CUT_COMMAND).to_u32(), (i - start).to_u32(), c.has_mdi)
+    c.draw_rows(mut e, instances, stride, .Some(style), c.first_run(), c.late_at(), .Clumped)
+}
+
+/// Draws one style as the finished picture shows it. `latest` holds the whole levels of the last run.
+/// A placement that is drawn by clumps is empty there. It has those of the first run and the late
+/// ones, and both are in `first`, which is given only where clumps are drawn.
+fn Cuts.draw_shown(
+    c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: CutStyle,
+    latest: (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer), first: Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)>,
+) {
+    let .Some(clumps) = first else {
+        c.draw_with(mut e, instances, stride, .Some(style), latest)
+        return
     }
+    c.draw_rows(mut e, instances, stride, .Some(style), latest, 0u32, .Whole)
+    c.draw_rows(mut e, instances, stride, .Some(style), clumps, 0u32, .Clumped)
+    c.draw_rows(mut e, instances, stride, .Some(style), clumps, c.late_at(), .Clumped)
 }
