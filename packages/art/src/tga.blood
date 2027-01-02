@@ -1,0 +1,101 @@
+/// TGA reader for the pictures of models and surfaces: true colour, grey and palettes, plain or in runs.
+namespace art
+
+priv struct TgaHead {
+    width: u64
+    height: u64
+    runs: bool
+    grey: bool
+    /// The bits of a pixel, or of an entry of the palette
+    bits: u8
+    /// The bytes of a pixel in the file
+    step: u64
+    alpha: bool
+    /// Where the palette begins, how many entries it has and the number of its first. No entries without a palette
+    palette: u64
+    entries: u64
+    first: u64
+    pixels: u64
+    from_top: bool
+    from_right: bool
+}
+
+/// Whether a file may be a TGA. The format has no mark of its own, so ask for all others first.
+pub fn tga_signature(raw: [u8]) -> bool { (try tga_head(raw)) is .Ok(_) }
+
+priv fn tga_head(raw: [u8]) -> TgaHead fails { ArtError } {
+    if raw.len() < 18u64 { fail .Truncated("the TGA picture ends in its header") }
+    let (kind, depth, mapped) = (raw[2u64] & 7u8, raw[16u64], raw[1u64] == 1u8)
+    if (raw[2u64] & 0xF4u8) != 0u8 || kind == 0u8 || raw[1u64] > 1u8 { fail .InvalidFormat("no TGA picture of a known kind") }
+    let word = |at: u64| -> u64 { raw[at].to_u64() | (raw[at + 1u64].to_u64() << 8u64) }
+    let (width, height) = (word(12u64), word(14u64))
+    if width == 0u64 || height == 0u64 { fail .InvalidDimensions("a TGA picture without a size") }
+    let bits = if kind == 1u8 { raw[7u64] } else { depth }
+    let known = match kind { 1u8 => mapped && word(5u64) > 0u64 && depth == 8u8 && (bits == 15u8 || bits == 16u8 || bits == 24u8 || bits == 32u8), 2u8 => bits == 15u8 || bits == 16u8 || bits == 24u8 || bits == 32u8, _ => bits == 8u8 }
+    if !known { fail .Unsupported("a TGA picture with $bits bits for each ${if kind == 1u8 { "entry of its palette" } else { "pixel" }}") }
+    let palette = 18u64 + raw[0u64].to_u64()
+    let entries = if mapped { word(5u64) } else { 0u64 }
+    TgaHead {
+        width, height, runs: raw[2u64] > 8u8, grey: kind == 3u8, bits, step: (depth.to_u64() + 7u64) / 8u64
+        alpha: bits == 32u8 || bits == 16u8 && (raw[17u64] & 15u8) == 1u8
+        palette, entries: if kind == 1u8 { entries } else { 0u64 }, first: word(3u64)
+        pixels: palette + entries * ((raw[7u64].to_u64() + 7u64) / 8u64)
+        from_top: (raw[17u64] & 32u8) != 0u8, from_right: (raw[17u64] & 16u8) != 0u8
+    }
+}
+
+/// The width and the height of a TGA picture.
+pub fn tga_probe(raw: [u8]) -> [u32; 2] fails { ArtError } {
+    let head = tga_head(raw)?
+    [head.width.to_u32(), head.height.to_u32()]
+}
+
+/// A pixel whose bytes begin at `at`, which are there.
+priv fn TgaHead.texel(h: TgaHead, raw: [u8], at: u64) -> [u8; 4] fails { ArtError } {
+    let from = at
+    if h.grey { return [raw[at], raw[at], raw[at], 255u8] }
+    if h.entries > 0u64 {
+        let entry = raw[at].to_u64()
+        if entry < h.first || entry - h.first >= h.entries { fail .InvalidData("a TGA pixel names an entry that its palette does not have") }
+        from = h.palette + (entry - h.first) * ((h.bits.to_u64() + 7u64) / 8u64)
+    }
+    if h.bits >= 24u8 { return [raw[from + 2u64], raw[from + 1u64], raw[from], if h.alpha { raw[from + 3u64] } else { 255u8 }] }
+    let v = raw[from].to_u32() | (raw[from + 1u64].to_u32() << 8u32)
+    let wide = |five: u32| -> u8 { ((five << 3u32) | (five >> 2u32)).to_u8() }
+    [wide((v >> 10u32) & 31u32), wide((v >> 5u32) & 31u32), wide(v & 31u32), if h.alpha && (v >> 15u32) == 0u32 { 0u8 } else { 255u8 }]
+}
+
+/// Reads a TGA picture of at most 16,384 pixels on a side. One that is transparent everywhere has only an unused alpha,
+/// as some tools write it, and comes out opaque.
+pub fn tga_decode_rgba(raw: [u8]) -> RgbaImage fails { ArtError } {
+    let h = tga_head(raw)?
+    if h.width > 16_384u64 || h.height > 16_384u64 { fail .LimitExceeded("a TGA picture of ${h.width} by ${h.height}, and 16384 is the most") }
+    let total = h.width * h.height
+    if h.pixels > raw.len() || h.palette > raw.len() { fail .Truncated("the TGA picture ends in its palette") }
+    // A run of 128 equal pixels takes one byte more than a pixel
+    let least = if h.runs { (total + 127u64) / 128u64 * (h.step + 1u64) } else { total * h.step }
+    if raw.len() - h.pixels < least { fail .Truncated("the TGA picture ends in the middle") }
+    let rgba = Vec.filled<u8>(total * 4u64, 0u8)
+    let seen = !h.alpha
+    let (at, done) = (h.pixels, 0u64)
+    while done < total {
+        let (many, same) = if h.runs {
+            if at >= raw.len() { fail .Truncated("the TGA picture ends in the middle") }
+            at += 1u64
+            ((raw[at - 1u64] & 127u8).to_u64() + 1u64, raw[at - 1u64] > 127u8)
+        } else { (h.width, false) }
+        if at + (if same { h.step } else { many * h.step }) > raw.len() { fail .Truncated("the TGA picture ends in the middle") }
+        let px = [0u8, 0u8, 0u8, 0u8]
+        for i in 0u64..many {
+            if i == 0u64 || !same { px = h.texel(raw, at)?; at += h.step }
+            if done >= total { continue }
+            let (x, y) = (done % h.width, done / h.width)
+            let to = ((if h.from_top { y } else { h.height - 1u64 - y }) * h.width + (if h.from_right { h.width - 1u64 - x } else { x })) * 4u64
+            for k in 0u64..4u64 { rgba[to + k] = px[k] }
+            if px[3u64] != 0u8 { seen = true }
+            done += 1u64
+        }
+    }
+    if !seen { for i in 0u64..total { rgba[i * 4u64 + 3u64] = 255u8 } }
+    RgbaImage { width: h.width.to_u32(), height: h.height.to_u32(), rgba: move rgba }
+}
