@@ -25,10 +25,17 @@ priv const USE_PROPS: [str; 16] = [
     "onKey", "optionOf", "listOf", "draggable", "dropTarget",
 ]
 
-/// Answers with how many controls and how many screens it looked at. Without the files and the menu that `screens` has
+/// What the check of an interface has looked at, and what not.
+struct SeenInterface {
+    controls: u64 = 0u64
+    screens: u64 = 0u64
+    unopened: Vec<pe_menu.Unopened> = []
+}
+
+/// Looks at the interface of `p`. Without the files and the menu that `screens` has
 /// from a host, an interface that needs them is only read.
-fn check_interface(p: Project, mut screens: GameScreens, mut f: GameFaults) -> (u64, u64) {
-    if p.ui_json.trim().is_empty() || p.ui_json == "null" { return (0u64, 0u64) }
+fn check_interface(p: Project, mut screens: GameScreens, mut f: GameFaults) -> SeenInterface {
+    if p.ui_json.trim().is_empty() || p.ui_json == "null" { return SeenInterface {} }
     let before = f.len()
     let config = object_value(p.ui_json)
     check_view_settings(p, config, mut f)
@@ -55,22 +62,20 @@ fn check_interface(p: Project, mut screens: GameScreens, mut f: GameFaults) -> (
     if !names_word(source, "view") {
         f.error("ui_compile_error", "ui/game.jsx", "The code has no function view(ui), so there is nothing to show", "Add function view(ui) that returns a <screen>.")
     }
-    let controls = 0u64
-    let opened = 0u64
+    let out = SeenInterface {}
     let seen = std.Set.new<str>()
     if f.len() == before {
         match move screens_of(p, config, mut screens) {
             .Ok(walk) => {
                 f.tell_walk(walk)
-                controls = walk.controls
-                opened = walk.screens
                 seen = std.mem.replace(mut walk.seen, std.Set.new<str>())
+                out = SeenInterface { controls: walk.controls, screens: walk.screens, unopened: move walk.unopened }
             }
             .Err(why) => f.warning("interface_unchecked", "ui/game.jsx", "Nobody has opened the screens of the interface. ${why}", "Try them with ui.test.")
         }
     }
-    controls += check_elements(code, source, css, names_word(source, "handle"), seen, mut f)
-    (controls, opened)
+    check_elements(code, source, css, names_word(source, "handle"), seen, mut out, mut f)
+    move out
 }
 
 priv fn GameFaults.tell_walk(mut f: GameFaults, walk: pe_menu.ScreenWalk) {
@@ -85,22 +90,22 @@ priv fn GameFaults.tell_walk(mut f: GameFaults, walk: pe_menu.ScreenWalk) {
 }
 
 /// The screens of a menu that is a package of its own. It is opened like any other once a host has built it.
-priv fn open_menu(p: Project, config: std.json.Value, mut screens: GameScreens, before: u64, mut f: GameFaults) -> (u64, u64) {
+priv fn open_menu(p: Project, config: std.json.Value, mut screens: GameScreens, before: u64, mut f: GameFaults) -> SeenInterface {
     let name = (j_opt_str(config, "entry") ?? "").replace("venom:", "")
     if screens.menu_broken {
         f.error("ui_compile_error", "ui/config.json", "The menu '${name}' cannot be built and loaded. ${screens.no_menu}", "Repair what it names, then check again.")
-        return (0u64, 0u64)
+        return SeenInterface {}
     }
     if screens.menu.is_empty() {
         f.warning("interface_unchecked", "ui/config.json", "Nobody has opened the screens of the menu '${name}'. ${screens.no_menu}", "Put the package beside the project or name it in link.json, and check with the engine on this computer.")
-        return (0u64, 0u64)
+        return SeenInterface {}
     }
-    if f.len() != before { return (0u64, 0u64) }
+    if f.len() != before { return SeenInterface {} }
     match move screens_of(p, config, mut screens) {
-        .Ok(walk) => { f.tell_walk(walk); (walk.controls, walk.screens) }
+        .Ok(walk) => { f.tell_walk(walk); SeenInterface { controls: walk.controls, screens: walk.screens, unopened: move walk.unopened } }
         .Err(why) => {
             f.warning("interface_unchecked", "ui/config.json", "Nobody has opened the screens of the menu '${name}'. ${why}", "Open them with `pe play` and look at runtime.ui.")
-            (0u64, 0u64)
+            SeenInterface {}
         }
     }
 }
@@ -247,10 +252,10 @@ priv fn ui_css_hides_id(css: str, id: str) -> bool {
 }
 
 /// Looks at the elements that the code writes down, except for those that `seen` has the place of.
-priv fn check_elements(code: str, source: str, css: str, has_handle: bool, seen: std.Set<str>, mut f: GameFaults) -> u64 {
+priv fn check_elements(code: str, source: str, css: str, has_handle: bool, seen: std.Set<str>, mut out: SeenInterface, mut f: GameFaults) {
     let all = Vec.new<ViewElement>()
     collect_elements(code, mut all, 0u64)
-    let used = 0u64
+    let walked = out.screens > 0u64
     let seen_ids = std.Set.new<str>()
     for i in 0u64..all.len() {
         let e = all[i]
@@ -261,10 +266,13 @@ priv fn check_elements(code: str, source: str, css: str, has_handle: bool, seen:
         if seen.contains(e.place) { continue }
         let does = e.spread || is_one_of(e.tag, OWN_USE) || has_any(e.props, USE_PROPS)
         if !is_one_of(e.tag, USED_TAGS) && !has_any(e.props, ["action", "onPress"]) { continue }
-        used += 1u64
+        out.controls += 1u64
         let whose = if id.is_empty() { e.place.clone() } else { id.clone() }
         // A place begins with the folder already
         let target = if id.is_empty() { e.place.clone() } else { "ui/${id}" }
+        if walked {
+            out.unopened.push(pe_menu.Unopened { place: target.clone(), why: "None of the opened screens shows this control. It was only read in the code." })
+        }
         if !does {
             f.error("dead_ui_control", target, "Interactive UI node '${whose}' (<${e.tag}>) has no action or event handler", "Attach onPress, action, onChange, or another handler prop and handle it in handle(event, state, ui).")
         } else if has_handle && !e.spread {
@@ -295,7 +303,6 @@ priv fn check_elements(code: str, source: str, css: str, has_handle: bool, seen:
             f.warning("ui_missing_label", target, "Interactive UI node '${whose}' (<${e.tag}>) has no visible text or aria-label", "Provide inner text or an aria-label attribute for accessibility and automation.")
         }
     }
-    used
 }
 
 priv fn has_any(props: pe_codec.SortedMap<str>, names: [str]) -> bool {

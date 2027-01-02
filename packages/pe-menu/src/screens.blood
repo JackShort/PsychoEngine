@@ -42,8 +42,15 @@ pub struct LostText {
     pub unfit: [Option<([u32; 2], [u32; 2])>; 3]
 }
 
+/// A part of an interface that nobody has looked at, and why.
+pub struct Unopened {
+    pub place: str
+    pub why: str
+}
+
 pub struct ScreenWalk {
     pub faults: Vec<ScreenFault>
+    pub unopened: Vec<Unopened>
     /// The worst first
     pub lost: Vec<LostText>
     /// How many controls it looked at
@@ -306,6 +313,8 @@ priv fn Walker.phase<H: DynamicMenuHost>(mut w: Walker, trial: Trial, phase: str
         // there says nothing about the game.
         if phase == "menu" || phase == "playing" {
             w.tell("error", "ui_runtime_error", "ui/phase/${phase}", "The interface fails on the first screen of phase '${phase}': ${why}", "Look for what the view in ${w.home} reads before it is there${if w.jsx { ", with ui.test and this phase in its model" } else { "" }}.")
+        } else {
+            w.walk.unopened.push(Unopened { place: "ui/phase/${phase}", why: "The view fails on its first screen. That is no fault yet, since it may read what only a played game has: ${why}" })
         }
         return .Ok(())
     }
@@ -327,7 +336,12 @@ priv fn Walker.phase<H: DynamicMenuHost>(mut w: Walker, trial: Trial, phase: str
         // The same controls lead to the same screens
         if nth > 0u64 && !w.sets.insert(std.text.join(w.controls(), "\n")) { continue }
         for id in w.controls() {
-            if presses == WALKED_PRESSES { break }
+            if presses == WALKED_PRESSES {
+                if w.told.insert("pressed ${phase}") {
+                    w.walk.unopened.push(Unopened { place: "ui/phase/${phase}", why: "It has more controls than the ${WALKED_PRESSES} that are pressed in one phase" })
+                }
+                break
+            }
             presses += 1u64
             match w.press(from, model, id, menu) {
                 .Works => { works.insert(id.clone()); w.fine.insert("dead_ui_control ui/${id}") }
@@ -387,7 +401,7 @@ pub fn Trial.walk_screens_with<H: DynamicMenuHost>(
         jsx: menu is .None
         sets: std.Set.new<str>(), texts: std.Set.new<str>(), told: std.Set.new<str>()
         maybe: Vec.new<ScreenFault>(), fine: std.Set.new<str>()
-        walk: ScreenWalk { faults: Vec.new<ScreenFault>(), lost: Vec.new<LostText>(), controls: 0u64, screens: 0u64, seen: std.Set.new<str>() }
+        walk: ScreenWalk { faults: Vec.new<ScreenFault>(), unopened: Vec.new<Unopened>(), lost: Vec.new<LostText>(), controls: 0u64, screens: 0u64, seen: std.Set.new<str>() }
     }
     for phase in WALKED_PHASES {
         let before = phase == "menu" || phase == "loading"

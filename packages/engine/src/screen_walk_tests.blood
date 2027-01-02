@@ -99,7 +99,9 @@ function handle(e) { emit("go", {}) }
         let css = "#flat{width:0;height:0;padding:0;min-width:0;min-height:0} #drawer{position:absolute;left:-600px;width:400px;height:300px} #closed{display:none}"
         let answer = walked(code, css)
         told(answer, ["error zero_area_ui_node ui/flat"])
-        assert !answer.contains("ui/parked") && !answer.contains("ui/inside")
+        // Neither is wrong, but nobody has seen them
+        let .Some(rest) = after_text(answer, "\"unopened\":[") else { assert false; return }
+        assert rest.contains("ui/parked") && rest.contains("ui/inside") && !rest.contains("ui/start")
     }
 }
 
@@ -147,4 +149,30 @@ function view(ui) {
         told(answer, [])
         assert part_of(answer, "verdict") == "pass"
     }
+}
+
+test "what nobody could open is named with the reason" {
+    provide { std.sys.SystemFs } {
+        let code = r##"function handle(e, s, ui) { if (e.action === "again") command("again", {}) }
+function ranks(n) { let all = 0; while (n !== 0) { all += n; n -= 2 } return all }
+function view(ui) {
+  if (ui.game.phase === "result") return <screen id="end"><text>{ranks(1)}</text></screen>
+  return <screen id="hud">
+    <label>Three are left</label>
+    {ui.game.boss && <button id="taunt" action="again">Taunt</button>}
+  </screen>
+}
+"##
+        let answer = walked(code, "button{width:90px;height:30px}")
+        told(answer, [])
+        let .Some(rest) = after_text(answer, "\"unopened\":[") else { std.test.assert_eq(answer, "", "what was not opened"); return }
+        std.test.assert_eq(rest, rest.contains("\"place\":\"ui/phase/result\"") && rest.contains("only a played game has"), true)
+        assert rest.contains("\"place\":\"ui/taunt\"") && rest.contains("None of the opened screens shows this control")
+        assert !rest.contains("ui/phase/menu")
+    }
+}
+
+priv fn after_text(all: str, start: str) -> Option<str> {
+    let parts = all.split(start)
+    if parts.len() < 2u64 { .None } else { .Some(parts[1u64].clone()) }
 }

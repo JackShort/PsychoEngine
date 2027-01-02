@@ -33,13 +33,13 @@ Both operations are exposed through the `pe` CLI, authoring scripts, and the MCP
    - Resolves the controls as the players do: `ui.presentation.controls`, or else `play.controls`. If both are there, `unread_controls` warns that nobody reads the second.
    - Catches conflicting or invalid bindings (`control_binding_error`), fields that no player knows (`unread_control_field`), declared actions/axes with zero bound keys/buttons/mouse/axes (`unmapped_control_action`), and gameplay scripts reading inputs that are not mapped in declared controls.
 4. **Portable UI Interactive Nodes (`checks.ui`)**:
-   - Opens the [portable interface](portable-ui.md) with its own fonts and pictures in the phases `menu`, `loading`, `playing`, `paused` and `result`, and presses up to 64 controls in each, at most four one after another. `menu` and `loading` get the state that the project opens with, the others what the rules show after the second that the check has played. `screens` has the number of screens that it saw.
+   - Opens the [portable interface](portable-ui.md) with its own fonts and pictures in the phases `menu`, `loading`, `playing`, `paused` and `result`, and presses up to 64 controls in each, at most four one after another. `menu` and `loading` get the state that the project opens with, the others what the rules show after the second that the check has played. `screens` has the number of screens that it saw, `checked` the number of controls on them. `unopened` names what it did not get to with the reason: a phase after the start whose view fails, which can be right as long as nobody has played, one with too many controls to press, and a control in the code that is on none of the screens.
    - A [menu in a package](portable-ui.md#compiled-venom-menus-venompkg) is built, loaded and opened in the same way. The check finds it where the player does: beside the project or in `link.json`. One that cannot be built is the error `ui_compile_error` at `ui/config.json`.
    - `dead_ui_control`: a control has no handler, or a press gives no command and changes nothing in any phase. `ui_runtime_error`: the code fails on a first screen or after a press.
    - `occluded_ui_node`, `zero_area_ui_node`, `unfocusable_ui_node`: something covers a control, it takes no room, or the keyboard does not get to it. A control that is right on one of the screens is not told.
    - `ui_missing_label`: a control has no text and no `aria-label`.
    - Draws each screen at pixel ratios 1, 2 and 3 and warns about those that lose text (`ui_dropped_draws`, at `ui/PHASE/SCREEN`). See [text lost to full pages](portable-ui.md#text-lost-to-full-pages).
-   - Controls on screens that it does not get to are only read in the code.
+   - Controls on screens that it does not get to are only read in the code. A compiled menu has no such code, so of its later screens only the phases can be named.
 
 ### What a warning stands for
 
