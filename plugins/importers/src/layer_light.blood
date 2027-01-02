@@ -1,0 +1,107 @@
+/// The light that a material gives off, below and from its layers. An opaque layer hides what glows below it, a layer
+/// without a color of its own lets it through, and one that glows adds its light to the rest.
+namespace pe_importers
+
+struct LayerLight {
+    /// Linear light at each texel. Empty when neither the material nor a layer gives off any.
+    light: Vec<[f32; 3]>
+    /// Whether a layer has changed any of it
+    changed: bool
+}
+
+/// `emissive` and `glow` are the picture and the factor of the material.
+fn LayerLight.of(emissive: Option<view DecodedModelImage>, glow: [f32; 3], layers: [LayerSource], edge: u32) -> LayerLight {
+    let own = glow[0u64] > 0.0f32 || glow[1u64] > 0.0f32 || glow[2u64] > 0.0f32
+    let wanted = own
+    for l in layers { if l.glows() { wanted = true } }
+    if !wanted { return LayerLight { light: [], changed: false } }
+    let many = edge.to_u64() * edge.to_u64()
+    if emissive is .Some(p) && own {
+        let (img, linear) = (if p.width < edge { grown(p, edge) } else { fitted(p, edge) }, linear_bytes())
+        let light = Vec.with_capacity<[f32; 3]>(many)
+        for i in 0u64..many {
+            let o = 4u64 * i
+            light.push([linear[img.rgba[o].to_u64()] * glow[0u64], linear[img.rgba[o + 1u64].to_u64()] * glow[1u64], linear[img.rgba[o + 2u64].to_u64()] * glow[2u64]])
+        }
+        return LayerLight { light: move light, changed: false }
+    }
+    LayerLight { light: Vec.filled<[f32; 3]>(many, glow), changed: false }
+}
+
+/// Lays one layer over the light below it. `covered` is how much of each texel it hides.
+fn LayerLight.lay(mut g: LayerLight, w: PaintWork, covered: [f32], picture: Option<view LayerLook>) {
+    if g.light.is_empty() { return }
+    let l = w.mask.layer
+    let (hides, glows) = (l.covers(), l.glows())
+    if !hides && !glows { return }
+    for i in 0u64..covered.len() {
+        let cover = covered[i]
+        if cover <= 0.0f32 { continue }
+        let below = g.light[i]
+        let light = below
+        if hides { for k in 0u64..3u64 { light[k] *= 1.0f32 - cover } }
+        if glows {
+            // What glows is hottest in its middle, and not the same everywhere.
+            let middle = sure((w.reach[i] - 0.5f32) * 2.0f32)
+            let own = match picture { .Some(look) => look.at(w.sites, i).color, .None => between_shades(l.glow_shades.view_of(), sure(middle + 0.35f32 * w.mask.drift(i))) }
+            let part = cover * l.glow_strength
+            light = [light[0u64] + own.x * part, light[1u64] + own.y * part, light[2u64] + own.z * part]
+        }
+        if light != below { g.light[i] = light; g.changed = true }
+    }
+}
+
+/// Gives the material its new light. Where nothing has changed, its picture keeps its bytes as long as the factor of the
+/// material is enough for the brightest place.
+fn LayerLight.finish(move g: LayerLight, mut maps: SurfaceImages, mut finish: art.Finish, edge: u32) {
+    if !g.changed { return }
+    let most = finish.glow
+    for c in g.light { for k in 0u64..3u64 { if c[k] > most[k] { most[k] = c[k] } } }
+    let (table, rgba) = (stored_bytes(), Vec.with_capacity<u8>(g.light.len() * 4u64))
+    for c in g.light {
+        for k in 0u64..3u64 { rgba.push(if most[k] > 0.0f32 { stored(table.view_of(), c[k] / most[k]) } else { 0u8 }) }
+        rgba.push(255u8)
+    }
+    for k in 0u64..3u64 { most[k] = pe_math.f32_min(most[k], 4096.0f32) }
+    finish.glow = most
+    maps.emissive = .Some(DecodedModelImage { width: edge, height: edge, rgba: move rgba })
+}
+
+/// How much of each wave length the eye takes as red, green and blue, as sums of bells (Wyman, Sloan and Shirley 2013).
+priv fn eye(nm: f32) -> pe_math.Vec3 {
+    let bell = |middle: f32, below: f32, above: f32| -> f32 { let t = (nm - middle) / (if nm < middle { below } else { above }); pe_math.libm_exp_f32(-0.5f32 * t * t) }
+    pe_math.Vec3.new(
+        1.056f32 * bell(599.8f32, 37.9f32, 31.0f32) + 0.362f32 * bell(442.0f32, 16.0f32, 26.7f32) - 0.065f32 * bell(501.1f32, 20.4f32, 26.2f32)
+        0.821f32 * bell(568.8f32, 46.9f32, 40.5f32) + 0.286f32 * bell(530.9f32, 16.3f32, 31.1f32)
+        1.217f32 * bell(437.0f32, 11.8f32, 36.0f32) + 0.681f32 * bell(459.0f32, 26.0f32, 13.8f32)
+    )
+}
+/// The linear color of something that glows because it is this hot, in kelvin, by Planck's law. Twice as hot is many times
+/// brighter, so the values only count against each other.
+priv fn heat(kelvin: f32) -> pe_math.Vec3 {
+    let sum = pe_math.Vec3.zero()
+    for k in 0u64..81u64 {
+        let nm = 380.0f32 + 5.0f32 * k.to_f32()
+        let um = nm * 0.001f32
+        let power = 1.0f32 / (um * um * um * um * um * (pe_math.libm_exp_f32(14388.0f32 / (um * kelvin)) - 1.0f32))
+        sum = sum.add(eye(nm).scale(power))
+    }
+    pe_math.Vec3.new(
+        pe_math.f32_max(3.2406f32 * sum.x - 1.5372f32 * sum.y - 0.4986f32 * sum.z, 0.0f32)
+        pe_math.f32_max(-0.9689f32 * sum.x + 1.8758f32 * sum.y + 0.0415f32 * sum.z, 0.0f32)
+        pe_math.f32_max(0.0557f32 * sum.x - 0.204f32 * sum.y + 1.057f32 * sum.z, 0.0f32)
+    )
+}
+/// Colors for these temperatures and for those between them. The hottest reaches 1.
+fn hot_shades(kelvin: [f32]) -> Vec<[f32; 3]> {
+    let steps = if kelvin.len() > 1u64 { (kelvin.len() - 1u64) * 8u64 } else { 0u64 }
+    let (out, most): (Vec<pe_math.Vec3>, f32) = ([], 0.0f32)
+    for i in 0u64..(steps + 1u64) {
+        let (from, part) = (i / 8u64, (i % 8u64).to_f32() / 8.0f32)
+        let t = kelvin[from] + (if part > 0.0f32 { (kelvin[from + 1u64] - kelvin[from]) * part } else { 0.0f32 })
+        let c = heat(t)
+        most = pe_math.f32_max(most, pe_math.f32_max(c.x, pe_math.f32_max(c.y, c.z)))
+        out.push(c)
+    }
+    [[c.x / most, c.y / most, c.z / most] for c in out]
+}
