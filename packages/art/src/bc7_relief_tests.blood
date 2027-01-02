@@ -1,0 +1,65 @@
+namespace art
+
+/// Rough stone: two slopes that know nothing of each other, a roughness that goes along with neither, and no metal.
+priv fn rough_stone(edge: u32, seed: u64) -> Vec<u8> {
+    let (out, state) = (Vec.with_capacity<u8>((edge * edge * 4u32).to_u64()), seed)
+    for _ in 0u32..edge * edge {
+        let px = [0u8; 3]
+        for c in 0u64..3u64 {
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            px[c] = (if c == 2u64 { 170u64 + (state >> 60u64) } else { 88u64 + (state >> 57u64) % 80u64 }).to_u8()
+        }
+        out.append_copy([px[0u64], px[1u64], px[2u64], 0u8])
+    }
+    out
+}
+
+/// Mean square of what a channel is off after a way through the blocks.
+priv fn off_by(px: [u8], edge: u32, relief: bool, channel: u64) -> f64 {
+    let blocks = Vec.filled<u8>(bc7_encoded_bytes(edge, edge), 0u8)
+    let n = blocks.len()
+    if relief { bc7_encode_relief_into(px, edge, edge, mut blocks.items.slice_mut(0u64, n)) } else { bc7_encode_rgba_into(px, edge, edge, mut blocks.items.slice_mut(0u64, n)) }
+    let (got, sum, at) = (decode_blocks_rgba(blocks.view_of(), edge, edge, .Bc7), 0.0f64, channel)
+    while at < px.len() {
+        let d = got[at].to_f64() - px[at].to_f64()
+        sum += d * d
+        at += 4u64
+    }
+    sum / (px.len() / 4u64).to_f64()
+}
+
+test "the two slopes of rough stone keep apart in a block" {
+    let px = rough_stone(64u32, 11u64)
+    for c in 0u64..2u64 {
+        let (line, relief) = (off_by(px.view_of(), 64u32, false, c), off_by(px.view_of(), 64u32, true, c))
+        std.test.assert_eq("slope ${c}: ${line} on a common line, ${relief} on two", relief < 0.35 * line, true)
+    }
+    std.test.assert_eq("roughness off by ${off_by(px.view_of(), 64u32, true, 2u64)}", off_by(px.view_of(), 64u32, true, 2u64) < 24.0, true)
+    std.test.assert_eq("metal off by ${off_by(px.view_of(), 64u32, true, 3u64)}", off_by(px.view_of(), 64u32, true, 3u64) < 1.0, true)
+}
+
+test "a surface without slopes keeps the blocks it had" {
+    verify.property(seed: 20270102u64, trials: 64u64) { mut t =>
+        let px: [[u8; 4]; 16] = [[128u8, 128u8, 0u8, 0u8]; 16]
+        for k in 0u64..16u64 { px[k][2u64] = t.draw<u8>() }
+        bc7_encode_relief_block(px) == bc7_encode_block(px)
+    }
+}
+
+test "no block is further off than on a common line" {
+    verify.property(seed: 20270103u64, trials: 400u64) { mut t =>
+        // Slopes that go together, slopes that don't, and edges between two flat halves
+        let (kind, px) = (t.uint_span(0u64, 2u64), [[0u8; 4]; 16])
+        let (a, b) = ([t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()], [t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()])
+        for k in 0u64..16u64 {
+            let w = t.uint_span(0u64, 15u64).to_i32()
+            for c in 0u64..4u64 {
+                px[k][c] = if kind == 0u64 { ((a[c].to_i32() * (15i32 - w) + b[c].to_i32() * w) / 15i32).to_u8() }
+                    else if kind == 1u64 { if k % 4u64 < 2u64 { a[c] } else { b[c] } }
+                    else { t.draw<u8>() }
+            }
+        }
+        // A few levels more where rounding differs
+        relief_error(bc7_encode_relief_block(px), px) <= 1.05f32 * relief_error(bc7_encode_block(px), px) + 64.0f32
+    }
+}
