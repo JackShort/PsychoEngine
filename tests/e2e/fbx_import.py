@@ -128,8 +128,7 @@ def run(engine, work):
         said = json.dumps(report)
         assert report['triangles'] == 2, report
         assert 'paint names the color picture gone.png' in said, said
-        size = [b - a for a, b in zip(report['bounds']['min'], report['bounds']['max'])]
-        assert max(abs(x - y) for x, y in zip(size, (1, 2, 0))) < 1e-4, size
+        assert max(abs(x - y) for x, y in zip(report['size'], (1, 2, 0))) < 1e-4, report['size']
         assert [c['name'] for c in report['clips']] == ['Slide'], report['clips']
         print(name, asset['bytes'], 'bytes')
 
@@ -153,7 +152,7 @@ def run(engine, work):
     # Many small files, each a little different, so that none is read for another
     files = [PLATE.replace(b'200,0,0,200', b'%d,0,0,%d' % (200 + i, 200 + i)) for i in range(40)]
     began = time.monotonic()
-    batch = client('import.batch', items=[dict(file=f'{i}.fbx', text=f.decode()) for i, f in enumerate(files)])
+    batch = client('import.batch', items=[dict(file=f'{i}.fbx', text=f.decode()) for i, f in enumerate(files)], requestKey='many')
     assert batch['succeeded'] == 40 and len({r['digest'] for r in batch['rows']}) == 40, batch
     print(f'40 files in one batch: {time.monotonic() - began:.2f} s')
 

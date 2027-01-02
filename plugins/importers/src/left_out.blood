@@ -1,0 +1,84 @@
+/// What a selection of meshes leaves behind. A file with hundreds of pieces for one figure has a skin for each of
+/// them, and every figure in a game would pose them all.
+namespace pe_importers
+
+/// Hides the meshes of the nodes that are not `visible`, and says which nodes they were on.
+fn hide_meshes(mut scene: ImportedScene, visible: [bool]) -> Vec<bool> {
+    let hidden = Vec.filled<bool>(scene.nodes.len(), false)
+    for i in 0u64..scene.nodes.len() {
+        if !visible[i] && scene.nodes[i].mesh is .Some(_) { hidden[i] = true; scene.nodes[i].mesh = .None }
+    }
+    move hidden
+}
+
+/// Takes out the skins that no mesh has, and the nodes whose mesh is `hidden`, unless something hangs from them, a skin
+/// or a clip moves them. Other nodes stay, since a game may hold on to them by name.
+fn drop_unused(mut scene: ImportedScene, hidden: [bool]) {
+    if !(for h in hidden { if h { break true } } else { false }) { return }
+    let worn = Vec.filled<bool>(scene.skins.len(), false)
+    for m in scene.meshes { if m.skin_index is .Some(k) && k.to_u64() < worn.len() { worn[k.to_u64()] = true } }
+    let n = scene.nodes.len()
+    let needed = [!h for h in hidden]
+    for k in 0u64..worn.len() { if worn[k] { for j in scene.skins[k].joints { needed[j.to_u64()] = true } } }
+    for clip in scene.animations { for ch in clip.channels { needed[ch.node.to_u64()] = true } }
+    for i in 0u64..n {
+        if !needed[i] { continue }
+        let above = scene.nodes[i].parent
+        for _k in 0u64..n {
+            let .Some(p) = above else { break }
+            needed[p.to_u64()] = true
+            above = scene.nodes[p.to_u64()].parent
+        }
+    }
+    let (node_to, skin_to) = (numbers_of(needed.view_of()), numbers_of(worn.view_of()))
+    let skins = std.mem.replace(mut scene.skins, Vec.new<SkinData>())
+    let at = 0u64
+    for skin in move skins {
+        if worn[at] {
+            for j in 0u64..skin.joints.len() { skin.joints[j] = node_to[skin.joints[j].to_u64()] }
+            scene.skins.push(move skin)
+        }
+        at += 1u64
+    }
+    let nodes = std.mem.replace(mut scene.nodes, Vec.new<SceneNode>())
+    at = 0u64
+    for node in move nodes {
+        if needed[at] {
+            if node.parent is .Some(p) { node.parent = .Some(node_to[p.to_u64()]) }
+            node.skin = match node.skin { .Some(k) => if k.to_u64() < worn.len() && worn[k.to_u64()] { .Some(skin_to[k.to_u64()]) } else { .None }, .None => .None }
+            scene.nodes.push(move node)
+        }
+        at += 1u64
+    }
+    for m in 0u64..scene.meshes.len() {
+        if scene.meshes[m].skin_index is .Some(k) && k.to_u64() < worn.len() { scene.meshes[m].skin_index = .Some(skin_to[k.to_u64()]) }
+        if scene.meshes[m].node_index is .Some(i) { scene.meshes[m].node_index = .Some(node_to[i.to_u64()]) }
+    }
+    for c in 0u64..scene.animations.len() {
+        for k in 0u64..scene.animations[c].channels.len() {
+            scene.animations[c].channels[k].node = node_to[scene.animations[c].channels[k].node.to_u64()]
+        }
+    }
+}
+
+/// The numbers that those which stay get.
+priv fn numbers_of(stays: [bool]) -> Vec<u32> {
+    let next = 0u32
+    let out = Vec.with_capacity<u32>(stays.len())
+    for s in stays { out.push(next); if s { next += 1u32 } }
+    move out
+}
+
+/// Refuses a selector of `settings[key]` that finds no node, with the names that come closest. `found` says so for each.
+fn check_selectors(scene: ImportedScene, settings: std.json.Value, key: str, found: |std.json.Value| -> bool) fails { ImportError } {
+    let .Some(told) = settings.get_view(key) else { return }
+    let all: Vec<std.json.Value> = match told { .List { items } => [items[i].clone() for i in 0u64..items.len()], .Null => [], _ => [told.to_owned()] }
+    for one in all {
+        if found(one) { continue }
+        let names = [node.name.clone() for node in scene.nodes if node.mesh is .Some(_) && !node.name.is_empty()]
+        let start = ascii_lower(one.as_str() ?? "").split("_")
+        let near = [name.clone() for name in names if !start.is_empty() && !start[0u64].is_empty() && ascii_lower(name).starts_with(start[0u64])]
+        let (many, shown) = if near.is_empty() { ("The meshes are", names.view_of()) } else { ("Similar ones are", near.view_of()) }
+        fail .InvalidData { reason: "settings.$key names no node with ${std.json.encode(one)}. $many ${said_names(shown)}" }
+    }
+}

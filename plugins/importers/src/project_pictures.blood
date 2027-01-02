@@ -1,0 +1,144 @@
+/// The pictures that lie anywhere in the project. Most sets come with models that name them by a path on the computer of
+/// their maker, or not at all, and with folders of pictures that are called like the materials.
+namespace pe_importers
+
+/// Asks the host for the paths of all pictures in the project. What it brings begins with the folder of the model.
+pub const PICTURES_WANTED: str = "pictures:"
+/// Where sets keep the pictures of their models
+priv const PICTURE_FOLDERS: str = " textures texture maps materials images pictures "
+
+struct ProjectPictures {
+    /// The folder of the model, in its parts
+    folder: Vec<str>
+    paths: Vec<str>
+}
+
+fn ProjectPictures.of(brought: Option<view pe_codec.SortedMap<Vec<u8>>>) -> Option<ProjectPictures> {
+    let .Some(all) = brought else { return .None }
+    let .Some(raw) = all.get_view(PICTURES_WANTED) else { return .None }
+    let lines = std.text.from_utf8_lossy(raw.view_of()).split("\n")
+    .Some(ProjectPictures { folder: folders_of(lines[0u64]), paths: [lines[i].clone() for i in 1u64..lines.len() if !lines[i].is_empty()] })
+}
+
+priv fn folders_of(path: str) -> Vec<str> { [part.clone() for part in ascii_lower(path.replace("\\", "/")).split("/") if !part.is_empty() && part != "."] }
+
+/// How many parts two paths share from their start.
+priv fn shared(a: [str], b: [str]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0u64..n { if a[i] != b[i] { return i } }
+    n
+}
+priv fn shared_end(a: [str], b: [str]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0u64..n { if a[a.len() - 1u64 - i] != b[b.len() - 1u64 - i] { return i } }
+    n
+}
+priv fn is_read(path: str) -> bool { PICTURE_ENDINGS.contains(" ${file_ending(ascii_lower(path))} ") }
+
+/// The pictures with the name that a model tells, or with that name and another ending. Of several it is the one whose
+/// folders are most like those in the name, and then the nearest to the model. It gives all that are equally good.
+fn ProjectPictures.named(all: ProjectPictures, told: str) -> Vec<str> {
+    let parts = folders_of(told)
+    if parts.is_empty() { return [] }
+    let leaf = parts[parts.len() - 1u64]
+    let best = Vec.new<str>()
+    let most = (false, 0u64, 0u64)
+    for path in all.paths {
+        if !is_read(path) || picture_stem(path) != picture_stem(leaf) { continue }
+        let own = folders_of(path)
+        let now = (own[own.len() - 1u64] == leaf, shared_end(own.view_of(), parts.view_of()), shared(own.view_of(), all.folder.view_of()))
+        let order = if now.0 != most.0 { if now.0 { 1i32 } else { -1i32 } } else if now.1 != most.1 { if now.1 > most.1 { 1i32 } else { -1i32 } } else if now.2 != most.2 { if now.2 > most.2 { 1i32 } else { -1i32 } } else { 0i32 }
+        if best.is_empty() || order > 0i32 { best = [path.clone()]; most = now } else if order == 0i32 { best.push(path.clone()) }
+    }
+    move best
+}
+
+/// A picture of this name that no import reads, such as a layered one.
+fn ProjectPictures.unread(all: ProjectPictures, told: str) -> Option<str> {
+    for path in all.paths { if !is_read(path) && picture_stem(path) == picture_stem(told) { return .Some(path.clone()) } }
+    .None
+}
+
+/// Whether a picture belongs to the set of the model by its place: below its folder, or in a folder for pictures beside
+/// that or beside one of those above it.
+priv fn ProjectPictures.near(all: ProjectPictures, own: [str]) -> bool {
+    let same = shared(own, all.folder.view_of())
+    if same == all.folder.len() && (same > 1u64 || own.len() == same + 1u64) { return true }
+    own.len() > same + 1u64 && PICTURE_FOLDERS.contains(" ${own[same]} ")
+}
+
+/// The words of a name, without what tools put before and behind the name of a material.
+priv fn words_of(name: str) -> Vec<str> {
+    let words = Vec.new<str>()
+    let raw: [u8] = ascii_lower(name)
+    let from = 0u64
+    for i in 0u64..(raw.len() + 1u64) {
+        if i < raw.len() && raw[i] != 95u8 && raw[i] != 45u8 && raw[i] != 32u8 && raw[i] != 46u8 { continue }
+        if i > from { words.push(std.text.from_utf8_lossy(raw[from..i])) }
+        from = i + 1u64
+    }
+    if words.len() > 1u64 && " t tx tex m mi mat ".contains(" ${words[0u64]} ") { words = [words[i].clone() for i in 1u64..words.len()] }
+    let dot = str_rfind_byte(name, 46u8)
+    if dot is .Some(at) && words.len() > 1u64 && raw.len() == at + 4u64 && (for c in raw[at + 1u64..raw.len()] { if c < 48u8 || c > 57u8 { break false } } else { true }) { words.truncate(words.len() - 1u64) }
+    move words
+}
+
+/// Whether the words of `set` stand in `own` one after the other.
+priv fn holds(own: [str], set: [str]) -> bool {
+    if set.is_empty() || set.len() > own.len() { return false }
+    for at in 0u64..(own.len() - set.len() + 1u64) {
+        if (for i in 0u64..set.len() { if own[at + i] != set[i] { break false } } else { true }) { return true }
+    }
+    false
+}
+
+/// The picture near the model that is called like the material: `Coat_Albedo` for `Coat`, or the only color in a folder
+/// `Coat`, or `Coat_Albedo` for `Soldier_Coat`. Nothing when two are equally good.
+fn ProjectPictures.called(all: ProjectPictures, material: str, slot: str) -> Option<str> {
+    let own = words_of(material)
+    let whole = std.text.join(own, "")
+    if whole.len() < 3u64 { return .None }
+    let best: Option<(u64, u64, u64, u64, str)> = .None
+    let (chosen, twice) = ("", false)
+    let inside = Vec.new<(str, str)>()
+    for path in all.paths {
+        if !is_read(path) { continue }
+        let .Some((place, set)) = set_of(path, slot) else { continue }
+        // A mask may be one of many things, and it would cut holes
+        if slot == "alpha" && picture_stem(path).ends_with("_mask") { continue }
+        let parts = folders_of(path)
+        if !all.near(parts.view_of()) { continue }
+        let words = words_of(set)
+        let joined = std.text.join(words, "")
+        if parts.len() > 1u64 && std.text.join(words_of(parts[parts.len() - 2u64]), "") == whole { inside.push((joined.clone(), path.clone())) }
+        let fits = if joined == whole { 2u64 } else if joined.len() >= 4u64 && holds(own.view_of(), words.view_of()) { 1u64 } else { continue }
+        let now = (fits, joined.len(), 1_000u64 - place, size_told(path) * 64u64 + shared(parts.view_of(), all.folder.view_of()), joined.clone())
+        if best is .Some((f, l, p, s, before)) {
+            let order = if f != fits { f < fits } else if l != now.1 { l < now.1 } else if before != joined { twice = true; continue } else if p != now.2 { p < now.2 } else { s < now.3 }
+            if !order { continue }
+            if f != fits || l != now.1 { twice = false }
+        }
+        best = .Some(move now)
+        chosen = path.clone()
+    }
+    if best is .Some((2u64, _, _, _, _)) { return .Some(chosen) }
+    if !inside.is_empty() && !(for (set, _) in inside { if set != inside[0u64].0 { break true } } else { false }) {
+        let largest = 0u64
+        for i in 1u64..inside.len() { if size_told(inside[i].1) > size_told(inside[largest].1) { largest = i } }
+        return .Some(inside[largest].1.clone())
+    }
+    if chosen.is_empty() || twice { .None } else { .Some(chosen) }
+}
+
+/// The size that the name of a picture tells, as in `Coat_Albedo_4k`.
+priv fn size_told(name: str) -> u64 {
+    let stem = picture_stem(name)
+    for (ending, size) in [("8k", 8u64), ("4k", 4u64), ("2k", 2u64), ("1k", 1u64)] { if stem.ends_with("_$ending") || stem.ends_with("-$ending") { return size } }
+    0u64
+}
+
+/// The first eight names of a list, and how many more there are.
+fn said_names(names: [str]) -> str {
+    let few = [name.clone() for name in names[0u64..std.num.min(8u64, names.len())]]
+    if names.len() <= 8u64 { std.text.join(few, ", ") } else { "${std.text.join(few, ", ")} and ${names.len() - 8u64} more" }
+}
