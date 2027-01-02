@@ -46,8 +46,8 @@ pub fn import_selected_scene(
     if setting_given(settings, "file") && !(settings.get_view("file") is .Some(.Str { .. })) { fail .InvalidData { reason: "settings.file must be a string" } }
     let chosen = mo_json_str(settings, "file", "")
     let zipped = !is_alembic_source(file, bytes) && detect_format(file, bytes) is .Zip
+    let archive = if zipped { parse_zip_archive(bytes, limits.max_file_bytes)? } else { ArchiveMap.new() }
     let scene = if zipped {
-        let archive = parse_zip_archive(bytes, limits.max_file_bytes)?
         let models = zip_models(archive)
         if chosen.is_empty() {
             if models.is_empty() { fail .InvalidFormat { reason: "ZIP archive contains no supported 3D model file" } }
@@ -66,34 +66,51 @@ pub fn import_selected_scene(
         if !chosen.is_empty() && file_basename(chosen) != file_basename(file) {
             fail .InvalidData { reason: "settings.file ${chosen} selects a file in a ZIP, and ${file} is none" }
         }
-        // Files beside the model may name further ones, so that it is read again with each of them
-        let near = ArchiveMap.new()
-        near.whole = false
-        let first = true
-        let whole = ImportedScene.new(.Gltf, file)
-        while true {
-            let missing = match try selected_scene(file, bytes, if first { .None } else { .Some(near) }, settings, limits, brought) {
-                .Ok(ready) => { whole = move ready; break }
-                .Err(.Beside { names }) => { if near.whole { fail .Beside { names: move names } }; move names }
-                .Err(e) => fail e
-            }
-            first = false
-            let came = false
-            for name in missing {
-                let found: Option<view Vec<u8>> = match brought { .Some(all) => all.get_view(name), .None => .None }
-                match found {
-                    .Some(there) => if !there.is_empty() { let _ = near.files.insert(name.clone(), there.to_owned()); came = true }
-                    .None => if asks { whole.wants.push(name.clone()) }
-                }
-            }
-            if !whole.wants.is_empty() { return move whole }
-            if !came { near.whole = true }
-        }
+        let whole = scene_with_files(file, "", bytes, settings, limits, brought, asks)?
+        if !whole.wants.is_empty() { return move whole }
         give_pictures(mut whole, file, settings, .None, brought, asks)?
         move whole
     }
-    if !import_preparation(settings) { select_import_clips(mut scene, settings)? }
+    if !import_preparation(settings) && settings.get_view("clips") is .Some(wanted) && !(wanted is .Null) { select_clips(mut scene, wanted, "settings.clips")? }
+    if scene.meshes.is_empty() && scene.animations.len() == 1u64 { scene.animations[0u64].name = clip_stem(scene.source_file) }
+    join_clip_files(mut scene, settings, limits, archive, brought, asks)?
     move scene
+}
+
+/// A scene with the files beside it that hold its geometry. They may name further ones, so it is read again with each of
+/// them. `folder` is where the file lies, seen from the one that the import began with.
+fn scene_with_files(
+    file: str, folder: str, bytes: [u8], settings: std.json.Value, limits: ImportLimits,
+    brought: Option<view pe_codec.SortedMap<Vec<u8>>>, asks: bool,
+) -> ImportedScene fails { ImportError } {
+    let near = ArchiveMap.new()
+    near.whole = false
+    let first = true
+    while true {
+        let missing = match try selected_scene(file, bytes, if first { .None } else { .Some(near) }, settings, limits, brought) {
+            .Ok(ready) => return move ready
+            .Err(.Beside { names }) => { if near.whole { fail .Beside { names: move names } }; move names }
+            .Err(e) => fail e
+        }
+        first = false
+        let came = false
+        let wants = Vec.new<str>()
+        for name in missing {
+            let from = "$folder$name"
+            let found: Option<view Vec<u8>> = match brought { .Some(all) => all.get_view(from), .None => .None }
+            match found {
+                .Some(there) => if !there.is_empty() { let _ = near.files.insert(name.clone(), there.to_owned()); came = true }
+                .None => if asks { wants.push(from) }
+            }
+        }
+        if !wants.is_empty() {
+            let waiting = ImportedScene.new(.Gltf, file)
+            waiting.wants = move wants
+            return move waiting
+        }
+        if !came { near.whole = true }
+    }
+    ImportedScene.new(.Gltf, file)
 }
 
 priv fn selected_scene(
@@ -114,10 +131,8 @@ priv fn selected_scene(
         parse_gltf_scene(file, bytes, archive, limits, PureFallbackCodecSeam {}, .None, .Some(settings))?
     } else {
         let whole = import_scene_auto(file, bytes, archive, limits, PureFallbackCodecSeam {}, brought)?
-        if whole.meshes.is_empty() {
-            let holds = if whole.animations.is_empty() { "no mesh" } else { "no mesh, only the clip ${whole.animations[0u64].name}. Export it together with a figure that it moves, and take it from there with settings.retarget" }
-            fail .InvalidData { reason: "${file} holds $holds" }
-        }
+        if whole.meshes.is_empty() && whole.animations.is_empty() { fail .InvalidData { reason: "${file} holds neither a mesh nor a clip" } }
+        if whole.meshes.is_empty() && !picks { return move whole }
         if format is .FbxBinary || format is .FbxAscii {
             let ids = Vec.new<i64>()
             let visible = fab_node_mask(whole, ids.view_of(), settings)?
@@ -125,7 +140,7 @@ priv fn selected_scene(
         } else if picks { fail .InvalidData { reason: "settings.nodes, excludeNodes and allNodes select in a glTF, GLB or FBX file, and ${file} is none" } }
         move whole
     }
-    if scene.meshes.is_empty() {
+    if scene.meshes.is_empty() && (picks || scene.animations.is_empty()) {
         fail .InvalidData { reason: "no mesh of ${file} is selected. Collision meshes such as UCX_Tree are left out unless settings.allNodes is true" }
     }
     move scene
@@ -145,10 +160,8 @@ fn keep_visible_meshes(mut scene: ImportedScene, visible: [bool]) {
     scene.meshes = move selected
 }
 
-/// Keeps the clips that `settings.clips` names, by name or number. An empty list keeps none.
-fn select_import_clips(mut scene: ImportedScene, settings: std.json.Value) fails { ImportError } {
-    let .Some(wanted) = settings.get_view("clips") else { return }
-    if wanted is .Null { return }
+/// Keeps the clips that `wanted` names, by name or number. An empty list keeps none. `at` is where it was written.
+fn select_clips(mut scene: ImportedScene, wanted: std.json.Value, at: str) fails { ImportError } {
     let one = Vec.new<std.json.Value>()
     if wanted is .List { items } { for i in 0u64..items.len() { one.push(items[i].clone()) } } else { one.push(wanted.to_owned()) }
     let keep = Vec.filled<bool>(scene.animations.len(), false)
@@ -160,13 +173,13 @@ fn select_import_clips(mut scene: ImportedScene, settings: std.json.Value) fails
         if !found {
             let names = Vec.new<str>()
             for clip in scene.animations { names.push(clip.name.clone()) }
-            fail .InvalidData { reason: "settings.clips names no clip with ${std.json.encode(entry)}. The file has ${std.text.join(names, ", ")}" }
+            fail .InvalidData { reason: "$at names no clip with ${std.json.encode(entry)}. The file has ${std.text.join(names, ", ")}" }
         }
     }
     let all = std.mem.replace(mut scene.animations, Vec.new<AnimationClip>())
-    let at = 0u64
+    let i = 0u64
     for clip in move all {
-        if keep[at] { scene.animations.push(move clip) }
-        at += 1u64
+        if keep[i] { scene.animations.push(move clip) }
+        i += 1u64
     }
 }

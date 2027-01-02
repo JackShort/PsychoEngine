@@ -166,6 +166,7 @@ Review `warnings` and counts in `details.report`. Submit `fab.import` with the s
 | `fitWidth`, `fitHeight`, `fitDepth` | Choose one non-flat dimension. Uniformly resize fitted bind bounds to the given metres. |
 | `pivot`, `offset` | Keep `source` origin, choose `center` or centre XZ at `floor`. Then add [x,y,z] in metres. |
 | `clips` | Select clips by name or zero-based index. An empty array omits all. glTF retains step, linear or cubic keyframes. |
+| `clipFiles` | Files beside the model that hold [further clips](#clips-in-files-of-their-own) for the same skeleton. |
 | `clipPrecision` | How far the skin may be off, in metres, when an export [packs the clips](#packed-clips). Defaults to 0.0001. `"exact"` keeps every key, and `{exact:["climb"]}` keeps those of single clips. Also available on `models.prepare`. |
 | `morphs` | Defaults to true. Import blend shapes, rest weights and weight animation. Set false to use the original base vertices and remove the associated channels. Also available on `models.prepare`. |
 | `triangles`, `coarseTriangles` | Targets per model. Fine can keep every triangle of the source, up to 100 million, and coarse up to 500,000. Give a model above 65,536 triangles [clustered geometry](clustered-geometry.md). Fine defaults to 32,000. Coarse defaults to one twelfth clamped to 64–2,400. The simplifier considers normals, UVs, common skin influences and each vertex’s largest positional morph. Small islands can raise delivered counts. Where loose planks, boxes or bolts cannot meet the coarse target without tearing, the small ones go whole and the others stay closed, up to four times the target or 2,000 triangles. Inspect both counts. |
@@ -309,6 +310,26 @@ pe --session "$SID" models.prepare --base "$REV" --id panel --geometry "$(cat pa
 
 `plugins/importers/src/rigging_tests.blood` tests copies together with zones and the automatic rigs.
 
+### Clips in files of their own
+
+Movement libraries come as one file with the figure and many with one movement each. `settings.clipFiles` brings them in with the figure, in one import.
+
+```json
+{"clipFiles":["moves/",{"file":"extra/all.glb","clips":["Wave","Bow"]},{"file":"extra/run fast.fbx","name":"run"}]}
+```
+
+- An entry is a file beside the model, or `{file, name, clips}`. A name that ends with `/` is a folder and takes every model file right in it. The record of the model then lists those files. In a ZIP, the names are those inside it. All formats that hold clips can be mixed.
+- A file with one clip gives it its own name without the ending, so `moves/Idle.fbx` becomes `Idle`. Several clips of a file keep their names. Two clips of the same name are an error, and `name` solves it.
+- Bones are the same when they have the same name. A prefix such as `rig:` does not count. The keys are taken over as they are, with step, linear and cubic curves, and nothing is sampled. Units, axes and nodes that an exporter puts above a figure may differ.
+- If the figure of a file is larger or smaller, but built in the same way, its movement is scaled to the model. The report says so with `scale`. That is how a library in centimetres that claims to be in metres comes out right.
+- Movement over the ground stays in the clip. Choose with [`rootMotion`](#cues-and-displacement) whether a script gets it.
+- A file for another skeleton is refused, and the message names its bones: those that lie elsewhere, hang from another bone, or move others and are missing in the model. Import it as a model of its own and carry its clips over with `retarget`, as below. A bone at the end of a limb that the model lacks, such as a tail, is left out with a warning.
+- Shapes of a face come along if the same mesh has the same shapes in the same order.
+
+A file that holds only clips can also be imported by itself, and more files added to it with `clipFiles`. This gives a library: a skeleton with its clips and nothing to draw. It serves as the `source` of `retarget` for any number of figures. A scene cannot place it, and an export leaves it out.
+
+The report lists each file with its clips under `clipFiles`.
+
 ### Author and retarget clips
 
 `settings.animations` takes an array of clips. Each channel targets a unique node name or `#` followed by the runtime node index. Translation and scale use triples. Rotation uses XYZW. Times are increasing local seconds. Omit `seconds` to use the last key. `curve` accepts `linear`, `step` and `cubic`. Supply [incoming tangent, value, outgoing tangent] as three consecutive rows per cubic key.
@@ -339,7 +360,7 @@ Use `settings.retarget` to bring clips from a second imported model to the curre
 }
 ```
 
-Explicit mappings run from source to target. A null destination skips that source joint. Matched names, common side labels and aliases supply additional pairs where unambiguous. `strict:true` rejects unmatched source joints. Rotation deltas are measured in model space and applied to target rest transforms. Root translation defaults to the mapped pelvis or first mapped target and scales with the ratio of the longest bind dimensions. Override `scale` or disable `translation`. The transfer bakes linear keys at 1–120 Hz and retains marker names and scaled root samples. Inspect `retarget.mapping`, `unmatched` and the resulting clip names. Check contacts and limb lengths with `models.pose` on both skeletons.
+Explicit mappings run from source to target. A null destination skips that source joint. Matched names, common side labels and aliases supply additional pairs where unambiguous. `strict:true` rejects unmatched source joints. Rotation deltas are measured in model space and applied to target rest transforms. Root translation defaults to the mapped pelvis or first mapped target and scales with the ratio of the longest bind dimensions. If one of the two models has no mesh, the mapped bones are measured instead. Override `scale` or disable `translation`. The transfer bakes linear keys at 1–120 Hz and retains marker names and scaled root samples. Inspect `retarget.mapping`, `unmatched` and the resulting clip names. Check contacts and limb lengths with `models.pose` on both skeletons.
 
 ### Packed clips
 

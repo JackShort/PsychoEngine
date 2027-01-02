@@ -1,0 +1,482 @@
+/// Clips that come in files of their own, as movement libraries sell them: one file with the figure and many with
+/// one movement each. `settings.clipFiles` names those beside the first file. Their clips move the bones of the
+/// same name, key by key as they were written. A file that was made for another skeleton is refused with its bones.
+namespace pe_importers
+
+/// How many names a sentence says before it counts the rest.
+priv const SAID_NAMES: u64 = 8u64
+/// A bone lies in the same place as another one up to this share of its length.
+priv const SAME_PLACE: f32 = 0.03f32
+/// A figure of almost the same size keeps its size, and so its keys.
+priv const SAME_LENGTH: f32 = 0.02f32
+
+/// One entry of `settings.clipFiles`.
+priv struct ClipFile {
+    file: str
+    /// What its clip is called, when one is taken
+    name: Option<str> = .None
+    /// The clips to take, as `settings.clips` names them
+    clips: Option<std.json.Value> = .None
+}
+
+/// What one of those files brought.
+pub struct JoinedClips {
+    pub file: str
+    pub clips: Vec<str>
+    /// The sizes in the file were multiplied by this, because its figure is larger or smaller than the model
+    pub scale: f32 = 1.0f32
+}
+
+/// The report of an import with such files.
+fn clip_files_report(joined: [JoinedClips]) -> Option<std.json.Value> {
+    if joined.is_empty() { return .None }
+    let rows = Vec.with_capacity<std.json.Value>(joined.len())
+    for one in joined {
+        let row = std.json.object()
+        row.push("file", j_str(one.file))
+        row.push("clips", j_list([j_str(name) for name in one.clips]))
+        if one.scale != 1.0f32 { row.push("scale", mo_f32_json(one.scale)) }
+        rows.push(row.finish())
+    }
+    .Some(j_list(move rows))
+}
+
+fn said_names(names: [str]) -> str {
+    if names.len() <= SAID_NAMES { return std.text.join(names, ", ") }
+    "${std.text.join(names[0u64..SAID_NAMES], ", ")} and ${names.len() - SAID_NAMES} more"
+}
+
+priv fn clip_files_of(settings: std.json.Value) -> Vec<ClipFile> fails { ImportError } {
+    let files = Vec.new<ClipFile>()
+    let .Some(told) = settings.get_view("clipFiles") else { return move files }
+    if told is .Null { return move files }
+    let .List { items } = told else { fail .InvalidData { reason: "settings.clipFiles must be a list of files, or of {file, name, clips}" } }
+    for i in 0u64..items.len() {
+        let one = match items[i] {
+            .Str { value } => ClipFile { file: value.clone() }
+            .Object { keys, values } => {
+                let made = ClipFile { file: "" }
+                for k in 0u64..keys.len() {
+                    if keys[k] == "file" && values[k].as_str() is .Some(s) { made.file = s.clone() }
+                    else if keys[k] == "name" && values[k].as_str() is .Some(s) && !s.trim().is_empty() { made.name = .Some(s.clone()) }
+                    else if keys[k] == "clips" { made.clips = .Some(values[k].clone()) }
+                    else { fail .InvalidData { reason: "settings.clipFiles[$i].${keys[k]} is not understood. An entry has file, name and clips" } }
+                }
+                move made
+            }
+            _ => ClipFile { file: "" }
+        }
+        if one.file.trim().is_empty() { fail .InvalidData { reason: "settings.clipFiles[$i] names no file" } }
+        if (for other in files { if other.file == one.file { break true } } else { false }) { fail .InvalidData { reason: "settings.clipFiles names ${one.file} twice" } }
+        files.push(move one)
+    }
+    move files
+}
+
+/// With the files of a folder in the ZIP for a name that ends with `/`.
+priv fn in_archive(files: [ClipFile], archive: ArchiveMap, own: str) -> Vec<ClipFile> fails { ImportError } {
+    let all = Vec.new<ClipFile>()
+    for one in files {
+        if !one.file.ends_with("/") { all.push(ClipFile { file: one.file.clone(), name: one.name.clone(), clips: one.clips.clone() }); continue }
+        let at = normalize_archive_path(one.file)
+        let before = all.len()
+        for name in archive.files.keys_view() {
+            if name != own && zip_model_rank(name) is .Some(_) && (at.is_empty() || name.starts_with("$at/")) { all.push(ClipFile { file: name.clone(), clips: one.clips.clone() }) }
+        }
+        if all.len() == before { fail .InvalidData { reason: "settings.clipFiles names ${one.file}, and no model file lies in it" } }
+    }
+    move all
+}
+
+/// Adds the clips of the files that `settings.clipFiles` names. They come from the ZIP of the model or from the host,
+/// from which `wants` of the scene asks for those that are missing.
+fn join_clip_files(
+    mut scene: ImportedScene, settings: std.json.Value, limits: ImportLimits, archive: ArchiveMap,
+    brought: Option<view pe_codec.SortedMap<Vec<u8>>>, asks: bool,
+) fails { ImportError } {
+    let files = in_archive(clip_files_of(settings)?, archive, scene.source_file)?
+    let unread = Vec.new<Vec<u8>>()
+    let read = Vec.new<ImportedScene>()
+    for one in files {
+        let inside = archive.files.get_view(normalize_archive_path(one.file))
+        let beside: Option<view Vec<u8>> = match brought { .Some(all) => all.get_view(one.file), .None => .None }
+        let .Some(bytes) = (if inside is .Some(_) { inside } else { beside }) else {
+            if !asks { fail .InvalidData { reason: "this import needs ${one.file}, which settings.clipFiles names" } }
+            scene.wants.push(one.file.clone())
+            continue
+        }
+        if bytes.is_empty() { fail .InvalidData { reason: "${one.file} is not there. settings.clipFiles names it" } }
+        match try scene_with_files(one.file, file_folder(one.file), bytes.view_of(), std.json.object().finish(), limits, .None, brought, asks) {
+            .Ok(whole) => {
+                for name in whole.wants { scene.wants.push(name.clone()) }
+                read.push(move whole)
+            }
+            .Err(.UnreadFbx { files: more }) => { for next in more { unread.push(next.clone()) } }
+            .Err(e) => fail .InvalidData { reason: "${one.file}: ${e.message()}" }
+        }
+    }
+    if !unread.is_empty() { fail .UnreadFbx { files: move unread } }
+    if !scene.wants.is_empty() { return }
+    let at = 0u64
+    for other in move read {
+        if files[at].clips is .Some(wanted) { select_clips(mut other, wanted, "settings.clipFiles[$at].clips")? }
+        scene.take_clips(move other, files[at])?
+        at += 1u64
+    }
+}
+
+priv fn file_folder(file: str) -> str {
+    let raw: [u8] = file
+    let end = raw.len()
+    while end > 0u64 && raw[end - 1u64] != 47u8 && raw[end - 1u64] != 92u8 { end -= 1u64 }
+    std.text.from_utf8_lossy(raw[0u64..end])
+}
+
+/// A file with one clip lends it its name. Many exporters call every clip `Take 001`.
+priv fn clip_stem(file: str) -> str {
+    let raw: [u8] = file
+    let from = file_folder(file).len()
+    let end = raw.len()
+    for i in from..raw.len() { if raw[i] == 46u8 { end = i } }
+    std.text.from_utf8_lossy(raw[from..end])
+}
+
+/// The name of a bone without the prefix that a program puts before it, as in `rig:Hips`.
+priv fn bone_name(name: str) -> str {
+    let raw: [u8] = name
+    let from = 0u64
+    for i in 0u64..raw.len() { if raw[i] == 58u8 { from = i + 1u64 } }
+    std.text.from_utf8_lossy(raw[from..raw.len()])
+}
+
+/// The nodes of a scene by name. A name that two of them share finds none of them.
+priv struct BoneNames { whole: pe_codec.SortedMap<Option<u64>>, short: pe_codec.SortedMap<Option<u64>> }
+
+priv fn BoneNames.of(nodes: [SceneNode]) -> BoneNames {
+    let names = BoneNames { whole: pe_codec.SortedMap.new<Option<u64>>(), short: pe_codec.SortedMap.new<Option<u64>>() }
+    for i in 0u64..nodes.len() {
+        let name = nodes[i].name
+        if name.is_empty() { continue }
+        let _ = names.whole.insert(name.clone(), if names.whole.contains(name) { .None } else { .Some(i) })
+        let own = bone_name(name)
+        let _ = names.short.insert(own.clone(), if names.short.contains(own) { .None } else { .Some(i) })
+    }
+    move names
+}
+
+priv fn BoneNames.find(names: BoneNames, name: str) -> Option<u64> {
+    if names.whole.get_cloned(name) is .Some(found) { return found }
+    names.short.get_cloned(bone_name(name)) ?? .None
+}
+
+/// Every node in the space of its file, in metres, at rest.
+priv fn ImportedScene.rest_in_metres(scene: ImportedScene) -> Vec<pe_math.Mat4> {
+    let basis = scene.metres()
+    [basis.mul_mat4(m) for m in scene.compute_world_matrices()]
+}
+
+priv fn size_of(m: pe_math.Mat4) -> f32 { std.f32.cbrt(std.f32.abs(loco_mat4_determinant(m))) }
+
+/// How the keys of one bone become those of the same bone in the model. Units, axes and the nodes that an exporter
+/// puts above a figure may differ, and the bone stands where it stood.
+priv struct BoneFit {
+    from: u64
+    to: u64
+    turn: pe_math.Quat
+    size: f32
+    shift: pe_math.Vec3
+    /// What the scale of the bone is multiplied with
+    grow: pe_math.Vec3
+    /// Nothing has to change, so the keys stay as they are
+    same: bool
+    /// The bone at rest in the file, as the model has to have it
+    rest: LocalTransform
+}
+
+/// A key of this bone. The `slope` of a curve is a difference, so it is not shifted.
+priv fn BoneFit.key(f: BoneFit, path: AnimPath, v: [f32; 4], slope: bool) -> [f32; 4] {
+    if f.same { return v }
+    match path {
+        .Translation => {
+            let p = f.turn.mul_vec3(pe_math.Vec3.new(v[0u64], v[1u64], v[2u64]).scale(f.size))
+            if !slope { p = p.add(f.shift) }
+            [p.x, p.y, p.z, v[3u64]]
+        }
+        .Rotation => f.turn.mul_quat(pe_math.Quat.from_array(v)).to_array()
+        .Scale => [v[0u64] * f.grow.x, v[1u64] * f.grow.y, v[2u64] * f.grow.z, v[3u64]]
+        .Weights { .. } => v
+    }
+}
+
+priv fn triple(v: [f32; 4]) -> [f32; 3] { [v[0u64], v[1u64], v[2u64]] }
+
+priv fn far_apart(a: [f32; 3], b: [f32; 3]) -> bool {
+    let to = pe_math.Vec3.from_array(b)
+    pe_math.Vec3.from_array(a).sub(to).length() > 1.0e-4f32 * pe_math.f32_max(1.0e-3f32, to.length())
+}
+
+priv fn turned_apart(a: [f32; 4], b: [f32; 4]) -> bool {
+    std.f32.abs(pe_math.Quat.from_array(a).normalize_or_identity().dot(pe_math.Quat.from_array(b).normalize_or_identity())) < 0.999999f32
+}
+
+/// The values of a channel, without the slopes of its curve.
+priv fn AnimationClip.values(clip: AnimationClip, ch: AnimChannel) -> Vec<[f32; 4]> {
+    let stride: u64 = if ch.curve is .CubicSpline { 3u64 } else { 1u64 }
+    [clip.keys[ch.first_key.to_u64() + k * stride + stride / 2u64].value for k in 0u64..ch.key_count.to_u64()]
+}
+
+/// Whether a channel does anything that its bone at rest does not. Exporters write keys for bones that never move.
+priv fn AnimationClip.moves(clip: AnimationClip, ch: AnimChannel, rest: LocalTransform) -> bool {
+    for v in clip.values(ch) {
+        let away = match ch.path {
+            .Translation => far_apart(triple(v), rest.translation)
+            .Rotation => turned_apart(v, rest.rotation)
+            .Scale => far_apart(triple(v), rest.scale)
+            .Weights { .. } => false
+        }
+        if away { return true }
+    }
+    false
+}
+
+/// Adds a channel of `from` for `node`, each value as `change` makes it. It also learns which one is a slope.
+priv fn AnimationClip.add(mut clip: AnimationClip, from: AnimationClip, ch: AnimChannel, node: u32, change: |[f32; 4], bool| -> [f32; 4]) {
+    let first = clip.keys.len().to_u32()
+    let stride: u64 = if ch.curve is .CubicSpline { 3u64 } else { 1u64 }
+    for k in 0u64..ch.key_count.to_u64() * stride {
+        let key = from.keys[ch.first_key.to_u64() + k]
+        clip.keys.push(AnimKey { time: key.time, value: change(key.value, stride == 3u64 && k % 3u64 != 1u64) })
+    }
+    clip.channels.push(AnimChannel { node, path: ch.path, curve: ch.curve, first_key: first, key_count: ch.key_count })
+}
+
+priv fn AnimationClip.hold(mut clip: AnimationClip, node: u32, path: AnimPath, value: [f32; 4]) {
+    clip.channels.push(AnimChannel { node, path, curve: .Step, first_key: clip.keys.len().to_u32(), key_count: 1u32 })
+    clip.keys.push(AnimKey { time: 0.0f32, value })
+}
+
+/// The nodes of a model that move its skin. In a file without a mesh that is every node.
+priv fn ImportedScene.bones(scene: ImportedScene) -> Vec<bool> {
+    let all = Vec.filled<bool>(scene.nodes.len(), scene.meshes.is_empty())
+    for skin in scene.skins { for j in skin.joints { if j.to_u64() < all.len() { all[j.to_u64()] = true } } }
+    move all
+}
+
+/// The same node in the model, when it has the same shapes in the same order.
+priv fn ImportedScene.same_shapes(scene: ImportedScene, other: ImportedScene, of: u64, to: Option<u64>) -> Option<u64> {
+    let .Some(at) = to else { return .None }
+    let .Some(a) = (for m in other.meshes { if m.node_index == .Some(of.to_u32()) { break .Some([t.name.clone() for t in m.morph_targets]) } } else { .None }) else { return .None }
+    let .Some(b) = (for m in scene.meshes { if m.node_index == .Some(at.to_u32()) { break .Some([t.name.clone() for t in m.morph_targets]) } } else { .None }) else { return .None }
+    if a == b && !a.is_empty() { .Some(at) } else { .None }
+}
+
+/// From `above` to the parent of `of`, with every node between them at rest. Without one, from the metres of the file.
+priv fn ImportedScene.way_to(scene: ImportedScene, of: u64, above: Option<u64>) -> pe_math.Mat4 {
+    let way = pe_math.Mat4.identity()
+    let at = scene.nodes[of].parent
+    for _i in 0u64..scene.nodes.len() {
+        let .Some(p) = at else { break }
+        if above == .Some(p.to_u64()) { return way }
+        way = scene.nodes[p.to_u64()].local_mat4().mul_mat4(way)
+        at = scene.nodes[p.to_u64()].parent
+    }
+    scene.metres().mul_mat4(way)
+}
+
+priv fn ImportedScene.metres(scene: ImportedScene) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale(pe_math.Vec3.splat(scene.meters_per_unit)).mul_mat4(up_axis_rotation(scene.up_axis))
+}
+
+/// The nearest node above `of` for which `known` says true, and whether another one lies between.
+priv fn known_above(nodes: [SceneNode], of: u64, known: [bool]) -> Option<u64> {
+    let at = nodes[of].parent
+    for _i in 0u64..nodes.len() {
+        let .Some(p) = at else { return .None }
+        if known[p.to_u64()] { return .Some(p.to_u64()) }
+        at = nodes[p.to_u64()].parent
+    }
+    .None
+}
+
+/// Takes the clips of `other`, which `ask` named. Bones are the same when they have the same name.
+priv fn ImportedScene.take_clips(mut scene: ImportedScene, move other: ImportedScene, ask: ClipFile) fails { ImportError } {
+    let file = ask.file
+    if other.animations.is_empty() { fail .InvalidData { reason: "$file holds no clip" } }
+    for w in other.warnings { scene.add_warning("$file: $w") }
+    let n = other.nodes.len()
+    let moved = Vec.filled<bool>(n, false)
+    for clip in other.animations { for ch in clip.channels { if clip.moves(ch, other.nodes[ch.node.to_u64()].local) { moved[ch.node.to_u64()] = true } } }
+    let (to, above) = scene.same_bones(other, moved.view_of(), file)?
+    let scale = scene.size_beside(other, to.view_of(), above.view_of(), file)?
+    let fits = scene.bone_fits(other, to.view_of(), above.view_of(), scale)
+    let bones = scene.bones()
+    let at = Vec.filled<Option<u64>>(n, .None)
+    for k in 0u64..fits.len() { at[fits[k].from] = .Some(k) }
+    let stem = clip_stem(file)
+    let alone = other.animations.len() == 1u64
+    if ask.name is .Some(_) && !alone { fail .InvalidData { reason: "$file holds ${other.animations.len()} clips, so settings.clipFiles cannot give it one name. Select one with clips" } }
+    let joined = JoinedClips { file: file.clone(), clips: Vec.new<str>(), scale }
+    let shapes_lost = Vec.new<str>()
+    for clip in other.animations {
+        let name = match ask.name { .Some(own) => own.clone(), .None => if alone { stem.clone() } else { clip.name.clone() } }
+        if (for before in scene.animations { if before.name == name { break true } } else { false }) {
+            fail .InvalidData { reason: "two clips are called $name, and one of them is in $file. Give it another name in settings.clipFiles with {file, name}" }
+        }
+        let made = AnimationClip { name: name.clone(), duration: clip.duration, channels: Vec.new<AnimChannel>(), keys: Vec.new<AnimKey>() }
+        let told = Vec.filled<[bool; 2]>(fits.len(), [false, false])
+        for ch in clip.channels {
+            let of = ch.node.to_u64()
+            if ch.path is .Weights { .. } {
+                match scene.same_shapes(other, of, to[of]) {
+                    .Some(node) => made.add(clip, ch, node.to_u32(), |v: [f32; 4], _slope: bool| -> [f32; 4] { v })
+                    .None => if !shapes_lost.contains(other.nodes[of].name) { shapes_lost.push(other.nodes[of].name.clone()) }
+                }
+                continue
+            }
+            let .Some(k) = at[of] else { continue }
+            let f = fits[k]
+            match ch.path { .Translation => { told[k][0u64] = true }, .Rotation => { told[k][1u64] = true }, _ => {} }
+            made.add(clip, ch, f.to.to_u32(), |v: [f32; 4], slope: bool| -> [f32; 4] { f.key(ch.path, v, slope) })
+        }
+        // A bone that rests in another way than in the model does so during the clip too
+        for k in 0u64..fits.len() {
+            let f = fits[k]
+            if !bones[f.to] { continue }
+            let own = scene.nodes[f.to].local
+            let t = f.rest.translation
+            if !told[k][0u64] && far_apart(t, own.translation) { made.hold(f.to.to_u32(), .Translation, [t[0u64], t[1u64], t[2u64], 0.0f32]) }
+            if !told[k][1u64] && turned_apart(f.rest.rotation, own.rotation) { made.hold(f.to.to_u32(), .Rotation, f.rest.rotation) }
+        }
+        scene.animations.push(move made)
+        joined.clips.push(move name)
+    }
+    if !shapes_lost.is_empty() { scene.add_warning("$file moves the shapes of ${said_names(shapes_lost.view_of())}, and ${scene.source_file} does not have the same ones in the same order. They were left out") }
+    scene.clip_files.push(move joined)
+}
+
+/// Which node of the model each node of the file is, and the next one above it that both have.
+priv fn ImportedScene.same_bones(
+    mut scene: ImportedScene, other: ImportedScene, moved: [bool], file: str,
+) -> (Vec<Option<u64>>, Vec<Option<u64>>) fails { ImportError } {
+    let names = BoneNames.of(scene.nodes.view_of())
+    let n = other.nodes.len()
+    let to = Vec.filled<Option<u64>>(n, .None)
+    let taken = Vec.filled<bool>(scene.nodes.len(), false)
+    for i in 0u64..n {
+        let .Some(at) = names.find(other.nodes[i].name) else { continue }
+        if taken[at] || scene.nodes[at].matrix is .Some(_) { continue }
+        taken[at] = true
+        to[i] = .Some(at)
+    }
+    let met = [t is .Some(_) for t in to]
+    let over = Vec.new<str>()
+    let lost = Vec.new<str>()
+    let any = false
+    for i in 0u64..n {
+        if to[i] is .None { if moved[i] { lost.push(other.nodes[i].name.clone()) }; continue }
+        if moved[i] { any = true }
+        let p = other.nodes[i].parent
+        for _k in 0u64..n {
+            let .Some(q) = p else { break }
+            if met[q.to_u64()] { break }
+            let name = other.nodes[q.to_u64()].name
+            if moved[q.to_u64()] && !over.contains(name) { over.push(name.clone()) }
+            p = other.nodes[q.to_u64()].parent
+        }
+    }
+    let model = scene.source_file.clone()
+    if !any && !lost.is_empty() {
+        let own = [node.name.clone() for node in scene.nodes if !node.name.is_empty()]
+        fail .InvalidData { reason: "$file moves ${said_names(lost.view_of())}, and $model has none of them. It has ${said_names(own.view_of())}. $OTHER_SKELETON" }
+    }
+    if !over.is_empty() { fail .InvalidData { reason: "$file moves ${said_names(over.view_of())}, from which other bones hang, and $model has no such bone. $OTHER_SKELETON" } }
+    if !lost.is_empty() { scene.add_warning("$file also moves ${said_names(lost.view_of())}, which $model does not have. They were left out") }
+    let torn = Vec.new<str>()
+    let above = Vec.filled<Option<u64>>(n, .None)
+    for i in 0u64..n {
+        let .Some(at) = to[i] else { continue }
+        above[i] = known_above(other.nodes.view_of(), i, met.view_of())
+        let here = known_above(scene.nodes.view_of(), at, taken.view_of())
+        let there: Option<u64> = match above[i] { .Some(p) => to[p], .None => .None }
+        if here == there { continue }
+        if moved[i] { torn.push("${other.nodes[i].name} (from ${node_name(other, above[i])} there and from ${node_name(scene, here)} here)") }
+        to[i] = .None
+    }
+    if !torn.is_empty() { fail .InvalidData { reason: "these bones hang differently in $file than in $model: ${said_names(torn.view_of())}. $OTHER_SKELETON" } }
+    let bones = scene.bones()
+    let still = [scene.nodes[i].name.clone() for i in 0u64..bones.len() if bones[i] && !taken[i]]
+    if !still.is_empty() { scene.add_warning("$file has no ${said_names(still.view_of())}. They rest in its clips") }
+    (move to, move above)
+}
+
+priv const OTHER_SKELETON: str = "Import it as a model of its own, and bring its clips over with models.prepare and settings.retarget"
+
+priv fn node_name(scene: ImportedScene, at: Option<u64>) -> str {
+    match at { .Some(i) => scene.nodes[i].name.clone(), .None => "nothing" }
+}
+
+/// What the sizes of `other` are multiplied with, so that its bones are as long as those of the model: 1 when they are.
+/// Bones that differ among each other are another figure, and are named.
+priv fn ImportedScene.size_beside(
+    scene: ImportedScene, other: ImportedScene, to: [Option<u64>], above: [Option<u64>], file: str,
+) -> f32 fails { ImportError } {
+    let here = scene.rest_in_metres()
+    let there = other.rest_in_metres()
+    // A bone whose distance from the one above changes has no length
+    let slides = Vec.filled<bool>(other.nodes.len(), false)
+    for clip in other.animations {
+        for ch in clip.channels { if ch.path is .Translation && clip.moves(ch, other.nodes[ch.node.to_u64()].local) { slides[ch.node.to_u64()] = true } }
+    }
+    // From the bone above to this one, in its own axes and in metres. That is the same in every pose
+    let pairs = Vec.new<(pe_math.Vec3, pe_math.Vec3, u64)>()
+    for i in 0u64..to.len() {
+        if to[i] is .Some(at) && above[i] is .Some(p) && to[p] is .Some(q) && !slides[i] {
+            let own = scene.way_to(at, .Some(q)).transform_point3(scene.nodes[at].local_mat4().w_axis.truncate()).scale(size_of(here[q]))
+            let told = other.way_to(i, .Some(p)).transform_point3(other.nodes[i].local_mat4().w_axis.truncate()).scale(size_of(there[p]))
+            if own.length() > 1.0e-3f32 && told.length() > 1.0e-6f32 { pairs.push((own, told, i)) }
+        }
+    }
+    if pairs.is_empty() { return 1.0f32 }
+    let shares = [p.0.length() / p.1.length() for p in pairs]
+    std.sort.sort_by(mut shares, |a: f32, b: f32| -> std.cmp.Ordering { a.total_cmp(b) })
+    let middle = shares[shares.len() / 2u64]
+    let odd = Vec.new<str>()
+    for (own, told, i) in pairs {
+        if own.sub(told.scale(middle)).length() > SAME_PLACE * own.length() { odd.push(other.nodes[i].name.clone()) }
+    }
+    if !odd.is_empty() {
+        fail .InvalidData { reason: "these bones lie elsewhere in $file than in ${scene.source_file}, or are longer or shorter: ${said_names(odd.view_of())}. $OTHER_SKELETON" }
+    }
+    if std.f32.abs(middle - 1.0f32) <= SAME_LENGTH { 1.0f32 } else { middle }
+}
+
+priv fn ImportedScene.bone_fits(scene: ImportedScene, other: ImportedScene, to: [Option<u64>], above: [Option<u64>], scale: f32) -> Vec<BoneFit> {
+    let here = scene.rest_in_metres()
+    let there = other.rest_in_metres()
+    let fits = Vec.new<BoneFit>()
+    for i in 0u64..to.len() {
+        let .Some(at) = to[i] else { continue }
+        // Inside the bone above, which is as large as its file made it. Without one, in metres
+        let share = match above[i] {
+            .Some(p) => scale * size_of(there[p]) / pe_math.f32_max(size_of(here[to[p] ?? 0u64]), 1.0e-12f32)
+            .None => scale
+        }
+        let over: Option<u64> = match above[i] { .Some(p) => to[p], .None => .None }
+        let (size_a, turn_a, shift_a) = other.way_to(i, above[i]).to_scale_rotation_translation()
+        let (size_b, turn_b, shift_b) = scene.way_to(at, over).to_scale_rotation_translation()
+        let (back, whole) = (turn_b.conjugate(), 1.0f32 / pe_math.f32_max(size_b.x, 1.0e-12f32))
+        let (turn, size) = (back.mul_quat(turn_a), share * size_a.x * whole)
+        let shift = back.mul_vec3(shift_a.scale(share).sub(shift_b)).scale(whole)
+        let own = pe_math.Vec3.from_array(scene.nodes[at].local.scale)
+        let told = pe_math.Vec3.from_array(other.nodes[i].local.scale)
+        let grow = if far_apart(scene.nodes[at].local.scale, other.nodes[i].local.scale) { pe_math.Vec3.new(own.x / told.x, own.y / told.y, own.z / told.z) } else { pe_math.Vec3.one() }
+        let same = std.f32.abs(turn.w) > 0.9999999f32 && std.f32.abs(size - 1.0f32) < 1.0e-4f32 && shift.length() < 1.0e-6f32 && grow == pe_math.Vec3.one()
+        let rest = other.nodes[i].local
+        let f = BoneFit { from: i, to: at, turn, size, shift, grow, same, rest }
+        let t = rest.translation
+        f.rest.translation = triple(f.key(.Translation, [t[0u64], t[1u64], t[2u64], 0.0f32], false))
+        f.rest.rotation = f.key(.Rotation, rest.rotation, false)
+        fits.push(move f)
+    }
+    move fits
+}

@@ -1,0 +1,256 @@
+/// Tests for clips that come in files of their own.
+namespace pe_importers
+
+priv struct CfBone {
+    name: str
+    parent: Option<u64>
+    at: [f32; 3]
+    turn: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    size: f32 = 1.0f32
+}
+
+/// The keys of one bone at 0 and 1 s. Three numbers place it and four turn it.
+priv struct CfTrack { bone: u64, from: Vec<f32>, to: Vec<f32> }
+priv struct CfClip { name: str, tracks: Vec<CfTrack> }
+
+priv const QUARTER: f32 = 0.70710677f32
+
+/// A GLB of these bones. With `skin` each of them carries a triangle, and without there is no mesh at all.
+priv fn cf_glb(bones: [CfBone], skin: bool, clips: [CfClip]) -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    let views = Vec.new<str>()
+    let access = Vec.new<str>()
+    let put = |mut bin: Vec<u8>, mut views: Vec<str>, mut access: Vec<str>, from: u64, count: u64, kind: str, part: u32, more: str| {
+        views.push("{\"buffer\":0,\"byteOffset\":$from,\"byteLength\":${bin.len() - from}}")
+        access.push("{\"bufferView\":${views.len() - 1u64},\"componentType\":$part,\"count\":$count,\"type\":\"$kind\"$more}")
+        while bin.len() % 4u64 != 0u64 { bin.push(0u8) }
+    }
+    let world = Vec.new<pe_math.Mat4>()
+    let nodes = Vec.new<str>()
+    for i in 0u64..bones.len() {
+        let b = bones[i]
+        let own = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(b.size), pe_math.Quat.from_array(b.turn), pe_math.Vec3.from_array(b.at))
+        world.push(match b.parent { .Some(p) => world[p].mul_mat4(own), .None => own })
+        let below = ["$k" for k in 0u64..bones.len() if bones[k].parent == .Some(i)]
+        let hangs = if below.is_empty() { "" } else { ",\"children\":[${std.text.join(below, ",")}]" }
+        nodes.push("{\"name\":\"${b.name}\",\"translation\":[${b.at[0u64]},${b.at[1u64]},${b.at[2u64]}],\"rotation\":[${b.turn[0u64]},${b.turn[1u64]},${b.turn[2u64]},${b.turn[3u64]}],\"scale\":[${b.size},${b.size},${b.size}]$hangs}")
+    }
+    let parts = ""
+    let roots = ["$k" for k in 0u64..bones.len() if bones[k].parent is .None]
+    if skin {
+        let n = bones.len()
+        for i in 0u64..n { for c in [[0.0f32, 0.0f32], [0.1f32, 0.0f32], [0.0f32, 0.1f32]] {
+            let p = world[i].w_axis
+            for v in [p.x + c[0u64], p.y + c[1u64], p.z] { push_f32_le(mut bin, v) }
+        } }
+        put(mut bin, mut views, mut access, 0u64, n * 3u64, "VEC3", 5126u32, ",\"min\":[-9,-9,-9],\"max\":[9,9,9]")
+        let at = bin.len()
+        for i in 0u64..n { for _ in 0u64..3u64 { for k in [i.to_u8(), 0u8, 0u8, 0u8] { bin.push(k) } } }
+        put(mut bin, mut views, mut access, at, n * 3u64, "VEC4", 5121u32, "")
+        at = bin.len()
+        for _ in 0u64..n * 3u64 { for k in [1.0f32, 0.0f32, 0.0f32, 0.0f32] { push_f32_le(mut bin, k) } }
+        put(mut bin, mut views, mut access, at, n * 3u64, "VEC4", 5126u32, "")
+        at = bin.len()
+        for m in world {
+            let (_, turn, place) = m.to_scale_rotation_translation()
+            let back = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), turn.conjugate(), turn.conjugate().mul_vec3(place.neg()))
+            for v in back.to_cols_array() { push_f32_le(mut bin, v) }
+        }
+        put(mut bin, mut views, mut access, at, n, "MAT4", 5126u32, "")
+        nodes.push("{\"name\":\"Body\",\"mesh\":0,\"skin\":0}")
+        roots.push("$n")
+        let joints = ["$k" for k in 0u64..n]
+        parts = ",\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}],\"skins\":[{\"joints\":[${std.text.join(joints, ",")}],\"inverseBindMatrices\":3}]"
+    }
+    let moves = Vec.new<str>()
+    for clip in clips {
+        let samplers = Vec.new<str>()
+        let channels = Vec.new<str>()
+        for t in clip.tracks {
+            let at = bin.len()
+            for v in [0.0f32, 1.0f32] { push_f32_le(mut bin, v) }
+            put(mut bin, mut views, mut access, at, 2u64, "SCALAR", 5126u32, ",\"min\":[0],\"max\":[1]")
+            at = bin.len()
+            for v in t.from { push_f32_le(mut bin, v) }
+            for v in t.to { push_f32_le(mut bin, v) }
+            put(mut bin, mut views, mut access, at, 2u64, if t.from.len() == 3u64 { "VEC3" } else { "VEC4" }, 5126u32, "")
+            samplers.push("{\"input\":${access.len() - 2u64},\"output\":${access.len() - 1u64}}")
+            channels.push("{\"sampler\":${samplers.len() - 1u64},\"target\":{\"node\":${t.bone},\"path\":\"${if t.from.len() == 3u64 { "translation" } else { "rotation" }}\"}}")
+        }
+        moves.push("{\"name\":\"${clip.name}\",\"samplers\":[${std.text.join(samplers, ",")}],\"channels\":[${std.text.join(channels, ",")}]}")
+    }
+    let moving = if moves.is_empty() { "" } else { ",\"animations\":[${std.text.join(moves, ",")}]" }
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[${std.text.join(roots, ",")}]}],\"nodes\":[${std.text.join(nodes, ",")}]$parts$moving,\"accessors\":[${std.text.join(access, ",")}],\"bufferViews\":[${std.text.join(views, ",")}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    mmt_pack_glb(json, bin.view_of())
+}
+
+/// A figure of 1.7 m with hips, a spine and an arm.
+priv fn cf_figure() -> Vec<CfBone> {
+    [
+        CfBone { name: "Hips", parent: .None, at: [0.0f32, 1.0f32, 0.0f32] },
+        CfBone { name: "Spine", parent: .Some(0u64), at: [0.0f32, 0.5f32, 0.0f32] },
+        CfBone { name: "Arm", parent: .Some(1u64), at: [0.3f32, 0.2f32, 0.0f32] },
+    ]
+}
+/// It goes 2 m forward and turns its spine by a quarter. `unit` is how many of the file's units make a metre.
+priv fn cf_walk(unit: f32, first: u64 = 0u64) -> Vec<CfClip> {
+    [CfClip { name: "Take 001", tracks: [
+        CfTrack { bone: first, from: [0.0f32, unit, 0.0f32], to: [0.0f32, unit, 2.0f32 * unit] },
+        CfTrack { bone: first + 1u64, from: [0.0f32, 0.0f32, 0.0f32, 1.0f32], to: [0.0f32, 0.0f32, QUARTER, QUARTER] },
+    ] }]
+}
+
+/// Imports the figure with these files beside it.
+priv fn cf_import(model: [u8], settings: str, files: [(str, Vec<u8>)]) -> CookedModelOutput fails { ImportError } {
+    let brought = pe_codec.SortedMap.new<Vec<u8>>()
+    for (name, bytes) in files { let _ = brought.insert(name.clone(), bytes.clone()) }
+    import_selected_model("figure.glb", model, settings, ImportLimits.default(), .Some(brought))?
+}
+priv fn cf_refused(model: [u8], settings: str, files: [(str, Vec<u8>)]) -> str {
+    match try cf_import(model, settings, files) { .Ok(_) => "", .Err(e) => e.message() }
+}
+/// Where a bone is at the end of a clip.
+priv fn cf_end(m: CookedModelOutput, clip: str, bone: str) -> pe_math.Vec3 {
+    let rig = m.model_file.model.rig
+    let tracks = world.RigTracks { exact: m.model_file.stream.keys.clone(), packed: m.model_file.stream.packed.clone() }
+    let .Some(which) = rig.clip(clip) else { return pe_math.Vec3.splat(-99.0f32) }
+    let .Some(node) = rig.node(bone) else { return pe_math.Vec3.splat(-98.0f32) }
+    let pose = rig.pose(tracks, .Some(which), 1.0f32, false)
+    mo_correction(m.model_file.model).mul_mat4(pose.nodes[node]).w_axis.truncate()
+}
+priv fn cf_near(name: str, a: pe_math.Vec3, x: f32, y: f32, z: f32) {
+    if a.sub(pe_math.Vec3.new(x, y, z)).length() > 2.0e-3f32 { std.test.assert_eq(name, "$a", "${pe_math.Vec3.new(x, y, z)}") }
+}
+
+test "clips of further files move the figure, and keep their way over the ground" {
+    let figure = cf_figure()
+    let model = cf_glb(figure.view_of(), true, [])
+    let walk = cf_glb(figure.view_of(), false, cf_walk(1.0f32).view_of())
+    let two = cf_glb(figure.view_of(), false, [
+        CfClip { name: "Up", tracks: [CfTrack { bone: 0u64, from: [0.0f32, 1.0f32, 0.0f32], to: [0.0f32, 3.0f32, 0.0f32] }] },
+        CfClip { name: "Down", tracks: [CfTrack { bone: 0u64, from: [0.0f32, 1.0f32, 0.0f32], to: [0.0f32, 0.5f32, 0.0f32] }] },
+    ])
+    let made = cf_import(model.view_of(), "{\"clipFiles\":[\"moves/Walk.glb\",{\"file\":\"both.glb\",\"clips\":[\"Down\"],\"name\":\"Crouch\"}]}",
+        [("moves/Walk.glb", walk.clone()), ("both.glb", two.clone())])?
+    let rig = made.model_file.model.rig
+    std.test.assert_eq("clips", std.text.join([c.name.clone() for c in rig.clips], " "), "Walk Crouch")
+    cf_near("hips", cf_end(made, "Walk", "Hips"), 0.0f32, 1.0f32, 2.0f32)
+    // The spine turned by a quarter, so the arm lies above it
+    cf_near("arm", cf_end(made, "Walk", "Arm"), -0.2f32, 1.8f32, 2.0f32)
+    cf_near("crouch", cf_end(made, "Crouch", "Spine"), 0.0f32, 1.0f32, 0.0f32)
+    assert made.report_json.contains("\"clipFiles\":[{\"file\":\"moves/Walk.glb\",\"clips\":[\"Walk\"]},{\"file\":\"both.glb\",\"clips\":[\"Crouch\"]}]")
+    // The keys are those of the file, bit by bit
+    let whole = cf_glb(figure.view_of(), true, cf_walk(1.0f32).view_of())
+    let direct = cf_import(whole.view_of(), "{}", [])?
+    assert direct.model_file.stream.keys.len() == 4u64
+    for i in 0u64..4u64 { assert made.model_file.stream.keys[i] == direct.model_file.stream.keys[i] }
+}
+
+test "units, axes and nodes of an exporter change nothing, and a figure of 180 m becomes one of 1.8 m" {
+    let figure = cf_figure()
+    let model = cf_glb(figure.view_of(), true, [])
+    // In centimetres, with Z up, under a node that turns both back
+    let own = [
+        CfBone { name: "Armature", parent: .None, at: [0.0f32, 0.0f32, 0.0f32], turn: [-QUARTER, 0.0f32, 0.0f32, QUARTER], size: 0.01f32 },
+        CfBone { name: "rig:Hips", parent: .Some(0u64), at: [0.0f32, 0.0f32, 100.0f32], turn: [QUARTER, 0.0f32, 0.0f32, QUARTER] },
+        CfBone { name: "rig:Spine", parent: .Some(1u64), at: [0.0f32, 50.0f32, 0.0f32] },
+        CfBone { name: "rig:Arm", parent: .Some(2u64), at: [30.0f32, 20.0f32, 0.0f32] },
+    ]
+    let walk = cf_glb(own, false, [CfClip { name: "Take 001", tracks: [
+        CfTrack { bone: 1u64, from: [0.0f32, 0.0f32, 100.0f32], to: [0.0f32, -200.0f32, 100.0f32] },
+        CfTrack { bone: 2u64, from: [0.0f32, 0.0f32, 0.0f32, 1.0f32], to: [0.0f32, 0.0f32, QUARTER, QUARTER] },
+    ] }])
+    // Centimetres that the file calls metres
+    let huge = [CfBone { name: b.name.clone(), parent: b.parent, at: [b.at[0u64] * 100.0f32, b.at[1u64] * 100.0f32, b.at[2u64] * 100.0f32] } for b in figure]
+    let giant = cf_glb(huge.view_of(), false, cf_walk(100.0f32).view_of())
+    let made = cf_import(model.view_of(), "{\"clipFiles\":[\"Walk.glb\",\"Giant.glb\"]}", [("Walk.glb", walk.clone()), ("Giant.glb", giant.clone())])?
+    for clip in ["Walk", "Giant"] {
+        cf_near("$clip hips", cf_end(made, clip, "Hips"), 0.0f32, 1.0f32, 2.0f32)
+        cf_near("$clip spine", cf_end(made, clip, "Spine"), 0.0f32, 1.5f32, 2.0f32)
+        cf_near("$clip arm", cf_end(made, clip, "Arm"), -0.2f32, 1.8f32, 2.0f32)
+    }
+    let report = std.json.Value.parse(made.report_json) catch { _ => std.json.object().finish() }
+    let .Some(.List { items }) = report.get_view("clipFiles") else { assert false; return }
+    assert items[0u64].get_view("scale") is .None
+    assert items[1u64].get_view("scale") is .Some(v) && std.f64.abs((v.as_f64() ?? 0.0f64) - 0.01f64) < 1.0e-6f64
+}
+
+test "a clip for another skeleton is refused with its bones" {
+    let figure = cf_figure()
+    let model = cf_glb(figure.view_of(), true, [])
+    let settings = "{\"clipFiles\":[\"Walk.glb\"]}"
+    let with = |bones: [CfBone], clips: [CfClip]| -> str { cf_refused(model.view_of(), settings, [("Walk.glb", cf_glb(bones, false, clips))]) }
+    // Longer arms
+    let long = cf_figure()
+    long[2u64].at = [0.6f32, 0.4f32, 0.0f32]
+    std.test.assert_eq("long", with(long.view_of(), cf_walk(1.0f32).view_of()),
+        "these bones lie elsewhere in Walk.glb than in figure.glb, or are longer or shorter: Arm. $OTHER_SKELETON")
+    // A chest between spine and arm that moves
+    let chest = [
+        CfBone { name: "Hips", parent: .None, at: [0.0f32, 1.0f32, 0.0f32] },
+        CfBone { name: "Spine", parent: .Some(0u64), at: [0.0f32, 0.5f32, 0.0f32] },
+        CfBone { name: "Chest", parent: .Some(1u64), at: [0.0f32, 0.1f32, 0.0f32] },
+        CfBone { name: "Arm", parent: .Some(2u64), at: [0.3f32, 0.1f32, 0.0f32] },
+    ]
+    std.test.assert_eq("chest", with(chest, cf_walk(1.0f32, 1u64).view_of()),
+        "Walk.glb moves Chest, from which other bones hang, and figure.glb has no such bone. $OTHER_SKELETON")
+    // The arm hangs from the hips
+    let low = cf_figure()
+    low[2u64].parent = .Some(0u64)
+    low[2u64].at = [0.3f32, 0.7f32, 0.0f32]
+    let wave = [CfClip { name: "Wave", tracks: [CfTrack { bone: 2u64, from: [0.0f32, 0.0f32, 0.0f32, 1.0f32], to: [0.0f32, 0.0f32, QUARTER, QUARTER] }] }]
+    std.test.assert_eq("low", with(low.view_of(), wave),
+        "these bones hang differently in Walk.glb than in figure.glb: Arm (from Hips there and from Spine here). $OTHER_SKELETON")
+    // Nothing in common
+    let bird = [CfBone { name: "Wing", parent: .None, at: [0.0f32, 1.0f32, 0.0f32] }]
+    std.test.assert_eq("bird", with(bird, [CfClip { name: "Flap", tracks: [CfTrack { bone: 0u64, from: [0.0f32, 1.0f32, 0.0f32], to: [0.0f32, 2.0f32, 0.0f32] }] }]),
+        "Walk.glb moves Wing, and figure.glb has none of them. It has Hips, Spine, Arm, Body. $OTHER_SKELETON")
+    std.test.assert_eq("still", with(figure.view_of(), []), "Walk.glb: Walk.glb holds neither a mesh nor a clip")
+    std.test.assert_eq("gone", cf_refused(model.view_of(), settings, [("Walk.glb", Vec.new<u8>())]), "Walk.glb is not there. settings.clipFiles names it")
+    std.test.assert_eq("twice", cf_refused(model.view_of(), "{\"clipFiles\":[\"a.glb\",\"a.glb\"]}", []), "settings.clipFiles names a.glb twice")
+}
+
+test "a tail that the figure lacks is left out with a warning, and so is a bone that the file lacks" {
+    let model = cf_glb(cf_figure().view_of(), true, [])
+    let own = cf_figure()
+    own[2u64] = CfBone { name: "Tail", parent: .Some(0u64), at: [0.0f32, 0.0f32, -0.3f32] }
+    let clips = cf_walk(1.0f32)
+    clips[0u64].tracks.push(CfTrack { bone: 2u64, from: [0.0f32, 0.0f32, 0.0f32, 1.0f32], to: [0.0f32, 0.0f32, QUARTER, QUARTER] })
+    let made = cf_import(model.view_of(), "{\"clipFiles\":[\"Walk.glb\"]}", [("Walk.glb", cf_glb(own.view_of(), false, clips.view_of()))])?
+    cf_near("arm", cf_end(made, "Walk", "Arm"), -0.2f32, 1.8f32, 2.0f32)
+    assert made.report_json.contains("Walk.glb also moves Tail, which figure.glb does not have. They were left out")
+    assert made.report_json.contains("Walk.glb has no Arm. They rest in its clips")
+}
+
+test "files with only clips become a library, and another skeleton takes its clips from there" {
+    let figure = cf_figure()
+    let walk = cf_glb(figure.view_of(), false, cf_walk(1.0f32).view_of())
+    let library = cf_import(walk.view_of(), "{\"clipFiles\":[\"Again.glb\"]}", [("Again.glb", walk.clone())])?
+    assert library.model_file.model.pieces.is_empty() && library.model_file.model.detail is .None
+    std.test.assert_eq("clips", std.text.join([c.name.clone() for c in library.model_file.model.rig.clips], " "), "figure Again")
+    let read = art.ModelFile.read(library.vmd1_bytes.view_of()) catch { e => { std.test.assert_eq("library", "$e", ""); return } }
+    assert read.model.rig.nodes.len() == 3u64
+    // A giant of 17 m with other bones
+    let giant = [
+        CfBone { name: "pelvis", parent: .None, at: [0.0f32, 10.0f32, 0.0f32] },
+        CfBone { name: "back", parent: .Some(0u64), at: [0.0f32, 5.0f32, 0.0f32] },
+        CfBone { name: "limb", parent: .Some(1u64), at: [3.0f32, 2.0f32, 0.0f32] },
+    ]
+    let big = cf_import(cf_glb(giant, true, []).view_of(), "{}", [])?
+    let inherited = std.json.object().finish()
+    let recipe = std.json.Value.parse("{\"retarget\":{\"source\":\"moves\",\"map\":{\"Hips\":\"pelvis\",\"Spine\":\"back\",\"Arm\":\"limb\"}}}") catch { _ => std.json.object().finish() }
+    let (_, _, report, _) = prepare_source_model(mut big.model_file, recipe, mut inherited, .Some((move library.model_file, std.json.object().finish())))?
+    cf_near("limb", cf_end(big, "Again", "limb"), -2.0f32, 18.0f32, 20.0f32)
+    assert std.json.encode(report).contains("Again")
+}
+
+test "an import asks for all files with clips at once" {
+    let model = cf_glb(cf_figure().view_of(), true, [])
+    let step = import_model_with_files("figure.glb", model.view_of(), "{\"clipFiles\":[\"a.glb\",\"b.glb\"]}", ImportLimits.default(), .None)?
+    match step { .Wants(names) => std.test.assert_eq("wants", std.text.join(names, " "), "a.glb b.glb"), .Cooked(_) | .ReadFbx(_) => { assert false } }
+    // FBX files go to the host together
+    let brought = pe_codec.SortedMap.new<Vec<u8>>()
+    for name in ["a.fbx", "b.fbx"] { let _ = brought.insert(name.clone(), std.bytes.of_str("; FBX 7.4.0 project file $name")) }
+    let next = import_model_with_files("figure.glb", model.view_of(), "{\"clipFiles\":[\"a.fbx\",\"b.fbx\"]}", ImportLimits.default(), .Some(brought))?
+    match next { .ReadFbx(files) => { assert files.len() == 2u64 }, .Cooked(_) | .Wants(_) => { assert false } }
+}

@@ -39,6 +39,18 @@ priv struct RetargetMorphLink {
     indices: Vec<Option<u64>>
 }
 
+/// The box around some bones at rest.
+priv fn linked_bounds(pose: world.RigPose, m: pe_math.Mat4, of: [Option<u64>]) -> (pe_math.Vec3, pe_math.Vec3) {
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for one in of {
+        let .Some(i) = one else { continue }
+        let p = m.mul_mat4(pose.nodes[i]).w_axis.truncate()
+        lo = lo.min(p); hi = hi.max(p)
+    }
+    (lo, hi)
+}
+
 /// Exact 1:1 port of `origin/main:plugins/importers/src/model/prep/retarget.rs::transfer`.
 priv fn mo_retarget_clips(
     mut dst: art.ModelFile,
@@ -304,8 +316,12 @@ priv fn mo_retarget_clips(
     let src_bind = src_rig.pose(src_tracks, .None, 0.0f32, false)
     let dst_bind = dst_rig.pose(dst_tracks, .None, 0.0f32, false)
 
-    let (src_lo, src_hi) = mo_rest_bounds_under(donor, xf)?
-    let (dst_lo, dst_hi) = mo_rest_bounds_under(dst, dst_xf)?
+    // A library of clips has no mesh, so the bones that both have tell how large its figure is
+    let by_bones = donor.model.pieces.is_empty() || dst.model.pieces.is_empty()
+    let (src_lo, src_hi) = if by_bones { linked_bounds(src_bind, xf, [s for s in dst_to_src if s is .Some(_)]) } else { mo_rest_bounds_under(donor, xf)? }
+    let (dst_lo, dst_hi) = if by_bones {
+        linked_bounds(dst_bind, dst_xf, [Option<u64>.Some(j) for j in 0u64..dst_to_src.len() if dst_to_src[j] is .Some(_)])
+    } else { mo_rest_bounds_under(dst, dst_xf)? }
     let src_span = src_hi.sub(src_lo)
     let dst_span = dst_hi.sub(dst_lo)
     let src_max = pe_math.f32_max(src_span.x, pe_math.f32_max(src_span.y, src_span.z))

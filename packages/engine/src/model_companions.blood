@@ -47,17 +47,18 @@ pub fn cook_model_with_files(
             .Some(before) => (move before, false)
             .None => (cook(name, raw, settings_json, if brought.is_empty() { .None } else { .Some(brought) })?, true)
         }
-        if made.fbx is .Some(file) {
-            let entry = pe_plugin.fbx_scene_name(file.view_of())
-            if brought.contains(entry) { return .Err(EngineFault.new("import_failed", "$name asks for the same FBX file again")) }
+        if !made.fbx.is_empty() {
+            let entries = [pe_plugin.fbx_scene_name(file.view_of()) for file in made.fbx]
+            for entry in entries { if brought.contains(entry) { return .Err(EngineFault.new("import_failed", "$name asks for the same FBX file again")) } }
             let room = match pe_plugin.FbxRoom.of(object_value(settings_json)) { .Ok(r) => r, .Err(why) => return .Err(EngineFault.new("invalid_request", why)) }
-            let read = match Errands.run(root, pe_plugin.Ask.Fbx { files: [file.clone()], room }) {
+            let read = match Errands.run(root, pe_plugin.Ask.Fbx { files: move made.fbx, room }) {
                 .Bytes { bytes } => pe_plugin.unpack_fbx_scenes(bytes.view_of()) ?? []
                 .Refused { code, message, .. } => return .Err(EngineFault.new(code, "$name: $message"))
                 _ => []
             }
-            if read.len() != 1u64 { return .Err(EngineFault.new("import_failed", "$name: this host reads no FBX files")) }
-            for one in move read { let _ = brought.insert(entry.clone(), move one) }
+            if read.len() != entries.len() { return .Err(EngineFault.new("import_failed", "$name: this host reads no FBX files")) }
+            let k = 0u64
+            for one in move read { let _ = brought.insert(entries[k].clone(), move one); k += 1u64 }
             continue
         }
         if made.wants.is_empty() {
@@ -80,6 +81,31 @@ pub fn cook_model_with_files(
         }
     }
     .Err(EngineFault.new("import_failed", "$name names files that name further files more than $MOST_ROUNDS times"))
+}
+
+/// Writes out the folders in `settings.clipFiles`. A name that ends with `/` stands for every model file right in it, so
+/// the record of the model says which ones there were. The importer looks into a ZIP itself.
+fn name_clip_files(root: str, path: str, mut settings: std.json.Value) -> Result<(), EngineFault> needs { Errands } {
+    let told: Vec<std.json.Value> = match settings.get_view("clipFiles") {
+        .Some(.Str { value }) => [text_value(value)]
+        .Some(.List { items }) => [items[i].clone() for i in 0u64..items.len()]
+        _ => return .Ok(())
+    }
+    let (folder, own) = match rsplit_once_byte(path, 47u8) { .Some((before, last)) => (before, last), .None => ("", path.clone()) }
+    let files = Vec.new<std.json.Value>()
+    for entry in told {
+        let at = match entry.as_str() { .Some(name) => name.replace("\\", "/"), .None => "" }
+        if !at.ends_with("/") || std.text.ascii_lower_str(path).ends_with(".zip") { files.push(entry.clone()); continue }
+        let .Some(place) = companion_path(folder, "$at.") else { return .Err(EngineFault.new("invalid_request", "settings.clipFiles names $at, which is not in this project's assets/ folder")) }
+        let before = files.len()
+        for name in Errands.files_in(root, place)? {
+            let model = rsplit_once_byte(name, 46u8) is .Some((_, ending)) && is_model_source_ending(std.text.ascii_lower_str(ending)) && ending != "zip"
+            if model && !(at == "./" && name == own) { files.push(text_value(if at == "./" { name.clone() } else { "$at$name" })) }
+        }
+        if files.len() == before { return .Err(EngineFault.new("missing_file", "settings.clipFiles names $at, and no model file lies in it")) }
+    }
+    set_member(mut settings, "clipFiles", list_value(move files))
+    .Ok(())
 }
 
 /// Brings one file, or an empty one when it is not there. `used` keeps what each of them was.
