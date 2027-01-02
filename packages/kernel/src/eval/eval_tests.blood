@@ -1,0 +1,28 @@
+/// How the evaluator shares out the steps of a model.
+namespace kernel.eval
+
+priv fn step(text: str) -> Work {
+    let .Ok(op) = (try std.json.decode<recipe.Op>(text.replace("'", "\""))) else { assert text == "a step that can be read"; return Work { nodes: [], ops: [], known: [] } }
+    Work { nodes: [0], ops: [op], known: [.None] }
+}
+
+test "a step that outweighs its wave goes alone and has every thread" {
+    assert heavy([200000, 9000, 0, 0]) == [0]
+    assert heavy([90000, 2000, 80000]) == [0, 2]
+    // Steps of one size keep every thread busy beside each other, and a small one isn't worth it.
+    assert heavy([90000, 90000, 90000, 90000]).is_empty()
+    assert heavy([30000, 100]).is_empty()
+    assert heavy([200000]).is_empty() && heavy([]).is_empty()
+}
+
+test "a step weighs what it reads, and a fine blend what it will make" {
+    let .Ok((ball, _)) = try kernel.shapes.build(step("{'op':'sphere','radius':1.0}").ops[0]) else { assert false; return }
+    let pool: Vec<kernel.Shape> = [kernel.Shape.of(ball)]
+    let read = pool[0].solid.triangles.len()
+    assert read > 0 && step("{'op':'blend','items':[0],'radius':0.1,'cell':null}").weight(pool) == read
+    // The ball has 12.57 square metres. Cells of a centimetre put some 250,000 triangles on it.
+    let fine = step("{'op':'blend','items':[0],'radius':0.1,'cell':0.01}").weight(pool)
+    assert fine > 220000 && fine < 260000
+    // A plain shape runs on one thread in any case.
+    assert step("{'op':'sphere','radius':1.0}").weight(pool) == 0
+}

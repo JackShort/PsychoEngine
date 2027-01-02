@@ -480,9 +480,14 @@ pub struct Field {
     levels: Vec<f64>
     /// How far what is removed melts into the rest.
     cut: f64
-    /// The largest radius of all, and how far all of them together can move the surface.
+    /// The largest radius of all.
     most: f64
-    sway: f64
+    /// How far melting can move the surface. With one radius this is less than the radius. With several the part
+    /// made so far competes with what comes next, but nothing melts that is a radius away, so all of them
+    /// together stay within the largest.
+    sink: f64
+    /// A shape this much further away than the nearest one has no influence.
+    range: f64
 }
 /// `melts` has one radius for each source that adds material.
 @deterministic
@@ -492,12 +497,10 @@ pub fn Field.new(move sources: Vec<Source>, move melts: Vec<f64>, cut: f64) -> F
     levels.dedup()
     let most = if levels.is_empty() { cut } else { kernel.max(levels[0], cut) }
     let solid = melts.len()
-    let sway = most
-    if levels.len() > 1 || solid < sources.len() && cut != most {
-        sway = if solid < sources.len() { cut } else { 0.0 }
-        for r in levels { sway += r }
-    }
-    Field { sources: move sources, solid, melts: move melts, levels: move levels, cut, most, sway }
+    let many = levels.len() > 1
+    let alone = !many && (solid == sources.len() || cut == most)
+    let range = if many { kernel.max(2.0 * levels[0], cut) } else { most }
+    Field { sources: move sources, solid, melts: move melts, levels: move levels, cut, most, sink: if alone { 0.7 * most } else { most }, range }
 }
 /// The field at one point.
 @derive(Copy)
@@ -553,7 +556,7 @@ impl Distance for Field {
     @deterministic
     fn relevant(f: Self, p: DVec3, reach: f64, items: [Item]) -> Option<Vec<Item>> {
         // Blending moves the surface by less than the radius.
-        let slack = 1.02 * reach + 0.7 * f.sway
+        let slack = 1.02 * reach + f.sink
         let all: Vec<f64> = Vec.with_capacity(items.len())
         let found: Vec<u32> = Vec.with_capacity(items.len())
         // The curves lie off the facets by up to `lift`, to either side. The least distance to what is solid
@@ -576,7 +579,7 @@ impl Distance for Field {
         let out: Vec<Item> = []
         for k in 0u64..items.len() {
             let source = items[k].source.to_u64()
-            let limit = if source < f.solid { near_most + 2.0 * slack + f.most } else { 2.0 * slack + f.most }
+            let limit = if source < f.solid { near_most + 2.04 * reach + f.range } else { 2.0 * slack + f.most }
             if all[k] - f.sources[source].lift <= limit { out.push(Item { source: items[k].source, hint: found[k] }) }
         }
         .Some(move out)
@@ -601,9 +604,22 @@ impl Distance for Field {
 priv fn Field.most_melt(f: Field) -> f64 { if f.levels.is_empty() { 0.0 } else { f.levels[0] } }
 /// Melt the shapes with the largest radius together, then the next ones into those, and so on. What melts
 /// little then has a tight seam wherever it is, whatever it sits on. The nearest term comes first afterwards.
+///
+/// Shapes that melt with each other first could reach on through every radius in turn, and then each point would
+/// have to know all shapes there are. So what lies further off than the largest radius is pushed away ever faster,
+/// and is gone at twice of it.
 @deterministic
 priv fn Field.melt_levels(f: Field, mut terms: Vec<Term>) -> Melted {
-    let all = terms.clone()
+    let reach = f.levels[0]
+    let least = kernel.INFINITY
+    for t in terms { least = kernel.min(least, t.distance) }
+    let all: Vec<Term> = Vec.with_capacity(terms.len())
+    for t in terms {
+        let beyond = t.distance - least - reach
+        if beyond >= reach { continue }
+        let d = if beyond > 0.0 { least + reach + reach * beyond / (reach - beyond) } else { t.distance }
+        all.push(Term { distance: d, normal: t.normal, item: t.item, triangle: t.triangle })
+    }
     let made: Option<Term> = .None
     for r in f.levels {
         terms.clear()
@@ -625,8 +641,8 @@ priv fn Field.read(f: Field, i: u32, p: DVec3, mut least: f64, mut scratch: Scra
     let source = f.sources[i.to_u64()]
     let last = scratch.last[i.to_u64()]
     // A distance changes no faster than the point moves. A shape that is surely out of reach of the nearest one
-    // has no influence. With several radii, shapes that melt together first reach further than any one radius.
-    if last.distance - 2.0 * source.lift - kernel.distance(last.at, p) > least + f.sway { return }
+    // has no influence.
+    if last.distance - 2.0 * source.lift - kernel.distance(last.at, p) > least + f.range { return }
     let .Some(s) = source.sample(p, last.triangle) else { return }
     scratch.last[i.to_u64()] = Last { triangle: s.triangle, at: p, distance: s.distance }
     least = kernel.min(least, s.distance)
