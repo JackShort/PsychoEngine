@@ -45,9 +45,36 @@ priv fn mv_figure() -> (art.Model, art.VisualStream) {
     bent.rotation = [0.25f32, 0.0f32, 0.1f32, 0.963f32]
     m.rig.nodes.push(world.RigNode { name: "hips", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
     m.rig.nodes.push(world.RigNode { name: "chest", parent: .Some(0u64), rest: bent, matrix: .None })
+    m.rig.nodes.push(world.RigNode { name: "skin", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
     m.rig.skins.push(world.RigSkin {
         joints: [0u64, 1u64], inverse: [pe_math.Mat4.identity(), pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))]
     })
+    // The one in the middle swells, and its skin wrinkles with that.
+    let (from, count) = (MV_SIDES * MV_RINGS, MV_SIDES * MV_RINGS)
+    for i in from..from + count {
+        let v = s.vertices[i.to_u64()]
+        let out = pe_math.Vec3.new(v.normal[0u64].to_f32(), 0.0f32, v.normal[2u64].to_f32()).scale(1.0f32 / 127.0f32)
+        let swell = 0.12f32 * std.f32.sin(v.pos[1u64] * 1.5707963f32)
+        s.deltas.push(art.MorphDelta.pack(out.scale(swell), pe_math.Vec3.new(0.0f32, 0.4f32 * swell, 0.0f32), 0.12f32))
+    }
+    m.pieces[1u64].node = .Some(2u64)
+    m.pieces[1u64].morph = .Some(art.MorphSpan { vertex: from, vertices: count, first: 0u32, scales: [0.12f32], blocks: [], ends: [] })
+    m.rig.morphs.push(world.MorphRow { node: 2u64, targets: [world.MorphTarget { name: "swell", weight: 0.8f32, wrinkle: [0.5f32, 0.0f32, -0.5f32, 1.0f32] }] })
+    // A coarser level draws every other ring of the same vertices.
+    let coarse: Vec<[u32; 2]> = []
+    for t in 0u32..3u32 {
+        let first = s.indices.len().to_u32()
+        let r = 0u32
+        while r + 2u32 < MV_RINGS {
+            for k in 0u32..MV_SIDES - 1u32 {
+                let at = (t * MV_RINGS + r) * MV_SIDES + k
+                for o in [0u32, 2u32 * MV_SIDES, 1u32, 1u32, 2u32 * MV_SIDES, 2u32 * MV_SIDES + 1u32] { s.indices.push(at + o) }
+            }
+            r += 2u32
+        }
+        coarse.push([first, s.indices.len().to_u32() - first])
+    }
+    m.steps.push(art.ModelStep { below: 260.0f32, ranges: move coarse })
     s.pack()
     (move m, move s)
 }
