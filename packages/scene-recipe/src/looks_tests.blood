@@ -1,0 +1,80 @@
+namespace scene_recipe
+
+/// A part of a thing as JSON, or what is missing.
+fn part_told(r: Report, id: str, part: str) -> str {
+    for t in r.things { if t.id == id { for c in t.components { if c.name == part { return std.json.encode(c.value) } } } }
+    "`$id` has no $part"
+}
+
+test "a thing is wet, see-through, in the hand, or shows what a camera sees" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("pane", shape(box([1.2, 1.6, 0.02])).seen(opacity: 0.35, no_shadow: true, behind: 0.1), [0.0, 1.5, 0.0])
+        place("curb", shape(box([4.0, 0.3, 0.4])).seen(bevel: 0.02, wetness: 1.0, repeat: 2.0, only_shadow: true), [0.0, 0.15, 2.0])
+        place("gun", model("rifle").seen(in_hand: true, hand_shadow: true, hidden: true, sections: 5.0, broken: true).tinted("#b8c4d0"), [0.0, 1.0, 0.0])
+        place("wall", group([piece(shape(box([2.0, 2.0, 0.2])), [0.0, 1.0, 0.0]), rod([0.0, 0.0, 0.0], [0.0, 2.0, 0.0], 0.1).seen(no_marks: true, no_bounce: true)]), [0.0, 0.0, 5.0])
+        place("watch", live_camera([0.0, 1.0, 0.0], 60.0, pixels: [1024.0, 576.0], monitor: true, exposure: 1.5, every_frames: 2.0, off: true, near: 0.1, far: 90.0, smooth: true, without: ["gun"]), [5.0, 3.0, 5.0])
+        place("screen", shape(box([1.6, 0.9, 0.05])).shows("watch"), [0.0, 1.4, -3.0])
+        out = report()
+    }
+    std.test.assert_eq("no mistakes", out.mistakes.len(), 0u64)
+    let cases: Vec<(str, str, Vec<str>)> = [
+        ("pane", "Visual", ["\"opacity\":0.35", "\"castsShadow\":false", "\"sortOffset\":0.1"])
+        ("curb", "Visual", ["\"bevel\":0.02", "\"wetness\":1.0", "\"repeat\":2.0", "\"shadowOnly\":true"])
+        ("gun", "Visual", ["\"viewmodel\":true", "\"viewmodelShadow\":true", "\"visible\":false", "\"sectionMask\":5", "\"form\":\"broken\"", "\"color\":\"#b8c4d0\""])
+        ("wall", "Visual", ["\"receivesDecals\":false", "\"gi\":false"])
+        ("watch", "RenderTarget", ["\"target\":[0.0,1.0,0.0]", "\"fov\":60.0", "\"size\":[1024,576]", "\"mode\":\"monitor\"", "\"every\":2", "\"active\":false", "\"nearMeters\":0.1", "\"taa\":true", "\"hide\":[\"gun\"]"])
+        ("screen", "Visual", ["\"renderTarget\":\"watch\""])
+    ]
+    for (id, part, wanted) in cases {
+        let told = part_told(out, id, part)
+        for p in wanted { std.test.assert_eq("$p in $told", told.contains(p), true) }
+    }
+}
+
+test "only what one sees can be made wet" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("lamp", light("#ffffff", 90.0, 4.0).seen(wetness: 1.0), [0.0, 3.0, 0.0])
+        out = report()
+    }
+    assert out.mistakes.len() == 1u64 && out.mistakes[0].code == "bad_part" && out.mistakes[0].line is .Some(_)
+}
+
+test "a lamp has a size, and marks, smoke and soft bodies say how they are" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("bulb", light("#ffc080", 300.0, 6.0, shadow: true, source: bulb(0.04), flicker: [0.2, 9.0, 0.01], glows: "pane"), [0.0, 2.0, 0.0])
+        place("window", light("#d8e4ff", 900.0, 9.0, source: panel(1.2, 1.6), no_shadow: true), [0.0, 1.5, -4.0])
+        place("neon", light("#ff4060", 200.0, 5.0, source: glow_tube(1.5, 0.01)), [2.0, 2.0, 0.0])
+        place("spot", light("#ffffff", 800.0, 12.0, beam: [10.0, 30.0], way: [0.0, -1.0, 0.2], profile: "downlight", profile_turn: 45.0), [0.0, 4.0, 0.0])
+        place("blood", decal([1.4, 0.3, 1.1], "#5a0a08", texture: "splash", roughness: 0.15, round: true, one_sided: true, relief: 1.5, edge: 0.3, pooled: true), [0.4, 0.0, 1.0])
+        place("smoke", gas("plume", begin: 1.0, speed: 0.5, density: 2.0, fire: 0.0, fade: [0.5, 1.0], script_clock: true), [0.0, 0.0, 9.0])
+        place("foot", presses_plants([0.3, 0.5, 0.4], edge: 0.1, strength: 0.8, ground: 0.0), [1.0, 0.0, 0.0])
+        place("floor", no_grass([([0.0, 0.0], [6.0, 4.0])]), [0.0, 0.0, 0.0])
+        place("blob", soft("flesh", cells: [3.0, 3.0, 3.0], size: [0.4, 0.4, 0.4], stiffness: 9000.0, pinned: [0.0, 1.0], on: "floor"), [0.0, 2.0, 0.0])
+        place("ring", shape(torus(0.4, 0.1)), [0.0, 1.0, 0.0])
+        place("duct", shape(pipe(0.5, 2.0, 0.05)), [3.0, 1.0, 0.0])
+        place("sheet", shape(plane(2.0, 3.0)), [6.0, 0.1, 0.0])
+        out = report()
+    }
+    std.test.assert_eq("no mistakes", out.mistakes.len(), 0u64)
+    let cases: Vec<(str, str, Vec<str>)> = [
+        ("bulb", "Light", ["\"source\":{\"kind\":\"sphere\",\"radius\":0.04}", "\"flicker\":{\"amount\":0.2,\"rate\":9.0,\"sway\":0.01}", "\"emissive\":\"pane\"", "\"shadow\":\"map\""])
+        ("window", "Light", ["\"source\":{\"kind\":\"rect\",\"width\":1.2,\"height\":1.6}", "\"shadow\":\"none\""])
+        ("neon", "Light", ["\"source\":{\"kind\":\"tube\",\"length\":1.5,\"radius\":0.01}"])
+        ("spot", "Light", ["\"direction\":[0.0,-1.0,0.2]", "\"profile\":{\"asset\":\"downlight\",\"roll\":45.0}"])
+        ("blood", "Decal", ["\"size\":[1.4,0.3,1.1]", "\"texture\":\"splash\"", "\"shape\":\"disc\"", "\"oneSided\":true", "\"normal\":1.5", "\"edge\":0.3", "\"pooled\":true"])
+        ("smoke", "Gas", ["\"asset\":\"plume\"", "\"offset\":1.0", "\"fade\":[0.5,1.0]", "\"actorClock\":true"])
+        ("foot", "BendVolume", ["\"contactPlaneY\":0.0", "\"strength\":0.8"])
+        ("floor", "Clearing", ["\"areas\":[{\"center\":[0.0,0.0],\"size\":[6.0,4.0]}]"])
+        ("blob", "SoftBody", ["\"preset\":\"flesh\"", "\"grid\":[3,3,3]", "\"pinnedVertices\":[0,1]", "\"rigidAnchorEntity\":\"floor\""])
+        ("ring", "Visual", ["\"torus\"", "\"tube\":0.1"])
+        ("duct", "Visual", ["\"tube\":0.05"])
+        ("sheet", "Visual", ["\"plane\""])
+    ]
+    for (id, part, wanted) in cases {
+        let told = part_told(out, id, part)
+        for p in wanted { std.test.assert_eq("$p in $told", told.contains(p), true) }
+    }
+}
