@@ -70,19 +70,31 @@ def remove(folder, patience=10.0):
             time.sleep(.2)
 
 
-def sweep(folders):
-    """Remove the folders in `folders` whose runs are over."""
-    for folder in folders.iterdir():
-        pid = owner(folder)
-        if pid and disk_room.ending(pid)(0):
-            remove(folder, 0)
+def run_over(folder):
+    """Whether the run that `folder` belongs to has ended."""
+    pid = owner(folder)
+    return bool(pid) and disk_room.ending(pid)(0)
 
 
-def sweep_scripts(folders):
-    """Remove the folders in `folders` that no run has used for a while. Each run marks its own."""
-    for folder in folders.iterdir():
-        if time.time() - folder.stat().st_mtime > KEPT:
-            remove(folder, 0)
+def unused(folder):
+    """Whether no run has used `folder` for a while. Each run marks its own."""
+    return time.time() - folder.stat().st_mtime > KEPT
+
+
+def sweep(folders, done):
+    """Remove the folders in `folders` that `done` says nobody needs."""
+    try:
+        found = list(folders.iterdir())
+    except FileNotFoundError:
+        # No run has made one yet.
+        return
+    for folder in found:
+        try:
+            if done(folder):
+                remove(folder, 0)
+        except OSError:
+            # Another run that sweeps at the same time may have removed it. Any other is left for a later run.
+            continue
 
 
 def main(pid, folder):
@@ -91,11 +103,14 @@ def main(pid, folder):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), signal.SIG_IGN)
     ended = disk_room.ending(pid)
-    sweep(folder.parent)
-    sweep_scripts(folder.parent.parent / "scripts")
-    while not ended(60):
-        pass
-    remove(folder)
+    try:
+        sweep(folder.parent, run_over)
+        sweep(folder.parent.parent / "scripts", unused)
+    finally:
+        # Whatever goes wrong with the folders of others, this one goes only after its own run.
+        while not ended(60):
+            pass
+        remove(folder)
 
 
 if __name__ == "__main__":
