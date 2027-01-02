@@ -78,52 +78,6 @@ fn ssr_fallback(p: vec3f, r: vec3f, sky: vec3f) -> vec3f {
     return mix(sky, combined, probe.w);
 }
 
-fn reflected_hit(p: vec3f, dir: vec3f, limit: i32, px_pos: vec2f) -> vec4f {
-    let film = f.aux.x < 0.0;
-    let jitter = select(
-        0.5,
-        fract(52.9829189 * fract(dot(px_pos, vec2f(0.06711056, 0.00583715)))),
-        any(f.lens.yz != vec2f(0.0)),
-    );
-    var prev_off = 0.0;
-    var offset = select(0.12, 0.06, film) * (0.45 + 0.55 * jitter);
-    let steps = select(limit, limit * 2, film);
-    let near_z = camera_near();
-    let far_z = camera_far();
-    for (var i = 0; i < steps; i++) {
-        let pos = p + dir * offset;
-        let u = f.clip * vec4f(pos, 1.0);
-        let v = uv_for(u);
-        if (u.w <= max(0.12, near_z) || u.w > far_z || any(abs(v - 0.5) > vec2f(0.499))) { break; }
-        let z = z_at(v);
-        if (z > 0.0) {
-            let gap = u.w - camera_axial(z);
-            let thick = 0.145 + offset * 0.21;
-            if (gap >= 0.0 && gap < thick) {
-                var lo = prev_off;
-                var hi = offset;
-                var hit_uv = v;
-                var best_gap = gap;
-                for (var b = 0; b < 4; b++) {
-                    let mid = 0.5 * (lo + hi);
-                    let mu = f.clip * vec4f(p + dir * mid, 1.0);
-                    if (mu.w <= max(0.12, near_z)) { lo = mid; continue; }
-                    let mv = uv_for(mu);
-                    let mz = z_at(mv);
-                    let mg = mu.w - camera_axial(mz);
-                    if (mz > 0.0 && mg >= 0.0) { hi = mid; hit_uv = mv; best_gap = mg; } else { lo = mid; }
-                }
-                let edge_fade = sat((0.5 - max(abs(hit_uv.x - 0.5), abs(hit_uv.y - 0.5))) * 9.0);
-                let thick_fade = 1.0 - smoothstep(thick * 0.60, thick, best_gap);
-                return vec4f(source(hit_uv), edge_fade * thick_fade * 0.94);
-            }
-        }
-        prev_off = offset;
-        offset = select(offset * 1.26 + 0.115, offset * 1.11 + 0.055, film);
-    }
-    return vec4f(0.0);
-}
-
 fn reflected(p: vec3f, dir: vec3f, fallback: vec3f, limit: i32, px_pos: vec2f) -> vec3f {
     let hit = reflected_hit(p, dir, limit, px_pos);
     return mix(fallback, hit.rgb, hit.a);

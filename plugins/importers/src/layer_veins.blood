@@ -1,0 +1,315 @@
+/// Veins, roots and whatever else grows over a surface. Each is a tree: its threads find the easiest way from a start to
+/// places all over the surface, prefer the joints, and share the way where they can. Finer threads then do the same from
+/// those that are there. So every thread begins at a thicker one, forks again and runs out, and none closes a ring.
+namespace pe_importers
+
+/// How much thicker a thread is that feeds more tips. Blood vessels and roots are both close to this.
+priv const VEIN_POWER: f32 = 0.42
+/// More cells than this make the growth slow and no finer to see.
+priv const VEIN_CELLS: f32 = 220000.0
+
+/// The nearest cell that waits comes out first.
+priv struct VeinQueue { items: Vec<(f32, u32)> }
+@inline
+priv fn sooner(a: (f32, u32), b: (f32, u32)) -> bool { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 }
+priv fn VeinQueue.push(mut q: VeinQueue, item: (f32, u32)) {
+    let at = q.items.len()
+    q.items.push(item)
+    while at > 0u64 {
+        let up = (at - 1u64) / 2u64
+        if !sooner(q.items[at], q.items[up]) { break }
+        let held = q.items[at]
+        q.items[at] = q.items[up]
+        q.items[up] = held
+        at = up
+    }
+}
+priv fn VeinQueue.take(mut q: VeinQueue) -> Option<(f32, u32)> {
+    let many = q.items.len()
+    if many == 0u64 { return .None }
+    let first = q.items[0u64]
+    let last = q.items[many - 1u64]
+    q.items.truncate(many - 1u64)
+    if many == 1u64 { return .Some(first) }
+    q.items[0u64] = last
+    let at = 0u64
+    for ever in 0u64..64u64 {
+        let low = at
+        for k in [2u64 * at + 1u64, 2u64 * at + 2u64] { if k < q.items.len() && sooner(q.items[k], q.items[low]) { low = k } }
+        if low == at { break }
+        let held = q.items[at]
+        q.items[at] = q.items[low]
+        q.items[low] = held
+        at = low
+    }
+    .Some(first)
+}
+
+/// How much finer each generation of threads is than the one before.
+priv const VEIN_FINER: f32 = 0.42
+priv const VEIN_AGES: u64 = 3
+
+/// The cells beside each cell, and half the way to each. Worked out once, because every generation asks again.
+priv struct VeinLinks {
+    /// Where those of a cell begin. Those of the next one begin where they end.
+    first: Vec<u32>
+    to: Vec<u32>
+    half: Vec<f32>
+}
+priv fn VeinLinks.of(g: SurfaceCells) -> VeinLinks {
+    let many = g.places.len()
+    let out = VeinLinks { first: Vec.with_capacity<u32>(many + 1u64), to: Vec.with_capacity<u32>(many * 10u64), half: Vec.with_capacity<f32>(many * 10u64) }
+    for c in 0u64..many {
+        out.first.push(out.to.len().to_u32())
+        for k in 0u64..27u64 {
+            let n = g.find(cell_beside(g.table.of[c], k))
+            if n == NO_CELL || n.to_u64() == c || g.flats[n.to_u64()].dot(g.flats[c]) < -0.3f32 { continue }
+            out.to.push(n)
+            out.half.push(g.gap(g.places[c], g.places[n.to_u64()]).length() * 0.5f32)
+        }
+    }
+    out.first.push(out.to.len().to_u32())
+    move out
+}
+
+/// The ways over the surface from what there is.
+priv struct VeinMap {
+    g: view SurfaceCells
+    links: view VeinLinks
+    /// How hard each cell is to cross
+    cost: Vec<f32>
+    far: Vec<f32>
+    /// The cell that each comes from
+    from: Vec<u32>
+    queue: VeinQueue
+}
+priv fn VeinMap.start(mut m: VeinMap, c: u64) {
+    m.far[c] = 0.0f32
+    // It may have hung on another start until now.
+    m.from[c] = NO_CELL
+    m.queue.push((0.0f32, c.to_u32()))
+}
+/// Finds the ways from the starts to everything that is not further than `most`.
+priv fn VeinMap.reach(mut m: VeinMap, most: f32) {
+    while true {
+        let .Some((far, cell)) = m.queue.take() else { break }
+        let c = cell.to_u64()
+        if far > m.far[c] || far > most { continue }
+        for k in m.links.first[c].to_u64()..m.links.first[c + 1u64].to_u64() {
+            let n = m.links.to[k].to_u64()
+            let way = far + m.links.half[k] * (m.cost[c] + m.cost[n])
+            if way < m.far[n] { m.far[n] = way; m.from[n] = cell; m.queue.push((way, n.to_u32())) }
+        }
+    }
+}
+/// The lowest cell of a part of the surface that nothing has reached, and how many cells that part has.
+priv fn VeinMap.foot(m: VeinMap, start: u64, mut seen: Vec<bool>) -> (u64, u64) {
+    let open: Vec<u64> = [start]
+    let (best, many) = (start, 0u64)
+    seen[start] = true
+    while !open.is_empty() {
+        let c = open[open.len() - 1u64]
+        open.truncate(open.len() - 1u64)
+        many += 1u64
+        if m.g.places[c].y < m.g.places[best].y { best = c }
+        for k in m.links.first[c].to_u64()..m.links.first[c + 1u64].to_u64() { let n = m.links.to[k].to_u64(); if !seen[n] && m.far[n] == std.f32.MAX { seen[n] = true; open.push(n) } }
+    }
+    (best, many)
+}
+
+/// What has grown so far.
+priv struct VeinTree {
+    on: Vec<bool>
+    /// The cell that each hangs on
+    up: Vec<u32>
+    /// Each after the one that it hangs on
+    order: Vec<u32>
+    /// How many tips each cell feeds
+    flow: Vec<f32>
+}
+/// Grows a thread to `c` along the ways of `m`. False when it would be too short, or run beside another.
+priv fn VeinTree.grow(mut t: VeinTree, m: VeinMap, mut grown: Apart, c: u64, apart: f32) -> bool {
+    // From the tip back to what has grown already
+    let (path, long, at) = (Vec.new<u32>(), 0.0f32, c)
+    while !t.on[at] && m.from[at] != NO_CELL {
+        path.push(at.to_u32())
+        let next = m.from[at].to_u64()
+        long += m.g.gap(m.g.places[at], m.g.places[next]).length()
+        at = next
+    }
+    // A fork that is too short to get thinner would stand there like a thorn.
+    if long < apart * 0.25f32 { return false }
+    let left = long
+    for p in path {
+        let here = p.to_u64()
+        // Two threads side by side would look like a ring, and so would two that the pictures cannot keep apart.
+        let clear = pe_math.f32_max(apart * 0.13f32, m.g.table.size * 1.5f32)
+        if left > pe_math.f32_max(apart * 0.3f32, clear) && !grown.free(m.g, m.g.places[here], clear) { return false }
+        left -= m.g.gap(m.g.places[here], m.g.places[m.from[here].to_u64()]).length()
+    }
+    if !t.on[at] { t.on[at] = true; t.order.push(at.to_u32()) }
+    for k in 0u64..path.len() {
+        let here = path[path.len() - 1u64 - k].to_u64()
+        t.on[here] = true
+        t.up[here] = m.from[here]
+        t.order.push(here.to_u32())
+        grown.add(m.g.places[here])
+    }
+    t.flow[c] += 1.0f32
+    true
+}
+
+/// Where less than this grows, nothing does.
+priv const VEIN_LEAST: f32 = 0.06
+/// How much further apart the tips are at most where little grows
+priv const VEIN_STRETCH: f32 = 3.0
+
+/// Lets veins grow over the surface of `mask`. They start at the points of `starts`, or else along the foot of the model.
+/// With `clumps` the finer ones crowd near the thick ones and here and there, and leave the rest bare.
+fn LayerMask.grow(mask: LayerMask, apart: f32, width: f32, starts: [[f32; 3]], clumps: f32) -> Strokes {
+    let sites = mask.sites
+    let texels = (sites.edge * sites.edge).to_f32()
+    let fertile = mask.fertile()
+    let g = SurfaceCells.of(mask, fertile.view_of(), pe_math.f32_max(pe_math.f32_max(sites.texel * 3.0f32, width * 0.12f32), sites.texel * std.f32.sqrt(texels / VEIN_CELLS)))
+    let many = g.places.len()
+    let out = Strokes.new(width * 0.5f32, g, mask.seed + 401u64)
+    if many == 0u64 { return move out }
+    let size = g.table.size
+    // In an order that looks like none
+    let order: Vec<[u64; 2]> = []
+    for c in 0u64..many { order.push([stroke_hash(cell_key(g.table.of[c]), mask.seed + 409u64), c]) }
+    order.sort_by(|a: [u64; 2], b: [u64; 2]| -> std.Ordering { if a[0u64] == b[0u64] { a[1u64].cmp(b[1u64]) } else { a[0u64].cmp(b[0u64]) } })
+    let tree = VeinTree { on: Vec.filled<bool>(many, false), up: Vec.filled<u32>(many, NO_CELL), order: [], flow: Vec.filled<f32>(many, 0.0f32) }
+    let links = VeinLinks.of(g)
+    let (space, young) = (apart, 0u64)
+    // How well they grow in each cell
+    let rich = if fertile.is_empty() { Vec.filled<f32>(many, 1.0f32) } else { g.wet.clone() }
+    if clumps > 0.0f32 { for c in 0u64..many { rich[c] *= 1.0f32 - clumps * (1.0f32 - vein_crowd(mask, g, c, apart)) } }
+    let most = if fertile.is_empty() && clumps == 0.0f32 { 1.0f32 } else { VEIN_STRETCH }
+    let grown = Apart.new(pe_math.f32_max(apart * 0.14f32, size * 1.6f32))
+    for age in 0u64..VEIN_AGES {
+        if space < 5.0f32 * size { break }
+        let m = VeinMap { g, links, cost: vein_cost(mask, g, space, age), far: Vec.filled<f32>(many, std.f32.MAX), from: Vec.filled<u32>(many, NO_CELL), queue: VeinQueue { items: [] } }
+        if age == 0u64 { vein_roots(mut m, mask, order, starts, apart, rich) } else {
+            // From the last generation, and not from the thick ones, which would look like a centipede.
+            for k in young..tree.order.len() { m.start(tree.order[k].to_u64()) }
+            young = tree.order.len()
+            m.reach(space * 3.0f32)
+            // The finer ones get fewer with the way from the thick ones.
+            if age == 1u64 && clumps > 0.0f32 { for c in 0u64..many { rich[c] *= 1.0f32 - 0.85f32 * clumps * sure(m.far[c] / (apart * 0.5f32)) } }
+        }
+        let seen = Vec.filled<bool>(many, false)
+        let ends = Apart.new(space * 0.8f32 * most)
+        for o in order {
+            let c = o[1u64]
+            if tree.on[c] || rich[c] < VEIN_LEAST { continue }
+            let wide = pe_math.f32_min(1.0f32 / std.f32.sqrt(rich[c]), most)
+            if !ends.free(g, g.places[c], space * (0.3f32 + 0.5f32 * hash_part(o[0u64], (age + 1u64).to_u32())) * wide) { continue }
+            if m.far[c] == std.f32.MAX {
+                if age > 0u64 || seen[c] { continue }
+                let (foot, cells) = m.foot(c, mut seen)
+                // Nothing grows on a crumb.
+                if cells.to_f32() * size * size < apart * apart * 0.3f32 { continue }
+                m.start(foot)
+                m.reach(std.f32.MAX)
+            }
+            if tree.grow(m, mut grown, c, space) { ends.add(g.places[c]) }
+        }
+        space *= VEIN_FINER
+    }
+    out.draw_tree(mask, g, move tree, apart, width)
+    move out
+}
+
+/// How well they grow in a cell when they crowd, 0 to 1. Here and there is a spot with hardly any.
+priv fn vein_crowd(mask: LayerMask, g: SurfaceCells, c: u64, apart: f32) -> f32 {
+    let (p, long) = (g.places[c].as_dvec3(), apart * 2.4f32)
+    rise(-0.2f32, 0.3f32, if g.side > 0.0f32 {
+        let n = pe_math.f32_clamp(std.f32.round(g.side / long), 1.0f32, 1024.0f32).to_u32()
+        art.wave_cloud_tiled(g.places[c].x / g.side, g.places[c].z / g.side, [n, n], 3u64, 0.5f32, mask.seed + 431u64, 0.0f32)
+    } else { art.wave_cloud(p.x, p.y, p.z, long, 3u64, 0.5f32, mask.seed + 431u64, 0.0f32) })
+}
+
+/// How hard each cell is to cross. The easy ways wind, and the finer the threads are the more. A joint is easy and a
+/// ridge is hard.
+priv fn vein_cost(mask: LayerMask, g: SurfaceCells, space: f32, age: u64) -> Vec<f32> {
+    let (long, seed, fine) = (space * 0.45f32, mask.seed + 403u64 + 31u64 * age, age.to_f32())
+    let out = Vec.with_capacity<f32>(g.places.len())
+    for c in 0u64..g.places.len() {
+        let p = g.places[c].as_dvec3()
+        let bend = if g.side > 0.0f32 {
+            let n = pe_math.f32_clamp(std.f32.round(g.side / long), 1.0f32, 1024.0f32).to_u32()
+            art.wave_cloud_tiled(g.places[c].x / g.side, g.places[c].z / g.side, [n, n], 4u64, 0.75f32, seed, 0.0f32)
+        } else { art.wave_cloud(p.x, p.y, p.z, long, 4u64, 0.75f32, seed, 0.0f32) }
+        out.push(pe_math.libm_exp_f32((2.8f32 + 0.8f32 * fine) * bend + 0.5f32 * pe_math.f32_clamp(g.stands[c], -2.0f32, 1.5f32)))
+    }
+    move out
+}
+priv fn vein_roots(mut m: VeinMap, mask: LayerMask, order: [[u64; 2]], starts: [[f32; 3]], apart: f32, rich: [f32]) {
+    let many = m.g.places.len()
+    for s in starts {
+        let (q, best, far) = (pe_math.Vec3.from_array(s), 0u64, std.f32.MAX)
+        for c in 0u64..many { let d = m.g.places[c].sub(q).length_squared(); if d < far { far = d; best = c } }
+        m.start(best)
+    }
+    if starts.is_empty() {
+        let (roots, poor) = (Apart.new(apart * 3.6f32), false)
+        for o in order {
+            let p = m.g.places[o[1u64]]
+            if if mask.sites.repeats { o[0u64] % 7u64 != 0u64 } else { p.y > mask.sites.low + 1.5f32 * m.g.table.size } { continue }
+            if rich[o[1u64]] < 0.3f32 { poor = true; continue }
+            if !roots.free(m.g, p, apart * (1.8f32 + 1.8f32 * hash_part(o[0u64], 0u32))) { continue }
+            roots.add(p)
+            m.start(o[1u64])
+        }
+        if poor && roots.places.is_empty() {
+            // Nothing grows at the foot, so they come from where most does.
+            let best = 0u64
+            for c in 0u64..many { if rich[c] > rich[best] { best = c } }
+            m.start(best)
+        }
+    }
+    m.reach(std.f32.MAX)
+}
+
+/// Draws what has grown, as thick as what it feeds.
+priv fn Strokes.draw_tree(mut s: Strokes, mask: LayerMask, g: SurfaceCells, move t: VeinTree, apart: f32, width: f32) {
+    let (many, size) = (g.places.len(), g.table.size)
+    let (heir, tip) = (Vec.filled<u32>(many, NO_CELL), Vec.filled<f32>(many, 0.0f32))
+    let most = 1.0f32
+    for k in 0u64..t.order.len() {
+        let c = t.order[t.order.len() - 1u64 - k].to_u64()
+        most = pe_math.f32_max(most, t.flow[c])
+        if t.up[c] == NO_CELL { continue }
+        let up = t.up[c].to_u64()
+        t.flow[up] += t.flow[c]
+        tip[up] = pe_math.f32_max(tip[up], tip[c] + g.gap(g.places[c], g.places[up]).length())
+        if heir[up] == NO_CELL || t.flow[c] > t.flow[heir[up].to_u64()] { heir[up] = c.to_u32() }
+    }
+    // The cells are coarse, and no vein has corners.
+    let at = g.places.clone()
+    for _ in 0u64..5u64 {
+        let before = at.clone()
+        for v in t.order {
+            let c = v.to_u64()
+            if t.up[c] == NO_CELL || heir[c] == NO_CELL { continue }
+            at[c] = before[c].add(g.gap(before[c], before[t.up[c].to_u64()]).add(g.gap(before[c], before[heir[c].to_u64()])).scale(0.25f32))
+        }
+    }
+    if g.side == 0.0f32 { for v in t.order { let c = v.to_u64(); if g.near(at[c]) is .Some(spot) { at[c] = spot.p } } }
+    let half = |c: u64| -> f32 {
+        let p = at[c].as_dvec3()
+        let swell = 1.0f32 + 0.8f32 * art.wave_cloud(p.x, p.y, p.z, width * 3.5f32, 3u64, 0.65f32, mask.seed + 419u64, 0.0f32)
+        // It runs out over its last bit.
+        0.5f32 * width * pe_math.libm_pow_f32(t.flow[c] / most, VEIN_POWER) * swell * (0.35f32 + 0.65f32 * sure(tip[c] / (apart * 0.08f32)))
+    }
+    for v in t.order {
+        let c = v.to_u64()
+        if t.up[c] == NO_CELL { continue }
+        let up = t.up[c].to_u64()
+        let b = half(c)
+        let a = pe_math.f32_min(half(up), b * 1.5f32)
+        let full = |w: f32| -> f32 { sure(w / (0.5f32 * width)) }
+        s.draw(StrokePiece { a: at[c].add(g.gap(at[c], at[up])), b: at[c], n: g.flats[c].add(g.flats[up]), wa: a, wb: b, fa: full(a), fb: full(b) })
+    }
+}

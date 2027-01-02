@@ -34,6 +34,7 @@ const PT_LEAF:u32=32u;   // normals that do not follow the face
 const PT_SKIN:u32=64u;
 const PT_MIRROR:u32=128u; // placed by a transform that mirrors
 const PT_TINTS:u32=512u;  // its code may say what light goes through it
+const PT_WHOLE:u32=1024u; // a solid piece: its alpha is data of the material
 const PT_BODY:u32=256u;   // of a closed body, for a bake: nothing sees its inside
 
 // How a surface answers light, whatever material code it came from.
@@ -185,6 +186,8 @@ fn pt_open(at_tri:PathTriangle,bary:vec2f,d:vec3f,width:f32,glass:bool)->vec3f{
     if row.dye.w<0.{return vec3f(1.-sat(coverage));}
     if coverage<row.dye.w{return vec3f(1.);}
     var opacity=sat(color.a*select(1.,coverage,row.data.y>.5));
+    // As in main.wgsl: a solid piece only lacks the corners whose alpha is next to nothing.
+    if (flags&PT_WHOLE)!=0u{opacity=select(1.,0.,opacity<.005);}
     /*PT_CUSTOM_OPEN*/
     if glass&&(flags&PT_GLASS)!=0u{
         let layer=coating(row.props.w);

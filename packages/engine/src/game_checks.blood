@@ -14,10 +14,16 @@ struct HostChecks {
     compiled: std.Set<str>
     /// Why it has not seen the others
     why_not: str
+    /// The interface with the fonts and pictures of the folder, `.None` without a folder, or why it cannot be packed
+    screens: Result<Option<CookedUiResult>, str>
+    /// The compiled rules, if the check can play with them
+    program: Vec<EngineCompiledSession> = []
+    /// The clips in the files of models whose records lack one that the scene plays
+    filed_clips: pe_codec.SortedMap<Vec<str>> = pe_codec.SortedMap.new<Vec<str>>()
 }
 
 fn HostChecks.none() -> HostChecks {
-    HostChecks { faults: GameFaults.new(), compiled: std.Set.new<str>(), why_not: "This check ran without the compiler." }
+    HostChecks { faults: GameFaults.new(), compiled: std.Set.new<str>(), why_not: "This check ran without the compiler.", screens: .Ok(.None) }
 }
 
 /// `qa.check` with the folder of the project and the compiler.
@@ -25,25 +31,63 @@ fn EngineService.check_with_host(mut svc: EngineService, args_json: str) -> Resu
     let args = parse_json_obj(args_json)?
     let sess = svc.session_with(args, .Execute)?
     let revision = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let host = svc.host_checks(svc.store.read_revision(revision)?)
+    svc.check_project(revision, args, host)
+}
+
+/// `qa.check` where the rules can be loaded: the second is played with them, as `run.start` and `run.step` do.
+fn EngineService.check_with_program(mut svc: EngineService, args_json: str) -> Result<str, EngineFault>
+needs { Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Execute)?
+    let revision = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    svc.sync_world_hooks()
     let p = svc.store.read_revision(revision)?
+    let host = svc.host_checks(p)
+    let (readable, _) = p.without_unknown_fields()
+    let project = readable.reading.project
+    // What does not compile has been told already
+    if project_uses_compiled_pe_frame(project) && host.faults.count_of("script_compile_error") == 0u64 {
+        match EngineCompiledSession.open(project, project.game.seed, svc.plugins.world_hooks, svc.program_place()) {
+            .Ok(rules) => host.program.push(move rules)
+            .Err(why) => host.faults.error("script_compile_error", "script/${project.game.rules}", "The rules of the game cannot be built and loaded. ${why}", "Repair what it names, then check again.")
+        }
+        host.compiled.insert(project.game.rules.clone())
+    }
+    svc.check_project(revision, args, host)
+}
+
+priv fn EngineService.host_checks(svc: EngineService, p: Project) -> HostChecks needs { Errands } {
     let host = HostChecks.none()
     let game = value_or_empty(p.files, "game.json")
     if p.scripts_together(game) { compile_together(p, game, mut host) } else { compile_each(p, mut host) }
+    host.screens = svc.packed_interface(p)
     if svc.folder is .Some(folder) {
+        let asked = models_without_their_clip(p)
         for i in 0u64..p.assets.len() {
             let .Some(id) = p.assets.key_at(i) else { continue }
             let .Some(asset) = p.assets.val_at_view(i) else { continue }
             if !is_hex_64(asset.digest) { continue }
             let why = match Errands.run(folder.root, .Stored { digest: asset.digest.clone(), format: asset.format.clone() }) {
-                .Bytes { .. } => continue
+                .Bytes { bytes } => {
+                    if asked.contains(id) && art.ModelFile.clip_names(bytes) is .Some(clips) { let _ = host.filed_clips.insert(id.to_owned(), clips.clone()) }
+                    continue
+                }
                 .Refused { message, .. } => message.clone()
                 _ => "it is not in the project's folder"
             }
             host.faults.error("broken_asset_reference", "asset/${id}", "Asset '${id}' payload is missing or corrupted: ${why}", "Import the asset again with asset.import, or put its file back.")
         }
     }
-    svc.check_project(revision, args, host)
+    move host
 }
+
+/// The interface with the files that it needs (`HostChecks.screens`)
+fn EngineService.packed_interface(svc: EngineService, p: Project) -> Result<Option<CookedUiResult>, str> needs { Errands } {
+    let .Some(folder) = svc.folder else { return .Ok(.None) }
+    match Errands.pack_interface(folder.root, p) { .Ok(packed) => .Ok(move packed), .Err(why) => .Err(why.message.clone()) }
+}
+
 
 /// Whether the host could not compile at all, which says nothing about the scripts.
 priv fn no_compiler(code: str) -> bool { code == "script_host_error" || code == "no_folder" }
@@ -68,6 +112,11 @@ priv fn compile_each(p: Project, mut host: HostChecks) needs { Errands } {
 
 /// The scripts of a game that use each other. Its mistakes are told by script and line.
 priv fn compile_together(p: Project, game: std.json.Value, mut host: HostChecks) needs { Errands } {
+    if has_linked_rules(p) {
+        // The one script only names them
+        host.why_not = "The rules are in packages of their own, and this check cannot load them."
+        return
+    }
     for i in 0u64..p.scripts.len() {
         let .Some(source) = p.scripts.val_at_view(i) else { continue }
         // `check_project` tells about it
@@ -103,45 +152,46 @@ fn EngineService.check_project(svc: EngineService, revision: str, args: std.json
     let level_opt = j_opt_str(args, "level")
     let p = scope_project_for_level(raw_project, level_opt)?
     let game = value_or_empty(p.files, "game.json")
-    let HostChecks { faults, compiled, why_not } = move host
+    let faults = std.mem.replace(mut host.faults, GameFaults.new())
 
     let words = pe_codec.SortedMap.new<Vec<ScriptWord>>()
     for i in 0u64..p.scripts.len() {
         if p.scripts.key_at(i) is .Some(id) && p.scripts.val_at_view(i) is .Some(source) { let _ = words.insert(id.to_owned(), script_words(source)) }
     }
 
-    let played = svc.play_to_check_project(p, mut faults)?
+    let (played, navigation) = svc.play_to_check_project(p, game, host, mut faults)
+    for i in 0u64..host.program.len() { host.program[i].close() }
     let before_references = faults.len()
     check_parts(p, mut faults)
-    check_scripts(p, game, compiled, why_not, mut faults)
+    check_scripts(p, game, host.compiled, host.why_not, mut faults)
     check_unread_progress(p, mut faults)
-    check_scene(p, game, mut faults)
+    check_scene(p, game, host.filed_clips, mut faults)
     check_clips(p, game, mut faults)
     check_play_names(p, game, mut faults)
     check_sounds(p, game, words, mut faults)
     let references = counts_of(faults.checked, faults.len() - before_references)
 
-    let navigation = check_navigation_mesh(p, game, mut faults)
-
     let before_controls = faults.len()
     let reading = pe_project.game_project(p.files)
     let silent = world.Play.default()
+    let supplied = reading.project.presentation_controls()
     let bindings = match reading.project.game.play {
-        .Some(play) => check_controls(play.controls, p, game, words, mut faults)
-        .None => check_controls(silent.controls, p, game, words, mut faults)
+        .Some(play) => check_controls(play.controls, supplied, p, game, words, mut faults)
+        .None => check_controls(silent.controls, supplied, p, game, words, mut faults)
     }
     let controls = counts_of(bindings, faults.len() - before_controls)
 
     let before_interface = faults.len()
-    let used = check_interface(p, mut faults)
-    let screens = counts_of(used, faults.len() - before_interface)
+    let (used, opened) = check_interface(p, std.mem.replace(mut host.screens, Result<Option<CookedUiResult>, str>.Ok(.None)), mut faults)
+    let interface_counts = counts_of(used, faults.len() - before_interface)
+    set_member(mut interface_counts, "screens", std.json.Value.from_u64(opened))
 
     let checks = empty_object()
     set_member(mut checks, "play", move played)
     set_member(mut checks, "references", move references)
     set_member(mut checks, "navigation", move navigation)
     set_member(mut checks, "controls", move controls)
-    set_member(mut checks, "ui", move screens)
+    set_member(mut checks, "ui", move interface_counts)
     let out = empty_object()
     set_member(mut out, "revision", text_value(revision))
     set_member(mut out, "level", match level_opt { .Some(lv) => text_value(lv), .None => std.json.Value.Null })
@@ -154,41 +204,6 @@ priv fn counts_of(checked: u64, issues: u64) -> std.json.Value {
     set_member(mut out, "checked", std.json.Value.from_u64(checked))
     set_member(mut out, "issues", std.json.Value.from_u64(issues))
     move out
-}
-
-/// Starts the (optionally level-scoped) project and plays it for a second.
-priv fn EngineService.play_to_check_project(_svc: EngineService, p: Project, mut f: GameFaults) -> Result<std.json.Value, EngineFault> {
-    let ticks = 0u32
-    let digest = ""
-    let played = PlayedProject.of_playable(p)
-    match played.start(.None) {
-        .Ok(started) => {
-            let run = move started
-            if run.step_n(CHECKED_TICKS) is .Err(why) {
-                f.error("script_fault", "tick ${run.state.tick + 1u32}", why, "Repair what this tick does. Every run stops here.")
-            }
-            ticks = run.state.tick
-            digest = run.digest()
-        }
-        .Err(stops) => {
-            for i in 0u64..stops.len() {
-                if stops[i].is_later() {
-                    f.error("not_playable_yet", stops[i].path, stops[i].message, "The project may be right. This version cannot play it until that is supported.")
-                    continue
-                }
-                if stops[i].path.starts_with("scripts/") && stops[i].message.starts_with("Line ") {
-                    f.error("script_compile_error", stops[i].path.replace("scripts/", "script/"), stops[i].message, "Repair the script with script.set.")
-                    continue
-                }
-                let kind = if stops[i].path.starts_with("game.play.controls") { "control_binding_error" } else if stops[i].path == "game.rules" { "broken_script_reference" } else { "schema_validation" }
-                f.error(kind, stops[i].path, stops[i].message, "Repair the value.")
-            }
-        }
-    }
-    let out = empty_object()
-    set_member(mut out, "ticks", std.json.Value.from_u64(ticks.to_u64()))
-    set_member(mut out, "digest", text_value(digest))
-    .Ok(move out)
 }
 
 /// What the parts of the project say of themselves (`Project.issues_of`).
@@ -247,8 +262,21 @@ priv fn clips_of_model(p: Project, id: str) -> Option<Vec<str>> {
     match settings.get_view("motion") { .Some(motion) => .Some(member_names(motion)), .None => .None }
 }
 
-/// The models, clips and behaviors that the entities name
-priv fn check_scene(p: Project, game: std.json.Value, mut f: GameFaults) {
+/// The models whose records lack a clip that an entity plays
+priv fn models_without_their_clip(p: Project) -> std.Set<str> {
+    let out = std.Set.new<str>()
+    for i in 0u64..p.scene.entities.len() {
+        let visual = component_of(p, i, "Visual")
+        let (.Some(asset), .Some(clip)) = (j_opt_str(visual, "asset"), j_opt_str(visual, "clip")) else { continue }
+        if out.contains(asset) { continue }
+        if clips_of_model(p, asset) is .Some(known) && !known.contains(clip) { out.insert(asset) }
+    }
+    move out
+}
+
+/// The models, clips and behaviors that the entities name. `filed_clips`: as in `HostChecks`.
+priv fn check_scene(p: Project, game: std.json.Value, filed_clips: pe_codec.SortedMap<Vec<str>>, mut f: GameFaults) {
+    let unrecorded = pe_codec.SortedMap.new<Vec<str>>()
     let graphs = value_below(game, ["play", "animation", "graphs"])
     let behaviors = value_below(game, ["play", "sdk", "behaviors"])
     for i in 0u64..p.scene.entities.len() {
@@ -266,7 +294,12 @@ priv fn check_scene(p: Project, game: std.json.Value, mut f: GameFaults) {
         let visual = component_of(p, i, "Visual")
         if j_opt_str(visual, "asset") is .Some(asset) && j_opt_str(visual, "clip") is .Some(clip) {
             if clips_of_model(p, asset) is .Some(known) && !known.contains(clip) {
-                f.error("broken_clip_reference", "entity/${id}/Visual.clip", "Visual on '${id}' requests clip '${clip}', which is absent from model '${asset}'", "Use a clip of the model. asset.inspect lists them.")
+                if filed_clips.get_view(asset) is .Some(filed) && filed.contains(clip) {
+                    let clips: Vec<str> = match unrecorded.get_view(asset) { .Some(some) => some.to_owned(), .None => [] }
+                    if !clips.contains(clip) { clips.push(clip.clone()); let _ = unrecorded.insert(asset.clone(), move clips) }
+                } else {
+                    f.error("broken_clip_reference", "entity/${id}/Visual.clip", "Visual on '${id}' requests clip '${clip}', which is absent from model '${asset}'", "Use a clip of the model. asset.inspect lists them.")
+                }
             }
         }
         // The name alone, or the name with the values that the graph starts with
@@ -295,6 +328,14 @@ priv fn check_scene(p: Project, game: std.json.Value, mut f: GameFaults) {
                 }
             }
         }
+    }
+    for i in 0u64..unrecorded.len() {
+        let (.Some(asset), .Some(clips)) = (unrecorded.key_at(i), unrecorded.val_at_view(i)) else { continue }
+        f.warning(
+            "unrecorded_clip", "asset/${asset}/settings.motion",
+            "The file of model '${asset}' has the clip '${std.text.join(clips, "', '")}', and its record does not name it. It is drawn, but the rules do not know it: animation graphs, footsteps and the end of the clip do not work with it",
+            "Import the model again with asset.import, so that its record is made from the file.",
+        )
     }
 }
 

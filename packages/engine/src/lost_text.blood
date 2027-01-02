@@ -1,0 +1,77 @@
+/// Text that a screen would lose on a dense display. The letters of one frame have to fit into a limited number of
+/// pages. When a screen needs more, letters vanish from it while its layout, labels and semantic tree stay whole, so
+/// nobody notices on a display with fewer pixels. `pe_menu.Trial.walk_screens` finds such screens, and a build and
+/// `qa.check` tell about them.
+namespace engine
+
+const LOST_TEXT_HINT: str = "Use fewer and smaller font sizes on one screen, drop blurred shadows, or show less text at once. Repeat one screen with ui.test, its viewport.pixelRatio and draw.dropCount."
+/// How many screens are told one by one
+const LOST_LISTED: u64 = 8u64
+
+fn lost_sentence(s: pe_menu.LostText) -> str {
+    let losses = Vec.new<str>()
+    let room = ""
+    for k in 0u64..3u64 {
+        if s.dropped[k] == 0u64 { continue }
+        losses.push("${s.dropped[k]} at pixel ratio ${k + 1u64}")
+        // The lowest density that fails is the first to get right
+        if room.is_empty() && s.unfit[k] is .Some((glyph, free)) {
+            room = ". At pixel ratio ${k + 1u64} its largest glyph without room needs ${glyph[0u64]} x ${glyph[1u64]} texels, and the largest free space is ${free[0u64]} x ${free[1u64]}"
+        }
+    }
+    let way = if s.opened.is_empty() { "" } else { ", opened with ${std.text.join(s.opened, " then ")}," }
+    "Screen '${s.screen}' in phase '${s.phase}'${way} loses some of its ${s.draws} draws: ${std.text.join(losses, ", ")}${room}"
+}
+
+fn lost_text_cause(lost: [pe_menu.LostText]) -> str {
+    let cause = "The letters of one frame can fill ${interface.GLYPH_MAX_PAGES} pages of ${interface.GLYPH_PAGE} x ${interface.GLYPH_PAGE} texels."
+    for i in 0u64..lost.len() {
+        if lost[i].draws >= interface.MAX_QUADS { return "At least one screen passes the limit of ${interface.MAX_QUADS} draws. ${cause}" }
+    }
+    cause
+}
+
+priv fn by_ratio(s: pe_menu.LostText, unfit: bool) -> std.json.Value {
+    let out = empty_object()
+    for k in 0u64..3u64 {
+        if !unfit { set_member(mut out, "${k + 1u64}", std.json.Value.from_u64(s.dropped[k])); continue }
+        let .Some((glyph, free)) = s.unfit[k] else { continue }
+        let sizes = empty_object()
+        for (name, size) in [("glyph", glyph), ("free", free)] { set_member(mut sizes, name, list_value([std.json.Value.from_u64(size[0u64].to_u64()), std.json.Value.from_u64(size[1u64].to_u64())])) }
+        set_member(mut out, "${k + 1u64}", move sizes)
+    }
+    move out
+}
+
+/// The warning of a build, or nothing when every screen keeps all its text.
+fn lost_text_warning(lost: [pe_menu.LostText]) -> Option<str> {
+    if lost.len() == 0u64 { return .None }
+    let more = lost.len() - 1u64
+    let others = match more { 0u64 => "", 1u64 => " One more screen loses draws too.", _ => " ${more} more screens lose draws too." }
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..std.num.min(lost.len(), LOST_LISTED) {
+        let row = empty_object()
+        set_member(mut row, "phase", text_value(lost[i].phase))
+        set_member(mut row, "screen", text_value(lost[i].screen))
+        set_member(mut row, "opened", texts_value(lost[i].opened.view_of()))
+        set_member(mut row, "draws", std.json.Value.from_u64(lost[i].draws))
+        set_member(mut row, "dropped", by_ratio(lost[i], false))
+        let unfit = by_ratio(lost[i], true)
+        if !member_names(unfit).is_empty() { set_member(mut row, "unfit", move unfit) }
+        rows.push(move row)
+    }
+    let pages = empty_object()
+    set_member(mut pages, "pages", std.json.Value.from_u64(interface.GLYPH_MAX_PAGES))
+    let side = interface.GLYPH_PAGE.to_u64()
+    set_member(mut pages, "page", list_value([std.json.Value.from_u64(side), std.json.Value.from_u64(side)]))
+    let out = empty_object()
+    set_member(mut out, "severity", text_value("warning"))
+    set_member(mut out, "kind", text_value("ui_dropped_draws"))
+    set_member(mut out, "target", text_value("ui"))
+    set_member(mut out, "message", text_value("${lost_sentence(lost[0u64])}.${others} ${lost_text_cause(lost)}"))
+    set_member(mut out, "hint", text_value(LOST_TEXT_HINT))
+    set_member(mut out, "count", std.json.Value.from_u64(lost.len()))
+    set_member(mut out, "screens", list_value(move rows))
+    set_member(mut out, "text", move pages)
+    .Some(std.json.encode<std.json.Value>(out))
+}

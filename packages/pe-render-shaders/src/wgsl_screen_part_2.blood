@@ -2,47 +2,7 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_SCREEN_PART_2: str = r#"            let ox=select(-1.,1.,(k&1)!=0);
-            let oy=select(-1.,1.,(k&2)!=0);
-            let cuv=clamp(uv+vec2f(ox,oy)*px,half_in,vec2f(1.)-half_in);
-            let sc=textureSampleLevel(image,interpolate_color,cuv,0.);
-            let y=rgb_to_ycocg(taa_tonemap_g(sc.rgb,gain));
-            m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);
-            if sc.w<min_d{min_d=sc.w;best_uv=cuv;}
-            if sc.w>max_d{max_d=sc.w;far_uv=cuv;}
-        }
-        if holding{
-            for(var oy=-1;oy<=1;oy++){
-                for(var ox=-1;ox<=1;ox++){
-                    let texel=clamp(cur_px+vec2i(ox,oy),vec2i(0),img_max);
-                    let tw=textureLoad(image,texel,0).w;
-                    let held=tw<0.;
-                    let same=held==cur_vm;
-                    let mid_uv=(vec2f(texel)+.5)*px;
-                    has_vm|=held;vm_has_both|=!same;
-                    if held&&-tw<held_d{held_d=-tw;held_uv=mid_uv;}
-                    if same{
-                        let ad=abs(tw);
-                        if ad<vm_min_d{vm_min_d=ad;near_uv=mid_uv;}
-                        vm_max_d=max(vm_max_d,ad);
-                    }
-                }
-            }
-            if has_vm{out_w=textureLoad(image,cur_px,0).w;best_uv=select(near_uv,held_uv,vm_has_both);}
-        }
-    }else{
-        let exact_center=textureLoad(image,cur_px,0);
-        out_w=exact_center.w;
-        cur_vm=holding&&exact_center.w<0.;
-        if holding&&cur_vm{has_vm=true;held_d=-exact_center.w;}
-        let bh_sigma=mix(.85,.62,upscale_t);
-        let l2_tight=mix(1.,1.35,upscale_t);
-        let c_din=(vec2f(cur_px)+.5)-in_pos;
-        let low_in=max(c_din-1.,.5-in_pos);
-        let high_in=min(c_din+1.,vec2f(img_max)+.5-in_pos);
-        let along_x=vec3f(low_in.x,c_din.x,high_in.x);
-        let along_y=vec3f(low_in.y,c_din.y,high_in.y);
-        let bx=exp(along_x*along_x*(-2.29/(bh_sigma*bh_sigma)));
+priv const WGSL_SCREEN_PART_2: str = r#"        let bx=exp(along_x*along_x*(-2.29/(bh_sigma*bh_sigma)));
         let by=exp(along_y*along_y*(-2.29/(bh_sigma*bh_sigma)));
         let lx=tsr_lanczos2(along_x*l2_tight);
         let ly=tsr_lanczos2(along_y*l2_tight);
@@ -722,4 +682,44 @@ fn confusion_radius(depth:f32)->f32{
     return min(f.optics.z,abs(1.-f.optics.x/depth)*f.optics.y);
 }
 
+fn signed_confusion(depth:f32)->f32{
+    return clamp((1.-f.optics.x/max(.001,depth))*f.optics.y,-f.optics.z,f.optics.z);
+}
+fn clamp_vel_px(v:vec2f,max_r:f32)->vec2f{
+    let l=length(v);
+    if l<=max_r||l<=1e-5{return v;}
+    return v*(max_r/l);
+}
+
+@compute @workgroup_size(16,16)
+fn vel_tile_max(@builtin(global_invocation_id) gid:vec3u,@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_index) lid:u32){
+    let out_dims=vec2u(f.screen.zw);
+    var entry=vec4f(0.,0.,0.,1e6);
+    if gid.x<out_dims.x&&gid.y<out_dims.y{
+        let uv=(vec2f(gid.xy)+.5)/f.screen.zw;
+        let v_coord=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
+        let raw_v=textureLoad(vectors,v_coord,0).xy;
+
+        let v_px=clamp_vel_px(raw_v*(.5*f.motion_ctrl.x)*f.screen.zw,f.motion_ctrl.y);
+        let d=textureLoad(image,vec2i(gid.xy),0).w;
+        entry=vec4f(v_px,length(v_px),d);
+    }
+    tile_vel[lid]=entry;
+    workgroupBarrier();
+    for(var stride=128u;stride>0u;stride>>=1u){
+        if lid<stride{
+            let a=tile_vel[lid];
+            let b=tile_vel[lid+stride];
+            let best=select(a,b,b.z>a.z);
+            tile_vel[lid]=vec4f(best.xyz,min(a.w,b.w));
+        }
+        workgroupBarrier();
+    }
+    if lid==0u{
+        let td=textureDimensions(vel_out);
+        if wid.x<td.x&&wid.y<td.y{
+            textureStore(vel_out,vec2i(wid.xy),tile_vel[0]);
+        }
+    }
+}
 "#
