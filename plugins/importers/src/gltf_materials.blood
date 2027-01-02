@@ -143,6 +143,8 @@ priv fn gltf_read_materials(
                             fail .ValidationFailed { reason: "${mat.name} specularFactor must be in [0, 1]" }
                         }
                         mat.specular_factor = sf
+                        mat.specular_maps = sp_ext.get_view("specularTexture") is .Some(_) || sp_ext.get_view("specularColorTexture") is .Some(_)
+                            || json_vec3(sp_ext, "specularColorFactor", [1.0f32; 3]) != [1.0f32; 3]
                     }
                     if ext.get_view("KHR_materials_unlit") is .Some(_) {
                         mat.unlit = true
@@ -180,63 +182,7 @@ priv fn gltf_read_materials(
                     }
                 }
 
-                // Carried `extras.psychoengine` metadata (version 1)
-                if it.get_view("extras") is .Some(ex) {
-                    if ex.get_view("psychoengine") is .Some(pe) {
-                        let ver = json_u64_opt(pe, "version") ?? 0u64
-                        if ver != CARRIED_EXTRAS_VERSION {
-                            fail .Unsupported { reason: "material ${mat.name} carries unsupported extras.psychoengine version ${ver}" }
-                        }
-                        mat.carried_version = ver.to_u32()
-                        if pe.get_view("material") is .Some(mrv) {
-                            if mrv.as_str() is .Some(mr) { mat.material_ref = .Some(mr.clone()) }
-                        }
-                        mat.height_tex = parse_texture_ref(pe, "height", tex_sources, .None)
-                        if pe.get_view("heightMm") is .Some(hv) {
-                            if hv.as_f64() is .Some(hf) {
-                                mat.height_mm = .Some(hf.to_f32())
-                            } else if hv.as_i64() is .Some(hi) {
-                                mat.height_mm = .Some(hi.to_f32())
-                            } else if hv.as_u64() is .Some(hu) {
-                                mat.height_mm = .Some(hu.to_f32())
-                            }
-                        }
-                        mat.scattering_tex = parse_texture_ref(pe, "scattering", tex_sources, .None)
-                        mat.cavity_tex = parse_texture_ref(pe, "cavity", tex_sources, .None)
-                        if pe.get_view("wrinkles") is .Some(wr) {
-                            mat.wrinkles = WrinkleSource.read(wr, "the wrinkles of ${mat.name}", |all: std.json.Value, key: str, at: str| -> Result<Option<TextureRef>, ImportError> {
-                                match parse_texture_ref(all, key, tex_sources, .None) {
-                                    .Some(found) => .Ok(.Some(found))
-                                    .None => .Err(.ValidationFailed { reason: "$at must be {\"index\":N} with a texture of the file" })
-                                }
-                            })?
-                        }
-                        if pe.get_view("shading") is .Some(sv) {
-                            mat.carried_shading_json = .Some(std.json.encode<std.json.Value>(sv.to_owned()))
-                        }
-                        if pe.get_view("groom") is .Some(gv) {
-                            mat.carried_groom_json = .Some(std.json.encode<std.json.Value>(gv.to_owned()))
-                        }
-                        if pe.get_view("wetness") is .Some(wv) {
-                            if wv.as_f64() is .Some(wf) {
-                                mat.carried_wetness = .Some(wf.to_f32())
-                            } else if wv.as_i64() is .Some(wi) {
-                                mat.carried_wetness = .Some(wi.to_f32())
-                            } else if wv.as_u64() is .Some(wu) {
-                                mat.carried_wetness = .Some(wu.to_f32())
-                            }
-                        }
-                        if pe.get_view("loadEarly") is .Some(lv) {
-                            if lv.as_bool() is .Some(lb) { mat.carried_load_early = .Some(lb) }
-                        }
-                        if pe.get_view("relief") is .Some(rv) {
-                            if rv.as_bool() is .Some(rb) { mat.carried_relief = .Some(rb) }
-                        }
-                        if pe.get_view("displacement") is .Some(dv) {
-                            mat.carried_displacement_json = .Some(std.json.encode<std.json.Value>(dv.to_owned()))
-                        }
-                    }
-                }
+                if it.get_view("extras") is .Some(ex) && ex.get_view("psychoengine") is .Some(pe) { read_carried(mut mat, pe, tex_sources)? }
                 scene.materials.push(move mat)
             }
         }
