@@ -1,0 +1,64 @@
+namespace pe_player_desktop
+
+/// Two dense walls before nothing, 30 m in front of the camera and behind it, where each is drawn as one whole level. The
+/// one in front is made of a material with code of its own, the other of the plain colour of its model.
+priv fn two_walls(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let game = "{\"schema\":1,\"id\":\"walls\",\"name\":\"Walls\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":[0.2,0.9,0.2],\"sunStrength\":2,\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+    let wall = |id: str, at: str, turned: str, look: str| -> str {
+        "{\"id\":\"${id}\",\"name\":\"${id}\",\"components\":{\"Transform\":{\"translation\":${at},\"rotation\":${turned}},\"Visual\":{\"kind\":\"model\",\"asset\":\"wall\"${look}}}}"
+    }
+    let entities = [
+        "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,3,2]},\"Camera\":{\"target\":[0,3,-28],\"fov\":55}}}".clone()
+        wall("coded", "[0,0,-28]", "[0,0,0,1]", ",\"material\":\"own\"")
+        wall("plain", "[0,0,32]", "[0,1,0,0]", "")
+    ]
+    pt_test_write_project(dir, game, pt_test_scene_json(entities))?
+    let model = pwe_test_make_clustered_wall_model(1u32, 96u32, 72u32, [0.85f32, 0.30f32, 0.25f32, 1.0f32])
+    let digest = pe_codec.digest(model.view_of())
+    let asset = "{\"id\":\"wall\",\"format\":\"model\",\"source\":\"assets/wall.model\",\"digest\":\"${digest}\",\"bytes\":${model.len()},\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"clustered\":true}}"
+    for folder in ["materials", "assets", ".engine/blobs"] { std.sys.Fs.make_dir_all("${dir}/${folder}") catch { _ => return .Err("no folder ${folder}") } }
+    std.sys.Fs.write("${dir}/.engine/blobs/${digest}", model) catch { _ => return .Err("could not write the model") }
+    std.sys.Fs.write("${dir}/assets/wall.asset.json", std.bytes.of_str(asset)) catch { _ => return .Err("could not write the asset") }
+    std.sys.Fs.write("${dir}/materials/own.json", std.bytes.of_str("{\"surface\":\"var o = oe_surface(p);\\no.base = vec3f(0.3, 0.2, 0.1);\\nreturn o;\"}")) catch { _ => return .Err("could not write the material") }
+    .Ok(())
+}
+
+/// The share of a channel's pixels with anything in their first `take` bytes.
+priv fn share_drawn(work: str, key: str, pixel: u64, take: u64) -> f64 needs { std.sys.Fs } {
+    let raw = match try std.sys.Fs.read("${work}/context-${key}.raw") { .Ok(b) => move b, .Err(_) => Vec.new<u8>() }
+    let n = raw.len() / pixel
+    if n == 0u64 { return 0.0 }
+    let drawn = 0u64
+    for p in 0u64..n {
+        let any = false
+        for b in 0u64..take { if raw[p * pixel + b] != 0u8 { any = true } }
+        if any { drawn += 1u64 }
+    }
+    drawn.to_f64() / n.to_f64()
+}
+
+// A model in clusters with code of its own notes its triangles first, so the picture draws it in two runs of clumps.
+// Its own draws of the last run are empty then, and a diagnosis that read only those measured a hole.
+test "a diagnosis measures a clustered model with code of its own where the picture shows it" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let (dir, out) = (test_folder.fresh("diagnosed-clumps"), test_folder.fresh("diagnosed-clumps-out"))
+        let (w, h) = (640u32, 360u32)
+        std.test.assert_eq("the project", two_walls(dir), .Ok(()))
+        let sess = PreviewWorkerSession.open(out, w, h, .None)
+        defer { sess.close() }
+        let shares = |mut ss: PreviewWorkerSession, name: str, target: f32| -> [f64; 3] {
+            let work = "${out}/${name}"
+            let ask = match try std.json.Value.parse("{\"op\":\"diagnose\",\"project\":${std.json.encode<str>(dir)},\"work\":${std.json.encode<str>(work)},\"profile\":\"high\",\"width\":${w},\"height\":${h},\"tick\":0,\"warmup\":16,\"passes\":[\"albedo\",\"wireframe\"],\"camera\":{\"eye\":[0,3,2],\"target\":[0,3,${target}],\"fov\":55}}") { .Ok(v) => move v, .Err(_) => std.json.Value.Null }
+            let said = match try std.json.Value.parse(handle_gpu_view_diagnose(mut ss, ask)) { .Ok(v) => move v, .Err(_) => std.json.Value.Null }
+            std.test.assert_eq("${name} ok", pwe_j_bool(said, "ok", false), true)
+            // The fourth number of a pixel in sight is its depth. A colour is three halves, a line has an alpha.
+            let found: [f64; 3] = [share_drawn(work, "sight", 16u64, 16u64), share_drawn(work, "albedo", 8u64, 6u64), share_drawn(work, "wireframe", 4u64, 4u64)]
+            found
+        }
+        let plain = shares(mut sess, "plain", 32.0f32)
+        let coded = shares(mut sess, "coded", -28.0f32)
+        for (c, channel) in [(0u64, "sight"), (1u64, "albedo"), (2u64, "wireframe")] {
+            std.test.assert_eq("${channel}: plain ${plain[c]}, coded ${coded[c]}", plain[c] > 0.01 && std.f64.abs(coded[c] - plain[c]) < plain[c] * 0.1, true)
+        }
+    }
+}
