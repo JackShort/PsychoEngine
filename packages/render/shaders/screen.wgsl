@@ -1268,20 +1268,14 @@ fn fxaa_luma(rgb:vec3f)->f32{
 fn spatial_rgb(uv:vec2f)->vec3f{
     return max(vec3f(0.),textureSampleLevel(image,interpolate_color,uv,0.).rgb);
 }
-@fragment fn spatial_resolve(v:Quad)->@location(0) vec4f{
-    let uv=v.uv;
-    // The signed distance separates first-person meshes from the world.
-    // Never blur it or interpolate between the two depth conventions.
-    let pos=clamp(vec2i(uv*f.screen.xy),vec2i(0),vec2i(f.screen.xy)-vec2i(1));
-    var center=textureLoad(image,pos,0);
-    if any(f.screen.xy!=f.screen.zw){center=vec4f(spatial_rgb(uv),center.w);}
-    if (f.shading.x&SHADE_FXAA)==0u{return center;}
+// One colour of the picture of now, smoothed along the edge that goes through it.
+fn along_edge(uv:vec2f,center:vec3f)->vec3f{
     let px=1./f.screen.xy;
     let nw=fxaa_luma(spatial_rgb(uv-px));
     let ne=fxaa_luma(spatial_rgb(uv+vec2f(px.x,-px.y)));
     let sw=fxaa_luma(spatial_rgb(uv+vec2f(-px.x,px.y)));
     let se=fxaa_luma(spatial_rgb(uv+px));
-    let mid=fxaa_luma(center.rgb);
+    let mid=fxaa_luma(center);
     let lo=min(mid,min(min(nw,ne),min(sw,se)));
     let hi=max(mid,max(max(nw,ne),max(sw,se)));
     if hi-lo<max(.03125,hi*.125){return center;}
@@ -1294,7 +1288,17 @@ fn spatial_rgb(uv:vec2f)->vec3f{
     let near=.5*(spatial_rgb(uv-span/6.)+spatial_rgb(uv+span/6.));
     let wide=.5*near+.25*(spatial_rgb(uv-span*.5)+spatial_rgb(uv+span*.5));
     let y=fxaa_luma(wide);
-    return vec4f(select(wide,near,y<lo||y>hi),center.w);
+    return select(wide,near,y<lo||y>hi);
+}
+@fragment fn spatial_resolve(v:Quad)->@location(0) vec4f{
+    let uv=v.uv;
+    // The signed distance separates first-person meshes from the world.
+    // Never blur it or interpolate between the two depth conventions.
+    let pos=clamp(vec2i(uv*f.screen.xy),vec2i(0),vec2i(f.screen.xy)-vec2i(1));
+    var center=textureLoad(image,pos,0);
+    if any(f.screen.xy!=f.screen.zw){center=vec4f(spatial_rgb(uv),center.w);}
+    if (f.shading.x&SHADE_FXAA)==0u{return center;}
+    return vec4f(along_edge(uv,center.rgb),center.w);
 }
 const SHADE_TSR_RCAS:u32=33554432u;
 // A Lanczos lobe of two texels, as a polynomial that is off by less than .02.
@@ -1327,9 +1331,101 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
 // The last two bits of the distance that lies beside the history count them down. They change it by a
 // third of a percent at most, less than any reader of that distance asks for.
 const MOVED_WAIT:u32=3u;
+// In play they say how far the colour beside them can be trusted. OUTLINE_NOTE: it is mixed of an outline that moved
+// over what lies behind it, so it is worth nothing to whatever shows there next. YOUNG_NOTE and 1: one sample and two.
+const OUTLINE_NOTE:u32=3u;
+const YOUNG_NOTE:u32=2u;
 fn waits_after_move(d:f32)->u32{return pack2x16float(vec2f(d,0.))&MOVED_WAIT;}
 fn with_wait(d:f32,left:u32)->f32{
     return unpack2x16float((pack2x16float(vec2f(clamp(d,-65000.,65000.),0.))&0xfffcu)|left).x;
+}
+// A place without a history it could use: what is there now, smoothed along its edges, and the note that this is one sample.
+fn start_over(uv:vec2f,rgb:vec3f,d:f32)->vec4f{
+    // Behind a menu the place keeps its own pixel, and the bits beside it count pictures.
+    if f.motion_ctrl.w<0.{return vec4f(rgb,d);}
+    return vec4f(along_edge(uv,rgb),with_wait(d,YOUNG_NOTE));
+}
+// An outline that moves over what lies behind it.
+struct Outline{
+    // What the history of this place has to follow, like `velocity`.
+    follow:vec2f,
+    // The thing in front was there in the last picture too, and what it covered goes on. `thin`: none of the pixels around
+    // its last place met it, nor anything before it, so it may have slipped between them.
+    kept:bool,
+    thin:bool,
+    // Both sides as the picture shows them now, and how much more the far side moved.
+    near:vec3f,
+    far:vec3f,
+    apart:vec2f,
+    // The way out of the thing in front, one pixel long.
+    out:vec2f,
+    // Distances above this one belong to the far side.
+    split:f32,
+}
+// Asks whole pixels only. Between two of them the speeds and distances of both sides are mixed and lead nowhere.
+fn outline_at(uv:vec2f,px_at:vec2i,img_max:vec2i,gain:f32)->Outline{
+    let px=1./f.screen.xy;
+    // What is held before the eye has a distance below zero and lies in front of everything: 0 to 1 here, the world above.
+    var near_px=px_at;var far_px=px_at;
+    var near_w=0.;var far_w=0.;var near_order=1e30;var far_order=-1.;
+    for(var i=0;i<9;i++){
+        let at=clamp(px_at+vec2i(i%3-1,i/3-1),vec2i(0),img_max);
+        let w=textureLoad(image,at,0).w;
+        let order=select(1.+w,-w/(1.-w),w<0.);
+        if order<near_order{near_order=order;near_px=at;near_w=w;}
+        if order>far_order{far_order=order;far_px=at;far_w=w;}
+    }
+    let near_v=textureLoad(vectors,near_px,0).xy;
+    let far_v=textureLoad(vectors,far_px,0).xy;
+    var o:Outline;
+    o.apart=far_v-near_v;
+    o.follow=near_v;
+    let held=near_w<0.;
+    let near_d=abs(near_w);
+    o.split=select(.5*(near_d+far_w),0.,held);
+    var near=vec4f(0.);var far=vec4f(0.);
+    var near_mid=vec2f(0.);var far_mid=vec2f(0.);
+    for(var i=0;i<9;i++){
+        let there=px_at+vec2i(i%3-1,i/3-1);
+        let c=textureLoad(image,clamp(there,vec2i(0),img_max),0);
+        let way=vec2f(there)+.5-uv*f.screen.xy;
+        let part=vec4f(taa_tonemap_g(max(vec3f(0.),c.rgb),gain),1.)*exp(-.8*dot(way,way));
+        if c.w>o.split{far+=part;far_mid+=way*part.w;}else{near+=part;near_mid+=way*part.w;}
+    }
+    let out=far_mid/max(1e-5,far.w)-near_mid/max(1e-5,near.w);
+    o.out=out/max(1e-3,length(out));
+    o.near=near.rgb/max(1e-5,near.w);
+    o.far=far.rgb/max(1e-5,far.w);
+    // Was it in the last picture where it came from? Asked at its own place, not at this one, for a hair fills
+    // only some of the pixels that show it.
+    let at=(vec2f(near_px)+.5)*px;
+    let ray=camera_ray(at);
+    let spot=f.eye.xyz+ray*(near_d*inverseSqrt(max(1e-12,dot(ray,ray))));
+    let then=select(distance(spot,f.prev_eye.xyz),near_d,held);
+    let was_at=at-near_v-f.aux.zw*vec2f(.5,-.5);
+    let seen=textureGather(3,history,interpolate_color,was_at)*select(1.,-1.,held);
+    let room=max(.06,.046*near_d);
+    o.kept=any((abs(seen-near_d)<vec4f(room))|(abs(seen-then)<vec4f(room)))&&all(abs(was_at-.5)<=vec2f(.5));
+    o.thin=!o.kept&&all(abs(seen)>vec4f(min(near_d,then)-room));
+    if !o.kept&&!o.thin{
+        // Only what lies beside it was here. This place goes on with its own history, unless it shows the newcomer.
+        o.follow=textureLoad(vectors,px_at,0).xy;
+    }
+    return o;
+}
+// The remembered colour of an outline with what lies behind it now. How much of the place the thing in front covers
+// stays, what showed beside it then has been left behind.
+fn on_new_ground(seen:vec3f,o:Outline,uv:vec2f,old:vec2f,img_max:vec2i,gain:f32)->vec3f{
+    // The ground that was beside it lies open now on the side it came from. On the other side it is covered, and the
+    // history shows what was next to it.
+    var ground=max(vec3f(0.),textureSampleLevel(history,interpolate_color,old+1.5*o.out/f.screen.zw,0.).rgb);
+    let bare=vec2i(floor((uv+o.apart)*f.screen.xy));
+    let there=textureLoad(image,clamp(bare,vec2i(0),img_max),0);
+    if all(bare>=vec2i(0))&&all(bare<=img_max)&&there.w>o.split{ground=max(vec3f(0.),there.rgb);}
+    ground=taa_tonemap_g(ground,gain);
+    let line=o.near-ground;
+    let cover=sat(dot(seen-ground,line)/max(1e-5,dot(line,line)));
+    return max(vec3f(0.),seen+(1.-cover)*(o.far-ground));
 }
 // Whether `temporal` makes a finer picture or one as fine as its input, and whether
 // something is held before the eye. Compile-time specialization strips upscaling &
@@ -1497,10 +1593,28 @@ override holding:bool=true;
     let movement_center=textureSampleLevel(vectors,interpolate_color,uv,0.);
     var movement_near=movement_center;
     if any(best_uv!=uv){movement_near=textureSampleLevel(vectors,interpolate_color,best_uv,0.);}
-    let velocity=movement_near.xy;
+    var velocity=movement_near.xy;
     let reactive=sat(max(movement_center.z,movement_near.z*.5));
     let own_d=select(abs(min_d),select(vm_min_d,held_d,vm_has_both),has_vm);
-    let own=own_motion_from(best_uv,own_d,velocity);
+    var own=own_motion_from(best_uv,own_d,velocity);
+    // Nothing here changes what rests, nor what is shown behind a menu.
+    let play=f.motion_ctrl.w>=0.;
+    var far_motion=movement_near.xy;
+    if any(far_uv!=uv)&&(upscaling||max_d-min_d>.02*abs(min_d)){far_motion=textureSampleLevel(vectors,interpolate_color,far_uv,0.).xy;}
+    var outline:Outline;
+    var parts=0.;
+    if play&&jittered&&!cut_history&&max_d-min_d>.02*abs(min_d)
+        &&max(length((far_motion-velocity)*f.screen.xy),length((movement_center.xy-velocity)*f.screen.xy))>.2{
+        outline=outline_at(uv,cur_px,img_max,gain);
+        parts=length(outline.apart*f.screen.xy);
+        if parts>.44{
+            velocity=outline.follow;
+            if !outline.kept&&!outline.thin{own=own_motion_from((vec2f(cur_px)+.5)*px,abs(textureLoad(image,cur_px,0).w),velocity);}
+        }
+    }
+    let apart=parts>.44;
+    let kept=apart&&outline.kept;
+    let thin=apart&&outline.thin;
     let moves=own>.05;
     if upscaling{
         let c_tm=taa_tonemap_g(max(vec3f(0.),textureLoad(image,cur_px,0).rgb),gain);
@@ -1526,15 +1640,28 @@ override holding:bool=true;
             return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
         }
     }
-    if any(abs(old-.5)>vec2f(.5))||cut_history{
-        return vec4f(cur_rgb,out_w);
-    }
+    if cut_history{return vec4f(cur_rgb,select(out_w,with_wait(out_w,0u),play));}
+    if any(abs(old-.5)>vec2f(.5)){return start_over(uv,cur_rgb,out_w);}
     let dim=f.screen.zw;
     let inv=1./dim;
+    var note=0u;
+    if play{
+        let on=old*dim;
+        // Where nothing moved only one pixel counts, and the four around a place in its middle would be a matter of luck.
+        if all(abs(fract(on)-.5)<vec2f(.02)){note=waits_after_move(textureLoad(history,vec2i(on),0).w);}
+        else{
+            let d=textureGather(3,history,interpolate_color,old);
+            note=max(max(waits_after_move(d.x),waits_after_move(d.y)),max(waits_after_move(d.z),waits_after_move(d.w)));
+        }
+        out_w=with_wait(out_w,select(0u,OUTLINE_NOTE,kept||thin));
+        if note==OUTLINE_NOTE&&!kept&&!thin{return start_over(uv,cur_rgb,out_w);}
+    }
     let pos=old*dim;
     let tc1=floor(pos-.5)+.5;
     let t=pos-tc1;
-    let a=select(.53,.66,upscaling);
+    // An outline is read anew between the pixels in every picture, so a thin line would grow wider and paler. It is read
+    // more sharply than the rest.
+    let a=select(select(.53,.66,upscaling),.9,kept);
     let w0=t*(-a+t*(2.*a-a*t));
     let w1=1.+t*t*(a-3.+(2.-a)*t);
     let w2=t*(a+t*(3.-2.*a-(2.-a)*t));
@@ -1608,11 +1735,12 @@ override holding:bool=true;
         &&max_d-min_d>tolerance&&world_hd>=min_d-tolerance&&world_hd<=max_d+tolerance;
     var mismatch=length((movement_center.xy-velocity)*f.screen.xy);
     if (((edge||supported_bend)&&(support||screen_motion<.20)&&jittered)||upscaling)&&any(far_uv!=uv)&&!vm_case{
-        let far_motion=textureSampleLevel(vectors,interpolate_color,far_uv,0.).xy;
         mismatch=max(mismatch,length((far_motion-velocity)*f.screen.xy));
     }
-    let parked=jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64&&!vm_case&&!hard_disocc;
-    if bg_reveal&&!(parked&&edge){return vec4f(cur_rgb,out_w);}
+    // Whom the history belongs to is settled, so that the two sides move differently says nothing against it.
+    if apart&&!thin{mismatch=0.;}
+    let parked=(!apart||thin)&&jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64&&!vm_case&&!hard_disocc;
+    if bg_reveal&&!kept&&!(parked&&edge){return start_over(uv,cur_rgb,out_w);}
     let vel_div_reject=smoothstep(.45,1.35,mismatch);
     let adjacent=select(0.,(1.-smoothstep(.25,1.45,screen_motion))*(1.-vel_div_reject*select(0.,.85,stale)),edge&&support&&jittered&&!hard_disocc);
     let base_cap=mix(.89,.938,upscale_t);
@@ -1627,6 +1755,11 @@ override holding:bool=true;
     let layered=select(0.,(1.-smoothstep(1.,2.,mismatch))*(1.-smoothstep(.1,.65,reactive)),edge&&support&&jittered);
     let normal_weight=mix(select(mix(base,stable_target,stable),base*layered,stale),mix(mix(.915,.935,upscale_t)-.14*reactive,mix(.86,.915,upscale_t),stable),adjacent);
     var k=mix(normal_weight,pan_target,pan);
+    // The history of an outline is short, for what lies behind it changes all the time.
+    if kept{k=.68*(1.-.6*reactive);}
+    // What may have slipped between the pixels shows mostly what is there now: a line half a pixel wide is met in every
+    // second picture only, and with more of the wall in it, it would fade.
+    if thin{k=.3*(1.-reactive);}
 
     // 5-tap streamed Catmull-Rom keeps live VGPRs low while gathering neighbor
     // depth/luma bounds for stationary thin-edge guard, moving-shadow rejection,
@@ -1670,20 +1803,21 @@ override holding:bool=true;
         let clamp_hi=max(seen_hi,taa_untonemap_g(tm_max,inv_gain));
         hist_rgb=clamp(clamp(hist_rgb,clamp_lo,clamp_hi),vec3f(0.),vec3f(65504.));
     }
-    let hist_y=rgb_to_ycocg(taa_tonemap_g(hist_rgb,gain));
+    var hist_y=rgb_to_ycocg(taa_tonemap_g(hist_rgb,gain));
+    if kept{hist_y=rgb_to_ycocg(on_new_ground(taa_tonemap_g(hist_rgb,gain),outline,uv,old,img_max,gain));}
     // Stationary thin silhouette edge guard (`!(parked && shared_edge)`) +
     // fine-depth disocclusion so near-wall movers never ghost and stationary
     // silhouettes never shimmer.
     let shared_edge=(edge||supported_bend)&&old_far>=min_d-tolerance&&old_near<=max_d+tolerance
         &&old_far>=world_hd-margin&&old_near<=world_hd+margin;
-    if bg_reveal&&!(parked&&shared_edge){return vec4f(cur_rgb,out_w);}
+    if bg_reveal&&!kept&&!(parked&&shared_edge){return start_over(uv,cur_rgb,out_w);}
     let near_gap=max(.015,cur_d_abs*.005)+slope+distance(f.eye.xyz,f.prev_eye.xyz);
-    if !vm_case&&world_hd<min_d-near_gap{
+    if !vm_case&&!kept&&world_hd<min_d-near_gap{
         let flat_reveal=old_far<min_d-near_gap&&(!parked||upscaling||max_d-min_d<near_gap);
         let passed=!jittered||moves||slip(v.uv,world_hd,uv-velocity)>.75;
         if (screen_motion>.5&&passed)||flat_reveal{
             let missing=max(lo_y-hist_y,hist_y-hi_y);
-            if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,out_w);}
+            if max(missing.x,max(missing.y,missing.z))>.012{return start_over(uv,cur_rgb,out_w);}
         }
     }
     let usual=.2*(hist_y.x+prev_y_sum);
@@ -1696,7 +1830,7 @@ override holding:bool=true;
         k=max(k,mix(base,stable_target,stable));
     }
     let var_ratio=abs(hist_y.x-mean.x)/max(sigma.x+.01,.015);
-    let var_disocc=select(0.,smoothstep(3.,6.,var_ratio),(stale||mismatch>.35)&&!parked);
+    let var_disocc=select(0.,smoothstep(3.,6.,var_ratio),(stale||mismatch>.35)&&!parked&&!kept);
     k*=1.-var_disocc*.85;
     // Moving-shadow / dynamic-light luminance-conflict rejection on stationary
     // surfaces where motion vectors follow the surface rather than moving light.
@@ -1718,16 +1852,21 @@ override holding:bool=true;
         let changed_light=max(lighting,select(0.,smoothstep(.012,.055,outside),!depth_bend&&(replaced||shifted)));
         let separates=smoothstep(.6,2.4,mismatch)*smoothstep(.2,1.4,own);
         let conflict=smoothstep(.014,.085,length(hist_y-c_y)/step_seen);
-        let reject=max(changed_light,.84*separates*conflict);
+        let reject=max(select(changed_light,0.,kept),.84*separates*conflict);
         k=min(k,mix(1.,.115,reject));
     }
     k=min(k,1.-f.motion_ctrl.w);
-    if k<=0.{return vec4f(cur_rgb,out_w);}
+    // The second and the third sample of a place count as much as those before them. Not beside an edge at rest:
+    // a blade of grass comes and goes there with every picture, and would flicker.
+    if note>0u&&!kept&&!thin&&(screen_motion>.2||max_d-min_d<.02*abs(min_d)){k=min(k,select(.667,.5,note==YOUNG_NOTE));out_w=with_wait(out_w,note-1u);}
+    if k<=0.{return start_over(uv,cur_rgb,out_w);}
     let moving=smoothstep(.05,1.7,screen_motion);
-    let confidence=max(still,pan);
-    let gamma=mix(mix(1.25,2.35,confidence),.90,max(moving*(1.-pan),reactive*.75));
+    let calm=select(pan,0.,kept);
+    let confidence=max(still,calm);
+    // A line fills few of the nine pixels, so a narrow clamp would hold its colour back.
+    let gamma=select(mix(mix(1.25,2.35,confidence),.90,max(moving*(1.-calm),reactive*.75)),1.2,kept);
     let relax=vec3f(.003+confidence*.007,.0015+confidence*.0035,.0015+confidence*.0035)+confidence*.04*(hi_y-lo_y);
-    let footprint=pan*(vec3f(.004,.002,.002)+.082*(hi_y-lo_y));
+    let footprint=calm*(vec3f(.004,.002,.002)+.082*(hi_y-lo_y));
     let box_lo=max(lo_y-relax,mean-gamma*sigma)-footprint;
     let box_hi=min(hi_y+relax,mean+gamma*sigma)+footprint;
     let clipped_y=clip_aabb(box_lo,box_hi,hist_y);

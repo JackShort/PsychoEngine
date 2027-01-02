@@ -16,6 +16,7 @@ import time
 
 sys.dont_write_bytecode = True
 import release_env
+import work_folder
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = ROOT / "tests" / "manifest.json"
@@ -345,6 +346,8 @@ def main():
         return 2
 
     base_env = resolve_test_environment(os.environ)
+    if not args.dry_run:
+        base_env = work_folder.own(base_env)
     node_bin = shutil.which("node", path=base_env.get("PATH")) or "node"
     if not args.dry_run and any(meta["tier"] == "unit-node" and "wasm-player" in meta["requires"] for _, meta in entries):
         if prepare_player(base_env):

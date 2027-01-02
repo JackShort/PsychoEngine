@@ -19,7 +19,7 @@ Outdoor landscapes, cliffs, caves, and roads are authored as [Partitioned 3D Mes
 
 The default `ggx` cook preserves both sharp backdrop levels. It integrates the lower five reflection levels in linear light with 32, 96, 256, 512 and 1,024 directional samples per texel. A split-sum BRDF lookup handles view angle and material roughness. It occupies the otherwise unused alpha channel of a 128 × 64 level. The Compact profile omits the largest sky image. The nine real spherical-harmonic coefficients describe three bands of diffuse illumination. The diffuse calculation weights rows by solid angle and folds in the cosine kernel. This provides directional ambient light beyond the live irradiance grid.
 
-The packaged image uses the DME2 format. The optional `box` filter retains the DME1 source for comparisons. The player can load either. Switching back requires the original asset. A cooked convolution discards information. The background, image allocation and project source do not change when the cook filter changes. Stored bytes and illumination can change.
+The packaged image uses the DME2 format. The optional `box` filter retains the DME1 source for comparisons. The player can load either. With both, matt surfaces, fog, water, effects and clouds get the light of the picture, and only what rough surfaces mirror is plainer with `box`. Switching back requires the original asset. A cooked convolution discards information. The background, image allocation and project source do not change when the cook filter changes. Stored bytes and illumination can change.
 
 ```sh
 pe --session "$SID" sky.inspect --directions '[[1,0,0],[0,1,0],[0,0,-1]]' --roughness 0.25

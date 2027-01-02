@@ -204,6 +204,53 @@ test "painter parity: cooked sky picture installs, filters SH bands, and rebinds
     assert has_str(s.render_passes.view_of(), "sky and forward")
 }
 
+/// The images that the newest groups of a pipeline have at a binding.
+priv fn bound_images(d: pe_gpu_abi.GpuDevice, pipeline: u32, binding: u32) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        if head >> 16u32 == 0u32 { break }
+        if head & 0xffffu32 == pe_gpu_abi.OP_CREATE_BIND_GROUP && d.stream.cmds[at + 2u64] == pipeline {
+            for i in 0u64..d.stream.cmds[at + 5u64].to_u64() {
+                if d.stream.cmds[at + 6u64 + i * 5u64] == binding { out.push(d.stream.cmds[at + 8u64 + i * 5u64]) }
+            }
+        }
+        at += (head >> 16u32).to_u64()
+    }
+    out
+}
+
+test "clouds read the sky picture that is shown, whether it or they come first" {
+    for sky_first in [true, false] {
+        let p = parity_picture(64u32, 32u32, Models.none())
+        p.air.clouds = .Some(PlanetClouds {
+            active: true, shadow_active: false, cirrus_active: false, sky_coupled: false
+            sea_level: 0.0f32, planet_radius: 6371000.0f32, base_altitude: 900.0f32, thickness: 1200.0f32
+            coverage: 0.9f32, cloud_type: 0.35f32, density: 1.4f32, detail: 0.5f32, erosion: 0.4f32
+            curl: 0.3f32, anvil: 0.0f32, cirrus: 0.0f32, cirrus_altitude: 8500.0f32, multi_scatter: 1.0f32
+            silver_lining: 0.4f32, wind: [0.0f32, 0.0f32], evolution: 0.0f32, seed: 7u32
+            shadow_strength: 0.0f32, shadow_reach: 1000.0f32
+        })
+        let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+        let t = Painter.new(mut k, p, PainterOptions {})?
+        k.sent(1u64)
+        if !sky_first {
+            let _ = t.draw(mut k, p, Onset { cut: true })?
+            let own = bound_images(k.dev, t.air.clouds[0u64].programs.trace.id, 22u32)
+            assert !own.is_empty()
+            for i in 0u64..own.len() { assert own[i] == t.air.clear.id }
+            k.sent(2u64)
+        }
+        assert t.install_sky_bytes(mut k, parity_small_sky(true)?.view_of(), true) is .Ok(_)
+        p.air.own = .Some(OwnSky { tint: pe_math.Vec3.one(), brightness: 1.0f32, ambient: 1.0f32, yaw: 0.0f32 })
+        let _ = t.draw(mut k, p, Onset {})?
+        let seen = bound_images(k.dev, t.air.clouds[0u64].programs.trace.id, 22u32)
+        assert !seen.is_empty()
+        for i in 0u64..seen.len() { assert seen[i] == t.air.own[0u64].seen.id }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Flickering & IES-Profile Lamps (`lamp_sources.blood`)
 // ---------------------------------------------------------------------------

@@ -428,22 +428,52 @@ fn cloud_sun_energy_col(p: vec3f, alt: f32, r: f32, sun_col: vec3f) -> vec3f {
     }
     return sun_col * vis;
 }
+// A sky picture is shown at its own brightness, whatever light the scene around it gets. A cloud is part
+// of what it shows, so the same sky lights it: without the gain that the scene's fill light has, and by
+// the moon that stands in the picture. The sun of a picture is brighter than its texels hold, there the
+// light of the scene counts. A sky of one colour shows no light of its own, so the scene's light counts
+// for its clouds as well.
+fn cloud_key() -> vec3f {
+    let seen = vec3f(f.sky_diffuse[6].w, f.sky_diffuse[7].w, f.sky_diffuse[8].w);
+    return select(sunlight(), sunlight() - f.direct.rgb + seen, f.sky.x > 1.5);
+}
+fn cloud_skylight() -> vec3f {
+    if f.sky.x < 1.5 { return sky_ambient(); }
+    // What falls on a level surface: `sky_harmonics` straight up.
+    let above = f.sky_diffuse[0].rgb + f.sky_diffuse[2].rgb + 2.0 * f.sky_diffuse[7].rgb;
+    return f.zenith.rgb * max(vec3f(0.0), above);
+}
+// The light that the air before a cloud sends from there: of the sky at the same height. The smaller sizes
+// of a filtered picture hold what rough surfaces mirror, which comes from half the sky, so this takes the
+// mean along the horizon.
+fn cloud_air_light(ray: vec3f) -> vec3f {
+    if f.sky.x < 0.5 { return integrated_sky(ray); }
+    if f.sky.x < 1.5 { return f.zenith.rgb; }
+    var sum = vec3f(0.0);
+    for (var i = 0u; i < 8u; i++) {
+        let turn = (f32(i) - 3.5) * 0.06;
+        let c = cos(turn);
+        let s = sin(turn);
+        sum += panorama(vec3f(c * ray.x - s * ray.z, ray.y, s * ray.x + c * ray.z), 1.0);
+    }
+    return sum * 0.125;
+}
 // Sunlight at a height. `sunlight()` holds what is left of it where the eye is. With a low sun, most
 // of what reddens and dims it lies below the clouds, so they are brighter and less red than the ground.
 fn cloud_sunlight(alt: f32) -> vec3f {
-    if f.clear_air.x <= 0.0 { return sunlight(); }
+    if f.clear_air.x <= 0.0 { return cloud_key(); }
     let rise = max(f.sun.y, 0.0);
     let low = max(0.0, f.eye.y - f.aerial.z);
     let high = max(0.0, alt);
     let spared = AIR_MOLECULES * (air_beyond(f.clear_air.x, low, rise) - air_beyond(f.clear_air.x, high, rise))
         + AIR_DUST * (f.clear_air.z * (air_beyond(f.clear_air.y, low, rise) - air_beyond(f.clear_air.y, high, rise)));
-    return sunlight() * exp(min(spared, vec3f(4.0)));
+    return cloud_key() * exp(min(spared, vec3f(4.0)));
 }
 
 // The light below a closed cover: as bright as the sky light there, in the colour of all the light that
 // falls on the clouds. Drops scatter every colour alike, so sun and blue sky together come out grey.
 fn cloud_overcast_light() -> vec3f {
-    let sky = sky_ambient();
+    let sky = cloud_skylight();
     let top = f.cloud_shell.y - f.aerial.z + max(f.cloud_shell.z, 100.0);
     let above = cloud_sunlight(top) * max(0.0, f.sun.y) * 0.31831 + sky;
     return above * (luma(sky) / max(luma(above), 1e-6));
@@ -491,7 +521,7 @@ fn cloud_eval_cirrus(eye: vec3f, ray: vec3f, alt_eye: f32, near_t: f32, t_limit:
     let alpha = 1.0 - trans;
     let sun_e = cloud_sun_energy_col(p, h_c, max(f.cloud_shell.x, 20000.0), cloud_sunlight(h_c));
     let ice_phase = cloud_dual_phase(mu, 0.76, -0.18, f.cloud_light.y) * 2.8 + 0.22;
-    let amb = sky_ambient() * 0.85 + vec3f(0.55, 0.72, 1.15) * f.storm.y * 0.35;
+    let amb = cloud_skylight() * 0.85 + vec3f(0.55, 0.72, 1.15) * f.storm.y * 0.35;
     let lit = sun_e * ice_phase * exp(-od * 0.35) + amb;
     // Fade gently into extreme horizon limb haze.
     let horiz_fade = exp(-t_c * 0.0000065);
@@ -630,10 +660,10 @@ fn cloud_march(
         let inv_thick = 1.0 / thick;
         let h1 = h0 + thick;
         let sun_col = cloud_sunlight(h0 + 0.5 * thick);
-        let amb_top = select(sky_ambient(), integrated_sky(vec3f(0.0, 1.0, 0.0)) * f.sky.z, f.sky.x < 0.5);
+        let amb_top = select(cloud_skylight(), integrated_sky(vec3f(0.0, 1.0, 0.0)) * f.sky.z, f.sky.x < 0.5);
         // Ground-albedo bounce light illuminating cloud undersides.
         let ground_alb = select(f.land.rgb, vec3f(0.18, 0.20, 0.16), f.trail.w > 0.5);
-        let ground_bounce = ground_alb * (sunlight() * max(0.0, f.sun.y) * 0.31831 + amb_top * 0.85);
+        let ground_bounce = ground_alb * (cloud_key() * max(0.0, f.sun.y) * 0.31831 + amb_top * 0.85);
         let lightning_col = vec3f(0.75, 0.92, 1.48) * f.storm.y;
         let ms_param = f.cloud_light.x;
         let silver = f.cloud_light.y;
@@ -691,35 +721,5 @@ fn cloud_march(
                         let mid = clear_t + last;
                         let at = eye + ray * mid;
                         if cloud_density_sample(at, planet_altitude(at), mid, high_detail) <= 1e-5 { clear_t = mid; }
-                    }
-                    clear_run = 0u;
-                    last = 0.0;
-                    t = clear_t + fine * jitter;
-                    continue;
-                }
-                clear_run = 0u;
-                let h = sat((alt - h0) * inv_thick);
-                // Stepped directional sun self-shadowing along f.sun.xyz.
-                var od = sigma * (0.02 * shadow_scale);
-                let sun_e = cloud_sun_energy_col(p, alt, r, sun_col);
-                if any(sun_e > vec3f(1e-4)) {
-                    // Behind the first third of a cloud nobody sees how its billows shade each other.
-                    let front = trans > 0.4;
-                    for (var s_i = select(1u, 0u, front); s_i < shadow_steps; s_i += select(2u, 1u, front)) {
-                        let sp = p + f.sun.xyz * (shadow_offsets[s_i] * shadow_scale);
-                        let salt = planet_altitude(sp);
-                        if salt > h1 { break; }
-                        if salt >= h0 {
-                            od += cloud_density_sample(sp, salt, t, high_detail && front && s_i < 2u) * (select(shadow_widths[s_i] + shadow_widths[max(s_i, 1u) - 1u], shadow_widths[s_i], front) * shadow_scale);
-                            if od > od_early_cut { break; }
-                        }
-                    }
-                    // Long cone tap for macro cloud-to-cloud casting.
-                    if od <= od_early_cut {
-                        let sp_far = p + f.sun.xyz * (2.8 * shadow_scale);
-                        let salt_far = planet_altitude(sp_far);
-                        if salt_far >= h0 && salt_far <= h1 {
-                            od += cloud_density_sample(sp_far, salt_far, t, false) * (1.2 * shadow_scale);
-                        }
                     }
 "#
