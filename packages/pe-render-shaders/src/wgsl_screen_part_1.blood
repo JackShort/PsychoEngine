@@ -552,20 +552,14 @@ fn fxaa_luma(rgb:vec3f)->f32{
 fn spatial_rgb(uv:vec2f)->vec3f{
     return max(vec3f(0.),textureSampleLevel(image,interpolate_color,uv,0.).rgb);
 }
-@fragment fn spatial_resolve(v:Quad)->@location(0) vec4f{
-    let uv=v.uv;
 
-
-    let pos=clamp(vec2i(uv*f.screen.xy),vec2i(0),vec2i(f.screen.xy)-vec2i(1));
-    var center=textureLoad(image,pos,0);
-    if any(f.screen.xy!=f.screen.zw){center=vec4f(spatial_rgb(uv),center.w);}
-    if (f.shading.x&SHADE_FXAA)==0u{return center;}
+fn along_edge(uv:vec2f,center:vec3f)->vec3f{
     let px=1./f.screen.xy;
     let nw=fxaa_luma(spatial_rgb(uv-px));
     let ne=fxaa_luma(spatial_rgb(uv+vec2f(px.x,-px.y)));
     let sw=fxaa_luma(spatial_rgb(uv+vec2f(-px.x,px.y)));
     let se=fxaa_luma(spatial_rgb(uv+px));
-    let mid=fxaa_luma(center.rgb);
+    let mid=fxaa_luma(center);
     let lo=min(mid,min(min(nw,ne),min(sw,se)));
     let hi=max(mid,max(max(nw,ne),max(sw,se)));
     if hi-lo<max(.03125,hi*.125){return center;}
@@ -578,7 +572,17 @@ fn spatial_rgb(uv:vec2f)->vec3f{
     let near=.5*(spatial_rgb(uv-span/6.)+spatial_rgb(uv+span/6.));
     let wide=.5*near+.25*(spatial_rgb(uv-span*.5)+spatial_rgb(uv+span*.5));
     let y=fxaa_luma(wide);
-    return vec4f(select(wide,near,y<lo||y>hi),center.w);
+    return select(wide,near,y<lo||y>hi);
+}
+@fragment fn spatial_resolve(v:Quad)->@location(0) vec4f{
+    let uv=v.uv;
+
+
+    let pos=clamp(vec2i(uv*f.screen.xy),vec2i(0),vec2i(f.screen.xy)-vec2i(1));
+    var center=textureLoad(image,pos,0);
+    if any(f.screen.xy!=f.screen.zw){center=vec4f(spatial_rgb(uv),center.w);}
+    if (f.shading.x&SHADE_FXAA)==0u{return center;}
+    return vec4f(along_edge(uv,center.rgb),center.w);
 }
 const SHADE_TSR_RCAS:u32=33554432u;
 
@@ -611,9 +615,101 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
 
 
 const MOVED_WAIT:u32=3u;
+
+
+const OUTLINE_NOTE:u32=3u;
+const YOUNG_NOTE:u32=2u;
 fn waits_after_move(d:f32)->u32{return pack2x16float(vec2f(d,0.))&MOVED_WAIT;}
 fn with_wait(d:f32,left:u32)->f32{
     return unpack2x16float((pack2x16float(vec2f(clamp(d,-65000.,65000.),0.))&0xfffcu)|left).x;
+}
+
+fn start_over(uv:vec2f,rgb:vec3f,d:f32)->vec4f{
+
+    if f.motion_ctrl.w<0.{return vec4f(rgb,d);}
+    return vec4f(along_edge(uv,rgb),with_wait(d,YOUNG_NOTE));
+}
+
+struct Outline{
+
+    follow:vec2f,
+
+
+    kept:bool,
+    thin:bool,
+
+    near:vec3f,
+    far:vec3f,
+    apart:vec2f,
+
+    out:vec2f,
+
+    split:f32,
+}
+
+fn outline_at(uv:vec2f,px_at:vec2i,img_max:vec2i,gain:f32)->Outline{
+    let px=1./f.screen.xy;
+
+    var near_px=px_at;var far_px=px_at;
+    var near_w=0.;var far_w=0.;var near_order=1e30;var far_order=-1.;
+    for(var i=0;i<9;i++){
+        let at=clamp(px_at+vec2i(i%3-1,i/3-1),vec2i(0),img_max);
+        let w=textureLoad(image,at,0).w;
+        let order=select(1.+w,-w/(1.-w),w<0.);
+        if order<near_order{near_order=order;near_px=at;near_w=w;}
+        if order>far_order{far_order=order;far_px=at;far_w=w;}
+    }
+    let near_v=textureLoad(vectors,near_px,0).xy;
+    let far_v=textureLoad(vectors,far_px,0).xy;
+    var o:Outline;
+    o.apart=far_v-near_v;
+    o.follow=near_v;
+    let held=near_w<0.;
+    let near_d=abs(near_w);
+    o.split=select(.5*(near_d+far_w),0.,held);
+    var near=vec4f(0.);var far=vec4f(0.);
+    var near_mid=vec2f(0.);var far_mid=vec2f(0.);
+    for(var i=0;i<9;i++){
+        let there=px_at+vec2i(i%3-1,i/3-1);
+        let c=textureLoad(image,clamp(there,vec2i(0),img_max),0);
+        let way=vec2f(there)+.5-uv*f.screen.xy;
+        let part=vec4f(taa_tonemap_g(max(vec3f(0.),c.rgb),gain),1.)*exp(-.8*dot(way,way));
+        if c.w>o.split{far+=part;far_mid+=way*part.w;}else{near+=part;near_mid+=way*part.w;}
+    }
+    let out=far_mid/max(1e-5,far.w)-near_mid/max(1e-5,near.w);
+    o.out=out/max(1e-3,length(out));
+    o.near=near.rgb/max(1e-5,near.w);
+    o.far=far.rgb/max(1e-5,far.w);
+
+
+    let at=(vec2f(near_px)+.5)*px;
+    let ray=camera_ray(at);
+    let spot=f.eye.xyz+ray*(near_d*inverseSqrt(max(1e-12,dot(ray,ray))));
+    let then=select(distance(spot,f.prev_eye.xyz),near_d,held);
+    let was_at=at-near_v-f.aux.zw*vec2f(.5,-.5);
+    let seen=textureGather(3,history,interpolate_color,was_at)*select(1.,-1.,held);
+    let room=max(.06,.046*near_d);
+    o.kept=any((abs(seen-near_d)<vec4f(room))|(abs(seen-then)<vec4f(room)))&&all(abs(was_at-.5)<=vec2f(.5));
+    o.thin=!o.kept&&all(abs(seen)>vec4f(min(near_d,then)-room));
+    if !o.kept&&!o.thin{
+
+        o.follow=textureLoad(vectors,px_at,0).xy;
+    }
+    return o;
+}
+
+
+fn on_new_ground(seen:vec3f,o:Outline,uv:vec2f,old:vec2f,img_max:vec2i,gain:f32)->vec3f{
+
+
+    var ground=max(vec3f(0.),textureSampleLevel(history,interpolate_color,old+1.5*o.out/f.screen.zw,0.).rgb);
+    let bare=vec2i(floor((uv+o.apart)*f.screen.xy));
+    let there=textureLoad(image,clamp(bare,vec2i(0),img_max),0);
+    if all(bare>=vec2i(0))&&all(bare<=img_max)&&there.w>o.split{ground=max(vec3f(0.),there.rgb);}
+    ground=taa_tonemap_g(ground,gain);
+    let line=o.near-ground;
+    let cover=sat(dot(seen-ground,line)/max(1e-5,dot(line,line)));
+    return max(vec3f(0.),seen+(1.-cover)*(o.far-ground));
 }
 
 
@@ -626,100 +722,4 @@ override holding:bool=true;
     let px=1./f.screen.xy;
     let half_in=px*.5;
     let uv=v.uv+f.lens.yz*vec2f(.5,-.5);
-    let scale=clamp(select(f.screen.x/max(1.,f.screen.z),f.lens.w,f.lens.w>.01),.25,1.);
-    let upscale_t=sat((1.-scale)*2.);
-    let in_pos=uv*f.screen.xy;
-    let img_max=vec2i(f.screen.xy)-vec2i(1);
-    let cur_px=clamp(vec2i(floor(in_pos)),vec2i(0),img_max);
-    let jittered=any(f.lens.yz!=vec2f(0.));
-    let cut_history=(f.settings.y&1u)!=0u;
-
-    var cur_rgb=vec3f(0.);
-    var corr_rgb=vec3f(0.);
-    var out_w=0.;
-    var c_y=vec3f(0.);
-    var m1=vec3f(0.);var m2=vec3f(0.);
-    var lo_y=vec3f(1e9);var hi_y=vec3f(-1e9);
-    var min_d=1e30;var max_d=-1e30;
-    var best_uv=uv;var far_uv=uv;
-    var d_slope=vec2f(0.);
-    var depth_bend=false;
-    var tm_min=vec3f(1e9);var tm_max=vec3f(-1e9);
-    var nb_luma_sum=0.;var nb_luma_cnt=0.;
-    var has_vm=false;var vm_has_both=false;var cur_vm=false;
-    var vm_min_d=1e30;var vm_max_d=-1e30;
-    var near_uv=uv;var held_d=1e9;var held_uv=(vec2f(cur_px)+.5)*px;
-    var bh=vec4f(0.);var l2=vec4f(0.);
-
-    if !upscaling{
-
-
-        let c00=textureSampleLevel(image,interpolate_color,uv,0.);
-        cur_rgb=max(vec3f(0.),c00.rgb);
-        out_w=c00.w;
-        if holding{
-            let ex=textureLoad(image,cur_px,0);
-            cur_vm=ex.w<0.;
-            if cur_vm{has_vm=true;held_d=-ex.w;out_w=ex.w;}
-        }
-        let cur_d_abs0=abs(out_w);
-        c_y=rgb_to_ycocg(taa_tonemap_g(cur_rgb,gain));
-        m1=c_y;m2=c_y*c_y;lo_y=c_y;hi_y=c_y;min_d=out_w;max_d=out_w;
-        let uv_l=clamp(uv-vec2f(px.x,0.),half_in,vec2f(1.)-half_in);
-        let uv_r=clamp(uv+vec2f(px.x,0.),half_in,vec2f(1.)-half_in);
-        let uv_u=clamp(uv-vec2f(0.,px.y),half_in,vec2f(1.)-half_in);
-        let uv_d=clamp(uv+vec2f(0.,px.y),half_in,vec2f(1.)-half_in);
-        let sl=textureSampleLevel(image,interpolate_color,uv_l,0.);
-        let sr=textureSampleLevel(image,interpolate_color,uv_r,0.);
-        let su=textureSampleLevel(image,interpolate_color,uv_u,0.);
-        let sd=textureSampleLevel(image,interpolate_color,uv_d,0.);
-        let phase=fract(in_pos-.5);
-        let phase_gain=phase*(1.-phase);
-        let corr_raw=(2.*c00.rgb-(sl.rgb+sr.rgb))*phase_gain.x+(2.*c00.rgb-(su.rgb+sd.rgb))*phase_gain.y;
-        let cross_lo=min(c00.rgb,min(min(sl.rgb,sr.rgb),min(su.rgb,sd.rgb)));
-        let cross_hi=max(c00.rgb,max(max(sl.rgb,sr.rgb),max(su.rgb,sd.rgb)));
-        let reach_c=min(c00.rgb*.24+vec3f(.002),(cross_hi-cross_lo)*.22);
-        corr_rgb=select(c00.rgb,max(vec3f(0.),c00.rgb+clamp(corr_raw*.435,-reach_c,reach_c)),!cut_history&&jittered);
-        let s_ex=abs(sr.w)-cur_d_abs0;let s_wx=cur_d_abs0-abs(sl.w);
-        let s_sy=abs(sd.w)-cur_d_abs0;let s_ny=cur_d_abs0-abs(su.w);
-        d_slope=vec2f(select(s_wx,s_ex,abs(s_ex)<abs(s_wx)),select(s_ny,s_sy,abs(s_sy)<abs(s_ny)));
-        let inner=vec2f((cur_px>vec2i(0))&(cur_px<img_max));
-        depth_bend=max(abs(s_ex-s_wx)*inner.x,abs(s_sy-s_ny)*inner.y)>max(.015,cur_d_abs0*.005);
-        {let y=rgb_to_ycocg(taa_tonemap_g(sl.rgb,gain));m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);if sl.w<min_d{min_d=sl.w;best_uv=uv_l;}if sl.w>max_d{max_d=sl.w;far_uv=uv_l;}}
-        {let y=rgb_to_ycocg(taa_tonemap_g(sr.rgb,gain));m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);if sr.w<min_d{min_d=sr.w;best_uv=uv_r;}if sr.w>max_d{max_d=sr.w;far_uv=uv_r;}}
-        {let y=rgb_to_ycocg(taa_tonemap_g(su.rgb,gain));m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);if su.w<min_d{min_d=su.w;best_uv=uv_u;}if su.w>max_d{max_d=su.w;far_uv=uv_u;}}
-        {let y=rgb_to_ycocg(taa_tonemap_g(sd.rgb,gain));m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);if sd.w<min_d{min_d=sd.w;best_uv=uv_d;}if sd.w>max_d{max_d=sd.w;far_uv=uv_d;}}
-        for(var k=0;k<4;k++){
-            let ox=select(-1.,1.,(k&1)!=0);
-            let oy=select(-1.,1.,(k&2)!=0);
-            let cuv=clamp(uv+vec2f(ox,oy)*px,half_in,vec2f(1.)-half_in);
-            let sc=textureSampleLevel(image,interpolate_color,cuv,0.);
-            let y=rgb_to_ycocg(taa_tonemap_g(sc.rgb,gain));
-            m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);
-            if sc.w<min_d{min_d=sc.w;best_uv=cuv;}
-            if sc.w>max_d{max_d=sc.w;far_uv=cuv;}
-        }
-        if holding{
-            for(var oy=-1;oy<=1;oy++){
-                for(var ox=-1;ox<=1;ox++){
-                    let texel=clamp(cur_px+vec2i(ox,oy),vec2i(0),img_max);
-                    let tw=textureLoad(image,texel,0).w;
-                    let held=tw<0.;
-                    let same=held==cur_vm;
-                    let mid_uv=(vec2f(texel)+.5)*px;
-                    has_vm|=held;vm_has_both|=!same;
-                    if held&&-tw<held_d{held_d=-tw;held_uv=mid_uv;}
-                    if same{
-                        let ad=abs(tw);
-                        if ad<vm_min_d{vm_min_d=ad;near_uv=mid_uv;}
-                        vm_max_d=max(vm_max_d,ad);
-                    }
-                }
-            }
-            if has_vm{out_w=textureLoad(image,cur_px,0).w;best_uv=select(near_uv,held_uv,vm_has_both);}
-        }
-    }else{
-        let exact_center=textureLoad(image,cur_px,0);
-        out_w=exact_center.w;
-        cur_vm=holding&&exact_center.w<0.;
 "#
