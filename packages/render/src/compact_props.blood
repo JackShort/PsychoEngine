@@ -47,7 +47,7 @@ fn CompactProps.invalidate(mut p: CompactProps, index: u64) {
 }
 
 fn CompactProps.try_store(mut p: CompactProps, index: u64, a: view SceneActor, models: [DrawModel]) {
-    if a.wanders() || a.roams || a.look is .None || !a.visible || a.parts.len() != 1u64 || !(a.posed is .None) {
+    if a.wanders() || a.roams || !(a.look is .Shown(_)) || !a.visible || a.parts.len() != 1u64 || !(a.posed is .None) {
         return
     }
     let part: view ActorPart = a.parts[0u64]
@@ -201,8 +201,15 @@ fn sun_range(
     model: DrawModel, piece: u64, camera_step: u8, pixels: f32,
     base: Option<u32>, loaded: Option<u32>, camera_count: u32,
 ) -> Option<(u32, u32, bool)> {
-    let .Some(detail) = model.detail else { return .None }
     if !std.f32.is_finite(pixels) || pixels <= 0.0f32 { return .None }
+    let .Some(detail) = model.detail else {
+        if !model.shares_vertices() { return .None }
+        let step = model.step(pixels, 255u8)
+        if step <= camera_step { return .None }
+        let .Some(b) = base else { return .None }
+        let r = model.range(step, piece)
+        return if r[1u64] < camera_count { .Some((b + r[0u64], r[1u64], true)) } else { .None }
+    }
     let coarse = pixels < detail.threshold
     let (start, count) = if coarse {
         let .Some(b) = base else { return .None }
@@ -232,6 +239,16 @@ priv fn model_threshold(view: view ListView, bias: f32) -> f32 {
 /// measured on a sharp screen, where a place may be off by one pixel. A lookup in these maps never
 /// shows so sharp an edge: its narrowest filter reaches 1.15 texels to both sides.
 const CASTER_TEXELS_PER_PIXEL: f32 = 2.0f32
+
+/// The size of a caster in pixels by which its detail is chosen for a map of the sun, and zero if it casts what the
+/// camera draws. A level that shares the vertices of the finest one may be off by a texel of the map: a lookup starts
+/// that far from the surface, so what it draws does not shade what the camera draws.
+@inline
+fn caster_pixels(map: view OrthoFrustum, model: DrawModel, diameter: f32, compact: bool, bias: f32) -> f32 {
+    if map.caster_texels_per_m > 0.0f32 { return diameter * map.caster_texels_per_m / caster_threshold(compact, bias) }
+    if !model.shares_vertices() { return 0.0f32 }
+    diameter * map.texels_per_m / compact_threshold(compact, bias)
+}
 
 /// By how much the size of a caster in texels is divided before its detail is chosen. Never finer than
 /// the view's own bias.
@@ -275,7 +292,7 @@ priv fn CompactProp.submit(mut p: CompactProp, mut l: ActorLists, group: u32, mu
             }
             l.stats.culled += 1u32
         }
-        if !f.attribute_sun && !a.parts[0u64].high && (hits.sun & f.full_maps) == hits.sun {
+        if !f.attribute_sun && !a.parts[0u64].high && model.steps.is_empty() && (hits.sun & f.full_maps) == hits.sun {
             l.cast_settled(f, p, hits.sun, object, away)
         } else {
             let info = a.parts[0u64].emit_info(0u64)
@@ -298,7 +315,7 @@ priv fn CompactProp.submit(mut p: CompactProp, mut l: ActorLists, group: u32, mu
 }
 
 fn CompactProp.draw(mut p: CompactProp, mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, boxes: view BoxTest, eye: pe_math.Vec3, view_px: f32, view_compact: bool, models: [DrawModel]) -> bool {
-    if !a.visible || a.look is .None || a.wanders() || a.roams || a.parts.len() != 1u64 || !a.parts[0u64].shown {
+    if !a.visible || !(a.look is .Shown(_)) || a.wanders() || a.roams || a.parts.len() != 1u64 || !a.parts[0u64].shown {
         return false
     }
     let model: view DrawModel = models[p.slot]
@@ -307,7 +324,7 @@ fn CompactProp.draw(mut p: CompactProp, mut l: ActorLists, group: u32, mut a: Sc
     let squared = p.center.distance_squared(eye)
     // Skip sqrt + division when no detail LOD exists and distance guarantees `px < 48` (exact `bends_view == false`).
     let max_bend_d = p.radius * (0.3f32 + view_px * (1.0f32 / 23.0f32)) + 0.1f32
-    let need_px = !(model.detail is .None) || squared <= max_bend_d * max_bend_d
+    let need_px = !(model.detail is .None) || !model.steps.is_empty() || squared <= max_bend_d * max_bend_d
     let px = if need_px {
         2.0f32 * p.radius * view_px / pe_math.f32_max(std.f32.sqrt(squared) - 0.3f32 * p.radius, 0.05f32)
     } else {
@@ -325,9 +342,11 @@ fn CompactProp.draw(mut p: CompactProp, mut l: ActorLists, group: u32, mut a: Sc
         let wanted = px >= limit * (if high { 0.82f32 } else { 1.0f32 })
         step = model.step(px / compact, if high { step } else { 255u8 })
         high = model.loaded is .Some(_) && !model.fitting && wanted
+    } else if model.shares_vertices() {
+        step = model.step(px / compact_threshold(view_compact, f.model_bias), if clear || !p.drawn { 255u8 } else { step })
     }
     let want_page: Option<u32> = if high { model.loaded } else { .None }
-    let want_step: u8 = if high { step } else { 0u8 }
+    let want_step: u8 = if high || model.shares_vertices() { step } else { 0u8 }
     if want_page != p.fine_loaded || want_step != p.fine_step { return false }
     if req is .Some(page) { l.requests.push(page) }
     if fin is .Some(page) { l.finer.push(page) }
@@ -375,7 +394,7 @@ fn CompactProp.draw(mut p: CompactProp, mut l: ActorLists, group: u32, mut a: Sc
         }
     }
     if !hits.near && !hits.haze && hits.sun != 0u32 && p.solid && p.shade_full
-        && !f.audit && !p.skinned && !f.attribute_sun && !p.has_fine
+        && !f.audit && !p.skinned && !f.attribute_sun && !p.has_fine && model.steps.is_empty()
         && (hits.sun & f.full_maps) == hits.sun {
         let object = p.row_slot
         let need_write = !p.slot_synced || (p.light != 0u32 && p.slot_lit != f.lit)

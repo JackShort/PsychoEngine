@@ -2,11 +2,12 @@
 /// Rust `world::Terrain` height/normal/road/validate), `TerrainSurfaceSample` (3D mesh terrain
 /// layers & erosion masks), `Shape` (with exact `convex_properties` & `compound_properties`),
 /// `Body`, `Visual`, `Light`, `Components`, `Entity`, `PrefabTree`, and `PcgProject`.
+/// This file has `Body` and `Visual`. What they do not name of the core's types is in their `kept`.
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
 namespace pe_pcg
 
 // ============================================================================
-// Body, Visual, Light, Prop, Components, Entity, PrefabTree, PcgProject
+// Body, Visual
 // ============================================================================
 
 @derive(Copy, Eq, Show)
@@ -34,8 +35,7 @@ pub struct Body {
     pub mass: f32
     pub friction: f32
     pub restitution: f32
-    pub layer: u32
-    pub mask: u32
+    pub bits: pe_plugin.CollisionBits
     pub sensor: bool
     pub enabled: bool
     pub terrain: bool
@@ -43,7 +43,14 @@ pub struct Body {
     pub triangle_surfaces: Vec<u16>
     pub triangle_sections: Vec<u16>
     pub uvs: Vec<[f32; 2]>
+    /// The fields of the core's body that pcg has no use for, like its damping or its moments of inertia
+    pub kept: Kept
 }
+
+priv const BODY_FIELDS: [str; 16] = [
+    "kind", "shape", "mass", "friction", "restitution", "layer", "mask", "sensor", "enabled", "terrain", "group",
+    "overlaps", "surfaces", "triangleSurfaces", "triangleSections", "uvs",
+]
 
 pub fn Body.default() -> Body {
     Body {
@@ -52,8 +59,7 @@ pub fn Body.default() -> Body {
         mass: 1.0f32
         friction: 0.6f32
         restitution: 0.0f32
-        layer: 1u32
-        mask: 0xffff_ffffu32
+        bits: pe_plugin.CollisionBits.default()
         sensor: false
         enabled: true
         terrain: true
@@ -61,6 +67,7 @@ pub fn Body.default() -> Body {
         triangle_surfaces: Vec.new<u16>()
         triangle_sections: Vec.new<u16>()
         uvs: Vec.new<[f32; 2]>()
+        kept: Kept.none()
     }
 }
 
@@ -79,8 +86,7 @@ pub fn Body.clone_body(b: Body) -> Body {
         mass: b.mass
         friction: b.friction
         restitution: b.restitution
-        layer: b.layer
-        mask: b.mask
+        bits: b.bits
         sensor: b.sensor
         enabled: b.enabled
         terrain: b.terrain
@@ -88,6 +94,7 @@ pub fn Body.clone_body(b: Body) -> Body {
         triangle_surfaces: move ts
         triangle_sections: move tsec
         uvs: move uvs
+        kept: b.kept.clone_kept()
     }
 }
 
@@ -105,11 +112,13 @@ pub fn Body.to_json(b: Body) -> std.json.Value {
     o.put("mass", jf32(b.mass))
     o.put("friction", jf32(b.friction))
     o.put("restitution", jf32(b.restitution))
-    o.put("layer", ju32(b.layer))
-    o.put("mask", ju32(b.mask))
+    o.put("layer", ju32(b.bits.layer))
+    o.put("mask", ju32(b.bits.mask))
     o.put("sensor", jbool(b.sensor))
     o.put("enabled", jbool(b.enabled))
     o.put("terrain", jbool(b.terrain))
+    if b.bits.group != 0u32 { o.put("group", ju32(b.bits.group)) }
+    if b.bits.overlaps != 0u32 { o.put("overlaps", ju32(b.bits.overlaps)) }
     if !b.surfaces.is_empty() { o.put("surfaces", jstr_list(b.surfaces.view_of())) }
     if !b.triangle_surfaces.is_empty() { o.put("triangleSurfaces", ju16_list(b.triangle_surfaces.view_of())) }
     if !b.triangle_sections.is_empty() { o.put("triangleSections", ju16_list(b.triangle_sections.view_of())) }
@@ -118,21 +127,41 @@ pub fn Body.to_json(b: Body) -> std.json.Value {
         for i in 0u64..b.uvs.len() { us.push(jvec2(b.uvs[i])) }
         o.put("uvs", jlist(move us))
     }
+    b.kept.write_into(mut o)
     o.build()
+}
+
+/// Gives the body another shape. What was kept of the old one goes with it.
+pub fn Body.set_shape(mut b: Body, move shape: Shape) {
+    b.shape = move shape
+    b.kept.forget("shape")
+}
+
+/// The body of a scene. Without a shape it has that of the core, a ball.
+pub fn Body.from_scene(v: std.json.Value) -> Body fails { PcgError } {
+    let b = Body.from_json(v)?
+    if jget_is_null(v, "shape") { b.shape = .Sphere { radius: 0.5f32 } }
+    b
 }
 
 pub fn Body.from_json(v: std.json.Value) -> Body fails { PcgError } {
     let b = Body.default()
+    b.kept = Kept.beside(v, BODY_FIELDS)
     if jget_str(v, "kind") is .Some(s) { b.kind = BodyKind.from_name(s)? }
-    if jget(v, "shape") is .Some(sv) { b.shape = Shape.from_json(sv)? }
+    if jget(v, "shape") is .Some(sv) {
+        b.shape = Shape.from_json(sv)?
+        b.kept.put_inside("shape", shape_beside(sv))
+    }
     if jget_f32(v, "mass") is .Some(x) { b.mass = x }
     if jget_f32(v, "friction") is .Some(x) { b.friction = x }
     if jget_f32(v, "restitution") is .Some(x) { b.restitution = x }
-    if jget_u64(v, "layer") is .Some(x) { b.layer = x.to_u32() }
-    if jget_u64(v, "mask") is .Some(x) { b.mask = x.to_u32() }
+    if jget_u64(v, "layer") is .Some(x) { b.bits.layer = x.to_u32() }
+    if jget_u64(v, "mask") is .Some(x) { b.bits.mask = x.to_u32() }
     if jget_bool(v, "sensor") is .Some(x) { b.sensor = x }
     if jget_bool(v, "enabled") is .Some(x) { b.enabled = x }
     if jget_bool(v, "terrain") is .Some(x) { b.terrain = x }
+    if jget_u64(v, "group") is .Some(x) { b.bits.group = x.to_u32() }
+    if jget_u64(v, "overlaps") is .Some(x) { b.bits.overlaps = x.to_u32() }
     if jget(v, "surfaces") is .Some(sv) {
         if j_as_str_vec(sv) is .Some(xs) { b.surfaces = move xs }
     }
@@ -159,20 +188,75 @@ pub fn Body.from_json(v: std.json.Value) -> Body fails { PcgError } {
     b
 }
 
-/// A shading as the engine reads it, so that every family and field of it stays.
 @derive(Eq)
 pub struct ShadingSpec {
-    pub json: std.json.Value
+    /// The place of its name in `SHADING_FAMILIES`
+    pub family: u8
+    pub weight: f32
+    pub roughness: f32
+    /// Its coat, sheen, blend mask and the other fields of the core's shading
+    pub kept: Kept
 }
 
-pub fn ShadingSpec.clone_shading(s: ShadingSpec) -> ShadingSpec { ShadingSpec { json: jclone(s.json) } }
+/// The families of the core, and some more that pcg has always taken.
+priv const SHADING_FAMILIES: [str; 13] = [
+    "standard", "clearcoat", "sheen", "subsurface", "anisotropic", "iridescent", "transmission",
+    "glass", "skin", "hair", "fabric", "foliage", "eye",
+]
 
+pub fn ShadingSpec.clone_shading(s: ShadingSpec) -> ShadingSpec {
+    ShadingSpec { family: s.family, weight: s.weight, roughness: s.roughness, kept: s.kept.clone_kept() }
+}
+
+pub fn ShadingSpec.valid(s: ShadingSpec) -> bool {
+    s.family.to_u64() < SHADING_FAMILIES.len()
+        && std.f32.is_finite(s.weight) && s.weight >= 0.0f32 && s.weight <= 1.0f32
+        && std.f32.is_finite(s.roughness) && s.roughness >= 0.0f32 && s.roughness <= 1.0f32
+}
+
+pub fn ShadingSpec.family_name(f: u8) -> str {
+    if f.to_u64() < SHADING_FAMILIES.len() { SHADING_FAMILIES[f.to_u64()].clone() } else { "standard" }
+}
+
+/// Without a weight or a roughness it has those of the core.
 pub fn ShadingSpec.from_json(v: std.json.Value) -> ShadingSpec fails { PcgError } {
-    let issues = Vec.new<world.Issue>()
-    let .Some(f) = world.Fields.of(jclone(v), "shading", mut issues) else { fail pcg_err("shading must be an object") }
-    let s = world.Shading.read(move f, mut issues)
-    if !issues.is_empty() { fail pcg_err("${issues[0u64].path} ${issues[0u64].message}") }
-    ShadingSpec { json: parse_json_str(s.to_json())? }
+    let name = jget_str(v, "family") ?? "standard"
+    let family = for i in 0u64..SHADING_FAMILIES.len() {
+        if SHADING_FAMILIES[i] == name { break i.to_u8() }
+    } else { fail pcg_err("Invalid shading family $name") }
+    let s = ShadingSpec {
+        family
+        weight: jget_f32(v, "weight") ?? 1.0f32
+        roughness: jget_f32(v, "roughness") ?? 0.18f32
+        kept: Kept.beside(v, ["family", "weight", "roughness"])
+    }
+    if !s.valid() { fail pcg_err("Invalid shading parameters") }
+    s
+}
+
+pub fn ShadingSpec.to_json(s: ShadingSpec) -> std.json.Value {
+    let o = s.known_fields()
+    s.kept.write_into(mut o)
+    o.build()
+}
+
+priv fn ShadingSpec.known_fields(s: ShadingSpec) -> JObj {
+    let o = JObj.with_capacity(3u64)
+    o.push_unique("family", jstr(ShadingSpec.family_name(s.family)))
+    o.push_unique("roughness", jf32(s.roughness))
+    o.push_unique("weight", jf32(s.weight))
+    o
+}
+
+pub fn push_shading_canonical(mut out: std.bytes.Bytes, s: ShadingSpec) {
+    if !s.kept.is_empty() { push_json_canonical(mut out, s.to_json()); return }
+    out.push_str("{\"family\":")
+    push_jstr_canonical(mut out, ShadingSpec.family_name(s.family))
+    out.push_str(",\"roughness\":")
+    push_f32_canonical(mut out, s.roughness)
+    out.push_str(",\"weight\":")
+    push_f32_canonical(mut out, s.weight)
+    out.push_byte(125u8)
 }
 
 @derive(Eq)
@@ -197,7 +281,15 @@ pub struct Visual {
     pub uv: Vec<[f32; 2]>
     pub indices: Vec<u32>
     pub parts: Vec<Visual>
+    /// The fields of the core's Visual that pcg has no use for, like its clip or its materials by slot
+    pub kept: Kept
 }
+
+/// `tint` is another name for `color` and wins over it, as in the core. pcg writes `color`.
+priv const VISUAL_FIELDS: [str; 21] = [
+    "kind", "size", "translation", "rotation", "scale", "color", "tint", "roughness", "metallic", "opacity", "emission",
+    "castsShadow", "shading", "material", "uvMeters", "asset", "positions", "normals", "uv", "indices", "parts",
+]
 
 pub fn Visual.default() -> Visual {
     Visual {
@@ -221,6 +313,7 @@ pub fn Visual.default() -> Visual {
         uv: Vec.new<[f32; 2]>()
         indices: Vec.new<u32>()
         parts: Vec.new<Visual>()
+        kept: Kept.none()
     }
 }
 
@@ -243,7 +336,7 @@ pub fn Visual.clone_visual(v: Visual) -> Visual {
         opacity: v.opacity
         emission: v.emission
         casts_shadow: v.casts_shadow
-        shading: match v.shading { .Some(x) => .Some(x.clone_shading()), .None => .None }
+        shading: match v.shading { .Some(s) => .Some(s.clone_shading()), .None => .None }
         material: match v.material { .Some(m) => .Some(m.clone()), .None => .None }
         uv_meters: v.uv_meters
         asset: match v.asset { .Some(a) => .Some(a.clone()), .None => .None }
@@ -252,6 +345,7 @@ pub fn Visual.clone_visual(v: Visual) -> Visual {
         uv: move uvs
         indices: move idxs
         parts: move parts
+        kept: v.kept.clone_kept()
     }
 }
 
@@ -277,7 +371,12 @@ pub fn Visual.validate(v: Visual) fails { PcgError } {
     for i in 0u64..v.parts.len() { v.parts[i].validate()? }
 }
 
-pub fn Visual.to_json(v: Visual) -> std.json.Value {
+pub fn Visual.to_json(v: Visual) -> std.json.Value { visual_json(v, true) }
+
+/// Only what pcg itself reads of it. Whether the drawn surface changed does not depend on the rest.
+pub fn Visual.known_json(v: Visual) -> std.json.Value { visual_json(v, false) }
+
+priv fn visual_json(v: Visual, with_kept: bool) -> std.json.Value {
     let o = JObj.with_capacity(8u64)
     if v.asset is .Some(a) { o.push_unique("asset", jstr(a)) }
     if !v.casts_shadow { o.push_unique("castsShadow", jbool(false)) }
@@ -295,7 +394,7 @@ pub fn Visual.to_json(v: Visual) -> std.json.Value {
     if v.opacity != 1.0f32 { o.push_unique("opacity", jf32(v.opacity)) }
     if !v.parts.is_empty() {
         let ps = Vec.with_capacity<std.json.Value>(v.parts.len())
-        for i in 0u64..v.parts.len() { ps.push(v.parts[i].to_json()) }
+        for i in 0u64..v.parts.len() { ps.push(visual_json(v.parts[i], with_kept)) }
         o.push_unique("parts", jlist(move ps))
     }
     if !v.positions.is_empty() {
@@ -306,7 +405,9 @@ pub fn Visual.to_json(v: Visual) -> std.json.Value {
     if v.rotation != UNIT_QUAT_F32 { o.push_unique("rotation", jvec4(v.rotation)) }
     if v.roughness != 0.55f32 { o.push_unique("roughness", jf32(v.roughness)) }
     if v.scale != [1.0f32, 1.0f32, 1.0f32] { o.push_unique("scale", jvec3(v.scale)) }
-    if v.shading is .Some(sh) { o.push_unique("shading", jclone(sh.json)) }
+    if v.shading is .Some(sh) {
+        o.push_unique("shading", if with_kept { sh.to_json() } else { sh.known_fields().build() })
+    }
     if v.size != [1.0f32, 1.0f32, 1.0f32] { o.push_unique("size", jvec3(v.size)) }
     if v.translation != [0.0f32, 0.0f32, 0.0f32] { o.push_unique("translation", jvec3(v.translation)) }
     if !v.uv.is_empty() {
@@ -315,10 +416,12 @@ pub fn Visual.to_json(v: Visual) -> std.json.Value {
         o.push_unique("uv", jlist(move us))
     }
     if v.uv_meters is .Some(u) { o.push_unique("uvMeters", jvec2(u)) }
+    if with_kept { v.kept.write_into(mut o) }
     o.build()
 }
 
 pub fn push_visual_canonical(mut out: std.bytes.Bytes, v: Visual) {
+    if !v.kept.is_empty() { push_json_canonical(mut out, v.to_json()); return }
     out.push_byte(123u8)
     let first = true
     if v.asset is .Some(a) {
@@ -390,7 +493,7 @@ pub fn push_visual_canonical(mut out: std.bytes.Bytes, v: Visual) {
         out.push_str(",\"scale\":"); push_vec3_canonical(mut out, v.scale)
     }
     if v.shading is .Some(sh) {
-        out.push_str(",\"shading\":"); push_json_canonical(mut out, sh.json)
+        out.push_str(",\"shading\":"); push_shading_canonical(mut out, sh)
     }
     if v.size != [1.0f32, 1.0f32, 1.0f32] {
         out.push_str(",\"size\":"); push_vec3_canonical(mut out, v.size)
@@ -414,12 +517,13 @@ pub fn push_visual_canonical(mut out: std.bytes.Bytes, v: Visual) {
 
 pub fn Visual.from_json(v: std.json.Value) -> Visual fails { PcgError } {
     let out = Visual.default()
+    out.kept = Kept.beside(v, VISUAL_FIELDS)
     if jget_str(v, "kind") is .Some(s) { out.kind = s }
     if jget(v, "size") is .Some(sv) { if j_as_vec3_f32(sv) is .Some(a) { out.size = a } }
     if jget(v, "translation") is .Some(tv) { if j_as_vec3_f32(tv) is .Some(a) { out.translation = a } }
     if jget(v, "rotation") is .Some(rv) { if j_as_vec4_f32(rv) is .Some(a) { out.rotation = a } }
     if jget(v, "scale") is .Some(sv) { if j_as_vec3_f32(sv) is .Some(a) { out.scale = a } }
-    if jget_str(v, "color") is .Some(s) { out.color = s }
+    if jget_str(v, if jhas(v, "tint") { "tint" } else { "color" }) is .Some(s) { out.color = s }
     if jget_f32(v, "roughness") is .Some(x) { out.roughness = x }
     if jget_f32(v, "metallic") is .Some(x) { out.metallic = x }
     if jget_f32(v, "opacity") is .Some(x) { out.opacity = x }
@@ -473,270 +577,4 @@ pub fn Visual.from_json(v: std.json.Value) -> Visual fails { PcgError } {
         }
     }
     out
-}
-
-@derive(Eq)
-pub struct Light {
-    pub color: str
-    pub lumens: f32
-    pub radius: f32
-}
-
-pub fn Light.clone_light(l: Light) -> Light {
-    Light { color: l.color.clone(), lumens: l.lumens, radius: l.radius }
-}
-
-pub fn Light.to_json(l: Light) -> std.json.Value {
-    let o = JObj.with_capacity(3u64)
-    o.push_unique("color", jstr(l.color))
-    o.push_unique("lumens", jf32(l.lumens))
-    o.push_unique("radius", jf32(l.radius))
-    o.build()
-}
-
-pub fn push_light_canonical(mut out: std.bytes.Bytes, l: Light) {
-    out.push_str("{\"color\":")
-    push_jstr_canonical(mut out, l.color)
-    out.push_str(",\"lumens\":")
-    push_f32_canonical(mut out, l.lumens)
-    out.push_str(",\"radius\":")
-    push_f32_canonical(mut out, l.radius)
-    out.push_byte(125u8)
-}
-
-pub fn Light.from_json(v: std.json.Value) -> Light fails { PcgError } {
-    let color = jget_str(v, "color") ?? "#ffffff"
-    let lumens = jget_f32(v, "lumens") ?? 100.0f32
-    let radius = jget_f32(v, "radius") ?? 8.0f32
-    if !valid_color(color) || !std.f32.is_finite(lumens) || lumens < 0.0f32 || !std.f32.is_finite(radius) || radius < 0.05f32 {
-        fail pcg_err("Invalid Light parameters")
-    }
-    Light { color, lumens, radius }
-}
-
-@derive(Copy, Eq, Show)
-pub struct Prop {
-    pub variant: u32
-}
-
-@derive(Eq)
-pub struct Components {
-    pub transform: Transform
-    pub visual: Option<Visual>
-    pub body: Option<Body>
-    pub light: Option<Light>
-    pub prop: Option<Prop>
-    pub has_camera: bool
-}
-
-pub fn Components.default() -> Components {
-    Components {
-        transform: Transform.default()
-        visual: .None
-        body: .None
-        light: .None
-        prop: .None
-        has_camera: false
-    }
-}
-
-pub fn Components.clone_components(c: Components) -> Components {
-    Components {
-        transform: c.transform
-        visual: match c.visual { .Some(v) => .Some(v.clone_visual()), .None => .None }
-        body: match c.body { .Some(b) => .Some(b.clone_body()), .None => .None }
-        light: match c.light { .Some(l) => .Some(l.clone_light()), .None => .None }
-        prop: c.prop
-        has_camera: c.has_camera
-    }
-}
-
-pub fn Components.to_json(c: Components) -> std.json.Value {
-    let o = JObj.with_capacity(6u64)
-    if c.body is .Some(b) { o.push_unique("Body", b.to_json()) }
-    if c.has_camera { o.push_unique("Camera", jobj_empty()) }
-    if c.light is .Some(l) { o.push_unique("Light", l.to_json()) }
-    if c.prop is .Some(p) {
-        let po = JObj.with_capacity(1u64)
-        po.push_unique("variant", ju32(p.variant))
-        o.push_unique("Prop", po.build())
-    }
-    o.push_unique("Transform", c.transform.to_json())
-    if c.visual is .Some(v) { o.push_unique("Visual", v.to_json()) }
-    o.build()
-}
-
-pub fn push_components_canonical(mut out: std.bytes.Bytes, c: Components) {
-    out.push_byte(123u8)
-    let first = true
-    if c.body is .Some(b) {
-        out.push_str("\"Body\":"); push_json_canonical(mut out, b.to_json()); first = false
-    }
-    if c.has_camera {
-        if !first { out.push_byte(44u8) }
-        out.push_str("\"Camera\":{}"); first = false
-    }
-    if c.light is .Some(l) {
-        if !first { out.push_byte(44u8) }
-        out.push_str("\"Light\":"); push_light_canonical(mut out, l); first = false
-    }
-    if c.prop is .Some(p) {
-        if !first { out.push_byte(44u8) }
-        out.push_str("\"Prop\":{\"variant\":${p.variant}}"); first = false
-    }
-    if !first { out.push_byte(44u8) }
-    out.push_str("\"Transform\":"); push_transform_canonical(mut out, c.transform)
-    if c.visual is .Some(v) {
-        out.push_str(",\"Visual\":"); push_visual_canonical(mut out, v)
-    }
-    out.push_byte(125u8)
-}
-
-pub fn Components.from_json(v: std.json.Value) -> Components fails { PcgError } {
-    let c = Components.default()
-    if jget(v, "Transform") is .Some(tv) { c.transform = Transform.from_json(tv)? }
-    if jget(v, "Visual") is .Some(vv) {
-        if !(vv is .Null) { c.visual = .Some(Visual.from_json(vv)?) }
-    }
-    if jget(v, "Body") is .Some(bv) {
-        if !(bv is .Null) { c.body = .Some(Body.from_json(bv)?) }
-    }
-    if jget(v, "Light") is .Some(lv) {
-        if !(lv is .Null) { c.light = .Some(Light.from_json(lv)?) }
-    }
-    if jget(v, "Prop") is .Some(pv) {
-        if !(pv is .Null) {
-            c.prop = .Some(Prop { variant: (jget_u64(pv, "variant") ?? 0u64).to_u32() })
-        }
-    }
-    if jget(v, "Camera") is .Some(cv) {
-        if !(cv is .Null) { c.has_camera = true }
-    }
-    c
-}
-
-/// Applies a component override patch (e.g. `{"Light": {"color": "#ffaa00"}}`) to `c`.
-pub fn apply_component_override(mut c: Components, patch: std.json.Value) fails { PcgError } {
-    if jget(patch, "Transform") is .Some(tv) {
-        let cur = c.transform.to_json()
-        let merged = merge_shallow_json(cur, tv)
-        c.transform = Transform.from_json(merged)?
-    }
-    if jget(patch, "Visual") is .Some(vv) {
-        let base = match c.visual { .Some(v) => v.to_json(), .None => Visual.default().to_json() }
-        c.visual = .Some(Visual.from_json(merge_shallow_json(base, vv))?)
-    }
-    if jget(patch, "Body") is .Some(bv) {
-        let base = match c.body { .Some(b) => b.to_json(), .None => Body.default().to_json() }
-        c.body = .Some(Body.from_json(merge_shallow_json(base, bv))?)
-    }
-    if jget(patch, "Light") is .Some(lv) {
-        let base = match c.light { .Some(l) => l.to_json(), .None => Light { color: "#ffffff", lumens: 100.0f32, radius: 8.0f32 }.to_json() }
-        c.light = .Some(Light.from_json(merge_shallow_json(base, lv))?)
-    }
-}
-
-priv fn merge_shallow_json(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
-    match patch {
-        .Object { keys, values } => {
-            let out = jclone(base)
-            let n = min_u64(keys.len(), values.len())
-            for i in 0u64..n {
-                out = jset(out, keys[i], jclone(values[i]))
-            }
-            out
-        }
-        _ => jclone(patch)
-    }
-}
-
-@derive(Eq)
-pub struct Entity {
-    pub id: str
-    pub name: str
-    pub parent: Option<str>
-    pub tags: Vec<str>
-    pub components: Components
-}
-
-pub fn Entity.clone_entity(e: Entity) -> Entity {
-    let tags = Vec.with_capacity<str>(e.tags.len())
-    for i in 0u64..e.tags.len() { tags.push(e.tags[i].clone()) }
-    Entity {
-        id: e.id.clone()
-        name: e.name.clone()
-        parent: match e.parent { .Some(p) => .Some(p.clone()), .None => .None }
-        tags: move tags
-        components: e.components.clone_components()
-    }
-}
-
-pub fn Entity.has_tag(e: Entity, tag: str) -> bool {
-    for i in 0u64..e.tags.len() {
-        if e.tags[i] == tag { return true }
-    }
-    false
-}
-
-pub fn Entity.to_json(e: Entity) -> std.json.Value {
-    let o = JObj.with_capacity(5u64)
-    o.push_unique("components", e.components.to_json())
-    o.push_unique("id", jstr(e.id))
-    o.push_unique("name", jstr(e.name))
-    if e.parent is .Some(p) { o.push_unique("parent", jstr(p)) }
-    o.push_unique("tags", jstr_list(e.tags.view_of()))
-    o.build()
-}
-
-pub fn push_entity_canonical(mut out: std.bytes.Bytes, e: Entity) {
-    out.push_str("{\"components\":")
-    push_components_canonical(mut out, e.components)
-    out.push_str(",\"id\":")
-    push_jstr_canonical(mut out, e.id)
-    out.push_str(",\"name\":")
-    push_jstr_canonical(mut out, e.name)
-    if e.parent is .Some(p) {
-        out.push_str(",\"parent\":")
-        push_jstr_canonical(mut out, p)
-    }
-    out.push_str(",\"tags\":")
-    push_str_list_canonical(mut out, e.tags.view_of())
-    out.push_byte(125u8)
-}
-
-pub fn encode_entity_canonical(e: Entity) -> str {
-    let out = std.bytes.Bytes.with_capacity(384u64)
-    push_entity_canonical(mut out, e)
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-pub fn entity_has_large_buffers(e: Entity) -> bool {
-    if e.components.visual is .Some(v) {
-        if !v.positions.is_empty() || !v.normals.is_empty() || !v.uv.is_empty() || !v.indices.is_empty() || !v.parts.is_empty() {
-            return true
-        }
-    }
-    if e.components.body is .Some(b) {
-        if !b.uvs.is_empty() || !b.triangle_surfaces.is_empty() || !b.triangle_sections.is_empty() { return true }
-        match b.shape {
-            .Convex { .. } | .Mesh { .. } | .Compound { .. } => return true
-            _ => {}
-        }
-    }
-    false
-}
-
-pub fn Entity.from_json(v: std.json.Value) -> Entity fails { PcgError } {
-    let .Some(id) = jget_str(v, "id") else { fail pcg_err("Entity requires id") }
-    let name = jget_str(v, "name") ?? id.clone()
-    let parent = jget_str(v, "parent")
-    let tags = match jget(v, "tags") {
-        .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>()
-        .None => Vec.new<str>()
-    }
-    let comps = match jget(v, "components") {
-        .Some(cv) => Components.from_json(cv)?
-        .None => Components.default()
-    }
-    Entity { id, name, parent, tags: move tags, components: move comps }
 }

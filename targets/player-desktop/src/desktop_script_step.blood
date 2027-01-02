@@ -29,7 +29,7 @@ pub fn step_desktop_script(
     mode_keeper: WindowModeKeeper,
     backend: NativeGpuBackend,
     keeper: pe_render.Keeper,
-    scene: ShownScene,
+    mut scene: ShownScene,
     mut pools: DesktopPoolControl,
     gpu_rows: [f32],
     page_resizing: bool,
@@ -71,6 +71,10 @@ pub fn step_desktop_script(
         if wait_val.get_view("streamed") is .Some(.Bool { value: true }) {
             script.streamed = if scene.streaming { 0u64 } else { script.streamed + 1u64 }
             if script.streamed < 16u64 { return .Ok(true) }
+        }
+        // A replay that was refused never begins, however long the step may wait.
+        if session.mode != "replay" && !session.refused.is_empty() && wait_val.get_view("phase") is .Some(.Str { value: "replay" }) {
+            return .Err("Script step ${script.next} waits for a replay, and the recording was refused: ${session.refused}")
         }
         // A list of the whole interface is much work for a step that may wait for many pictures.
         let looks = wait_val.get_view("node") is .Some(_)
@@ -274,6 +278,7 @@ pub fn step_desktop_script(
             // Only a trusted local script can supply this path.
             let replay = session.import_replay
             session.import_replay = false
+            session.refused = ""
             session.ops.push(.Drop { path: script.resolve_path(rel.clone()), replay })
         }
 
@@ -299,6 +304,7 @@ pub fn step_desktop_script(
         if interface.j_get_str(step, "inspect") is .Some(rel) {
             let path = script.resolve_path(rel)
             session.finish_saves()
+            scene.settle_report()
             let state_val = build_inspect_json(session, window, mode_keeper, backend, keeper, scene.pool_report(keeper), pools, scene.presented_views.view_of(), scene.stage.view_of(), scene.graphics_extra(keeper, gpu_rows, page_resizing), devices, hold, speaker, true, screen, watched_now, times, pictures)
             let encoded = std.json.encode<std.json.Value>(state_val)
             std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {

@@ -58,31 +58,6 @@ priv fn find_rigid_by_id(entries: [std.Cow<BodyEntry>], bodies: [Rigid], end: u6
     end
 }
 
-priv fn find_cached_manifold_subset(
-    all_mf: [std.Cow<CachedManifold>],
-    active_mf: [u32],
-    is_partial: bool,
-    a: str,
-    b: str,
-) -> u32 {
-    if !is_partial {
-        return find_cached_manifold(all_mf, a, b)
-    }
-    let lo: u64 = 0u64
-    let hi: u64 = active_mf.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let idx = active_mf[mid].to_u64()
-        let m: view CachedManifold = all_mf[idx].view()
-        match cmp_pair_str(m.a, m.b, a, b) {
-            .Equal => return active_mf[mid]
-            .Less => lo = mid + 1u64
-            .Greater => hi = mid
-        }
-    }
-    NONE_U32
-}
-
 /// Plans the walks that were asked for. The answer has the places of those bodies and their ways.
 priv fn plan_character_moves(mut w: Physics, terrain: Terrain, is_partial: bool, mut mover_globals: Vec<u32>) -> Result<Vec<Movement>, str> {
     if w.controller_body_count == 0u64 { return .Ok(Vec.new<Movement>()) }
@@ -190,7 +165,10 @@ priv fn Physics.prepare_impulses(mut w: Physics) {
 
 @inline(never)
 priv fn finish_held_step(mut w: Physics, move scratch: Physics, keep: [u64]) {
-    for i in keep { std.mem.swap(mut scratch.entries[i], mut w.entries[i]) }
+    for i in keep {
+        std.mem.swap(mut scratch.entries[i], mut w.entries[i])
+        scratch.mark_row(i)
+    }
 
     // Static pairs disappear from the solver. Retain their old warm starts
     // and their contact phase without publishing another impact.
@@ -217,6 +195,9 @@ priv fn finish_held_step(mut w: Physics, move scratch: Physics, keep: [u64]) {
         contact.tangent_impulse = 0.0f32
         contact.closing_speed = 0.0f32
         contact.tangent_speed = 0.0f32
+        // #if pe-contact-witnesses
+        contact.witness = .None
+        // #endif pe-contact-witnesses
         events.push(move contact)
     }
     pe_codec.sort_by_indexed(mut events, |x: ContactEvent, y: ContactEvent| -> Ordering {
@@ -235,6 +216,7 @@ priv fn step_in<W: pe_plugin.WaterField>(
     field: W,
 ) -> Result<(), str> {
     w.prepare_impulses()
+    w.tally = PhysicsTally {}
     if w.held_pieces.is_empty() {
         if w.fields is .Some(_) {
             let field_state = w.apply_fields_pre_step()?
@@ -386,16 +368,16 @@ priv fn solve_tick(
 
     let frames = FramePaths.plan(bodies.view_of(), substeps, h)
     let candidates = Vec.new<BodyPair>()
-    if !find_pairs(mut w, rules, terrain, is_partial, bodies.view_of(), excluded, true, rules.spec, mut candidates)? {
+    if !find_pairs(mut w, rules, terrain, is_partial, bodies.view_of(), excluded, mut candidates)? {
         return .Ok(false)
     }
-    let patches = examine_pairs(w.entries.view_of(), bodies.view_of(), rules, terrain, true, false, rules.spec, candidates.view_of())
+    let patches = examine_pairs(w.entries.view_of(), bodies.view_of(), rules, terrain, candidates.view_of())
     let Touches { touches, unseen, has_resting_support, pending_sensors, pending_kinematic } = collect_touches(
         w.entries.view_of(), mut bodies.slice_mut(0u64, nb_all), patches.view_of(),
         w.contact_impulses.view_of(), w.sleep_groups.view().active_manifolds.view_of(), is_partial, true,
     )
     wake_sleepers(
-        w.entries.view_of(), w.config.joints.view_of(), links, rules, mut bodies.slice_mut(0u64, nb_all),
+        w.entries.view_of(), w.config.joints.view().view_of(), links, rules, mut bodies.slice_mut(0u64, nb_all),
         patches.view_of(), touches.view_of(), has_resting_support.view_of(),
     )
     let Islands { islands, slot, island_bodies, island_touches, island_links } = build_islands(
@@ -422,6 +404,9 @@ priv fn solve_tick(
     let hertz = w.config.contact_hertz.to_f64()
     let damping_ratio = w.config.contact_damping_ratio.to_f64()
     let contact_speed = w.config.contact_speed.to_f64()
+    // #if pe-contact-witnesses
+    let witness_layers = w.config.contact_witness_layers
+    // #endif pe-contact-witnesses
     let small_total_weight: u64 = 0u64
 
     for k in 0u64..islands.len() {
@@ -448,7 +433,7 @@ priv fn solve_tick(
     // Rust-matching `TASK_WEIGHT = 64` + LPT heaviest-first parallel `prepare + solve + export`!
     let n_small = small_indices.len()
     let ev_solve = w.entries.view_of()
-    let j_ro = w.config.joints.view_of()
+    let j_ro = w.config.joints.view().view_of()
     let l_ro = links
     let p_ro = patches.view_of()
     let t_ro = touches.view_of()
@@ -513,6 +498,9 @@ priv fn solve_tick(
                         mut sc, isl, ev_solve, b_ro, j_ro, l_ro, p_ro, t_ro, cm_ro,
                         sl_ro, ib_ro, it_ro, il_ro, ip_ro, itw_ro, frames,
                         hertz, damping_ratio, contact_speed,
+                        // #if pe-contact-witnesses
+                        witness_layers, mut chunk[0u64].witnesses,
+                        // #endif pe-contact-witnesses
                         substeps, bias_iters, joint_passes, h, tick_dt, gravity, water_y_d, terrain,
                     ) {
                         .Ok(()) => {
@@ -543,6 +531,9 @@ priv fn solve_tick(
                 body_outs: bo_bodies,
                 joint_outs: bo_joints,
                 obs_outs: bo_obs,
+                // #if pe-contact-witnesses
+                witnesses: bo_witnesses,
+                // #endif pe-contact-witnesses
                 mf_outs: bo_mfs,
                 dyn_supports: bo_ds,
                 shared_supports: bo_ss,
@@ -568,6 +559,9 @@ priv fn solve_tick(
             }
             for oi in 0u64..bo_obs.len() {
                 let (t_idx, obs) = bo_obs[oi]
+                // #if pe-contact-witnesses
+                if obs.witness != 0u32 { obs.collect_witness(bo_witnesses.view_of(), mut finds.witnesses) }
+                // #endif pe-contact-witnesses
                 touch_obs[t_idx.to_u64()] = .Some(obs)
             }
             for ds in 0u64..bo_ds.len() {
@@ -590,6 +584,9 @@ priv fn solve_tick(
                 mut sc, isl, ev_solve, bodies.view_of(), j_ro, l_ro, p_ro, t_ro, cm_ro,
                 sl_ro, ib_ro, it_ro, il_ro, impulses_push.view_of(), impulses_twist.view_of(), frames,
                 hertz, damping_ratio, contact_speed,
+                // #if pe-contact-witnesses
+                witness_layers, mut finds.witnesses,
+                // #endif pe-contact-witnesses
                 substeps, bias_iters, joint_passes, h, tick_dt, gravity, water_y_d, terrain,
             )?
             export_small_island_direct(
@@ -617,6 +614,9 @@ priv fn solve_tick(
                 slot.view_of(), island_bodies.view_of(), island_touches.view_of(), island_links.view_of(),
                 islands[k], mut lna_sl, mut touch_obs.slice_mut(0u64, nt), mut exported_manifolds.slice_mut(0u64, nt),
                 mut shared_supports,
+                // #if pe-contact-witnesses
+                mut finds.witnesses,
+                // #endif pe-contact-witnesses
             )?
         }
     }
@@ -702,6 +702,6 @@ priv fn solve_tick(
     }
     sort_manifolds(mut next_manifolds)
     finds.next_manifolds = move next_manifolds
-    finds.patches = move patches
+    finds.near = move candidates
     .Ok(true)
 }

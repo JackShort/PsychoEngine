@@ -63,11 +63,16 @@ priv fn town_wall(half: [f32; 3]) -> world.Body {
 }
 
 /// Four by six by four cubes of 4 m: 24 m high. `traits` follow the model in its component.
-priv fn town_tower(traits: str) -> Ruin fails { pe_plugin.PluginError } {
+priv fn town_tower(traits: str) -> Ruin fails { pe_plugin.PluginError } { town_tower_of(traits, 0u32)? }
+
+/// The same tower, whose body passes through some layers.
+priv fn town_tower_of(traits: str, overlaps: u32) -> Ruin fails { pe_plugin.PluginError } {
     let e = ruin_entity("house", [100.0f32, 0.0f32, 50.0f32], "{\"model\":\"house.broken\"${traits}}")
     e.transform.rotation = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
     e.transform.scale = [1.0f32, 1.0f32, 1.0f32]
-    e.body = .Some(town_wall([6.0f32, 12.0f32, 6.0f32]))
+    let own = town_wall([6.0f32, 12.0f32, 6.0f32])
+    own.overlaps = overlaps
+    e.body = .Some(move own)
     let project = ruin_project("{}", [move e])
     let cut = JObj.new()
     cut.put("breakable", town_blocks([4i32, 6i32, 4i32], 4.0f32))
@@ -262,6 +267,31 @@ test "a shot goes through, and a repair takes the bodies away again" {
     assert r.physics.entries.len() == 1u64 && r.physics.entries[0u64].view().body.view().shape is .Box { .. }
     assert pieces_of_ruin(r.state, "house", 1.0f32) is .None && r.now()?.health == 1000.0f32
     r.live(5u32)?
+}
+
+test "the pieces of a building pass through what the building passes through" {
+    let guests = 32u32
+    for overlaps in [0u32, guests] {
+        let r = town_tower_of("", overlaps)?
+        let blow = Strike { from: [60.0f32, 14.0f32, 52.0f32], to: [140.0f32, 14.0f32, 52.0f32], radius: 1.0f32, damage: 60.0f32, impulse: .None, cause: 2u32 }
+        let _ = r.state.game.wrecks.strike(r.state.game.models, r.poses, r.ground, 0u32, .None, blow)
+        r.live(10u32)?
+        // What is left of the building and the blocks that fell out of it
+        assert r.physics.entries.len() > 1u64
+        for i in 0u64..r.physics.entries.len() {
+            std.test.assert_eq(r.physics.entries[i].view().id, r.physics.entries[i].view().body.view().overlaps, overlaps)
+        }
+        r.live(390u32)?
+        let before = r.now()?.standing
+        // Somebody stands where one of the blocks was
+        let guest = town_wall([0.5f32, 0.5f32, 0.5f32])
+        guest.layer = guests
+        assert r.physics.insert("guest", guest, [98.0f32, 14.0f32, 52.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]) is .Ok(_)
+        let _ = r.tell(401u32, "applyField", r#"{"target":"house","shape":"sphere","mode":"repair","point":[98,14,52],"radius":1.5,"amount":1}"#)?
+        r.live(1u32)?
+        std.test.assert_eq("came back with overlaps $overlaps, $before", r.now()?.standing - before, if overlaps == 0u32 { 0u64 } else { 1u64 })
+        r.live(5u32)?
+    }
 }
 
 test "a save goes on like the game, and more pieces than bodies still fall" {

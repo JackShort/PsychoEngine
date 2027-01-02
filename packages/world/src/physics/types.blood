@@ -114,6 +114,9 @@ pub struct Body {
     pub sensor: bool
     pub layer: u32
     pub mask: u32
+    /// The layers that this body passes through. Such a pair is reported like one with a sensor and
+    /// nothing holds it apart. `layer`, `mask` and `group` decide first. The ground is never among them.
+    pub overlaps: u32
     pub group: u32
     pub terrain: bool
     pub mass: f32
@@ -155,6 +158,7 @@ pub fn Body.default() -> Body {
         sensor: false
         layer: 1u32
         mask: 0xffffffffu32
+        overlaps: 0u32
         group: 0u32
         terrain: true
         mass: 1.0f32
@@ -185,6 +189,23 @@ pub fn Body.default() -> Body {
 
 pub fn Body.clone_body(b: Body) -> Body { b.clone() }
 
+/// What decides which bodies it collides with. All that keeps or asks for a body in a form of its own takes
+/// them from here, and back into a body with `set_bits`.
+@deterministic
+@inline
+pub fn Body.bits(b: Body) -> pe_plugin.CollisionBits {
+    pe_plugin.CollisionBits { layer: b.layer, mask: b.mask, overlaps: b.overlaps, group: b.group }
+}
+
+@deterministic
+@inline
+pub fn Body.set_bits(mut b: Body, bits: pe_plugin.CollisionBits) {
+    b.layer = bits.layer
+    b.mask = bits.mask
+    b.overlaps = bits.overlaps
+    b.group = bits.group
+}
+
 /// The body with another shape. The one it has may be long, so it is never copied for this.
 fn Body.with_shape(b: Body, move shape: Shape) -> Body {
     Body {
@@ -194,6 +215,7 @@ fn Body.with_shape(b: Body, move shape: Shape) -> Body {
         sensor: b.sensor
         layer: b.layer
         mask: b.mask
+        overlaps: b.overlaps
         group: b.group
         terrain: b.terrain
         mass: b.mass
@@ -515,6 +537,10 @@ pub struct ContactEvent {
     pub part_b: Option<u16>
     pub surface_a: Option<str>
     pub surface_b: Option<str>
+    // #if pe-contact-witnesses
+    /// Optional detail for the same deepest sample as point and normal. Never carried into End.
+    pub witness: Option<std.Cow<ContactWitness>> = .None
+    // #endif pe-contact-witnesses
 }
 
 pub fn ContactEvent.clone_event(e: ContactEvent) -> ContactEvent {
@@ -534,6 +560,9 @@ pub fn ContactEvent.clone_event(e: ContactEvent) -> ContactEvent {
         part_b: e.part_b
         surface_a: match e.surface_a { .Some(s) => .Some(s.clone()), .None => .None }
         surface_b: match e.surface_b { .Some(s) => .Some(s.clone()), .None => .None }
+        // #if pe-contact-witnesses
+        witness: match e.witness { .Some(w) => .Some(w.clone()), .None => .None }
+        // #endif pe-contact-witnesses
     }
 }
 
@@ -597,6 +626,8 @@ pub enum BodyAction {
     Frame { frame: Option<str> }
     /// What is left out stays.
     CollisionFilter { layer: Option<u32>, mask: Option<u32>, group: Option<u32> }
+    /// The layers to pass through from now on, see `Body.overlaps`
+    Overlaps { layers: u32 }
     MassProperties { patch: MassProperties }
     /// Absolute positive XYZ factors about the authored shape's local origin.
     BodyScale { scale: [f32; 3] }

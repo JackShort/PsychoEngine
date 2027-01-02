@@ -5,7 +5,7 @@ import {afterRules,pageRules,keyFlags} from './input.mjs'
 import {Display,clock} from './hud.mjs'
 import {Mixer} from './audio.mjs'
 import {Progress,Keeper} from './progress.mjs'
-import {phone,webgpuIssue,ShownCanvas,failureText,watchViewport,outputOptions} from './support.mjs'
+import {phone,webgpuIssue,ShownCanvas,failureText,watchViewport,outputOptions,simulationThreads} from './support.mjs'
 
 const $=id=>document.getElementById(id)
 const canvas=$('world'),shown=new ShownCanvas(canvas),panel=$('panel')
@@ -837,6 +837,6 @@ try{
   worker.onmessage=afterRules(e=>{try{receive(e)}catch(error){fail(error.message)}},fail)
   worker.onerror=e=>fail(e.message)
   worker.onmessageerror=()=>fail('The game returned an unreadable frame.')
-  post('init',{canvas:surface,renews:true,build,world,arcade:startup,renderer:outputOptions()},[surface])
+  post('init',{canvas:surface,renews:true,build,world,arcade:startup,renderer:outputOptions(),simulationThreads:simulationThreads()},[surface])
   requestAnimationFrame(frame)
 }catch(e){fail(e)}

@@ -132,6 +132,9 @@ priv fn instance_entity(template: Components, slot: Placement, eid: str, tags: [
         }
         let nb = b.clone_body()
         nb.shape = scale_body_shape(b.shape, scale.x)
+        // The mass stays, so the moments of inertia grow with the square of the size
+        nb.kept.scale("centerOfMass", scale.x)
+        nb.kept.scale("inertia", scale.x * scale.x)
         nb.validate()?
         c.body = .Some(move nb)
     }
@@ -325,9 +328,12 @@ pub fn instances_sync(mut p: PcgProject, args: std.json.Value, move batch: SyncB
         return out.build()
     }
 
+    // Somebody has removed these. What belongs below them stays away with them
+    let gone = std.Set.new<str>()
     for output in move batch.outputs {
         let stable = output.id.clone()
         let sig = entity_baseline(output)
+        let without_parent = match output.parent { .Some(above) => gone.contains(above), .None => false }
         let orig_idx_opt: Option<u64> = match prior.index_of(stable) {
             .Some(pi) => if !prior_used[pi] { prior_used[pi] = true; .Some(pi) } else { .None }
             .None => .None
@@ -348,10 +354,11 @@ pub fn instances_sync(mut p: PcgProject, args: std.json.Value, move batch: SyncB
                 changed += 1u64
                 p.entities[eidx] = move val
             }
-        } else if (orig_idx_opt is .None) || restore {
+        } else if (orig_idx_opt is .None && !without_parent) || restore {
             pending.push(move output)
             changed += 1u64
         } else {
+            let _ = gone.insert(stable.clone())
             suppressed.push(stable.clone())
         }
         next_keys.push(move stable)
@@ -383,6 +390,7 @@ pub fn instances_sync(mut p: PcgProject, args: std.json.Value, move batch: SyncB
     if remove_set.is_empty() {
         for ent in move pending { p.entities.push(move ent) }
     } else {
+        let places = p.child_places()
         let kept = Vec.with_capacity<Entity>(p.entities.len() + pending.len())
         let prev_ents = Vec.new<Entity>()
         std.mem.swap(mut prev_ents, mut p.entities)
@@ -393,6 +401,7 @@ pub fn instances_sync(mut p: PcgProject, args: std.json.Value, move batch: SyncB
         }
         for ent in move pending { kept.push(move ent) }
         p.entities = move kept
+        detach_orphaned_children(mut p, places)
     }
 
     let bc: u64 = 0u64
@@ -463,6 +472,9 @@ pub fn instances_generate(mut p: PcgProject, args: std.json.Value) -> std.json.V
         .None => jget(old_val, "spec") ?? jnull()
     }
     jcheck_fields(spec, ["scatter", "path", "transforms", "visual", "body", "prefab", "tags"], "InstanceSource")?
+    // The entities of a prefab. Each copy gets the ones below the first as they are
+    let parts = Vec.new<ExpandedPrefabNode>()
+    let prefab = jget_str(spec, "prefab") ?? ""
     let template = match (jget(spec, "visual"), jget_str(spec, "prefab")) {
         (.Some(vv), .None) => {
             if vv is .Null { fail pcg_err("Provide one Visual template or prefab ID") }
@@ -471,16 +483,24 @@ pub fn instances_generate(mut p: PcgProject, args: std.json.Value) -> std.json.V
             move c
         }
         (.None, .Some(pname)) => {
-            let .Some(pc) = p.prefabs.get_view(pname) else { fail pcg_err("Unknown instance prefab") }
-            pc.clone_components()
+            if !p.prefabs.contains(pname) { fail pcg_err("Unknown instance prefab") }
+            parts = p.expand_prefab(pname)?
+            parts[0u64].components.clone_components()
         }
         _ => fail pcg_err("Provide one Visual template or prefab ID")
     }
     if template.has_camera { fail pcg_err("Expected a scenery prefab") }
+    for i in 1u64..parts.len() {
+        if parts[i].components.has_camera { fail pcg_err("Expected a scenery prefab, and ${parts[i].path} in $prefab has a camera") }
+    }
     if template.visual is .Some(v) { v.validate()? }
     if jget(spec, "body") is .Some(bv) && !(bv is .Null) { template.body = .Some(Body.from_json(bv)?) }
     if template.body is .Some(b) { b.validate()? }
-    let tags = match jget(spec, "tags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+    // The first entity has the tags of the prefab, and then those of the recipe
+    let tags = if parts.is_empty() { Vec.new<str>() } else { parts[0u64].tags.clone() }
+    if jget(spec, "tags") is .Some(given) {
+        for tag in j_as_str_vec(given) ?? Vec.new<str>() { if !tags.contains(tag) { tags.push(tag.clone()) } }
+    }
 
     let has_scatter = match jget(spec, "scatter") { .Some(v) => !(v is .Null), .None => false }
     let has_path = match jget(spec, "path") { .Some(v) => !(v is .Null), .None => false }
@@ -574,10 +594,17 @@ pub fn instances_generate(mut p: PcgProject, args: std.json.Value) -> std.json.V
     if template.visual is .Some(v) { info_o.put("sharedVisual", jstr(jfingerprint(v.to_json()))) }
     else { info_o.put("sharedVisual", jnull()) }
 
-    let outputs = Vec.with_capacity<Entity>(placements.len())
+    if parts.len() > 1u64 && placements.len() * parts.len() > p.budgets.entities {
+        fail pcg_err("Entity capacity exceeded (limit ${p.budgets.entities}; raise game.budgets.world.entities)")
+    }
+    let outputs = Vec.with_capacity<Entity>(placements.len() * max_u64(parts.len(), 1u64))
     for i in 0u64..placements.len() {
         let pl = placements[i]
         let stable = "$name--${pl.slot}"
+        // The core refuses a parent with a scale
+        if parts.len() > 1u64 && pl.transform.scale != [1.0f32, 1.0f32, 1.0f32] {
+            fail pcg_err("Copies of prefab $prefab need the scale [1,1,1], because it has children")
+        }
         let e = instance_entity(template, pl, stable, tags.view_of(), p.terrain)?
         let x = e.components.transform.translation[0u64]
         let z = e.components.transform.translation[2u64]
@@ -586,6 +613,14 @@ pub fn instances_generate(mut p: PcgProject, args: std.json.Value) -> std.json.V
             pe_math.f32_max(bounds[2u64], x), pe_math.f32_max(bounds[3u64], z),
         ]
         outputs.push(move e)
+        for k in 1u64..parts.len() {
+            let part = parts[k]
+            outputs.push(Entity {
+                id: pcg_node_entity_id(stable, part.path)?, name: part.name.clone()
+                parent: .Some(pcg_node_entity_id(stable, part.parent ?? "")?)
+                tags: part.tags.clone(), components: part.components.clone_components()
+            })
+        }
     }
     instances_sync(mut p, args, SyncBatch {
         kind: "instances", spec: move spec, info: info_o.build(), bounds, outputs: move outputs,
@@ -655,7 +690,11 @@ pub fn instances_remove(mut p: PcgProject, name: str) -> std.json.Value fails { 
         }
         kept.push(e.clone_entity())
     }
-    p.entities = move kept
+    if kept.len() < before {
+        let places = p.child_places()
+        p.entities = move kept
+        detach_orphaned_children(mut p, places)
+    }
     let _ = p.recipes.remove(k)
     let o = JObj.new()
     o.put("id", jstr(name))

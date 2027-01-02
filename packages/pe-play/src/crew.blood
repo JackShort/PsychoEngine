@@ -1,0 +1,83 @@
+/// Work that a script shares out among the threads of the tick.
+namespace pe
+
+/// What some rows of the work asked for.
+priv struct Outbox {
+    piece: u64
+    rows: Vec<CommandRow>
+    data: std.bytes.Bytes
+    sites: Vec<std.Site>
+    calls: u32
+    /// How many commands every owner gave.
+    counts: Vec<u32>
+    fault: str
+}
+
+/// Do the same work for every row of a list, on as many threads as the tick has.
+///
+/// ```
+/// f.each(mut s.units, |i, mut unit, mut f| march(mut unit, plan, mut f))
+/// ```
+///
+/// Every row sees the world from before the tick and can change only itself. What the rows ask for joins the
+/// frame in the order of the rows, so the tick comes out the same on any number of threads. The work can read,
+/// cast rays, ask and give commands. Questions to the engine wait for each other, so work that does little else
+/// gains nothing. Drawing random numbers, spawning and a second `each` belong before or after it.
+pub fn Frame.each<T: std.Portable + std.Storable>(mut f: Frame, mut rows: [T], work: |u64, mut T, mut Frame| -> () from {}, @caller site: std.Site) {
+    if rows.len() == 0u64 || f.only_apart(site, "each()") { return }
+    let (l, at, answering, dt) = (f.l, f.at, f.answering, f.dt)
+    let turn = std.sync.Mutex.new<bool>(true)
+    let done = std.sync.Mutex.new<Vec<Outbox>>([])
+    // A counted budget of steps belongs to one thread.
+    let threads = if std.fuel.is_active() && std.fuel.consumed() > 0u64 { 1u64 } else { std.sync.SimPool.configured_threads() }
+    // Rows that take longer than others should not hold many behind them.
+    let size = std.num.max(rows.len() / (threads * 8u64), 1u64)
+    std.sync.SimPool.with_threads<()>(threads, || std.sync.SimPool.par_chunks_mut<T>(mut rows, size, |piece: u64, mut part: [T]| {
+        let lent = l
+        let own = Frame.open(lent, [])
+        own.at = at
+        own.answering = answering
+        own.dt = dt
+        own.turn = .Some(turn)
+        for i in 0u64..part.len() { work(piece * size + i, mut part[i], mut own) }
+        let out = Outbox {
+            piece, calls: own.calls, rows: std.mem.take(mut own.rows), data: std.mem.take(mut own.data), sites: std.mem.take(mut own.sites)
+            , counts: std.mem.take(mut own.counts), fault: std.mem.take(mut own.fault)
+        }
+        std.sync.Mutex.with<Vec<Outbox>, ()>(done, |mut all| all.push(move out))
+    }))
+    let _ = std.sync.Mutex.into_inner<bool>(move turn)
+    let all = std.sync.Mutex.into_inner<Vec<Outbox>>(move done)
+    all.sort_by_key(|o: Outbox| -> u64 { o.piece })
+    for o in all { f.take_in(o) }
+    if f.counts[f.at.to_u64()] > f.command_limit() { f.note(site, "intent budget: ${f.command_limit()} commands at tick ${f.tick}, in each()") }
+}
+
+/// Goes on with what some rows asked for, as if this frame had been asked.
+priv fn Frame.take_in(mut f: Frame, o: view Outbox) {
+    if f.fault.is_empty() && !o.fault.is_empty() { f.fault = o.fault.clone() }
+    let from = f.data.len().to_u32()
+    f.rows.reserve(o.rows.len())
+    for i in 0u64..o.rows.len() {
+        let row = o.rows[i]
+        // What answers for the step has no number. A command counts on from those before.
+        if row.call != 0u32 { row.call += f.calls }
+        row.key = row.key.behind(from)
+        row.data = row.data.behind(from)
+        f.rows.push(row)
+    }
+    f.data.push_bytes(o.data.view_of())
+    for p in o.sites { f.sites.push(p) }
+    f.calls += o.calls
+    for k in 0u64..o.counts.len() { f.counts[k] += o.counts[k] }
+}
+
+/// The same stretch of a text that begins so much later.
+priv fn Span.behind(s: Span, by: u32) -> Span { if s.from == s.to { s } else { Span { from: s.from + by, to: s.to + by } } }
+
+/// Whether this frame works for [[Frame.each]], which leaves `what` to the frame of the script.
+fn Frame.only_apart(mut f: Frame, site: std.Site, what: str) -> bool {
+    if f.turn is .None { return false }
+    f.note(site, "${what} within each()")
+    true
+}

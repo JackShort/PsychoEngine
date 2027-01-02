@@ -123,6 +123,7 @@ fn Poses.put_at(mut p: Poses, place: u64, at: Presentation) {
     p.mark_write(place)
     let ats = p.ats.edit()
     ats[0u64][place] = at
+    p.stirred[place] = FOR_LINKS | FOR_BODIES
 }
 
 fn Poses.place_at(mut p: Poses, place: u64, translation: [f32; 3], rotation: [f32; 4]) {
@@ -261,6 +262,7 @@ pub fn Poses.set_with_clock(mut p: Poses, id: str, move pose: ActorPose, seconds
 fn Poses.carry(mut p: Poses, place: u64, from: Poses, there: u64) {
     let ats = p.ats.edit()
     ats[0u64][place] = from.ats.view()[there]
+    p.stirred[place] = FOR_LINKS | FOR_BODIES
     p.looks.set(place, from.looks.at(there).to_owned())
     p.set_clock(place, from.seconds_at(there))
     p.keep_pace(place)
@@ -420,26 +422,18 @@ priv fn Poses.differs(p: Poses, place: u64) -> bool {
     match p.saved_before_at(place) { .Some(old) => !now.looks_like(old), .None => false }
 }
 
-/// What has a body, a static one too, is where its body is now. Bodies that rest cost a look and no
-/// copy.
-fn Poses.follow(mut p: Poses, physics: Physics) {
-    if !p.knows_bodies(physics) { p.find_bodies(physics) }
-    let n = physics.entries.len()
-    for i in 0u64..n {
-        let row = p.body_places.view()[i]
+/// What has a body, a static one too, is where its body is now. Only what somebody wrote to is looked
+/// at: the body, or the place of the actor. `bodies` says where the pose of each body is.
+fn Poses.follow(mut p: Poses, physics: Physics, bodies: [BodyPlace], every: bool) {
+    for i in 0u64..bodies.len() {
+        let row = bodies[i].pose
         if row == NOWHERE { continue }
         let place = row.to_u64()
+        if !every && p.stirred[place] & FOR_BODIES == 0u8 && !physics.row_edited(i) { continue }
         let entry: view BodyEntry = physics.entries[i].view()
         p.switch_off(place, !entry.pose.enabled)
         p.place_at(place, entry.pose.translation, entry.pose.rotation)
     }
-}
-
-/// Whose body stands at this place of the physics, as the last `follow` found it. The answer is the
-/// actor's place in `sdk.actors`, or `.None` for a body without an actor.
-fn Poses.actor_of_body(p: Poses, entry: u64) -> Option<u64> {
-    let place = p.body_places.view()[entry]
-    if place == NOWHERE { .None } else { .Some(p.numbers.view()[place.to_u64()].to_u64()) }
 }
 
 /// Remembers whether the body of an actor is switched off. A picture shows the actor or not by that.
@@ -450,43 +444,19 @@ fn Poses.switch_off(mut p: Poses, place: u64, off: bool) {
     p.mark(place, SURE)
 }
 
-/// Whether the bodies are still the same, in the same order.
-priv fn Poses.knows_bodies(p: Poses, physics: Physics) -> bool {
-    let known = p.bodies.view()
-    if known.len() != physics.entries.len() { return false }
-    for i in 0u64..known.len() {
-        if physics.ref_at(physics.entries[i].view().index.to_u64()) != .Some(known[i]) { return false }
-    }
-    true
-}
+/// Whether anybody moved the actor at this place since `who` last said that it has seen all.
+@inline
+fn Poses.is_stirred(p: Poses, place: u64, who: u8) -> bool { p.stirred[place] & who != 0u8 }
 
-/// Finds the pose of every body. Both lists are sorted by name. Whoever has no body any more is not
-/// switched off.
-priv fn Poses.find_bodies(mut p: Poses, physics: Physics) {
-    let bodies = Vec.with_capacity<BodyRef>(physics.entries.len())
-    let places = Vec.with_capacity<u32>(physics.entries.len())
-    let place = 0u64
-    let has_body = Vec.filled<bool>(p.len(), false)
-    for i in 0u64..physics.entries.len() {
-        let entry: view BodyEntry = physics.entries[i].view()
-        let id: view str = entry.id
-        let found = NOWHERE
-        while p.key_at(place) is .Some(name) {
-            let order = pe_codec.cmp_str_bytes(name, id)
-            if order is .Greater { break }
-            if order is .Equal {
-                found = place.to_u32()
-                has_body[place] = true
-                break
-            }
-            place += 1u64
-        }
-        if physics.ref_at(entry.index.to_u64()) is .Some(body) { bodies.push(body) }
-        places.push(found)
-    }
-    p.bodies = std.Cow.new(move bodies)
-    p.body_places = std.Cow.new(move places)
-    for at in 0u64..has_body.len() { if !has_body[at] { p.switch_off(at, false) } }
+@inline
+fn Poses.stir(mut p: Poses, place: u64, who: u8) { p.stirred[place] = p.stirred[place] | who }
+
+/// `who` has seen where all actors are.
+fn Poses.settle(mut p: Poses, who: u8) { settle_marks(mut p.stirred, who) }
+
+fn settle_marks(mut marks: Vec<u8>, who: u8) {
+    let rest = (FOR_LINKS | FOR_BODIES) - who
+    for i in 0u64..marks.len() { marks[i] = marks[i] & rest }
 }
 
 // --- The text of the state

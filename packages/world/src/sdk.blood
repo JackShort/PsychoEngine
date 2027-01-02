@@ -126,6 +126,10 @@ pub struct SdkStore {
     actors: std.Cow<Vec<std.Cow<SdkActor>>>
     /// Where each of them is. A copy of the store holds the same table until one is moved.
     spots: std.Cow<Vec<ActorSpot>>
+    /// Who has to look at each spot again since somebody wrote to it, as in `Poses`
+    stirred: Vec<u8> = []
+    /// Goes up when actors come, leave or change their rows
+    table: u64 = 0u64
     recipients: u64 = 0u64
     pub timers: Vec<SdkTimer>
     pub inbox: Vec<SdkMessage>
@@ -170,8 +174,23 @@ pub fn SdkStore.spot(s: SdkStore, i: u64) -> ActorSpot { s.spots.view()[i] }
 /// The same to write to, as `[0]`
 @inline
 pub fn SdkStore.edit_spot(mut s: SdkStore, i: u64) -> [ActorSpot] from { s } {
+    s.stirred[i] = FOR_LINKS | FOR_BODIES
     let all = s.spots.edit()
     all[0u64].slice_mut(i, i + 1u64)
+}
+
+@inline
+fn SdkStore.is_stirred(s: SdkStore, i: u64, who: u8) -> bool { s.stirred[i] & who != 0u8 }
+
+fn SdkStore.settle(mut s: SdkStore, who: u8) { settle_marks(mut s.stirred, who) }
+
+/// The actor at a row, or nobody, is there now.
+fn SdkStore.put_spot(mut s: SdkStore, row: u32, at: Presentation) {
+    if row == NOWHERE { return }
+    let was = s.spot(row.to_u64())
+    if same_bits(was.translation, at.translation) && same_bits(was.rotation, at.rotation) && same_bits(was.scale, at.scale) { return }
+    let own = s.edit_spot(row.to_u64())
+    own[0u64].put(at)
 }
 
 /// The actor stands there now, turned the way it was.
@@ -241,6 +260,8 @@ pub fn SdkStore.register_actor(mut s: SdkStore, move actor: SdkActor, spot: Acto
     all[0u64].push(std.Cow.new(move actor))
     let spots = s.spots.edit()
     spots[0u64].push(spot)
+    s.stirred.push(FOR_LINKS | FOR_BODIES)
+    s.table += 1u64
 }
 
 /// The rows for a new store, which can take over those of another one as they are
@@ -248,6 +269,8 @@ fn SdkStore.rows(s: SdkStore) -> [std.Cow<SdkActor>] from { s } { s.actors.view(
 
 fn SdkStore.set_rows(mut s: SdkStore, move rows: Vec<std.Cow<SdkActor>>, move spots: Vec<ActorSpot>) {
     assert rows.len() == spots.len()
+    s.stirred = Vec.filled<u8>(rows.len(), FOR_LINKS | FOR_BODIES)
+    s.table += 1u64
     s.actors = std.Cow.new(move rows)
     s.spots = std.Cow.new(move spots)
     s.recount_recipients()

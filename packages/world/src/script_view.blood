@@ -267,6 +267,18 @@ priv fn ScriptView.links_of(mut v: ScriptView, list: [u32]) -> pe.Span {
 /// The word of an owner.
 fn ScriptView.owner_word(v: ScriptView, owner: u32) -> u32 { if owner == OWNER_WORLD { 0u32 } else { v.owner_words[(owner - 1u32).to_u64()].0 } }
 
+/// The immutable plan row, even for an inactive actor. Each script view
+/// already indexes every actor name for Frame.find. Other interned terms
+/// have no holder, and a miss must not add a transient word to the frame.
+@budget(max_heap_allocs: 0)
+fn ScriptView.actor_named(v: ScriptView, name: str) -> Option<u32> {
+    let slot = v.words.slot(name)
+    let word = v.words.index[slot]
+    if word == 0u32 { return .None }
+    let actor = v.words.holders[(word - 1u32).to_u64()]
+    if actor == 0u32 { .None } else { .Some(actor - 1u32) }
+}
+
 /// The number of a word that stays for the whole game, such as the name of a clip or of a surface.
 pub fn ScriptView.lasting_word(mut v: ScriptView, text: str) -> u32 {
     let w = v.words.add(text)
@@ -347,15 +359,4 @@ fn ScriptView.keep(mut v: ScriptView, text: [u8]) -> pe.Span {
     let from = v.data.len().to_u32()
     pe.put_letters(mut v.data, text)
     pe.Span { from, to: v.data.len().to_u32() }
-}
-
-/// The view for one call. It must not outlive the lists that it shows, which nobody may touch until then.
-fn ScriptView.lend(mut v: ScriptView, mut seen: ScriptSeen, call: pe.CallRow, owners: pe.Span, desk: u64, mark: fn(u64, u32, u32) -> (), ask: fn(u64, u32, [u8], mut [u8]) -> i64, take: fn(u64, [pe.CommandRow], [u8]) -> bool) -> pe.Lent {
-    pe.Lent {
-        call, shape: pe.shape(), texts: v.words.texts.view_of(), words: v.words.spans, index: v.words.index, holders: v.words.holders
-        actors: v.actors, poses: seen.poses, bodies: seen.bodies, looks: seen.looks, links: v.links, order: v.order
-        owners: v.owners[owners.from.to_u64()..owners.to.to_u64()], due: v.due, messages: v.messages, contacts: v.contacts
-        values: v.values[0u64..(if call.module == 0u32 { v.values.len() } else { v.shared })], notes: v.notes
-        controls: v.controls, pools: v.pools, methods: v.methods, mark, data: v.data.view_of(), desk, ask, take
-    }
 }

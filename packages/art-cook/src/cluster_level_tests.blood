@@ -1,0 +1,50 @@
+/// The coarse levels of a clustered model: each is lighter than the one before it.
+namespace art_cook
+
+/// A wall of single stones, `wide` by `high`, whose sides and backs lie in the mortar.
+priv fn cl_wall(wide: u64, high: u64, cuts: u64) -> (Vec<art.ModelVertex>, Vec<u32>) {
+    let verts = Vec.new<art.ModelVertex>()
+    let inds = Vec.new<u32>()
+    let sides: [[[f32; 3]; 3]; 6] = [
+        [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], [[-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]
+        [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+    ]
+    for row in 0u64..high { for col in 0u64..wide {
+        let at = pe_math.Vec3.new(col.to_f32() + 0.5f32 * (row % 2u64).to_f32(), row.to_f32() * 0.5f32, 0.0f32)
+        for s in sides {
+            let (n, u, v) = (pe_math.Vec3.from_array(s[0u64]), pe_math.Vec3.from_array(s[1u64]), pe_math.Vec3.from_array(s[2u64]))
+            let first = verts.len().to_u32()
+            for j in 0u64..cuts + 1u64 { for i in 0u64..cuts + 1u64 {
+                let (a, b) = (i.to_f32() / cuts.to_f32() - 0.5f32, j.to_f32() / cuts.to_f32() - 0.5f32)
+                let p = n.scale(0.5f32).add(u.scale(a)).add(v.scale(b))
+                let rough = 0.02f32 * std.f32.sin(37.0f32 * (p.x + at.x) + 11.0f32 * p.y) * std.f32.cos(29.0f32 * (p.y + at.y) + 5.0f32 * p.z)
+                let q = pe_math.Vec3.new(p.x * 0.98f32, p.y * 0.48f32, p.z * 0.6f32).add(n.scale(rough)).add(at)
+                verts.push(art.ModelVertex.new(q, n, pe_math.Vec2.new(a, b)))
+            } }
+            let row_of = (cuts + 1u64).to_u32()
+            for j in 0u64..cuts { for i in 0u64..cuts {
+                let k = first + (j * (cuts + 1u64) + i).to_u32()
+                for o in [0u32, 1u32, row_of + 1u32, 0u32, row_of + 1u32, row_of] { inds.push(k + o) }
+            } }
+        }
+    } }
+    (move verts, move inds)
+}
+
+priv fn cl_level(faces: u64, error: f32) -> (Vec<u32>, f32) {
+    let ids = Vec.with_capacity<u32>(faces * 3u64)
+    for i in 0u64..faces * 3u64 { ids.push((i % 3u64).to_u32()) }
+    (move ids, error)
+}
+
+test "a level that is no lighter than the one before it is left out" {
+    let (verts, inds) = cl_wall(4u64, 4u64, 6u64)
+    let .Some(d) = build_cluster_draft_on(0u64, verts.view_of(), inds.view_of(), 200u64, ClusterSettings {}, 0u32, 0u32) else { assert false; return }
+    d.apex = [cl_level(50u64, 0.1f32), cl_level(20u64, 0.2f32), cl_level(26u64, 0.3f32), cl_level(20u64, 0.4f32), cl_level(8u64, 0.5f32), cl_level(9u64, 0.6f32)]
+    d.closed = [6u32, 9u32, 12u32, 15u32, 3u32, 0u32]
+    d.drop_heavy_levels()
+    std.test.assert_eq("faces", "${[a.0.len() / 3u64 for a in d.apex]}", "[50, 20, 8]")
+    std.test.assert_eq("errors", "${[a.1 for a in d.apex]}", "[0.1, 0.2, 0.5]")
+    std.test.assert_eq("closed", "${d.closed}", "[6, 9, 3]")
+}

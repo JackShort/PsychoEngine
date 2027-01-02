@@ -57,7 +57,11 @@ pub fn DestructionState.snapshot_assemblies(s: DestructionState) -> Vec<u8> {
         w.u32(c.active); w.u32(c.rate)
         w.f32(c.impulse_scale); w.f32(c.impact_radius); w.f32(c.impact_floor)
         w.u32(c.layer); w.u32(c.mask)
-        if wide { w.bool(c.split) }
+        if wide {
+            // One byte: whether it splits, and whether the layers it passes through follow
+            w.out.push((if c.split { 1u8 } else { 0u8 }) | (if c.overlaps != 0u32 { 2u8 } else { 0u8 }))
+            if c.overlaps != 0u32 { w.u32(c.overlaps) }
+        }
 
         let l = rt.links
         w.vec_u32(l.id.view_of()); w.edges(l.edge.view_of()); w.vec_v3(l.centre.view_of())
@@ -203,7 +207,13 @@ pub fn DestructionState.restore_assemblies(mut s: DestructionState, bytes: [u8])
             impact_floor: r.f32()?
             layer: r.u32()?
             mask: r.u32()?
-            split: r.wide && r.bool()?
+            split: false
+        }
+        if r.wide {
+            let marks = r.u8()?
+            if marks > 3u8 { fail destr_err("invalid collection marks in pe-destruction snapshot") }
+            collection.split = (marks & 1u8) != 0u8
+            if (marks & 2u8) != 0u8 { collection.overlaps = r.u32()? }
         }
 
         let links = LinksComponent {

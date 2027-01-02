@@ -306,7 +306,7 @@ priv fn q_turned(axis: pe_math.Vec3, s: pe_math.Vec3, d: pe_math.Vec3) -> bool {
 priv fn q_commit(
     mut changes: Vec<u32>, mut locked: Vec<bool>, mut worst: f32, mut off: f32,
     candidates: [QCollapse], order: [u32], t: QTopology,
-    m: QMetric, adj: QAdjacency, goal: u64, limit: f32,
+    m: QMetric, adj: QAdjacency, goal: u64, limit: f32, mut reach: QReach,
 ) -> bool {
     let points = m.points.view_of()
     let geometry = m.geometry.view_of()
@@ -338,6 +338,14 @@ priv fn q_commit(
         let v = roots[b].to_u64()
         if locked_m[u] || locked_m[v] { continue }
         if q_flips_slices(starts, edges_s, points, changes_m, u, v) { edges += 1u64; continue }
+        if !reach.strayed.is_empty() {
+            let .Some(way) = reach.allows(c, limit, adj, t, m, changes_m) else { edges += 1u64; continue }
+            c = way
+            a = c.src.to_u64()
+            b = c.dst.to_u64()
+            u = roots[a].to_u64()
+            v = roots[b].to_u64()
+        }
         changes_m[a] = c.dst
         let ka = kinds[a]
         if ka == Q_COMPLEX {
@@ -510,6 +518,7 @@ priv fn q_result(move ids: Vec<u32>, result_error: f32, surface_error: f32) -> (
 }
 
 priv struct QSimplifyState {
+    reach: QReach
     ids: Vec<u32>
     source: Vec<u32>
     adj: QAdjacency
@@ -556,6 +565,7 @@ priv fn q_simplify_prepare(
     }
     if ids.len() <= target {
         return .Some(QSimplifyState {
+            reach: QReach { limit: 0.0f32, strayed: [] }
             ids: move ids, source: [], adj: QAdjacency { starts: [], edges: [] },
             top: QTopology { root: [], wedge: [], kind: [], forward: [], reverse: [] },
             metric: QMetric { points: [], geometry: [], surface: [], channels: 0u64, samples: [], attributes: [], gradients: [], lanes: false },
@@ -609,7 +619,11 @@ priv fn q_simplify_prepare(
     let error_scale = if flags & MESHOPT_OPT_ERROR_ABSOLUTE != 0u32 { extent } else { 1.0f32 }
     let squared = spec.target_error * spec.target_error
     let limit = if error_scale == 0.0f32 { std.f32.MAX } else { squared / (error_scale * error_scale) }
+    let far = if spec.reach > 0.0f32 && error_scale != 0.0f32 {
+        QReach { limit: spec.reach / error_scale, strayed: Vec.filled<f32>(n, 0.0f32) }
+    } else { QReach { limit: 0.0f32, strayed: [] } }
     .Some(QSimplifyState {
+        reach: move far
         ids: move ids, source: move source, adj: move adj, top: move top, metric: move metric,
         components: move components, capacity, target, limit, error_scale, prune, channels, n,
     })
@@ -689,7 +703,7 @@ priv fn q_simplify_run(mut st: QSimplifyState, mut w: QSimplifyWork, pick: |QSim
         q_order(mut w.order, w.candidates.view_of())
         let goal = (st.ids.len() - st.target) / 3u64
         if !q_commit(mut w.changes, mut w.locked, mut w.worst, mut w.off, w.candidates.view_of(), w.order.view_of(), st.top,
-            st.metric, st.adj, goal, st.limit) { break }
+            st.metric, st.adj, goal, st.limit, mut st.reach) { break }
         st.metric.merge(st.top, w.changes.view_of(), mut w.geometric_error)
         if st.channels == 0u64 { w.geometric_error = w.worst }
         q_update_rim(mut st.top.forward, w.changes.view_of())

@@ -1,0 +1,60 @@
+/// The bodies of a game in the middle of a tick, in a text of their own: its scripts have moved them, and the
+/// physics comes next. `physics-speed` steps them on without the game, so a change to the solver is measured and
+/// compared in the crowd of a real fight, in seconds. The first step does what the game did, blow for blow.
+namespace world
+
+pub struct PhysicsMoment {
+    pub physics: Physics
+    pub terrain: Terrain
+    pub water_y: f32
+}
+
+/// The water of a plugin and what the game does to its bodies are not part of it.
+pub fn Arcade.physics_moment(a: Arcade) -> str {
+    let jb = JsonBuf.with_capacity(4096u64)
+    jb.push_raw("{\"waterY\":")
+    jb.push_f32(a.water_y)
+    jb.push_raw(",\"terrain\":")
+    write_walk_terrain(mut jb, a.terrain)
+    jb.push_raw(",\"physics\":")
+    a.physics.append_snapshot_json(mut jb)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn PhysicsMoment.read(text: str) -> Result<PhysicsMoment, str> {
+    let v = std.json.Value.parse(text) catch { _ => return .Err("This is no JSON") }
+    let .Some(ground) = v.get_view("terrain") else { return .Err("terrain is missing") }
+    let .Some(bodies) = v.get_view("physics") else { return .Err("physics is missing") }
+    let terrain = match Terrain.from_text(std.json.Value.encode(ground.to_owned())) {
+        .Ok(t) => move t
+        .Err(issues) => return .Err("${issues[0].path} ${issues[0].message}")
+    }
+    let water_y = if v.get_view("waterY") is .Some(y) { (y.as_f64() ?? 0.0).to_f32() } else { 0.0f32 }
+    .Ok(PhysicsMoment { physics: Physics.from_json(bodies.to_owned())?, terrain: move terrain, water_y })
+}
+
+pub fn PhysicsMoment.step(mut m: PhysicsMoment) -> Result<(), str> { m.physics.step(m.terrain, m.water_y) }
+
+/// How far the joints that pin two bodies together have come apart, in metres: on average, and the worst.
+/// It tells a solver that is faster from one that is only less exact.
+pub fn PhysicsMoment.joint_gaps(m: PhysicsMoment) -> (f64, f64) {
+    let sum = 0.0
+    let worst = 0.0
+    let count = 0u64
+    let joints: view Vec<Joint> = m.physics.config.joints.view()
+    for i in 0u64..joints.len() {
+        let j: view Joint = joints[i]
+        if !j.enabled || j.kind is .Rope { .. } || j.kind is .Distance { .. } || j.kind is .Slider { .. } { continue }
+        let .Some(a) = m.physics.pose(j.a) else { continue }
+        let .Some(b) = m.physics.pose(j.b) else { continue }
+        if !a.enabled || !b.enabled { continue }
+        let at = vec3_d(a.translation).add(quat_d(a.rotation).mul_vec3(vec3_d(j.anchor_a)))
+        let other = vec3_d(b.translation).add(quat_d(b.rotation).mul_vec3(vec3_d(j.anchor_b)))
+        let gap = at.sub(other).length()
+        sum += gap
+        worst = pe_math.f64_max(worst, gap)
+        count += 1u64
+    }
+    (if count > 0u64 { sum / count.to_f64() } else { 0.0 }, worst)
+}

@@ -1,0 +1,116 @@
+/// A ragdoll asked for and given as JSON, for `geometry.ragdoll`.
+namespace world
+
+/// What to build: `bones`, and the optional `local`, `options` and `actor`.
+struct RagdollRequest {
+    bones: Vec<Bone>
+    local: bool
+    options: RagdollOptions
+    actor: Option<str>
+}
+
+/// The bodies and joints of a skeleton, ready for a scene and for `game.play.physics`. With an
+/// actor also the link that hands it over to them. Fails with everything that is wrong with it.
+pub fn Ragdoll.answer(move request: std.json.Value) -> Result<str, str> {
+    let issues = Vec.new<Issue>()
+    let asked = read_ragdoll_request(move request, mut issues)
+    if !issues.is_empty() { return .Err(all_reasons(issues)) }
+    let .Some(r) = move asked else { return .Err("ragdoll: needs an object") }
+    let doll = if r.local { Ragdoll.assemble(Bone.in_model(r.bones)?, r.options)? } else { Ragdoll.assemble(r.bones, r.options)? }
+    let out = JsonBuf.with_capacity(1024u64 * doll.parts.len())
+    out.push_raw("{\"parts\":[")
+    for i in 0u64..doll.parts.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_ragdoll_part_json(mut out, doll, doll.parts[i])
+    }
+    out.push_raw("],\"joints\":[")
+    for i in 0u64..doll.joints.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_joint_json(mut out, doll.joints[i])
+    }
+    out.push_byte(93u8)
+    if r.actor is .Some(actor) {
+        let link = doll.link(actor)
+        link.validate()?
+        out.push_raw(",\"link\":")
+        push_ragdoll_link_json(mut out, link)
+    }
+    out.push_byte(125u8)
+    .Ok(out.into_str())
+}
+
+priv fn push_ragdoll_part_json(mut jb: JsonBuf, doll: Ragdoll, part: RagdollPart) {
+    jb.push_raw("{\"id\":")
+    jb.push_str(part.id)
+    jb.push_raw(",\"bone\":")
+    jb.push_str(part.name)
+    jb.push_raw(",\"region\":")
+    jb.push_str(part.body_region.label())
+    if part.parent is .Some(p) {
+        jb.push_raw(",\"parent\":")
+        jb.push_str(doll.parts[p].id)
+    }
+    if part.joint is .Some(j) && doll.joints[j].id is .Some(id) {
+        jb.push_raw(",\"joint\":")
+        jb.push_str(id)
+    }
+    jb.push_raw(",\"translation\":")
+    jb.push_f32_3(part.translation)
+    jb.push_raw(",\"rotation\":")
+    jb.push_f32_4(part.rotation)
+    jb.push_raw(",\"offset\":")
+    jb.push_f32_3(part.offset)
+    jb.push_raw(",\"nodeRotation\":")
+    jb.push_f32_4(part.joint_rotation)
+    jb.push_raw(",\"inertia\":")
+    jb.push_f32(part.inertia)
+    jb.push_raw(",\"body\":")
+    push_body_json(mut jb, part.body)
+    jb.push_byte(125u8)
+}
+
+priv fn read_ragdoll_request(move v: std.json.Value, mut issues: Vec<Issue>) -> Option<RagdollRequest> {
+    let .Some(f) = Fields.of(move v, "ragdoll", mut issues) else { return .None }
+    f.needs(["bones"])
+    let bones = Vec.new<Bone>()
+    for b in move f.objects("bones") {
+        b.needs(["name", "translation"])
+        let name = b.text("name", "")
+        let parent = b.maybe_count("parent")
+        let translation = b.triple("translation", [0.0f32; 3])
+        let rotation = b.quad("rotation", IDENTITY_QUAT)
+        b.end([], mut f.found)
+        bones.push(Bone { name: move name, parent, translation, rotation })
+    }
+    let local = f.flag("local", false)
+    let options = RagdollOptions.default()
+    if f.object("options") is .Some(o) { options = read_ragdoll_options(move o, mut f.found) }
+    let actor = f.maybe_text("actor")
+    f.end([], mut issues)
+    .Some(RagdollRequest { bones: move bones, local, options: move options, actor: move actor })
+}
+
+priv fn read_ragdoll_options(move f: Fields, mut issues: Vec<Issue>) -> RagdollOptions {
+    let o = RagdollOptions.default()
+    o.prefix = f.text("prefix", o.prefix)
+    o.mass = f.number("mass", o.mass)
+    for (bone, what) in move f.members("regions") {
+        let limb: Option<Region> = match what {
+            .Str { value } => Region.from_label(value)
+            _ => .None
+        }
+        if limb is .None && !(what is .Null) {
+            f.issue("regions.${bone}", "needs pelvis, spine, chest, head, upperArm, forearm, hand, thigh, shin, foot or null")
+        }
+        let _ = o.regions.insert(bone.clone(), limb)
+    }
+    o.forward = f.maybe_triple("forward")
+    o.layer = f.count("layer", o.layer)
+    o.mask = f.count("mask", o.mask)
+    o.overlaps = f.count("overlaps", o.overlaps)
+    o.group = f.count("group", o.group)
+    o.friction = f.number("friction", o.friction)
+    o.damping = f.number("damping", o.damping)
+    f.end([], mut issues)
+    o
+}

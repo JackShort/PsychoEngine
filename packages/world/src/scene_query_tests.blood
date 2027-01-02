@@ -40,7 +40,7 @@ test "scene query fast rays match interpolated geometry, names and filters" {
     let ray = pe.CastRow {
         origin: [1.0f32, 6.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 4.0f32
         layer: 1u32, mask: 1u32, ignore: pe.NONE, flags: pe.CAST_REGIONS | pe.CAST_TIMED
-        subtick: 0.5004f32, limit: 8u32, spare: [0u32; 3]
+        subtick: 0.5004f32, limit: 8u32, radius: 0.0f32, spare: [0u32; 2]
     }
     let .Ok(hits) = a.script_ray(plan, ray, mut names) else { assert false; return }
     assert hits.len() == 1u64
@@ -80,6 +80,37 @@ priv fn scene_cast_city() -> Arcade {
     move a
 }
 
+test "a ray with a thickness stops where a ball touches, also beside what a thin one misses" {
+    let a = scene_cast_city()
+    let plan = toy_plan(0i64)?
+    let names = Vec.new<str>()
+    // The wall ends at x 2.4, and its front is at z 1.6.
+    let ray = pe.CastRow {
+        origin: [2.6f32, 5.0f32, -2.0f32], distance: 8.0f32, direction: [0.0f32, 0.0f32, 3.0f32], subtick: 1.0f32
+        layer: 4294967295u32, mask: 4294967295u32, ignore: pe.NONE, flags: 0u32, limit: 1u32, radius: 0.0f32, spare: [0u32; 2]
+    }
+    let .Ok(none) = a.script_ray(plan, ray, mut names) else { assert false; return }
+    assert none.is_empty()
+    ray.radius = 0.25f32
+    let .Ok(beside) = a.script_ray(plan, ray, mut names) else { assert false; return }
+    assert beside.len() == 1u64
+    // 0.2 m beside the edge, the middle of the ball gets 0.15 m from the front.
+    assert std.f32.abs(beside[0u64].distance - 3.45f32) < 0.0001f32
+    assert std.f32.abs(beside[0u64].point[0u64] - 2.4f32) < 0.0001f32
+    // The figure of this scene stands in front of the middle of the wall.
+    ray.origin[0u64] = 2.0f32
+    let .Ok(figure) = a.script_ray(plan, ray, mut names) else { assert false; return }
+    assert figure[0u64].actor == 0u32 && std.f32.abs(figure[0u64].distance - 1.5f32) < 0.0001f32
+    ray.ignore = 0u32
+    let .Ok(front) = a.script_ray(plan, ray, mut names) else { assert false; return }
+    assert std.f32.abs(front[0u64].distance - 3.35f32) < 0.0001f32
+    ray.radius = -1.0f32
+    assert a.script_ray(plan, ray, mut names) is .Err(_)
+    ray.radius = 0.25f32
+    ray.direction = [0.0f32; 3]
+    assert a.script_ray(plan, ray, mut names) is .Err(_)
+}
+
 test "scene query reuses the current index and keeps interpolated hits, filters and tie order" {
     let a = scene_cast_city()
     let casts = SceneCasts {}
@@ -105,7 +136,7 @@ test "scene query reuses the current index and keeps interpolated hits, filters 
     let ray = pe.CastRow {
         origin: [1.0f32, 6.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 4.0f32
         layer: 1u32, mask: 1u32, ignore: pe.NONE, flags: pe.CAST_REGIONS | pe.CAST_TIMED
-        subtick: 0.5f32, limit: 1u32, spare: [0u32; 3]
+        subtick: 0.5f32, limit: 1u32, radius: 0.0f32, spare: [0u32; 2]
     }
     let .Ok(half) = casts.ray(a, plan, ray, mut names) else { assert false; return }
     assert half.len() == 1u64 && names[half[0u64].hit_region.to_u64() - 1u64] == "head"
@@ -134,7 +165,7 @@ test "scene query shares bounds across reads and releases them before plugin com
     let ray = pe.CastRow {
         origin: [2.0f32, 5.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 3.0f32
         layer: 1u32, mask: 1u32, ignore: pe.NONE, flags: 0u32
-        subtick: 1.0f32, limit: 1u32, spare: [0u32; 3]
+        subtick: 1.0f32, limit: 1u32, radius: 0.0f32, spare: [0u32; 2]
     }
     for i in 0u64..6u64 {
         let .Ok(hits) = bridge.cast(plan, ray, mut names) else { assert false; return }

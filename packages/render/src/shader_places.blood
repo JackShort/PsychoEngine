@@ -1,0 +1,67 @@
+/// The places (`@group(0) @binding(n)`) that the resources of a shader take.
+///
+/// A plugin for shadow maps has the places 64 to 68 (`pe_plugin.ShadowForwardBindings`). Parts of the
+/// renderer join the same text only with certain settings, so two that ask for one place fail on the
+/// graphics card, and only with those settings. The test below joins them all.
+///
+/// A number that several lists hand over by is a constant (`MOVED_PLACE`), held against the shader here.
+namespace pe_render
+
+/// The place that `text` declares for `name`, as `@group(0) @binding(69) var<storage,read> name:`.
+priv fn place_in(text: str, name: str) -> Option<u32> {
+    let .Some(named) = place(text, " ${name}:") else { return .None }
+    let before = text[0u64..named]
+    let at: Option<u64> = .None
+    let from = 0u64
+    while place(before[from..before.len], "@binding(") is .Some(next) {
+        from = from + next + 9u64
+        at = .Some(from)
+    }
+    let start = at?
+    let end = place(before[start..before.len], ")")?
+    .Some(std.num.parse_u32(before[start..start + end]) ?? return .None)
+}
+
+/// Every place that two resources of `text` ask for, with the names of both. Programs that start at
+/// different entries of one text may share a place on purpose; the lit programs never do.
+fn twice_bound(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let taken = Map.new<str, str>()
+    let at = 0u64
+    while place(text[at..text.len], "@group(") is .Some(next) {
+        let from = at + next
+        at = from + 7u64
+        let .Some(end) = place(text[from..text.len], ";") else { break }
+        let declared = text[from..from + end]
+        let .Some(named) = place(declared, ":") else { continue }
+        // `@group(0) @binding(64) var<storage,read> moved_vertices`
+        let .Some(var_at) = place(declared[0u64..named], "var") else { continue }
+        let where_ = declared[0u64..var_at].clone().replace(" ", "").replace("\n", "")
+        let name = declared[var_at..named].clone()
+        let other = taken.get(where_) ?? name
+        if other != name { out.push("${where_}: ${other}, ${name}") }
+        taken.insert(where_, name)
+    }
+    out
+}
+
+test "moved vertices are handed over where the shader reads them" {
+    let text = WGSL_MAIN
+    std.test.assert_eq("read", place_in(text, "moved_vertices"), .Some(MOVED_PLACE))
+    std.test.assert_eq("written", place_in(text, "moved_out"), .Some(MOVED_OUT_PLACE))
+    std.test.assert_eq("runs", place_in(text, "moved_runs"), .Some(MOVED_RUNS_PLACE))
+}
+
+test "no two resources of a lit program ask for the same place, whatever a scene turns on" {
+    assert twice_bound("@group(0) @binding(4) var a:texture_2d<f32>;\n@group(0) @binding(4) var<uniform> b:vec4f;").len() == 1u64
+    assert twice_bound("@group(0) @binding(4) var a:texture_2d<f32>;\n@group(1) @binding(4) var<uniform> b:vec4f;").is_empty()
+    let all = Signals {
+        normals: true, ids: true, material_ids: true, presentation_sim: true, scatter: true, feedback: true, indirect: true, glossy: true
+        baked: true, stains: 1u32
+    }
+    let of = ForwardText { detail: true, tiles: true, pictures: true }
+    let lit = linked_text(lit_host(of, all, .None) catch { e => { std.test.assert_eq("the lit text", "${e}", ""); return } }, TextOptions { lighting: true }) catch { e => { std.test.assert_eq("its link", "${e}", ""); return } }
+    std.test.assert_eq("lit", twice_bound(specialize_forward_vsm(lit, true)), Vec.new<str>())
+    let deferred = deferred_link_wgsl(all, true) catch { e => { std.test.assert_eq("the deferred text", "${e}", ""); return } }
+    std.test.assert_eq("deferred", twice_bound(deferred), Vec.new<str>())
+}

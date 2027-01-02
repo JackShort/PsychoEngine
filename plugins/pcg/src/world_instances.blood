@@ -1,0 +1,154 @@
+/// The record of a copy of a prefab in a scene: which entities it has, and what changed in them.
+namespace pe_pcg
+
+pub struct InstanceRecord {
+    pub prefab: str
+    pub node_ids: pe_codec.SortedMap<str>
+    pub original: Option<std.json.Value> = .None
+    pub originals: pe_codec.SortedMap<std.json.Value> = pe_codec.SortedMap.new<std.json.Value>()
+    pub overrides: pe_codec.SortedMap<std.json.Value> = pe_codec.SortedMap.new<std.json.Value>()
+    pub original_raw: Option<str> = .None
+    pub originals_raw: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
+    /// The other fields of the record, like the nodes that somebody `removed`
+    pub kept: Kept = Kept.none()
+}
+
+pub fn push_instance_record_canonical(mut out: std.bytes.Bytes, r: InstanceRecord) {
+    if !r.kept.is_empty() { push_json_canonical(mut out, r.to_scene_json()); return }
+    out.push_str("{\"nodes\":{")
+    for i in 0u64..r.node_ids.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if r.node_ids.key_at(i) is .Some(nk) && r.node_ids.val_at_view(i) is .Some(eid) {
+            push_jstr_canonical(mut out, nk.to_owned())
+            out.push_byte(58u8)
+            push_jstr_canonical(mut out, eid.to_owned())
+        }
+    }
+    out.push_str("},\"original\":")
+    if r.original_raw is .Some(raw) {
+        out.push_str(raw)
+    } else if r.original is .Some(orig) {
+        push_json_canonical(mut out, orig)
+    } else {
+        out.push_str("{}")
+    }
+    if !r.originals_raw.is_empty() {
+        out.push_str(",\"originals\":{")
+        for i in 0u64..r.originals_raw.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            if r.originals_raw.key_at(i) is .Some(ok) && r.originals_raw.val_at_view(i) is .Some(ov) {
+                push_jstr_canonical(mut out, ok.to_owned())
+                out.push_byte(58u8)
+                out.push_str(ov.to_owned())
+            }
+        }
+        out.push_byte(125u8)
+    } else if !r.originals.is_empty() {
+        out.push_str(",\"originals\":{")
+        for i in 0u64..r.originals.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            if r.originals.key_at(i) is .Some(ok) && r.originals.val_at_view(i) is .Some(ov) {
+                push_jstr_canonical(mut out, ok.to_owned())
+                out.push_byte(58u8)
+                push_json_canonical(mut out, ov)
+            }
+        }
+        out.push_byte(125u8)
+    }
+    if !r.overrides.is_empty() {
+        out.push_str(",\"overrides\":{")
+        for i in 0u64..r.overrides.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            if r.overrides.key_at(i) is .Some(ok) && r.overrides.val_at_view(i) is .Some(ov) {
+                push_jstr_canonical(mut out, ok.to_owned())
+                out.push_byte(58u8)
+                push_json_canonical(mut out, ov)
+            }
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str(",\"prefab\":")
+    push_jstr_canonical(mut out, r.prefab)
+    out.push_byte(125u8)
+}
+
+pub fn InstanceRecord.to_scene_json(r: InstanceRecord) -> std.json.Value {
+    let o = JObj.with_capacity(5u64)
+    let ns = JObj.with_capacity(r.node_ids.len())
+    for i in 0u64..r.node_ids.len() {
+        if r.node_ids.key_at(i) is .Some(nk) && r.node_ids.val_at_view(i) is .Some(eid) {
+            ns.push_unique(nk.to_owned(), jstr(eid.to_owned()))
+        }
+    }
+    o.push_unique("nodes", ns.build())
+    if r.original_raw is .Some(raw) {
+        let parsed = match try parse_json_str(raw) { .Ok(v) => v, .Err(_) => jobj_empty() }
+        o.push_unique("original", move parsed)
+    } else if r.original is .Some(orig) {
+        o.push_unique("original", jclone(orig))
+    } else {
+        o.push_unique("original", jobj_empty())
+    }
+    if !r.originals_raw.is_empty() {
+        let os = JObj.with_capacity(r.originals_raw.len())
+        for i in 0u64..r.originals_raw.len() {
+            if r.originals_raw.key_at(i) is .Some(ok) && r.originals_raw.val_at_view(i) is .Some(ov) {
+                let parsed = match try parse_json_str(ov.to_owned()) { .Ok(v) => v, .Err(_) => jobj_empty() }
+                os.push_unique(ok.to_owned(), move parsed)
+            }
+        }
+        o.push_unique("originals", os.build())
+    } else if !r.originals.is_empty() {
+        let os = JObj.with_capacity(r.originals.len())
+        for i in 0u64..r.originals.len() {
+            if r.originals.key_at(i) is .Some(ok) && r.originals.val_at_view(i) is .Some(ov) {
+                os.push_unique(ok.to_owned(), jclone(ov))
+            }
+        }
+        o.push_unique("originals", os.build())
+    }
+    if !r.overrides.is_empty() {
+        let ovs = JObj.with_capacity(r.overrides.len())
+        for i in 0u64..r.overrides.len() {
+            if r.overrides.key_at(i) is .Some(ok) && r.overrides.val_at_view(i) is .Some(ov) {
+                ovs.push_unique(ok.to_owned(), jclone(ov))
+            }
+        }
+        o.push_unique("overrides", ovs.build())
+    }
+    o.push_unique("prefab", jstr(r.prefab))
+    r.kept.write_into(mut o)
+    o.build()
+}
+
+pub fn InstanceRecord.from_scene_json(v: std.json.Value) -> InstanceRecord {
+    let prefab = jget_str(v, "prefab") ?? ""
+    let node_ids = pe_codec.SortedMap.new<str>()
+    if jget(v, "nodes") is .Some(.Object { keys, values }) {
+        let n = min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            if values[i] is .Str { value } {
+                let _ = node_ids.insert(keys[i].clone(), value.clone())
+            }
+        }
+    }
+    let original = jget(v, "original")
+    let originals = pe_codec.SortedMap.new<std.json.Value>()
+    if jget(v, "originals") is .Some(.Object { keys, values }) {
+        let n = min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            let _ = originals.insert(keys[i].clone(), jclone(values[i]))
+        }
+    }
+    let overrides = pe_codec.SortedMap.new<std.json.Value>()
+    if jget(v, "overrides") is .Some(.Object { keys, values }) {
+        let n = min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            let _ = overrides.insert(keys[i].clone(), jclone(values[i]))
+        }
+    }
+    InstanceRecord {
+        prefab: move prefab, node_ids: move node_ids, original: move original, originals: move originals, overrides: move overrides
+        kept: Kept.beside(v, ["prefab", "nodes", "original", "originals", "overrides"])
+    }
+}

@@ -1,0 +1,77 @@
+/// How the births of a liquid emitter leave the opening.
+///
+/// Independent chance for each particle makes a cloud of beads. Liquid leaves as a few strands that
+/// sway slowly together and faster on their own, so what neighbours do here changes smoothly with
+/// the moment of birth. A few more lanes throw single drops, which every jet has around it.
+namespace pe_render
+
+/// The births of an emitter take turns on these lanes, so a state's place in the ring names its lane.
+pub const LIQUID_LANES: u32 = 8u32
+/// Lanes that carry a strand. The others throw drops.
+pub const LIQUID_STRANDS: u32 = 6u32
+/// The ring of an emitter holds whole turns, and whole lumps of a strand.
+pub const LIQUID_RING: u32 = LIQUID_LANES * 8u32
+/// Emitters that an image of the nearest surface can tell apart (`owner_of` in liquid_table.wgsl).
+/// A liquid beyond them draws sprites.
+pub const LIQUID_ROWS: u64 = 4096u64
+
+/// Each strand's share of the radius.
+priv const STRAND_SIZE: [f32; 6] = [1.5f32, 1.1f32, 0.9f32, 0.72f32, 0.55f32, 0.4f32]
+
+/// A birth as the opening sees it, before the emitter turns it.
+@derive(Copy)
+struct LiquidBirth {
+    /// From the middle of the opening, in metres
+    place: pe_math.Vec3
+    velocity: pe_math.Vec3
+    size: f32
+}
+
+/// States that the ring of a liquid emitter has.
+fn liquid_capacity(asked: u32) -> u32 { std.num.max(asked / LIQUID_RING, 1u32) * LIQUID_RING }
+
+/// Three smooth curves through chance in [-1, 1), one bend for every whole number of `at`.
+priv fn sway(seed: u32, at: f64) -> pe_math.Vec3 {
+    let cell = std.f64.floor(at)
+    let part = (at - cell).to_f32()
+    let n = cell.to_i64().to_u32()
+    let a = birth_noise(world.mix(seed ^ n.wrapping_mul(0x9e37_79b9u32)))
+    let b = birth_noise(world.mix(seed ^ n.wrapping_add(1u32).wrapping_mul(0x9e37_79b9u32)))
+    a.add(b.sub(a).scale(part * part * (3.0f32 - 2.0f32 * part)))
+}
+
+/// `slot` is the place in the ring, `seconds` the moment of birth.
+fn liquid_birth(c: world.EmitterConfig, seed: u32, ordinal: u32, slot: u32, seconds: f64) -> LiquidBirth {
+    let lane = slot % LIQUID_LANES
+    let (volume, launch, spread) = (pe_math.Vec3.from_array(c.volume), pe_math.Vec3.from_array(c.velocity), pe_math.Vec3.from_array(c.spread))
+    let together = sway(seed, seconds * 2.6)
+    let pump = sway(seed ^ 0x51ed_270bu32, seconds * 11.0)
+    if lane < LIQUID_STRANDS {
+        let own = world.mix(seed.wrapping_add(lane.wrapping_mul(0x7feb_352du32)).wrapping_add(1u32))
+        let (slow, quick) = (sway(own, seconds * 6.5), sway(own ^ 0x0000_a511u32, seconds * 27.0))
+        // The strands leave side by side and wander across the opening.
+        let turn = (lane.to_f32() * 2.399963f32) + slow.y * 0.9f32
+        let out = if lane == 0u32 { 0.12f32 } else { 0.62f32 }
+        let (x, z) = (near_cos(turn) * out + slow.x * 0.22f32, near_sin(turn) * out + slow.z * 0.22f32)
+        let sway_by = together.scale(0.5f32).add(slow.scale(0.55f32)).add(quick.scale(0.26f32))
+        let share = STRAND_SIZE[lane.to_u64()] * (1.0f32 + 0.34f32 * sway(own ^ 0x0031_7000u32, seconds * 17.0).x)
+        return LiquidBirth {
+            place: pe_math.vec3(x, quick.z * 0.5f32, z).mul(volume)
+            velocity: launch.scale(1.0f32 + 0.09f32 * pump.x + 0.04f32 * quick.y).add(spread.mul(sway_by)).add(pe_math.vec3(near_cos(turn), 0.0f32, near_sin(turn)).scale(c.outward))
+            size: share * (1.0f32 + c.size_spread * slow.z)
+        }
+    }
+    let draw = world.mix(ordinal ^ seed)
+    let (at, away) = (birth_noise(draw), birth_noise(draw.wrapping_add(3u32)))
+    let chance = birth_noise(draw.wrapping_add(6u32))
+    let (speed, size) = (0.5f32 + 0.5f32 * chance.x, 0.5f32 + 0.5f32 * chance.y)
+    let turn = chance.z * pe_math.PI_F32
+    // Most stay close to the jet that they came off, a few fly far out, and the finest the farthest.
+    let wild = 0.45f32 + 1.6f32 * (1.0f32 - size) * speed * speed
+    LiquidBirth {
+        place: at.scale(0.8f32).mul(volume)
+        velocity: launch.scale(0.78f32 + 0.3f32 * speed).add(spread.mul(together.scale(0.5f32).add(away.scale(wild)))).add(pe_math.vec3(near_cos(turn), 0.0f32, near_sin(turn)).scale(c.outward * (0.6f32 + 0.9f32 * speed)))
+        // Many fine drops, few large ones.
+        size: (0.08f32 + 0.62f32 * size * size * size) * (1.0f32 + c.size_spread * at.y)
+    }
+}

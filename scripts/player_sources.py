@@ -134,12 +134,14 @@ def names(root=ROOT, package=PLAYER, seen=None):
     return sorted(found, key=str.encode)
 
 
-def content(root, name, seen=None):
-    """SHA-256 of one source. A Windows line end counts as a plain one."""
-    if seen is not None and (root, name) in seen:
+def content(root, name, seen=None, observe=None):
+    """SHA-256 of one source. A Windows line end counts as a plain one. `observe` gets its name and bytes."""
+    if observe is None and seen is not None and (root, name) in seen:
         return seen[root, name]
     with open(os.path.join(root, name), "rb") as file:
         raw = file.read()
+    if observe is not None:
+        observe(name, raw)
     if b"\r\n" in raw:
         # The compiler preserves CRLF inside raw strings. A player built from
         # a converted shader table cannot specialize the same multiline marks
@@ -153,12 +155,12 @@ def content(root, name, seen=None):
     return said
 
 
-def digest(root=ROOT, package=PLAYER, seen=None):
+def digest(root=ROOT, package=PLAYER, seen=None, *, observe=None):
     """SHA-256 over the path and content of each source. Times, line ends and rebuilds do not count."""
     root = Path(root)
     state = hashlib.sha256()
     for name in names(root, package, seen):
-        state.update(f"{name}\0{content(root, name, seen)}\n".encode())
+        state.update(f"{name}\0{content(root, name, seen, observe)}\n".encode())
     return state.hexdigest()
 
 

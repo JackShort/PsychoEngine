@@ -158,7 +158,12 @@ pub struct BirthSample {
     pub color: [f32; 3]
     pub opacity: f32
     pub scale: BirthScale
+    /// Velocity that the emitter itself gives a liquid
+    pub drift: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
 }
+
+/// An emitter that is faster than this was put somewhere else. Metres per second.
+priv const LIQUID_DRIFT: f32 = 25.0f32
 
 priv fn level(r: [f32; 4]) -> [f32; 4] {
     let q = pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64])
@@ -239,7 +244,9 @@ pub fn EmitterTrail.record(mut t: EmitterTrail, tick: u32, now: EmitterTick, con
     // A jump breaks the trail, so that no birth lies between its two ends.
     let last_pos = t.samples.position_at(t.samples.len() - 1u64)
     let jump = pe_math.Vec3.from_array(now.before).sub(pe_math.Vec3.from_array(last_pos))
-    if jump.length_squared() > 0.000001f32 {
+    // A game may put a liquid's opening in its place every tick. While it flows, that is its way.
+    let flows = config.liquid is .Some(_) && rate > 0.0f32 && t.last_rate > 0.0f32 && jump.length() * TICKS.to_f32() <= LIQUID_DRIFT
+    if jump.length_squared() > 0.000001f32 && !flows {
         t.samples.push(TrailSample { tick: t.last_tick, position: now.before, rotation: level(now.before_rotation), births: prev_births, ..here })
     }
 
@@ -436,10 +443,34 @@ pub fn EmitterTrail.evaluate_birth(t: EmitterTrail, birth: u32, now: f64, config
         let q = turn_between(r, if r.dot(s) < 0.0f32 { turned_over(s) } else { s }, part)
         level([q.x, q.y, q.z, q.w])
     }
-    .Some(BirthSample {
+    let out = BirthSample {
         age, position: blend3(a.position, b.position, part), rotation
         color: blend3(a.color, b.color, part), opacity: a.opacity + (b.opacity - a.opacity) * part, scale: b.scale
-    })
+    }
+    // Sprites start each tick at its own size and speed. A step in either would cut a jet in two.
+    if config.liquid is .Some(l) {
+        out.scale.size = a.scale.size + (b.scale.size - a.scale.size) * part
+        out.scale.speed = a.scale.speed + (b.scale.speed - a.scale.speed) * part
+        out.drift = t.drift(lo, part, l.inherit)
+    }
+    .Some(out)
+}
+
+/// The velocity of the emitter at a birth between the samples `lo` and `lo + 1`. It goes from that of
+/// the tick before to that of this one, so it never jumps.
+priv fn EmitterTrail.drift(t: EmitterTrail, lo: u64, part: f32, share: f32) -> [f32; 3] {
+    if share <= 0.0f32 { return [0.0f32, 0.0f32, 0.0f32] }
+    let now = t.pace(lo)
+    let v = blend3(if lo > 0u64 { t.pace(lo - 1u64) } else { now }, now, part)
+    [v[0u64] * share, v[1u64] * share, v[2u64] * share]
+}
+
+/// Metres per second from the sample `i` to the next.
+priv fn EmitterTrail.pace(t: EmitterTrail, i: u64) -> [f32; 3] {
+    let (a, b) = (t.samples.at(i), t.samples.at(i + 1u64))
+    let per = 1.0f32 / std.num.max((when(b) - when(a)).to_f32(), 0.001f32)
+    let v = pe_math.Vec3.from_array(b.position).sub(pe_math.Vec3.from_array(a.position)).scale(per)
+    if v.length_squared() > LIQUID_DRIFT * LIQUID_DRIFT { [0.0f32, 0.0f32, 0.0f32] } else { [v.x, v.y, v.z] }
 }
 
 /// Signed zero is intentionally left to the ordinary rotation path.

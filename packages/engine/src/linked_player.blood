@@ -67,12 +67,13 @@ needs { std.sys.Env, std.sys.Fs } {
         .Some(l) => match l.path_to_name() { .Some(path) => .Some(path), .None => place.named.clone() }
         .None => .None
     }
+    let product = world.linked_product(binding, p.game.player_features)
     let outdated: Option<str> = .None
     for candidate in [folder.clone(), stock] {
-        if kind.fits(candidate, binding, own) {
+        if kind.fits(candidate, product, own) {
             return .Ok(.Some(LinkedPlayer { kind: kind.clone(), binding, folder: candidate.clone(), ready: true, packages, outdated }))
         }
-        if outdated is .None && kind.fits(candidate, binding, "") { outdated = .Some(candidate.clone()) }
+        if outdated is .None && kind.fits(candidate, product, "") { outdated = .Some(candidate.clone()) }
     }
     .Ok(.Some(LinkedPlayer { kind: kind.clone(), binding, folder, ready: false, packages, outdated }))
 }
@@ -99,12 +100,17 @@ fn LinkedPlayer.renewed(l: LinkedPlayer, p: Project) -> Result<Option<Project>, 
     .Ok(.Some(move next))
 }
 
-/// The folder of the player. Builds it if it is not there.
+/// The folder of the player. Builds it if it is not there. One that is there belongs to this engine, so a
+/// checkout whose sources changed since the engine was built is refused too. Taking the old player without a
+/// word would let two exports pass for two versions.
 fn LinkedPlayer.open(l: LinkedPlayer, home: str, p: Project, sources: Option<str> = .None) -> Result<str, EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if l.ready { return .Ok(l.folder.clone()) }
     let own = sources ?? l.kind.sources()
     let which = l.kind.label()
+    if !own.is_empty() && !l.kind.sources_unchanged(home, own) {
+        return .Err(EngineFault.new(OUTDATED_PLAYER, "The sources of the ${which} player changed after this engine was built. Build the engine again with ./scripts/build.sh, then export '${p.game.id}' once more"))
+    }
+    if l.ready { return .Ok(l.folder.clone()) }
     let .Some(packages) = l.packages else {
         if l.outdated is .Some(at) {
             return .Err(EngineFault.new(OUTDATED_PLAYER, "The ${which} player in '${at}' has the code of '${p.game.id}', but it was not built from the same sources as this engine. Build both again from the same checkout"))
@@ -115,9 +121,6 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !is_regular_file("${home}/scripts/${script}") {
         return .Err(EngineFault.new("missing_player", "'${p.game.id}' has code in packages, and its ${which} player is built from the sources of PsychoEngine. Export it from a checkout of them"))
     }
-    if !own.is_empty() && !l.kind.sources_unchanged(home, own) {
-        return .Err(EngineFault.new(OUTDATED_PLAYER, "The sources of the ${which} player changed after this engine was built. Build the engine again with ./scripts/build.sh, then export '${p.game.id}'"))
-    }
     let linked = std.sys.Fs.resolve(packages) catch { _ => return .Err(EngineFault.new("io_error", "cannot open '${packages}'")) }
     // wasm.sh adds the ending for threads itself
     let out = match l.kind { .Web => l.folder[0u64..(l.folder.len() - web_ending().len())].clone(), .Desktop => l.folder.clone() }
@@ -126,8 +129,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         .Desktop => "PE_PLAYER_OUT=\"$$2\" exec sh scripts/native.sh --game-only"
     }
     let cmd = std.sys.command("sh")
-    // The shell sets the two values, so this is the same on every system
-    for word in ["-c", "PE_LINK_GAME=\"$$1\" ${started}", script, linked, out] { std.sys.arg(mut cmd, word) }
+    // The stored revision selects its capabilities even with an external manifest.
+    let launch = "PE_LINK_GAME=\"$$1\" _PE_LINK_FEATURES=\"$$3\" ${started}"
+    for word in ["-c", launch, script, linked, out] { std.sys.arg(mut cmd, word) }
+    std.sys.arg(mut cmd, p.game.player_features)
     std.sys.in_dir(mut cmd, home)
     let done = std.sys.Process.run_status(cmd) catch {
         e => return .Err(EngineFault.new("missing_player", "the build of the ${which} player did not start: ${e.kind.message()}"))
@@ -135,7 +140,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !(done.status is std.sys.Exit.Code { code: 0u8 }) {
         return .Err(EngineFault.new("compile_failed", "The ${which} player of '${p.game.id}' does not build:\n${last_lines(done.stderr, 60u64)}"))
     }
-    if !l.kind.fits(l.folder, l.binding, own) {
+    if !l.kind.fits(l.folder, world.linked_product(l.binding, p.game.player_features), own) {
         return .Err(EngineFault.new("invalid_player", "The ${which} player in '${l.folder}' was built, but it does not hold '${p.game.id}' as its packages are now. If they changed during the build, export again"))
     }
     .Ok(l.folder.clone())

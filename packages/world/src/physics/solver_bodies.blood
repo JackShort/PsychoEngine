@@ -67,6 +67,7 @@ pub struct Rigid {
     pub sensor: bool
     pub layer: u32
     pub mask: u32
+    pub overlaps: u32
     pub group: u32
     pub terrain_on: bool
     pub friction: f32
@@ -108,7 +109,7 @@ pub fn Rigid.clone_rigid(r: Rigid) -> Rigid {
     Rigid {
         id: r.id.clone(), entry_idx: r.entry_idx, kind: r.kind,
         shape: r.shape.clone_shape(),
-        sensor: r.sensor, layer: r.layer, mask: r.mask, group: r.group, terrain_on: r.terrain_on,
+        sensor: r.sensor, layer: r.layer, mask: r.mask, overlaps: r.overlaps, group: r.group, terrain_on: r.terrain_on,
         friction: r.friction, restitution: r.restitution, gravity_scale: r.gravity_scale,
         linear_damping: r.linear_damping, angular_damping: r.angular_damping,
         lock_rotation: r.lock_rotation, can_sleep: r.can_sleep, buoyancy: r.buoyancy,
@@ -121,6 +122,17 @@ pub fn Rigid.clone_rigid(r: Rigid) -> Rigid {
         supported_up: r.supported_up, frame: r.frame, up: r.up, plane: r.plane, ccd: r.ccd,
     }
 }
+
+/// Whether one of the two names the layer of the other among those that it passes through.
+@deterministic
+@inline(always)
+fn Rigid.overlaps_layer(a: Rigid, b: Rigid) -> bool { ((a.overlaps & b.layer) | (b.overlaps & a.layer)) != 0u32 }
+
+/// Whether the two are only reported when they touch, and nothing holds them apart. Every place that
+/// tells solid pairs from others asks here. Whether they meet at all is for the filters.
+@deterministic
+@inline(always)
+fn Rigid.senses(a: Rigid, b: Rigid) -> bool { a.sensor || b.sensor || a.overlaps_layer(b) }
 
 @deterministic
 @inline(always)
@@ -360,6 +372,8 @@ fn Rigid.drift_in_frame(mut r: Rigid, entries: [std.Cow<BodyEntry>], fm: FrameSt
 struct WitnessedPatch {
     pub pair: BodyPair
     pub patch: Patch
+    /// Whether a sweep has to find the contact, because the pair is too fast for a look ahead
+    pub swept: bool = false
 }
 
 @derive(Copy)
@@ -375,6 +389,10 @@ struct ObsRec {
     pub contact: Contact
     pub feature: Feature
     pub sensor: bool
+    // #if pe-contact-witnesses
+    /// 1-based index in this batch’s optional pre-solve samples. Zero for unsolved pairs.
+    pub witness: u32 = 0u32
+    // #endif pe-contact-witnesses
     pub impulse: f64
     pub tangent_impulse: f64
     pub closing_speed: f64
@@ -384,7 +402,12 @@ struct ObsRec {
 /// Adds another look at the same pair: the deepest contact, the highest speeds, the sum of the forces.
 @deterministic
 fn ObsRec.deepen(mut o: ObsRec, more: view ObsRec) {
-    if more.contact.gap < o.contact.gap { o.contact = more.contact; o.feature = more.feature }
+    if more.contact.gap < o.contact.gap {
+        o.contact = more.contact; o.feature = more.feature
+        // #if pe-contact-witnesses
+        o.witness = more.witness
+        // #endif pe-contact-witnesses
+    }
     if more.closing_speed > o.closing_speed { o.closing_speed = more.closing_speed }
     if more.tangent_speed > o.tangent_speed { o.tangent_speed = more.tangent_speed }
     o.impulse += more.impulse
@@ -434,25 +457,6 @@ fn uf_root(mut parent: [u64], i_in: u64) -> u64 {
         i = gp
     }
     i
-}
-
-priv fn find_cached_manifold(cached: [std.Cow<CachedManifold>], a_id: str, b_id: str) -> u32 {
-    let lo: u64 = 0u64
-    let hi: u64 = cached.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let c1 = pe_codec.cmp_str_bytes(cached[mid].view().a, a_id)
-        let cmp = match c1 {
-            .Equal => pe_codec.cmp_str_bytes(cached[mid].view().b, b_id)
-            other => other
-        }
-        match cmp {
-            .Less => { lo = mid + 1u64 }
-            .Greater => { hi = mid }
-            .Equal => { return mid.to_u32() }
-        }
-    }
-    NONE_U32
 }
 
 @deterministic
@@ -669,7 +673,7 @@ priv fn allows_extended_margin(shape: Shape) -> bool {
 priv fn patch_tick_pair(entries: [std.Cow<BodyEntry>], bodies: [Rigid], terrain: Terrain, gravity: pe_math.DVec3, spec_cfg: f64, tick_dt: f64, i: u64, j: u64) -> Patch {
     let a: view Rigid = bodies[i]
     let b: view Rigid = bodies[j]
-    if a.sensor || b.sensor {
+    if a.senses(b) {
         return patch_at_pair(entries, bodies, terrain, i, j, PHYS_MARGIN)
     }
     let spec = if spec_cfg > 0.0 { pe_math.f64_max(spec_cfg, PHYS_MARGIN) } else { PHYS_MARGIN }

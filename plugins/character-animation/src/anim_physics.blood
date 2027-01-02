@@ -73,17 +73,24 @@ pub struct AnimBody {
     pub kind: AnimBodyKind
     pub shape: AnimShape
     pub mass: f32
-    pub layer: u32
+    pub bits: pe_plugin.CollisionBits
     pub sensor: bool
     pub inertia_override: Option<[f32; 3]> = .None
 }
 
+/// The bits of a body on `layer` that collides with all
+priv fn bits_on(layer: u32) -> pe_plugin.CollisionBits {
+    let bits = pe_plugin.CollisionBits.default()
+    bits.layer = layer
+    bits
+}
+
 pub fn AnimBody.dynamic_sphere(radius: f32, mass: f32, layer: u32) -> AnimBody {
-    AnimBody { kind: .Dynamic, shape: .Sphere { radius }, mass, layer, sensor: false, inertia_override: .None }
+    AnimBody { kind: .Dynamic, shape: .Sphere { radius }, mass, bits: bits_on(layer), sensor: false, inertia_override: .None }
 }
 
 pub fn AnimBody.static_box(half_extents: [f32; 3], layer: u32) -> AnimBody {
-    AnimBody { kind: .Static, shape: .Box { half_extents }, mass: 0.0f32, layer, sensor: false, inertia_override: .None }
+    AnimBody { kind: .Static, shape: .Box { half_extents }, mass: 0.0f32, bits: bits_on(layer), sensor: false, inertia_override: .None }
 }
 
 /// Exact principal inertia moments matching `crates/world/src/physics/shape.rs` formulas,
@@ -205,7 +212,7 @@ pub fn AnimPhysics.from_world(src: world.Physics) -> AnimPhysics {
             kind: anim_kind_of_world(e.body.view().kind)
             shape: anim_shape_of_world(e.body.view().shape)
             mass: e.body.view().mass
-            layer: e.body.view().layer
+            bits: e.body.view().bits()
             sensor: e.body.view().sensor
             inertia_override: src.principal_inertia(e.id)
         }
@@ -335,40 +342,15 @@ pub fn AnimPhysics.query_ray(
     origin: [f32; 3],
     direction: [f32; 3],
     max_dist: f32,
-    mask: u32,
-    ignore: Option<str>,
-    include_terrain: bool,
+    seen: world.CharacterFilter,
 ) -> Option<AnimHit> {
     if p.world_physics is .Some(wp) && terrain.world_terrain is .Some(wt) {
-        let filter = world.QueryFilter {
-            layer: 0xffff_ffffu32
-            mask
-            ignore: clone_opt_str(ignore)
-            sensors: false
-            terrain: include_terrain
-            limit: 1u64
-        }
-        let q = world.PhysicsQuery.Ray {
-            origin
-            direction
-            distance: max_dist
-            filter: move filter
-        }
-        if wp.query(wt, q) is .Ok(hits) && !hits.is_empty() {
-            let h = hits[0u64]
-            return .Some(AnimHit {
-                id: h.id.clone()
-                point: h.point
-                normal: h.normal
-                distance: h.distance
-            })
-        }
-        return .None
+        return wp.phys_query_ray(wt, origin, direction, max_dist, seen)
     }
     let dir = normalized3(direction, [0.0f32, -1.0f32, 0.0f32])
     let best_d = max_dist + 1.0f32
     let best: Option<AnimHit> = .None
-    if include_terrain && !terrain.void_floor && (mask & 1u32) != 0u32 {
+    if !terrain.void_floor && (seen.query.mask & 1u32) != 0u32 {
         let n = terrain.normal()
         let denom = dot3(dir, n)
         if std.f32.abs(denom) > 1.0e-6f32 {
@@ -387,8 +369,7 @@ pub fn AnimPhysics.query_ray(
     }
     for i in 0u64..p.entries.len() {
         let .Some(e) = p.entries.val_at_view(i) else { continue }
-        if !e.pose.enabled || e.body.sensor || (e.body.layer & mask) == 0u32 { continue }
-        if ignore is .Some(ig) && ig == e.id { continue }
+        if !e.pose.enabled || e.body.sensor || !seen.finds(e.id, e.body.bits) { continue }
         let hit_opt = ray_intersect_body(e.body.shape, e.pose.translation, e.pose.rotation, origin, dir, best_d)
         if hit_opt is .Some((t, n)) && t >= 0.0f32 && t <= max_dist && t < best_d {
             best_d = t
@@ -469,35 +450,16 @@ pub fn AnimPhysics.query_overlap_capsule(
     radius: f32,
     half_height: f32,
     translation: [f32; 3],
-    mask: u32,
-    ignore: Option<str>,
+    seen: world.CharacterFilter,
 ) -> bool {
     if p.world_physics is .Some(wp) {
-        let filter = world.QueryFilter {
-            layer: 0xffff_ffffu32
-            mask
-            ignore: clone_opt_str(ignore)
-            sensors: false
-            terrain: false
-            limit: 1u64
-        }
-        let q = world.PhysicsQuery.Overlap {
-            shape: .Capsule { radius, half_height }
-            translation
-            rotation: IDENTITY
-            filter: move filter
-        }
-        if wp.query(world.Terrain.flat(0.0f32), q) is .Ok(hits) {
-            return !hits.is_empty()
-        }
-        return false
+        return wp.phys_query_overlap_capsule(world.Terrain.flat(0.0f32), radius, half_height, translation, seen)
     }
     let cap_lo = translation[1u64] - half_height
     let cap_hi = translation[1u64] + half_height
     for i in 0u64..p.entries.len() {
         let .Some(e) = p.entries.val_at_view(i) else { continue }
-        if !e.pose.enabled || e.body.sensor || (e.body.layer & mask) == 0u32 { continue }
-        if ignore is .Some(ig) && ig == e.id { continue }
+        if !e.pose.enabled || e.body.sensor || !seen.finds(e.id, e.body.bits) { continue }
         let c = e.pose.translation
         let cy = pe_math.f32_clamp(c[1u64], cap_lo, cap_hi)
         let d = sub3(c, [translation[0u64], cy, translation[2u64]])

@@ -161,13 +161,14 @@ priv fn material_key(name: str, fingerprint: [u8; 32], rest: [u8], graph: [u8; 3
 pub fn MaterialEnv.thin_key(e: MaterialEnv, fingerprint: [u8; 32]) -> [u8; 32] {
     let s = e.signals.thin()
     let bits = bit(e.detail, 0u32) | bit(s.feedback, 1u32) | bit(s.ids, 2u32) | bit(s.material_ids, 3u32) | bit(s.normals, 4u32) | bit(s.presentation_sim, 5u32)
+        | bit(s.indexed_targets, 6u32)
     material_key("oe-master-gbuf-v3", fingerprint, [bits.to_u8()], e.graph)
 }
 
 pub fn MaterialEnv.lit_key(e: MaterialEnv, fingerprint: [u8; 32]) -> [u8; 32] {
     let s = e.signals
     let bits = bit(s.normals, 0u32) | bit(s.ids, 1u32) | bit(s.material_ids, 2u32) | bit(s.presentation_sim, 3u32) | bit(s.scatter, 4u32)
-        | bit(s.feedback, 5u32) | bit(s.indirect, 6u32) | bit(s.glossy, 7u32) | bit(s.baked, 8u32)
+        | bit(s.feedback, 5u32) | bit(s.indirect, 6u32) | bit(s.glossy, 7u32) | bit(s.baked, 8u32) | bit(s.indexed_targets, 9u32)
     let rest = Vec.new<u8>()
     rest.push((bits & 255u32).to_u8())
     rest.push((bits >> 8u32).to_u8())
@@ -311,6 +312,7 @@ priv struct FadeUse {
     animated: bool = false
     shadow_only: bool = false
     held: bool = false
+    solid: bool = false
     opacity: f32 = 1.0f32
 }
 
@@ -328,6 +330,13 @@ priv fn plan_fading_slot(mut plans: Vec<MaterialPlan>, l: world.MaterialLibrary,
         return
     }
     if r.blend == .Translucent || (plans[i].need & NEED_LAYER) != 0u32 { return }
+    if used.solid {
+        // It thins out as a piece with holes, in the same passes that draw it whole.
+        plans[i].need |= NEED_HOLES
+        if (plans[i].need & NEED_MODEL) != 0u32 { plans[i].need |= NEED_MODEL_HOLES }
+        if plans[i].shader.has_vertex { plans[i].need |= NEED_SHADOW_HOLES }
+        return
+    }
     // It fades in the solid passes, and its programs for that are planned with it.
     if l.masters.val_at_view(r.master) is .Some(m) && m.solid_fade { return }
     plans[i].need |= if used.held { NEED_HELD } else { MaterialPass.blend_of(solid_program(r.shading), r.unlit).need() }
@@ -338,9 +347,9 @@ priv fn plan_fading_visual(mut plans: Vec<MaterialPlan>, l: world.MaterialLibrar
     let used = FadeUse {
         shadow_only: parent.shadow_only || v.shadow_only
         driven: parent.driven, animated: parent.animated || (parent.driven && !(v.clip is .None))
-        held: parent.held || v.viewmodel, opacity: parent.opacity * v.opacity
+        held: parent.held || v.viewmodel, solid: parent.solid || v.solid_fade, opacity: parent.opacity * v.opacity
     }
-    if used.shadow_only || used.animated || used.opacity < 0.9999f32 {
+    if used.shadow_only || used.animated || used.solid || used.opacity < 0.9999f32 {
         if v.material is .Some(id) { plan_fading_slot(mut plans, l, id, used) }
         for i in 0u64..v.materials.len() {
             if v.materials.val_at_view(i) is .Some(id) { plan_fading_slot(mut plans, l, id, used) }
@@ -389,9 +398,6 @@ priv const SHARE_OVER: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
     color: OVER, alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
 }
 priv const SUM: pe_gpu_abi.BlendPart = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE, op: pe_gpu_abi.BLEND_ADD }
-
-/// Whether the depth pass writes anything beside depth.
-priv fn Signals.tags(s: Signals) -> bool { s.ids || s.material_ids || s.feedback }
 
 /// The attachments that a program writes, and how.
 priv fn MaterialPass.targets(p: MaterialPass, s: Signals) -> Vec<pe_gpu_abi.Target> {

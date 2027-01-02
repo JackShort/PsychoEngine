@@ -45,6 +45,16 @@ priv fn apply_pcg_override(mut ent: Entity, patch: std.json.Value) fails { PcgEr
     }
 }
 
+/// Where every entity with a parent stands in the world.
+fn PcgProject.child_places(p: PcgProject) -> pe_codec.SortedMap<pe_math.Mat4> {
+    let places = pe_codec.SortedMap.new<pe_math.Mat4>()
+    for i in 0u64..p.entities.len() {
+        if p.entities[i].parent is .Some(_) { let _ = places.insert(p.entities[i].id.clone(), p.entity_matrix(p.entities[i])) }
+    }
+    places
+}
+
+/// What lost its parent stays where it was, on its own.
 priv fn detach_orphaned_children(mut p: PcgProject, before_world: pe_codec.SortedMap<pe_math.Mat4>) {
     let any_parent = false
     for i in 0u64..p.entities.len() {
@@ -333,12 +343,6 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
         cooked_hlod_doc = .Some(move hlod_doc)
     }
 
-    let before_world = pe_codec.SortedMap.new<pe_math.Mat4>()
-    for i in 0u64..p.entities.len() {
-        if p.entities[i].parent is .Some(_) {
-            let _ = before_world.insert(p.entities[i].id.clone(), p.entity_matrix(p.entities[i]))
-        }
-    }
     let report = instances_sync(mut p, args, SyncBatch {
         kind: "pcg", spec: move spec, info: info_o.build(), bounds: eval.bounds, outputs: move outputs,
     })?
@@ -347,7 +351,6 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
     } else {
         let _ = p.recipes.remove(hlod_recipe_key(name))
     }
-    detach_orphaned_children(mut p, before_world)
 
     // O(M log M) instance binding update & live-entity prune (avoids rebuilding node_ids when all live)
     let (old_ik, old_iv) = p.instances.into_parts()
@@ -423,15 +426,8 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
 }
 
 pub fn pcg_remove(mut p: PcgProject, name: str) -> std.json.Value fails { PcgError } {
-    let before_world = pe_codec.SortedMap.new<pe_math.Mat4>()
-    for i in 0u64..p.entities.len() {
-        if p.entities[i].parent is .Some(_) {
-            let _ = before_world.insert(p.entities[i].id.clone(), p.entity_matrix(p.entities[i]))
-        }
-    }
     let report = instances_remove(mut p, name)?
     let _ = p.recipes.remove(hlod_recipe_key(name))
-    detach_orphaned_children(mut p, before_world)
     let live = std.Set.with_capacity<str>(p.entities.len())
     for i in 0u64..p.entities.len() { let _ = live.insert(p.entities[i].id.clone()) }
     let (old_ik, old_iv) = p.instances.into_parts()

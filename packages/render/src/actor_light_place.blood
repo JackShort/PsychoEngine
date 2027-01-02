@@ -392,6 +392,8 @@ priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: view SceneActor
     let whole = l.traces[number].shares(.Whole, true, sections, pose)
     let settled = whole || l.traces[number].shares(.Still, false, sections, pose)
     let same = true
+    // The first 64 of its trees that did not show and still do not. The traced scene knows of them.
+    let idle = 0u64
     for k in 0u64..l.traces[number].trees.len() {
         let tree: view TracedTree = l.traces[number].trees[k]
         // Pieces that share a tree are traced while all of them show.
@@ -402,11 +404,12 @@ priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: view SceneActor
             .Spare => !settled
         })
         same = same && active == tree.active
+        if !active && !tree.active && k < 64u64 { idle |= 1u64 << k }
         l.traces[number].trees[k].active = active
     }
     let nodes = l.traces[number].on_nodes
     if !l.traces[number].trees.is_empty() && (a.wanders() || shown.breaks || nodes) {
-        if nodes && same && (l.turn + own.actor.to_u64()) % 4u64 != 0u64 && far_nodes(l.boxes_around(own, world, lists, posed), lists.frame) {
+        if nodes && same && (l.turn + own.actor.to_u64()) % 4u64 != 0u64 && !l.surely_near(own, lists, posed) && far_nodes(l.boxes_around(own, world, lists, posed), lists.frame) {
             // The pose at rest that comes after is told as soon as it is due.
             if !l.parts[number].waits { l.waiting.push(number.to_u32()) }
             l.parts[number].waits = true
@@ -414,6 +417,7 @@ priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: view SceneActor
         } else {
             l.parts[number].told = true
             for k in 0u64..l.traces[number].trees.len() {
+                if k < 64u64 && idle & (1u64 << k) != 0u64 { continue }
                 let tree: view TracedTree = l.traces[number].trees[k]
                 let place = world
                 if nodes && !tree.kind.shared() { if own.posed is .Some(n) { if lists.models[own.model.to_u64()].pieces[tree.piece.to_u64()].posed { place = posed.row_view(n.to_u64(), tree.piece.to_u64()).place } } }
@@ -490,6 +494,16 @@ priv fn ActorLight.boxes_around(l: ActorLight, own: LitPart, world: pe_math.Mat4
         all.join(b)
     }
     all
+}
+
+/// Whether its first piece alone is so near that `far_nodes` would say no for all of them.
+@inline
+priv fn ActorLight.surely_near(l: ActorLight, own: LitPart, lists: InstanceLists, posed: PiecePoses) -> bool {
+    let .Some(n) = own.posed else { return false }
+    if lists.frame.sight.views.len() != 1u64 || !lists.models[own.model.to_u64()].pieces[0u64].posed { return false }
+    let b = posed.row_view(n.to_u64(), 0u64).bounds
+    let eye = lists.frame.sight.views[0u64].eye
+    box_apart(b.center().sub(eye), b.half()) <= RAY_NODES_NEAR * RAY_NODES_NEAR
 }
 
 priv fn far_nodes(b: PieceBounds, f: ListFrame) -> bool {

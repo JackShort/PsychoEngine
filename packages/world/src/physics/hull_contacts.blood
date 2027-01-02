@@ -6,6 +6,8 @@ namespace world
 /// would jump between the two from tick to tick
 priv const FACE_SHARE: f64 = 0.98
 priv const FACE_LEAD: f64 = 1.0e-5
+/// What rounding may add to the gap at an edge
+priv const EDGE_SLACK: f64 = 1.0e-8
 /// How far the ground may rise into the middle of a face that lies on its corners, in metres
 priv const BULGE: f64 = 0.00025
 
@@ -23,7 +25,7 @@ priv struct HullAxis {
 
 /// The farthest corner in a direction, of equal ones the first.
 @deterministic
-priv fn Corners.farthest(c: Corners, dir: pe_math.DVec3) -> pe_math.DVec3 {
+fn Corners.farthest(c: Corners, dir: pe_math.DVec3) -> pe_math.DVec3 {
     let best = c.points[0u64]
     let d = dir.dot(best)
     for i in 1u64..c.points.len() {
@@ -38,7 +40,7 @@ priv fn Corners.farthest(c: Corners, dir: pe_math.DVec3) -> pe_math.DVec3 {
 
 /// Whether nothing of the solid lies beyond an edge in this direction.
 @deterministic
-priv fn Corners.ends_at(c: Corners, e: HullEdge, n: pe_math.DVec3) -> bool {
+fn Corners.ends_at(c: Corners, e: HullEdge, n: pe_math.DVec3) -> bool {
     let a = c.points[e.a.to_u64()]
     c.points[e.across[0u64].to_u64()].sub(a).dot(n) <= PHYS_EPS && c.points[e.across[1u64].to_u64()].sub(a).dot(n) <= PHYS_EPS
 }
@@ -52,6 +54,27 @@ priv fn across_both(u: pe_math.DVec3, v: pe_math.DVec3) -> Option<pe_math.DVec3>
     .Some(dvec3_over(n, std.f64.sqrt(d)))
 }
 
+/// Both far corners on one side of the plane through an edge, or so near to it that only the exact
+/// test can tell.
+@deterministic
+@inline(always)
+priv fn may_end(x: f64, y: f64, slack: f64) -> bool { x <= slack && y <= slack }
+
+/// The most that another solid can be away along a direction in which this one ends at the edge. `near` is any
+/// point of the other. Such a direction lies between the normals of the two faces, and for both of them the
+/// point tells how far away the other solid is at most.
+@deterministic
+@inline
+priv fn Corners.widest_at(c: Corners, e: HullEdge, near: pe_math.DVec3) -> f64 {
+    let m = c.normals[e.sides[0u64].to_u64()]
+    let n = c.normals[e.sides[1u64].to_u64()]
+    let way = near.sub(c.points[e.a.to_u64()])
+    let most = pe_math.f64_max(way.dot(m), way.dot(n))
+    // Between the two a direction is a mean of both, and that is shorter than 1.
+    let out = if most > 0.0 { most / pe_math.f64_max(0.5 * m.add(n).length(), 1.0e-9) } else { most }
+    out + EDGE_SLACK
+}
+
 /// Looks for a better direction among the normals of one solid. True if it found one that is
 /// `enough`, and the search is over.
 @deterministic
@@ -62,6 +85,8 @@ priv fn Corners.try_faces(
     for i in 0u64..r.normals.len() {
         let out = r.normals[i]
         let at = if exact { r.farthest(out) } else { r.points[rf.ring[rf.faces[i].first.to_u64()].to_u64()] }
+        // No point of the other solid is nearer than its nearest. Most faces look another way, and one point shows it.
+        if s.points[0u64].sub(at).dot(out) <= best.gap + tie { continue }
         let gap = s.farthest(out.neg()).sub(at).dot(out)
         if gap > best.gap + tie {
             best.gap = gap
@@ -76,23 +101,61 @@ priv fn Corners.try_faces(
 
 /// Contacts prefer a face where an edge is nearly as good, so that they stay the same from tick to
 /// tick. A check of parts needs the true distance, that is `exact`. The search ends at the first
-/// direction with more than `enough` room.
+/// direction with more than `enough` room. So it does at more than `beyond`, for a caller that has no
+/// use for solids so far apart. Unlike `enough` that changes nothing about nearer ones.
 @deterministic
-priv fn farthest_apart(a: Corners, af: Facets, b: Corners, bf: Facets, exact: bool, enough: Option<f64>) -> HullAxis {
+priv fn farthest_apart(a: Corners, af: Facets, b: Corners, bf: Facets, exact: bool, enough: Option<f64>, beyond: Option<f64> = .None) -> HullAxis {
     let best = HullAxis { n: pe_math.DVec3.zero(), gap: -1.0e308, face: 0u64, second: false, edges: .None }
-    if a.try_faces(af, b, false, exact, enough, mut best) { return best }
-    if b.try_faces(bf, a, true, exact, enough, mut best) { return best }
+    let stop = if enough is .Some(_) { enough } else { beyond }
+    if a.try_faces(af, b, false, exact, stop, mut best) { return best }
+    if b.try_faces(bf, a, true, exact, stop, mut best) { return best }
     if best.gap > (enough ?? 0.01) { return best }
 
     let tie = if exact { 0.0 } else { 1.0e-9 }
     let by_face = best.gap
     let least = FACE_SHARE * by_face + FACE_LEAD
+    // Of most edges one point of the other solid shows that no direction is better there, and often of all.
+    let close_a = a.farthest(best.n.neg())
+    let rivals = Vec.new<u32>()
+    let longest = 0.0
+    for j in 0u64..bf.edges.len() {
+        let most = b.widest_at(bf.edges[j], close_a)
+        if most <= edge_limit(best.gap + tie, least, exact, by_face, most) { continue }
+        let v = bf.edges[j]
+        longest = pe_math.f64_max(longest, b.points[v.b.to_u64()].sub(b.points[v.a.to_u64()]).length_squared())
+        rivals.push(j.to_u32())
+    }
+    if rivals.is_empty() { return best }
+    longest = std.f64.sqrt(longest)
+    let close_b = b.farthest(best.n)
+    // Nearly every pair of edges is one where a solid goes on beyond its edge. That shows without the
+    // length of the direction across both, from products that are the same for a whole row of pairs.
+    // They may be off by the rounding of solids up to 100 km, and what is left gets the exact test.
+    let ap = a.points.view_of()
+    let bp = b.points.view_of()
     for i in 0u64..af.edges.len() {
         let u = af.edges[i]
-        let along = a.points[u.b.to_u64()].sub(a.points[u.a.to_u64()])
-        for j in 0u64..bf.edges.len() {
-            let v = bf.edges[j]
-            let .Some(axis) = across_both(along, b.points[v.b.to_u64()].sub(b.points[v.a.to_u64()])) else { continue }
+        let most = a.widest_at(u, close_b)
+        if most <= edge_limit(best.gap + tie, least, exact, by_face, most) { continue }
+        let from_a = ap[u.a.to_u64()]
+        let along = ap[u.b.to_u64()].sub(from_a)
+        let left = ap[u.across[0u64].to_u64()].sub(from_a).cross(along)
+        let right = ap[u.across[1u64].to_u64()].sub(from_a).cross(along)
+        let slack = 4.0 * PHYS_EPS * along.length() * longest
+        for r in 0u64..rivals.len() {
+            let v = bf.edges[rivals[r].to_u64()]
+            let from_b = bp[v.a.to_u64()]
+            let beside = bp[v.b.to_u64()].sub(from_b)
+            let x = left.dot(beside)
+            let y = right.dot(beside)
+            let ahead = may_end(-x, -y, slack)
+            let behind = may_end(x, y, slack)
+            if !ahead && !behind { continue }
+            let n = along.cross(beside)
+            let p = bp[v.across[0u64].to_u64()].sub(from_b).dot(n)
+            let q = bp[v.across[1u64].to_u64()].sub(from_b).dot(n)
+            if !(ahead && may_end(p, q, slack)) && !(behind && may_end(-p, -q, slack)) { continue }
+            let .Some(axis) = across_both(along, beside) else { continue }
             for side in 0u64..2u64 {
                 let n = if side == 0u64 { axis } else { axis.neg() }
                 // Both solids have to end at their edge, one to each side
@@ -104,7 +167,7 @@ priv fn farthest_apart(a: Corners, af: Facets, b: Corners, bf: Facets, exact: bo
                     best.gap = real
                     best.n = n
                     best.edges = .Some([u, v])
-                    if enough is .Some(limit) { if real > limit { return best } }
+                    if stop is .Some(limit) { if real > limit { return best } }
                 }
             }
         }
@@ -187,10 +250,10 @@ priv fn cut_to_face(r: Corners, rf: Facets, face: u64, s: Corners, sf: Facets, n
 /// that are farther apart have none.
 @deterministic
 priv fn solids_meet(
-    a: Corners, af: Facets, b: Corners, bf: Facets, margin: Option<f64>, mut found: Vec<Contact>,
+    a: Corners, af: Facets, b: Corners, bf: Facets, margin: Option<f64>, mut found: Vec<Contact>, beyond: Option<f64> = .None,
 ) -> Contact {
     let enough: Option<f64> = match margin { .Some(m) => .Some(pe_math.f64_max(m, CAST_EPS)), .None => .None }
-    let axis = farthest_apart(a, af, b, bf, false, enough)
+    let axis = farthest_apart(a, af, b, bf, false, enough, beyond)
     let c = Contact { p: pe_math.DVec3.zero(), n: axis.n, gap: axis.gap }
     let far = match margin { .Some(m) => axis.gap > m, .None => true }
     if axis.gap > CAST_EPS && far { return c }
@@ -222,9 +285,10 @@ priv fn solids_meet(
 
 /// The distance between a ball or capsule and a solid. Outside, the direction at an edge or corner
 /// comes from the nearest pair of points. A capsule whose middle line goes through the solid leaves
-/// it by the shortest way.
+/// it by the shortest way. If one face alone shows that the two are more than `beyond` apart, its
+/// distance is the answer, which may be less than the whole one.
 @deterministic
-priv fn round_solid(r: Round, h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> Contact {
+priv fn round_solid(r: Round, h: Hull, p: pe_math.DVec3, q: pe_math.DQuat, beyond: Option<f64>) -> Contact {
     let into = q.conjugate()
     let a = into.mul_vec3(r.a.sub(p))
     let b = into.mul_vec3(r.b.sub(p))
@@ -247,6 +311,7 @@ priv fn round_solid(r: Round, h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> Co
         if x > 0.0 && y <= 0.0 { entry = pe_math.f64_max(entry, x / (x - y)) }
         if y > 0.0 && x <= 0.0 { exit = pe_math.f64_min(exit, x / (x - y)) }
     }
+    if beyond is .Some(far) { if d - r.r > far { return Contact { p: r.a, n: q.mul_vec3(normal), gap: d - r.r } } }
     let inside = !outside && entry <= exit + PHYS_EPS
     if inside && dvec3_eq(a, b) {
         let n = q.mul_vec3(normal)
@@ -274,10 +339,19 @@ priv fn round_solid(r: Round, h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> Co
     let offset = if inside { normal.scale(CAST_EPS - d) } else { pe_math.DVec3.zero() }
     let spine = Round { a: a.add(offset), b: b.add(offset), r: 0.0 }
     let nearest = Contact { p: pe_math.DVec3.zero(), n: pe_math.DVec3.zero(), gap: 1.0e308 }
-    for i in 0u64..h.triangles.len() {
-        let t = h.triangles[i]
-        let c = round_triangle(spine, [h.corners.points[t[0u64].to_u64()], h.corners.points[t[1u64].to_u64()], h.corners.points[t[2u64].to_u64()]])
-        if c.gap < nearest.gap { nearest = c }
+    // The nearest point lies on a face that looks at the capsule. Only where rounding leaves none are all tried.
+    for all in [false, true] {
+        for i in 0u64..h.triangles.len() {
+            let t = h.triangles[i]
+            let corners: [pe_math.DVec3; 3] = [h.corners.points[t[0u64].to_u64()], h.corners.points[t[1u64].to_u64()], h.corners.points[t[2u64].to_u64()]]
+            if !all {
+                let out = corners[1u64].sub(corners[0u64]).cross(corners[2u64].sub(corners[0u64]))
+                if spine.a.sub(corners[0u64]).dot(out) <= 0.0 && spine.b.sub(corners[0u64]).dot(out) <= 0.0 { continue }
+            }
+            let c = round_triangle(spine, corners)
+            if c.gap < nearest.gap { nearest = c }
+        }
+        if nearest.gap < 1.0e308 { break }
     }
     let n = if inside { normal } else { nearest.n }
     let dist = if inside { d } else { nearest.gap }
@@ -383,7 +457,7 @@ fn HullSet.against(
     }
     match other {
         .Round { r } => {
-            let c = round_solid(r, s.hulls[piece], p, q)
+            let c = round_solid(r, s.hulls[piece], p, q, margin)
             if first { c.flipped() } else { c }
         }
         .Poly { p: flat } => {
@@ -417,11 +491,13 @@ priv fn HullSet.meet_prim(
 ) {
     let found = Vec.new<Contact>()
     if !(s.hulls[piece].curve is .None) {
-        let _ = support_hull_prim_manifold(s.hulls[piece], p, q, other, first, margin, mut found)
+        let c = support_hull_prim_manifold(s.hulls[piece], p, q, other, first, margin, mut found)
+        if c.gap > margin { out.apart = c.gap }
         for i in 0u64..found.len() { if found[i].gap <= margin { out.add_feature(found[i], Feature.none()) } }
         return
     }
     let c = s.against(piece, p, q, other, first, .Some(margin), mut found)
+    if c.gap > margin { out.apart = c.gap }
     let .Round { r } = other else {
         for i in 0u64..found.len() { if found[i].gap <= margin { out.add_feature(found[i], Feature.none()) } }
         return
@@ -432,7 +508,7 @@ priv fn HullSet.meet_prim(
     // A capsule that lies on a face touches it with both ends
     let ends: [pe_math.DVec3; 2] = [r.a, r.b]
     for i in 0u64..2u64 {
-        let end = s.against(piece, p, q, .Round { r: Round { a: ends[i], b: ends[i], r: r.r } }, first, .None, mut found)
+        let end = s.against(piece, p, q, .Round { r: Round { a: ends[i], b: ends[i], r: r.r } }, first, .Some(margin), mut found)
         if end.gap <= margin && end.n.dot(c.n) > 0.9999 { out.add_feature(end, Feature.none()) }
     }
 }
@@ -522,14 +598,15 @@ priv fn piece_contacts(
     match (built_a, built_b) {
         (.Hulls { set: sa }, .Hulls { set: sb }) => {
             let found = Vec.new<Contact>()
-            if !(sa.hulls[i].curve is .None) || !(sb.hulls[j].curve is .None) {
-                let _ = support_hulls_manifold(sa.hulls[i], pa, qa, sb.hulls[j], pb, qb, margin, mut found)
+            let c = if !(sa.hulls[i].curve is .None) || !(sb.hulls[j].curve is .None) {
+                support_hulls_manifold(sa.hulls[i], pa, qa, sb.hulls[j], pb, qb, margin, mut found)
             } else {
-                let _ = solids_meet(
+                solids_meet(
                     sa.hulls[i].corners.placed(pa, qa), sa.hulls[i].facets,
                     sb.hulls[j].corners.placed(pb, qb), sb.hulls[j].facets, .Some(margin), mut found,
                 )
             }
+            if c.gap > margin { out.apart = c.gap }
             for k in 0u64..found.len() { if found[k].gap <= margin { out.add_feature(found[k], Feature.none()) } }
         }
         (.Hulls { set }, .Tree { tree }) => {
@@ -549,11 +626,12 @@ priv fn piece_contacts(
     out
 }
 
-/// Narrow-phase separation between any two non-mesh shapes / compound parts (for CCD casts).
+/// Narrow-phase separation between any two non-mesh shapes / compound parts (for CCD casts). Of two that
+/// are more than `beyond` apart, it may tell a smaller distance that is still more than that.
 @deterministic
 fn piece_separation(
     shape_a: Shape, built_a: Built, piece_a: u64, pa: pe_math.DVec3, qa: pe_math.DQuat,
-    shape_b: Shape, built_b: Built, piece_b: u64, pb: pe_math.DVec3, qb: pe_math.DQuat,
+    shape_b: Shape, built_b: Built, piece_b: u64, pb: pe_math.DVec3, qb: pe_math.DQuat, beyond: Option<f64> = .None,
 ) -> Contact {
     match (built_a, built_b) {
         (.Hulls { set: sa }, .Hulls { set: sb }) => {
@@ -564,7 +642,7 @@ fn piece_separation(
             solids_meet(
                 sa.hulls[piece_a].corners.placed(pa, qa), sa.hulls[piece_a].facets,
                 sb.hulls[piece_b].corners.placed(pb, qb), sb.hulls[piece_b].facets,
-                .None, mut dummy,
+                .None, mut dummy, beyond,
             )
         }
         (.Hulls { set: sa }, _) => {
@@ -605,16 +683,39 @@ fn hull_contacts(
     let parts_a = built_a.has_parts()
     let parts_b = built_b.has_parts()
     if !parts_a && !parts_b { return piece_contacts(shape_a, built_a, 0u64, pa, qa, shape_b, built_b, 0u64, pb, qb, margin) }
+    let nb = built_b.pieces()
+    if nb <= 16u64 {
+        let few: [Bounds; 16] = [Bounds.point(pe_math.DVec3.zero()); 16]
+        for j in 0u64..nb { few[j] = piece_bounds(shape_b, built_b, j, pb, qb) }
+        return hull_piece_pairs(shape_a, built_a, pa, qa, shape_b, built_b, pb, qb, margin, impact, few[0u64..nb])
+    }
+    let boxes = Vec.with_capacity<Bounds>(nb)
+    for j in 0u64..nb { boxes.push(piece_bounds(shape_b, built_b, j, pb, qb)) }
+    hull_piece_pairs(shape_a, built_a, pa, qa, shape_b, built_b, pb, qb, margin, impact, boxes.view_of())
+}
+
+@deterministic
+priv fn hull_piece_pairs(
+    shape_a: Shape, built_a: Built, pa: pe_math.DVec3, qa: pe_math.DQuat,
+    shape_b: Shape, built_b: Built, pb: pe_math.DVec3, qb: pe_math.DQuat, margin: f64,
+    impact: Option<Feature>, boxes: [Bounds],
+) -> Patch {
+    let parts_a = built_a.has_parts()
+    let parts_b = built_b.has_parts()
     let out = Patch.empty()
-    let boxes = Vec.with_capacity<Bounds>(built_b.pieces())
-    for j in 0u64..built_b.pieces() { boxes.push(piece_bounds(shape_b, built_b, j, pb, qb)) }
     let hidden: Option<(Contact, Feature)> = .None
     let incident: Option<Contact> = .None
+    let apart = 1.0e308
     for i in 0u64..built_a.pieces() {
-        let space = piece_bounds(shape_a, built_a, i, pa, qa).grow(margin)
+        let box = piece_bounds(shape_a, built_a, i, pa, qa)
+        let space = box.grow(margin)
         for j in 0u64..boxes.len() {
-            if !space.intersects(boxes[j]) { continue }
+            if !space.intersects(boxes[j]) {
+                apart = pe_math.f64_min(apart, box.apart(boxes[j]))
+                continue
+            }
             let some = piece_contacts(shape_a, built_a, i, pa, qa, shape_b, built_b, j, pb, qb, margin)
+            apart = if some.count == 0u64 { pe_math.f64_min(apart, some.apart) } else { 0.0 }
             for k in 0u64..some.count {
                 let c = some.data[k]
                 let feature = some.features[k]
@@ -651,5 +752,6 @@ fn hull_contacts(
     }
     // What is so deep inside that it touches only between parts still has to get out
     if out.count == 0u64 { if hidden is .Some((c, feature)) { out.add_feature(c, feature) } }
+    if out.count == 0u64 { out.apart = apart }
     out
 }

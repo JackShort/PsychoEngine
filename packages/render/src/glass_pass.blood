@@ -5,7 +5,7 @@
 /// Port of `record_transparent` and `copy_scene` in `crates/render/src/render.rs`.
 namespace pe_render
 
-/// One of the two programs that light see-through pieces, made when the first piece needs it.
+/// One of the programs that light see-through pieces.
 @derive(Copy)
 struct ClearProgram {
     absent: u32
@@ -40,7 +40,24 @@ struct GlassPass {
 /// the one with all of them.
 priv fn clear_program(program: u32) -> u64 { if program == 0u32 { 0u64 } else { 1u64 } }
 
-priv const CLEAR_ENTRIES: [str; 2] = ["transparent_plain", "transparent"]
+priv const CLEAR_FADE: u64 = 2u64
+priv const CLEAR_ENTRIES: [str; 3] = ["transparent_plain", "transparent", "transparent_fade"]
+
+/// A distant pane can have no refraction and still use the glass BRDF.
+/// A merged draw is only eligible if ALL its rows are ordinary fades.
+priv fn clear_prog_index(m: SceneModels, d: ListDraw) -> u64 {
+    if d.program != 0u32 || d.master != 0u32 || d.glass { return clear_program(d.program) }
+    for i in d.from..d.to {
+        let row: view ObjectRow = m.lists.row_at(i)
+        if ((row.refs[2u64] >> 8u32) & 7u32) == SHADING_FAMILY_GLASS { return 0u64 }
+        if (row.custom[2u64] & (ROW_FAR_FACES | ROW_NEAR_FACES)) != 0u32 { return 0u64 }
+        // piece_choice encodes shadowless opaque as -1, opaque as 0 and
+        // ordinary blend as 1. Any other value may encode pane thickness.
+        let entry = row.response[3u64]
+        if entry != -1.0f32 && entry != 0.0f32 && entry != 1.0f32 { return 0u64 }
+    }
+    CLEAR_FADE
+}
 
 priv fn clear_pipeline(mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, entry: str, absent: u32) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
     let over = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
@@ -98,9 +115,9 @@ fn GlassPass.prepare(
         g.copy = .Some(move made)
     }
     let .Some(copy) = g.copy else { return new }
-    let needed = [false, false]
-    for d in m.lists.clear_ones.draws { if d.master == 0u32 { needed[clear_program(d.program)] = true } }
-    for i in 0u64..2u64 {
+    let needed = [false, false, false]
+    for d in m.lists.clear_ones.draws { if d.master == 0u32 { needed[clear_prog_index(m, d)] = true } }
+    for i in 0u64..needed.len() {
         if !needed[i] { continue }
         let own: Option<ClearProgram> = m.clear[i]
         if own is .Some(c) {
@@ -122,7 +139,7 @@ fn GlassPass.prepare(
             m.entries(mut all)
             c.group = .Some(k.dev.create_bind_group(c.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, all.view_of())?)
         }
-        if c.behind is .None {
+        if i != CLEAR_FADE && c.behind is .None {
             c.behind = .Some(k.dev.create_bind_group(c.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [view(0u32, copy.seen), view(1u32, canvas.depth), sampler(2u32, filter)])?)
         }
         m.clear[i] = .Some(c)
@@ -219,13 +236,14 @@ priv fn SceneModels.draw_clear(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder,
         let d = m.lists.clear_ones.draws[run.draw]
         // The game's own materials have programs of their own.
         if d.master != 0u32 { continue }
-        let own = clear_program(d.program)
+        let own = clear_prog_index(m, d)
         if bound != .Some(own) {
             let .Some(c) = m.clear[own] else { continue }
-            let (.Some(group), .Some(behind)) = (c.group, c.behind) else { continue }
+            let .Some(group) = c.group else { continue }
+            if own != CLEAR_FADE && c.behind is .None { continue }
             e.set_render_pipeline(c.pipeline)
             e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
-            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, behind, [])
+            if c.behind is .Some(behind) { e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, behind, []) }
             e.set_vertex_buffer(0u32, m.rows.draw_ids.buffer, 0u32, 0u32)
             e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
             bound = .Some(own)

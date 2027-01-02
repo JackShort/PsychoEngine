@@ -63,10 +63,9 @@ priv fn ActorLists.show_patches(
         if now.compact { shade = std.f32.round(shade) }
         let haze = part.shadow_only && paint.blend && paint.custom[0u64] != 0u32
         let own: view PosedPiece = posed[first + i]
-        let slab = paint.slab
         let sent = PieceSent {
             hits: PieceHits {}, place, old, bounds: part.pieces[i].bounds, reach: part.pieces[i].reach
-            joints: own.joints, morph: slab
+            joints: own.joints, slab: paint.slab
         }
         sent.hits = now.casts_with(f, sent.bounds, sent.reach, false, haze, shade, paint.tints(color))
         sent.hits.visible = now.in_view(f, part, sent.reach)
@@ -89,7 +88,7 @@ priv fn ActorLists.show_patches(
         }
         // Every span of this piece shares one request and the same palette.
         l.pose_asks.push(PoseAsk {
-            part: own.part, piece: i.to_u32(), skinned: true, shaped: false, detail: false, fresh, slab
+            part: own.part, piece: i.to_u32(), skinned: true, shaped: false, detail: false, fresh, slab: paint.slab
             objects: [objects, l.objects.len().to_u32() - objects], placed: [placed, l.placed.len().to_u32() - placed]
         })
     }
@@ -231,7 +230,7 @@ priv fn ActorLists.seen_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, 
             if row_master != 0u32 && row_flags & PROGRAM_BENDS_SCENE != 0u32 { l.stats.bending += 1u32 }
         }
         // Glass of several parts draws them by themselves while they are large enough to be told apart.
-        let apart = made.family == 2u64 && parts > 1u64 && !info.high && row_master == 0u32 && !model.pieces[i].skinned
+        let apart = made.family == 2u64 && parts > 1u64 && !info.high && (info.step == 0u8 || !model.shares_vertices()) && row_master == 0u32 && !model.pieces[i].skinned
             && sent.morph == 0u32 && !sent.simulated
             && 2.0f32 * b.radius() * now.view_px / pe_math.f32_max(b.center().distance(now.eye) - b.radius(), 0.05f32) > GLASS_PART_PX * std.f32.sqrt(parts.to_f32())
         if !apart {
@@ -351,6 +350,15 @@ priv fn ListFrame.with_holes(f: ListFrame, stamp: u64, slot: u32) -> u64 {
     h.value
 }
 
+/// The fingerprint of a caster that draws these triangles instead of those the camera does. Those of a level on the
+/// detail page count by their arrival.
+@inline
+priv fn ListFrame.reduced_shape(f: ListFrame, made: view MadePiece, model: DrawModel, start: u32, count: u32, paged: bool) -> u64 {
+    let h = ShadowFold { value: made.place }
+    h.triangles(start, count, model.came[if paged { 1u64 } else { 0u64 }])
+    f.with_holes(h.value, hole_slot(made))
+}
+
 /// Takes over how often each texture changed.
 fn ListFrame.hear_textures(mut f: ListFrame, wear: TextureStore) {
     if f.texture_turn == wear.turn && f.texture_turns.len() == wear.turns.len() { return }
@@ -407,28 +415,49 @@ fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, now: 
         reach: center.extend(radius), half
     }
     let shape = f.with_holes(made.stamp, hole_slot(made))
+    // A cluster cut, alpha-tested silhouette or vertex deformation must use the geometry and bindings chosen for
+    // this frame. Levels that share their vertices keep all of these, as they only draw fewer triangles.
+    let shares = model.shares_vertices()
+    let can_reduce = !cut && job is .None && !made.strand && (shares || info.high
+        && !made.masked && !made.shadow_masked && !made.bulges && !made.custom_masked && !sent.simulated
+        && sent.morph == 0u32 && !made.clear && !made.foliage && !made.wind)
     // Of its shadow in the wind of this picture, and without that. Zero until asked for.
     let (blown, still) = (0u64, 0u64)
     if sent.hits.near {
+        let lamp_item = item
+        let lamp_shape = shape
+        if can_reduce && shares {
+            // One level for all lamps, good enough for the one that sees it most sharply.
+            let pixels = now.diameter * f.lamps.texels_per_m(center, half) / compact_threshold(now.compact, f.model_bias)
+            if sun_range(model, i, info.step, pixels, model.base, model.loaded, made.count) is .Some((start, count, _)) {
+                lamp_item.start = start
+                lamp_item.count = count
+                lamp_shape = f.reduced_shape(made, model, start, count, false)
+            }
+        }
         if f.keyed {
             // Lamps keep depth that only the wind has outdated.
-            still = f.bent_stamp(shape, reach, bent, false, made.bulges)
-            if !wind_moving { blown = still }
+            let kept = f.bent_stamp(lamp_shape, reach, bent, false, made.bulges)
+            if lamp_shape == shape {
+                still = kept
+                if !wind_moving { blown = still }
+            }
             let turns = now.rigged || now.broken || sent.morph != 0u32 || sent.simulated || made.bulges
             let caster = LampCaster {
-                center, half, stamp: still
+                center, half, stamp: kept
                 sway: if wind_moving { (std.f32.to_bits(f.wind).to_u64() << 32u64) | std.f32.to_bits(f.wind_clock).to_u64() } else { 0u64 }
                 cut: lamp_cut, pane: made.tints
                 step: if now.rests { 0.0f32 } else if turns { POSED_STRIDE } else { travelled(sent.old, sent.place, radius) }
             }
             // What sways has turns of its own. An exposure of a film may not depend on earlier ones, and the
             // pieces of a broken model move from the first moment on.
-            let moves = piece_state.stir.moves(still) || now.broken
+            let moves = piece_state.stir.moves(kept) || now.broken
             if (turns || who.driven) && !wind_moving && !f.filming && moves {
                 // Panes are drawn together, whether they move or not.
                 if !made.tints {
                     radius = -radius
                     item.reach.w = radius
+                    lamp_item.reach.w = radius
                 }
                 l.movers.push(caster)
             } else {
@@ -436,11 +465,11 @@ fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, now: 
             }
         }
         if made.tints {
-            l.panes.push(as_pane(item, objects[1u64], made))
-        } else if !lamp_cut { l.shadow.push(item) }
+            l.panes.push(as_pane(lamp_item, objects[1u64], made))
+        } else if !lamp_cut { l.shadow.push(lamp_item) }
         if !suns {
             l.stats.shadow += 1u32
-            l.stats.shadow_triangles += made.count / 3u32
+            l.stats.shadow_triangles += lamp_item.count / 3u32
         }
     }
     let masks: [u32; 2] = [0u32; 2]
@@ -454,12 +483,6 @@ fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, now: 
             // The kept depth of a cut follows the camera's detail.
             let turn = if cut { f.turn.wrapping_mul(0xd6e8_feb8_6659_fd93u64) } else { 0u64 }
             let place = 0u64
-            // A cluster cut, alpha-tested silhouette or vertex deformation
-            // must use the geometry and bindings chosen for this frame.
-            let can_reduce = info.high && !cut && !made.masked && !made.shadow_masked
-                && !made.bulges && !made.custom_masked && !sent.simulated && sent.morph == 0u32
-                && !made.clear && !made.foliage && !made.strand && !made.wind
-                && job is .None
             for k in 0u64..SUN_CASCADES {
                 if sent.hits.sun & (1u32 << k.to_u32()) == 0u32 { continue }
                 let map: view OrthoFrustum = maps[k]
@@ -487,17 +510,16 @@ fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, now: 
                 let stamp = std.num.max((if wind_moving && !sways { still } else { blown }) ^ own ^ turn, 1u64)
                 let cascade_item = item
                 let coarse = false
-                if can_reduce && map.caster_texels_per_m > 0.0f32 {
-                    let shadow_px = now.diameter * map.caster_texels_per_m / caster_threshold(now.compact, f.model_bias)
+                let shadow_px = if can_reduce { caster_pixels(map, model, now.diameter, now.compact, f.model_bias) } else { 0.0f32 }
+                if shadow_px > 0.0f32 {
                     if sun_range(model, i, info.step, shadow_px, model.base, model.loaded, made.count) is .Some((r_start, r_count, reduced)) {
                         coarse = reduced
                         cascade_item.start = r_start
                         cascade_item.count = r_count
                         // Continue the same depth hash as the camera with the
                         // submitted range. The placement key is unchanged.
-                        let h = ShadowFold { value: made.place }
-                        h.triangles(r_start, r_count, model.came[if reduced { 0u64 } else { 1u64 }])
-                        stamp = std.num.max(f.bent_stamp(h.value, reach, bent, false, false) ^ own, 1u64)
+                        let least = f.reduced_shape(made, model, r_start, r_count, !reduced)
+                        stamp = std.num.max(f.bent_stamp(least, reach, bent, sways, made.bulges) ^ own, 1u64)
                     }
                 }
                 if f.attribute_sun {

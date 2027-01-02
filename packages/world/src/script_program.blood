@@ -183,6 +183,8 @@ pub struct CompiledProgramModule<S> {
     // Only a cost hint crosses ticks. Every new view builds current bounds.
     expect_queries: bool = false
     places: ScriptPlaces = ScriptPlaces {}
+    /// An empty world. It stands in the place of the real one while a step has that.
+    stand_in: Option<Arcade> = .None
 }
 
 /// Starts a compiled typed `pe.Frame` `GameplayModule` for `project`, `program`, and plugin `methods`.
@@ -384,14 +386,18 @@ fn CompiledProgramModule.advance_compiled<S: pe.Program, P: PluginSet + std.Stor
     let before = m.run.call_clock()
     a.read_script_frame(mut m.run, tick, seat, mut m.seen, adjacent, mut m.places)
     let ready = m.run.call_clock()
-    let arc_in = std.mem.replace(mut a, Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("")))
+    let stand_in = match m.stand_in.take() {
+        .Some(empty) => move empty
+        .None => Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new(""))
+    }
+    let arc_in = std.mem.replace(mut a, move stand_in)
     let dummy_plugins = PluginSet.placeholder(plugins)
     let plug_in = std.mem.replace(mut plugins, move dummy_plugins)
     let casts = SceneCasts { expected: adjacent && m.expect_queries }
     let world_in = CompiledArcadeWorld { arcade: move arc_in, plugins: move plug_in, tick, seed, casts: move casts }
     let (back, step_res) = m.run.step<S, CompiledArcadeWorld<P>>(move world_in, mut m.seen)
     m.expect_queries = back.casts.scans >= INDEX_AFTER
-    a = move back.arcade
+    m.stand_in = .Some(std.mem.replace(mut a, move back.arcade))
     plugins = move back.plugins
     let changes = step_res?
     let checked = m.run.call_clock()

@@ -1,0 +1,118 @@
+/// WebGPU can overlap command passes. Keep the timestamp pairs that passed
+/// the meter's slot freshness checks, including multiple draws of one name.
+/// Only a requested profile retains pairs or builds a diagnostic report.
+namespace pe_player_web
+
+@derive(Copy)
+struct GpuSpan {
+    index: u64
+    begin: u64
+    end: u64
+}
+
+struct GpuIntervals {
+    enabled: bool = false
+    frame: u32 = 0u32
+    spans: Vec<GpuSpan> = []
+}
+
+@export("pe_gpu_timing_capture")
+pub fn pe_gpu_timing_capture(handle: u64, enabled: bool) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<GpuTiming>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<GpuTiming>>(handle, move b) }
+    let t = b.view_of_mut()
+    if t[0].intervals.enabled != enabled {
+        t[0].intervals = GpuIntervals { enabled }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct GpuEndpoint {
+    stamp: u64
+    span: u64
+    opens: bool
+}
+
+@derive(Copy)
+priv struct GpuShare {
+    exclusive: f64 = 0.0
+    attributed: f64 = 0.0
+}
+
+/// At each endpoint, accumulate time with a single active pass and time
+/// divided equally between all active passes. Each span's cost is the
+/// difference of those integrals at its two endpoints. Idle gaps count
+/// toward elapsed time only. Equal timestamps contribute zero duration.
+fn GpuIntervals.write(batch: GpuIntervals, mut w: std.json.Writer, names: [str]) {
+    let n = batch.spans.len()
+    if !batch.enabled || n == 0u64 { return }
+    let endpoints = Vec.with_capacity<GpuEndpoint>(2u64 * n)
+    let raw = 0.0
+    for i in 0u64..n {
+        let span = batch.spans[i]
+        endpoints.push(GpuEndpoint { stamp: span.begin, span: i, opens: true })
+        endpoints.push(GpuEndpoint { stamp: span.end, span: i, opens: false })
+        raw += (span.end - span.begin).to_f64()
+    }
+    std.slice.sort_unstable_by(mut endpoints.slice_mut(0u64, 2u64 * n), |a, b| {
+        if a.stamp < b.stamp { Ordering.Less }
+        else if a.stamp > b.stamp { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let costs = Vec.filled<GpuShare>(n, GpuShare {})
+    let origin = endpoints[0u64].stamp
+    let previous = origin
+    let live = 0u64
+    let busy = 0u64
+    let solo = 0.0
+    let shared = 0.0
+    for edge in endpoints {
+        let dt = edge.stamp - previous
+        if live > 0u64 {
+            busy += dt
+            shared += dt.to_f64() / live.to_f64()
+            if live == 1u64 { solo += dt.to_f64() }
+        }
+        if edge.opens {
+            costs[edge.span] = GpuShare { exclusive: solo, attributed: shared }
+            live += 1u64
+        } else {
+            let opened = costs[edge.span]
+            costs[edge.span] = GpuShare {
+                exclusive: solo - opened.exclusive, attributed: shared - opened.attributed,
+            }
+            live -= 1u64
+        }
+        previous = edge.stamp
+    }
+    if busy == 0u64 { return }
+    w.key("timing")
+    w.begin_object()
+    w.field_u64("frame", batch.frame.to_u64())
+    w.field_f64("totalMs", (previous - origin).to_f64() * 1.0e-6)
+    w.field_f64("unionMs", busy.to_f64() * 1.0e-6)
+    w.field_f64("sumRawMs", raw * 1.0e-6)
+    w.field_f64("overlapRatio", raw / busy.to_f64())
+    w.key("passes")
+    w.begin_array()
+    let watermark = origin
+    for i in 0u64..n {
+        let span = batch.spans[i]
+        let delta = span.end - std.num.min(span.end, std.num.max(watermark, span.begin))
+        watermark = std.num.max(watermark, span.end)
+        let cost = costs[i]
+        w.begin_object()
+        w.field_str("label", names[span.index])
+        w.field_f64("beginMs", (span.begin - origin).to_f64() * 1.0e-6)
+        w.field_f64("endMs", (span.end - origin).to_f64() * 1.0e-6)
+        w.field_f64("rawMs", (span.end - span.begin).to_f64() * 1.0e-6)
+        w.field_f64("exclusiveMs", cost.exclusive * 1.0e-6)
+        w.field_f64("attributedMs", cost.attributed * 1.0e-6)
+        w.field_f64("attributedShare", cost.attributed / busy.to_f64())
+        w.field_f64("watermarkDeltaMs", delta.to_f64() * 1.0e-6)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}

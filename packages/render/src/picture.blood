@@ -323,14 +323,14 @@ priv fn still_boxes(still: [art.BoxProxy], covered: [u32]) -> Vec<art.BoxProxy> 
     out
 }
 
-fn Light.new(mut k: Keeper, p: Picture, move traced: TracedScene, still: bool, opening_lamp_faces: u64) -> Light fails { KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
+fn Light.new(mut k: Keeper, p: Picture, move traced: TracedScene, still: bool, opening_lamp_faces: u64, stains: StainRoom = StainRoom {}) -> Light fails { KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
     let (width, height) = (p.sky.table_size[0u64], p.sky.table_size[1u64])
     if p.sky.table.len() != width.to_u64() * height.to_u64() * 8u64 {
         fail TableError { bytes: p.sky.table.len(), width, height }
     }
     let (image, sky) = k.seen(.Textures, "environment radiance", pe_gpu_abi.ImageDesc { width, height, format: HDR, usage: SEEN | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
     k.dev.write_image(image, 0u32, [0u32, 0u32, 0u32], [width, height, 1u32], width * 8u32, height, p.sky.table.view_of())?
-    let lamps = LampLight.new(mut k, p.lamps.view_of(), p.profiles.view_of(), p.tier, still, opening_lamp_faces)?
+    let lamps = LampLight.new(mut k, p.lamps.view_of(), p.profiles.view_of(), p.tier, still, opening_lamp_faces, stains)?
     let sun = SunShadows.new(mut k, k.limits.sun_side(p.tier))?
     // A mesh of which only pieces are shown needs no boxes.
     let shapes = [LightShape { rest: BoxSpan.nothing(), solids: [], paint: pe_math.Vec3.one() } for _ in 0u64..p.models.meshes.len()]
@@ -493,7 +493,7 @@ fn forward_pipeline(
     if stage == .Surface || stage == .Visibility { constants.push(pe_gpu_abi.Constant { name: "oe_forward_absent", value: absent.to_f64() }) }
     let formats = signals.formats()
     let targets = Vec.new<pe_gpu_abi.Target>()
-    let has_tags = signals.ids || signals.material_ids || signals.feedback
+    let has_tags = signals.tags()
     if stage != .Depth || has_tags {
         for i in 0u64..formats.len() {
             let tag = formats[i] == pe_gpu_abi.FMT_R32UINT
@@ -517,6 +517,12 @@ fn forward_pipeline(
 /// What the casters read, with the frame of one map.
 @derive(Copy)
 struct CasterGroups { scenery: Option<pe_gpu_abi.BindGroup>, crowd: pe_gpu_abi.BindGroup }
+
+/// The depth of models with holes.
+fn holes_pipeline(mut d: pe_gpu_abi.GpuDevice, s: Signals, module: pe_gpu_abi.ShaderModule) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    let (vertex, fragment) = s.hole_stages()
+    forward_pipeline(mut d, s, module, vertex, fragment, .Depth, 0u32, crowd_layout())?
+}
 
 /// What draws ground and models into shadow maps: a program each for the near and the far map of
 /// the sun, and a group for each frame that a map is seen with. All maps but the far one take the

@@ -1,0 +1,106 @@
+namespace world
+
+// #if pe-contact-witnesses
+/// Extra detail for a solved contact, in the same ordering as ContactEvent a and b.
+/// A scene-level layer mask selects pairs. Local anchors start at each body origin.
+/// Rotations and signed A minus B point velocity are in world coordinates
+/// at constraint preparation, including angular motion, before warm-start and resolution.
+@derive(Copy, Eq)
+pub struct ContactWitness {
+    pub local_a: [f32; 3]
+    pub local_b: [f32; 3]
+    pub rotation_a: [f32; 4]
+    pub rotation_b: [f32; 4]
+    pub relative: [f32; 3]
+}
+
+/// Called after the contact patch has been prepared, before any warm-start impulse or drift.
+/// Only opted-in scenes enter this loop. The anchors, velocities and rotations refer to the
+/// same physical instant, even when an earlier substep supplies the final event.
+@deterministic
+fn capture_contact_witnesses(
+    layers: u32, bodies: [Rigid], moving: [SolverBody], mut contacts: Vec<ContactConstraint>,
+    mut samples: Vec<ContactWitness>,
+) {
+    for i in 0u64..contacts.len() {
+        let ga = contacts[i].global_a
+        let gb = contacts[i].global_b
+        if bodies[gb].entry_idx == NONE_U32 || ((bodies[ga].layer | bodies[gb].layer) & layers) == 0u32 { continue }
+        let a: view SolverBody = moving[contacts[i].pair.a.to_u64()]
+        let b: view SolverBody = moving[contacts[i].pair.b.to_u64()]
+        let rotation_a = rotation_snap(a.q)
+        let rotation_b = rotation_snap(b.q)
+        let relative = a.v.sub(b.v)
+        contacts[i].witness_base = samples.len().to_u32() + 1u32
+        for k in 0u64..contacts[i].count {
+            let cp: view ContactPoint = contacts[i].points[k]
+            let velocity = relative.add(a.w.cross(cp.ra0)).sub(b.w.cross(cp.rb0))
+            samples.push(ContactWitness {
+                local_a: vector_snap(cp.local_a), local_b: vector_snap(cp.local_b)
+                rotation_a, rotation_b, relative: vector_snap(velocity)
+            })
+        }
+    }
+}
+
+/// Workers keep their own compact lists. Resolve sample references in the same deterministic
+/// collection pass as the observations themselves, including any accepted CCD retries.
+@deterministic
+@inline
+fn ObsRec.collect_witness(mut obs: ObsRec, batch: [ContactWitness], mut samples: Vec<ContactWitness>) {
+    if obs.witness == 0u32 { return }
+    samples.push(batch[obs.witness.to_u64() - 1u64])
+    obs.witness = samples.len().to_u32()
+}
+
+fn push_contact_witness(mut jb: JsonBuf, w: view ContactWitness, reverse: bool) {
+    jb.push_raw("{\"localA\":")
+    jb.push_f32_3(if reverse { w.local_b } else { w.local_a })
+    jb.push_raw(",\"localB\":")
+    jb.push_f32_3(if reverse { w.local_a } else { w.local_b })
+    jb.push_raw(",\"rotationA\":")
+    jb.push_f32_4(if reverse { w.rotation_b } else { w.rotation_a })
+    jb.push_raw(",\"rotationB\":")
+    jb.push_f32_4(if reverse { w.rotation_a } else { w.rotation_b })
+    jb.push_raw(",\"relative\":")
+    jb.push_f32_3(if reverse {
+        zero3([-w.relative[0u64], -w.relative[1u64], -w.relative[2u64]])
+    } else { w.relative })
+    jb.push_raw("}")
+}
+
+/// Ask only for detail that matters. The event table is already sorted by UTF-8 pair, and
+/// the world read here is the same frozen one that supplied the script's contacts.
+fn Physics.scene_contact_witness(w: view Physics, query: std.json.Value) -> Result<str, str> {
+    let .Some(va) = query.get_view("a") else { return .Err("contactWitness needs actor a") }
+    let .Some(vb) = query.get_view("b") else { return .Err("contactWitness needs actor b") }
+    let .Some(a) = va.as_str_view() else { return .Err("contactWitness needs actor a") }
+    let .Some(b) = vb.as_str_view() else { return .Err("contactWitness needs actor b") }
+    if a.len() == 0u64 || b.len() == 0u64 || a == b {
+        return .Err("contactWitness needs two distinct actor names")
+    }
+    let reverse = pe_codec.cmp_str_bytes(a, b) is .Greater
+    let lower = 0u64
+    let upper = w.callback_count()
+    while lower < upper {
+        let mid = lower + (upper - lower) / 2u64
+        let event: view ContactEvent = w.events[mid]
+        let order = if reverse { cmp_pair_str(event.a, event.b, b, a) } else { cmp_pair_str(event.a, event.b, a, b) }
+        match order {
+            .Less => { lower = mid + 1u64 }
+            .Greater => { upper = mid }
+            .Equal => {
+                if event.witness is .Some(sample) {
+                    let jb = JsonBuf.with_capacity(384u64)
+                    jb.push_raw("{\"witness\":")
+                    push_contact_witness(mut jb, sample.view(), reverse)
+                    jb.push_raw("}")
+                    return .Ok(jb.into_str())
+                }
+                break
+            }
+        }
+    }
+    .Ok("{\"witness\":null}")
+}
+// #endif pe-contact-witnesses

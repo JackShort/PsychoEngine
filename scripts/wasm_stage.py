@@ -217,7 +217,7 @@ def _recorder_digest(root, compiler_bin, stage, web_source_digest, link):
     state.update(f"std_store:{os.environ.get('BLOOD_STD_STORE', '')}\n".encode())
     state.update(f"web_sources:{web_source_digest}\n".encode())
     if link is not None:
-        link_digest = getattr(link, "digest", None)
+        link_digest = getattr(link, "player_key", getattr(link, "digest", None))
         if not isinstance(link_digest, str) or not link_digest:
             return None
         state.update(f"link:{link_digest}\n".encode())
@@ -369,12 +369,13 @@ def build(root, database, output, threaded, compiler, *, direct=False, slot=None
             if os.name == "nt":
                 windows_build.forget_killed_build(database / ".player-web.stage", [pending])
             # Compute stock engine source digests before link overlays pe-linked / pe-menu / game packages.
-            sources = player_sources.digests(root, [player_sources.WEB_PLAYER])
             generated = {"workspace.blood": WEB_WORKSPACE_BLOOD.encode("utf-8")}
             after_sync = None
             if isinstance(link, Link):
+                sources = link.player_sources(root, player_sources.WEB_PLAYER)
                 generated.update(link.overlay_files(root))
             else:
+                sources = player_sources.digests(root, [player_sources.WEB_PLAYER])
                 after_sync = link.install
             stage = resources.enter_context(
                 lasting_sync(

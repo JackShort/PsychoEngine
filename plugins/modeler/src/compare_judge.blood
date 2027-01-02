@@ -74,14 +74,22 @@ pub fn measure_mesh_comparison(high:MeshSet,low:MeshSet,samples:u64,pixels:f64=0
     measure_mesh_comparison_with_ground(high,a,low,samples,pixels,seed,baked)
 }
 
-priv fn measure_mesh_comparison_with_ground(high:MeshSet,a:CompareGround,low:MeshSet,samples:u64,pixels:f64=0.0,seed:u64=0x5eedu64,baked:bool=false)->CompareMetrics {
+/// `ready` is kept from one comparison to the next with the same detailed model and drawn anew only when
+/// the cheap one reaches past its box.
+priv fn measure_mesh_comparison_with_ground(high:MeshSet,a:CompareGround,low:MeshSet,samples:u64,pixels:f64=0.0,seed:u64=0x5eedu64,baked:bool=false,ready:Option<CompareProof> = .None)->CompareMetrics {
     let b=compare_ground(low)
     let bounds=a.bounds.union(b.bounds)
     let labels=compare_labels(high,low)
+    if ready is .Some(proof) && compare_ready(proof,bounds,labels) {return compare_measured(high,a,low,b,bounds,labels,proof.covers,samples,pixels,seed,baked)}
+    let proof=compare_proof(a,bounds,labels)
+    compare_measured(high,a,low,b,bounds,labels,proof.covers,samples,pixels,seed,baked)
+}
+
+priv fn compare_measured(high:MeshSet,a:CompareGround,low:MeshSet,b:CompareGround,bounds:kernel.Bounds,labels:CompareLabels,covers:[CompareCover],samples:u64,pixels:f64,seed:u64,baked:bool)->CompareMetrics {
     let source:Option<BakeSurface>=if baked { .Some(bake_surface(high)) } else {.None}
-    let views=kernel.check.each(7,1,|i:u64|->CompareView {compare_view(i,bounds,a,b,labels,source)})
-    let there=if b.area>0.0 {compare_pairs(high,a,low,b,views,false,samples,seed)} else {[]}
-    let back=if a.area>0.0 {compare_pairs(low,b,high,a,views,true,samples,seed)} else {[]}
+    let views=kernel.check.each(7,1,|i:u64|->CompareView {compare_view(i,bounds,a,b,labels,covers[i],source)})
+    let there=if b.area>0.0 {compare_pairs(high,a,low,b,views,covers,false,samples,seed)} else {[]}
+    let back=if a.area>0.0 {compare_pairs(low,b,high,a,views,covers,true,samples,seed)} else {[]}
     let s=compare_surface(high,a,low,b,there,back)
     let o=compare_outline(views)
     let m=compare_materials(views,labels)

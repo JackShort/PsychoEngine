@@ -2,7 +2,11 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_vfx
 
-priv const WGSL_EMISSION_PART_1: str = r#"        st.pos_age.w=-1.;
+priv const WGSL_EMISSION_PART_1: str = r#"    let dt=span/f32(steps);
+    let age=select(st.pos_age.w+frame_dt,st.pos_age.w,just_spawned);
+    let rng=st.state_meta.y;
+    if st.pos_age.w<0.||age>=life{
+        st.pos_age.w=-1.;
         st.state_meta.z=0u;
         state_out[pid]=st;
         for(var k=0u;k<stride_sprites;k=k+1u){
@@ -25,10 +29,11 @@ priv const WGSL_EMISSION_PART_1: str = r#"        st.pos_age.w=-1.;
     var alive=true;
     var p_flags=st.state_meta.z&(~PARTICLE_FLAG_BORN);
 
-    for(var i=0u;i<steps&&alive;i=i+1u){
+    for(var i=0u;i<steps&&alive&&(p_flags&PARTICLE_FLAG_LANDED)==0u;i=i+1u){
         let left=f32(steps-1u-i)*dt;
         // Impacts further back count for the path alone. Their bursts are long over.
         let recent=left<=max(frame_dt,.02);
+        var struck=false;
         if dt>0.{
             prev_p=pos;
             vel=apply_forces(prev_p,vel,em,dt,time-left);
@@ -38,6 +43,7 @@ priv const WGSL_EMISSION_PART_1: str = r#"        st.pos_age.w=-1.;
             // 1. Explicit floor collision.
             if (flags&SIM_FLAG_FLOOR)!=0u&&pos.y-col_r<em.turb_floor.w{
                 pos.y=em.turb_floor.w+col_r;
+                struck=true;
                 if vel.y<0.{
                     vel=reflect_with_friction(vel,vec3f(0.,1.,0.),em.collide_cfg.w,em.collide_cfg.x);
                 }
@@ -52,12 +58,14 @@ priv const WGSL_EMISSION_PART_1: str = r#"        st.pos_age.w=-1.;
             // 2. 3D scene BoxProxy BVH collision (works off-screen too).
             if (flags&SIM_FLAG_COLLIDE_SCENE)!=0u{
                 var solid=collide_scene_bvh(prev_p,pos,col_r);
-                if !solid.hit&&(flags&SIM_FLAG_COLLIDE_DEPTH)!=0u{
+                // A wound's own skin is no obstacle to what leaves it.
+                if !solid.hit&&(flags&SIM_FLAG_COLLIDE_DEPTH)!=0u&&(!liquid||age-left>.06){
                     // 3. Optional Reverse-Z screen-space depth buffer fallback.
                     solid=collide_depth_buffer(pos,vel,col_r,dt);
                 }
                 if solid.hit{
                     pos=solid.pos;
+                    struck=true;
                     vel=reflect_with_friction(vel,solid.normal,em.collide_cfg.y,em.collide_cfg.x);
                     if recent{
                         atomicAdd(&stats.sceneHit,1u);
@@ -67,6 +75,12 @@ priv const WGSL_EMISSION_PART_1: str = r#"        st.pos_age.w=-1.;
                     }
                 }
             }
+        }
+
+        // Liquid wets what it hits and stays there, where the rest of its strand still ends.
+        if liquid&&struck{
+            vel=vec3f(0.);
+            p_flags=p_flags|PARTICLE_FLAG_LANDED;
         }
 
         // 4. Water surface immersion and optional extinguish/splash sub-emitter.
@@ -136,6 +150,10 @@ priv const WGSL_EMISSION_PART_1: str = r#"        st.pos_age.w=-1.;
     st.state_meta=vec4u(em_idx,rng,p_flags,local_slot);
     st.prev_pos_size=vec4f(prev_p,radius);
     state_out[pid]=st;
+    if liquid{
+        atomicAdd(&stats.evaluated,1u);
+        return;
+    }
 
     let row=em.slot_info.w>>SHEET_SHIFT;
     var fade=smoothstep(0.,.04,rel)*(1.-smoothstep(.66,1.,rel));

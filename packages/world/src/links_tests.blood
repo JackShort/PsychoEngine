@@ -1,0 +1,95 @@
+/// Tests of `links.blood`: whoever looks only at what was moved finds the same world as whoever looks at all.
+namespace world
+
+priv fn follow_world() -> Option<Project> {
+    let ents = Vec.new<str>()
+    let add = |mut to: Vec<str>, id: str, parent: str, at: [f32; 3], body: str| {
+        let up = if parent == "" { "" } else { "\"parent\":\"${parent}\"," }
+        let solid = if body == "" { "" } else { ",\"Body\":{\"kind\":\"${body}\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.3,0.3,0.3]}}" }
+        to.push("{\"id\":\"${id}\",\"name\":\"${id}\",${up}\"components\":{\"Transform\":{\"translation\":[${at[0u64]},${at[1u64]},${at[2u64]}]},\"Driver\":{}${solid}}}")
+    }
+    // Ships that scripts push, with a turret, its barrel and a hatch that has a body of its own
+    for i in 0u32..4u32 {
+        let x = i.to_f32() * 4.0f32
+        add(mut ents, "ship${i}", "", [x, 1.0f32, 0.0f32], "kinematic")
+        add(mut ents, "turret${i}", "ship${i}", [0.0f32, 1.0f32, 0.0f32], "")
+        add(mut ents, "barrel${i}", "turret${i}", [0.0f32, 0.0f32, 0.7f32], "")
+        add(mut ents, "hatch${i}", "ship${i}", [0.0f32, 0.0f32, -1.5f32], "kinematic")
+        add(mut ents, "plate${i}", "ship${i}", [1.5f32, 0.0f32, 0.0f32], "static")
+        add(mut ents, "chain${i}", "ship${i}", [0.0f32, 3.0f32, 0.0f32], "dynamic")
+    }
+    // Crates that fall, rest and carry a lid
+    for i in 0u32..6u32 {
+        add(mut ents, "crate${i}", "", [i.to_f32() * 2.0f32, 2.0f32 + i.to_f32(), 5.0f32], "dynamic")
+        add(mut ents, "lid${i}", "crate${i}", [0.0f32, 0.35f32, 0.0f32], "")
+    }
+    add(mut ents, "still", "", [0.0f32, 0.0f32, 20.0f32], "static")
+    ents.push("{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,5,10]},\"Camera\":{\"target\":[0,0,0],\"fov\":45}}}")
+    let texts = ProjectTexts.new(r##"{"schema":1,"id":"follow","name":"Follow","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},"terrain":{"form":"flat"},"play":{"sdk":{"version":2}}}"##)
+    let all = ""
+    for i in 0u64..ents.len() { if i != 0u64 { all.push(",") }; all.push(ents[i]) }
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[${all}]}")
+    let _ = texts.scripts.insert("game", "")
+    let Reading { project, .. } = read_project_playable(texts)
+    .Some(move project)
+}
+
+/// What scripts of a tick ask for, the same for everybody who starts with the same number
+priv fn ask_around(mut a: Arcade, tick: u32) {
+    let seed = tick.wrapping_mul(2654435761u32)
+    let roll = |salt: u32| -> u32 { (seed ^ salt.wrapping_mul(40503u32)).wrapping_mul(2246822519u32) >> 7u32 }
+    for n in 0u32..3u32 {
+        if roll(n) % 3u32 == 0u32 { continue }
+        let ship = roll(n + 10u32) % 4u32
+        let name = match roll(n + 20u32) % 8u32 {
+            0u32 => "ship${ship}", 1u32 => "turret${ship}", 2u32 => "barrel${ship}", 3u32 => "hatch${ship}"
+            4u32 => "plate${ship}", 5u32 => "chain${ship}", 6u32 => "crate${ship}", _ => "lid${ship}"
+        }
+        let .Some(row) = a.actor_index(name) else { assert false; return }
+        let c = ActorChange.none()
+        let by = (roll(n + 30u32) % 100u32).to_f32() * 0.02f32
+        match roll(n + 40u32) % 5u32 {
+            0u32 => { c.translation = .Some([by * 3.0f32, 1.0f32 + by, by]) }
+            1u32 => { c.translation = .Some([by, 1.0f32, -by]); c.snap = true }
+            2u32 => { c.rotation = .Some([0.0f32, std.f32.sin(by), 0.0f32, std.f32.cos(by)]) }
+            3u32 => { c.scale = .Some([1.0f32 + by, 1.0f32, 1.0f32]) }
+            _ => { c.visible = .Some(by > 1.0f32) }
+        }
+        let _ = a.wish_actor(row, move c)
+    }
+    if roll(50u32) % 9u32 == 0u32 {
+        let crate = "crate${roll(51u32) % 6u32}"
+        let on = roll(52u32) % 2u32 == 0u32
+        // `crate5` is gone at some point.
+        assert a.physics.apply(crate, .Enabled { enabled: on }) is .Ok(_) || crate == "crate5"
+    }
+    if roll(60u32) % 17u32 == 0u32 { let _ = a.physics.remove("crate5") }
+}
+
+test "links: whoever looks only at what was moved finds the same world" {
+    let .Some(project) = follow_world() else { assert false; return }
+    let quick = match Run.start(project, "", StillModule.new(), 1u32) { .Ok(r) => move r, .Err(why) => { std.test.assert_eq("start", why, ""); return } }
+    let slow = match Run.start(project, "", StillModule.new(), 1u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert quick.state.play.hierarchy.view().len() == 26u64
+    for tick in 1u32..240u32 {
+        ask_around(mut quick.state.play, tick)
+        ask_around(mut slow.state.play, tick)
+        // This one forgets what it knows, so it goes through every link and every body.
+        slow.state.play.followers = .None
+        slow.state.play.physics.mark_all_rows()
+        assert quick.step() is .Ok(_)
+        assert slow.step() is .Ok(_)
+        assert quick.digest() == slow.digest()
+        let p: view Arcade = quick.state.play
+        let q: view Arcade = slow.state.play
+        for place in 0u64..p.poses.len() {
+            assert p.poses.shown_at(place).at.same_bits(q.poses.shown_at(place).at) && p.poses.is_off(place) == q.poses.is_off(place)
+        }
+        for row in 0u64..p.sdk.actor_count() {
+            assert p.sdk.spot(row) == q.sdk.spot(row)
+        }
+        assert p.physics.counted_rows() == p.physics.body_counts()
+        // One of them has gone through everything, and the other only through what was moved.
+        assert p.unfollowed == 0u8 && q.unfollowed == 0u8
+    }
+}

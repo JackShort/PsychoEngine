@@ -1,0 +1,27 @@
+/// Conservative decal assignment masks. See global.wgsl::decal_bin_bits.
+/// The high twenty bits of each list entry describe excluded intervals.
+/// Zero always retains the full exact projection test.
+namespace pe_render
+
+/// The same half-metre grid repeats, so crossing a cell seam merely wraps
+/// the mask. Round before biasing to preserve negative coordinates exactly.
+priv fn outside_repeating(center: f32, radius: f32, scale: f32, count: u32) -> u32 {
+    let lo = std.f32.floor((center - radius - 0.02f32) * scale)
+    let hi = std.f32.floor((center + radius + 0.02f32) * scale)
+    if !(lo >= -65536.0f32 && hi <= 65536.0f32 && hi >= lo && hi - lo < (count - 1u32).to_f32()) { return 0u32 }
+    let first = (lo + 65536.0f32).to_u32() & (count - 1u32)
+    let length = (hi - lo).to_u32() + 1u32
+    let covered = ((1u32 << length) - 1u32) << first
+    ((1u32 << count) - 1u32) & ~(covered | (covered >> count))
+}
+
+/// The world-only list has no skinned marks. Split its 20 free bits into
+/// eight x and z intervals and four y intervals for thin ground or wall paint.
+fn decal_outside_world(m: pe_math.Mat4) -> u32 {
+    let center = m.w_axis.truncate()
+    let radius = m.x_axis.truncate().abs().add(m.y_axis.truncate().abs()).add(m.z_axis.truncate().abs())
+    let x = outside_repeating(center.x, radius.x, 16.0f32, 8u32)
+    let y = outside_repeating(center.y, radius.y, 8.0f32, 4u32)
+    let z = outside_repeating(center.z, radius.z, 16.0f32, 8u32)
+    (x << 12u32) | (y << 20u32) | (z << 24u32)
+}

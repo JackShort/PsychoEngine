@@ -154,7 +154,7 @@ pub fn ProjectStore.author_snapshot(st: ProjectStore, mut ctx: pe_plugin.AuthorC
         ctx.asset_records = project.asset_records()
         return .Ok(.Some(move project))
     }
-    let character = op == "models.cast" || op == "models.character" || op == "models.assemble"
+    let character = op == "models.cast" || op == "models.character" || op == "models.assemble" || op == "model.levels"
     if op.starts_with("model.") || op == "models.prepare" || character {
         let p = st.read_revision(ctx.revision)?
         if character { ctx.asset_records = p.asset_records() }
@@ -241,6 +241,7 @@ priv fn EngineService.answer_plugin_waiting(
     mut before: Option<Project>,
 ) -> Result<(), EngineFault> needs { Errands } {
     let .Some(ask) = ctx.take_open() else { return .Err(EngineFault.new("plugin_error", "`$op` waits for nothing.")) }
+    if !j_opt_bool(args, "dryRun", false) { for f in ctx.take_done() { Errands.keep(svc.store.root_label, f)? } }
     let answer = if ask is .Record { path } {
         if before is .None { before = .Some(svc.store.read_revision(revision)?) }
         let found: Option<str> = match before { .Some(p) => p.record(path), .None => .None }
@@ -302,7 +303,10 @@ priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
     at: str,
 ) -> Result<str, EngineFault> needs { Errands } {
     let (revision, ctx, before, max_reads) = svc.prepare_plugin_run(sess, op, args, at)?
-    for _ in 0u64..max_reads {
+    let left = max_reads
+    let parts = 0u64
+    while left > 0u64 {
+        left -= 1u64
         let done = try pe_plugin.dispatch_author_command<P>(plugin, svc.plugins.commands, mut ctx, op, args_json)
         match move done {
             .Ok(it) => {
@@ -310,6 +314,10 @@ priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
             }
             .Err(.Waiting) => {
                 svc.answer_plugin_waiting(revision, op, args, mut ctx, mut before)?
+                if ctx.parts_done() > parts {
+                    parts = ctx.parts_done()
+                    left = max_reads
+                }
             }
             .Err(e) => return .Err(plugin_error_to_fault(e))
         }

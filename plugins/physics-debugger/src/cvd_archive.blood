@@ -66,6 +66,15 @@ priv fn cvd_push_f32_4(mut out: Vec<u8>, a: [f32; 4]) {
     cvd_push_f32(mut out, a[3u64])
 }
 
+/// What a body collides with, as far as a recording of `version` holds it
+priv fn cvd_push_bits(mut out: Vec<u8>, bits: pe_plugin.CollisionBits, version: u32) {
+    cvd_push_u32(mut out, bits.layer)
+    if version < CVD_COLLISION_VERSION { return }
+    cvd_push_u32(mut out, bits.mask)
+    cvd_push_u32(mut out, bits.overlaps)
+    cvd_push_u32(mut out, bits.group)
+}
+
 priv fn cvd_push_field(mut out: Vec<u8>, f: world.PhysicsField) {
     cvd_push_u32(mut out, f.id)
     out.push(if f.enabled { 1u8 } else { 0u8 })
@@ -202,7 +211,7 @@ pub fn encode_archive(a: CvdArchive) -> Vec<u8> {
                 cvd_push_u32(mut out, interner.intern(b.id))
                 cvd_push_u32(mut out, b.index)
                 out.push(pack_body_flags(b.kind, b.enabled, b.sleeping, b.grounded))
-                cvd_push_u32(mut out, b.layer)
+                cvd_push_bits(mut out, b.bits, a.version)
                 cvd_push_f32(mut out, b.mass)
                 cvd_push_f32_3(mut out, b.translation)
                 cvd_push_f32_4(mut out, b.rotation)
@@ -220,7 +229,7 @@ pub fn encode_archive(a: CvdArchive) -> Vec<u8> {
                 } else if (d.mask & BODY_DELTA_ADDED) != 0u16 {
                     cvd_push_u32(mut out, d.index)
                     out.push(pack_body_flags(d.kind, d.enabled, d.sleeping, d.grounded))
-                    cvd_push_u32(mut out, d.layer)
+                    cvd_push_bits(mut out, d.bits, a.version)
                     cvd_push_f32(mut out, d.mass)
                     cvd_push_f32_3(mut out, d.translation)
                     cvd_push_f32_4(mut out, d.rotation)
@@ -231,7 +240,7 @@ pub fn encode_archive(a: CvdArchive) -> Vec<u8> {
                     if (d.mask & BODY_DELTA_FLAGS) != 0u16 {
                         out.push(pack_body_flags(d.kind, d.enabled, d.sleeping, d.grounded))
                     }
-                    if (d.mask & BODY_DELTA_LAYER) != 0u16 { cvd_push_u32(mut out, d.layer) }
+                    if (d.mask & BODY_DELTA_COLLISION) != 0u16 { cvd_push_bits(mut out, d.bits, a.version) }
                     if (d.mask & BODY_DELTA_MASS) != 0u16 { cvd_push_f32(mut out, d.mass) }
                     if (d.mask & BODY_DELTA_TRANSLATION) != 0u16 { cvd_push_f32_3(mut out, d.translation) }
                     if (d.mask & BODY_DELTA_ROTATION) != 0u16 { cvd_push_f32_4(mut out, d.rotation) }
@@ -445,6 +454,15 @@ priv fn cvd_read_field(b: [u8], mut pos: u64) -> Result<world.PhysicsField, str>
     .Ok(world.PhysicsField { id, enabled, lifetime_ticks, layer_mask, shape, falloff, op })
 }
 
+priv fn cvd_read_bits(b: [u8], mut pos: u64, version: u32) -> Result<pe_plugin.CollisionBits, str> {
+    let layer = cvd_read_u32(b, mut pos)?
+    if version < CVD_COLLISION_VERSION { return .Ok(layer_alone(layer)) }
+    let mask = cvd_read_u32(b, mut pos)?
+    let overlaps = cvd_read_u32(b, mut pos)?
+    let group = cvd_read_u32(b, mut pos)?
+    .Ok(pe_plugin.CollisionBits { layer, mask, overlaps, group })
+}
+
 /// Decodes a `CVD1` binary stream into a verified `CvdArchive` (preserving keyframes + sparse deltas).
 pub fn decode_archive(data: [u8]) -> Result<CvdArchive, str> {
     let pos: u64 = 0u64
@@ -457,7 +475,7 @@ pub fn decode_archive(data: [u8]) -> Result<CvdArchive, str> {
         return .Err("invalid CVD1 stream magic")
     }
     let version = cvd_read_u32(data, mut pos)?
-    if version != CVD_VERSION {
+    if version == 0u32 || version > CVD_VERSION {
         return .Err("unsupported CVD1 version ${version}")
     }
     let keyframe_interval = cvd_read_u32(data, mut pos)?
@@ -503,14 +521,14 @@ pub fn decode_archive(data: [u8]) -> Result<CvdArchive, str> {
                 let id = cvd_lookup_str(str_view, cvd_read_u32(data, mut pos)?)?
                 let index = cvd_read_u32(data, mut pos)?
                 let (kind, enabled, sleeping, grounded) = unpack_body_flags(cvd_read_u8(data, mut pos)?)?
-                let layer = cvd_read_u32(data, mut pos)?
+                let bits = cvd_read_bits(data, mut pos, version)?
                 let mass = cvd_read_f32(data, mut pos)?
                 let translation = cvd_read_f32_3(data, mut pos)?
                 let rotation = cvd_read_f32_4(data, mut pos)?
                 let velocity = cvd_read_f32_3(data, mut pos)?
                 let angular_velocity = cvd_read_f32_3(data, mut pos)?
                 keyframe_bodies.push(world.PhysicsDebugBody {
-                    id: move id, index, kind, enabled, sleeping, grounded, layer, mass,
+                    id: move id, index, kind, enabled, sleeping, grounded, bits, mass,
                     translation, rotation, velocity, angular_velocity,
                 })
             }
@@ -525,7 +543,7 @@ pub fn decode_archive(data: [u8]) -> Result<CvdArchive, str> {
                 let enabled = false
                 let sleeping = false
                 let grounded = false
-                let layer = 0u32
+                let bits = layer_alone(0u32)
                 let mass = 0.0f32
                 let translation = [0.0f32, 0.0f32, 0.0f32]
                 let rotation = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
@@ -538,7 +556,7 @@ pub fn decode_archive(data: [u8]) -> Result<CvdArchive, str> {
                     index = cvd_read_u32(data, mut pos)?
                     let (k, en, sl, gr) = unpack_body_flags(cvd_read_u8(data, mut pos)?)?
                     kind = k; enabled = en; sleeping = sl; grounded = gr
-                    layer = cvd_read_u32(data, mut pos)?
+                    bits = cvd_read_bits(data, mut pos, version)?
                     mass = cvd_read_f32(data, mut pos)?
                     translation = cvd_read_f32_3(data, mut pos)?
                     rotation = cvd_read_f32_4(data, mut pos)?
@@ -550,7 +568,7 @@ pub fn decode_archive(data: [u8]) -> Result<CvdArchive, str> {
                         let (k, en, sl, gr) = unpack_body_flags(cvd_read_u8(data, mut pos)?)?
                         kind = k; enabled = en; sleeping = sl; grounded = gr
                     }
-                    if (mask & BODY_DELTA_LAYER) != 0u16 { layer = cvd_read_u32(data, mut pos)? }
+                    if (mask & BODY_DELTA_COLLISION) != 0u16 { bits = cvd_read_bits(data, mut pos, version)? }
                     if (mask & BODY_DELTA_MASS) != 0u16 { mass = cvd_read_f32(data, mut pos)? }
                     if (mask & BODY_DELTA_TRANSLATION) != 0u16 { translation = cvd_read_f32_3(data, mut pos)? }
                     if (mask & BODY_DELTA_ROTATION) != 0u16 { rotation = cvd_read_f32_4(data, mut pos)? }
@@ -558,7 +576,7 @@ pub fn decode_archive(data: [u8]) -> Result<CvdArchive, str> {
                     if (mask & BODY_DELTA_ANGULAR_VELOCITY) != 0u16 { angular_velocity = cvd_read_f32_3(data, mut pos)? }
                 }
                 body_deltas.push(CvdBodyDelta {
-                    id: move id, mask, index, kind, enabled, sleeping, grounded, layer, mass,
+                    id: move id, mask, index, kind, enabled, sleeping, grounded, bits, mass,
                     translation, rotation, velocity, angular_velocity,
                 })
             }
@@ -663,7 +681,7 @@ pub fn decode_archive(data: [u8]) -> Result<CvdArchive, str> {
         }
 
         // Verify per-frame FNV-1a integrity digest immediately during decode
-        let reconstructed = reconstruct_step(running, sf)?
+        let reconstructed = reconstruct_step(running, sf, version)?
         running = .Some(move reconstructed)
         frames.push(move sf)
     }
@@ -687,7 +705,7 @@ pub fn decode_stream(data: [u8]) -> Result<Vec<world.PhysicsDebugFrame>, str> {
     let out = Vec.with_capacity<world.PhysicsDebugFrame>(arch.frames.len())
     let running: Option<world.PhysicsDebugFrame> = .None
     for i in 0u64..arch.frames.len() {
-        let fr = reconstruct_step(running, arch.frames[i])?
+        let fr = reconstruct_step(running, arch.frames[i], arch.version)?
         out.push(fr.clone_frame())
         running = .Some(move fr)
     }

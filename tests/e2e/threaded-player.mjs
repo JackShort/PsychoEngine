@@ -1,18 +1,12 @@
 // The atomics-enabled player's real game, detached simulation and draw workers.
 // Usage: PE_WEB_THREADS=1 scripts/wasm.sh web && node tests/e2e/threaded-player.mjs
 import assert from 'node:assert/strict'
-import {readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
-import {pathToFileURL} from 'node:url'
-import {Worker, isMainThread, workerData} from 'node:worker_threads'
 import {setTimeout as delay} from 'node:timers/promises'
+import {startThreaded} from '../runtime/threaded.mjs'
+import {jointedCrowd} from '../fixtures/jointed-crowd.mjs'
 
-const root = workerData?.root ?? resolve(process.argv[2] || 'target/client-threaded')
-const player = await import(pathToFileURL(resolve(root, 'player.js')))
-const module = workerData?.module ?? new WebAssembly.Module(readFileSync(resolve(root, 'player_bg.wasm')))
-assert.deepEqual(WebAssembly.Module.imports(module), [{module:'env', name:'memory', kind:'memory'}])
-const {memory, exports:e} = player.initSync({module, memory:workerData?.memory, thread:workerData?.thread})
-const cpu = new Int32Array(memory.buffer, e.pe_thread_control(), 192)
+const {player, cpu, word, until, close} = await startThreaded(resolve(process.argv[2] || 'target/client-threaded'), {crew:7})
 
 function project(actors, emitters) {
   const entities = [{id:'eye', name:'Eye', components:{Transform:{translation:[0,2,6]}, Camera:{target:[0,2,0], fov:45}}}]
@@ -31,20 +25,12 @@ function project(actors, emitters) {
     scene:{schema:1, scene:'main', entities}, scripts:{game:''}, assets:{}})
 }
 
-async function until(done, label) {
-  const end = performance.now() + 30000
-  while (!done()) {
-    if (performance.now() > end) throw new Error('timed out waiting for ' + label + ' ' + [...cpu])
-    await delay(2)
-  }
-}
-
 async function exercise(actors, emitters) {
   const world = project(actors, emitters)
   const game = new player.Game(world, new Uint8Array())
   const serial = new player.Game(world, new Uint8Array())
   const pending = new player.PendingTick()
-  const first = Atomics.load(cpu, 5)
+  const first = word('lent')
   const base = Atomics.load(cpu, 10)
   try {
     assert.equal(game.digest(), serial.digest())
@@ -59,7 +45,7 @@ async function exercise(actors, emitters) {
         assert.equal(game.digest(), serial.digest())
       }
     }
-    const helped = Atomics.load(cpu, 5) - first
+    const helped = word('lent') - first
     assert.ok(helped > 0, 'idle draw workers participated in ' + (emitters ? 'particle births' : 'pose clocks'))
 
     // A new run may reach the same tick without publishing through this queue.
@@ -114,28 +100,39 @@ async function exercise(actors, emitters) {
   }
 }
 
-if (!isMainThread) {
-  if (workerData.thread.role === 4) player.pe_discard_run()
-  else if (workerData.thread.role === 2) player.pe_prepare_run()
-  else player.pe_cpu_run()
-} else {
-  const workers = [1, 2, 2, 4].map(role => new Worker(new URL(import.meta.url), {
-    workerData:{root, module, memory, thread:player.pe_thread_stack(role)},
-  }))
-  const exited = workers.map(worker => new Promise((accept, reject) => {
-    worker.on('error', reject)
-    worker.on('exit', code => code ? reject(new Error('worker exited ' + code)) : accept())
-  }))
+// Groups of bodies that touch nothing else are solved side by side. However many threads do it, every
+// tick ends in the same bits, also when the number changes while the game runs.
+async function crowd(people, ticks) {
+  const world = JSON.stringify(jointedCrowd(people))
+  const games = [1, 2, 4, 8, 0].map(threads => ({threads, game:new player.Game(world, new Uint8Array()), pending:new player.PendingTick(), crewed:0}))
   try {
-    await until(() => player.pe_cpu_async() && Atomics.load(cpu, 1) === 2 && Atomics.load(cpu, 71), 'worker registration')
-    await exercise(1024, 1024)
-    await exercise(3072, 0)
-    await until(() => Atomics.load(cpu,74) >= 16, 'snapshot retirement')
+    for (let tick = 0; tick < ticks; tick += 4) {
+      for (const g of games) {
+        player.pe_crew_limit(g.threads || [1, 8, 3, 2][tick / 4 % 4])
+        const before = word('crewed')
+        assert.equal(g.pending.start(g.game, 4), true)
+        await until(() => word('read') === word('write'), 'four ticks of the crowd')
+        assert.equal(g.pending.advance_live(g.game, 4), tick + 4)
+        g.crewed += word('crewed') - before
+      }
+      for (const g of games) assert.equal(g.game.digest(), games[0].game.digest(), `${g.threads} threads, tick ${tick + 4}`)
+    }
+    assert.equal(games[0].crewed, 0)
+    for (const g of games.slice(1)) assert.ok(g.crewed > ticks, `the crew took part with ${g.threads} threads: ${g.crewed}`)
+    console.log(JSON.stringify({people, ticks, crewed:games.map(g => g.crewed), digest:games[0].game.digest()}))
   } finally {
-    Atomics.store(cpu, 2, 1)
-    for (const at of [0, 6, 70]) { Atomics.add(cpu, at, 1); Atomics.notify(cpu, at) }
-    await Promise.all(exited)
+    player.pe_crew_limit(0)
+    for (const g of games) { g.pending.free(); g.game.free() }
   }
-  assert.equal(Atomics.load(cpu, 1), 0)
-  assert.equal(player.pe_cpu_async(), false)
+}
+
+try {
+  // Without a crew, as on a computer with few cores, idle draw workers help the simulation
+  player.pe_crew_limit(1)
+  await exercise(1024, 1024)
+  await exercise(3072, 0)
+  await crowd(40, 48)
+  await until(() => word('retired') >= 16, 'snapshot retirement')
+} finally {
+  await close()
 }

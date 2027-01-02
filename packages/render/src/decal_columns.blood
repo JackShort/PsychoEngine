@@ -103,7 +103,9 @@ priv const FILTERED_COLUMN: u32 = 0x8000_0000u32
 /// and eight headers for consecutive receiver tags. Empty slots use the
 /// world list. The 17-bit pool offset still fits below both flags.
 priv const RECEIVER_COLUMN: u32 = 0x4000_0000u32
-priv const COLUMN_ADDRESS: u32 = 0x3fff_ffffu32
+/// COLUMN_WORDS is below 2^17. With a 12-bit count, bit 29 is free.
+priv const SELECTED_COLUMN: u32 = 0x2000_0000u32
+priv const COLUMN_ADDRESS: u32 = 0x1fff_ffffu32
 
 /// Fold adjacent groups of 32 actor tags. Match all four decal shaders.
 priv fn recipient_bit(tag: u32) -> u32 { 1u32 << ((tag + (tag >> 5u32)) & 31u32) }
@@ -174,7 +176,21 @@ fn PaintColumns.refine(mut c: PaintColumns, prints: [Footprint]) {
             // Broad projected surfaces recur in many parent lists. Avoid
             // spending a third grid and its lookup on those alone.
             let filter = attached >= 8u64 && (divide || compact >= 16u64) && primary + alternate <= room
-            if !divide && !filter { continue }
+            // Attached marks must follow the entire parent even when their
+            // recipients move. A crowded parent can exhaust the pool just
+            // by repeating those rows 64 times. Keep its original combined
+            // list once and split only the free projections when they fit.
+            let world_rows = used - 64u64 * attached
+            let split_free = (!divide || !filter) && attached >= 8u64 && small >= 16u64
+                && world_rows < 60u64 * (count - attached) && 192u64 + world_rows <= room
+            // A long list may contain hundreds of attachments, yet only a
+            // few share a receiver. A single transposed index serves all
+            // children. Retain exact receiver tables when they already fit.
+            let groups = (count + 31u64) / 32u64
+            let packed = 256u64 + world_rows + 68u64 * groups
+            let selected = count >= 96u64 && attached >= 32u64 && packed <= room
+                && packed * 2u64 < used && (!divide || !filter || high - low >= 8u32)
+            if !divide && !filter && !split_free && !selected { continue }
             if !cut {
                 c.finer.reserve(need)
                 for j in 0u64..ACROSS {
@@ -184,8 +200,19 @@ fn PaintColumns.refine(mut c: PaintColumns, prints: [Footprint]) {
                     }
                 }
                 for j in 0u64..ALL_COLUMNS { c.finer.push(CellWord { of: c.words[j].of + moved }) }
-                for j in ALL_COLUMNS..c.words.len() { c.finer.push(c.words[j]) }
+                // Shared parent lists can mix skinned and free projectors.
+                // Only pure world lists consume the world-space exclusion bits.
+                for j in ALL_COLUMNS..c.words.len() {
+                    let id = c.words[j].of
+                    let p = prints[id.to_u64()]
+                    c.finer.push(CellWord { of: if p.target != 0u32 { id | p.outside } else { id } })
+                }
                 cut = true
+            }
+            if selected || split_free {
+                c.free_lists(prints, spans.view_of(), first, z * 8u64 * ACROSS + x * 8u64,
+                    head + moved, tags, if selected { packed } else { 192u64 + world_rows }, selected)
+                continue
             }
             if !divide {
                 let start = c.finer.len().to_u32()
@@ -195,15 +222,18 @@ fn PaintColumns.refine(mut c: PaintColumns, prints: [Footprint]) {
                 c.finer.push(CellWord { of: head + moved })
                 for k in first..first + count {
                     let index = c.words[k].of
-                    if prints[index.to_u64()].target == 0u32 { c.finer.push(CellWord { of: index }) }
+                    let p = prints[index.to_u64()]
+                    if p.target == 0u32 { c.finer.push(CellWord { of: index | p.outside }) }
                 }
                 for j in 0u64..8u64 {
                     for i in 0u64..8u64 { c.finer[(z * 8u64 + j) * ACROSS + x * 8u64 + i].of = shared }
                 }
                 continue
             }
-            let sizes = [0u32; 64]
-            for span in spans {
+            let sizes = [attached.to_u32(); 64]
+            for k in 0u64..count {
+                if attached != 0u64 && prints[c.words[first + k].of.to_u64()].target != 0u32 { continue }
+                let span = spans[k]
                 for j in span[2]..span[3] + 1u64 {
                     for i in span[0]..span[1] + 1u64 { sizes[j * 8u64 + i] += 1u32 }
                 }
@@ -247,18 +277,100 @@ fn PaintColumns.refine(mut c: PaintColumns, prints: [Footprint]) {
             }
             for k in 0u64..count {
                 let span = spans[k]
-                let unrestricted = filter && prints[c.words[first + k].of.to_u64()].target == 0u32
+                let id = c.words[first + k].of
+                let p = prints[id.to_u64()]
+                let assignment = if p.target != 0u32 { id | p.outside } else { id }
                 for j in span[2]..span[3] + 1u64 {
                     for i in span[0]..span[1] + 1u64 {
                         let slot = j * 8u64 + i
-                        c.finer[next[slot]] = c.words[first + k]
+                        c.finer[next[slot]].of = assignment
                         next[slot] += 1u64
-                        if unrestricted {
-                            c.finer[world[slot]] = c.words[first + k]
+                        if filter && p.target == 0u32 {
+                            c.finer[world[slot]].of = id | p.outside
                             world[slot] += 1u64
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// One word can reject a group of 32 adjacent projection rows. The first
+/// 16 words are the free marks reaching each X and Z child column. The
+/// next 20 pack the exact same exclusion bits as a scalar row, transposed
+/// into one word per bin. The last 32 are possible attached recipients.
+/// Membership never changes the parent list or the order within it.
+priv fn PaintColumns.selection_words(
+    mut c: PaintColumns, prints: [Footprint], spans: [[u64; 4]], first: u64,
+) {
+    let offset = 0u64
+    while offset < spans.len() {
+        let lanes = [0u32; 68]
+        let finish = std.num.min(offset + 32u64, spans.len())
+        for k in offset..finish {
+            let bit = 1u32 << (k - offset).to_u32()
+            let p = prints[c.words[first + k].of.to_u64()]
+            if p.target == 0u32 {
+                let span = spans[k]
+                for i in span[0]..span[1] + 1u64 { lanes[i] |= bit }
+                for j in span[2]..span[3] + 1u64 { lanes[8u64 + j] |= bit }
+            } else {
+                let bucket = (p.target + (p.target >> 5u32)) & 31u32
+                lanes[36u64 + bucket.to_u64()] |= bit
+            }
+            if p.outside != 0u32 {
+                for i in 0u64..20u64 {
+                    if (p.outside & (1u32 << (12u32 + i.to_u32()))) != 0u32 { lanes[16u64 + i] |= bit }
+                }
+            }
+        }
+        for i in 0u64..68u64 { c.finer.push(CellWord { of: lanes[i] }) }
+        offset = finish
+    }
+}
+
+/// A filtered column already has two independent addresses. All 64 children
+/// can refer to one combined list without changing the encoded receiver tags.
+priv fn PaintColumns.free_lists(
+    mut c: PaintColumns, prints: [Footprint], spans: [[u64; 4]], first: u64, origin: u64,
+    combined: u32, tags: u32, total: u64, selected: bool,
+) {
+    let sizes = [0u32; 64]
+    for k in 0u64..spans.len() {
+        if prints[c.words[first + k].of.to_u64()].target != 0u32 { continue }
+        let span = spans[k]
+        for j in span[2]..span[3] + 1u64 {
+            for i in span[0]..span[1] + 1u64 { sizes[j * 8u64 + i] += 1u32 }
+        }
+    }
+    let next = [0u64; 64]
+    let base = c.finer.len()
+    c.finer.reserve(total)
+    if selected { c.selection_words(prints, spans, first) }
+    let start = c.finer.len()
+    for _ in start..base + total { c.finer.push(CellWord { of: 0u32 }) }
+    let header = if selected { 4u64 } else { 3u64 }
+    let flags = if selected { FILTERED_COLUMN | SELECTED_COLUMN } else { FILTERED_COLUMN }
+    for slot in 0u64..64u64 {
+        let at = origin + (slot / 8u64) * ACROSS + slot % 8u64
+        c.finer[at].of = flags | (start.to_u32() << LENGTH_BITS) | (combined & LIST_LIMIT)
+        c.finer[start].of = tags
+        c.finer[start + 1u64].of = ((start + header).to_u32() << LENGTH_BITS) | sizes[slot]
+        c.finer[start + 2u64].of = combined
+        if selected { c.finer[start + 3u64].of = base.to_u32() }
+        next[slot] = start + header
+        start = next[slot] + sizes[slot].to_u64()
+    }
+    for k in 0u64..spans.len() {
+        let id = c.words[first + k].of
+        if prints[id.to_u64()].target != 0u32 { continue }
+        let span = spans[k]
+        for j in span[2]..span[3] + 1u64 {
+            for i in span[0]..span[1] + 1u64 {
+                let slot = j * 8u64 + i
+                c.finer[next[slot]].of = id | prints[id.to_u64()].outside
+                next[slot] += 1u64
             }
         }
     }
@@ -317,7 +429,7 @@ priv fn PaintColumns.receiver_lists(
                 let base = 9u64 * (8u64 * j + i)
                 for cursor in base..base + 9u64 {
                     if next[cursor] == 0u32 { continue }
-                    c.finer[next[cursor].to_u64()].of = id
+                    c.finer[next[cursor].to_u64()].of = if cursor == base { id | prints[id.to_u64()].outside } else { id }
                     next[cursor] += 1u32
                 }
             }

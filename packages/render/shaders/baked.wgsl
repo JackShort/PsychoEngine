@@ -10,8 +10,8 @@ var<private> baked_light:BakedLight;
 var<private> baked_here:bool;
 fn baked_vertex(o:ptr<function,Varying>,inst:u32,index:u32){
     let custom=model_instances[inst].custom_mat;
-    // Materials that move vertices keep another number here.
-    if custom.w==0u||(custom.z&16u)!=0u{return;}
+    // Materials that move vertices and pieces that are moved before all passes keep another number here.
+    if custom.w==0u||(custom.z&16u)!=0u||row_moved(model_instances[inst]){return;}
     let at=index-baked_uv[0];
     if at>=baked_uv[1]{return;}
     let c=baked_uv[4u+at];

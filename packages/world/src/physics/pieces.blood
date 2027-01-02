@@ -93,7 +93,7 @@ pub fn Physics.insert_piece(
     check_owner(owner, id)?
     w.insert(id, body, translation, rotation)?
     let (_, at) = w.find_body(id)
-    let own = w.entries[at].edit()
+    let own = w.edit_row(at)
     own[0u64].owner = .Some(owner.clone())
     .Ok(())
 }
@@ -177,8 +177,9 @@ pub fn Physics.remove_pieces(mut w: Physics, ids: [str]) -> Result<(), str> {
         if !piece { return .Err("${ids[i]} is no piece") }
         gone[at] = true
     }
-    for i in 0u64..w.config.joints.len() {
-        let j = w.config.joints[i]
+    let joints: view Vec<Joint> = w.config.joints.view()
+    for i in 0u64..joints.len() {
+        let j = joints[i]
         if w.is_marked(gone.view_of(), j.a) { return .Err("${j.a}: a jointed body cannot leave a streamed region") }
         if w.is_marked(gone.view_of(), j.b) { return .Err("${j.b}: a jointed body cannot leave a streamed region") }
     }
@@ -202,8 +203,9 @@ pub fn Physics.remove_many(mut w: Physics, ids: [str]) -> Result<(), str> {
         if known { gone[at] = true }
         else if missing is .None { missing = .Some(ids[i].clone()) }
     }
-    for i in 0u64..w.config.joints.len() {
-        let j = w.config.joints[i]
+    let joints: view Vec<Joint> = w.config.joints.view()
+    for i in 0u64..joints.len() {
+        let j = joints[i]
         if w.is_marked(gone.view_of(), j.a) { return .Err("${j.a}: a jointed body cannot leave a streamed region") }
         if w.is_marked(gone.view_of(), j.b) { return .Err("${j.b}: a jointed body cannot leave a streamed region") }
     }
@@ -235,8 +237,9 @@ pub fn Physics.replace_own_solids(mut w: Physics, move all: Vec<Remains>) -> Res
 }
 
 priv fn Physics.is_jointed(w: Physics, id: str) -> bool {
-    for i in 0u64..w.config.joints.len() {
-        if w.config.joints[i].a == id || w.config.joints[i].b == id { return true }
+    let joints: view Vec<Joint> = w.config.joints.view()
+    for i in 0u64..joints.len() {
+        if joints[i].a == id || joints[i].b == id { return true }
     }
     false
 }
@@ -318,6 +321,7 @@ priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<()
         entry.owner = .Some(entity.clone())
         w.note_entry_removed(at)
         w.entries[at] = std.Cow.new(move entry)
+        w.mark_row(at)
         w.remember_change(entity, move change)
     }
     if count > news.len() { w.forget_places() }
@@ -326,7 +330,7 @@ priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<()
         let entity = all[of].entity.clone()
         w.insert(entity, body, translation, rotation)?
         let (_, at) = w.find_body(entity)
-        let own = w.entries[at].edit()
+        let own = w.edit_row(at)
         own[0u64].owner = .Some(entity.clone())
         w.remember_change(entity, .None)
     }
@@ -375,7 +379,7 @@ pub fn Physics.return_own(
     if w.replace_own(entity, body, translation, rotation)? {
         let (known, at) = w.find_body(entity)
         if known {
-            let own = w.entries[at].edit()
+            let own = w.edit_row(at)
             own[0u64].owner = .None
         }
     }
@@ -452,8 +456,9 @@ fn Physics.resized(mut w: Physics, at: u64) {
     let marked = w.no_marks()
     marked[at] = true
     w.let_go(marked.view_of(), true)
-    for j in 0u64..w.config.joints.len() {
-        if w.config.joints[j].a != id && w.config.joints[j].b != id { continue }
+    for j in 0u64..w.config.joints.view().len() {
+        let joints: view Vec<Joint> = w.config.joints.view()
+        if joints[j].a != id && joints[j].b != id { continue }
         if j < w.joint_impulses.len() {
             w.joint_impulses[j] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
         }
@@ -532,7 +537,7 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
             if entry.pose.support is .Some(id) { w.is_gone(gone, names, id) } else { false }
         }
         if stood {
-            let own = w.entries[i].edit()
+            let own = w.edit_row(i)
             own[0u64].pose.support = .None
             own[0u64].pose.grounded = false
         }
@@ -543,7 +548,7 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
             if entry.pose.frame is .Some(id) { w.is_gone(gone, names, id) } else { false }
         }
         if rode {
-            let own = w.entries[i].edit()
+            let own = w.edit_row(i)
             own[0u64].pose.frame = .None
         }
         let released = stood || rode
@@ -553,7 +558,7 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
         }
         if next is .Some(_) {
             released = true
-            let own = w.entries[i].edit()
+            let own = w.edit_row(i)
             own[0u64].pose.movement = move next
         }
         let wheel_count = w.entries[i].view().pose.wheels.len()
@@ -564,7 +569,7 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
             }
             if clear_w {
                 released = true
-                let own = w.entries[i].edit()
+                let own = w.edit_row(i)
                 own[0u64].pose.wheels[wi].hit = .None
             }
         }
