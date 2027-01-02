@@ -14,8 +14,7 @@ struct HostChecks {
     compiled: std.Set<str>
     /// Why it has not seen the others
     why_not: str
-    /// The interface with the fonts and pictures of the folder, `.None` without a folder, or why it cannot be packed
-    screens: Result<Option<CookedUiResult>, str>
+    screens: GameScreens
     /// The compiled rules, if the check can play with them
     program: Vec<EngineCompiledSession> = []
     /// The clips in the files of models whose records lack one that the scene plays
@@ -23,7 +22,7 @@ struct HostChecks {
 }
 
 fn HostChecks.none() -> HostChecks {
-    HostChecks { faults: GameFaults.new(), compiled: std.Set.new<str>(), why_not: "This check ran without the compiler.", screens: .Ok(.None) }
+    HostChecks { faults: GameFaults.new(), compiled: std.Set.new<str>(), why_not: "This check ran without the compiler.", screens: GameScreens.unseen() }
 }
 
 /// `qa.check` with the folder of the project and the compiler.
@@ -54,6 +53,7 @@ needs { Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, 
         }
         host.compiled.insert(project.game.rules.clone())
     }
+    svc.load_menu(p, project, mut host.screens)
     svc.check_project(revision, args, host)
 }
 
@@ -61,7 +61,7 @@ priv fn EngineService.host_checks(svc: EngineService, p: Project) -> HostChecks 
     let host = HostChecks.none()
     let game = value_or_empty(p.files, "game.json")
     if p.scripts_together(game) { compile_together(p, game, mut host) } else { compile_each(p, mut host) }
-    host.screens = svc.packed_interface(p)
+    host.screens.packed = svc.packed_interface(p)
     if svc.folder is .Some(folder) {
         let asked = models_without_their_clip(p)
         for i in 0u64..p.assets.len() {
@@ -82,7 +82,7 @@ priv fn EngineService.host_checks(svc: EngineService, p: Project) -> HostChecks 
     move host
 }
 
-/// The interface with the files that it needs (`HostChecks.screens`)
+/// The interface with the files that it needs (`GameScreens.packed`)
 fn EngineService.packed_interface(svc: EngineService, p: Project) -> Result<Option<CookedUiResult>, str> needs { Errands } {
     let .Some(folder) = svc.folder else { return .Ok(.None) }
     match Errands.pack_interface(folder.root, p) { .Ok(packed) => .Ok(move packed), .Err(why) => .Err(why.message.clone()) }
@@ -159,7 +159,7 @@ fn EngineService.check_project(svc: EngineService, revision: str, args: std.json
         if p.scripts.key_at(i) is .Some(id) && p.scripts.val_at_view(i) is .Some(source) { let _ = words.insert(id.to_owned(), script_words(source)) }
     }
 
-    let (played, navigation) = svc.play_to_check_project(p, game, host, mut faults)
+    let (played, navigation) = svc.play_to_check_project(p, game, mut host, mut faults)
     for i in 0u64..host.program.len() { host.program[i].close() }
     let before_references = faults.len()
     check_parts(p, mut faults)
@@ -182,7 +182,8 @@ fn EngineService.check_project(svc: EngineService, revision: str, args: std.json
     let controls = counts_of(bindings, faults.len() - before_controls)
 
     let before_interface = faults.len()
-    let (used, opened) = check_interface(p, std.mem.replace(mut host.screens, Result<Option<CookedUiResult>, str>.Ok(.None)), mut faults)
+    let (used, opened) = check_interface(p, mut host.screens, mut faults)
+    host.screens.close()
     let interface_counts = counts_of(used, faults.len() - before_interface)
     set_member(mut interface_counts, "screens", std.json.Value.from_u64(opened))
 

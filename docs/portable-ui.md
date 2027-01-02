@@ -593,7 +593,7 @@ What one frame shows has to fit into 16 pages, and a glyph with its border into 
 
 `unfit` gives the largest glyph that found no room on that screen and the largest free space that was left, as width and height in texels with the one-pixel border. Use fewer and smaller sizes on one screen, or show less at once. `ui.test` reports the same values in `draw.unfit`, and leaves the field out when every glyph has a place. To repeat one screen, call `ui.test` with the listed `phase` in `model`, `viewport:{pixelRatio:3}` and an `activate` input for each control in `opened`, then read `draw.dropCount`.
 
-The check starts from each player phase with the project's opening state at 1280 × 720 and presses up to 64 controls per phase, at most four deep. It does not play the game. Use `ui.test` with a `run` or your own `model` for screens that need progress, world-anchored text, other window sizes, themes, languages or larger text. The web player draws at a ratio of at most 2. The desktop player uses the display's own ratio.
+The check starts from each player phase at 1280 × 720 and presses up to 64 controls per phase, at most four deep. All phases get the project's opening state. Only `qa.check` plays a second first and gives what the rules show then to `playing`, `paused` and `result`. It opens a compiled menu as well, which `build.create` and `pe export` do not. Use `ui.test` with a `run` or your own `model` for screens that need more progress, world-anchored text, other window sizes, themes, languages or larger text. The web player draws at a ratio of at most 2. The desktop player uses the display's own ratio.
 
 ## Browser verification
 
