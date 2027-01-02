@@ -1,0 +1,82 @@
+/// Pictures and fonts for an interface, from an acquired Fab source.
+namespace pe_importers
+
+priv fn interface_refused(e: interface.UiError) -> pe_plugin.PluginError { pe_plugin.refused("import_failed", e.message(), "{}") }
+
+/// A picture stays as it came, after it was read once. A font becomes masks of its letters with the metadata of their
+/// layout, so that a game never ships the outlines that its license protects.
+fn stage_fab_interface(
+    mut ctx: pe_plugin.AuthorCtx, id: str, digest: str, raw: [u8], settings: std.json.Value, args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    let font = mo_json_str(args, "kind", "") == "font"
+    if !world.valid_id(id) || pe_codec.digest(raw) != digest || !settings.is_object() {
+        fail pe_plugin.refused("invalid_request", "invalid asset ID, source digest or settings", "{}")
+    }
+    if settings is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            if key == "file" || key == "kind" || (font && key == "pixelsPerEm") || fab_protected_setting(key) { continue }
+            fail pe_plugin.refused("invalid_request", if font { "settings.${key}: a font takes file and pixelsPerEm" } else { "settings.${key}: a picture of an interface takes only file" }, "{}")
+        }
+    }
+    let (source, catalogued) = fab_source_record(mut ctx, digest, settings, args)?
+    let endings: [str; 2] = if font { [".ttf", ".otf"] } else { [".png", ".svg"] }
+    let what = if font { "a font" } else { "a picture of an interface" }
+    let name = mo_json_str(source, "file", "")
+    let chosen = mo_json_opt_str(settings, "file")?
+    let packed = Vec.new<u8>()
+    if bytes_starts_with_str(raw, "PK") {
+        let (found, data) = match pe_codec.archive_pick(raw, endings, chosen, what) { .Ok(member) => move member, .Err(why) => fail pe_plugin.refused("import_failed", why, "{}") }
+        name = move found
+        packed = move data
+    } else {
+        let fits = ascii_lower(name).ends_with(endings[0u64]) || ascii_lower(name).ends_with(endings[1u64])
+        if !fits || (chosen is .Some(wanted) && wanted != name) { fail pe_plugin.refused("import_failed", "${name} is no file for ${what}", "{}") }
+    }
+    let file: [u8] = if packed.is_empty() { raw } else { packed.view_of() }
+
+    let report = std.json.object()
+    let (format, made) = if font {
+        let em = match settings.get_view("pixelsPerEm") {
+            .Some(v) if !(v is .Null) => match v.as_u64() { .Some(n) if n >= 32u64 && n <= 192u64 => n, _ => fail pe_plugin.refused("invalid_request", "settings.pixelsPerEm is a whole number from 32 to 192", "{}") }
+            _ => 96u64
+        }
+        let masks = interface.bake_glyph_atlas(file, em.to_u16()) catch { e => fail interface_refused(e) }
+        if masks.len() > 8u64 * 1024u64 * 1024u64 { fail pe_plugin.refused("import_failed", "The prepared font has ${masks.len()} bytes, and 8 MiB are the most. Choose a smaller settings.pixelsPerEm", "{}") }
+        let fonts = interface.Fonts.empty()
+        fonts.add("face", masks.clone()) catch { e => fail interface_refused(e) }
+        report.push("kind", j_str("font"))
+        let faces: view Vec<interface.Font> = fonts.faces.view()
+        report.push("glyphs", j_u64(faces[0u64].info.num_glyphs.to_u64()))
+        report.push("pixelsPerEm", j_u64(em))
+        report.push("outlines", j_bool(false))
+        ("glyphs", move masks)
+    } else {
+        let png = ascii_lower(name).ends_with(".png")
+        let image = (if png { interface.ImageAsset.from_png(name, file)? } else { interface.ImageAsset.from_svg(name, file)? }) catch { e => fail interface_refused(e) }
+        report.push("kind", j_str("image"))
+        report.push("size", j_list([j_u64(image.size[0u64].to_u64()), j_u64(image.size[1u64].to_u64())]))
+        let copy = Vec.with_capacity<u8>(file.len())
+        copy.push_bytes(file)
+        (if png { "png" } else { "svg" }, move copy)
+    }
+    report.push("bytes", j_u64(made.len()))
+    let said = report.finish()
+    let kept = std.json.object()
+    kept.push("file", j_str(name))
+    kept.push("interface", j_bool(true))
+    if font { if settings.get_view("pixelsPerEm") is .Some(em) { kept.push("pixelsPerEm", em.to_owned()) } }
+    kept.push("report", said.clone())
+    kept.push("provenance", source)
+    let length = made.len()
+    let hash = if mo_json_bool(args, "dryRun", false) { pe_codec.digest(made.view_of()) } else { ctx.keep(format, move made) }
+    let record = imp_build_asset_record_val(hash, length, mo_json_str(source, "seller", ""), fab_record_license(source, catalogued), catalogued, kept.finish(), format)
+    ctx.write("assets/${id}.asset.json", encode_json_val(record))
+    let details = std.json.object()
+    details.push("id", j_str(id))
+    details.push("asset", record)
+    details.push("source", match source.get_view("uid") { .Some(uid) => uid.to_owned(), .None => .Null })
+    details.push("report", said)
+    if font { details.push("modifications", j_str("Converted into masks of its letters, without the outlines")) }
+    encode_json_val(details.finish())
+}

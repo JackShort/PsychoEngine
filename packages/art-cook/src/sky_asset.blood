@@ -15,37 +15,7 @@ pub const SKY_ENDINGS: [str; 5] = [".exr", ".hdr", ".jpg", ".jpeg", ".png"]
 /// Whether a file with this ending, in small letters and without its dot, is a sky and nothing else.
 pub fn only_a_sky(ending: str) -> bool { ending == "exr" || ending == "hdr" || ending == "sky" }
 
-priv const LARGEST_SOURCE: u64 = 1024u64 * 1024u64 * 1024u64
-
 priv fn sky_wrong(why: str) -> art.ArtError { art.ArtError.InvalidData(why.clone()) }
-
-priv fn is_sky_name(name: str) -> bool {
-    let low = std.text.ascii_lower_str(name)
-    for e in SKY_ENDINGS { if low.ends_with(e) { return true } }
-    false
-}
-
-/// The one picture of an archive, or the one with this name.
-priv fn sky_of_archive(raw: [u8], chosen: Option<str>) -> (str, Vec<u8>) fails { art.ArtError } {
-    let entries = match pe_codec.archive_entries(raw, 65535u64, LARGEST_SOURCE, 8u64 * LARGEST_SOURCE) { .Ok(e) => move e, .Err(why) => fail sky_wrong(why) }
-    let names = Vec.new<str>()
-    let at: Option<u64> = .None
-    for i in 0u64..entries.len() {
-        if !is_sky_name(entries[i].name) { continue }
-        if chosen is .Some(name) && entries[i].name != name { continue }
-        names.push(entries[i].name.clone())
-        at = .Some(i)
-    }
-    let .Some(i) = at else {
-        fail sky_wrong(if chosen is .Some(name) { "The archive has no picture ${name}, which settings.file names." } else { "The archive has no picture for a sky: no .exr, .hdr, .jpg or .png." })
-    }
-    if names.len() > 1u64 {
-        let list = names[0u64].clone()
-        for k in 1u64..std.num.min(names.len(), 8u64) { list = "${list}, ${names[k]}" }
-        fail sky_wrong("The archive has ${names.len()} pictures. Name one in settings.file: ${list}${if names.len() > 8u64 { " ..." } else { "" }}")
-    }
-    match entries[i].decode(raw) { .Ok(data) => (entries[i].name.clone(), move data), .Err(why) => fail sky_wrong(why) }
-}
 
 priv fn rounded(x: f32) -> std.json.Value {
     let v = x.to_f64()
@@ -83,7 +53,9 @@ pub fn import_sky_asset(name: str, raw: [u8], settings: std.json.Value) -> SkyAs
         art.push_slice(mut bytes, raw)
         (move bytes, name.clone(), fine)
     } else {
-        let (from, bytes) = if raw.len() > 4u64 && art.starts_with4(raw, 80u8, 75u8, 3u8, 4u8) { sky_of_archive(raw, chosen)? } else {
+        let (from, bytes) = if raw.len() > 4u64 && art.starts_with4(raw, 80u8, 75u8, 3u8, 4u8) {
+            match pe_codec.archive_pick(raw, SKY_ENDINGS, chosen, "a sky") { .Ok(found) => move found, .Err(why) => fail sky_wrong(why) }
+        } else {
             if chosen is .Some(wanted) && wanted != name { fail sky_wrong("settings.file names a picture in an archive, and ${name} is none.") }
             (name.clone(), Vec.new<u8>())
         }

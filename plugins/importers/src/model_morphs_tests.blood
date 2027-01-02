@@ -1225,6 +1225,43 @@ test "fab.import makes a sky of a measured picture, also out of an archive" {
     assert approx_f32(light.radiance[0u64].x, 1.566f32, 0.02f32) && approx_f32(light.diffuse[0u64].x, 1.566f32, 0.02f32)
 }
 
+test "fab.import brings a picture and a font for an interface" {
+    provide { std.sys.SystemFs } {
+        let ap = ImportersAuthorPlugin.new()
+        let reg = pe_plugin.CommandRegistry.new()
+        pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+        let store = TestProjectStore.new()
+        let svg = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"16\"><rect width=\"24\" height=\"16\" fill=\"#ff8800\"/></svg>")
+        let png = art.png_encode_rgba(Vec.filled<u8>(4u64 * 6u64 * 4u64, 200u8).view_of(), 6u32, 4u32)?
+        let face = std.sys.Fs.read("tests/fixtures/folio.ui/Hack-Regular.ttf")?
+        let outlines = face.len()
+        let digest = store.put_blob("raw", build_stored_zip([("icons/flag.svg", svg.clone()), ("icons/map.png", png.clone()), ("fonts/Hack.ttf", move face)]))
+        store.put_file("fab/sources.json", "[{\"digest\":\"$digest\",\"file\":\"menu.zip\",\"uid\":\"menu-uid\",\"seller\":\"Test studio\",\"license\":\"CC-BY\"}]")
+        let brought = |mut store: TestProjectStore, id: str, kind: str, settings: str| -> Result<(std.json.Value, Vec<u8>), pe_plugin.PluginError> {
+            match try store.run_cmd(ap, reg, "fab.import", "{\"id\":\"$id\",\"kind\":\"$kind\",\"digest\":\"$digest\",\"settings\":$settings}") { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            let rec = imp_json_parse(store.get_record("assets/$id.asset.json") ?? "{}")
+            .Ok((rec.clone(), store.get_blob(mo_json_str(rec, "digest", "")) ?? []))
+        }
+        let refused = |answer: Result<(std.json.Value, Vec<u8>), pe_plugin.PluginError>| -> str { match answer { .Err(.Refused { message, .. }) => message.clone(), .Err(_) => "another error", .Ok(_) => "" } }
+
+        assert ge_str_contains(refused(brought(mut store, "flag", "image", "{}")), "icons/flag.svg, icons/map.png")
+        let (flag, flag_bytes) = brought(mut store, "flag", "image", "{\"file\":\"icons/flag.svg\"}")?
+        // Drawn at twice its size, as `asset.import` does it.
+        assert mo_json_str(flag, "format", "") == "svg" && flag_bytes == svg && ge_str_contains(encode_json_val(flag), "\"size\":[48,32]")
+        let (map, map_bytes) = brought(mut store, "map", "image", "{\"file\":\"icons/map.png\"}")?
+        assert mo_json_str(map, "format", "") == "png" && map_bytes == png && ge_str_contains(encode_json_val(map), "\"interface\":true")
+        assert ge_str_contains(refused(brought(mut store, "map", "image", "{\"file\":\"icons/map.png\",\"pixelsPerEm\":64}")), "pixelsPerEm")
+
+        // A font is the only one in the archive. Its outlines stay out of the project.
+        let (font, font_bytes) = brought(mut store, "face", "font", "{\"pixelsPerEm\":32}")?
+        assert mo_json_str(font, "format", "") == "glyphs" && !font_bytes.is_empty() && !pe_codec.digest(font_bytes.view_of()).is_empty()
+        assert ge_str_contains(encode_json_val(font), "\"outlines\":false") && ge_str_contains(encode_json_val(font), "\"uid\":\"menu-uid\"")
+        let fonts = interface.Fonts.empty()
+        assert (try fonts.add("face", move font_bytes)).is_ok() && fonts.faces.view()[0u64].info.num_glyphs > 100u16 && outlines > 0u64
+        assert ge_str_contains(refused(brought(mut store, "face", "font", "{\"pixelsPerEm\":20}")), "32 to 192")
+    }
+}
+
 test "prototype importer stages a real Fab packet and preserves the acquired provenance" {
     let ap = ImportersAuthorPlugin.new()
     let reg = pe_plugin.CommandRegistry.new()
