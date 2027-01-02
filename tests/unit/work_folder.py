@@ -2,6 +2,7 @@
 """scripts/work_folder.py: a test run has a work folder of its own, and nothing of it stays behind."""
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -39,9 +40,9 @@ SCRIPT_FOLDERS = 'import os; print(os.environ["PE_SCRIPT_CACHE"], os.environ["PE
 
 class WorkFolder(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(prefix="work folder ", ignore_cleanup_errors=True)
-        self.addCleanup(folder.cleanup)
-        self.home = Path(folder.name).resolve()
+        folder = tempfile.mkdtemp(prefix="work folder ")
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        self.home = Path(folder).resolve()
         self.own = self.home / ".blood"
         # A test run around this one has set some of them.
         self.env = {k: v for k, v in os.environ.items() if k not in ("_PE_WORK_FOLDER", "PE_SCRIPT_CACHE", "PE_SCRIPT_TEST_CACHE")}

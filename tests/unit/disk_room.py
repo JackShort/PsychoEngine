@@ -2,6 +2,7 @@
 """scripts/disk_room.py: a run ends with a plain message, and with everything it started, when the disk runs low."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,9 +30,9 @@ for turn in range(600):
 
 class DiskRoom(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(prefix="disk room ", ignore_cleanup_errors=True)
-        self.addCleanup(folder.cleanup)
-        self.base = Path(folder.name)
+        folder = tempfile.mkdtemp(prefix="disk room ")
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        self.base = Path(folder)
 
     def start(self, room, look):
         """Python that fakes the free bytes. `room` is an expression for them."""
