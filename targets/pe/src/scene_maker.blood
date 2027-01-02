@@ -1,0 +1,359 @@
+/// `scene.build`: the scene, the settings and the files that the code of a scene says, with what was changed by hand
+/// (`docs/scene-recipes.md`).
+///
+/// A scene can have tens of thousands of things, and most builds come after a change of one. The code runs as a whole, which
+/// takes little. From then on a thing counts as its print: what the code says of it, what was made of that and what
+/// stands in the scene each have one (`packages/scene-edits/src/list.blood`). Only what is new is made, laid out and read.
+/// The checks at the end see the whole game, as after any other edit.
+namespace pe
+
+/// Goes up when the engine makes something else of the same code. Scenes from before are then made anew as a whole.
+priv const MAKER: u64 = 1u64
+
+/// The next state of the project, what has changed in it, and the answer of the command.
+struct SceneDone { next: engine.Project, rows: Vec<engine.ChangeRow>, reply: str }
+
+/// A thing as the scene holds it, as JSON without spaces.
+struct Piece { json: str, print: str }
+
+/// The first if it is there, or the other.
+fn either<T>(move a: Option<T>, move b: Option<T>) -> Option<T> { if a is .Some(_) { a } else { b } }
+
+fn piece_of(v: std.json.Value) -> Piece { let json = std.json.encode<std.json.Value>(v); Piece { print: scene_edits.print_of(json), json } }
+
+/// What is new for this build.
+struct Fresh {
+    /// The things of the code in their order, and the print of what it says of each
+    ids: Vec<str>, said: Map<str, str>
+    /// The numbers of those that are made anew
+    anew: Vec<u64>
+    /// What the code made of things that only somebody's hand has changed
+    known: Map<str, std.json.Value>
+    /// The settings, the prefabs and the built models stay as they are.
+    settled: bool
+    /// The IDs of the built models, and of the things with a form of their own
+    stands: Vec<str>, formed: Set<str>
+    /// Five prints that say what the build depends on: the engine, the files of the project, the settings of the code, its
+    /// built models, and its ground
+    inputs: str
+}
+
+/// The whole of `scene.build`, from a revision to the next one.
+fn build_scene(mut svc: engine.EngineService, bundle: StockPluginBundle, root: str, sess: Option<engine.Session>, args: std.json.Value, payload: str, at: str) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    let old = svc.store.read_revision(at)?
+    svc.store.keep_read(at, old)
+    let files = scene_edits.recipe_files(old.game.scene)
+    let code = scene_program(old, root, args, files)?
+    let done = match make_scene(svc, bundle, root, args, at, old, files, code) { .Ok(d) => d, .Err(f) => return .Err(code.placed(f)) }
+    let SceneDone { next, rows, reply } = move done
+    let Some(s) = sess else {
+        if engine.j_opt_bool(args, "dryRun", false) { return .Ok(reply) }
+        return .Err(engine.EngineFault.new("session_required", "Only a session can change the project. Without one, `dryRun` shows what `scene.build` would do."))
+    }
+    commit_plugin_changes(mut svc, s, "scene.build", args, payload, at, old, next, reply, false, true, .Some(rows), true)
+}
+
+/// What the words of the code mean, which another engine may see otherwise.
+priv fn print_of_words() -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u64_le(MAKER); h.update_str(engine.ENGINE_VERSION)
+    for (name, text) in SCENE_RECIPE_FILES { h.update_str(name); h.update_str(text) }
+    h.finish_hex()[..32u64].clone()
+}
+
+/// The files that a build reads but does not make: models, sounds, scripts and what the engine notes in `game.json`.
+fn print_of_others(p: engine.Project, files: scene_edits.RecipeFiles, built: scene_edits.Built, game: std.json.Value) -> str {
+    let (h, made) = (pe_codec.Blake3Hasher.new(), Set.new<str>())
+    for path in built.paths() { made.insert(path.clone()) }
+    for path in [files.source.clone(), files.built.clone(), files.edits.clone(), files.scene.clone(), "game.json", "game.lock"] { made.insert(path.clone()) }
+    for i in 0u64..p.files.files.len() {
+        let (.Some(path), .Some(file)) = (p.files.files.key_at(i), p.files.files.val_at_view(i)) else { continue }
+        if made.contains(path) || (path.starts_with("recipes/") && scene_edits.in_program(path, file.text)) { continue }
+        h.update_u64_le(path.len()); h.update_str(path)
+        h.update_u64_le(file.text.len()); h.update_str(file.text)
+    }
+    h.update_str(std.json.encode(scene_edits.bare_game(game)))
+    h.finish_hex()[..32u64].clone()
+}
+
+/// The code of the scene, run to its end. Its mistakes end the build, with the line of the first one.
+priv fn run_scene_code(root: str, source: str) -> Result<ReportText, engine.EngineFault> needs { engine.Errands } {
+    let none = || scene_refused("recipe_failed", "The recipe ended without a scene.", "{}")
+    let told = match engine.Errands.run(root, .Script { library: "scene_recipe", source: source.clone(), input: "{}" }) {
+        .Text { text } => text.clone()
+        .Refused { code, message, details } => return .Err(scene_refused(code, message, details))
+        _ => return .Err(none())
+    }
+    let .Some(r) = ReportText.of(told) else { return .Err(none()) }
+    let all = r.head.mistakes
+    if all.is_empty() { return .Ok(r) }
+    let first = all[0u64]
+    let place = match first.line { .Some(l) => "Line $l: ", .None => "" }
+    let more = if all.len() > 1u64 { " There are ${all.len() - 1u64} more, see `mistakes`." } else { "" }
+    let about = pe_modeler.Fields.new()
+    about.put("mistakes", all)
+    if !r.head.logs.is_empty() { about.put("logs", r.head.logs) }
+    if first.line is .Some(l) { about.put("line", l) }
+    if !first.fix.is_empty() { about.put("fix", first.fix) }
+    .Err(scene_refused(first.code, "$place${first.message}$more", about.text()))
+}
+
+/// What the code made of a thing the last time, if the scene or the built file still has it.
+fn original_of(id: str, was: scene_edits.Built, scene: scene_edits.SceneText) -> Option<std.json.Value> {
+    if was.kept.lookup(id) is .Some(it) { return .Some(it) }
+    let (.Some(p), .Some(at)) = (was.prints.lookup(id), scene.places.lookup(id)) else { return .None }
+    if scene.spots[at].print == p.made { scene.thing(id) } else { .None }
+}
+
+/// A refusal with the line of the thing or the setting that it speaks of. `entities` are the IDs of the scene that was
+/// refused.
+fn told_at_line(f: engine.EngineFault, lines: [Option<u32>], r: ReportText, entities: [str]) -> engine.EngineFault {
+    let things: Vec<scene_recipe.Thing> = []
+    for i in 0u64..r.head.things { if r.line_of_thing(i) is .Some(l) { things.push(scene_recipe.Thing { id: r.id(i), name: "", at: [0.0, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0, 1.0, 1.0], line: .Some(l) }) } }
+    let report = scene_recipe.Report { things, places: [p.clone() for p in r.head.places] }
+    engine.plugin_error_to_fault(pe_modeler.at_line(f.code, f.message, f.detail_json, lines, report, entities))
+}
+
+/// Compares what the code says with what the last build has noted.
+priv fn what_is_new(r: ReportText, was: scene_edits.Built, scene: scene_edits.SceneText, hand: scene_edits.HandEdits, words: str, others: str, all: bool, resets: bool) -> Result<Fresh, engine.EngineFault> {
+    let out = Fresh { ids: [], said: Map.new<str, str>(), anew: [], known: Map.new<str, std.json.Value>(), settled: false, stands: [], formed: Set.new<str>(), inputs: "" }
+    let (built, made) = ("\"${scene_recipe.BUILT}\":", "\"${scene_recipe.MADE}\":")
+    let models = pe_codec.Blake3Hasher.new()
+    let standing = Set.new<str>()
+    for i in 0u64..r.head.things {
+        let (id, text) = (r.id(i), r.thing_text(i))
+        if id == "camera" || out.said.contains(id) {
+            return .Err(told_at_line(engine.EngineFault.with_detail("entity_exists", "entity already exists: $id", "{\"index\":0}"), [r.line_of_thing(i)], r, []))
+        }
+        if text.contains(built) { standing.insert(id.clone()); out.stands.push(id.clone()); models.update_str(text) }
+        if text.contains(made) { out.formed.insert(id.clone()) }
+        out.said.insert(id.clone(), scene_edits.print_of(text))
+        out.ids.push(id)
+    }
+    out.inputs = "$words $others ${scene_edits.print_of(r.rest_text())} ${models.finish_hex()[..32u64]} ${scene_edits.print_of(r.ground_text())}"
+    let (before, now) = ([part.clone() for part in was.inputs.split(" ")], [part.clone() for part in out.inputs.split(" ")])
+    let same = |k: u64| -> bool { !all && before.len() == now.len() && before[k] == now[k] }
+    let (same_words, same_files) = (same(0u64), same(0u64) && same(1u64))
+    let same_ground = same_files && same(4u64)
+    out.settled = same_files && same(2u64) && same(3u64)
+
+    // What somebody has changed since, or wants otherwise
+    let touched = Set.new<str>()
+    for id in hand.ids { touched.insert(id.clone()) }
+    for id in hand.removed { touched.insert(id.clone()) }
+    for id in was.ids {
+        let .Some(p) = was.prints.lookup(id) else { continue }
+        match scene.places.lookup(id) { .Some(at) if scene.spots[at].print == p.made => (), _ => touched.insert(id.clone()) }
+    }
+    // A built model and its parts are made together or not at all
+    for id in was.ids {
+        if !out.settled || !touched.contains(id) || out.said.contains(id) && !standing.contains(id) { continue }
+        if id == "camera" { continue }
+        if original_of(id, was, scene) is .None && (resets || scene.places.contains(id)) { out.settled = false }
+    }
+    for i in 0u64..out.ids.len() {
+        let id = out.ids[i]
+        let as_before = match was.prints.lookup(id) { .Some(p) => same_words && out.said.lookup(id) == .Some(p.said), .None => false }
+        let stays = as_before && (out.settled || !standing.contains(id)) && (same_ground || !out.formed.contains(id))
+        if stays && !touched.contains(id) { continue }
+        if stays && original_of(id, was, scene) is .Some(it) { out.known.insert(id.clone(), it); continue }
+        out.anew.push(i)
+    }
+    if out.settled {
+        for id in was.ids { if touched.contains(id) && !out.said.contains(id) && original_of(id, was, scene) is .Some(it) { out.known.insert(id.clone(), it) } }
+    }
+    .Ok(out)
+}
+
+/// What the code has made of the things and settings that are new.
+struct Made {
+    /// The things. One that is not in here stays as the scene has it.
+    things: Map<str, std.json.Value>
+    /// The parts of built models
+    parts: Vec<str>
+    /// The settings as the lines of a built file, and the same with the files as one tree. The tree is there only if
+    /// they are new.
+    settings: scene_edits.Row, tree: Option<scene_edits.Row>
+    prefabs: Option<std.json.Value>
+    models: Vec<str>
+    scripts: scene_edits.Row
+    told: Vec<(str, pe_modeler.Fields)>
+    by_ground: Vec<str>
+    spreads: Vec<scene_recipe.Spread>
+}
+
+priv fn as_engine<T>(move got: Result<T, pe_plugin.PluginError>) -> Result<T, engine.EngineFault> {
+    match move got { .Ok(v) => .Ok(v), .Err(e) => .Err(engine.plugin_error_to_fault(e)) }
+}
+
+/// Lets the modeler work until it has every answer that it needs.
+priv fn worked_out<T>(svc: engine.EngineService, bundle: StockPluginBundle, root: str, p: engine.Project, mut tools: pe_modeler.SceneTools, mut ctx: pe_plugin.AuthorCtx, work: |mut pe_modeler.SceneTools, mut pe_plugin.AuthorCtx| -> Result<T, pe_plugin.PluginError>) -> Result<T, engine.EngineFault> needs { engine.Errands } {
+    for _ in 0u64..65536u64 {
+        let got = work(mut tools, mut ctx)
+        if !(got is .Err(.Waiting)) { return as_engine<T>(move got) }
+        let .Some(ask) = ctx.take_open() else { return .Err(engine.EngineFault.new("plugin_error", "`scene.build` waits for nothing.")) }
+        let answer = if ask is .Record { path } { match p.record(path) { .Some(text) => pe_plugin.Answer.Text { text }, .None => pe_plugin.Answer.Nothing } }
+            else if ask is .Script { library, input, .. } && library == engine.TRIAL_STEPS { trial_with_commands(svc, bundle, root, p, input) }
+            else { engine.Errands.run(root, ask) }
+        ctx.answer(move ask, move answer)
+    }
+    .Err(engine.EngineFault.new("plugin_error", "`scene.build` asked for too many things."))
+}
+
+fn set_text(mut p: engine.Project, path: str, text: str) -> Result<(), engine.EngineFault> {
+    if p.files.set_text(path, text.clone()) is .Err(f) { return .Err(scene_refused(f.code, "${f.path} ${f.message}", "{}")) }
+    .Ok(())
+}
+
+/// The project with nothing of what the last build made: a scene with a camera, and a game that says nothing yet.
+priv fn empty_stage(old: engine.Project, files: scene_edits.RecipeFiles, was: scene_edits.Built, r: scene_recipe.Report, game: std.json.Value) -> Result<engine.Project, engine.EngineFault> {
+    let out = old.clone_project()
+    set_text(mut out, files.scene, scene_edits.blank_scene(old.game.scene))?
+    set_text(mut out, "game.json", std.json.encode(room_for(scene_edits.bare_game(game), r.settings)))?
+    for path in was.paths() { if out.files.files.contains(path) { let _ = out.files.remove(path) } }
+    // Materials are set by their own operations, which check them
+    for f in r.files { if !f.path.starts_with("material") { set_text(mut out, f.path, std.json.encode(f.value))? } }
+    .Ok(out)
+}
+
+/// The game with an object for each setting to go into, such as `pluginConfigs` for `pluginConfigs.vfx`.
+priv fn room_for(game: std.json.Value, settings: [scene_recipe.Setting]) -> std.json.Value {
+    let out = game.clone()
+    for s in settings {
+        let way = [part.clone() for part in s.field.split(".")]
+        out = with_room(out, way.view_of())
+    }
+    out
+}
+
+priv fn with_room(v: std.json.Value, way: [str]) -> std.json.Value {
+    if way.len() < 2u64 { return v.clone() }
+    let row = scene_edits.Row.of(v)
+    let inner = row.get(way[0u64]) ?? std.json.Value.Null
+    row.put(way[0u64], with_room(if inner is .Null { scene_edits.Row.new().value() } else { inner }, way[1u64..]))
+    row.value()
+}
+
+priv fn scene_with(rest: std.json.Value, move things: Vec<std.json.Value>) -> std.json.Value { scene_edits.json_with(rest, ["entities"], .Some(scene_edits.json_list(move things))) }
+
+/// The things that the water of the code names, such as the boat that it stays out of.
+priv fn named_by_water(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Object { keys, values } => for i in 0u64..keys.len() { if keys[i] == "follow" && values[i].as_str() is .Some(id) && !out.contains(id) { out.push(id) } else { named_by_water(values[i], mut out) } }
+        .List { items } => for i in 0u64..items.len() { named_by_water(items[i], mut out) }
+        _ => ()
+    }
+}
+
+/// Makes what is new in a game with nothing else in it. The operations are those of `scene.patch`, so an edit with that
+/// command compares with what is here.
+priv fn make_new(svc: engine.EngineService, bundle: StockPluginBundle, root: str, at: str, old: engine.Project, files: scene_edits.RecipeFiles, game: std.json.Value, r: ReportText, was: scene_edits.Built, fresh: Fresh, scene: scene_edits.SceneText) -> Result<Made, engine.EngineFault> needs { engine.Errands } {
+    let things: Vec<scene_recipe.Thing> = []
+    for i in fresh.anew { if r.thing(i) is .Some(t) { things.push(t) } }
+    let patterns: Vec<scene_recipe.Thing> = if fresh.settled { [] } else { r.patterns() }
+    let shaped = !r.head.spreads.is_empty() || fresh.anew.any({ i => fresh.formed.contains(fresh.ids[i]) }) || patterns.any({ t => t.components.any({ c => std.json.encode(c.value).contains("\"${scene_recipe.MADE}\":") }) })
+    let said = scene_recipe.Report { things: [t.clone() for t in things], camera: r.head.camera.clone(), spreads: [s.clone() for s in r.head.spreads] }
+    for t in patterns { said.things.push(t.clone()) }
+    if !fresh.settled || shaped { said.settings = r.settings(); said.files = r.files() }
+
+    let stage = empty_stage(old, files, was, said, game)?
+    let (tools, ctx) = (pe_modeler.SceneTools.new(), svc.trial_ctx(old, at))
+    let by_ground = pe_modeler.on_ground_in(said)
+    for id in names_in_told(was, "spreads") { if fresh.formed.contains(id) && !by_ground.contains(id) { by_ground.push(id.clone()) } }
+    if shaped { said = worked_out<scene_recipe.Report>(svc, bundle, root, staged(old, stage, files)?, mut tools, mut ctx, |mut t, mut c| try t.forms(mut c, said, files, game))? }
+
+    let steps = pe_modeler.Steps {}
+    if !fresh.settled { steps = as_engine<pe_modeler.Steps>(try pe_modeler.setting_steps(said, [t.clone() for t in said.things if !t.of.is_empty()]))? }
+    if said.camera is .Some(c) { let more = pe_modeler.camera_steps(c); for i in 0u64..more.ops.len() { steps.add(more.lines[i], more.ops[i].clone()) } }
+    let standing: Vec<pe_modeler.Standing> = []
+    for t in said.things {
+        if !t.of.is_empty() { continue }
+        steps.add(t.line, pe_modeler.create_step(t))
+        if !fresh.settled && pe_modeler.standing_of(t) is .Some(s) { standing.push(s) }
+    }
+    let got = match engine.make_steps(stage.files, steps.ops, false) { .Ok(g) => g, .Err(f) => return .Err(told_at_line(f, steps.lines, r, [])) }
+    let out = Made { things: Map.new<str, std.json.Value>(), parts: [], settings: was.settings.clone(), tree: .None, prefabs: .None, models: [m.clone() for m in was.models], scripts: scene_edits.Row.new(), told: [], by_ground, spreads: [s.clone() for s in said.spreads] }
+    for it in got.things { out.things.insert(engine.j_opt_str(it, "id") ?? "", it.clone()) }
+    if was.scene.get("prefabs") is .Some(p) { out.prefabs = .Some(p) }
+    let models = [id.clone() for id in fresh.stands]
+    if fresh.settled {
+        for id in was.ids { if !fresh.said.contains(id) && models.any({ m => id.starts_with("$m.") }) { out.parts.push(id.clone()) } }
+        return .Ok(out)
+    }
+
+    let now = got.game
+    out.models = []
+    if !standing.is_empty() {
+        let own: Vec<std.json.Value> = []
+        if out.things.lookup("camera") is .Some(c) { own.push(c) }
+        for s in standing { if out.things.lookup(s.id) is .Some(it) { own.push(it) } }
+        let small = scene_with(got.rest, move own)
+        let stood = worked_out<pe_modeler.Stood>(svc, bundle, root, staged(old, stage, files)?, mut tools, mut ctx, |mut t, mut c| try t.stand(mut c, standing, small, now))?
+        let after = scene_edits.living(stood.scene)
+        for s in standing {
+            if !out.models.contains(s.asset) { out.models.push(s.asset.clone()) }
+            for id in after.ids {
+                if id != s.id && !id.starts_with("${s.id}.") { continue }
+                if after.things.lookup(id) is .Some(it) { if id != s.id && !fresh.said.contains(id) && !out.parts.contains(id) { out.parts.push(id.clone()) }; out.things.insert(id.clone(), it) }
+            }
+        }
+        now = stood.game.clone()
+        out.scripts = stood.scripts.clone()
+        for (id, told) in stood.told { out.told.push((id.clone(), told.clone())) }
+    }
+    let water = pe_modeler.water_steps(said)
+    if !water.ops.is_empty() {
+        let (names, there): (Vec<str>, Vec<std.json.Value>) = ([], [])
+        for op in water.ops { named_by_water(op, mut names) }
+        for id in names { if either(out.things.lookup(id), scene.thing(id)) is .Some(it) { there.push(it) } }
+        let wet = stage.clone_project()
+        set_text(mut wet, "game.json", std.json.encode(now))?
+        set_text(mut wet, files.scene, std.json.encode(scene_with(got.rest, move there)))?
+        now = match engine.make_steps(wet.files, water.ops, false) { .Ok(g) => g.game.clone(), .Err(f) => return .Err(told_at_line(f, water.lines, r, [])) }
+    }
+    let materials = scene_edits.Row.new()
+    for f in said.files {
+        let .Ok(v) = got.files.json(f.path) else { continue }
+        materials.put(f.path, v)
+    }
+    let tree = scene_edits.tree_made(now, materials, said.settings.any({ s => s.field == "name" }))
+    out.settings = scene_edits.lines_of(tree)
+    out.tree = .Some(tree)
+    out.prefabs = if patterns.is_empty() { .None } else { match got.rest.get_view("prefabs") { .Some(p) => .Some(p.to_owned()), .None => .None } }
+    .Ok(out)
+}
+
+/// The project that the modeler asks about: all its files as they are, but a scene with nothing in it. Trials of its own
+/// need no more, and reading a large scene for each would take long.
+priv fn staged(old: engine.Project, stage: engine.Project, files: scene_edits.RecipeFiles) -> Result<engine.Project, engine.EngineFault> {
+    let out = old.clone_project()
+    set_text(mut out, files.scene, source_text(stage, files.scene) ?? "{}")?
+    .Ok(out)
+}
+
+priv fn names_in_told(b: scene_edits.Built, name: str) -> Vec<str> {
+    match b.told.get(name) { .Some(.List { items }) => [items[i].as_str() ?? "" for i in 0u64..items.len()], _ => [] }
+}
+
+priv fn make_scene(svc: engine.EngineService, bundle: StockPluginBundle, root: str, args: std.json.Value, at: str, old: engine.Project, files: scene_edits.RecipeFiles, code: SceneProgram) -> Result<SceneDone, engine.EngineFault> needs { engine.Errands } {
+    let source = scene_edits.whole_program(code.main, code.others)
+    let game = json_of(old, "game.json")?
+    let noted: Option<scene_edits.Built> = match source_text(old, files.built) { .Some(text) => scene_edits.Built.of_text(text), .None => .None }
+    let none = scene_edits.Built.none()
+    let (words, others) = (print_of_words(), print_of_others(old, files, noted ?? none, game))
+    let (given, resets, all) = (args.get_view("edits") is .Some(_), args.get_view("reset") is .Some(_), engine.j_opt_bool(args, "all", false))
+    if noted is .Some(b) && !given && !resets && !all && b.source == pe_codec.digest_str(source) && b.inputs.starts_with("$words $others ") { return .Ok(nothing_new(old, files, b)) }
+
+    let r = run_scene_code(root, source)?
+    let .Some(scene) = scene_edits.SceneText.of(source_text(old, files.scene) ?? "") else { return .Err(scene_refused("bad_json", "`${files.scene}` is not valid JSON.", "{}")) }
+    let hand = hand_edits_now(old, args, files, mut noted, scene, game)?
+    let built_before = noted is .Some(_)
+    let was = (move noted) ?? scene_edits.Built.none()
+    let fresh = what_is_new(r, was, scene, hand, words, others, all, resets)?
+    let made = make_new(svc, bundle, root, at, old, files, game, r, was, fresh, scene)?
+    let w = SceneBuild { old: old.clone_project(), files: scene_edits.recipe_files(old.game.scene), scene, game, was, built_before, r, fresh, made, ids: ["camera"], pieces: Map.new<str, Piece>(), copies: 0u64 }
+    w.take_pieces()?
+    if !w.made.spreads.is_empty() { w.spread_over(svc, bundle, root)? }
+    for id in w.made.parts { w.ids.push(id.clone()) }
+    w.finish(svc, args, code, hand, source, given || resets)
+}

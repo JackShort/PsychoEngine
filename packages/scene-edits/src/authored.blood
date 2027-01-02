@@ -69,36 +69,109 @@ pub fn made_paths(built: str) -> Vec<str> {
     let has = false
     for folder in MADE_FOLDERS { if built.contains("\"$folder/") { has = true } }
     if !has { return [] }
-    match Built.of_text(built) { .Some(b) => files_in(b.settings).keys, .None => [] }
+    match json_object("{\"settings\":${member_text(built, "settings") ?? "{}"}}") {
+        .Some(v) => paths_of_lines(Row.of(v.get("settings") ?? std.json.Value.Null)), .None => []
+    }
 }
 
-/// The tree of a game as it is now. `files` has the texts of files by their path, and only those that the code
-/// has made (`built`) are in the tree. Others are files of their own.
-pub fn tree_now(game: std.json.Value, files: Row, built: Built) -> Row {
-    let out = settings_of(game)
-    if built.settings.at("name") is .None { out.drop("name") }
-    for folder in MADE_FOLDERS {
-        let made = Row.of(built.settings.get(folder) ?? std.json.Value.Null)
-        if made.keys.is_empty() { continue }
-        let all = Row.new()
-        for id in made.keys {
-            if files.get("$folder/$id.json") is .Some(.Str { value }) && json_object(value) is .Some(v) { all.put(id, v) }
+priv fn paths_of_lines(lines: Row) -> Vec<str> {
+    let out: Vec<str> = []
+    for folder in MADE_FOLDERS { for name in lines.keys { if name.starts_with("$folder/") { out.push("$name.json") } } }
+    out
+}
+
+/// The paths of the files that the build has made.
+pub fn Built.paths(b: Built) -> Vec<str> { paths_of_lines(b.settings) }
+
+/// Everything beside the scene that it has made.
+pub fn Built.tree(b: Built) -> Row { tree_of(b.settings) ?? Row.new() }
+
+/// The game as it is now, in the lines of a built file. `files` has the texts of files by their path, and only those that
+/// the code has made (`built`) count. Others are files of their own.
+pub fn lines_now(game: std.json.Value, files: Row, built: Built) -> Row {
+    let out = Row.new()
+    let named = built.settings.at("name") is .Some(_)
+    if game is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if KEPT.any({ k => k == keys[i] }) || (keys[i] == "name" && !named) { continue }
+            put_lines(mut out, keys[i], values[i])
         }
-        out.put(folder, all.value())
+    }
+    for path in built.paths() {
+        if files.at(path) is .Some(i) && files.values[i] is .Str { value } && json_object(value) is .Some(v) { out.put("${path[..path.len() - 5u64]}", json_text(std.json.encode(v))) }
     }
     out
+}
+
+/// What differs between two trees as lines. Only a part with another line is read.
+fn edits_of_lines(was: Row, now: Row) -> Edits {
+    let out = Edits.new()
+    let (before, after) = (parts_of_lines(was), parts_of_lines(now))
+    for name in after {
+        if same_lines(was, now, name) { continue }
+        let (a, b) = (Row.new(), Row.new())
+        if before.contains(name) { a.put(name, part_of_lines(was, name)) }
+        b.put(name, part_of_lines(now, name))
+        let e = edits_between(a.value(), b.value())
+        for i in 0u64..e.set.keys.len() { out.set.put(e.set.keys[i], e.set.values[i]) }
+        for k in e.unset { out.unset.push(k.clone()) }
+    }
+    for name in before {
+        if after.contains(name) { continue }
+        // Without its last file a folder is empty and not gone
+        if is_folder(name) { for k in was.keys { if k.starts_with("$name/") { out.unset.push(k.clone()) } } } else { out.unset.push(name.clone()) }
+    }
+    out
+}
+
+/// `play` of `play/audio`, each once.
+priv fn parts_of_lines(lines: Row) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in lines.keys {
+        let part = match (try name.find("/")).ok() { .Some(i) => name[..i].clone(), .None => name.clone() }
+        if !out.contains(part) { out.push(part) }
+    }
+    out
+}
+
+priv fn same_lines(a: Row, b: Row, part: str) -> bool {
+    let (n, m) = (0u64, 0u64)
+    for name in a.keys { if name == part || name.starts_with("$part/") { n += 1u64 } }
+    for i in 0u64..b.keys.len() {
+        if b.keys[i] != part && !b.keys[i].starts_with("$part/") { continue }
+        m += 1u64
+        let .Some(k) = a.at(b.keys[i]) else { return false }
+        if !same_text(a.values[k], b.values[i]) { return false }
+    }
+    n == m
+}
+
+priv fn same_text(a: std.json.Value, b: std.json.Value) -> bool { match (a, b) { (.Str { value: x }, .Str { value: y }) => x == y, _ => false } }
+
+priv fn part_of_lines(lines: Row, part: str) -> std.json.Value {
+    let out = Row.new()
+    for i in 0u64..lines.keys.len() {
+        let text = match lines.values[i] { .Str { value } => value.clone(), _ => "" }
+        if lines.keys[i] == part { return (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null }
+        if lines.keys[i].starts_with("$part/") { out.put(lines.keys[i][part.len() + 1u64..].clone(), (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null) }
+    }
+    out.value()
 }
 
 // The tree as lines of a file, so that version control shows what a build changed.
 
-priv fn lines_of(tree: Row) -> Row {
+pub fn lines_of(tree: Row) -> Row {
     let out = Row.new()
-    for i in 0u64..tree.keys.len() {
-        let all = Row.of(tree.values[i])
-        if all.keys.is_empty() || !has_lines(tree.keys[i]) { out.put(tree.keys[i], json_text(std.json.encode(tree.values[i]))); continue }
-        for k in 0u64..all.keys.len() { out.put("${tree.keys[i]}/${all.keys[k]}", json_text(std.json.encode(all.values[k]))) }
-    }
+    for i in 0u64..tree.keys.len() { put_lines(mut out, tree.keys[i], tree.values[i]) }
     out
+}
+
+priv fn put_lines(mut out: Row, name: str, v: std.json.Value) {
+    if has_lines(name) && v is .Object { keys, values } && keys.len() != 0u64 {
+        for k in 0u64..keys.len() { out.put("$name/${keys[k]}", json_text(std.json.encode(values[k]))) }
+    } else {
+        out.put(name, json_text(std.json.encode(v)))
+    }
 }
 
 priv fn has_lines(name: str) -> bool { name == "play" || name == "pluginConfigs" || is_folder(name) }

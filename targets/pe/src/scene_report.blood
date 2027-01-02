@@ -1,0 +1,80 @@
+/// The report of a scene's code as `packages/scene-recipe/src/report_text.blood` writes it: a line for each thing. A build
+/// compares them with those of the last one, and reads only what is new.
+namespace pe
+
+/// Such a text, of which a thing is read when somebody asks for it.
+struct ReportText {
+    head: scene_recipe.ReportHead
+    text: str
+    /// Where each line after the first begins. The last one is the end.
+    starts: Vec<u64>
+}
+
+/// None if the text is not whole.
+fn ReportText.of(text: str) -> Option<ReportText> {
+    let b: [u8] = text
+    let starts: Vec<u64> = []
+    for i in 0u64..b.len() { if b[i] == 10u8 { starts.push(i + 1u64) } }
+    if starts.is_empty() { return .None }
+    let .Ok(head) = try std.json.decode<scene_recipe.ReportHead>(text[..starts[0u64] - 1u64]) else { return .None }
+    let all = head.things + head.patterns + head.settings + head.files
+    if starts.len() != all + 1u64 || head.lines.len() != all { return .None }
+    .Some(ReportText { head, text: text.clone(), starts })
+}
+
+priv fn ReportText.at(r: ReportText, i: u64) -> str { "${r.text[r.starts[i]..r.starts[i + 1u64] - 1u64]}" }
+
+priv fn ReportText.line(r: ReportText, i: u64) -> Option<u32> { if r.head.lines[i] == 0u32 { .None } else { .Some(r.head.lines[i]) } }
+
+/// What the recipe says of a thing, without reading it.
+fn ReportText.thing_text(r: ReportText, i: u64) -> str { r.at(i) }
+
+fn ReportText.line_of_thing(r: ReportText, i: u64) -> Option<u32> { r.line(i) }
+
+fn ReportText.thing(r: ReportText, i: u64) -> Option<scene_recipe.Thing> {
+    let .Ok(t) = try std.json.decode<scene_recipe.Thing>(r.at(i)) else { return .None }
+    t.line = r.line(i)
+    .Some(t)
+}
+
+/// The things of the prefabs.
+fn ReportText.patterns(r: ReportText) -> Vec<scene_recipe.Thing> {
+    let out: Vec<scene_recipe.Thing> = []
+    for i in r.head.things..r.head.things + r.head.patterns { if r.thing(i) is .Some(t) { out.push(t) } }
+    out
+}
+
+fn ReportText.settings(r: ReportText) -> Vec<scene_recipe.Setting> {
+    let (out, from): (Vec<scene_recipe.Setting>, u64) = ([], r.head.things + r.head.patterns)
+    for i in from..from + r.head.settings { let .Ok(s) = try std.json.decode<scene_recipe.Setting>(r.at(i)) else { continue }; s.line = r.line(i); out.push(s) }
+    out
+}
+
+fn ReportText.files(r: ReportText) -> Vec<scene_recipe.Record> {
+    let (out, from): (Vec<scene_recipe.Record>, u64) = ([], r.head.things + r.head.patterns + r.head.settings)
+    for i in from..from + r.head.files { let .Ok(f) = try std.json.decode<scene_recipe.Record>(r.at(i)) else { continue }; f.line = r.line(i); out.push(f) }
+    out
+}
+
+/// Everything after the things as it is written, to tell whether any of it is new.
+fn ReportText.rest_text(r: ReportText) -> str { "${r.text[r.starts[r.head.things]..]}" }
+
+/// The ID of a thing, which its text begins with.
+fn ReportText.id(r: ReportText, i: u64) -> str {
+    let b: [u8] = r.text
+    let from = r.starts[i] + 7u64
+    let to = from
+    while to < b.len() && b[to] != 34u8 && b[to] != 92u8 { to += 1u64 }
+    if to < b.len() && b[to] == 34u8 { return "${r.text[from..to]}" }
+    match r.thing(i) { .Some(t) => t.id.clone(), .None => "" }
+}
+
+/// What the code says of the ground: its form, and the plans of sculpted parts.
+fn ReportText.ground_text(r: ReportText) -> str {
+    let out = ""
+    for i in r.head.things + r.head.patterns..r.starts.len() - 1u64 {
+        let text = r.at(i)
+        if text.starts_with("{\"field\":\"terrain\"") || text.starts_with("{\"path\":\"documents/") { out.push(text) }
+    }
+    out
+}

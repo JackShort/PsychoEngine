@@ -296,6 +296,8 @@ fn commit_plugin_changes(
     details: str,
     lean: bool,
     publish_receipt: bool = true,
+    move found: Option<Vec<engine.ChangeRow>> = .None,
+    is_checked: bool = false,
 ) -> Result<str, engine.EngineFault> {
     let dry = engine.j_opt_bool(args, "dryRun", false)
     let staged = engine.j_opt_bool(args, "stage", false)
@@ -305,7 +307,7 @@ fn commit_plugin_changes(
     if svc.keep_scene_in_code(old, next, op, args)? is .Some(b) {
         return commit_plugin_changes(mut svc, sess, op, args, args_json, base, old, b.next, b.told_in(details), lean, publish_receipt)
     }
-    let rows = if op == "terrain.build" {
+    let rows = if found is .Some(_) { (move found) ?? [] } else if op == "terrain.build" {
         diff_projects_terrain_build(old, next)?
     } else {
         engine.diff_projects(old, next)?
@@ -316,14 +318,14 @@ fn commit_plugin_changes(
         gone.push_raw("\"dryRun\":true")
     } else if staged {
         gone.push_raw("\"stageId\":")
-        gone.push_str(svc.store.stage_tree(sess, base, next)?.id)
+        gone.push_str(svc.store.stage_tree(sess, base, next, .None, is_checked)?.id)
     } else if rows.is_empty() {
         gone.push_raw("\"revision\":")
         gone.push_str(base)
         gone.push_raw(",\"unchanged\":true")
     } else {
         let message = engine.j_opt_str(args, "message") ?? op.clone()
-        let rev = svc.store.commit_tree(sess, base, .None, next, message)?
+        let rev = svc.store.commit_tree(sess, base, .None, next, message, is_checked, is_checked)?
         gone.push_raw("\"revision\":")
         gone.push_str(rev.id)
         committed_tree = .Some(move rev.tree)
@@ -366,7 +368,7 @@ fn commit_plugin_changes(
         jb.push_raw(",\"tree\":")
         let tree_fp = match committed_tree {
             .Some(fp) => fp.clone()
-            .None => next.fingerprint()
+            .None => match svc.store.revisions.get_view(base) { .Some(r) if rows.is_empty() => r.tree.clone(), _ => next.fingerprint() }
         }
         jb.push_str(tree_fp)
         jb.push_raw(",\"changes\":")

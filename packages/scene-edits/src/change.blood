@@ -16,20 +16,18 @@ priv const LONGEST_JSON: u64 = 4000u64
 /// afterwards, by their path.
 pub fn changes_of_scene(was: RecipeTexts, scene: str, game: str, files: Row) -> Vec<SceneChange> {
     let out: Vec<SceneChange> = []
-    let (old, new) = (object_or_empty(was.scene), object_or_empty(scene))
-    let (before, now) = (living(old), living(new))
-    for id in now.ids {
-        let .Some(it) = now.things.lookup(id) else { continue }
-        match before.things.lookup(id) {
-            .None => out.push(SceneChange { what: "$id (new)", code: place_line(id, it) })
-            .Some(b) => if !alike(b, it) {
-                let e = edits_between(b, it)
-                for i in 0u64..e.set.keys.len() { out.push(SceneChange { what: "$id/${e.set.keys[i]}", code: "$id: ${e.set.keys[i]} = ${short_json(e.set.values[i])}" }) }
-                for k in e.unset { out.push(SceneChange { what: "$id/$k", code: "$id: without $k" }) }
-            }
-        }
+    let (before, now) = (things_or_none(was.scene), things_or_none(scene))
+    for at in now.spots {
+        if !at.plan.is_empty() { continue }
+        let id = at.id
+        let .Some(k) = before.places.lookup(id) else { out.push(SceneChange { what: "$id (new)", code: place_line(id, now.thing(id) ?? std.json.Value.Null) }); continue }
+        if before.spots[k].print == at.print { continue }
+        let e = edits_between(before.thing(id) ?? std.json.Value.Null, now.thing(id) ?? std.json.Value.Null)
+        for i in 0u64..e.set.keys.len() { out.push(SceneChange { what: "$id/${e.set.keys[i]}", code: "$id: ${e.set.keys[i]} = ${short_json(e.set.values[i])}" }) }
+        for k in e.unset { out.push(SceneChange { what: "$id/$k", code: "$id: without $k" }) }
     }
-    for id in before.ids { if !now.things.contains(id) { out.push(SceneChange { what: "$id (removed)", code: "take `$id` out" }) } }
+    for at in before.spots { if at.plan.is_empty() && !now.places.contains(at.id) { out.push(SceneChange { what: "${at.id} (removed)", code: "take `${at.id}` out" }) } }
+    let (old, new) = (before.rest(), now.rest())
     let rest = edits_between(placed_rest(old), placed_rest(new))
     for i in 0u64..rest.set.keys.len() {
         out.push(SceneChange { what: "scene/${rest.set.keys[i]}", code: "a function that places the parts, and `pool` for copies that wait: ${short_json(rest.set.values[i])}" })
@@ -50,19 +48,25 @@ pub fn changes_of_scene(was: RecipeTexts, scene: str, game: str, files: Row) -> 
 /// The scene and `game.json` after a command with everything as it was before that the code of the scene says.
 /// Notes of the geometry tools on how they made an asset stay, and so does what the engine notes.
 pub fn without_scene_changes(was: RecipeTexts, scene: str, game: str) -> (str, str) {
-    let (old, new) = (object_or_empty(was.scene), object_or_empty(scene))
-    let kept = match new.get_view("recipes") { .Some(notes) => json_with(old, ["recipes"], .Some(notes.to_owned())), .None => old.clone() }
-    let (here, made) = (living(old), made_things(new))
-    if !made.is_empty() || !made_things(old).is_empty() {
+    let (here, next) = (things_or_none(was.scene), things_or_none(scene))
+    let (old, new) = (here.rest(), next.rest())
+    let notes = new.get_view("recipes")
+    let (pieces, before) = ([next.text_of(at) for at in next.spots if !at.plan.is_empty()], [here.text_of(at) for at in here.spots if !at.plan.is_empty()])
+    let same = pieces == before && (match notes { .Some(n) => alike(n, old.get("recipes") ?? std.json.Value.Null), .None => true })
+    let kept = was.scene.clone()
+    if !same {
         let all: Vec<std.json.Value> = []
-        for id in here.ids { if here.things.lookup(id) is .Some(it) { all.push(it.clone()) } }
-        for it in made { all.push(it.clone()) }
-        kept = json_with(kept, ["entities"], .Some(json_list(all)))
+        for at in here.spots { if at.plan.is_empty() { all.push(json_object(here.text_of(at)) ?? std.json.Value.Null) } }
+        for text in pieces { all.push(json_object(text) ?? std.json.Value.Null) }
+        let rest = match notes { .Some(n) => json_with(old, ["recipes"], .Some(n.to_owned())), .None => old.clone() }
+        kept = std.json.encode(json_with(rest, ["entities"], .Some(json_list(all))))
     }
     let (g, h) = (object_or_empty(was.game), object_or_empty(game))
     let back = with_settings(h, settings_of(g))
-    (if alike(kept, old) { was.scene.clone() } else { std.json.encode(kept) }, if alike(back, g) { was.game.clone() } else { std.json.encode(back) })
+    (kept, if alike(back, g) { was.game.clone() } else { std.json.encode(back) })
 }
+
+priv fn things_or_none(scene: str) -> SceneText { SceneText.of(scene) ?? SceneText { text: "[]", spots: [], places: Map.new<str, u64>(), from: 1u64, to: 1u64 } }
 
 /// The rest of a scene without the notes of the geometry tools on how they made an asset. Those place nothing.
 priv fn placed_rest(scene: std.json.Value) -> std.json.Value {

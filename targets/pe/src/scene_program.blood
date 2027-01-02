@@ -1,0 +1,146 @@
+/// The program of a scene as a command gets it: the scene's own file, the others beside it, and the list of hand edits.
+/// `scene.recipe` reads them, and `scene.build` ([[build_scene]]) makes the scene of them.
+namespace pe
+
+/// Longer lists of names are cut, with their number beside them.
+priv const MOST_LISTED: u64 = 40u64
+
+struct SceneProgram { main: str, others: Vec<(str, str)>, changed: Vec<(str, Option<str>)> }
+
+fn scene_refused(code: str, message: str, details: str) -> engine.EngineFault { engine.EngineFault.with_detail(code, message, details) }
+
+/// The text of a file of the project, as it is written there.
+fn source_text(p: engine.Project, path: str) -> Option<str> { match p.files.files.get_view(path) { .Some(f) => .Some(f.text.clone()), .None => .None } }
+
+/// The program after what the command changes in it.
+fn scene_program(p: engine.Project, root: str, args: std.json.Value, files: scene_edits.RecipeFiles) -> Result<SceneProgram, engine.EngineFault> needs { engine.Errands } {
+    let (given, changed): (scene_edits.Row, Vec<(str, Option<str>)>) = (scene_edits.Row.of(args.get("files") ?? std.json.Value.Null), [])
+    for i in 0u64..given.keys.len() {
+        let path = given.keys[i]
+        if !scene_edits.is_more_program(path) { return .Err(scene_refused("bad_path", "`$path` is no file of the program. Beside ${files.source} they are recipes/<name>.venom.", "{\"fix\":\"files: {\\\"recipes/sounds.venom\\\": \\\"…\\\"}\"}")) }
+        if scene_edits.makes_model(given.values[i].as_str() ?? "") { return .Err(scene_refused("bad_path", "`$path` has a fn model(), so it makes a model and is no part of the scene.", "{\"fix\":\"model.build with path: $path\"}")) }
+        changed.push((path.clone(), match given.values[i] { .Str { value } => .Some(value.clone()), .Null => .None, _ => return .Err(scene_refused("wrong_type", "`$path` needs a text, or null to take it out.", "{}")) }))
+    }
+    let all = scene_edits.Row.new()
+    for path in p.files.files.keys_view() { if path.starts_with("recipes/") && source_text(p, path) is .Some(text) { all.put(path, scene_edits.json_text(text)) } }
+    for (path, text) in changed { match text { .Some(t) => all.put(path, scene_edits.json_text(t)), .None => all.drop(path) } }
+    let others: Vec<(str, str)> = []
+    for i in 0u64..all.keys.len() { let text = all.values[i].as_str() ?? ""; if scene_edits.in_program(all.keys[i], text) { others.push((all.keys[i].clone(), text)) } }
+    others.sort_by({ a, b => a.0.cmp(b.0) })
+    .Ok(SceneProgram { main: scene_source(p, root, args, files)?, others, changed })
+}
+
+priv fn scene_source(p: engine.Project, root: str, args: std.json.Value, files: scene_edits.RecipeFiles) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    if engine.j_opt_str(args, "source") is .Some(s) { return .Ok(s) }
+    if engine.j_opt_str(args, "path") is .Some(path) {
+        return match engine.Errands.run(root, pe_plugin.Ask.File { path: path.clone() }) {
+            .Text { text } => .Ok(text)
+            .Refused { code, message, details } => .Err(scene_refused(code, message, details))
+            _ => .Err(scene_refused("file_not_found", "The project has no file `$path`.", "{}"))
+        }
+    }
+    match source_text(p, files.source) {
+        .Some(text) => .Ok(text)
+        .None => .Err(scene_refused("no_recipe", "This scene has no recipe yet.", "{\"fix\":\"Pass source, a program with `pub fn scene() needs { Scene }`. guide(\\\"scene recipe\\\") shows one.\"}"))
+    }
+}
+
+/// A refusal that speaks of lines of the whole program, with the file and the line there.
+fn SceneProgram.placed(c: SceneProgram, f: engine.EngineFault) -> engine.EngineFault {
+    if c.others.is_empty() { return scene_refused(f.code, f.message, f.detail_json) }
+    let said = f.message.clone()
+    let (told, place) = c.at_file(scene_edits.Row.of((try std.json.Value.parse(f.detail_json)).ok() ?? std.json.Value.Null))
+    if place is .Some((from, to)) { said = said.replace(from, to) }
+    if told.get("mistakes") is .Some(.List { items }) {
+        let all: Vec<std.json.Value> = []
+        for i in 0u64..items.len() {
+            let (one, there) = c.at_file(scene_edits.Row.of(items[i]))
+            all.push(one.value())
+            if i == 0u64 && there is .Some((from, to)) { said = said.replace(from, to) }
+        }
+        told.put("mistakes", scene_edits.json_list(all))
+    }
+    scene_refused(f.code, said, std.json.encode(told.value()))
+}
+
+/// The members of a mistake with the line in its own file, and the words for it in a message.
+priv fn SceneProgram.at_file(c: SceneProgram, it: scene_edits.Row) -> (scene_edits.Row, Option<(str, str)>) {
+    let out = it.clone()
+    let .Some(line) = it.get("line") else { return (out, .None) }
+    let .Some(l) = line.as_u64() else { return (out, .None) }
+    let (file, there) = scene_edits.place_in_program(c.main, c.others, l.to_u32())
+    if file.is_empty() { return (out, .None) }
+    out.put("line", std.json.Value.from_u64(there.to_u64()))
+    out.put("file", scene_edits.json_text(file))
+    (out, .Some(("Line $l: ", "$file, line $there: ")))
+}
+
+/// The texts of the files that the last build made.
+fn texts_made(p: engine.Project, built: scene_edits.Built) -> scene_edits.Row {
+    let out = scene_edits.Row.new()
+    for path in built.paths() { if source_text(p, path) is .Some(text) { out.put(path, scene_edits.json_text(text)) } }
+    out
+}
+
+/// A JSON file of the project.
+fn json_of(p: engine.Project, path: str) -> Result<std.json.Value, engine.EngineFault> {
+    match scene_edits.json_object(source_text(p, path) ?? "") { .Some(v) => .Ok(v), .None => .Err(scene_refused("bad_json", "`$path` is not valid JSON.", "{}")) }
+}
+
+/// The list that a command gives, or the one that the scene and the last build tell.
+fn hand_edits_now(p: engine.Project, args: std.json.Value, files: scene_edits.RecipeFiles, mut built: Option<scene_edits.Built>, scene: scene_edits.SceneText, game: std.json.Value) -> Result<scene_edits.HandEdits, engine.EngineFault> {
+    if args.get_view("edits") is .Some(given) {
+        let list = given.to_owned()
+        if scene_edits.list_mistake(list) is .Some(why) { return .Err(scene_refused("bad_edits", why, "{\"fix\":\"scene.recipe shows the list that the project has.\"}")) }
+        return .Ok(scene_edits.HandEdits.of(list))
+    }
+    if built is .Some(b) && !b.source.is_empty() {
+        let it = b.clone()
+        let now = scene_edits.lines_now(game, texts_made(p, it), it)
+        let hand = scene_edits.hand_edits(mut it, scene, now, || -> Option<str> { .None })
+        built = .Some(it)
+        return .Ok(hand)
+    }
+    if source_text(p, files.edits) is .Some(_) { return .Ok(scene_edits.HandEdits.of(json_of(p, files.edits)?)) }
+    .Ok(scene_edits.HandEdits.none())
+}
+
+/// The first names and how many there are.
+fn put_names(mut reply: pe_modeler.Fields, name: str, all: [str]) {
+    if all.len() == 0u64 { return }
+    let first = all.len() > MOST_LISTED
+    reply.put(name, [n.clone() for n in if first { all[..MOST_LISTED] } else { all }])
+    if first { reply.put("${name}Count", all.len()) }
+}
+
+/// `scene.recipe`: the program with what was changed by hand since it was built.
+fn scene_recipe_told(svc: engine.EngineService, root: str, at: str) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    let p = svc.store.read_revision(at)?
+    let files = scene_edits.recipe_files(p.game.scene)
+    let reply = pe_modeler.Fields.new()
+    let .Some(source) = source_text(p, files.source) else {
+        reply.put("recipe", false)
+        reply.put("fix", "scene.build makes one of its source. guide(\"scene recipe\") shows how it is written.")
+        return .Ok(reply.text())
+    }
+    let text = source_text(p, files.built)
+    let built: Option<scene_edits.Built> = match text { .Some(t) => scene_edits.Built.of_text(t), .None => .None }
+    let .Some(scene) = scene_edits.SceneText.of(source_text(p, files.scene) ?? "") else { return .Err(scene_refused("bad_json", "`${files.scene}` is not valid JSON.", "{}")) }
+    let hand = hand_edits_now(p, std.json.Value.Null, files, mut built, scene, json_of(p, "game.json")?)?
+    reply.put("recipe", files.source)
+    reply.put("source", source)
+    let code = scene_program(p, root, std.json.Value.Null, files)?
+    if !code.others.is_empty() {
+        let more = scene_edits.Row.new()
+        for (path, other) in code.others { more.put(path, scene_edits.json_text(other)) }
+        reply.raw("files", std.json.encode(more.value()))
+    }
+    let waits = scene_edits.has_to_build(scene_edits.RecipeTexts { source: .Some(scene_edits.whole_program(code.main, code.others)), built: text, edits: .None, scene: "", game: "", files: scene_edits.Row.new() })
+    reply.put("built", !waits)
+    reply.put("things", match built { .Some(b) => b.ids.len() - 1u64, .None => 0u64 })
+    let own = [engine.j_opt_str(it, "id") ?? "" for it in hand.own]
+    hand.own = []
+    reply.raw("edits", std.json.encode(hand.value()))
+    put_names(mut reply, "own", own)
+    .Ok(reply.text())
+}

@@ -1,0 +1,377 @@
+/// The end of a build: the code's things and settings with what was changed by hand, the scene that comes of both, and the
+/// checks.
+namespace pe
+
+/// Everything that a build knows once the code has run.
+struct SceneBuild {
+    old: engine.Project
+    files: scene_edits.RecipeFiles
+    scene: scene_edits.SceneText
+    game: std.json.Value
+    was: scene_edits.Built
+    /// Whether `was` is what a build has noted
+    built_before: bool
+    r: ReportText
+    fresh: Fresh
+    made: Made
+    /// The things of the code in the order of the scene
+    ids: Vec<str>
+    /// What the code makes of them. One that is not in here stays as the scene has it.
+    pieces: Map<str, Piece>
+    /// How many of the things are copies
+    copies: u64
+}
+
+fn SceneBuild.take_pieces(mut w: SceneBuild) -> Result<(), engine.EngineFault> {
+    let budgets = scene_edits.Row.new()
+    if w.made.settings.get("budgets") is .Some(.Str { value }) { budgets.put("budgets", (try std.json.Value.parse(value)).ok() ?? std.json.Value.Null) }
+    if engine.most_things(budgets.value()) is .Some(limit) && w.fresh.ids.len() >= limit {
+        let line = w.r.line_of_thing(std.num.max(limit, 1u64) - 1u64)
+        return .Err(told_at_line(engine.EngineFault.with_detail("entity_budget", "game.budgets.world allows $limit entities", "{\"index\":0}"), [line], w.r, []))
+    }
+    for id in w.fresh.ids { w.ids.push(id.clone()) }
+    for list in [w.ids.view_of(), w.made.parts.view_of()] {
+        for id in list { if either(w.fresh.known.lookup(id), w.made.things.lookup(id)) is .Some(it) { w.pieces.insert(id.clone(), piece_of(it)) } }
+    }
+    .Ok(())
+}
+
+/// The value that the code makes of a thing, if it is not the one in the scene.
+priv fn SceneBuild.value_of(w: SceneBuild, id: str) -> Option<std.json.Value> {
+    match w.pieces.lookup(id) { .Some(p) => scene_edits.json_object(p.json), .None => .None }
+}
+
+/// Puts the game and the files of the code into the project, and takes out those that it makes no longer.
+priv fn SceneBuild.put_game(w: SceneBuild, mut into: engine.Project, tree: scene_edits.Row) -> Result<(), engine.EngineFault> {
+    let files = scene_edits.files_in(tree)
+    for path in w.was.paths() { if files.at(path) is .None && into.files.files.contains(path) { into.put_record(path, .None)? } }
+    for i in 0u64..files.keys.len() { into.put_record(files.keys[i], .Some(std.json.encode(files.values[i])))? }
+    into.put_record("game.json", .Some(std.json.encode(scene_edits.with_settings(w.game, tree))))?
+    .Ok(())
+}
+
+priv fn SceneBuild.put_scene(w: SceneBuild, mut into: engine.Project, move rows: SceneRows, rest: Option<std.json.Value>) -> Result<(), engine.EngineFault> {
+    let text = rows.whole(w.scene, rest)
+    let SceneRows { rows: list, .. } = move rows
+    into.put_scene(text, if w.old.scene.entities.len() == w.scene.spots.len() { .Some(list) } else { .None })
+}
+
+/// What the scene has beside its things, as the code alone makes it.
+priv fn SceneBuild.rest_made(w: SceneBuild) -> std.json.Value { rest_with(w.old.game.scene, w.made.prefabs) }
+
+priv fn rest_with(scene: str, prefabs: Option<std.json.Value>) -> std.json.Value {
+    let out = scene_edits.Row.of(scene_edits.json_object(scene_edits.blank_scene(scene)) ?? std.json.Value.Null)
+    out.put("entities", scene_edits.json_list([]))
+    if prefabs is .Some(p) { out.put("prefabs", p) }
+    out.value()
+}
+
+/// The game of the code alone, without what was changed by hand.
+priv fn SceneBuild.alone(w: SceneBuild) -> Result<engine.Project, engine.EngineFault> {
+    let out = w.old.clone_project()
+    w.put_game(mut out, w.made.tree ?? w.was.tree())?
+    for i in 0u64..w.made.scripts.keys.len() { out.put_record(w.made.scripts.keys[i], w.made.scripts.values[i].as_str())? }
+    let order = [id.clone() for id in w.ids]
+    for id in w.made.parts { if !order.contains(id) { order.push(id.clone()) } }
+    w.put_scene(mut out, w.rows_of(order, Map.new<str, Piece>()), .Some(w.rest_made()))?
+    .Ok(out)
+}
+
+/// The things in this order, with the edits in `edited`.
+priv fn SceneBuild.rows_of(w: SceneBuild, ids: [str], edited: Map<str, Piece>) -> SceneRows {
+    let out = SceneRows.new(w.scene)
+    for id in ids {
+        let at = w.scene.places.lookup(id)
+        match either(edited.lookup(id), w.pieces.lookup(id)) {
+            .Some(p) => if at is .Some(k) && w.scene.spots[k].print == p.print { out.stays(w.scene, k) } else { out.add(p.json) }
+            .None => if at is .Some(k) { out.stays(w.scene, k) }
+        }
+    }
+    out
+}
+
+/// Copies and buildings, which the commands of other plugins make in a scene where everything else of the code stands.
+fn SceneBuild.spread_over(mut w: SceneBuild, svc: engine.EngineService, bundle: StockPluginBundle, root: str) -> Result<(), engine.EngineFault> needs { engine.Errands } {
+    let now = w.alone()?
+    let trial = now.clone_project()
+    for s in w.made.spreads {
+        let op = pe_modeler.spread_command(s)
+        let given = match op.get_view("args") { .Some(v) => std.json.encode<std.json.Value>(v.to_owned()), .None => "{}" }
+        if run_on_copy(svc, bundle, root, mut trial, s.op, given) is .Err(f) {
+            let about = scene_edits.Row.of((try std.json.Value.parse(f.detail_json)).ok() ?? std.json.Value.Null)
+            about.put("index", std.json.Value.from_u64(0u64))
+            return .Err(told_at_line(engine.EngineFault.with_detail(f.code, f.message, std.json.encode(about.value())), [s.line], w.r, []))
+        }
+    }
+    let .Some(after) = scene_edits.SceneText.of(source_text(trial, w.files.scene) ?? "") else { return .Ok(()) }
+    let before = Set.new<str>()
+    for e in now.scene.entities { before.insert(e.id.clone()) }
+    let steps = pe_modeler.Steps {}
+    for at in after.spots {
+        if before.contains(at.id) { continue }
+        let .Some(it) = scene_edits.json_object(after.text_of(at)) else { continue }
+        for s in w.made.spreads { if at.id == s.id || at.id.starts_with("${s.id}--") { steps.add(s.line, pe_modeler.create_step(pe_modeler.spread_thing(it, s))); break } }
+    }
+    let blank = w.old.clone_project()
+    set_text(mut blank, w.files.scene, scene_edits.blank_scene(w.old.game.scene))?
+    let got = match engine.make_steps(blank.files, steps.ops, false) { .Ok(g) => g, .Err(f) => return .Err(told_at_line(f, steps.lines, w.r, [])) }
+    for it in got.things {
+        let id = engine.j_opt_str(it, "id") ?? ""
+        if id == "camera" { continue }
+        w.ids.push(id.clone())
+        w.pieces.insert(id, piece_of(it))
+        w.copies += 1u64
+    }
+    .Ok(())
+}
+
+/// The reply of a build that finds nothing new.
+fn nothing_new(old: engine.Project, files: scene_edits.RecipeFiles, was: scene_edits.Built) -> SceneDone {
+    let reply = pe_modeler.Fields.new()
+    reply.put("recipe", files.source)
+    for i in 0u64..was.told.keys.len() { reply.raw(was.told.keys[i], std.json.encode(was.told.values[i])) }
+    let list = scene_edits.HandEdits.of(scene_edits.json_object(source_text(old, files.edits) ?? "") ?? std.json.Value.Null)
+    reply.put("edits", list.count() - list.own.len())
+    if !list.own.is_empty() { reply.put("own", list.own.len()) }
+    SceneDone { next: old.clone_project(), rows: [], reply: reply.text() }
+}
+
+/// Forget the changes of these things and settings, or of everything that the code makes.
+priv fn forget(mut h: scene_edits.HandEdits, args: std.json.Value) -> Result<(), engine.EngineFault> {
+    let names: Vec<str> = []
+    match args.get_view("reset") {
+        .None => return .Ok(())
+        .Some(.Bool { value }) => {
+            if value { h.things = Map.new<str, scene_edits.Edits>(); h.ids = []; h.removed = []; h.settings = scene_edits.Edits.new() }
+            return .Ok(())
+        }
+        .Some(.List { items }) => for i in 0u64..items.len() { names.push(items[i].as_str() ?? "") }
+        _ => return .Err(scene_refused("wrong_type", "reset needs a list of things and settings, or true for all of them.", "{\"fix\":\"reset: [\\\"lamp\\\", \\\"environment\\\"]\"}"))
+    }
+    for name in names {
+        let found = h.ids.contains(name) || h.removed.contains(name)
+        h.ids = [id.clone() for id in h.ids if id != name]
+        h.removed = [id.clone() for id in h.removed if id != name]
+        let left = scene_edits.Edits.new()
+        for i in 0u64..h.settings.set.keys.len() {
+            if is_under(h.settings.set.keys[i], name) { found = true } else { left.set.put(h.settings.set.keys[i], h.settings.set.values[i]) }
+        }
+        for u in h.settings.unset { if is_under(u, name) { found = true } else { left.unset.push(u.clone()) } }
+        h.settings = left
+        if !found { return .Err(scene_refused("unknown_edit", "Nothing of `$name` was changed by hand.", "{\"fix\":\"scene.recipe lists the edits.\"}")) }
+    }
+    .Ok(())
+}
+
+/// `environment` has `environment/fog`, and `play` has `play.levels`.
+priv fn is_under(path: str, name: str) -> bool { path == name || path.starts_with("$name/") || path.starts_with("$name.") }
+
+/// The code now places things that somebody had put there by hand. They stay as they are: where the two differ, the change
+/// by hand counts as for any other thing. The same goes for materials that were files of their own until now.
+priv fn SceneBuild.take_over(w: SceneBuild, mut hand: scene_edits.HandEdits) -> Vec<str> {
+    let (taken, own): (Vec<str>, Vec<std.json.Value>) = ([], [])
+    for it in hand.own {
+        let id = engine.j_opt_str(it, "id") ?? ""
+        let .Some(now) = w.value_of(id) else { own.push(it.clone()); continue }
+        taken.push(id.clone())
+        let edits = scene_edits.edits_between(now, it)
+        if !edits.is_empty() { hand.ids.push(id.clone()); hand.things.insert(id, edits) }
+    }
+    hand.own = own
+    let .Some(tree) = w.made.tree else { return taken }
+    let before = w.was.paths()
+    let files = scene_edits.files_in(tree)
+    for i in 0u64..files.keys.len() {
+        let path = files.keys[i]
+        if before.contains(path) { continue }
+        let .Some(there) = scene_edits.json_object(source_text(w.old, path) ?? "") else { continue }
+        taken.push(path.clone())
+        let edits = scene_edits.edits_between(files.values[i], there)
+        let start = path[..path.len() - 5u64].clone()
+        for k in 0u64..edits.set.keys.len() { hand.settings.set.put("$start/${edits.set.keys[k]}", edits.set.values[k]) }
+        for k in edits.unset { hand.settings.unset.push("$start/$k") }
+    }
+    taken
+}
+
+
+/// The code's things with what was changed by hand.
+priv struct Edited {
+    /// Those with an edit, and those that somebody has put there
+    pieces: Map<str, Piece>
+    /// All that stand in the scene, in their order
+    order: Vec<str>
+    removed: Set<str>
+    told: scene_edits.EditsTold
+    /// What the code made of those with an edit
+    kept: Map<str, std.json.Value>
+    /// How many values and things are edited in the end
+    left: u64
+    /// Whether an edit lies on something that this build has made anew
+    on_new: bool
+}
+
+priv fn SceneBuild.edited(w: SceneBuild, hand: scene_edits.HandEdits) -> Result<Edited, engine.EngineFault> {
+    let out = Edited { pieces: Map.new<str, Piece>(), order: [], removed: Set.new<str>(), told: scene_edits.EditsTold { both: [], dropped: [] }, kept: Map.new<str, std.json.Value>(), left: 0u64, on_new: false }
+    let here = Set.new<str>()
+    for id in w.ids { here.insert(id.clone()) }
+    for list in [hand.ids.view_of(), hand.removed.view_of()] {
+        for id in list {
+            if here.contains(id) || !w.built_before || w.was.prints.contains(id) { continue }
+            return .Err(scene_refused("bad_edits", "${w.files.edits}: the recipe places no thing `$id`.", "{\"fix\":\"Correct the ID, or take it out of the list.\"}"))
+        }
+    }
+    for id in hand.removed { out.removed.insert(id.clone()); if here.contains(id) { out.left += 1u64 } }
+    for id in hand.ids {
+        if !here.contains(id) { out.told.dropped.push(id.clone()); continue }
+        if out.removed.contains(id) { continue }
+        let .Some(it) = either(w.value_of(id), w.scene.thing(id)) else { continue }
+        let v = scene_edits.with_edits(it, original_of(id, w.was, w.scene) ?? it, hand.things.lookup(id) ?? scene_edits.Edits.new(), id, mut out.told)
+        out.pieces.insert(id.clone(), piece_of(v))
+        if !w.fresh.known.contains(id) { out.on_new = true }
+        let still = scene_edits.edits_between(it, v)
+        if !still.is_empty() { out.kept.insert(id.clone(), it); out.left += still.count() }
+    }
+    out.order = [id.clone() for id in w.ids if !out.removed.contains(id)]
+    for it in hand.own { let id = engine.j_opt_str(it, "id") ?? ""; out.pieces.insert(id.clone(), piece_of(it)); out.order.push(id) }
+    .Ok(out)
+}
+
+/// The names of what differs from the scene as it was.
+priv struct Changes {
+    added: Vec<str>, changed: Vec<str>, removed: Vec<str>
+    /// The things themselves as they were and as they are now
+    before: Vec<str>, after: Vec<str>
+    /// Those that are still there come in the same order.
+    in_order: bool
+}
+
+/// `keeps` says of the plan of a piece of sculpted ground whether the code still has it.
+priv fn SceneBuild.changes(w: SceneBuild, e: Edited, keeps: |str| -> bool) -> Changes {
+    let out = Changes { added: [], changed: [], removed: [], before: [], after: [], in_order: true }
+    let (stays, last): (Set<str>, Option<u64>) = (Set.new<str>(), .None)
+    for id in e.order {
+        stays.insert(id.clone())
+        let at = w.scene.places.lookup(id)
+        if at is .Some(k) { if last is .Some(l) && l > k { out.in_order = false }; last = .Some(k) }
+        let .Some(p) = either(e.pieces.lookup(id), w.pieces.lookup(id)) else { continue }
+        let .Some(k) = at else { out.added.push(id.clone()); out.after.push(p.json.clone()); continue }
+        if w.scene.spots[k].print == p.print { continue }
+        if !scene_edits.alike(w.scene.thing(id) ?? std.json.Value.Null, scene_edits.json_object(p.json) ?? std.json.Value.Null) { out.changed.push(id.clone()) }
+        out.before.push(w.scene.text_of(w.scene.spots[k])); out.after.push(p.json.clone())
+    }
+    for i in 0u64..w.scene.spots.len() {
+        let spot = w.scene.spots[i]
+        if !spot.plan.is_empty() && keeps(spot.plan) { if last is .Some(l) && l > i { out.in_order = false }; last = .Some(i); continue }
+        if spot.plan.is_empty() && stays.contains(spot.id) { continue }
+        if spot.plan.is_empty() { out.removed.push(spot.id.clone()) }
+        out.before.push(w.scene.text_of(spot))
+    }
+    out
+}
+
+/// Each thing hangs on one that is still there.
+priv fn SceneBuild.check_parents(w: SceneBuild, e: Edited, c: Changes) -> Result<(), engine.EngineFault> {
+    let here = Set.new<str>()
+    for id in e.order { here.insert(id.clone()) }
+    for id in e.order {
+        let parent: Option<str> = match either(e.pieces.lookup(id), w.pieces.lookup(id)) {
+            .Some(p) => engine.j_opt_str(scene_edits.json_object(p.json) ?? std.json.Value.Null, "parent")
+            .None => match w.scene.places.lookup(id) { .Some(k) if !c.removed.is_empty() => engine.j_opt_str(w.scene.thing(w.scene.spots[k].id) ?? std.json.Value.Null, "parent"), _ => .None }
+        }
+        if parent is .Some(above) && !here.contains(above) {
+            return .Err(scene_refused("missing_parent", "`$id` hangs on `$above`, which is no longer there.", "{\"fix\":\"Remove `$id` or hang it on something else first. A thing that was removed by hand comes back with reset.\"}"))
+        }
+    }
+    .Ok(())
+}
+
+/// What the next build needs to know of this one.
+priv fn SceneBuild.noted(w: SceneBuild, e: Edited, source: str, next: engine.Project) -> Result<scene_edits.Built, engine.EngineFault> {
+    let out = scene_edits.Built.none()
+    out.source = pe_codec.digest_str(source)
+    for id in w.ids {
+        let before = w.was.prints.lookup(id)
+        let print = match w.pieces.lookup(id) { .Some(p) if !(e.removed.contains(id) && before is .Some(_)) => p.print.clone(), _ => match before { .Some(b) => b.made.clone(), .None => "" } }
+        out.ids.push(id.clone())
+        out.prints.insert(id.clone(), scene_edits.Prints { said: w.fresh.said.lookup(id) ?? "", made: print })
+        if e.kept.lookup(id) is .Some(it) { out.kept.insert(id.clone(), it) }
+    }
+    out.settings = w.made.settings.clone()
+    if w.made.prefabs is .Some(p) { out.scene.put("prefabs", p) }
+    out.models = [m.clone() for m in w.made.models]
+    out.told.put("things", std.json.Value.from_u64(w.fresh.ids.len() + w.copies))
+    if !w.made.by_ground.is_empty() { out.told.put("spreads", scene_edits.json_list([scene_edits.json_text(id) for id in w.made.by_ground])) }
+    if !w.r.head.logs.is_empty() { out.told.put("logs", scene_edits.json_list([scene_edits.json_text(l) for l in w.r.head.logs])) }
+    let inputs = [part.clone() for part in w.fresh.inputs.split(" ")]
+    inputs[1u64] = print_of_others(next, w.files, out, json_of(next, "game.json")?)
+    out.inputs = std.text.join(inputs, " ")
+    .Ok(out)
+}
+
+fn SceneBuild.finish(w: SceneBuild, svc: engine.EngineService, args: std.json.Value, code: SceneProgram, move hand: scene_edits.HandEdits, source: str, open_settings: bool) -> Result<SceneDone, engine.EngineFault> needs { engine.Errands } {
+    let taken = w.take_over(mut hand)
+    let had_edits = hand.count() != 0u64
+    forget(mut hand, args)?
+    let e = w.edited(hand)?
+    let next = w.old.clone_project()
+
+    // Everything beside the things: game.json and the materials, and the prefabs in the scene
+    let rest_now = scene_edits.Row.of(rest_with(w.old.game.scene, .None))
+    for i in 0u64..w.was.scene.keys.len() { rest_now.put(w.was.scene.keys[i], w.was.scene.values[i].clone()) }
+    let rest = scene_edits.with_edits(w.rest_made(), rest_now.value(), hand.scene, "scene", mut e.told)
+    e.left += scene_edits.edits_between(w.rest_made(), rest).count()
+    let (settings, plans): (Vec<str>, Option<Vec<str>>) = ([], .None)
+    if w.made.tree is .Some(_) || open_settings {
+        let before = w.was.tree()
+        let tree = w.made.tree ?? before
+        let wanted = scene_edits.Row.of(scene_edits.with_edits(tree.value(), if w.built_before { before.value() } else { tree.value() }, hand.settings, "game", mut e.told))
+        let (files, now) = (scene_edits.files_in(wanted), scene_edits.Row.new())
+        for path in files.keys { if scene_edits.json_object(source_text(w.old, path) ?? "") is .Some(v) { now.put(path, v) } }
+        settings = scene_edits.fields_changed(scene_edits.tree_made(w.game, now, true), scene_edits.tree_made(scene_edits.with_settings(w.game, wanted), files, true))
+        for path in w.was.paths() { if files.at(path) is .None && w.old.files.files.contains(path) { settings.push("$path (removed)") } }
+        w.put_game(mut next, wanted)?
+        e.left += scene_edits.edits_between(tree.value(), wanted.value()).count()
+        plans = .Some([path.clone() for path in files.keys])
+    } else { e.left += hand.settings.count() }
+    for i in 0u64..w.made.scripts.keys.len() { next.put_record(w.made.scripts.keys[i], w.made.scripts.values[i].as_str())? }
+
+    // The pieces of sculpted ground stay as long as the code has their plan. The host makes them anew for another one
+    let keeps = |plan: str| -> bool { match plans { .Some(all) => all.contains(plan), .None => true } }
+    let changes = w.changes(e, keeps)
+    w.check_parents(e, changes)?
+    let rows = w.rows_of(e.order, e.pieces)
+    for i in 0u64..w.scene.spots.len() { if !w.scene.spots[i].plan.is_empty() && keeps(w.scene.spots[i].plan) { rows.stays(w.scene, i) } }
+    let other_rest = !scene_edits.alike(rest, w.scene.rest())
+    if other_rest || !rows.same || rows.rows.len() != w.scene.spots.len() { w.put_scene(mut next, move rows, if other_rest { .Some(rest) } else { .None })? }
+
+    next.put_record(w.files.source, .Some(code.main.clone()))?
+    for (path, text) in code.changed { if text is .Some(_) || next.files.files.contains(path) { next.put_record(path, text)? } }
+    set_text(mut next, w.files.built, pe_project.laid_out(w.noted(e, source, next)?.text()))?
+    if next.with_hand_edits(|| -> Option<engine.Project> { .None })? is .Some(with) { next = with.clone_project() }
+
+    // An edit may not hide a fault of the code
+    if had_edits && (e.on_new || w.made.tree is .Some(_)) {
+        let blank = w.old.clone_project()
+        set_text(mut blank, w.files.scene, scene_edits.blank_scene(w.old.game.scene))?
+        if w.alone()?.no_new_faults(blank) is .Err(f) { return .Err(told_at_line(f, [], w.r, w.ids)) }
+    }
+    if svc.check_edit(w.old, next) is .Err(f) { return .Err(told_at_line(f, [], w.r, e.order)) }
+    let rows_changed = if changes.in_order && !other_rest { engine.diff_scene_build(w.old, next, small_scene(w.scene, changes.before), small_scene(w.scene, changes.after))? } else { engine.diff_projects(w.old, next)? }
+
+    let reply = pe_modeler.Fields.new()
+    reply.put("recipe", w.files.source)
+    reply.put("things", w.fresh.ids.len() + w.copies)
+    if !w.made.by_ground.is_empty() { reply.put("spreads", w.made.by_ground) }
+    put_names(mut reply, "added", changes.added); put_names(mut reply, "changed", changes.changed); put_names(mut reply, "removed", changes.removed)
+    put_names(mut reply, "settings", settings)
+    reply.put("edits", e.left)
+    put_names(mut reply, "both", e.told.both); put_names(mut reply, "dropped", e.told.dropped)
+    put_names(mut reply, "taken", taken)
+    if !hand.own.is_empty() { reply.put("own", hand.own.len()) }
+    let models = pe_modeler.Fields.new()
+    for (id, about) in w.made.told { if changes.added.contains(id) || changes.changed.contains(id) { models.raw(id, about.text()) } }
+    if !models.is_empty() { reply.raw("models", models.text()) }
+    if !w.r.head.logs.is_empty() { reply.put("logs", w.r.head.logs) }
+    .Ok(SceneDone { next, rows: rows_changed, reply: reply.text() })
+}

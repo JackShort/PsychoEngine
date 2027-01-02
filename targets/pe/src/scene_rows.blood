@@ -1,0 +1,68 @@
+/// The scene that a build writes: what has not changed stays in the text as it stands, and the rest is laid out anew.
+namespace pe
+
+priv const BETWEEN: str = ",\n    "
+
+/// The list of things of a scene while it is put together.
+struct SceneRows {
+    rows: Vec<engine.SceneRow>
+    text: std.bytes.Bytes
+    /// The thing of the old scene that came last, if one did
+    last: Option<u64>
+    /// The line ends of the file
+    windows: bool
+    /// Nothing is new, and everything comes in its old order
+    same: bool
+}
+
+fn SceneRows.new(scene: scene_edits.SceneText) -> SceneRows {
+    SceneRows { rows: [], text: std.bytes.Bytes.with_capacity(scene.text.len() + 4096u64), last: .None, windows: scene.text.contains("\r\n"), same: true }
+}
+
+/// The thing with this number in the old scene.
+fn SceneRows.stays(mut r: SceneRows, scene: scene_edits.SceneText, at: u64) {
+    let all: [u8] = scene.text
+    let it = scene.spots[at]
+    if r.last is .Some(before) && before + 1u64 == at { r.text.push_bytes(all[scene.spots[before].to..it.to]) }
+    else {
+        if at != 0u64 || !r.rows.is_empty() { r.same = false }
+        r.next_line()
+        r.text.push_bytes(all[it.from..it.to])
+    }
+    r.last = .Some(at)
+    r.rows.push(.Stays(at))
+}
+
+fn SceneRows.add(mut r: SceneRows, json: str) {
+    r.same = false
+    r.last = .None
+    r.next_line()
+    if r.windows {
+        let own = std.bytes.Bytes.new()
+        pe_project.lay_at(mut own, json, 2u64)
+        r.text.push_str(own.into_str_lossy().replace("\n", "\r\n"))
+    } else { pe_project.lay_at(mut r.text, json, 2u64) }
+    r.rows.push(.New(json.clone()))
+}
+
+priv fn SceneRows.next_line(mut r: SceneRows) {
+    let gap = if r.rows.is_empty() { "\n    " } else { BETWEEN }
+    r.text.push_str(if r.windows { gap.replace("\n", "\r\n") } else { gap })
+}
+
+/// The text of the scene. `rest` is what it has beside its things, or None if that stays.
+fn SceneRows.whole(r: SceneRows, scene: scene_edits.SceneText, rest: Option<std.json.Value>) -> str {
+    let (frame, from, to) = (scene.text.clone(), scene.from, scene.to)
+    if rest is .Some(v) {
+        let laid = pe_project.json_text(scene_edits.json_with(v, ["entities"], .Some(scene_edits.json_list([]))))
+        frame = if r.windows { laid.replace("\n", "\r\n") } else { laid }
+        if scene_edits.SceneText.of(frame) is .Some(f) { from = f.from; to = f.to }
+    }
+    let end = if r.rows.is_empty() { "" } else if r.windows { "\r\n  " } else { "\n  " }
+    let all = "${frame[..from]}${std.text.from_utf8_lossy(r.text.view_of())}$end${frame[to..]}"
+    // A scene that somebody wrote on one line gets the lines that it has everywhere else
+    if scene.text.starts_with("{\n") || scene.text.starts_with("{\r\n") { all } else { pe_project.laid_out(all) }
+}
+
+/// A scene with only these things, for what compares two scenes.
+fn small_scene(scene: scene_edits.SceneText, things: Vec<str>) -> str { "${scene.text[..scene.from]}${std.text.join(things, ",")}${scene.text[scene.to..]}" }

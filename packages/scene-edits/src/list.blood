@@ -75,52 +75,91 @@ priv fn rest_of(scene: std.json.Value) -> std.json.Value {
 
 // What the recipe alone makes.
 
+/// What the code said of a thing, and what was made of that, each as a print ([[print_of]]).
+pub struct Prints { pub said: str, pub made: str }
+
+/// What a build has made. It notes prints of the things, since the scene file has the things themselves.
 pub struct Built {
     /// The digest of the recipe. Without one somebody has changed the list of hand edits since, so the
     /// scene has to be built from that.
     pub source: str = ""
+    /// The print of everything else that the build has read.
+    pub inputs: str = ""
     pub ids: Vec<str> = []
-    pub things: Map<str, std.json.Value>
-    /// Everything else that it made, see [[settings_of]] and [[files_in]].
+    pub prints: Map<str, Prints>
+    /// What was made of the things that somebody has changed since. The scene has them no longer.
+    pub kept: Map<str, std.json.Value>
+    /// Everything else that it made, as the texts of its parts ([[lines_of]]). [[Built.tree]] reads them.
     pub settings: Row
     /// The models of which the scene has bodies and joints, so they are old once one of these changes.
     pub models: Vec<str> = []
     /// What the scene file has beside its things: the prefabs.
     pub scene: Row
+    /// What else the build has told, for a build that finds nothing new.
+    pub told: Row
 }
 
-pub fn Built.none() -> Built { Built { things: Map.new<str, std.json.Value>(), settings: Row.new(), scene: Row.new() } }
+pub fn Built.none() -> Built {
+    Built { prints: Map.new<str, Prints>(), kept: Map.new<str, std.json.Value>(), settings: Row.new(), scene: Row.new(), told: Row.new() }
+}
+
+priv const BUILT_VERSION: u64 = 3u64
 
 /// None if another version of the engine wrote it.
 pub fn Built.of_text(text: str) -> Option<Built> {
     let .Some(v) = json_object(text) else { return .None }
-    let version = match v.get_view("version") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
-    if version != 2u64 { return .None }
+    if (match v.get_view("version") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }) != BUILT_VERSION { return .None }
     let out = Built.none()
-    out.source = text_in(v, "source")
-    let things = Row.of(v.get("things") ?? std.json.Value.Null)
-    for i in 0u64..things.keys.len() {
-        let .Some(it) = json_object(things.values[i].as_str() ?? "") else { return .None }
-        out.ids.push(things.keys[i].clone())
-        out.things.insert(things.keys[i].clone(), it)
+    out.source = text_in(v, "source"); out.inputs = text_in(v, "inputs")
+    if v.get_view("things") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let both = values[i].as_str() ?? ""
+            let .Some(gap) = (try both.find(" ")).ok() else { return .None }
+            out.ids.push(keys[i].clone())
+            out.prints.insert(keys[i].clone(), Prints { said: "${both[..gap]}", made: "${both[gap + 1u64..]}" })
+        }
     }
-    let .Some(tree) = tree_of(Row.of(v.get("settings") ?? std.json.Value.Null)) else { return .None }
-    out.settings = tree
-    if v.get_view("scene") is .Some(s) { out.scene = Row.of(s.to_owned()) }
+    if v.get_view("kept") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { if json_object(values[i].as_str() ?? "") is .Some(it) { out.kept.insert(keys[i].clone(), it) } }
+    }
+    if v.get_view("settings") is .Some(s) { out.settings = Row.of(s) }
+    if v.get_view("scene") is .Some(s) { out.scene = Row.of(s) }
+    if v.get_view("told") is .Some(s) { out.told = Row.of(s) }
     if v.get_view("models") is .Some(.List { items }) { for i in 0u64..items.len() { if items[i].as_str() is .Some(id) { out.models.push(id) } } }
     .Some(out)
 }
 
 /// One line for each thing, so that version control shows what a build changed.
 pub fn Built.text(b: Built) -> str {
-    let things = Row.new()
-    for id in b.ids { if b.things.lookup(id) is .Some(it) { things.put(id, json_text(std.json.encode(it))) } }
-    let out = Row.new()
-    out.put("version", std.json.Value.from_u64(2u64)); out.put("source", json_text(b.source))
-    if !b.models.is_empty() { out.put("models", json_list([json_text(id) for id in b.models])) }
-    if !b.scene.keys.is_empty() { out.put("scene", b.scene.value()) }
-    out.put("things", things.value()); out.put("settings", lines_of(b.settings).value())
-    std.json.encode(out.value())
+    let (out, things, kept) = (std.json.object(), std.json.object(), std.json.object())
+    for id in b.ids {
+        if b.prints.lookup(id) is .Some(p) { things.push(id.clone(), json_text("${p.said} ${p.made}")) }
+        if b.kept.lookup(id) is .Some(it) { kept.push(id.clone(), json_text(std.json.encode(it))) }
+    }
+    out.push("version", std.json.Value.from_u64(BUILT_VERSION)); out.push("source", json_text(b.source))
+    if !b.inputs.is_empty() { out.push("inputs", json_text(b.inputs)) }
+    if !b.models.is_empty() { out.push("models", json_list([json_text(id) for id in b.models])) }
+    if !b.told.keys.is_empty() { out.push("told", b.told.value()) }
+    if !b.scene.keys.is_empty() { out.push("scene", b.scene.value()) }
+    out.push("things", things.finish())
+    if b.kept.len() != 0u64 { out.push("kept", kept.finish()) }
+    out.push("settings", b.settings.value())
+    std.json.encode(out.finish())
+}
+
+/// What a scene file says, as what a build has made of a recipe of which nobody knows the single things.
+pub fn Built.as_it_is(source: str, scene: str, tree: Row) -> Built {
+    let out = Built.none()
+    out.source = pe_codec.digest_str(source)
+    if SceneText.of(scene) is .Some(all) {
+        for at in all.spots {
+            if !at.plan.is_empty() { continue }
+            out.ids.push(at.id.clone())
+            out.prints.insert(at.id.clone(), Prints { said: "", made: at.print.clone() })
+        }
+    }
+    out.settings = lines_of(tree)
+    out
 }
 
 // What was changed by hand.
@@ -144,25 +183,37 @@ pub fn HandEdits.none() -> HandEdits {
     HandEdits { things: Map.new<str, Edits>(), ids: [], removed: [], own: [], settings: Edits.new(), scene: Edits.new() }
 }
 
-/// What makes this scene different from what the recipe alone makes.
-/// `tree` is the game as it is now ([[tree_now]]).
-pub fn hand_edits(built: Built, scene: std.json.Value, tree: Row) -> HandEdits {
+/// What makes this scene different from what the recipe alone makes. `now` is the game as it is ([[lines_now]]).
+///
+/// Of a thing that somebody has changed only now, `was` has what the recipe made: the text of the scene before the change.
+/// `built` keeps it from then on. Without it every value of the thing counts as an edit.
+pub fn hand_edits(mut built: Built, scene: SceneText, now: Row, was: || -> Option<str>) -> HandEdits {
     let out = HandEdits.none()
-    let now = living(scene)
+    let kept = Map.new<str, std.json.Value>()
+    let (asked, before): (bool, Option<SceneText>) = (false, .None)
     for id in built.ids {
-        let .Some(was) = built.things.lookup(id) else { continue }
-        let .Some(it) = now.things.lookup(id) else { out.removed.push(id.clone()); continue }
-        let e = edits_between(was, it)
+        let .Some(p) = built.prints.lookup(id) else { continue }
+        let .Some(at) = scene.places.lookup(id) else { out.removed.push(id.clone()); continue }
+        if scene.spots[at].print == p.made { continue }
+        let made = built.kept.lookup(id)
+        if made is .None {
+            if !asked { asked = true; if was() is .Some(text) { before = SceneText.of(text) } }
+            if before is .Some(b) && b.places.lookup(id) is .Some(k) && b.spots[k].print == p.made { made = b.thing(id) }
+        }
+        if made is .Some(it) { kept.insert(id.clone(), it.clone()) }
+        let e = edits_between(made ?? std.json.Value.Null, scene.thing(id) ?? std.json.Value.Null)
         if !e.is_empty() { out.ids.push(id.clone()); out.things.insert(id.clone(), e) }
     }
-    for id in now.ids {
-        if built.things.contains(id) { continue }
-        if now.things.lookup(id) is .Some(it) { out.own.push(it.clone()) }
+    built.kept = kept
+    for at in scene.spots {
+        if !at.plan.is_empty() || built.prints.contains(at.id) { continue }
+        if json_object(scene.text_of(at)) is .Some(it) { out.own.push(it) }
     }
-    out.settings = edits_between(built.settings.value(), tree.value())
-    let made = Row.of(rest_of(json_object(blank_scene(text_in(scene, "scene"))) ?? std.json.Value.Null))
+    out.settings = edits_of_lines(built.settings, now)
+    let rest = scene.rest()
+    let made = Row.of(rest_of(json_object(blank_scene(text_in(rest, "scene"))) ?? std.json.Value.Null))
     for i in 0u64..built.scene.keys.len() { made.put(built.scene.keys[i], built.scene.values[i].clone()) }
-    out.scene = edits_between(made.value(), rest_of(scene))
+    out.scene = edits_between(made.value(), rest_of(rest))
     out
 }
 
@@ -218,26 +269,32 @@ pub struct RecipeTexts {
 @derive(Eq, Show)
 pub enum ListNow { Stays, Goes, Becomes(str) }
 
-/// The list as the scene is now. It stays as it is while the scene waits to be built from it.
-pub fn list_now(t: RecipeTexts) -> ListNow {
-    let .Some(hand) = hand_edits_in(t) else { return .Stays }
+/// The list as the scene is now, and the built file if that has to keep more than before. Both stay as they are while the
+/// scene waits to be built from the list. `was` is the scene before the change, see [[hand_edits]].
+pub fn list_now(t: RecipeTexts, was: || -> Option<str>) -> (ListNow, Option<str>) {
+    let .Some((hand, built, more)) = hand_edits_in(t, was) else { return (.Stays, .None) }
     let now = hand.value()
     let old: Option<std.json.Value> = match t.edits { .Some(text) => json_object(text), .None => .None }
-    if hand.count() == 0u64 { return if t.edits is .Some(_) { .Goes } else { .Stays } }
-    if old is .Some(o) && alike(o, now) { .Stays } else { .Becomes(std.json.encode(now)) }
+    let text: Option<str> = if more { .Some(built.text()) } else { .None }
+    if hand.count() == 0u64 { return (if t.edits is .Some(_) { .Goes } else { .Stays }, text) }
+    (if old is .Some(o) && alike(o, now) { .Stays } else { .Becomes(std.json.encode(now)) }, text)
 }
 
-priv fn hand_edits_in(t: RecipeTexts) -> Option<HandEdits> {
+/// Also whether the built file keeps other things than before.
+priv fn hand_edits_in(t: RecipeTexts, was: || -> Option<str>) -> Option<(HandEdits, Built, bool)> {
     let .Some(text) = t.built else { return .None }
     let .Some(built) = Built.of_text(text) else { return .None }
     if built.source.is_empty() { return .None }
-    let (.Some(scene), .Some(game)) = (json_object(t.scene), json_object(t.game)) else { return .None }
-    .Some(hand_edits(built, scene, tree_now(game, t.files, built)))
+    let (.Some(scene), .Some(game)) = (SceneText.of(t.scene), json_object(t.game)) else { return .None }
+    let before = [id.clone() for id in built.ids if built.kept.contains(id)]
+    let hand = hand_edits(mut built, scene, lines_now(game, t.files, built), was)
+    let after = [id.clone() for id in built.ids if built.kept.contains(id)]
+    .Some((hand, built, before != after))
 }
 
 /// Whether the list says something else than the scene, or something that means nothing.
 pub fn differs_from_scene(t: RecipeTexts) -> bool {
-    let .Some(hand) = hand_edits_in(t) else { return false }
+    let .Some((hand, _, _)) = hand_edits_in(t, || -> Option<str> { .None }) else { return false }
     let old = match t.edits { .Some(text) => json_object(text) ?? std.json.object().finish(), .None => std.json.object().finish() }
     if list_mistake(old) is .Some(_) { return true }
     !alike(HandEdits.of(old).value(), hand.value())
@@ -247,7 +304,13 @@ pub fn differs_from_scene(t: RecipeTexts) -> bool {
 pub fn has_to_build(t: RecipeTexts) -> bool {
     let .Some(source) = t.source else { return false }
     let .Some(text) = t.built else { return true }
-    match Built.of_text(text) { .Some(b) => b.source != pe_codec.digest_str(source), .None => true }
+    match source_of_built(text) { .Some(of) => of != pe_codec.digest_str(source), .None => true }
+}
+
+/// The digest of the recipe in the text of a built file. None if another version of the engine wrote it.
+pub fn source_of_built(text: str) -> Option<str> {
+    if member_text(text, "version") != .Some("$BUILT_VERSION") { return .None }
+    match json_object("{\"source\":${member_text(text, "source") ?? "\"\""}}") { .Some(v) => .Some(text_in(v, "source")), .None => .None }
 }
 
 /// What was made, with a note that the scene has to be built from the list of hand edits.

@@ -1,0 +1,81 @@
+/// What the build of a scene needs of the engine: operations in a scene of their own, a scene of which most things stay
+/// as they are, and the checks.
+namespace engine
+
+/// What operations make, as values.
+pub struct StepsMade {
+    pub game: std.json.Value
+    /// The scene without its things
+    pub rest: std.json.Value
+    pub things: Vec<std.json.Value>
+    pub files: pe_project.ProjectFiles
+}
+
+/// Applies operations as `scene.patch` does. With `checked` the result is refused if it has a fault that was not there
+/// before. Without, whoever asks checks the whole that he makes of it ([[EngineService.check_edit]]).
+pub fn make_steps(files: pe_project.ProjectFiles, ops: [std.json.Value], checked: bool) -> Result<StepsMade, EngineFault> {
+    let e = Edit.open(files.clone())?
+    for i in 0u64..ops.len() { if e.apply(ops[i]) is .Err(f) { return .Err(failed_op(ops[i], i, f)) } }
+    if checked {
+        let whole = Edit { files: e.files.clone(), game: e.game.clone(), scene: e.scene.clone(), scene_id: e.scene_id.clone(), entities: e.entities.clone(), places: std.Map.new<str, u64>(), has_trees: e.has_trees, ground: .None }
+        refuse_new_faults(files, whole.close()?)?
+    }
+    let Edit { files: after, game, scene, scene_id: _, entities, places: _, has_trees: _, ground: _ } = move e
+    .Ok(StepsMade { game, rest: scene, things: entities, files: after })
+}
+
+/// A thing of a scene that takes the place of another.
+pub enum SceneRow {
+    /// The one with this number in the scene from before
+    Stays(u64)
+    /// The JSON of another
+    New(str)
+}
+
+/// Gives the scene that the game starts with another text. With `rows` only the new things in it are read.
+pub fn Project.put_scene(mut p: Project, move text: str, move rows: Option<Vec<SceneRow>>) -> Result<(), EngineFault> {
+    let path = scene_path(p.game.scene)
+    if p.files.set_text(path, move text) is .Err(f) { return .Err(file_fault(f)) }
+    let .Some(all) = move rows else { p.look_at(path); return .Ok(()) }
+    let old = std.mem.replace(mut p.scene.entities, Vec.new<EntityDoc>())
+    for row in move all {
+        match move row {
+            .Stays(i) => p.scene.entities.push(std.mem.replace(mut old[i], EntityDoc.new("", "")))
+            .New(json) => {
+                let src: [u8] = json
+                let pull = std.json.Pull.new(src)
+                match try pull_entity_doc(src, mut pull) {
+                    .Ok(doc) => p.scene.entities.push(doc.clone_doc())
+                    .Err(_) => return .Err(EngineFault.new("bad_json", "$path has a thing that is no JSON"))
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Every check that an edit goes through, those of the plugins and the shader compiler among them.
+pub fn EngineService.check_edit(svc: EngineService, old: Project, next: Project) -> Result<(), EngineFault> needs { Errands } {
+    preflight_changed_shaders(old, next)?
+    next.validate_since_with_host(old, svc.plugins)?
+    .Ok(())
+}
+
+/// Refused if the game could be played less than `before`.
+pub fn Project.no_new_faults(p: Project, before: Project) -> Result<(), EngineFault> { refuse_new_faults(before.files, p.files) }
+
+/// How many things the game lets its scene have.
+pub fn most_things(game: std.json.Value) -> Option<u64> {
+    let .Some(all) = game.get_view("budgets") else { return .None }
+    let .Some(world) = all.get_view("world") else { return .None }
+    let .Some(limit) = world.get_view("entities") else { return .None }
+    limit.as_u64()
+}
+
+/// [[diff_projects]] for two projects of whose scenes only these things differ. `before` and `after` are scenes with them.
+pub fn diff_scene_build(a: Project, b: Project, move before: str, move after: str) -> Result<Vec<ChangeRow>, EngineFault> {
+    let (x, y) = (a.clone_project(), b.clone_project())
+    if x.files.set_text(scene_path(a.game.scene), move before) is .Err(f) { return .Err(file_fault(f)) }
+    if y.files.set_text(scene_path(b.game.scene), move after) is .Err(f) { return .Err(file_fault(f)) }
+    diff_projects(x, y)
+}

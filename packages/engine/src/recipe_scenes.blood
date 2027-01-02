@@ -23,16 +23,16 @@ pub fn Project.scene_waits(p: Project) -> bool {
 }
 
 /// The project with the list of hand edits that fits its scene, or None if it has that already. Each
-/// commit asks for it, so the list is complete at any time.
-fn Project.with_hand_edits(p: Project) -> Result<Option<Project>, EngineFault> {
+/// commit asks for it, so the list is complete at any time. `before` is the project that it changes, for what the recipe
+/// made of a thing that is changed here for the first time.
+pub fn Project.with_hand_edits(p: Project, before: || -> Option<Project>) -> Result<Option<Project>, EngineFault> {
     let .Some(t) = recipe_texts(p) else { return .Ok(.None) }
-    let text: Option<str> = match scene_edits.list_now(t) {
-        .Stays => return .Ok(.None)
-        .Goes => .None
-        .Becomes(list) => .Some(list)
-    }
+    let at = scene_edits.recipe_files(p.game.scene)
+    let (list, built) = scene_edits.list_now(t, || -> Option<str> { match before() { .Some(was) => text_of_file(was.files, at.scene), .None => .None } })
+    if list == .Stays && built is .None { return .Ok(.None) }
     let out = p.clone_project()
-    out.put_record(scene_edits.recipe_files(p.game.scene).edits, text)?
+    if built is .Some(text) { out.put_record(at.built, .Some(text))? }
+    match list { .Stays => (), .Goes => out.put_record(at.edits, .None)?, .Becomes(text) => out.put_record(at.edits, .Some(text))? }
     .Ok(.Some(move out))
 }
 
@@ -103,7 +103,7 @@ fn follows_from_others(path: str, theirs: Project) -> bool {
     let at = scene_edits.recipe_files(theirs.game.scene)
     if path != at.edits && path != at.built { return false }
     match text_of_file(theirs.files, at.built) {
-        .Some(text) => match scene_edits.Built.of_text(text) { .Some(b) => !b.source.is_empty(), .None => true }
+        .Some(text) => match scene_edits.source_of_built(text) { .Some(source) => !source.is_empty(), .None => true }
         .None => true
     }
 }

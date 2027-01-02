@@ -1,0 +1,189 @@
+/// The things of a scene where they stand in the text of its file. A scene can have tens of thousands of them, and most
+/// commands change one. So each thing has a print, and only one with another print is read.
+namespace scene_edits
+
+/// Where a thing stands in the text, from its first bracket to after its last.
+pub struct Spot {
+    pub id: str
+    pub from: u64
+    pub to: u64
+    /// Says the same for the same values, however they are laid out.
+    pub print: str
+    /// The plan that the engine made it from, such as a piece of sculpted ground ([[plan_of]]). Empty for what the code or
+    /// a hand has placed.
+    pub plan: str
+}
+
+pub struct SceneText {
+    pub text: str
+    pub spots: Vec<Spot>
+    /// Where in the list a thing is that the code or a hand has placed.
+    pub places: Map<str, u64>
+    /// The list of things in the text, without its brackets.
+    pub from: u64
+    pub to: u64
+}
+
+/// None if the text is no scene.
+pub fn SceneText.of(text: str) -> Option<SceneText> {
+    let b: [u8] = text
+    let at = past_space(b, 0u64)
+    if at >= b.len() || b[at] != '{' { return .None }
+    let out = SceneText { text: text.clone(), spots: [], places: Map.new<str, u64>(), from: 0u64, to: 0u64 }
+    let i = at + 1u64
+    while i < b.len() {
+        i = past_space(b, i)
+        if i >= b.len() || b[i] == '}' { break }
+        if b[i] == ',' { i += 1u64; continue }
+        if b[i] != '"' { return .None }
+        let named = text_end(b, i)
+        let start = past_space(b, past_space(b, named) + 1u64)
+        if start >= b.len() { return .None }
+        if std.text.from_utf8_lossy(b[i..named]) == "\"entities\"" && b[start] == '[' {
+            out.from = start + 1u64
+            i = out.take_things()?
+            out.to = i - 1u64
+        } else {
+            i = value_end(b, start)
+        }
+    }
+    if out.from == 0u64 { return .None }
+    .Some(out)
+}
+
+/// The things of the list, up to after its bracket.
+priv fn SceneText.take_things(mut s: SceneText) -> Option<u64> {
+    let text = s.text.clone()
+    let b: [u8] = text
+    let i = s.from
+    let close = std.bytes.Bytes.with_capacity(4096u64)
+    while i < b.len() {
+        i = past_space(b, i)
+        if i >= b.len() { return .None }
+        if b[i] == ']' { return .Some(i + 1u64) }
+        if b[i] == ',' { i += 1u64; continue }
+        if b[i] != '{' { return .None }
+        let to = close_up(b, i, mut close)
+        let (id, plan) = name_and_plan(close.view_of())
+        if plan.is_empty() { s.places.insert(id.clone(), s.spots.len()) }
+        s.spots.push(Spot { id, from: i, to, print: print_of_bytes(close.view_of()), plan })
+        i = to
+    }
+    .None
+}
+
+pub fn SceneText.spot(s: SceneText, id: str) -> Option<view Spot> {
+    match s.places.lookup(id) { .Some(at) => .Some(s.spots[at]), .None => .None }
+}
+
+pub fn SceneText.text_of(s: SceneText, at: Spot) -> str { s.text[at.from..at.to].clone() }
+
+pub fn SceneText.thing(s: SceneText, id: str) -> Option<std.json.Value> {
+    match s.places.lookup(id) { .Some(at) => json_object(s.text[s.spots[at].from..s.spots[at].to]), .None => .None }
+}
+
+/// What the file has beside its things, with a list of none.
+pub fn SceneText.rest(s: SceneText) -> std.json.Value { json_object("${s.text[..s.from]}${s.text[s.to..]}") ?? std.json.Value.Null }
+
+/// A member of the object in a text, as it is written there.
+fn member_text(text: str, name: str) -> Option<str> {
+    let b: [u8] = text
+    let i = past_space(b, 0u64) + 1u64
+    while i < b.len() {
+        i = past_space(b, i)
+        if i >= b.len() || b[i] == '}' { break }
+        if b[i] == ',' { i += 1u64; continue }
+        if b[i] != '"' { break }
+        let named = text_end(b, i)
+        let start = past_space(b, past_space(b, named) + 1u64)
+        let end = value_end(b, start)
+        if text[i..named] == "\"$name\"" { return .Some(text[start..end].clone()) }
+        i = end
+    }
+    .None
+}
+
+// Prints.
+
+/// The print of a value that is written without spaces, as `std.json.encode` does it.
+pub fn print_of(json: str) -> str {
+    let b: [u8] = json
+    print_of_bytes(b)
+}
+
+/// Half of a digest is enough to tell things apart.
+priv fn print_of_bytes(b: [u8]) -> str { pe_codec.digest(b)[..32u64].clone() }
+
+/// Puts the value at `from` into `out` without the spaces between its parts. Gives the place after it.
+priv fn close_up(b: [u8], from: u64, mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    let (i, start, depth) = (from, from, 0u64)
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { i = text_end(b, i); continue }
+        if is_space(c) {
+            out.push_bytes(b[start..i])
+            i = past_space(b, i)
+            start = i
+            continue
+        }
+        i += 1u64
+        if c == '{' || c == '[' { depth += 1u64 }
+        else if c == '}' || c == ']' {
+            depth -= 1u64
+            if depth == 0u64 { break }
+        }
+    }
+    out.push_bytes(b[start..i])
+    i
+}
+
+/// The ID of a thing, and the plan that it was made from.
+priv fn name_and_plan(b: [u8]) -> (str, str) {
+    let text = std.text.from_utf8_lossy(b)
+    let made = text.contains("\"$MADE_TAG")
+    let start: u64 = 7u64
+    if !made && text.starts_with("{\"id\":\"") {
+        let end = text_end(b, start - 1u64)
+        let id = text[start..end - 1u64]
+        if !id.contains("\\") { return (id.clone(), "") }
+    }
+    let it = json_object(text) ?? std.json.Value.Null
+    (text_in(it, "id"), plan_of(it) ?? "")
+}
+
+@inline priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+priv fn past_space(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_space(b[i]) { i += 1u64 }
+    i
+}
+
+/// The place after the text that begins with the quote at `from`.
+priv fn text_end(b: [u8], from: u64) -> u64 {
+    let i = from + 1u64
+    while i < b.len() {
+        if b[i] == '\\' { i += 2u64; continue }
+        if b[i] == '"' { return i + 1u64 }
+        i += 1u64
+    }
+    b.len()
+}
+
+/// The place after the value at `from`.
+priv fn value_end(b: [u8], from: u64) -> u64 {
+    let (i, depth) = (from, 0u64)
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { i = text_end(b, i); if depth == 0u64 { return i }; continue }
+        if depth == 0u64 && (c == ',' || c == '}' || c == ']' || is_space(c)) { return i }
+        i += 1u64
+        if c == '{' || c == '[' { depth += 1u64 }
+        else if c == '}' || c == ']' {
+            depth -= 1u64
+            if depth == 0u64 { return i }
+        }
+    }
+    i
+}

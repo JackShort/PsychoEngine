@@ -252,6 +252,7 @@ pub fn ProjectStore.default_head(st: ProjectStore) -> Result<str, EngineFault> {
 }
 
 pub fn ProjectStore.read_revision(st: ProjectStore, rev_id: str) -> Result<Project, EngineFault> {
+    if st.newest is .Some(n) && n.revision == rev_id { return .Ok(n.project.clone_project()) }
     Project.from_json(st.revision_text(rev_id)?)
 }
 
@@ -506,7 +507,8 @@ pub fn ProjectStore.find_common_ancestor(st: ProjectStore, ours: str, theirs: st
     .Err(EngineFault.new("unrelated_histories", "unrelated histories between '${ours}' and '${theirs}'"))
 }
 
-/// Internal commit publication advancing a branch head via CAS and updating its undo stack.
+/// Internal commit publication advancing a branch head via CAS and updating its undo stack. With `has_hand_edits` the
+/// project has the list that fits its scene already.
 pub fn ProjectStore.commit_tree(
     mut st: ProjectStore,
     sess: Session,
@@ -515,6 +517,7 @@ pub fn ProjectStore.commit_tree(
     next_project: Project,
     message: str,
     already_validated: bool = false,
+    has_hand_edits: bool = false,
 ) -> Result<Revision, EngineFault> {
     if message.len() > MAX_COMMIT_MSG_BYTES {
         return .Err(EngineFault.new("invalid_request", "commit message exceeds 400 bytes"))
@@ -530,10 +533,12 @@ pub fn ProjectStore.commit_tree(
     if !already_validated {
         if next_project.validate() is .Err(_) { next_project.validate_since(st.read_revision(expected_base)?)? }
     }
-    let tree_json = match next_project.with_hand_edits()? { .Some(p) => p.to_json(), .None => next_project.to_json() }
+    let with_list: Option<Project> = if has_hand_edits { .None } else { next_project.with_hand_edits(|| -> Option<Project> { st.read_revision(expected_base).ok() })? }
+    let tree_json = match with_list { .Some(p) => p.to_json(), .None => next_project.to_json() }
     let tree_digest = st.pieces.put(tree_json)
 
     let rev_id = st.mint_token("r")
+    st.keep_read(rev_id, match with_list { .Some(p) => p, .None => next_project })
     let seq = st.next_seq
     st.next_seq += 1u64
     st.clock_tick += 1u64
