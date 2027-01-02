@@ -1,0 +1,222 @@
+/// The edges of what moves are smooth, and nothing stays behind it.
+namespace pe_player_desktop
+
+priv const ME_SIZE: [u32; 2] = [320u32, 180u32]
+/// Samples on each side of a pixel in the picture that the others are measured against.
+priv const ME_FINE: u32 = 8u32
+priv const ME_PIXELS_PER_METRE: f64 = 38.602f64
+priv const ME_WARM: u32 = 24u32
+priv const ME_PICTURES: u32 = 4u32
+
+/// Two things in every picture per second that a game may reach: who moves, and how far in one tick.
+@derive(Copy)
+priv struct MovingEdge {
+    /// Pixels in one tick.
+    speed: f64
+    /// The camera goes sideways, and what it looks at stands still.
+    camera: bool
+    /// Ticks from one picture to the next. Two are 30 pictures in a second.
+    each: u32
+    /// Lines of half a pixel, one and one and a half instead of posts.
+    thin: bool
+}
+
+/// Red posts, upright and slanted, before a striped wall that is far behind them.
+priv fn me_game(of: MovingEdge) -> world.ProjectTexts {
+    let texts = world.ProjectTexts.new(r#"{"schema":1,"id":"edges","name":"Edges","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{"sun":[0.25,0.5,0.85],"clouds":0,"fog":0,"vegetation":0,"wind":0,"waterY":-50},"terrain":{"form":"void","water":"dry"},"play":{"state":{},"controls":{"move":false}}}"#)
+    let (posts, stripes) = (Vec.new<str>(), Vec.new<str>())
+    for k in 0u32..17u32 {
+        let x = k.to_f64() * 0.9f64 - 7.2f64
+        let step = (k % 3u32).to_f64()
+        let wide = if of.thin { (0.5f64 + step * 0.5f64) / ME_PIXELS_PER_METRE } else { 0.05f64 + step * 0.06f64 }
+        let turn = (k % 4u32).to_f64() * 0.09f64
+        posts.push("{\"kind\":\"box\",\"size\":[${wide},1.7,0.1],\"color\":\"#b4281c\",\"roughness\":1,\"translation\":[${x},0,0],\"rotation\":[0,0,${turn},${(1.0f64 - turn * turn).sqrt()}]}")
+    }
+    for k in 0u32..120u32 {
+        let x = k.to_f64() * 0.7f64 - 42.0f64
+        let color = if k % 2u32 == 0u32 { "#c6c8cc" } else { "#34363a" }
+        stripes.push("{\"kind\":\"box\",\"size\":[0.7,26,0.2],\"color\":\"${color}\",\"roughness\":1,\"translation\":[${x},0,0]}")
+    }
+    let (post_parts, stripe_parts) = (std.text.join(posts, ","), std.text.join(stripes, ","))
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[
+        {\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,2,5]},\"Camera\":{\"target\":[0,2,0],\"fov\":50}}},
+        {\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[0,2,-19]},\"Visual\":{\"kind\":\"group\",\"parts\":[${stripe_parts}]}}},
+        {\"id\":\"posts\",\"name\":\"Posts\",\"components\":{\"Transform\":{\"translation\":[0,2,0]},\"Visual\":{\"kind\":\"group\",\"parts\":[${post_parts}]},\"Driver\":{}}}
+    ]}")
+    let script = r#"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let x = tick.to_f64() * SPEED - 1.0f64
+    let eye = x * CAMERA
+    let post = x * POSTS
+    .Ok("{\"state\":{},\"camera\":{\"eye\":[${eye},2,5],\"target\":[${eye},2,0],\"fov\":50},\"actors\":{\"posts\":{\"translation\":[${post},2,0]}}}")
+}
+"#
+    let (eye, post) = if of.camera { ("1.0f64", "0.0f64") } else { ("0.0f64", "1.0f64") }
+    let _ = texts.scripts.insert("game", script.replace("SPEED", "${of.speed / ME_PIXELS_PER_METRE}f64").replace("CAMERA", eye).replace("POSTS", post))
+    move texts
+}
+
+/// The last pictures on the display, one after the other.
+priv fn me_shown(of: MovingEdge, fine: u32, smooth: pe_render.AntiAliasing) -> Result<Vec<Vec<u8>>, str> needs { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc, std.sys.Fs } {
+    let size: [u32; 2] = [ME_SIZE[0u64] * fine, ME_SIZE[1u64] * fine]
+    let backend = NativeGpuBackend.open_headless(size[0u64], size[1u64], .None)
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 { return .Err("missing GPU device") }
+    defer { backend.close() }
+    let read = world.read_project_playable(me_game(of))
+    if !read.issues.is_empty() { return .Err(read.issues[0u64].message.clone()) }
+    let .Ok(run) = pe_project.start_game_venom(read, .None) else { return .Err("the game does not start") }
+    let (pack, files, _) = cooked_scene(".", world.read_project_playable(me_game(of)), backend.texture_format())?
+    defer { art.PackFiles.close(files) }
+    let (choice, limits) = backend.level(pack.project)
+    let keeper = pe_render.Keeper.within(size[0u64], size[1u64], limits)
+    let scene = ShownScene.open_stage(mut keeper, move pack, run.state.play, pe_stage.SceneOptions {
+        drawn: size, shown: size, tier: choice.tier, smooth, binding: backend.largest_binding(), notes: backend.material_notes(), read: true
+    })?
+    let pictures = Vec.new<Vec<u8>>()
+    for n in 0u32..ME_WARM / of.each + ME_PICTURES {
+        let _ = run.step_n(of.each)?
+        scene.tick(run.state.play, of.each)
+        scene.draw(mut keeper, run.state.play, 1.0f32)?
+        let _ = send_and_wait(backend.wgpu_ctx, mut keeper)?
+        if n >= ME_WARM / of.each { pictures.push(picture_rows(backend.wgpu_ctx, size)?) }
+    }
+    .Ok(move pictures)
+}
+
+/// The pictures, or what went wrong as the reason why the test fails.
+priv fn me_taken(move shown: Result<Vec<Vec<u8>>, str>) -> Vec<Vec<u8>> needs { std.test.Asserts } {
+    match move shown {
+        .Ok(pictures) => pictures
+        .Err(why) => {
+            std.test.assert_eq("no pictures: ${why}", false, true)
+            Vec.new<Vec<u8>>()
+        }
+    }
+}
+
+priv fn me_red(rgba: [f64; 3]) -> bool { rgba[0u64] > 60.0f64 && rgba[0u64] > 1.9f64 * std.num.max(rgba[1u64], rgba[2u64]) }
+
+/// What one pixel holds, as the mean of its samples, and the share of them that are red.
+@derive(Copy)
+priv struct Sampled { color: [f64; 3], red: f64 }
+
+priv fn me_sampled(fine: Vec<u8>) -> Vec<Sampled> {
+    let light = Vec.with_capacity<f64>(256u64)
+    for v in 0u32..256u32 { light.push(std.f64.pow(v.to_f64() / 255.0f64, 2.2f64)) }
+    let (w, h, s) = (ME_SIZE[0u64].to_u64(), ME_SIZE[1u64].to_u64(), ME_FINE.to_u64())
+    let out = Vec.with_capacity<Sampled>(w * h)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let (r, g, b, red) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            for j in 0u64..s {
+                let row = ((y * s + j) * w * s + x * s) * 4u64
+                for i in 0u64..s {
+                    let at = row + i * 4u64
+                    let (pr, pg, pb) = (fine[at], fine[at + 1u64], fine[at + 2u64])
+                    r += light[pr.to_u64()]
+                    g += light[pg.to_u64()]
+                    b += light[pb.to_u64()]
+                    if me_red([pr.to_f64(), pg.to_f64(), pb.to_f64()]) { red += 1.0f64 }
+                }
+            }
+            let n = (s * s).to_f64()
+            let shown = |v: f64| -> f64 { 255.0f64 * std.f64.pow(v / n, 1.0f64 / 2.2f64) }
+            out.push(Sampled { color: [shown(r), shown(g), shown(b)], red: red / n })
+        }
+    }
+    move out
+}
+
+/// How far the edges of the posts are from `fine`, all together, and how many pixels are red where no post is near.
+priv fn me_off(picture: Vec<u8>, fine: Vec<Sampled>) -> (f64, u64) {
+    let (w, h) = (ME_SIZE[0u64].to_u64(), ME_SIZE[1u64].to_u64())
+    let (off, left) = (0.0f64, 0u64)
+    for y in 3u64..h - 3u64 {
+        for x in 3u64..w - 3u64 {
+            let at = y * w + x
+            let p = [picture[at * 4u64].to_f64(), picture[at * 4u64 + 1u64].to_f64(), picture[at * 4u64 + 2u64].to_f64()]
+            let red = fine[at].red
+            if red > 0.02f64 && red < 0.98f64 {
+                for c in 0u64..3u64 { off += (p[c] - fine[at].color[c]).abs() }
+            }
+            if red == 0.0f64 && me_red(p) {
+                let near = false
+                for j in 0u64..5u64 { for i in 0u64..5u64 { if fine[at + j * w + i - 2u64 * w - 2u64].red > 0.0f64 { near = true } } }
+                if !near { left += 1u64 }
+            }
+        }
+    }
+    (off, left)
+}
+
+/// How much the lines stand out where they fill a good part of a pixel, in `picture` and in `fine`.
+priv fn me_strength(picture: Vec<u8>, fine: Vec<Sampled>) -> (f64, f64) {
+    let (shown, truth) = (0.0f64, 0.0f64)
+    for at in 0u64..fine.len() {
+        if fine[at].red > 0.3f64 {
+            shown += picture[at * 4u64].to_f64() - picture[at * 4u64 + 1u64].to_f64()
+            truth += fine[at].color[0u64] - fine[at].color[1u64]
+        }
+    }
+    (shown, truth)
+}
+
+test "the edges of what moves are smooth and leave nothing behind" {
+    provide { pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        for of in [
+            MovingEdge { speed: 2.0f64, camera: false, each: 1u32, thin: false },
+            MovingEdge { speed: 4.3f64, camera: false, each: 2u32, thin: false },
+            MovingEdge { speed: 5.3f64, camera: true, each: 1u32, thin: false }
+        ] {
+            let fine = me_taken(move me_shown(of, ME_FINE, .Off))
+            let bare = me_taken(move me_shown(of, 1u32, .Off))
+            let smooth = me_taken(move me_shown(of, 1u32, .Tsr))
+            let (none, now, left) = (0.0f64, 0.0f64, 0u64)
+            for n in 0u64..ME_PICTURES.to_u64() {
+                let truth = me_sampled(fine[n])
+                let (a, _) = me_off(bare[n], truth)
+                let (b, behind) = me_off(smooth[n], truth)
+                none += a
+                now += b
+                left += behind
+            }
+            let said = "${of.speed} pixels in a tick, ${of.each} ticks in a picture, camera ${of.camera}: ${(100.0f64 * now / none).round()} of 100, ${left} left behind"
+            assert none > 1000.0f64
+            std.test.assert_eq(said, now < 0.60f64 * none && left < 20u64, true)
+        }
+    }
+}
+
+test "a thin line that moves stays as strong as it is" {
+    provide { pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        for of in [
+            MovingEdge { speed: 5.3f64, camera: true, each: 1u32, thin: true },
+            MovingEdge { speed: 4.3f64, camera: false, each: 2u32, thin: true }
+        ] {
+            let fine = me_taken(move me_shown(of, ME_FINE, .Off))
+            let bare = me_taken(move me_shown(of, 1u32, .Off))
+            let smooth = me_taken(move me_shown(of, 1u32, .Tsr))
+            let (none, now, shown, truth) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            for n in 0u64..ME_PICTURES.to_u64() {
+                let sampled = me_sampled(fine[n])
+                let (a, _) = me_off(bare[n], sampled)
+                let (b, _) = me_off(smooth[n], sampled)
+                let (c, d) = me_strength(smooth[n], sampled)
+                none += a
+                now += b
+                shown += c
+                truth += d
+            }
+            let strength = shown / truth
+            let said = "${of.speed} pixels in a tick, ${of.each} ticks in a picture, camera ${of.camera}: ${(100.0f64 * strength).round()} % as strong, ${(100.0f64 * now / none).round()} of 100"
+            assert truth > 1000.0f64
+            std.test.assert_eq(said, strength > 0.945f64 && now < 0.61f64 * none, true)
+        }
+    }
+}
