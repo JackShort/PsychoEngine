@@ -1,0 +1,116 @@
+/// How the JSON files of a project are laid out: two spaces a level and one value a line, but the numbers of a list
+/// side by side. A place or a triangle is then one line, which keeps the files of large scenes small and their changes
+/// readable.
+namespace pe_project
+
+/// So many numbers of one list stand on a line.
+priv const ABREAST: u64 = 16u64
+
+/// A JSON text in this layout, with a line break at the end. Order, texts and numbers stay as they are.
+pub fn laid_out(json: str) -> str {
+    let b: [u8] = json
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2u64)
+    let (i, depth) = (0u64, 0u64)
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            let end = text_end(b, i)
+            out.push_bytes(b[i..end])
+            i = end
+            continue
+        }
+        i += 1u64
+        if is_space(c) { continue }
+        if c == 91u8 && numbers_end(b, i) is .Some(end) {
+            lay_numbers(mut out, b[i..end], depth + 1u64)
+            i = end + 1u64
+            continue
+        }
+        if c == 123u8 || c == 91u8 {
+            let next = past_space(b, i)
+            out.push_byte(c)
+            if next < b.len() && b[next] == c + 2u8 { out.push_byte(c + 2u8); i = next + 1u64; continue }
+            depth += 1u64
+            new_line(mut out, depth)
+        } else if c == 125u8 || c == 93u8 {
+            depth = if depth == 0u64 { 0u64 } else { depth - 1u64 }
+            new_line(mut out, depth)
+            out.push_byte(c)
+        } else if c == 44u8 {
+            out.push_byte(c)
+            new_line(mut out, depth)
+        } else if c == 58u8 {
+            out.push_str(": ")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(10u8)
+    out.into_str_lossy()
+}
+
+@inline priv fn is_space(c: u8) -> bool { c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 }
+
+priv fn past_space(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_space(b[i]) { i += 1u64 }
+    i
+}
+
+/// The place after the text that begins with the quote at `from`.
+priv fn text_end(b: [u8], from: u64) -> u64 {
+    let i = from + 1u64
+    while i < b.len() {
+        if b[i] == 92u8 { i += 2u64; continue }
+        if b[i] == 34u8 { return i + 1u64 }
+        i += 1u64
+    }
+    b.len()
+}
+
+/// The closing bracket of a list that holds at least one number and nothing else.
+priv fn numbers_end(b: [u8], from: u64) -> Option<u64> {
+    let (i, any) = (from, false)
+    while i < b.len() {
+        let c = b[i]
+        if c == 93u8 { return if any { .Some(i) } else { .None } }
+        let digit = c >= 48u8 && c <= 57u8
+        any = any || digit
+        if !(digit || is_space(c) || c == 44u8 || c == 45u8 || c == 46u8 || c == 43u8 || c == 69u8 || c == 101u8) { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn lay_numbers(mut out: std.bytes.Bytes, b: [u8], depth: u64) {
+    let many = 1u64
+    for c in b { if c == 44u8 { many += 1u64 } }
+    out.push_byte(91u8)
+    if many > ABREAST { new_line(mut out, depth) }
+    let seen = 0u64
+    for c in b {
+        if is_space(c) { continue }
+        out.push_byte(c)
+        if c != 44u8 { continue }
+        seen += 1u64
+        if seen % ABREAST == 0u64 { new_line(mut out, depth) } else { out.push_byte(32u8) }
+    }
+    if many > ABREAST { new_line(mut out, depth - 1u64) }
+    out.push_byte(93u8)
+}
+
+priv fn new_line(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte(10u8)
+    for _ in 0u64..depth { out.push_str("  ") }
+}
+
+test "numbers of a list stand side by side, and everything else has a line" {
+    let text = "{\"a\":[1,2.5,-3e-7],\"b\":[[0,1],[2,3]],\"none\":[],\"no\":{},\"c\":{\"say\":\"a [1,2] \\\"b\\\": {}\",\"on\":true},\"mixed\":[1,\"two\",null]}"
+    let want = "{\n  \"a\": [1, 2.5, -3e-7],\n  \"b\": [\n    [0, 1],\n    [2, 3]\n  ],\n  \"none\": [],\n  \"no\": {},\n  \"c\": {\n    \"say\": \"a [1,2] \\\"b\\\": {}\",\n    \"on\": true\n  },\n  \"mixed\": [\n    1,\n    \"two\",\n    null\n  ]\n}\n"
+    std.test.assert_eq("laid out: ${laid_out(text)}", laid_out(text) == want, true)
+    // Doing it twice changes nothing, and no value is lost.
+    assert laid_out(want) == want
+    assert std.json.encode<std.json.Value>(std.json.Value.parse(want)?) == text
+    let long = laid_out("{\"i\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]}")
+    std.test.assert_eq("a long list: $long", long == "{\n  \"i\": [\n    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,\n    17, 18\n  ]\n}\n", true)
+}
