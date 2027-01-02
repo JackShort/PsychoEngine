@@ -27,7 +27,8 @@ test "acoustic probes: direct, portal, layer and terrain rays share an immutable
     let tracer = ProbeTrace { shift: bv3_zero() }
     let .Ok((wall, blocker)) = tracer.direct(q, game.physics, game.terrain, cfg, ear, target) else { assert false; return }
     assert wall.pass == 0.2f32 && wall.hz == 710.0f32 && blocker == .Some("blocker") && tracer.rays == 5u32
-    let .Ok(.Some(path)) = tracer.diffract(q, game.physics, game.terrain, cfg, ear, target, "blocker") else { assert false; return }
+    let corner = ProbeCorner {}
+    let .Ok(.Some(path)) = tracer.diffract(q, game.physics, game.terrain, cfg, ear, target, "blocker", mut corner) else { assert false; return }
     assert path.length > 6.0f32 && path.gain > 0.0f32 && path.lowpass < 20000.0f32
     let door = bv3(5.0f32, 2.0f32, 4.0f32)
     let door2 = bv3(1.0f32, 2.0f32, 4.0f32)
@@ -171,6 +172,33 @@ test "acoustic probes: forty simultaneous voices agree with ordered single queri
             })
         }
     }
+}
+
+test "acoustic probes: a voice checks the edge it came around, and looks for another when that closes" {
+    let game = acoustic_fixture()
+    let .Ok(bank) = voice_bank(96u32, true) else { assert false; return }
+    let .Some(p) = LiveProbe.new(bank) else { assert false; return }
+    let .Ok(event) = (try std.json.Value.parse(r#"{"packet":{"cue":"hum","at":[6,2,0]}}"#)) else { assert false; return }
+    p.observe(bank, event, 0u32)
+    let ear = bv3(0.0f32, 2.0f32, 0.0f32)
+    let first: Option<BankDiffractionPath> = .None
+    // 3 rays to the sound and 8 around four edges, then 2 around the one that was best, and all again after 7 times
+    for (tick, rays) in [(0u64, 11u64), (1u64, 16u64), (2u64, 21u64), (7u64, 26u64), (8u64, 31u64), (9u64, 36u64), (10u64, 41u64), (11u64, 46u64), (12u64, 57u64)] {
+        let .Ok(rows) = p.trace_ordered(bank, game, tick * SAMPLES_PER_TICK, ear, bv3_zero(), false) else { assert false; return }
+        assert rows.len() == 1u64 && rows[0u64].diffraction is .Some(_)
+        if tick == 0u64 { first = rows[0u64].diffraction }
+        assert rows[0u64].diffraction == first
+        std.test.assert_eq("rays after tick ${tick}", p.rays, rays)
+    }
+    // A plate lies in that way now
+    let .Some(way) = first else { assert false; return }
+    let plate = world.Body.default()
+    plate.kind = .Static
+    plate.shape = .Box { half_extents: [0.05f32, 0.4f32, 0.4f32] }
+    let between = [(way.edge[0u64] + 6.0f32) * 0.5f32, (way.edge[1u64] + 2.0f32) * 0.5f32, way.edge[2u64] * 0.5f32]
+    assert game.physics.insert("plate", plate, between, world.IDENTITY_QUAT) is .Ok(())
+    let .Ok(rows) = p.trace_ordered(bank, game, 13u64 * SAMPLES_PER_TICK, ear, bv3_zero(), false) else { assert false; return }
+    assert rows[0u64].diffraction is .Some(_) && rows[0u64].diffraction != first
 }
 
 test "a take has the corner, the rooms that moved and no rows of a voice that ended" {

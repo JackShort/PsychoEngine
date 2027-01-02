@@ -14,6 +14,7 @@ priv struct ProbeVoice {
     epoch: u64
     source: BankResolvedSource
     last: Option<u64> = .None
+    corner: ProbeCorner = ProbeCorner {}
 }
 
 priv fn ProbeVoice.point(s: ProbeVoice, sample: u64) -> Bv3 {
@@ -212,6 +213,7 @@ priv const PROBE_GROUP: u64 = 12u64
 priv struct ProbePath {
     endpoint: Bv3
     route: Option<BankRoute>
+    corner: ProbeCorner
 }
 
 priv fn ProbePath.cost(path: ProbePath, cfg: ProbeSettings) -> u32 {
@@ -237,7 +239,7 @@ priv fn ProbeReading.cast(mut r: ProbeReading, mut x: ProbeTrace, q: world.Query
     let (direct, blocker) = x.direct(q, w, t, cfg, ear, at)?
     let bent = if path.route is .Some(door) { x.bent(q, w, t, cfg, ear, at, door)? } else { ProbeMaterial {} }
     if cfg.diffraction && path.route is .None && direct.pass < 0.999f32 && blocker is .Some(id) {
-        r.diffraction = x.diffract(q, w, t, cfg, ear, at, id)?
+        r.diffraction = x.diffract(q, w, t, cfg, ear, at, id, mut r.path.corner)?
     }
     r.obstruction = [direct.pass, direct.hz, bent.pass, bent.hz]
     .Ok(())
@@ -269,7 +271,7 @@ fn LiveProbe.trace_ordered(mut p: LiveProbe, bank: GraphBank, game: world.Arcade
     let first = 0u64
     while first < due.len() {
         let d = due[first]
-        let path = ProbePath { endpoint: d.at, route: scene.route(d.at, ear) }
+        let path = ProbePath { endpoint: d.at, route: scene.route(d.at, ear), corner: p.sources[d.idx].corner }
         if x.rays > 0u32 && x.rays + path.cost(cfg) > cfg.budget {
             p.deferred += 1u64
             first += 1u64
@@ -283,7 +285,7 @@ fn LiveProbe.trace_ordered(mut p: LiveProbe, bank: GraphBank, game: world.Arcade
             group.push(ProbeReading { path })
             for index in first + 1u64..due.len() {
                 let at = due[index].at
-                let next = ProbePath { endpoint: at, route: scene.route(at, ear) }
+                let next = ProbePath { endpoint: at, route: scene.route(at, ear), corner: p.sources[due[index].idx].corner }
                 most += next.maximum(cfg)
                 if most > cfg.budget { break }
                 group.push(ProbeReading { path: next })
@@ -297,6 +299,7 @@ fn LiveProbe.trace_ordered(mut p: LiveProbe, bank: GraphBank, game: world.Arcade
                 for i in 0u64..group.len() {
                     let row = due[first + i]
                     p.sources[row.idx].last = .Some(now)
+                    p.sources[row.idx].corner = group[i].path.corner
                     rows.push(ProbeRow {
                         voice: p.sources[row.idx].voice.clone(), sample: row.sample
                         obstruction: group[i].obstruction, diffraction: group[i].diffraction
@@ -311,6 +314,7 @@ fn LiveProbe.trace_ordered(mut p: LiveProbe, bank: GraphBank, game: world.Arcade
         let reading = ProbeReading { path }
         reading.cast(mut x, q, game.physics, game.terrain, cfg, ear)?
         p.sources[d.idx].last = .Some(now)
+        p.sources[d.idx].corner = reading.path.corner
         rows.push(ProbeRow {
             voice: p.sources[d.idx].voice.clone(), sample: d.sample
             obstruction: reading.obstruction, diffraction: reading.diffraction

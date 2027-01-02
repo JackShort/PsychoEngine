@@ -142,7 +142,7 @@ A sound behind geometry is quieter and duller. Each obstacle between the listene
 | `budget` | 96 | Rays per simulation tick shared by every voice. |
 | `smoothMs` | 90 | Time constant of the glide toward a new measurement. |
 | `layer`, `mask` | all | Collision filter of the rays. |
-| `diffraction` | on | `{enabled, margin, maxDetour, maxEdges}`. A sound also comes around the edge of the collider that blocks it, when no portal connects source and listener (`margin` 0.02–2 m default 0.2, `maxDetour` 0.5–100 m default 16, `maxEdges` 1–8 default 4). `{"enabled": false}` switches it off. |
+| `diffraction` | on | `{enabled, margin, maxDetour, maxEdges}`. A sound also comes around the edge of the collider that blocks it, when no portal connects source and listener (`margin` 0.02–2 m default 0.2, `maxDetour` 0.5–100 m default 16, `maxEdges` 1–8 default 4). A way costs 2 rays for each edge that is tried, and only for a sound that is blocked. A sound that came around an edge checks that one alone the next 7 times, so it costs 2 rays more than the direct ones and not 8. `{"enabled": false}` switches it off. |
 
 A body is one obstacle however thick it is. Sensors never block.
 
