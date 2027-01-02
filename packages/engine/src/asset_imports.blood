@@ -17,17 +17,20 @@ pub struct CookedModelAsset {
     pub vmd1_bytes: Vec<u8>
     pub digest: str
     pub report_json: str
+    /// Files that the model needs first, by the names that it has for them. Then nothing is cooked yet.
+    pub wants: Vec<str> = []
 }
 
 /// Service seam for cooking raw 3D model files without adding any `plugins/*` dependency to `packages/engine`.
 /// Host binaries (`targets/pe`) provide a layer delegating `cook_model` to `pe_importers.import_model_asset`.
 pub service AssetCooker {
-    fn cook_model(file: str, raw: [u8], settings_json: str) -> Result<CookedModelAsset, EngineFault>
+    /// `brought` has the files that an earlier call wanted and that are there.
+    fn cook_model(file: str, raw: [u8], settings_json: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>) -> Result<CookedModelAsset, EngineFault>
 }
 
 /// Default no-plugin layer: refuses raw 3D model sources while pre-cooked `VMD1` `.model` files still import.
 pub layer AssetCooker.None: AssetCooker {
-    fn cook_model(file: str, _raw: [u8], _settings_json: str) -> Result<CookedModelAsset, EngineFault> {
+    fn cook_model(file: str, _raw: [u8], _settings_json: str, _brought: Option<view pe_codec.SortedMap<Vec<u8>>>) -> Result<CookedModelAsset, EngineFault> {
         .Err(EngineFault.new(
             "not_ported",
             "model importer not bound for '${file}'; bind AssetCooker (e.g. pe_importers.import_model_asset) or import a pre-cooked VMD1 .model file",
@@ -100,8 +103,8 @@ pub fn EngineService.import_asset_with_cooker(
     mut svc: EngineService,
     args_json: str,
 ) -> Result<str, EngineFault> needs { Errands, AssetCooker } {
-    svc.import_asset_impl(args_json, false, |file: str, raw: [u8], settings_json: str| -> Result<CookedModelAsset, EngineFault> {
-        AssetCooker.cook_model(file, raw, settings_json)
+    svc.import_asset_impl(args_json, false, |file: str, raw: [u8], settings_json: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault> {
+        AssetCooker.cook_model(file, raw, settings_json, brought)
     })
 }
 
@@ -109,7 +112,7 @@ pub fn EngineService.import_asset_with_cooker(
 pub fn EngineService.import_asset_with(
     mut svc: EngineService,
     args_json: str,
-    cook_model: |str, [u8], str| -> Result<CookedModelAsset, EngineFault>,
+    cook_model: |str, [u8], str, Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault>,
     isolate_recordings: bool = false,
 ) -> Result<str, EngineFault> needs { Errands } {
     svc.import_asset_impl(args_json, isolate_recordings, cook_model)
@@ -121,8 +124,8 @@ pub fn EngineService.import_asset_with_host(
     mut svc: EngineService,
     args_json: str,
 ) -> Result<str, EngineFault> needs { Errands, AssetCooker } {
-    svc.import_asset_impl(args_json,true,|file: str, raw: [u8], settings_json: str| -> Result<CookedModelAsset, EngineFault> {
-        AssetCooker.cook_model(file,raw,settings_json)
+    svc.import_asset_impl(args_json,true,|file: str, raw: [u8], settings_json: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault> {
+        AssetCooker.cook_model(file, raw, settings_json, brought)
     })
 }
 
@@ -130,7 +133,7 @@ priv fn EngineService.import_asset_impl(
     mut svc: EngineService,
     args_json: str,
     isolate_recordings: bool,
-    cook_model: |str, [u8], str| -> Result<CookedModelAsset, EngineFault>,
+    cook_model: |str, [u8], str, Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault>,
 ) -> Result<str, EngineFault> needs { Errands } {
     let op = "asset.import"
     let args = parse_json_obj(args_json)?
@@ -177,7 +180,7 @@ priv fn EngineService.import_asset_impl(
         if keep_exchange_document(ending, raw.view_of(), settings, source_allowance(old).max_file_bytes) {
             set_member(mut selection, "allNodes", std.json.Value.Bool { value: true })
         }
-        let cooked = cook_model(name, raw.view_of(), std.json.encode<std.json.Value>(selection))?
+        let cooked = cook_model_with_files(svc.store.root_label, old, path, raw.view_of(), std.json.encode<std.json.Value>(selection), cook_model)?
         package_imported_model(old, ending, raw.view_of(), raw_digest, move settings, move cooked)?
     } else {
         read_asset_file_core(.Some(old.clone_project()), id, name, ending, raw.view_of(), move settings, .None)?

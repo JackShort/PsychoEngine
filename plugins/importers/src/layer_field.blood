@@ -1,0 +1,225 @@
+/// Values of a surface, kept where they lie in space. A picture is cut into charts, so its neighbours in space are
+/// often far apart in it, and strangers lie side by side. What spreads over the surface or hangs down it is measured here.
+namespace pe_importers
+
+const NO_CELL: u32 = 0xffff_ffffu32
+priv const CELL_MIDDLE: i64 = 1048576
+
+/// The cells of a grid that hold a part of the surface.
+struct CellTable {
+    size: f32
+    /// Where each cell is, one above its key, and 0 where there is none
+    keys: Vec<u64>
+    cells: Vec<u32>
+    of: Vec<[i32; 3]>
+}
+
+fn CellTable.new(size: f32) -> CellTable { CellTable { size, keys: Vec.filled<u64>(1024u64, 0u64), cells: Vec.filled<u32>(1024u64, NO_CELL), of: [] } }
+
+@inline @overflow(wrap)
+priv fn cell_start(key: u64, slots: u64) -> u64 { ((key ^ (key >> 29u32)) * 0x9e37_79b9_7f4a_7c15u64 >> 20u32) % slots }
+@inline
+fn cell_key(c: [i32; 3]) -> u64 {
+    let side = |x: i32| -> u64 { let at = x.to_i64() + CELL_MIDDLE; if at < 0i64 { 0u64 } else if at >= 2i64 * CELL_MIDDLE { (2i64 * CELL_MIDDLE - 1i64).to_u64() } else { at.to_u64() } }
+    (side(c[0u64]) << 42u32 | side(c[1u64]) << 21u32 | side(c[2u64])) + 1u64
+}
+@inline
+priv fn CellTable.slot(t: CellTable, key: u64) -> u64 {
+    let at = cell_start(key, t.keys.len())
+    while t.keys[at] != 0u64 && t.keys[at] != key { at += 1u64; if at == t.keys.len() { at = 0u64 } }
+    at
+}
+@inline
+fn CellTable.find(t: CellTable, c: [i32; 3]) -> u32 { t.cells[t.slot(cell_key(c))] }
+fn CellTable.take(mut t: CellTable, c: [i32; 3]) -> u32 {
+    let key = cell_key(c)
+    let at = t.slot(key)
+    if t.keys[at] != 0u64 { return t.cells[at] }
+    let id = t.of.len().to_u32()
+    t.keys[at] = key
+    t.cells[at] = id
+    t.of.push(c)
+    if t.of.len() * 2u64 > t.keys.len() {
+        let wide = t.keys.len() * 4u64
+        t.keys = Vec.filled<u64>(wide, 0u64)
+        t.cells = Vec.filled<u32>(wide, NO_CELL)
+        for i in 0u64..t.of.len() { let k = cell_key(t.of[i]); let s = t.slot(k); t.keys[s] = k; t.cells[s] = i.to_u32() }
+    }
+    id
+}
+@inline
+fn CellTable.around(t: CellTable, p: pe_math.Vec3) -> [i32; 3] {
+    [std.f32.floor(p.x / t.size).to_i32(), std.f32.floor(p.y / t.size).to_i32(), std.f32.floor(p.z / t.size).to_i32()]
+}
+
+/// The mean of the surroundings of each place. What faces the other way counts for nothing, so a thin plate keeps its
+/// two sides apart, and what lies around a corner counts a little.
+struct LayerField {
+    table: CellTable
+    /// Six for each cell, one for each way that a surface can face: +X, -X, +Y, -Y, +Z, -Z
+    sums: Vec<f32>
+    weights: Vec<f32>
+}
+
+@inline
+priv fn facing(n: pe_math.Vec3) -> [f32; 6] {
+    let one = |x: f32| -> f32 { let a = pe_math.f32_max(x + 0.25f32, 0.0f32); a * a }
+    [one(n.x), one(-n.x), one(n.y), one(-n.y), one(n.z), one(-n.z)]
+}
+
+/// The mean of `values` over about `width` metres.
+fn LayerField.of(sites: LayerSites, values: [f32], width: f32) -> LayerField {
+    let size = pe_math.f32_max(width * 0.5f32, sites.texel * 2.0f32)
+    let table = CellTable.new(size)
+    let (sums, weights): (Vec<f32>, Vec<f32>) = ([], [])
+    let step = pe_math.f32_max(std.f32.floor(size / sites.texel / 3.0f32), 1.0f32).to_u64()
+    let y = 0u64
+    while y < sites.edge {
+        let x = 0u64
+        while x < sites.edge {
+            let i = y * sites.edge + x
+            x += step
+            if !sites.own(i) { continue }
+            let site = sites.at(i)
+            let c = table.take(table.around(site.p)).to_u64()
+            while sums.len() < 6u64 * (c + 1u64) { sums.push(0.0f32); weights.push(0.0f32) }
+            let part = facing(site.n)
+            for k in 0u64..6u64 { sums[6u64 * c + k] += part[k] * values[i]; weights[6u64 * c + k] += part[k] }
+        }
+        y += step
+    }
+    let out = LayerField { table: move table, sums: move sums, weights: move weights }
+    for axis in 0u64..3u64 { out.soften(axis) }
+    move out
+}
+/// One part of each neighbour on two of its own.
+priv fn LayerField.soften(mut f: LayerField, axis: u64) {
+    let (sums, weights) = (f.sums.clone(), f.weights.clone())
+    for c in 0u64..f.table.of.len() {
+        for side in [-1i32, 1i32] {
+            let at = f.table.of[c]
+            at[axis] += side
+            let n = f.table.find(at)
+            if n == NO_CELL { continue }
+            for k in 0u64..6u64 {
+                sums[6u64 * c + k] += 0.5f32 * f.sums[6u64 * n.to_u64() + k]
+                weights[6u64 * c + k] += 0.5f32 * f.weights[6u64 * n.to_u64() + k]
+            }
+        }
+    }
+    f.sums = move sums
+    f.weights = move weights
+}
+fn LayerField.at(f: LayerField, site: LayerSite) -> f32 {
+    let part = facing(site.n)
+    let p = site.p.scale(1.0f32 / f.table.size).sub(pe_math.Vec3.splat(0.5f32))
+    let low = [std.f32.floor(p.x), std.f32.floor(p.y), std.f32.floor(p.z)]
+    let far = [p.x - low[0u64], p.y - low[1u64], p.z - low[2u64]]
+    let (sum, all) = (0.0f32, 0.0f32)
+    for corner in 0u64..8u64 {
+        let (w, at) = (1.0f32, [0i32; 3])
+        for k in 0u64..3u64 {
+            let on = corner >> k & 1u64
+            w *= if on == 1u64 { far[k] } else { 1.0f32 - far[k] }
+            at[k] = low[k].to_i32() + on.to_i32()
+        }
+        if w < 1.0e-4f32 { continue }
+        let c = f.table.find(at)
+        if c == NO_CELL { continue }
+        for k in 0u64..6u64 {
+            if part[k] == 0.0f32 { continue }
+            sum += w * part[k] * f.sums[6u64 * c.to_u64() + k]
+            all += w * part[k] * f.weights[6u64 * c.to_u64() + k]
+        }
+    }
+    if all > 1.0e-9f32 { sum / all } else { 0.0f32 }
+}
+
+/// What comes down to each place from above: how much of it there was where it began, and how far it has run since.
+struct LayerStream {
+    table: CellTable
+    from: Vec<[f32; 2]>
+}
+
+/// `runs` is the longest way in metres.
+fn LayerStream.of(sites: LayerSites, shares: [f32], runs: f32) -> LayerStream {
+    let size = pe_math.f32_max(pe_math.f32_clamp(runs / 16.0f32, 0.008f32, 0.05f32), sites.texel * 3.0f32)
+    let table = CellTable.new(size)
+    // The middle of the surface in each cell, its share, and how many texels it has
+    let (places, held): (Vec<pe_math.Vec3>, Vec<[f32; 2]>) = ([], [])
+    let step = pe_math.f32_max(std.f32.floor(size / sites.texel / 3.0f32), 1.0f32).to_u64()
+    let y = 0u64
+    while y < sites.edge {
+        let x = 0u64
+        while x < sites.edge {
+            let i = y * sites.edge + x
+            x += step
+            if !sites.own(i) { continue }
+            let p = sites.at(i).p
+            let c = table.take(table.around(p)).to_u64()
+            if c == places.len() { places.push(pe_math.Vec3.zero()); held.push([0.0f32; 2]) }
+            places[c] = places[c].add(p)
+            held[c] = [held[c][0u64] + shares[i], held[c][1u64] + 1.0f32]
+        }
+        y += step
+    }
+    let order: Vec<u32> = []
+    let from: Vec<[f32; 2]> = []
+    for c in 0u64..places.len() {
+        places[c] = places[c].scale(1.0f32 / held[c][1u64])
+        from.push([held[c][0u64] / held[c][1u64], 0.0f32])
+        order.push(c.to_u32())
+    }
+    order.sort_by(|a: u32, b: u32| -> std.Ordering {
+        let (p, q) = (places[a.to_u64()].y, places[b.to_u64()].y)
+        if p > q { .Less } else if p < q { .Greater } else { a.cmp(b) }
+    })
+    for c in order {
+        let (here, best) = (places[c.to_u64()], from[c.to_u64()])
+        for k in 0u64..27u64 {
+            let at = table.of[c.to_u64()]
+            at[0u64] += (k % 3u64).to_i32() - 1i32
+            at[1u64] += (k / 3u64 % 3u64).to_i32() - 1i32
+            at[2u64] += (k / 9u64).to_i32() - 1i32
+            let n = table.find(at)
+            if n == NO_CELL || n == c { continue }
+            let way = places[n.to_u64()].sub(here)
+            if way.y < 0.1f32 * size { continue }
+            // Straight down is easy. Sideways it soon loses itself.
+            let aside = std.f32.sqrt(way.x * way.x + way.z * way.z)
+            let far = from[n.to_u64()][1u64] + way.length() + 2.0f32 * aside
+            if far < runs && from[n.to_u64()][0u64] * stream_left(far / runs) > best[0u64] * stream_left(best[1u64] / runs) { best = [from[n.to_u64()][0u64], far] }
+        }
+        from[c.to_u64()] = best
+    }
+    LayerStream { table: move table, from: move from }
+}
+/// How much is left after a part of the way.
+@inline
+fn stream_left(part: f32) -> f32 { pe_math.f32_max(1.0f32 - part * part, 0.0f32) }
+
+/// How much began above this place, and how far up in metres.
+fn LayerStream.at(s: LayerStream, p: pe_math.Vec3) -> (f32, f32) {
+    let q = p.scale(1.0f32 / s.table.size).sub(pe_math.Vec3.splat(0.5f32))
+    let low = [std.f32.floor(q.x), std.f32.floor(q.y), std.f32.floor(q.z)]
+    let far = [q.x - low[0u64], q.y - low[1u64], q.z - low[2u64]]
+    let (out, all, wet) = ([0.0f32; 2], 0.0f32, 0.0f32)
+    for corner in 0u64..8u64 {
+        let (w, at) = (1.0f32, [0i32; 3])
+        for k in 0u64..3u64 {
+            let on = corner >> k & 1u64
+            w *= if on == 1u64 { far[k] } else { 1.0f32 - far[k] }
+            at[k] = low[k].to_i32() + on.to_i32()
+        }
+        let c = s.table.find(at)
+        if c == NO_CELL { continue }
+        let from = s.from[c.to_u64()]
+        all += w
+        out[0u64] += w * from[0u64]
+        wet += w * from[0u64]
+        out[1u64] += w * from[0u64] * from[1u64]
+    }
+    if all > 1.0e-6f32 { out[0u64] /= all }
+    if wet > 1.0e-9f32 { out[1u64] /= wet }
+    (out[0u64], out[1u64])
+}

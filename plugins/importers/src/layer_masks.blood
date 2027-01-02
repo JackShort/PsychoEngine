@@ -1,0 +1,467 @@
+/// Where a layer lies: what stands out of the relief, which way a place faces, how high it is, and the uneven edge
+/// that real dirt, moss and soot have. A layer can also bring a picture of its own for that.
+namespace pe_importers
+
+@inline
+priv fn sure(x: f32) -> f32 { pe_math.f32_clamp(x, 0.0f32, 1.0f32) }
+@inline
+priv fn rise(a: f32, b: f32, x: f32) -> f32 { let t = sure((x - a) / (b - a)); t * t * (3.0f32 - 2.0f32 * t) }
+
+/// The relief of a material, as its pictures have it.
+struct LayerRelief {
+    edge: u64
+    /// Slopes along +U and up the image, when there is a normal map
+    slopes: Vec<[f32; 2]>
+    /// Heights when there is a height map, or else the brightness, since hollows hold the dark
+    heights: Vec<f32>
+    /// How open each place is
+    open: Vec<u8>
+}
+
+fn LayerRelief.of(height: Option<view DecodedModelImage>, normal: Option<view DecodedModelImage>, color: Option<view DecodedModelImage>, occlusion: Option<view DecodedModelImage>, flip: bool, sites: LayerSites) -> LayerRelief {
+    let edge = sites.edge.to_u32()
+    let out = LayerRelief { edge: edge.to_u64(), slopes: [], heights: [], open: [] }
+    let many = edge.to_u64() * edge.to_u64()
+    if normal is .Some(n) {
+        let at = fitted(n, edge)
+        out.slopes = Vec.with_capacity<[f32; 2]>(many)
+        for i in 0u64..many { out.slopes.push(slope_of(at.rgba[4u64 * i], at.rgba[4u64 * i + 1u64], flip)) }
+    }
+    if height is .Some(h) {
+        let at = fitted(h, edge)
+        out.heights = Vec.with_capacity<f32>(many)
+        for i in 0u64..many { out.heights.push(at.rgba[4u64 * i].to_f32() / 255.0f32) }
+    } else if normal is .None && color is .Some(c) {
+        let at = fitted(c, edge)
+        out.heights = Vec.with_capacity<f32>(many)
+        for i in 0u64..many { out.heights.push((at.rgba[4u64 * i].to_f32() * 0.3f32 + at.rgba[4u64 * i + 1u64].to_f32() * 0.6f32 + at.rgba[4u64 * i + 2u64].to_f32() * 0.1f32) / 255.0f32) }
+    }
+    if occlusion is .Some(o) {
+        let at = fitted(o, edge)
+        out.open = Vec.with_capacity<u8>(many)
+        for i in 0u64..many { out.open.push(at.rgba[4u64 * i]) }
+    }
+    // What lies between the charts belongs to none of them. The relief runs on there, or each seam would be a cliff.
+    if !sites.repeats {
+        for i in 0u64..many {
+            let from = sites.nearest[i].to_u64()
+            if from == i || from >= many { continue }
+            if !out.slopes.is_empty() { out.slopes[i] = out.slopes[from] }
+            if !out.heights.is_empty() { out.heights[i] = out.heights[from] }
+        }
+    }
+    move out
+}
+
+/// The picture at `edge`, whether it was larger or smaller.
+fn fitted(img: DecodedModelImage, edge: u32) -> DecodedModelImage {
+    if img.width == edge && img.height == edge { return img.clone_img() }
+    DecodedModelImage { width: edge, height: edge, rgba: mo_resize_rgba(img.rgba.view_of(), img.width, img.height, edge, edge) }
+}
+
+/// How a normal map leans along +U and up the image. `flip` is for a map whose green points down.
+@inline
+fn slope_of(x: u8, y: u8, flip: bool) -> [f32; 2] {
+    let a = (x.to_f32() - 128.0f32) / 127.0f32
+    let b = (y.to_f32() - 128.0f32) / 127.0f32
+    let up = std.f32.sqrt(pe_math.f32_max(1.0f32 - a * a - b * b, 0.035f32))
+    [a / up, (if flip { -b } else { b }) / up]
+}
+
+/// Half the size, each texel the mean of four.
+priv fn halved(from: [f32], n: u64) -> Vec<f32> {
+    let half = n / 2u64
+    let out = Vec.with_capacity<f32>(half * half)
+    for y in 0u64..half { for x in 0u64..half {
+        let i = 2u64 * y * n + 2u64 * x
+        out.push((from[i] + from[i + 1u64] + from[i + n] + from[i + n + 1u64]) * 0.25f32)
+    } }
+    out
+}
+/// Twice the size, straight between the texels. It repeats at the sides.
+priv fn doubled(from: [f32], half: u64) -> Vec<f32> {
+    let n = half * 2u64
+    let out = Vec.with_capacity<f32>(n * n)
+    for y in 0u64..n {
+        let (y0, y1) = if y % 2u64 == 0u64 { ((y / 2u64 + half - 1u64) % half, y / 2u64) } else { (y / 2u64, (y / 2u64 + 1u64) % half) }
+        let wy = if y % 2u64 == 0u64 { 0.75f32 } else { 0.25f32 }
+        for x in 0u64..n {
+            let (x0, x1) = if x % 2u64 == 0u64 { ((x / 2u64 + half - 1u64) % half, x / 2u64) } else { (x / 2u64, (x / 2u64 + 1u64) % half) }
+            let wx = if x % 2u64 == 0u64 { 0.75f32 } else { 0.25f32 }
+            let upper = from[y0 * half + x0] * (1.0f32 - wx) + from[y0 * half + x1] * wx
+            let lower = from[y1 * half + x0] * (1.0f32 - wx) + from[y1 * half + x1] * wx
+            out.push(upper * (1.0f32 - wy) + lower * wy)
+        }
+    }
+    out
+}
+
+/// How many halvings reach a width.
+fn steps_to(width: f32, texel: f32, edge: u64) -> u64 {
+    let (k, long) = (0u64, texel * 2.0f32)
+    while long < width && (edge >> (k + 1u64)) > 4u64 { k += 1u64; long *= 2.0f32 }
+    if k == 0u64 { 1u64 } else { k }
+}
+
+/// How far each place stands out of its surroundings of this width, in units of what is usual there: about -3 to 3.
+fn LayerRelief.standing(r: LayerRelief, width: f32, texel: f32) -> Vec<f32> {
+    let steps = steps_to(width, texel, r.edge)
+    let out = if !r.heights.is_empty() {
+        let low = spread_out(r.heights.view_of(), r.edge, steps)
+        for i in 0u64..low.len() { low[i] = r.heights[i] - low[i] }
+        move low
+    } else if !r.slopes.is_empty() { r.from_slopes(steps) }
+    else { return [] }
+    let sum = 0.0
+    for x in out { sum += (x * x).to_f64() }
+    let usual = std.f64.sqrt(sum / out.len().to_f64()).to_f32()
+    if usual > 1.0e-6f32 { for i in 0u64..out.len() { out[i] = out[i] / usual } } else { return [] }
+    move out
+}
+
+/// How far each place is an edge, or a cavity, 0 to 1.
+priv fn LayerRelief.holds(r: LayerRelief, width: f32, texel: f32, hollow: bool) -> Vec<f32> {
+    let standing = r.standing(width, texel)
+    let shaded = hollow && !r.open.is_empty()
+    if standing.is_empty() && !shaded { return [] }
+    let many = r.edge * r.edge
+    let out = Vec.with_capacity<f32>(many)
+    for i in 0u64..many {
+        let out_of = if standing.is_empty() { 0.0f32 } else { rise(0.2f32, 1.7f32, if hollow { -standing[i] } else { standing[i] }) }
+        let shut = if shaded { rise(0.12f32, 0.6f32, 1.0f32 - r.open[i].to_f32() / 255.0f32) } else { 0.0f32 }
+        out.push(1.0f32 - (1.0f32 - out_of) * (1.0f32 - shut))
+    }
+    move out
+}
+
+/// The slopes as something of this width feels them.
+priv fn LayerRelief.leans(r: LayerRelief, width: f32, texel: f32) -> Vec<[f32; 2]> {
+    if width < texel * 2.0f32 { return r.slopes.clone() }
+    let steps = steps_to(width, texel, r.edge)
+    let soft = |axis: u64| -> Vec<f32> {
+        let one = Vec.with_capacity<f32>(r.slopes.len())
+        for s in r.slopes { one.push(s[axis]) }
+        spread_out(one.view_of(), r.edge, steps)
+    }
+    let (x, y) = (soft(0u64), soft(1u64))
+    let out = Vec.with_capacity<[f32; 2]>(x.len())
+    for i in 0u64..x.len() { out.push([x[i], y[i]]) }
+    move out
+}
+
+/// A height minus its surroundings follows from how the slopes change: a hill is where they turn away from each
+/// other. Each width of hill is read from a copy of that size, and the copies add up.
+priv fn LayerRelief.from_slopes(r: LayerRelief, steps: u64) -> Vec<f32> {
+    let many = r.slopes.len()
+    let (x, y) = (Vec.with_capacity<f32>(many), Vec.with_capacity<f32>(many))
+    for s in r.slopes { x.push(s[0u64]); y.push(s[1u64]) }
+    let levels: Vec<Vec<f32>> = []
+    let (n, long) = (r.edge, 1.0f32)
+    for k in 0u64..steps {
+        let hill = Vec.with_capacity<f32>(n * n)
+        for j in 0u64..n {
+            let (above, below) = (((j + n - 1u64) % n) * n, ((j + 1u64) % n) * n)
+            for i in 0u64..n {
+                let (left, right) = (j * n + (i + n - 1u64) % n, j * n + (i + 1u64) % n)
+                // A normal leans away from a hill, so to the right of it along +U.
+                hill.push((x[right] - x[left] + y[above + i] - y[below + i]) * 0.25f32 * long)
+            }
+        }
+        levels.push(move hill)
+        if k + 1u64 < steps {
+            x = halved(x.view_of(), n)
+            y = halved(y.view_of(), n)
+            n /= 2u64
+            long *= 2.0f32
+        }
+    }
+    let sum = levels.pop() ?? Vec.new<f32>()
+    while !levels.is_empty() {
+        let finer = levels.pop() ?? Vec.new<f32>()
+        sum = doubled(sum.view_of(), n)
+        n *= 2u64
+        for i in 0u64..sum.len() { sum[i] += finer[i] }
+    }
+    move sum
+}
+
+/// Everything that decides where one layer lies.
+struct LayerMask {
+    layer: LayerSource
+    sites: view LayerSites
+    relief: view LayerRelief
+    picture: Option<DecodedModelImage>
+    /// Whether the heights of the relief are those of a height map
+    mapped: bool
+    /// What stands out, for the edge of the layer
+    main: Vec<f32>
+    /// How far each term about edges and cavities holds
+    on: Vec<Vec<f32>>
+    except: Vec<Vec<f32>>
+    /// Slopes as wide as a tuft sees them, when a term asks which way the surface faces
+    leans: Vec<[f32; 2]>
+    seed: u64
+    octaves: u64
+    cells: [u32; 2]
+    /// How wide a tuft is, never finer than the pictures can show
+    grain: f32
+    /// How wide the smallest cushion of a thick layer is, in metres
+    body: f32
+    /// How many lumps fit into pictures that repeat
+    tufts: [u32; 2]
+}
+
+/// How far a term holds at a texel, 0 to 1.
+@inline
+priv fn LayerMask.term(m: LayerMask, t: LayerTerm, there: [f32], i: u64, site: LayerSite) -> f32 {
+    let holds = match t.place {
+        .Edges { .. } => if there.is_empty() { 0.0f32 } else { there[i] }
+        .Cavities { .. } => if there.is_empty() { 0.0f32 } else { there[i] }
+        .Height { at, width, below } => {
+            let half = pe_math.f32_max(width, 1.0e-4f32) * 0.5f32
+            let over = rise(at - half, at + half, site.p.y - m.sites.low)
+            if below { 1.0f32 - over } else { over }
+        }
+        .Slope { way, angle } => {
+            let n = m.lean(i, site)
+            let c = std.f32.cos(angle)
+            rise(c - 0.22f32, c + 0.22f32, n.dot(pe_math.Vec3.from_array(way)))
+        }
+    }
+    holds * t.strength
+}
+/// Which way the surface faces with its relief.
+@inline
+priv fn LayerMask.lean(m: LayerMask, i: u64, site: LayerSite) -> pe_math.Vec3 {
+    if m.leans.is_empty() { return site.n }
+    let s = m.leans[i]
+    site.n.add(site.right.scale(s[0u64] * 0.7f32)).add(site.up.scale(s[1u64] * 0.7f32)).normalize_or_zero()
+}
+
+/// How much of its surroundings the layer wants to cover, 0 to 1.
+fn LayerMask.share(m: LayerMask, i: u64) -> f32 {
+    let site = if m.sites.repeats { LayerSite { p: pe_math.Vec3.zero(), n: pe_math.Vec3.unit_y(), right: pe_math.Vec3.unit_x(), up: pe_math.Vec3.unit_z() } } else { m.sites.at(i) }
+    let share = m.layer.amount
+    if m.picture is .Some(own) { share *= own.rgba[4u64 * i].to_f32() / 255.0f32 }
+    if !m.layer.on.is_empty() {
+        let bare = 1.0f32
+        for k in 0u64..m.layer.on.len() { bare *= 1.0f32 - m.term(m.layer.on[k], m.on[k].view_of(), i, site) }
+        share *= 1.0f32 - bare
+    }
+    for k in 0u64..m.layer.except.len() { share *= 1.0f32 - m.term(m.layer.except[k], m.except[k].view_of(), i, site) }
+    share
+}
+
+/// The same with what hangs down from above, further in some places than in others.
+fn LayerMask.hang(m: LayerMask, i: u64, share: f32, stream: LayerStream) -> f32 {
+    let p = m.sites.at(i).p
+    let (began, far) = stream.at(p)
+    if began <= share { return share }
+    let d = p.as_dvec3()
+    let wide = pe_math.f32_max(m.layer.patches * 0.25f32, m.sites.texel * 8.0f32)
+    let streak = sure(0.45f32 + 1.3f32 * art.wave_cloud(d.x, d.y * 0.012, d.z, wide, 2u64, 0.45f32, m.seed + 19u64, m.sites.texel))
+    let left = stream_left(far / (m.layer.runs * pe_math.f32_max(streak * streak, 0.03f32)))
+    pe_math.f32_max(share, began * rise(0.0f32, 0.35f32, left))
+}
+
+/// 0 where nothing of the layer is, 1 where it is certain, and one half where its edge runs.
+fn LayerMask.value(m: LayerMask, i: u64, share: f32) -> f32 {
+    if share <= 0.004f32 { return 0.0f32 }
+    if share >= 0.996f32 { return 1.0f32 }
+    if m.layer.uneven == 0.0f32 { return share }
+    // Patches on a slower rhythm of thick and thin stretches
+    let n = if m.sites.repeats {
+        let (u, v) = (((i % m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32(), ((i / m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32())
+        let slow = [(m.cells[0u64] + 4u32) / 5u32, (m.cells[1u64] + 4u32) / 5u32]
+        let t = 1.0f32 / m.sites.edge.to_f32()
+        art.wave_cloud_tiled(u, v, m.cells, m.octaves, 0.7f32, m.seed, t) + 0.75f32 * art.wave_cloud_tiled(u, v, slow, 2u64, 0.5f32, m.seed + 1u64, t)
+    } else {
+        let p = m.sites.at(i).p.as_dvec3()
+        art.wave_cloud(p.x, p.y, p.z, m.layer.patches, m.octaves, 0.7f32, m.seed, m.sites.texel)
+            + 0.75f32 * art.wave_cloud(p.x, p.y, p.z, m.layer.patches * 5.3f32, 2u64, 0.5f32, m.seed + 1u64, m.sites.texel)
+    }
+    // The noise is close to a bell curve. Its logistic twin turns it into the share that lies below it.
+    let even = 0.5f32 + (1.0f32 / (1.0f32 + pe_math.libm_exp_f32(-n / (art.WAVE_SPREAD * 1.93f32))) - 0.5f32) * m.layer.uneven
+    let value = sure(0.5f32 + share - even)
+    // It goes over into all and nothing without a step, which would stand there as a line.
+    if share > 0.9f32 { value + (1.0f32 - value) * rise(0.9f32, 0.996f32, share) } else { value * rise(0.004f32, 0.05f32, share) }
+}
+
+/// How much of the texel the layer hides, from its mask and from the height of the surface at 0 to 1. The game does the
+/// same for a layer that stays one of its own.
+@inline
+fn layer_cover(mask: f32, height: f32, follow: f32, sharpness: f32) -> f32 {
+    sure((mask + follow * (mask - height) - 0.5f32) / (1.0f32 - 0.98f32 * sharpness) + 0.5f32)
+}
+/// The height of a place by how far it stands out.
+@inline
+fn standing_height(standing: [f32], i: u64) -> f32 {
+    if standing.is_empty() { 0.5f32 } else { 1.0f32 / (1.0f32 + pe_math.libm_exp_f32(-1.7f32 * standing[i])) }
+}
+
+/// The height that the layer draws on, 0 to 1 from the hollows to the tops.
+@inline
+fn LayerMask.height(m: LayerMask, i: u64) -> f32 { if m.mapped { m.relief.heights[i] } else { standing_height(m.main.view_of(), i) } }
+
+/// The height of the tufts or crumbs of the layer itself, 0 in a crease to 1 on top.
+priv fn LayerMask.lump(m: LayerMask, i: u64) -> f32 {
+    let seed = m.seed + 7u64
+    if m.sites.repeats {
+        let (u, v) = (((i % m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32(), ((i / m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32())
+        let t = 1.0f32 / m.sites.edge.to_f32()
+        let bend = |k: u64| -> f32 { 0.3f32 * art.wave_cloud_tiled(u, v, m.tufts, 2u64, 0.6f32, seed + k, t) }
+        return art.wave_lumps_tiled(u + bend(31u64) / m.tufts[0u64].to_f32(), v + bend(37u64) / m.tufts[1u64].to_f32(), m.tufts, 4u64, 0.6f32, seed, t)
+    }
+    let (p, g) = (m.sites.at(i).p.as_dvec3(), m.grain)
+    // Bent, so that no lump is a ball
+    let bend = |k: u64| -> f64 { (0.35f32 * g * art.wave_cloud(p.x, p.y, p.z, g, 2u64, 0.6f32, seed + k, m.sites.texel)).to_f64() }
+    art.wave_lumps(p.x + bend(31u64), p.y + bend(37u64), p.z + bend(41u64), g, 4u64, 0.6f32, seed, m.sites.texel)
+}
+/// How sure the layer is of a place once the relief below has drawn its edge, which is at one half.
+@inline
+fn LayerMask.reach(m: LayerMask, i: u64, value: f32) -> f32 { value + m.layer.height * (value - m.height(i)) }
+/// The single blades and crumbs that a tuft is made of, -1 to 1.
+fn LayerMask.fibre(m: LayerMask, i: u64) -> f32 {
+    let seed = m.seed + 71u64
+    if m.sites.repeats {
+        let (u, v) = (((i % m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32(), ((i / m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32())
+        return art.wave_cloud_tiled(u, v, [m.tufts[0u64] * 2u32, m.tufts[1u64] * 2u32], 4u64, 0.9f32, seed, 1.0f32 / m.sites.edge.to_f32())
+    }
+    let p = m.sites.at(i).p.as_dvec3()
+    art.wave_cloud(p.x, p.y, p.z, m.grain * 0.5f32, 4u64, 0.9f32, seed, m.sites.texel)
+}
+/// How the rim of a cushion wanders, -1 to 1.
+fn LayerMask.wander(m: LayerMask, i: u64) -> f32 {
+    let seed = m.seed + 61u64
+    if m.sites.repeats {
+        let (u, v) = (((i % m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32(), ((i / m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32())
+        let cells = pe_math.f32_clamp(std.f32.round(m.sites.metres / (m.body * 0.7f32)), 1.0f32, 1024.0f32).to_u32()
+        return art.wave_cloud_tiled(u, v, [cells, cells], 3u64, 0.6f32, seed, 1.0f32 / m.sites.edge.to_f32())
+    }
+    let p = m.sites.at(i).p.as_dvec3()
+    art.wave_cloud(p.x, p.y, p.z, m.body * 0.7f32, 3u64, 0.6f32, seed, m.sites.texel)
+}
+/// Large differences within the layer, -1 to 1: where it is old, dry or wet.
+fn LayerMask.drift(m: LayerMask, i: u64) -> f32 {
+    let seed = m.seed + 53u64
+    if m.sites.repeats {
+        let (u, v) = (((i % m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32(), ((i / m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32())
+        return art.wave_cloud_tiled(u, v, [m.cells[0u64] * 2u32, m.cells[1u64] * 2u32], m.octaves, 0.75f32, seed, 1.0f32 / m.sites.edge.to_f32())
+    }
+    let p = m.sites.at(i).p.as_dvec3()
+    art.wave_cloud(p.x, p.y, p.z, m.layer.patches * 0.5f32, m.octaves, 0.75f32, seed, m.sites.texel)
+}
+
+/// One walk over all texels. What `a`, `b` and `lumps` hold is said for each step.
+enum LayerStep {
+    /// How much of its surroundings the layer wants
+    Share
+    /// The same with what hangs down. `a` has the shares.
+    Hang(view LayerStream)
+    /// Where the layer is with its drips. `a` has where it is without them.
+    Drip(view LayerDrips)
+    /// The mean of the surroundings
+    Near(view LayerField)
+    /// Where the layer is, 0 to 1. `a` has the shares.
+    Value
+    /// The same once the relief has drawn its edge. `a` has the values.
+    Reach
+    /// 1 inside of its edge and 0 outside. `a` has the reach.
+    Inside
+    /// The same, but it only begins at the edge. `a` has the reach.
+    Core
+    /// Its tufts. `a` is above 0 where some are.
+    Lumps
+    /// The reach of a layer that ends in single tufts. `a` has what is inside, spread over the width of a cushion.
+    Fray
+    /// How far it stands off the surface, in metres. `a` has the core and `b` how far each place is from the rim, 0 to 1.
+    Raise
+}
+struct LayerPass {
+    step: LayerStep
+    mask: view LayerMask
+    a: view Vec<f32>
+    b: view Vec<f32>
+    lumps: view Vec<f32>
+}
+fn LayerPass.fill(p: LayerPass, from: u64, mut row: [f32]) {
+    let m = p.mask
+    for j in 0u64..row.len() {
+        let i = from + j
+        row[j] = match p.step {
+            .Share => m.share(i)
+            .Hang(stream) => m.hang(i, p.a[i], stream)
+            .Drip(drips) => pe_math.f32_max(p.a[i], drips.at(m.sites.at(i), m.sites.texel))
+            .Near(field) => field.at(m.sites.at(i))
+            .Value => m.value(i, p.a[i])
+            .Reach => if p.a[i] > 0.0f32 { m.reach(i, p.a[i]) } else { 0.0f32 }
+            .Inside => rise(0.45f32, 0.57f32, p.a[i])
+            .Core => if m.grain > 0.0f32 { rise(0.4f32, 0.9f32, p.a[i]) } else {
+                // Round from its rim to its middle, like a drop or a thread
+                let out = 1.0f32 - sure((p.a[i] - 0.46f32) / 0.54f32)
+                std.f32.sqrt(1.0f32 - out * out)
+            }
+            .Lumps => if p.a[i] > 0.0f32 {
+                // Young growth at the rim is finer than the middle of a cushion.
+                let old = rise(0.45f32, 1.0f32, p.a[i])
+                let young = if old < 1.0f32 { 0.6f32 + 0.45f32 * m.fibre(i) } else { 0.0f32 }
+                (if old > 0.0f32 { old * m.lump(i) } else { 0.0f32 }) + (1.0f32 - old) * young
+            } else { 0.5f32 }
+            .Fray => {
+                let soft = p.a[i]
+                if soft <= 0.0f32 || soft >= 1.0f32 { soft } else {
+                    soft + 4.0f32 * soft * (1.0f32 - soft) * (0.35f32 * m.wander(i) + 0.3f32 * m.fibre(i) + 0.7f32 * (p.lumps[i] - 0.6f32))
+                }
+            }
+            // Its tufts are small against the cushion that they make up.
+            .Raise => if p.a[i] > 0.0f32 {
+                p.a[i] * m.layer.thick * p.b[i] + (if p.lumps.is_empty() { 0.0f32 } else { rise(0.0f32, 0.3f32, p.a[i]) * m.grain * 0.4f32 * p.lumps[i] })
+            } else { 0.0f32 }
+        }
+    }
+}
+
+/// The mean of the surroundings in a picture that repeats.
+fn spread_out(from: [f32], side: u64, steps: u64) -> Vec<f32> {
+    let low = halved(from, side)
+    for k in 1u64..steps { low = halved(low.view_of(), side >> k) }
+    for k in 0u64..steps { low = doubled(low.view_of(), side >> (steps - k)) }
+    move low
+}
+
+/// Measures what the masks of `layer` need.
+fn LayerMask.new(layer: LayerSource, sites: view LayerSites, relief: view LayerRelief, move picture: Option<DecodedModelImage>, mapped: bool, place: u64) -> LayerMask {
+    let wide = pe_math.f32_max(LAYER_WIDTH, sites.texel * 4.0f32)
+    let main = relief.standing(wide, sites.texel)
+    let grain = if layer.grain > 0.0f32 { pe_math.f32_max(layer.grain, sites.texel * 4.5f32) } else { 0.0f32 }
+    let measure = |terms: [LayerTerm]| -> Vec<Vec<f32>> {
+        let out: Vec<Vec<f32>> = []
+        for t in terms {
+            out.push(match t.place {
+                .Edges { width } => relief.holds(width, sites.texel, false)
+                .Cavities { width } => relief.holds(width, sites.texel, true)
+                _ => Vec.new<f32>()
+            })
+        }
+        move out
+    }
+    // As many waves as the pictures can hold
+    let (octaves, short) = (3u64, layer.patches * 0.125f32)
+    let body = if grain > 0.0f32 { pe_math.f32_clamp(pe_math.f32_max(layer.thick * 4.0f32, grain * 3.0f32), sites.texel * 6.0f32, 0.5f32) } else { 0.0f32 }
+    // No patch is smaller than a cushion.
+    let least = pe_math.f32_max(sites.texel * 3.0f32, body)
+    while octaves > 1u64 && short * 4.0f32 < least { octaves -= 1u64; short *= 2.0f32 }
+    while octaves < 9u64 && short > least { octaves += 1u64; short *= 0.5f32 }
+    let across = std.f32.round(sites.metres / layer.patches)
+    let cells = pe_math.f32_clamp(across, 1.0f32, 512.0f32).to_u32()
+    let faces = |terms: [LayerTerm]| -> bool { for t in terms { if t.place is .Slope { .. } { break true } } else { false } }
+    let leans: Vec<[f32; 2]> = if !relief.slopes.is_empty() && (faces(layer.on.view_of()) || faces(layer.except.view_of())) {
+        relief.leans(pe_math.f32_max(grain * 2.0f32, 0.008f32), sites.texel)
+    } else { [] }
+    let tufts = if grain > 0.0f32 { pe_math.f32_clamp(std.f32.round(sites.metres / grain), 1.0f32, 2048.0f32).to_u32() } else { 1u32 }
+    LayerMask {
+        leans: move leans, grain, body, tufts: [tufts, tufts]
+        on: measure(layer.on.view_of()), except: measure(layer.except.view_of()), layer: layer.clone(), sites, relief, picture: move picture, mapped
+        main: move main, seed: layer.seed.to_u64() * 977u64 + place * 131u64, octaves, cells: [cells, cells]
+    }
+}
