@@ -1,0 +1,75 @@
+/// What a selection of meshes leaves behind.
+namespace pe_importers
+
+/// A figure of a body and two hats with a skin each, a grip that hangs from the second hat, and a handle without a
+/// mesh. Only the first hat and the spare bone are needed by nobody else.
+priv fn figure_of_pieces(moved: bool) -> ImportedScene {
+    let scene = ImportedScene.new(.FbxBinary, "set.fbx")
+    let add = |mut scene: ImportedScene, name: str, parent: Option<u32>| -> u32 { scene.nodes.push(SceneNode.new(name, parent)); scene.nodes.len().to_u32() - 1u32 }
+    let root = add(mut scene, "set", .None)
+    let old_hat = add(mut scene, "Hat01", .Some(root))
+    let hip = add(mut scene, "hip", .Some(root))
+    let head = add(mut scene, "head", .Some(hip))
+    let hat = add(mut scene, "Hat02", .Some(root))
+    let _ = add(mut scene, "grip", .Some(hat))
+    let body = add(mut scene, "Body", .Some(root))
+    let _ = add(mut scene, "handle", .Some(root))
+    for (name, node) in [("old", old_hat), ("new", hat), ("body", body)] {
+        let bones: Vec<u32> = if node == body { [hip, head] } else { [head] }
+        let mesh = ImportMesh.new(name)
+        mesh.node_index = .Some(node)
+        mesh.skin_index = .Some(scene.skins.len().to_u32())
+        scene.nodes[node.to_u64()].mesh = .Some(scene.meshes.len().to_u32())
+        scene.nodes[node.to_u64()].skin = mesh.skin_index
+        scene.skins.push(SkinData { name: name.clone(), joints: bones.clone(), inverse_bind_matrices: [pe_math.Mat4.identity().to_cols_array() for _b in bones] })
+        scene.meshes.push(move mesh)
+    }
+    if moved {
+        scene.animations.push(AnimationClip {
+            name: "tip", duration: 1.0f32, channels: [AnimChannel { node: old_hat, path: .Rotation, curve: .Linear, first_key: 0u32, key_count: 1u32 }]
+            keys: [AnimKey { time: 0.0f32, value: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }]
+        })
+    }
+    move scene
+}
+
+/// Every node under its parent, and what the meshes and skins are bound to, by name.
+priv fn told(scene: ImportedScene) -> str {
+    let name = |i: u32| -> str { scene.nodes[i.to_u64()].name.clone() }
+    let out = [if n.parent is .Some(p) { "${n.name}<${name(p)}" } else { n.name.clone() } for n in scene.nodes]
+    for m in scene.meshes {
+        let (node, skin) = (m.node_index ?? 99u32, m.skin_index ?? 99u32)
+        let bones = [name(j) for j in scene.skins[skin.to_u64()].joints]
+        out.push("${m.name}@${name(node)}:${std.text.join(bones, "+")}")
+        out.push(if scene.nodes[node.to_u64()].skin == .Some(skin) { "worn" } else { "lost" })
+    }
+    for clip in scene.animations { for ch in clip.channels { out.push("${clip.name} turns ${name(ch.node)}") } }
+    std.text.join(out, " ")
+}
+
+priv fn taken(settings: str, moved: bool) -> str {
+    let scene = figure_of_pieces(moved)
+    let ids = Vec.new<i64>()
+    let value = std.json.Value.parse(settings) catch { std.json.Bad { .. } => return "no JSON" }
+    let visible = fab_node_mask(scene, ids.view_of(), value) catch { e => return e.message() }
+    keep_visible_meshes(mut scene, visible.view_of())
+    "${scene.skins.len()} skins: ${told(scene)}"
+}
+
+test "a selection leaves the skins and nodes of the other meshes out" {
+    let all = "set Hat01<set hip<set head<hip Hat02<set grip<Hat02 Body<set handle<set"
+    std.test.assert_eq("everything", taken("{}", false), "3 skins: $all old@Hat01:head worn new@Hat02:head worn body@Body:hip+head worn")
+    std.test.assert_eq("one hat", taken("{\"nodes\":[\"Body\",\"Hat02\"]}", false),
+        "2 skins: set hip<set head<hip Hat02<set grip<Hat02 Body<set handle<set new@Hat02:head worn body@Body:hip+head worn")
+    // What hangs from a piece that is left out keeps its place, and so does what a clip moves
+    std.test.assert_eq("only the body", taken("{\"excludeNodes\":[\"Hat01\",4]}", false),
+        "1 skins: set hip<set head<hip Hat02<set grip<Hat02 Body<set handle<set body@Body:hip+head worn")
+    std.test.assert_eq("a clip", taken("{\"nodes\":\"Body\"}", true), "1 skins: $all body@Body:hip+head worn tip turns Hat01")
+}
+
+test "a selector that finds no node is refused with the names that come closest" {
+    std.test.assert_eq("name", taken("{\"nodes\":[\"Body\",\"Hat_03\"]}", false), "settings.nodes names no node with \"Hat_03\". Similar ones are Hat01, Hat02")
+    std.test.assert_eq("other name", taken("{\"excludeNodes\":\"Boots\"}", false), "settings.excludeNodes names no node with \"Boots\". The meshes are Hat01, Hat02, Body")
+    std.test.assert_eq("number", taken("{\"nodes\":[6,8]}", false), "settings.nodes names no node with 8. The meshes are Hat01, Hat02, Body")
+    assert taken("{\"nodes\":[6]}", false).starts_with("1 skins")
+}

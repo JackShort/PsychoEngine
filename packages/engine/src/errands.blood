@@ -21,8 +21,9 @@ pub service Errands {
     fn run(root: str, ask: pe_plugin.Ask) -> pe_plugin.Answer
     /// A file of the project's folder, if it has no more than `most` bytes.
     fn bring(root: str, path: str, most: u64) -> Result<Vec<u8>, EngineFault>
-    /// The names of the files right in a folder of the project, in their order.
-    fn files_in(_root: str, _folder: str) -> Result<Vec<str>, EngineFault> { .Err(no_folder()) }
+    /// The names of the files right in a folder of the project, in their order. With `below` also those in the folders
+    /// in it, as in `wood/bark.png`. Hidden ones are left out.
+    fn files_in(_root: str, _folder: str, _below: bool) -> Result<Vec<str>, EngineFault> { .Err(no_folder()) }
     /// Compile a script of the game without running it. `.Nothing`, or what the compiler says.
     fn try_script(source: str) -> pe_plugin.Answer
     /// Compile all scripts of a game together without running them. `game` is its id. `.Nothing`, or what the compiler says.
@@ -159,7 +160,7 @@ fn lies_within(path: str, home: str) -> bool {
     last == 47u8 || last == 92u8 || next == 47u8 || next == 92u8
 }
 
-/// Where something in the project's folder lies on the disk. A link is not followed.
+/// Where something in the project's folder lies on the disk. A link that leads out of it is not followed.
 priv fn found_in_project(root: str, path: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
     let asked = resolve_project_path(root, path)?
     let failed = || EngineFault.new("io_error", "`$path` cannot be read.")
@@ -185,7 +186,7 @@ priv fn found_in_project(root: str, path: str) -> Result<str, EngineFault> needs
     .Ok(move full)
 }
 
-/// The bytes of a file in the project's folder. A link that leads out of it is not followed.
+/// The bytes of a file in the project's folder.
 pub fn read_project_file(root: str, path: str, most: u64) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
     let full = found_in_project(root, path)?
     let failed = || EngineFault.new("io_error", "`$path` cannot be read.")
@@ -196,12 +197,21 @@ pub fn read_project_file(root: str, path: str, most: u64) -> Result<Vec<u8>, Eng
     .Ok(move bytes)
 }
 
-/// The files right in a folder of the project, without hidden ones.
-priv fn list_project_folder(root: str, folder: str) -> Result<Vec<str>, EngineFault> needs { std.sys.Fs } {
+priv fn list_project_folder(root: str, folder: str, below: bool) -> Result<Vec<str>, EngineFault> needs { std.sys.Fs } {
     let full = found_in_project(root, folder)?
-    let all = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "`$folder` is no folder that can be read.")) }
     let out = Vec.new<str>()
-    for i in 0u64..all.len() { if all[i].kind is std.sys.FileKind.File && !all[i].name.starts_with(".") { out.push(all[i].name.clone()) } }
+    let open: Vec<str> = [""]
+    let next = 0u64
+    while next < open.len() {
+        let at = open[next].clone()
+        next += 1u64
+        let all = std.sys.Fs.list("$full/$at") catch { std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "`$folder/$at` is no folder that can be read.")) }
+        for i in 0u64..all.len() {
+            if all[i].name.starts_with(".") { continue }
+            if all[i].kind is std.sys.FileKind.File { out.push("$at${all[i].name}") }
+            else if below && all[i].kind is std.sys.FileKind.Dir { open.push("$at${all[i].name}/") }
+        }
+    }
     pe_codec.sort_strings(mut out)
     .Ok(move out)
 }
@@ -375,7 +385,7 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
         svc.measure_with_host(op, args_json)
     }
     fn bring(root: str, path: str, most: u64) -> Result<Vec<u8>, EngineFault> { read_project_file(root, path, most) }
-    fn files_in(root: str, folder: str) -> Result<Vec<str>, EngineFault> { list_project_folder(root, folder) }
+    fn files_in(root: str, folder: str, below: bool) -> Result<Vec<str>, EngineFault> { list_project_folder(root, folder, below) }
     fn paint(root: str, job: MaterialPaint) -> Result<PaintedPlanes, EngineFault> { paint_in_player(root, job) }
     fn keep(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFault> { keep_stored(root, file) }
     fn recording(id: str, name: str, raw: [u8], settings: std.json.Value, fab: bool) -> Result<AssetFile, EngineFault> {

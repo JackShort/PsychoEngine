@@ -4,6 +4,10 @@ namespace engine
 
 /// The start of a name that asks for a stored surface of the project instead of a file.
 pub const WANTED_SURFACE: str = "surface:"
+/// Asks for the paths of all pictures in the project. What is brought begins with the folder of the model.
+pub const WANTED_PICTURES: str = "pictures:"
+/// Every kind of picture that sets come with, also those that no import reads, so that it can say so
+priv const PICTURE_KINDS: str = " jpg jpeg png webp tga ktx2 psd tif tiff bmp exr gif "
 /// Each picture may be looked for in some places
 priv const MOST_WANTED: u64 = 8192u64
 /// A model, its library and the pictures of that, or the layers of a stage, which name further layers
@@ -76,6 +80,12 @@ pub fn cook_model_with_files(
         looked = true
         for want in made.wants {
             if brought.contains(want) { return .Err(EngineFault.new("import_failed", "$name asks for $want again")) }
+            if want == WANTED_PICTURES {
+                let list = project_pictures(root, folder)?
+                missing.push("$want ${pe_codec.digest(list.view_of())}")
+                let _ = brought.insert(want.clone(), move list)
+                continue
+            }
             bring_companion(root, project, folder, want, mut brought, mut used)?
             if brought.get_view(want) is .Some(found) && found.is_empty() { missing.push(want.clone()) }
         }
@@ -98,7 +108,7 @@ fn name_clip_files(root: str, path: str, mut settings: std.json.Value) -> Result
         if !at.ends_with("/") || std.text.ascii_lower_str(path).ends_with(".zip") { files.push(entry.clone()); continue }
         let .Some(place) = companion_path(folder, "$at.") else { return .Err(EngineFault.new("invalid_request", "settings.clipFiles names $at, which is not in this project's assets/ folder")) }
         let before = files.len()
-        for name in Errands.files_in(root, place)? {
+        for name in Errands.files_in(root, place, false)? {
             let model = rsplit_once_byte(name, 46u8) is .Some((_, ending)) && is_model_source_ending(std.text.ascii_lower_str(ending)) && ending != "zip"
             if model && !(at == "./" && name == own) { files.push(text_value(if at == "./" { name.clone() } else { "$at$name" })) }
         }
@@ -106,6 +116,19 @@ fn name_clip_files(root: str, path: str, mut settings: std.json.Value) -> Result
     }
     set_member(mut settings, "clipFiles", list_value(move files))
     .Ok(())
+}
+
+/// The folder of a model and the paths of all pictures in assets/, one on each line.
+priv fn project_pictures(root: str, folder: str) -> Result<Vec<u8>, EngineFault> needs { Errands } {
+    let lines: Vec<str> = [folder.clone()]
+    match Errands.files_in(root, "assets", true) {
+        .Ok(all) => for name in all {
+            if name.starts_with("data/") { continue }
+            if rsplit_once_byte(name, 46u8) is .Some((_, kind)) && PICTURE_KINDS.contains(" ${std.text.ascii_lower_str(kind)} ") { lines.push("assets/$name") }
+        }
+        .Err(why) => if why.code != "no_folder" && why.code != "missing_file" { return .Err(move why) }
+    }
+    .Ok(std.bytes.of_str(std.text.join(lines, "\n")))
 }
 
 /// Brings one file, or an empty one when it is not there. `used` keeps what each of them was.

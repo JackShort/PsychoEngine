@@ -6,19 +6,25 @@ Every reader works on bytes already in memory. It opens no host path or URL, bou
 
 ## Files beside a model
 
-An FBX, an OBJ, a USD layer and a `.gltf` name their pictures, and an OBJ its library and a `.gltf` its geometry, instead of holding them. `asset.import` brings those files from the folder of the model. It looks for each picture under the name that the file gives, then by its bare name beside the model, in `textures/`, in `../textures/` and in `<model>.fbm/`. It never follows a full path such as `C:\work\wood.png`, and never leaves `assets/`. `report.files` lists what was used with a digest of each, and a changed file makes the next import a new one.
+An FBX, an OBJ, a USD layer and a `.gltf` name their pictures, and an OBJ its library and a `.gltf` its geometry, instead of holding them. `asset.import` brings those files from the folder of the model. It looks for each picture under the name that the file gives, then by its bare name beside the model, in `textures/`, in `../textures/` and in `<model>.fbm/`. If it is in none of them, it looks through all of `assets/`. It never leaves `assets/`. `report.files` lists what was used with a digest of each, and a changed file makes the next import a new one.
+
+Most sets name their pictures by a path on the computer of their maker, such as `D:\Work\Coat\Coat_Albedo.tga`. In `assets/` a file of that name counts first, then one with another ending, such as `Coat_Albedo.png`. Of several it is the one whose folders are most like those in the path, and then the nearest to the model. Two that are equally good give none, and the report names both.
 
 A ZIP brings everything together, and is the only way for `fab.import`. There a picture is also found by its bare name in any folder.
 
 A picture that is nowhere leaves its material with its plain values, and the report warns with its name:
 
 ```text
-wood names the normal picture maps/wood_n.png, which is neither beside the model nor in it. Put it there, or name one in settings.materials.wood.normal
+wood names the normal picture maps/wood_n.png, which is neither in the model nor in the project. Put it beside the model, or name one in settings.materials.wood.normal
 ```
 
 Geometry that is nowhere stops the import. Only a USD comes in without its missing layers, and names each in a warning. What `settings.maps` and `settings.materials` say wins over the file, and nobody looks for a picture that they replace. `null` leaves one out.
 
 Many FBX files have lost their links. In a ZIP, a material without a picture therefore takes the one whose name belongs to it: `T_Wood_BaseColor_2k.png` for `wood`. Each slot has its endings, such as `_albedo`, `_diffuse`, `_orm`, `_n`, `_rough`, `_metallic`, `_ao`, `_opacity` and `_emissive`. Two sets that fit as well give none. The same holds for an OBJ material that no library describes.
+
+Outside a ZIP it takes such pictures only from near the model: from its folder and those in it, and from a folder `Textures`, `Maps`, `Materials` or `Images` beside that or beside one above it. The name must be the same, as in `Coat_Albedo` for `Coat` or `Coat.001`, or stand in that of the material, as in `Head01_Albedo` for `Soldier_Head01`. A folder `Coat` with a single set belongs to `Coat` too, whatever its files are called. The report says which pictures were taken this way. A value in `settings.materials` stops it for that slot, also a number.
+
+A metallic picture whose alpha is not full holds there how smooth the surface is, as many sets pack it. It becomes the roughness, unless the material has one.
 
 A normal map whose name ends in `dx`, `normaldx` or `directx` has its green pointing down and is turned round, unless `flipGreen` already says so.
 
