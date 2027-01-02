@@ -1,6 +1,7 @@
 /// A solid prepared for questions: how far, how deep, what does a ray hit. The tree is a plain median split over triangle
 /// bounds. The sign of a distance comes from angle weighted normals, after Baerentzen and Aanaes,
-/// "Signed Distance Computation Using the Angle Weighted Pseudonormal" (2005).
+/// "Signed Distance Computation Using the Angle Weighted Pseudonormal" (2005). Those normals are right for a surface that
+/// nowhere folds back onto itself. Beside a fold the sides are counted instead: see `Body.holds`.
 namespace kernel.check
 
 /// Triangles in one leaf.
@@ -10,6 +11,10 @@ priv const NONE: u32 = 0xffff_ffff
 priv const CORES: u64 = 64
 /// Facets meeting more sharply than this are a real corner, not a curve.
 priv const SMOOTH: f64 = 1.05
+/// Two faces that turn further from each other than this cosine may be a fold, and a triangle that is thinner than this
+/// share of its longest side has no direction of its own.
+priv const FOLDED: f64 = -0.5
+priv const NO_WAY: f64 = 1.0e-7
 
 @derive(Copy)
 pub struct Node {
@@ -52,6 +57,8 @@ pub struct Body {
     pub heads: Vec<u32>
     corner_normals: Vec<DVec3>
     edge_normals: Vec<[DVec3; 3]>
+    /// Points whose normals cannot be trusted, because a triangle beside them may be folded over. Empty if all can.
+    doubtful: Vec<bool>
     /// Neighbouring points of each point, as ranges into `links`.
     starts: Vec<u32>
     links: Vec<u32>
@@ -84,13 +91,14 @@ pub fn Body.new(solid: kernel.Solid) -> Body {
     let b = Body {
         points: solid.points.clone(), triangles: solid.triangles.clone(), normals: [solid.normal(t) for t in 0..n], nodes: Vec.with_capacity(n)
         order: [t.to_u32() for t in 0..n], faces: [], shell: Vec.filled(n, 0u32), shells: 0, sag: Vec.filled(n, 0.0f64), closed: false
-        across: neighbours(solid), cores: [], heads: [], corner_normals: [], edge_normals: [], starts: [], links: []
+        across: neighbours(solid), cores: [], heads: [], corner_normals: [], edge_normals: [], doubtful: [], starts: [], links: []
     }
     let shells = solid.shells()
     b.shells = shells.len()
     for i in 0..shells.len() { for t in shells[i] { b.shell[t.to_u64()] = i.to_u32() } }
     b.closed = n > 0 && for t in b.across { if t[0] == NONE || t[1] == NONE || t[2] == NONE { break false } } else { true }
     b.add_normals(solid)
+    if b.closed { b.find_folds() }
     if n > 0 {
         let boxes: Vec<Extent> = [Extent { low: low3(solid.corners(t)), high: high3(solid.corners(t)) } for t in 0..n]
         b.split(boxes, 0, n)
@@ -306,12 +314,85 @@ pub fn Body.nearest(b: Body, p: DVec3, limit: f64) -> Option<Near> {
 @deterministic
 priv fn Body.before(b: Body, p: DVec3, f: Found) -> bool {
     let t = f.triangle.to_u64()
+    if !b.doubtful.is_empty() {
+        let c = b.triangles[t]
+        let doubt = match f.at.feature {
+            .Face => b.doubtful[c[0].to_u64()] || b.doubtful[c[1].to_u64()] || b.doubtful[c[2].to_u64()]
+            .Edge(k) => b.doubtful[c[k].to_u64()] || b.doubtful[c[(k + 1) % 3].to_u64()]
+            .Corner(k) => b.doubtful[c[k].to_u64()]
+        }
+        if doubt { if b.holds(p) is .Some(inside) { return !inside } }
+    }
     let n = match f.at.feature {
         .Face => b.normals[t]
         .Edge(k) => b.edge_normals[t][k]
         .Corner(k) => b.corner_normals[b.triangles[t][k].to_u64()]
     }
     DVec3.dot(p - f.at.point, n) >= 0.0
+}
+
+/// Mark the corners of triangles that turn back onto the one beside them, or that are too thin to look anywhere.
+@deterministic
+priv fn Body.find_folds(mut b: Body) {
+    let marks = Vec.filled<bool>(b.points.len(), false)
+    let any = false
+    for t in 0..b.triangles.len() {
+        let c = b.corners(t.to_u32())
+        let long = kernel.max(kernel.max(kernel.distance_squared(c[0], c[1]), kernel.distance_squared(c[1], c[2])), kernel.distance_squared(c[2], c[0]))
+        let fold = !(DVec3.length((c[1] - c[0]).cross(c[2] - c[0])) > NO_WAY * long)
+        for k in b.across[t] { if b.normals[t].dot(b.normals[k.to_u64()]) < FOLDED { fold = true } }
+        if !fold { continue }
+        any = true
+        for v in b.triangles[t] { marks[v.to_u64()] = true }
+    }
+    if any { b.doubtful = move marks }
+}
+/// Ways to look from a place to count what lies around it. None runs along an axis, where models have their faces.
+priv const SIGHTS: [[f64; 3]; 6] = [
+    [0.5416752204, 0.7211102551, 0.4319148206], [-0.3813850357, 0.6180339888, -0.6874499087], [0.7320508076, -0.4142135624, -0.5407841220]
+    [-0.6457513111, -0.5531737716, 0.5263598470], [0.2360679775, -0.8660254038, 0.4408389392], [-0.8541019662, 0.1729837243, -0.4904795032]
+]
+/// Whether a closed body surrounds a place, by how often its surface lies around it: what a ray leaves, less what it
+/// enters. Small folds change nothing in that, as long as the surface closes. None if every ray grazes an edge.
+@deterministic
+pub fn Body.holds(b: Body, p: DVec3) -> Option<bool> {
+    for way in SIGHTS {
+        if b.turns(p, DVec3.from_array(way)) is .Some(n) { return .Some(n > 0) }
+    }
+    .None
+}
+/// How many more faces a ray leaves than it enters. None if it runs through an edge, which two faces would count.
+@deterministic
+priv fn Body.turns(b: Body, origin: DVec3, way: DVec3) -> Option<i64> {
+    if b.nodes.is_empty() { return .Some(0) }
+    let count = 0i64
+    let over = DVec3.new(1.0 / way.x, 1.0 / way.y, 1.0 / way.z)
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(i) {
+        let n = b.nodes[i]
+        let (p, q) = ((n.center - n.half - origin) * over, (n.center + n.half - origin) * over)
+        let (low, high) = (kernel.min3(p, q), kernel.max3(p, q))
+        let (enter, leave) = (kernel.max_element(low), kernel.min_element(high))
+        if enter > leave + 1.0e-9 * (1.0 + std.f64.abs(leave)) || leave < 0.0 { continue }
+        if n.count == 0 {
+            stack.push(n.first)
+            stack.push(i + 1)
+            continue
+        }
+        for slot in n.first..n.first + n.count {
+            let c = b.faces[slot].corners
+            let (u, v, w) = (c[0] - origin, c[1] - origin, c[2] - origin)
+            // The volumes between the ray and each edge: all of one sign where it goes through. Two faces get the same number
+            // for the edge between them, one with the other sign, so no ray slips through there or is counted twice.
+            let (x, y, z) = (way.dot(w.cross(v)), way.dot(u.cross(w)), way.dot(v.cross(u)))
+            if kernel.min(kernel.min(x, y), z) < 0.0 && kernel.max(kernel.max(x, y), z) > 0.0 { continue }
+            if x == 0.0 || y == 0.0 || z == 0.0 { return .None }
+            let sum = x + y + z
+            if (u * x + v * y + w * z).dot(way) * sum <= 0.0 { continue }
+            count += if sum < 0.0 { 1i64 } else { -1i64 }
+        }
+    }
+    .Some(count)
 }
 
 /// Two nodes to look at later.

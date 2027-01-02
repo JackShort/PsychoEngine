@@ -209,6 +209,36 @@ test "warping bends a box without folding it" {
     assert fault_of(["{'op':'box','size':[4,2,3]}"], "{'op':'warp','of':0,'by':0.001,'size':0.01}") == "warp_too_fine"
 }
 
+test "a warped limb tells inside from outside all around it" {
+    // Two balls and a tube. Along the rim at its thick end run creases a tenth of a millimetre apart, and a warp folds the
+    // slivers between them over. A blend asks from centimetres away which side it is on.
+    let limb: Vec<str> = [
+        "{'op':'sphere','radius':0.01}", "{'op':'transform','of':0,'moveBy':[0,0.047,-0.008]}", "{'op':'sphere','radius':0.028}", "{'op':'transform','of':2,'moveBy':[-0.002,-0.047,0.008]}"
+        "{'op':'sweep','profile':{'kind':'circle','radius':0.028},'path':{'kind':'spline','points':[[0,0.047,-0.008],[0.002,0.003,0.004],[-0.002,-0.047,0.008]]},'scale':[0.3571,0.43,0.5,0.57,0.63,0.69,0.75,0.8,0.85,0.9,0.94,0.97,1]}"
+        "{'op':'union','items':[1,4,3]}"
+    ]
+    for seed in 1u64..13u64 {
+        let s = solid_after(limb, "{'op':'warp','of':5,'by':0.0045,'size':0.02,'seed':$seed}")
+        assert is_right(s)
+        let body = kernel.check.Body.new(s)
+        let wrong = 0u64
+        for i in 0u64..3000u64 {
+            let (turn, high) = (2.39996 * i.to_f64(), 1.0 - (2.0 * i.to_f64() + 1.0) / 3000.0)
+            let flat = std.f64.sqrt(1.0 - high * high)
+            let way = DVec3.new(flat * kernel.cos(turn), high, flat * kernel.sin(turn))
+            // The middle of the thick end, and places well clear of what the warp can reach.
+            for (far, inside) in [(0.012f64, true), (0.042f64, false)] {
+                let p = DVec3.new(-0.002, -0.047, 0.008) + way * far
+                // The tube goes on upward.
+                if !inside && way.y > 0.2 { continue }
+                let .Some(n) = body.nearest(p, kernel.INFINITY) else { assert s.points.is_empty(); return }
+                if (n.signed < 0.0) != inside { wrong += 1 }
+            }
+        }
+        assert wrong == 0
+    }
+}
+
 test "slivers go without opening the mesh" {
     // Two boxes in a step, grown: points along the inner crease land on the same spot.
     let s = solid_by(["{'op':'box','size':[0.4,0.1,0.2]}", "{'op':'box','size':[0.2,0.2,0.2]}", "{'op':'transform','of':1,'moveBy':[-0.1,0.05,0]}", "{'op':'union','items':[0,2]}"])
