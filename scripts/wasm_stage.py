@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+import disk_room
 import player_sources
 import release_env
 
@@ -450,7 +451,8 @@ def build(root, database, output, threaded, compiler, *, direct=False, slot=None
 
         def do_web():
             out_target = raw_wasm if raw_wasm is not None else wasm
-            run([*web_compiler, *web_store_args, "-o", str(out_target)], stage)
+            with disk_room.watched():
+                run([*web_compiler, *web_store_args, "-o", str(out_target)], stage)
             release_env.cleanup_publish_locks(out_target)
             if raw_wasm is not None:
                 release_env.clone_file(raw_wasm, wasm)
@@ -523,7 +525,8 @@ if __name__ == "__main__":
             # while Venom requires its separate object cache outside it.
             cache = Path(stage) if db.is_relative_to(Path.cwd()) else db
             configure_threads(ROOT, Path(stage), cache)
-            run(sys.argv[3:], Path.cwd())
+            with disk_room.watched():
+                run(sys.argv[3:], Path.cwd())
         raise SystemExit(0)
     args = list(sys.argv[1:])
     direct_flag = False

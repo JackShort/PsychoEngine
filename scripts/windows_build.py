@@ -28,6 +28,9 @@ kernel.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINT
 kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_uint64)] * 4
 
 KILL_ON_JOB_CLOSE = 0x2000
 TERMINATE_QUERY_WAIT = 0x0001 | 0x1000 | 0x100000
@@ -47,6 +50,17 @@ class Limits(ctypes.Structure):
 class Members(ctypes.Structure):
     """JOBOBJECT_BASIC_PROCESS_ID_LIST"""
     _fields_ = [("assigned", wintypes.DWORD), ("listed", wintypes.DWORD), ("ids", ctypes.c_size_t * 4096)]
+
+
+class Listed(ctypes.Structure):
+    """PROCESSENTRY32W"""
+    _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("id", wintypes.DWORD),
+                ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                ("file", wintypes.WCHAR * 260)]
+
+
+kernel.Process32FirstW.argtypes = kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Listed)]
 
 
 def need(done):
@@ -92,6 +106,62 @@ def stop(keep):
                 kernel.WaitForSingleObject(handle, 5000)
             kernel.CloseHandle(handle)
         time.sleep(.01)
+
+
+def parents():
+    """The program that started each running one."""
+    found, entry = {}, Listed(size=ctypes.sizeof(Listed))
+    listed = kernel.CreateToolhelp32Snapshot(2, 0)
+    more = kernel.Process32FirstW(listed, ctypes.byref(entry))
+    while more:
+        found[entry.id] = entry.parent
+        more = kernel.Process32NextW(listed, ctypes.byref(entry))
+    kernel.CloseHandle(listed)
+    return found
+
+
+def began(handle):
+    """When the program behind `handle` started."""
+    times = [ctypes.c_uint64() for _ in range(4)]
+    need(kernel.GetProcessTimes(handle, *map(ctypes.byref, times)))
+    return times[0].value
+
+
+def end_started_by(pid, patience=10):
+    """End every program under `pid`, except this one and those between the two."""
+    keep, above, listed = {pid}, os.getpid(), parents()
+    while above in listed and above not in keep:
+        keep.add(above)
+        above = listed[above]
+    # A number is used again when its program is gone. Nothing began before the one that started it.
+    under = {}
+    if handle := kernel.OpenProcess(TERMINATE_QUERY_WAIT, False, pid):
+        under[pid] = began(handle)
+        kernel.CloseHandle(handle)
+    last, found = time.monotonic() + patience, True
+    while found and time.monotonic() < last:
+        found = False
+        for child, parent in parents().items():
+            if parent not in under or child in keep or child == parent:
+                continue
+            handle = kernel.OpenProcess(TERMINATE_QUERY_WAIT, False, child)
+            if not handle:
+                continue
+            when = began(handle)
+            if when >= under[parent]:
+                under[child] = when
+                found = True
+                kernel.TerminateProcess(handle, 1)
+                kernel.WaitForSingleObject(handle, 5000)
+            kernel.CloseHandle(handle)
+
+
+def ending(pid):
+    """A function that waits up to so many seconds and says whether `pid` has ended by then."""
+    handle = kernel.OpenProcess(TERMINATE_QUERY_WAIT, False, pid)
+    if not handle:
+        return lambda seconds: True
+    return lambda seconds: kernel.WaitForSingleObject(handle, int(seconds * 1000)) == 0
 
 
 def run(command, cwd):
