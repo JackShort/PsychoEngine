@@ -617,9 +617,11 @@ fn pt_profile(r:f32,s:vec3f)->vec3f{
     return (exp(-r/s)+exp(-r/(3.*s)))/(8.*PI*max(r,1e-7)*s);
 }
 // One of the crossings of a ray with skin, each as likely as the others, and
-// their number in `t`. Nothing else is asked, so no material is read.
-fn pt_skin_crossing(o:vec3f,d:vec3f,range:f32)->PathHit{
+// their number in `t`. With `first` the nearest of them, but not the triangle
+// `own`. Nothing else is asked, so no material is read.
+fn pt_skin_crossing(o:vec3f,d:vec3f,most:f32,first:bool,own:u32)->PathHit{
     var met=PathHit(0.,0xffffffffu,vec2f(0.));
+    var range=most;
     let inv=1./select(vec3f(1e-20),d,abs(d)>vec3f(1e-20));
     var stack:array<u32,48>;
     var top=0u;
@@ -628,10 +630,10 @@ fn pt_skin_crossing(o:vec3f,d:vec3f,range:f32)->PathHit{
         let n=pt_nodes[node];
         var next=0xffffffffu;
         for(var side=0u;side<2u;side++){
-            let first=side==0u;
-            if pt_box(select(n.c.xyz,n.a.xyz,first),select(n.d.xyz,n.b.xyz,first),o,inv,range)>=range{continue;}
-            let start=bitcast<u32>(select(n.c.w,n.a.w,first));
-            let count=bitcast<u32>(select(n.d.w,n.b.w,first));
+            let left=side==0u;
+            if pt_box(select(n.c.xyz,n.a.xyz,left),select(n.d.xyz,n.b.xyz,left),o,inv,range)>=range{continue;}
+            let start=bitcast<u32>(select(n.c.w,n.a.w,left));
+            let count=bitcast<u32>(select(n.d.w,n.b.w,left));
             if count==0u{
                 if next==0xffffffffu{next=start;}
                 else if top<48u{stack[top]=start;top+=1u;}
@@ -641,9 +643,10 @@ fn pt_skin_crossing(o:vec3f,d:vec3f,range:f32)->PathHit{
                 let tri=pt_tris[start+k];
                 if (bitcast<u32>(tri.b.w)&PT_SKIN)==0u{continue;}
                 let h=pt_cross(tri,o,d);
-                if h.x<=0.||h.x>=range{continue;}
+                if h.x<=0.||h.x>=range||start+k==own{continue;}
                 met.t+=1.;
-                if pt_coin()*met.t<1.{met.index=start+k;met.bary=h.yz;}
+                if first{range=h.x;met.index=start+k;}
+                else if pt_coin()*met.t<1.{met.index=start+k;met.bary=h.yz;}
             }
         }
         if next!=0xffffffffu{node=next;continue;}
@@ -652,6 +655,23 @@ fn pt_skin_crossing(o:vec3f,d:vec3f,range:f32)->PathHit{
         node=stack[top];
     }
     return met;
+}
+// Which way a triangle of skin looks, whatever its winding.
+fn pt_skin_face(tri:PathTriangle,n:vec3f)->vec3f{
+    let g=normalize(cross(tri.b.xyz,tri.c.xyz)+vec3f(1e-20));
+    return select(g,-g,dot(g,n)<0.);
+}
+// Whether this place on a triangle lies inside the body: the nearest skin that
+// its light would meet is seen from behind. Faces often have a finer sheet
+// round the eyes or the mouth, and the coarse one goes on below it. Light
+// leaves the body only once, so that sheet gives none. A sheet closer than the
+// step that a ray starts with would see the sky through the other.
+fn pt_skin_within(p:vec3f,g:vec3f,own:u32,range:f32)->bool{
+    let met=pt_skin_crossing(p,g,range,true,own);
+    if met.index==0xffffffffu{return false;}
+    let tri=pt_tris[met.index];
+    let id=bitcast<u32>(tri.a.w);
+    return dot(pt_skin_face(tri,pt_corner(id,0u,true).n+pt_corner(id,1u,true).n+pt_corner(id,2u,true).n),g)>0.;
 }
 struct PathExit{p:vec3f,n:vec3f,weight:vec3f,found:bool}
 // Where light that enters under a point of skin comes out: a probe ray
@@ -674,14 +694,14 @@ fn pt_under_skin(s:PathSurface)->PathExit{
     let phi=TAU*b.y;
     let reach=sqrt(max(0.,far*far-r*r));
     let o=s.p+(x*cos(phi)+y*sin(phi))*r+w*reach;
-    let met=pt_skin_crossing(o,-w,2.*reach);
+    let met=pt_skin_crossing(o,-w,2.*reach,false,0xffffffffu);
     let count=met.t;let kept=met.index;let bary=met.bary;
     if count==0.{return out;}
     let tri=pt_tris[kept];
     let id=bitcast<u32>(tri.a.w);
     out.p=tri.a.xyz+tri.b.xyz*bary.x+tri.c.xyz*bary.y;
     out.n=normalize(pt_corner(id,0u,true).n*(1.-bary.x-bary.y)+pt_corner(id,1u,true).n*bary.x+pt_corner(id,2u,true).n*bary.y+vec3f(1e-20));
-    let g=normalize(cross(tri.b.xyz,tri.c.xyz)+vec3f(1e-20));
+    let g=pt_skin_face(tri,out.n);
     let q=out.p-s.p;
     // Any of the axes and any colour could have drawn this point.
     var pdf=0.;
@@ -692,7 +712,7 @@ fn pt_under_skin(s:PathSurface)->PathExit{
         let away=length(q-axis*dot(q,axis));
         pdf+=odds*abs(dot(g,axis))*dot(pt_profile(away,shapes),vec3f(1./3.));
     }
-    if pdf<=0.{return out;}
+    if pdf<=0.||pt_skin_within(out.p,g,kept,far){return out;}
     out.weight=min(pt_profile(length(q),shapes)*(count/pdf),vec3f(8.));
     out.found=true;
     return out;

@@ -622,8 +622,10 @@ fn pt_profile(r:f32,s:vec3f)->vec3f{
 }
 
 
-fn pt_skin_crossing(o:vec3f,d:vec3f,range:f32)->PathHit{
+
+fn pt_skin_crossing(o:vec3f,d:vec3f,most:f32,first:bool,own:u32)->PathHit{
     var met=PathHit(0.,0xffffffffu,vec2f(0.));
+    var range=most;
     let inv=1./select(vec3f(1e-20),d,abs(d)>vec3f(1e-20));
     var stack:array<u32,48>;
     var top=0u;
@@ -632,10 +634,10 @@ fn pt_skin_crossing(o:vec3f,d:vec3f,range:f32)->PathHit{
         let n=pt_nodes[node];
         var next=0xffffffffu;
         for(var side=0u;side<2u;side++){
-            let first=side==0u;
-            if pt_box(select(n.c.xyz,n.a.xyz,first),select(n.d.xyz,n.b.xyz,first),o,inv,range)>=range{continue;}
-            let start=bitcast<u32>(select(n.c.w,n.a.w,first));
-            let count=bitcast<u32>(select(n.d.w,n.b.w,first));
+            let left=side==0u;
+            if pt_box(select(n.c.xyz,n.a.xyz,left),select(n.d.xyz,n.b.xyz,left),o,inv,range)>=range{continue;}
+            let start=bitcast<u32>(select(n.c.w,n.a.w,left));
+            let count=bitcast<u32>(select(n.d.w,n.b.w,left));
             if count==0u{
                 if next==0xffffffffu{next=start;}
                 else if top<48u{stack[top]=start;top+=1u;}
@@ -645,9 +647,10 @@ fn pt_skin_crossing(o:vec3f,d:vec3f,range:f32)->PathHit{
                 let tri=pt_tris[start+k];
                 if (bitcast<u32>(tri.b.w)&PT_SKIN)==0u{continue;}
                 let h=pt_cross(tri,o,d);
-                if h.x<=0.||h.x>=range{continue;}
+                if h.x<=0.||h.x>=range||start+k==own{continue;}
                 met.t+=1.;
-                if pt_coin()*met.t<1.{met.index=start+k;met.bary=h.yz;}
+                if first{range=h.x;met.index=start+k;}
+                else if pt_coin()*met.t<1.{met.index=start+k;met.bary=h.yz;}
             }
         }
         if next!=0xffffffffu{node=next;continue;}
@@ -656,6 +659,23 @@ fn pt_skin_crossing(o:vec3f,d:vec3f,range:f32)->PathHit{
         node=stack[top];
     }
     return met;
+}
+
+fn pt_skin_face(tri:PathTriangle,n:vec3f)->vec3f{
+    let g=normalize(cross(tri.b.xyz,tri.c.xyz)+vec3f(1e-20));
+    return select(g,-g,dot(g,n)<0.);
+}
+
+
+
+
+
+fn pt_skin_within(p:vec3f,g:vec3f,own:u32,range:f32)->bool{
+    let met=pt_skin_crossing(p,g,range,true,own);
+    if met.index==0xffffffffu{return false;}
+    let tri=pt_tris[met.index];
+    let id=bitcast<u32>(tri.a.w);
+    return dot(pt_skin_face(tri,pt_corner(id,0u,true).n+pt_corner(id,1u,true).n+pt_corner(id,2u,true).n),g)>0.;
 }
 struct PathExit{p:vec3f,n:vec3f,weight:vec3f,found:bool}
 
@@ -678,14 +698,14 @@ fn pt_under_skin(s:PathSurface)->PathExit{
     let phi=TAU*b.y;
     let reach=sqrt(max(0.,far*far-r*r));
     let o=s.p+(x*cos(phi)+y*sin(phi))*r+w*reach;
-    let met=pt_skin_crossing(o,-w,2.*reach);
+    let met=pt_skin_crossing(o,-w,2.*reach,false,0xffffffffu);
     let count=met.t;let kept=met.index;let bary=met.bary;
     if count==0.{return out;}
     let tri=pt_tris[kept];
     let id=bitcast<u32>(tri.a.w);
     out.p=tri.a.xyz+tri.b.xyz*bary.x+tri.c.xyz*bary.y;
     out.n=normalize(pt_corner(id,0u,true).n*(1.-bary.x-bary.y)+pt_corner(id,1u,true).n*bary.x+pt_corner(id,2u,true).n*bary.y+vec3f(1e-20));
-    let g=normalize(cross(tri.b.xyz,tri.c.xyz)+vec3f(1e-20));
+    let g=pt_skin_face(tri,out.n);
     let q=out.p-s.p;
 
     var pdf=0.;
@@ -696,30 +716,10 @@ fn pt_under_skin(s:PathSurface)->PathExit{
         let away=length(q-axis*dot(q,axis));
         pdf+=odds*abs(dot(g,axis))*dot(pt_profile(away,shapes),vec3f(1./3.));
     }
-    if pdf<=0.{return out;}
+    if pdf<=0.||pt_skin_within(out.p,g,kept,far){return out;}
     out.weight=min(pt_profile(length(q),shapes)*(count/pdf),vec3f(8.));
     out.found=true;
     return out;
 }
 
-
-var<private> pt_wet:bool;
-
-
-var<private> pt_seen_albedo:vec3f;
-var<private> pt_seen_n:vec3f;
-var<private> pt_seen_far:f32;
-
-
-var<private> pt_seen_air:f32;
-
-
-
-var<private> pt_seen_pos:vec3f;
-var<private> pt_seen_id:u32;
-var<private> pt_seen_hit:bool;
-fn pt_surface_id(tri_idx:u32,q:PathPoint)->u32{
-    let row_word=pt_mesh[tri_idx*PT_TRIANGLE+27u];
-    let tag=u32(max(0.,q.v.data.x));
-    let h=pt_hash(row_word^pt_hash(tag^(q.v.props.z*0x9e3779b9u)^(q.field*0x85ebca6bu)));
 "#
