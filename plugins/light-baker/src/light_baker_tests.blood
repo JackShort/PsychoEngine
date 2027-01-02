@@ -176,7 +176,7 @@ priv fn parse_scene_from_texts(game_json: str, scene_json: str, ask: Ask) -> Bak
             assert false
             BakeScene {
                 tris: [], mats: [], bvh: BakeBvh { nodes: [], order: [] }, compare_bvh: BakeBvh { nodes: [], order: [] },
-                lamps: [], env: BakeEnvironment.default(), sky_sh: .None, parts: [], left: [],
+                lamps: [], env: BakeEnvironment.default(), sky_rays: .None, parts: [], left: [],
                 light: Light.default(), reflection_probes: [], opening_camera: .None, bounds: [0.0f32; 6], lit_bounds: [0.0f32; 6],
             }
         }
@@ -989,6 +989,38 @@ test "lamp_position_shift_moves_bright_side_of_hallway_probes" {
     // Lamp on -X side makes -X probes brighter than +X; moving lamp to +X flips it!
     assert l_neg > l_pos * 1.5f32
     assert r_pos > r_neg * 1.5f32
+}
+
+test "a baked place gets the light of the picture that its sky is" {
+    // A red picture, and a finer one of the same sky behind it
+    let hdr = Vec.new<u8>()
+    for c in std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 64 +X 128\n") { hdr.push(c) }
+    for _ in 0u64..128u64 * 64u64 { for v in [200u8, 20u8, 20u8, 128u8] { hdr.push(v) } }
+    let red = art_cook.import_sky(hdr.view_of(), art_cook.SkyAsk {})?.file
+    let both = Vec.with_capacity<u8>(2u64 * red.len() + 8u64)
+    for c in [68u8, 77u8, 66u8, 49u8] { both.push(c) }
+    for i in 0u32..4u32 { both.push((red.len().to_u32() >> (8u32 * i) & 255u32).to_u8()) }
+    for _ in 0u64..2u64 { for i in 0u64..red.len() { both.push(red[i]) } }
+    let floor = make_scene_json("{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[3,0.1,3],\"color\":\"#cccccc\"}}}")
+    let light = |file: Vec<u8>, bright: str| -> Result<[f32; 3], pe_plugin.PluginError> {
+        let host = TestProjectHost.new("{\"schema\":1,\"id\":\"red\",\"name\":\"Red\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sunStrength\":0,\"sky\":{\"asset\":\"dusk\",\"brightness\":$bright,\"ambient\":1}},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}", floor)
+        let size = file.len()
+        let digest = host.put_stored("sky", file.clone())
+        let _ = host.records.insert("assets/dusk.asset.json", "{\"digest\":\"$digest\",\"format\":\"sky\",\"source\":\"assets/data/$digest.sky\",\"license\":\"Original\",\"author\":\"Test\",\"distribute\":true,\"bytes\":$size,\"settings\":{}}")
+        let (_, _, files) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"texelsPerMeter\":2,\"samples\":16,\"bounces\":1,\"probeSpacing\":0,\"reflectionEdge\":0,\"compare\":false}")?
+        for k in 0u64..files.len() {
+            if files[k].format != "light" { continue }
+            let Result.Ok(kept) = try Kept.read(files[k].bytes.view_of()) else { return .Err(pe_plugin.PluginError.ValidationFailed { reason: "no light" }) }
+            let block = Block { entity: "floor", part: 0u32, slot: 0u32, place: 0u32, size: [0u32, 0u32], charts: 0u32, texels_per_meter: 2.0f32, digest: "" }
+            return .Ok(mean_block_irradiance(kept, [BakePart { block: move block, faces: [], bounds: [0.0f32; 6] }], "floor", pe_math.Vec3.unit_y()))
+        }
+        .Err(pe_plugin.PluginError.ValidationFailed { reason: "nothing was baked" })
+    }
+    let (once, twice) = (light(both, "1")?, light(both, "2")?)
+    assert once[0u64] > 0.0f32 && once[0u64] > 8.0f32 * once[2u64] && once[0u64] < 12.0f32 * once[2u64]
+    assert std.f32.abs(twice[0u64] / once[0u64] - 2.0f32) < 0.05f32
+    // A file that is no sky is said, and no other light is made up.
+    match light([1u8, 2u8, 3u8], "1") { .Err(.ValidationFailed { reason }) => { assert reason.contains("dusk") }, _ => { assert false } }
 }
 
 test "multi_level_scoping_error_cases_and_budgets" {
