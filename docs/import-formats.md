@@ -24,7 +24,7 @@ Many FBX files have lost their links. In a ZIP, a material without a picture the
 
 Outside a ZIP it takes such pictures only from near the model: from its folder and those in it, and from a folder `Textures`, `Maps`, `Materials` or `Images` beside that or beside one above it. The name must be the same, as in `Coat_Albedo` for `Coat` or `Coat.001`, or stand in that of the material, as in `Head01_Albedo` for `Soldier_Head01`. A folder `Coat` with a single set belongs to `Coat` too, whatever its files are called. The report says which pictures were taken this way. A value in `settings.materials` stops it for that slot, also a number.
 
-A metallic picture whose alpha is not full holds there how smooth the surface is, as Unity packs it. It becomes the roughness, unless the material has one.
+A metallic picture whose alpha is not full holds there how smooth the surface is, as many sets pack it. It becomes the roughness, unless the material has one.
 
 A normal map whose name ends in `dx`, `normaldx` or `directx` has its green pointing down and is turned round, unless `flipGreen` already says so.
 
